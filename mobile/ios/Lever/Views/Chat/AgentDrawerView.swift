@@ -68,7 +68,7 @@ struct AgentDrawerView: View {
                 clearedToggleRow
 
                 // Section 1: Active (Un-cleared) Topics
-                VStack(alignment: .leading, spacing: 6) {
+                LazyVStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Text(L("未清理话题", "Active Topics"))
                             .font(.system(size: 12, weight: .semibold))
@@ -127,7 +127,7 @@ struct AgentDrawerView: View {
                 }
 
                 // Section 2: Collapsible Chat Containers (weakened boundary; collapsed by default in allTopics view)
-                VStack(alignment: .leading, spacing: 6) {
+                LazyVStack(alignment: .leading, spacing: 6) {
                     let hasNewChatDraft = data.newChatDraftKey != nil && data.newChatDraftPreview != nil
                     let activeChatList = visibleActiveChats
                     let totalActiveChats = activeChatList.count + (hasNewChatDraft ? 1 : 0)
@@ -190,7 +190,7 @@ struct AgentDrawerView: View {
 
                 // Optional Section 3 & 4: Cleared Topics & History Chats when toggle is ON
                 if showCleared {
-                    VStack(alignment: .leading, spacing: 6) {
+                    LazyVStack(alignment: .leading, spacing: 6) {
                         sectionHeader(title: L("已清理话题", "Cleared Topics"), count: data.clearedTopics.count)
                         if data.clearedTopics.isEmpty {
                             emptyRow(L("暂无已清理的话题", "No cleared Topics"))
@@ -204,7 +204,7 @@ struct AgentDrawerView: View {
                     }
                     .padding(.top, 2)
 
-                    VStack(alignment: .leading, spacing: 6) {
+                    LazyVStack(alignment: .leading, spacing: 6) {
                         sectionHeader(title: L("历史对话", "Chat History"), count: data.historyChats.count)
                         if data.historyChats.isEmpty {
                             emptyRow(L("暂无历史对话", "No chat history"))
@@ -219,7 +219,7 @@ struct AgentDrawerView: View {
                 }
 
                 if data.quietTotalCount > 0 {
-                    VStack(alignment: .leading, spacing: 8) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
                         Button {
                             Haptics.light()
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {

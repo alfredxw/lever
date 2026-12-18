@@ -7,6 +7,7 @@ extension LeverStore {
         feedProjectionRebuildTask?.cancel()
         feedProjectionRebuildTask = nil
         agentRecordCache.removeAll(keepingCapacity: true)
+        sessionRecordCache.removeAll(keepingCapacity: true)
         timelineSnapshotCache.removeAll(keepingCapacity: true)
         timelineSnapshotTextDirtyKeys.removeAll(keepingCapacity: true)
         agentTopicsSnapshotCache.removeAll(keepingCapacity: true)
@@ -14,6 +15,7 @@ extension LeverStore {
         recentConversationsCache = nil
         rebuildFeedProjection()
         for sig in deviceDataSignalsById.values { sig.bump() }
+        attentionStateVersion &+= 1
         dataVersion &+= 1
     }
 
@@ -25,6 +27,9 @@ extension LeverStore {
         let colonPrefix = "\(deviceId):"
         for key in Array(agentRecordCache.keys) where key.hasPrefix(colonPrefix) {
             agentRecordCache.removeValue(forKey: key)
+        }
+        for key in Array(sessionRecordCache.keys) where key.hasPrefix(colonPrefix) {
+            sessionRecordCache.removeValue(forKey: key)
         }
         for key in Array(drawerDataCache.keys) where key.hasPrefix(colonPrefix) {
             drawerDataCache.removeValue(forKey: key)
@@ -44,21 +49,34 @@ extension LeverStore {
         if bumpDeviceSignal {
             deviceDataSignalsById[deviceId]?.bump()
         }
+        attentionStateVersion &+= 1
         dataVersion &+= 1
     }
 
     /// Invalidates projections derived from read/cleared/pin/order state without discarding
     /// agent-record caches (or unrelated devices' timeline & drawer snapshots).
-    func invalidateDerivedProjections(deviceId: String? = nil) {
+    func invalidateDerivedProjections(deviceId: String? = nil, affectedChatIds: Set<String>? = nil) {
         feedProjectionRebuildTask?.cancel()
         feedProjectionRebuildTask = nil
         if let deviceId, !deviceId.isEmpty {
             let chatPrefix = "\(deviceId)|"
-            for key in Array(timelineSnapshotCache.keys) where key.hasPrefix(chatPrefix) {
-                timelineSnapshotCache.removeValue(forKey: key)
-                timelineSnapshotTextDirtyKeys.remove(key)
+            if let affectedChatIds, !affectedChatIds.isEmpty {
+                for key in Array(timelineSnapshotCache.keys) where key.hasPrefix(chatPrefix) {
+                    if let parsed = parseChatKey(key), affectedChatIds.contains(parsed.chatId) {
+                        timelineSnapshotCache.removeValue(forKey: key)
+                        timelineSnapshotTextDirtyKeys.remove(key)
+                    }
+                }
+            } else {
+                for key in Array(timelineSnapshotCache.keys) where key.hasPrefix(chatPrefix) {
+                    timelineSnapshotCache.removeValue(forKey: key)
+                    timelineSnapshotTextDirtyKeys.remove(key)
+                }
             }
             let drawerPrefix = "\(deviceId):"
+            for key in Array(sessionRecordCache.keys) where key.hasPrefix(drawerPrefix) {
+                sessionRecordCache.removeValue(forKey: key)
+            }
             for key in Array(drawerDataCache.keys) where key.hasPrefix(drawerPrefix) {
                 drawerDataCache.removeValue(forKey: key)
             }
@@ -68,8 +86,10 @@ extension LeverStore {
             recentConversationsCache = nil
             rebuildFeedProjection()
             deviceDataSignalsById[deviceId]?.bump()
+            attentionStateVersion &+= 1
             dataVersion &+= 1
         } else {
+            sessionRecordCache.removeAll(keepingCapacity: true)
             timelineSnapshotCache.removeAll(keepingCapacity: true)
             timelineSnapshotTextDirtyKeys.removeAll(keepingCapacity: true)
             agentTopicsSnapshotCache.removeAll(keepingCapacity: true)
@@ -77,6 +97,7 @@ extension LeverStore {
             recentConversationsCache = nil
             rebuildFeedProjection()
             for sig in deviceDataSignalsById.values { sig.bump() }
+            attentionStateVersion &+= 1
             dataVersion &+= 1
         }
     }
@@ -105,39 +126,52 @@ extension LeverStore {
         }
     }
 
-    func invalidateChatCache(forKey key: String, sessionId: String? = nil) {
+    func invalidateChatCache(forKey key: String, sessionId: String? = nil, bumpAgentTopics: Bool = true) {
         timelineSnapshotCache.removeValue(forKey: key)
         timelineSnapshotTextDirtyKeys.remove(key)
         let isViewingTopicInSameChat = (activeTopicId != nil && activeChatKey == key)
-        if let parsed = parseChatKey(key) {
-            let agentId = agentIdForChat(deviceId: parsed.deviceId, chatId: parsed.chatId)
-            if let agentId {
-                let agentKey = "\(parsed.deviceId):\(agentId)"
-                agentTopicsSnapshotCache.removeValue(forKey: agentKey)
-                if activeTopicId == nil {
-                    if activeAgentTopicsKey == agentKey {
-                        agentTopicsSignalsByKey[agentKey]?.bump()
-                    }
-                } else {
-                    dirtyOccludedAgentTopicsKeys.insert(agentKey)
-                }
-            } else {
-                let prefix = "\(parsed.deviceId):"
-                for agentKey in Array(agentTopicsSnapshotCache.keys) where agentKey.hasPrefix(prefix) {
+        if bumpAgentTopics {
+            if let parsed = parseChatKey(key) {
+                let agentId = agentIdForChat(deviceId: parsed.deviceId, chatId: parsed.chatId)
+                if let agentId {
+                    let agentKey = "\(parsed.deviceId):\(agentId)"
                     agentTopicsSnapshotCache.removeValue(forKey: agentKey)
-                }
-                if activeTopicId == nil, let activeAgentKey = activeAgentTopicsKey, activeAgentKey.hasPrefix(prefix) {
-                    agentTopicsSignalsByKey[activeAgentKey]?.bump()
-                } else if activeTopicId != nil {
-                    for agentKey in agentTopicsSignalsByKey.keys where agentKey.hasPrefix(prefix) {
+                    if activeTopicId == nil {
+                        if activeAgentTopicsKey == agentKey {
+                            agentTopicsSignalsByKey[agentKey]?.bump()
+                        }
+                    } else {
                         dirtyOccludedAgentTopicsKeys.insert(agentKey)
                     }
+                } else {
+                    let prefix = "\(parsed.deviceId):"
+                    for agentKey in Array(agentTopicsSnapshotCache.keys) where agentKey.hasPrefix(prefix) {
+                        agentTopicsSnapshotCache.removeValue(forKey: agentKey)
+                    }
+                    if activeTopicId == nil, let activeAgentKey = activeAgentTopicsKey, activeAgentKey.hasPrefix(prefix) {
+                        agentTopicsSignalsByKey[activeAgentKey]?.bump()
+                    } else if activeTopicId != nil {
+                        for agentKey in agentTopicsSignalsByKey.keys where agentKey.hasPrefix(prefix) {
+                            dirtyOccludedAgentTopicsKeys.insert(agentKey)
+                        }
+                    }
                 }
+            } else {
+                agentTopicsSnapshotCache.removeAll(keepingCapacity: true)
             }
-        } else {
-            agentTopicsSnapshotCache.removeAll(keepingCapacity: true)
         }
         recentConversationsCache = nil
+
+        // Keep MasterAttentionProjector cache fresh when this chat is the active session overlay
+        // or its device has pending overview requests that this chat's records may have resolved.
+        let affectsActiveOverlay = (key == currentActiveChatKey)
+        let affectsPendingRequests: Bool = {
+            guard let parsed = parseChatKey(key) else { return false }
+            return !(overviewRequestsByDevice[parsed.deviceId]?.isEmpty ?? true)
+        }()
+        if affectsActiveOverlay || affectsPendingRequests {
+            attentionStateVersion &+= 1
+        }
 
         if let sessionId, !sessionId.isEmpty {
             sessionSignalsByKey["\(key)|\(sessionId)"]?.bump()
@@ -1115,7 +1149,7 @@ extension LeverStore {
 
     /// Memoized O(1) drawer projection for right-edge swipe drawer (zero stutter while dragging!).
     func agentDrawerData(deviceId: String, agentId: String) -> AgentDrawerData {
-        let _ = dataVersion
+        let _ = deviceDataSignal(for: deviceId).version
         let _ = draftVersion
         let cacheKey = "\(deviceId):\(agentId)"
         if let hit = drawerDataCache[cacheKey] {
@@ -1475,6 +1509,20 @@ extension LeverStore {
         return nil
     }
 
+    func sessionRecord(deviceId: String, sessionId: String) -> ArchiveRecord? {
+        guard !sessionId.isEmpty else { return nil }
+        let _ = deviceDataSignal(for: deviceId).version
+        let key = "\(deviceId):\(sessionId)"
+        if let hit = sessionRecordCache[key] {
+            return hit
+        }
+        if let found = (indexByDevice[deviceId] ?? []).first(where: { $0.kind == "session" && $0.id == sessionId }) {
+            sessionRecordCache[key] = found
+            return found
+        }
+        return nil
+    }
+
     func hasOtherUnreadTopics(deviceId: String, agentId: String, excludingTopicId: String) -> Bool {
         let rowId = "\(deviceId):\(agentId)"
         let _ = agentUnreadSignal(for: rowId).version
@@ -1540,14 +1588,59 @@ extension LeverStore {
         return cachedOrComputeTimelineSnapshot(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, key: key)
     }
 
-    private func cachedOrComputeTimelineSnapshot(deviceId: String, chatId: String, isPrivate: Bool, key: String) -> TimelineSnapshot {
+    private struct DeviceTimelineBatchContext {
+        let sessionsByChatId: [String: [ArchiveRecord]]
+        let chatTitleById: [String: String]
+        let overviewQueuedByChatId: [String: [ArchiveRecord]]
+        let activeOverlay: [String: (status: String, pending: Int)]
+    }
+
+    private func makeDeviceTimelineBatchContext(deviceId: String) -> DeviceTimelineBatchContext {
+        let indexRecords = indexByDevice[deviceId] ?? []
+        var sessionsByChatId: [String: [ArchiveRecord]] = [:]
+        var chatTitleById: [String: String] = [:]
+        for r in indexRecords {
+            if r.kind == "session", let cid = r.chatId, !cid.isEmpty {
+                sessionsByChatId[cid, default: []].append(r)
+            } else if r.kind == "chat", let t = r.title?.trimmedFast, !t.isEmpty {
+                chatTitleById[r.id] = t
+            }
+        }
+        var overviewQueuedByChatId: [String: [ArchiveRecord]] = [:]
+        for run in overviewRunsByDevice[deviceId] ?? []
+        where run.status == "queued" && run.superseded != true {
+            if let cid = run.chatId, !cid.isEmpty {
+                overviewQueuedByChatId[cid, default: []].append(run)
+            }
+        }
+        return DeviceTimelineBatchContext(
+            sessionsByChatId: sessionsByChatId,
+            chatTitleById: chatTitleById,
+            overviewQueuedByChatId: overviewQueuedByChatId,
+            activeOverlay: activeSessionOverlay(for: deviceId)
+        )
+    }
+
+    private func cachedOrComputeTimelineSnapshot(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        key: String,
+        batchContext: DeviceTimelineBatchContext? = nil
+    ) -> TimelineSnapshot {
         if timelineSnapshotTextDirtyKeys.remove(key) != nil {
             timelineSnapshotCache.removeValue(forKey: key)
         }
         if let hit = timelineSnapshotCache[key] {
             return hit
         }
-        let snapshot = computeTimelineSnapshot(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, key: key)
+        let snapshot = computeTimelineSnapshot(
+            deviceId: deviceId,
+            chatId: chatId,
+            isPrivate: isPrivate,
+            key: key,
+            batchContext: batchContext
+        )
         timelineSnapshotCache[key] = snapshot
         return snapshot
     }
@@ -1563,7 +1656,21 @@ extension LeverStore {
                 sessionsByChat[cid, default: []].append(r)
             }
         }
-        let userChats = chatsForAgent(deviceId: deviceId, agentId: agentId)
+        return defaultSendChat(
+            deviceId: deviceId,
+            agentId: agentId,
+            chats: chatsForAgent(deviceId: deviceId, agentId: agentId),
+            sessionsByChat: sessionsByChat
+        )
+    }
+
+    private func defaultSendChat(
+        deviceId: String,
+        agentId: String,
+        chats: [ArchiveRecord],
+        sessionsByChat: [String: [ArchiveRecord]]
+    ) -> (chatId: String, isPrivate: Bool)? {
+        let userChats = chats
             .filter(\.isNormalUserChat)
             .sorted { lhs, rhs in
                 let lSess = (sessionsByChat[lhs.id] ?? []).reduce(0.0) { max($0, $1.latestSessionActivity.timestamp) }
@@ -1604,6 +1711,7 @@ extension LeverStore {
         }
 
         let chats = chatsForAgent(deviceId: deviceId, agentId: agentId)
+        let batchContext = makeDeviceTimelineBatchContext(deviceId: deviceId)
 
         var collectedTopics: [TopicSummary] = []
         var seenTopicIds = Set<String>()
@@ -1611,7 +1719,13 @@ extension LeverStore {
 
         for chat in chats {
             let cKey = chatKey(deviceId: deviceId, chatId: chat.id, isPrivate: chat.isPrivate)
-            let snap = cachedOrComputeTimelineSnapshot(deviceId: deviceId, chatId: chat.id, isPrivate: chat.isPrivate, key: cKey)
+            let snap = cachedOrComputeTimelineSnapshot(
+                deviceId: deviceId,
+                chatId: chat.id,
+                isPrivate: chat.isPrivate,
+                key: cKey,
+                batchContext: batchContext
+            )
             let specialBadge = chat.specialChatSourceBadge
             let sessionCards = (snap.mainSessionSummary.map { [$0] } ?? []) + snap.topics
             for rawTopic in sessionCards {
@@ -1715,7 +1829,12 @@ extension LeverStore {
             cleared: clearedCount
         )
 
-        let sendTarget = defaultSendChat(deviceId: deviceId, agentId: agentId)
+        let sendTarget = defaultSendChat(
+            deviceId: deviceId,
+            agentId: agentId,
+            chats: chats,
+            sessionsByChat: batchContext.sessionsByChatId
+        )
 
         let result = AgentTopicsSnapshot(
             entries: chronologicalEntries,
@@ -1823,10 +1942,15 @@ extension LeverStore {
         )
     }
 
-    private func computeTimelineSnapshot(deviceId: String, chatId: String, isPrivate: Bool, key: String) -> TimelineSnapshot {
+    private func computeTimelineSnapshot(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        key: String,
+        batchContext: DeviceTimelineBatchContext? = nil
+    ) -> TimelineSnapshot {
         let detailRecords = chatRecordsByKey[key] ?? []
-        let indexRecords = indexByDevice[deviceId] ?? []
-        let activeOverlay = activeSessionOverlay(for: deviceId)
+        let activeOverlay = batchContext?.activeOverlay ?? activeSessionOverlay(for: deviceId)
         let chatPending = pendingSends.filter {
             $0.deviceId == deviceId
                 && $0.isPrivate == isPrivate
@@ -1842,8 +1966,14 @@ extension LeverStore {
         // and detail (session metadata: sourceRunId/queuePaused/selection/createdAt) without letting
         // sparse PeerHistory.Session records clobber overview activity fields with nil.
         var sessionMap: [String: ArchiveRecord] = [:]
-        for r in indexRecords where r.kind == "session" && r.chatId == chatId {
-            sessionMap[r.id] = r
+        if let batchContext {
+            for r in batchContext.sessionsByChatId[chatId] ?? [] {
+                sessionMap[r.id] = r
+            }
+        } else {
+            for r in indexByDevice[deviceId] ?? [] where r.kind == "session" && r.chatId == chatId {
+                sessionMap[r.id] = r
+            }
         }
         for r in detailRecords where r.kind == "session" && r.chatId == chatId {
             if let existing = sessionMap[r.id] {
@@ -1890,7 +2020,7 @@ extension LeverStore {
                   let sid = run.sessionId, !sid.isEmpty else { return }
             queuedBySession[sid, default: [:]][run.id] = run
         }
-        for run in overviewRunsByDevice[deviceId] ?? [] { absorbQueued(run) }
+        for run in batchContext?.overviewQueuedByChatId[chatId] ?? (overviewRunsByDevice[deviceId] ?? []) { absorbQueued(run) }
         for run in allRuns where run.status == "queued" { absorbQueued(run) }
         for run in queuedRunsByChatKey[key] ?? [] { absorbQueued(run) }
         for sess in topicSessions {
@@ -1985,7 +2115,8 @@ extension LeverStore {
         var claimedTopicPendingIds = Set<String>()
         var claimedTopicSessionIds = Set<String>()
         var claimedPendingRunIds = Set<String>()
-        let chatIndexTitle = indexRecords.first(where: { $0.kind == "chat" && $0.id == chatId })?.title?.trimmedFast
+        let chatIndexTitle = batchContext?.chatTitleById[chatId]
+            ?? (indexByDevice[deviceId] ?? []).first(where: { $0.kind == "chat" && $0.id == chatId })?.title?.trimmedFast
         let fallbackChatTitle = (chatTitleFromDetail?.isEmpty == false ? chatTitleFromDetail : nil)
             ?? (chatIndexTitle?.isEmpty == false ? chatIndexTitle : nil)
 

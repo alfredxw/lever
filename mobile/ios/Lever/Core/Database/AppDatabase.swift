@@ -120,6 +120,12 @@ final class AppDatabase: Sendable {
                 DROP TABLE IF EXISTS outbox;
                 """)
         }
+        migrator.registerMigration("records-scope-kind-idx-v1") { db in
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_records_scope_kind_sess_seq
+                ON records(scope, kind, session_id, sequence DESC);
+                """)
+        }
         try migrator.migrate(pool)
         try LegacyCacheMigrator.migrate(legacy, into: pool)
         return pool
@@ -148,10 +154,15 @@ final class AppDatabase: Sendable {
         }
     }
 
-    private func read<T: Sendable>(_ fallback: T, _ work: @escaping @Sendable (Database) throws -> T) async -> T {
+    private func read<T: Sendable>(
+        _ fallback: T,
+        qos: DispatchQoS = .utility,
+        flushScope: String? = nil,
+        _ work: @escaping @Sendable (Database) throws -> T
+    ) async -> T {
         await withCheckedContinuation { continuation in
-            writer.async {
-                self.flushPendingStreamingOnWriter()
+            writer.async(qos: qos) {
+                self.flushPendingStreamingOnWriter(scope: flushScope)
                 do {
                     try Self.pool.get().asyncRead { result in
                         do { continuation.resume(returning: try work(result.get())) }
@@ -661,22 +672,26 @@ final class AppDatabase: Sendable {
     }
 
     func loadAllRecordsAsync(scope: String) async -> [ArchiveRecord] {
-        await read([]) { try Self.records($0, "SELECT payload FROM records WHERE scope=? ORDER BY kind,id", [scope]) }
+        await read([], qos: .userInitiated, flushScope: scope) {
+            try Self.records($0, "SELECT payload FROM records WHERE scope=? ORDER BY kind,id", [scope])
+        }
     }
 
     func loadChatTailRecordsAsync(scope: String, topicId: String?, runLimit: Int) async -> [ArchiveRecord] {
-        await read([]) { db in
+        await read([], qos: .userInitiated, flushScope: scope) { db in
             var result = try Self.records(db, "SELECT payload FROM records WHERE scope=? AND kind!='run'", [scope])
             if let session = topicId ?? result.first(where: { $0.kind == "session" && $0.type == "main" })?.id {
-                result += try Self.records(db, "SELECT payload FROM records WHERE scope=? AND kind='run' AND session_id=? ORDER BY sequence DESC LIMIT ?", [scope,session,runLimit])
+                result += try Self.records(db, "SELECT payload FROM records WHERE scope=? AND kind='run' AND session_id=? ORDER BY sequence DESC LIMIT ?", [scope, session, runLimit])
                 if topicId == nil {
                     result += try Self.records(db, """
-                        SELECT payload FROM (SELECT payload, row_number() OVER (PARTITION BY session_id ORDER BY sequence DESC) AS rn
-                        FROM records WHERE scope=? AND kind='run' AND session_id!=?) WHERE rn<=3
-                        """, [scope,session])
+                        SELECT payload FROM (
+                            SELECT payload, sequence, row_number() OVER (PARTITION BY session_id ORDER BY sequence DESC) AS rn
+                            FROM records WHERE scope=? AND kind='run' AND session_id!=?
+                        ) WHERE rn<=3 ORDER BY sequence DESC LIMIT 180
+                        """, [scope, session])
                 }
             } else {
-                result += try Self.records(db, "SELECT payload FROM records WHERE scope=? AND kind='run' ORDER BY sequence DESC LIMIT ?", [scope,runLimit])
+                result += try Self.records(db, "SELECT payload FROM records WHERE scope=? AND kind='run' ORDER BY sequence DESC LIMIT ?", [scope, runLimit])
             }
             return result
         }

@@ -70,7 +70,7 @@ struct DelegationReceiptsBannerView: View {
                     expanded.toggle()
                 } label: {
                     HStack(spacing: 4) {
-                        Text(expanded ? L("收起其余回传结果", "Collapse replies") : L("展开全部 \(receipts.count) 条协作回传", "Show all \(receipts.count) delegation replies"))
+                        Text(expanded ? L("收起其余回传结果", "Collapse replies") : L("展开全部 \(receipts.count) 条结果", "Show all \(receipts.count) results"))
                             .font(.system(size: 11.5, weight: .medium))
                         Image(systemName: "chevron.down")
                             .font(.system(size: 9.5, weight: .semibold))
@@ -114,7 +114,7 @@ struct DelegationReceiptsBannerView: View {
                         size: 20
                     )
 
-                    Text(rec.agentName)
+                    Text(rec.subagentModel ?? rec.agentName)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(LeverTheme.inkPrimary)
                         .lineLimit(1)
@@ -128,7 +128,7 @@ struct DelegationReceiptsBannerView: View {
                             .background(Capsule().fill(LeverTheme.surfaceInset))
                     }
 
-                    Text(isFailed ? L("协作异常", "Delegation failed") : L("已回传结果", "Result returned"))
+                    Text(isFailed ? L("任务失败", "Task failed") : L("已回传结果", "Result returned"))
                         .font(.system(size: 11.5))
                         .foregroundStyle(isFailed ? LeverTheme.unreadRed : LeverTheme.inkSecondary)
 
@@ -966,13 +966,14 @@ struct ActiveDelegationsBarView: View {
     }
 
     private var summaryLabel: String {
+        let label = sessionDelegations.allSatisfy { $0.subagent == true } ? L("子 Agent", "Subagents") : L("委派协作", "Delegation")
         if pendingCount > 0 && activeCount > 0 {
-            return L("委派协作 · \(pendingCount) 待确认 · \(activeCount) 运行中", "Delegation · \(pendingCount) pending · \(activeCount) running")
+            return L("\(label) · \(pendingCount) 待确认 · \(activeCount) 运行中", "\(label) · \(pendingCount) pending · \(activeCount) running")
         }
         if pendingCount > 0 {
-            return L("委派协作 · \(pendingCount) 项等待你确认", pendingCount == 1 ? "Delegation · 1 awaiting confirmation" : "Delegation · \(pendingCount) awaiting confirmation")
+            return L("\(label) · \(pendingCount) 项等待你确认", pendingCount == 1 ? "\(label) · 1 awaiting confirmation" : "\(label) · \(pendingCount) awaiting confirmation")
         }
-        return L("委派协作 · \(activeCount) 个任务运行中", activeCount == 1 ? "Delegation · 1 running" : "Delegation · \(activeCount) running")
+        return L("\(label) · \(activeCount) 个任务运行中", activeCount == 1 ? "\(label) · 1 running" : "\(label) · \(activeCount) running")
     }
 }
 

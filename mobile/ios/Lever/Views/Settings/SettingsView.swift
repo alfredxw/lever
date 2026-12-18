@@ -672,7 +672,7 @@ struct SettingsView: View {
             presence = L("后台或已锁屏", "Background or Locked")
         }
         var parts = [host.platform]
-        if host.online, let routeText = routeBadgeText(route: host.route, rttMs: host.rttMs) {
+        if host.online, let routeText = routeBadgeText(route: host.route, rttMs: store.deviceRttMs(for: host)) {
             parts.append(routeText)
         } else if !host.online && store.isCloudOrRelayPeer(host) {
             parts.append(host.accessMode == "standalone_relay" ? L("独立中继", "Relay") : "Lever Cloud")
@@ -684,11 +684,16 @@ struct SettingsView: View {
         return parts.joined(separator: " · ")
     }
 
-    private var syncTimeText: String {
-        guard let ts = store.lastSyncAt else { return L("等待同步", "Waiting to sync") }
+    private static let syncTimeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
-        return L("已同步 \(f.string(from: ts))", "Synced \(f.string(from: ts))")
+        return f
+    }()
+
+    private var syncTimeText: String {
+        guard let ts = store.lastSyncAt else { return L("等待同步", "Waiting to sync") }
+        let formatted = Self.syncTimeFormatter.string(from: ts)
+        return L("已同步 \(formatted)", "Synced \(formatted)")
     }
 }
 
@@ -750,10 +755,14 @@ private struct MeAccountIdentityCard: View {
         return L("跨网端到端直连名下电脑与推送", "Zero-QR E2EE discovery & encrypted push")
     }
 
-    private static func formatCompactBytes(_ bytes: Int64) -> String {
+    private static let compactByteFormatter: ByteCountFormatter = {
         let f = ByteCountFormatter()
         f.countStyle = .binary
-        return f.string(fromByteCount: max(0, bytes))
+        return f
+    }()
+
+    private static func formatCompactBytes(_ bytes: Int64) -> String {
+        compactByteFormatter.string(fromByteCount: max(0, bytes))
     }
 
     var body: some View {
@@ -1038,7 +1047,7 @@ struct DirectReconnectSheet: View {
                                 }
                             }
                             Spacer()
-                            if let rtt = liveDevice.rttMs, liveDevice.online, rtt > 0 {
+                            if let rtt = store.deviceRttMs(for: liveDevice), liveDevice.online, rtt > 0 {
                                 Text("\(rtt) ms")
                                     .font(.system(size: 11.5, design: .monospaced))
                                     .foregroundStyle(LeverTheme.inkTertiary)

@@ -168,13 +168,28 @@ struct FeedView: View {
     }
 
     var body: some View {
-        let rows = allRows
-        let hiddenList = hiddenRows
+        let (rows, hiddenList): ([AgentFeedRow], [AgentFeedRow]) = {
+            let scoped = deviceScopedRows
+            let hiddenSet = Set(store.hiddenAgentKeys)
+            var visible: [AgentFeedRow] = []
+            var hidden: [AgentFeedRow] = []
+            visible.reserveCapacity(scoped.count)
+            for row in scoped {
+                if hiddenSet.contains(row.id) {
+                    hidden.append(row)
+                } else {
+                    visible.append(row)
+                }
+            }
+            return (visible, hidden)
+        }()
+        let unreadTotal = rows.reduce(0) { $0 + $1.unreadSessionCount }
         let pinnedSet = Set(store.pinnedAgentKeys)
         let canReorderRows = rows.count >= 2
         let lastRowId = rows.last?.id
         let showDeviceBadge = hasMultipleDevices && activeDeviceIds.count != 1
         let isManualSort = store.agentSortPreference == .manual
+        let activeMasterRowId = MasterAgentIdentity.findMasterRow(in: rows)?.id
         Group {
             if isReordering {
                 AgentReorderListView(
@@ -203,8 +218,18 @@ struct FeedView: View {
                             onOpenSearch: openInlineSearch
                         )
 
+                        if !store.pendingCloudEndorsementDevices.isEmpty {
+                            DeviceEndorsementBannerView(
+                                devices: store.pendingCloudEndorsementDevices,
+                                onTap: {
+                                    Haptics.light()
+                                    store.openDeviceEndorsementSheet()
+                                }
+                            )
+                        }
+
                         if rows.isEmpty {
-                            emptyFeedView
+                            emptyFeedView(hasHiddenRows: !hiddenList.isEmpty)
                                 .padding(.top, 72)
                                 .padding(.horizontal, 24)
                         } else {
@@ -212,8 +237,7 @@ struct FeedView: View {
                                 .fill(LeverTheme.hairline)
                                 .frame(height: 0.5)
 
-                            let activeMasterSnapshot = masterAttentionSnapshot
-                            let activeMasterRowId = masterFeedRow?.id
+                            let activeMasterSnapshot = activeMasterRowId != nil ? masterAttentionSnapshot : .empty
                             ForEach(rows) { row in
                                 let expanded = isAgentTopicsExpanded(row)
                                 let isMasterRow = row.id == activeMasterRowId
@@ -324,12 +348,12 @@ struct FeedView: View {
                     await store.refreshAll(silent: false, forceReconnect: true)
                 }
                 .floatingTopBar {
-                    feedHeader
+                    feedHeader(displayedUnreadCount: unreadTotal)
                 }
                 .modifier(SoftBottomScrollEdgeModifier())
             }
         }
-        .onChange(of: allRows.count) { _, count in
+        .onChange(of: rows.count) { _, count in
             if isReordering && count < 2 {
                 isReordering = false
             }
@@ -419,7 +443,7 @@ struct FeedView: View {
 
     // MARK: - Top Header (Title + Expand/Collapse Topics Toggle + Collapsible Search Entry)
 
-    private var feedHeader: some View {
+    private func feedHeader(displayedUnreadCount: Int) -> some View {
         FeedSearchHeaderContainer(
             searchPresentation: searchPresentation,
             scrollState: headerScrollState
@@ -430,8 +454,17 @@ struct FeedView: View {
                     .foregroundStyle(LeverTheme.inkPrimary)
                     .fixedSize()
 
-                connectionDotPill
-                    .layoutPriority(-1)
+                FeedConnectionDotPillView(
+                    store: store,
+                    hasMultipleDevices: hasMultipleDevices,
+                    isDeviceFiltered: isDeviceFiltered,
+                    activeDeviceIds: activeDeviceIds,
+                    activeSelectedDeviceId: activeSelectedDeviceId,
+                    onReconnect: { dev in
+                        reconnectTargetDevice = dev
+                    }
+                )
+                .layoutPriority(-1)
 
                 Spacer(minLength: 4)
 
@@ -632,74 +665,10 @@ struct FeedView: View {
         .accessibilityLabel(L("重置顺序", "Reset order"))
     }
 
-    @ViewBuilder
-    private var connectionDotPill: some View {
-        let isSyncing = store.isShowingFeedSyncIndicator
-        let host = store.hostDevices.first { $0.id == activeSelectedDeviceId }
-        let activeHosts = hasMultipleDevices
-            ? store.hostDevices.filter { activeDeviceIds.contains($0.id) }
-            : store.hostDevices
-        let online = host?.online ?? activeHosts.contains(where: \.online)
-        let offlineDirect = activeHosts.first { !$0.online && (store.isDirectPeer($0.id) || store.isCloudOrRelayPeer($0)) }
-        let pillLabel: String = {
-            if isSyncing { return L("同步中…", "Syncing…") }
-            if let host { return host.online ? host.name : "\(host.name) · \(store.conciseOfflineLabel(for: host))" }
-            if isDeviceFiltered {
-                if activeDeviceIds.isEmpty {
-                    return L("未选设备", "No Devices")
-                }
-                return L("\(activeDeviceIds.count)/\(store.hostDevices.count) 台设备", "\(activeDeviceIds.count)/\(store.hostDevices.count) devices")
-            }
-            if !online, let offlineDirect {
-                return store.conciseOfflineLabel(for: offlineDirect)
-            }
-            return store.connectionSummary
-        }()
-        let pill = HStack(spacing: 5) {
-            if isSyncing {
-                ProgressView()
-                    .scaleEffect(0.54)
-                    .frame(width: 10, height: 10)
-                    .tint(LeverTheme.inkTertiary)
-            } else {
-                Circle()
-                    .fill(online ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
-                    .frame(width: 6, height: 6)
-            }
-            Text(pillLabel)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(isSyncing ? LeverTheme.inkSecondary : (offlineDirect != nil && !online ? LeverTheme.inkPrimary : LeverTheme.inkTertiary))
-                .lineLimit(1)
-            if !isSyncing && offlineDirect != nil && !online {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(LeverTheme.inkTertiary)
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
-        .background(LeverTheme.surfaceInset)
-        .clipShape(Capsule())
-        .animation(.easeOut(duration: 0.2), value: isSyncing)
-
-        if !isSyncing, let offlineDirect, !online {
-            Button {
-                Haptics.light()
-                reconnectTargetDevice = offlineDirect
-            } label: {
-                pill
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(L("重新连接 \(offlineDirect.name)", "Reconnect \(offlineDirect.name)"))
-        } else {
-            pill
-        }
-    }
-
-    private var emptyFeedView: some View {
+    private func emptyFeedView(hasHiddenRows: Bool) -> some View {
         let selectedHost = activeSelectedDeviceId.flatMap { id in store.hostDevices.first { $0.id == id } }
         let noDevicesSelected = hasMultipleDevices && activeDeviceIds.isEmpty
-        let allHidden = !noDevicesSelected && !hiddenRows.isEmpty
+        let allHidden = !noDevicesSelected && hasHiddenRows
         return VStack(spacing: 10) {
             Image(systemName: noDevicesSelected ? "laptopcomputer.slash" : (allHidden ? "eye.slash" : "message"))
                 .font(.system(size: 32, weight: .light))
@@ -2729,6 +2698,7 @@ private struct FeedAttentionSheet: View {
             }
 
             RequestActionCard(
+                uploadStore: store, uploadDevice: item.deviceId,
                 request: item.request,
                 disabled: !item.canControl || submittingRequests.contains(item.id),
                 sourceLabel: item.isQuestion ? L("待回答", "Question") : L("待审批", "Approval"),
@@ -3142,5 +3112,79 @@ private struct FeedAttentionSheet: View {
             ),
             at: 0
         )
+    }
+}
+
+/// Isolated connection/sync indicator pill so `isShowingFeedSyncIndicator`, `directPeerEndpoints`,
+/// `cloudStatus`, `relayConfigStatus`, and `isNetworkSatisfied` never invalidate `FeedView` or its rows.
+private struct FeedConnectionDotPillView: View {
+    let store: LeverStore
+    let hasMultipleDevices: Bool
+    let isDeviceFiltered: Bool
+    let activeDeviceIds: Set<String>
+    let activeSelectedDeviceId: String?
+    let onReconnect: (DeviceInfo) -> Void
+
+    var body: some View {
+        let isSyncing = store.isShowingFeedSyncIndicator
+        let host = store.hostDevices.first { $0.id == activeSelectedDeviceId }
+        let activeHosts = hasMultipleDevices
+            ? store.hostDevices.filter { activeDeviceIds.contains($0.id) }
+            : store.hostDevices
+        let online = host?.online ?? activeHosts.contains(where: \.online)
+        let offlineDirect = activeHosts.first { !$0.online && (store.isDirectPeer($0.id) || store.isCloudOrRelayPeer($0)) }
+        let pillLabel: String = {
+            if isSyncing { return L("同步中…", "Syncing…") }
+            if let host { return host.online ? host.name : "\(host.name) · \(store.conciseOfflineLabel(for: host))" }
+            if isDeviceFiltered {
+                if activeDeviceIds.isEmpty {
+                    return L("未选设备", "No Devices")
+                }
+                return L("\(activeDeviceIds.count)/\(store.hostDevices.count) 台设备", "\(activeDeviceIds.count)/\(store.hostDevices.count) devices")
+            }
+            if !online, let offlineDirect {
+                return store.conciseOfflineLabel(for: offlineDirect)
+            }
+            return store.connectionSummary
+        }()
+        let pill = HStack(spacing: 5) {
+            if isSyncing {
+                ProgressView()
+                    .scaleEffect(0.54)
+                    .frame(width: 10, height: 10)
+                    .tint(LeverTheme.inkTertiary)
+            } else {
+                Circle()
+                    .fill(online ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
+                    .frame(width: 6, height: 6)
+            }
+            Text(pillLabel)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(isSyncing ? LeverTheme.inkSecondary : (offlineDirect != nil && !online ? LeverTheme.inkPrimary : LeverTheme.inkTertiary))
+                .lineLimit(1)
+            if !isSyncing && offlineDirect != nil && !online {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(LeverTheme.surfaceInset)
+        .clipShape(Capsule())
+        .animation(.easeOut(duration: 0.2), value: isSyncing)
+
+        if !isSyncing, let offlineDirect, !online {
+            Button {
+                Haptics.light()
+                onReconnect(offlineDirect)
+            } label: {
+                pill
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("重新连接 \(offlineDirect.name)", "Reconnect \(offlineDirect.name)"))
+        } else {
+            pill
+        }
     }
 }

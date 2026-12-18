@@ -136,13 +136,29 @@ enum UsageDisplay {
         return "\(n)"
     }
 
+    private static let usdDecimalFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.maximumFractionDigits = 0
+        return f
+    }()
+
+    private static let shortTimeTodayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static let shortTimeDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM/dd HH:mm"
+        return f
+    }()
+
     static func formatUsd(_ n: Double) -> String {
         guard n.isFinite && n > 0 else { return "$0.00" }
         if n >= 1000 {
-            let f = NumberFormatter()
-            f.numberStyle = .decimal
-            f.maximumFractionDigits = 0
-            return "$" + (f.string(from: NSNumber(value: n.rounded())) ?? "\(Int(n.rounded()))")
+            return "$" + (usdDecimalFormatter.string(from: NSNumber(value: n.rounded())) ?? "\(Int(n.rounded()))")
         }
         if n >= 0.01 { return String(format: "$%.2f", n) }
         return String(format: "$%.3f", n)
@@ -158,14 +174,10 @@ enum UsageDisplay {
     }
 
     static func formatShortTime(_ date: Date) -> String {
-        let cal = Calendar.current
-        let f = DateFormatter()
-        if cal.isDateInToday(date) {
-            f.dateFormat = "HH:mm"
-            return f.string(from: date)
+        if Calendar.current.isDateInToday(date) {
+            return shortTimeTodayFormatter.string(from: date)
         }
-        f.dateFormat = "MM/dd HH:mm"
-        return f.string(from: date)
+        return shortTimeDateFormatter.string(from: date)
     }
 
     /// Select the primary window pool for compact subscription summaries.

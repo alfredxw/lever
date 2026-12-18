@@ -1000,6 +1000,8 @@ where Item.ID == String {
     private var followTracker = TimelineFollowTracker()
     private var hasUserScrolled = false
     private var needsInitialPositioning = true
+    private var hasPendingInitialReload = false
+    private var lastPersistedScrollSnapshot: (key: String, state: SavedTimelineScrollState)? = nil
     private var lastOffsetY: CGFloat = 0
     private var lastAdjustedTopInset: CGFloat = 0
     private var lastAdjustedBottomInset: CGFloat = 0
@@ -1165,32 +1167,31 @@ where Item.ID == String {
     func persistCurrentScrollState() {
         guard !conversationKey.isEmpty, let cfg = currentConfig, let onSave = cfg.onSaveScrollState else { return }
         if cfg.holdBottomFollow && layout.activeAnchorID == nil { return }
+        let nextState: SavedTimelineScrollState
         if let activeID = layout.activeAnchorID {
-            onSave(
-                conversationKey,
-                SavedTimelineScrollState(
-                    isAtBottom: false,
-                    anchorViewID: activeID,
-                    anchorOffsetFromTop: cfg.anchorOffsetFromTop
-                )
+            nextState = SavedTimelineScrollState(
+                isAtBottom: false,
+                anchorViewID: activeID,
+                anchorOffsetFromTop: cfg.anchorOffsetFromTop
             )
-            return
-        }
-        if following || distanceFromBottom <= TimelineScrollPolicy.flushBottomTolerance || items.isEmpty {
-            onSave(conversationKey, SavedTimelineScrollState(isAtBottom: true, anchorViewID: nil, anchorOffsetFromTop: 0))
-            return
-        }
-        let visibleTop = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
-        if let top = layout.topmostVisibleItem(visibleTop: visibleTop) {
-            onSave(
-                conversationKey,
-                SavedTimelineScrollState(
-                    isAtBottom: false,
-                    anchorViewID: top.id,
-                    anchorOffsetFromTop: top.offsetFromTop
-                )
+        } else if following || distanceFromBottom <= TimelineScrollPolicy.flushBottomTolerance || items.isEmpty {
+            nextState = SavedTimelineScrollState(isAtBottom: true, anchorViewID: nil, anchorOffsetFromTop: 0)
+        } else {
+            let visibleTop = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
+            guard let top = layout.topmostVisibleItem(visibleTop: visibleTop) else { return }
+            nextState = SavedTimelineScrollState(
+                isAtBottom: false,
+                anchorViewID: top.id,
+                anchorOffsetFromTop: top.offsetFromTop
             )
         }
+        if let prev = lastPersistedScrollSnapshot,
+           prev.key == conversationKey,
+           prev.state == nextState {
+            return
+        }
+        lastPersistedScrollSnapshot = (conversationKey, nextState)
+        onSave(conversationKey, nextState)
     }
 
     // MARK: - Configuration Application
@@ -1243,6 +1244,7 @@ where Item.ID == String {
         if followRequested || animatedFollowRequested {
             stopDecelerationIfNeeded()
             deferredPrependConfig = nil
+            commitPendingInitialReloadIfNeeded(config: config)
             applyDataUpdate(config, forceImmediate: true)
             goToBottom(animated: animatedFollowRequested)
             return
@@ -1269,6 +1271,7 @@ where Item.ID == String {
         // Anchor requests / anchor target updates.
         if anchorRequested {
             if let target = config.anchorTargetID {
+                commitPendingInitialReloadIfNeeded(config: config)
                 armAnchor(targetID: target, offsetFromTop: config.anchorOffsetFromTop)
             } else {
                 cancelAnchor(notifyFinished: false)
@@ -1276,6 +1279,7 @@ where Item.ID == String {
         } else if config.anchorTargetID == nil && layout.activeAnchorID != nil {
             cancelAnchor(notifyFinished: false)
         } else if let newTarget = config.anchorTargetID, newTarget != layout.activeAnchorID {
+            commitPendingInitialReloadIfNeeded(config: config)
             armAnchor(targetID: newTarget, offsetFromTop: config.anchorOffsetFromTop)
         }
 
@@ -1324,14 +1328,29 @@ where Item.ID == String {
         return false
     }
 
+    private func syncLayoutDataSource(from list: [Item], config: Configuration) {
+        layout.itemIDs = list.map(\.id)
+        layout.itemHeightKeys = list.map(heightKey(for:))
+        layout.itemEstimatedHeights = list.map(estimatedHeight(for:))
+        layout.topHeaderHeight = resolvedHeaderHeight(for: config)
+    }
+
+    private func commitPendingInitialReloadIfNeeded(config: Configuration) {
+        guard hasPendingInitialReload else { return }
+        hasPendingInitialReload = false
+        syncLayoutDataSource(from: items, config: config)
+        UIView.performWithoutAnimation {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            collectionView.reloadData()
+            CATransaction.commit()
+        }
+    }
+
     private func resetForConversation(_ config: Configuration) {
         conversationKey = config.conversationKey
         layout.conversationKey = config.conversationKey
         items = deduplicated(config.items)
-        layout.itemIDs = items.map(\.id)
-        layout.itemHeightKeys = items.map(heightKey(for:))
-        layout.itemEstimatedHeights = items.map(estimatedHeight(for:))
-        layout.topHeaderHeight = resolvedHeaderHeight(for: config)
         layout.pendingPrependAnchor = nil
         layout.activeAnchorID = nil
         layout.isUserInteracting = false
@@ -1375,20 +1394,44 @@ where Item.ID == String {
         }
 
         collectionView.alpha = contentVisible ? 1 : 0
+        lastPersistedScrollSnapshot = nil
         emitChromeState()
 
-        UIView.performWithoutAnimation {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            collectionView.reloadData()
-            CATransaction.commit()
-        }
+        let collectionHasNoLoadedItems = !isViewLoaded
+            || collectionView.numberOfSections == 0
+            || collectionView.numberOfItems(inSection: 0) == 0
 
-        if collectionView.bounds.width > 1 && !items.isEmpty && config.hasMeasuredSafeInsets {
+        if isViewLoaded && collectionView.bounds.width > 1 && !items.isEmpty && config.hasMeasuredSafeInsets {
+            hasPendingInitialReload = false
+            syncLayoutDataSource(from: items, config: config)
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                collectionView.reloadData()
+                CATransaction.commit()
+            }
             needsInitialPositioning = false
             performInitialLanding()
-        } else {
+        } else if !items.isEmpty && collectionHasNoLoadedItems {
+            // Defer initial reload until bounds + safe-area insets are ready so UIKit never
+            // dequeues and sizes top-of-chat cells at y = 0 only to jump to bottom 1 frame later.
+            // Keep layout metadata empty so layout and dataSource consistently report 0 items.
+            hasPendingInitialReload = true
+            layout.itemIDs = []
+            layout.itemHeightKeys = []
+            layout.itemEstimatedHeights = []
+            layout.topHeaderHeight = 0
             needsInitialPositioning = true
+        } else {
+            hasPendingInitialReload = false
+            syncLayoutDataSource(from: items, config: config)
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                collectionView.reloadData()
+                CATransaction.commit()
+            }
+            needsInitialPositioning = !items.isEmpty
         }
     }
 
@@ -1397,16 +1440,28 @@ where Item.ID == String {
         UIView.performWithoutAnimation {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            collectionView.layoutIfNeeded()
+            if hasPendingInitialReload {
+                hasPendingInitialReload = false
+                syncLayoutDataSource(from: items, config: cfg)
+                collectionView.reloadData()
+            }
+            // Pre-compute frames mathematically before first cell dequeue so UIKit jumps directly
+            // to the bottom or target anchor without instantiating top-of-conversation cells at y = 0.
+            layout.prepare()
             if let targetID = cfg.anchorTargetID ?? layout.activeAnchorID {
                 layout.activeAnchorID = targetID
                 applyAnchorOffsetNow(targetID: targetID, offsetFromTop: cfg.anchorOffsetFromTop)
                 collectionView.layoutIfNeeded()
                 scheduleAnchorVerification(targetID: targetID, offsetFromTop: cfg.anchorOffsetFromTop)
             } else if cfg.holdBottomFollow {
-                // Keep hidden until unread target resolves.
+                collectionView.layoutIfNeeded()
             } else if following {
+                let initialTargetY = maxOffsetY
+                let initialDesiredY = initialTargetY > minOffsetY + 0.5 ? initialTargetY : minOffsetY
+                collectionView.contentOffset = CGPoint(x: 0, y: initialDesiredY)
                 convergeBottomOffsetWithoutAnimation()
+            } else {
+                collectionView.layoutIfNeeded()
             }
             CATransaction.commit()
         }
@@ -1416,6 +1471,17 @@ where Item.ID == String {
 
     private func applyDataUpdate(_ config: Configuration, forceImmediate: Bool) {
         let newHeaderHeight = resolvedHeaderHeight(for: config)
+        lastPersistedScrollSnapshot = nil
+        if hasPendingInitialReload {
+            let newItems = deduplicated(config.items)
+            items = newItems
+            if newItems.isEmpty {
+                hasPendingInitialReload = false
+                needsInitialPositioning = false
+                revealContentIfHidden()
+            }
+            return
+        }
         let oldItems = items
 
         // Zero-allocation fast path when count & IDs match in order (already deduplicated
@@ -2437,7 +2503,7 @@ where Item.ID == String {
     }
 
     func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
-        items.count
+        hasPendingInitialReload ? 0 : items.count
     }
 
     func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {

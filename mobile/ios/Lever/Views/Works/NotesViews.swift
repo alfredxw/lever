@@ -11,10 +11,16 @@ struct NotesListView: View {
     let devices: [String]
     var search: String = ""
     var topContentPadding: CGFloat = 0
+    var shouldWarmEditor: Bool = true
     var onScrollYChange: ((CGFloat) -> Void)? = nil
     var externalSwipeCoordinator: SwipeRowCoordinator? = nil
     let open: (NoteRoute) -> Void
     var onCreateNote: (() -> Void)? = nil
+
+    @MainActor
+    static func warmEditorPoolIfNeeded(store: LeverStore, isDark: Bool) {
+        NoteWebViewPool.shared.warmIfNeeded(store: store, isDark: isDark)
+    }
 
     @Environment(\.colorScheme) private var scheme
     @State private var stateFilter = "active"
@@ -76,11 +82,11 @@ struct NotesListView: View {
         }
     }
 
-    private var availableProjects: [String] {
+    private func computeAvailableProjects(from entries: [NoteListEntry]) -> [String] {
         var seen = Set<String>()
-        for entry in stateScopedNotes {
+        for entry in entries {
             let key = entry.id
-            if let raw = (works.drafts[key]?.project ?? entry.note.project)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let raw = (works.drafts[key]?.project ?? entry.note.project)?.trimmedFast,
                !raw.isEmpty {
                 seen.insert(raw)
             }
@@ -88,21 +94,22 @@ struct NotesListView: View {
         return seen.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
-    private var activeProjectFilter: String? {
-        guard let projectFilter, availableProjects.contains(projectFilter) else { return nil }
-        return projectFilter
-    }
-
-    private var notes: [NoteListEntry] {
-        guard let proj = activeProjectFilter else { return stateScopedNotes }
-        return stateScopedNotes.filter { entry in
-            let key = entry.id
-            let resolved = (works.drafts[key]?.project ?? entry.note.project)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return resolved == proj
-        }
-    }
-
     var body: some View {
+        let scoped = stateScopedNotes
+        let projects = computeAvailableProjects(from: scoped)
+        let activeProject: String? = (projectFilter != nil && projects.contains(projectFilter!)) ? projectFilter : nil
+        let visibleNotes: [NoteListEntry] = {
+            guard let proj = activeProject else { return scoped }
+            return scoped.filter { entry in
+                let resolved = (works.drafts[entry.id]?.project ?? entry.note.project)?.trimmedFast ?? ""
+                return resolved == proj
+            }
+        }()
+        let archived = archivedCount
+        let deleted = deletedCount
+        let showStatePills = archived > 0 || deleted > 0 || stateFilter != "active"
+        let showFilterBar = showStatePills || !projects.isEmpty
+
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if !notesErrors.isEmpty {
@@ -128,32 +135,32 @@ struct NotesListView: View {
                     .padding(.bottom, 6)
                 }
 
-                if hasNonActive || !availableProjects.isEmpty {
+                if showFilterBar {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 7) {
-                            if hasNonActive {
+                            if showStatePills {
                                 noteStatePill(L("活跃", "Active"), tag: "active", count: nil)
-                                if archivedCount > 0 || stateFilter == "archived" {
-                                    noteStatePill(L("已归档", "Archived"), tag: "archived", count: archivedCount)
+                                if archived > 0 || stateFilter == "archived" {
+                                    noteStatePill(L("已归档", "Archived"), tag: "archived", count: archived)
                                 }
-                                if deletedCount > 0 || stateFilter == "deleted" {
-                                    noteStatePill(L("最近删除", "Recently Deleted"), tag: "deleted", count: deletedCount)
+                                if deleted > 0 || stateFilter == "deleted" {
+                                    noteStatePill(L("最近删除", "Recently Deleted"), tag: "deleted", count: deleted)
                                 }
                             }
 
-                            if hasNonActive && !availableProjects.isEmpty {
+                            if showStatePills && !projects.isEmpty {
                                 Rectangle()
                                     .fill(LeverTheme.hairlineStrong)
                                     .frame(width: 1, height: 16)
                                     .padding(.horizontal, 2)
                             }
 
-                            if !availableProjects.isEmpty {
-                                if !hasNonActive {
-                                    projectPill(label: L("全部", "All"), value: nil)
+                            if !projects.isEmpty {
+                                if !showStatePills {
+                                    projectPill(label: L("全部", "All"), value: nil, active: activeProject)
                                 }
-                                ForEach(availableProjects, id: \.self) { proj in
-                                    projectPill(label: "#\(proj)", value: proj)
+                                ForEach(projects, id: \.self) { proj in
+                                    projectPill(label: "#\(proj)", value: proj, active: activeProject)
                                 }
                             }
                         }
@@ -164,19 +171,19 @@ struct NotesListView: View {
                     .padding(.bottom, 10)
                 }
 
-                if notes.isEmpty {
-                    emptyNotesView
+                if visibleNotes.isEmpty {
+                    emptyNotesView(activeProject: activeProject)
                         .padding(.top, 48)
                         .padding(.horizontal, 20)
                 } else {
-                    let lastNoteKey = notes.last?.id
+                    let lastNoteKey = visibleNotes.last?.id
 
                     Rectangle()
                         .fill(LeverTheme.hairline)
                         .frame(height: 0.5)
-                        .padding(.top, (hasNonActive || !availableProjects.isEmpty) ? 0 : 4)
+                        .padding(.top, showFilterBar ? 0 : 4)
 
-                    ForEach(notes) { entry in
+                    ForEach(visibleNotes) { entry in
                         let rowKey = entry.id
                         SwipeableAgentRow(
                             rowId: rowKey,
@@ -232,11 +239,11 @@ struct NotesListView: View {
             }
             ftsMatchedKeys = await works.searchNoteKeys(term: term, devices: devices)
         }
-        .onAppear {
+        .task(id: "\(shouldWarmEditor)|\(scheme == .dark)") {
+            guard shouldWarmEditor else { return }
+            try? await Task.sleep(for: .milliseconds(380))
+            guard !Task.isCancelled else { return }
             NoteWebViewPool.shared.warmIfNeeded(store: works.store, isDark: scheme == .dark)
-        }
-        .onChange(of: scheme) { _, next in
-            NoteWebViewPool.shared.warmIfNeeded(store: works.store, isDark: next == .dark)
         }
     }
 
@@ -322,8 +329,8 @@ struct NotesListView: View {
         .buttonStyle(.plain)
     }
 
-    private func projectPill(label: String, value: String?) -> some View {
-        let active = activeProjectFilter == value
+    private func projectPill(label: String, value: String?, active activeProject: String?) -> some View {
+        let active = activeProject == value
         return Button {
             Haptics.light()
             swipeCoordinator.closeOpenRow()
@@ -489,21 +496,21 @@ struct NotesListView: View {
         }
     }
 
-    private var emptyNotesView: some View {
+    private func emptyNotesView(activeProject: String?) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "doc.text")
                 .font(.system(size: 32, weight: .light))
                 .foregroundStyle(LeverTheme.inkTertiary)
 
             Text(
-                activeProjectFilter != nil
+                activeProject != nil
                     ? L("该项目下暂无笔记", "No notes in this project")
                     : (stateFilter == "active" ? (term.isEmpty ? L("还没有工作笔记", "No work notes yet") : L("没有匹配的笔记", "No matching notes")) : L("此列表为空", "This list is empty"))
             )
             .font(.system(size: 15.5, weight: .semibold))
             .foregroundStyle(LeverTheme.inkPrimary)
 
-            if activeProjectFilter != nil {
+            if activeProject != nil {
                 LiquidGlassCapsuleButton(title: L("查看全部笔记", "Show All Notes"), systemImage: "xmark", size: .sm) {
                     projectFilter = nil
                 }
@@ -641,7 +648,9 @@ struct NoteEditorView: View {
     }
 
     private var noteWorkflows: [TaskWorkflow] {
-        (works.works[deviceId]?.issues ?? []).map(\.workflowBridge)
+        (works.works[deviceId]?.issues ?? [])
+            .filter { $0.noteId == noteId || $0.execution?.noteId == noteId || ($0.noteId == nil && $0.noteTaskId != nil) }
+            .map(\.workflowBridge)
     }
 
     var body: some View {
@@ -2604,9 +2613,7 @@ final class NoteSchemeHandler: NSObject, WKURLSchemeHandler {
                 var contentType = "image/png"
                 if let store, !device.isEmpty,
                    let ref = LeverMedia(space: store.activeSpace?.id, device: device, kind: .avatar, id: hash) {
-                    if let cached = store.media.pipeline.cache.cachedData(for: ref.originalRequest) {
-                        avatarData = cached
-                    } else if let fetched = try? await store.media.pipeline.data(for: ref.originalRequest) {
+                    if let fetched = try? await store.media.pipeline.data(for: ref.originalRequest) {
                         avatarData = fetched.0
                     }
                 }
@@ -2626,13 +2633,35 @@ final class NoteSchemeHandler: NSObject, WKURLSchemeHandler {
             return task.didFailWithError(URLError(.fileDoesNotExist))
         }
         let file = resourceRoot.appendingPathComponent(String(path.drop { $0 == "/" }))
-        guard file.standardizedFileURL.path.hasPrefix(resourceRoot.standardizedFileURL.path),
-              let data = try? Data(contentsOf: file) else {
+        guard file.standardizedFileURL.path.hasPrefix(resourceRoot.standardizedFileURL.path) else {
             return task.didFailWithError(URLError(.fileDoesNotExist))
         }
         let ext = file.pathExtension.lowercased()
-        respond(task, url: url, data: data, type: Self.mimeTypes[ext] ?? "application/octet-stream")
+        let mime = Self.mimeTypes[ext] ?? "application/octet-stream"
+        let cacheKey = file.standardizedFileURL.path as NSString
+        if let cached = Self.bundleFileCache.object(forKey: cacheKey) {
+            respond(task, url: url, data: cached as Data, type: mime)
+            return
+        }
+        let id = ObjectIdentifier(task)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = try? Data(contentsOf: file)
+            if let data {
+                Self.bundleFileCache.setObject(data as NSData, forKey: cacheKey)
+            }
+            DispatchQueue.main.async {
+                guard let self, !self.consume(id) else { return }
+                guard let data else { return task.didFailWithError(URLError(.fileDoesNotExist)) }
+                self.respond(task, url: url, data: data, type: mime)
+            }
+        }
     }
+
+    private static let bundleFileCache: NSCache<NSString, NSData> = {
+        let c = NSCache<NSString, NSData>()
+        c.countLimit = 32
+        return c
+    }()
 
     func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {
         lock.withLock { _ = stopped.insert(ObjectIdentifier(task)) }

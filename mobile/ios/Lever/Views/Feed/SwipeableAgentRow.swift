@@ -778,18 +778,18 @@ final class SwipeRowAnimator {
         isDragging = false
         isAnimatingOffset = false
         onOffsetSettled = nil
-        isSettledOpen = false
-        settledOffset = 0
+        if isSettledOpen { isSettledOpen = false }
+        if settledOffset != 0 { settledOffset = 0 }
         isFullSwipeArmed = false
-        offset = 0
+        if offset != 0 { offset = 0 }
         offsetSpring.position = 0
         offsetSpring.target = 0
         offsetSpring.velocity = 0
-        armProgress = 0
+        if armProgress != 0 { armProgress = 0 }
         armSpring.position = 0
         armSpring.target = 0
         armSpring.velocity = 0
-        iconPop = 0
+        if iconPop != 0 { iconPop = 0 }
         iconPopSpring.position = 0
         iconPopSpring.target = 0
         iconPopSpring.velocity = 0
@@ -1567,6 +1567,9 @@ private final class SwipeRowAnchorView: UIView {
     }
 
     func configure(rowId: String, coordinator: SwipeRowCoordinator, animator: SwipeRowAnimator) {
+        if self.rowId == rowId, self.coordinator === coordinator, self.animator === animator, hasAttachedScrollView {
+            return
+        }
         let rowIdChanged = !self.rowId.isEmpty && self.rowId != rowId
         if rowIdChanged, let oldCoord = self.coordinator, let oldAnim = self.animator {
             oldCoord.unregister(rowId: self.rowId, animator: oldAnim)

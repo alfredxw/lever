@@ -148,7 +148,11 @@ struct MasterAttentionSnapshot: Equatable {
     var totalCount: Int { pending.count }
     var hasBlockers: Bool { blockerCount > 0 }
     var cleanableAsyncItems: [MasterAttentionItem] { pending.filter(\.isBatchCleanable) }
-    var cleanableAsyncCount: Int { cleanableAsyncItems.count }
+    var cleanableAsyncCount: Int {
+        var count = 0
+        for item in pending where item.isBatchCleanable { count += 1 }
+        return count
+    }
 
     static let empty = MasterAttentionSnapshot(
         pending: [],
@@ -190,6 +194,7 @@ struct MasterAttentionSnapshot: Equatable {
 }
 
 enum MasterDateFormat {
+    private static let lock = NSLock()
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
@@ -203,16 +208,23 @@ enum MasterDateFormat {
     }()
 
     static func shortTime(_ date: Date) -> String {
-        timeFormatter.string(from: date)
+        lock.lock()
+        defer { lock.unlock() }
+        return timeFormatter.string(from: date)
     }
 
     static func shortDateTime(_ date: Date) -> String {
-        if Calendar.current.isDateInTomorrow(date) {
-            return L("明早 \(timeFormatter.string(from: date))", "Tomorrow \(timeFormatter.string(from: date))")
+        let cal = Calendar.current
+        if cal.isDateInTomorrow(date) {
+            let t = shortTime(date)
+            return L("明早 \(t)", "Tomorrow \(t)")
         }
-        if Calendar.current.isDateInToday(date) {
-            return L("今天 \(timeFormatter.string(from: date))", "Today \(timeFormatter.string(from: date))")
+        if cal.isDateInToday(date) {
+            let t = shortTime(date)
+            return L("今天 \(t)", "Today \(t)")
         }
+        lock.lock()
+        defer { lock.unlock() }
         return dateTimeFormatter.string(from: date)
     }
 
@@ -274,6 +286,27 @@ enum MasterAgentIdentity {
 // MARK: - Unified Attention Projector (Blockers + Automations + Works)
 
 enum MasterAttentionProjector {
+    private struct CacheKey: Hashable {
+        let storeId: ObjectIdentifier
+        let worksId: ObjectIdentifier?
+        let dataVersion: Int
+        let storeAttentionVersion: Int
+        let worksAttentionVersion: Int
+        let language: AppResolvedLanguage
+        let includedDeviceIds: Set<String>?
+        let dismissedIds: Set<String>
+        let snoozedAutomationUntil: [String: Date]
+        let minuteBucket: Int64
+    }
+
+    private struct CacheEntry {
+        let snapshot: MasterAttentionSnapshot
+        let nextRecomputeAt: Date?
+    }
+
+    @MainActor
+    private static var cache: [CacheKey: CacheEntry] = [:]
+
     @MainActor
     static func project(
         store: LeverStore,
@@ -283,12 +316,54 @@ enum MasterAttentionProjector {
         snoozedAutomationUntil: [String: Date] = [:],
         now: Date = .now
     ) -> MasterAttentionSnapshot {
+        // Read tracked observation tokens upfront so SwiftUI registers exact dependencies
+        // even when returning a memoized snapshot in O(1).
+        let dataVersion = store.dataVersion
+        let storeAttentionVersion = store.attentionStateVersion
+        let worksAttentionVersion = works?.attentionStateVersion ?? 0
+        let language = AppLocalization.shared.resolved
+        let minuteBucket = Int64(now.timeIntervalSince1970 / 60)
+
+        let cacheKey = CacheKey(
+            storeId: ObjectIdentifier(store),
+            worksId: works.map(ObjectIdentifier.init),
+            dataVersion: dataVersion,
+            storeAttentionVersion: storeAttentionVersion,
+            worksAttentionVersion: worksAttentionVersion,
+            language: language,
+            includedDeviceIds: includedDeviceIds,
+            dismissedIds: dismissedIds,
+            snoozedAutomationUntil: snoozedAutomationUntil,
+            minuteBucket: minuteBucket
+        )
+        if let hit = cache[cacheKey],
+           hit.nextRecomputeAt == nil || now < hit.nextRecomputeAt! {
+            return hit.snapshot
+        }
+
+        var nextRecomputeAt: Date? = nil
+        func trackExpiry(_ date: Date) {
+            guard date > now else { return }
+            if let current = nextRecomputeAt {
+                if date < current { nextRecomputeAt = date }
+            } else {
+                nextRecomputeAt = date
+            }
+        }
+
         var items: [MasterAttentionItem] = []
         var snoozed: [MasterSnoozedItem] = []
         var coveredRunKeys: Set<String> = []
         var coveredSessionKeys: Set<String> = []
 
         let deviceLookup = Dictionary(uniqueKeysWithValues: store.devices.map { ($0.id, $0) })
+        var overlayByDevice: [String: [String: (status: String, pending: Int)]] = [:]
+        func overlay(for deviceId: String) -> [String: (status: String, pending: Int)] {
+            if let cached = overlayByDevice[deviceId] { return cached }
+            let computed = store.activeSessionOverlay(for: deviceId)
+            overlayByDevice[deviceId] = computed
+            return computed
+        }
 
         // 1. Blockers: Pending approval / question requests
         let requests = store.pendingAttentionRequests(includedDeviceIds: includedDeviceIds)
@@ -372,22 +447,19 @@ enum MasterAttentionProjector {
 
         // 3. Automations & Works from WorksStore (if available)
         if let works {
-            let autoEntries = works.runs
-                .filter { entry in
-                    guard let filter = includedDeviceIds else { return true }
-                    return filter.contains(entry.device)
+            let autoEntries: [(device: String, run: AutomationRun, ts: TimeInterval)] = works.runs
+                .compactMap { entry -> (device: String, run: AutomationRun, ts: TimeInterval)? in
+                    if let filter = includedDeviceIds, !filter.contains(entry.device) { return nil }
+                    let ts = LeverDate.timestamp(entry.run.latestActivityAt ?? entry.run.createdAt)
+                    return (entry.device, entry.run, ts)
                 }
-                .sorted { a, b in
-                    let ta = LeverDate.timestamp(a.run.latestActivityAt ?? a.run.createdAt)
-                    let tb = LeverDate.timestamp(b.run.latestActivityAt ?? b.run.createdAt)
-                    return ta > tb
-                }
+                .sorted { $0.ts > $1.ts }
             var pendingPlanIndex: [String: Int] = [:]
             var snoozedPlanIndex: [String: Int] = [:]
             var dismissedPlanKeys: Set<String> = []
             var coveredWorkTaskKeys: Set<String> = []
             let nowMs = Int64(now.timeIntervalSince1970 * 1000)
-            for (deviceId, run) in autoEntries {
+            for (deviceId, run, _) in autoEntries {
                 guard !works.isAutomationRunDone(deviceId, run) else { continue }
                 let runKey = "\(deviceId):\(run.id)"
                 let itemId = "auto:\(runKey)"
@@ -403,7 +475,9 @@ enum MasterAttentionProjector {
                 let isFailed = effectiveStatus == "failed" || effectiveError != nil
                 let isWaiting = effectiveStatus == "waiting_user"
                 let planKey = "\(deviceId):\(run.automationId):\(run.targetId ?? "")"
-                let canCoalesce = !isFailed && pendingRunId == nil
+                let canCoalesce = !isFailed && !isWaiting && pendingRunId == nil
+                    && run.execution?.reportState != "kept" && (run.snoozedUntil ?? 0) == 0
+                    && !works.hasPendingRunWorkItems(deviceId, run)
 
                 let serverSnoozeDate: Date? = (run.snoozedUntil ?? 0) > nowMs
                     ? Date(timeIntervalSince1970: TimeInterval(run.snoozedUntil!) / 1000.0)
@@ -415,6 +489,7 @@ enum MasterAttentionProjector {
                 }()
 
                 if let until = effectiveSnoozeDate {
+                    trackExpiry(until)
                     for wid in run.workItemIds ?? [] {
                         coveredWorkTaskKeys.insert("\(deviceId)|\(wid)")
                     }
@@ -429,19 +504,20 @@ enum MasterAttentionProjector {
                         }
                         snoozedPlanIndex[planKey] = snoozed.count
                     }
+                    let formattedUntil = MasterDateFormat.shortDateTime(until)
                     snoozed.append(MasterSnoozedItem(
                         id: itemId,
                         domain: .automation,
                         agentName: agentName,
                         title: run.name.nilIfEmpty ?? plan?.name ?? L("自动化执行", "Automation run"),
-                        badge: L("延后至 \(MasterDateFormat.shortDateTime(until))", "Snoozed until \(MasterDateFormat.shortDateTime(until))"),
+                        badge: L("延后至 \(formattedUntil)", "Snoozed until \(formattedUntil)"),
                         source: .automationRun(deviceId: deviceId, run: run, plan: plan),
                         coalescedRuns: [run]
                     ))
                     continue
                 }
 
-                if !works.runNeedsAttention(deviceId, run, now: now) {
+                if !works.runNeedsAttention(deviceId, run, now: now, activeOverlay: overlay(for: deviceId)) {
                     // Match Desktop auto-convergence: if the automation run converged
                     // without unaccepted triage proposals, cover its linked work items so
                     // they don't resurface as orphan Works cards.
@@ -507,7 +583,8 @@ enum MasterAttentionProjector {
                         : L("自动化产生待确认结果", "Automation produced items to review"))
                 let badge = isFailed ? L("巡检异常", "Failed")
                     : isWaiting ? L("等待处理", "Waiting")
-                    : L("自动化提案", "Proposal")
+                    : run.execution?.reportState == "kept" && pendingRunId == nil && !works.hasPendingRunWorkItems(deviceId, run)
+                        ? L("已读", "Read") : L("自动化提案", "Proposal")
                 let tone: MasterAttentionBadgeTone = isFailed ? .danger : (isWaiting ? .attention : .info)
                 let ts = LeverDate.timestamp(run.latestActivityAt ?? run.latestFinishedAt ?? run.finishedAt ?? run.createdAt)
 
@@ -551,14 +628,14 @@ enum MasterAttentionProjector {
             for task in scopedTasks {
                 guard task.record != "automation" else { continue }
                 guard task.status != .done && task.status != .closed else { continue }
-                if coveredWorkTaskKeys.contains("\(task.deviceId)|\(task.taskId)") { continue }
+                if task.status == .unconfirmed && coveredWorkTaskKeys.contains("\(task.deviceId)|\(task.taskId)") { continue }
                 if let execStatus = task.execution?.status,
                    execStatus == "queued" || execStatus == "starting" || execStatus == "running" || execStatus == "cancelling" {
                     continue
                 }
+                let devOverlay = overlay(for: task.deviceId)
                 if let execSessionId = task.execution?.sessionId, !execSessionId.isEmpty {
-                    let overlay = store.activeSessionOverlay(for: task.deviceId)
-                    if let st = overlay[execSessionId]?.status,
+                    if let st = devOverlay[execSessionId]?.status,
                        st == "queued" || st == "starting" || st == "running" || st == "cancelling" {
                         continue
                     }
@@ -571,18 +648,20 @@ enum MasterAttentionProjector {
 
                 if task.isTaskSnoozed(now: now), let untilMs = task.taskSnoozedUntil {
                     let untilDate = Date(timeIntervalSince1970: TimeInterval(untilMs) / 1000.0)
+                    trackExpiry(untilDate)
+                    let formattedUntil = MasterDateFormat.shortDateTime(untilDate)
                     snoozed.append(MasterSnoozedItem(
                         id: itemId,
                         domain: .works,
                         agentName: agentName,
                         title: task.title,
-                        badge: L("延后至 \(MasterDateFormat.shortDateTime(untilDate))", "Snoozed until \(MasterDateFormat.shortDateTime(untilDate))"),
+                        badge: L("延后至 \(formattedUntil)", "Snoozed until \(formattedUntil)"),
                         source: .workTask(task: task)
                     ))
                     continue
                 }
 
-                guard let reason = works.inboxReason(for: task, now: now) else { continue }
+                guard let reason = works.inboxReason(for: task, now: now, activeOverlay: devOverlay) else { continue }
                 if reason == .request { continue }
                 if let execRunId = task.execution?.runId, !execRunId.isEmpty,
                    coveredRunKeys.contains("\(task.deviceId)|\(execRunId)") {
@@ -667,17 +746,29 @@ enum MasterAttentionProjector {
             return a.id < b.id
         }
 
-        let blockers = items.filter { $0.domain == .blocker }.count
-        let autos = items.filter { $0.domain == .automation }.count
-        let workCount = items.filter { $0.domain == .works }.count
+        var blockers = 0
+        var autos = 0
+        var workCount = 0
+        for item in items {
+            switch item.domain {
+            case .blocker: blockers += 1
+            case .automation: autos += 1
+            case .works: workCount += 1
+            }
+        }
 
-        return MasterAttentionSnapshot(
+        let snapshot = MasterAttentionSnapshot(
             pending: items,
             snoozed: snoozed,
             blockerCount: blockers,
             automationCount: autos,
             worksCount: workCount
         )
+        if cache.count >= 12 {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[cacheKey] = CacheEntry(snapshot: snapshot, nextRecomputeAt: nextRecomputeAt)
+        return snapshot
     }
 }
 

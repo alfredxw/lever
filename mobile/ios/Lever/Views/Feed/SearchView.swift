@@ -94,13 +94,15 @@ final class SearchPresentationState {
     }
 
     func dismissImmediately() {
+        let hadTask = dismissTask != nil
         dismissTask?.cancel()
         dismissTask = nil
+        guard isExpanded || isMounted || pendingExpandSession != nil || hadTask else { return }
         openToken &+= 1
         pendingExpandSession = nil
         resignToken &+= 1
-        isExpanded = false
-        isMounted = false
+        if isExpanded { isExpanded = false }
+        if isMounted { isMounted = false }
     }
 }
 
@@ -255,7 +257,7 @@ struct SearchView: View {
                     selectedDeviceId = nil
                 }
             }
-            .task(id: SearchTaskKey(query: trimmedQuery, revision: store.dataVersion)) {
+            .task(id: SearchTaskKey(query: trimmedQuery, revision: trimmedQuery.isEmpty ? 0 : store.dataVersion)) {
                 guard !trimmedQuery.isEmpty else {
                     if !searchHits.isEmpty { searchHits = [] }
                     if !completedSearchQuery.isEmpty { completedSearchQuery = "" }

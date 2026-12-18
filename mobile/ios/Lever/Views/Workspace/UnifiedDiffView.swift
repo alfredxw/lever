@@ -23,6 +23,10 @@ struct UnifiedDiffView: View {
     @State private var currentHunkIndex = 0
     @State private var copied = false
     @State private var toastMessage: String?
+    @State private var resolvedPatchKey: String? = nil
+    @State private var resolvedModel: ParsedDiff? = nil
+
+    private static let syncParseByteLimit = 12_000
 
     init(
         patch: String,
@@ -38,17 +42,26 @@ struct UnifiedDiffView: View {
         self.ignoreWhitespace = ignoreWhitespace
         self.fullContext = fullContext
         self.onOpenFile = onOpenFile
+        if let hit = Self.parseCache.object(forKey: patch as NSString) {
+            _resolvedPatchKey = State(initialValue: patch)
+            _resolvedModel = State(initialValue: hit.value)
+        } else if patch.utf8.count <= Self.syncParseByteLimit {
+            let parsed = Self.parsePatch(patch)
+            Self.parseCache.setObject(ParsedDiffBox(parsed), forKey: patch as NSString)
+            _resolvedPatchKey = State(initialValue: patch)
+            _resolvedModel = State(initialValue: parsed)
+        }
     }
 
     // MARK: - Parsed Model
 
-    fileprivate struct DiffToken: Hashable {
+    fileprivate struct DiffToken: Hashable, Sendable {
         let text: String
         let emphasized: Bool
     }
 
-    fileprivate struct DiffLine: Identifiable {
-        enum Kind {
+    fileprivate struct DiffLine: Identifiable, Sendable {
+        enum Kind: Sendable {
             case notice
             case hunk
             case addition
@@ -67,7 +80,7 @@ struct UnifiedDiffView: View {
         let tokens: [DiffToken]?
     }
 
-    fileprivate struct ParsedDiff {
+    fileprivate struct ParsedDiff: Sendable {
         let lines: [DiffLine]
         let hunkIDs: [Int]
         let additions: Int
@@ -87,20 +100,36 @@ struct UnifiedDiffView: View {
         return c
     }()
 
-    private var parsed: ParsedDiff {
-        let key = patch as NSString
-        if let hit = Self.parseCache.object(forKey: key) {
-            return hit.value
+    private var activeModel: ParsedDiff? {
+        if resolvedPatchKey == patch, let resolvedModel {
+            return resolvedModel
         }
-        let value = Self.parsePatch(patch)
-        Self.parseCache.setObject(ParsedDiffBox(value), forKey: key)
-        return value
+        if patch.utf8.count <= Self.syncParseByteLimit {
+            let key = patch as NSString
+            if let hit = Self.parseCache.object(forKey: key) {
+                return hit.value
+            }
+            let value = Self.parsePatch(patch)
+            Self.parseCache.setObject(ParsedDiffBox(value), forKey: key)
+            return value
+        }
+        return Self.parseCache.object(forKey: patch as NSString)?.value
     }
 
     var body: some View {
-        let model = parsed
+        let model = activeModel
         ZStack(alignment: .bottom) {
-            if model.lines.isEmpty {
+            if model == nil {
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .tint(LeverTheme.inkSecondary)
+                    Text(L("正在解析差异…", "Parsing diff…"))
+                        .font(.system(size: 13))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(LeverTheme.canvas)
+            } else if let model, model.lines.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "checkmark.circle")
                         .font(.system(size: 28, weight: .light))
@@ -113,7 +142,7 @@ struct UnifiedDiffView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(32)
                 .background(LeverTheme.canvas)
-            } else {
+            } else if let model {
                 ScrollViewReader { proxy in
                     VStack(spacing: 0) {
                         summaryBar(model: model, proxy: proxy)
@@ -156,6 +185,22 @@ struct UnifiedDiffView: View {
         }
         .onChange(of: patch) { _, _ in
             currentHunkIndex = 0
+        }
+        .task(id: patch) {
+            if resolvedPatchKey == patch, resolvedModel != nil { return }
+            let raw = patch
+            if let hit = Self.parseCache.object(forKey: raw as NSString) {
+                resolvedPatchKey = raw
+                resolvedModel = hit.value
+                return
+            }
+            let parsed = await Task.detached(priority: .userInitiated) {
+                Self.parsePatch(raw)
+            }.value
+            guard !Task.isCancelled else { return }
+            Self.parseCache.setObject(ParsedDiffBox(parsed), forKey: raw as NSString)
+            resolvedPatchKey = raw
+            resolvedModel = parsed
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
@@ -594,7 +639,7 @@ struct UnifiedDiffView: View {
 
     // MARK: - Diff Parser + Intra-Line Word Diff (LCS)
 
-    private static func parsePatch(_ patch: String) -> ParsedDiff {
+    private nonisolated static func parsePatch(_ patch: String) -> ParsedDiff {
         let rawLines = patch
             .replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: "\n")
@@ -774,7 +819,7 @@ struct UnifiedDiffView: View {
         )
     }
 
-    private static func parseHunkHeader(_ line: String) -> (oldStart: Int, newStart: Int, context: String?)? {
+    private nonisolated static func parseHunkHeader(_ line: String) -> (oldStart: Int, newStart: Int, context: String?)? {
         // Format: @@ -oldStart[,oldCount] +newStart[,newCount] @@ [optional context]
         guard let minus = line.range(of: "-"),
               let plus = line.range(of: "+", range: minus.upperBound..<line.endIndex) else {
@@ -794,7 +839,7 @@ struct UnifiedDiffView: View {
     }
 
     /// Lightweight token-level LCS diff for modified line pairs.
-    private static func computeWordDiff(old: String, new: String) -> ([DiffToken], [DiffToken])? {
+    private nonisolated static func computeWordDiff(old: String, new: String) -> ([DiffToken], [DiffToken])? {
         guard old != new, old.count <= 600, new.count <= 600 else { return nil }
         let a = tokenize(old)
         let b = tokenize(new)
@@ -867,7 +912,7 @@ struct UnifiedDiffView: View {
         return (mergeTokens(a, changed: aChanged), mergeTokens(b, changed: bChanged))
     }
 
-    private static func tokenize(_ s: String) -> [String] {
+    private nonisolated static func tokenize(_ s: String) -> [String] {
         var result: [String] = []
         var current = ""
         enum Class { case word, space, other }
@@ -897,7 +942,7 @@ struct UnifiedDiffView: View {
         return result
     }
 
-    private static func mergeTokens(_ parts: [String], changed: [Bool]) -> [DiffToken] {
+    private nonisolated static func mergeTokens(_ parts: [String], changed: [Bool]) -> [DiffToken] {
         var adjusted = changed
         // Bridge single whitespace gaps between two emphasized tokens so edited phrases highlight smoothly.
         if parts.count >= 3 {

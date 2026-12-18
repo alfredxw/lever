@@ -420,7 +420,9 @@ extension LeverStore {
 
         // Also overlay the currently open conversation's freshly loaded runs/requests
         // so newly started runs immediately block clearing before the next overview poll.
-        if let activeKey = activeChatKey,
+        // Uses `@ObservationIgnored` `currentActiveChatKey` so navigation push/pop never
+        // subscribes Root/Tab/Feed/Works views to `activeChatKey` transitions.
+        if let activeKey = currentActiveChatKey,
            let parsed = parseChatKey(activeKey),
            parsed.deviceId == deviceId,
            let records = chatRecordsByKey[activeKey] {
@@ -685,12 +687,19 @@ extension LeverStore {
     }
 
     func markSessionsRead(deviceId: String, marks: [ReadMark], banner: String? = nil) {
-        let serverReadBySession = Dictionary(
-            mergedIndex(for: deviceId)
-                .filter { $0.kind == "session" }
-                .map { ($0.id, $0.readSequence ?? 0) },
-            uniquingKeysWith: max
-        )
+        var serverReadBySession: [String: Int64] = [:]
+        var chatIdBySession: [String: String] = [:]
+        for rec in mergedIndex(for: deviceId) where rec.kind == "session" {
+            let readSeq = rec.readSequence ?? 0
+            if let prev = serverReadBySession[rec.id] {
+                if readSeq > prev { serverReadBySession[rec.id] = readSeq }
+            } else {
+                serverReadBySession[rec.id] = readSeq
+            }
+            if let cid = rec.chatId, !cid.isEmpty {
+                chatIdBySession[rec.id] = cid
+            }
+        }
         let filtered = marks.filter { mark in
             guard !mark.sessionId.isEmpty, mark.sequence > 0 else { return false }
             let key = "\(deviceId):\(mark.sessionId)"
@@ -702,12 +711,22 @@ extension LeverStore {
         }
         guard !filtered.isEmpty else { return }
 
+        var affectedChatIds = Set<String>()
+        var hasUnresolvedChat = false
         for mark in filtered {
             let key = "\(deviceId):\(mark.sessionId)"
             localReadCursors[key] = max(localReadCursors[key] ?? 0, mark.sequence)
+            if let cid = chatIdBySession[mark.sessionId] {
+                affectedChatIds.insert(cid)
+            } else {
+                hasUnresolvedChat = true
+            }
         }
         db.saveKV(localReadCursors, forKey: "read_cursors")
-        invalidateDerivedProjections(deviceId: deviceId)
+        invalidateDerivedProjections(
+            deviceId: deviceId,
+            affectedChatIds: (hasUnresolvedChat || affectedChatIds.isEmpty) ? nil : affectedChatIds
+        )
 
         if let banner {
             showBanner(banner)

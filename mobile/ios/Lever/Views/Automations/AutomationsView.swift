@@ -296,7 +296,7 @@ struct AutomationsView: View {
                         .padding(.horizontal, 20)
                 } else {
                     ForEach(dayGroups, id: \.dayLabel) { group in
-                        VStack(alignment: .leading, spacing: 8) {
+                        LazyVStack(alignment: .leading, spacing: 8) {
                             WorkbenchSectionHeader(
                                 title: group.dayLabel,
                                 subtitle: group.entries.count == 1 ? L("1 次运行", "1 run") : L("\(group.entries.count) 次运行", "\(group.entries.count) runs")
@@ -536,7 +536,7 @@ struct AutomationsView: View {
     @ViewBuilder
     private func planGroupSection(title: String, items: [(device: String, plan: Automation)]) -> some View {
         if !items.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
+            LazyVStack(alignment: .leading, spacing: 8) {
                 WorkbenchSectionHeader(title: title, count: items.count)
                     .padding(.horizontal, 16)
 
@@ -560,7 +560,7 @@ struct AutomationsView: View {
     private func sessionWatchGroupSection(items: [(device: String, plan: Automation)]) -> some View {
         if !items.isEmpty {
             let activeWatchCount = items.filter(\.plan.enabled).count
-            VStack(alignment: .leading, spacing: 8) {
+            LazyVStack(alignment: .leading, spacing: 8) {
                 Button {
                     Haptics.light()
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
@@ -805,11 +805,11 @@ private struct AutomationPlanCardView: View {
     private var hasAskWarning: Bool {
         plan.enabled && works.planHasAskPermission(deviceId, plan)
     }
-    private var warningText: String? {
+    private func resolveWarningText(askWarning: Bool) -> String? {
         if let err = plan.error, !err.isEmpty { return err }
         if let sErr = plan.sourceError, !sErr.isEmpty { return sErr }
         if plan.sourceDisabled == true { return L("事件插件已停用", "Event plugin disabled") }
-        if hasAskWarning { return L("当前为询问权限，无人值守运行遇操作会暂停", "Ask mode pauses unattended runs for approval") }
+        if askWarning { return L("当前为询问权限，无人值守运行遇操作会暂停", "Ask mode pauses unattended runs for approval") }
         return nil
     }
 
@@ -833,6 +833,10 @@ private struct AutomationPlanCardView: View {
     }
 
     var body: some View {
+        let askWarning = hasAskWarning
+        let resolvedWarning = resolveWarningText(askWarning: askWarning)
+        let resolvedBoundTarget = boundTarget
+        let isAdminOnline = adminOnline
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .center, spacing: 11) {
                 Button(action: onOpen) {
@@ -874,11 +878,11 @@ private struct AutomationPlanCardView: View {
                             .foregroundStyle(LeverTheme.inkSecondary)
                             .lineLimit(1)
 
-                            if let warningText {
+                            if let resolvedWarning {
                                 HStack(spacing: 4) {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .font(.system(size: 10.5))
-                                    Text(warningText)
+                                    Text(resolvedWarning)
                                         .lineLimit(1)
                                 }
                                 .font(.system(size: 11.5, weight: .medium))
@@ -896,8 +900,8 @@ private struct AutomationPlanCardView: View {
                 }
                 .buttonStyle(.plain)
 
-                if adminOnline {
-                    if hasAskWarning, let onFixAskPermission {
+                if isAdminOnline {
+                    if askWarning, let onFixAskPermission {
                         LiquidGlassCapsuleButton(
                             title: L("切为自动", "Use Auto"),
                             size: .xs,
@@ -934,7 +938,7 @@ private struct AutomationPlanCardView: View {
                 .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            if let target = boundTarget, !target.chatId.isEmpty {
+            if let target = resolvedBoundTarget, !target.chatId.isEmpty {
                 Button {
                     Haptics.light()
                     works.openBoundSession(device: deviceId, plan: plan)
@@ -981,7 +985,7 @@ private struct AutomationPlanCardView: View {
                 )
         )
         .contextMenu {
-            if let target = boundTarget, !target.chatId.isEmpty {
+            if let target = resolvedBoundTarget, !target.chatId.isEmpty {
                 Button {
                     works.openBoundSession(device: deviceId, plan: plan)
                 } label: {
@@ -991,8 +995,8 @@ private struct AutomationPlanCardView: View {
             Button(action: onOpen) {
                 Label(L("查看计划详情", "View Plan Details"), systemImage: "doc.text.magnifyingglass")
             }
-            if adminOnline {
-                if hasAskWarning, let onFixAskPermission {
+            if isAdminOnline {
+                if askWarning, let onFixAskPermission {
                     Button(action: onFixAskPermission) {
                         Label(L("切为自动权限", "Switch to Auto Permissions"), systemImage: "bolt.shield")
                     }
@@ -1179,11 +1183,12 @@ struct AutomationRunCardView: View {
                 inlinePendingRequestBox(pendingReq)
             }
 
-            if !pendingLinkedItems.isEmpty && works.canEditWorks(deviceId) {
+            let linkedPending = pendingLinkedItems
+            if !linkedPending.isEmpty && works.canEditWorks(deviceId) {
                 VStack(alignment: .leading, spacing: 9) {
                     Divider().overlay(LeverTheme.hairline)
 
-                    ForEach(pendingLinkedItems.prefix(maxInlineWorkItems)) { item in
+                    ForEach(linkedPending.prefix(maxInlineWorkItems)) { item in
                         VStack(alignment: .leading, spacing: 7) {
                             HStack(alignment: .top, spacing: 6) {
                                 Image(systemName: "sparkles")
@@ -1235,9 +1240,9 @@ struct AutomationRunCardView: View {
                         }
                     }
 
-                    if pendingLinkedItems.count > maxInlineWorkItems {
+                    if linkedPending.count > maxInlineWorkItems {
                         Button(action: onOpen) {
-                            Text(L("还有 \(pendingLinkedItems.count - maxInlineWorkItems) 项待确认，点开查看全部", "\(pendingLinkedItems.count - maxInlineWorkItems) more pending, tap to view all"))
+                            Text(L("还有 \(linkedPending.count - maxInlineWorkItems) 项待确认，点开查看全部", "\(linkedPending.count - maxInlineWorkItems) more pending, tap to view all"))
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(LeverTheme.inkSecondary)
                         }
@@ -1643,7 +1648,8 @@ struct PlanDetailView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 if let plan {
-                    VStack(alignment: .leading, spacing: 14) {
+                    let planRunsCount = allPlanRuns.count
+                    LazyVStack(alignment: .leading, spacing: 14) {
                         summaryHeroCard(plan, proxy: proxy)
 
                         if plan.isSessionWatch {
@@ -1655,12 +1661,12 @@ struct PlanDetailView: View {
                         LiquidGlassSegmentedBar(
                             items: plan.supportsMemory
                                 ? [
-                                    SegmentedOptionItem(value: PlanSubTab.runs, title: L("运行记录", "Runs"), badge: allPlanRuns.count),
+                                    SegmentedOptionItem(value: PlanSubTab.runs, title: L("运行记录", "Runs"), badge: planRunsCount),
                                     SegmentedOptionItem(value: PlanSubTab.memory, title: L("记忆", "Memory")),
                                     SegmentedOptionItem(value: PlanSubTab.config, title: L("规则配置", "Settings")),
                                 ]
                                 : [
-                                    SegmentedOptionItem(value: PlanSubTab.runs, title: L("运行记录", "Runs"), badge: allPlanRuns.count),
+                                    SegmentedOptionItem(value: PlanSubTab.runs, title: L("运行记录", "Runs"), badge: planRunsCount),
                                     SegmentedOptionItem(value: PlanSubTab.config, title: L("规则配置", "Settings")),
                                 ],
                             selection: $subTab
@@ -2101,7 +2107,7 @@ struct PlanDetailView: View {
         } else {
             let grouped = groupPlanRunsByDay(filteredRuns)
             ForEach(grouped, id: \.dayLabel) { group in
-                VStack(alignment: .leading, spacing: 8) {
+                LazyVStack(alignment: .leading, spacing: 8) {
                     WorkbenchSectionHeader(
                         title: group.dayLabel,
                         subtitle: group.runs.count == 1 ? L("1 次运行", "1 run") : L("\(group.runs.count) 次运行", "\(group.runs.count) runs")
@@ -2384,6 +2390,8 @@ struct PlanDetailView: View {
 // MARK: - Run Detail Reader (`AutomationRunReader` Parity + Linked WorkItems + Follow-Up)
 
 struct RunDetailView: View {
+    @State private var restoreError: String?
+    @State private var restoringReminder = false
     @Bindable var works: WorksStore
     let deviceId: String
     let runId: String
@@ -2431,8 +2439,32 @@ struct RunDetailView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     runHeroCard(run)
 
+                    ForEach(run.followUps ?? [], id: \.revision) { item in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(item.title).font(.headline)
+                            Text(item.state == "wait" ? L("等待进展", "Waiting") :
+                                 item.state == "resolve" ? L("已自动收起", "Resolved automatically") : L("跟进中", "Following"))
+                                .foregroundStyle(.secondary)
+                            if let reason = item.reason { Text(reason) }
+                            if let at = item.checkAt { Text(Date(timeIntervalSince1970: TimeInterval(at)), style: .relative) }
+                            if item.state != "active", run.done != true {
+                                Button(L("恢复提醒", "Restore reminder")) {
+                                    restoringReminder = true
+                                    restoreError = nil
+                                    Task {
+                                        defer { restoringReminder = false }
+                                        do { try await works.restoreReminder(deviceId, run, revision: item.revision) }
+                                        catch { restoreError = error.localizedDescription }
+                                    }
+                                }.disabled(restoringReminder || !works.isOnline(deviceId))
+                            }
+                        }.font(.subheadline)
+                    }
+                    if let restoreError { Text(restoreError).foregroundStyle(.red) }
+
                     if let pendingReq, works.isOnline(deviceId) {
                         RequestActionCard(
+                            uploadStore: works.store, uploadDevice: deviceId,
                             request: pendingReq,
                             disabled: isAnsweringRequest,
                             sourceLabel: L("来自自动化运行", "From Automation Run"),

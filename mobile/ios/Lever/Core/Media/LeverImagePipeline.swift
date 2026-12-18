@@ -6,10 +6,14 @@ import UIKit
 /// from typed media references reach the authenticated Go transport.
 struct LeverMedia: Hashable, Sendable {
     enum Kind { case attachment, avatar }
+    private static let allowedCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
     let path: String
     init?(space: String?, device: String, kind: Kind, id: String) {
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
-        guard let space, [space, device, id].allSatisfy({ !$0.isEmpty && $0.unicodeScalars.allSatisfy(allowed.contains) }) else { return nil }
+        let allowed = Self.allowedCharacters
+        guard let space, !space.isEmpty, !device.isEmpty, !id.isEmpty,
+              space.unicodeScalars.allSatisfy(allowed.contains),
+              device.unicodeScalars.allSatisfy(allowed.contains),
+              id.unicodeScalars.allSatisfy(allowed.contains) else { return nil }
         let resource = kind == .attachment ? "nodes/\(device)/attachments/\(id)" : "avatars/\(device)/\(id)"
         path = "/api/spaces/\(space)/\(resource)"
     }

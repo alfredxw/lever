@@ -740,7 +740,7 @@ struct ChatDetailView: View {
                     modelId: remSess.model.isEmpty ? nil : remSess.model,
                     effort: remSess.effort,
                     speed: remSess.speed,
-                    permission: remSess.permission ?? snapshot.mainPermission,
+                    permission: remSess.resolvedPermission(sessionProvider: snapshot.mainProvider, sessionPermission: snapshot.mainPermission),
                     badgeText: L("上次选择", "Last used"),
                     isRemembered: true
                 )
@@ -1804,7 +1804,44 @@ struct ChatDetailView: View {
                     appendReference(ref, replacingRange: nil, refocusInline: true)
                 }
             ) {
-                scopeMenuContent
+                ChatScopeMenuContentView(
+                    store: store,
+                    deviceId: route.deviceId,
+                    agentId: route.agentId,
+                    currentScope: currentScope,
+                    currentChatId: currentChatId,
+                    currentIsPrivate: currentIsPrivate,
+                    navigationBarTitle: navigationBarTitle,
+                    onSelectAllTopics: {
+                        guard !isAllTopicsMode else { return }
+                        Haptics.light()
+                        persistCurrentDraft(immediate: false)
+                        applyInPlaceAllTopicsSwitch()
+                    },
+                    onSelectChat: { chatId, isPrivate in
+                        Haptics.light()
+                        switchToSingleChat(chatId: chatId, isPrivate: isPrivate)
+                    },
+                    onOpenDrawer: {
+                        openDrawer()
+                    },
+                    onRenameCurrentChat: { cid in
+                        Haptics.light()
+                        renameTarget = RenameConversationTarget(
+                            deviceId: route.deviceId,
+                            chatId: cid,
+                            isPrivate: currentIsPrivate,
+                            topicId: nil,
+                            currentTitle: navigationBarTitle
+                        )
+                    },
+                    onSelectNewChat: {
+                        guard currentScope != .newChat else { return }
+                        Haptics.light()
+                        persistCurrentDraft(immediate: false)
+                        applyInPlaceNewChatSwitch()
+                    }
+                )
             }
 
             if showFilterStrip {
@@ -1855,116 +1892,6 @@ struct ChatDetailView: View {
                         )
                     }
                 )
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var scopeMenuContent: some View {
-        let drawer = store.agentDrawerData(deviceId: route.deviceId, agentId: route.agentId)
-        let activeCount = drawer.activeTopics.count
-        let totalTopicCount = activeCount + drawer.clearedTopics.count
-
-        Button {
-            guard !isAllTopicsMode else { return }
-            Haptics.light()
-            persistCurrentDraft(immediate: false)
-            applyInPlaceAllTopicsSwitch()
-        } label: {
-            let labelText = totalTopicCount > 0 ? L("全部话题（\(activeCount)/\(totalTopicCount)）", "All Topics (\(activeCount)/\(totalTopicCount))") : L("全部话题", "All Topics")
-            if isAllTopicsMode {
-                Label(labelText, systemImage: "checkmark")
-            } else {
-                Label(labelText, systemImage: "square.stack")
-            }
-        }
-
-        if !drawer.activeChats.isEmpty {
-            Section(L("按对话筛选", "Filter by Chat")) {
-                ForEach(drawer.activeChats.prefix(12)) { item in
-                    scopeChatMenuButton(item)
-                }
-            }
-        }
-
-        if !drawer.historyChats.isEmpty {
-            Menu {
-                ForEach(drawer.historyChats.prefix(20)) { item in
-                    scopeChatMenuButton(item)
-                }
-                if drawer.historyChats.count > 20 {
-                    Button {
-                        openDrawer()
-                    } label: {
-                        Label(L("在侧栏查看全部（\(drawer.historyChats.count)）", "View All in Drawer (\(drawer.historyChats.count))"), systemImage: "sidebar.right")
-                    }
-                }
-            } label: {
-                Label(L("历史对话（\(drawer.historyChats.count)）", "Chat History (\(drawer.historyChats.count))"), systemImage: "clock")
-            }
-        }
-
-        Divider()
-
-        if currentScope == .chat,
-           let cid = currentChatId,
-           store.hasNativeOwner(route.deviceId),
-           store.devices.first(where: { $0.id == route.deviceId })?.node?.readOnlyFs != true {
-            Button {
-                Haptics.light()
-                renameTarget = RenameConversationTarget(
-                    deviceId: route.deviceId,
-                    chatId: cid,
-                    isPrivate: currentIsPrivate,
-                    topicId: nil,
-                    currentTitle: navigationBarTitle
-                )
-            } label: {
-                Label(L("重命名对话", "Rename Chat"), systemImage: "pencil")
-            }
-        }
-
-        Button {
-            guard currentScope != .newChat else { return }
-            Haptics.light()
-            persistCurrentDraft(immediate: false)
-            applyInPlaceNewChatSwitch()
-        } label: {
-            if currentScope == .newChat {
-                Label(L("新建对话", "New Chat"), systemImage: "checkmark")
-            } else {
-                Label(L("新建对话", "New Chat"), systemImage: "square.and.pencil")
-            }
-        }
-    }
-
-    private func scopeChatMenuButton(_ item: AgentDrawerChatItem) -> some View {
-        let isSelected = currentScope == .chat && currentChatId == item.id && currentIsPrivate == item.isPrivate
-        var meta: [String] = []
-        if let badge = item.sourceBadge, !badge.isEmpty {
-            meta.append(badge)
-        }
-        if item.hasMainUnread {
-            meta.append(L("主对话未读", "Main Chat unread"))
-        } else if item.mainPendingCount > 0 {
-            meta.append(L("待审批", "Approval"))
-        } else if item.mainIsRunning {
-            meta.append(L("运行中", "Running"))
-        } else if item.mainHasActiveWatch {
-            meta.append(L("主对话盯盘中", "Main Watch"))
-        } else if item.activeTopicCount > 0 {
-            meta.append(L("\(item.activeTopicCount) 活跃", "\(item.activeTopicCount) active"))
-        }
-        let icon = isSelected ? "checkmark" : (item.sourceIconName ?? "bubble.left")
-        return Button {
-            guard !isSelected else { return }
-            Haptics.light()
-            switchToSingleChat(chatId: item.id, isPrivate: item.isPrivate)
-        } label: {
-            Label {
-                Text(meta.isEmpty ? item.title : "\(item.title) · \(meta.joined(separator: " / "))")
-            } icon: {
-                Image(systemName: icon)
             }
         }
     }
@@ -2198,7 +2125,16 @@ struct ChatDetailView: View {
         } else if targets.count > 1 {
             Menu {
                 ForEach(targets) { item in
-                    scopeChatMenuButton(item)
+                    ChatScopeMenuContentView.chatMenuButton(
+                        item: item,
+                        currentScope: currentScope,
+                        currentChatId: currentChatId,
+                        currentIsPrivate: currentIsPrivate,
+                        onSelect: { chatId, isPrivate in
+                            Haptics.light()
+                            switchToSingleChat(chatId: chatId, isPrivate: isPrivate)
+                        }
+                    )
                 }
             } label: {
                 pillContent
@@ -5127,6 +5063,138 @@ struct ChatDetailView: View {
                 }
             } catch {
                 inlineError = error.localizedDescription
+            }
+        }
+    }
+}
+
+/// Isolated title-bar scope menu so reading `agentDrawerData` (`draftVersion` + `deviceDataSignal`)
+/// never subscribes `ChatDetailView.body` or re-runs drawer menu construction on composer typing.
+private struct ChatScopeMenuContentView: View {
+    let store: LeverStore
+    let deviceId: String
+    let agentId: String
+    let currentScope: ChatViewScope
+    let currentChatId: String?
+    let currentIsPrivate: Bool
+    let navigationBarTitle: String
+    let onSelectAllTopics: () -> Void
+    let onSelectChat: (String, Bool) -> Void
+    let onOpenDrawer: () -> Void
+    let onRenameCurrentChat: (String) -> Void
+    let onSelectNewChat: () -> Void
+
+    private var isAllTopicsMode: Bool { currentScope == .allTopics }
+
+    var body: some View {
+        let drawer = store.agentDrawerData(deviceId: deviceId, agentId: agentId)
+        let activeCount = drawer.activeTopics.count
+        let totalTopicCount = activeCount + drawer.clearedTopics.count
+
+        Button {
+            onSelectAllTopics()
+        } label: {
+            let labelText = totalTopicCount > 0
+                ? L("全部话题（\(activeCount)/\(totalTopicCount)）", "All Topics (\(activeCount)/\(totalTopicCount))")
+                : L("全部话题", "All Topics")
+            if isAllTopicsMode {
+                Label(labelText, systemImage: "checkmark")
+            } else {
+                Label(labelText, systemImage: "square.stack")
+            }
+        }
+
+        if !drawer.activeChats.isEmpty {
+            Section(L("按对话筛选", "Filter by Chat")) {
+                ForEach(drawer.activeChats.prefix(12)) { item in
+                    scopeChatMenuButton(item)
+                }
+            }
+        }
+
+        if !drawer.historyChats.isEmpty {
+            Menu {
+                ForEach(drawer.historyChats.prefix(20)) { item in
+                    scopeChatMenuButton(item)
+                }
+                if drawer.historyChats.count > 20 {
+                    Button {
+                        onOpenDrawer()
+                    } label: {
+                        Label(L("在侧栏查看全部（\(drawer.historyChats.count)）", "View All in Drawer (\(drawer.historyChats.count))"), systemImage: "sidebar.right")
+                    }
+                }
+            } label: {
+                Label(L("历史对话（\(drawer.historyChats.count)）", "Chat History (\(drawer.historyChats.count))"), systemImage: "clock")
+            }
+        }
+
+        Divider()
+
+        if currentScope == .chat,
+           let cid = currentChatId,
+           store.hasNativeOwner(deviceId),
+           store.devices.first(where: { $0.id == deviceId })?.node?.readOnlyFs != true {
+            Button {
+                onRenameCurrentChat(cid)
+            } label: {
+                Label(L("重命名对话", "Rename Chat"), systemImage: "pencil")
+            }
+        }
+
+        Button {
+            onSelectNewChat()
+        } label: {
+            if currentScope == .newChat {
+                Label(L("新建对话", "New Chat"), systemImage: "checkmark")
+            } else {
+                Label(L("新建对话", "New Chat"), systemImage: "square.and.pencil")
+            }
+        }
+    }
+
+    private func scopeChatMenuButton(_ item: AgentDrawerChatItem) -> some View {
+        Self.chatMenuButton(
+            item: item,
+            currentScope: currentScope,
+            currentChatId: currentChatId,
+            currentIsPrivate: currentIsPrivate,
+            onSelect: onSelectChat
+        )
+    }
+
+    static func chatMenuButton(
+        item: AgentDrawerChatItem,
+        currentScope: ChatViewScope,
+        currentChatId: String?,
+        currentIsPrivate: Bool,
+        onSelect: @escaping (String, Bool) -> Void
+    ) -> some View {
+        let isSelected = currentScope == .chat && currentChatId == item.id && currentIsPrivate == item.isPrivate
+        var meta: [String] = []
+        if let badge = item.sourceBadge, !badge.isEmpty {
+            meta.append(badge)
+        }
+        if item.hasMainUnread {
+            meta.append(L("主对话未读", "Main Chat unread"))
+        } else if item.mainPendingCount > 0 {
+            meta.append(L("待审批", "Approval"))
+        } else if item.mainIsRunning {
+            meta.append(L("运行中", "Running"))
+        } else if item.mainHasActiveWatch {
+            meta.append(L("主对话盯盘中", "Main Watch"))
+        } else if item.activeTopicCount > 0 {
+            meta.append(L("\(item.activeTopicCount) 活跃", "\(item.activeTopicCount) active"))
+        }
+        let icon = isSelected ? "checkmark" : (item.sourceIconName ?? "bubble.left")
+        return Button {
+            guard !isSelected else { return }
+            onSelect(item.id, item.isPrivate)
+        } label: {
+            Label {
+                Text(meta.isEmpty ? item.title : "\(item.title) · \(meta.joined(separator: " / "))")
+            } icon: {
+                Image(systemName: icon)
             }
         }
     }

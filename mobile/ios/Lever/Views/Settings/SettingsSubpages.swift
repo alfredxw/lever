@@ -1,4 +1,5 @@
 import CoreImage.CIFilterBuiltins
+import CryptoKit
 import SwiftUI
 import UIKit
 
@@ -1060,11 +1061,45 @@ struct MobileCloudDevice: Codable, Sendable, Identifiable, Equatable {
     let name: String
     let platform: String
     let role: String
+    let publicKey: String?
+    let safetyCode: String?
+    let createdAt: String?
     let isRoot: Bool
     let online: Bool
     let revokedAt: String?
     let verifiedEndorsed: Bool?
     let current: Bool?
+
+    var isWebPlatform: Bool {
+        let p = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return p == "web" || p == "web_ephemeral"
+    }
+
+    var resolvedSafetyCode: String {
+        if let code = safetyCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
+            return code
+        }
+        return CloudAccountProfileHelper.deviceSafetyCode(deviceId: id, publicKeyBase64: publicKey)
+    }
+
+    var platformSymbolName: String {
+        let p = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch p {
+        case "web", "web_ephemeral": return "globe"
+        case "ios", "android": return "iphone"
+        default: return "laptopcomputer"
+        }
+    }
+
+    var kindLabel: String {
+        let p = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch p {
+        case "web", "web_ephemeral": return L("浏览器会话", "Browser session")
+        case "ios": return L("iOS 原生客户端", "iOS app")
+        case "android": return L("Android 原生客户端", "Android app")
+        default: return L("桌面客户端", "Desktop app")
+        }
+    }
 }
 
 struct MobileCloudAuthProvider: Codable, Sendable, Identifiable, Equatable {
@@ -1190,6 +1225,25 @@ enum CloudAccountProfileHelper {
         case "web", "web_ephemeral": return "Web"
         default: return (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
+    }
+
+    /// Derives the 8-character human-verifiable safety code ("XXXX · XXXX") bound
+    /// to a device's ID and 32-byte Ed25519 public key. Wire-identical to Go
+    /// `cloudclient.DeviceSafetyCode` and TypeScript `deviceSafetyCode`.
+    static func deviceSafetyCode(deviceId: String, publicKeyBase64: String?) -> String {
+        let id = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty,
+              let rawB64 = publicKeyBase64?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawB64.isEmpty,
+              let pub = Data(base64Encoded: rawB64),
+              pub.count == 32 else {
+            return ""
+        }
+        var input = Data("lever-safety-code-v1\n\(id)\n".utf8)
+        input.append(pub)
+        let digest = Array(SHA256.hash(data: input))
+        guard digest.count >= 4 else { return "" }
+        return String(format: "%02X%02X · %02X%02X", digest[0], digest[1], digest[2], digest[3])
     }
 
     static func formatSessionLabel(_ session: MobileCloudSession) -> String {
@@ -2993,10 +3047,14 @@ struct CloudRelaySettingsView: View {
         return "desktopcomputer"
     }
 
-    private static func formatBytes(_ bytes: Int64) -> String {
+    private static let binaryByteFormatter: ByteCountFormatter = {
         let f = ByteCountFormatter()
         f.countStyle = .binary
-        return f.string(fromByteCount: max(0, bytes))
+        return f
+    }()
+
+    private static func formatBytes(_ bytes: Int64) -> String {
+        binaryByteFormatter.string(fromByteCount: max(0, bytes))
     }
 
     // MARK: - Tertiary Login Methods & Active Sessions Sheet
@@ -4381,16 +4439,29 @@ struct CloudRelaySettingsView: View {
         return !id.isEmpty && !key.isEmpty
     }
 
+    private static let qrCIContext = CIContext()
+    private static let qrImageCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 16
+        return c
+    }()
+
     private static func generateQRImage(from text: String) -> UIImage? {
-        guard !text.isEmpty, let data = text.data(using: .utf8) else { return nil }
+        guard !text.isEmpty else { return nil }
+        let key = text as NSString
+        if let cached = qrImageCache.object(forKey: key) {
+            return cached
+        }
+        guard let data = text.data(using: .utf8) else { return nil }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = data
         filter.correctionLevel = "M"
         guard let output = filter.outputImage else { return nil }
         let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let ctx = CIContext()
-        guard let cgImage = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return UIImage(cgImage: cgImage)
+        guard let cgImage = qrCIContext.createCGImage(scaled, from: scaled.extent) else { return nil }
+        let image = UIImage(cgImage: cgImage)
+        qrImageCache.setObject(image, forKey: key)
+        return image
     }
 
     private static func parseWebQR(_ raw: String) -> (name: String, isWeb: Bool)? {
@@ -4512,6 +4583,548 @@ struct CloudRelaySettingsView: View {
         } catch {
             errorMessage = error.localizedDescription
             return false
+        }
+    }
+}
+
+// MARK: - 6. 新设备登录确认提醒卡与核对 Sheet
+
+struct DeviceEndorsementBannerView: View {
+    let devices: [MobileCloudDevice]
+    let onTap: () -> Void
+
+    private var first: MobileCloudDevice? { devices.first }
+    private var isMulti: Bool { devices.count > 1 }
+
+    private var subtitleText: String {
+        guard let first else { return "" }
+        if isMulti {
+            let names = devices.prefix(3).map { $0.name.components(separatedBy: " · ").first ?? $0.name }
+            return names.joined(separator: L("、", ", "))
+        }
+        let code = first.resolvedSafetyCode
+        if !code.isEmpty {
+            return "\(first.name) · \(code)"
+        }
+        return first.name
+    }
+
+    var body: some View {
+        if let first {
+            Button(action: onTap) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(LeverTheme.approvalAmberSoft)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(LeverTheme.approvalAmber.opacity(0.26), lineWidth: 0.75)
+                            )
+                        Image(systemName: first.platformSymbolName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(LeverTheme.approvalAmber)
+                    }
+                    .frame(width: 34, height: 34)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isMulti
+                             ? L("\(devices.count) 台新设备待确认", "\(devices.count) new devices awaiting approval")
+                             : L("新设备等待确认", "New device awaiting approval"))
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .lineLimit(1)
+
+                        Text(subtitleText)
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Text(isMulti ? L("逐台核对", "Review") : L("核对", "Review"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(LeverTheme.userBubbleInk)
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .background(Capsule().fill(LeverTheme.userBubbleBg))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(LeverTheme.surface)
+                        .shadow(color: .black.opacity(0.06), radius: 10, x: 0, y: 4)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(LeverTheme.approvalAmber.opacity(0.28), lineWidth: 0.9)
+                )
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 14)
+            .padding(.top, 2)
+            .padding(.bottom, 10)
+        }
+    }
+}
+
+struct DeviceEndorsementSheetView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var store: LeverStore
+
+    @State private var step: SheetStep = .review
+    @State private var leaseByDevice: [String: Bool] = [:] // true = persistent, false = 7d
+    @State private var isSubmitting = false
+    @State private var errorMessage: String? = nil
+    @State private var approvedDeviceName = ""
+
+    private enum SheetStep {
+        case review
+        case confirmDeny
+        case approved
+    }
+
+    private var pendingDevices: [MobileCloudDevice] {
+        store.pendingCloudEndorsementDevices
+    }
+
+    private var selectedDevice: MobileCloudDevice? {
+        if let targetId = store.selectedEndorsementDeviceId,
+           let match = pendingDevices.first(where: { $0.id == targetId }) {
+            return match
+        }
+        return pendingDevices.first
+    }
+
+    private var isPersistent: Bool {
+        guard let dev = selectedDevice else { return false }
+        return leaseByDevice[dev.id] ?? false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if step == .approved {
+                approvedBody
+            } else if step == .confirmDeny, let dev = selectedDevice {
+                denyConfirmBody(dev)
+            } else if let dev = selectedDevice {
+                reviewBody(dev)
+            } else {
+                emptyResolvedBody
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 18)
+        .padding(.bottom, 22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(LeverTheme.surface)
+        .onChange(of: pendingDevices.map(\.id)) { _, ids in
+            guard step != .approved else { return }
+            if ids.isEmpty {
+                dismiss()
+            } else if let sel = store.selectedEndorsementDeviceId, !ids.contains(sel) {
+                store.selectedEndorsementDeviceId = ids.first
+                step = .review
+            }
+        }
+        .task {
+            await store.refreshCloudSummary(cachedFirst: false)
+        }
+    }
+
+    private func reviewBody(_ dev: MobileCloudDevice) -> some View {
+        let code = dev.resolvedSafetyCode
+        let email = store.cloudStatus?.email ?? ""
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(LeverTheme.approvalAmber)
+                Text(L("Lever Cloud · 端到端背书", "Lever Cloud · End-to-End Trust"))
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(LeverTheme.surfaceInset))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if pendingDevices.count > 1 {
+                Picker(L("待确认设备", "Pending devices"), selection: Binding(
+                    get: { dev.id },
+                    set: { nextId in
+                        store.selectedEndorsementDeviceId = nextId
+                        step = .review
+                        errorMessage = nil
+                    }
+                )) {
+                    ForEach(pendingDevices) { item in
+                        Text(item.name.components(separatedBy: " · ").first ?? item.name)
+                            .tag(item.id)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(dev.isWebPlatform
+                     ? L("这是你刚登录的浏览器吗？", "Did you just sign in on this browser?")
+                     : L("这是你刚登录的新设备吗？", "Did you just sign in on this device?"))
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+
+                Text(L("核对下方信息与新设备屏幕一致后批准，批准后即可安全访问你的 Lever 工作台。",
+                       "Verify the details match your new screen before approving encrypted access to your hosts."))
+                    .font(.system(size: 13))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(LeverTheme.surface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.75)
+                            )
+                        Image(systemName: dev.platformSymbolName)
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                    }
+                    .frame(width: 40, height: 40)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(dev.name)
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .lineLimit(1)
+                            Text(dev.kindLabel)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(LeverTheme.surfacePill)
+                                )
+                        }
+                        if !email.isEmpty {
+                            Text(email)
+                                .font(.system(size: 12))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(13)
+
+                if !code.isEmpty {
+                    Rectangle()
+                        .fill(LeverTheme.hairline)
+                        .frame(height: 0.5)
+
+                    HStack {
+                        Text(L("安全核对码", "Safety code"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        Spacer()
+                        Text(code)
+                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(LeverTheme.surface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.75)
+                                    )
+                            )
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(LeverTheme.surfaceElevated)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.75)
+            )
+
+            if dev.isWebPlatform {
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker(L("访问期限", "Access duration"), selection: Binding(
+                        get: { leaseByDevice[dev.id] ?? false },
+                        set: { leaseByDevice[dev.id] = $0 }
+                    )) {
+                        Text(L("允许访问 7 天", "7 days")).tag(false)
+                        Text(L("长期访问", "Permanent")).tag(true)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(isPersistent
+                         ? L("仅推荐用于你本人常用浏览器，可随时在设备列表中撤销。",
+                             "Recommended only for your personal browser. Revocable anytime.")
+                         : L("默认 7 天后自动失效，适合临时或办公浏览器，随时可撤销。",
+                             "Expires automatically in 7 days. Revocable anytime."))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                }
+            }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.system(size: 12))
+                    .foregroundStyle(LeverTheme.unreadRed)
+            }
+
+            VStack(spacing: 8) {
+                Button {
+                    Task { await submitApprove(dev) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isSubmitting {
+                            ProgressView()
+                                .tint(LeverTheme.userBubbleInk)
+                                .scaleEffect(0.85)
+                        } else {
+                            Image(systemName: "checkmark.shield")
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                        Text(dev.isWebPlatform
+                             ? (isPersistent ? L("批准长期访问", "Approve permanently") : L("批准访问 7 天", "Approve for 7 days"))
+                             : L("批准此设备", "Approve device"))
+                            .font(.system(size: 14.5, weight: .semibold))
+                    }
+                    .foregroundStyle(LeverTheme.userBubbleInk)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 44)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(LeverTheme.userBubbleBg)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isSubmitting)
+
+                HStack {
+                    Button {
+                        errorMessage = nil
+                        step = .confirmDeny
+                    } label: {
+                        Text(L("不是我", "Not me"))
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(LeverTheme.unreadRed)
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSubmitting)
+
+                    Spacer()
+
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text(L("稍后处理", "Later"))
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSubmitting)
+                }
+            }
+        }
+    }
+
+    private func denyConfirmBody(_ dev: MobileCloudDevice) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(LeverTheme.unreadRed)
+                Text(L("安全防护", "Security protection"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(LeverTheme.unreadRed)
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L("拒绝并撤销「\(dev.name)」？", "Reject and revoke “\(dev.name)”?"))
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+
+                Text(L("将立即撤销这台设备的云端注册记录，阻止其访问任何 Lever 主机。如非你本人操作，建议检查账号活跃会话。",
+                       "Immediately revokes this device registration and blocks access to all hosts. Review active sessions if this wasn't you."))
+                    .font(.system(size: 13))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.system(size: 12))
+                    .foregroundStyle(LeverTheme.unreadRed)
+            }
+
+            VStack(spacing: 8) {
+                Button {
+                    Task { await submitReject(dev) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isSubmitting {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(0.85)
+                        }
+                        Text(L("确认拒绝并撤销", "Reject & revoke"))
+                            .font(.system(size: 14.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 44)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(LeverTheme.unreadRed)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isSubmitting)
+
+                Button {
+                    errorMessage = nil
+                    step = .review
+                } label: {
+                    Text(L("返回核对", "Back"))
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 40)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(LeverTheme.surfaceInset)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(isSubmitting)
+            }
+        }
+    }
+
+    private var approvedBody: some View {
+        VStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(LeverTheme.runningEmeraldSoft)
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(LeverTheme.runningEmerald)
+            }
+            .frame(width: 48, height: 48)
+
+            Text(L("已签发端到端背书", "Device endorsed"))
+                .font(.system(size: 16.5, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkPrimary)
+
+            Text(L("「\(approvedDeviceName)」已获得信任，正在建立加密连接…",
+                   "“\(approvedDeviceName)” is now trusted and connecting…"))
+                .font(.system(size: 13))
+                .foregroundStyle(LeverTheme.inkSecondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 24)
+    }
+
+    private var emptyResolvedBody: some View {
+        VStack(spacing: 10) {
+            Text(L("没有待确认的设备请求", "No pending device requests"))
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkPrimary)
+            Text(L("该请求可能已在其他设备上批准或已失效。", "This request may have been handled on another device or expired."))
+                .font(.system(size: 13))
+                .foregroundStyle(LeverTheme.inkSecondary)
+                .multilineTextAlignment(.center)
+            Button {
+                dismiss()
+            } label: {
+                Text(L("关闭", "Close"))
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .padding(.horizontal, 20)
+                    .frame(height: 36)
+                    .background(Capsule().fill(LeverTheme.surfaceInset))
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 20)
+    }
+
+    @MainActor
+    private func submitApprove(_ dev: MobileCloudDevice) async {
+        guard !isSubmitting else { return }
+        isSubmitting = true
+        errorMessage = nil
+        let persistent = dev.isWebPlatform ? (leaseByDevice[dev.id] ?? false) : true
+        let wasLast = pendingDevices.count <= 1
+        approvedDeviceName = dev.name
+        do {
+            try await store.endorseCloudDevice(dev, persistent: persistent)
+            Haptics.success()
+            if wasLast {
+                step = .approved
+                isSubmitting = false
+                try? await Task.sleep(for: .milliseconds(650))
+                dismiss()
+            } else {
+                isSubmitting = false
+                step = .review
+            }
+        } catch {
+            isSubmitting = false
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func submitReject(_ dev: MobileCloudDevice) async {
+        guard !isSubmitting else { return }
+        isSubmitting = true
+        errorMessage = nil
+        let wasLast = pendingDevices.count <= 1
+        do {
+            try await store.revokeCloudDevice(dev)
+            Haptics.light()
+            isSubmitting = false
+            if wasLast {
+                dismiss()
+            } else {
+                step = .review
+            }
+        } catch {
+            isSubmitting = false
+            errorMessage = error.localizedDescription
         }
     }
 }

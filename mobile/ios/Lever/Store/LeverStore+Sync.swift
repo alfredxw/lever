@@ -111,10 +111,12 @@ extension LeverStore {
                 guard revision == workspaceRevision else { return }
 
                 var projectionsDirty = false
+                var anyDataChanged = false
                 var devicesError: Error? = nil
                 switch devicesRes {
                 case .success(let fetchedDevices):
                     if applyFetchedDevices(fetchedDevices) {
+                        anyDataChanged = true
                         invalidateAllProjections()
                     }
                     syncActiveChatWatch()
@@ -128,7 +130,10 @@ extension LeverStore {
                 guard revision == workspaceRevision else { return }
 
                 if initialIndex.changed {
-                    projectionsDirty = true
+                    anyDataChanged = true
+                    if !initialIndex.alreadyInvalidated {
+                        projectionsDirty = true
+                    }
                 }
                 var anyHostSucceeded = initialIndex.anySucceeded
                 var effectiveSpacePath = sPath
@@ -165,7 +170,10 @@ extension LeverStore {
                 if !hostsToSync.isEmpty {
                     let extra = await syncHostIndices(hostsToSync, spacePath: effectiveSpacePath, revision: revision)
                     guard revision == workspaceRevision else { return }
-                    if extra.changed { projectionsDirty = true }
+                    if extra.changed {
+                        anyDataChanged = true
+                        if !extra.alreadyInvalidated { projectionsDirty = true }
+                    }
                     if extra.anySucceeded { anyHostSucceeded = true }
                 } else if latestHosts.isEmpty {
                     anyHostSucceeded = true
@@ -216,7 +224,7 @@ extension LeverStore {
                 openPendingActivity()
                 consumePendingPushNotice()
                 updateLiveActivity()
-                if !silent || projectionsDirty || lastSyncAt == nil {
+                if !silent || anyDataChanged || lastSyncAt == nil {
                     lastSyncAt = Date()
                 }
                 if anyHostSucceeded {
@@ -241,11 +249,13 @@ extension LeverStore {
             guard let sPath = spacePath else { return }
 
             var projectionsDirty = false
+            var anyDataChanged = false
 
             let fetchedDevices: [DeviceInfo] = try await bridge.request("GET", path: "\(sPath)/devices")
             guard revision == workspaceRevision else { return }
             if applyFetchedDevices(fetchedDevices) {
                 projectionsDirty = true
+                anyDataChanged = true
             }
 
             if hasPendingWrites {
@@ -268,7 +278,10 @@ extension LeverStore {
             )
             let (idxRes, _) = await (indexSummary, activeDone)
             guard revision == workspaceRevision else { return }
-            if idxRes.changed { projectionsDirty = true }
+            if idxRes.changed {
+                anyDataChanged = true
+                if !idxRes.alreadyInvalidated { projectionsDirty = true }
+            }
             let anyHostSucceeded = targetHosts.isEmpty || idxRes.anySucceeded
 
             if projectionsDirty {
@@ -285,7 +298,7 @@ extension LeverStore {
             openPendingActivity()
             consumePendingPushNotice()
             updateLiveActivity()
-            if !silent || projectionsDirty || lastSyncAt == nil {
+            if !silent || anyDataChanged || lastSyncAt == nil {
                 lastSyncAt = Date()
             }
             if anyHostSucceeded {
@@ -303,12 +316,30 @@ extension LeverStore {
     }
 
     private func applyFetchedDevices(_ fetchedDevices: [DeviceInfo]) -> Bool {
+        // Sync isolated RTT telemetry without touching `@Observable var devices` when
+        // projection-relevant fields did not change (prevents 1ms ping jitter from
+        // invalidating Root, Feed, Chat, and every visible RunTurnView).
+        var rttUpdates: [String: Int64?] = Dictionary(minimumCapacity: fetchedDevices.count)
+        var rttChanged = (deviceRttMsById.count != fetchedDevices.count)
+        for dev in fetchedDevices {
+            rttUpdates[dev.id] = dev.rttMs
+            if !rttChanged {
+                if let existingEntry = deviceRttMsById[dev.id] {
+                    if existingEntry != dev.rttMs {
+                        rttChanged = true
+                    }
+                } else {
+                    rttChanged = true
+                }
+            }
+        }
+        if rttChanged {
+            deviceRttMsById = rttUpdates
+        }
+
         let devicesProjectionChanged = devices.count != fetchedDevices.count
             || zip(devices, fetchedDevices).contains { !$0.isProjectionEqual(to: $1) }
         guard devicesProjectionChanged else {
-            if zip(devices, fetchedDevices).contains(where: { $0.rttMs != $1.rttMs }) {
-                devices = fetchedDevices
-            }
             return false
         }
 
@@ -382,11 +413,12 @@ extension LeverStore {
         _ hosts: [DeviceInfo],
         spacePath sPath: String,
         revision: Int
-    ) async -> (changed: Bool, anySucceeded: Bool, failedHostIds: Set<String>) {
-        guard !hosts.isEmpty else { return (false, true, []) }
+    ) async -> (changed: Bool, alreadyInvalidated: Bool, anySucceeded: Bool, failedHostIds: Set<String>) {
+        guard !hosts.isEmpty else { return (false, false, true, []) }
         var changed = false
         var anySucceeded = false
         var failedHostIds = Set<String>()
+        var invalidatedAllChangedHosts = true
         await withTaskGroup(of: (String, IndexSyncResult).self) { group in
             for host in hosts {
                 let hostId = host.id
@@ -398,9 +430,10 @@ extension LeverStore {
             for await (hostId, result) in group {
                 if result.changed {
                     changed = true
-                    // Publish each ready host while other devices are still probing.
-                    if hosts.count > 1, revision == workspaceRevision {
+                    if revision == workspaceRevision {
                         invalidateDeviceProjections(deviceId: hostId)
+                    } else {
+                        invalidatedAllChangedHosts = false
                     }
                 }
                 if result.succeeded {
@@ -410,7 +443,7 @@ extension LeverStore {
                 }
             }
         }
-        return (changed, anySucceeded, failedHostIds)
+        return (changed, changed && invalidatedAllChangedHosts, anySucceeded, failedHostIds)
     }
 
     private func refreshActiveConversation(
@@ -659,10 +692,11 @@ extension LeverStore {
     }
 
     private func syncDeviceIndex(deviceId: String, spacePath: String) async -> IndexSyncResult {
+        let startRevision = workspaceRevision
         do {
-            let prevRows = indexByDevice[deviceId] ?? []
+            let initialRows = indexByDevice[deviceId] ?? []
             var overviewPath = "\(spacePath)/nodes/\(deviceId)/overview?progress=1"
-            if !prevRows.isEmpty,
+            if !initialRows.isEmpty,
                let cur = syncCursorByDevice[deviceId],
                !cur.epoch.isEmpty,
                cur.sequence > 0 {
@@ -672,6 +706,10 @@ extension LeverStore {
                 "GET",
                 path: overviewPath
             )
+            guard startRevision == workspaceRevision else { return .failed }
+            // Re-read current in-memory rows after network await so concurrent in-place
+            // mutations (read/clear/rename/fork) are never overwritten by a stale pre-await snapshot.
+            let prevRows = indexByDevice[deviceId] ?? []
             let index = response.value
             let fromCache = response.fromCache
             var epochReset = index.reset == true
@@ -718,40 +756,73 @@ extension LeverStore {
                 nextOverviewRuns.map { ($0.id, ($0.quiet, $0.localDelegation)) },
                 uniquingKeysWith: { first, _ in first }
             )
-            let incomingRows = sortRecords(index.records)
-            let rows: [ArchiveRecord]
-            if index.incremental == true && index.reset != true {
-                if index.noChanges == true {
-                    rows = prevRows
-                } else {
-                    var byKey: [String: ArchiveRecord] = Dictionary(
-                        uniqueKeysWithValues: prevRows.map { ("\($0.kind):\($0.id)", $0) }
-                    )
-                    if let allAgents = index.allAgentIds {
-                        let keep = Set(allAgents)
-                        byKey = byKey.filter { $0.value.kind != "agent" || keep.contains($0.value.id) }
-                    }
-                    if let allChats = index.allChatIds {
-                        let keep = Set(allChats)
-                        byKey = byKey.filter { $0.value.kind != "chat" || keep.contains($0.value.id) }
-                    }
-                    if let allConvs = index.allConversationIds {
-                        let keep = Set(allConvs)
-                        byKey = byKey.filter { $0.value.kind != "session" || keep.contains($0.value.id) }
-                    }
-                    for rec in incomingRows {
-                        byKey["\(rec.kind):\(rec.id)"] = rec
-                    }
-                    rows = sortRecords(Array(byKey.values))
+            let indexRecordsRaw = index.records
+            let isIncremental = index.incremental == true && index.reset != true
+            let noChangesFlag = index.noChanges == true
+            let allAgentIds = index.allAgentIds
+            let allChatIds = index.allChatIds
+            let allConversationIds = index.allConversationIds
+            func mergeIndexRows(base: [ArchiveRecord], incomingSorted: [ArchiveRecord]) -> [ArchiveRecord] {
+                guard isIncremental else { return incomingSorted }
+                let keepAgents = allAgentIds.map(Set.init)
+                let keepChats = allChatIds.map(Set.init)
+                let keepConvs = allConversationIds.map(Set.init)
+                var byKey: [String: ArchiveRecord] = Dictionary(minimumCapacity: base.count + incomingSorted.count)
+                for rec in base {
+                    if let keepAgents, rec.kind == "agent", !keepAgents.contains(rec.id) { continue }
+                    if let keepChats, rec.kind == "chat", !keepChats.contains(rec.id) { continue }
+                    if let keepConvs, rec.kind == "session", !keepConvs.contains(rec.id) { continue }
+                    byKey["\(rec.kind):\(rec.id)"] = rec
                 }
+                for rec in incomingSorted {
+                    byKey["\(rec.kind):\(rec.id)"] = rec
+                }
+                return Self.sortRecordsStatic(Array(byKey.values))
+            }
+
+            var rows: [ArchiveRecord]
+            var cachedIncomingSorted: [ArchiveRecord]? = nil
+            if isIncremental && noChangesFlag {
+                rows = prevRows
             } else if fromCache {
+                let incomingRows = await Task.detached(priority: .utility) {
+                    Self.sortRecordsStatic(indexRecordsRaw)
+                }.value
+                guard startRevision == workspaceRevision else { return .failed }
+                cachedIncomingSorted = incomingRows
+                let latestBase = indexByDevice[deviceId] ?? []
                 rows = mergeRecordsDiff(
-                    existing: prevRows,
+                    existing: latestBase,
                     incoming: incomingRows,
                     fromCache: true
                 ).merged
             } else {
-                rows = incomingRows
+                let computed: (sortedIncoming: [ArchiveRecord], merged: [ArchiveRecord]) = await Task.detached(priority: .utility) {
+                    let incomingRows = Self.sortRecordsStatic(indexRecordsRaw)
+                    guard isIncremental else { return (incomingRows, incomingRows) }
+                    let keepAgents = allAgentIds.map(Set.init)
+                    let keepChats = allChatIds.map(Set.init)
+                    let keepConvs = allConversationIds.map(Set.init)
+                    var byKey: [String: ArchiveRecord] = Dictionary(minimumCapacity: prevRows.count + incomingRows.count)
+                    for rec in prevRows {
+                        if let keepAgents, rec.kind == "agent", !keepAgents.contains(rec.id) { continue }
+                        if let keepChats, rec.kind == "chat", !keepChats.contains(rec.id) { continue }
+                        if let keepConvs, rec.kind == "session", !keepConvs.contains(rec.id) { continue }
+                        byKey["\(rec.kind):\(rec.id)"] = rec
+                    }
+                    for rec in incomingRows {
+                        byKey["\(rec.kind):\(rec.id)"] = rec
+                    }
+                    return (incomingRows, Self.sortRecordsStatic(Array(byKey.values)))
+                }.value
+                guard startRevision == workspaceRevision else { return .failed }
+                cachedIncomingSorted = computed.sortedIncoming
+                let latestBase = indexByDevice[deviceId] ?? []
+                if isIncremental && latestBase != prevRows {
+                    rows = mergeIndexRows(base: latestBase, incomingSorted: computed.sortedIncoming)
+                } else {
+                    rows = computed.merged
+                }
             }
             if !fromCache {
                 if var active = index.activeRuns {
@@ -794,20 +865,59 @@ extension LeverStore {
             let pinReconciled = !fromCache && reconcileTopicPinOverrides(deviceId: deviceId, records: rows)
             let clearReconciled = !fromCache && reconcileClearedState(deviceId: deviceId, records: rows, spacePath: spacePath)
             let hintsMarkedIndexSynced = !fromCache && markPushCompletionHintsIndexSynced(deviceId: deviceId)
-            let indexRowsChanged = epochReset || prevRows != rows
+            let rowsBeforeDiff = indexByDevice[deviceId] ?? []
+            if isIncremental && noChangesFlag && rowsBeforeDiff != prevRows {
+                rows = rowsBeforeDiff
+            } else if isIncremental, let incomingSorted = cachedIncomingSorted, rowsBeforeDiff != prevRows {
+                rows = fromCache
+                    ? mergeRecordsDiff(existing: rowsBeforeDiff, incoming: incomingSorted, fromCache: true).merged
+                    : mergeIndexRows(base: rowsBeforeDiff, incomingSorted: incomingSorted)
+            }
+            let finalRowsSnapshot = rows
+            let indexDiffResult: (changed: Bool, scopeChanged: [ArchiveRecord], scopeDeleted: [(kind: String, id: String)]) = await Task.detached(priority: .utility) {
+                if epochReset || rowsBeforeDiff.isEmpty {
+                    let isChanged = epochReset || !finalRowsSnapshot.isEmpty
+                    return (isChanged, [], [])
+                }
+                if rowsBeforeDiff == finalRowsSnapshot {
+                    return (false, [], [])
+                }
+                let diff = Self.diffScopeRecordsStatic(previous: rowsBeforeDiff, next: finalRowsSnapshot)
+                return (true, diff.changed, diff.deletedKeys)
+            }.value
+            guard startRevision == workspaceRevision else { return .failed }
+            let latestAfterDiff = indexByDevice[deviceId] ?? []
+            var effectiveRows = finalRowsSnapshot
+            var scopeChanged = indexDiffResult.scopeChanged
+            var scopeDeleted = indexDiffResult.scopeDeleted
+            var indexRowsChanged = indexDiffResult.changed
+            if latestAfterDiff != rowsBeforeDiff {
+                if isIncremental && noChangesFlag {
+                    effectiveRows = latestAfterDiff
+                } else if isIncremental, let incomingSorted = cachedIncomingSorted {
+                    effectiveRows = fromCache
+                        ? mergeRecordsDiff(existing: latestAfterDiff, incoming: incomingSorted, fromCache: true).merged
+                        : mergeIndexRows(base: latestAfterDiff, incomingSorted: incomingSorted)
+                }
+                indexRowsChanged = epochReset || latestAfterDiff != effectiveRows
+                if indexRowsChanged && !(epochReset || latestAfterDiff.isEmpty) {
+                    let freshDiff = Self.diffScopeRecordsStatic(previous: latestAfterDiff, next: effectiveRows)
+                    scopeChanged = freshDiff.changed
+                    scopeDeleted = freshDiff.deletedKeys
+                }
+            }
             if indexRowsChanged {
                 if !fromCache {
-                    let visible = Set(rows.lazy.filter { $0.kind == "chat" }.map(\.id))
-                    for old in prevRows where old.kind == "chat" && !visible.contains(old.id) {
+                    let visible = Set(effectiveRows.lazy.filter { $0.kind == "chat" }.map(\.id))
+                    for old in latestAfterDiff where old.kind == "chat" && !visible.contains(old.id) {
                         forgetHistory(device: deviceId, chat: old.id)
                     }
                 }
-                indexByDevice[deviceId] = rows
-                if epochReset || prevRows.isEmpty {
-                    db.replaceScopeRecords(scope: "index:\(deviceId)", records: rows)
+                indexByDevice[deviceId] = effectiveRows
+                if epochReset || latestAfterDiff.isEmpty {
+                    db.replaceScopeRecords(scope: "index:\(deviceId)", records: effectiveRows)
                 } else {
-                    let scopeDiff = diffScopeRecords(previous: prevRows, next: rows)
-                    db.syncScopeRecords(scope: "index:\(deviceId)", changed: scopeDiff.changed, deletedKeys: scopeDiff.deletedKeys)
+                    db.syncScopeRecords(scope: "index:\(deviceId)", changed: scopeChanged, deletedKeys: scopeDeleted)
                 }
             }
             let changed = indexRowsChanged
@@ -843,7 +953,7 @@ extension LeverStore {
         }
     }
 
-    private func diffScopeRecords(
+    private nonisolated static func diffScopeRecordsStatic(
         previous: [ArchiveRecord],
         next: [ArchiveRecord]
     ) -> (changed: [ArchiveRecord], deletedKeys: [(kind: String, id: String)]) {
@@ -866,6 +976,13 @@ extension LeverStore {
             deletedKeys.append((rec.kind, rec.id))
         }
         return (changed, deletedKeys)
+    }
+
+    private func diffScopeRecords(
+        previous: [ArchiveRecord],
+        next: [ArchiveRecord]
+    ) -> (changed: [ArchiveRecord], deletedKeys: [(kind: String, id: String)]) {
+        Self.diffScopeRecordsStatic(previous: previous, next: next)
     }
 
     // MARK: - Paginated Chat & Topic Loading
@@ -1036,27 +1153,35 @@ extension LeverStore {
 
     private func endChatSyncIndicator(key: String) {
         chatSyncRevealTasks.removeValue(forKey: key)?.cancel()
-        syncingChatKeys.remove(key)
+        if syncingChatKeys.contains(key) {
+            syncingChatKeys.remove(key)
+        }
     }
 
     private func beginTopicSyncIndicator(topicKey tKey: String, immediate: Bool) {
         topicSyncRevealTasks.removeValue(forKey: tKey)?.cancel()
         if immediate {
-            syncingTopicKeys.insert(tKey)
+            if !syncingTopicKeys.contains(tKey) {
+                syncingTopicKeys.insert(tKey)
+            }
         } else {
             let revision = workspaceRevision
             topicSyncRevealTasks[tKey] = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, let self, revision == self.workspaceRevision else { return }
                 self.topicSyncRevealTasks.removeValue(forKey: tKey)
-                self.syncingTopicKeys.insert(tKey)
+                if !self.syncingTopicKeys.contains(tKey) {
+                    self.syncingTopicKeys.insert(tKey)
+                }
             }
         }
     }
 
     private func endTopicSyncIndicator(topicKey tKey: String) {
         topicSyncRevealTasks.removeValue(forKey: tKey)?.cancel()
-        syncingTopicKeys.remove(tKey)
+        if syncingTopicKeys.contains(tKey) {
+            syncingTopicKeys.remove(tKey)
+        }
     }
 
     func isLoadingOlderChat(deviceId: String, chatId: String, isPrivate: Bool) -> Bool {
@@ -1191,16 +1316,19 @@ extension LeverStore {
         return task
     }
 
+    @discardableResult
     private func hydrateChatTailFromDisk(
         chatKey key: String,
         revision: Int,
-        isBackground: Bool
-    ) async {
-        guard !hydratedMainChatKeys.contains(key) && !loadedTailKeys.contains(key) else { return }
+        isBackground: Bool,
+        bumpAgentTopics: Bool = true
+    ) async -> Bool {
+        guard !hydratedMainChatKeys.contains(key) && !loadedTailKeys.contains(key) else { return false }
         if let existingTask = inFlightChatHydrationTasks[key] {
             await existingTask.value
-            return
+            return false
         }
+        var didMutate = false
         let task = Task<Void, Never>(priority: isBackground ? .utility : .userInitiated) { [weak self] in
             defer {
                 if let self, self.workspaceRevision == revision {
@@ -1232,7 +1360,8 @@ extension LeverStore {
                 )
                 if !diff.changed.isEmpty {
                     self.chatRecordsByKey[key] = diff.merged
-                    self.invalidateChatCache(forKey: key)
+                    self.invalidateChatCache(forKey: key, bumpAgentTopics: bumpAgentTopics)
+                    didMutate = true
                 }
                 let hasMainRuns: Bool = {
                     if let mainSessId {
@@ -1247,6 +1376,7 @@ extension LeverStore {
         }
         inFlightChatHydrationTasks[key] = task
         await task.value
+        return didMutate
     }
 
     /// Kicks off high-priority local SQLite hydration, Markdown pre-warming & coalesced network refresh
@@ -1318,7 +1448,9 @@ extension LeverStore {
         let revision = workspaceRevision
         let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
         activeChatKey = key
-        chatLoadErrorByKey.removeValue(forKey: key)
+        if chatLoadErrorByKey[key] != nil {
+            chatLoadErrorByKey.removeValue(forKey: key)
+        }
         cancelBackgroundTopicPrefetches(exceptChatKey: key)
 
         let pendingRefresh = inFlightChatRefreshTasks[key]
@@ -1378,18 +1510,38 @@ extension LeverStore {
         agentTopicsLoadErrorByKey[agentTopicsKey(deviceId: deviceId, agentId: agentId)]
     }
 
-    /// Hydrates cached SQLite records for the Agent's most recent chats so opening the unified
-    /// topic view shows rich root prompts and reply previews immediately (including offline).
+    /// Hydrates cached SQLite records for the Agent's most recent chats in one coordinated batch
+    /// so opening the unified topic view shows rich previews immediately without 8× cascading rebuilds.
     func prepareAgentTopicsForOpen(deviceId: String, agentId: String) {
+        cancelBackgroundTopicPrefetches()
         let revision = workspaceRevision
         let recentChats = Array(chatsForAgent(deviceId: deviceId, agentId: agentId).prefix(8))
-        guard !recentChats.isEmpty else { return }
-        for chat in recentChats {
+        let keysToHydrate = recentChats.compactMap { chat -> String? in
             let key = chatKey(deviceId: deviceId, chatId: chat.id, isPrivate: chat.isPrivate)
-            guard !hydratedMainChatKeys.contains(key), !loadedTailKeys.contains(key) else { continue }
-            Task { @MainActor [weak self] in
-                guard let self, self.workspaceRevision == revision else { return }
-                await self.hydrateChatTailFromDisk(chatKey: key, revision: revision, isBackground: true)
+            return (!hydratedMainChatKeys.contains(key) && !loadedTailKeys.contains(key)) ? key : nil
+        }
+        guard !keysToHydrate.isEmpty else { return }
+        Task(priority: .userInitiated) { [weak self] in
+            guard let self, self.workspaceRevision == revision else { return }
+            var anyChanged = false
+            await withTaskGroup(of: Bool.self) { group in
+                for key in keysToHydrate {
+                    group.addTask { @MainActor [weak self] in
+                        guard let self, self.workspaceRevision == revision else { return false }
+                        return await self.hydrateChatTailFromDisk(
+                            chatKey: key,
+                            revision: revision,
+                            isBackground: true,
+                            bumpAgentTopics: false
+                        )
+                    }
+                }
+                for await changed in group where changed {
+                    anyChanged = true
+                }
+            }
+            if anyChanged, self.workspaceRevision == revision {
+                self.invalidateAgentTopicsCache(deviceId: deviceId, agentId: agentId)
             }
         }
     }
@@ -1428,13 +1580,17 @@ extension LeverStore {
             defer {
                 if self.workspaceRevision == revision {
                     self.inFlightAgentTopicsTasks.removeValue(forKey: aKey)
-                    self.loadingAgentTopicsKeys.remove(aKey)
+                    if self.loadingAgentTopicsKeys.contains(aKey) {
+                        self.loadingAgentTopicsKeys.remove(aKey)
+                    }
                 }
             }
-            if showLoading {
+            if showLoading && !self.loadingAgentTopicsKeys.contains(aKey) {
                 self.loadingAgentTopicsKeys.insert(aKey)
             }
-            self.agentTopicsLoadErrorByKey.removeValue(forKey: aKey)
+            if self.agentTopicsLoadErrorByKey[aKey] != nil {
+                self.agentTopicsLoadErrorByKey.removeValue(forKey: aKey)
+            }
             let path = "\(sPath)/nodes/\(deviceId)/agents/\(agentId)/topics?limit=30&before=0&steps=lazy&includeMain=1"
             do {
                 let result: (value: PeerAgentTopicsPage, fromCache: Bool) = try await self.bridge.requestWithSource("GET", path: path)
@@ -1621,7 +1777,7 @@ extension LeverStore {
             reconcilePendingSends(deviceId: deviceId, chatId: cid, isPrivate: isPrivate)
             if chatChanged {
                 anyChanged = true
-                invalidateChatCache(forKey: cKey)
+                invalidateChatCache(forKey: cKey, bumpAgentTopics: false)
             }
         }
         if anyChanged {
@@ -2000,16 +2156,18 @@ extension LeverStore {
                 && (page.minEntrySequence ?? 0) > afterSeq
 
             if wasInitialTail || hasMoreMainByKey[key] == nil || deltaHasGap {
+                let nextMore: Bool
+                let nextCursor: Int64?
                 if let explicitMore = page.hasMore {
                     if explicitMore,
                        let cursor = page.minEntrySequence
                         ?? incoming.filter({ $0.kind == "run" && $0.superseded != true }).compactMap(\.sequence).min(),
                        cursor > 1 {
-                        hasMoreMainByKey[key] = true
-                        chatNextBeforeByKey[key] = cursor
+                        nextMore = true
+                        nextCursor = cursor
                     } else {
-                        hasMoreMainByKey[key] = false
-                        chatNextBeforeByKey.removeValue(forKey: key)
+                        nextMore = false
+                        nextCursor = nil
                     }
                 } else {
                     let mainSessId = incoming.first(where: { $0.kind == "session" && $0.type == "main" })?.id
@@ -2017,15 +2175,20 @@ extension LeverStore {
                     if let mainSessId {
                         let mainRuns = incoming.filter { $0.kind == "run" && $0.sessionId == mainSessId && $0.superseded != true }
                         let minSeq = mainRuns.compactMap(\.sequence).min() ?? 0
-                        let more = mainRuns.count >= pageSize && minSeq > 1
-                        hasMoreMainByKey[key] = more
-                        if more {
-                            chatNextBeforeByKey[key] = minSeq
-                        } else {
-                            chatNextBeforeByKey.removeValue(forKey: key)
-                        }
+                        nextMore = mainRuns.count >= pageSize && minSeq > 1
+                        nextCursor = nextMore ? minSeq : nil
                     } else {
-                        hasMoreMainByKey[key] = false
+                        nextMore = false
+                        nextCursor = nil
+                    }
+                }
+                if hasMoreMainByKey[key] != nextMore {
+                    hasMoreMainByKey[key] = nextMore
+                }
+                if chatNextBeforeByKey[key] != nextCursor {
+                    if let nextCursor {
+                        chatNextBeforeByKey[key] = nextCursor
+                    } else {
                         chatNextBeforeByKey.removeValue(forKey: key)
                     }
                 }
@@ -2116,6 +2279,8 @@ extension LeverStore {
         chatTopicPrefetchTask?.cancel()
         chatTopicPrefetchTask = nil
         chatTopicPrefetchTargetChatKey = nil
+        feedPreloadDelayTask?.cancel()
+        feedPreloadDelayTask = nil
         feedPreloadTask?.cancel()
         feedPreloadTask = nil
         feedDiskHydrationTask?.cancel()
@@ -2374,7 +2539,9 @@ extension LeverStore {
         let tKey = topicPageKey(chatKey: key, topicId: topicId)
         activeChatKey = key
         activeTopicId = topicId
-        chatLoadErrorByKey.removeValue(forKey: tKey)
+        if chatLoadErrorByKey[tKey] != nil {
+            chatLoadErrorByKey.removeValue(forKey: tKey)
+        }
         cancelBackgroundTopicPrefetches(exceptTopicKey: tKey)
 
         let pendingRefresh = inFlightTopicRefreshTasks[tKey]
@@ -2601,15 +2768,27 @@ extension LeverStore {
 
             if wasInitialTail || hasMoreTopicByKey[tKey] == nil || deltaHasGap {
                 let minSeq = topicRuns.compactMap(\.sequence).min() ?? 0
+                let nextMore: Bool
+                let nextCursor: Int64?
                 if let explicitNext = page.nextBefore, explicitNext > 0 {
-                    topicNextBeforeByKey[tKey] = explicitNext
-                    hasMoreTopicByKey[tKey] = true
+                    nextCursor = explicitNext
+                    nextMore = true
                 } else if topicRuns.count >= pageSize && minSeq > 1 {
-                    topicNextBeforeByKey[tKey] = minSeq
-                    hasMoreTopicByKey[tKey] = true
+                    nextCursor = minSeq
+                    nextMore = true
                 } else {
-                    topicNextBeforeByKey.removeValue(forKey: tKey)
-                    hasMoreTopicByKey[tKey] = false
+                    nextCursor = nil
+                    nextMore = false
+                }
+                if hasMoreTopicByKey[tKey] != nextMore {
+                    hasMoreTopicByKey[tKey] = nextMore
+                }
+                if topicNextBeforeByKey[tKey] != nextCursor {
+                    if let nextCursor {
+                        topicNextBeforeByKey[tKey] = nextCursor
+                    } else {
+                        topicNextBeforeByKey.removeValue(forKey: tKey)
+                    }
                 }
             }
             return true
@@ -2707,12 +2886,13 @@ extension LeverStore {
     private enum HistoryPrefetch {
         case paused, limited, normal
 
-        init(_ device: DeviceInfo?) {
-            guard let device, device.online, !device.revoked, (device.rttMs ?? 0) < 1500 else {
+        init(_ device: DeviceInfo?, rttMs overrideRttMs: Int64? = nil) {
+            let effectiveRtt: Int64 = overrideRttMs ?? device?.rttMs ?? 0
+            guard let device, device.online, !device.revoked, effectiveRtt < 1500 else {
                 self = .paused
                 return
             }
-            self = device.route == "relay" || (device.rttMs ?? 0) >= 400 ? .limited : .normal
+            self = device.route == "relay" || effectiveRtt >= 400 ? .limited : .normal
         }
     }
 
@@ -2755,7 +2935,8 @@ extension LeverStore {
             prewarmMarkdownBackground(from: existing)
         }
 
-        let policy = HistoryPrefetch(devices.first { $0.id == parsed.deviceId })
+        let targetDevice = devices.first { $0.id == parsed.deviceId }
+        let policy = HistoryPrefetch(targetDevice, rttMs: targetDevice.flatMap { deviceRttMs(for: $0) })
         guard policy != .paused else { return }
         let snap = timelineSnapshot(deviceId: parsed.deviceId, chatId: parsed.chatId, isPrivate: parsed.isPrivate)
         let prioritizedTopics = snap.topics
@@ -2803,7 +2984,14 @@ extension LeverStore {
                     self.chatTopicPrefetchTargetChatKey = nil
                 }
             }
-            guard let self else { return }
+            // Let push/pop transition animations complete at 120fps before starting background prefetch.
+            try? await Task.sleep(for: .milliseconds(380))
+            guard !Task.isCancelled,
+                  let self,
+                  self.isPaired,
+                  revision == self.workspaceRevision,
+                  self.activeChatKey == key,
+                  self.activeTopicId == nil else { return }
             let maxConcurrency = policy == .limited ? 1 : 2
             await withTaskGroup(of: Void.self) { group in
                 var nextIndex = 0
@@ -2982,11 +3170,31 @@ extension LeverStore {
         }
     }
 
-    func scheduleFeedPreloadIfNeeded() {
+    func scheduleFeedPreloadIfNeeded(deferMs: Int = 420) {
         guard isPaired, activeChatKey == nil else { return }
-        scheduleFeedDiskHydration()
-        if let sPath = spacePath {
-            scheduleFeedPreload(spacePath: sPath)
+        feedPreloadDelayTask?.cancel()
+        if deferMs <= 0 {
+            feedPreloadDelayTask = nil
+            scheduleFeedDiskHydration()
+            if let sPath = spacePath {
+                scheduleFeedPreload(spacePath: sPath)
+            }
+            return
+        }
+        let revision = workspaceRevision
+        feedPreloadDelayTask = Task(priority: .utility) { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(deferMs))
+            guard !Task.isCancelled,
+                  let self,
+                  self.isPaired,
+                  revision == self.workspaceRevision,
+                  self.activeChatKey == nil,
+                  self.activeAgentTopicsKey == nil else { return }
+            self.feedPreloadDelayTask = nil
+            self.scheduleFeedDiskHydration()
+            if let sPath = self.spacePath {
+                self.scheduleFeedPreload(spacePath: sPath)
+            }
         }
     }
 
@@ -3085,7 +3293,7 @@ extension LeverStore {
             if topicCount >= maxTopics && chatCount >= maxChats { break }
         }
 
-        let policies = Dictionary(uniqueKeysWithValues: hostDevices.map { ($0.id, HistoryPrefetch($0)) })
+        let policies = Dictionary(uniqueKeysWithValues: hostDevices.map { ($0.id, HistoryPrefetch($0, rttMs: deviceRttMs(for: $0))) })
         var limitedBudget = 2
         let targets = (urgentTargets + normalTargets).filter { target in
             switch policies[target.deviceId] ?? .paused {
@@ -3270,11 +3478,15 @@ extension LeverStore {
         }
     }
 
-    private func sortRecords(_ records: [ArchiveRecord]) -> [ArchiveRecord] {
+    private nonisolated static func sortRecordsStatic(_ records: [ArchiveRecord]) -> [ArchiveRecord] {
         records.sorted { lhs, rhs in
             if lhs.kind != rhs.kind { return lhs.kind < rhs.kind }
             return lhs.id < rhs.id
         }
+    }
+
+    private func sortRecords(_ records: [ArchiveRecord]) -> [ArchiveRecord] {
+        Self.sortRecordsStatic(records)
     }
 
     private func mergeRecords(existing: [ArchiveRecord], incoming: [ArchiveRecord]) -> [ArchiveRecord] {

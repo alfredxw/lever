@@ -1,3 +1,6 @@
+import ImageIO
+import PhotosUI
+import UniformTypeIdentifiers
 import SwiftUI
 
 /// Displays elapsed execution duration for a run (or subagent), matching Desktop `RunWork.tsx`.
@@ -155,7 +158,7 @@ struct RunTurnView: View, Equatable {
             return L("委派协作确认", "Delegation confirmation")
         }
         if let sub = req.subagentId, !sub.isEmpty {
-            return L("来自内部子代理", "From subagent")
+            return L("来自子 Agent", "From subagent")
         }
         return nil
     }
@@ -163,6 +166,7 @@ struct RunTurnView: View, Equatable {
     @ViewBuilder
     private func requestCardView(for req: ArchiveRecord) -> some View {
         RequestActionCard(
+            uploadStore: store, uploadDevice: deviceId,
             request: req,
             disabled: isBusy,
             sourceLabel: requestSourceLabel(for: req),
@@ -240,6 +244,9 @@ struct RunTurnView: View, Equatable {
                     .foregroundStyle(LeverTheme.inkSecondary)
                     .lineLimit(isExpanded ? nil : 2)
                 Spacer(minLength: 4)
+                if let model = item.subagent?.model, !model.isEmpty {
+                    Text(model).font(.caption2).lineLimit(1).foregroundStyle(LeverTheme.inkSecondary)
+                }
                 if let subagentTiming {
                     RunElapsedDurationView(timing: subagentTiming, prefix: "")
                         .font(.system(size: 10.5, weight: .medium))
@@ -1766,14 +1773,8 @@ private struct RunNotificationCardView: View {
     }
 
     private func formatReceiptTime(_ raw: String?) -> String {
-        guard let raw, !raw.isEmpty else { return "" }
-        let isoFrac = ISO8601DateFormatter()
-        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let iso = ISO8601DateFormatter()
-        guard let date = isoFrac.date(from: raw) ?? iso.date(from: raw) else { return "" }
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f.string(from: date)
+        guard let date = LeverDate.parse(raw) else { return "" }
+        return MasterDateFormat.shortTime(date)
     }
 
     private func toggleExpanded() {
@@ -2215,8 +2216,32 @@ private enum RunItemImageCache {
     static let shared: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 96
+        cache.totalCostLimit = 32 * 1024 * 1024
         return cache
     }()
+
+    nonisolated static func decodeDownsampled(_ data: Data, maxPixels: Int = 1280) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+        ]
+        if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) {
+            return UIImage(cgImage: cg)
+        }
+        return UIImage(data: data)
+    }
+
+    static func cost(of image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(1, cg.bytesPerRow * cg.height)
+        }
+        return max(1, Int(image.size.width * image.size.height * image.scale * image.scale * 4))
+    }
 }
 
 private struct RunItemImagesStrip: View {
@@ -2304,12 +2329,19 @@ private struct RunItemImageThumbnail: View {
                 path: file.path
             )
             guard !previewPath.isEmpty,
-                  let (data, _) = try? await LeverBridge.shared.fetchBinaryWithContentType(previewPath),
-                  let loaded = UIImage(data: data) else {
+                  let (data, _) = try? await LeverBridge.shared.fetchBinaryWithContentType(previewPath) else {
                 failed = true
                 return
             }
-            RunItemImageCache.shared.setObject(loaded, forKey: cacheKey)
+            let loaded = await Task.detached(priority: .userInitiated) {
+                RunItemImageCache.decodeDownsampled(data, maxPixels: 1280)
+            }.value
+            guard !Task.isCancelled else { return }
+            guard let loaded else {
+                failed = true
+                return
+            }
+            RunItemImageCache.shared.setObject(loaded, forKey: cacheKey, cost: RunItemImageCache.cost(of: loaded))
             image = loaded
         }
     }
@@ -2822,6 +2854,11 @@ struct InlineTopicCardView: View, Equatable {
 
 /// Interactive Permission Approval & Multi-choice Question Card.
 struct RequestActionCard: View {
+    var uploadStore: LeverStore? = nil
+    var uploadDevice: String? = nil
+    @State private var files: [String: [AttachmentRef]] = [:]
+    @State private var uploading = false
+
     private static let questionTimeoutFallbackAnswer =
         "No user response before timeout. Please proceed with your recommended option."
 
@@ -2923,6 +2960,8 @@ struct RequestActionCard: View {
             var selectedIds = Set<String>()
             var selectedLabels: [String] = []
             var customValues: [String] = []
+            let attached = request.answer?.attachmentIds?[q.id]?.count ?? 0
+            if attached > 0 { customValues.append(L("\(attached) 个附件", "\(attached) attachment(s)")) }
             var usedFallback = false
 
             for raw in rawValues {
@@ -2947,18 +2986,20 @@ struct RequestActionCard: View {
                 customValues: customValues,
                 usedRecommendationFallback: usedFallback,
                 maskedSecret: false,
-                skipped: rawValues.isEmpty
+                skipped: rawValues.isEmpty && attached == 0
             )
         }
     }
 
+    private static let recommendationRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:^|[\s(\[（【—\-:：])recommended(?:$|[\s)\]）】—\-:：,.!])|(?:^|[\s(\[（【—\-:：])推荐(?:$|[\s)\]）】—\-:：，。！使选])"#
+    )
+
     private func optionHasRecommendationText(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = text.trimmedFast
         guard !trimmed.isEmpty else { return false }
-        return trimmed.range(
-            of: #"(?i)(?:^|[\s(\[（【—\-:：])recommended(?:$|[\s)\]）】—\-:：,.!])|(?:^|[\s(\[（【—\-:：])推荐(?:$|[\s)\]）】—\-:：，。！使选])"#,
-            options: .regularExpression
-        ) != nil
+        let ns = trimmed as NSString
+        return Self.recommendationRegex.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: ns.length)) != nil
     }
 
     private func pauseTimeoutIfNeeded() {
@@ -3382,7 +3423,7 @@ struct RequestActionCard: View {
                     HStack(spacing: 8) {
                         Button {
                             guard let payload = builtQuestionAnswers else { return }
-                            onSubmit(RequestAnswer(allow: true, optionId: nil, answers: payload), false)
+                            onSubmit(RequestAnswer(allow: true, optionId: nil, answers: payload, attachmentIds: files.isEmpty ? nil : files.mapValues { $0.map(\.id) }), false)
                         } label: {
                             Text(L("提交回答", "Submit"))
                                 .font(.system(size: 13.5, weight: .semibold))
@@ -3649,12 +3690,19 @@ struct RequestActionCard: View {
                 .frame(height: 38)
                 .background(LeverTheme.surfaceInset)
                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                if q.allowAttachments == true, q.secret != true, request.delegationAgentId == nil,
+                   let uploadStore, let uploadDevice, let chat = request.chatId {
+                    QuestionFiles(store: uploadStore, device: uploadDevice, chat: chat,
+                                  files: Binding(get: { files[q.id] ?? [] }, set: { files[q.id] = $0.isEmpty ? nil : $0 }),
+                                  uploading: $uploading, pause: pauseTimeoutIfNeeded)
+                        .disabled(disabled || uploading)
+                }
             }
         }
     }
 
     private var builtQuestionAnswers: [String: [String]]? {
-        guard let qs = request.questions, !qs.isEmpty else { return nil }
+        guard !uploading, let qs = request.questions, !qs.isEmpty else { return nil }
         var out: [String: [String]] = [:]
         for q in qs {
             let custom = (customAnswers[q.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3667,7 +3715,7 @@ struct RequestActionCard: View {
                 out[q.id] = choices
                 continue
             }
-            if q.isRequired {
+            if q.isRequired && files[q.id, default: []].isEmpty {
                 return nil
             }
             out[q.id] = []
@@ -4921,6 +4969,71 @@ struct PinSessionEvidenceSheet: View {
                     .disabled(isSaving || !canSubmit)
                 }
             }
+        }
+    }
+}
+
+private struct QuestionFiles: View {
+    let store: LeverStore
+    let device: String
+    let chat: String
+    @Binding var files: [AttachmentRef]
+    @Binding var uploading: Bool
+    let pause: () -> Void
+    @State private var picking = false
+    @State private var photo: PhotosPickerItem?
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            HStack {
+                Button { pause(); picking = true } label: {
+                    Label(L("文件", "File"), systemImage: "paperclip")
+                }
+                PhotosPicker(selection: $photo, matching: .images) {
+                    Label(L("照片", "Photo"), systemImage: "photo")
+                }
+                .simultaneousGesture(TapGesture().onEnded { pause() })
+                if uploading { ProgressView() }
+            }
+            .buttonStyle(.borderless)
+            .font(.footnote)
+            ForEach(files) { file in
+                Button { files.removeAll { $0.id == file.id } } label: {
+                    Label(file.name, systemImage: "xmark.circle").lineLimit(1)
+                }
+            }
+            if let failure { Text(failure).font(.caption).foregroundStyle(.red) }
+        }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
+            guard case .success(let url) = result else { return }
+            upload {
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                return try await store.uploadAttachmentFile(deviceId: device, chatId: chat, agentId: "",
+                    fileName: url.lastPathComponent, fileURL: url, fileSize: Int64(size)) { _ in }
+            }
+        }
+        .onChange(of: photo) { _, item in
+            guard let item else { return }
+            photo = nil
+            upload {
+                guard let data = try await item.loadTransferable(type: Data.self) else { throw URLError(.cannotDecodeContentData) }
+                let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                return try await store.uploadAttachment(deviceId: device, chatId: chat, agentId: "", fileName: "photo." + ext, data: data)
+            }
+        }
+    }
+
+    private func upload(_ operation: @escaping @MainActor () async throws -> AttachmentRef) {
+        guard !uploading else { return }
+        uploading = true
+        failure = nil
+        Task { @MainActor in
+            defer { uploading = false }
+            do { let file = try await operation(); files.append(file) }
+            catch { failure = error.localizedDescription }
         }
     }
 }

@@ -1323,7 +1323,8 @@ struct ModelPickerSheetView: View {
         Haptics.light()
         let previousProviderId = effectiveProviderId
         let previousPermissionCatalog = activePermissionCatalog
-        let previousExplicitPermission = selectedPermission.wrappedValue
+        let previousPermission = selectedPermission.wrappedValue
+            ?? (previousProviderId == defaultProviderId ? defaultPermission : nil)
         let previousEffort = effectiveEffort
         let previousEfforts = availableEfforts
         let previousSpeed = effectiveSpeed
@@ -1341,22 +1342,18 @@ struct ModelPickerSheetView: View {
         selectedProviderId = entry.provider.id
         selectedModelId = entry.model.id
 
-        // Harmonize explicit permission across providers when switching provider.
+        // Translate a selected or session permission, leaving Agent defaults to the target provider.
         if showPermissionControl && entry.provider.id != previousProviderId {
             let targetCatalog = PermissionHelper.effectiveCatalog(
                 for: entry.provider,
                 fallbackProviderType: entry.provider.id,
                 globalMode: globalPermissionMode
             )
-            if let prevPerm = previousExplicitPermission, !prevPerm.isEmpty {
-                selectedPermission.wrappedValue = PermissionHelper.mapPermission(
-                    prevPerm,
-                    from: previousPermissionCatalog,
-                    to: targetCatalog
-                )
-            } else {
-                selectedPermission.wrappedValue = nil
-            }
+            selectedPermission.wrappedValue = PermissionHelper.mapPermission(
+                previousPermission,
+                from: previousPermissionCatalog,
+                to: targetCatalog
+            )
         }
 
         // Harmonize effort for the newly chosen model while preserving the user's effort habit across scales.

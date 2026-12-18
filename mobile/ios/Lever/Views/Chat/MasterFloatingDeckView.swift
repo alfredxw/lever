@@ -1025,6 +1025,7 @@ struct MasterFloatingDeckView: View {
         disabled: Bool
     ) -> some View {
         RequestActionCard(
+            uploadStore: store, uploadDevice: reqItem.deviceId,
             request: reqItem.request,
             disabled: disabled,
             sourceLabel: reqItem.isQuestion ? L("待回答", "Question") : L("待审批", "Approval"),

@@ -17,6 +17,7 @@ struct WorkspaceFileView: View {
     @AppStorage("lever.file.wordWrap") private var wordWrap = true
     @State private var fileKind: WorkspaceFileKind
     @State private var content: WorkspaceFileContent?
+    @State private var contentRevision = 0
     @State private var image: UIImage?
     @State private var tempFileURL: URL?
     @State private var isLoading = true
@@ -264,13 +265,19 @@ struct WorkspaceFileView: View {
             await loadFile()
         }
         .onDisappear {
-            if let tempFileURL {
-                try? FileManager.default.removeItem(at: tempFileURL.deletingLastPathComponent())
-            }
-            HTMLPreviewTempFile.remove(htmlExportURL)
+            let dirToRemove = tempFileURL?.deletingLastPathComponent()
+            let exportToRemove = htmlExportURL
             htmlExportURL = nil
+            if dirToRemove != nil || exportToRemove != nil {
+                DispatchQueue.global(qos: .utility).async {
+                    if let dirToRemove {
+                        try? FileManager.default.removeItem(at: dirToRemove)
+                    }
+                    HTMLPreviewTempFile.remove(exportToRemove)
+                }
+            }
         }
-        .task(id: "\(fileKind == .html)|\(content?.content.hashValue ?? 0)") {
+        .task(id: "\(fileKind == .html)|\(contentRevision)") {
             HTMLPreviewTempFile.remove(htmlExportURL)
             htmlExportURL = nil
             guard fileKind == .html, let text = content?.content else { return }
@@ -304,6 +311,7 @@ struct WorkspaceFileView: View {
                             )
                         let loaded: WorkspaceFileContent = try await LeverBridge.shared.request("GET", path: path)
                         content = loaded
+                        contentRevision &+= 1
                         draftText = loaded.content
                         return loaded.content
                     },
@@ -545,6 +553,7 @@ struct WorkspaceFileView: View {
                     let loaded: WorkspaceFileContent = try await LeverBridge.shared.request("GET", path: path)
                     guard !Task.isCancelled else { return }
                     content = loaded
+                    contentRevision &+= 1
                     draftText = loaded.content
                 } catch let LeverCoreError.http(code, _) where code == 400 {
                     // Check if the path is actually a directory (e.g. a chat link without trailing slash).
@@ -632,6 +641,7 @@ struct WorkspaceFileView: View {
             )
             let saved: WorkspaceFileContent = try await LeverBridge.shared.request("PUT", path: path, body: body)
             content = saved
+            contentRevision &+= 1
             draftText = saved.content
             isEditing = false
             Haptics.success()

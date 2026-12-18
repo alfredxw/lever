@@ -144,6 +144,7 @@ struct AvatarSpec: Codable, Sendable, Equatable, Hashable {
 
 struct ModelOption: Codable, Sendable, Equatable, Identifiable, Hashable {
     let id: String
+    var requiresVersion: String? = nil
     let name: String?
     let description: String?
     let resolvedModel: String?
@@ -230,6 +231,10 @@ struct RememberedSessionSelection: Codable, Sendable, Equatable {
     var speed: String
     var permission: String? = nil
     var baseRunSequence: Int64
+
+    func resolvedPermission(sessionProvider: String?, sessionPermission: String?) -> String? {
+        permission ?? (!provider.isEmpty && provider == sessionProvider ? sessionPermission : nil)
+    }
 }
 
 struct PersistedDraftAttachment: Codable, Sendable, Equatable, Identifiable {
@@ -318,7 +323,7 @@ struct ComposerDraft: Codable, Sendable, Equatable {
     var updatedAt: TimeInterval = 0
 
     var hasInput: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        text.hasNonWhitespace
             || !attachments.isEmpty
             || !references.isEmpty
     }
@@ -631,6 +636,7 @@ struct RunItemMessage: Codable, Sendable, Equatable {
 }
 
 struct SubagentActivity: Codable, Sendable, Equatable {
+    var model: String? = nil
     let prompt: String?
     let progress: String?
     let startedAt: String?
@@ -919,6 +925,7 @@ struct DelegationTargetSpec: Codable, Sendable, Equatable, Hashable {
 }
 
 struct DelegationReceiptSpec: Codable, Sendable, Equatable, Hashable, Identifiable {
+    var subagentModel: String? = nil
     var delegationId: String
     var hubId: String? = nil
     var spaceId: String? = nil
@@ -1035,7 +1042,14 @@ struct PeerRootInput: Encodable, Sendable, Equatable, Hashable, Identifiable {
     }
 }
 
+struct SubagentModelSpec: Codable, Sendable, Hashable {
+    var provider: String
+    var model: String
+}
+
 struct PeerAgentProfileBody: Encodable, Sendable {
+    // PATCH distinguishes omitted (unchanged) from explicit null (reset).
+    var subagentModel: SubagentModelSpec?? = nil
     var description: String? = nil
     var instructions: String? = nil
     var provider: String? = nil
@@ -1168,6 +1182,7 @@ struct RequestQuestion: Codable, Sendable, Equatable, Identifiable {
     let header: String?
     let text: String
     let multiple: Bool?
+    var allowAttachments: Bool? = nil
     let allowCustom: Bool?
     let required: Bool?
     let initialAnswer: String?
@@ -1184,6 +1199,7 @@ struct RequestAnswer: Codable, Sendable, Equatable {
     let allow: Bool
     let optionId: String?
     let answers: [String: [String]]?
+    var attachmentIds: [String: [String]]? = nil
 }
 
 struct RequestClarification: Codable, Sendable, Equatable, Identifiable {
@@ -1442,6 +1458,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var acceptDelegations: Bool?
     var allowRemoteDelegation: Bool?
     var maxDelegationDepth: Int?
+    var subagentModel: SubagentModelSpec?
     var delegationWaitMode: String?
     var taskConcurrency: Int?
     var taskStartIntervalMinutes: Int?
@@ -1484,7 +1501,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case pendingCount, replyCount, sourceRunId, sequence, createdAt, updatedAt
         case questions, options, answer, allowOnce, expiresAt, autoAnswered
         case instructions, projectId, skills, disabledSkills
-        case delegationPolicy, delegations, acceptDelegations, allowRemoteDelegation, maxDelegationDepth, delegationWaitMode
+        case subagentModel, delegationPolicy, delegations, acceptDelegations, allowRemoteDelegation, maxDelegationDepth, delegationWaitMode
         case taskConcurrency, taskStartIntervalMinutes, taskQueuePaused, localOnly, archived
         case memoryEnabled, memoryIsolateExternal, disableNativeMemory
         case source, channel, delegationSender, backgroundOnly, parentRunId
@@ -2756,23 +2773,23 @@ enum LeverDate {
 
     static func compact(_ raw: String?) -> String {
         guard let raw, !raw.isEmpty else { return "" }
-        let langTag = AppLocalization.shared.languageTag
-        let key = "\(langTag)|\(raw)" as NSString
+        let resolvedLang = AppLocalization.shared.resolved
+        let key = "\(resolvedLang.languageTag)|\(raw)" as NSString
         if let hit = compactCache.object(forKey: key) {
             return hit as String
         }
         guard let date = parse(raw) else { return "" }
         let cal = Calendar.current
+        let isToday = cal.isDateInToday(date)
+        let isYesterday = !isToday && cal.isDateInYesterday(date)
         let result: String
-        lock.lock()
-        if cal.isDateInToday(date) {
-            result = timeOnly.string(from: date)
-        } else if cal.isDateInYesterday(date) {
-            result = L("昨天", "Yesterday")
+        if isYesterday {
+            result = resolvedLang.isChinese ? "昨天" : "Yesterday"
         } else {
-            result = monthDay.string(from: date)
+            lock.lock()
+            result = isToday ? timeOnly.string(from: date) : monthDay.string(from: date)
+            lock.unlock()
         }
-        lock.unlock()
         compactCache.setObject(result as NSString, forKey: key)
         return result
     }
@@ -2862,7 +2879,8 @@ struct RunResponseBreakdown: Equatable, Sendable {
     static func isRedundantDelegationTool(_ item: RunItem) -> Bool {
         let k = item.kind.lowercased()
         let t = (item.title ?? "").lowercased()
-        return k == "delegate_start" || k == "delegate_wait" || k == "delegate_cancel"
+        return k == "subagent_start" || t.contains("subagent_start")
+            || k == "delegate_start" || k == "delegate_wait" || k == "delegate_cancel"
             || t.contains("delegate_start") || t.contains("delegate_wait") || t.contains("delegate_cancel")
     }
 
@@ -3476,8 +3494,21 @@ private func computeCompactModelDisplayName(_ raw: String) -> String {
     return working
 }
 
+private enum MarkdownPreviewCache {
+    static let shared: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 512
+        return c
+    }()
+}
+
 func stripMarkdownPreview(_ raw: String, maxLength: Int = 280) -> String {
     guard !raw.isEmpty else { return "" }
+    let cacheable = raw.utf8.count <= 1024
+    let cacheKey: NSString? = cacheable ? ("\(maxLength)|\(raw)" as NSString) : nil
+    if let cacheKey, let hit = MarkdownPreviewCache.shared.object(forKey: cacheKey) {
+        return hit as String
+    }
     let scanLimit = maxLength * 3
     let scanSource: String = raw.utf8.count > scanLimit * 3 ? String(raw.prefix(scanLimit)) : raw
     var out = ""
@@ -3520,6 +3551,9 @@ func stripMarkdownPreview(_ raw: String, maxLength: Int = 280) -> String {
     }
     if out.contains("`") {
         out = out.replacingOccurrences(of: "`", with: "")
+    }
+    if let cacheKey {
+        MarkdownPreviewCache.shared.setObject(out as NSString, forKey: cacheKey)
     }
     return out
 }
@@ -3598,6 +3632,7 @@ struct PeerNodeInfo: Codable, Sendable, Equatable {
 }
 
 struct DelegatedRunSpec: Codable, Sendable, Equatable, Identifiable {
+    var subagent: Bool? = nil
     var chatId: String
     var sessionId: String
     var runId: String
@@ -3634,6 +3669,7 @@ struct DelegatedRunSpec: Codable, Sendable, Equatable, Identifiable {
     }
 
     var displayAgentName: String {
+        if subagent == true { return model ?? L("子 Agent", "Subagent") }
         if let n = agentName, !n.isEmpty { return n }
         return title.isEmpty ? L("协作 Agent", "Collaborator") : title
     }
@@ -3677,6 +3713,7 @@ struct PeerIndex: Decodable {
             let delegations: [DelegationRuleSpec]?
             let acceptDelegations, allowRemoteDelegation: Bool?
             let maxDelegationDepth: Int?
+            let subagentModel: SubagentModelSpec?
             let delegationWaitMode: String?
             let memoryEnabled, memoryIsolateExternal, disableNativeMemory: Bool?
             let taskConcurrency, taskStartIntervalMinutes: Int?
@@ -3716,6 +3753,7 @@ struct PeerIndex: Decodable {
             r.memoryEnabled = profile.memoryEnabled
             r.memoryIsolateExternal = profile.memoryIsolateExternal
             r.disableNativeMemory = profile.disableNativeMemory
+            r.subagentModel = profile.subagentModel
             r.delegationWaitMode = profile.delegationWaitMode
             r.taskConcurrency = profile.taskConcurrency
             r.taskStartIntervalMinutes = profile.taskStartIntervalMinutes
@@ -4285,6 +4323,11 @@ struct DeviceUsageOverview: Codable, Sendable, Equatable {
 
 enum UsageDateParser {
     private static let lock = NSLock()
+    private static let cache: NSCache<NSString, NSNumber> = {
+        let c = NSCache<NSString, NSNumber>()
+        c.countLimit = 1024
+        return c
+    }()
     private static let fractionalFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -4297,10 +4340,17 @@ enum UsageDateParser {
     }()
 
     static func parse(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = raw.trimmedFast
         guard !trimmed.isEmpty else { return nil }
+        let key = trimmed as NSString
+        if let hit = cache.object(forKey: key) {
+            let val = hit.doubleValue
+            return val.isNaN ? nil : Date(timeIntervalSince1970: val)
+        }
         lock.lock()
-        defer { lock.unlock() }
-        return fractionalFormatter.date(from: trimmed) ?? basicFormatter.date(from: trimmed)
+        let parsed = fractionalFormatter.date(from: trimmed) ?? basicFormatter.date(from: trimmed)
+        lock.unlock()
+        cache.setObject(NSNumber(value: parsed?.timeIntervalSince1970 ?? Double.nan), forKey: key)
+        return parsed
     }
 }

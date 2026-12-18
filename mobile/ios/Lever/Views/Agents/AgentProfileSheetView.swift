@@ -39,6 +39,55 @@ struct MonochromeSegmentedControl<T: Hashable>: View {
     }
 }
 
+private struct SubagentModelRow: View {
+    let store: LeverStore
+    let deviceId: String
+    let mainProvider: String
+    @Binding var selection: SubagentModelSpec?
+    @State private var showing = false
+    @State private var provider = ""
+    @State private var model = ""
+
+    private var displayName: String {
+        guard let selection else { return L("跟随运行时", "Runtime default") }
+        let provider = store.providersByDevice[deviceId]?.first { $0.id == selection.provider }
+        let model = provider?.models?.first { $0.id == selection.model }
+        return [provider?.name, model?.compactDisplayName ?? compactModelDisplayName(selection.model)]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var body: some View {
+        if store.hostDevices.first(where: { $0.id == deviceId })?.node?.features.contains("subagent_model_v1") == true {
+            Divider().overlay(LeverTheme.hairline).padding(.leading, 46)
+            Button {
+                provider = selection?.provider ?? ""
+                model = selection?.model ?? ""
+                showing = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "person.2").frame(width: 22)
+                    Text(L("子 Agent 模型", "Subagent model")).foregroundStyle(LeverTheme.inkPrimary)
+                    Spacer(minLength: 8)
+                    Text(displayName)
+                        .font(.system(size: 14)).lineLimit(1)
+                    Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
+                }
+                .font(.system(size: 15))
+                .foregroundStyle(LeverTheme.inkSecondary)
+                .padding(.horizontal, 14).frame(height: 46).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .sheet(isPresented: $showing) {
+                AdminRuntimePickerSheetView(
+                    store: store, deviceId: deviceId, providerId: $provider, modelId: $model,
+                    effort: .constant(""), speed: .constant(""), selectedProviderCapabilities: .constant(nil),
+                    pickSubagent: { selection = $0 }, subagentMainProvider: mainProvider, currentSubagent: selection
+                )
+            }
+        }
+    }
+}
+
 // MARK: - Admin Runtime / Model / Effort / Speed Picker Sheet
 
 struct AdminRuntimePickerSheetView: View {
@@ -51,6 +100,9 @@ struct AdminRuntimePickerSheetView: View {
     @Binding var effort: String
     @Binding var speed: String
     @Binding var selectedProviderCapabilities: ProviderCapabilities?
+    var pickSubagent: ((SubagentModelSpec?) -> Void)? = nil
+    var subagentMainProvider: String? = nil
+    var currentSubagent: SubagentModelSpec? = nil
 
     @State private var providers: [AdminProviderChoice] = []
     @State private var modelsByProvider: [String: [ModelOption]] = [:]
@@ -90,6 +142,22 @@ struct AdminRuntimePickerSheetView: View {
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
+                            if let pickSubagent {
+                                Button(L("跟随运行时", "Runtime default")) {
+                                    pickSubagent(nil)
+                                    dismiss()
+                                }
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                if let main = providers.first(where: { $0.id == subagentMainProvider }) {
+                                    if main.capabilities?.mcp == false {
+                                        Text(L("当前连接已关闭工具，无法启动 Lever 子 Agent。", "Tools are disabled on this connection. Lever can’t start subagents."))
+                                            .font(.footnote).foregroundStyle(LeverTheme.inkSecondary)
+                                    } else if !["codex", "claude"].contains(main.type) {
+                                        Text(L("用于 Lever 启动的子 Agent。运行时自带的工具可能自行选择模型。", "Applies to subagents started by Lever. Native tools may choose their own model."))
+                                            .font(.footnote).foregroundStyle(LeverTheme.inkSecondary)
+                                    }
+                                }
+                            }
                             if providers.count > 1 {
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 8) {
@@ -128,7 +196,7 @@ struct AdminRuntimePickerSheetView: View {
                                 }
                             }
 
-                            if let opt = activeModelOption {
+                            if pickSubagent == nil, let opt = activeModelOption {
                                 let efforts = opt.efforts ?? []
                                 let speeds = opt.availableSpeeds
                                 if !efforts.isEmpty || !speeds.isEmpty {
@@ -268,10 +336,16 @@ struct AdminRuntimePickerSheetView: View {
                             } else {
                                 VStack(spacing: 0) {
                                     ForEach(Array(currentModels.enumerated()), id: \.element.id) { idx, item in
-                                        let isSelected = item.id == modelId
+                                        let isSelected = pickSubagent == nil ? item.id == modelId :
+                                            (currentSubagent?.provider == activeProvider?.id && currentSubagent?.model == item.id)
                                         Button {
                                             Haptics.light()
                                             let prevEfforts = activeModelOption?.efforts
+                                            if let pickSubagent, let activeProvider {
+                                                pickSubagent(SubagentModelSpec(provider: activeProvider.id, model: item.id))
+                                                dismiss()
+                                                return
+                                            }
                                             modelId = item.id
                                             effort = EffortMapper.harmonize(
                                                 previousEffort: effort,
@@ -307,6 +381,7 @@ struct AdminRuntimePickerSheetView: View {
                                             .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
+                                        .disabled(pickSubagent != nil && (item.id.isEmpty || item.requiresVersion?.isEmpty == false || activeProvider?.available != true))
 
                                         if idx < currentModels.count - 1 {
                                             Divider()
@@ -335,7 +410,7 @@ struct AdminRuntimePickerSheetView: View {
                 }
             }
             .background(LeverTheme.canvas.ignoresSafeArea())
-            .navigationTitle(L("运行时与模型", "Runtime & Model"))
+            .navigationTitle(pickSubagent == nil ? L("运行时与模型", "Runtime & Model") : L("子 Agent 模型", "Subagent model"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -381,7 +456,7 @@ struct AdminRuntimePickerSheetView: View {
         defer { isLoadingProviders = false }
         if let fetched = try? await store.fetchAdminProviders(deviceId: deviceId) {
             providers = fetched
-            if providerId.isEmpty, let def = fetched.first(where: \.available) ?? fetched.first {
+            if providerId.isEmpty || (pickSubagent != nil && !fetched.contains { $0.id == providerId }), let def = fetched.first(where: \.available) ?? fetched.first {
                 providerId = def.id
             }
             selectedProviderCapabilities = providers.first(where: { $0.id == providerId })?.capabilities
@@ -399,6 +474,7 @@ struct AdminRuntimePickerSheetView: View {
             let list = (try? await store.fetchAdminModels(deviceId: deviceId, providerId: pid)) ?? []
             modelsByProvider[pid] = list
         }
+        guard pickSubagent == nil else { return }
         let list = modelsByProvider[pid] ?? []
         if selectDefaultIfNeeded || !list.contains(where: { $0.id == modelId }) {
             if let first = list.first {
@@ -422,7 +498,7 @@ struct AdminRuntimePickerSheetView: View {
         do {
             let list = try await store.fetchAdminModels(deviceId: deviceId, providerId: pid, refresh: true)
             modelsByProvider[pid] = list
-            if modelId.isEmpty, let first = list.first {
+            if pickSubagent == nil, modelId.isEmpty, let first = list.first {
                 modelId = first.id
                 effort = first.defaultEffort ?? EffortMapper.fallback(first.efforts ?? []) ?? ""
                 speed = ""
@@ -554,6 +630,7 @@ struct CreateAgentSheetView: View {
     @State private var showMoreOptions = false
     @State private var showingAvatarPicker = false
     @State private var showingDirectoryPicker = false
+    @State private var subagentModel: SubagentModelSpec?
     @State private var showingRuntimePicker = false
     @State private var showingInstructionsEditor = false
     @State private var showingSkillsPicker = false
@@ -739,6 +816,7 @@ struct CreateAgentSheetView: View {
                         guard dev.id != selectedDeviceId else { return }
                         Haptics.light()
                         selectedDeviceId = dev.id
+                        subagentModel = nil
                         selectedProjectId = nil
                         selectedProjectName = nil
                         selectedRoots = []
@@ -928,6 +1006,7 @@ struct CreateAgentSheetView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            SubagentModelRow(store: store, deviceId: selectedDeviceId, mainProvider: providerId, selection: $subagentModel)
         }
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1037,6 +1116,7 @@ struct CreateAgentSheetView: View {
         avatarSpec = tpl.avatarSpec
         providerId = tpl.provider ?? ""
         modelId = tpl.model ?? ""
+        subagentModel = selectedDeviceId == initialDeviceId ? tpl.subagentModel : nil
         effort = tpl.effort ?? ""
         speed = tpl.resolvedSpeed
         permission = tpl.permission ?? ""
@@ -1095,6 +1175,9 @@ struct CreateAgentSheetView: View {
         profile.instructions = instructions
         if !providerId.isEmpty { profile.provider = providerId }
         if !modelId.isEmpty { profile.model = modelId }
+        if let subagentModel, store.hostDevices.first(where: { $0.id == selectedDeviceId })?.node?.features.contains("subagent_model_v1") == true {
+            profile.subagentModel = .some(subagentModel)
+        }
         profile.effort = effort
         profile.speed = speed
         profile.fast = speed == "fast"
@@ -1381,6 +1464,7 @@ struct AgentProfileSheetView: View {
 
     @State private var showingAvatarPicker = false
     @State private var showingDirectoryPicker = false
+    @State private var subagentModel: SubagentModelSpec?
     @State private var showingRuntimePicker = false
     @State private var showingInstructionsEditor = false
     @State private var showingSkillsPicker = false
@@ -1403,6 +1487,7 @@ struct AgentProfileSheetView: View {
         var primaryRootId: String
         var providerId: String
         var modelId: String
+        var subagentModel: SubagentModelSpec?
         var effort: String
         var speed: String
         var permission: String
@@ -1435,6 +1520,7 @@ struct AgentProfileSheetView: View {
             primaryRootId: primaryRootId,
             providerId: providerId,
             modelId: modelId,
+            subagentModel: subagentModel,
             effort: effort,
             speed: speed,
             permission: permission,
@@ -1805,6 +1891,7 @@ struct AgentProfileSheetView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                SubagentModelRow(store: store, deviceId: deviceId, mainProvider: providerId, selection: $subagentModel)
             }
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -2357,6 +2444,7 @@ struct AgentProfileSheetView: View {
         primaryRootId = rec.primaryRootId ?? selectedRoots.first?.id ?? "root"
         providerId = rec.provider ?? ""
         modelId = rec.model ?? ""
+        subagentModel = rec.subagentModel
         effort = rec.effort ?? ""
         speed = rec.resolvedSpeed
         permission = rec.permission ?? ""
@@ -2431,6 +2519,7 @@ struct AgentProfileSheetView: View {
         profile.disableNativeMemory = disableNativeMemory
         profile.provider = providerId
         profile.model = modelId
+        if subagentModel != baselineSnapshot?.subagentModel { profile.subagentModel = .some(subagentModel) }
         profile.effort = effort
         profile.speed = speed
         profile.fast = speed == "fast"

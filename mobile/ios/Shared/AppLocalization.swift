@@ -21,8 +21,11 @@ enum AppResolvedLanguage: String, Sendable {
     case zhCN = "zh-CN"
     case enUS = "en-US"
 
+    private static let zhLocale = Locale(identifier: "zh_CN")
+    private static let enLocale = Locale(identifier: "en_US")
+
     var locale: Locale {
-        Locale(identifier: self == .zhCN ? "zh_CN" : "en_US")
+        self == .zhCN ? Self.zhLocale : Self.enLocale
     }
 
     var languageTag: String { rawValue }
@@ -43,11 +46,19 @@ final class AppLocalization: @unchecked Sendable {
     private let isAppExtension: Bool = Bundle.main.bundlePath.hasSuffix(".appex")
     @ObservationIgnored
     private var _preference: AppLanguagePreference
+    @ObservationIgnored
+    private var _cachedSystemLanguage: AppResolvedLanguage
+    @ObservationIgnored
+    private var _cachedResolved: AppResolvedLanguage
+    @ObservationIgnored
+    private var _extensionCacheTime: TimeInterval = 0
     private var revision: Int = 0
 
     var preference: AppLanguagePreference {
         get {
-            _ = revision
+            if Thread.isMainThread {
+                _ = revision
+            }
             lock.lock()
             let v = _preference
             lock.unlock()
@@ -57,6 +68,10 @@ final class AppLocalization: @unchecked Sendable {
             lock.lock()
             let changed = _preference != newValue
             _preference = newValue
+            if newValue == .system {
+                _cachedSystemLanguage = Self.systemLanguage()
+            }
+            _cachedResolved = Self.resolve(newValue, system: _cachedSystemLanguage)
             lock.unlock()
             Self.persist(newValue)
             if changed {
@@ -67,12 +82,24 @@ final class AppLocalization: @unchecked Sendable {
     }
 
     private init() {
-        _preference = Self.readStoredPreference()
+        let pref = Self.readStoredPreference()
+        let sys = Self.systemLanguage()
+        _preference = pref
+        _cachedSystemLanguage = sys
+        _cachedResolved = Self.resolve(pref, system: sys)
     }
 
     static func systemLanguage() -> AppResolvedLanguage {
         let preferred = Locale.preferredLanguages.first ?? Locale.current.identifier
         return preferred.lowercased().hasPrefix("zh") ? .zhCN : .enUS
+    }
+
+    private static func resolve(_ pref: AppLanguagePreference, system: AppResolvedLanguage) -> AppResolvedLanguage {
+        switch pref {
+        case .zhCN: return .zhCN
+        case .enUS: return .enUS
+        case .system: return system
+        }
     }
 
     static func resolve(_ pref: AppLanguagePreference) -> AppResolvedLanguage {
@@ -84,10 +111,34 @@ final class AppLocalization: @unchecked Sendable {
     }
 
     var resolved: AppResolvedLanguage {
-        if isAppExtension {
-            return Self.resolve(Self.readStoredPreference())
+        if Thread.isMainThread {
+            _ = revision
         }
-        return Self.resolve(preference)
+        if isAppExtension {
+            let now = Date().timeIntervalSinceReferenceDate
+            lock.lock()
+            if now - _extensionCacheTime < 2.0 {
+                let cached = _cachedResolved
+                lock.unlock()
+                return cached
+            }
+            let cachedSys = _cachedSystemLanguage
+            lock.unlock()
+            let freshPref = Self.readStoredPreference()
+            let freshSys = freshPref == .system ? Self.systemLanguage() : cachedSys
+            let freshResolved = Self.resolve(freshPref, system: freshSys)
+            lock.lock()
+            _preference = freshPref
+            _cachedSystemLanguage = freshSys
+            _cachedResolved = freshResolved
+            _extensionCacheTime = now
+            lock.unlock()
+            return freshResolved
+        }
+        lock.lock()
+        let r = _cachedResolved
+        lock.unlock()
+        return r
     }
 
     var isChinese: Bool { resolved.isChinese }
@@ -95,7 +146,19 @@ final class AppLocalization: @unchecked Sendable {
     var languageTag: String { resolved.languageTag }
 
     func refreshSystemLocaleIfNeeded() {
-        if preference == .system {
+        let freshSys = Self.systemLanguage()
+        var shouldBump = false
+        lock.lock()
+        _cachedSystemLanguage = freshSys
+        if _preference == .system {
+            let next = Self.resolve(.system, system: freshSys)
+            if next != _cachedResolved {
+                _cachedResolved = next
+                shouldBump = true
+            }
+        }
+        lock.unlock()
+        if shouldBump {
             revision &+= 1
         }
     }
@@ -122,6 +185,6 @@ final class AppLocalization: @unchecked Sendable {
 }
 
 @inline(__always)
-func L(_ zh: String, _ en: String) -> String {
-    AppLocalization.shared.isChinese ? zh : en
+func L(_ zh: @autoclosure () -> String, _ en: @autoclosure () -> String) -> String {
+    AppLocalization.shared.isChinese ? zh() : en()
 }

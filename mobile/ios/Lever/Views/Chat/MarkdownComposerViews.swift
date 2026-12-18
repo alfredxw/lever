@@ -371,11 +371,13 @@ enum MarkdownEditingLogic {
         )
     }
 
+    private static let numberedListRegex = try! NSRegularExpression(pattern: #"^\d+\.\s+"#)
+
     private static func toggleNumberedList(in text: NSString, range: NSRange) -> MarkdownTextMutation {
         let blockRange = affectedBlockRange(in: text, range: range)
         let block = text.substring(with: blockRange)
         let lines = block.components(separatedBy: "\n")
-        let numberedRegex = try! NSRegularExpression(pattern: #"^\d+\.\s+"#)
+        let numberedRegex = Self.numberedListRegex
         let allNumbered = lines.allSatisfy { line in
             let ns = line as NSString
             return numberedRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) != nil
@@ -786,15 +788,17 @@ final class LeverMarkdownUITextView: UITextView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let inset = textContainerInset
-        let maxW = max(0, bounds.width - inset.left - inset.right)
-        let fitting = placeholderLabel.sizeThatFits(CGSize(width: maxW, height: .greatestFiniteMagnitude))
-        placeholderLabel.frame = CGRect(
-            x: inset.left,
-            y: inset.top,
-            width: maxW,
-            height: ceil(fitting.height)
-        )
+        if !placeholderLabel.isHidden {
+            let inset = textContainerInset
+            let maxW = max(0, bounds.width - inset.left - inset.right)
+            let fitting = placeholderLabel.sizeThatFits(CGSize(width: maxW, height: .greatestFiniteMagnitude))
+            placeholderLabel.frame = CGRect(
+                x: inset.left,
+                y: inset.top,
+                width: maxW,
+                height: ceil(fitting.height)
+            )
+        }
         if !isExpandedMode {
             let overflows = contentSize.height > bounds.height + 2
             if showsVerticalScrollIndicator != overflows {

@@ -64,41 +64,47 @@ struct NoteTaskStats: Codable, Sendable, Hashable {
     var hasActiveWork: Bool { running > 0 || attention > 0 || review > 0 }
 }
 
+private enum MarkdownPlainTextRegex {
+    static let taskComment = try! NSRegularExpression(pattern: #"\s*<!--\s*lever:task=[0-9a-fA-F-]+\s*-->"#)
+    static let linkedImage = try! NSRegularExpression(pattern: #"\[!\[([^\]]*)\]\([^)]*\)\]\([^)]*\)"#)
+    static let image = try! NSRegularExpression(pattern: #"!\[([^\]|]*)(?:\|[^\]]*)?\]\([^)]*\)"#)
+    static let link = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]*\)"#)
+    static let linePrefix = try! NSRegularExpression(
+        pattern: #"^[ \t]*(?:#{1,6}[ \t]+|>[ \t]*(?:\[![A-Z]+\])?[ \t]*|[-*+][ \t]+\[[ xX]\][ \t]+|[-*+][ \t]+|\d+[.)][ \t]+)"#,
+        options: [.anchorsMatchLines]
+    )
+    static let inlineFormatting = try! NSRegularExpression(pattern: #"`{1,3}|(\*\*|__|~~)"#)
+
+    @inline(__always)
+    static func replace(_ regex: NSRegularExpression, in text: NSMutableString, with template: String) {
+        regex.replaceMatches(in: text, options: [], range: NSRange(location: 0, length: text.length), withTemplate: template)
+    }
+}
+
 /// Extracts readable plain text from Markdown for note previews and FTS5 indexing.
 func markdownPlainText(_ markdown: String) -> String {
     guard !markdown.isEmpty else { return "" }
-    var text = markdown
-    text = text.replacingOccurrences(
-        of: #"\s*<!--\s*lever:task=[0-9a-fA-F-]+\s*-->"#,
-        with: "",
-        options: .regularExpression
-    )
-    text = text.replacingOccurrences(
-        of: #"\[!\[([^\]]*)\]\([^)]*\)\]\([^)]*\)"#,
-        with: "$1",
-        options: .regularExpression
-    )
-    text = text.replacingOccurrences(
-        of: #"!\[([^\]|]*)(?:\|[^\]]*)?\]\([^)]*\)"#,
-        with: "$1",
-        options: .regularExpression
-    )
-    text = text.replacingOccurrences(
-        of: #"\[([^\]]+)\]\([^)]*\)"#,
-        with: "$1",
-        options: .regularExpression
-    )
-    let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map { raw -> String in
-        var line = String(raw)
-        line = line.replacingOccurrences(
-            of: #"^\s*(?:#{1,6}\s+|>\s*(?:\[![A-Z]+\])?\s*|[-*+]\s+\[[ xX]\]\s+|[-*+]\s+|\d+[.)]\s+)"#,
-            with: "",
-            options: .regularExpression
-        )
-        line = line.replacingOccurrences(of: #"`{1,3}|(\*\*|__|~~)"#, with: "", options: .regularExpression)
-        return line.trimmingCharacters(in: .whitespaces)
+    let mutable = NSMutableString(string: markdown)
+    if markdown.contains("<!--") {
+        MarkdownPlainTextRegex.replace(MarkdownPlainTextRegex.taskComment, in: mutable, with: "")
     }
-    return lines.filter { !$0.isEmpty }.joined(separator: "\n")
+    if markdown.contains("[") {
+        if markdown.contains("![") {
+            MarkdownPlainTextRegex.replace(MarkdownPlainTextRegex.linkedImage, in: mutable, with: "$1")
+            MarkdownPlainTextRegex.replace(MarkdownPlainTextRegex.image, in: mutable, with: "$1")
+        }
+        MarkdownPlainTextRegex.replace(MarkdownPlainTextRegex.link, in: mutable, with: "$1")
+    }
+    MarkdownPlainTextRegex.replace(MarkdownPlainTextRegex.linePrefix, in: mutable, with: "")
+    MarkdownPlainTextRegex.replace(MarkdownPlainTextRegex.inlineFormatting, in: mutable, with: "")
+    var out: [String] = []
+    (mutable as String).enumerateLines { line, _ in
+        let trimmed = line.trimmedFast
+        if !trimmed.isEmpty {
+            out.append(trimmed)
+        }
+    }
+    return out.joined(separator: "\n")
 }
 
 struct TaskNoteSummary: Codable, Sendable, Hashable, Identifiable {
@@ -159,6 +165,8 @@ struct TaskExecution: Codable, Sendable, Hashable {
     var activityAt: String? = nil
     var replyCount: Int? = nil
     var notificationState: String? = nil
+    var resultSequence: Int64? = nil
+    var reportState: String? = nil
     var sessionRead: Bool? = nil
     var sessionCleared: Bool? = nil
     var done: Bool
@@ -527,7 +535,16 @@ struct AutomationChangeSummary: Codable, Sendable, Hashable {
     let files, additions, deletions: Int
 }
 
+struct AutomationFollowUp: Codable, Sendable, Hashable {
+    let revision: String
+    let title: String
+    let state: String
+    let reason: String?
+    let checkAt: Int64?
+}
+
 struct AutomationRun: Codable, Sendable, Hashable, Identifiable {
+    var followUps: [AutomationFollowUp]? = nil
     var canPause: Bool? = nil
     let id: String
     let automationId: String

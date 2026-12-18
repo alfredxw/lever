@@ -72,6 +72,7 @@ final class LeverAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
     private var bufferedMarkReadPayload: String?
     private var bufferedApproval: (payload: String, allow: Bool)?
     private var bufferedDeadline: (deviceId: String, taskId: String)?
+    private var bufferedDeviceEndorseId: String?
 
     @MainActor
     func attach(store: LeverStore) {
@@ -91,6 +92,10 @@ final class LeverAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         if let deadline = bufferedDeadline {
             bufferedDeadline = nil
             store.handleDeadlineNotificationOpened(deviceId: deadline.deviceId, taskId: deadline.taskId)
+        }
+        if let deviceId = bufferedDeviceEndorseId {
+            bufferedDeviceEndorseId = nil
+            store.handleDeviceEndorsementNotificationOpened(deviceId: deviceId)
         }
     }
 
@@ -158,7 +163,9 @@ final class LeverAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         let resCat = UNNotificationCategory(identifier: "LEVER_RESULT", actions: [openView, markRead], intentIdentifiers: [])
         let noticeCat = UNNotificationCategory(identifier: "LEVER_NOTICE", actions: [openView], intentIdentifiers: [])
         let deadlineCat = UNNotificationCategory(identifier: "LEVER_DEADLINE", actions: [openWorks, snooze15, snooze60], intentIdentifiers: [])
-        center.setNotificationCategories([approvalCat, reqCat, failCat, resCat, noticeCat, deadlineCat])
+        // Device endorsement notifications never offer lock-screen approve actions to prevent accidental trust grants.
+        let deviceEndorseCat = UNNotificationCategory(identifier: "LEVER_DEVICE_ENDORSE", actions: [], intentIdentifiers: [])
+        center.setNotificationCategories([approvalCat, reqCat, failCat, resCat, noticeCat, deadlineCat, deviceEndorseCat])
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
@@ -220,6 +227,13 @@ final class LeverAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         let userInfo = notification.request.content.userInfo
+        if let endorseDeviceId = userInfo["leverDeviceEndorseId"] as? String, !endorseDeviceId.isEmpty {
+            let alreadyViewingSheet = await MainActor.run { [weak self] in
+                Task { await self?.store?.refreshCloudSummary(cachedFirst: false) }
+                return self?.store?.showDeviceEndorsementSheet ?? false
+            }
+            return alreadyViewingSheet ? [] : [.banner, .sound, .list]
+        }
         if let payload = userInfo["lever"] as? String,
            let notice = LeverPushCrypto.decryptNotice(payload: payload),
            notice.kind != "test" {
@@ -279,6 +293,18 @@ final class LeverAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
             let trigger = UNTimeIntervalNotificationTrigger(timeInterval: TimeInterval(minutes * 60), repeats: false)
             let req = UNNotificationRequest(identifier: "lever.deadline.snooze.\(UUID().uuidString)", content: next, trigger: trigger)
             try? await center.add(req)
+            return
+        }
+
+        if let endorseDeviceId = userInfo["leverDeviceEndorseId"] as? String, !endorseDeviceId.isEmpty {
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let store = self.store {
+                    store.handleDeviceEndorsementNotificationOpened(deviceId: endorseDeviceId)
+                } else {
+                    self.bufferedDeviceEndorseId = endorseDeviceId
+                }
+            }
             return
         }
 
@@ -985,46 +1011,26 @@ private struct RootContainerView: View {
         }
         .environment(\.locale, AppLocalization.shared.locale)
 
-        let isViewingMasterChat: Bool = {
-            if let active = liveChatRoute {
-                return MasterAgentIdentity.isMasterAgent(store: store, deviceId: active.deviceId, agentId: active.agentId)
-            }
-            if case .chat(let route) = navPath.last {
-                return MasterAgentIdentity.isMasterAgent(store: store, deviceId: route.deviceId, agentId: route.agentId)
-            }
-            return false
-        }()
-
-        let anySearchExpanded = searchPresentation.isExpanded || worksSearchPresentation.isExpanded || automationsSearchPresentation.isExpanded
-        let rootPendingSnapshot: MasterAttentionSnapshot = store.isPaired
-            ? MasterAttentionProjector.project(
-                store: store,
-                works: works,
-                includedDeviceIds: nil,
-                dismissedIds: store.masterOptimisticDismissedIds,
-                snoozedAutomationUntil: store.masterSnoozedAutomations
-            )
-            : .empty
-        let hasLegacyFloatingAccessory: Bool = {
-            if #available(iOS 26.1, *) { return false }
-            return store.isPaired && navPath.isEmpty && !anySearchExpanded && rootPendingSnapshot.totalCount > 0
-        }()
-
         let withOverlays = rootContent
         .overlay(alignment: .bottom) {
             VStack(spacing: 8) {
-                if store.isPaired && !navPath.isEmpty && !isViewingMasterChat && !anySearchExpanded {
-                    ScriptDecisionsBannerView(store: store)
-                        .padding(.bottom, max(toastMetrics.chatBottomBarHeight, toastMetrics.topicBottomBarHeight, 76) + 10)
-                }
+                RootScriptDecisionsOverlay(
+                    store: store,
+                    navPath: navPath,
+                    liveChatRoute: liveChatRoute,
+                    searchPresentation: searchPresentation,
+                    worksSearchPresentation: worksSearchPresentation,
+                    automationsSearchPresentation: automationsSearchPresentation,
+                    metrics: toastMetrics
+                )
                 RootToastOverlay(
                     store: store,
+                    works: works,
                     searchPresentation: searchPresentation,
                     worksSearchPresentation: worksSearchPresentation,
                     automationsSearchPresentation: automationsSearchPresentation,
                     navPath: navPath,
-                    metrics: toastMetrics,
-                    extraBottomClearance: hasLegacyFloatingAccessory ? 56 : 0
+                    metrics: toastMetrics
                 )
             }
             .task(id: store.isPaired) {
@@ -1108,6 +1114,11 @@ private struct RootContainerView: View {
         }
         .sheet(isPresented: Binding(get: { store.isPaired && store.pendingPairLink != nil }, set: { if !$0 { store.pendingPairLink = nil } })) {
             PairingView(store: store, manualOnly: true)
+        }
+        .sheet(isPresented: $store.showDeviceEndorsementSheet) {
+            DeviceEndorsementSheetView(store: store)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
         .sheet(item: Binding(
             get: { store.isPaired ? store.pendingShareBatch : nil },
@@ -1336,6 +1347,7 @@ private struct RootTabView: View {
                         }
                     }
             }
+            .badge(store.pendingCloudEndorsementDevices.count)
         }
         .tint(LeverTheme.inkPrimary)
         .task(id: store.isDemoMode) {
@@ -1369,35 +1381,39 @@ private struct RootTabView: View {
             baseTabView
                 .tabBarMinimizeBehavior(.never)
                 .overlay(alignment: .bottom) {
-                    if showAccessory {
-                        UnifiedPendingAccessoryBar(
-                            store: store,
-                            works: works,
-                            snapshot: pendingSnapshot,
-                            isNativeAccessory: false,
-                            onOpenSheet: onOpenPending
-                        )
-                        .padding(.bottom, 74)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    ZStack {
+                        if showAccessory {
+                            UnifiedPendingAccessoryBar(
+                                store: store,
+                                works: works,
+                                snapshot: pendingSnapshot,
+                                isNativeAccessory: false,
+                                onOpenSheet: onOpenPending
+                            )
+                            .padding(.bottom, 74)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
+                    .animation(.spring(response: 0.30, dampingFraction: 0.86), value: showAccessory)
                 }
-                .animation(.spring(response: 0.30, dampingFraction: 0.86), value: showAccessory)
         } else {
             baseTabView
                 .overlay(alignment: .bottom) {
-                    if showAccessory {
-                        UnifiedPendingAccessoryBar(
-                            store: store,
-                            works: works,
-                            snapshot: pendingSnapshot,
-                            isNativeAccessory: false,
-                            onOpenSheet: onOpenPending
-                        )
-                        .padding(.bottom, 58)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    ZStack {
+                        if showAccessory {
+                            UnifiedPendingAccessoryBar(
+                                store: store,
+                                works: works,
+                                snapshot: pendingSnapshot,
+                                isNativeAccessory: false,
+                                onOpenSheet: onOpenPending
+                            )
+                            .padding(.bottom, 58)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
+                    .animation(.spring(response: 0.30, dampingFraction: 0.86), value: showAccessory)
                 }
-                .animation(.spring(response: 0.30, dampingFraction: 0.86), value: showAccessory)
         }
     }
 }
@@ -1451,14 +1467,61 @@ private struct WindowInterfaceStyleSync: UIViewRepresentable {
     }
 }
 
+/// Isolates `ScriptDecisionsBannerView`, `toastMetrics` composer heights, `MasterAgentIdentity`,
+/// and Search expanded-state tracking from `RootContainerView` so composer resizing, search
+/// transitions, and attention updates never invalidate the root `NavigationStack`.
+private struct RootScriptDecisionsOverlay: View {
+    let store: LeverStore
+    let navPath: [NavDestination]
+    let liveChatRoute: ChatRoute?
+    let searchPresentation: SearchPresentationState
+    let worksSearchPresentation: SearchPresentationState
+    let automationsSearchPresentation: SearchPresentationState
+    let metrics: RootToastMetrics
+
+    private var isViewingMasterChat: Bool {
+        if let active = liveChatRoute {
+            return MasterAgentIdentity.isMasterAgent(store: store, deviceId: active.deviceId, agentId: active.agentId)
+        }
+        if case .chat(let route) = navPath.last {
+            return MasterAgentIdentity.isMasterAgent(store: store, deviceId: route.deviceId, agentId: route.agentId)
+        }
+        return false
+    }
+
+    var body: some View {
+        let anySearchExpanded = searchPresentation.isExpanded || worksSearchPresentation.isExpanded || automationsSearchPresentation.isExpanded
+        if store.isPaired && !navPath.isEmpty && !isViewingMasterChat && !anySearchExpanded {
+            ScriptDecisionsBannerView(store: store)
+                .padding(.bottom, max(metrics.chatBottomBarHeight, metrics.topicBottomBarHeight, 76) + 10)
+        }
+    }
+}
+
 private struct RootToastOverlay: View {
     let store: LeverStore
+    let works: WorksStore?
     let searchPresentation: SearchPresentationState
     let worksSearchPresentation: SearchPresentationState
     let automationsSearchPresentation: SearchPresentationState
     let navPath: [NavDestination]
     let metrics: RootToastMetrics
-    var extraBottomClearance: CGFloat = 0
+
+    private var legacyAccessoryClearance: CGFloat {
+        if #available(iOS 26.1, *) { return 0 }
+        guard store.isPaired, navPath.isEmpty else { return 0 }
+        if searchPresentation.isExpanded || worksSearchPresentation.isExpanded || automationsSearchPresentation.isExpanded {
+            return 0
+        }
+        let snap = MasterAttentionProjector.project(
+            store: store,
+            works: works,
+            includedDeviceIds: nil,
+            dismissedIds: store.masterOptimisticDismissedIds,
+            snoozedAutomationUntil: store.masterSnoozedAutomations
+        )
+        return snap.totalCount > 0 ? 56 : 0
+    }
 
     private var bottomPadding: CGFloat {
         if !store.isPaired || store.isBootstrapping {
@@ -1475,7 +1538,7 @@ private struct RootToastOverlay: View {
             let measuredTabBar = metrics.tabBottomSafeArea > 0
                 ? max(0, metrics.tabBottomSafeArea - metrics.rootBottomSafeArea)
                 : fallbackTabBar
-            return measuredTabBar + 12 + extraBottomClearance
+            return measuredTabBar + 12 + legacyAccessoryClearance
         }
         switch navPath.last {
         case .chat:

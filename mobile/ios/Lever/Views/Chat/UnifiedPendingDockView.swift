@@ -1077,7 +1077,7 @@ private final class PendingRunContextLoader {
     }
 
     private func findInMemoryRecord(store: LeverStore, deviceId: String, runId: String) -> ArchiveRecord? {
-        let prefix = "\(deviceId):"
+        let prefix = "\(deviceId)|"
         for (chatKey, records) in store.chatRecordsByKey where chatKey.hasPrefix(prefix) {
             if let match = records.first(where: { $0.kind == "run" && $0.id == runId }),
                (!(match.items ?? []).isEmpty || !(match.notifications ?? []).isEmpty) {
@@ -1108,6 +1108,7 @@ private struct ExpandableDecisionMarkdownView: View {
     let text: String
     var citations: [Citation]? = nil
     var collapsedHeight: CGFloat = 210
+    var openReport: (() -> Void)? = nil
     @State private var expanded = false
     @State private var contentHeight: CGFloat = 0
 
@@ -1148,7 +1149,9 @@ private struct ExpandableDecisionMarkdownView: View {
                 }
             }
 
-            if needsClamp {
+            if let openReport {
+                LiquidGlassCapsuleButton(title: L("查看完整报告", "View Full Report"), systemImage: "doc.text", size: .xs, action: openReport)
+            } else if needsClamp {
                 Button {
                     Haptics.light()
                     withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
@@ -1199,6 +1202,13 @@ private struct UnifiedSnoozeRequest: Identifiable {
     let onApplied: (() -> Void)?
 }
 
+private struct PendingReport: Identifiable {
+    let id: String
+    let title: String
+    let text: String
+    let citations: [Citation]?
+}
+
 struct UnifiedPendingSheetView: View {
     @Bindable var store: LeverStore
     var works: WorksStore?
@@ -1213,8 +1223,8 @@ struct UnifiedPendingSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var viewMode: UnifiedPendingViewMode = .swipe
-    @State private var activeFilter: UnifiedPendingTabFilter = .domain(.all)
+    @State private var viewMode: UnifiedPendingViewMode
+    @State private var activeFilter: UnifiedPendingTabFilter
     @State private var swipeIndex: Int = 0
     @State private var swipeAnimator = PendingSwipeCardAnimator()
     @State private var runContextLoader = PendingRunContextLoader()
@@ -1227,7 +1237,41 @@ struct UnifiedPendingSheetView: View {
     @State private var expandedPayloadIds: Set<String> = []
     @State private var snoozeRequest: UnifiedSnoozeRequest? = nil
     @State private var dispatchWorkTask: BoardTask? = nil
-    @State private var didInitFilter = false
+    @State private var readingReport: PendingReport?
+
+    init(
+        store: LeverStore,
+        works: WorksStore?,
+        initialFilter: MasterAttentionFilter = .all,
+        onOpenChat: @escaping (ChatRoute) -> Void,
+        onOpenTopic: @escaping (TopicRoute) -> Void,
+        onOpenAutomationPlan: @escaping (PlanRoute) -> Void,
+        onOpenAutomationRun: @escaping (RunRoute) -> Void,
+        onOpenWorkTask: @escaping (String, String) -> Void,
+        onAskMaster: @escaping (MessageQuote) -> Void
+    ) {
+        self.store = store
+        self.works = works
+        self.initialFilter = initialFilter
+        self.onOpenChat = onOpenChat
+        self.onOpenTopic = onOpenTopic
+        self.onOpenAutomationPlan = onOpenAutomationPlan
+        self.onOpenAutomationRun = onOpenAutomationRun
+        self.onOpenWorkTask = onOpenWorkTask
+        self.onAskMaster = onAskMaster
+        let snap = MasterAttentionProjector.project(
+            store: store,
+            works: works,
+            includedDeviceIds: nil,
+            dismissedIds: store.masterOptimisticDismissedIds,
+            snoozedAutomationUntil: store.masterSnoozedAutomations
+        )
+        let resolvedFilter: UnifiedPendingTabFilter = (initialFilter != .all && !snap.filtered(by: initialFilter).isEmpty)
+            ? .domain(initialFilter)
+            : .domain(.all)
+        _activeFilter = State(initialValue: resolvedFilter)
+        _viewMode = State(initialValue: snap.totalCount >= 8 ? .list : .swipe)
+    }
 
     private var showDeviceBadge: Bool {
         store.hostDevices.count > 1
@@ -1310,15 +1354,6 @@ struct UnifiedPendingSheetView: View {
             }
         }
         .onAppear {
-            if !didInitFilter {
-                didInitFilter = true
-                if initialFilter != .all && !snap.filtered(by: initialFilter).isEmpty {
-                    activeFilter = .domain(initialFilter)
-                }
-                if snap.totalCount >= 8 {
-                    viewMode = .list
-                }
-            }
             triggerSilentRefresh()
         }
         .onDisappear {
@@ -1379,6 +1414,23 @@ struct UnifiedPendingSheetView: View {
                     req.onApplied?()
                 } : nil
             )
+        }
+        .sheet(item: $readingReport) { report in
+            NavigationStack {
+                ScrollView {
+                    MarkdownContentView(text: report.text, foreground: LeverTheme.inkPrimary,
+                                        citations: report.citations, enableTextMenu: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .navigationTitle(report.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L("完成", "Done")) { readingReport = nil }
+                    }
+                }
+            }
         }
         .sheet(item: $dispatchWorkTask) { task in
             if let works {
@@ -2289,6 +2341,7 @@ struct UnifiedPendingSheetView: View {
                     metaChip(icon: "bubble.left.and.text.bubble.right", text: topicTitle)
                 }
                 RequestActionCard(
+                    uploadStore: store, uploadDevice: reqItem.deviceId,
                     request: reqItem.request,
                     disabled: disabled,
                     sourceLabel: reqItem.isQuestion ? L("待回答", "Question") : L("待审批", "Approval"),
@@ -2516,7 +2569,13 @@ struct UnifiedPendingSheetView: View {
                         ExpandableDecisionMarkdownView(
                             text: reply.text,
                             citations: reply.citations,
-                            collapsedHeight: 220
+                            collapsedHeight: 220,
+                            openReport: !disabled && !isFailed && !hasProposals && effectiveStatus == "completed"
+                                && (run.pendingNotificationRunId ?? "").isEmpty && run.execution?.resultSequence != nil
+                                ? {
+                                    readingReport = PendingReport(id: item.id, title: item.title, text: reply.text, citations: reply.citations)
+                                    readReport(deviceId, run, item: item)
+                                } : nil
                         )
                     }
 
@@ -3126,13 +3185,24 @@ struct UnifiedPendingSheetView: View {
         return nil
     }
 
+    private static let jsonPreviewCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 48
+        return c
+    }()
+
     private func formatJSONPreview(_ raw: String) -> String {
+        let key = raw as NSString
+        if let hit = Self.jsonPreviewCache.object(forKey: key) {
+            return hit as String
+        }
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data),
               let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
               let str = String(data: pretty, encoding: .utf8) else {
             return raw
         }
+        Self.jsonPreviewCache.setObject(str as NSString, forKey: key)
         return str
     }
 
@@ -3382,6 +3452,31 @@ struct UnifiedPendingSheetView: View {
                 }
                 errorById[item.id] = error.localizedDescription
             }
+        }
+    }
+
+    private func readReport(_ deviceId: String, _ run: AutomationRun, item: MasterAttentionItem) {
+        guard let works, run.execution?.reportState == "unread",
+              let runId = targetDecisionRunId(for: item), let sequence = run.execution?.resultSequence else { return }
+        Task { @MainActor in
+            let path = "/tasks/automation-runs/\(run.id)/read"
+            var receipt: [String: JSONValue] = ["runId": .string(runId), "sequence": .int(sequence)]
+            do {
+                try await works.perform(deviceId, "POST", path, body: receipt)
+                await works.refreshAutomations(deviceId)
+                if works.automations[deviceId]?.runs.first(where: { $0.id == run.id })?.execution?.reportState == "read" {
+                    store.recordMasterResolved(id: item.id, domain: .automation, agentName: item.agentName,
+                                               title: item.title, summary: L("已读", "Read"))
+                    receipt["keep"] = .bool(true)
+                    let keep = receipt
+                    store.showBanner(L("已读", "Read"), actionLabel: L("稍后再看", "Read later"), duration: 7) {
+                        Task { @MainActor in
+                            do { try await works.perform(deviceId, "POST", path, body: keep) }
+                            catch { store.showBanner(error.localizedDescription) }
+                        }
+                    }
+                }
+            } catch { store.showBanner(error.localizedDescription) }
         }
     }
 

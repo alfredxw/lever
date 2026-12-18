@@ -143,7 +143,12 @@ final class LeverStore {
         origin: nil, hubId: nil, spaceId: nil, deviceId: nil, userId: nil, pushEnabled: nil
     )
     var account: AccountInfo?
-    var devices: [DeviceInfo] = []
+    var devices: [DeviceInfo] = [] {
+        didSet { attentionStateVersion &+= 1 }
+    }
+    /// Isolated live RTT telemetry updated on background polls without mutating `devices`,
+    /// preventing 1ms ping fluctuations from invalidating Root, Feed, Chat, and RunTurn views.
+    var deviceRttMsById: [String: Int64?] = [:]
     var tasks: [SharedTask] = []
     var pushSettings: PushSettings = PushSettings(available: false, enabled: false, silenceWhenDesktopActive: true)
 
@@ -161,7 +166,9 @@ final class LeverStore {
     var comparisonErrorByKey: [String: String] = [:]
     var loadingComparisonKeys: Set<String> = []
     var overviewRunsByDevice: [String: [ArchiveRecord]] = [:]
-    var overviewRequestsByDevice: [String: [ArchiveRecord]] = [:]
+    var overviewRequestsByDevice: [String: [ArchiveRecord]] = [:] {
+        didSet { attentionStateVersion &+= 1 }
+    }
     var delegationSettingsByDevice: [String: DelegationSettingsSpec] = [:]
     var permissionSettingsByDevice: [String: PermissionSettingsSpec] = [:]
     var usageOverviewByDevice: [String: DeviceUsageOverview] = [:]
@@ -201,6 +208,8 @@ final class LeverStore {
     var cachedTotalPending: Int = 0
     var cachedTotalRunning: Int = 0
     var dataVersion: Int = 0
+    /// Fine-grained tracked version for `MasterAttentionProjector` memoization.
+    var attentionStateVersion: Int = 0
     @ObservationIgnored var deviceDataSignalsById: [String: ObservationSignal] = [:]
     @ObservationIgnored var chatSignalsByKey: [String: ObservationSignal] = [:]
     @ObservationIgnored var sessionSignalsByKey: [String: ObservationSignal] = [:]
@@ -220,7 +229,9 @@ final class LeverStore {
     var pendingSendVersion: Int = 0
 
     // Pending CLI / script decisions across connected admin hosts
-    var scriptDecisionsByDevice: [String: [ScriptDecision]] = [:]
+    var scriptDecisionsByDevice: [String: [ScriptDecision]] = [:] {
+        didSet { attentionStateVersion &+= 1 }
+    }
     var busyScriptDecisionIds: Set<String> = []
 
     // Unified Master Floating Decision Stack session state (Scheme M1)
@@ -383,13 +394,36 @@ final class LeverStore {
         pendingAttentionRequests(includedDeviceIds: deviceIdFilter.map { Set([$0]) })
     }
 
+    func deviceRttMs(for device: DeviceInfo) -> Int64? {
+        if let liveEntry = deviceRttMsById[device.id] {
+            return liveEntry
+        }
+        return device.rttMs
+    }
+
     func pendingAttentionRequests(includedDeviceIds: Set<String>?) -> [PendingAttentionRequestItem] {
         let _ = dataVersion
+        let _ = attentionStateVersion
         var out: [PendingAttentionRequestItem] = []
         var seen = Set<String>()
 
         for dev in hostDevices where dev.online {
             if let included = includedDeviceIds, !included.contains(dev.id) { continue }
+            guard let pendingList = overviewRequestsByDevice[dev.id], !pendingList.isEmpty else { continue }
+
+            let pendingIds = Set(pendingList.map(\.id))
+
+            // The progress overview includes every visible pending request. Chat history
+            // can confirm resolution, but an old page must never restore a removed request.
+            var resolvedIds = Set<String>()
+            let prefix = "\(dev.id)|"
+            for (key, records) in chatRecordsByKey where key.hasPrefix(prefix) {
+                for record in records where record.kind == "request" && record.status != "pending" && pendingIds.contains(record.id) {
+                    resolvedIds.insert(record.id)
+                }
+                if resolvedIds.count == pendingIds.count { break }
+            }
+            if resolvedIds.count == pendingIds.count { continue }
 
             let indexRecords = mergedIndex(for: dev.id)
             var agentsById: [String: ArchiveRecord] = [:]
@@ -404,21 +438,11 @@ final class LeverStore {
                 }
             }
 
-            // The progress overview includes every visible pending request. Chat history
-            // can confirm resolution, but an old page must never restore a removed request.
-            var resolvedIds = Set<String>()
-            let prefix = "\(dev.id)|"
-            for (key, records) in chatRecordsByKey where key.hasPrefix(prefix) {
-                for record in records where record.kind == "request" && record.status != "pending" {
-                    resolvedIds.insert(record.id)
-                }
-            }
-
             let readOnly = dev.node?.readOnlyFs == true
             let canControl = !dev.draining && !readOnly
             let canClarify = canControl && hasNativeOwner(dev.id)
 
-            for req in overviewRequestsByDevice[dev.id] ?? [] where !resolvedIds.contains(req.id) {
+            for req in pendingList where !resolvedIds.contains(req.id) {
                 let dedupeKey = "\(dev.id):\(req.id)"
                 guard seen.insert(dedupeKey).inserted else { continue }
 
@@ -699,7 +723,9 @@ final class LeverStore {
     var rememberedSelectionsBySession: [String: RememberedSessionSelection] = [:]
     var lastExitedChatByAgent: [String: String] = [:] // "\(deviceId):\(agentId)" -> chatId or newChatDraftSentinel
 
-    @ObservationIgnored var liveRunsByDevice: [String: [ArchiveRecord]] = [:]
+    @ObservationIgnored var liveRunsByDevice: [String: [ArchiveRecord]] = [:] {
+        didSet { attentionStateVersion &+= 1 }
+    }
     @ObservationIgnored var trackedActiveRunsByKey: [String: TrackedRunMeta] = [:]
     @ObservationIgnored var recentTerminalRuns: [RecentTerminalRun] = []
     @ObservationIgnored var onWorksRefreshRequested: ((Bool) -> Void)?
@@ -710,6 +736,8 @@ final class LeverStore {
     var pushTargets: PushTargets = PushTargets()
     var directPeerEndpoints: [String: DirectPeerEndpoint] = [:]
     var cloudStatus: MobileCloudStatus? = nil
+    var showDeviceEndorsementSheet: Bool = false
+    var selectedEndorsementDeviceId: String? = nil
     var relayConfigStatus: MobileRelayConfigStatus? = nil
     var isNetworkSatisfied: Bool = true
     var liveActivityDiagnostics: LiveActivityDiagnostics = LiveActivityCoordinator.shared.diagnostics
@@ -831,8 +859,10 @@ final class LeverStore {
             }
         }
     }
+    @ObservationIgnored var currentActiveChatKey: String?
     var activeChatKey: String? {
         didSet {
+            currentActiveChatKey = activeChatKey
             if oldValue != activeChatKey {
                 syncActiveChatWatch()
             }
@@ -862,7 +892,9 @@ final class LeverStore {
             }
         }
     }
-    var localeSyncVersion: Int = 0
+    var localeSyncVersion: Int = 0 {
+        didSet { attentionStateVersion &+= 1 }
+    }
     var agentSortPreference: AgentSortPreference = .recent {
         didSet {
             guard oldValue != agentSortPreference else { return }
@@ -898,7 +930,7 @@ final class LeverStore {
     @ObservationIgnored let pageSize = 15
     @ObservationIgnored let bridge = LeverBridge.shared
     @ObservationIgnored let db = AppDatabase.shared
-    var media = LeverImagePipeline()
+    @ObservationIgnored var media = LeverImagePipeline()
     @ObservationIgnored var eventTask: Task<Void, Never>?
     @ObservationIgnored var pollTask: Task<Void, Never>?
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
@@ -941,6 +973,7 @@ final class LeverStore {
     @ObservationIgnored var chatTopicPrefetchTask: Task<Void, Never>?
     @ObservationIgnored var chatTopicPrefetchTargetChatKey: String?
     @ObservationIgnored var feedPreloadTask: Task<Void, Never>?
+    @ObservationIgnored var feedPreloadDelayTask: Task<Void, Never>?
     @ObservationIgnored var feedDiskHydrationTask: Task<Void, Never>?
     @ObservationIgnored var drawerPrewarmTask: Task<Void, Never>?
     @ObservationIgnored var inFlightChatRefreshTasks: [String: (id: UUID, task: Task<Bool, Never>, isBackground: Bool)] = [:]
@@ -961,6 +994,7 @@ final class LeverStore {
 
     // Internal memoization caches invalidated only on actual data mutation
     @ObservationIgnored var agentRecordCache: [String: ArchiveRecord] = [:]
+    @ObservationIgnored var sessionRecordCache: [String: ArchiveRecord] = [:]
     @ObservationIgnored var timelineSnapshotCache: [String: TimelineSnapshot] = [:]
     @ObservationIgnored var agentTopicsSnapshotCache: [String: AgentTopicsSnapshot] = [:]
     @ObservationIgnored var drawerDataCache: [String: AgentDrawerData] = [:]
@@ -1175,7 +1209,9 @@ final class LeverStore {
             indexByDevice = [:]
             syncCursorByDevice = [:]
             chatRecordsByKey = [:]
-            loadedTailKeys.removeAll()
+            feedPreloadDelayTask?.cancel()
+        feedPreloadDelayTask = nil
+        loadedTailKeys.removeAll()
             hydratedMainChatKeys.removeAll()
             hydratedTopicKeys.removeAll()
             prefetchedChatSignatureByKey.removeAll()
@@ -2005,17 +2041,21 @@ final class LeverStore {
         bridge.start()
         if cachedFirst && cloudStatus == nil {
             if let cached: MobileCloudStatus = try? await bridge.request("GET", path: "/native/cloud/status?cached=1&scope=summary") {
-                cloudStatus = cached
+                if cloudStatus != cached {
+                    cloudStatus = cached
+                }
             }
         }
         let scope = includeSecurity ? "security" : "summary"
         async let liveCloud: MobileCloudStatus? = try? await bridge.request("GET", path: "/native/cloud/status?scope=\(scope)")
         async let liveRelay: MobileRelayConfigStatus? = try? await bridge.request("GET", path: "/native/relay/config")
         if let st = await liveCloud {
-            cloudStatus = st
+            if cloudStatus != st {
+                cloudStatus = st
+            }
             db.saveKV(st, forKey: "cloud_status_snapshot")
         }
-        if let rs = await liveRelay {
+        if let rs = await liveRelay, relayConfigStatus != rs {
             relayConfigStatus = rs
         }
     }
@@ -2025,6 +2065,66 @@ final class LeverStore {
         if let status {
             db.saveKV(status, forKey: "cloud_status_snapshot")
         }
+    }
+
+    /// Active unendorsed cloud devices awaiting approval from this trusted device.
+    var pendingCloudEndorsementDevices: [MobileCloudDevice] {
+        guard let cloud = cloudStatus,
+              cloud.signedIn,
+              cloud.endorsed,
+              let devices = cloud.devices else {
+            return []
+        }
+        return devices
+            .filter { dev in
+                (dev.revokedAt ?? "").isEmpty &&
+                dev.current != true &&
+                dev.verifiedEndorsed != true
+            }
+            .sorted { a, b in
+                (a.createdAt ?? "") > (b.createdAt ?? "")
+            }
+    }
+
+    func openDeviceEndorsementSheet(deviceId: String? = nil) {
+        if let deviceId, !deviceId.isEmpty {
+            selectedEndorsementDeviceId = deviceId
+        } else {
+            selectedEndorsementDeviceId = pendingCloudEndorsementDevices.first?.id
+        }
+        showDeviceEndorsementSheet = true
+        Task { await refreshCloudSummary(cachedFirst: false) }
+    }
+
+    func handleDeviceEndorsementNotificationOpened(deviceId: String) {
+        Task {
+            await refreshCloudSummary(cachedFirst: false)
+            if !pendingCloudEndorsementDevices.isEmpty {
+                openDeviceEndorsementSheet(deviceId: deviceId)
+            } else {
+                showBanner(L("该设备确认请求已处理或失效", "This device request was already handled or expired"))
+            }
+        }
+    }
+
+    func endorseCloudDevice(_ device: MobileCloudDevice, persistent: Bool) async throws {
+        struct Body: Encodable {
+            let targetDeviceId: String
+            let persistent: Bool
+        }
+        try await bridge.requestVoid(
+            "POST",
+            path: "/native/cloud/endorse",
+            body: Body(targetDeviceId: device.id, persistent: persistent)
+        )
+        await refreshCloudSummary(cachedFirst: false)
+        await reloadAfterCloudOrRelayChange()
+    }
+
+    func revokeCloudDevice(_ device: MobileCloudDevice) async throws {
+        try await bridge.requestVoid("DELETE", path: "/native/cloud/devices/\(device.id)")
+        await refreshCloudSummary(cachedFirst: false)
+        await reloadAfterCloudOrRelayChange()
     }
 
     @discardableResult
@@ -2050,11 +2150,16 @@ final class LeverStore {
 
     func refreshDirectPeerEndpoints() async {
         guard isPaired else {
-            directPeerEndpoints = [:]
+            if !directPeerEndpoints.isEmpty {
+                directPeerEndpoints = [:]
+            }
             return
         }
         if let list: [DirectPeerEndpoint] = try? await bridge.request("GET", path: "/native/direct-peers") {
-            directPeerEndpoints = Dictionary(uniqueKeysWithValues: list.map { ($0.nodeId, $0) })
+            let next = Dictionary(uniqueKeysWithValues: list.map { ($0.nodeId, $0) })
+            if directPeerEndpoints != next {
+                directPeerEndpoints = next
+            }
         }
     }
 
@@ -2205,6 +2310,7 @@ final class LeverStore {
         )
         account = nil
         devices = []
+        deviceRttMsById = [:]
         tasks = []
         indexByDevice = [:]
         syncCursorByDevice = [:]
@@ -2320,6 +2426,8 @@ final class LeverStore {
         stableViewIDOrder.removeAll()
         savedScrollStateByKey.removeAll()
         pendingSendVersion &+= 1
+        feedPreloadDelayTask?.cancel()
+        feedPreloadDelayTask = nil
         loadedTailKeys.removeAll()
         hydratedMainChatKeys.removeAll()
         hydratedTopicKeys.removeAll()
@@ -2356,8 +2464,13 @@ final class LeverStore {
 
     func refreshNotificationDiagnostics() async {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
-        systemNotificationStatus = settings.authorizationStatus
-        systemLiveActivitiesEnabled = ActivityAuthorizationInfo().areActivitiesEnabled
+        if systemNotificationStatus != settings.authorizationStatus {
+            systemNotificationStatus = settings.authorizationStatus
+        }
+        let laEnabled = ActivityAuthorizationInfo().areActivitiesEnabled
+        if systemLiveActivitiesEnabled != laEnabled {
+            systemLiveActivitiesEnabled = laEnabled
+        }
     }
 
     func syncPushStateOnForeground(reconcileLiveActivity: Bool = true) async {
@@ -2395,32 +2508,35 @@ final class LeverStore {
             }
         }
         if let settings: PushSettings = try? await bridge.request("GET", path: "/native/push") {
-            pushSettings = settings
+            if pushSettings != settings {
+                pushSettings = settings
+            }
             isApplyingRemotePushSettings = true
             defer { isApplyingRemotePushSettings = false }
             if settings.enabled {
-                if let remoteSilence = settings.silenceWhenDesktopActive {
+                if let remoteSilence = settings.silenceWhenDesktopActive, silenceWhenDesktopActive != remoteSilence {
                     silenceWhenDesktopActive = remoteSilence
                 }
-                if let remoteReq = settings.notifyRequests {
+                if let remoteReq = settings.notifyRequests, notifyRequests != remoteReq {
                     notifyRequests = remoteReq
                 }
-                if let remoteAlerts = settings.notifyAlerts {
+                if let remoteAlerts = settings.notifyAlerts, notifyAlerts != remoteAlerts {
                     notifyAlerts = remoteAlerts
                 }
-                if let remoteRes = settings.notifyResults {
+                if let remoteRes = settings.notifyResults, notifyResults != remoteRes {
                     notifyResults = remoteRes
                 }
-                if let remoteFail = settings.notifyFailures {
+                if let remoteFail = settings.notifyFailures, notifyFailures != remoteFail {
                     notifyFailures = remoteFail
                 }
             }
             if settings.available {
                 if let remoteModeRaw = settings.liveActivityMode,
-                   let remoteMode = LiveActivityMode(rawValue: remoteModeRaw) {
+                   let remoteMode = LiveActivityMode(rawValue: remoteModeRaw),
+                   liveActivityMode != remoteMode {
                     liveActivityMode = remoteMode
                 }
-                if let remoteLaSilence = settings.liveActivitySilence {
+                if let remoteLaSilence = settings.liveActivitySilence, liveActivitySilence != remoteLaSilence {
                     liveActivitySilence = remoteLaSilence
                 }
             }

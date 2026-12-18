@@ -204,6 +204,7 @@ struct WorksView: View {
                     works: works,
                     devices: scopedDevices,
                     topContentPadding: tabStripHeight,
+                    shouldWarmEditor: false,
                     onScrollYChange: { chromeState.updateScrollY($0, for: .notes) },
                     externalSwipeCoordinator: notesSwipeCoordinator,
                     open: onOpenNote,
@@ -335,18 +336,19 @@ struct WorksView: View {
         } message: {
             Text(bulkArchiveConfirm?.message ?? "")
         }
+        .background {
+            WorksNotesWebViewWarmer(chromeState: chromeState, store: works.store)
+        }
         .overlay(alignment: .bottom) {
             VStack(spacing: 8) {
-                if chromeState.selection == .board && isSelectingBoard {
+                WorksBoardBatchOverlayGate(
+                    chromeState: chromeState,
+                    isSelectingBoard: $isSelectingBoard,
+                    selectedBoardIds: $selectedBoardIds
+                ) {
                     boardBatchBar(boardTasks: boardTasksList)
                 }
                 noticeBanner
-            }
-        }
-        .onChange(of: chromeState.selection) { _, _ in
-            if isSelectingBoard {
-                isSelectingBoard = false
-                selectedBoardIds.removeAll()
             }
         }
         .task {
@@ -365,7 +367,7 @@ struct WorksView: View {
                 works.store.pendingWorksTaskRoute = nil
             }
         }
-        .onChange(of: works.tasks.count) { _, _ in
+        .onChange(of: works.store.pendingWorksTaskRoute != nil ? works.attentionStateVersion : 0) { _, _ in
             guard let pending = works.store.pendingWorksTaskRoute else { return }
             if let match = works.boardTasks(pending.deviceId).first(where: { $0.taskId == pending.taskId }) {
                 selected = match
@@ -619,7 +621,7 @@ struct WorksView: View {
                         }
                         .padding(.horizontal, 4)
 
-                        VStack(spacing: 0) {
+                        LazyVStack(spacing: 0) {
                             ForEach(Array(snoozedTasks.enumerated()), id: \.element.id) { idx, task in
                                 BoardTaskRowView(
                                     works: works,
@@ -713,7 +715,7 @@ struct WorksView: View {
                             }
 
                             if !isCollapsed {
-                                VStack(spacing: 0) {
+                                LazyVStack(spacing: 0) {
                                     ForEach(Array(sec.items.enumerated()), id: \.element.id) { idx, task in
                                         let canSelect = works.canEditWorks(task.deviceId)
                                         BoardTaskRowView(
@@ -2849,4 +2851,47 @@ struct EditingWorkItem: Identifiable {
     let deviceId: String
     let item: Issue?
     var id: String { item?.id ?? "new:\(deviceId)" }
+}
+
+/// Isolates `chromeState.selection` observation for board batch-selection controls so
+/// switching Board <-> Notes never invalidates `WorksView.body`.
+private struct WorksBoardBatchOverlayGate<Bar: View>: View {
+    var chromeState: WorkbenchTabChromeState<WorksSection>
+    @Binding var isSelectingBoard: Bool
+    @Binding var selectedBoardIds: Set<String>
+    @ViewBuilder let bar: () -> Bar
+
+    var body: some View {
+        ZStack {
+            if chromeState.selection == .board && isSelectingBoard {
+                bar()
+            }
+        }
+        .onChange(of: chromeState.selection) { _, _ in
+            if isSelectingBoard {
+                isSelectingBoard = false
+                selectedBoardIds.removeAll()
+            }
+        }
+    }
+}
+
+/// Defers warming the TipTap `WKWebView` until the user actually switches to the Notes tab
+/// (and after the horizontal slide transition completes), eliminating cold `WKWebView` hitches
+/// when first switching to the Works (Board) tab while preserving 2-tab scroll state.
+private struct WorksNotesWebViewWarmer: View {
+    var chromeState: WorkbenchTabChromeState<WorksSection>
+    let store: LeverStore
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .task(id: "\(chromeState.selection == .notes)|\(scheme == .dark)") {
+                guard chromeState.selection == .notes else { return }
+                try? await Task.sleep(for: .milliseconds(380))
+                guard !Task.isCancelled else { return }
+                NotesListView.warmEditorPoolIfNeeded(store: store, isDark: scheme == .dark)
+            }
+    }
 }

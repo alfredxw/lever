@@ -522,7 +522,7 @@ struct AgentAvatarView: View {
             Circle()
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
         )
-        .task(id: imageTaskKey) {
+        .task(id: "\(imageTaskKey)|\(imageToDisplay == nil)") {
             let key = imageTaskKey
             guard !key.isEmpty, let request = avatarImageRequest, let store else {
                 if loadedImage != nil {
@@ -531,10 +531,12 @@ struct AgentAvatarView: View {
                 }
                 return
             }
-            if let cached = store.media.pipeline.cache.cachedImage(for: request, caches: [.memory])?.image {
-                if loadedImageKey != key || loadedImage !== cached {
-                    loadedImage = cached
-                    loadedImageKey = key
+            if store.media.pipeline.cache.cachedImage(for: request, caches: [.memory]) != nil {
+                // Already displayed on Frame 0 via `resolvedAvatarImage` without mutating @State;
+                // only clear stale state from a previous avatar key if needed.
+                if loadedImage != nil && loadedImageKey != key {
+                    loadedImage = nil
+                    loadedImageKey = ""
                 }
                 return
             }
@@ -954,15 +956,40 @@ struct InteractivePopEnabler: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: PopEnablerController, context: Context) {
+        guard uiViewController.isPopAllowed != isEnabled || !uiViewController.hasAppliedCurrentNav else {
+            return
+        }
         uiViewController.isPopAllowed = isEnabled
         uiViewController.syncPopGesture()
     }
 
     final class PopEnablerController: UIViewController {
         var isPopAllowed: Bool = true
+        private var lastAppliedNavId: ObjectIdentifier?
+        private var lastAppliedAllowed: Bool?
+
+        var hasAppliedCurrentNav: Bool {
+            guard let nav = navigationController else { return false }
+            guard lastAppliedNavId == ObjectIdentifier(nav),
+                  lastAppliedAllowed == isPopAllowed,
+                  let pop = nav.interactivePopGestureRecognizer,
+                  pop.isEnabled == isPopAllowed,
+                  pop.delegate is SafePopGestureDelegate else {
+                return false
+            }
+            if #available(iOS 26.0, *), let contentPop = nav.interactiveContentPopGestureRecognizer {
+                guard contentPop.isEnabled == isPopAllowed,
+                      contentPop.delegate is SafePopGestureDelegate else {
+                    return false
+                }
+            }
+            return true
+        }
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
+            lastAppliedNavId = nil
+            lastAppliedAllowed = nil
             syncPopGesture(force: true)
         }
 
@@ -990,6 +1017,7 @@ struct InteractivePopEnabler: UIViewControllerRepresentable {
 
         private func applyPopState(allowed: Bool) {
             guard let nav = navigationController else { return }
+            let navId = ObjectIdentifier(nav)
             let delegate: SafePopGestureDelegate
             if let existing = objc_getAssociatedObject(nav, &safePopDelegateKey) as? SafePopGestureDelegate {
                 delegate = existing
@@ -999,12 +1027,22 @@ struct InteractivePopEnabler: UIViewControllerRepresentable {
             }
             delegate.isAllowed = allowed
             delegate.attachStopHandlerIfNeeded(to: nav)
-            nav.interactivePopGestureRecognizer?.delegate = delegate
-            nav.interactivePopGestureRecognizer?.isEnabled = allowed
-            if #available(iOS 26.0, *) {
-                nav.interactiveContentPopGestureRecognizer?.delegate = delegate
-                nav.interactiveContentPopGestureRecognizer?.isEnabled = allowed
+            if nav.interactivePopGestureRecognizer?.delegate !== delegate {
+                nav.interactivePopGestureRecognizer?.delegate = delegate
             }
+            if nav.interactivePopGestureRecognizer?.isEnabled != allowed {
+                nav.interactivePopGestureRecognizer?.isEnabled = allowed
+            }
+            if #available(iOS 26.0, *) {
+                if nav.interactiveContentPopGestureRecognizer?.delegate !== delegate {
+                    nav.interactiveContentPopGestureRecognizer?.delegate = delegate
+                }
+                if nav.interactiveContentPopGestureRecognizer?.isEnabled != allowed {
+                    nav.interactiveContentPopGestureRecognizer?.isEnabled = allowed
+                }
+            }
+            lastAppliedNavId = navId
+            lastAppliedAllowed = allowed
         }
     }
 }

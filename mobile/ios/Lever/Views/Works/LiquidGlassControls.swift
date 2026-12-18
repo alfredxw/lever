@@ -1047,7 +1047,7 @@ struct AgentAvatarStack: View {
         } else {
             HStack(spacing: -size * 0.28) {
                 ForEach(Array(shown.enumerated()), id: \.offset) { idx, aid in
-                    let rec = store.mergedIndex(for: deviceId).first { $0.kind == "agent" && $0.id == aid }
+                    let rec = store.agentRecord(deviceId: deviceId, agentId: aid)
                     AgentAvatarView(
                         name: rec?.title ?? "AG",
                         avatar: rec?.avatar,

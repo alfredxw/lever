@@ -637,11 +637,14 @@ extension LeverStore {
         guard let sPath = spacePath else { throw LeverCoreError.message(L("尚未连接工作区", "Workspace not connected")) }
         let cleanChatId = chatId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let cleanAgentId = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let encodedBase64 = await Task.detached(priority: .userInitiated) {
+            data.base64EncodedString()
+        }.value
         let req = AttachmentUploadRequest(
             chatId: cleanChatId.isEmpty ? nil : cleanChatId,
             agentId: cleanChatId.isEmpty ? cleanAgentId : nil,
             name: fileName,
-            data: data.base64EncodedString()
+            data: encodedBase64
         )
         if hasNativeOwner(deviceId) {
             if !cleanChatId.isEmpty {
@@ -679,14 +682,14 @@ extension LeverStore {
             if fileSize > AttachmentLimits.maxOfflineBytes {
                 throw LeverCoreError.message(L("目标设备当前离线，超过 20 MB 的视频或文件需等设备在线后发送", "Target device is offline. Videos or files over 20 MB require the device to be online."))
             }
-            let data = try await Task.detached(priority: .userInitiated) {
-                try Data(contentsOf: fileURL)
+            let encodedBase64 = try await Task.detached(priority: .userInitiated) {
+                try Data(contentsOf: fileURL).base64EncodedString()
             }.value
             let req = AttachmentUploadRequest(
                 chatId: cleanChatId.isEmpty ? nil : cleanChatId,
                 agentId: cleanChatId.isEmpty ? cleanAgentId : nil,
                 name: fileName,
-                data: data.base64EncodedString()
+                data: encodedBase64
             )
             let ref: AttachmentRef = try await bridge.request("POST", path: "\(sPath)/attachments/\(deviceId)", body: req)
             onProgress(1.0)
@@ -694,12 +697,11 @@ extension LeverStore {
         }
 
         let transferId = UUID().uuidString.lowercased()
-        let progressTask = Task { [bridge] in
+        let progressTask = Task.detached(priority: .utility) { [bridge] in
             let decoder = JSONDecoder()
-            for await ev in bridge.events() {
-                guard ev.kind == "transfer.progress",
-                      let raw = ev.payload.data(using: .utf8),
-                      let prog = try? decoder.decode(TransferProgressEvent.self, from: raw),
+            for await ev in bridge.events(kinds: ["transfer.progress"]) {
+                guard !ev.payloadData.isEmpty,
+                      let prog = try? decoder.decode(TransferProgressEvent.self, from: ev.payloadData),
                       prog.transferId == transferId,
                       prog.direction == "upload" else { continue }
                 let fraction = prog.total > 0 ? min(1.0, max(0.0, Double(prog.done) / Double(prog.total))) : 0

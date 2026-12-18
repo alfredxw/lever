@@ -549,19 +549,35 @@ final class WorksStore {
     @ObservationIgnored private var automationsRevision: Int = 0
     @ObservationIgnored private var notesRevision: Int = 0
     @ObservationIgnored private var runRequestsRevision: Int = 0
+    /// Tracked version bumped whenever works/automations/requests/reachability change,
+    /// used as an O(1) dependency + cache key by `MasterAttentionProjector`.
+    var attentionStateVersion: Int = 0
     @ObservationIgnored private var boardTasksCache: [String: (rev: Int, tasks: [BoardTask])] = [:]
+    @ObservationIgnored private var issueByIdCache: [String: (rev: Int, map: [String: Issue])] = [:]
+    @ObservationIgnored private var planByIdCache: [String: (rev: Int, map: [String: Automation])] = [:]
+    @ObservationIgnored private var sessionWatchesByDeviceCache: [String: (rev: Int, map: [String: [Automation]])] = [:]
     @ObservationIgnored private var sortedRunsCache: (rev: Int, hostCount: Int, runs: [(device: String, run: AutomationRun)])?
     @ObservationIgnored private var pendingRequestCache: (dataVersion: Int, reqRev: Int, map: [String: ArchiveRecord])?
-    @ObservationIgnored private var noteTextCache: [String: (rev: Int, plainText: String)] = [:]
+    @ObservationIgnored private var noteTextCache: [String: (sig: String, plainText: String)] = [:]
+    @ObservationIgnored private var lastReminderFingerprint: String? = nil
 
     var works: [String: WorksSnapshot] = [:] {
-        didSet { worksRevision &+= 1 }
+        didSet {
+            worksRevision &+= 1
+            attentionStateVersion &+= 1
+        }
     }
     var automations: [String: AutomationSnapshot] = [:] {
-        didSet { automationsRevision &+= 1 }
+        didSet {
+            automationsRevision &+= 1
+            attentionStateVersion &+= 1
+        }
     }
     var runRequestsByKey: [String: [ArchiveRecord]] = [:] {
-        didSet { runRequestsRevision &+= 1 }
+        didSet {
+            runRequestsRevision &+= 1
+            attentionStateVersion &+= 1
+        }
     }
     var planHistory: [String: [AutomationRun]] = [:]
     var notes: [String: TaskNote] = [:] {
@@ -573,9 +589,15 @@ final class WorksStore {
     }
     var lastSaveAck: NoteSaveAck?
     var changes: [WorkChange] = []
-    var unreachable: Set<String> = []
+    var unreachable: Set<String> = [] {
+        didSet {
+            if oldValue != unreachable {
+                attentionStateVersion &+= 1
+            }
+        }
+    }
     var notice: String?
-    var refreshing = false
+    @ObservationIgnored var refreshing = false
 
     init(store: LeverStore) { self.store = store }
 
@@ -640,12 +662,13 @@ final class WorksStore {
         store.mergedIndex(for: device).filter { $0.kind == "agent" && $0.archived != true }.map { ($0.id, $0.title ?? "Agent") }
     }
     func agentRecord(_ device: String, _ id: String?) -> ArchiveRecord? {
-        guard let id else { return nil }
-        return store.mergedIndex(for: device).first { $0.kind == "agent" && $0.id == id }
+        guard let id, !id.isEmpty else { return nil }
+        return store.agentRecord(deviceId: device, agentId: id)
     }
     func agentName(_ device: String, _ id: String?) -> String? {
-        guard let id else { return nil }
-        return agents(on: device).first { $0.id == id }?.name
+        guard let id, !id.isEmpty else { return nil }
+        guard let rec = store.agentRecord(deviceId: device, agentId: id), rec.archived != true else { return nil }
+        return rec.title ?? "Agent"
     }
 
     func recentDispatchAgentIds(on device: String) -> [String] {
@@ -967,7 +990,7 @@ final class WorksStore {
             if change.method == "POST", change.path == "/tasks/issues", let body = change.body {
                 if let id = body["id"]?.string, !id.isEmpty,
                    !out.issues.contains(where: { $0.id == id }) {
-                    let nowISO = ISO8601DateFormatter().string(from: Date())
+                    let nowISO = LeverDate.isoString()
                     out.issues.insert(
                         Issue(
                             id: id,
@@ -1319,12 +1342,19 @@ final class WorksStore {
                     if !isOnline(device.id) { break }
                     continue
                 }
+                guard !Task.isCancelled else { break }
                 // Re-verify after network await so a slow warm-fetch never regresses an active edit or newer local save.
                 if drafts[key] != nil || inFlightNoteKey == key || hasQueuedChange(for: device.id, noteId: summary.id) { continue }
                 if notes[key]?.version != beforeVersion { continue }
                 if isLocalSavedVersion(device.id, summary.id, version: fresh.version),
                    let beforeVersion, !beforeVersion.isEmpty, beforeVersion != fresh.version { continue }
-                let plain = fresh.plainText
+                let rawMarkdown = fresh.markdown
+                let plain = await Task.detached(priority: .utility) {
+                    markdownPlainText(rawMarkdown)
+                }.value
+                guard !Task.isCancelled, isOnline(device.id) else { break }
+                if drafts[key] != nil || inFlightNoteKey == key || hasQueuedChange(for: device.id, noteId: summary.id) { continue }
+                if notes[key]?.version != beforeVersion { continue }
                 let ts = summary.updatedAt ?? indexedNoteMeta[key]?.updatedAt ?? Int64(Date().timeIntervalSince1970 * 1000)
                 indexedNoteMeta[key] = (fresh.version, plain, ts)
                 db.saveNoteDoc(device: device.id, note: fresh, plainText: plain, updatedAt: ts)
@@ -1357,39 +1387,78 @@ final class WorksStore {
     /// Schedules deadline reminders on the phone so they also fire offline.
     func scheduleReminders() async {
         let center = UNUserNotificationCenter.current()
-        let pending = await center.pendingNotificationRequests().map(\.identifier).filter { $0.hasPrefix("lever.deadline.") }
-        center.removePendingNotificationRequests(withIdentifiers: pending)
-        guard store.deadlineRemindersEnabled else { return }
+        guard store.deadlineRemindersEnabled else {
+            if lastReminderFingerprint != "disabled" {
+                let pending = await center.pendingNotificationRequests().map(\.identifier).filter { $0.hasPrefix("lever.deadline.") }
+                if !pending.isEmpty {
+                    center.removePendingNotificationRequests(withIdentifiers: pending)
+                }
+                lastReminderFingerprint = "disabled"
+            }
+            return
+        }
         guard await center.notificationSettings().authorizationStatus == .authorized else { return }
         let now = Date()
-        var count = 0
+        struct PlannedReminder {
+            let id: String
+            let deviceId: String
+            let taskId: String
+            let title: String
+            let offset: Int
+            let fireComponents: DateComponents
+            let fingerprint: String
+        }
+        var planned: [PlannedReminder] = []
+        let cal = Calendar.current
         for task in tasks where task.status != .done && task.status != .closed {
-            guard count < 50, let snapshot = works[task.deviceId] else { continue }
+            guard planned.count < 50, let snapshot = works[task.deviceId] else { continue }
             if task.isTaskSnoozed(now: now) { continue }
             if task.record == "external" && task.status == .unconfirmed && !task.localDueOverride { continue }
             guard let dueDate = Self.dueTimestamp(task.dueAt, dueDate: task.dueDate, allDayTime: snapshot.reminderSettings.allDayReminderTime) else { continue }
             let rawOffsets = task.remindOffsets ?? snapshot.reminderSettings.defaultRemindOffsets
             let offsets = rawOffsets.isEmpty && task.remindOffsets == nil ? [0] : rawOffsets
             for offset in offsets {
+                guard planned.count < 50 else { break }
                 let fire = dueDate.addingTimeInterval(-Double(offset) * 60)
                 guard fire > now else { continue }
-                let content = UNMutableNotificationContent()
-                content.title = task.title
-                content.body = offset == 0
-                    ? L("已到截止时间", "Task is due now")
-                    : L("将在 \(offset) 分钟后截止", "Due in \(offset) min")
-                content.sound = .default
-                content.categoryIdentifier = "LEVER_DEADLINE"
-                content.threadIdentifier = "lever.deadline.\(task.deviceId)"
-                content.userInfo = [
-                    "leverDeadlineDevice": task.deviceId,
-                    "leverDeadlineTask": task.taskId,
-                    "leverDeadlineTitle": task.title,
-                ]
-                let trigger = UNCalendarNotificationTrigger(dateMatching: Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: fire), repeats: false)
-                try? await center.add(UNNotificationRequest(identifier: "lever.deadline.\(task.id).\(offset)", content: content, trigger: trigger))
-                count += 1
+                let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: fire)
+                let rid = "lever.deadline.\(task.id).\(offset)"
+                let fp = "\(rid)|\(task.title)|\(comps.year ?? 0)-\(comps.month ?? 0)-\(comps.day ?? 0)T\(comps.hour ?? 0):\(comps.minute ?? 0)"
+                planned.append(PlannedReminder(
+                    id: rid,
+                    deviceId: task.deviceId,
+                    taskId: task.taskId,
+                    title: task.title,
+                    offset: offset,
+                    fireComponents: comps,
+                    fingerprint: fp
+                ))
             }
+        }
+        let overallFingerprint = "\(AppLocalization.shared.languageTag)|\(planned.map(\.fingerprint).joined(separator: ";"))"
+        guard overallFingerprint != lastReminderFingerprint else { return }
+        lastReminderFingerprint = overallFingerprint
+
+        let pending = await center.pendingNotificationRequests().map(\.identifier).filter { $0.hasPrefix("lever.deadline.") }
+        if !pending.isEmpty {
+            center.removePendingNotificationRequests(withIdentifiers: pending)
+        }
+        for item in planned {
+            let content = UNMutableNotificationContent()
+            content.title = item.title
+            content.body = item.offset == 0
+                ? L("已到截止时间", "Task is due now")
+                : L("将在 \(item.offset) 分钟后截止", "Due in \(item.offset) min")
+            content.sound = .default
+            content.categoryIdentifier = "LEVER_DEADLINE"
+            content.threadIdentifier = "lever.deadline.\(item.deviceId)"
+            content.userInfo = [
+                "leverDeadlineDevice": item.deviceId,
+                "leverDeadlineTask": item.taskId,
+                "leverDeadlineTitle": item.title,
+            ]
+            let trigger = UNCalendarNotificationTrigger(dateMatching: item.fireComponents, repeats: false)
+            try? await center.add(UNNotificationRequest(identifier: item.id, content: content, trigger: trigger))
         }
     }
 
@@ -2372,15 +2441,25 @@ final class WorksStore {
 
     func cachedNotePlainText(_ device: String, _ id: String) -> String {
         let key = Self.key(device, id)
-        if let hit = noteTextCache[key], hit.rev == notesRevision {
-            return hit.plainText
+        if let draft = drafts[key] {
+            let sig = "d:\(draft.updatedAt):\(draft.editGeneration):\(draft.markdown.count)"
+            if let hit = noteTextCache[key], hit.sig == sig {
+                return hit.plainText
+            }
+            let text = markdownPlainText(draft.markdown)
+            noteTextCache[key] = (sig, text)
+            return text
         }
-        let text = drafts[key].map { markdownPlainText($0.markdown) }
-            ?? notes[key]?.plainText
-            ?? indexedNoteMeta[key]?.plainText
-            ?? ""
-        noteTextCache[key] = (notesRevision, text)
-        return text
+        if let note = notes[key] {
+            let sig = "n:\(note.version):\(note.markdown.count)"
+            if let hit = noteTextCache[key], hit.sig == sig {
+                return hit.plainText
+            }
+            let text = note.plainText
+            noteTextCache[key] = (sig, text)
+            return text
+        }
+        return indexedNoteMeta[key]?.plainText ?? ""
     }
 
     func noteUpdatedAt(_ device: String, _ summary: TaskNoteSummary) -> Int64 {
@@ -2548,7 +2627,9 @@ final class WorksStore {
     // MARK: Board actions
 
     func setDone(_ task: BoardTask, _ done: Bool) {
-        let body: JSONValue = .object(["done": .bool(done)])
+        var fields: [String: JSONValue] = ["done": .bool(done)]
+        if let seq = task.execution?.resultSequence { fields["resultSequence"] = .int(seq) }
+        let body = JSONValue.object(fields)
         if task.record == "automation" {
             queue(task.deviceId, "PATCH", "/tasks/automation-runs/\(task.taskId)", body: body)
             reprojectAutomations(for: task.deviceId)
@@ -2703,6 +2784,9 @@ final class WorksStore {
             default:
                 return
             }
+            if ["accept", "close"].contains(action), let seq = task.execution?.resultSequence {
+                body["resultSequence"] = .int(seq)
+            }
             let payload = JSONValue.object(body)
             queue(task.deviceId, "PATCH", "/tasks/issues/\(task.taskId)", body: payload)
             if var snapshot = works[task.deviceId] {
@@ -2742,6 +2826,13 @@ final class WorksStore {
                     "action": .string(mappedAction),
                     "ids": .array(slice.map { .string($0.taskId) }),
                 ]
+                if ["accept", "archive", "done"].contains(mappedAction) {
+                    var sequences: [String: JSONValue] = [:]
+                    for task in slice {
+                        if let seq = task.execution?.resultSequence { sequences[task.taskId] = .int(seq) }
+                    }
+                    if !sequences.isEmpty { payload["resultSequences"] = .object(sequences) }
+                }
                 if mappedAction == "snooze", let snoozedUntil {
                     payload["snoozedUntil"] = .int(snoozedUntil)
                 }
@@ -3034,12 +3125,26 @@ final class WorksStore {
         }
     }
 
+    func restoreReminder(_ device: String, _ run: AutomationRun, revision: String) async throws {
+        try await perform(device, "PATCH", "/tasks/automation-runs/\(run.id)", body: ["restoreRevision": revision])
+        _ = await refreshAutomations(device)
+        await loadPlanHistory(device, run.automationId)
+    }
+
     func markRunDone(_ device: String, _ run: AutomationRun) {
         setAutomationRunDone(device, run, done: true)
     }
 
+    private func donePayload(_ run: AutomationRun, done: Bool) -> JSONValue {
+        var body: [String: JSONValue] = ["done": .bool(done)]
+        if let sequence = run.execution?.resultSequence {
+            body["resultSequence"] = .int(sequence)
+        }
+        return .object(body)
+    }
+
     func setAutomationRunDone(_ device: String, _ run: AutomationRun, done: Bool) {
-        queue(device, "PATCH", "/tasks/automation-runs/\(run.id)", body: .object(["done": .bool(done)]))
+        queue(device, "PATCH", "/tasks/automation-runs/\(run.id)", body: donePayload(run, done: done))
         reprojectAutomations(for: device)
         reprojectWorks(for: device)
         applyAutomationRunDoneToPlanHistory(device: device, runId: run.id, automationId: run.automationId, done: done)
@@ -3093,11 +3198,16 @@ final class WorksStore {
                     "ids": .array(ids.map { .string($0) }),
                     "done": .bool(done),
                 ]
+                var sequences: [String: JSONValue] = [:]
+                for entry in deduped {
+                    if let seq = entry.run.execution?.resultSequence { sequences[entry.run.id] = .int(seq) }
+                }
+                if !sequences.isEmpty { payload["resultSequences"] = .object(sequences) }
                 if effectiveAccept { payload["acceptLinkedIssues"] = .bool(true) }
                 if effectiveDismiss { payload["dismissLinkedIssues"] = .bool(true) }
                 queue(device, "POST", "/tasks/automation-runs/batch", body: .object(payload))
             } else if let first = deduped.first {
-                queue(device, "PATCH", "/tasks/automation-runs/\(first.run.id)", body: .object(["done": .bool(done)]))
+                queue(device, "PATCH", "/tasks/automation-runs/\(first.run.id)", body: donePayload(first.run, done: done))
             }
             for entry in deduped {
                 applyAutomationRunDoneToPlanHistory(device: entry.device, runId: entry.run.id, automationId: entry.run.automationId, done: done)
@@ -3346,11 +3456,18 @@ final class WorksStore {
             map = hit.map
         } else {
             var resolvedIDs = Set<String>()
+            var chatPendingRequests: [(devId: String, runId: String, rec: ArchiveRecord)] = []
             for (chatKey, records) in store.chatRecordsByKey {
                 guard let pipeIdx = chatKey.firstIndex(of: "|") else { continue }
                 let devId = String(chatKey[..<pipeIdx])
-                for rec in records where rec.kind == "request" && rec.status != "pending" {
-                    resolvedIDs.insert("\(devId)|\(rec.id)")
+                for rec in records where rec.kind == "request" {
+                    if rec.status == "pending" {
+                        if let rid = rec.runId, !rid.isEmpty {
+                            chatPendingRequests.append((devId, rid, rec))
+                        }
+                    } else {
+                        resolvedIDs.insert("\(devId)|\(rec.id)")
+                    }
                 }
             }
             var built: [String: ArchiveRecord] = [:]
@@ -3368,14 +3485,8 @@ final class WorksStore {
                     }
                 }
             }
-            for (chatKey, records) in store.chatRecordsByKey {
-                guard let pipeIdx = chatKey.firstIndex(of: "|") else { continue }
-                let devId = String(chatKey[..<pipeIdx])
-                for rec in records where rec.kind == "request" && rec.status == "pending" {
-                    if let rid = rec.runId, !rid.isEmpty {
-                        built["\(devId)|\(rid)"] = rec
-                    }
-                }
+            for item in chatPendingRequests {
+                built["\(item.devId)|\(item.runId)"] = item.rec
             }
             pendingRequestCache = (version, reqRev, built)
             map = built
@@ -3390,16 +3501,21 @@ final class WorksStore {
         return execution?.status == "waiting_user"
     }
 
-    private func liveSessionProgress(deviceId: String, sessionId: String?, execution: TaskExecution?) -> (isActive: Bool, isCleared: Bool, isRead: Bool, isExplicitlyRead: Bool) {
+    private func liveSessionProgress(
+        deviceId: String,
+        sessionId: String?,
+        execution: TaskExecution?,
+        overlay precomputedOverlay: [String: (status: String, pending: Int)]? = nil
+    ) -> (isActive: Bool, isCleared: Bool, isRead: Bool, isExplicitlyRead: Bool) {
         let serverRead = execution?.sessionRead == true
         let serverCleared = execution?.sessionCleared == true
         guard let sessionId, !sessionId.isEmpty else {
             return (false, serverCleared, serverRead, serverRead)
         }
-        let overlay = store.activeSessionOverlay(for: deviceId)
+        let overlay = precomputedOverlay ?? store.activeSessionOverlay(for: deviceId)
         let activeStatus = overlay[sessionId]?.status
         let isActive = Self.isActiveRunStatus(activeStatus) || activeStatus == "waiting_user"
-        guard let sess = store.mergedIndex(for: deviceId).first(where: { $0.kind == "session" && $0.id == sessionId }) else {
+        guard let sess = store.sessionRecord(deviceId: deviceId, sessionId: sessionId) else {
             return (isActive, serverCleared, serverRead, serverRead)
         }
         let isPinned = store.isTopicPinned(deviceId: deviceId, session: sess)
@@ -3413,7 +3529,11 @@ final class WorksStore {
         return (isActive, isCleared, isRead, isExplicitlyRead)
     }
 
-    func inboxReason(for task: BoardTask, now: Date = .now) -> InboxReason? {
+    func inboxReason(
+        for task: BoardTask,
+        now: Date = .now,
+        activeOverlay: [String: (status: String, pending: Int)]? = nil
+    ) -> InboxReason? {
         guard task.status != .closed && task.status != .done else { return nil }
         if let runId = task.execution?.runId, pendingRequest(deviceId: task.deviceId, runId: runId) != nil {
             return .request
@@ -3424,7 +3544,12 @@ final class WorksStore {
         if task.isTaskSnoozed(now: now) {
             return nil
         }
-        let liveProg = liveSessionProgress(deviceId: task.deviceId, sessionId: task.execution?.sessionId, execution: task.execution)
+        let liveProg = liveSessionProgress(
+            deviceId: task.deviceId,
+            sessionId: task.execution?.sessionId,
+            execution: task.execution,
+            overlay: activeOverlay
+        )
         if task.status == .attention || (task.queue?.error?.isEmpty == false) {
             if liveProg.isCleared {
                 return nil
@@ -3450,6 +3575,7 @@ final class WorksStore {
             }
             if task.record == "automation",
                task.execution?.status == "completed" {
+                if task.execution?.reportState == "read" { return nil }
                 let state = task.execution?.notificationState
                 let legacySilent = state == nil
                     ? task.automationId.flatMap { plan(task.deviceId, $0) }.map { notifyPolicy(of: $0) == "silent" } ?? false
@@ -3605,7 +3731,7 @@ final class WorksStore {
     @discardableResult
     func createWorkItem(_ device: String, title: String, body: String, project: String, priority: String, assignee: String?) -> Issue {
         let id = UUID().uuidString.lowercased()
-        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let nowISO = LeverDate.isoString()
         var fields: [String: JSONValue] = [
             "id": .string(id),
             "title": .string(title),
@@ -3651,16 +3777,57 @@ final class WorksStore {
         Task { await refresh() }
     }
 
+    private func issueMap(for device: String) -> [String: Issue] {
+        guard let issues = works[device]?.issues else { return [:] }
+        if let hit = issueByIdCache[device], hit.rev == worksRevision {
+            return hit.map
+        }
+        var map = Dictionary<String, Issue>(minimumCapacity: issues.count)
+        for issue in issues {
+            map[issue.id] = issue
+        }
+        issueByIdCache[device] = (worksRevision, map)
+        return map
+    }
+
+    private func planMap(for device: String) -> [String: Automation] {
+        guard let list = automations[device]?.automations else { return [:] }
+        if let hit = planByIdCache[device], hit.rev == automationsRevision {
+            return hit.map
+        }
+        var map = Dictionary<String, Automation>(minimumCapacity: list.count)
+        for plan in list {
+            map[plan.id] = plan
+        }
+        planByIdCache[device] = (automationsRevision, map)
+        return map
+    }
+
+    private func sessionWatchesBySession(for device: String) -> [String: [Automation]] {
+        guard let list = automations[device]?.automations else { return [:] }
+        if let hit = sessionWatchesByDeviceCache[device], hit.rev == automationsRevision {
+            return hit.map
+        }
+        var map: [String: [Automation]] = [:]
+        for plan in list where plan.isSessionWatch {
+            if let sid = plan.destination.sessionId, !sid.isEmpty {
+                map[sid, default: []].append(plan)
+            }
+        }
+        sessionWatchesByDeviceCache[device] = (automationsRevision, map)
+        return map
+    }
+
     func workItem(_ device: String, _ id: String) -> Issue? {
-        works[device]?.issues.first { $0.id == id }
+        issueMap(for: device)[id]
     }
 
     func workflow(_ device: String, _ taskId: String) -> TaskWorkflow? {
-        works[device]?.issues.first { $0.id == taskId }?.workflowBridge
+        issueMap(for: device)[taskId]?.workflowBridge
     }
 
     func execution(_ device: String, _ taskId: String) -> TaskExecution? {
-        works[device]?.issues.first { $0.id == taskId }?.execution
+        issueMap(for: device)[taskId]?.execution
     }
 
     func notifyPolicy(of plan: Automation) -> String {
@@ -3674,7 +3841,7 @@ final class WorksStore {
     }
 
     func plan(_ device: String, _ planId: String) -> Automation? {
-        automations[device]?.automations.first { $0.id == planId }
+        planMap(for: device)[planId]
     }
 
     func isSilentOutcome(_ run: AutomationRun, plan: Automation?) -> Bool {
@@ -3689,11 +3856,14 @@ final class WorksStore {
     }
 
     func hasPendingRunWorkItems(_ device: String, _ run: AutomationRun) -> Bool {
-        for id in run.workItemIds ?? [] {
-            guard let item = workItem(device, id), !item.done else { continue }
-            let wf = workflow(device, id)
-            let ex = execution(device, id)
-            if wf?.accepted != true && wf?.closed != true && wf?.queue == nil && ex == nil {
+        guard let ids = run.workItemIds, !ids.isEmpty else { return false }
+        let issues = issueMap(for: device)
+        for id in ids {
+            guard let item = issues[id] else { return true }
+            if item.done { continue }
+            let wf = item.workflowBridge
+            let ex = item.execution
+            if wf.accepted != true && wf.closed != true && wf.queue == nil && ex == nil {
                 return true
             }
         }
@@ -3703,7 +3873,7 @@ final class WorksStore {
     func isAutomationRunDone(_ device: String, _ run: AutomationRun) -> Bool {
         run.done == true
             || run.execution?.done == true
-            || workflow(device, run.id)?.closed == true
+            || issueMap(for: device)[run.id]?.workflowBridge.closed == true
     }
 
     func isAutomationRunDismissible(_ device: String, _ run: AutomationRun) -> Bool {
@@ -3713,14 +3883,19 @@ final class WorksStore {
     func canReopenAutomationRun(_ device: String, _ run: AutomationRun) -> Bool {
         run.status == "failed"
             && (run.done == true || run.execution?.done == true)
-            && workflow(device, run.id)?.closed != true
+            && issueMap(for: device)[run.id]?.workflowBridge.closed != true
     }
 
     private static func isActiveRunStatus(_ status: String?) -> Bool {
         status == "queued" || status == "starting" || status == "running" || status == "cancelling"
     }
 
-    func runNeedsAttention(_ device: String, _ run: AutomationRun, now: Date = .now) -> Bool {
+    func runNeedsAttention(
+        _ device: String,
+        _ run: AutomationRun,
+        now: Date = .now,
+        activeOverlay: [String: (status: String, pending: Int)]? = nil
+    ) -> Bool {
         if isAutomationRunDone(device, run) { return false }
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         if let snoozed = run.snoozedUntil, snoozed > nowMs { return false }
@@ -3729,7 +3904,12 @@ final class WorksStore {
         let effectiveStatus = (hasFollowUp ? run.latestStatus : nil) ?? run.status
         let effectiveError = (hasFollowUp ? run.latestError : run.error)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let pendingRunId = run.pendingNotificationRunId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let liveProg = liveSessionProgress(deviceId: device, sessionId: run.execution?.sessionId, execution: run.execution)
+        let liveProg = liveSessionProgress(
+            deviceId: device,
+            sessionId: run.execution?.sessionId,
+            execution: run.execution,
+            overlay: activeOverlay
+        )
 
         if effectiveStatus == "skipped" { return false }
         if (Self.isActiveRunStatus(effectiveStatus) || liveProg.isActive) && (pendingRunId.isEmpty || Self.isActiveRunStatus(run.status)) {
@@ -3740,23 +3920,15 @@ final class WorksStore {
             return true
         }
         let hasLinkedUnaccepted = hasPendingRunWorkItems(device, run)
-        if liveProg.isCleared && !hasLinkedUnaccepted {
+        let reportState = run.execution?.reportState
+        let explicitlyDeferred = (run.snoozedUntil ?? 0) > 0 || reportState == "kept"
+        if liveProg.isCleared && !hasLinkedUnaccepted && pendingRunId.isEmpty && !explicitlyDeferred {
             return false
         }
-        if hasFollowUp
-            && effectiveStatus == "completed"
-            && (liveProg.isRead || run.latestNotificationState == "handled")
-            && pendingRunId.isEmpty
-            && effectiveError.isEmpty
-            && !hasLinkedUnaccepted {
-            return false
-        }
-        if !hasFollowUp
-            && effectiveStatus == "completed"
-            && liveProg.isExplicitlyRead
-            && pendingRunId.isEmpty
-            && effectiveError.isEmpty
-            && !hasLinkedUnaccepted {
+        let resultRead = reportState.map { $0 == "read" }
+            ?? (hasFollowUp ? liveProg.isRead : liveProg.isExplicitlyRead)
+        if effectiveStatus == "completed" && pendingRunId.isEmpty && effectiveError.isEmpty
+            && !hasLinkedUnaccepted && resultRead && !explicitlyDeferred {
             return false
         }
         if !pendingRunId.isEmpty || effectiveStatus == "failed" || !effectiveError.isEmpty || hasLinkedUnaccepted {
@@ -3773,7 +3945,7 @@ final class WorksStore {
             let hasRich = !(run.reportItems ?? []).isEmpty
                 || !(run.pullRequests ?? []).isEmpty
                 || (run.changeSummary?.files ?? 0) > 0
-            if hasRich || (hasFollowUp && !liveProg.isRead) {
+            if hasRich || hasFollowUp {
                 return true
             }
         }
@@ -3981,18 +4153,18 @@ final class WorksStore {
 
     func sessionWatches(device: String, sessionId: String) -> [Automation] {
         guard !sessionId.isEmpty else { return [] }
+        guard let list = sessionWatchesBySession(for: device)[sessionId], !list.isEmpty else {
+            return []
+        }
+        if list.count == 1 { return list }
         let now = Date()
-        return (automations[device]?.automations ?? [])
-            .filter { plan in
-                plan.isSessionWatch && plan.destination.sessionId == sessionId
-            }
-            .sorted { lhs, rhs in
-                if lhs.enabled != rhs.enabled { return lhs.enabled }
-                let lExp = lhs.isExpired(at: now)
-                let rExp = rhs.isExpired(at: now)
-                if lExp != rExp { return !lExp }
-                return lhs.id < rhs.id
-            }
+        return list.sorted { lhs, rhs in
+            if lhs.enabled != rhs.enabled { return lhs.enabled }
+            let lExp = lhs.isExpired(at: now)
+            let rExp = rhs.isExpired(at: now)
+            if lExp != rExp { return !lExp }
+            return lhs.id < rhs.id
+        }
     }
 
     func sessionWatchSummary(device: String, sessionId: String, now: Date = Date()) -> SessionWatchSummary? {
@@ -4039,10 +4211,11 @@ final class WorksStore {
 
     func boundSessionTarget(device: String, plan: Automation) -> BoundSessionTarget? {
         guard plan.isSessionWatch, let sessionId = plan.destination.sessionId, !sessionId.isEmpty else { return nil }
-        let records = store.mergedIndex(for: device)
-        let session = records.first(where: { $0.kind == "session" && $0.id == sessionId })
+        let session = store.sessionRecord(deviceId: device, sessionId: sessionId)
         let chatId = session?.chatId ?? plan.destination.chatId ?? plan.boundChatId ?? ""
-        let chat = !chatId.isEmpty ? records.first(where: { $0.kind == "chat" && $0.id == chatId }) : nil
+        let chat = !chatId.isEmpty
+            ? store.mergedIndex(for: device).first(where: { $0.kind == "chat" && $0.id == chatId })
+            : nil
         let agentId = session?.agentId
             ?? chat?.agentId
             ?? plan.destination.agentId

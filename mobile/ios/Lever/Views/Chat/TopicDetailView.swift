@@ -117,9 +117,7 @@ struct TopicDetailView: View {
 
         let snap = store.timelineSnapshot(deviceId: route.deviceId, chatId: route.chatId, isPrivate: route.isPrivate)
         let initialTopic = snap.topics.first(where: { $0.id == route.topicId })
-        let initialIndexSess = store.mergedIndex(for: route.deviceId).first {
-            $0.kind == "session" && $0.id == route.topicId
-        }
+        let initialIndexSess = store.sessionRecord(deviceId: route.deviceId, sessionId: route.topicId)
         let serverRead = initialIndexSess?.readSequence ?? 0
         let preReadCursor = store.effectiveReadCursor(
             deviceId: route.deviceId,
@@ -562,7 +560,7 @@ struct TopicDetailView: View {
                 modelId: remSess.model.isEmpty ? nil : remSess.model,
                 effort: remSess.effort,
                 speed: remSess.speed,
-                permission: remSess.permission ?? topic?.permission,
+                permission: remSess.resolvedPermission(sessionProvider: topic?.provider, sessionPermission: topic?.permission),
                 badgeText: L("上次选择", "Last used"),
                 isRemembered: true
             )
@@ -982,9 +980,7 @@ struct TopicDetailView: View {
                     return
                 }
                 var stamped = state
-                let indexUnread = store.mergedIndex(for: route.deviceId).first {
-                    $0.kind == "session" && $0.id == currentTopicId
-                }?.unreadSequence ?? 0
+                let indexUnread = store.sessionRecord(deviceId: route.deviceId, sessionId: currentTopicId)?.unreadSequence ?? 0
                 stamped.activitySequence = max(topic?.unreadSequence ?? 0, indexUnread)
                 stamped.tailViewID = items.last?.id
                 store.saveScrollState(stamped, forKey: key)
