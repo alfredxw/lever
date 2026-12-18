@@ -522,6 +522,22 @@ fun AutomationsScreen(
                     }
                 }
 
+                run.followUps.orEmpty().forEach { follow ->
+                    Text(follow.title, fontWeight = FontWeight.SemiBold)
+                    Text(when (follow.state) {
+                        "wait" -> L("等待进展", "Waiting")
+                        "resolve" -> L("已自动收起", "Resolved automatically")
+                        else -> L("跟进中", "Following")
+                    }, color = colors.inkSecondary)
+                    follow.reason?.let { Text(it) }
+                    follow.checkAt?.let { Text(java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it * 1000))) }
+                    if (follow.state != "active" && run.done != true) {
+                        TextButton(onClick = { worksStore.restoreReminder(devId, run.id, follow.revision) }) {
+                            Text(L("恢复提醒", "Restore reminder"))
+                        }
+                    }
+                }
+
                 // Inline Pending Approvals / Questions
                 if (pendingRequests.isNotEmpty() && exec != null) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -532,6 +548,7 @@ fun AutomationsScreen(
                         )
                         pendingRequests.forEach { req ->
                             InteractiveRequestCard(
+                                uploadStore = store, uploadDevice = devId,
                                 request = req,
                                 onSubmitAnswer = { answer, allowRun ->
                                     store.answerRequest(devId, exec.chatId, false, req, answer, allowRun)

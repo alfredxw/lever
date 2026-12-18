@@ -399,4 +399,30 @@ class MasterAttentionProjectorTest {
         assertTrue(snap.pending.isEmpty())
         assertEquals(listOf("auto:dev-1:auto-snoozed-1"), snap.snoozed.map { it.id })
     }
+
+    @Test
+    fun perResultReadWinsOverSessionAndPreservesRemainingDecisions() {
+        fun report(id: String, state: String, sessionRead: Boolean) = AutomationRun(
+            id = id,
+            automationId = "reports",
+            status = "completed",
+            reportItems = listOf("Result"),
+            execution = TaskExecution(sessionId = "same", reportState = state, sessionRead = sessionRead),
+        )
+        val older = report("older", "read", false)
+        val snapshot = MasterAttentionProjector.project(
+            devices = listOf(hostDevice("dev")),
+            feedRows = emptyList(),
+            pendingRequests = emptyList(),
+            pendingScripts = emptyList(),
+            automationsByDevice = mapOf("dev" to AutomationSnapshot(runs = listOf(
+                older, report("kept", "kept", true), report("new", "unread", true),
+                older.copy(id = "decision", pendingNotificationRunId = "ask"),
+                older.copy(id = "error", status = "failed"),
+            ))),
+            unifiedTasks = emptyList(),
+        )
+        assertEquals(setOf("auto:dev:kept", "auto:dev:new", "auto:dev:decision", "auto:dev:error"),
+            snapshot.pending.map { it.id }.toSet())
+    }
 }

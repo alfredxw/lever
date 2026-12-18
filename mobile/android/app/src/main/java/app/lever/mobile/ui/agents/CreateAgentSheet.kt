@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.*
+import kotlinx.serialization.json.encodeToJsonElement
 import app.lever.mobile.store.LeverStore
 import app.lever.mobile.theme.LeverTheme
 import app.lever.mobile.theme.MonoCodeFamily
@@ -66,6 +67,9 @@ fun CreateAgentSheet(
     var instructions by remember(initialTemplate?.id) { mutableStateOf(initialTemplate?.instructions.orEmpty()) }
 
     var providers by remember { mutableStateOf<List<PeerAdminChoice>>(emptyList()) }
+    var subagentModel by remember(selectedDeviceId, initialTemplate?.id) {
+        mutableStateOf(initialTemplate?.subagentModel?.takeIf { selectedDeviceId == initialDeviceId })
+    }
     var selectedProvider by remember(initialTemplate?.id) { mutableStateOf(initialTemplate?.provider.orEmpty()) }
     var models by remember { mutableStateOf<List<PeerAdminModelInfo>>(emptyList()) }
     var selectedModel by remember(initialTemplate?.id) { mutableStateOf(initialTemplate?.model.orEmpty()) }
@@ -215,6 +219,7 @@ fun CreateAgentSheet(
                             val profile = PeerAgentProfilePatch(
                                 description = description.trim(),
                                 instructions = instructions,
+                                subagentModel = subagentModel?.takeIf { selectedDevice?.node?.features?.contains("subagent_model_v1") == true }?.let { LeverJson.encodeToJsonElement(it) },
                                 provider = selectedProvider,
                                 model = selectedModel.ifBlank { null },
                                 effort = initialTemplate?.effort,
@@ -382,6 +387,10 @@ fun CreateAgentSheet(
                         }
                     }
                 }
+            }
+
+            if (selectedDevice?.node?.features?.contains("subagent_model_v1") == true) {
+                SubagentModelRow(store, selectedDeviceId, providers, selectedProvider, subagentModel) { subagentModel = it }
             }
 
             // Remote directory / project selector

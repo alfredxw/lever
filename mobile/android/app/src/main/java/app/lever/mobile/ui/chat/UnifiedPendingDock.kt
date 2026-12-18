@@ -1596,6 +1596,7 @@ private fun UnifiedPendingCard(
         when (val k = item.kind) {
             is MasterAttentionKind.Request -> {
                 InteractiveRequestCard(
+                    uploadStore = store, uploadDevice = k.item.deviceId,
                     request = k.item.request,
                     disabled = disabled,
                     onSubmitAnswer = { answer, allowRun ->

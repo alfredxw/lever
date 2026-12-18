@@ -1,5 +1,13 @@
 package app.lever.mobile.ui.chat
 
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import app.lever.mobile.model.AttachmentRef
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -87,7 +95,10 @@ fun RunTurnView(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // 1. User Prompt Bubble (Inverted Monochrome matching iOS LeverTheme)
-        val userText = run.text.orEmpty().trim()
+        val receipts = run.delegationReceipts.orEmpty()
+        val userText = if (receipts.any { it.subagentModel != null }) {
+            receipts.joinToString("\n") { listOfNotNull(it.subagentModel ?: it.agentName, it.title, it.summary ?: it.error).joinToString(" · ") }
+        } else run.text.orEmpty().trim()
         val userAtts = run.attachments.orEmpty()
         val terminalRefs = run.references.orEmpty().filter { it.kind == "terminalOutput" && it.terminal != null }
         var previewTerminalRef by remember { mutableStateOf<MessageReference?>(null) }
@@ -287,11 +298,14 @@ fun RunTurnView(
         }
 
         // 2. Assistant Turn Output
-        val allItems = loadedSteps ?: run.items.orEmpty()
+        val subagents = run.subagentRuns.orEmpty()
+        val allItems = (loadedSteps ?: run.items.orEmpty()).filterNot {
+            subagents.isNotEmpty() && it.kind == "tool" && it.title?.contains("subagent_start") == true
+        }
         val hasInteractive = allItems.any { it.kind == "user" || it.kind == "question" }
         val nonEmptyOrdinary = allItems.filter { item ->
             when (item.kind) {
-                "subagent" -> false
+                "subagent" -> !item.subagent?.model.isNullOrBlank()
                 "text", "reasoning" -> !item.text.isNullOrBlank()
                 else -> true
             }
@@ -407,7 +421,7 @@ fun RunTurnView(
                                         verticalArrangement = Arrangement.spacedBy(2.dp),
                                     ) {
                                         Text(
-                                            text = step.title?.takeIf { it.isNotBlank() } ?: step.kind,
+                                            text = listOfNotNull(step.title?.takeIf { it.isNotBlank() } ?: step.kind, step.subagent?.model).joinToString(" · "),
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = colors.inkPrimary,
@@ -518,6 +532,14 @@ fun RunTurnView(
                 )
             }
 
+            subagents.forEach { child ->
+                CreatedTopicsListView(
+                    items = listOf(CreatedTopicRef(child.sessionId, child.chatId, child.title)),
+                    onOpenTopic = onOpenCreatedTopic,
+                    subtitle = listOfNotNull(L("子 Agent", "Subagent"), child.model, runStatusLabel(child.status)).joinToString(" · "),
+                )
+            }
+
             val createdTopics = run.createdTopics.orEmpty()
             if (createdTopics.isNotEmpty()) {
                 CreatedTopicsListView(
@@ -529,6 +551,7 @@ fun RunTurnView(
             // Interactive Pending / Answered Approval & Question Cards
             requests.forEach { req ->
                 InteractiveRequestCard(
+                    uploadStore = store, uploadDevice = device?.id,
                     request = req,
                     onSubmitAnswer = { answer, allowRun ->
                         val dev = device ?: return@InteractiveRequestCard
@@ -755,6 +778,8 @@ private fun RunStatusHeader(run: ArchiveRecord, isActive: Boolean) {
 
 @Composable
 fun InteractiveRequestCard(
+    uploadStore: LeverStore,
+    uploadDevice: String?,
     request: ArchiveRecord,
     onSubmitAnswer: (answer: RequestAnswer?, allowRun: Boolean) -> Unit,
     onCancelTimeout: (() -> Unit)? = null,
@@ -766,6 +791,9 @@ fun InteractiveRequestCard(
     val scope = rememberCoroutineScope()
     val isPending = request.status == "pending"
     val isQuestion = request.type == "question" || !request.questions.isNullOrEmpty()
+    val context = LocalContext.current
+    val files = remember(request.id) { mutableStateMapOf<String, List<AttachmentRef>>() }
+    var uploading by remember(request.id) { mutableStateOf(false) }
     var clarifyOpen by remember(request.id) { mutableStateOf(false) }
     var clarifyDraft by remember(request.id) { mutableStateOf("") }
     var clarifying by remember(request.id) { mutableStateOf(false) }
@@ -960,6 +988,58 @@ fun InteractiveRequestCard(
                             }
                         }
                     }
+                    if (q.allowAttachments && q.allowsCustom && q.secret != true && request.delegationAgentId == null && uploadDevice != null && !request.chatId.isNullOrBlank()) {
+                        val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                            if (uri == null || uploading) return@rememberLauncherForActivityResult
+                            uploading = true
+                            scope.launch {
+                                var temp: File? = null
+                                try {
+                                    val (file, name) = withContext(Dispatchers.IO) {
+                                        val resolver = context.contentResolver
+                                        val title = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                                            if (it.moveToFirst()) it.getString(0) else null
+                                        } ?: "attachment"
+                                        val copy = File.createTempFile("question", ".tmp", context.cacheDir)
+                                        temp = copy
+                                        resolver.openInputStream(uri)!!.use { input ->
+                                            copy.outputStream().use { out ->
+                                                val buf = ByteArray(65536)
+                                                var total = 0L
+                                                while (true) {
+                                                    val n = input.read(buf)
+                                                    if (n < 0) break
+                                                    total += n
+                                                    require(total <= 200L * 1024 * 1024) { L("文件超过 200 MB", "File exceeds 200 MB") }
+                                                    out.write(buf, 0, n)
+                                                }
+                                            }
+                                        }
+                                        copy to title
+                                    }
+                                    val ref = uploadStore.uploadAttachmentFile(uploadDevice, request.chatId, null, name, file.path, file.length()) {}.getOrThrow()
+                                    files[q.id] = files[q.id].orEmpty() + ref
+                                } catch (err: Exception) {
+                                    uploadStore.showBanner(err.message ?: L("上传失败", "Upload failed"))
+                                } finally {
+                                    temp?.delete()
+                                    uploading = false
+                                }
+                            }
+                        }
+                        Text(if (uploading) L("上传中…", "Uploading…") else L("＋ 添加附件", "+ Attach file"),
+                            modifier = Modifier.iosPressClickable {
+                                if (!uploading && !disabled) {
+                                    onCancelTimeout?.invoke()
+                                    picker.launch("*/*")
+                                }
+                            })
+                        files[q.id].orEmpty().forEach { file ->
+                            Text(file.name + "  ×", modifier = Modifier.iosPressClickable {
+                                files[q.id] = files[q.id].orEmpty() - file
+                            })
+                        }
+                    }
                     if (q.allowsCustom) {
                         OutlinedTextField(
                             value = customInputs[q.id].orEmpty(),
@@ -982,13 +1062,14 @@ fun InteractiveRequestCard(
                     .background(colors.userBubbleBg)
                     .iosPressClickable {
                         LeverHaptics.confirm(view)
+                        if (uploading || disabled) return@iosPressClickable
                         val finalMap = mutableMapOf<String, List<String>>()
                         request.questions.forEach { q ->
                             val picked = answersMap[q.id].orEmpty().toMutableList()
                             customInputs[q.id]?.trim()?.takeIf { it.isNotEmpty() }?.let { picked.add(it) }
                             if (picked.isNotEmpty()) finalMap[q.id] = picked
                         }
-                        onSubmitAnswer(RequestAnswer(allow = true, answers = finalMap), false)
+                        onSubmitAnswer(RequestAnswer(allow = true, answers = finalMap, attachmentIds = files.filterValues { it.isNotEmpty() }.mapValues { entry -> entry.value.map { it.id } }.takeIf { it.isNotEmpty() }), false)
                     },
             ) {
                 Text(L("提交回答", "Submit Answer"), color = colors.userBubbleInk, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
@@ -2295,6 +2376,7 @@ private fun RunNotificationCardView(
 fun CreatedTopicsListView(
     items: List<CreatedTopicRef>,
     onOpenTopic: ((CreatedTopicRef) -> Unit)? = null,
+    subtitle: String = L("已创建话题", "Topic created"),
 ) {
     val colors = LeverTheme.colors
     val view = LocalView.current
@@ -2345,7 +2427,7 @@ fun CreatedTopicsListView(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = L("已创建话题", "Topic created"),
+                            text = subtitle,
                             fontSize = 11.sp,
                             color = colors.inkTertiary,
                         )

@@ -529,6 +529,7 @@ data class RunItemMessage(
 @Immutable
 @Serializable
 data class SubagentActivity(
+    val model: String? = null,
     val prompt: String? = null,
     val progress: String? = null,
     val startedAt: String? = null,
@@ -836,6 +837,9 @@ data class DelegationSenderSpec(
 @Immutable
 @Serializable
 data class DelegationTargetSpec(
+    val subagent: Boolean = false,
+    val model: String? = null,
+    val status: String? = null,
     val chatId: String = "",
     val sessionId: String = "",
     val runId: String = "",
@@ -852,6 +856,7 @@ data class DelegationTargetSpec(
 @Immutable
 @Serializable
 data class DelegationReceiptSpec(
+    val subagentModel: String? = null,
     val delegationId: String = "",
     val hubId: String? = null,
     val spaceId: String? = null,
@@ -914,7 +919,12 @@ data class AdminProjectChoice(
 )
 
 @Serializable
+data class SubagentModelSpec(val provider: String, val model: String)
+
+@Serializable
 data class PeerAgentProfilePatch(
+    // null omits this PATCH field, JsonNull explicitly resets a saved model.
+    val subagentModel: JsonElement? = null,
     val description: String? = null,
     val instructions: String? = null,
     val provider: String? = null,
@@ -1013,6 +1023,8 @@ data class PeerAgentEditBody(
 @Serializable
 data class PeerAdminChoice(
     val id: String,
+    val type: String? = null,
+    val capabilities: ProviderCapabilities? = null,
     val name: String = "",
     val available: Boolean? = null,
     val path: String? = null,
@@ -1036,6 +1048,7 @@ data class InstalledSkillInfo(
 @Serializable
 data class PeerAdminModelInfo(
     val id: String,
+    val requiresVersion: String? = null,
     val name: String = "",
     val description: String? = null,
     val resolvedModel: String? = null,
@@ -1115,6 +1128,7 @@ data class RequestQuestion(
     val header: String? = null,
     val text: String = "",
     val multiple: Boolean? = null,
+    val allowAttachments: Boolean = false,
     val allowCustom: Boolean? = null,
     val required: Boolean? = null,
     val initialAnswer: String? = null,
@@ -1133,6 +1147,7 @@ data class RequestAnswer(
     val allow: Boolean = true,
     val optionId: String? = null,
     val answers: Map<String, List<String>>? = null,
+    val attachmentIds: Map<String, List<String>>? = null,
 )
 
 @Immutable
@@ -1377,6 +1392,7 @@ data class ArchiveRecord(
     val acceptDelegations: Boolean? = null,
     val allowRemoteDelegation: Boolean? = null,
     val maxDelegationDepth: Int? = null,
+    val subagentModel: SubagentModelSpec? = null,
     val delegationWaitMode: String? = null,
     val taskConcurrency: Int? = null,
     val taskStartIntervalMinutes: Int? = null,
@@ -1399,6 +1415,7 @@ data class ArchiveRecord(
     val handoffFrom: SessionHandoff? = null,
     val delegationReceipts: List<DelegationReceiptSpec>? = null,
     val delegationAgentId: String? = null,
+    val subagentRuns: List<DelegationTargetSpec>? = null,
     val subagentId: String? = null,
     val evidences: List<SessionEvidence>? = null,
     val quote: MessageQuote? = null,
@@ -1981,6 +1998,7 @@ data class PeerIndex(
             val memoryEnabled: Boolean? = null,
             val memoryIsolateExternal: Boolean? = null,
             val disableNativeMemory: Boolean? = null,
+            val subagentModel: SubagentModelSpec? = null,
             val delegationWaitMode: String? = null,
             val taskConcurrency: Int? = null,
             val taskStartIntervalMinutes: Int? = null,
@@ -2017,6 +2035,7 @@ data class PeerIndex(
             memoryEnabled = profile.memoryEnabled,
             memoryIsolateExternal = profile.memoryIsolateExternal,
             disableNativeMemory = profile.disableNativeMemory,
+            subagentModel = profile.subagentModel,
             delegationWaitMode = profile.delegationWaitMode,
             taskConcurrency = profile.taskConcurrency,
             taskStartIntervalMinutes = profile.taskStartIntervalMinutes,
@@ -2143,7 +2162,13 @@ data class PeerIndex(
 }
 
 @Serializable
+data class ChatDelegationsSpec(
+    val outgoing: Map<String, List<DelegationTargetSpec>>? = null,
+)
+
+@Serializable
 data class PeerAgentTopicsPage(
+    val delegations: ChatDelegationsSpec? = null,
     val agentId: String = "",
     val chats: List<PeerIndex.Chat>? = null,
     val sessions: List<PeerIndex.Session>? = null,
@@ -2169,6 +2194,7 @@ data class PeerAgentTopicsPage(
 
 @Serializable
 data class PeerHistory(
+    val delegations: ChatDelegationsSpec? = null,
     val chat: PeerIndex.Chat? = null,
     val session: PeerIndex.Session? = null,
     val sessions: List<PeerIndex.Session>? = null,
@@ -2233,8 +2259,9 @@ data class PeerHistory(
         val autoRetryReason: String? = null,
         val channel: ChannelTurnSpec? = null,
     ) {
-        fun toRecord(): ArchiveRecord = ArchiveRecord(
+        fun toRecord(delegations: ChatDelegationsSpec? = null): ArchiveRecord = ArchiveRecord(
             kind = "run",
+            subagentRuns = delegations?.outgoing?.get(id)?.filter { it.subagent && it.topic == true && it.sessionId.isNotBlank() },
             id = id,
             agentId = agentId,
             chatId = chatId,
@@ -2342,7 +2369,7 @@ data class PeerHistory(
         chat?.let { add(it.toRecord()) }
         session?.let { add(it.toRecord()) }
         sessions.orEmpty().forEach { add(it.toRecord()) }
-        runs.orEmpty().forEach { add(it.toRecord()) }
+        runs.orEmpty().forEach { add(it.toRecord(delegations)) }
         requests.orEmpty().forEach { add(it.toRecord()) }
     }
 

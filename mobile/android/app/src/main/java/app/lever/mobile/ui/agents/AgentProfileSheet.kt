@@ -32,6 +32,7 @@ import app.lever.mobile.theme.LeverTheme
 import app.lever.mobile.theme.MonoCodeFamily
 import app.lever.mobile.theme.iosPressClickable
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.encodeToJsonElement
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -53,6 +54,7 @@ fun AgentProfileSheet(
     var instructions by remember(agent.id) { mutableStateOf(agent.instructions.orEmpty()) }
     var avatarSpec by remember(agent.id) { mutableStateOf(agent.avatarSpec) }
     var showAvatarPicker by remember(agent.id) { mutableStateOf(false) }
+    var subagentModel by remember(device.id, agent.id) { mutableStateOf(agent.subagentModel) }
     var selectedProvider by remember(agent.id) { mutableStateOf(agent.provider.orEmpty()) }
     var selectedModel by remember(agent.id) { mutableStateOf(agent.model.orEmpty()) }
     var selectedPermission by remember(agent.id) { mutableStateOf(agent.permission.orEmpty()) }
@@ -165,6 +167,7 @@ fun AgentProfileSheet(
                                         profile = PeerAgentProfilePatch(
                                             description = description.trim(),
                                             instructions = instructions,
+                                            subagentModel = if (subagentModel != agent.subagentModel) LeverJson.encodeToJsonElement(subagentModel) else null,
                                             provider = selectedProvider.ifBlank { null },
                                             model = selectedModel.ifBlank { null },
                                             effort = selectedEffort,
@@ -362,6 +365,9 @@ fun AgentProfileSheet(
                                 )
                             }
                         }
+                    }
+                    if (device.node?.features?.contains("subagent_model_v1") == true) {
+                        SubagentModelRow(store, device.id, providers, selectedProvider, subagentModel) { subagentModel = it }
                     }
                     val currentModelInfo = models.firstOrNull { it.id == selectedModel }
                     val effortList = currentModelInfo?.efforts.orEmpty()
@@ -1151,4 +1157,58 @@ private fun formatMemoryBytes(bytes: Int): String {
     if (bytes < 1024) return "$bytes B"
     val kb = bytes / 1024.0
     return if (bytes % 1024 == 0) "${kb.toInt()} KB" else String.format(java.util.Locale.US, "%.1f KB", kb)
+}
+
+@Composable
+internal fun SubagentModelRow(
+    store: LeverStore,
+    deviceId: String,
+    providers: List<PeerAdminChoice>,
+    mainProvider: String,
+    value: SubagentModelSpec?,
+    onSelect: (SubagentModelSpec?) -> Unit,
+) {
+    val main = providers.find { it.id == mainProvider }
+    val label = L("子 Agent 模型", "Subagent model")
+    val defaultLabel = L("跟随运行时", "Runtime default")
+    var expanded by remember(deviceId) { mutableStateOf(false) }
+    TextButton(onClick = { expanded = true }) {
+        Text(label, modifier = Modifier.weight(1f))
+        val name = providers.find { it.id == value?.provider }?.name
+        Text(value?.let { "${name ?: it.provider} · ${it.model}" } ?: defaultLabel,
+            modifier = Modifier.weight(1.5f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    if (!expanded) return
+    var filter by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = { expanded = false },
+        title = { Text(label) },
+        text = {
+            Column {
+                if (main?.capabilities?.mcp == false) {
+                    Text(L("当前连接已关闭工具，无法启动 Lever 子 Agent。", "Tools are disabled on this connection. Lever can’t start subagents."))
+                } else if (main != null && main.type != "codex" && main.type != "claude") {
+                    Text(L("用于 Lever 启动的子 Agent。运行时自带的工具可能自行选择模型。", "Applies to subagents started by Lever. Native tools may choose their own model."))
+                }
+                OutlinedTextField(value = filter, onValueChange = { filter = it }, singleLine = true,
+                    placeholder = { Text(L("搜索模型", "Search models")) })
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    TextButton(onClick = { onSelect(null); expanded = false }) { Text(defaultLabel) }
+                    providers.filter { it.available != false }.forEach { p ->
+                        var models by remember(p.id) { mutableStateOf<List<PeerAdminModelInfo>?>(null) }
+                        LaunchedEffect(p.id) { models = store.fetchAdminModels(deviceId, p.id).getOrDefault(emptyList()) }
+                        if (models.isNullOrEmpty()) {
+                            Text(p.name + " · " + if (models == null) L("加载中", "Loading") else L("暂无模型", "No models"))
+                        }
+                        models.orEmpty().filter { it.id.isNotBlank() && "${p.name} ${it.name} ${it.id}".contains(filter, true) }.forEach { m ->
+                            TextButton(enabled = m.requiresVersion.isNullOrEmpty(), onClick = { onSelect(SubagentModelSpec(p.id, m.id)); expanded = false }) {
+                                Text("${p.name} · ${m.name.ifBlank { m.id }}")
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { expanded = false }) { Text(L("取消", "Cancel")) } },
+    )
 }

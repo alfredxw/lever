@@ -215,7 +215,7 @@ class WorksStore(private val parent: LeverStore) {
 
     fun toggleTaskDone(item: UnifiedTaskItem) {
         val nextDone = !item.done
-        val payload = WorksIssueApi.buildToggleDonePayload(nextDone)
+        val payload = WorksIssueApi.buildToggleDonePayload(nextDone, item.execution?.resultSequence)
         mutateLocalIssues(item.deviceId) { list ->
             list.map { iss ->
                 if (iss.id != item.taskId) iss
@@ -257,6 +257,9 @@ class WorksStore(private val parent: LeverStore) {
             localNote = localNote,
             archived = archived,
             action = action,
+            resultSequence = if (action == "accept" || archived == true) {
+                _state.value.worksByDevice[deviceId]?.issues?.find { it.id == issueId }?.execution?.resultSequence
+            } else null,
         )
         if (payload.isEmpty()) return
         mutateLocalIssues(deviceId) { list ->
@@ -367,9 +370,15 @@ class WorksStore(private val parent: LeverStore) {
         silent: Boolean = false,
     ) {
         if (issueIds.isEmpty()) return
+        val sequences = if (action in setOf("accept", "archive", "done")) {
+            _state.value.worksByDevice[deviceId]?.issues.orEmpty()
+                .filter { it.id in issueIds }
+                .mapNotNull { issue -> issue.execution?.resultSequence?.let { issue.id to it } }
+                .toMap()
+        } else emptyMap()
         parent.scope.launch {
             runCatching {
-                val payload = WorksIssueApi.buildBatchIssuesPayload(issueIds, action, snoozedUntil)
+                val payload = WorksIssueApi.buildBatchIssuesPayload(issueIds, action, snoozedUntil, sequences)
                 LeverBridge.requestVoid(
                     "POST",
                     "/api/nodes/${LeverStore.enc(deviceId)}/tasks/issues/batch",
@@ -749,8 +758,25 @@ class WorksStore(private val parent: LeverStore) {
         }
     }
 
+    fun restoreReminder(deviceId: String, runId: String, revision: String) {
+        parent.scope.launch {
+            runCatching {
+                LeverBridge.requestVoid(
+                    "PATCH",
+                    "/api/nodes/${LeverStore.enc(deviceId)}/tasks/automation-runs/${LeverStore.enc(runId)}",
+                    LeverJson.encodeToString(buildJsonObject { put("restoreRevision", revision) }),
+                )
+                refreshAll(silent = true)
+            }.onFailure { parent.showBanner(it.message ?: L("恢复提醒失败", "Could not restore reminder")) }
+        }
+    }
+
     fun markAutomationRunDone(deviceId: String, runId: String, done: Boolean = true) {
-        val payload = buildJsonObject { put("done", done) }
+        val sequence = _state.value.automationsByDevice[deviceId]?.runs?.find { it.id == runId }?.execution?.resultSequence
+        val payload = buildJsonObject {
+            put("done", done)
+            sequence?.let { put("resultSequence", it) }
+        }
         _state.update { s ->
             val snap = s.automationsByDevice[deviceId] ?: return@update s
             val updatedSnap = snap.copy(
@@ -857,6 +883,10 @@ class WorksStore(private val parent: LeverStore) {
     ) {
         if (runIds.isEmpty()) return
         val idSet = runIds.toSet()
+        val sequences = _state.value.automationsByDevice[deviceId]?.runs.orEmpty()
+            .filter { it.id in idSet }
+            .mapNotNull { run -> run.execution?.resultSequence?.let { run.id to it } }
+            .toMap()
         _state.update { s ->
             val snap = s.automationsByDevice[deviceId] ?: return@update s
             val updatedSnap = snap.copy(
@@ -874,6 +904,7 @@ class WorksStore(private val parent: LeverStore) {
             val payload = WorksIssueApi.buildBatchAutomationRunsPayload(
                 ids = runIds,
                 done = done,
+                resultSequences = sequences,
                 acceptLinkedIssues = acceptLinkedIssues,
                 dismissLinkedIssues = dismissLinkedIssues,
             )
@@ -883,6 +914,11 @@ class WorksStore(private val parent: LeverStore) {
                     "/api/nodes/${LeverStore.enc(deviceId)}/tasks/automation-runs/batch",
                     LeverJson.encodeToString(payload),
                 )
+            }
+            if (batchAttempt.isFailure && sequences.isNotEmpty()) {
+                parent.showBanner(batchAttempt.exceptionOrNull()?.message ?: L("提交失败", "Failed to submit"))
+                refreshAll(silent = true)
+                return@launch
             }
             if (batchAttempt.isFailure) {
                 val singlePayload = buildJsonObject { put("done", done) }

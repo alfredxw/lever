@@ -1441,6 +1441,7 @@ private fun MasterDecisionCard(
                 is MasterAttentionKind.Request -> {
                     val req = kind.item
                     InteractiveRequestCard(
+                        uploadStore = store, uploadDevice = req.deviceId,
                         request = req.request,
                         disabled = disabled,
                         onSubmitAnswer = { answer, allowRun ->

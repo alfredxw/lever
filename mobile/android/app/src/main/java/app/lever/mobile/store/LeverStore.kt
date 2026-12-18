@@ -1612,13 +1612,13 @@ class LeverStore(context: Context) {
                 val seenRuns = mutableSetOf<String>()
                 for (run in page.runs.orEmpty()) {
                     if (seenRuns.add(run.id)) {
-                        recordsByChat.getOrPut(run.chatId) { mutableListOf() }.add(run.toRecord())
+                        recordsByChat.getOrPut(run.chatId) { mutableListOf() }.add(run.toRecord(page.delegations))
                     }
                 }
                 for (previewList in page.topicPreviews.orEmpty().values) {
                     for (run in previewList) {
                         if (seenRuns.add(run.id)) {
-                            recordsByChat.getOrPut(run.chatId) { mutableListOf() }.add(run.toRecord())
+                            recordsByChat.getOrPut(run.chatId) { mutableListOf() }.add(run.toRecord(page.delegations))
                         }
                     }
                 }

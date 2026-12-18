@@ -108,6 +108,8 @@ data class TaskExecution(
     val replyCount: Int? = null,
     val done: Boolean = false,
     val notificationState: String? = null,
+    val resultSequence: Long? = null,
+    val reportState: String? = null,
     val sessionRead: Boolean? = null,
     val sessionCleared: Boolean? = null,
 )
@@ -433,7 +435,18 @@ data class AutomationChangeSummary(
 
 @Immutable
 @Serializable
+data class AutomationFollowUp(
+    val revision: String,
+    val title: String,
+    val state: String,
+    val reason: String? = null,
+    val checkAt: Long? = null,
+)
+
+@Immutable
+@Serializable
 data class AutomationRun(
+    val followUps: List<AutomationFollowUp>? = null,
     val canPause: Boolean? = null,
     val id: String,
     val automationId: String = "",

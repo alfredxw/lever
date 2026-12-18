@@ -537,6 +537,7 @@ fun AttentionInboxSheet(
                                 key(item.id) {
                                     val submitting = submissions[item.id] == ""
                                     InteractiveRequestCard(
+                                        uploadStore = store, uploadDevice = item.deviceId,
                                         request = item.request,
                                         disabled = !item.canControl || submitting,
                                         onSubmitAnswer = { answer, allowRun ->

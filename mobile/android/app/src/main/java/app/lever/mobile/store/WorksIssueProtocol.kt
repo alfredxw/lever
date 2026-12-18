@@ -67,8 +67,9 @@ object WorksIssueApi {
         assigneeAgentId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("assigneeAgentId", it) }
     }
 
-    fun buildToggleDonePayload(done: Boolean): JsonObject = buildJsonObject {
+    fun buildToggleDonePayload(done: Boolean, resultSequence: Long? = null): JsonObject = buildJsonObject {
         put("done", done)
+        resultSequence?.let { put("resultSequence", it) }
     }
 
     fun buildUpdateIssuePayload(
@@ -84,7 +85,9 @@ object WorksIssueApi {
         deadlineDueDate: String? = null,
         clearDeadline: Boolean = false,
         action: String? = null,
+        resultSequence: Long? = null,
     ): JsonObject = buildJsonObject {
+        resultSequence?.let { put("resultSequence", it) }
         title?.let { put("title", it.trim()) }
         body?.let { put("body", it) }
         localNote?.let { put("localNote", it) }
@@ -127,9 +130,13 @@ object WorksIssueApi {
         ids: List<String>,
         action: String,
         snoozedUntil: Long? = null,
+        resultSequences: Map<String, Long> = emptyMap(),
     ): JsonObject = buildJsonObject {
         put("ids", JsonArray(ids.map { JsonPrimitive(it) }))
         put("action", action)
+        if (resultSequences.isNotEmpty()) {
+            put("resultSequences", buildJsonObject { resultSequences.forEach { (id, seq) -> put(id, seq) } })
+        }
         if (snoozedUntil != null && snoozedUntil > 0L) {
             put("snoozedUntil", snoozedUntil)
         }
@@ -141,9 +148,13 @@ object WorksIssueApi {
         acceptLinkedIssues: Boolean = false,
         dismissLinkedIssues: Boolean = false,
         snoozedUntil: Long? = null,
+        resultSequences: Map<String, Long> = emptyMap(),
     ): JsonObject = buildJsonObject {
         put("ids", JsonArray(ids.map { JsonPrimitive(it) }))
         put("done", done)
+        if (resultSequences.isNotEmpty()) {
+            put("resultSequences", buildJsonObject { resultSequences.forEach { (id, seq) -> put(id, seq) } })
+        }
         if (snoozedUntil != null) {
             put("snoozedUntil", snoozedUntil.coerceAtLeast(0L))
         }

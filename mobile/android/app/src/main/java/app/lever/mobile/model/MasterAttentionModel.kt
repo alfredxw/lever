@@ -415,24 +415,15 @@ object MasterAttentionProjector {
                     }
                 }
                 val sessionCleared = run.execution?.sessionCleared == true
-                val sessionRead = run.execution?.sessionRead == true
-                if (sessionCleared && !hasExplicitProposal && status != "waiting_user") {
+                val reportState = run.execution?.reportState
+                val read = reportState?.let { it == "read" } ?: (run.execution?.sessionRead == true)
+                val deferred = reportState == "kept" || (run.snoozedUntil ?: 0L) > 0 ||
+                    (snoozedAutomationUntilMs["$deviceId:${run.id}"] ?: 0L) > nowMs
+                val plain = status == "completed" && !hasDecision && !hasExplicitProposal && effectiveError == null
+                if ((sessionCleared && !hasDecision && !hasExplicitProposal && status != "waiting_user" && !deferred) ||
+                    (plain && (state == "handled" || (read && !deferred)))) {
                     for (wid in run.workItemIds ?: emptyList()) coveredTaskKeys += "$deviceId|$wid"
                     continue
-                }
-                if (status == "completed" && !hasDecision && !hasExplicitProposal && effectiveError == null) {
-                    if (state == "handled") {
-                        for (wid in run.workItemIds ?: emptyList()) coveredTaskKeys += "$deviceId|$wid"
-                        continue
-                    }
-                    if (hasFollowUp && sessionRead) {
-                        for (wid in run.workItemIds ?: emptyList()) coveredTaskKeys += "$deviceId|$wid"
-                        continue
-                    }
-                    if (!hasFollowUp && sessionRead) {
-                        for (wid in run.workItemIds ?: emptyList()) coveredTaskKeys += "$deviceId|$wid"
-                        continue
-                    }
                 }
                 val runKey = "$deviceId:${run.id}"
                 val itemId = "auto:$runKey"
@@ -474,7 +465,8 @@ object MasterAttentionProjector {
                     }
                 } == true
                 val hidesRoutineReport = state == "quiet" || state == "handled" || legacySilent
-                val hasReportProposal = !run.reportItems.isNullOrEmpty() && !hidesRoutineReport
+                val hasReportProposal = !hidesRoutineReport && (hasFollowUp || !run.reportItems.isNullOrEmpty() ||
+                    !run.pullRequests.isNullOrEmpty() || (run.changeSummary?.files ?: 0) > 0)
                 val hasProposal = status == "completed" && (hasDecision || hasExplicitProposal || hasReportProposal)
                 if (!isFailed && !isWaiting && !hasProposal) continue
 
@@ -482,7 +474,7 @@ object MasterAttentionProjector {
                 if (!execRunId.isNullOrEmpty() && "$deviceId|$execRunId" in coveredRunKeys) continue
                 val execSessionId = run.execution?.sessionId
                 if (!execSessionId.isNullOrEmpty() && "$deviceId|$execSessionId" in coveredSessionKeys) continue
-                if (!isFailed && !hasDecision && !hasExplicitProposal && !execSessionId.isNullOrEmpty()) {
+                if (plain && !deferred && !execSessionId.isNullOrEmpty()) {
                     val sessionPlanKey = "$deviceId|${run.automationId}|$execSessionId"
                     if (!seenSessionPlan.add(sessionPlanKey)) continue
                 }
@@ -502,6 +494,7 @@ object MasterAttentionProjector {
                 val badge = when {
                     isFailed -> L("巡检异常", "Failed")
                     isWaiting -> L("等待处理", "Waiting")
+                    plain && reportState == "kept" -> L("已读", "Read")
                     else -> L("自动化提案", "Proposal")
                 }
                 val tone = when {
@@ -545,7 +538,7 @@ object MasterAttentionProjector {
             if (includedDeviceIds != null && task.deviceId !in includedDeviceIds) continue
             if (task.sourceKind == "automation") continue
             if (task.isCompletedOrClosed) continue
-            if ("${task.deviceId}|${task.taskId}" in coveredTaskKeys) continue
+            if ((task.boardStatus == "triage" || !task.accepted) && "${task.deviceId}|${task.taskId}" in coveredTaskKeys) continue
             if (isActiveRunStatus(task.execution?.status)) continue
 
             val itemId = "work:${task.compositeId}"
