@@ -92,6 +92,7 @@ Modern Agents understand intent well enough that most tasks are independent unit
   - **Zero-deployment direct access:** Pair **iOS**, **Android**, and extra computers directly over **LAN** (QR + TLS 1.3 pinning), or attach Linux/macOS devboxes over **SSH** (`Settings → Remote & Devices` / `lever remote ssh add`) with automatic binary deployment and optional sharing to your other trusted personal devices.
   - **Lever Cloud & zero-install Cloud Web:** Sign in via Apple, Google, GitHub, or Email OTP to auto-discover devices over zero-knowledge end-to-end encryption (`mtls-v1` for native apps, `web-e2ee-v2` for browsers) anchored by an Ed25519 device endorsement chain—with APNs/FCM lock-screen push and [Cloud Web (`app.lever.wang`)](https://app.lever.wang) QR temporary or burn-on-close sessions.
   - **Self-hosted Blind Relay (`lever-relay`):** Deploy a stateless zero-knowledge relay with Docker Compose (no account/chat DB, auto-generated `relay.secret`, built-in Cloud Web workbench, ACME or self-signed SPKI pinning, and optional headless `lever-node`).
+- **[Remote Desktop](docs/remote-desktop.md)** lets paired administrators view or control a Mac or Windows PC, switch displays, and add a screenshot to the current draft. Enable system sign-in in advance for access while locked. The setup guide is in Chinese.
 
 ## Quick Start
 

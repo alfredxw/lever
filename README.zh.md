@@ -92,6 +92,7 @@
   - **免部署直连**：同 Wi-Fi 下通过二维码（TLS 1.3 证书钉扎）与 **iOS / Android** 或其他电脑**局域网直连**；直接通过 **SSH** 接入远端 Linux / macOS 开发机或 Devbox（**设置 → 远程与设备** 或 `lever remote ssh add`），自动部署并建立加密隧道，还可开启共享让同账号下的其他可信设备经本机安全访问。
   - **Lever Cloud 与零安装 Cloud Web**：支持 Apple / Google / GitHub / 邮箱验证码登录，经由客户端签名的 Ed25519 设备背书链与零知识盲中继建立端到端加密通道（原生端 `mtls-v1`、浏览器 `web-e2ee-v2`），提供 APNs / FCM 锁屏推送；在任意陌生电脑打开 [Cloud Web（`app.lever.wang`）](https://app.lever.wang) 即可扫码 7 天临时登录或关闭标签页即焚，并支持零知识浏览器 Web Push。
   - **自建零知识盲中继（`lever-relay`）**：一条 Docker Compose 即可拉起无状态盲中继（无账号/聊天数据库、自动生成 `relay.secret`、内置 Cloud Web 工作台、支持 ACME 自动证书或自签名 SPKI 指纹固定，以及可选无界面执行节点 `lever-node`）。
+- **[远程桌面](docs/remote-desktop.md)** 支持从已配对的管理员设备查看或控制 Mac 与 Windows 电脑，切换显示器，将截屏添加到当前对话草稿。锁屏后可使用预先开启的系统登录。
 
 ## 快速开始
 
