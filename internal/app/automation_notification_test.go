@@ -35,6 +35,7 @@ func TestAutomationRunNotificationState(t *testing.T) {
 		runs := []model.Run{
 			{ID: "run-quiet", SessionID: session.ID, ChatID: chat.ID, AgentID: chat.AgentID, AutomationID: plan.ID, Status: "completed", Quiet: true, CreatedAt: now()},
 			{ID: "run-notified", SessionID: session.ID, ChatID: chat.ID, AgentID: chat.AgentID, AutomationID: plan.ID, Status: "completed", Quiet: true, CustomNotified: true, CreatedAt: now()},
+			{ID: "run-promoted", SessionID: session.ID, ChatID: chat.ID, AgentID: chat.AgentID, AutomationID: plan.ID, Status: "completed", NotifyPromoted: true, CreatedAt: now()},
 			{ID: "run-asked", SessionID: session.ID, ChatID: chat.ID, AgentID: chat.AgentID, AutomationID: plan.ID, Status: "completed", Quiet: true, CreatedAt: now()},
 			{ID: "run-always", SessionID: session.ID, ChatID: chat.ID, AgentID: chat.AgentID, AutomationID: plan.ID, Status: "completed", CreatedAt: now()},
 			{ID: "run-failed", SessionID: session.ID, ChatID: chat.ID, AgentID: chat.AgentID, AutomationID: plan.ID, Status: "failed", Quiet: true, Error: "check failed", CreatedAt: now()},
@@ -75,6 +76,9 @@ VALUES('ar-skipped',?,'Skipped','schedule',?,'skipped',0,1)`, plan.ID, now()); e
 	for _, entry := range entries {
 		states[entry.ID] = entry.NotificationState
 		if entry.Execution != nil {
+			if want := entry.ID == "ar-run-notified" || entry.ID == "ar-run-promoted"; entry.Execution.ExplicitNotify != want {
+				t.Errorf("entry %s explicitNotify = %v, want %v", entry.ID, entry.Execution.ExplicitNotify, want)
+			}
 			executionStates[entry.ID] = entry.Execution.NotificationState
 		}
 	}
@@ -103,6 +107,9 @@ VALUES('ar-skipped',?,'Skipped','schedule',?,'skipped',0,1)`, plan.ID, now()); e
 	issueStates := make(map[string]string, len(issues))
 	for _, issue := range issues {
 		if issue.Execution != nil {
+			if want := issue.ID == "ar-run-notified" || issue.ID == "ar-run-promoted"; issue.Execution.ExplicitNotify != want {
+				t.Errorf("issue %s explicitNotify = %v, want %v", issue.ID, issue.Execution.ExplicitNotify, want)
+			}
 			issueStates[issue.ID] = issue.Execution.NotificationState
 		}
 	}

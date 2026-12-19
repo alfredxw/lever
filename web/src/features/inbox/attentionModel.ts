@@ -16,6 +16,8 @@ import type { NodeDescriptor } from "../../api/hub.gen.ts";
 import type { NodeOverview } from "../nodes/nodes.ts";
 import type { WorkbenchOverview } from "../../components/workbench/workbenchOverview.ts";
 
+import { notifyPolicyOf } from "../automations/automationAttention.ts";
+
 export type AttentionDomain = "agent" | "automation" | "works";
 
 export type AttentionItemKind =
@@ -407,13 +409,6 @@ export function selectAttentionItems(params: {
   return items;
 }
 
-function isPlanSilent(plan?: Automation): boolean {
-  if (!plan) return false;
-  if (plan.notifyPolicy === "silent") return true;
-  if (!plan.notifyPolicy && plan.quiet) return true;
-  return false;
-}
-
 function resolveAutomationRunAgent(
   run: AutomationRun,
   plan: Automation | undefined,
@@ -467,12 +462,13 @@ function skipsRoutineReview(
   state: AutomationRun["notificationState"],
   plan: Automation | undefined,
   status: string | undefined,
+  explicitNotify?: boolean,
 ): boolean {
   if (status !== "completed") return false;
   if (state === "quiet" || state === "handled") return true;
-  // Older hosts do not project per-run state. Keep the conservative plan-level
-  // fallback there instead of treating a missing field as explicitly active.
-  return !state && isPlanSilent(plan);
+  // "active" also describes ordinary completions. Only an explicit alert
+  // overrides silent delivery for a routine report.
+  return !explicitNotify && !!plan && notifyPolicyOf(plan) === "silent";
 }
 
 interface TopicProgressState {
@@ -711,6 +707,7 @@ export function selectUnifiedAttentionItems(params: {
         // A follow-up is a new turn, not another silent scheduled outcome.
         hasFollowUp ? undefined : plan,
         effectiveStatus,
+        run.execution?.explicitNotify,
       );
       const hasFollowUpResult =
         hasFollowUp &&
@@ -733,7 +730,10 @@ export function selectUnifiedAttentionItems(params: {
         hasRichDeliverable ||
         hasFollowUpResult;
 
-      if (!needsAttention) continue;
+      if (!needsAttention) {
+        if (skipReview) coverAutomationReview();
+        continue;
+      }
 
       // Coalesce reports, never distinct decisions from different fires.
       const planKey = `${host.hostId}:${run.automationId}:${run.targetId || ""}`;
@@ -961,8 +961,9 @@ export function selectUnifiedAttentionItems(params: {
         issue.sourceKind === "automation" &&
         (issue.execution?.reportState === "read" || skipsRoutineReview(
           issue.execution?.notificationState,
-          plansById.get(issue.automationId || ""),
+          workFollowUpCount ? undefined : plansById.get(issue.automationId || ""),
           issue.execution?.status,
+          issue.execution?.explicitNotify,
         ))
       ) {
         // The automation's own execution record is an audit surface, not a

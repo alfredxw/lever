@@ -733,11 +733,14 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 	}
 	sessionID := owner.session.ID
 	sessionTitle := strings.TrimSpace(owner.session.Title)
-	owner.mu.Unlock()
-
 	if title == "" && body == "" && payload == nil && len(actions) == 0 {
+		owner.run.NotifyPromoted = true
+		owner.dirty = true
+		owner.mu.Unlock()
 		return RunNotifyResult{Notified: true, Promoted: promoted}, nil
 	}
+	owner.mu.Unlock()
+
 	var dedupeAt time.Time
 	if key != "" {
 		dedupeAt = time.Now()

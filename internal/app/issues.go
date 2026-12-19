@@ -80,6 +80,7 @@ auto_exec AS (
     'dispatchedAt', ar.created_at,
     'activityAt', COALESCE(NULLIF(json_extract(COALESCE(lr.data, r.data),'$.finishedAt'),''),NULLIF(json_extract(COALESCE(lr.data, r.data),'$.startedAt'),''),ar.created_at),
     'notificationState',` + automationNotificationStateSQL("lr") + `,
+    'explicitNotify',` + explicitNotifySQL("lr") + `,
     'replyCount',` + automationReplyCount + `,
     ` + resultReadSQL("lr.data") + `
     'sessionRead',` + sessionReadSQL + `,

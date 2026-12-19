@@ -1219,6 +1219,7 @@ export interface TaskExecution {
    * quiet or was handled. Empty for non-automation executions and old hosts.
    */
   notificationState?: '' | 'quiet' | 'active' | 'handled';
+  explicitNotify?: boolean; // A custom notice or an explicit completion alert.
   /**
    * ResultSequence and ReportState describe the displayed turn, even if
    * other messages arrived in this session after it.
@@ -2768,6 +2769,7 @@ export interface Run {
   memoryReviewCeiling?: number /* int64 */;
   quiet?: boolean;
   quietFailure?: boolean;
+  notifyPromoted?: boolean; // Explicit request for a generic completion alert.
   customNotified?: boolean; // Run emitted a custom lever run notify alert; skip redundant generic completion alert.
   localDelegation?: boolean;
   disableWriteTools?: boolean;

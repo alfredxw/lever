@@ -655,6 +655,9 @@ func TestRunNotifyAndSilenceSemantics(t *testing.T) {
 	execPromote.mu.Lock()
 	promoteQuiet := execPromote.run.Quiet
 	promoteCustom := execPromote.run.CustomNotified
+	if !execPromote.run.NotifyPromoted {
+		t.Error("bare notify must preserve explicit promotion")
+	}
 	execPromote.mu.Unlock()
 	if promoteQuiet || promoteCustom {
 		t.Fatalf("expected bare notify to clear Quiet and keep CustomNotified=false, got quiet=%v custom=%v", promoteQuiet, promoteCustom)

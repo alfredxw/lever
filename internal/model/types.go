@@ -1248,6 +1248,7 @@ type Run struct {
 	MemoryReviewCeiling     int64          `json:"memoryReviewCeiling,omitempty"`
 	Quiet                   bool           `json:"quiet,omitempty"`
 	QuietFailure            bool           `json:"quietFailure,omitempty"`
+	NotifyPromoted          bool           `json:"notifyPromoted,omitempty"` // Explicit request for a generic completion alert.
 	CustomNotified          bool           `json:"customNotified,omitempty"` // Run emitted a custom lever run notify alert; skip redundant generic completion alert.
 	LocalDelegation         bool           `json:"localDelegation,omitempty"`
 	DisableWriteTools       bool           `json:"disableWriteTools,omitempty"`

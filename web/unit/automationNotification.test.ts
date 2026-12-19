@@ -24,7 +24,7 @@ const actionablePlan = {
   destination: { mode: "topic", agentId: agent.id },
 } as unknown as Automation;
 
-function selectRun(run: AutomationRun, issues: Issue[] = []) {
+function selectRun(run: AutomationRun, issues: Issue[] = [], plan = actionablePlan) {
   return selectUnifiedAttentionItems({
     hosts: [
       {
@@ -37,7 +37,7 @@ function selectRun(run: AutomationRun, issues: Issue[] = []) {
           runs: [],
           requests: [],
         } as unknown as Overview,
-        automations: [actionablePlan],
+        automations: [plan],
         automationRuns: [run],
         issues,
       },
@@ -82,6 +82,8 @@ test("explicit notify and always-on reports keep their existing visibility", () 
 
   const always = selectRun(
     completedRun({ notificationState: "active" }),
+    [],
+    { ...actionablePlan, notifyPolicy: "always" },
   );
   assert.equal(always.pending.length, 1);
 });
@@ -191,4 +193,43 @@ test("run-level silent outcome overrides plan while legacy hosts keep plan fallb
     ),
     false,
   );
+});
+
+test("silent scheduled reports stay out of pending even with a legacy active state or board mirror", () => {
+  const plan = { ...actionablePlan, notifyPolicy: "silent", quiet: true } as Automation;
+  const run = completedRun({
+    trigger: "schedule",
+    notificationState: "active",
+    reportItems: ["检查 9 个仓库，同步 1 个"],
+  });
+  const execution = { ...run.execution!, notificationState: "active" as const };
+  const mirror = {
+    id: run.id, automationId: plan.id, sourceKind: "automation",
+    status: "in_review", boardStatus: "review", execution,
+  } as Issue;
+  for (const notificationState of ["active", "quiet", undefined] as const) {
+    const result = selectRun({ ...run, execution, notificationState }, [mirror], plan);
+    assert.deepEqual(result.pending, []);
+  }
+  // The board can include older fires outside the recent automation feed.
+  assert.deepEqual(selectRun(run, [{ ...mirror, id: "older" }], plan).pending, []);
+  const notifiedMirror = {
+    ...mirror, id: "notified", execution: { ...execution, explicitNotify: true },
+  };
+  assert.deepEqual(
+    selectRun(run, [notifiedMirror], plan).pending.map(item => item.id),
+    ["work:local:notified"],
+  );
+  for (const overrides of [
+    { execution: { ...execution, explicitNotify: true } },
+    { pendingNotificationRunId: execution.runId, reportItems: [] },
+    { status: "failed", error: "sync failed" },
+    { status: "waiting_user" },
+    { error: "partial sync" },
+    { workItemIds: ["proposal"] },
+    { replyCount: 1, latestRunId: "reply", latestStatus: "completed", latestNotificationState: "active" },
+  ] as Partial<AutomationRun>[]) {
+    const result = selectRun({ ...run, execution, ...overrides }, [mirror], plan);
+    assert.deepEqual(result.pending.map(item => item.id), ["auto:local:arun-1"]);
+  }
 });

@@ -674,6 +674,14 @@ func automationNotificationStateSQL(runAlias string) string {
     ELSE 'active' END`, "turn.", runAlias+".")
 }
 
+// Active also includes ordinary non-quiet completions. Preserve explicit
+// notification intent separately for silent plans and their board mirrors.
+func explicitNotifySQL(runAlias string) string {
+	return strings.ReplaceAll(`json(CASE WHEN turn.data->>'$.customNotified'=1
+      OR turn.data->>'$.notifyPromoted'=1 OR json_array_length(turn.data,'$.notifications')>0
+    THEN 'true' ELSE 'false' END)`, "turn.", runAlias+".")
+}
+
 var automationExecution = `json_object(
   'automationId',ar.automation_id, 'title',ar.name, 'taskId',ar.id, 'record','automation',
   'topic',json(CASE WHEN s.kind='topic' THEN 'true' ELSE 'false' END),
@@ -681,6 +689,7 @@ var automationExecution = `json_object(
   'dispatchedAt',ar.created_at,
   'activityAt',COALESCE(NULLIF(json_extract(r.data,'$.finishedAt'),''),NULLIF(json_extract(r.data,'$.startedAt'),''),ar.created_at),
   'notificationState',` + automationNotificationStateSQL("r") + `,
+  'explicitNotify',` + explicitNotifySQL("r") + `,
   ` + resultReadSQL("COALESCE(notified.data,lr.data)") + `
   'sessionRead',` + sessionReadSQL + `,
   'sessionCleared',` + sessionClearedSQL + `,
