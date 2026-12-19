@@ -13,6 +13,7 @@ import (
 
 	"lever/internal/device"
 	"lever/internal/model"
+	"lever/internal/provider"
 	"lever/internal/store"
 )
 
@@ -151,9 +152,9 @@ func browserGuide(mode, sessionID string, command []string, automatic bool) stri
 	cmd := strings.Join(command, " ")
 	switch mode {
 	case "ego-lite":
-		return "For browser tasks, run `ego-browser skill` and follow the installed guide. Use a dedicated Space for this conversation."
+		return "If the task requires a browser, run `ego-browser skill` and follow the installed guide. Use a dedicated Space for this conversation."
 	case "agent-browser":
-		return fmt.Sprintf("For browser tasks use `%s --session %s open <url>`, then snapshot -i and interact by ref. Keep --session %s on every call. If the browser binary is missing use `%s install`.", cmd, session, session, cmd)
+		return fmt.Sprintf("If the task requires a browser, use `%s --session %s open <url>`, then snapshot -i and interact by ref. Keep --session %s on every call. If the browser binary is missing use `%s install`.", cmd, session, session, cmd)
 	}
 
 	cli := cmd + " -s=" + session
@@ -167,7 +168,7 @@ func browserGuide(mode, sessionID string, command []string, automatic bool) stri
 		}
 		connect = fmt.Sprintf("If disconnected, run `%s %s`. If approval is required, wait for the user.", cli, start)
 	}
-	return "For browser tasks reuse this conversation's Playwright session. " + connect +
+	return "If the task requires a browser, reuse this conversation's Playwright session. " + connect +
 		" Keep the same directory and -s flag for every command. Do not switch browsers or close other sessions.\n" +
 		"- Reuse the empty startup tab (about:blank) for the first destination with `" + cli + " goto <url>`. Verify the destination with `" + cli + " snapshot`. If navigation fails, check the error before opening more tabs.\n" +
 		"- Use `tab-new <url>` only for parallel work or to preserve an existing page. Open the real destination directly. Never navigate to about:blank or its fragments as a placeholder or test. Do not test browser edge cases in a user's live profile.\n" +
@@ -179,7 +180,9 @@ func browserAssigned(c *model.BrowserCLI, session model.Session, profile model.P
 		(c.AgentScope == model.AgentScopeAll || slices.Contains(c.AgentIDs, session.AgentID))
 }
 
-func (a *App) browserSkill(ctx context.Context, session model.Session, profile model.Profile) (string, string, error) {
+// Advertise the browser as a skill, with inline instructions only for runtimes
+// that cannot discover skills. Browser availability is not a turn task.
+func (a *App) browserSkill(ctx context.Context, session model.Session, profile model.Profile, config model.Provider) (string, string, error) {
 	c, err := a.browserCLI(ctx)
 	if err != nil || !browserAssigned(c, session, profile) {
 		return "", "", err
@@ -189,7 +192,10 @@ func (a *App) browserSkill(ctx context.Context, session model.Session, profile m
 		return "", "", err
 	}
 	guide := browserGuide(c.Mode, session.ID, cmd, c.Mode == "extension" && a.hasBrowserToken())
+	if !provider.ConfiguredCapabilities(config).Skills {
+		return "", guide, nil
+	}
 	dir := filepath.Join(a.Store.Dir, "sessions", session.ID, "browser-source", "lever-browser")
-	path, err := writeBuiltinSkill(dir, []byte("---\nname: lever-browser\ndescription: Use the browser selected in Lever for web navigation, interaction, forms and screenshots.\n---\n\n"+guide+"\n"))
-	return path, guide, err
+	path, err := writeBuiltinSkill(dir, []byte("---\nname: lever-browser\ndescription: When a task requires web navigation, page interaction, form entry or page screenshots, use the browser selected for this Lever session.\n---\n\n"+guide+"\n"))
+	return path, "", err
 }

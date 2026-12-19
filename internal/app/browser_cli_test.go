@@ -55,6 +55,7 @@ func TestBrowserCLISwitchAndScope(t *testing.T) {
 	writeTool("ego-browser", `test "$*" = skill && echo guide`)
 	writeTool("agent-browser", "echo version")
 	session := model.Session{ID: "session", AgentID: "allowed"}
+	plainACP := model.Provider{Type: "acp"}
 	for _, tc := range []struct{ mode, want string }{
 		{"extension", "attach --extension"},
 		{"standalone", "open --headed --persistent"},
@@ -66,22 +67,27 @@ func TestBrowserCLISwitchAndScope(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkMCP(false)
-		path, hint, err := a.browserSkill(ctx, session, model.Profile{})
-		if err != nil || !strings.Contains(hint, tc.want) {
-			t.Fatalf("%s: %s %v", tc.mode, hint, err)
+		path, hint, err := a.browserSkill(ctx, session, model.Profile{}, plainACP)
+		if err != nil || path != "" || !strings.HasPrefix(hint, "If the task requires a browser,") || !strings.Contains(hint, tc.want) {
+			t.Fatalf("%s fallback: %q %q %v", tc.mode, path, hint, err)
+		}
+		path, taskHint, err := a.browserSkill(ctx, session, model.Profile{}, model.Provider{Type: "codex"})
+		if err != nil || path == "" || taskHint != "" {
+			t.Fatalf("%s skill: %q %q %v", tc.mode, path, taskHint, err)
 		}
 		data, err := os.ReadFile(filepath.Join(path, model.SkillEntry))
 		if err != nil || !strings.Contains(string(data), hint) {
 			t.Fatalf("wrong skill: %s %v", data, err)
 		}
 	}
-	path, _, err := a.browserSkill(ctx, session, model.Profile{})
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, runtime := range []model.Provider{
 		{Type: "codex"}, {Type: "claude"}, {Type: "pi"}, {Type: "antigravity"}, {Type: "acp", PluginID: "lever.dsh"},
+		{Type: "acp", Command: "traex", Args: []string{"acp", "serve"}},
 	} {
+		path, hint, err := a.browserSkill(ctx, session, model.Profile{}, runtime)
+		if err != nil || path == "" || hint != "" {
+			t.Fatalf("%+v should only advertise a skill: %q %q %v", runtime, path, hint, err)
+		}
 		assets := t.TempDir()
 		plan, cleanup, err := a.prepareSkillPlan(ctx, model.Scope{}, model.Profile{Skills: []string{path}}, runtime, assets, builtinSkillsNone)
 		cleanup()
@@ -96,8 +102,10 @@ func TestBrowserCLISwitchAndScope(t *testing.T) {
 	}
 	assertAbsent := func(s model.Session, p model.Profile) {
 		t.Helper()
-		if path, hint, err := a.browserSkill(ctx, s, p); path != "" || hint != "" || err != nil {
-			t.Fatalf("unexpected browser skill: %s %s %v", path, hint, err)
+		for _, config := range []model.Provider{{Type: "codex"}, plainACP} {
+			if path, hint, err := a.browserSkill(ctx, s, p, config); path != "" || hint != "" || err != nil {
+				t.Fatalf("%s unexpected browser skill: %s %s %v", config.Type, path, hint, err)
+			}
 		}
 	}
 	assertAbsent(model.Session{AgentID: "other"}, model.Profile{})
@@ -194,7 +202,7 @@ test "$PLAYWRIGHT_MCP_EXTENSION_TOKEN" = "private-token" || exit 3
 	if err := a.writeMCPSecrets("playwright", mcpSecretsFile{Env: map[string]string{playwrightExtensionTokenEnv: "private-token"}}); err != nil {
 		t.Fatal(err)
 	}
-	_, guide, err := a.browserSkill(ctx, sess, owner.profile)
+	_, guide, err := a.browserSkill(ctx, sess, owner.profile, model.Provider{Type: "acp"})
 	if err != nil || !strings.Contains(guide, "lever browser attach") || strings.Contains(guide, "private-token") {
 		t.Fatalf("unexpected guide %s %v", guide, err)
 	}
