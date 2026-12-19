@@ -85,7 +85,7 @@ import {
 } from "@/features/tasks/ConversationNoteLinks";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { cn } from "@/lib/utils";
-import { Composer, type TopicLauncherToggle } from "./Composer";
+import { Composer, type TopicLauncherToggle, type TopicZoom } from "./Composer";
 import {
   ComposerDockBackdrop,
   ComposerDockSlot,
@@ -1093,6 +1093,7 @@ export const Topic = memo(function Topic({
 export type TopicConversationProps = {
   composerOverride?: ComponentProps<typeof Composer>;
   newTopicToggle?: TopicLauncherToggle;
+  topicZoom?: TopicZoom;
   positions: MessagePositions;
   chatId?: string;
   sessionId: string;
@@ -2167,6 +2168,7 @@ function TopicConversationContent({
               profile: agent.profile,
               reply: true,
               newTopicToggle: props.newTopicToggle,
+              topicZoom: props.topicZoom,
               activeRun,
               resumableRun,
               queuedRuns,

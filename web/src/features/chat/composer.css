@@ -1037,3 +1037,36 @@ button.inline-reference > span {
   background: var(--accent);
   color: var(--accent-foreground);
 }
+
+.composer .composer-topic-zoom {
+  color: var(--muted-foreground);
+  border-radius: 50%;
+}
+.composer .composer-topic-zoom[aria-expanded="true"]:not(:hover, :focus-visible, :active) {
+  background-color: transparent;
+}
+.composer .composer-topic-zoom:is(:hover, :focus-visible) {
+  color: var(--foreground);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tab-panel[data-visible="true"] .chat-panel[data-topic-view="detail"] {
+    --topic-view-scale: 0.986;
+    --topic-arrow-scale: 1.32;
+  }
+  .tab-panel[data-visible="true"] .chat-panel[data-topic-view="list"] {
+    --topic-view-scale: 1.01;
+    --topic-arrow-scale: 0.58;
+  }
+  .tab-panel[data-visible="true"] .chat-panel[data-topic-view] .composer-topic-zoom svg {
+    animation: topic-zoom-arrow 180ms cubic-bezier(0.2, 0.75, 0.3, 1);
+  }
+  .tab-panel[data-visible="true"] .chat-panel[data-topic-view] .chat-scroll {
+    animation: topic-zoom-content 170ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  }
+  @keyframes topic-zoom-arrow {
+    from { opacity: 0; transform: scale(var(--topic-arrow-scale)); }
+  }
+  @keyframes topic-zoom-content {
+    from { opacity: 0.35; transform: scale(var(--topic-view-scale)); }
+  }
+}

@@ -118,6 +118,40 @@ test("unified all-sessions hub merges main and topic sessions, stays in list on 
   await expect(sideStrip).toHaveCount(0);
   await expect(hubTab).toHaveAttribute("aria-selected", "true");
 
+  // The zoom control follows visits, not the newest message. A reply may
+  // continue in an empty list, but list-native text never becomes a reply.
+  const zoom = page.locator('.tab-panel[data-visible="true"] .composer-topic-zoom');
+  await expect(zoom).toBeDisabled();
+  await topicCard.getByRole("button", { name: "在当前对话展开话题" }).click();
+  const inline = page.locator(".chat-topic-detail:visible");
+  const reply = inline.getByRole("textbox", { name: "回复话题" });
+  await expect(zoom).toHaveAttribute("aria-expanded", "true");
+  await expect(zoom).toHaveText("");
+  await page.mouse.move(0, 0);
+  await expect(zoom).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(inline.locator(".composer-new-topic-toggle")).toHaveCount(0);
+  await reply.fill("继续核对");
+  await reply.press("ArrowLeft");
+  await zoom.click();
+  await expect(textbox).toBeFocused();
+  await expect(textbox).toHaveText("继续核对");
+  await expect(zoom).toHaveAttribute("title", /独立话题排查任务/);
+  await textbox.press("Shift+ArrowLeft");
+  expect(await page.evaluate(() => getSelection()?.toString())).toBe("核");
+  await textbox.press("Alt+KeyT");
+  await expect(reply).toHaveText("继续核对");
+  await reply.fill("");
+  await zoom.click();
+  await textbox.fill("独立的列表草稿");
+  await zoom.click();
+  await expect(reply).toHaveText("");
+  await reply.fill("只属于这个话题");
+  await zoom.click();
+  await expect(textbox).toHaveText("独立的列表草稿");
+  await zoom.click();
+  await expect(reply).toHaveText("只属于这个话题");
+  await zoom.click();
+
   // 4. Opening the legacy main session card opens it as a unified TopicConversation in the opposite (right) pane.
   await mainCard.locator(".topic-open").click();
   await expect(sideStrip).toBeVisible();

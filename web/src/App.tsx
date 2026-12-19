@@ -514,7 +514,7 @@ const HubChatPanel = memo(function HubChatPanel({
   onOpenAutomation?: (id: string) => void;
   onLocateTask?: (id: string) => void;
   onReadHost: (hostId: HostId, sessionId: string, cursor: number) => void;
-  onSelectTopicHost: (agentKey: string, tabId: string, sessionId?: string) => void;
+  onSelectTopicHost: ChatProps["onSelectTopic"];
   onOpenTopicToolHost: (
     agentKey: string,
     tabId: string,
@@ -613,9 +613,9 @@ const HubChatPanel = memo(function HubChatPanel({
     (sessionId: string, cursor: number) => onReadHost(hostId, sessionId, cursor),
     [onReadHost, hostId],
   );
-  const handleSelectTopic = useCallback(
-    (_agentId: string, chatTabId: string, sessionId?: string) =>
-      onSelectTopicHost(ownerAgentId, chatTabId, sessionId),
+  const handleSelectTopic = useCallback<ChatProps["onSelectTopic"]>(
+    (_agentId, chatTabId, sessionId, focusInput) =>
+      onSelectTopicHost(ownerAgentId, chatTabId, sessionId, focusInput),
     [onSelectTopicHost, ownerAgentId],
   );
   const handleOpenTopicTool = useCallback(
@@ -3743,9 +3743,14 @@ export default function App({
     requestFocusComposer(undefined);
     requestReveal({ tabId: parentTabId, comparisonId: origin.id });
   }
-  function selectChatTopic(agentKey: string, tabId: string, topicId?: string) {
+  function selectChatTopic(
+    agentKey: string,
+    tabId: string,
+    topicId?: string,
+    focusInput = !!topicId,
+  ) {
     setChatTopic(agentKey, tabId, topicId);
-    requestFocusComposer(topicId ? tabId : undefined);
+    requestFocusComposer(focusInput ? tabId : undefined);
   }
   function openConversation(
     hostId: HostId,
@@ -7109,6 +7114,11 @@ export default function App({
                                                 }
                                                 expandedTopicId={
                                                   t.expandedTopicId
+                                                }
+                                                recentTopicIds={
+                                                  isChatHub
+                                                    ? t.recentTopicIds
+                                                    : undefined
                                                 }
                                                 openTopics={
                                                   active

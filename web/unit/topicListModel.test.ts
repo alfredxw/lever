@@ -14,6 +14,7 @@ import {
   matchesTopicFacets,
   matchesTopicFilter,
   resolveChatStripDensity,
+  recentUnclearedTopic,
   resolveDefaultSendChatId,
   shouldDefaultAggregateTopics,
   summarizeTopicDiff,
@@ -638,4 +639,23 @@ test("matchesTopicFacets, resolveDefaultSendChatId, and buildUnifiedSessionSwitc
   assert.deepEqual(groups.live.map((x) => x.sessionId), ["s-topic-2"]);
   // Pinned main chat c1 is not duplicated in remaining chats list.
   assert.deepEqual(groups.chats.map((x) => x.chat.id), ["c2"]);
+});
+
+test("expand follows visit order, skipping missing, background and cleared topics", () => {
+  const ids = ["missing", "background", "last", "older"];
+  const items = [
+    { id: "newest", kind: "topic", unreadSequence: 10 },
+    { id: "older", kind: "main", unreadSequence: 5 },
+    { id: "last", kind: "topic", unreadSequence: 3, clearedSequence: 3 },
+    {
+      id: "background",
+      kind: "topic",
+      backgroundOnly: true,
+      unreadSequence: 4,
+    },
+  ] as Conversation[];
+  assert.equal(recentUnclearedTopic(ids, items)?.id, "older");
+  assert.equal(recentUnclearedTopic(ids, items, { last: 0 })?.id, "last");
+  assert.equal(recentUnclearedTopic(ids, items, { older: 5 }), undefined);
+  assert.equal(recentUnclearedTopic([], items), undefined);
 });

@@ -93,6 +93,9 @@ import { canContinueRun } from "./runControls";
 import {
   draftChatId,
   hasConversationDraft,
+  returnTopicReply,
+  transferComposerDraft,
+  useDraftScope,
   useComposerDraftActivity,
   useComposerDraftSummary,
 } from "./composerDraft";
@@ -115,6 +118,7 @@ import {
   hasActiveTopicFacets,
   matchesTopicFacets,
   matchesTopicFilter,
+  recentUnclearedTopic,
   resolveDefaultSendChatId,
   summarizeTopicDiff,
   type ActiveChatSummary,
@@ -205,7 +209,13 @@ type ChatProps = {
   expandedTopicUnreadSequence?: number;
   onRead: (sessionId: string, cursor: number) => void;
   expandedTopicId?: string;
-  onSelectTopic: (agentId: string, chatId: string, sessionId?: string) => void;
+  recentTopicIds?: readonly string[];
+  onSelectTopic: (
+    agentId: string,
+    tabId: string,
+    sessionId?: string,
+    focusInput?: boolean,
+  ) => void;
   onOpenTopicTool: (
     chatId: string,
     sessionId: string,
@@ -444,6 +454,36 @@ function ChatContent(props: ChatProps) {
     if (isAggregate404) setUnsupportedAgentId(agent.id);
   }, [isAggregate404, agent.id]);
   const aggregateAll = wantAggregate && !isAggregate404;
+  const draftScope = useDraftScope();
+  const recentTopic = useMemo(
+    () =>
+      aggregateAll && !inlineTopic
+        ? recentUnclearedTopic(
+            props.recentTopicIds,
+            agentOverview?.conversations,
+            clearedCursors,
+          )
+        : undefined,
+    [
+      aggregateAll,
+      inlineTopic,
+      props.recentTopicIds,
+      agentOverview?.conversations,
+      clearedCursors,
+    ],
+  );
+  useLayoutEffect(() => {
+    if (enabled && aggregateAll && inlineTopic && agentOverview) {
+      returnTopicReply(draftScope, agent.id, agentOverview.conversations);
+    }
+  }, [
+    enabled,
+    aggregateAll,
+    inlineTopic,
+    draftScope,
+    agent.id,
+    agentOverview?.conversations,
+  ]);
   const needSingleChatData = hasChat && !aggregateAll && !inlineTopic;
   const view = useInfiniteQuery({
     ...chatQuery(chatId, anchor),
@@ -1372,7 +1412,7 @@ function ChatContent(props: ChatProps) {
   });
   useFocusComposer(
     panel,
-    !inlineTopic && !find.open && !!latestPage ? focus : false,
+    !inlineTopic && !find.open && !!activeLatestPage ? focus : false,
     onFocused,
   );
   const queuedRuns = useMemo(() => {
@@ -1502,19 +1542,36 @@ function ChatContent(props: ChatProps) {
         run.input,
       );
   });
-  const collapseTopic = useEventCallback(() => {
-    setReturnToTopic(inlineTopic);
-    onSelectTopic(agent.id, sourceTabId);
+  const collapseTopic = useEventCallback((focusInput?: boolean) => {
+    // The corner action can also collapse a read-only or uploading composer.
+    // Leave its draft alone when the composer itself cannot switch.
+    if (
+      aggregateAll &&
+      inlineTopic &&
+      (focusInput || panel.current?.querySelector(".composer-topic-zoom:enabled"))
+    ) {
+      transferComposerDraft(
+        draftScope + inlineTopic,
+        draftScope + draftChatId(agent.id),
+        inlineTopic,
+      );
+    }
+    if (!focusInput) setReturnToTopic(inlineTopic);
+    onSelectTopic(agent.id, sourceTabId, undefined, focusInput);
+  });
+  const toggleTopicView = useEventCallback(() => {
+    if (inlineTopic) collapseTopic(true);
+    else if (recentTopic) onExpand(recentTopic.id);
   });
   const topicLauncher = useMemo(
     () => (inlineTopic ? { topicId: inlineTopic } : undefined),
     [inlineTopic],
   );
   const newTopicDraftSummary = useComposerDraftSummary(
-    inlineTopic && !writingNewTopic ? sendChatId : undefined,
+    !aggregateAll && inlineTopic && !writingNewTopic ? sendChatId : undefined,
   );
   const replyDraftSummary = useComposerDraftSummary(
-    inlineTopic && writingNewTopic ? inlineTopic : undefined,
+    !aggregateAll && inlineTopic && writingNewTopic ? inlineTopic : undefined,
   );
   const hasNewTopicDraft = Boolean(newTopicDraftSummary);
   const hasReplyDraft = Boolean(replyDraftSummary);
@@ -1760,7 +1817,7 @@ function ChatContent(props: ChatProps) {
       ? agent.id
       : undefined;
   const launchingNewTopic = Boolean(
-    inlineTopic && writingNewTopic && !composerReadOnlyBot,
+    !aggregateAll && inlineTopic && writingNewTopic && !composerReadOnlyBot,
   );
   const composerHasHistory =
     Boolean(main) &&
@@ -1790,6 +1847,7 @@ function ChatContent(props: ChatProps) {
     <div
       className={inlineTopic ? "chat-panel chat-topic-view" : "chat-panel"}
       ref={panel}
+      data-topic-view={aggregateAll ? (inlineTopic ? "detail" : "list") : undefined}
       data-clip-host={host.id}
       data-clip-composer={
         !inlineTopic && !composerReadOnlyBot && !agent.archived
@@ -1800,7 +1858,7 @@ function ChatContent(props: ChatProps) {
       }
       onKeyDown={(event) => {
         if (
-          !inlineTopic ||
+          (!inlineTopic && !aggregateAll) ||
           composerReadOnlyBot ||
           agent.archived ||
           !event.altKey ||
@@ -1816,6 +1874,16 @@ function ChatContent(props: ChatProps) {
           target instanceof HTMLElement &&
           target.closest('[role="dialog"], .conversation-find-bar')
         ) {
+          return;
+        }
+        if (aggregateAll) {
+          const zoom = panel.current?.querySelector<HTMLButtonElement>(
+            ".composer-topic-zoom",
+          );
+          if (zoom && !zoom.disabled) {
+            event.preventDefault();
+            zoom.click();
+          }
           return;
         }
         if (
@@ -1856,7 +1924,12 @@ function ChatContent(props: ChatProps) {
             unreadSequence={expandedTopicUnreadSequence}
             composerOverride={launcherComposerProps}
             newTopicToggle={
-              composerReadOnlyBot ? undefined : replyNewTopicToggle
+              composerReadOnlyBot || aggregateAll ? undefined : replyNewTopicToggle
+            }
+            topicZoom={
+              aggregateAll
+                ? { expanded: true, onToggle: toggleTopicView }
+                : undefined
             }
             onSelect={onExpand}
             onCollapseTopic={collapseTopic}
@@ -2413,6 +2486,15 @@ function ChatContent(props: ChatProps) {
             draftKeyOverride={aggregateAll ? draftChatId(agent.id) : undefined}
             defaultToMain={defaultToMain && !aggregateAll}
             newSessionOnly={aggregateAll}
+            topicZoom={
+              aggregateAll
+                ? {
+                    expanded: false,
+                    title: recentTopic?.title,
+                    onToggle: recentTopic ? toggleTopicView : undefined,
+                  }
+                : undefined
+            }
             session={aggregateAll ? undefined : main}
             profile={agent.profile}
             activeRun={aggregateAll ? undefined : activeRun}

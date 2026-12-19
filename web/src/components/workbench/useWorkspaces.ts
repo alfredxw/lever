@@ -77,6 +77,7 @@ export type WorkspaceTab = {
       chatId?: string;
       sendChatId?: string;
       expandedTopicId?: string;
+      recentTopicIds?: string[];
       file?: never;
       topic?: never;
     }
@@ -541,11 +542,19 @@ export function useWorkspaces(
           tab.expandedTopicId === expandedTopicId
         )
           return current;
+        const next = { ...tab, expandedTopicId };
+        if (next.kind === "chats" && next.chatMode !== "chat") {
+          const visited = expandedTopicId ?? tab.expandedTopicId;
+          if (visited && next.recentTopicIds?.[0] !== visited) {
+            next.recentTopicIds = [
+              visited,
+              ...(next.recentTopicIds ?? []).filter((id) => id !== visited),
+            ].slice(0, 24);
+          }
+        }
         return {
           ...current,
-          tabs: current.tabs.map((item) =>
-            item === tab ? { ...tab, expandedTopicId } : item,
-          ),
+          tabs: current.tabs.map((item) => (item === tab ? next : item)),
         };
       }, agentId);
     },

@@ -24,6 +24,25 @@ import {
   isConversationCleared,
 } from "../agents/autoClear.ts";
 
+export function recentUnclearedTopic(
+  ids: readonly string[] | undefined,
+  conversations: readonly Conversation[] | undefined,
+  clearedCursors?: Record<string, number>,
+) {
+  if (!ids?.length || !conversations) return;
+  const byId = new Map(conversations.map((item) => [item.id, item]));
+  for (const id of ids) {
+    const item = byId.get(id);
+    if (
+      item &&
+      !item.backgroundOnly &&
+      (item.kind === "topic" || item.kind === "main") &&
+      !isConversationCleared(item, clearedCursors?.[id] ?? item.clearedSequence)
+    )
+      return item;
+  }
+}
+
 export type TopicStatusFilter = "all" | "active" | "running" | "cleared";
 
 export type TopicFacetFilter = {

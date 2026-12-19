@@ -77,7 +77,14 @@ import { ComposerContext, ReferenceScopeContext } from "./ComposerContext";
 
 const extensions = [...promptExtensions, ReferenceNode];
 
-export type ComposerInputHandle = { focus: (position?: "end") => void };
+// A moved prompt keeps its JSON object across the two retained editors.
+// Keep selection local to that object, out of persisted draft data.
+const movedSelections = new WeakMap<JSONContent, { from: number; to: number }>();
+
+export type ComposerInputHandle = {
+  focus: (position?: "end") => void;
+  rememberSelection: () => void;
+};
 
 type Trigger = ComposerTrigger & { passive?: boolean };
 type DismissedTrigger = { prefix: string; start: number };
@@ -863,6 +870,11 @@ export function ComposerInput({
       focus: (position) => {
         editor?.commands.focus(position);
       },
+      rememberSelection: () => {
+        if (!editor || !lastEmittedValue.current) return;
+        const { from, to } = editor.state.selection;
+        movedSelections.set(lastEmittedValue.current, { from, to });
+      },
     }),
     [editor],
   );
@@ -872,14 +884,20 @@ export function ComposerInput({
   const lastEmittedValue = useRef<JSONContent | undefined>(value);
   useLayoutEffect(() => {
     if (!editor) return;
-    if (value === lastEmittedValue.current) return;
-    if (JSON.stringify(editor.getJSON()) !== JSON.stringify(value)) {
-      editor.commands.setContent(value, { emitUpdate: false });
+    if (value !== lastEmittedValue.current) {
+      if (JSON.stringify(editor.getJSON()) !== JSON.stringify(value)) {
+        editor.commands.setContent(value, { emitUpdate: false });
+        dismissed.current = [];
+        setTrigger(null);
+      }
       lastEmittedValue.current = value;
-      dismissed.current = [];
-      setTrigger(null);
     }
-  }, [editor, value]);
+    const selection = movedSelections.get(value);
+    if (selection && isVisible !== false) {
+      movedSelections.delete(value);
+      editor.commands.setTextSelection(selection);
+    }
+  }, [editor, value, isVisible]);
 
   useEffect(() => {
     if (isVisible === false) return;

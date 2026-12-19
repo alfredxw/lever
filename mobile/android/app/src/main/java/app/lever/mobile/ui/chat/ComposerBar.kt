@@ -72,6 +72,8 @@ fun ComposerBar(
     draftKey: String,
     isChatComposer: Boolean,
     initialDraft: ComposerDraft?,
+    desktopScreenshot: ByteArray? = null,
+    onDesktopScreenshotConsumed: () -> Unit = {},
     externalPrompt: Pair<Long, String>? = null,
     quotedMessage: MessageQuote? = null,
     onClearQuote: (() -> Unit)? = null,
@@ -283,17 +285,12 @@ fun ComposerBar(
         pendingUploads = pendingUploads.filterNot { it.id == id }
     }
 
-    fun handlePickedUri(uri: Uri) {
+    fun enqueueAttachment(initialName: String, mime: String?, openStream: () -> java.io.InputStream?) {
         if (attachments.size + pendingUploads.size >= AttachmentLimits.MAX_COUNT) {
             store.showBanner(L("单条消息最多添加 ${AttachmentLimits.MAX_COUNT} 个附件", "Up to ${AttachmentLimits.MAX_COUNT} attachments per message"))
             return
         }
         val pendingId = UUID.randomUUID().toString()
-        val resolver = context.contentResolver
-        val mime = resolver.getType(uri)
-        val initialName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0) else null
-        }?.takeIf { it.isNotBlank() } ?: "attachment"
         val isImg = AttachmentLimits.isImage(mime, initialName)
         val isVid = !isImg && AttachmentLimits.isVideo(mime, initialName)
         val placeholder = PendingUploadItem(
@@ -315,7 +312,7 @@ fun ComposerBar(
                     val dest = File(dir, "${pendingId}_$safeName")
                     tempFile = dest
                     var written = 0L
-                    resolver.openInputStream(uri)?.use { input ->
+                    openStream()?.use { input ->
                         FileOutputStream(dest).use { output ->
                             val buf = ByteArray(64 * 1024)
                             while (true) {
@@ -354,6 +351,21 @@ fun ComposerBar(
             }
         }
         uploadJobs[pendingId] = copyJob
+    }
+
+    fun handlePickedUri(uri: Uri) {
+        val resolver = context.contentResolver
+        val mime = resolver.getType(uri)
+        val initialName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }?.takeIf { it.isNotBlank() } ?: "attachment"
+        enqueueAttachment(initialName, mime) { resolver.openInputStream(uri) }
+    }
+
+    LaunchedEffect(desktopScreenshot) {
+        val bytes = desktopScreenshot ?: return@LaunchedEffect
+        enqueueAttachment("desktop.jpg", "image/jpeg") { bytes.inputStream() }
+        onDesktopScreenshotConsumed()
     }
 
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->

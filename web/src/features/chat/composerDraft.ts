@@ -29,6 +29,8 @@ export type DraftSelection = Selection & {
 
 export type Draft = {
   content: JSONContent;
+  // Only set while the All view is holding a reply from an expanded topic.
+  replyOriginId?: string;
   topic: boolean;
   side?: boolean;
   comparisonAgents?: string[];
@@ -290,6 +292,7 @@ function restoreDraft(
   const comparison = pending && "agentIds" in pending ? pending : undefined;
   const send = pending && "operation" in pending ? pending : undefined;
   const draft: Draft = {
+    replyOriginId: saved?.replyOriginId,
     editing: saved?.editing && {
       ...saved.editing,
       previous: restoreDraft(saved.editing.previous),
@@ -669,6 +672,10 @@ export function clearSubmission(key: string) {
 }
 
 export function saveComposerDraft(key: string, draft: Draft) {
+  const hasContent = hasInput(draft);
+  if (draft.replyOriginId && (!hasContent || !canMovePrompt(draft))) {
+    draft = { ...draft, replyOriginId: undefined };
+  }
   const previousRaw = getStoredRaw(storageKey(key));
   const cached =
     previousRaw !== null ? draftCache.get(key) : undefined;
@@ -679,7 +686,7 @@ export function saveComposerDraft(key: string, draft: Draft) {
       ? readDraft(key, previousRaw, null)
       : null;
   let updatedAt: number | undefined;
-  if (hasInput(draft)) {
+  if (hasContent) {
     const existingUpdatedAt = cachedHit
       ? cachedHit.updatedAt
       : validUpdatedAt(
@@ -757,25 +764,64 @@ export function recoverTopicLauncherDraft(id: string, scope = "") {
   draftEvents.dispatchEvent(new Event(old));
 }
 
+function canMovePrompt(draft: Draft) {
+  return (
+    !draft.editing &&
+    !draft.files.length &&
+    !draft.quote &&
+    !draft.side &&
+    !draft.comparisonAgents &&
+    !draft.afterRunIds &&
+    !draft.workingCopyId
+  );
+}
+
 // Moves plain unsent text/references when switching the destination Chat in
 // place. Never overwrites an existing target draft or moves chat-scoped edits,
 // quotes, uploaded attachments, or pending submissions.
-export function transferComposerDraft(fromKey: string, toKey: string): boolean {
+export function transferComposerDraft(
+  fromKey: string,
+  toKey: string,
+  replyOriginId?: string,
+): boolean {
   if (fromKey === toKey) return false;
   if (readSubmission(fromKey)) return false;
   if (!hasStoredComposerInput(fromKey) || hasStoredComposerInput(toKey)) {
     return false;
   }
   const from = readDraft(fromKey, getStoredRaw(storageKey(fromKey)), null);
-  if (from.editing || from.files.length > 0 || from.quote) return false;
+  if (!canMovePrompt(from)) return false;
   const to = readDraft(toKey, getStoredRaw(storageKey(toKey)), null);
+  if (!canMovePrompt(to)) return false;
   saveComposerDraft(toKey, {
     ...to,
     content: from.content,
-    topic: from.topic,
+    replyOriginId,
+    topic: replyOriginId ? true : from.topic,
   });
   clearComposerDraft(fromKey);
   return true;
+}
+
+// A list-native draft never follows the user into a topic. Return a borrowed
+// reply to its owner even when the user opens a different topic next.
+export function returnTopicReply(
+  scope: string,
+  agentId: string,
+  conversations: readonly Pick<Conversation, "id" | "agentId">[],
+) {
+  const key = scope + draftChatId(agentId);
+  if (readSubmission(key)) return;
+  const raw = getStoredRaw(storageKey(key));
+  if (!raw) return;
+  const draft = readDraft(key, raw, null);
+  const id = draft.replyOriginId;
+  if (!id || !conversations.some((c) => c.id === id && c.agentId === agentId))
+    return;
+  if (!transferComposerDraft(key, scope + id)) {
+    // Another editor already has input there. Keep both drafts independent.
+    saveComposerDraft(key, { ...draft, replyOriginId: undefined });
+  }
 }
 
 type DraftDirectory = Pick<Overview, "agents" | "chats" | "conversations">;

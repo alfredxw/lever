@@ -7043,7 +7043,7 @@ test("a pending Topic creation does not replace a Topic selected while waiting",
   await expect(selected).toHaveAttribute("aria-current", "true");
 });
 
-test("toggling new-topic mode inside a long expanded Topic preserves scroll position", async ({
+test("zooming out of a long topic and back preserves its scroll position", async ({
   page,
 }) => {
   const { url, scope } = context();
@@ -7108,7 +7108,7 @@ test("toggling new-topic mode inside a long expanded Topic preserves scroll posi
 
   const topicView = page.locator(".chat-topic-view");
   const viewport = topicView.locator(".chat-topic-detail .chat-scroll");
-  const toggle = topicView.getByRole("button", { name: "新话题", exact: true });
+  const toggle = page.locator('.tab-panel[data-visible="true"] .composer-topic-zoom');
   const jumpButton = topicView.getByRole("button", {
     name: "回到最新消息",
     exact: true,
@@ -7130,7 +7130,7 @@ test("toggling new-topic mode inside a long expanded Topic preserves scroll posi
     bottomInset: number;
     jumpVisible: boolean;
   };
-  const toggleAndRecord = async (expectedPressed: "true" | "false") => {
+  const toggleAndRecord = async () => {
     await page.evaluate(() => {
       const vp = document.querySelector<HTMLElement>(
         ".chat-topic-detail .chat-scroll",
@@ -7139,6 +7139,7 @@ test("toggling new-topic mode inside a long expanded Topic preserves scroll posi
       const outer = vp.parentElement!;
       const samples: ToggleSample[] = [];
       const capture = () => {
+        if (vp.closest('[data-visible="false"]')) return;
         const insetRaw = outer.style.getPropertyValue("--timeline-bottom-inset");
         samples.push({
           scrollTop: Math.round(vp.scrollTop),
@@ -7171,7 +7172,9 @@ test("toggling new-topic mode inside a long expanded Topic preserves scroll posi
       };
     });
     await toggle.click();
-    await expect(toggle).toHaveAttribute("aria-pressed", expectedPressed);
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
     await page.evaluate(
       () =>
         new Promise<void>((resolve) =>
@@ -7192,8 +7195,9 @@ test("toggling new-topic mode inside a long expanded Topic preserves scroll posi
   });
   await expect.poll(async () => (await metrics()).distance).toBeLessThanOrEqual(2);
   const atBottomBefore = await metrics();
-  for (const nextState of ["true", "false"] as const) {
-    const samples = await toggleAndRecord(nextState);
+  for (let i = 0; i < 2; i++) {
+    const samples = await toggleAndRecord();
+    expect(samples.length).toBeGreaterThan(0);
     const insets = new Set(samples.map((s) => s.bottomInset));
     expect(insets.size).toBe(1);
     for (const s of samples) {
@@ -7211,8 +7215,9 @@ test("toggling new-topic mode inside a long expanded Topic preserves scroll posi
     return Math.round(el.scrollTop);
   });
   await expect(jumpButton).toBeVisible();
-  for (const nextState of ["true", "false"] as const) {
-    const samples = await toggleAndRecord(nextState);
+  for (let i = 0; i < 2; i++) {
+    const samples = await toggleAndRecord();
+    expect(samples.length).toBeGreaterThan(0);
     const insets = new Set(samples.map((s) => s.bottomInset));
     expect(insets.size).toBe(1);
     for (const s of samples) {
@@ -7225,8 +7230,9 @@ test("toggling new-topic mode inside a long expanded Topic preserves scroll posi
   await viewport.evaluate((el) => {
     el.scrollTop = 600;
   });
-  for (const nextState of ["true", "false"] as const) {
-    const samples = await toggleAndRecord(nextState);
+  for (let i = 0; i < 2; i++) {
+    const samples = await toggleAndRecord();
+    expect(samples.length).toBeGreaterThan(0);
     const insets = new Set(samples.map((s) => s.bottomInset));
     expect(insets.size).toBe(1);
     for (const s of samples) {
@@ -7234,14 +7240,15 @@ test("toggling new-topic mode inside a long expanded Topic preserves scroll posi
     }
   }
 
-  // 4. Multi-line reply draft toggled to empty new topic and back transitions monotonically without spikes/drops.
+  // 4. Multi-line reply draft carried to the list and back transitions monotonically without spikes/drops.
   await topicView.locator(".prompt-editor").fill("l1\nl2\nl3\nl4\nl5");
   await viewport.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
   });
   await expect.poll(async () => (await metrics()).distance).toBeLessThanOrEqual(2);
-  for (const nextState of ["true", "false"] as const) {
-    const samples = await toggleAndRecord(nextState);
+  for (let i = 0; i < 2; i++) {
+    const samples = await toggleAndRecord();
+    expect(samples.length).toBeGreaterThan(0);
     const startInset = samples[0].bottomInset;
     const endInset = samples[samples.length - 1].bottomInset;
     const minInset = Math.min(startInset, endInset);
@@ -7276,8 +7283,8 @@ test("expanded and tabbed Topics float compact top-left navigation buttons that 
   const detailScroll = detail.locator(".chat-scroll");
   const topBack = detail.getByRole("button", { name: "收起并返回消息列表" });
   const composer = detail.locator(".composer");
-  const newTopicToggle = composer.getByRole("button", {
-    name: "新话题",
+  const zoom = composer.getByRole("button", {
+    name: "收起话题",
     exact: true,
   });
 
@@ -7287,8 +7294,8 @@ test("expanded and tabbed Topics float compact top-left navigation buttons that 
     page.getByRole("button", { name: "收起并返回消息列表" }),
   ).toHaveCount(1);
   await expect(topBack).toBeVisible();
-  await expect(newTopicToggle).toBeVisible();
-  await expect(newTopicToggle).toHaveAttribute("aria-pressed", "false");
+  await expect(zoom).toBeVisible();
+  await expect(zoom).toHaveAttribute("aria-expanded", "true");
   await composer.screenshot({
     path: testInfo.outputPath("single-composer-with-toggle.png"),
     animations: "disabled",
@@ -7331,7 +7338,7 @@ test("expanded and tabbed Topics float compact top-left navigation buttons that 
     .toBeLessThanOrEqual(32);
 
   await topBack.click();
-  await expect(page.locator(".chat-topic-view")).toHaveCount(0);
+  await expect(page.locator(".chat-topic-view")).toBeHidden();
 
   // Standalone Topic tab floats a compact top-left arrow that reveals "定位原消息" on hover.
   await card.locator(".topic-open").click();

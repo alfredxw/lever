@@ -31,8 +31,10 @@ import {
   Check,
   X,
   LoaderCircle,
+  Maximize2,
   MessageCircle,
   MessagesCircle,
+  Minimize2,
   Pause,
   Play,
   Plus,
@@ -184,6 +186,12 @@ type RunPermissionChange = { run: Run } & (
   | { allow: boolean }
 );
 
+export type TopicZoom = {
+  expanded: boolean;
+  title?: string;
+  onToggle?: () => void;
+};
+
 export type TopicLauncherToggle = {
   active: boolean;
   hasOtherDraft?: boolean;
@@ -205,6 +213,7 @@ type ComposerProps = {
   draftKeyOverride?: string;
   topicLauncher?: { topicId: string };
   newTopicToggle?: TopicLauncherToggle;
+  topicZoom?: TopicZoom;
   activeRun?: Run;
   resumableRun?: Run;
   queuedRuns?: Run[];
@@ -283,6 +292,7 @@ export function areComposerPropsEqual(
     prev.newSessionOnly === next.newSessionOnly &&
     prev.draftKeyOverride === next.draftKeyOverride &&
     prev.topicLauncher?.topicId === next.topicLauncher?.topicId &&
+    shallowEqualRecord(prev.topicZoom, next.topicZoom) &&
     (prev.newTopicToggle === next.newTopicToggle ||
       (Boolean(prev.newTopicToggle) &&
         Boolean(next.newTopicToggle) &&
@@ -318,6 +328,7 @@ export const Composer = memo(function Composer({
   draftKeyOverride,
   topicLauncher,
   newTopicToggle,
+  topicZoom,
   activeRun,
   resumableRun,
   queuedRuns = [],
@@ -2604,6 +2615,35 @@ export const Composer = memo(function Composer({
                     <Plus />
                   )}
                 </InputGroupButton>
+                {topicZoom && (
+                  <InputGroupButton
+                    variant="ghost"
+                    size="icon-sm"
+                    className="composer-topic-zoom"
+                    aria-expanded={topicZoom.expanded}
+                    aria-label={
+                      topicZoom.expanded
+                        ? t("chat.collapseCurrentTopic")
+                        : t("chat.expandRecentTopic")
+                    }
+                    title={
+                      topicZoom.expanded
+                        ? t("chat.collapseTopic")
+                        : topicZoom.onToggle
+                          ? t("chat.expandRecentTopicTitle", {
+                              title: topicZoom.title || t("chat.topic"),
+                            })
+                          : t("chat.noRecentTopic")
+                    }
+                    disabled={!topicZoom.onToggle || sending || uploading}
+                    onClick={() => {
+                      textbox.current?.rememberSelection();
+                      topicZoom.onToggle?.();
+                    }}
+                  >
+                    {topicZoom.expanded ? <Minimize2 /> : <Maximize2 />}
+                  </InputGroupButton>
+                )}
                 {newTopicToggle && !draft.editing && !sideMode && (
                   <InputGroupButton
                     variant={newTopicToggle.active ? "default" : "ghost"}

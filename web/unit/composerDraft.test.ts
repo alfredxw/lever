@@ -4,6 +4,8 @@ import {
   clearComposerDraft,
   migrateDeviceDrafts,
   deviceDraftPrefix,
+  draftChatId,
+  returnTopicReply,
   clearSubmission,
   conversationDraftKey,
   formatDraftPreview,
@@ -485,4 +487,70 @@ test("transferComposerDraft moves plain unsent input without clobbering target d
     selection: srcSel,
   });
   assert.equal(transferComposerDraft("c-pending", "c-empty"), false);
+});
+
+test("All can borrow an unfinished reply and return it only to its original topic", () => {
+  const scope = deviceDraftPrefix("mac");
+  const list = scope + draftChatId("agent");
+  const topic = scope + "one";
+  const sessions = [
+    { id: "two", agentId: "agent" },
+    { id: "one", agentId: "agent" },
+  ];
+  saveComposerDraft(topic, emptyDraft({ content: textPrompt("first") }));
+  assert.equal(transferComposerDraft(topic, list, "one"), true);
+  assert.equal(hasStoredComposerInput(topic), false);
+  assert.equal(readComposerDraftSummary(list)?.text, "first");
+  const borrowed: Draft = JSON.parse(
+    storage.getItem("lever:composer:" + list)!,
+  );
+  saveComposerDraft(list, { ...borrowed, content: textPrompt("continued") });
+  syncAllComposerDrafts();
+  returnTopicReply(scope, "agent", [{ id: "one", agentId: "other" }]);
+  assert.equal(hasStoredComposerInput(topic), false);
+  returnTopicReply(scope, "agent", sessions);
+  assert.equal(readComposerDraftSummary(topic)?.text, "continued");
+  assert.equal(hasStoredComposerInput(scope + "two"), false);
+  assert.equal(hasStoredComposerInput(list), false);
+  assert.equal(hasStoredComposerInput("one"), false);
+
+  saveComposerDraft(list, emptyDraft({ content: textPrompt("separate") }));
+  assert.equal(transferComposerDraft(topic, list, "one"), false);
+  returnTopicReply(scope, "agent", sessions);
+  assert.equal(readComposerDraftSummary(topic)?.text, "continued");
+  assert.equal(readComposerDraftSummary(list)?.text, "separate");
+});
+
+test("cleared, sent and conflicting replies cannot redirect later list input", () => {
+  const list = draftChatId("agent");
+  const sessions = [{ id: "one", agentId: "agent" }];
+  for (const reset of ["erase", "send", "conflict"]) {
+    clearComposerDraft(list);
+    saveComposerDraft("one", emptyDraft({ content: textPrompt("reply") }));
+    assert.equal(transferComposerDraft("one", list, "one"), true);
+    const read = (): Draft =>
+      JSON.parse(storage.getItem("lever:composer:" + list)!);
+    if (reset === "conflict") {
+      saveComposerDraft(
+        "one",
+        emptyDraft({ content: textPrompt("other editor") }),
+      );
+      returnTopicReply("", "agent", sessions);
+      assert.equal(readComposerDraftSummary("one")?.text, "other editor");
+      assert.equal(readComposerDraftSummary(list)?.text, "reply");
+      clearComposerDraft("one");
+    } else if (reset === "send") {
+      clearComposerDraft(list);
+    } else {
+      saveComposerDraft(list, { ...read(), content: textPrompt("") });
+    }
+    saveComposerDraft(list, {
+      ...emptyDraft(),
+      ...read(),
+      content: textPrompt("new"),
+    });
+    returnTopicReply("", "agent", sessions);
+    assert.equal(hasStoredComposerInput("one"), false);
+    assert.equal(readComposerDraftSummary(list)?.text, "new");
+  }
 });
