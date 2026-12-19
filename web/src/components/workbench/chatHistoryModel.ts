@@ -227,6 +227,52 @@ function aggregateStatus(
   return best;
 }
 
+function isUnread(
+  conversation: Conversation,
+  readCursors: Record<string, number>,
+) {
+  return (
+    !conversation.backgroundOnly &&
+    conversation.unreadSequence >
+      Math.max(
+        readCursors[conversation.id] ?? 0,
+        conversation.readSequence ?? 0,
+      )
+  );
+}
+
+export type MasterChatStatus = ChatHistoryStatus | "queued" | "unread";
+
+export function masterChatStatus(
+  overview: ChatHistoryOverview,
+  chatId: string,
+  readCursors: Record<string, number>,
+): MasterChatStatus | undefined {
+  const sessions = overview.conversations.filter(
+    (item) => item.chatId === chatId,
+  );
+  const main = sessions.find((item) => item.kind === "main");
+  const runs = overview.runs.filter((run) => run.chatId === chatId);
+  const requests = overview.requests.filter((req) => req.chatId === chatId);
+  const showDelegations =
+    effectiveDelegationVisibility(overview.delegationSettings) === "running";
+
+  // A Topic waiting for input must not mask an ongoing reply in the main thread.
+  if (main) {
+    const status = aggregateStatus(
+      runs.filter((run) => run.sessionId === main.id),
+      requests.some((req) => req.sessionId === main.id),
+      showDelegations,
+    );
+    if (status) return status;
+  }
+  const status = aggregateStatus(runs, requests.length > 0, showDelegations);
+  if (status) return status;
+  if (runs.some((run) => !run.quiet && run.status === "queued"))
+    return "queued";
+  if (sessions.some((item) => isUnread(item, readCursors))) return "unread";
+}
+
 export function buildChatHistory({
   agentId,
   overview,
@@ -332,13 +378,7 @@ export function buildChatHistory({
           )
         : 0;
       const conversationDraftIso = draftUpdatedAtIso(conversationDraftMs);
-      const conversationUnread =
-        !conversation.backgroundOnly &&
-        conversation.unreadSequence >
-          Math.max(
-            readCursors[conversation.id] ?? 0,
-            conversation.readSequence ?? 0,
-          );
+      const conversationUnread = isUnread(conversation, readCursors);
       if (conversationUnread) {
         unread = true;
       }

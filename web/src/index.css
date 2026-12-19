@@ -3230,6 +3230,31 @@ button.pending-mark:focus-visible {
   flex: none;
 }
 
+.master-chat-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: none;
+  max-width: 60%;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+.master-chat-status svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+.master-chat-status[data-status="waiting_user"],
+.master-chat-status[data-status="waiting_blocked"],
+.master-chat-status[data-status="unknown"] {
+  color: var(--status-attention);
+}
+.sidebar-secretary-title-row .master-chat-status {
+  font-size: 11px;
+}
+
 .sidebar-secretary-sub {
   font-size: 11px;
   color: var(--muted-foreground);

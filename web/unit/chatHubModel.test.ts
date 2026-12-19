@@ -2,9 +2,22 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   chatHubTabId,
+  hasAgentSessions,
   normalizeWorkspaceChatHub,
 } from "../src/components/workbench/chatHubModel.ts";
 import { collectOpenSessionIds } from "../src/features/agents/autoClear.ts";
+
+test("the All composer requires a visible session for this Agent", () => {
+  const hidden = [
+    { agentId: "other", kind: "main" },
+    { agentId: "one", kind: "topic", backgroundOnly: true },
+    { agentId: "one", kind: "automation" },
+  ];
+  assert.equal(hasAgentSessions(undefined, "one"), false);
+  assert.equal(hasAgentSessions(hidden, "one"), false);
+  for (const kind of ["main", "topic"])
+    assert.equal(hasAgentSessions([...hidden, { agentId: "one", kind }], "one"), true);
+});
 
 test("normalizeWorkspaceChatHub merges v0.3.0 main-pane chats into one hub and preserves side chats", () => {
   const legacy = {

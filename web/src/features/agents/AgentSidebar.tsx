@@ -58,6 +58,9 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { MouseSensor } from "@/lib/dndSensors";
 import type { Agent, Conversation } from "@/api/types.gen";
+import type { MasterChatStatus } from "@/components/workbench/chatHistoryModel";
+import { MasterStatus } from "@/features/inbox/MasterStatus";
+import { AgentWorkingBars } from "./AgentWorkingBars";
 import type { AttentionDomainCounts } from "@/features/inbox/attentionModel";
 import {
   HostProvider,
@@ -284,6 +287,7 @@ export function AgentSidebar({
   attentionCount = 0,
   attentionOpen = false,
   secretaryEntry,
+  masterStatus,
   onOpenAttention,
   ...navigation
 }: SidebarNavigation & {
@@ -315,6 +319,7 @@ export function AgentSidebar({
   onPreview: (agentKey: string) => void;
   attentionCount?: number;
   attentionOpen?: boolean;
+  masterStatus?: MasterChatStatus;
   secretaryEntry?: {
     hostId: HostId;
     agent: Agent;
@@ -1047,7 +1052,7 @@ export function AgentSidebar({
               type="button"
               className="sidebar-secretary-chat"
               aria-current={selected === secretaryEntry.key ? "page" : undefined}
-              title={t("attentionInbox.sidebarHint")}
+              title={`${secretaryEntry.agent.name} · ${t("attentionInbox.sidebarHint")}`}
               onClick={() => onOpenAttention()}
             >
               <span className="sidebar-secretary-body">
@@ -1055,9 +1060,13 @@ export function AgentSidebar({
                   <span className="sidebar-secretary-name">
                     {secretaryEntry.agent.name}
                   </span>
-                  <span className="sidebar-secretary-tag">
-                    {t("attentionInbox.sidebarLabel")}
-                  </span>
+                  {masterStatus ? (
+                    <MasterStatus status={masterStatus} />
+                  ) : (
+                    <span className="sidebar-secretary-tag">
+                      {t("attentionInbox.sidebarLabel")}
+                    </span>
+                  )}
                 </span>
                 <span className="sidebar-secretary-sub">
                   {secretaryEntry.domainCounts.total > 0
@@ -1066,7 +1075,9 @@ export function AgentSidebar({
                         automation: secretaryEntry.domainCounts.automation,
                         works: secretaryEntry.domainCounts.works,
                       })
-                    : t("attentionInbox.sidebarClearSub")}
+                    : masterStatus
+                      ? t("attentionInbox.emptyTitle")
+                      : t("attentionInbox.sidebarClearSub")}
                 </span>
               </span>
               <span
@@ -2431,11 +2442,7 @@ const AgentRow = memo(function AgentRow({
           aria-label={workingLabel}
           title={workingLabel}
         >
-          <span className="agent-working-bars" aria-hidden="true">
-            <span />
-            <span />
-            <span />
-          </span>
+          <AgentWorkingBars />
           <span>{working}</span>
         </span>
       )}

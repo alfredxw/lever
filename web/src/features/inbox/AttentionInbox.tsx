@@ -36,6 +36,8 @@ import {
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import translations from "@/i18n";
+import type { MasterChatStatus } from "@/components/workbench/chatHistoryModel";
+import { MasterStatus } from "./MasterStatus";
 import {
   HostProvider,
   useHost,
@@ -1443,6 +1445,7 @@ export function AttentionInbox({
   activeSessionKeys,
   domainCounts,
   secretary,
+  masterStatus,
   masterChatId,
   legacyMasterChats = [],
   sideSplitOpen = false,
@@ -1473,6 +1476,7 @@ export function AttentionInbox({
   activeSessionKeys?: ReadonlySet<string>;
   domainCounts?: AttentionDomainCounts;
   secretary?: SecretaryAgentMatch;
+  masterStatus?: MasterChatStatus;
   masterChatId?: string;
   legacyMasterChats?: Chat[];
   sideSplitOpen?: boolean;
@@ -3434,29 +3438,32 @@ export function AttentionInbox({
               {secretary?.agent.name || t("attentionInbox.title")}
             </span>
           </h2>
-          <button
-            type="button"
-            className="master-header-status"
-            data-clickable={hasPending || undefined}
-            data-tone={counts.agent > 0 ? "attention" : undefined}
-            aria-expanded={isExpanded}
-            disabled={!hasPending}
-            onClick={() => {
-              if (!hasPending) return;
-              setDeckMode((prev) =>
-                prev === "expanded"
-                  ? "focused"
-                  : counts.total > 1 || overlayDeck
-                    ? "expanded"
-                    : "focused",
-              );
-            }}
-          >
-            {counts.agent > 0 && (
-              <span className="decision-live-dot" aria-hidden="true" />
-            )}
-            <span className="truncate tabular-nums">{headerStatusText}</span>
-          </button>
+          {masterStatus && <MasterStatus status={masterStatus} />}
+          {(hasPending || !masterStatus) && (
+            <button
+              type="button"
+              className="master-header-status"
+              data-clickable={hasPending || undefined}
+              data-tone={counts.agent > 0 ? "attention" : undefined}
+              aria-expanded={isExpanded}
+              disabled={!hasPending}
+              onClick={() => {
+                if (!hasPending) return;
+                setDeckMode((prev) =>
+                  prev === "expanded"
+                    ? "focused"
+                    : counts.total > 1 || overlayDeck
+                      ? "expanded"
+                      : "focused",
+                );
+              }}
+            >
+              {counts.agent > 0 && (
+                <span className="decision-live-dot" aria-hidden="true" />
+              )}
+              <span className="truncate tabular-nums">{headerStatusText}</span>
+            </button>
+          )}
         </div>
 
         <div className="attention-inbox-topbar-right">

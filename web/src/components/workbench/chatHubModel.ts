@@ -9,6 +9,20 @@ export type ChatHubMode = "all" | "chat" | "draft";
 
 export const chatHubTabId = (agentId: string) => `chats:${agentId}`;
 
+// Until the first foreground session exists, the All tab still renders
+// the single-chat composer. Tool insertions must target the same draft.
+export function hasAgentSessions(
+  conversations: readonly { agentId: string; kind: string; backgroundOnly?: boolean }[] | undefined,
+  agentId: string,
+) {
+  return !!conversations?.some(
+    (item) =>
+      item.agentId === agentId &&
+      !item.backgroundOnly &&
+      (item.kind === "main" || item.kind === "topic"),
+  );
+}
+
 type NormalizableTab = PaneTab & {
   kind: string;
   title: string;

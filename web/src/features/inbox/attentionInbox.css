@@ -1868,6 +1868,9 @@
   .attention-inbox-topbar {
     padding: 6px 12px;
   }
+  .master-chat-status:has(+ .master-header-status) .truncate {
+    display: none;
+  }
   .master-header-status:disabled {
     display: none;
   }

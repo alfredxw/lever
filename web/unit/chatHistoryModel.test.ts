@@ -7,6 +7,7 @@ import {
   filterChatHistory,
   preferredAgentChat,
   preferredMasterChat,
+  masterChatStatus,
   type ChatHistoryOverview,
 } from "../src/components/workbench/chatHistoryModel.ts";
 
@@ -529,4 +530,79 @@ test("master prefers continuous user chat and never falls back to external activ
   assert.equal(pick([...other, topic, main]), main);
   assert.equal(pick([...other, topic]), topic);
   assert.equal(pick(other), undefined);
+});
+
+test("Master prioritizes its main reply over Topics and ignores unrelated activity", () => {
+  const main = { chatId: "master", sessionId: "main" };
+  const topic = { chatId: "master", sessionId: "topic" };
+  const other = { chatId: "other", sessionId: "elsewhere" };
+  const overview: ChatHistoryOverview = {
+    chats: [makeChat({ id: "master" })],
+    conversations: [
+      makeConversation({ id: "main", chatId: "master" }),
+      makeConversation({ id: "topic", chatId: "master", kind: "topic" }),
+    ],
+    runs: [
+      { ...other, status: "running" },
+      { ...main, status: "running", quiet: true },
+    ],
+    requests: [other],
+  };
+  const status = (changes: Partial<ChatHistoryOverview>) =>
+    masterChatStatus({ ...overview, ...changes }, "master", {});
+  assert.equal(status({}), undefined);
+  assert.equal(status({ requests: [topic] }), "waiting_user");
+  assert.equal(status({ runs: [{ ...topic, status: "running" }] }), "running");
+  assert.equal(
+    status({
+      runs: [{ ...main, status: "running" }],
+      requests: [topic],
+    }),
+    "running",
+  );
+  assert.equal(
+    status({
+      runs: [{ ...main, status: "running" }],
+      requests: [main],
+    }),
+    "waiting_user",
+  );
+  for (const value of ["queued", "paused", "unknown", "waiting_user"]) {
+    assert.equal(status({ runs: [{ ...main, status: value }] }), value);
+  }
+  assert.equal(
+    status({
+      runs: [
+        { ...main, status: "queued", waiting: true, waitingBlocked: true },
+      ],
+    }),
+    "waiting_blocked",
+  );
+});
+
+test("Master clears its unread indicator on local or synced read and ignores background events", () => {
+  const main = makeConversation({
+    id: "main",
+    chatId: "master",
+    unreadSequence: 3,
+  });
+  const overview = {
+    chats: [],
+    runs: [],
+    requests: [],
+    conversations: [
+      main,
+      makeConversation({
+        id: "bg",
+        chatId: "master",
+        unreadSequence: 9,
+        backgroundOnly: true,
+      }),
+      makeConversation({ id: "old", chatId: "legacy", unreadSequence: 7 }),
+    ],
+  };
+  assert.equal(masterChatStatus(overview, "master", {}), "unread");
+  assert.equal(masterChatStatus(overview, "master", { main: 3 }), undefined);
+  main.readSequence = 3;
+  assert.equal(masterChatStatus(overview, "master", {}), undefined);
 });

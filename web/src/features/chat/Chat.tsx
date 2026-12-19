@@ -35,6 +35,7 @@ import {
   classifyChatSource,
   type ChatSourceGroup,
 } from "@/components/workbench/chatHistoryModel";
+import { hasAgentSessions } from "@/components/workbench/chatHubModel";
 import type {
   ChatHubMode,
   ChatHubPatch,
@@ -419,13 +420,8 @@ function ChatContent(props: ChatProps) {
   const { data: agentOverview } = useAgentChatsOverview(agent.id, enabled);
   const aggregateUnsupported = unsupportedAgentId === agent.id;
   const hasAnyAgentSessions = useMemo(
-    () =>
-      (agentOverview?.conversations ?? []).some(
-        (conv) =>
-          !conv.backgroundOnly &&
-          (conv.kind === "topic" || conv.kind === "main"),
-      ),
-    [agentOverview?.conversations],
+    () => hasAgentSessions(agentOverview?.conversations, agent.id),
+    [agentOverview?.conversations, agent.id],
   );
   const canAggregate =
     !standalone && hasAnyAgentSessions && !aggregateUnsupported;

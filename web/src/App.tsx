@@ -47,7 +47,12 @@ import {
   WorkspaceActions,
   WorkspacePanelControls,
 } from "@/components/workbench/WorkspaceActions";
-import { preferredAgentChat, preferredMasterChat } from "@/components/workbench/chatHistoryModel";
+import {
+  masterChatStatus,
+  preferredAgentChat,
+  preferredMasterChat,
+} from "@/components/workbench/chatHistoryModel";
+import { hasAgentSessions } from "@/components/workbench/chatHubModel";
 import { WorkspaceDivider } from "@/components/workbench/WorkspaceDivider";
 import {
   selectAgentActivity,
@@ -2042,24 +2047,33 @@ export default function App({
         : [],
     [selectedActivity?.chats, selectedAddr],
   );
-  const masterChat = useMemo(() => {
-    if (!secretaryEntry) return;
-    const overview = overviewsByHost.get(secretaryEntry.hostId);
-    if (!overview) return;
-    return preferredMasterChat(overview, secretaryEntry.agent.id);
-  }, [secretaryEntry, overviewsByHost]);
+  const masterOverview =
+    secretaryEntry && overviewsByHost.get(secretaryEntry.hostId);
+  const masterChat = useMemo(
+    () =>
+      masterOverview && secretaryEntry
+        ? preferredMasterChat(masterOverview, secretaryEntry.agent.id)
+        : undefined,
+    [masterOverview, secretaryEntry],
+  );
+  const masterStatus = useMemo(() => {
+    if (!masterOverview || !secretaryEntry || !masterChat) return;
+    return masterChatStatus(
+      masterOverview,
+      masterChat.id,
+      readState.cursorsByHost.get(secretaryEntry.hostId) ?? emptyReadCursors,
+    );
+  }, [masterOverview, secretaryEntry, masterChat, readState.cursorsByHost]);
   const legacyMasterChats = useMemo(() => {
-    if (!secretaryEntry || !masterChat) return noChats;
-    const overview = overviewsByHost.get(secretaryEntry.hostId);
-    if (!overview) return noChats;
-    return overview.chats.filter(
+    if (!masterOverview || !secretaryEntry || !masterChat) return noChats;
+    return masterOverview.chats.filter(
       (chat) =>
         chat.agentId === secretaryEntry.agent.id &&
         chat.id !== masterChat.id &&
         !chat.channel &&
         !chat.taskId,
     );
-  }, [secretaryEntry, masterChat, overviewsByHost]);
+  }, [secretaryEntry, masterChat, masterOverview]);
   const isMaster = secretaryEntry?.key === selected;
   const firstChat = useMemo(
     () =>
@@ -3339,14 +3353,7 @@ export default function App({
         item.id === hubId && item.kind === "chats",
     );
     const hostOverview = overviewsByHost.get(hostId);
-    const hasAgentSessions = Boolean(
-      hostOverview?.conversations.some(
-        (conv) =>
-          conv.agentId === agentId &&
-          !conv.backgroundOnly &&
-          (conv.kind === "topic" || conv.kind === "main"),
-      ),
-    );
+    const hasSessions = hasAgentSessions(hostOverview?.conversations, agentId);
     const preferredChatId =
       existingHub?.chatId ??
       hostOverview?.chats.find((chat) => chat.agentId === agentId)?.id;
@@ -3363,7 +3370,7 @@ export default function App({
           kind: "chats",
           title: t("chat.activeChatsAll"),
           chatMode:
-            hasAgentSessions && (agentKey !== secretaryEntry?.key || masterChat)
+            hasSessions && (agentKey !== secretaryEntry?.key || masterChat)
               ? "all"
               : "draft",
           ...(preferredChatId ? { chatId: preferredChatId } : {}),
@@ -3477,8 +3484,14 @@ export default function App({
     if (target.kind === "topic") return target.topic.sessionId;
     if (target.kind === "chats") {
       if (target.expandedTopicId) return target.expandedTopicId;
-      if (target.chatMode !== "chat") return draftChatId(rawAgentId);
-      return target.chatId ?? chats[0]?.id ?? draftChatId(rawAgentId);
+      if (
+        target.chatMode === "draft" ||
+        (target.chatMode !== "chat" &&
+          hasAgentSessions(selectedOverview?.conversations, rawAgentId))
+      ) return draftChatId(rawAgentId);
+      return chats.find((chat) => chat.id === target.chatId)?.id ??
+        preferredAgentChat(chats, rawAgentId)?.id ??
+        draftChatId(rawAgentId);
     }
     if (target.kind === "chat" && target.expandedTopicId)
       return target.expandedTopicId;
@@ -6095,6 +6108,7 @@ export default function App({
           domainCounts={unifiedPending.domainCounts}
           secretary={secretaryMatch}
           masterChatId={masterChat?.id}
+          masterStatus={masterStatus}
           legacyMasterChats={legacyMasterChats}
           sideSplitOpen={split}
           activeSideSessionId={activeSideSessionId}
@@ -6271,6 +6285,7 @@ export default function App({
                   attentionCount={attentionItems.length}
                   attentionOpen={attentionOpen}
                   secretaryEntry={secretaryEntry}
+                  masterStatus={masterStatus}
                   onOpenAttention={openAttentionInbox}
                   overviewsByHost={overviewsByHost}
                   activitiesByHost={activitiesByHost}
