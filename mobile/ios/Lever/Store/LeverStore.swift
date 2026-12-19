@@ -577,7 +577,7 @@ final class LeverStore {
         }
         let items = run.items ?? []
         var activeKeys = Set<String>()
-        for item in items where item.status == "running" && (item.kind == "text" || item.kind == "reasoning") {
+        for item in items where item.streamsText {
             let key = "\(run.id):\(item.id)"
             activeKeys.insert(key)
             if let box = liveItemTextByKey[key] {

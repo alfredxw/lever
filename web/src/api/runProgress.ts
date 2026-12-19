@@ -22,7 +22,7 @@ export function applyRunProgress(run: Run, event: Event): Run {
   if (typeof patch.text === "string" && patch.text.length > 0) {
     // Latest-wins direct replacement: resilient to dropped intermediate frames.
     text = patch.text;
-    if (text === item.text || (rev === 0 && text.length < item.text.length)) {
+    if (rev === 0 && text.length < item.text.length) {
       return run;
     }
   } else {
@@ -31,8 +31,7 @@ export function applyRunProgress(run: Run, event: Event): Run {
     text = base + append;
     if (
       !item.text.startsWith(base) ||
-      !text.startsWith(item.text) ||
-      text === item.text
+      !text.startsWith(item.text)
     ) {
       return run;
     }
@@ -47,6 +46,7 @@ export function applyRunProgress(run: Run, event: Event): Run {
     }
     latestProgressRev.set(key, rev);
   }
+  if (text === item.text) return run;
   const items = run.items!.slice();
   items[index] = { ...item, text };
   return { ...run, items };

@@ -517,7 +517,9 @@ export function connectEvents(
       applyProgressImmediate([event]);
       return;
     }
-    const key = `${event.runId ?? ""}:${event.progress?.id ?? ""}`;
+    const key = `${event.nodeId ?? ""}:${event.runId ?? ""}:${event.progress?.id ?? ""}`;
+    const pendingRev = pendingProgress.get(key)?.progress?.rev ?? 0;
+    if (pendingRev > (event.progress?.rev ?? 0)) return;
     pendingProgress.set(key, event);
     if (progressFrame === undefined) {
       progressFrame = requestAnimationFrame(() => {

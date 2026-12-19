@@ -148,6 +148,41 @@ test("cursorless frames patch loaded text without advancing history or notifying
   }
 });
 
+test("a delayed progress frame cannot replace a newer frame in the same render batch", () => {
+  const stream = mockRunStream();
+  const key = ["run", run.id];
+  queryClient.setQueryData(key, {
+    ...run,
+    items: [{ id: "cmd", kind: "tool", text: "", status: "running" }],
+  });
+  const { requestAnimationFrame, cancelAnimationFrame } = globalThis;
+  let render: FrameRequestCallback | undefined;
+  globalThis.requestAnimationFrame = (callback) => {
+    render = callback;
+    return 1;
+  };
+  globalThis.cancelAnimationFrame = () => {};
+  try {
+    const send = (rev: number, text: string) => stream.send({
+      type: "run-progress", sequence: 0, runId: run.id, chatId: run.chatId,
+      sessionId: run.sessionId, progress: { id: "cmd", kind: "tool", rev, text },
+    });
+    send(3, "一二");
+    send(2, "一");
+    render!(0);
+    assert.equal(queryClient.getQueryData<Run>(key)?.items[0].text, "一二");
+    send(5, "一二");
+    render!(0);
+    send(4, "old");
+    render!(0);
+    assert.equal(queryClient.getQueryData<Run>(key)?.items[0].text, "一二");
+  } finally {
+    globalThis.requestAnimationFrame = requestAnimationFrame;
+    globalThis.cancelAnimationFrame = cancelAnimationFrame;
+    stream.close();
+  }
+});
+
 test("quiet successes suppress desktop alerts while attention and foreground results are delivered once", () => {
   const kinds: string[] = [];
   const observe = observeAgentNotifications((notice) =>

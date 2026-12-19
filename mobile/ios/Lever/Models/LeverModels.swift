@@ -667,7 +667,12 @@ struct RunItem: Codable, Sendable, Equatable, Identifiable {
     var subagent: SubagentActivity? = nil
     var citations: [Citation]? = nil
     var imageFiles: [RunItemImageFile]? = nil
+    var detailIds: [String]? = nil
     var phase: String? = nil
+
+    var streamsText: Bool {
+        status == "running" && (kind == "text" || kind == "reasoning" || kind == "tool" || kind == "plan")
+    }
 
     var isFinalPhase: Bool {
         phase == "final"

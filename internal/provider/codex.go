@@ -204,6 +204,7 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 	}()
 	items := map[string]model.Item{}
 	rawText := map[string]string{}
+	outputs := map[string]*strings.Builder{}
 	agentPhase := map[string]string{}
 	citations := codexCitationIndex{}
 	images := newCodexImageTracker(in.Assets, in.RunID, cwd)
@@ -215,8 +216,8 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 	}
 	var initialTurnID string
 	var lastUsage []model.UsageWindow
-	// turn/start can deliver a patch or completion before it returns its turn
-	// ID. Retain the latest of each until the response identifies our turn.
+	// Snapshots and completion can precede the turn/start response. Retain
+	// the latest of each until the response identifies our turn.
 	var startingEvents map[[2]string]object
 	var handle func(object) error
 	handle = func(frame object) error {
@@ -374,7 +375,7 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 		if id := str(q["turnId"]); id != "" && turn != "" && id != turn {
 			return nil
 		}
-		if turn == "" && (method == "turn/diff/updated" || method == "turn/completed") {
+		if turn == "" && (method == "turn/diff/updated" || method == "turn/plan/updated" || method == "turn/completed") {
 			if startingEvents != nil && owner == tid {
 				id := str(q["turnId"])
 				if method == "turn/completed" {
@@ -401,6 +402,46 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 				return nil
 			}
 			return sink.TurnDiff(patch)
+		case "turn/plan/updated":
+			if terminal || owner == "" || str(q["turnId"]) == "" {
+				return nil
+			}
+			plan := codexTurnPlan(q)
+			if plan.Text == "" && items[plan.ID].ID == "" {
+				return nil
+			}
+			return emit(plan)
+		case "item/commandExecution/outputDelta", "item/plan/delta":
+			id, delta := str(q["itemId"]), str(q["delta"])
+			if terminal || owner == "" || str(q["turnId"]) == "" || id == "" || delta == "" {
+				return nil
+			}
+			kind := "tool"
+			if method == "item/plan/delta" {
+				kind = "plan"
+			}
+			item, exists := items[id]
+			if !exists {
+				item = model.Item{ID: id, Kind: kind, Status: "running", Title: "Plan"}
+				if kind == "tool" {
+					item.Title, item.ToolAction = "Command", model.ToolActionCommand
+				}
+			}
+			if item.Kind != kind || item.Status != "running" || len(item.Text) > maxOutputBytes {
+				return nil
+			}
+			// Share the accumulated prefix with earlier snapshots. One extra byte
+			// lets clip detect overflow without retaining an oversized delta.
+			buf := outputs[id]
+			if buf == nil {
+				buf = &strings.Builder{}
+				buf.WriteString(item.Text)
+				outputs[id] = buf
+			}
+			buf.WriteString(delta[:min(len(delta), maxOutputBytes+1-buf.Len())])
+			item.Text = clip(buf.String())
+			item.ToolInput = ""
+			return emit(item)
 		case "item/agentMessage/delta":
 			id := str(q["itemId"])
 			rawText[id] += str(q["delta"])
@@ -448,6 +489,7 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 			item.ID = id
 			item.Status = "running"
 			if method == "item/completed" {
+				delete(outputs, id)
 				item.Status = "completed"
 			}
 			switch kind {
@@ -494,6 +536,11 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 				if hasRaw {
 					item.Text, item.Citations = resolveCodexCitations(raw, citations, method != "item/completed")
 				}
+			case "plan":
+				item.Kind, item.Title = "plan", "Plan"
+				if text, ok := v["text"].(string); ok && (method == "item/completed" || item.Text == "") {
+					item.Text = clip(text)
+				}
 			case "commandExecution":
 				item.Kind = "tool"
 				if actions := arr(v["commandActions"]); len(actions) > 0 || item.ToolAction == "" {
@@ -501,7 +548,9 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 				}
 				item.Title = str(v["command"])
 				item.ToolInput = item.Title
-				item.Text = clip(str(v["aggregatedOutput"]))
+				if output, ok := v["aggregatedOutput"].(string); ok && (method == "item/completed" || item.Text == "") {
+					item.Text = clip(output)
+				}
 				applyCodexCommandOutcome(&item, v)
 			case "fileChange":
 				item.Kind = "tool"
@@ -691,7 +740,7 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 				}
 				for _, value := range arr(previous["items"]) {
 					item := obj(value)
-					if item["type"] == "agentMessage" || item["type"] == "imageGeneration" {
+					if item["type"] == "agentMessage" || item["type"] == "imageGeneration" || item["type"] == "plan" {
 						if err := handle(object{"method": "item/completed", "params": object{"threadId": threadID, "item": item}}); err != nil {
 							return err
 						}
@@ -865,7 +914,7 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 			return errors.Join(ErrUnconfirmed, err)
 		}
 	}
-	for _, method := range []string{"turn/diff/updated", "turn/completed"} {
+	for _, method := range []string{"turn/diff/updated", "turn/plan/updated", "turn/completed"} {
 		if frame := startingEvents[[2]string{turnID, method}]; frame != nil {
 			if err := handle(frame); err != nil {
 				return err
@@ -971,6 +1020,29 @@ func openCodexThread(call func(string, object) (object, error), params object, t
 		}
 		restored = true
 	}
+}
+
+// The turn checklist is a replaceable snapshot, separate from a streamed plan document.
+func codexTurnPlan(q object) model.Item {
+	item := model.Item{ID: "turn-plan:" + str(q["turnId"]), Kind: "plan", Title: "Plan", Status: "completed"}
+	var lines []string
+	if explanation := strings.TrimSpace(str(q["explanation"])); explanation != "" {
+		lines = append(lines, explanation)
+	}
+	for _, value := range arr(q["plan"]) {
+		step := obj(value)
+		text := strings.TrimSpace(str(step["step"]))
+		if text == "" {
+			continue
+		}
+		status := str(step["status"])
+		if status != "completed" {
+			item.Status = "running"
+		}
+		lines = append(lines, status+": "+text)
+	}
+	item.Text = clip(strings.Join(lines, "\n"))
+	return item
 }
 
 func applyCodexCommandOutcome(item *model.Item, command object) {

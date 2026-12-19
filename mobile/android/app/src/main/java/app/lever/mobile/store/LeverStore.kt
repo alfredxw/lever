@@ -421,43 +421,32 @@ class LeverStore(context: Context) {
         }
     }
 
-    private fun applyLiveTextProgress(env: PeerLiveProgressEnvelope) {
-        val progress = env.event.progress ?: return
-        val runId = env.event.runId ?: return
-        val key = chatKey(env.nodeId, env.chatId, false)
-        val list = chatRecordsByKey[key]?.toMutableList() ?: return
-        val idx = list.indexOfFirst { it.kind == "run" && it.id == runId }
-        if (idx < 0) return
+    private val liveProgress = LiveTextProgress()
+    private var liveTimelineJob: Job? = null
 
-        val run = list[idx]
-        val items = run.items.orEmpty().toMutableList()
-        val itemIdx = items.indexOfFirst { it.id == progress.id }
-        val nextText = when {
-            progress.text != null -> progress.text
-            progress.append != null -> {
-                val base = progress.base
-                if (base != null) {
-                    base + progress.append
-                } else {
-                    val cur = if (itemIdx >= 0) items[itemIdx].text.orEmpty() else ""
-                    cur + progress.append
-                }
-            }
-            else -> return
+    private fun streamIsPrivate(deviceId: String, chatId: String): Boolean {
+        val state = _state.value
+        state.activeTopicRoute?.takeIf { it.deviceId == deviceId && it.chatId == chatId }?.let { return it.isPrivate }
+        state.activeChatRoute?.takeIf { it.deviceId == deviceId && it.chatId == chatId }?.let { return it.isPrivate }
+        return indexByDevice[deviceId]?.firstOrNull { it.kind == "chat" && it.id == chatId }?.isPrivate == true
+    }
+
+    private fun applyLiveTextProgress(env: PeerLiveProgressEnvelope) {
+        val key = chatKey(env.nodeId, env.chatId, streamIsPrivate(env.nodeId, env.chatId))
+        val records = chatRecordsByKey[key] ?: return
+        chatRecordsByKey[key] = liveProgress.apply(key, records, env.event) ?: return
+        // Apply in arrival order, batching only projection so a late flush cannot undo a chat snapshot.
+        if (liveTimelineJob?.isActive == true) return
+        liveTimelineJob = scope.launch {
+            delay(16)
+            rebuildActiveTimeline()
         }
-        if (itemIdx >= 0) {
-            items[itemIdx] = items[itemIdx].copy(text = nextText)
-        } else {
-            items.add(RunItem(id = progress.id, kind = progress.kind.ifEmpty { "text" }, text = nextText))
-        }
-        list[idx] = run.copy(items = items)
-        chatRecordsByKey[key] = list
-        rebuildActiveTimeline()
     }
 
     private fun applyChatStreamEvent(env: PeerChatStreamEnvelope) {
         val ev = env.event
-        val key = chatKey(env.nodeId, env.chatId, false)
+        val isPrivate = streamIsPrivate(env.nodeId, env.chatId)
+        val key = chatKey(env.nodeId, env.chatId, isPrivate)
         val list = chatRecordsByKey[key]?.toMutableList() ?: mutableListOf()
         val persisted = mutableListOf<ArchiveRecord>()
         var changed = false
@@ -467,7 +456,7 @@ class LeverStore(context: Context) {
             if (activeTopic != null && activeTopic.deviceId == env.nodeId && activeTopic.chatId == env.chatId) {
                 refreshTopic(activeTopic.deviceId, activeTopic.chatId, activeTopic.isPrivate, activeTopic.topicId, showLoading = false)
             } else {
-                refreshChat(env.nodeId, env.chatId, false, showLoading = false)
+                refreshChat(env.nodeId, env.chatId, isPrivate, showLoading = false)
             }
             return
         }
@@ -485,7 +474,7 @@ class LeverStore(context: Context) {
         }
         if (ev.type == "topic-created") {
             refreshAll(silent = true)
-            refreshChat(env.nodeId, env.chatId, false, showLoading = false)
+            refreshChat(env.nodeId, env.chatId, isPrivate, showLoading = false)
             return
         }
 
@@ -1808,13 +1797,19 @@ class LeverStore(context: Context) {
         }
     }
 
+    suspend fun loadToolOutput(deviceId: String, runId: String, itemId: String): String? {
+        val space = _state.value.spacePath ?: return null
+        val path = "$space/nodes/$deviceId/runs/${Uri.encode(runId)}/details/${Uri.encode(itemId)}"
+        return runCatching { LeverBridge.request<String>("GET", path) }.getOrNull()
+    }
+
     fun loadRunSteps(deviceId: String, runId: String) {
         val space = _state.value.spacePath ?: return
         val key = "$deviceId:$runId"
         if (key in _state.value.loadingRunStepsKeys || _state.value.runStepsByKey.containsKey(key)) return
         scope.launch {
             _state.update { it.copy(loadingRunStepsKeys = it.loadingRunStepsKeys + key) }
-            val cached = db.loadSteps(deviceId, runId)
+            val cached = db.loadSteps(deviceId, runId)?.takeUnless { items -> items.any { it.status == "running" } }
             if (cached != null) {
                 _state.update {
                     it.copy(
@@ -1826,6 +1821,7 @@ class LeverStore(context: Context) {
             }
             runCatching {
                 val run = LeverBridge.request<PeerHistory.Run>("GET", "$space/nodes/$deviceId/runs/${enc(runId)}")
+                if (run.status != "completed") return@runCatching
                 val items = run.items.orEmpty()
                 db.saveSteps(deviceId, runId, items)
                 _state.update { it.copy(runStepsByKey = it.runStepsByKey + (key to items)) }

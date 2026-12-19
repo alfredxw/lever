@@ -299,7 +299,8 @@ fun RunTurnView(
 
         // 2. Assistant Turn Output
         val subagents = run.subagentRuns.orEmpty()
-        val allItems = (loadedSteps ?: run.items.orEmpty()).filterNot {
+        val deferredSteps = run.status == "completed" && (run.stepCount ?: 0) > 0
+        val allItems = (if (deferredSteps && loadedSteps != null) loadedSteps else run.items.orEmpty()).filterNot {
             subagents.isNotEmpty() && it.kind == "tool" && it.title?.contains("subagent_start") == true
         }
         val hasInteractive = allItems.any { it.kind == "user" || it.kind == "question" }
@@ -350,6 +351,11 @@ fun RunTurnView(
             // Collapsible Tool & Thinking Steps (Two-stage lazy hydration)
             if (totalStepCount > 0) {
                 var expanded by remember(run.id) { mutableStateOf(false) }
+                LaunchedEffect(expanded, deferredSteps, device?.id, run.id) {
+                    if (expanded && deferredSteps && loadedSteps == null && device != null) {
+                        store.loadRunSteps(device.id, run.id)
+                    }
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -363,9 +369,6 @@ fun RunTurnView(
                             .iosPressClickable {
                                 LeverHaptics.light(view)
                                 expanded = !expanded
-                                if (expanded && loadedSteps == null && device != null) {
-                                    store.loadRunSteps(device.id, run.id)
-                                }
                             }
                             .padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -426,7 +429,15 @@ fun RunTurnView(
                                             fontWeight = FontWeight.Medium,
                                             color = colors.inkPrimary,
                                         )
-                                        val body = step.displayText.trim()
+                                        val body = if (device != null && step.text.isNullOrEmpty() && step.detailIds?.singleOrNull() == step.id) {
+                                            key(device.id, run.id, step.id) {
+                                                val output by produceState(initialValue = "…") {
+                                                    value = store.loadToolOutput(device.id, run.id, step.id)?.trim()
+                                                        ?: L("暂时无法加载输出", "Output unavailable")
+                                                }
+                                                output
+                                            }
+                                        } else step.displayText.trim()
                                         if (body.isNotEmpty()) {
                                             Text(
                                                 text = body.take(400),

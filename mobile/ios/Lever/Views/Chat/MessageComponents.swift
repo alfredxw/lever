@@ -83,6 +83,8 @@ struct RunTurnView: View, Equatable {
     @State private var showChanges = false
     @State private var showTools = false
     @State private var expandedToolIds: Set<String> = []
+    @State private var toolOutputs: [String: String] = [:]
+    @State private var failedOutputs: Set<String> = []
     @State private var expandQuietWatchTurn = false
     @State private var showWatchPrompt = false
 
@@ -224,10 +226,10 @@ struct RunTurnView: View, Equatable {
     @ViewBuilder
     private func toolStepCard(_ item: RunItem) -> some View {
         let isExpanded = expandedToolIds.contains(item.id)
-        let isLiveReasoning = isActive && item.kind == "reasoning" && item.status == "running"
-        let liveBox = isLiveReasoning ? store?.liveItemTextBox(runId: run.id, itemId: item.id, initialText: item.text ?? "") : nil
-        let detail = item.text ?? ""
-        let canExpand = isLiveReasoning || Self.canExpandDetail(detail)
+        let liveBox = isActive && item.streamsText ? store?.liveItemTextBox(runId: run.id, itemId: item.id, initialText: item.text ?? "") : nil
+        let needsOutput = (item.text ?? "").isEmpty && item.detailIds == [item.id]
+        let detail = (needsOutput ? toolOutputs[item.id] : item.text) ?? ""
+        let canExpand = liveBox != nil || Self.canExpandDetail(detail)
         let subagentTiming: RunTiming? = {
             guard let sub = item.subagent,
                   let subStart = LeverDate.parse(sub.startedAt) else { return nil }
@@ -275,6 +277,19 @@ struct RunTurnView: View, Equatable {
             }
             if let liveBox {
                 LiveToolDetailTextView(box: liveBox, isExpanded: isExpanded)
+            } else if needsOutput && toolOutputs[item.id] == nil {
+                Text(failedOutputs.contains(item.id) ? L("暂时无法加载输出", "Output unavailable") : "…")
+                    .font(.caption)
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .task(id: item.id) {
+                        guard let store, let deviceId else { return }
+                        do {
+                            let output = try await store.loadToolOutput(deviceId: deviceId, runId: run.id, itemId: item.id)
+                            if !Task.isCancelled { toolOutputs[item.id] = output }
+                        } catch {
+                            if !Task.isCancelled { failedOutputs.insert(item.id) }
+                        }
+                    }
             } else if !detail.isEmpty {
                 let shown = isExpanded ? detail : Self.collapsedDetailPreview(detail)
                 Text(verbatim: shown)

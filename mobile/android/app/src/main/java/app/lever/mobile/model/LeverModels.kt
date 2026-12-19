@@ -557,6 +557,7 @@ data class RunItem(
     val subagent: SubagentActivity? = null,
     val citations: List<Citation>? = null,
     val imageFiles: List<RunItemImageFile>? = null,
+    val detailIds: List<String>? = null,
 ) {
     val isFinalPhase: Boolean
         get() = phase == "final"

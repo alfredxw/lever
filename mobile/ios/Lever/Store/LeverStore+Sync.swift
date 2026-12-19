@@ -2802,6 +2802,15 @@ extension LeverStore {
 
     // MARK: - Two-Stage Lazy Tool Steps Hydration
 
+    func loadToolOutput(deviceId: String, runId: String, itemId: String) async throws -> String {
+        guard let space = spacePath,
+              let run = runId.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+              let item = itemId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else {
+            throw URLError(.badURL)
+        }
+        return try await bridge.request("GET", path: "\(space)/nodes/\(deviceId)/runs/\(run)/details/\(item)")
+    }
+
     func runStepsKey(deviceId: String, runId: String) -> String {
         "\(deviceId):\(runId)"
     }
@@ -4773,6 +4782,8 @@ extension LeverStore {
                     }
                     let key = "\(env.nodeId)|\(env.chatId)|\(runId)|\(progress.id)"
                     let shouldSchedule = batchLock.withLock { st -> Bool in
+                        let pendingRev = st.progressByKey[key]?.event.progress?.rev ?? 0
+                        guard pendingRev <= (progress.rev ?? 0) else { return false }
                         st.progressByKey[key] = env
                         if st.progressScheduled { return false }
                         st.progressScheduled = true
@@ -5066,7 +5077,7 @@ extension LeverStore {
         for env in batch {
             guard let runId = env.event.runId, let patch = env.event.progress else { continue }
             let cKey = resolvedChatKey(deviceId: env.nodeId, chatId: env.chatId)
-            let revKey = "\(runId):\(patch.id)"
+            let revKey = "\(cKey)|\(runId)|\(patch.id)"
             let rev = patch.rev ?? 0
             let prevRev = latestProgressRevByKey[revKey] ?? 0
             if rev > 0 && rev < prevRev {
@@ -5081,10 +5092,6 @@ extension LeverStore {
                 let currentText = records[rIdx].items![iIdx].text ?? ""
                 let nextText: String
                 if let fullText = patch.text, !fullText.isEmpty {
-                    let sameBytes = fullText.utf8.count == currentText.utf8.count
-                    if sameBytes && fullText == currentText {
-                        return (false, false, nil, "")
-                    }
                     if rev == 0 && fullText.utf8.count < currentText.utf8.count {
                         return (false, false, nil, "")
                     }
@@ -5094,10 +5101,18 @@ extension LeverStore {
                     let append = patch.append ?? ""
                     nextText = base + append
                     guard currentText.hasPrefix(base),
-                          nextText.hasPrefix(currentText),
-                          nextText != currentText else {
+                          nextText.hasPrefix(currentText) else {
                         return (false, false, nil, "")
                     }
+                }
+                if rev > 0 {
+                    if latestProgressRevByKey.count > 256 {
+                        latestProgressRevByKey.removeAll(keepingCapacity: true)
+                    }
+                    latestProgressRevByKey[revKey] = rev
+                }
+                if nextText.utf8.count == currentText.utf8.count && nextText == currentText {
+                    return (false, false, nil, "")
                 }
                 let wasVisible = currentText.hasNonWhitespace
                 let isNowVisible = nextText.hasNonWhitespace
@@ -5106,13 +5121,6 @@ extension LeverStore {
             }
 
             guard let result = updateResult, result.applied else { continue }
-            if rev > 0 {
-                if latestProgressRevByKey.count > 256 {
-                    latestProgressRevByKey.removeAll(keepingCapacity: true)
-                }
-                latestProgressRevByKey[revKey] = rev
-            }
-
             updateLiveItemTextIfPresent(runId: runId, itemId: patch.id, text: result.nextText)
             if patch.kind == "text", let sid = result.sessionId, !sid.isEmpty, result.nextText.hasNonWhitespace {
                 updateLiveTopicPreview(

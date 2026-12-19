@@ -3,7 +3,7 @@ package model
 import "strings"
 
 func (item Item) StreamsText() bool {
-	return item.ID != "" && item.Status == "running" && (item.Kind == "text" || item.Kind == "reasoning" || item.Kind == "tool")
+	return item.ID != "" && item.Status == "running" && (item.Kind == "text" || item.Kind == "reasoning" || item.Kind == "tool" || item.Kind == "plan")
 }
 
 // TextProgress carries a latest-wins text snapshot for an active streaming item.

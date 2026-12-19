@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"lever/internal/device"
 	"lever/internal/model"
@@ -593,10 +594,16 @@ func pretty(v any) string {
 	b, _ := json.MarshalIndent(v, "", "  ")
 	return string(b)
 }
+
+const maxOutputBytes = 128 << 10
+
 func clip(s string) string {
-	const max = 128 << 10
-	if len(s) > max {
-		return s[:max] + "\n… output truncated"
+	if len(s) > maxOutputBytes {
+		end := maxOutputBytes
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		return s[:end] + "\n… output truncated"
 	}
 	return s
 }
