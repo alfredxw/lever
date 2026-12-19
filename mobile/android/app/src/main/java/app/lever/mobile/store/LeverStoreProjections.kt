@@ -307,9 +307,7 @@ object LeverStoreProjections {
         val mainQueued = activeQueuedRuns.filter { mainSessionId == null || it.sessionId == mainSessionId }
 
         val entries = mutableListOf<TimelineEntry>()
-        for (run in mainRuns) {
-            entries.add(TimelineEntry.MainRun(run, requestsByRun[run.id].orEmpty()))
-        }
+
 
         val chatTitleById = records
             .filter { it.kind == "chat" }
@@ -423,8 +421,19 @@ object LeverStoreProjections {
         for (topic in topicSessions) {
             val summary = buildSessionSummary(topic, isMain = false)
             topicSummaries.add(summary)
-            entries.add(TimelineEntry.TopicCard(summary))
         }
+        // Only fold a topic into a loaded parent that actually created it.
+        val topicsById = topicSummaries.associateBy { it.id }
+        val embedded = mutableSetOf<String>()
+        for (run in mainRuns) {
+            val children = run.createdTopics.orEmpty().mapNotNull { ref ->
+                val child = topicsById[ref.sessionId] ?: return@mapNotNull null
+                if (child.chatId == run.chatId && child.opening?.autoCreated == true &&
+                    child.opening.originRunId == run.id && embedded.add(child.id)) child else null
+            }
+            entries.add(TimelineEntry.MainRun(run, requestsByRun[run.id].orEmpty(), children))
+        }
+        topicSummaries.filterNot { it.id in embedded }.forEach { entries.add(TimelineEntry.TopicCard(it)) }
         val mainSessionSummary = mainSession?.let { main ->
             val summary = buildSessionSummary(main, isMain = true)
             val hasContent = summary.runs.isNotEmpty() ||

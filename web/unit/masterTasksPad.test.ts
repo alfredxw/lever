@@ -236,3 +236,31 @@ test("active topics and delegations respect strict execution priority and multi-
     ["topic:t-done", "deleg:d-done"],
   );
 });
+
+test("same-chat background work counts once, including pending requests and completion", () => {
+  const child = {
+    chatId: "master-chat", agentId: "master-agent", sessionId: "topic-1",
+    delegationId: "topic-1", topic: true, runId: "run-1", title: "Topic",
+    status: "running",
+  };
+  const select = (overview: ReturnType<typeof makeOverview>) =>
+    selectMasterPadItems({
+      masterChatId: child.chatId, overview, pendingItems: [],
+      delegations: { outgoing: { parent: [
+        child, { ...child, deviceId: "remote", remoteRowId: "remote-row", delegationId: undefined },
+      ] } },
+    });
+  const conversations = [makeTopic(), makeTopic({ id: "same-title" })];
+  const pending = select(makeOverview({
+    conversations, runs: [makeRun()], requests: [makeRequest()],
+  }));
+  assert.equal(pending.waitingCount, 1);
+  assert.deepEqual(pending.activeItems.map((item) => item.id), ["topic:topic-1", "deleg:remote-row"]);
+  assert.equal(pending.activeItems[0].directApprovalRequest?.id, "req-1");
+  assert.equal(pending.doneItems.length, 1);
+  child.status = "completed";
+  const done = select(makeOverview({ conversations }));
+  assert.equal(done.activeItems.length, 0);
+  assert.equal(done.doneItems.length, 3);
+  assert.equal(select(makeOverview()).doneItems.length, 2);
+});

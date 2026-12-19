@@ -75,6 +75,7 @@ fun RunTurnView(
     store: LeverStore,
     onOpenChanges: (ArchiveRecord) -> Unit,
     onOpenCreatedTopic: ((CreatedTopicRef) -> Unit)? = null,
+    backgroundTopics: List<TopicSummary> = emptyList(),
     onFork: ((ArchiveRecord) -> Unit)? = null,
     agentName: String = "",
     canEditSent: Boolean = false,
@@ -551,7 +552,14 @@ fun RunTurnView(
                 )
             }
 
-            val createdTopics = run.createdTopics.orEmpty()
+            backgroundTopics.forEach { topic ->
+                TopicTimelineCard(topic = topic, backgroundTask = true) {
+                    onOpenCreatedTopic?.invoke(CreatedTopicRef(topic.id, topic.chatId, topic.title))
+                }
+            }
+            val createdTopics = run.createdTopics.orEmpty().filterNot { ref ->
+                backgroundTopics.any { it.id == ref.sessionId }
+            }
             if (createdTopics.isNotEmpty()) {
                 CreatedTopicsListView(
                     items = createdTopics,
@@ -1260,6 +1268,7 @@ fun InteractiveRequestCard(
 @Composable
 fun TopicTimelineCard(
     topic: TopicSummary,
+    backgroundTask: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LeverTheme.colors
@@ -1331,7 +1340,12 @@ fun TopicTimelineCard(
             }
         }
 
-        if (topic.previewLines.isNotEmpty()) {
+        if (backgroundTask) {
+            topic.previewLines.lastOrNull { !it.isUser }?.let { line ->
+                Text(line.text, style = MaterialTheme.typography.bodySmall, color = colors.inkSecondary,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        } else if (topic.previewLines.isNotEmpty()) {
             topic.previewLines.takeLast(2).forEach { line ->
                 Text(
                     text = (if (line.isUser) L("你：", "You: ") else "") + line.text,

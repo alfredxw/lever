@@ -4190,6 +4190,7 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "chat.activity": "执行过程",
   "chat.delegatedTasks": "委派任务",
   "chat.delegationAgent": "承接 Agent",
+  "chat.expandTaskDetails": "展开详情",
   "chat.openDelegation": "打开会话",
   "chat.agentCreated": "已创建 · {{name}}",
   "chat.openCreatedAgent": "打开 Agent",

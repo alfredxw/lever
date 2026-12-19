@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
   ArrowUpRight,
   ChevronDown,
@@ -44,6 +44,7 @@ function statusLabel(
 
 export function DelegatedTasks({
   runs,
+  renderTopic,
   approvals = [],
   requests = [],
   agents,
@@ -51,6 +52,7 @@ export function DelegatedTasks({
   onOpenRun,
 }: {
   runs?: DelegatedRun[];
+  renderTopic?: (run: DelegatedRun) => ReactNode;
   approvals?: Request[];
   requests?: Request[];
   agents: Agent[];
@@ -61,7 +63,9 @@ export function DelegatedTasks({
   const host = useHost();
   const [remoteTarget, setRemoteTarget] =
     useState<RemoteDelegationTarget | null>(null);
-  if (!runs?.length && !approvals.length) return null;
+  const cards = runs?.map((run) => ({ run, topic: renderTopic?.(run) }))
+    .filter(({ topic }) => topic !== false);
+  if (!cards?.length && !approvals.length) return null;
   const heading = runs?.every((r) => r.subagent) && !approvals.length
     ? t("chat.subagentCount", { count: runs.length })
     : t("chat.delegatedTasks");
@@ -74,7 +78,8 @@ export function DelegatedTasks({
       <span className="text-xs font-medium text-muted-foreground">
         {heading}
       </span>
-      {runs?.map((run) => {
+      {cards?.map(({ run, topic }) => {
+        if (topic) return topic;
         const isRemote = Boolean(run.deviceId);
         const agent = isRemote || run.subagent
           ? undefined

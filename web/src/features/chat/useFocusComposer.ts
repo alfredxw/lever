@@ -26,7 +26,7 @@ export function useFocusComposer(
           return;
         }
         const composer =
-          panel.current?.querySelector<HTMLElement>(".prompt-editor");
+          panel.current?.querySelector<HTMLElement>(":scope > .composer-dock-floating .prompt-editor");
         if (composer) {
           if (key !== undefined) handledKey.current = key;
           if (document.activeElement !== composer) {

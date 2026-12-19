@@ -6,6 +6,7 @@ import type {
   Overview,
   Request,
 } from "../../api/types.gen.ts";
+import { isBackgroundTopic } from "../chat/backgroundTopics.ts";
 import type { AttentionItem } from "./attentionModel.ts";
 
 export type PadTaskStatus = "waiting" | "running" | "done";
@@ -209,19 +210,21 @@ export function selectMasterPadItems({
   }
 
   // 2. Outgoing delegated runs (local & remote) spawned from Master chat.
+  const listedTopics = new Set(items.map((item) => item.sessionId));
   const delegByKey = new Map<string, { run: DelegatedRun; order: number }>();
   const outgoingMap = delegations?.outgoing ?? {};
   let seq = 0;
   for (const runs of Object.values(outgoingMap)) {
     for (const run of runs) {
+      if (isBackgroundTopic(run, masterChatId) && listedTopics.has(run.sessionId)) {
+        continue;
+      }
       seq += 1;
       const key =
         run.delegationId || run.remoteRowId || run.sessionId || run.runId;
       const prev = delegByKey.get(key);
-      const turn = Math.max(run.turn ?? 1, run.turns ?? 1);
-      const prevTurn = prev
-        ? Math.max(prev.run.turn ?? 1, prev.run.turns ?? 1)
-        : 0;
+      const turn = run.turn ?? 1;
+      const prevTurn = prev?.run.turn ?? 0;
       if (!prev || turn >= prevTurn) {
         delegByKey.set(key, { run, order: seq });
       }

@@ -3673,6 +3673,10 @@ struct DelegatedRunSpec: Codable, Sendable, Equatable, Identifiable {
         return remoteRowId?.isEmpty == false
     }
 
+    var isBackgroundTopic: Bool {
+        !isRemote && subagent != true && topic == true && !sessionId.isEmpty && delegationId == sessionId
+    }
+
     var displayAgentName: String {
         if subagent == true { return model ?? L("子 Agent", "Subagent") }
         if let n = agentName, !n.isEmpty { return n }

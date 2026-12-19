@@ -21,6 +21,8 @@ import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
+  ArrowUpRight,
+  ChevronDown,
   ArrowRight,
   BookmarkPlus,
   Check,
@@ -62,6 +64,8 @@ import type {
   MessageQuote,
 } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { RequestCard } from "./RequestCard";
 import { Button } from "@/components/ui/button";
 import {
   type MessagePositions,
@@ -219,7 +223,13 @@ export function topicTitle(
 const emptyRuns: Run[] = [];
 const emptyRequests: Request[] = [];
 
+type EmbeddedTopic = {
+  requests: Request[];
+  conversation: (focus: boolean) => ReactNode;
+};
+
 export const Topic = memo(function Topic({
+  embedded,
   selected,
   pinned,
   revealed,
@@ -244,6 +254,7 @@ export const Topic = memo(function Topic({
   onOpenRun,
   ...props
 }: TopicProps & {
+  embedded?: EmbeddedTopic;
   selected: boolean;
   pinned: boolean;
   revealed?: boolean;
@@ -390,6 +401,70 @@ export const Topic = memo(function Topic({
       ) : undefined,
     [agent.archived, onPinnedChange, pinned, session.id, t],
   );
+
+  const [detail, setDetail] = useState<"preview" | "reply" | null>(null);
+  if (embedded) {
+    const expanded = detail !== null && !selected;
+    const message = preview.items.slice().reverse().find((item) => !item.user)?.text;
+    const status = embedded.requests.length ? "waiting_user" : latest.status;
+    return (
+      <Collapsible
+        className={cn(
+          "min-w-0 rounded-lg border bg-(--panel-background)",
+          (selected || revealed) && "border-foreground/50",
+        )}
+        data-session-id={session.id}
+        data-status={status}
+        open={expanded}
+        onOpenChange={(open) => setDetail(open ? "preview" : null)}
+      >
+        <div className="flex items-start gap-3 px-3 pt-3">
+          <AgentAvatar agent={agent} />
+          <div className="grid min-w-0 flex-1 gap-1">
+            <span className="text-sm font-semibold wrap-break-word">{title}</span>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <RunStatus status={status} />
+              {session.workingCopyName && <span>{session.workingCopyName}</span>}
+              <span className="truncate">{latest.selection.model}</span>
+              {summary?.unread && <span>{t("chat.topicStatus.unread")}</span>}
+            </div>
+            {!expanded && (latest.error || message) && (
+              <p className={cn("line-clamp-2 text-xs wrap-break-word text-muted-foreground",
+                latest.error && "text-destructive")}>{latest.error || message}</p>
+            )}
+          </div>
+          {pinFooterAction}
+        </div>
+        <div className="flex flex-wrap items-center gap-1 px-2 py-1.5 text-muted-foreground">
+          {!expanded && !agent.archived && (
+            <Button type="button" variant="ghost" size="sm"
+              onClick={() => selected ? handleOpen() : setDetail("reply")}>
+              <MessageCircle />{t("chat.replyAction")}
+              {props.replyCount > 0 && props.replyCount}
+            </Button>
+          )}
+          {!selected && (
+            <CollapsibleTrigger asChild>
+              <Button type="button" variant="ghost" size="sm">
+                <ChevronDown className={cn(expanded && "rotate-180")} />
+                {t(expanded ? "chat.collapseCurrentTopic" : "chat.expandTaskDetails")}
+              </Button>
+            </CollapsibleTrigger>
+          )}
+          <Button type="button" variant="ghost" size="sm" className="ms-auto"
+            onClick={() => { setDetail(null); handleOpen(); }} {...intent}>
+            {t("chat.openDelegation")}<ArrowUpRight />
+          </Button>
+        </div>
+        {!expanded && embedded.requests.map((request) => (
+          <RequestCard key={request.id} request={request} />
+        ))}
+        <CollapsibleContent className="relative h-[clamp(20rem,55vh,36rem)] overflow-hidden rounded-b-lg border-t bg-background">
+          {expanded && embedded.conversation(detail === "reply")}
+        </CollapsibleContent>
+      </Collapsible>
+    );
+  }
 
   if (foldedCleared && cleared) {
     return (
@@ -2075,6 +2150,10 @@ function TopicConversationContent({
                 />
               ) : (
                 <RunContent
+                  hideUserMessage={
+                    run.localDelegation && session.opening?.autoCreated &&
+                    run.sequence === props.root?.sequence && run.input === session.opening.brief
+                  }
                   showRuntimeHandoff={
                     run !== runs[0] ||
                     (!props.source &&

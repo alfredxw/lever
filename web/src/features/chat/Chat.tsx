@@ -72,6 +72,7 @@ import { Composer, type TopicLauncherToggle } from "./Composer";
 import {
   ComposerDockBackdrop,
   ComposerDockSlot,
+  ComposerDockSlotProvider,
 } from "./ComposerDockSlot";
 import { isSettledHistoryStatus } from "./composerActions";
 import type { OpenChatFile } from "./ChatResponse";
@@ -106,7 +107,8 @@ import {
   type TopicSourceFacetOption,
 } from "./ChatActiveStrip";
 import { NewChat } from "./NewChat";
-import { Topic, topicTitle, type TopicConversationProps } from "./Topic";
+import { Topic, TopicConversation, topicTitle, type TopicConversationProps } from "./Topic";
+import { embeddedTopics, isBackgroundTopic } from "./backgroundTopics";
 import {
   EMPTY_TOPIC_FACETS,
   buildActiveChatSummaries,
@@ -1212,13 +1214,17 @@ function ChatContent(props: ChatProps) {
     topicFilter,
     topicSummaries,
   ]);
+  const embedded = useMemo(
+    () => embeddedTopics(visibleEntries, sessions, runs, aggregateAll ? undefined : delegations),
+    [visibleEntries, sessions, runs, aggregateAll, delegations],
+  );
   const readCursor = view.hasPreviousPage ? undefined : latestPage?.cursor;
   const panel = useRef<HTMLDivElement>(null);
   const [composerDockRef, composerDockHeight] =
     useFloatingDockHeight<HTMLDivElement>();
   const pendingComposerFocus = useRef(false);
   const focusActiveComposerNow = useCallback(() => {
-    const editor = panel.current?.querySelector<HTMLElement>(".prompt-editor");
+    const editor = panel.current?.querySelector<HTMLElement>(":scope > .chat-composer-wrap .prompt-editor, :scope.chat-topic-view .prompt-editor");
     if (!editor) return false;
     if (document.activeElement !== editor) {
       editor.focus({ preventScroll: true });
@@ -1464,7 +1470,7 @@ function ChatContent(props: ChatProps) {
       setTopicFacets(EMPTY_TOPIC_FACETS);
       return true;
     }
-    scroller.current?.scrollToMessage(entry.runId, "center");
+    scroller.current?.scrollToMessage(embedded.get(sessionId)?.parentId ?? entry.runId, "center");
     pulseTopic(sessionId);
     return true;
   });
@@ -1481,10 +1487,10 @@ function ChatContent(props: ChatProps) {
     if (!entry) return;
     pendingRevealTopic.current = undefined;
     requestAnimationFrame(() => {
-      scroller.current?.scrollToMessage(entry.runId, "center");
+      scroller.current?.scrollToMessage(embedded.get(targetId)?.parentId ?? entry.runId, "center");
       pulseTopic(targetId);
     });
-  }, [pulseTopic, scroller, visibleEntries]);
+  }, [embedded, pulseTopic, scroller, visibleEntries]);
 
   const openTopicDiff = useCallback(
     (sessionId: string) => onOpenTopicTool(sourceTabId, sessionId, "diff"),
@@ -1617,6 +1623,7 @@ function ChatContent(props: ChatProps) {
     panel,
     revealComparison ||
       revealRun ||
+      (topicToReveal && embedded.get(topicToReveal)?.parentId) ||
       (topicToReveal &&
         entries.find(
           (entry) =>
@@ -1672,10 +1679,14 @@ function ChatContent(props: ChatProps) {
       | { rowKind: "entry"; entry: TimelineEntry }
       | { rowKind: "context-reset"; reset: ContextReset; isTrailing: boolean };
     const out: TimelineRowItem[] = [];
+    // Search needs the original root entry to highlight its text.
+    const rows = embedded.size && !find.open
+      ? visibleEntries.filter((e) => e.kind !== "topic" || !embedded.has(e.sessionId))
+      : visibleEntries;
     const resets =
       aggregateAll || !main?.contextResets?.length ? [] : main.contextResets;
     if (resets.length === 0) {
-      for (const entry of visibleEntries) {
+      for (const entry of rows) {
         out.push({ rowKind: "entry", entry });
       }
       return out;
@@ -1706,7 +1717,7 @@ function ChatContent(props: ChatProps) {
         bySequence.set(reset.afterSequence, list);
       }
     }
-    for (const entry of visibleEntries) {
+    for (const entry of rows) {
       out.push({ rowKind: "entry", entry });
       if (entry.kind === "main" && !entry.comparisonId) {
         const matched = [
@@ -1722,7 +1733,91 @@ function ChatContent(props: ChatProps) {
       out.push({ rowKind: "context-reset", reset, isTrailing: true });
     }
     return out;
-  }, [aggregateAll, main?.contextResets, mainRuns, visibleEntries]);
+  }, [aggregateAll, embedded, find.open, main?.contextResets, mainRuns, visibleEntries]);
+  function renderTopic(entry: TimelineEntry, background?: DelegatedRun) {
+    const session = sessions.get(entry.sessionId);
+    const run = liveRuns?.get(entry.runId) ?? runs.get(entry.runId);
+    if (!session || !run) return null;
+    const topicDelegationSource = activeDelegations?.sources?.[session.id];
+    const topicDelegationSenderName =
+      topicDelegationSource && !topicDelegationSource.deviceId
+        ? (agents.find(
+            (item) => item.id === topicDelegationSource.agentId,
+          )?.name ?? topicDelegationSource.agentName)
+        : topicDelegationSource?.agentName;
+    return (
+      <Topic
+        key={entry.runId}
+        embedded={background ? {
+          requests: activeRequestsList.filter((req) =>
+            req.status === "pending" &&
+            (req.sessionId === session.id || req.runId === background.runId)),
+          conversation: (focus) => (
+            <ComposerDockSlotProvider content={null}>
+              <TopicConversation
+                positions={props.positions}
+                chatId={session.chatId}
+                sessionId={session.id}
+                agent={agent}
+                onOpenFile={onOpenFile}
+                onOpenTool={openInlineTopicTool}
+                onOpenRun={onOpenRun}
+                onOpenAgent={onOpenAgent}
+                onForward={onForward}
+                onRead={onRead}
+                lastReadCursor={readCursors[session.id]}
+                unreadSequence={topicSummaries.get(session.id)?.unreadSequence}
+                enabled={enabled}
+                visible={visible}
+                focus={focus}
+                focusedPane={false}
+              />
+            </ComposerDockSlotProvider>
+          ),
+        } : undefined}
+        session={session}
+        root={run}
+        agent={agent}
+        agents={agents}
+        defaultModel={agent.profile.model}
+        activeRuns={
+          aggregateAll
+            ? emptyRuns
+            : (activeRunsBySession.get(session.id) ?? emptyRuns)
+        }
+        hasLiveRun={
+          aggregateAll ? liveSessionIds.has(session.id) : false
+        }
+        replyCount={entry.replyCount}
+        previewRuns={topicPreviews.get(session.id)}
+        previewUpdatedAt={activeView.dataUpdatedAt}
+        enabled={enabled}
+        selected={openTopics.includes(session.id)}
+        pinned={pinnedTopicIds.has(session.id)}
+        revealed={pulsedTopicId === session.id}
+        foldedCleared={foldClearedCards}
+        summary={topicSummaries.get(session.id)}
+        delegationSource={topicDelegationSource}
+        delegationSenderName={topicDelegationSenderName}
+        onPinnedChange={onPinTopic}
+        onClear={onClearTopic}
+        onRestore={onRestoreTopic}
+        onOpenDiff={openTopicDiff}
+        onOpenChat={
+          aggregateAll ? toggleChatFacet : selectSpecificChat
+        }
+        onRevealTopic={revealLocalTopic}
+        onLocateTask={onLocateTask}
+        onExpand={aggregateAll || !botChat ? onExpand : undefined}
+        onOpen={onOpenTopic}
+        onQuote={onOpenTopic}
+        onForward={onForward}
+        onEdit={handleEditTopic}
+        onOpenRun={onOpenRun}
+      />
+    );
+  }
+
   const masterSingleChat = Boolean(defaultToMain && !standalone && !draftActive);
   if (!hasOverview) {
     return activeView.error ? (
@@ -2289,59 +2384,9 @@ function ChatContent(props: ChatProps) {
                 const isCard =
                   entry.kind === "topic" ||
                   (aggregateAll && entry.kind === "main");
-                const topicDelegationSource = isCard
-                  ? activeDelegations?.sources?.[session.id]
-                  : undefined;
-                const topicDelegationSenderName =
-                  topicDelegationSource && !topicDelegationSource.deviceId
-                    ? (agents.find(
-                        (item) => item.id === topicDelegationSource.agentId,
-                      )?.name ?? topicDelegationSource.agentName)
-                    : topicDelegationSource?.agentName;
-                return isCard ? (
-                  <Topic
-                    key={entry.runId}
-                    session={session}
-                    root={run}
-                    agent={agent}
-                    agents={agents}
-                    defaultModel={agent.profile.model}
-                    activeRuns={
-                      aggregateAll
-                        ? emptyRuns
-                        : (activeRunsBySession.get(session.id) ?? emptyRuns)
-                    }
-                    hasLiveRun={
-                      aggregateAll ? liveSessionIds.has(session.id) : false
-                    }
-                    replyCount={entry.replyCount}
-                    previewRuns={topicPreviews.get(session.id)}
-                    previewUpdatedAt={activeView.dataUpdatedAt}
-                    enabled={enabled}
-                    selected={openTopics.includes(session.id)}
-                    pinned={pinnedTopicIds.has(session.id)}
-                    revealed={pulsedTopicId === session.id}
-                    foldedCleared={foldClearedCards}
-                    summary={topicSummaries.get(session.id)}
-                    delegationSource={topicDelegationSource}
-                    delegationSenderName={topicDelegationSenderName}
-                    onPinnedChange={onPinTopic}
-                    onClear={onClearTopic}
-                    onRestore={onRestoreTopic}
-                    onOpenDiff={openTopicDiff}
-                    onOpenChat={
-                      aggregateAll ? toggleChatFacet : selectSpecificChat
-                    }
-                    onRevealTopic={revealLocalTopic}
-                    onLocateTask={onLocateTask}
-                    onExpand={aggregateAll || !botChat ? onExpand : undefined}
-                    onOpen={onOpenTopic}
-                    onQuote={onOpenTopic}
-                    onForward={onForward}
-                    onEdit={handleEditTopic}
-                    onOpenRun={onOpenRun}
-                  />
-                ) : (
+                if (isCard) return renderTopic(entry);
+                const children = delegations?.outgoing[run.id];
+                return (
                   <RunContent
                     key={entry.runId}
                     run={run}
@@ -2349,7 +2394,13 @@ function ChatContent(props: ChatProps) {
                     session={session}
                     onOpenFile={onOpenFile}
                     agents={agents}
-                    delegatedRuns={delegations?.outgoing[run.id]}
+                    delegatedRuns={children}
+                    renderDelegatedTopic={children && embedded.size ? (child) => {
+                      const link = embedded.get(child.sessionId);
+                      if (!link || !isBackgroundTopic(child, chatId)) return null;
+                      if (find.open || child.runId !== link.entry.runId) return false;
+                      return renderTopic(link.entry, child);
+                    } : undefined}
                     onOpenRun={onOpenRun}
                     onOpenAgent={onOpenAgent}
                     requests={requestsByRun.get(run.id) ?? emptyRequests}

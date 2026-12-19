@@ -4367,6 +4367,7 @@ export const enUS = {
   "chat.activity": "Agent activity",
   "chat.delegatedTasks": "Delegated tasks",
   "chat.delegationAgent": "Assigned Agent",
+  "chat.expandTaskDetails": "Show details",
   "chat.openDelegation": "Open chat",
   "chat.agentCreated": "Created · {{name}}",
   "chat.openCreatedAgent": "Open Agent",

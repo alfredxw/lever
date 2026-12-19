@@ -753,6 +753,7 @@ data class TopicOpening(
     val originRunId: String? = null,
     val originSessionId: String? = null,
     val originTopic: Boolean? = null,
+    val autoCreated: Boolean = false,
 ) {
     val trimmedBrief: String get() = brief.trim()
 }
@@ -2898,6 +2899,7 @@ sealed interface TimelineEntry {
     data class MainRun(
         val run: ArchiveRecord,
         val requests: List<ArchiveRecord> = emptyList(),
+        val backgroundTopics: List<TopicSummary> = emptyList(),
     ) : TimelineEntry {
         override val id: String get() = "run:${run.id}"
         override val sortDate: Double get() = LeverDate.timestamp(run.createdAt)

@@ -76,6 +76,7 @@ export type RunContentProps = {
   agent: Agent;
   agents: Agent[];
   delegatedRuns?: DelegatedRun[];
+  renderDelegatedTopic?: (run: DelegatedRun) => ReactNode;
   onOpenRun: OpenRun;
   onOpenAgent: (id: string) => void;
   session: Session;
@@ -124,6 +125,7 @@ export function RunMessages({
   agent,
   agents,
   delegatedRuns,
+  renderDelegatedTopic,
   onOpenRun,
   onOpenAgent,
   session,
@@ -243,6 +245,10 @@ export function RunMessages({
     onForward,
     userLeadingAction: createTopicAction,
   });
+  const createdTopics = run.createdTopics?.filter(
+    (topic) =>
+      !delegatedRuns?.some((child) => child.sessionId === topic.sessionId),
+  );
   const hasCollaboration = !!(
     delegatedRuns?.length ||
     delegateApprovals.length ||
@@ -256,7 +262,9 @@ export function RunMessages({
             <DelegationReceiptsBanner
               receipts={run.delegationReceipts}
               agents={agents}
-              sourceSessionId={session.kind === "topic" ? session.id : undefined}
+              sourceSessionId={
+                session.kind === "topic" ? session.id : undefined
+              }
               onOpenRun={onOpenRun}
             />
           ) : (
@@ -368,7 +376,7 @@ export function RunMessages({
               </Button>
             );
           })}
-          {run.createdTopics?.map(({ sessionId, chatId, title }) => (
+          {createdTopics?.map(({ sessionId, chatId, title }) => (
             <Button
               key={sessionId}
               type="button"
@@ -406,6 +414,7 @@ export function RunMessages({
           ))}
           <DelegatedTasks
             runs={delegatedRuns}
+            renderTopic={renderDelegatedTopic}
             approvals={delegateApprovals}
             requests={requests}
             agents={agents}

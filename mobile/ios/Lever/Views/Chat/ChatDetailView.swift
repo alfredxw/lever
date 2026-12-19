@@ -492,8 +492,22 @@ struct ChatDetailView: View {
 
     private var visibleEntries: [TimelineEntry] {
         let all = allTimelineEntries
-        if all.count <= visibleEntryLimit { return all }
-        return Array(all.suffix(visibleEntryLimit))
+        let window = all.count <= visibleEntryLimit ? all : Array(all.suffix(visibleEntryLimit))
+        guard !isAllTopicsMode, let outgoing = snapshot.delegations?.outgoing, !outgoing.isEmpty else {
+            return window
+        }
+        // Keep the standalone card until the parent is in the loaded window.
+        let parents = Set(window.compactMap { entry -> String? in
+            if case .mainRun(let run, _) = entry { return run.id }
+            return nil
+        })
+        return window.filter { entry in
+            guard case .topicCard(let topic) = entry,
+                  let parent = topic.opening?.originRunId, parents.contains(parent) else { return true }
+            return outgoing[parent]?.contains {
+                $0.isBackgroundTopic && $0.chatId == topic.chatId && $0.sessionId == topic.id
+            } != true
+        }
     }
 
     private var displayEntries: [DisplayEntry] {
@@ -526,7 +540,25 @@ struct ChatDetailView: View {
             let shouldHighlight = arrivalState.shouldHighlightArrival(for: viewID)
             switch entry {
             case .mainRun(let run, _):
-                let delegations = outgoingDelegations?[run.id] ?? []
+                let delegations = (outgoingDelegations?[run.id] ?? []).compactMap { item -> DelegatedRunSpec? in
+                    guard item.isBackgroundTopic, item.chatId == currentChatId,
+                          let topic = snapshot.topics.first(where: { $0.id == item.sessionId }) else { return item }
+                    if let origin = topic.opening?.originRunId, outgoingDelegations?[origin]?.contains(where: {
+                        $0.isBackgroundTopic && $0.sessionId == item.sessionId
+                    }) == true, entries.contains(where: {
+                        if case .mainRun(let parent, _) = $0 { return parent.id == origin }
+                        return false
+                    }), origin != run.id || (item.turn ?? 1) > 1 { return nil }
+                    var card = item
+                    if !topic.latestReplyIsUser, !topic.latestReplyText.isEmpty {
+                        card.summary = topic.latestReplyText
+                    }
+                    if let latest = topic.activeRun ?? topic.runs.last {
+                        card.runId = latest.id
+                        card.status = latest.status ?? item.status
+                    }
+                    return card
+                }
                 var relevantChildReqs: [String: [ArchiveRecord]] = [:]
                 for d in delegations {
                     if !d.runId.isEmpty, let reqs = childRequestsByRun[d.runId], !reqs.isEmpty {

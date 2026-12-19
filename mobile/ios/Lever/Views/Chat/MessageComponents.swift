@@ -1278,9 +1278,14 @@ struct RunTurnView: View, Equatable {
                 )
             }
 
-            if !(run.createdTopics ?? []).isEmpty {
+            let createdTopics = (run.createdTopics ?? []).filter { topic in
+                !delegatedRuns.contains {
+                    $0.isBackgroundTopic && $0.chatId == topic.chatId && $0.sessionId == topic.sessionId
+                }
+            }
+            if !createdTopics.isEmpty {
                 CreatedTopicsListView(
-                    items: run.createdTopics ?? [],
+                    items: createdTopics,
                     onOpenTopic: onOpenCreatedTopic
                 )
             }
@@ -1293,7 +1298,13 @@ struct RunTurnView: View, Equatable {
                     store: store,
                     isBusy: isBusy,
                     onPeek: onPeekDelegation.map { handler in
-                        { dRun in handler(.fromRun(dRun)) }
+                        { dRun in
+                            if dRun.isBackgroundTopic, dRun.chatId == run.chatId, let onOpenCreatedTopic {
+                                onOpenCreatedTopic(CreatedTopicRef(sessionId: dRun.sessionId, chatId: dRun.chatId, title: dRun.title, requestKey: nil))
+                            } else {
+                                handler(.fromRun(dRun))
+                            }
+                        }
                     },
                     onStop: onStopDelegation,
                     onAnswerLocalChild: onAnswer,

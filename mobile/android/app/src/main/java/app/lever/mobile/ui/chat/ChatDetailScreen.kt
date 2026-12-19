@@ -273,6 +273,7 @@ fun ChatDetailScreen(
                                 RunTurnView(
                                     run = entry.run,
                                     requests = entry.requests,
+                                    backgroundTopics = entry.backgroundTopics,
                                     device = device,
                                     agentId = route.agentId,
                                     spaceId = state.spaceId,
