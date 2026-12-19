@@ -38,6 +38,7 @@ type TopicCreateResult struct {
 	Title       string `json:"title"`
 	Created     bool   `json:"created"`
 	AutoStarted bool   `json:"autoStarted,omitempty"`
+	StartError  string `json:"startError,omitempty"`
 }
 
 type autoTopicDispatch struct {
@@ -46,6 +47,7 @@ type autoTopicDispatch struct {
 	sessionID string
 	brief     string
 	selection model.Selection
+	work      *topicWork
 }
 
 type ListTopicsCLIInput struct {
@@ -156,12 +158,32 @@ func (a *App) CreateTopicsCLI(ctx context.Context, authHeader string, rawItems [
 }
 
 func (e *execution) canCreateTopicsLocked() bool {
-	return e.acceptsPermissionChanges() &&
+	return !e.run.DisableWriteTools && !e.run.LocalDelegation && e.acceptsPermissionChanges() &&
 		e.permissionChange == nil &&
 		e.run.Selection.Permission != "read_only" &&
 		!e.run.Quiet &&
 		e.session.ParentRunID == "" &&
 		e.session.DelegatedFrom == nil
+}
+
+// Updates to an active Topic reuse its slot. A follow-up to an idle one
+// needs a free slot just like a new background task.
+func checkAutoTopicCapacity(ctx context.Context, tx *sql.Tx, chatID, updating string, count int) error {
+	if count == 0 {
+		return nil
+	}
+	var active int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(DISTINCT s.id) FROM sessions s
+JOIN runs r ON r.session_id=s.id
+WHERE s.chat_id=? AND s.kind='topic' AND s.id<>?
+  AND coalesce(json_extract(s.data,'$.opening.autoCreated'), 0)=1
+  AND r.status IN ('queued','starting','running','waiting_user','unknown','steering','cancelling')`, chatID, updating).Scan(&active); err != nil {
+		return err
+	}
+	if active+count > maxConcurrentAutoTopics {
+		return conflict(fmt.Sprintf("At most %d auto-running topics can run concurrently in a Chat", maxConcurrentAutoTopics))
+	}
+	return nil
 }
 
 func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, items []TopicCreateItem) ([]TopicCreateResult, error) {
@@ -225,16 +247,6 @@ func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, 
 	}
 
 	results := make([]TopicCreateResult, len(items))
-	if newCount == 0 {
-		for i, item := range items {
-			prev := existingByKey[item.RequestKey]
-			results[i] = TopicCreateResult{SessionID: prev.SessionID, ChatID: prev.ChatID, Title: prev.Title, Created: false}
-		}
-		owner.mu.Unlock()
-		a.mu.Unlock()
-		return results, nil
-	}
-
 	next := owner.run
 	next.CreatedTopics = append([]model.CreatedTopic(nil), owner.run.CreatedTopics...)
 	createdInBatch := make(map[string]model.CreatedTopic, newCount)
@@ -247,18 +259,8 @@ func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, 
 		if err := checkDesktopChat(chat); err != nil {
 			return err
 		}
-		if newAutoCount > 0 {
-			var activeAuto int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(DISTINCT s.id) FROM sessions s
-JOIN runs r ON r.session_id=s.id
-WHERE s.chat_id=? AND s.kind='topic'
-  AND coalesce(json_extract(s.data,'$.opening.autoCreated'), 0)=1
-  AND r.status IN ('queued','starting','running','waiting_user','unknown','steering')`, chat.ID).Scan(&activeAuto); err != nil {
-				return err
-			}
-			if activeAuto+newAutoCount > maxConcurrentAutoTopics {
-				return conflict(fmt.Sprintf("At most %d auto-running topics can run concurrently in a Chat", maxConcurrentAutoTopics))
-			}
+		if err := checkAutoTopicCapacity(ctx, tx, chat.ID, "", newAutoCount); err != nil {
+			return err
 		}
 		agent, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", chat.AgentID)
 		if err != nil {
@@ -276,7 +278,12 @@ WHERE s.chat_id=? AND s.kind='topic'
 		}
 		for i, item := range items {
 			if prev, ok := existingByKey[item.RequestKey]; ok {
-				results[i] = TopicCreateResult{SessionID: prev.SessionID, ChatID: prev.ChatID, Title: prev.Title, Created: false}
+				results[i] = TopicCreateResult{SessionID: prev.SessionID, ChatID: prev.ChatID, Title: prev.Title}
+				if item.AutoRun {
+					if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM runs WHERE command_id=? AND session_id=?)", "auto-topic-"+prev.SessionID, prev.SessionID).Scan(&results[i].AutoStarted); err != nil {
+						return err
+					}
+				}
 				continue
 			}
 			if prev, ok := createdInBatch[item.RequestKey]; ok {
@@ -337,14 +344,19 @@ WHERE s.chat_id=? AND s.kind='topic'
 			next.CreatedTopics = append(next.CreatedTopics, receipt)
 			results[i] = TopicCreateResult{SessionID: session.ID, ChatID: session.ChatID, Title: session.Title, Created: true}
 			if item.AutoRun {
-				dispatches = append(dispatches, autoTopicDispatch{
-					index:     i,
-					chatID:    session.ChatID,
-					sessionID: session.ID,
-					brief:     item.Brief,
-					selection: session.Selection,
-				})
+				dispatch := autoTopicDispatch{index: i, chatID: session.ChatID, sessionID: session.ID, brief: item.Brief, selection: session.Selection}
+				if owner.mainAgent {
+					dispatch.work = &topicWork{key: "topic:" + session.ID, delegation: model.Delegation{
+						ID: session.ID, ParentSessionID: owner.session.ID, ParentRunID: owner.run.ID,
+						AgentID: agent.ID, AgentName: agent.Name, ChatID: chat.ID, SessionID: session.ID,
+						WorkingCopyID: session.WorkingCopyID, WorkingCopyName: session.WorkingCopyName, AutoWake: true,
+					}}
+				}
+				dispatches = append(dispatches, dispatch)
 			}
+		}
+		if newCount == 0 {
+			return nil
 		}
 		return store.SaveRunSnapshot(tx, &next)
 	})
@@ -356,19 +368,30 @@ WHERE s.chat_id=? AND s.kind='topic'
 	owner.run.CreatedTopics, owner.run.Items = next.CreatedTopics, next.Items
 	owner.syncCheckpointsLocked(time.Now())
 	owner.mu.Unlock()
-	a.mu.Unlock()
+	defer a.mu.Unlock()
 
+	// Hold the app lock through acceptance, so parallel creates observe the
+	// running slots and the parent cannot finish before the links are saved.
 	for _, d := range dispatches {
-		sel := d.selection
-		if _, err := a.Send(ctx, model.SendInput{
+		origin := sendOrigin{}
+		if d.work != nil {
+			origin = sendOrigin{parentRunID: d.work.delegation.ParentRunID, localDelegation: true, topicWork: d.work}
+		}
+		_, err := a.sendLocked(ctx, model.SendInput{
 			CommandID: "auto-topic-" + d.sessionID,
 			ChatID:    d.chatID,
 			SessionID: d.sessionID,
 			Operation: "reply",
 			Text:      d.brief,
-			Selection: &sel,
-		}); err == nil {
-			results[d.index].AutoStarted = true
+			Selection: &d.selection,
+		}, origin)
+		for i := range results {
+			if results[i].SessionID == d.sessionID {
+				results[i].AutoStarted = err == nil
+				if err != nil {
+					results[i].StartError = err.Error()
+				}
+			}
 		}
 	}
 	return results, nil

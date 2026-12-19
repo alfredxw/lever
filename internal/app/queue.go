@@ -435,7 +435,7 @@ func (e *execution) NextSteer() (*provider.Input, error) {
 	e.syncCheckpointsLocked(nowAt)
 	input := e.providerInput(run)
 	input.Selection = e.run.Selection
-	input.ChannelPrompt, input.TaskPrompt = "", ""
+	input.ChannelPrompt, input.TaskPrompt = "", e.mainAgentPrompt(true)
 	if err := stageSessionAttachments(input.Assets, input.Attachments); err != nil {
 		return nil, err
 	}

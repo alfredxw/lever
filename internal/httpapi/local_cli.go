@@ -1635,6 +1635,18 @@ ORDER BY json_extract(c.data,'$.updatedAt') DESC, c.rowid DESC LIMIT ?4`, agentI
 	mux.HandleFunc("POST /topics", func(w http.ResponseWriter, r *http.Request) {
 		s.handleCreateTopicsCLI(w, r, requireExec)
 	})
+	mux.HandleFunc("POST /topics/reply", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, true, "Topic replies require an execution capability") {
+			return
+		}
+		var input app.TopicReplyInput
+		if err := readLimit(w, r, &input, 128<<10); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		out, err := s.App.ReplyTopicCLI(r.Context(), r.Header.Get("Authorization"), input)
+		respond(w, out, err)
+	})
 	mux.HandleFunc("GET /evidences", func(w http.ResponseWriter, r *http.Request) {
 		s.handleListEvidencesCLI(w, r, requireExec)
 	})

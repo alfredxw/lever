@@ -1050,6 +1050,7 @@ type sendOrigin struct {
 	delegationQuiet        bool
 	delegationQuietFailure bool
 	localDelegation        bool
+	topicWork              *topicWork
 	subagent               bool
 	delegationWake         *delegationReceiptWake
 	task                   *model.TaskDispatch
@@ -1080,7 +1081,7 @@ func (o sendOrigin) isZero() bool {
 		o.delegationSessionTitle == "" &&
 		!o.delegationQuiet &&
 		!o.delegationQuietFailure &&
-		!o.localDelegation && !o.subagent &&
+		!o.localDelegation && !o.subagent && o.topicWork == nil &&
 		o.delegationWake == nil &&
 		o.task == nil &&
 		o.taskRecord == "" &&
@@ -1154,6 +1155,11 @@ func (a *App) sendLocked(ctx context.Context, input model.SendInput, origin send
 			Input model.SendInput
 			Files []CLIUpload
 		}{stable, origin.cliUploads})
+	} else if origin.topicWork != nil {
+		digest = hash(struct {
+			Input    model.SendInput
+			AutoWake bool
+		}{input, origin.topicWork.delegation.AutoWake})
 	} else if origin.remote != nil {
 		digest = origin.remote.digest
 	} else if origin.channel != nil {
@@ -1954,6 +1960,11 @@ EXISTS(SELECT 1 FROM runs WHERE session_id=? AND status='queued')`, session.ID, 
 			if err = store.InsertRun(tx, &run, input.CommandID, digest); err != nil {
 				return err
 			}
+			if origin.topicWork != nil {
+				if err := origin.topicWork.record(ctx, tx, origin.parentRunID, run, digest); err != nil {
+					return err
+				}
+			}
 			if origin.retry != nil {
 				if err := replaceRunDependencyTarget(ctx, tx, origin.retry.ID, run.ID); err != nil {
 					return err
@@ -2180,6 +2191,7 @@ func (a *App) newExecution(run model.Run, session model.Session, profile model.P
 	guardCfg, _ := guardrailSettings(a.ctx, a.Store.ReadDB())
 	unattended := run.AutomationID != "" || session.ParentRunID != "" || run.LocalDelegation || session.Channel != nil || run.Channel != nil || run.ChannelPrompt != ""
 	execution := &execution{app: a, ctx: runCtx, cancel: cancel, runtimeCtx: runtimeCtx, interrupt: interrupt, run: run, session: session, profile: profile, profileUpdatedAt: profileUpdatedAt, delegationPolicy: profile.EffectiveDelegationPolicy(defaults), delegationMaxDepth: maxDepth, delegationWaitMode: profile.EffectiveDelegationWaitMode(defaults), provider: config, recovery: recovery, requests: map[string]chan model.Answer{}, token: ID() + ID(), contextToken: ID() + ID(), done: make(chan struct{}), persisted: make(chan struct{}), steers: make(chan struct{}, 1), unattended: unattended, guardrail: newRunGuardrail(guardCfg.Enabled, currentGuardrailConfig(), time.Now())}
+	execution.mainAgent = a.isMainAgentChat(session, run)
 	a.configureSubagentsLocked(execution)
 	return execution
 }
@@ -2221,7 +2233,7 @@ func (a *App) completeExecutionLocked(e *execution, completeNote bool) {
 	if run.Status == "failed" {
 		scheduledAutoRetry = a.scheduleAutoRetryIfEligibleLocked(e, run)
 	}
-	if e.session.ParentRunID != "" && !scheduledAutoRetry {
+	if (e.session.ParentRunID != "" || run.LocalDelegation) && !scheduledAutoRetry {
 		a.onDelegatedChildFinishedLocked(run)
 	}
 	if e.deferTitleAfterTurn && run.Status == "completed" && !a.closed {
@@ -2432,7 +2444,7 @@ func (a *App) reconcileOrphanedRunLocked(ctx context.Context, runID string) erro
 	a.Store.LiveText.Forget(run.ID)
 	a.wakeTaskQueue()
 	a.advanceDependentRunsLocked(run.ID)
-	if session.ParentRunID != "" {
+	if session.ParentRunID != "" || run.LocalDelegation {
 		a.onDelegatedChildFinishedLocked(run)
 	}
 	return nil

@@ -20,6 +20,7 @@ func runTopic(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		fmt.Fprintln(out, "Usage: lever topic list [--chat <id>] [--limit <n>] [flags]")
 		fmt.Fprintln(out, "       lever topic create --title <title> [--brief <markdown|->] [--request-key <key>] [--carry-context] [--run] [--working-copy <id>] [--chat <id>] [flags]")
+		fmt.Fprintln(out, "       lever topic reply --session <id> --request-key <key> --text <update|->")
 		fmt.Fprintln(out, "       lever topic create --json <object-or-array|-> [--chat <id>] [flags]")
 		return nil
 	}
@@ -55,6 +56,28 @@ func runTopic(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 			path += "?" + encoded
 		}
 		return request(dataDir, http.MethodGet, path, token, nil, out)
+	case "reply":
+		flags := flag.NewFlagSet("lever topic reply", flag.ContinueOnError)
+		flags.SetOutput(errOut)
+		var input app.TopicReplyInput
+		flags.StringVar(&input.SessionID, "session", "", "Background Topic session ID from this main chat")
+		flags.StringVar(&input.RequestKey, "request-key", "", "Stable key for this update")
+		flags.StringVar(&input.Text, "text", "", "Update to queue in the Topic (or '-' for stdin)")
+		if err := parseFlags(flags, args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		if token == "" || input.SessionID == "" || input.RequestKey == "" {
+			return errors.New("topic reply requires an active main Agent execution, --session and --request-key")
+		}
+		text, err := readTextArg(input.Text, in, 32<<10)
+		if err != nil {
+			return err
+		}
+		input.Text = text
+		return request(dataDir, http.MethodPost, "/topics/reply", token, input, out)
 	case "create":
 		flags := flag.NewFlagSet("lever topic create", flag.ContinueOnError)
 		flags.SetOutput(errOut)

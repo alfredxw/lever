@@ -52,6 +52,7 @@ type execution struct {
 	session            model.Session
 	profile            model.Profile
 	profileUpdatedAt   string
+	mainAgent          bool
 	managedSubagent     *model.SubagentModel
 	nativeSubagentModel string
 	delegationPolicy   model.DelegationPolicy
@@ -157,6 +158,11 @@ func (e *execution) providerInput(run model.Run) provider.Input {
 		LeverDataDir: e.app.Store.Dir,
 	}
 	var directives []string
+	if prompt := e.mainAgentPrompt(false); prompt != "" {
+		directives = append(directives, prompt)
+	} else if run.LocalDelegation && e.session.Opening != nil && e.session.Opening.AutoCreated {
+		directives = append(directives, "Execute this background Topic here. Do not redispatch the assignment to another Topic. Report results, checks and blockers concisely to the main chat.")
+	}
 	if e.session.Subagent {
 		directives = append(directives, "Complete this subtask directly without spawning other agents. Return a short report with conclusions, evidence, changed files, checks and blockers. Omit raw logs.")
 	} else if e.managedSubagent != nil {
@@ -927,9 +933,9 @@ func (e *execution) execute() error {
 		input.DelegationEnabled = e.canDelegate()
 		input.DelegationAllowWait = e.allowsDelegationWait()
 		input.RequireMCP = slices.ContainsFunc(run.References, model.Reference.RequiresMCP)
-		if err == nil && (!run.Quiet || run.LocalDelegation) && e.canDelegate() {
+		if err == nil && (!run.Quiet || run.LocalDelegation) && (input.DelegationEnabled || e.mainAgent) {
 			if cmdName, _ := provider.Command(run.Input, len(run.Attachments) != 0, len(run.References) != 0); cmdName == "" {
-				input.DelegationContext = e.app.sessionDelegationSnapshot(e.ctx, e.session.ID, input.DelegationAllowWait)
+				input.DelegationContext = e.app.sessionDelegationSnapshot(e.ctx, e.session.ID, input.DelegationEnabled, input.DelegationAllowWait)
 			}
 		}
 		if err == nil && input.Provider.Type == "antigravity" {

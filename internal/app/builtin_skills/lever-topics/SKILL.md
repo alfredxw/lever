@@ -10,6 +10,15 @@ Use the `lever` CLI (already on `PATH` and authenticated for this turn via envir
 - **Default (no `--run`)**: Topic stays idle with an opening brief until the user opens it and replies (ideal for proposals, options, or discussion points).
 - **Background execution (`--run`)**: Immediately starts executing the brief in an isolated Topic context (up to 3 concurrent auto-running Topics per Chat). Use `--run` when a task in your own scope is multi-step, noisy, or long-running and would otherwise bloat the main conversation; delegate to a specialist Agent instead when the work belongs to a different repository, machine, or specialist role.
 
+## Main Agent coordination
+
+In the main Agent's direct chat, handle quick requests yourself. For substantial work, prefer background Topics over provider subagents. Process each intent in a new message or steer independently. Keep existing work running unless the user changes it. Use a named collaborator when requested or when its role, workspace or device is needed.
+
+- For multiple independent assignments, set `"autoRun":true` on each task in a batch. Use distinct keys, pass necessary context and avoid overlapping writes. A proposal alone does not authorize execution.
+- Check `autoStarted` for each task. A created Topic may be idle. Report any start error or capacity limit and avoid duplicate dispatch. End the turn promptly after dispatch. Lever returns results automatically.
+- For an update to a background Topic dispatched by this main chat, run `lever topic reply --session <sessionId> --request-key <new-key> --text <update>`. If busy, it queues the update in that Topic. Use `delegate_reply` for named collaborators.
+- Inside a dispatched Topic, execute the assignment there. Use available subagents for internal parallel work when appropriate.
+
 ## Create one Topic
 
 ```bash

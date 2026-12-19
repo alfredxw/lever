@@ -648,8 +648,7 @@ func (a *App) addDelegationTools(server *mcp.Server, owner *execution) {
 			if d.DeviceID != "" {
 				err = a.cancelRemoteDelegation(ctx, d)
 			} else {
-				_, _ = a.Store.DB.ExecContext(ctx, "UPDATE delegation_runs SET receipt_consumed=1 WHERE delegation_id=? AND child_run_id=?", d.ID, d.RunID)
-				err = a.stopLocalDelegationRun(ctx, d.RunID)
+				err = a.stopLocalDelegation(ctx, d)
 			}
 		}
 		return nil, &d, err
@@ -989,6 +988,9 @@ func (a *App) delegateReply(ctx context.Context, parent *execution, in delegateR
 	if err != nil {
 		return d, err
 	}
+	if d.DeviceID == "" && d.ChatID == parent.session.ChatID && d.SessionID == d.ID {
+		return a.replyTopic(ctx, parent, in)
+	}
 	if _, permitted := parent.delegationRuleFor(d.DeviceID, d.AgentID); !permitted {
 		return d, invalid("Target is not allowed by this session's delegation rules")
 	}
@@ -1053,12 +1055,17 @@ func (a *App) delegateReply(ctx context.Context, parent *execution, in delegateR
 			replySessionID = d.SessionID
 		}
 	}
+	delivery := ""
+	if parent.mainAgent {
+		delivery = "queue"
+	}
 	cmdID := fmt.Sprintf("%s%s:%d:%s", model.DelegationCommandPrefix, d.ID, nextTurn, ID())
 	run, err := a.sendLocked(ctx, model.SendInput{
 		CommandID: cmdID,
 		ChatID:    d.ChatID,
 		SessionID: replySessionID,
 		Operation: replyOp,
+		Delivery:  delivery,
 		Text:      in.Message,
 	}, sendOrigin{
 		parentRunID:            parent.run.ID,
@@ -1598,19 +1605,20 @@ func (a *App) deliverPendingDelegationReceiptsLocked(parentSessionID string) {
 		return
 	}
 	type pendingLocalRow struct {
-		drID         string
-		delegationID string
-		parentRunID  string
-		turn         int
-		chatTitle    string
-		isTopic      bool
-		subagent     bool
-		agentName    string
-		childRaw     string
+		drID            string
+		delegationID    string
+		parentRunID     string
+		turn            int
+		chatTitle       string
+		isTopic         bool
+		backgroundTopic bool
+		subagent        bool
+		agentName       string
+		childRaw        string
 	}
 	rows, err := a.Store.DB.QueryContext(a.ctx, `SELECT dr.id, dr.delegation_id, dr.parent_run_id, dr.turn,
   COALESCE(NULLIF(json_extract(cs.data,'$.title'),''), COALESCE(json_extract(c.data,'$.title'),'')),
-  COALESCE(cs.kind,'')='topic', COALESCE(json_extract(cs.data,'$.subagent'),0),
+  COALESCE(cs.kind,'')='topic', dr.delegation_id=child.session_id, COALESCE(json_extract(cs.data,'$.subagent'),0),
   COALESCE(json_extract(ag.data,'$.name'),''), child.data
 FROM delegation_runs dr
 JOIN runs parent ON parent.id=dr.parent_run_id
@@ -1629,7 +1637,7 @@ ORDER BY dr.created_at`, parentSessionID)
 	var pendingLocal []pendingLocalRow
 	for rows.Next() {
 		var row pendingLocalRow
-		if err := rows.Scan(&row.drID, &row.delegationID, &row.parentRunID, &row.turn, &row.chatTitle, &row.isTopic, &row.subagent, &row.agentName, &row.childRaw); err != nil {
+		if err := rows.Scan(&row.drID, &row.delegationID, &row.parentRunID, &row.turn, &row.chatTitle, &row.isTopic, &row.backgroundTopic, &row.subagent, &row.agentName, &row.childRaw); err != nil {
 			rows.Close()
 			return
 		}
@@ -1706,6 +1714,8 @@ ORDER BY dr.created_at`, parentSessionID)
 	var prompt strings.Builder
 	if len(pendingRemote) == 0 && !slices.ContainsFunc(pendingLocal, func(row pendingLocalRow) bool { return !row.subagent }) {
 		prompt.WriteString("[Subagent results] Review these reports and continue the task. Read full details only if needed with `lever context read --target <sessionId>`.\n")
+	} else if slices.ContainsFunc(pendingLocal, func(row pendingLocalRow) bool { return row.backgroundTopic }) {
+		prompt.WriteString("[Delegation receipt] Review these results and summarize them for the user. Match each result to its task and turn. Check for pending follow-ups before calling a task complete. Do not launch the work again. Read details only if needed with `lever context read --target <sessionId>`.\n")
 	} else {
 		prompt.WriteString("[Delegation receipt]\nThe following delegated collaborator task(s) finished. Review the result(s) and continue the workflow. Use delegate_reply to follow up in the same collaborator conversation or `lever context read --target <sessionId>` if you need full transcript details.\n")
 	}
@@ -1747,6 +1757,8 @@ ORDER BY dr.created_at`, parentSessionID)
 
 		if row.subagent {
 			fmt.Fprintf(&prompt, "\n- Subagent: %s\n  Task: %s\n  Session ID: %s\n  Status: %s\n", child.Selection.Model, row.chatTitle, child.SessionID, child.Status)
+		} else if row.backgroundTopic {
+			fmt.Fprintf(&prompt, "\n- Background Topic: %s (Turn %d)\n  Session ID: %s\n  Status: %s\n", row.chatTitle, row.turn, child.SessionID, child.Status)
 		} else {
 			fmt.Fprintf(&prompt, "\n- Agent: %s (%s)\n  Delegation ID: %s (Turn %d)\n  Session ID: %s\n  Status: %s\n",
 				row.agentName, child.AgentID, row.delegationID, row.turn, child.SessionID, child.Status)
@@ -1843,6 +1855,31 @@ ORDER BY dr.created_at`, parentSessionID)
 	}
 }
 
+// A queued follow-up can be newer than the active turn. Cancel the queued
+// turns first and never stop unrelated messages in the same Topic.
+func (a *App) stopLocalDelegation(ctx context.Context, d model.Delegation) error {
+	ids := []string{d.RunID}
+	if len(d.RunIDs) > 1 {
+		active, err := store.List[string](ctx, a.Store.DB, `SELECT json_quote(r.id)
+FROM delegation_runs dr JOIN runs r ON r.id=dr.child_run_id
+WHERE dr.delegation_id=? AND (r.id=? OR r.status IN ('queued','starting','running','waiting_user','cancelling'))
+ORDER BY dr.turn DESC`, d.ID, d.RunID)
+		if err != nil {
+			return err
+		}
+		ids = active
+	}
+	for _, id := range ids {
+		if _, err := a.Store.DB.ExecContext(ctx, "UPDATE delegation_runs SET receipt_consumed=1 WHERE delegation_id=? AND child_run_id=?", d.ID, id); err != nil {
+			return err
+		}
+		if err := a.stopLocalDelegationRun(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (a *App) stopLocalDelegationRun(ctx context.Context, runID string) error {
 	if runID == "" {
 		return nil
@@ -1878,8 +1915,7 @@ func (a *App) StopDelegation(ctx context.Context, delegationID string) error {
 			return err
 		}
 	} else {
-		_, _ = a.Store.DB.ExecContext(ctx, "UPDATE delegation_runs SET receipt_consumed=1 WHERE delegation_id=? AND child_run_id=?", d.ID, d.RunID)
-		if err := a.stopLocalDelegationRun(ctx, d.RunID); err != nil {
+		if err := a.stopLocalDelegation(ctx, d); err != nil {
 			return err
 		}
 	}
@@ -1954,7 +1990,7 @@ WHERE parent_session_id=? AND status IN ('queued','starting','running','waiting_
 	})
 }
 
-func (a *App) sessionDelegationSnapshot(ctx context.Context, sessionID string, allowWait bool) string {
+func (a *App) sessionDelegationSnapshot(ctx context.Context, sessionID string, named, allowWait bool) string {
 	if sessionID == "" {
 		return ""
 	}
@@ -1985,7 +2021,8 @@ LEFT JOIN agents ag ON ag.id=r.agent_id
 LEFT JOIN chats c ON c.id=r.chat_id
 LEFT JOIN sessions cs ON cs.id=r.session_id
 WHERE COALESCE(json_extract(cs.data,'$.subagent'),0)=0 AND COALESCE(json_extract(d.data,'$.deviceId'),'')='' AND (COALESCE(json_extract(d.data,'$.parentSessionId'),'')=? OR parent.session_id=?)
-ORDER BY COALESCE(json_extract(r.data,'$.createdAt'),'') DESC`, sessionID, sessionID)
+ AND (? OR d.id=r.session_id)
+ORDER BY COALESCE(json_extract(r.data,'$.createdAt'),'') DESC`, sessionID, sessionID, named)
 	if err == nil {
 		for rows.Next() {
 			var rawD, rawRun, agentName, title string
@@ -2012,6 +2049,10 @@ ORDER BY COALESCE(json_extract(r.data,'$.createdAt'),'') DESC`, sessionID, sessi
 			if summary == "" && run.Error != "" {
 				summary = truncateRunes(run.Error, 120)
 			}
+			if d.ID == d.SessionID {
+				agentName = "Background Topic"
+				summary = title
+			}
 			item := snapItem{
 				id:              d.ID,
 				agentName:       agentName,
@@ -2037,8 +2078,8 @@ ORDER BY COALESCE(json_extract(r.data,'$.createdAt'),'') DESC`, sessionID, sessi
 	rRows, err := a.Store.DB.QueryContext(ctx, `SELECT dr.delegation_id, dr.device_name, dr.device_id, dr.agent_name, dr.agent_id,
 dr.session_id, dr.turn, dr.status, dr.working_copy_name, dr.title, dr.summary, dr.error, dr.requests, dr.created_at, dr.receipt_consumed
 FROM remote_delegation_runs dr
-WHERE dr.parent_session_id=? AND dr.turn=(SELECT MAX(x.turn) FROM remote_delegation_runs x WHERE x.delegation_id=dr.delegation_id)
-ORDER BY dr.created_at DESC`, sessionID)
+WHERE ? AND dr.parent_session_id=? AND dr.turn=(SELECT MAX(x.turn) FROM remote_delegation_runs x WHERE x.delegation_id=dr.delegation_id)
+ORDER BY dr.created_at DESC`, named, sessionID)
 	if err == nil {
 		for rRows.Next() {
 			var item snapItem
@@ -2088,7 +2129,9 @@ ORDER BY dr.created_at DESC`, sessionID)
 	const maxFinished = 3
 	const maxBytes = 1800
 	var b strings.Builder
-	if allowWait {
+	if !named {
+		b.WriteString("<delegation-context>\nBackground Topics from this conversation (use lever topic reply for updates):\n")
+	} else if allowWait {
 		b.WriteString("<delegation-context>\nBackground delegations owned by this conversation (use delegate_list, delegate_wait, delegate_reply, delegate_cancel, or `lever context read --target <sessionId>`):\n")
 	} else {
 		b.WriteString("<delegation-context>\nBackground delegations owned by this conversation (use delegate_list, delegate_reply, delegate_cancel, or `lever context read --target <sessionId>`; finished tasks wake this conversation automatically):\n")
@@ -2141,7 +2184,7 @@ ORDER BY dr.created_at DESC`, sessionID)
 		shownFinished++
 	}
 	if extra := len(finishedItems) - shownFinished; extra > 0 {
-		fmt.Fprintf(&b, "- ...and %d earlier finished delegation(s); call delegate_list to view all.\n", extra)
+		fmt.Fprintf(&b, "- ...and %d earlier finished delegation(s).\n", extra)
 	}
 	b.WriteString("</delegation-context>")
 	return b.String()
