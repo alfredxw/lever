@@ -17,10 +17,12 @@
     "pack:win": "pnpm build && electron-builder --win --x64 --publish never"
   },
   "dependencies": {
-    "electron-updater": "^6.6.2"
+    "electron-updater": "^6.6.2",
+    "ws": "^8.23.3"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.2",
     "electron": "^35.2.0",
     "electron-builder": "^26.0.12",
     "esbuild": "^0.25.12",

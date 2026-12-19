@@ -196,7 +196,16 @@ export function createMainWindow(opts: {
   const win = new BrowserWindow(windowOpts);
   const wc = win.webContents;
   installTrustedSessionGuards(wc.session, opts.origin);
-  attachNonDarwinShortcuts(wc, opts.viewShortcuts);
+  let remoteKeyboard = false;
+  function setRemoteKeyboard(active: boolean) {
+    if (remoteKeyboard === active || wc.isDestroyed()) return;
+    remoteKeyboard = active;
+    wc.setIgnoreMenuShortcuts(active);
+  }
+  wc.ipc.on("desktop:remote-keyboard", (event, active) => {
+    if (event.senderFrame === wc.mainFrame) setRemoteKeyboard(active === true);
+  });
+  attachNonDarwinShortcuts(wc, opts.viewShortcuts, () => remoteKeyboard);
 
   let lastFrame: DesktopFrame | null = null;
   const emitFrame = (force = false) => {
@@ -323,6 +332,7 @@ export function createMainWindow(opts: {
     });
   });
   wc.on("did-navigate", () => {
+    setRemoteKeyboard(false);
     opts.onResetBrowsers();
   });
 
@@ -349,6 +359,7 @@ export function createMainWindow(opts: {
 
   let crashRecoveries = 0;
   wc.on("render-process-gone", (_event, details) => {
+    setRemoteKeyboard(false);
     opts.onLog?.(
       `desktop renderer gone reason=${details.reason} exitCode=${details.exitCode}`,
     );

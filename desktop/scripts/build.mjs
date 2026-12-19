@@ -10,7 +10,17 @@ const outPreload = resolve(desktopDir, "out/preload");
 mkdirSync(outMain, { recursive: true });
 mkdirSync(outPreload, { recursive: true });
 
+copyFileSync(resolve(desktopDir, "src/main/desktop/share.html"), resolve(outMain, "share.html"));
 await Promise.all([
+  build({
+    entryPoints: [resolve(desktopDir, "src/main/desktop/share.ts")],
+    outfile: resolve(outMain, "share.cjs"),
+    bundle: true,
+    platform: "browser",
+    format: "iife",
+    target: "chrome134",
+    external: ["electron"],
+  }),
   build({
     entryPoints: [resolve(desktopDir, "src/main/index.ts")],
     outfile: resolve(outMain, "index.cjs"),
@@ -19,7 +29,7 @@ await Promise.all([
     format: "cjs",
     target: "node22",
     sourcemap: true,
-    external: ["electron", "electron-updater", "node:sqlite"],
+    external: ["electron", "electron-updater", "node:sqlite", "./input_darwin.node", "./display_darwin.node"],
   }),
   build({
     entryPoints: [resolve(desktopDir, "src/preload/index.ts")],
@@ -56,6 +66,16 @@ if (process.platform === "darwin") {
   const rawArch = process.env.LEVER_MAC_ARCH || process.arch;
   const arch = rawArch === "x64" ? "x86_64" : rawArch;
   const darwinAddons = [
+    {
+      source: "src/main/desktop/display_darwin.m",
+      output: "display_darwin.node",
+      frameworks: ["ApplicationServices", "AppKit"],
+    },
+    {
+      source: "src/main/desktop/input_darwin.m",
+      output: "input_darwin.node",
+      frameworks: ["ApplicationServices", "Foundation", "IOKit"],
+    },
     {
       source: "src/main/tray_appearance_darwin.m",
       output: "tray_appearance_darwin.node",

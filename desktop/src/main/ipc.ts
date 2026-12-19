@@ -1,4 +1,4 @@
-import { BrowserWindow, ipcMain, type WebContents } from "electron";
+import { BrowserWindow, ipcMain, shell, type WebContents } from "electron";
 import {
   ALLOWED_METHODS,
   IPC_INVOKE_CHANNEL,
@@ -98,6 +98,12 @@ export function registerDesktopIpc(deps: IpcHandlersDeps): void {
             Number(args[1]),
             Number(args[2]),
           );
+        case "Dialogs.OpenSharingSettings":
+          if (process.platform === "darwin")
+            return shell.openExternal("x-apple.systempreferences:com.apple.Sharing-Settings.extension");
+          if (process.platform === "win32")
+            return shell.openExternal("ms-settings:remotedesktop");
+          throw new Error("Unsupported platform");
         case "Dialogs.MacAppBundlePath":
           return process.platform === "darwin" ? macAppBundlePath(process.execPath) : null;
         case "Dialogs.ShowItemInFolder":

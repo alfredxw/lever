@@ -17,6 +17,18 @@ const systemLocale = readArg("--lever-system-locale=", locale);
 const version = readArg("--lever-version=", "");
 const isPackaged = readArg("--lever-packaged=", "0") === "1";
 
+// Only hand off app shortcuts while the trusted workbench has actually
+// focused a remote input surface. Embedded websites have no such bridge.
+let remoteKeyboard = false;
+function updateKeyboard() {
+  const active = document.hasFocus() && !!document.activeElement?.closest("[data-remote-keyboard]");
+  if (remoteKeyboard === active) return;
+  remoteKeyboard = active;
+  ipcRenderer.send("desktop:remote-keyboard", active);
+}
+window.addEventListener("focus", updateKeyboard, true);
+window.addEventListener("blur", updateKeyboard, true);
+
 contextBridge.exposeInMainWorld("__leverDesktop", {
   platform,
   locale,

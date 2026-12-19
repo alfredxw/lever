@@ -225,6 +225,7 @@ export const ALLOWED_METHODS = new Set<string>([
   "Dialogs.ShowAbout",
   "Dialogs.ShowContextMenu",
   "Dialogs.MacAppBundlePath",
+  "Dialogs.OpenSharingSettings",
   "Dialogs.ShowItemInFolder",
   "Dialogs.WriteClipboard",
   "Notifications.Dismiss",

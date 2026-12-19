@@ -18,6 +18,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { trayPlatformSupported } from "../shared/validation";
+import { desktopHost } from "./desktop/host";
 import { BrowserService } from "./browser";
 import { DialogsService } from "./dialogs";
 import { registerDesktopIpc } from "./ipc";
@@ -416,9 +417,12 @@ async function boot(): Promise<void> {
   );
   trayService = tray;
 
+  const sharing = desktopHost(sidecarBinary, () => isChinese(activeLocale));
+  app.once("will-quit", () => sharing.dispose());
   let reconnectDelayMs = 1_000;
   const scheduleSidecarReconnect = (reason: string) => {
     if (appQuitting || tray.isQuitting() || reconnectTimer) return;
+    sharing.disconnect();
     const delay = reconnectDelayMs;
     reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15_000);
     writeLog(`scheduling sidecar reconnect in ${delay}ms (${reason})`);
@@ -449,6 +453,7 @@ async function boot(): Promise<void> {
             return;
           }
           backend = reattached;
+          sharing.attach(reattached.url, backendAuthHeaders(reattached));
           reconnectDelayMs = 1_000;
           tray.setUpdateTrayConfig((patch) =>
             reattached.updateTrayConfig(patch),
@@ -500,6 +505,7 @@ async function boot(): Promise<void> {
   }
 
   const attached = backend;
+  sharing.attach(attached.url, backendAuthHeaders(attached));
   const effectiveVersion = appVersion || attached.version;
   const dialogs = new DialogsService(
     sidecarBinary,

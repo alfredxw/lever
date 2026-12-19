@@ -29,10 +29,11 @@ function resolveFocusedTarget(): WebContents | null {
 export function attachNonDarwinShortcuts(
   wc: WebContents,
   handlers: ViewShortcutHandlers,
+  remoteKeyboard?: () => boolean,
 ): void {
   if (process.platform === "darwin") return;
   wc.on("before-input-event", (event, input: Input) => {
-    if (input.type !== "keyDown" || wc.isDestroyed()) return;
+    if (input.type !== "keyDown" || wc.isDestroyed() || remoteKeyboard?.()) return;
     const ctrlOnly = input.control && !input.alt && !input.meta;
     const key = input.key.toLowerCase();
 

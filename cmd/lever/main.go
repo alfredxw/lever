@@ -29,6 +29,7 @@ func main() {
 		return
 	}
 	background := flag.Bool(host.DesktopServerFlag, false, "Run the paired Host without a window")
+	inputPipe := flag.Bool("desktop-input", false, "Read desktop input events from a local pipe (Windows)")
 	desktopAttach := flag.Bool("desktop-attach", false, "Attach to or launch the desktop backend and hold a lease until stdin closes")
 	desktopVersion := flag.String("desktop-version", host.DesktopVersion, "Desktop application version for backend handoff and telemetry")
 	packaged := flag.Bool("packaged", host.DesktopPackaged, "Mark this process as a packaged desktop release")
@@ -53,6 +54,13 @@ func main() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if *inputPipe {
+		if err := desktopInput(os.Stdin); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *desktopVersion != "" {
 		host.DesktopVersion = *desktopVersion
 	}
