@@ -79,17 +79,32 @@ struct WorkspaceDiffFile: Codable, Sendable, Equatable, Hashable, Identifiable {
     var id: String { path }
 }
 
-struct ScreenShareStatus: Codable, Sendable, Equatable {
-    let enabled: Bool
-    let listening: Bool
-    let port: Int
-    let banner: String?
+struct RemoteDesktopStatus: Decodable, Sendable {
+    let mode: String
     let os: String
+    let online: Bool
+    let busy: Bool
+    let locked: Bool
+    let capture: Bool
+    let system: Bool
+    let systemReady: Bool
+    let systemPort: Int?
+    let resumeDesktop: Bool?
+
+    var canSignIn: Bool {
+        mode == "control" && online && !busy && system && systemReady
+    }
+
+    var canOpen: Bool {
+        let canView = (mode == "view" || mode == "control") && online && !busy && !locked && capture
+        return canView || canSignIn
+    }
 }
 
 struct MobilePortForwardInfo: Codable, Sendable, Equatable, Identifiable {
     let id: String
     let nodeId: String
+    var system: Bool? = nil
     let remotePort: Int
     let localPort: Int
     let url: String
@@ -138,6 +153,10 @@ enum InitialWorkspaceDestination: Hashable, Identifiable {
 }
 
 extension DeviceInfo {
+    var supportsRemoteDesktop: Bool {
+        !revoked && node?.accessLevel == "admin" && node?.features.contains("desktop_v1") == true
+    }
+
     var supportsHostFiles: Bool {
         node?.features.contains("host_files_v1") == true
     }
@@ -212,18 +231,18 @@ enum WorkspaceAPI {
         return (match?.profile.roots ?? [], match?.profile.primaryRootId)
     }
 
-    static func fetchScreenShare(device: String) async throws -> ScreenShareStatus {
-        try await LeverBridge.shared.request("GET", path: "/api/nodes/\(device)/screen-share")
+    static func desktopStatus(device: String) async throws -> RemoteDesktopStatus {
+        try await LeverBridge.shared.request("GET", path: "/api/nodes/\(device)/remote-desktop")
     }
 
     static func listPortForwards() async throws -> [MobilePortForwardInfo] {
         try await LeverBridge.shared.request("GET", path: "/native/ports/forward")
     }
 
-    static func startPortForward(device: String, port: Int) async throws -> MobilePortForwardInfo {
+    static func startSystemForward(device: String, port: Int) async throws -> MobilePortForwardInfo {
         try await LeverBridge.shared.request(
             "POST",
-            path: "/native/ports/forward",
+            path: "/native/remote-desktop/forward",
             body: MobilePortForwardStartRequest(node: device, port: port)
         )
     }

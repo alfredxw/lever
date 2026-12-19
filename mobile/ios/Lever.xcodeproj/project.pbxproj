@@ -136,6 +136,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		C7671E47670F9A9582FCFAB4 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 9931E363DE1366E8771C8468 /* PrivacyInfo.xcprivacy */; };
 		FED9A583A4C4146679FEFAA7 /* mermaid.min.js in Resources */ = {isa = PBXBuildFile; fileRef = 2A288D5246F037C0FFC62CAA /* mermaid.min.js */; };
 		AEFBC62E341134FF291F7420 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = C1C8FE8237116D844446C696 /* InfoPlist.strings */; };
+		D8C3E89FBCFD12C318924016 /* Desktop in Resources */ = {isa = PBXBuildFile; fileRef = AB550A3EEF4CFC86B63CDC73 /* Desktop */; };
 		DEEBA21E42549AE2D82CF0C6 /* NoteEditor in Resources */ = {isa = PBXBuildFile; fileRef = 37B9F4F1B1BB51ED42DBF0EA /* NoteEditor */; };
 		D283F090D7867C61E3BF9414 /* Textual */ = {isa = PBXBuildFile; productRef = 98B0BFB62A1777F5271D13FD; };
 		871E6A6D599CBB389053F493 /* GRDB */ = {isa = PBXBuildFile; productRef = 89853DCA710B94C07CA81C9C; };
@@ -218,6 +219,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		03D401D761120F5A43A01617 /* TaskDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD57AB27F8AB712CD346C12E /* TaskDetailView.swift */; };
 		3163E2B221EB08DE6633348A /* WorksSearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59E9E50275BF24E7A2F2B570 /* WorksSearchView.swift */; };
 		BA3C19F23602F91A4520DBC2 /* WorksView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB8B77069A42C77F77B2FA90 /* WorksView.swift */; };
+		E62E36B416ECA772F53D7627 /* RemoteDesktopView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66F5041F63B2D7DE7C046D42 /* RemoteDesktopView.swift */; };
 		30276A299265320B20F03B87 /* UnifiedDiffView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 403E3A9FB1F38F6896AD2003 /* UnifiedDiffView.swift */; };
 		2476B065D494EEC08B3AB73E /* WorkspaceFileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBF29AE21838B9DABA3B5241 /* WorkspaceFileView.swift */; };
 		FDCE536178B11F682047DFBB /* WorkspaceMarkdownWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4891683A2F20E70179C9CFDD /* WorkspaceMarkdownWebView.swift */; };
@@ -254,6 +256,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		2A288D5246F037C0FFC62CAA /* mermaid.min.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = mermaid.min.js; path = Lever/Resources/Vendor/mermaid.min.js; sourceTree = "<group>"; };
 		81B8E64C42791069523F8A4A /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "en"; path = "Lever/Resources/en.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 		0A11E4BD77271B9C550F2B8E /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "Lever/Resources/zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		AB550A3EEF4CFC86B63CDC73 /* Desktop */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Desktop; path = Lever/Resources/Desktop; sourceTree = "<group>"; };
 		37B9F4F1B1BB51ED42DBF0EA /* NoteEditor */ = {isa = PBXFileReference; lastKnownFileType = folder; name = NoteEditor; path = Lever/Resources/NoteEditor; sourceTree = "<group>"; };
 		4C47665D1BA4105DF9684DC4 = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = LeverLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		F3DC80A29F5E87E5616CFF0C = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = LeverNotificationServiceExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -328,6 +331,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		FD57AB27F8AB712CD346C12E /* TaskDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TaskDetailView.swift"; path = "Lever/Views/Works/TaskDetailView.swift"; sourceTree = "<group>"; };
 		59E9E50275BF24E7A2F2B570 /* WorksSearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorksSearchView.swift"; path = "Lever/Views/Works/WorksSearchView.swift"; sourceTree = "<group>"; };
 		EB8B77069A42C77F77B2FA90 /* WorksView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorksView.swift"; path = "Lever/Views/Works/WorksView.swift"; sourceTree = "<group>"; };
+		66F5041F63B2D7DE7C046D42 /* RemoteDesktopView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RemoteDesktopView.swift"; path = "Lever/Views/Workspace/RemoteDesktopView.swift"; sourceTree = "<group>"; };
 		403E3A9FB1F38F6896AD2003 /* UnifiedDiffView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "UnifiedDiffView.swift"; path = "Lever/Views/Workspace/UnifiedDiffView.swift"; sourceTree = "<group>"; };
 		DBF29AE21838B9DABA3B5241 /* WorkspaceFileView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorkspaceFileView.swift"; path = "Lever/Views/Workspace/WorkspaceFileView.swift"; sourceTree = "<group>"; };
 		4891683A2F20E70179C9CFDD /* WorkspaceMarkdownWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorkspaceMarkdownWebView.swift"; path = "Lever/Views/Workspace/WorkspaceMarkdownWebView.swift"; sourceTree = "<group>"; };
@@ -375,6 +379,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				9931E363DE1366E8771C8468 /* PrivacyInfo.xcprivacy */,
 				2A288D5246F037C0FFC62CAA /* mermaid.min.js */,
 				C1C8FE8237116D844446C696 /* InfoPlist.strings */,
+				AB550A3EEF4CFC86B63CDC73 /* Desktop */,
 				37B9F4F1B1BB51ED42DBF0EA /* NoteEditor */,
 				C3BDA077271B0671437109A1 /* LeverApp.swift */,
 				102F7199D4BA9648B3EC70AF /* CloudOAuthCoordinator.swift */,
@@ -446,6 +451,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				FD57AB27F8AB712CD346C12E /* TaskDetailView.swift */,
 				59E9E50275BF24E7A2F2B570 /* WorksSearchView.swift */,
 				EB8B77069A42C77F77B2FA90 /* WorksView.swift */,
+				66F5041F63B2D7DE7C046D42 /* RemoteDesktopView.swift */,
 				403E3A9FB1F38F6896AD2003 /* UnifiedDiffView.swift */,
 				DBF29AE21838B9DABA3B5241 /* WorkspaceFileView.swift */,
 				4891683A2F20E70179C9CFDD /* WorkspaceMarkdownWebView.swift */,
@@ -554,6 +560,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				C7671E47670F9A9582FCFAB4 /* PrivacyInfo.xcprivacy in Resources */,
 				FED9A583A4C4146679FEFAA7 /* mermaid.min.js in Resources */,
 				AEFBC62E341134FF291F7420 /* InfoPlist.strings in Resources */,
+				D8C3E89FBCFD12C318924016 /* Desktop in Resources */,
 				DEEBA21E42549AE2D82CF0C6 /* NoteEditor in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -635,6 +642,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				03D401D761120F5A43A01617 /* TaskDetailView.swift in Sources */,
 				3163E2B221EB08DE6633348A /* WorksSearchView.swift in Sources */,
 				BA3C19F23602F91A4520DBC2 /* WorksView.swift in Sources */,
+				E62E36B416ECA772F53D7627 /* RemoteDesktopView.swift in Sources */,
 				30276A299265320B20F03B87 /* UnifiedDiffView.swift in Sources */,
 				2476B065D494EEC08B3AB73E /* WorkspaceFileView.swift in Sources */,
 				FDCE536178B11F682047DFBB /* WorkspaceMarkdownWebView.swift in Sources */,

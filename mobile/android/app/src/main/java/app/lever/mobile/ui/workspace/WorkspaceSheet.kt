@@ -95,6 +95,9 @@ fun WorkspaceSheet(
     val view = LocalView.current
     val scope = rememberCoroutineScope()
 
+    var showDesktop by remember(device.id) { mutableStateOf(false) }
+    if (showDesktop) RemoteDesktopDialog(device) { showDesktop = false }
+
     val defaultRoot = remember(initialRoots, initialPrimaryRootId, initialDestination) {
         when (initialDestination) {
             is InitialWorkspaceDestination.File -> initialDestination.root
@@ -588,7 +591,12 @@ fun WorkspaceSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(L("远程工作区", "Workspace"), style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                    Text(L("远程工作区", "Workspace"), style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary, modifier = Modifier.weight(1f))
+                    if (device.canOpenDesktop) {
+                        IconButton(onClick = { showDesktop = true }) {
+                            Icon(Icons.Outlined.DesktopWindows, contentDescription = L("远程桌面", "Remote Desktop"), tint = colors.inkPrimary)
+                        }
+                    }
                     TextButton(onClick = onDismiss) { Text(L("完成", "Done"), color = colors.inkPrimary) }
                 }
 

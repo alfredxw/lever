@@ -26,6 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.lever.mobile.ui.workspace.RemoteDesktopDialog
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.*
 import app.lever.mobile.store.LeverStore
@@ -142,6 +143,12 @@ fun TopicDetailScreen(
         )
     }
 
+    var showDesktop by remember(route.deviceId, activeDraftKey) { mutableStateOf(false) }
+    var desktopShot by remember(route.deviceId, activeDraftKey) { mutableStateOf<ByteArray?>(null) }
+    if (showDesktop && device != null) {
+        RemoteDesktopDialog(device, onScreenshot = { desktopShot = it }, onDismiss = { showDesktop = false })
+    }
+
     ProvideChatLinkHandling(
         linkContext = linkContext,
         onOpenWorkspace = { dev, aid, roots, primaryRootId, dest ->
@@ -173,6 +180,7 @@ fun TopicDetailScreen(
                 if (reason != null || device == null) store.showBanner(reason ?: L("无法打开工作区", "Unable to open workspace"))
                 else onOpenWorkspace(device, route.agentId, agent?.workspaceRoots.orEmpty(), agent?.primaryRootId, null)
             },
+            onOpenDesktop = { showDesktop = true },
             onOpenTerminal = {
                 val reason = NodeAction.TERMINAL.unavailableReason(device)
                 if (reason != null || device == null) store.showBanner(reason ?: L("无法打开终端", "Unable to open terminal"))
@@ -607,6 +615,8 @@ fun TopicDetailScreen(
         }
 
         ComposerBar(
+            desktopScreenshot = desktopShot,
+            onDesktopScreenshotConsumed = { desktopShot = null },
             deviceId = route.deviceId,
             agentId = route.agentId,
             chatId = if (isLaunchingNewTopic) newTopicChatId else route.chatId,

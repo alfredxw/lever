@@ -1832,6 +1832,7 @@ struct ChatDetailView: View {
                 onOpenDrawer: {
                     openDrawer()
                 },
+                onDesktopScreenshot: { url in handlePickedFiles([url], removeSource: true) },
                 onSendTerminalReference: { ref in
                     appendReference(ref, replacingRange: nil, refocusInline: true)
                 }
@@ -4186,12 +4187,18 @@ struct ChatDetailView: View {
         }
     }
 
-    private func handlePickedFiles(_ urls: [URL]) {
+    private func handlePickedFiles(_ urls: [URL], removeSource: Bool = false) {
         let targetChatId = effectiveSendChatId
         let targetAgentId = route.agentId
         let originDraftKey = activeDraftKey
         for url in urls {
-            guard draftAttachments.count < AttachmentLimits.maxCount else { break }
+            guard draftAttachments.count < AttachmentLimits.maxCount else {
+                if removeSource {
+                    try? FileManager.default.removeItem(at: url)
+                    store.showBanner(L("已达到附件数量上限", "Attachment limit reached"))
+                }
+                continue
+            }
             let draftId = UUID()
             let fallbackName = url.lastPathComponent.isEmpty ? L("文件", "File") : url.lastPathComponent
             let ext = url.pathExtension.lowercased()
@@ -4208,6 +4215,7 @@ struct ChatDetailView: View {
                 isVideo: isVid
             ))
             let task = Task {
+                defer { if removeSource { try? FileManager.default.removeItem(at: url) } }
                 do {
                     let prepared = try await ComposerMediaHelper.prepareFileURL(url: url)
                     try Task.checkCancellation()

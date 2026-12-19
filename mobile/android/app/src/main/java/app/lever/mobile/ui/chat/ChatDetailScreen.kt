@@ -29,6 +29,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.lever.mobile.ui.workspace.RemoteDesktopDialog
+import app.lever.mobile.ui.workspace.canOpenDesktop
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.*
 import app.lever.mobile.store.LeverStore
@@ -160,6 +162,12 @@ fun ChatDetailScreen(
         )
     }
 
+    var showDesktop by remember(route.deviceId, draftKey) { mutableStateOf(false) }
+    var desktopShot by remember(route.deviceId, draftKey) { mutableStateOf<ByteArray?>(null) }
+    if (showDesktop && device != null) {
+        RemoteDesktopDialog(device, onScreenshot = { desktopShot = it }, onDismiss = { showDesktop = false })
+    }
+
     ProvideChatLinkHandling(
         linkContext = linkContext,
         onOpenWorkspace = { dev, aid, roots, primaryRootId, dest ->
@@ -205,6 +213,7 @@ fun ChatDetailScreen(
                 if (reason != null || device == null) store.showBanner(reason ?: L("无法打开工作区", "Unable to open workspace"))
                 else onOpenWorkspace(device, route.agentId, agent?.workspaceRoots.orEmpty(), agent?.primaryRootId, null)
             },
+            onOpenDesktop = { showDesktop = true },
             onOpenTerminal = {
                 val reason = NodeAction.TERMINAL.unavailableReason(device)
                 if (reason != null || device == null) store.showBanner(reason ?: L("无法打开终端", "Unable to open terminal"))
@@ -493,6 +502,8 @@ fun ChatDetailScreen(
         }
 
         ComposerBar(
+            desktopScreenshot = desktopShot,
+            onDesktopScreenshotConsumed = { desktopShot = null },
             deviceId = route.deviceId,
             agentId = route.agentId,
             chatId = if (isAllSessions) allSessionsSendChatId else route.chatId,
@@ -720,6 +731,7 @@ fun ConversationTopBar(
     onBack: () -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenWorkspace: () -> Unit,
+    onOpenDesktop: () -> Unit,
     onOpenTerminal: () -> Unit,
 ) {
     val colors = LeverTheme.colors
@@ -825,6 +837,14 @@ fun ConversationTopBar(
                     tint = if (NodeAction.WORKSPACE.unavailableReason(device) == null) colors.inkPrimary else colors.inkTertiary,
                     modifier = Modifier.size(18.dp),
                 )
+            }
+            if (device?.canOpenDesktop == true) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(36.dp).iosPressClickable { onOpenDesktop() },
+                ) {
+                    Icon(Icons.Outlined.DesktopWindows, contentDescription = L("远程桌面", "Remote Desktop"), tint = colors.inkPrimary, modifier = Modifier.size(18.dp))
+                }
             }
             Box(
                 contentAlignment = Alignment.Center,

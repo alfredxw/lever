@@ -61,6 +61,8 @@ if [[ "${SKIP_WEB:-0}" != "1" || ! -f "$NOTE_SRC/mobile-note.html" ]]; then
   pnpm --dir "$ROOT/web" exec vite build --mode mobile-note
 fi
 
+node "$ROOT/web/scripts/build-mobile-desktop.mjs" "$ASSETS_DIR/Desktop"
+
 if [[ ! -f "$ASSETS_DIR/Terminal/mobile-terminal.html" ]]; then
   echo "Building mobile-terminal offline xterm bundle..."
   pnpm --dir "$ROOT/web" exec vite build --mode mobile-terminal

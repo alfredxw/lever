@@ -17,6 +17,7 @@ trap cleanup EXIT
 
 prepare_project() {
   bash "$IOS_DIR/build-core.sh"
+  node "$ROOT/web/scripts/build-mobile-desktop.mjs" "$IOS_DIR/Lever/Resources/Desktop"
   pnpm --dir "$ROOT/web" exec vite build --mode mobile-note
   rm -rf "$IOS_DIR/Lever/Resources/NoteEditor"
   mkdir -p "$IOS_DIR/Lever/Resources/NoteEditor"

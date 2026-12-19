@@ -37,14 +37,33 @@ struct WorkspaceActions: View {
     var agentRoots: [WorkspaceRoot] = []
     var primaryRootId: String? = nil
     let chat, session: String?
+    var onDesktopScreenshot: ((URL) -> Void)? = nil
     var onSendTerminalReference: ((MessageReference) -> Void)? = nil
 
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var desktopShortcutID: String?
     @State private var showWorkspace = false
+    @State private var desktop = false
     @State private var terminal = false
     @State private var error: String?
 
+    private var desktopCandidateID: String? {
+        guard let device, device.online, device.supportsRemoteDesktop,
+              scenePhase != .background, !desktop, !showWorkspace else { return nil }
+        return device.id
+    }
+
     var body: some View {
         actionButtons
+            .task(id: desktopCandidateID) {
+                guard let id = desktopCandidateID else {
+                    desktopShortcutID = nil
+                    return
+                }
+                let status = try? await WorkspaceAPI.desktopStatus(device: id)
+                guard !Task.isCancelled else { return }
+                desktopShortcutID = status?.canOpen == true ? id : nil
+            }
             .sheet(isPresented: $showWorkspace) {
                 if let device {
                     WorkspaceSheetView(
@@ -55,6 +74,9 @@ struct WorkspaceActions: View {
                         initialPrimaryRootId: primaryRootId
                     )
                 }
+            }
+            .fullScreenCover(isPresented: $desktop) {
+                if let device { RemoteDesktopView(device: device, onScreenshot: onDesktopScreenshot) }
             }
             .fullScreenCover(isPresented: $terminal) {
                 if let device {
@@ -99,6 +121,21 @@ struct WorkspaceActions: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L("远程终端", "Terminal"))
+
+            if let desktopShortcutID, desktopShortcutID == desktopCandidateID {
+                Button {
+                    Haptics.light()
+                    dismissKeyboard()
+                    desktop = true
+                } label: {
+                    Image(systemName: "display")
+                        .font(.system(size: 15.5, weight: .medium))
+                        .frame(width: 36, height: 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L("远程桌面", "Remote Desktop"))
+            }
         }
         .padding(.horizontal, 4)
         .foregroundStyle(LeverTheme.inkPrimary)
@@ -139,6 +176,7 @@ struct ConversationTopBar<TitleMenu: View>: View {
     var onOpenMasterHistory: (() -> Void)? = nil
     let onBack: () -> Void
     let onOpenDrawer: () -> Void
+    var onDesktopScreenshot: ((URL) -> Void)? = nil
     var onSendTerminalReference: ((MessageReference) -> Void)? = nil
     private let hasTitleMenu: Bool
     @ViewBuilder private let titleMenu: () -> TitleMenu
@@ -159,6 +197,7 @@ struct ConversationTopBar<TitleMenu: View>: View {
         onOpenMasterHistory: (() -> Void)? = nil,
         onBack: @escaping () -> Void,
         onOpenDrawer: @escaping () -> Void,
+        onDesktopScreenshot: ((URL) -> Void)? = nil,
         onSendTerminalReference: ((MessageReference) -> Void)? = nil,
         @ViewBuilder titleMenu: @escaping () -> TitleMenu
     ) {
@@ -177,6 +216,7 @@ struct ConversationTopBar<TitleMenu: View>: View {
         self.onOpenMasterHistory = onOpenMasterHistory
         self.onBack = onBack
         self.onOpenDrawer = onOpenDrawer
+        self.onDesktopScreenshot = onDesktopScreenshot
         self.onSendTerminalReference = onSendTerminalReference
         self.hasTitleMenu = true
         self.titleMenu = titleMenu
@@ -251,6 +291,7 @@ struct ConversationTopBar<TitleMenu: View>: View {
                     primaryRootId: primaryRootId,
                     chat: chatId,
                     session: sessionId,
+                    onDesktopScreenshot: onDesktopScreenshot,
                     onSendTerminalReference: onSendTerminalReference
                 )
 
@@ -396,6 +437,7 @@ extension ConversationTopBar where TitleMenu == EmptyView {
         showDrawerUnreadDot: Bool,
         onBack: @escaping () -> Void,
         onOpenDrawer: @escaping () -> Void,
+        onDesktopScreenshot: ((URL) -> Void)? = nil,
         onSendTerminalReference: ((MessageReference) -> Void)? = nil
     ) {
         self.title = title
@@ -411,6 +453,7 @@ extension ConversationTopBar where TitleMenu == EmptyView {
         self.showTitleChevron = false
         self.onBack = onBack
         self.onOpenDrawer = onOpenDrawer
+        self.onDesktopScreenshot = onDesktopScreenshot
         self.onSendTerminalReference = onSendTerminalReference
         self.hasTitleMenu = false
         self.titleMenu = { EmptyView() }

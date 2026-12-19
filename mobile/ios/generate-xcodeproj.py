@@ -518,6 +518,12 @@ def generate() -> None:
             f"\t\t\t\t{vg_id} /* InfoPlist.strings */,"
         )
 
+    desktop_ref, desktop_build = uid("fileref:Desktop"), uid("buildfile:Desktop")
+    file_refs.append(f'\t\t{desktop_ref} /* Desktop */ = {{isa = PBXFileReference; lastKnownFileType = folder; name = Desktop; path = Lever/Resources/Desktop; sourceTree = "<group>"; }};')
+    build_files.append(f"\t\t{desktop_build} /* Desktop in Resources */ = {{isa = PBXBuildFile; fileRef = {desktop_ref} /* Desktop */; }};")
+    resource_build_entries.append(f"\t\t\t\t{desktop_build} /* Desktop in Resources */,")
+    source_group_children.append(f"\t\t\t\t{desktop_ref} /* Desktop */,")
+
     # The note editor is built from Lever Web (`vite build --mode mobile-note`)
     # and loaded from the bundle as a folder, keeping its relative paths.
     if (APP_DIR / "Resources" / "NoteEditor" / "mobile-note.html").exists():

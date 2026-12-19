@@ -21,6 +21,8 @@ node_modules/
 /mobile/ios/Frameworks/
 /mobile/ios/Lever/Resources/Vendor/
 /mobile/ios/Lever/Resources/NoteEditor/
+/mobile/ios/Lever/Resources/Desktop/
+/mobile/android/app/src/main/assets/Desktop/
 /mobile/android/build/
 /mobile/android/.gradle/
 /mobile/android/.kotlin/
