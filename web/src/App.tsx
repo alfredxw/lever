@@ -389,6 +389,7 @@ const Files = lazy(() =>
 );
 const Terminal = lazy(() => import("@/features/terminal/Terminal"));
 const WorkspaceNotes = lazy(() => import("@/features/tasks/WorkspaceNotes"));
+const DesktopPanel = lazy(() => import("@/features/remoteDesktop/DesktopPanel"));
 const BrowserPanel = lazy(() => import("@/features/browser/BrowserPanel"));
 const windowsDesktop = isDesktop && desktopRuntime().platform === "win32";
 const noAgents: Agent[] = [];
@@ -6756,7 +6757,17 @@ export default function App({
                                         visible={active || t.kind === "draft"}
                                         fallback={<Loading />}
                                       >
-                                        {t.kind === "browser" &&
+                                        {t.kind === "desktop" ? (
+                                          <DesktopPanel
+                                            visible={active}
+                                            onFocus={() => focusPane(paneOf(t))}
+                                            onAdd={
+                                              current && panelAgent && !panelAgent.archived
+                                                ? (file) => addBrowserContext({ file })
+                                                : undefined
+                                            }
+                                          />
+                                        ) : t.kind === "browser" &&
                                         t.htmlPreview ? (
                                           <HtmlPreviewPanel
                                             preview={{

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   ClipboardPaste,
@@ -20,7 +20,7 @@ import {
   hasApiWebSocketFactory,
 } from "@/api/client";
 import { useHost } from "@/api/hostContext";
-import type { ScreenShareStatus } from "@/api/types.gen";
+import { isReleaseShortcut, type DesktopStatus } from "./session";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -32,26 +32,23 @@ type ConnectionState =
   | "connected"
   | "disconnected";
 
-function screenWebSocketURL(apiUrl: (path: string) => string, port: number): string {
-  const raw = apiUrl(`/ports/${port}/connect`);
-  const url = new URL(raw, window.location.origin);
+function systemWebSocketURL(apiUrl: (path: string) => string): string {
+  const url = new URL(apiUrl("/remote-desktop/system"), window.location.origin);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   return url.toString();
 }
 
-export default function ScreenSharePanel({
+export default function MacLoginPanel({
   visible,
   onFocus,
-  headerStart,
+  onBack,
 }: {
   visible: boolean;
   onFocus: () => void;
-  headerStart?: ReactNode;
+  onBack: () => void;
 }) {
   const { t } = useTranslation();
   const host = useHost();
-  const peer = host.isRemote;
-  const peerNodeId = host.id;
 
   const [connState, setConnState] = useState<ConnectionState>("idle");
   const [desktopName, setDesktopName] = useState("");
@@ -61,37 +58,37 @@ export default function ScreenSharePanel({
   const [credTypes, setCredTypes] = useState<string[] | null>(null);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [wantConnect, setWantConnect] = useState(peer);
+  const [wantConnect, setWantConnect] = useState(true);
   const [sessionKey, setSessionKey] = useState(0);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const viewButton = useRef<HTMLButtonElement>(null);
   const rfbRef = useRef<RFB | null>(null);
+  const connectedAt = useRef(0);
   const viewOnlyRef = useRef(viewOnly);
   const scaleViewportRef = useRef(scaleViewport);
   const securityErrorRef = useRef("");
   viewOnlyRef.current = viewOnly;
   scaleViewportRef.current = scaleViewport;
 
-  useEffect(() => {
-    setWantConnect(peer);
-    setErrorMsg("");
-    setCredTypes(null);
-    setPassword("");
-    setDesktopName("");
-    setConnState("idle");
-  }, [peer, peerNodeId]);
-
   const statusQuery = useQuery({
-    queryKey: ["screen-share", peerNodeId],
-    queryFn: ({ signal }) => host.api<ScreenShareStatus>("/screen-share", undefined, undefined, signal),
+    queryKey: ["desktop-system", host.id],
+    queryFn: ({ signal }) =>
+      host.api<DesktopStatus>("/remote-desktop", undefined, undefined, signal),
     enabled: visible,
-    refetchInterval: visible && connState !== "connected" ? 10_000 : false,
+    refetchInterval: !visible ? false : connState === "connected" ? 2_000 : 10_000,
     retry: false,
   });
 
   const status = statusQuery.data;
-  const ready = !!status && status.listening && (!peer || status.enabled);
-  const targetPort = status?.port || 5900;
+  const enabled = status?.os === "darwin" && status.online && status.system;
+  const ready = enabled && status.systemReady;
+
+  useEffect(() => {
+    if (visible && connState === "connected" && status?.resumeDesktop &&
+        statusQuery.dataUpdatedAt > connectedAt.current && rfbRef.current)
+      onBack();
+  }, [visible, connState, status?.resumeDesktop, statusQuery.dataUpdatedAt, onBack]);
 
   useEffect(() => {
     const rfb = rfbRef.current;
@@ -111,6 +108,7 @@ export default function ScreenSharePanel({
 
   const disconnect = useCallback(() => {
     setWantConnect(false);
+    setViewOnly(true);
     setCredTypes(null);
     setPassword("");
     rfbRef.current?.disconnect();
@@ -128,7 +126,12 @@ export default function ScreenSharePanel({
   }, []);
 
   useEffect(() => {
-    if (!visible || !ready || !wantConnect) return;
+    if (!visible || !ready || !wantConnect) {
+      setViewOnly(true);
+      setCredTypes(null);
+      setPassword("");
+      return;
+    }
     const container = containerRef.current;
     if (!container) return;
 
@@ -143,7 +146,7 @@ export default function ScreenSharePanel({
       try {
         const { default: RFBClient } = await import("@novnc/novnc");
         if (cancelled || !containerRef.current) return;
-        const wsUrl = screenWebSocketURL(host.apiUrl, targetPort);
+        const wsUrl = systemWebSocketURL(host.apiUrl);
         const rfb = new RFBClient(
           containerRef.current,
           hasApiWebSocketFactory() ? createApiWebSocket(wsUrl) : wsUrl,
@@ -159,6 +162,7 @@ export default function ScreenSharePanel({
 
         rfb.addEventListener("connect", () => {
           if (cancelled) return;
+          connectedAt.current = Date.now();
           setConnState("connected");
           setCredTypes(null);
           setPassword("");
@@ -183,7 +187,7 @@ export default function ScreenSharePanel({
           if (cancelled) return;
           const reason =
             (event as CustomEvent<{ reason?: string }>).detail?.reason || "";
-          securityErrorRef.current = reason || t("screenShare.authFailed");
+          securityErrorRef.current = reason || t("desktop.authFailed");
           setErrorMsg(securityErrorRef.current);
           setCredTypes(null);
           setPassword("");
@@ -196,18 +200,19 @@ export default function ScreenSharePanel({
           rfbRef.current = null;
           setCredTypes(null);
           setPassword("");
+          setViewOnly(true);
           setConnState("disconnected");
           if (securityErrorRef.current) {
             setErrorMsg(securityErrorRef.current);
           } else if (!clean) {
-            setErrorMsg(t("screenShare.disconnected"));
+            setErrorMsg(t("desktop.disconnected"));
           }
         });
       } catch (err) {
         if (cancelled) return;
         setConnState("disconnected");
         setErrorMsg(
-          err instanceof Error ? err.message : t("screenShare.disconnected"),
+          err instanceof Error ? err.message : t("desktop.disconnected"),
         );
       }
     })();
@@ -224,7 +229,7 @@ export default function ScreenSharePanel({
         }
       }
     };
-  }, [visible, ready, wantConnect, sessionKey, targetPort, peerNodeId, host, t]);
+  }, [visible, ready, wantConnect, sessionKey, host, t]);
 
   const handlePasteClipboard = useCallback(async () => {
     const rfb = rfbRef.current;
@@ -233,9 +238,9 @@ export default function ScreenSharePanel({
       const text = await navigator.clipboard.readText();
       if (!text) return;
       rfb.clipboardPasteFrom(text);
-      toast.success(t("screenShare.clipboardSent"));
+      toast.success(t("desktop.clipboardSent"));
     } catch {
-      toast.error(t("screenShare.clipboardFailed"));
+      toast.error(t("desktop.clipboardFailed"));
     }
   }, [connState, t]);
 
@@ -248,35 +253,27 @@ export default function ScreenSharePanel({
 
   const statusLabel =
     connState === "connected"
-      ? desktopName || t("screenShare.connected")
+      ? desktopName || t("desktop.connected")
       : connState === "connecting"
-        ? t("screenShare.connecting")
+        ? t("desktop.connecting")
         : connState === "auth"
-          ? t("screenShare.authRequired")
-          : t("screenShare.disconnectedLabel");
+          ? t("desktop.authRequired")
+          : t("desktop.disconnectedLabel");
 
   const statusErr = statusQuery.error;
-  const setupHint =
-    status?.os === "darwin"
-      ? t("screenShare.setupMac")
-      : t("screenShare.setupOther");
-
   return (
     <section
       className="browser-panel flex h-full min-h-0 flex-col"
       onMouseDown={onFocus}
     >
       <div className="browser-toolbar flex items-center gap-2 border-b border-border px-2 py-1.5">
-        {headerStart}
+        <Button variant="ghost" size="sm" onClick={onBack}>
+          {t("desktop.back")}
+        </Button>
 
         <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted-foreground">
           <span className={`size-1.5 shrink-0 rounded-full ${statusDot}`} />
           <span className="truncate">{statusLabel}</span>
-          {status?.banner && connState !== "connected" && (
-            <span className="hidden shrink-0 font-mono text-[11px] text-muted-foreground/70 sm:inline">
-              {status.banner}
-            </span>
-          )}
         </div>
 
         <ToggleGroup
@@ -289,23 +286,26 @@ export default function ScreenSharePanel({
             if (value === "view") setViewOnly(true);
             if (value === "control") setViewOnly(false);
           }}
-          aria-label={t("screenShare.interactionMode")}
+          aria-label={t("desktop.interactionMode")}
         >
           <ToggleGroupItem
+            ref={viewButton}
             value="view"
             className="h-7 gap-1 px-2 text-xs"
-            title={t("screenShare.viewOnly")}
+            aria-label={t("desktop.viewOnly")}
+            aria-keyshortcuts="Control+Alt+Escape"
+            title={t("desktop.release")}
           >
             <Eye size={13} />
-            <span className="hidden sm:inline">{t("screenShare.viewOnly")}</span>
+            <span className="hidden sm:inline">{t("desktop.viewOnly")}</span>
           </ToggleGroupItem>
           <ToggleGroupItem
             value="control"
             className="h-7 gap-1 px-2 text-xs"
-            title={t("screenShare.control")}
+            title={t("desktop.control")}
           >
             <MousePointerClick size={13} />
-            <span className="hidden sm:inline">{t("screenShare.control")}</span>
+            <span className="hidden sm:inline">{t("desktop.control")}</span>
           </ToggleGroupItem>
         </ToggleGroup>
 
@@ -313,9 +313,9 @@ export default function ScreenSharePanel({
           type="button"
           variant={scaleViewport ? "secondary" : "ghost"}
           size="icon-sm"
-          title={t(scaleViewport ? "screenShare.actualSize" : "screenShare.fitWindow")}
+          title={t(scaleViewport ? "desktop.actualSize" : "desktop.fitWindow")}
           aria-label={t(
-            scaleViewport ? "screenShare.actualSize" : "screenShare.fitWindow",
+            scaleViewport ? "desktop.actualSize" : "desktop.fitWindow",
           )}
           aria-pressed={scaleViewport}
           onClick={() => setScaleViewport((v) => !v)}
@@ -328,8 +328,8 @@ export default function ScreenSharePanel({
             type="button"
             variant="ghost"
             size="icon-sm"
-            title={t("screenShare.pasteClipboard")}
-            aria-label={t("screenShare.pasteClipboard")}
+            title={t("desktop.pasteClipboard")}
+            aria-label={t("desktop.pasteClipboard")}
             onClick={() => void handlePasteClipboard()}
           >
             <ClipboardPaste size={14} />
@@ -341,8 +341,8 @@ export default function ScreenSharePanel({
             type="button"
             variant="ghost"
             size="icon-sm"
-            title={t("screenShare.disconnect")}
-            aria-label={t("screenShare.disconnect")}
+            title={t("desktop.disconnect")}
+            aria-label={t("desktop.disconnect")}
             onClick={disconnect}
           >
             <Unplug size={14} />
@@ -352,8 +352,8 @@ export default function ScreenSharePanel({
             type="button"
             variant="ghost"
             size="icon-sm"
-            title={t(ready ? "screenShare.connect" : "browser.reload")}
-            aria-label={t(ready ? "screenShare.connect" : "browser.reload")}
+            title={t(ready ? "desktop.connect" : "browser.reload")}
+            aria-label={t(ready ? "desktop.connect" : "browser.reload")}
             onClick={() => {
               if (ready) {
                 connect();
@@ -370,6 +370,14 @@ export default function ScreenSharePanel({
       <div className="browser-canvas relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted/20">
         <div
           ref={containerRef}
+          onKeyDownCapture={(e) => {
+            if (viewOnly || !isReleaseShortcut(e)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            viewButton.current?.focus();
+            setViewOnly(true);
+          }}
+          data-remote-keyboard={visible && !viewOnly && connState === "connected" ? "" : undefined}
           className={`h-full w-full ${
             ready && wantConnect && (connState === "connected" || connState === "connecting" || connState === "auth")
               ? "block"
@@ -379,17 +387,17 @@ export default function ScreenSharePanel({
 
         {statusQuery.isLoading ? (
           <div className="text-xs text-muted-foreground">
-            {t("screenShare.checking")}
+            {t("desktop.checking")}
           </div>
         ) : statusQuery.isError ? (
           <div className="flex max-w-md flex-col items-center gap-3 px-4 text-center text-sm text-muted-foreground">
             <Monitor size={24} />
             <p className="break-words">
               {statusErr instanceof APIError && statusErr.status === 404
-                ? t("screenShare.hostUpgradeRequired")
+                ? t("desktop.hostUpgradeRequired")
                 : statusErr instanceof Error
                   ? statusErr.message
-                  : t("screenShare.statusError")}
+                  : t("desktop.statusError")}
             </p>
             <Button
               type="button"
@@ -400,23 +408,10 @@ export default function ScreenSharePanel({
               {t("browser.reload")}
             </Button>
           </div>
-        ) : peer && !status?.enabled ? (
+        ) : !ready ? (
           <div className="flex max-w-md flex-col items-center gap-3 px-4 text-center text-sm text-muted-foreground">
             <Monitor size={24} />
-            <p>{t("screenShare.disabledOnHost")}</p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => void statusQuery.refetch()}
-            >
-              {t("browser.reload")}
-            </Button>
-          </div>
-        ) : !status?.listening ? (
-          <div className="flex max-w-md flex-col items-center gap-3 px-4 text-center text-sm text-muted-foreground">
-            <Monitor size={24} />
-            <p>{setupHint}</p>
+            <p>{t(enabled ? "desktop.setupMac" : "desktop.loginOff")}</p>
             <Button
               type="button"
               variant="outline"
@@ -429,15 +424,10 @@ export default function ScreenSharePanel({
         ) : !wantConnect || connState === "disconnected" ? (
           <div className="flex max-w-md flex-col items-center gap-3 px-4 text-center text-sm text-muted-foreground">
             <Monitor size={24} />
-            <p className="break-words">
-              {errorMsg ||
-                (peer
-                  ? t("screenShare.readyRemote")
-                  : t("screenShare.readyLocal"))}
-            </p>
-            {errorMsg && status.os === "darwin" && (
+            <p className="break-words">{errorMsg || t("desktop.readyRemote")}</p>
+            {errorMsg && (
               <p className="text-xs text-muted-foreground/80">
-                {t("screenShare.macAuthHint")}
+                {t("desktop.macAuthHint")}
               </p>
             )}
             <Button
@@ -446,14 +436,14 @@ export default function ScreenSharePanel({
               size="sm"
               onClick={connect}
             >
-              {t(errorMsg ? "screenShare.reconnect" : "screenShare.connect")}
+              {t(errorMsg ? "desktop.reconnect" : "desktop.connect")}
             </Button>
           </div>
         ) : null}
 
         {connState === "connecting" && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-background/60 text-xs text-muted-foreground">
-            {t("screenShare.connecting")}
+            {t("desktop.connecting")}
           </div>
         )}
 
@@ -478,19 +468,17 @@ export default function ScreenSharePanel({
               }}
             >
               <div className="text-sm font-medium text-foreground">
-                {t("screenShare.authTitle")}
+                {t("desktop.authTitle")}
               </div>
-              {status?.os === "darwin" && (
-                <p className="text-xs text-muted-foreground">
-                  {t("screenShare.macAuthHint")}
-                </p>
-              )}
+              <p className="text-xs text-muted-foreground">
+                {t(credTypes.includes("username") ? "desktop.macAuthHint" : "desktop.vncAuthHint")}
+              </p>
               {credTypes.includes("username") && (
                 <Input
                   type="text"
                   autoComplete="username"
                   autoFocus
-                  placeholder={t("screenShare.username")}
+                  placeholder={t("desktop.username")}
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                 />
@@ -500,7 +488,7 @@ export default function ScreenSharePanel({
                   type="password"
                   autoComplete="current-password"
                   autoFocus={!credTypes.includes("username")}
-                  placeholder={t("screenShare.password")}
+                  placeholder={t("desktop.password")}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                 />
@@ -515,7 +503,7 @@ export default function ScreenSharePanel({
                   {t("common.cancel")}
                 </Button>
                 <Button type="submit" size="sm">
-                  {t("screenShare.connect")}
+                  {t("desktop.connect")}
                 </Button>
               </div>
             </form>

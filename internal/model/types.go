@@ -1992,14 +1992,6 @@ type ExposedPortsConfig struct {
 	Ports []int `json:"ports"`
 }
 
-type ScreenShareStatus struct {
-	Enabled   bool   `json:"enabled"`
-	Listening bool   `json:"listening"`
-	Port      int    `json:"port"`
-	Banner    string `json:"banner,omitempty"`
-	OS        string `json:"os"`
-}
-
 type ScriptDecisionOption struct {
 	ID          string `json:"id"`
 	Label       string `json:"label"`

@@ -1198,7 +1198,9 @@ func isStreamingPeerRequest(path string, headers http.Header) bool {
 			}
 		}
 	}
-	return cleanPath == "/peer/v1/events" || strings.HasSuffix(cleanPath, "/events")
+	// Screen capture startup and ICE gathering can outlast the pooled
+	// header timeout. The desktop negotiation has its own bounded wait.
+	return cleanPath == "/peer/v1/remote-desktop/offer" || strings.HasSuffix(cleanPath, "/events")
 }
 
 // OpenPeer keeps a streaming response on its authenticated route. Writes are

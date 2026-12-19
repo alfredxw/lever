@@ -1797,7 +1797,7 @@ func (s *webE2EESession) serveHTTPStream(ctx context.Context, streamID uint32, h
 	}
 }
 
-// --- Virtual WebSocket Streams (Centrifuge / Terminal / Preview / ScreenShare) ---
+// --- Virtual WebSocket Streams (Centrifuge / Terminal / Preview / System Login) ---
 
 type webE2EEWSInMsg struct {
 	msgType websocket.MessageType

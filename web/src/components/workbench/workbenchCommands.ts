@@ -509,6 +509,16 @@ export function buildWorkbenchCommands(
         run: () => actions.openTool("files"),
       });
     }
+    if (allowedTools?.includes("desktop")) {
+      commands.push({
+        id: "openDesktop",
+        title: t("workspace.desktop"),
+        group: groups.workspace,
+        keywords: "remote desktop screen 远程桌面",
+        icon: "globe",
+        run: () => actions.openTool("desktop"),
+      });
+    }
     if (allowTool("browser")) {
       commands.push({
         id: "openBrowser",

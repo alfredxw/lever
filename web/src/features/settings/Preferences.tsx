@@ -45,6 +45,7 @@ export const workspaceTools = [
   "diff",
   "terminal",
   "browser",
+  "desktop",
   "notes",
   "profile",
 ] as const;
@@ -53,6 +54,7 @@ export const toolbarTools = [
   "files",
   "terminal",
   "browser",
+  "desktop",
   "notes",
   "profile",
 ] as const;

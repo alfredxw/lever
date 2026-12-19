@@ -435,7 +435,7 @@ export class E2EEWebSocket extends EventTarget {
  * workbench and a remote Lever Host over a zero-knowledge Blind Relay.
  *
  * Carries both chunked binary HTTP requests/responses and virtual WebSocket
- * streams (Centrifuge realtime, Terminal, Remote Preview, Screen Share) over a
+ * streams (Centrifuge realtime, Terminal, Remote Preview, System Login) over a
  * single full-transcript-authenticated AES-256-GCM tunnel.
  */
 export class WebE2EEHostSession {

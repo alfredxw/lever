@@ -97,6 +97,7 @@ type core struct {
 	reqCancels   map[uint64]context.CancelFunc
 	directory    multinode.MobileDirectory
 	terminal     multinode.MobileTerminal
+	screen       multinode.MobileScreen
 	ports        multinode.MobilePortForwarder
 	lan          lanclient.Client
 	stopWatch    context.CancelFunc
@@ -709,6 +710,7 @@ func (c *core) forget(st p.ClientState) (bool, error) {
 	c.forgetMobileLease(st.Membership.Hub.ID)
 	c.lan.Forget(st)
 	c.terminal.Close()
+	c.screen.Close()
 	c.ports.CloseAll()
 	c.directory.Clear()
 	c.mu.Lock()
@@ -1219,13 +1221,34 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 		}
 		return json.RawMessage("true"), "", c.unpair(id)
 	}
-	if method == "POST" && path == "/native/terminal/close" {
+	if method == "POST" && (path == "/native/terminal/close" || path == "/native/remote-desktop/screen/close") {
 		var args struct{ Host string }
 		if err := json.Unmarshal([]byte(body), &args); err != nil {
 			return nil, "", err
 		}
-		c.terminal.CloseHost(args.Host)
+		if path == "/native/terminal/close" {
+			c.terminal.CloseHost(args.Host)
+		} else {
+			c.screen.CloseHost(args.Host)
+		}
 		return json.RawMessage("true"), "", nil
+	}
+	if method == "POST" && (path == "/native/remote-desktop/screen" || path == "/native/remote-desktop/stream") {
+		var args struct{ Node string }
+		if err := json.Unmarshal([]byte(body), &args); err != nil {
+			return nil, "", err
+		}
+		c.directory.EnsureRegistered(accounts, &c.lan, args.Node)
+		open := c.screen.Open
+		if path == "/native/remote-desktop/stream" {
+			open = c.screen.OpenStream
+		}
+		location, err := open(&c.directory, args.Node)
+		if err != nil {
+			return nil, "", err
+		}
+		raw, err := json.Marshal(location)
+		return raw, "", err
 	}
 	if path == "/native/terminal" && method == "POST" {
 		var args multinode.TerminalRequest
@@ -1243,7 +1266,7 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 		raw, err := json.Marshal(c.ports.List())
 		return raw, "", err
 	}
-	if path == "/native/ports/forward" && method == "POST" {
+	if (path == "/native/ports/forward" || path == "/native/remote-desktop/forward") && method == "POST" {
 		var args struct {
 			Node string `json:"node"`
 			Port int    `json:"port"`
@@ -1252,7 +1275,11 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 			return nil, "", err
 		}
 		c.directory.EnsureRegistered(accounts, &c.lan, args.Node)
-		info, err := c.ports.Start(&c.directory, args.Node, args.Port)
+		start := c.ports.Start
+		if path == "/native/remote-desktop/forward" {
+			start = c.ports.StartMobileSystem
+		}
+		info, err := start(&c.directory, args.Node, args.Port)
 		if err != nil {
 			return nil, "", err
 		}
@@ -1327,7 +1354,8 @@ func (c *core) watch(active bool, gen uint64) error {
 	}
 	if !active {
 		c.terminal.Close()
-		c.ports.CloseAll()
+		c.screen.Close()
+		c.ports.CloseForBackground()
 		if c.stopWatch != nil {
 			c.stopWatch()
 			c.stopWatch = nil

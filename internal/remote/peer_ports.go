@@ -81,10 +81,6 @@ func (q *peerRequest) connectPort(w http.ResponseWriter, r *http.Request) (any, 
 	return nil, nil
 }
 
-func (q *peerRequest) screenShareStatus(_ http.ResponseWriter, r *http.Request) (any, error) {
-	return q.host.App.ScreenShareStatus(r.Context())
-}
-
 func (q *peerRequest) connectPreview(w http.ResponseWriter, r *http.Request) (any, error) {
 	if r.Header.Get("Origin") != "" {
 		return nil, os.ErrPermission

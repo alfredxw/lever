@@ -25,6 +25,7 @@ import (
 )
 
 type Host struct {
+	desktop                   desktopBridge
 	nodesMu                   sync.RWMutex
 	nodes                     map[string]*connectedNode
 	nodesChanged              chan struct{}
@@ -140,6 +141,7 @@ func Start(a *app.App, works http.Handler) *Host {
 			h.relayCloud.OnNetworkChanged()
 		}
 	}
+	h.loadDesktopPolicy()
 	h.loadInitialPushConfig()
 	h.lanClient.OnAddressResolved = func(_ p.ClientState, host, addr string) {
 		if host == "" || addr == "" {
@@ -162,6 +164,7 @@ func Start(a *app.App, works http.Handler) *Host {
 	go h.relayCloud.run()
 	return h
 }
+
 // SetLocalRealtimeBroker attaches Desktop's embedded Centrifuge broker so
 // remote connected nodes automatically fan out their events onto
 // node:<id>:overview, node:<id>:chat:<chatId>, node:<id>:live:<chatId>, and
@@ -186,6 +189,7 @@ func (h *Host) SetSSHDialFunc(fn SSHDialFunc) {
 }
 
 func (h *Host) Close() {
+	h.desktop.forwards.CloseAll()
 	h.closePeerRealtime()
 	if h.sshPool != nil {
 		h.sshPool.CloseAll()

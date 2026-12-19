@@ -2082,14 +2082,6 @@ func (c *core) demoNodeRequest(d *demoState, method, sub string, q url.Values, b
 	case method == http.MethodGet && strings.HasPrefix(sub, "/agents/") && strings.Contains(sub, "/terminals/") && strings.HasSuffix(sub, "/snapshot"):
 		return nil, "", &p.HTTPError{Status: 404, Message: "Terminal session not found"}
 
-	case method == http.MethodGet && sub == "/screen-share":
-		return marshal(model.ScreenShareStatus{
-			Enabled:   false,
-			Listening: false,
-			Port:      5900,
-			OS:        "darwin",
-		})
-
 	case method == http.MethodPost && sub == "/avatars":
 		return c.demoUploadAvatar(d, body)
 

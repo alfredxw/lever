@@ -91,14 +91,14 @@ func TestAuthorizePortAccessPolicyMatrix(t *testing.T) {
 
 	// 2. Sensitive local daemon ports (Docker 2375, Chrome CDP 9222, Ollama 11434, VNC 5900)
 	// must be blocked for probe, tunnel, AND preview unless explicitly exposed.
-	for _, sensitive := range []int{2375, 5900, 9222, 11434} {
+	for _, sensitive := range []int{2375, 3389, 5900, 9222, 11434} {
 		for _, purpose := range []PortAccessPurpose{PortAccessProbe, PortAccessTunnel, PortAccessPreview} {
 			if d := a.AuthorizePortAccess(ctx, true, sensitive, purpose); d.Allowed {
 				t.Fatalf("sensitive port %d must be denied for %s when unexposed", sensitive, purpose)
 			}
 		}
 	}
-	// Once explicitly exposed (e.g. Screen Share 5900), it is allowed.
+	// Once explicitly exposed through port forwarding, it is allowed.
 	if _, err := a.SaveExposedPorts(ctx, model.ExposedPortsConfig{Ports: []int{5900}}); err != nil {
 		t.Fatal(err)
 	}

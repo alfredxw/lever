@@ -27,18 +27,12 @@ func TestProbeVNCPort(t *testing.T) {
 		return ln.Addr().(*net.TCPAddr).Port
 	}
 
-	rfbPort := startMock("RFB 003.889\n")
-	got := ProbeVNCPort(context.Background(), rfbPort)
-	if !got.Listening || got.Banner != "RFB 003.889" {
-		t.Fatalf("ProbeVNCPort(rfb) = %+v, want Listening=true Banner=RFB 003.889", got)
+	if !ProbeVNCPort(context.Background(), startMock("RFB 003.889\n")) {
+		t.Fatal("macOS Screen Sharing was not detected")
 	}
-
-	httpPort := startMock("HTTP/1.1 200 OK\r\n")
-	if bad := ProbeVNCPort(context.Background(), httpPort); bad.Listening {
-		t.Fatalf("ProbeVNCPort(http) = %+v, want Listening=false", bad)
-	}
-
-	if invalid := ProbeVNCPort(context.Background(), 0); invalid.Listening {
-		t.Fatalf("ProbeVNCPort(0) = %+v, want Listening=false", invalid)
+	for _, port := range []int{0, startMock("HTTP/1.1 200 OK\r\n"), startMock("RFB")} {
+		if ProbeVNCPort(context.Background(), port) {
+			t.Errorf("unexpected VNC service on port %d", port)
+		}
 	}
 }

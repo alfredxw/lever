@@ -377,8 +377,45 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/ports/{port}/connect", s.connectPort)
 	mux.HandleFunc("GET /api/remote/exposed-ports", s.exposedPorts)
 	mux.HandleFunc("PUT /api/remote/exposed-ports", s.saveExposedPorts)
-	mux.HandleFunc("GET /api/screen-share", s.screenShareStatus)
-	mux.HandleFunc("PUT /api/screen-share", s.setScreenShare)
+	mux.HandleFunc("GET /api/remote-desktop/forward", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, s.Remote.SystemForwards(), nil)
+	})
+	mux.HandleFunc("POST /api/remote-desktop/forward", func(w http.ResponseWriter, r *http.Request) {
+		var input struct {
+			Node string `json:"node"`
+			Port int    `json:"port"`
+		}
+		if err := read(w, r, &input); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		info, err := s.Remote.StartSystemForward(input.Node, input.Port)
+		respond(w, info, err)
+	})
+	mux.HandleFunc("DELETE /api/remote-desktop/forward/{id}", func(w http.ResponseWriter, r *http.Request) {
+		s.Remote.StopSystemForward(r.PathValue("id"))
+		respond(w, true, nil)
+	})
+	mux.HandleFunc("GET /api/remote-desktop/shell", s.Remote.DesktopShell)
+	mux.HandleFunc("GET /api/remote-desktop", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, s.Remote.DesktopStatus(r.Context()), nil)
+	})
+	mux.HandleFunc("PUT /api/remote-desktop", func(w http.ResponseWriter, r *http.Request) {
+		var policy remote.DesktopPolicy
+		if err := read(w, r, &policy); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		if err := s.Remote.SetDesktopPolicy(r.Context(), policy); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		respond(w, s.Remote.DesktopStatus(r.Context()), nil)
+	})
+	mux.HandleFunc("POST /api/remote-desktop/stop", func(w http.ResponseWriter, r *http.Request) {
+		s.Remote.StopDesktop()
+		respond(w, true, nil)
+	})
 	mux.HandleFunc("GET /api/preview/connect", s.connectPreview)
 	mux.HandleFunc("GET /api/script/decisions", func(w http.ResponseWriter, r *http.Request) {
 		v, err := a.ListScriptDecisions(r.Context(), r.URL.Query().Get("status"))

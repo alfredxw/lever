@@ -519,6 +519,7 @@ func TestWebE2EEv2PairGrantCloudStreamingAndCentrifugeWS(t *testing.T) {
 	if !persistedAfter {
 		t.Fatalf("expected cloud_ephemeral controller to be persisted after first authenticated frame")
 	}
+	testWebDesktopAccess(t, tc3, hostA, ephBrowserID)
 
 	// --- Case 4: Invalid signature must be rejected ---
 	badHello := cloudHello

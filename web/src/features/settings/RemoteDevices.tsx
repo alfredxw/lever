@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
+import { DesktopSettings } from "@/features/remoteDesktop/DesktopSettings";
 import { api, localApi } from "@/api/client";
 import {
   clearNodeState,
@@ -28,7 +29,6 @@ import {
 import type {
   Agent,
   Chat,
-  ScreenShareStatus,
   SharedScope,
 } from "@/api/types.gen";
 import type { Role } from "@/api/hub.gen";
@@ -130,6 +130,7 @@ interface LANTicketResult {
 }
 
 interface TrustedController {
+  expiresAt?: number;
   id: string;
   name: string;
 }
@@ -375,25 +376,6 @@ export function RemoteDevices({
     enabled: visible,
     queryFn: () => localApi<NodeOverview[]>("/nodes"),
     refetchInterval: visible ? 6000 : false,
-  });
-
-  const screenShare = useQuery({
-    queryKey: ["screen-share", "local"],
-    enabled: visible,
-    queryFn: () => api<ScreenShareStatus>("/screen-share"),
-    refetchInterval: visible ? 10000 : false,
-  });
-
-  const screenShareMutation = useMutation({
-    mutationFn: (enabled: boolean) =>
-      api<ScreenShareStatus>("/screen-share", { enabled }, "PUT"),
-    onSuccess: (next) => {
-      qc.setQueryData(["screen-share", "local"], next);
-      toast.success(next.enabled ? "已开启远程屏幕共享" : "已关闭远程屏幕共享");
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "更新远程屏幕共享失败");
-    },
   });
 
   const pendingDirect = useQuery({
@@ -1448,46 +1430,28 @@ export function RemoteDevices({
                 />
               </SettingsRow>
             </div>
-
-            {effectivePolicy.accessLevel !== "chat" && (
-              <div className="border-t border-[var(--surface-border)]">
-                <SettingsRow
-                  title={
-                    <span className="flex flex-wrap items-center gap-2">
-                      <span>远程屏幕共享（VNC 5900）</span>
-                      {screenShare.data?.listening ? (
-                        <Badge
-                          variant="secondary"
-                          className="bg-[color-mix(in_srgb,var(--status-positive)_12%,transparent)] text-[var(--status-positive)]"
-                        >
-                          服务就绪
-                        </Badge>
-                      ) : screenShare.data ? (
-                        <Badge variant="outline">未检测到 5900 端口</Badge>
-                      ) : null}
-                    </span>
-                  }
-                  description={
-                    screenShare.data?.listening
-                      ? `已检测到本机屏幕共享服务（127.0.0.1:5900${screenShare.data.banner ? ` · ${screenShare.data.banner}` : ""}）。开启后，具备工作区权限的远程设备可通过加密隧道查看或接管桌面。`
-                      : screenShare.data?.os === "darwin"
-                        ? "未检测到 127.0.0.1:5900 服务。请先在「系统设置 → 通用 → 共享 → 屏幕共享」中开启，再允许远程接入。"
-                        : "未检测到 127.0.0.1:5900 的 VNC 服务。请先在本机启动 VNC 服务，再允许远程接入。"
-                  }
-                >
-                  <Switch
-                    aria-label="远程屏幕共享"
-                    checked={!!screenShare.data?.enabled}
-                    disabled={screenShareMutation.isPending}
-                    onCheckedChange={(enabled) =>
-                      screenShareMutation.mutate(enabled)
-                    }
-                  />
-                </SettingsRow>
-              </div>
-            )}
           </FieldGroup>
         </section>
+      )}
+
+      {hasExecutorRole && (
+        <DesktopSettings
+          visible={visible}
+          admin={effectivePolicy.accessLevel === "admin"}
+          readOnly={effectivePolicy.readOnlyFs}
+          channel={channelPills.some((channel) => channel.online)}
+          paired={
+            directScope
+              ? directTrusted.data?.some(
+                  (device) =>
+                    !device.expiresAt || device.expiresAt > Date.now() / 1000,
+                )
+              : bindings.isSuccess
+                ? false
+                : undefined
+          }
+          onPair={() => openAddDevice(cloud?.signedIn ? "cloud" : "pair", "qr")}
+        />
       )}
 
       {/* Group 3: Connectivity Channels & Background (with Collapsible Self-Hosted) */}

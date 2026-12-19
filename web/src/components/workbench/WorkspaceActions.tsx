@@ -45,7 +45,7 @@ const availableTools = (
   workspaceTools.filter(
     (kind) =>
       (canOpenDiff || kind !== "diff") &&
-      (!allowedTools || allowedTools.includes(kind)),
+      (allowedTools ? allowedTools.includes(kind) : kind !== "desktop"),
   );
 export function toolTab(kind: WorkspaceTool, sessionId?: string): WorkspaceTab {
   const id = sessionId ? `${kind}:${sessionId}` : kind;
@@ -174,7 +174,7 @@ function useToolbarToolVisibility(allowedTools?: readonly WorkspaceTool[]) {
   } = usePreferences();
   const supported = allowedTools
     ? toolbarTools.filter((kind) => allowedTools.includes(kind))
-    : toolbarTools;
+    : toolbarTools.filter((kind) => kind !== "desktop");
   const hidden = supported.filter((kind) =>
     hiddenWorkspaceTools.includes(kind),
   );

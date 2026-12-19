@@ -198,7 +198,7 @@ func TestDemoModeEndToEnd(t *testing.T) {
 		t.Fatalf("expected inherited runs for forked topic, got %+v", inherited)
 	}
 
-	// 9d. Attachment & avatar upload/media + screen-share + friendly comparison notice
+	// 9d. Attachment & avatar upload/media + friendly comparison notice
 	var att model.Attachment
 	mustReq(http.MethodPost, "/api/spaces/"+demoSpaceID+"/nodes/"+demoNodeID+"/chats/chat-dev/attachments", `{"name":"hello.txt","data":"aGVsbG8="}`, &att)
 	if att.ID == "" || att.Name != "hello.txt" || att.Size != 5 {
@@ -218,12 +218,6 @@ func TestDemoModeEndToEnd(t *testing.T) {
 	avBytes, _, err := c.demoMedia("/api/spaces/" + demoSpaceID + "/avatars/" + demoNodeID + "/" + av.Value)
 	if err != nil || string(avBytes) != "img" {
 		t.Fatalf("demo avatar media fetch failed: err=%v data=%q", err, string(avBytes))
-	}
-
-	var screenShare model.ScreenShareStatus
-	mustReq(http.MethodGet, "/api/nodes/"+demoNodeID+"/screen-share", "", &screenShare)
-	if screenShare.Enabled || screenShare.Port != 5900 {
-		t.Fatalf("unexpected demo screen-share status: %+v", screenShare)
 	}
 
 	if _, _, err := c.request(0, http.MethodPost, "/api/spaces/"+demoSpaceID+"/nodes/"+demoNodeID+"/comparisons", `{}`); err == nil || strings.Contains(err.Error(), "not found") {

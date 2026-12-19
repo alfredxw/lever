@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/coder/websocket"
 	"lever/internal/device"
@@ -16,6 +18,7 @@ import (
 
 type PortForwardInfo struct {
 	ID         string `json:"id"`
+	System     bool   `json:"system,omitempty"`
 	NodeID     string `json:"nodeId"`
 	RemotePort int    `json:"remotePort"`
 	LocalPort  int    `json:"localPort"`
@@ -54,13 +57,38 @@ func (m *MobilePortForwarder) Start(dir *MobileDirectory, nodeID string, remoteP
 		return PortForwardInfo{}, errors.New("端口转发需要工作区访问权限")
 	}
 
+	return m.start(func() *Node { return dir.node(nodeID) }, nodeID, remotePort, false)
+}
+
+func canOpenDesktop(n *Node, nodeID string, system bool) bool {
+	if n == nil {
+		return false
+	}
+	st := n.Status()
+	return st.NodeID == nodeID && st.Online && !st.Draining && !st.Denied && !st.Revoked && st.Route != "via" && (!system || !st.ReadOnlyFS) &&
+		st.AccessLevel == p.AccessAdmin && st.Supports(p.FeatureDesktop)
+}
+
+func (m *MobilePortForwarder) StartSystem(n *Node, nodeID string, port int) (PortForwardInfo, error) {
+	if !canOpenDesktop(n, nodeID, true) || (port != 5900 && port != 3389) {
+		return PortForwardInfo{}, errors.New("system desktop unavailable")
+	}
+	return m.start(func() *Node { return n }, nodeID, port, true)
+}
+
+func (m *MobilePortForwarder) StartMobileSystem(dir *MobileDirectory, nodeID string, port int) (PortForwardInfo, error) {
+	return m.StartSystem(dir.node(nodeID), nodeID, port)
+}
+
+func (m *MobilePortForwarder) start(lookup func() *Node, nodeID string, remotePort int, system bool) (PortForwardInfo, error) {
 	m.mu.Lock()
 	if m.entries == nil {
 		m.entries = map[string]*activePortForward{}
 	}
-	// Reuse existing forward for the same (nodeID, remotePort) pair.
+	// System login has its own authorization and lifecycle, even when the
+	// same port is explicitly exposed for normal forwarding.
 	for _, e := range m.entries {
-		if e.info.NodeID == nodeID && e.info.RemotePort == remotePort {
+		if e.info.NodeID == nodeID && e.info.RemotePort == remotePort && e.info.System == system {
 			info := e.info
 			m.mu.Unlock()
 			return info, nil
@@ -79,13 +107,19 @@ func (m *MobilePortForwarder) Start(dir *MobileDirectory, nodeID string, remoteP
 		NodeID:     nodeID,
 		RemotePort: remotePort,
 		LocalPort:  localPort,
-		URL:        fmt.Sprintf("http://127.0.0.1:%d", localPort),
+		System:     system,
+	}
+	if !system {
+		info.URL = fmt.Sprintf("http://127.0.0.1:%d", localPort)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	routePath := "/ports/" + strconv.Itoa(remotePort) + "/connect"
+	if system {
+		routePath = "/remote-desktop/system"
+	}
 	mux := device.NewPortMuxClient(ctx, func(dialCtx context.Context, subprotocols []string) (*websocket.Conn, error) {
-		node := dir.node(nodeID)
-		if node == nil {
+		node := lookup()
+		if node == nil || (system && !canOpenDesktop(node, nodeID, true)) {
 			return nil, errors.New("设备未配对")
 		}
 		ws, _, err := websocket.Dial(dialCtx, "ws://peer"+routePath, &websocket.DialOptions{
@@ -102,7 +136,7 @@ func (m *MobilePortForwarder) Start(dir *MobileDirectory, nodeID string, remoteP
 
 	m.mu.Lock()
 	for _, e := range m.entries {
-		if e.info.NodeID == nodeID && e.info.RemotePort == remotePort {
+		if e.info.NodeID == nodeID && e.info.RemotePort == remotePort && e.info.System == system {
 			info := e.info
 			m.mu.Unlock()
 			cancel()
@@ -114,6 +148,10 @@ func (m *MobilePortForwarder) Start(dir *MobileDirectory, nodeID string, remoteP
 	m.entries[id] = entry
 	m.mu.Unlock()
 
+	if system {
+		unregister := device.RegisterInternalAddr(ln.Addr())
+		go func() { <-ctx.Done(); unregister() }()
+	}
 	go m.acceptLoop(ctx, entry)
 	return info, nil
 }
@@ -174,7 +212,37 @@ func (m *MobilePortForwarder) CloseAll() {
 	}
 }
 
+// Switching to an OS login client must not cancel the very tunnel it needs.
+// Its unused listener has a short lease and unpair still calls CloseAll.
+func (m *MobilePortForwarder) CloseForBackground() {
+	for _, info := range m.List() {
+		if !info.System {
+			m.Stop(info.ID)
+		}
+	}
+}
+
 func (m *MobilePortForwarder) acceptLoop(ctx context.Context, entry *activePortForward) {
+	var active atomic.Int64
+	if entry.info.System {
+		defer m.Stop(entry.info.ID)
+		// Only keep an unused login listener around long enough to open a client.
+		go func() {
+			ticker := time.NewTicker(2 * time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if active.Load() == 0 {
+						m.Stop(entry.info.ID)
+						return
+					}
+				}
+			}
+		}()
+	}
 	defer entry.listener.Close()
 	defer entry.mux.Close()
 	for {
@@ -182,7 +250,9 @@ func (m *MobilePortForwarder) acceptLoop(ctx context.Context, entry *activePortF
 		if err != nil {
 			return
 		}
+		active.Add(1)
 		go func(c net.Conn) {
+			defer active.Add(-1)
 			defer c.Close()
 			stream, err := entry.mux.OpenStream(ctx)
 			if err != nil {

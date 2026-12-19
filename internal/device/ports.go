@@ -58,6 +58,7 @@ var (
 	nonHTTPWellKnownPorts = map[int]bool{
 		22:    true, // SSH
 		3306:  true, // MySQL
+		3389:  true, // RDP
 		5432:  true, // PostgreSQL
 		5672:  true, // AMQP
 		5900:  true, // VNC

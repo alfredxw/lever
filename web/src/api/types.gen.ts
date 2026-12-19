@@ -3448,13 +3448,6 @@ export interface LaunchConfig {
 export interface ExposedPortsConfig {
   ports: number /* int */[];
 }
-export interface ScreenShareStatus {
-  enabled: boolean;
-  listening: boolean;
-  port: number /* int */;
-  banner?: string;
-  os: string;
-}
 export interface ScriptDecisionOption {
   id: string;
   label: string;

@@ -749,6 +749,8 @@ export function SettingsPage({
                 "远程",
                 "背书",
                 "账号与中继",
+                t("workspace.desktop"),
+                t("desktop.systemOpen"),
                 "屏幕共享",
                 "开放的 Agent",
               ]

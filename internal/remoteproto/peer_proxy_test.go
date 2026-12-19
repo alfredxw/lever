@@ -16,6 +16,8 @@ func TestPeerWebSocketRoutesAndHeaderForwarding(t *testing.T) {
 		"/peer/v1/ports/5173/connect",
 		"preview/connect",
 		"/peer/v1/preview/connect",
+		"remote-desktop/stream",
+		"/peer/v1/remote-desktop/system",
 	}
 	for _, p := range allowed {
 		if !peerWebSocketRoute(p) {
@@ -29,6 +31,9 @@ func TestPeerWebSocketRoutesAndHeaderForwarding(t *testing.T) {
 		"ports//connect",
 		"preview/other",
 		"transfer/read",
+		"remote-desktop/ice",
+		"remote-desktop/shell",
+		"remote-desktop/stream/other",
 	}
 	for _, p := range blocked {
 		if peerWebSocketRoute(p) {

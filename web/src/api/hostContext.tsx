@@ -122,6 +122,8 @@ export function computeHostCapabilities(
   const allowedTools: WorkspaceTool[] = [];
   if (files) allowedTools.push("files", "diff");
   if (terminal) allowedTools.push("terminal");
+  if (node.accessLevel === "admin" && node.features?.includes("desktop_v1"))
+    allowedTools.push("desktop");
   if (profile) allowedTools.push("profile");
   return {
     online,

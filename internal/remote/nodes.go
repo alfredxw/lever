@@ -225,8 +225,11 @@ func (h *Host) refreshNodes(ctx context.Context) bool {
 		}
 		child, cancel := context.WithCancel(ctx)
 		n := &connectedNode{
-			router:      multinode.New(t, &h.lanClient),
-			cancel:      cancel,
+			router: multinode.New(t, &h.lanClient),
+			cancel: func() {
+				cancel()
+				h.desktop.forwards.StopNode(id)
+			},
 			customName:  customNames[id],
 			lastLANAddr: lanAddr,
 			watchWake:   make(chan struct{}, 1),

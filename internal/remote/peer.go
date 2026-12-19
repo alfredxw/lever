@@ -110,6 +110,9 @@ func (h *Host) descriptor(ctx context.Context, m p.Membership) (p.NodeDescriptor
 	if m.Role.Executes() && n.AccessLevel.Allows(p.AccessWorkspace) {
 		features = append(features, p.FeatureWorks, p.FeatureAutomations)
 	}
+	if h.desktop.systemPort != 0 && direct && n.AccessLevel == p.AccessAdmin && ctx.Value(ingressKey{}) == nil {
+		features = append(features, p.FeatureDesktop)
+	}
 	n.Features = features
 	var delegation bool
 	if err == nil && m.Role.Executes() {
@@ -297,7 +300,14 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("GET /peer/v1/ports", p.AccessWorkspace, "", (*peerRequest).listPorts)
 	handle("POST /peer/v1/ports/{port}/probe", p.AccessWorkspace, "", (*peerRequest).probePort)
 	handle("GET /peer/v1/ports/{port}/connect", p.AccessWorkspace, "", (*peerRequest).connectPort)
-	handle("GET /peer/v1/screen-share", p.AccessWorkspace, "", (*peerRequest).screenShareStatus)
+	handle("GET /peer/v1/remote-desktop/stream", p.AccessAdmin, "", (*peerRequest).desktopStream)
+	handle("GET /peer/v1/remote-desktop/system", p.AccessAdmin, "", (*peerRequest).desktopSystem)
+	handle("GET /peer/v1/remote-desktop", p.AccessAdmin, "", (*peerRequest).desktopStatus)
+	handle("POST /peer/v1/remote-desktop/prepare", p.AccessAdmin, "", (*peerRequest).desktopPrepare)
+	handle("POST /peer/v1/remote-desktop/ice", p.AccessAdmin, "", (*peerRequest).desktopRefreshICE)
+	handle("POST /peer/v1/remote-desktop/offer", p.AccessAdmin, "", (*peerRequest).desktopOffer)
+	handle("POST /peer/v1/remote-desktop/close", p.AccessAdmin, "", (*peerRequest).desktopClose)
+
 	handle("GET /peer/v1/preview/connect", p.AccessWorkspace, "", (*peerRequest).connectPreview)
 	handle("GET /peer/v1/script/decisions", p.AccessAdmin, "", (*peerRequest).listScriptDecisions)
 	handle("POST /peer/v1/script/decisions/{id}/answer", p.AccessAdmin, "", (*peerRequest).answerScriptDecision)

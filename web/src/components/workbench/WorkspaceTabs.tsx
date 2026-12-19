@@ -35,6 +35,7 @@ import { useReducedMotion } from "motion/react";
 import {
   Folders,
   Globe,
+  Monitor,
   GitCompare,
   MessageCircle,
   MessagesCircle,
@@ -79,6 +80,7 @@ export const tabIcons = {
   diff: GitCompare,
   terminal: TerminalSquare,
   browser: Globe,
+  desktop: Monitor,
   notes: NotebookText,
   profile: User,
   plugin: Puzzle,

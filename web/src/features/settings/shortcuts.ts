@@ -312,6 +312,8 @@ export function useShortcutListener(
   useEffect(() => {
     if (!enabled) return;
     function onKeyDown(event: KeyboardEvent) {
+      // A capturing shortcut must not consume half of a remote key chord.
+      if (event.target instanceof Element && event.target.closest("[data-remote-keyboard]")) return;
       const shortcut = pressedShortcut(event);
       if (!shortcut || event.defaultPrevented) return;
       const openDialog = document.querySelector(

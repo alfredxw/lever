@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"time"
 
@@ -25,12 +24,6 @@ const (
 
 	halfCloseDrainTimeout = 5 * time.Second
 )
-
-// VNCProbe describes whether a loopback TCP port serves an RFB (VNC) greeting.
-type VNCProbe struct {
-	Listening bool
-	Banner    string
-}
 
 // DialLoopback dials a literal loopback address (127.0.0.1 or ::1) for port,
 // trying preferredHost first and falling back to the alternate IP family so
@@ -79,37 +72,22 @@ func ResolveListeningLoopbackHost(ctx context.Context, port int, preferredHost s
 	return "", false
 }
 
-// ProbeVNCPort dials loopback:<port> (IPv4 and IPv6) briefly and reads the
-// initial RFB version banner (e.g. "RFB 003.889" for macOS Screen Sharing).
-func ProbeVNCPort(ctx context.Context, port int) VNCProbe {
+// ProbeVNCPort checks the RFB greeting prefix on a loopback port.
+func ProbeVNCPort(ctx context.Context, port int) bool {
 	if port < 1 || port > 65535 {
-		return VNCProbe{}
+		return false
 	}
 	pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	conn, _, err := DialLoopback(pCtx, port, "")
 	if err != nil {
-		return VNCProbe{}
+		return false
 	}
 	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-	buf := make([]byte, 32)
-	n, err := conn.Read(buf)
-	if n == 0 && err != nil {
-		return VNCProbe{}
-	}
-	line, _, _ := strings.Cut(string(buf[:n]), "\n")
-	line = strings.TrimRight(line, "\r\n ")
-	if !strings.HasPrefix(line, "RFB ") {
-		return VNCProbe{}
-	}
-	var clean strings.Builder
-	for _, r := range line {
-		if r >= 0x20 && r <= 0x7e {
-			clean.WriteRune(r)
-		}
-	}
-	return VNCProbe{Listening: true, Banner: clean.String()}
+	var prefix [4]byte
+	_, err = io.ReadFull(conn, prefix[:])
+	return err == nil && string(prefix[:]) == "RFB "
 }
 
 // BridgeWebSocketToLoopback connects a WebSocket stream to a loopback TCP port

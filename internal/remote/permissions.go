@@ -14,8 +14,9 @@ import (
 )
 
 type trustedController struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ExpiresAt int64  `json:"expiresAt,omitempty"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
 }
 
 func (h *Host) manageController(ctx context.Context, st p.ClientState, in Management) (any, error) {
@@ -27,7 +28,7 @@ func (h *Host) manageController(ctx context.Context, st p.ClientState, in Manage
 		return store.List[trustedController](ctx, h.App.Store.DB, `SELECT json_object('id',controller,'name',name) FROM remote_pending_controllers WHERE hub=? AND space=? ORDER BY name,controller`, m.Hub.ID, m.SpaceID)
 	}
 	if in.Action == "trusted" {
-		return store.List[trustedController](ctx, h.App.Store.DB, `SELECT json_object('id',controller,'name',name) FROM remote_trusted_controllers WHERE hub=? AND space=? ORDER BY name,controller`, m.Hub.ID, m.SpaceID)
+		return store.List[trustedController](ctx, h.App.Store.DB, `SELECT json_object('id',controller,'name',name,'expiresAt',expires_at) FROM remote_trusted_controllers WHERE hub=? AND space=? ORDER BY name,controller`, m.Hub.ID, m.SpaceID)
 	}
 	if _, err := uuid.Parse(in.ControllerID); err != nil {
 		return nil, errors.New("select a paired personal controller")

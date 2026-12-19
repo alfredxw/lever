@@ -89,6 +89,9 @@ func peerWebSocketRoute(path string) bool {
 	if len(parts) == 3 && parts[0] == "ports" && parts[1] != "" && parts[2] == "connect" {
 		return true
 	}
+	if len(parts) == 2 && parts[0] == "remote-desktop" && (parts[1] == "system" || parts[1] == "stream") {
+		return true
+	}
 	if len(parts) == 2 && parts[0] == "preview" && parts[1] == "connect" {
 		return true
 	}

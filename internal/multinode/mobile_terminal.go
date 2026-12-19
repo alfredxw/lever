@@ -12,10 +12,12 @@ import (
 	"sync"
 	"time"
 
+	"lever/internal/device"
 	p "lever/internal/remoteproto"
 )
 
 type MobileTerminal struct{ loopbackSession }
+type MobileScreen struct{ loopbackSession }
 
 type loopbackSession struct {
 	mu   sync.Mutex
@@ -50,7 +52,8 @@ func (m *loopbackSession) serve(host string, listener net.Listener, server *http
 		m.stop()
 	}
 	m.host = host
-	m.stop = func() { cancel(); _ = listener.Close(); _ = server.Close() }
+	unregister := device.RegisterInternalAddr(listener.Addr())
+	m.stop = func() { cancel(); _ = listener.Close(); _ = server.Close(); unregister() }
 	go func() { _ = server.Serve(listener) }()
 }
 
@@ -105,11 +108,6 @@ func (m *MobileTerminal) Open(dir *MobileDirectory, args TerminalRequest) (strin
 	if !validMobileTerminalID(args.TerminalID) || args.Agent == "" || strings.ContainsAny(args.Agent, "/?#%\\") || strings.Contains(args.Agent, "..") {
 		return "", errors.New("无效的终端参数")
 	}
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	host, token := ln.Addr().String(), p.Token()
 	route := "agents/" + args.Agent + "/terminal"
 	start := "1"
 	if args.Start != nil && !*args.Start {
@@ -140,25 +138,66 @@ func (m *MobileTerminal) Open(dir *MobileDirectory, args TerminalRequest) (strin
 	if args.Generation != "" {
 		values.Set("generation", args.Generation)
 	}
-	query := values.Encode()
+	return m.openPeerSocket(dir, n, args.Node, "/terminal", route, values.Encode())
+}
+
+// Open only accepts the in-app screen client. A separate listener prevents
+// dismissing a terminal from closing a desktop session (or the reverse).
+func (m *MobileScreen) Open(dir *MobileDirectory, nodeID string) (string, error) {
+	n := dir.node(nodeID)
+	if !canOpenDesktop(n, nodeID, true) || n.Status().Platform != "darwin" {
+		return "", errors.New("system desktop unavailable")
+	}
+	return m.openPeerSocket(dir, n, nodeID, "/screen", "remote-desktop/system", "")
+}
+
+// OpenStream transports only the existing desktop lease. View-only
+// controllers can receive pictures, but can never open the login tunnel.
+func (m *MobileScreen) OpenStream(dir *MobileDirectory, nodeID string) (string, error) {
+	n := dir.node(nodeID)
+	if !canOpenDesktop(n, nodeID, false) {
+		return "", errors.New("desktop unavailable")
+	}
+	return m.openPeerSocket(dir, n, nodeID, "/desktop", "remote-desktop/stream", "")
+}
+
+func (m *loopbackSession) openPeerSocket(dir *MobileDirectory, n *Node, nodeID, path, route, query string) (string, error) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	host, token := ln.Addr().String(), p.Token()
+	origin := ""
+	if path == "/screen" {
+		origin = "http://" + host
+	} else if path == "/desktop" {
+		origin = "http://127.0.0.1"
+	}
+	target := "/" + route
+	if query != "" {
+		target += "?" + query
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	var mu sync.Mutex
 	claimed := false
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		valid := !claimed && r.Method == "GET" && r.URL.Path == "/terminal" && r.Host == host && r.Header.Get("Origin") == "" && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") && subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(token)) == 1 && dir.node(args.Node) == n
+		valid := !claimed && r.Method == "GET" && r.URL.Path == path && r.Host == host && r.Header.Get("Origin") == origin &&
+			strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+			subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(token)) == 1 && dir.node(nodeID) == n &&
+			(path == "/terminal" || canOpenDesktop(n, nodeID, path == "/screen"))
 		if valid {
 			claimed = true
 		}
 		mu.Unlock()
 		if !valid {
-			http.Error(w, "invalid terminal handshake", 403)
+			http.Error(w, "invalid session handshake", 403)
 			return
 		}
 		r.URL.RawQuery = query
 		defer m.CloseHost(host)
 		p.ProxyPeer(w, r, route, func(out *http.Request) (*http.Response, error) {
-			return n.Open(out.Context(), "GET", "/"+route+"?"+query, nil, out.Header)
+			return n.Open(out.Context(), "GET", target, nil, out.Header)
 		})
 	})
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 16 << 10, BaseContext: func(net.Listener) context.Context { return ctx }}
@@ -171,5 +210,5 @@ func (m *MobileTerminal) Open(dir *MobileDirectory, args TerminalRequest) (strin
 			m.CloseHost(host)
 		}
 	})
-	return "ws://" + host + "/terminal?token=" + token, nil
+	return "ws://" + host + path + "?token=" + token, nil
 }

@@ -308,6 +308,20 @@ func TestOpenPeerEvictsDeadCachedRouteAndRetriesGETOnly(t *testing.T) {
 	}
 }
 
+func TestDesktopOfferUsesNegotiationDeadline(t *testing.T) {
+	for path, long := range map[string]bool{
+		"/peer/v1/remote-desktop/offer":   true,
+		"/peer/v1/remote-desktop":         false,
+		"/peer/v1/remote-desktop/prepare": false,
+		"/peer/v1/remote-desktop/close":   false,
+		"/peer/v1/events":                 true,
+	} {
+		if isStreamingPeerRequest(path, nil) != long {
+			t.Errorf("unexpected deadline for %s", path)
+		}
+	}
+}
+
 func TestOpenPeerPoolsNonStreamingConnections(t *testing.T) {
 	hostID := p.NewID()
 	_, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
