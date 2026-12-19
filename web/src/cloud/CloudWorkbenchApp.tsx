@@ -184,6 +184,7 @@ import {
   buildCloudSectionUrl,
   cloudPageToSection,
   parseCloudLocation,
+  parsePairLinkIntoFields,
   parsePushNavigateMessage,
   type CloudDeepLinkTarget,
   type CloudRouteSection,
@@ -338,26 +339,6 @@ function decodePubKeyFlexible(raw: string): Uint8Array<ArrayBuffer> {
     throw new Error(i18n.t("cloudWeb.errorHostPubInvalid"));
   }
   return bytes;
-}
-
-function parsePairLinkIntoFields(raw: string): {
-  hostId?: string;
-  hostPub?: string;
-  code?: string;
-  hostName?: string;
-} | null {
-  try {
-    const u = new URL(raw.trim());
-    if (u.protocol !== "leverdevice:") return null;
-    const hostId = u.searchParams.get("host") || u.searchParams.get("id") || undefined;
-    const hostPub = u.searchParams.get("pub") || undefined;
-    const code = u.searchParams.get("code") || undefined;
-    const hostName = u.searchParams.get("name") || undefined;
-    if (!hostId && !hostPub && !code) return null;
-    return { hostId, hostPub, code, hostName };
-  } catch {
-    return null;
-  }
 }
 
 export function CloudWorkbenchApp() {

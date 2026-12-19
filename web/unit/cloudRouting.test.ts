@@ -6,8 +6,20 @@ import {
   cloudSectionToHash,
   cloudSectionToPage,
   parseCloudLocation,
+  parsePairLinkIntoFields,
   parsePushNavigateMessage,
 } from "../src/cloud/cloudRouting.ts";
+
+test("relay login recognizes the desktop node ID and earlier pairing links", () => {
+  for (const id of ["node", "host", "id"]) {
+    const link = `leverdevice://pair?lan=127.0.0.1%3A1234&${id}=lab&pub=key&code=test`;
+    assert.deepEqual(parsePairLinkIntoFields(link), {
+      hostId: "lab", hostPub: "key", code: "test",
+    });
+  }
+  assert.equal(parsePairLinkIntoFields("https://example.test/?node=lab"), null);
+  assert.equal(parsePairLinkIntoFields("leverdevice://pair?node= "), null);
+});
 
 test("parseCloudLocation handles primary hash sections on static SPA hosts", () => {
   for (const [hash, section, page] of [

@@ -44,6 +44,22 @@ function cleanParam(value: string | null | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
+export function parsePairLinkIntoFields(raw: string) {
+  try {
+    const link = new URL(raw.trim());
+    if (link.protocol !== "leverdevice:") return null;
+    const param = (key: string) => cleanParam(link.searchParams.get(key));
+    // DirectPairLink writes "node". Older relay links used "host" or "id".
+    const hostId = param("node") ?? param("host") ?? param("id");
+    const hostPub = param("pub");
+    const code = param("code");
+    if (!hostId && !hostPub && !code) return null;
+    return { hostId, hostPub, code };
+  } catch {
+    return null;
+  }
+}
+
 function decodeSegment(segment: string | undefined): string | undefined {
   if (!segment) return undefined;
   try {
