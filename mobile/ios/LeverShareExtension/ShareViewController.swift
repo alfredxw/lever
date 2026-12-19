@@ -1,6 +1,5 @@
 import Foundation
 import ImageIO
-import ObjectiveC
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -100,60 +99,23 @@ final class ShareViewController: UIViewController {
             }
         }
 
-        let dispatched = openViaResponderChain(url) { [weak self] success in
+        let completion: @Sendable (Bool) -> Void = { [weak self] success in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.openFallbackTask?.cancel()
                 self.openFallbackTask = nil
                 if success {
-                    try? await Task.sleep(nanoseconds: 120_000_000)
                     self.extensionContext?.completeRequest(returningItems: nil)
                 } else {
                     self.state.phase = .manualOpen(url)
                 }
             }
         }
-        if !dispatched {
-            extensionContext?.open(url) { [weak self] success in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.openFallbackTask?.cancel()
-                    self.openFallbackTask = nil
-                    if success {
-                        self.extensionContext?.completeRequest(returningItems: nil)
-                    } else {
-                        self.state.phase = .manualOpen(url)
-                    }
-                }
-            }
+        if let scene = view.window?.windowScene {
+            scene.open(url, options: nil, completionHandler: completion)
+        } else {
+            extensionContext?.open(url, completionHandler: completion)
         }
-    }
-
-    /// Invokes iOS 18+ non-deprecated `UIApplication.open(_:options:completionHandler:)`
-    /// across the responder chain without touching the deprecated 1-arg `openURL:`.
-    private func openViaResponderChain(_ url: URL, completion: @escaping @Sendable (Bool) -> Void) -> Bool {
-        typealias OpenURLIMP = @convention(c) (
-            AnyObject,
-            Selector,
-            NSURL,
-            NSDictionary,
-            (@convention(block) (Bool) -> Void)?
-        ) -> Void
-
-        let selector = NSSelectorFromString("openURL:options:completionHandler:")
-        var responder: UIResponder? = self
-        while let current = responder {
-            if current.responds(to: selector),
-               let imp = class_getMethodImplementation(type(of: current), selector) {
-                let fn = unsafeBitCast(imp, to: OpenURLIMP.self)
-                fn(current, selector, url as NSURL, [:] as NSDictionary) { success in
-                    completion(success)
-                }
-                return true
-            }
-            responder = current.next
-        }
-        return false
     }
 
     private func cancelAndCleanup() {
