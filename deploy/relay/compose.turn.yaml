@@ -1,0 +1,9 @@
+# Optional overlay. No external allocation port range is needed.
+services:
+  relay:
+    environment:
+      LEVER_RELAY_TURN_PUBLIC_IP: ${LEVER_RELAY_TURN_PUBLIC_IP:?Set the public IPv4 address of this relay}
+      LEVER_RELAY_TURN_LISTEN: ":${LEVER_RELAY_TURN_PORT:-3478}"
+    ports:
+      - "${LEVER_RELAY_TURN_PORT:-3478}:${LEVER_RELAY_TURN_PORT:-3478}/udp"
+      - "${LEVER_RELAY_TURN_PORT:-3478}:${LEVER_RELAY_TURN_PORT:-3478}/tcp"

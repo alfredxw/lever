@@ -59,6 +59,8 @@ func run(args []string) error {
 	tlsCert := fs.String("tls-cert", strings.TrimSpace(os.Getenv("LEVER_RELAY_TLS_CERT")), "static TLS certificate PEM file (auto-reloads on change)")
 	tlsKey := fs.String("tls-key", strings.TrimSpace(os.Getenv("LEVER_RELAY_TLS_KEY")), "static TLS private key PEM file (auto-reloads on change)")
 	tlsSelfSigned := fs.Bool("tls-self-signed", parseEnvBool("LEVER_RELAY_TLS_SELF_SIGNED"), "serve HTTPS & QUIC with a persistent self-signed ECDSA cert and SPKI pin")
+	turnIP := fs.String("turn-public-ip", strings.TrimSpace(os.Getenv("LEVER_RELAY_TURN_PUBLIC_IP")), "advertised IPv4 address for WebRTC STUN/TURN (empty disables)")
+	turnListen := fs.String("turn-listen", strings.TrimSpace(os.Getenv("LEVER_RELAY_TURN_LISTEN")), "STUN/TURN UDP and TCP bind address (default :3478)")
 	quicListen := fs.String("quic-listen", strings.TrimSpace(os.Getenv("LEVER_RELAY_QUIC_LISTEN")), "optional separate UDP bind address for QUIC (e.g. :8443 when TCP runs behind a reverse proxy)")
 	quicTLSCert := fs.String("quic-tls-cert", strings.TrimSpace(os.Getenv("LEVER_RELAY_QUIC_TLS_CERT")), "TLS certificate PEM file for standalone QUIC listener (auto-reloads on change)")
 	quicTLSKey := fs.String("quic-tls-key", strings.TrimSpace(os.Getenv("LEVER_RELAY_QUIC_TLS_KEY")), "TLS private key PEM file for standalone QUIC listener (auto-reloads on change)")
@@ -163,6 +165,14 @@ func run(args []string) error {
 		return err
 	}
 
+	if *turnIP != "" {
+		service := &desktopTURN{}
+		if err := service.start(*turnIP, *turnListen); err != nil {
+			return err
+		}
+		defer service.server.Close()
+		rcfg.IssueTURN = service.issue
+	}
 	r, err := relay.New(rcfg)
 	if err != nil {
 		return err

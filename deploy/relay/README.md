@@ -41,6 +41,21 @@ docker compose exec relay /lever-relay secret
 docker compose exec relay /lever-relay secret --tls-self-signed
 ```
 
+### 可选的远程桌面中继
+
+远程桌面优先直连。需要跨网络连接时，可给同一台 Relay 增加 STUN/TURN 服务。此服务默认关闭，独立部署和托管模式都能使用。请使用包含此功能的镜像，并核对 `.env` 的 `LEVER_RELAY_IMAGE`。旧版 0.6.0 镜像只支持原有通道。
+
+1. 确保桌面端已通过 HTTPS 连接该 Relay，反向代理需转发 `POST /relay/v1/turn`。自签名证书沿用现有指纹配置。
+2. 在 `.env` 中填写客户端可达的 IPv4 地址 `LEVER_RELAY_TURN_PUBLIC_IP`，向同一实例开放 `LEVER_RELAY_TURN_PORT` 的 UDP 和 TCP，默认均为 3478。若使用端口映射，内外端口须相同。无需开放其他媒体端口或主机的 5900、3389 端口。
+3. 在部署目录执行以下命令。已有容器可能被重建，请避开正在进行的会话。
+
+```sh
+docker compose -f compose.yaml -f compose.turn.yaml config --quiet
+docker compose -f compose.yaml -f compose.turn.yaml up -d relay
+```
+
+连接双方分别获得短期凭证，只能在同一会话内互通。视频、声音和输入由 WebRTC 加密，中继按转发量统计流量。连接后可在远程桌面查看「直连」或「中继」。仅允许 HTTPS 的网络仍可能无法连接，中继不可用时仍可尝试直连。
+
 ## 2. Lever Cloud 托管 / 自建私有中继（Cloud 模式）
 
 纯无状态运行，自动从 `LEVER_RELAY_CONTROL_PLANE/.well-known/lever-control.json` 拉取并轮换 Ed25519 公钥离线验票，并定期向控制面上报节点健康态与流量增量（Cloud 节点通常不需要静态 Web 页面，可将 `LEVER_RELAY_WEB_DIR=` 留空）：

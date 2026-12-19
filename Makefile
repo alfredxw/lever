@@ -40,7 +40,7 @@ relay-image: cloud-web
 	bash deploy/relay/build-image.sh $(VERSION)
 relay-deploy:
 	mkdir -p output/remote
-	COPYFILE_DISABLE=1 tar -czf output/remote/lever-relay-deploy-$(VERSION).tar.gz -C deploy/relay compose.yaml .env.example README.md systemd
+	COPYFILE_DISABLE=1 tar -czf output/remote/lever-relay-deploy-$(VERSION).tar.gz -C deploy/relay compose.yaml compose.turn.yaml .env.example README.md systemd
 mobile-ios-core:
 	bash mobile/ios/build-core.sh
 mobile-ios:

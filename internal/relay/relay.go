@@ -39,7 +39,8 @@ const (
 
 // Config configures a Relay instance.
 type Config struct {
-	Mode Mode
+	IssueTURN func(TURNLease) *TURNCredentials
+	Mode      Mode
 
 	// Identity & advertising metadata (required for cloud heartbeat reporting).
 	RelayID           string
@@ -79,13 +80,14 @@ type hostKey struct {
 }
 
 type hostTunnel struct {
-	key        hostKey
-	generation int64
-	session    tunnelmux.Session
-	ctrl       *tunnelmux.ControlConn
-	maxBytes   int64
-	connected  time.Time
-	cancel     context.CancelFunc
+	turnRooms, turnBytes atomic.Int64
+	key                  hostKey
+	generation           int64
+	session              tunnelmux.Session
+	ctrl                 *tunnelmux.ControlConn
+	maxBytes             int64
+	connected            time.Time
+	cancel               context.CancelFunc
 
 	mu      sync.Mutex
 	bridges map[*activeBridge]struct{}
@@ -495,6 +497,7 @@ func (r *Relay) RegisterRoutes(mux *http.ServeMux, standaloneRoot bool) {
 		mux.HandleFunc("POST /relay/v1/enroll/issue", r.issueEnrollment)
 		mux.HandleFunc("POST /relay/v1/enroll/redeem", r.redeemEnrollment)
 	}
+	mux.HandleFunc("POST /relay/v1/turn", r.handleTURN)
 	mux.HandleFunc("GET /relay/v1/health", r.handleHealth)
 	mux.HandleFunc("GET /relay/v1/metrics", r.handleMetrics)
 	mux.HandleFunc("GET /relay/v1/host", r.handleHostWS)
