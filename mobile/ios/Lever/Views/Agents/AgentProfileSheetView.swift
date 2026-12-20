@@ -1476,9 +1476,6 @@ struct AgentProfileSheetView: View {
     @State private var maxDelegationDepth: Int = 0
     @State private var delegationWaitMode: String = ""
 
-    @State private var taskConcurrency: Int = 1
-    @State private var taskStartIntervalMinutes: Int = 0
-    @State private var taskQueuePaused: Bool = false
     @State private var memoryEnabled: Bool = true
     @State private var memoryIsolateExternal: Bool = true
     @State private var disableNativeMemory: Bool = false
@@ -1530,9 +1527,6 @@ struct AgentProfileSheetView: View {
         var allowRemoteDelegation: Bool
         var maxDelegationDepth: Int
         var delegationWaitMode: String
-        var taskConcurrency: Int
-        var taskStartIntervalMinutes: Int
-        var taskQueuePaused: Bool
         var memoryEnabled: Bool
         var memoryIsolateExternal: Bool
         var disableNativeMemory: Bool
@@ -1564,9 +1558,6 @@ struct AgentProfileSheetView: View {
             allowRemoteDelegation: allowRemoteDelegation,
             maxDelegationDepth: maxDelegationDepth,
             delegationWaitMode: delegationWaitMode,
-            taskConcurrency: taskConcurrency,
-            taskStartIntervalMinutes: taskStartIntervalMinutes,
-            taskQueuePaused: taskQueuePaused,
             memoryEnabled: memoryEnabled,
             memoryIsolateExternal: memoryIsolateExternal,
             disableNativeMemory: disableNativeMemory,
@@ -1989,30 +1980,11 @@ struct AgentProfileSheetView: View {
                 onOpenCollaborators: { showingCollaboratorsPicker = true }
             )
 
-            // Task Queue & Visibility
+            // Visibility
             VStack(alignment: .leading, spacing: 12) {
-                Text(L("任务队列与可见性", "Task Queue & Visibility"))
+                Text(L("可见性", "Visibility"))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(LeverTheme.inkSecondary)
-
-                Stepper(value: $taskConcurrency, in: 1...8) {
-                    HStack {
-                        Text(L("并发任务上限", "Max Concurrent Tasks"))
-                            .font(.system(size: 14))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                        Spacer()
-                        Text("\(taskConcurrency)")
-                            .font(.system(size: 14, weight: .medium, design: .monospaced))
-                            .foregroundStyle(LeverTheme.inkSecondary)
-                    }
-                }
-
-                Toggle(L("暂停自动派发队列", "Pause Auto-Dispatch Queue"), isOn: $taskQueuePaused)
-                    .font(.system(size: 14))
-                    .foregroundStyle(LeverTheme.inkPrimary)
-                    .tint(LeverTheme.switchTint)
-
-                Divider().overlay(LeverTheme.hairline)
 
                 Toggle(L("仅限本机访问", "Local Only"), isOn: $localOnly)
                     .font(.system(size: 14))
@@ -2489,9 +2461,6 @@ struct AgentProfileSheetView: View {
         allowRemoteDelegation = rec.allowsRemoteDelegation
         maxDelegationDepth = rec.maxDelegationDepth ?? 0
         delegationWaitMode = rec.delegationWaitMode ?? ""
-        taskConcurrency = max(1, rec.taskConcurrency ?? 1)
-        taskStartIntervalMinutes = max(0, rec.taskStartIntervalMinutes ?? 0)
-        taskQueuePaused = rec.taskQueuePaused == true
         memoryEnabled = rec.effectiveMemoryEnabled
         memoryIsolateExternal = rec.effectiveMemoryIsolateExternal
         disableNativeMemory = rec.disableNativeMemory == true
@@ -2582,9 +2551,6 @@ struct AgentProfileSheetView: View {
         profile.allowRemoteDelegation = allowRemoteDelegation
         profile.maxDelegationDepth = maxDelegationDepth
         profile.delegationWaitMode = delegationWaitMode
-        profile.taskConcurrency = taskConcurrency
-        profile.taskStartIntervalMinutes = taskStartIntervalMinutes
-        profile.taskQueuePaused = taskQueuePaused
         body.profile = profile
 
         do {

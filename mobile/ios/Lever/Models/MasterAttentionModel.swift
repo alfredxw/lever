@@ -706,8 +706,7 @@ enum MasterAttentionProjector {
                     tone = .attention
                 }
 
-                let subtitle = task.queue?.error?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-                    ?? task.localNote.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                let subtitle = task.localNote.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                     ?? task.body.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                     ?? (reason == .unconfirmed ? L("新捕获的工作项，待确认是否纳入待办", "Captured work item awaiting triage")
                         : reason == .review ? L("Agent 已完成执行，待你验收确认", "Execution completed; ready for review")

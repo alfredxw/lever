@@ -1764,32 +1764,131 @@ private fun UnifiedPendingCard(
                 if (item.subtitle.isNotBlank()) {
                     Text(item.subtitle, fontSize = 13.sp, color = colors.inkSecondary, maxLines = 4)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(colors.inkPrimary)
-                            .iosPressClickable(enabled = !disabled) { onPrimary() }
-                            .padding(vertical = 9.dp),
-                    ) {
-                        Text(
-                            text = if (k.reason == WorkAttentionReason.TRIAGE) L("收下待办", "Accept") else L("完成", "Done"),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.surface,
-                        )
+                if (k.reason == WorkAttentionReason.TRIAGE) {
+                    val preferredAgentId = remember(k.task, state.feedRows) {
+                        store.worksStore.preferredAgentIdFor(k.task)
                     }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(colors.surfaceInset)
-                            .iosPressClickable(enabled = !disabled) { onSnooze() }
-                            .padding(horizontal = 14.dp, vertical = 9.dp),
-                    ) {
-                        Text(L("延后", "Snooze"), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = colors.inkPrimary)
+                    val preferredAgentName = remember(preferredAgentId, k.task.deviceId, state.feedRows) {
+                        preferredAgentId?.let { aid ->
+                            state.feedRows.firstOrNull { it.device.id == k.task.deviceId && it.agentId == aid }?.name
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.inkPrimary)
+                                    .iosPressClickable(enabled = !disabled) {
+                                        val targetAid = preferredAgentId
+                                        if (targetAid != null) {
+                                            store.markMasterOptimisticDismissed(item.id)
+                                            store.worksStore.dispatchTaskToAgent(
+                                                deviceId = k.task.deviceId,
+                                                taskId = k.task.taskId,
+                                                agentId = targetAid,
+                                                mode = "plan",
+                                            )
+                                            store.recordMasterResolved(item.id, item.domain, preferredAgentName ?: item.agentName, item.title, L("已派发出方案", "Plan dispatched"))
+                                            scope.launch {
+                                                delay(4000L)
+                                                store.clearMasterOptimisticDismissed(item.id)
+                                            }
+                                        } else {
+                                            onPrimary()
+                                        }
+                                    }
+                                    .padding(vertical = 9.dp),
+                            ) {
+                                Text(
+                                    text = if (preferredAgentName != null) {
+                                        L("让 $preferredAgentName 出方案", "Plan with $preferredAgentName")
+                                    } else {
+                                        L("纳入需求列表", "Accept")
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.surface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (preferredAgentId != null) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(colors.surfaceInset)
+                                        .iosPressClickable(enabled = !disabled) { onPrimary() }
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                ) {
+                                    Text(L("仅入列表", "Accept"), fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = colors.inkPrimary)
+                                }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.surfaceInset)
+                                    .iosPressClickable(enabled = !disabled) { onSnooze() }
+                                    .padding(vertical = 7.dp),
+                            ) {
+                                Text(L("延后", "Defer"), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.inkPrimary)
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.unreadRedSoft)
+                                    .iosPressClickable(enabled = !disabled) {
+                                        store.markMasterOptimisticDismissed(item.id)
+                                        store.worksStore.cancelIssue(k.task.deviceId, k.task.taskId)
+                                        store.recordMasterResolved(item.id, item.domain, item.agentName, item.title, L("已取消", "Cancelled"))
+                                        scope.launch {
+                                            delay(4000L)
+                                            store.clearMasterOptimisticDismissed(item.id)
+                                        }
+                                    }
+                                    .padding(vertical = 7.dp),
+                            ) {
+                                Text(L("取消", "Cancel"), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.unreadRed)
+                            }
+                        }
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.inkPrimary)
+                                .iosPressClickable(enabled = !disabled) { onPrimary() }
+                                .padding(vertical = 9.dp),
+                        ) {
+                            Text(
+                                text = L("确认完成", "Mark Done"),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.surface,
+                            )
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.surfaceInset)
+                                .iosPressClickable(enabled = !disabled) { onSnooze() }
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                        ) {
+                            Text(L("延后", "Snooze"), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = colors.inkPrimary)
+                        }
                     }
                 }
             }

@@ -1400,9 +1400,6 @@ data class ArchiveRecord(
     val backgroundTopicModel: ModelTargetSpec? = null,
     val subagentModel: ModelTargetSpec? = null,
     val delegationWaitMode: String? = null,
-    val taskConcurrency: Int? = null,
-    val taskStartIntervalMinutes: Int? = null,
-    val taskQueuePaused: Boolean? = null,
     val memoryEnabled: Boolean? = null,
     val memoryIsolateExternal: Boolean? = null,
     val disableNativeMemory: Boolean? = null,
@@ -1430,6 +1427,7 @@ data class ArchiveRecord(
     val autoRetryReason: String? = null,
     val clarifications: List<RequestClarification>? = null,
     val channelTurn: ChannelTurnSpec? = null,
+    val disableWriteTools: Boolean? = null,
 ) {
     val isPrivate: Boolean get() = privateFlag == true
 
@@ -2007,9 +2005,6 @@ data class PeerIndex(
             val backgroundTopicModel: ModelTargetSpec? = null,
             val subagentModel: ModelTargetSpec? = null,
             val delegationWaitMode: String? = null,
-            val taskConcurrency: Int? = null,
-            val taskStartIntervalMinutes: Int? = null,
-            val taskQueuePaused: Boolean? = null,
         )
 
         fun toRecord(): ArchiveRecord = ArchiveRecord(
@@ -2045,9 +2040,6 @@ data class PeerIndex(
             backgroundTopicModel = profile.backgroundTopicModel,
             subagentModel = profile.subagentModel,
             delegationWaitMode = profile.delegationWaitMode,
-            taskConcurrency = profile.taskConcurrency,
-            taskStartIntervalMinutes = profile.taskStartIntervalMinutes,
-            taskQueuePaused = profile.taskQueuePaused,
         )
     }
 

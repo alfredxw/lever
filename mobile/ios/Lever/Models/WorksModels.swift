@@ -172,14 +172,6 @@ struct TaskExecution: Codable, Sendable, Hashable {
     var done: Bool
 }
 
-struct TaskQueueEntry: Codable, Sendable, Hashable {
-    let id: String
-    let agentId: String
-    var position: Int? = nil
-    var nextStartAt: Int64? = nil
-    var error: String? = nil
-}
-
 /// Bridge payload passed to the embedded note WebView editor for inline task badges.
 struct TaskWorkflow: Codable, Sendable, Hashable {
     var disposition: String? = nil
@@ -187,7 +179,6 @@ struct TaskWorkflow: Codable, Sendable, Hashable {
     var accepted: Bool
     var closed: Bool
     var snoozedUntil: Int64? = nil
-    var queue: TaskQueueEntry? = nil
 }
 
 /// Unified Works issue returned by `/api/tasks/issues` and `/api/tasks/snapshot`.
@@ -216,6 +207,10 @@ struct Issue: Codable, Sendable, Hashable, Identifiable {
     var project: String? = nil
     var status: String
     var boardStatus: String? = nil
+    var resolution: String? = nil
+    var decisionReason: String? = nil
+    var duplicateOfIssueId: String? = nil
+    var resolvedAt: String? = nil
     var returnedTodo: Bool? = nil
     var priority: String? = nil
     var assigneeAgentId: String? = nil
@@ -228,7 +223,6 @@ struct Issue: Codable, Sendable, Hashable, Identifiable {
     var archived: Bool? = nil
     var done: Bool
     var execution: TaskExecution? = nil
-    var queue: TaskQueueEntry? = nil
     var createdAt: String
     var updatedAt: String
 
@@ -247,8 +241,7 @@ struct Issue: Codable, Sendable, Hashable, Identifiable {
             taskId: id,
             accepted: status != "triage",
             closed: archived == true,
-            snoozedUntil: snoozedUntil,
-            queue: queue
+            snoozedUntil: snoozedUntil
         )
     }
 }
@@ -260,6 +253,8 @@ struct TaskViewFilters: Codable, Sendable, Hashable {
 struct TaskView: Codable, Sendable, Hashable, Identifiable {
     let id: String
     var name: String
+    var projectId: String? = nil
+    var display: String? = nil
     var group: String
     var sort: String? = nil
     var filters: TaskViewFilters
@@ -272,11 +267,10 @@ struct TaskSource: Codable, Sendable, Hashable, Identifiable {
     let pluginId: String
     let contributionId: String
     var name: String
+    var projectId: String? = nil
     var summary: String? = nil
     var intakeMode: String? = nil
     var defaultAgentId: String? = nil
-    var autoQueue: Bool? = nil
-    var safePlanOnly: Bool? = nil
     var enabled: Bool
     var pluginEnabled: Bool
     var syncPending: Bool
@@ -294,58 +288,82 @@ struct TaskReminderSettings: Codable, Sendable, Hashable {
     var recoveryAutoConverge: Bool? = nil
 }
 
-struct AgentTaskQueueSettings: Codable, Sendable, Hashable {
-    var taskConcurrency: Int? = nil
-    var taskStartIntervalMinutes: Int? = nil
-    var taskQueuePaused: Bool? = nil
-}
-
 struct NoteHandover: Codable, Sendable, Hashable {
     var agentId: String? = nil
     var chatId: String? = nil
     var oneClick: Bool? = nil
 }
 
+struct WorksProject: Codable, Sendable, Equatable, Hashable, Identifiable {
+    let id: String
+    var name: String
+    var roots: [WorkspaceRoot]? = nil
+    var primaryRootId: String? = nil
+    var createdAt: String? = nil
+    var updatedAt: String? = nil
+
+    var primaryRootPath: String? {
+        guard let roots, !roots.isEmpty else { return nil }
+        if let primaryRootId, let match = roots.first(where: { $0.id == primaryRootId }) {
+            return match.path
+        }
+        return roots.first?.path
+    }
+
+    var compactScopeDisplay: String? {
+        guard let raw = primaryRootPath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let parts = raw.split(separator: "/").map(String.init)
+        if parts.count <= 2 { return raw }
+        return "…/" + parts.suffix(2).joined(separator: "/")
+    }
+}
+
 struct WorksSnapshot: Codable, Sendable, Equatable {
+    var projects: [WorksProject]? = nil
     var issues: [Issue]
     var notes: [TaskNoteSummary]
     var views: [TaskView]
     var sources: [TaskSource]
     var reminderSettings: TaskReminderSettings
-    var agentQueues: [String: AgentTaskQueueSettings]? = nil
+    var bookmarkNoteId: String? = nil
     var notesError: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case issues, notes, views, sources, reminderSettings, agentQueues, notesError
+        case projects, issues, notes, views, sources, reminderSettings, bookmarkNoteId, notesError
     }
 
     init(
+        projects: [WorksProject]? = nil,
         issues: [Issue] = [],
         notes: [TaskNoteSummary] = [],
         views: [TaskView] = [],
         sources: [TaskSource] = [],
         reminderSettings: TaskReminderSettings = TaskReminderSettings(defaultRemindOffsets: [30], allDayReminderTime: "09:00"),
-        agentQueues: [String: AgentTaskQueueSettings]? = nil,
+        bookmarkNoteId: String? = nil,
         notesError: String? = nil
     ) {
+        self.projects = projects
         self.issues = issues
         self.notes = notes
         self.views = views
         self.sources = sources
         self.reminderSettings = reminderSettings
-        self.agentQueues = agentQueues
+        self.bookmarkNoteId = bookmarkNoteId
         self.notesError = notesError
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        projects = try c.decodeIfPresent([WorksProject].self, forKey: .projects)
         issues = try c.decodeIfPresent([Issue].self, forKey: .issues) ?? []
         notes = try c.decodeIfPresent([TaskNoteSummary].self, forKey: .notes) ?? []
         views = try c.decodeIfPresent([TaskView].self, forKey: .views) ?? []
         sources = try c.decodeIfPresent([TaskSource].self, forKey: .sources) ?? []
         reminderSettings = try c.decodeIfPresent(TaskReminderSettings.self, forKey: .reminderSettings)
             ?? TaskReminderSettings(defaultRemindOffsets: [30], allDayReminderTime: "09:00")
-        agentQueues = try c.decodeIfPresent([String: AgentTaskQueueSettings].self, forKey: .agentQueues)
+        bookmarkNoteId = try c.decodeIfPresent(String.self, forKey: .bookmarkNoteId)
         notesError = try c.decodeIfPresent(String.self, forKey: .notesError)
     }
 }

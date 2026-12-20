@@ -2,6 +2,7 @@ package app.lever.mobile.ui.works
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -15,7 +16,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
-import androidx.compose.material.icons.automirrored.outlined.PlaylistPlay
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -50,18 +50,89 @@ import java.util.Calendar
 import java.util.Locale
 
 private enum class WorksSubTab {
-    INBOX,
-    ACTIVE,
-    NOTES,
-    SOURCES;
+    OVERVIEW,
+    PROJECTS,
+    NOTES;
 
     val label: String
         get() = when (this) {
-            INBOX -> L("待办", "To-Do")
-            ACTIVE -> L("进行中", "Active")
+            OVERVIEW -> L("总览", "Overview")
+            PROJECTS -> L("项目", "Projects")
             NOTES -> L("笔记", "Notes")
-            SOURCES -> L("任务源", "Sources")
         }
+}
+
+private enum class OverviewSubMode {
+    DASHBOARD,
+    REVIEW,
+    ALL_TASKS;
+
+    val label: String
+        get() = when (this) {
+            DASHBOARD -> L("工作台", "Workspace")
+            REVIEW -> L("全局回顾", "Review")
+            ALL_TASKS -> L("全部需求", "All Items")
+        }
+}
+
+private enum class ReviewBucket {
+    DONE,
+    DEFERRED,
+    CANCELLED,
+    DUPLICATE;
+
+    val label: String
+        get() = when (this) {
+            DONE -> L("已完成", "Done")
+            DEFERRED -> L("已延后", "Deferred")
+            CANCELLED -> L("已取消", "Cancelled")
+            DUPLICATE -> L("已标重", "Duplicate")
+        }
+}
+
+private enum class ProjectSubView {
+    REQUIREMENTS,
+    BOARD;
+
+    val label: String
+        get() = when (this) {
+            REQUIREMENTS -> L("需求列表", "Requirements")
+            BOARD -> L("看板", "Board")
+        }
+}
+
+private data class ProjectCardModel(
+    val deviceId: String,
+    val deviceName: String,
+    val projectId: String?,
+    val name: String,
+    val scopeDisplay: String?,
+    val linkedAgents: List<ArchiveRecord>,
+    val openTaskCount: Int,
+    val activeTaskCount: Int,
+    val noteCount: Int,
+    val sortStamp: Long,
+)
+
+private data class ActiveProjectNav(
+    val deviceId: String,
+    val projectId: String?,
+    val name: String,
+    val subView: ProjectSubView = ProjectSubView.REQUIREMENTS,
+)
+
+private val ProjectDotPalette = listOf(
+    Color(0xFF2563EB),
+    Color(0xFF059669),
+    Color(0xFFD97706),
+    Color(0xFF7C3AED),
+    Color(0xFFE11D48),
+    Color(0xFF0891B2),
+)
+
+private fun projectDotColor(name: String): Color {
+    val idx = (name.hashCode() and Int.MAX_VALUE) % ProjectDotPalette.size
+    return ProjectDotPalette[idx]
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -78,18 +149,28 @@ fun WorksScreen(
     val scope = rememberCoroutineScope()
     val worksState by worksStore.state.collectAsState()
 
-    var activeTab by remember { mutableStateOf(WorksSubTab.INBOX) }
+    var activeTab by remember { mutableStateOf(WorksSubTab.OVERVIEW) }
+    var overviewMode by remember { mutableStateOf(OverviewSubMode.DASHBOARD) }
+    var reviewBucket by remember { mutableStateOf(ReviewBucket.DONE) }
+    var activeProject by remember { mutableStateOf<ActiveProjectNav?>(null) }
+    var showSourcesInProjects by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var showCreateTask by remember { mutableStateOf(false) }
+    var createTaskInitialProject by remember { mutableStateOf("") }
     var showCreateNote by remember { mutableStateOf(false) }
-    var showQueueSheet by remember { mutableStateOf(false) }
+    var createNoteInitialProject by remember { mutableStateOf("") }
     var editingViewTarget by remember { mutableStateOf<Pair<String, TaskView?>?>(null) }
     var selectedViewKey by remember { mutableStateOf<Pair<String, String>?>(null) } // deviceId to viewId
     var batchMode by remember { mutableStateOf(false) }
     var batchSelectedIds by remember { mutableStateOf<Set<String>>(emptySet()) } // compositeIds
     var noteStateFilter by remember { mutableStateOf("active") } // active | archived | deleted
+    var noteScopeFilter by remember { mutableStateOf("free") } // free | all
     var removingSourceTarget by remember { mutableStateOf<Pair<String, TaskSource>?>(null) }
     var selectedTask by remember { mutableStateOf<UnifiedTaskItem?>(null) }
+
+    BackHandler(enabled = activeTab == WorksSubTab.PROJECTS && activeProject != null) {
+        activeProject = null
+    }
 
     val deviceFilter = remember(worksState.worksDeviceFilter, state.hostDevices) {
         worksState.worksDeviceFilter?.takeIf { id -> state.hostDevices.any { it.id == id } }
@@ -110,24 +191,82 @@ fun WorksScreen(
             allSavedViews.firstOrNull { it.first == devId && it.second.id == vid }
         }
     }
-    val filteredTasks = remember(worksState.unifiedTasks, deviceFilter, searchQuery, activeTab, activeSavedView) {
-        val base = worksState.unifiedTasks.filter { t ->
-            (deviceFilter == null || t.deviceId == deviceFilter) &&
-                (searchQuery.isBlank() ||
-                    t.title.contains(searchQuery, ignoreCase = true) ||
-                    t.project.orEmpty().contains(searchQuery, ignoreCase = true) ||
-                    t.localNote.orEmpty().contains(searchQuery, ignoreCase = true) ||
-                    t.externalRef.orEmpty().contains(searchQuery, ignoreCase = true)) &&
-                when (activeTab) {
-                    WorksSubTab.ACTIVE -> t.isActiveExecution || t.isQueued || t.needsAttention
-                    else -> true
-                }
+
+    val deviceTasks = remember(worksState.unifiedTasks, deviceFilter) {
+        worksState.unifiedTasks.filter { deviceFilter == null || it.deviceId == deviceFilter }
+    }
+    val activeWorkTasks = remember(deviceTasks) {
+        deviceTasks.filter { !it.isCompletedOrClosed && !it.isDecisionClosed && it.isActiveWork }
+    }
+    val doneReviewTasks = remember(deviceTasks) {
+        deviceTasks.filter { it.done && !it.isDecisionClosed }
+    }
+    val deferredReviewTasks = remember(deviceTasks) {
+        deviceTasks.filter { !it.isCompletedOrClosed && !it.isDecisionClosed && it.isSnoozed() }
+    }
+    val cancelledReviewTasks = remember(deviceTasks) {
+        deviceTasks.filter { it.isCancelled || (it.isArchived && !it.done && !it.isDuplicate) }
+    }
+    val duplicateReviewTasks = remember(deviceTasks) {
+        deviceTasks.filter { it.isDuplicate }
+    }
+
+    val filteredTasks = remember(deviceTasks, searchQuery, activeSavedView) {
+        val base = deviceTasks.filter { t ->
+            searchQuery.isBlank() ||
+                t.title.contains(searchQuery, ignoreCase = true) ||
+                t.project.orEmpty().contains(searchQuery, ignoreCase = true) ||
+                t.localNote.orEmpty().contains(searchQuery, ignoreCase = true) ||
+                t.externalRef.orEmpty().contains(searchQuery, ignoreCase = true)
         }
         if (activeSavedView != null) {
             applyTaskViewFilter(base, activeSavedView.first, activeSavedView.second)
         } else {
             base
         }
+    }
+
+    val allProjects = remember(worksState.worksByDevice, deviceFilter, deviceTasks, state.feedRows) {
+        val out = mutableListOf<ProjectCardModel>()
+        val seenKeys = mutableSetOf<String>()
+        for ((devId, snap) in worksState.worksByDevice) {
+            if (deviceFilter != null && devId != deviceFilter) continue
+            val devName = store.deviceById(devId)?.name ?: devId
+            val devTasks = deviceTasks.filter { it.deviceId == devId }
+            val devNotes = snap.notes.filter { it.state != "deleted" && it.state != "archived" }
+            for (proj in snap.projects) {
+                val pName = proj.name.trim()
+                if (pName.isEmpty()) continue
+                val key = "$devId|${pName.lowercase()}"
+                if (!seenKeys.add(key)) continue
+                val pTasks = devTasks.filter { it.project.orEmpty().equals(pName, ignoreCase = true) }
+                val openCount = pTasks.count { !it.isCompletedOrClosed && !it.isDecisionClosed }
+                val activeCount = pTasks.count { !it.isCompletedOrClosed && !it.isDecisionClosed && it.isActiveWork }
+                val pNotes = devNotes.filter { it.project.orEmpty().equals(pName, ignoreCase = true) }
+                val latestNoteAt = pNotes.maxOfOrNull { it.updatedAt ?: 0L } ?: 0L
+                val linked = store.agentsForProject(devId, proj.id)
+                out.add(
+                    ProjectCardModel(
+                        deviceId = devId,
+                        deviceName = devName,
+                        projectId = proj.id,
+                        name = pName,
+                        scopeDisplay = proj.compactScopeDisplay,
+                        linkedAgents = linked,
+                        openTaskCount = openCount,
+                        activeTaskCount = activeCount,
+                        noteCount = pNotes.size,
+                        sortStamp = maxOf(latestNoteAt, if (activeCount > 0) Long.MAX_VALUE / 2 else 0L),
+                    ),
+                )
+            }
+        }
+        out.sortedWith(
+            compareByDescending<ProjectCardModel> { it.activeTaskCount > 0 }
+                .thenByDescending { it.sortStamp }
+                .thenByDescending { it.openTaskCount }
+                .thenBy { it.name.lowercase() },
+        )
     }
 
     var ftsMatchedNotes by remember { mutableStateOf<Set<Pair<String, String>>>(emptySet()) }
@@ -143,18 +282,40 @@ fun WorksScreen(
         }
     }
 
-    val allNotes = remember(worksState.worksByDevice, deviceFilter, searchQuery, ftsMatchedNotes, noteStateFilter) {
+    val allActiveNotes = remember(worksState.worksByDevice, deviceFilter) {
+        buildList {
+            for ((devId, snap) in worksState.worksByDevice) {
+                if (deviceFilter != null && devId != deviceFilter) continue
+                val devName = store.deviceById(devId)?.name ?: devId
+                snap.notes.filter { it.state != "archived" && it.state != "deleted" }.forEach { n ->
+                    add(Triple(devId, devName, n))
+                }
+            }
+        }.sortedByDescending { it.third.updatedAt ?: 0L }
+    }
+
+    val hasAnyProjectNotes = remember(allActiveNotes) {
+        allActiveNotes.any { !it.third.project.isNullOrBlank() }
+    }
+
+    val allNotes = remember(worksState.worksByDevice, deviceFilter, searchQuery, ftsMatchedNotes, noteStateFilter, noteScopeFilter, hasAnyProjectNotes) {
         val trimmed = searchQuery.trim()
         buildList {
             for ((devId, snap) in worksState.worksByDevice) {
                 if (deviceFilter != null && devId != deviceFilter) continue
                 val devName = store.deviceById(devId)?.name ?: devId
                 snap.notes.filter { n ->
-                    when (noteStateFilter) {
+                    val stateOk = when (noteStateFilter) {
                         "archived" -> n.state == "archived"
                         "deleted" -> n.state == "deleted"
                         else -> n.state != "archived" && n.state != "deleted"
                     }
+                    val scopeOk = if (noteStateFilter == "active" && hasAnyProjectNotes && noteScopeFilter == "free") {
+                        n.project.isNullOrBlank()
+                    } else {
+                        true
+                    }
+                    stateOk && scopeOk
                 }.forEach { n ->
                     val matchesMeta = trimmed.isEmpty() ||
                         n.title.contains(trimmed, ignoreCase = true) ||
@@ -176,6 +337,19 @@ fun WorksScreen(
                 snap.sources.forEach { src -> add(Triple(devId, devName, src)) }
             }
         }
+    }
+
+    val showTaskToolbar = (activeTab == WorksSubTab.OVERVIEW && overviewMode == OverviewSubMode.ALL_TASKS)
+    val openProjectDrilldown: (ProjectCardModel, ProjectSubView) -> Unit = { proj, subView ->
+        LeverHaptics.light(view)
+        showSourcesInProjects = false
+        activeProject = ActiveProjectNav(
+            deviceId = proj.deviceId,
+            projectId = proj.projectId,
+            name = proj.name,
+            subView = subView,
+        )
+        activeTab = WorksSubTab.PROJECTS
     }
 
     Column(
@@ -245,7 +419,7 @@ fun WorksScreen(
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (activeTab == WorksSubTab.INBOX || activeTab == WorksSubTab.ACTIVE) {
+                if (showTaskToolbar) {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -265,24 +439,6 @@ fun WorksScreen(
                             modifier = Modifier.size(19.dp),
                         )
                     }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(colors.surfaceInset)
-                            .iosPressClickable {
-                                LeverHaptics.light(view)
-                                showQueueSheet = true
-                            },
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Outlined.PlaylistPlay,
-                            contentDescription = L("Agent 队列控制", "Agent queues"),
-                            tint = colors.inkPrimary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
                 }
                 Box(
                     contentAlignment = Alignment.Center,
@@ -292,7 +448,13 @@ fun WorksScreen(
                         .background(colors.surfaceInset)
                         .iosPressClickable {
                             LeverHaptics.light(view)
-                            if (activeTab == WorksSubTab.NOTES) showCreateNote = true else showCreateTask = true
+                            if (activeTab == WorksSubTab.NOTES) {
+                                createNoteInitialProject = ""
+                                showCreateNote = true
+                            } else {
+                                createTaskInitialProject = activeProject?.name.orEmpty()
+                                showCreateTask = true
+                            }
                         },
                 ) {
                     Icon(Icons.Outlined.Add, contentDescription = L("新建", "New"), tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
@@ -300,7 +462,7 @@ fun WorksScreen(
             }
         }
 
-        // Sub-Tab Segmented Control
+        // 3-Tab Segmented Control: 总览 | 项目 | 笔记
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -320,6 +482,10 @@ fun WorksScreen(
                         .iosPressClickable {
                             LeverHaptics.light(view)
                             activeTab = tab
+                            if (tab != WorksSubTab.OVERVIEW || overviewMode != OverviewSubMode.ALL_TASKS) {
+                                batchMode = false
+                                batchSelectedIds = emptySet()
+                            }
                         }
                         .padding(vertical = 7.dp),
                 ) {
@@ -349,27 +515,64 @@ fun WorksScreen(
             }
         }
 
-        // Compact Search Bar
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            placeholder = { Text(L("筛选任务或笔记…", "Filter tasks or notes…"), color = colors.inkTertiary, fontSize = 13.5.sp) },
-            leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(18.dp)) },
-            singleLine = true,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = colors.inkPrimary,
-                unfocusedBorderColor = colors.hairline,
-                focusedContainerColor = colors.surface,
-                unfocusedContainerColor = colors.surface,
-                focusedTextColor = colors.inkPrimary,
-                unfocusedTextColor = colors.inkPrimary,
-            ),
-        )
+        // Sub-controls per active tab
+        if (activeTab == WorksSubTab.OVERVIEW) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OverviewSubMode.entries.forEach { mode ->
+                    val label = when (mode) {
+                        OverviewSubMode.REVIEW -> {
+                            val totalClosed = doneReviewTasks.size + deferredReviewTasks.size + cancelledReviewTasks.size + duplicateReviewTasks.size
+                            if (totalClosed > 0) "${mode.label} ($totalClosed)" else mode.label
+                        }
+                        else -> mode.label
+                    }
+                    SmallFilterChip(label, overviewMode == mode) {
+                        overviewMode = mode
+                        if (mode != OverviewSubMode.ALL_TASKS) {
+                            batchMode = false
+                            batchSelectedIds = emptySet()
+                        }
+                    }
+                }
+            }
+        }
 
-        // Saved Views Strip (for INBOX / ACTIVE) or Note State Filter (for NOTES)
-        if (activeTab == WorksSubTab.INBOX || activeTab == WorksSubTab.ACTIVE) {
+        // Compact Search Bar (for All Items and Notes)
+        if (showTaskToolbar || activeTab == WorksSubTab.NOTES) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = {
+                    Text(
+                        if (activeTab == WorksSubTab.NOTES) L("全文检索笔记…", "Search notes…")
+                        else L("筛选需求、项目或外部单号…", "Filter tasks, projects, or refs…"),
+                        color = colors.inkTertiary,
+                        fontSize = 13.5.sp,
+                    )
+                },
+                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(18.dp)) },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = colors.inkPrimary,
+                    unfocusedBorderColor = colors.hairline,
+                    focusedContainerColor = colors.surface,
+                    unfocusedContainerColor = colors.surface,
+                    focusedTextColor = colors.inkPrimary,
+                    unfocusedTextColor = colors.inkPrimary,
+                ),
+            )
+        }
+
+        // Saved Views Strip (in Overview -> ALL_TASKS) or Note Scope + State Filter (in NOTES)
+        if (showTaskToolbar) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -425,6 +628,10 @@ fun WorksScreen(
                     .padding(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                if (noteStateFilter == "active" && hasAnyProjectNotes) {
+                    SmallFilterChip(L("自由笔记", "Free Notes"), noteScopeFilter == "free") { noteScopeFilter = "free" }
+                    SmallFilterChip(L("全部笔记", "All Notes"), noteScopeFilter == "all") { noteScopeFilter = "all" }
+                }
                 listOf(
                     "active" to L("活跃", "Active"),
                     "archived" to L("已归档", "Archived"),
@@ -441,57 +648,1064 @@ fun WorksScreen(
             modifier = Modifier.weight(1f),
         ) {
             when (activeTab) {
-                WorksSubTab.INBOX, WorksSubTab.ACTIVE -> {
-                    if (filteredTasks.isEmpty()) {
-                        EmptyWorksPlaceholder(
-                            icon = Icons.Outlined.Checklist,
-                            title = if (activeTab == WorksSubTab.ACTIVE) L("当前没有进行中的任务", "No active tasks") else L("暂无待办任务", "No tasks yet"),
-                            subtitle = L("点击右上角 + 可快速创建任务，离线修改也会自动排队同步。", "Tap + in the top right to create a task. Offline edits sync automatically."),
-                        )
-                    } else {
-                        LazyColumn(
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            items(filteredTasks, key = { it.compositeId }) { task ->
-                                val assigneeName = task.assigneeAgentId?.let { agentNamesByKey["${task.deviceId}:$it"] }
-                                val isBatchSelected = task.compositeId in batchSelectedIds
-                                TaskRowCard(
-                                    task = task,
-                                    assigneeName = assigneeName,
-                                    showDevice = state.hostDevices.size > 1,
-                                    selectionMode = batchMode,
-                                    isSelected = isBatchSelected,
-                                    onToggleDone = {
-                                        if (batchMode) {
-                                            batchSelectedIds = if (isBatchSelected) batchSelectedIds - task.compositeId else batchSelectedIds + task.compositeId
-                                        } else {
-                                            LeverHaptics.confirm(view)
-                                            worksStore.toggleTaskDone(task)
-                                        }
-                                    },
-                                    onClick = {
-                                        if (batchMode) {
-                                            batchSelectedIds = if (isBatchSelected) batchSelectedIds - task.compositeId else batchSelectedIds + task.compositeId
-                                        } else {
-                                            selectedTask = task
-                                        }
-                                    },
-                                    onJumpToExecution = if (batchMode) null else task.execution?.let { exec ->
-                                        {
-                                            store.openChat(
-                                                ChatRoute(
-                                                    deviceId = task.deviceId,
-                                                    agentId = exec.agentId,
-                                                    chatId = exec.chatId,
-                                                    initialTopicId = if (exec.topic == true) exec.sessionId else null,
-                                                ),
+                WorksSubTab.OVERVIEW -> {
+                    when (overviewMode) {
+                        OverviewSubMode.DASHBOARD -> {
+                            val recentTodoTasks = remember(deviceTasks) {
+                                deviceTasks
+                                    .filter {
+                                        !it.isCompletedOrClosed && !it.isDecisionClosed && !it.isActiveWork && !it.isSnoozed()
+                                    }
+                                    .sortedWith(
+                                        compareBy<UnifiedTaskItem> { it.dueAt == null }
+                                            .thenBy { it.dueAt ?: Long.MAX_VALUE }
+                                            .thenBy {
+                                                when (it.priority?.lowercase()) {
+                                                    "urgent" -> 0
+                                                    "high" -> 1
+                                                    "medium" -> 2
+                                                    "low" -> 3
+                                                    else -> 4
+                                                }
+                                            }
+                                            .thenByDescending { it.createdAt },
+                                    )
+                            }
+                            LazyColumn(
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                // Section 1: 进行中 (仅在有运行中任务时展示，空态不占位)
+                                if (activeWorkTasks.isNotEmpty()) {
+                                    item(key = "ov-active-header") {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                L("进行中 (${activeWorkTasks.size})", "In Progress (${activeWorkTasks.size})"),
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = colors.inkPrimary,
+                                            )
+                                            Text(
+                                                L("全部需求 ›", "All ›"),
+                                                fontSize = 12.sp,
+                                                color = colors.inkSecondary,
+                                                modifier = Modifier.iosPressClickable { overviewMode = OverviewSubMode.ALL_TASKS },
                                             )
                                         }
-                                    },
+                                    }
+                                    items(activeWorkTasks.take(3), key = { "ov-act-${it.compositeId}" }) { task ->
+                                        val assigneeName = task.assigneeAgentId?.let { agentNamesByKey["${task.deviceId}:$it"] }
+                                        TaskRowCard(
+                                            task = task,
+                                            assigneeName = assigneeName,
+                                            showDevice = state.hostDevices.size > 1,
+                                            onToggleDone = {
+                                                LeverHaptics.confirm(view)
+                                                worksStore.toggleTaskDone(task)
+                                            },
+                                            onClick = { selectedTask = task },
+                                            onJumpToExecution = task.execution?.let { exec ->
+                                                {
+                                                    store.openChat(
+                                                        ChatRoute(
+                                                            deviceId = task.deviceId,
+                                                            agentId = exec.agentId,
+                                                            chatId = exec.chatId,
+                                                            initialTopicId = if (exec.topic == true) exec.sessionId else null,
+                                                        ),
+                                                    )
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+
+                                // Section 1.5: 最近待办
+                                item(key = "ov-todo-header") {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            L("最近待办 (${recentTodoTasks.size})", "Recent To-Do (${recentTodoTasks.size})"),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = colors.inkPrimary,
+                                        )
+                                        Text(
+                                            L("全部待办 ›", "All ›"),
+                                            fontSize = 12.sp,
+                                            color = colors.inkSecondary,
+                                            modifier = Modifier.iosPressClickable { overviewMode = OverviewSubMode.ALL_TASKS },
+                                        )
+                                    }
+                                }
+                                if (recentTodoTasks.isEmpty()) {
+                                    item(key = "ov-todo-empty") {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(colors.surface)
+                                                .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
+                                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                L("暂无待办事项", "No open to-do items"),
+                                                fontSize = 13.sp,
+                                                color = colors.inkTertiary,
+                                            )
+                                            Text(
+                                                L("+ 新建", "+ New"),
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = colors.inkPrimary,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(colors.surfaceInset)
+                                                    .iosPressClickable {
+                                                        createTaskInitialProject = ""
+                                                        showCreateTask = true
+                                                    }
+                                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    items(recentTodoTasks.take(3), key = { "ov-todo-${it.compositeId}" }) { task ->
+                                        val assigneeName = task.assigneeAgentId?.let { agentNamesByKey["${task.deviceId}:$it"] }
+                                        TaskRowCard(
+                                            task = task,
+                                            assigneeName = assigneeName,
+                                            showDevice = state.hostDevices.size > 1,
+                                            onToggleDone = {
+                                                LeverHaptics.confirm(view)
+                                                worksStore.toggleTaskDone(task)
+                                            },
+                                            onClick = { selectedTask = task },
+                                            onJumpToExecution = null,
+                                        )
+                                    }
+                                }
+
+                                // Section 2: 最近项目 (Agents Scope 联动)
+                                item(key = "ov-projects-header") {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            L("最近项目", "Recent Projects"),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = colors.inkPrimary,
+                                        )
+                                        Text(
+                                            L("全部项目 (${allProjects.size}) ›", "All (${allProjects.size}) ›"),
+                                            fontSize = 12.sp,
+                                            color = colors.inkSecondary,
+                                            modifier = Modifier.iosPressClickable {
+                                                activeProject = null
+                                                activeTab = WorksSubTab.PROJECTS
+                                            },
+                                        )
+                                    }
+                                }
+                                if (allProjects.isEmpty()) {
+                                    item(key = "ov-projects-empty") {
+                                        Text(
+                                            L("暂无项目，在桌面端配置 Agent 工作区项目或新建带项目名的需求即可联动展示。", "No projects yet. Projects linked to Agent scopes appear here automatically."),
+                                            fontSize = 12.5.sp,
+                                            color = colors.inkTertiary,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(colors.surface)
+                                                .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
+                                                .padding(14.dp),
+                                        )
+                                    }
+                                } else {
+                                    item(key = "ov-projects-strip") {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            allProjects.take(6).forEach { proj ->
+                                                Column(
+                                                    modifier = Modifier
+                                                        .width(214.dp)
+                                                        .clip(RoundedCornerShape(16.dp))
+                                                        .background(colors.surface)
+                                                        .border(0.5.dp, colors.hairline, RoundedCornerShape(16.dp))
+                                                        .iosPressClickable { openProjectDrilldown(proj, ProjectSubView.REQUIREMENTS) }
+                                                        .padding(13.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                                    ) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(8.dp)
+                                                                .clip(CircleShape)
+                                                                .background(projectDotColor(proj.name)),
+                                                        )
+                                                        Text(
+                                                            text = proj.name,
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            color = colors.inkPrimary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f),
+                                                        )
+                                                    }
+                                                    val scopeLine = proj.scopeDisplay ?: L("${proj.openTaskCount} 项待办", "${proj.openTaskCount} open")
+                                                    Text(
+                                                        text = scopeLine,
+                                                        fontSize = 11.5.sp,
+                                                        color = colors.inkTertiary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    if (proj.linkedAgents.isNotEmpty()) {
+                                                        Text(
+                                                            text = L("${proj.linkedAgents.size} 个关联 Agent · ${proj.openTaskCount} 需求", "${proj.linkedAgents.size} agents · ${proj.openTaskCount} items"),
+                                                            fontSize = 11.sp,
+                                                            color = colors.inkSecondary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                        Text(
+                                                            text = L("需求 (${proj.openTaskCount})", "List (${proj.openTaskCount})"),
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            color = colors.inkPrimary,
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(8.dp))
+                                                                .background(colors.surfaceInset)
+                                                                .iosPressClickable { openProjectDrilldown(proj, ProjectSubView.REQUIREMENTS) }
+                                                                .padding(horizontal = 9.dp, vertical = 4.dp),
+                                                        )
+                                                        Text(
+                                                            text = L("看板", "Board"),
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            color = colors.inkPrimary,
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(8.dp))
+                                                                .background(colors.surfaceInset)
+                                                                .iosPressClickable { openProjectDrilldown(proj, ProjectSubView.BOARD) }
+                                                                .padding(horizontal = 9.dp, vertical = 4.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Section 3: 最近笔记
+                                item(key = "ov-notes-header") {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            L("最近笔记", "Recent Notes"),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = colors.inkPrimary,
+                                        )
+                                        Text(
+                                            L("全部笔记 (${allActiveNotes.size}) ›", "All (${allActiveNotes.size}) ›"),
+                                            fontSize = 12.sp,
+                                            color = colors.inkSecondary,
+                                            modifier = Modifier.iosPressClickable { activeTab = WorksSubTab.NOTES },
+                                        )
+                                    }
+                                }
+                                if (allActiveNotes.isEmpty()) {
+                                    item(key = "ov-notes-empty") {
+                                        Text(
+                                            L("暂无笔记，自由记录想法或沉淀项目文档。", "No notes yet."),
+                                            fontSize = 12.5.sp,
+                                            color = colors.inkTertiary,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(colors.surface)
+                                                .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
+                                                .padding(14.dp),
+                                        )
+                                    }
+                                } else {
+                                    items(allActiveNotes.take(3), key = { "ov-note-${it.first}:${it.third.id}" }) { (devId, devName, note) ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(colors.surface)
+                                                .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
+                                                .iosPressClickable {
+                                                    LeverHaptics.light(view)
+                                                    onOpenNote(devId, note.id)
+                                                }
+                                                .padding(horizontal = 13.dp, vertical = 11.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Outlined.Article,
+                                                contentDescription = null,
+                                                tint = colors.inkSecondary,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(
+                                                    text = note.title.ifBlank { L("未命名笔记", "Untitled Note") },
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = colors.inkPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    Text(
+                                                        text = note.project?.takeIf { it.isNotBlank() } ?: L("自由笔记", "Free Note"),
+                                                        fontSize = 11.sp,
+                                                        color = colors.inkTertiary,
+                                                    )
+                                                    if (state.hostDevices.size > 1) {
+                                                        Text(devName, fontSize = 11.sp, color = colors.inkTertiary)
+                                                    }
+                                                }
+                                            }
+                                            Icon(
+                                                imageVector = Icons.Outlined.ChevronRight,
+                                                contentDescription = null,
+                                                tint = colors.inkTertiary,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Section 4: 全局回顾入口卡
+                                item(key = "ov-review-entry") {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(colors.surface)
+                                            .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
+                                            .iosPressClickable {
+                                                LeverHaptics.light(view)
+                                                overviewMode = OverviewSubMode.REVIEW
+                                            }
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Text(
+                                                L("全局回顾", "Global Review"),
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = colors.inkPrimary,
+                                            )
+                                            Text(
+                                                L(
+                                                    "已完成 ${doneReviewTasks.size} · 已延后 ${deferredReviewTasks.size} · 已取消 ${cancelledReviewTasks.size} · 已标重 ${duplicateReviewTasks.size}",
+                                                    "Done ${doneReviewTasks.size} · Deferred ${deferredReviewTasks.size} · Cancelled ${cancelledReviewTasks.size} · Duplicate ${duplicateReviewTasks.size}",
+                                                ),
+                                                fontSize = 11.5.sp,
+                                                color = colors.inkSecondary,
+                                                style = TabularNumberStyle,
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Outlined.ChevronRight,
+                                            contentDescription = null,
+                                            tint = colors.inkTertiary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                                item { Spacer(Modifier.height(16.dp)) }
+                            }
+                        }
+
+                        OverviewSubMode.REVIEW -> {
+                            val bucketTasks = when (reviewBucket) {
+                                ReviewBucket.DONE -> doneReviewTasks
+                                ReviewBucket.DEFERRED -> deferredReviewTasks
+                                ReviewBucket.CANCELLED -> cancelledReviewTasks
+                                ReviewBucket.DUPLICATE -> duplicateReviewTasks
+                            }
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    listOf(
+                                        ReviewBucket.DONE to doneReviewTasks.size,
+                                        ReviewBucket.DEFERRED to deferredReviewTasks.size,
+                                        ReviewBucket.CANCELLED to cancelledReviewTasks.size,
+                                        ReviewBucket.DUPLICATE to duplicateReviewTasks.size,
+                                    ).forEach { (bucket, count) ->
+                                        SmallFilterChip("${bucket.label} ($count)", reviewBucket == bucket) {
+                                            reviewBucket = bucket
+                                        }
+                                    }
+                                }
+                                if (bucketTasks.isEmpty()) {
+                                    EmptyWorksPlaceholder(
+                                        icon = Icons.Outlined.History,
+                                        title = L("暂无「${reviewBucket.label}」记录", "No ${reviewBucket.label} items"),
+                                        subtitle = L("所有完结、延后、取消或标重的需求都会自动留痕于此，支持随时一键重新打开。", "Completed, deferred, cancelled, and duplicate items appear here with 1-tap reopen."),
+                                    )
+                                } else {
+                                    LazyColumn(
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        items(bucketTasks, key = { "rev-${it.compositeId}" }) { task ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .background(colors.surface)
+                                                    .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
+                                                    .iosPressClickable { selectedTask = task }
+                                                    .padding(horizontal = 13.dp, vertical = 11.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                                    Text(
+                                                        text = task.title,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = colors.inkPrimary,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                        task.project?.takeIf { it.isNotBlank() }?.let { proj ->
+                                                            Text(proj, fontSize = 11.sp, color = colors.inkSecondary)
+                                                        }
+                                                        task.decisionReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                                                            Text(
+                                                                reason,
+                                                                fontSize = 11.sp,
+                                                                color = colors.inkTertiary,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                Text(
+                                                    text = L("重开", "Reopen"),
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = colors.inkPrimary,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(colors.surfaceInset)
+                                                        .iosPressClickable {
+                                                            LeverHaptics.confirm(view)
+                                                            if (reviewBucket == ReviewBucket.DEFERRED) {
+                                                                worksStore.snoozeTask(task.deviceId, task.taskId, 0L)
+                                                            } else {
+                                                                worksStore.reopenIssue(task.deviceId, task.taskId)
+                                                            }
+                                                        }
+                                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                                )
+                                            }
+                                        }
+                                        item { Spacer(Modifier.height(16.dp)) }
+                                    }
+                                }
+                            }
+                        }
+
+                        OverviewSubMode.ALL_TASKS -> {
+                            if (filteredTasks.isEmpty()) {
+                                EmptyWorksPlaceholder(
+                                    icon = Icons.Outlined.Checklist,
+                                    title = L("暂无待办任务", "No tasks yet"),
+                                    subtitle = L("点击右上角 + 可快速创建任务，离线修改也会自动排队同步。", "Tap + in the top right to create a task. Offline edits sync automatically."),
+                                )
+                            } else {
+                                LazyColumn(
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    items(filteredTasks, key = { it.compositeId }) { task ->
+                                        val assigneeName = task.assigneeAgentId?.let { agentNamesByKey["${task.deviceId}:$it"] }
+                                        val isBatchSelected = task.compositeId in batchSelectedIds
+                                        TaskRowCard(
+                                            task = task,
+                                            assigneeName = assigneeName,
+                                            showDevice = state.hostDevices.size > 1,
+                                            selectionMode = batchMode,
+                                            isSelected = isBatchSelected,
+                                            onToggleDone = {
+                                                if (batchMode) {
+                                                    batchSelectedIds = if (isBatchSelected) batchSelectedIds - task.compositeId else batchSelectedIds + task.compositeId
+                                                } else {
+                                                    LeverHaptics.confirm(view)
+                                                    worksStore.toggleTaskDone(task)
+                                                }
+                                            },
+                                            onClick = {
+                                                if (batchMode) {
+                                                    batchSelectedIds = if (isBatchSelected) batchSelectedIds - task.compositeId else batchSelectedIds + task.compositeId
+                                                } else {
+                                                    selectedTask = task
+                                                }
+                                            },
+                                            onJumpToExecution = if (batchMode) null else task.execution?.let { exec ->
+                                                {
+                                                    store.openChat(
+                                                        ChatRoute(
+                                                            deviceId = task.deviceId,
+                                                            agentId = exec.agentId,
+                                                            chatId = exec.chatId,
+                                                            initialTopicId = if (exec.topic == true) exec.sessionId else null,
+                                                        ),
+                                                    )
+                                                }
+                                            },
+                                        )
+                                    }
+                                    item { Spacer(Modifier.height(16.dp)) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                WorksSubTab.PROJECTS -> {
+                    val nav = activeProject
+                    if (nav != null) {
+                        val currentProjModel = allProjects.firstOrNull {
+                            it.deviceId == nav.deviceId && it.name.equals(nav.name, ignoreCase = true)
+                        }
+                        val projTasks = remember(deviceTasks, nav) {
+                            deviceTasks.filter {
+                                it.deviceId == nav.deviceId && it.project.orEmpty().equals(nav.name, ignoreCase = true)
+                            }
+                        }
+                        val projNotes = remember(allActiveNotes, nav) {
+                            allActiveNotes.filter {
+                                it.first == nav.deviceId && it.third.project.orEmpty().equals(nav.name, ignoreCase = true)
+                            }
+                        }
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            // Project Drilldown Bar
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = L("‹ 项目", "‹ Projects"),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.inkSecondary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(colors.surfaceInset)
+                                        .iosPressClickable { activeProject = null }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(projectDotColor(nav.name)),
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = nav.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = colors.inkPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    currentProjModel?.scopeDisplay?.let { path ->
+                                        Text(path, fontSize = 11.sp, color = colors.inkTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                Text(
+                                    text = L("+ 笔记", "+ Note"),
+                                    fontSize = 12.sp,
+                                    color = colors.inkPrimary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(colors.surfaceInset)
+                                        .iosPressClickable {
+                                            createNoteInitialProject = nav.name
+                                            showCreateNote = true
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp),
                                 )
                             }
-                            item { Spacer(Modifier.height(16.dp)) }
+
+                            // Linked Agents & Sub-Item Switcher
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                ProjectSubView.entries.forEach { sv ->
+                                    SmallFilterChip(sv.label, nav.subView == sv) {
+                                        activeProject = nav.copy(subView = sv)
+                                    }
+                                }
+                                projNotes.forEach { (devId, _, note) ->
+                                    SmallFilterChip("📄 ${note.title.ifBlank { L("笔记", "Note") }}", false) {
+                                        onOpenNote(devId, note.id)
+                                    }
+                                }
+                            }
+
+                            if (nav.subView == ProjectSubView.REQUIREMENTS) {
+                                val openProjTasks = projTasks.filter { !it.isDecisionClosed && !it.isArchived }
+                                if (openProjTasks.isEmpty()) {
+                                    EmptyWorksPlaceholder(
+                                        icon = Icons.Outlined.Checklist,
+                                        title = L("项目暂无需求", "No requirements yet"),
+                                        subtitle = L("点击右上角 + 为「${nav.name}」创建需求。", "Tap + in the top right to add an item to ${nav.name}."),
+                                    )
+                                } else {
+                                    LazyColumn(
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        items(openProjTasks, key = { "pr-${it.compositeId}" }) { task ->
+                                            val assigneeName = task.assigneeAgentId?.let { agentNamesByKey["${task.deviceId}:$it"] }
+                                            TaskRowCard(
+                                                task = task,
+                                                assigneeName = assigneeName,
+                                                showDevice = false,
+                                                onToggleDone = {
+                                                    LeverHaptics.confirm(view)
+                                                    worksStore.toggleTaskDone(task)
+                                                },
+                                                onClick = { selectedTask = task },
+                                                onJumpToExecution = task.execution?.let { exec ->
+                                                    {
+                                                        store.openChat(
+                                                            ChatRoute(
+                                                                deviceId = task.deviceId,
+                                                                agentId = exec.agentId,
+                                                                chatId = exec.chatId,
+                                                                initialTopicId = if (exec.topic == true) exec.sessionId else null,
+                                                            ),
+                                                        )
+                                                    }
+                                                },
+                                            )
+                                        }
+                                        item { Spacer(Modifier.height(16.dp)) }
+                                    }
+                                }
+                            } else {
+                                // Kanban Board (horizontal stage columns)
+                                val stages = listOf(
+                                    Triple("triage", L("待确认", "Triage"), projTasks.filter { !it.isCompletedOrClosed && !it.isDecisionClosed && it.boardStatus == "triage" }),
+                                    Triple("todo", L("待办", "To Do"), projTasks.filter { !it.isCompletedOrClosed && !it.isDecisionClosed && it.boardStatus == "todo" }),
+                                    Triple("running", L("进行中", "In Progress"), projTasks.filter { !it.isCompletedOrClosed && !it.isDecisionClosed && (it.isActiveExecution || it.needsAttention) }),
+                                    Triple("review", L("待验收", "Review"), projTasks.filter { !it.isCompletedOrClosed && !it.isDecisionClosed && it.boardStatus == "review" }),
+                                    Triple("done", L("已完成", "Done"), projTasks.filter { it.done && !it.isDecisionClosed }),
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    stages.forEach { (_, stageTitle, stageItems) ->
+                                        Column(
+                                            modifier = Modifier
+                                                .width(268.dp)
+                                                .fillMaxHeight()
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .background(colors.surfaceInset)
+                                                .padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(stageTitle, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = colors.inkPrimary)
+                                                Text("${stageItems.size}", fontSize = 12.sp, color = colors.inkTertiary, style = TabularNumberStyle)
+                                            }
+                                            LazyColumn(
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier.weight(1f),
+                                            ) {
+                                                items(stageItems, key = { "kb-${it.compositeId}" }) { task ->
+                                                    val assigneeName = task.assigneeAgentId?.let { agentNamesByKey["${task.deviceId}:$it"] }
+                                                    TaskRowCard(
+                                                        task = task,
+                                                        assigneeName = assigneeName,
+                                                        showDevice = false,
+                                                        onToggleDone = {
+                                                            LeverHaptics.confirm(view)
+                                                            worksStore.toggleTaskDone(task)
+                                                        },
+                                                        onClick = { selectedTask = task },
+                                                        onJumpToExecution = task.execution?.let { exec ->
+                                                            {
+                                                                store.openChat(
+                                                                    ChatRoute(
+                                                                        deviceId = task.deviceId,
+                                                                        agentId = exec.agentId,
+                                                                        chatId = exec.chatId,
+                                                                        initialTopicId = if (exec.topic == true) exec.sessionId else null,
+                                                                    ),
+                                                                )
+                                                            }
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Projects List + Optional External Task Sources Toggle
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            if (allSources.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    SmallFilterChip(L("项目 (${allProjects.size})", "Projects (${allProjects.size})"), !showSourcesInProjects) {
+                                        showSourcesInProjects = false
+                                    }
+                                    SmallFilterChip(L("外部任务源 (${allSources.size})", "Sources (${allSources.size})"), showSourcesInProjects) {
+                                        showSourcesInProjects = true
+                                    }
+                                }
+                            }
+                            if (showSourcesInProjects) {
+                                LazyColumn(
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    items(allSources, key = { "${it.first}:${it.third.id}" }) { (devId, devName, src) ->
+                                        val dev = store.deviceById(devId)
+                                        val canManage = dev?.online == true && !dev.draining && dev.node?.accessLevel == "admin"
+                                        val devAgents = state.feedRows.filter { it.device.id == devId }
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(colors.surface)
+                                                .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
+                                                .padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                                    Text(src.name.ifBlank { src.id }, style = MaterialTheme.typography.titleSmall, color = colors.inkPrimary)
+                                                    if (state.hostDevices.size > 1) {
+                                                        Text(devName, fontSize = 11.sp, color = colors.inkTertiary)
+                                                    }
+                                                }
+                                                Switch(
+                                                    checked = src.enabled,
+                                                    enabled = canManage,
+                                                    onCheckedChange = { want ->
+                                                        worksStore.updateTaskSource(devId, src.id, enabled = want)
+                                                    },
+                                                )
+                                            }
+                                            src.summary?.takeIf { it.isNotBlank() }?.let {
+                                                Text(it, style = MaterialTheme.typography.bodySmall, color = colors.inkSecondary)
+                                            }
+                                            src.error?.takeIf { it.isNotBlank() }?.let {
+                                                Text(it, style = MaterialTheme.typography.bodySmall, color = colors.unreadRed)
+                                            }
+                                            if (canManage) {
+                                                val devProjects = worksState.worksByDevice[devId]?.projects.orEmpty()
+                                                val linkedAgents = src.projectId?.takeIf { it.isNotBlank() }?.let { store.agentsForProject(devId, it) }.orEmpty()
+                                                val inheritedAgent = linkedAgents.singleOrNull()
+                                                val orderedAgents = if (linkedAgents.isNotEmpty()) {
+                                                    val linkedIds = linkedAgents.map { it.id }.toSet()
+                                                    devAgents.filter { it.agentId in linkedIds } + devAgents.filter { it.agentId !in linkedIds }
+                                                } else {
+                                                    devAgents
+                                                }
+                                                if (devProjects.isNotEmpty()) {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        Text(L("所属项目", "Project"), fontSize = 11.5.sp, color = colors.inkTertiary)
+                                                        SmallFilterChip(L("不归属", "None"), src.projectId.isNullOrBlank()) {
+                                                            worksStore.updateTaskSource(devId, src.id, projectId = "")
+                                                        }
+                                                        devProjects.forEach { proj ->
+                                                            SmallFilterChip(proj.name, src.projectId == proj.id) {
+                                                                worksStore.updateTaskSource(devId, src.id, projectId = proj.id)
+                                                            }
+                                                        }
+                                                    }
+                                                    if (inheritedAgent != null) {
+                                                        Text(
+                                                            text = L("已自动关联项目 Agent：${inheritedAgent.title?.ifBlank { inheritedAgent.id } ?: inheritedAgent.id}", "Auto-linked to project Agent: ${inheritedAgent.title?.ifBlank { inheritedAgent.id } ?: inheritedAgent.id}"),
+                                                            fontSize = 11.sp,
+                                                            color = colors.runningEmerald,
+                                                        )
+                                                    } else if (linkedAgents.size > 1) {
+                                                        Text(
+                                                            text = L("该项目关联了 ${linkedAgents.size} 个 Agent，可在下方按需指定默认 Agent", "This project has ${linkedAgents.size} linked Agents; pick a default below if needed"),
+                                                            fontSize = 11.sp,
+                                                            color = colors.inkTertiary,
+                                                        )
+                                                    }
+                                                }
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Text(L("接收", "Intake"), fontSize = 11.5.sp, color = colors.inkTertiary)
+                                                    listOf(
+                                                        "triage" to L("待确认", "Triage"),
+                                                        "todo" to L("直接待办", "To-Do"),
+                                                        "auto_assign" to L("自动分派", "Auto Assign"),
+                                                    ).forEach { (modeKey, modeLbl) ->
+                                                        SmallFilterChip(modeLbl, (src.intakeMode ?: "triage") == modeKey) {
+                                                            worksStore.updateTaskSource(devId, src.id, intakeMode = modeKey)
+                                                        }
+                                                    }
+                                                }
+                                                if (orderedAgents.isNotEmpty()) {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        Text(L("默认 Agent", "Default Agent"), fontSize = 11.5.sp, color = colors.inkTertiary)
+                                                        val noneLabel = inheritedAgent?.let {
+                                                            L("跟随项目（${it.title?.ifBlank { it.id } ?: it.id}）", "Follow Project (${it.title?.ifBlank { it.id } ?: it.id})")
+                                                        } ?: L("无", "None")
+                                                        SmallFilterChip(noneLabel, src.defaultAgentId.isNullOrBlank()) {
+                                                            worksStore.updateTaskSource(devId, src.id, defaultAgentId = "")
+                                                        }
+                                                        orderedAgents.forEach { a ->
+                                                            SmallFilterChip(a.name, src.defaultAgentId == a.agentId) {
+                                                                worksStore.updateTaskSource(devId, src.id, defaultAgentId = a.agentId)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    OutlinedButton(
+                                                        onClick = { worksStore.syncTaskSource(devId, src.id) },
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                                    ) {
+                                                        Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text(if (src.syncPending) L("同步中…", "Syncing…") else L("立即同步", "Sync Now"), fontSize = 12.sp)
+                                                    }
+                                                    TextButton(
+                                                        onClick = { removingSourceTarget = devId to src },
+                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                    ) {
+                                                        Text(L("移除", "Remove"), color = colors.unreadRed, fontSize = 12.sp)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    item { Spacer(Modifier.height(16.dp)) }
+                                }
+                            } else if (allProjects.isEmpty()) {
+                                EmptyWorksPlaceholder(
+                                    icon = Icons.Outlined.FolderOpen,
+                                    title = L("暂无项目", "No projects yet"),
+                                    subtitle = L("项目与桌面端 Agents Scope 共用同一项目实体，配置工作区目录或新建带项目名的需求即可联动。", "Projects sync directly with Desktop Agent scopes and workspace roots."),
+                                )
+                            } else {
+                                LazyColumn(
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    items(allProjects, key = { "${it.deviceId}:${it.projectId ?: it.name}" }) { proj ->
+                                        val projNotes = allActiveNotes.filter {
+                                            it.first == proj.deviceId && it.third.project.orEmpty().equals(proj.name, ignoreCase = true)
+                                        }
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .background(colors.surface)
+                                                .border(0.5.dp, colors.hairline, RoundedCornerShape(16.dp))
+                                                .iosPressClickable { openProjectDrilldown(proj, ProjectSubView.REQUIREMENTS) }
+                                                .padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(9.dp)
+                                                        .clip(CircleShape)
+                                                        .background(projectDotColor(proj.name)),
+                                                )
+                                                Text(
+                                                    text = proj.name,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = colors.inkPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                if (proj.activeTaskCount > 0) {
+                                                    Text(
+                                                        text = L("${proj.activeTaskCount} 进行中", "${proj.activeTaskCount} active"),
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = colors.runningEmerald,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(6.dp))
+                                                            .background(colors.runningEmeraldSoft)
+                                                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                            }
+                                            proj.scopeDisplay?.let { path ->
+                                                Text(
+                                                    text = path,
+                                                    fontSize = 11.5.sp,
+                                                    color = colors.inkTertiary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            if (proj.linkedAgents.isNotEmpty()) {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                ) {
+                                                    proj.linkedAgents.forEach { agent ->
+                                                        Text(
+                                                            text = "@${agent.title?.takeIf { it.isNotBlank() } ?: agent.id}",
+                                                            fontSize = 11.sp,
+                                                            color = colors.inkSecondary,
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(6.dp))
+                                                                .background(colors.surfaceInset)
+                                                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                            ) {
+                                                SmallFilterChip(L("需求列表 (${proj.openTaskCount})", "Requirements (${proj.openTaskCount})"), false) {
+                                                    openProjectDrilldown(proj, ProjectSubView.REQUIREMENTS)
+                                                }
+                                                SmallFilterChip(L("看板", "Board"), false) {
+                                                    openProjectDrilldown(proj, ProjectSubView.BOARD)
+                                                }
+                                                projNotes.take(2).forEach { (devId, _, note) ->
+                                                    SmallFilterChip("📄 ${note.title.ifBlank { L("笔记", "Note") }}", false) {
+                                                        onOpenNote(devId, note.id)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    val unboundSources = allSources.filter { it.third.projectId.isNullOrBlank() }
+                                    if (unboundSources.isNotEmpty()) {
+                                        item(key = "proj-unbound-sources") {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .background(colors.surface)
+                                                    .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
+                                                    .iosPressClickable { showSourcesInProjects = true }
+                                                    .padding(14.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Text(
+                                                        text = L("待绑定共享项目的外部来源 (${unboundSources.size})", "Unbound External Sources (${unboundSources.size})"),
+                                                        style = MaterialTheme.typography.titleSmall,
+                                                        color = colors.inkPrimary,
+                                                    )
+                                                    Text(
+                                                        text = L("去绑定 ›", "Bind ›"),
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = colors.inkPrimary,
+                                                    )
+                                                }
+                                                Text(
+                                                    text = unboundSources.joinToString(" · ") { it.third.name.ifBlank { it.third.id } },
+                                                    fontSize = 12.sp,
+                                                    color = colors.inkSecondary,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    item { Spacer(Modifier.height(16.dp)) }
+                                }
+                            }
                         }
                     }
                 }
@@ -503,9 +1717,9 @@ fun WorksScreen(
                             title = when (noteStateFilter) {
                                 "archived" -> L("暂无已归档笔记", "No archived notes")
                                 "deleted" -> L("回收站为空", "Trash is empty")
-                                else -> L("暂无工作笔记", "No notes yet")
+                                else -> if (noteScopeFilter == "free" && hasAnyProjectNotes) L("暂无自由笔记", "No free notes yet") else L("暂无工作笔记", "No notes yet")
                             },
-                            subtitle = L("点击右上角 + 创建富文本或 Markdown 笔记，与桌面端三方合并无损互通。", "Tap + in the top right to create a rich-text or Markdown note synced losslessly with Desktop."),
+                            subtitle = L("自由笔记独立于项目存在，点击右上角 + 随时记录想法，与桌面端三方合并无损互通。", "Free notes live independently from projects. Tap + to create a note synced with Desktop."),
                         )
                     } else {
                         LazyColumn(
@@ -612,123 +1826,11 @@ fun WorksScreen(
                         }
                     }
                 }
-
-                WorksSubTab.SOURCES -> {
-                    if (allSources.isEmpty()) {
-                        EmptyWorksPlaceholder(
-                            icon = Icons.Outlined.Sync,
-                            title = L("未配置外部任务源", "No external task sources"),
-                            subtitle = L("在桌面端 Lever 绑定外部任务源后，可在此管理启停、接收模式与同步。", "Connect external task sources in Lever Desktop to manage sync, intake mode, and status here."),
-                        )
-                    } else {
-                        LazyColumn(
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            items(allSources, key = { "${it.first}:${it.third.id}" }) { (devId, devName, src) ->
-                                val dev = store.deviceById(devId)
-                                val canManage = dev?.online == true && !dev.draining && dev.node?.accessLevel == "admin"
-                                val devAgents = state.feedRows.filter { it.device.id == devId }
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(colors.surface)
-                                        .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
-                                        .padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                            Text(src.name.ifBlank { src.id }, style = MaterialTheme.typography.titleSmall, color = colors.inkPrimary)
-                                            if (state.hostDevices.size > 1) {
-                                                Text(devName, fontSize = 11.sp, color = colors.inkTertiary)
-                                            }
-                                        }
-                                        Switch(
-                                            checked = src.enabled,
-                                            enabled = canManage,
-                                            onCheckedChange = { want ->
-                                                worksStore.updateTaskSource(devId, src.id, enabled = want)
-                                            },
-                                        )
-                                    }
-                                    src.summary?.takeIf { it.isNotBlank() }?.let {
-                                        Text(it, style = MaterialTheme.typography.bodySmall, color = colors.inkSecondary)
-                                    }
-                                    src.error?.takeIf { it.isNotBlank() }?.let {
-                                        Text(it, style = MaterialTheme.typography.bodySmall, color = colors.unreadRed)
-                                    }
-                                    if (canManage) {
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Text(L("接收", "Intake"), fontSize = 11.5.sp, color = colors.inkTertiary)
-                                            listOf(
-                                                "triage" to L("待确认", "Triage"),
-                                                "todo" to L("直接待办", "To-Do"),
-                                                "auto_assign" to L("自动分派", "Auto Assign"),
-                                            ).forEach { (modeKey, modeLbl) ->
-                                                SmallFilterChip(modeLbl, (src.intakeMode ?: "triage") == modeKey) {
-                                                    worksStore.updateTaskSource(devId, src.id, intakeMode = modeKey)
-                                                }
-                                            }
-                                        }
-                                        if (devAgents.isNotEmpty()) {
-                                            Row(
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                Text(L("默认 Agent", "Default Agent"), fontSize = 11.5.sp, color = colors.inkTertiary)
-                                                SmallFilterChip(L("无", "None"), src.defaultAgentId.isNullOrBlank()) {
-                                                    worksStore.updateTaskSource(devId, src.id, defaultAgentId = "")
-                                                }
-                                                devAgents.forEach { a ->
-                                                    SmallFilterChip(a.name, src.defaultAgentId == a.agentId) {
-                                                        worksStore.updateTaskSource(devId, src.id, defaultAgentId = a.agentId)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            OutlinedButton(
-                                                onClick = { worksStore.syncTaskSource(devId, src.id) },
-                                                shape = RoundedCornerShape(10.dp),
-                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                            ) {
-                                                Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(15.dp))
-                                                Spacer(Modifier.width(4.dp))
-                                                Text(if (src.syncPending) L("同步中…", "Syncing…") else L("立即同步", "Sync Now"), fontSize = 12.sp)
-                                            }
-                                            TextButton(
-                                                onClick = { removingSourceTarget = devId to src },
-                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                            ) {
-                                                Text(L("移除", "Remove"), color = colors.unreadRed, fontSize = 12.sp)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            item { Spacer(Modifier.height(16.dp)) }
-                        }
-                    }
-                }
             }
         }
 
         // Batch Action Bar
-        if (batchMode && (activeTab == WorksSubTab.INBOX || activeTab == WorksSubTab.ACTIVE)) {
+        if (batchMode && showTaskToolbar) {
             val selectedItems = filteredTasks.filter { it.compositeId in batchSelectedIds }
             fun runBatch(action: String) {
                 selectedItems.groupBy { it.deviceId }.forEach { (devId, list) ->
@@ -788,11 +1890,13 @@ fun WorksScreen(
 
     // Create WorkItem Modal
     if (showCreateTask) {
-        val defaultDeviceId = deviceFilter ?: state.hostDevices.firstOrNull()?.id
+        val defaultDeviceId = activeProject?.deviceId ?: deviceFilter ?: state.hostDevices.firstOrNull()?.id
         if (defaultDeviceId != null) {
             CreateWorkItemModal(
                 hosts = state.hostDevices,
                 initialDeviceId = defaultDeviceId,
+                initialProject = createTaskInitialProject,
+                knownProjects = allProjects.map { it.name }.distinct(),
                 onDismiss = { showCreateTask = false },
                 onCreate = { devId, title, body, proj, prio ->
                     worksStore.createWorkItem(devId, title, body, proj, prio)
@@ -806,11 +1910,13 @@ fun WorksScreen(
 
     // Create Note Modal
     if (showCreateNote) {
-        val defaultDeviceId = deviceFilter ?: state.hostDevices.firstOrNull()?.id
+        val defaultDeviceId = activeProject?.deviceId ?: deviceFilter ?: state.hostDevices.firstOrNull()?.id
         if (defaultDeviceId != null) {
             CreateNoteModal(
                 hosts = state.hostDevices,
                 initialDeviceId = defaultDeviceId,
+                initialProject = createNoteInitialProject,
+                knownProjects = allProjects.map { it.name }.distinct(),
                 onDismiss = { showCreateNote = false },
                 onCreate = { devId, title, proj ->
                     showCreateNote = false
@@ -848,12 +1954,6 @@ fun WorksScreen(
             onReturnToTodo = if (task.sourceKind != "automation" && (task.boardStatus in setOf("review", "done", "attention") || (task.done && !task.isArchived))) {
                 {
                     worksStore.updateIssue(task.deviceId, task.taskId, action = "return_to_todo", successBanner = L("已退回待办", "Returned to To-Do"))
-                    selectedTask = null
-                }
-            } else null,
-            onWithdraw = if (task.isQueued || task.queue != null) {
-                {
-                    worksStore.updateIssue(task.deviceId, task.taskId, action = "withdraw", successBanner = L("已撤回排队", "Withdrawn from queue"))
                     selectedTask = null
                 }
             } else null,
@@ -899,8 +1999,20 @@ fun WorksScreen(
                 )
                 selectedTask = null
             },
-            onDispatch = { agentId, immediate ->
-                worksStore.dispatchTaskToAgent(task.deviceId, task.taskId, agentId, immediate = immediate)
+            onCancel = if (!task.isCompletedOrClosed && !task.isDecisionClosed && task.sourceKind != "automation") {
+                {
+                    worksStore.cancelIssue(task.deviceId, task.taskId)
+                    selectedTask = null
+                }
+            } else null,
+            onReopen = if (task.isDecisionClosed || task.isArchived || task.done) {
+                {
+                    worksStore.reopenIssue(task.deviceId, task.taskId)
+                    selectedTask = null
+                }
+            } else null,
+            onDispatch = { agentId, mode ->
+                worksStore.dispatchTaskToAgent(task.deviceId, task.taskId, agentId, mode = mode)
                 selectedTask = null
             },
             onOpenLinkedNote = task.noteId?.takeIf { it.isNotBlank() }?.let { noteId ->
@@ -915,16 +2027,6 @@ fun WorksScreen(
                     selectedTask = null
                 }
             } else null,
-        )
-    }
-
-    if (showQueueSheet) {
-        AgentTaskQueueSheet(
-            store = store,
-            state = state,
-            worksStore = worksStore,
-            deviceFilter = deviceFilter,
-            onDismiss = { showQueueSheet = false },
         )
     }
 
@@ -1138,7 +2240,6 @@ private fun boardStatusBadge(task: UnifiedTaskItem): Pair<String, Color>? {
     if (task.isSnoozed()) return L("已暂缓", "Snoozed") to colors.inkSecondary
     return when (task.boardStatus) {
         "triage" -> L("待确认", "Triage") to colors.approvalAmber
-        "queued" -> L("排队中", "Queued") to colors.inkSecondary
         "running" -> (task.execution?.let { runStatusLabel(it.status) } ?: L("执行中", "Running")) to colors.runningEmerald
         "attention" -> (task.execution?.let { runStatusLabel(it.status) } ?: L("需处理", "Needs Attention")) to colors.unreadRed
         "review" -> L("待验收", "In Review") to colors.runningEmerald
@@ -1187,6 +2288,8 @@ private fun EmptyWorksPlaceholder(
 private fun CreateWorkItemModal(
     hosts: List<DeviceInfo>,
     initialDeviceId: String,
+    initialProject: String = "",
+    knownProjects: List<String> = emptyList(),
     onDismiss: () -> Unit,
     onCreate: (deviceId: String, title: String, body: String?, project: String?, priority: String?) -> Unit,
 ) {
@@ -1194,7 +2297,7 @@ private fun CreateWorkItemModal(
     var deviceId by remember { mutableStateOf(initialDeviceId) }
     var title by remember { mutableStateOf("") }
     var body by remember { mutableStateOf("") }
-    var project by remember { mutableStateOf("") }
+    var project by remember(initialProject) { mutableStateOf(initialProject) }
     var priority by remember { mutableStateOf("") }
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
@@ -1212,7 +2315,14 @@ private fun CreateWorkItemModal(
             }
             OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text(L("标题", "Title")) }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
             OutlinedTextField(value = body, onValueChange = { body = it }, label = { Text(L("补充说明（可选）", "Notes (optional)")) }, minLines = 2, maxLines = 4, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
-            OutlinedTextField(value = project, onValueChange = { project = it }, label = { Text(L("项目分组（可选）", "Project (optional)")) }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
+            OutlinedTextField(value = project, onValueChange = { project = it }, label = { Text(L("所属项目（可选）", "Project (optional)")) }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
+            if (knownProjects.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    knownProjects.take(8).forEach { name ->
+                        SmallFilterChip(name, project.equals(name, ignoreCase = true)) { project = name }
+                    }
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                 WorksIssueApi.priorityChoices.forEach { (k, label) ->
                     SmallFilterChip(label, priority == k) { priority = k }
@@ -1235,13 +2345,15 @@ private fun CreateWorkItemModal(
 private fun CreateNoteModal(
     hosts: List<DeviceInfo>,
     initialDeviceId: String,
+    initialProject: String = "",
+    knownProjects: List<String> = emptyList(),
     onDismiss: () -> Unit,
     onCreate: (deviceId: String, title: String, project: String?) -> Unit,
 ) {
     val colors = LeverTheme.colors
     var deviceId by remember { mutableStateOf(initialDeviceId) }
     var title by remember { mutableStateOf("") }
-    var project by remember { mutableStateOf("") }
+    var project by remember(initialProject) { mutableStateOf(initialProject) }
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
         Column(
@@ -1255,7 +2367,15 @@ private fun CreateNoteModal(
                 }
             }
             OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text(L("笔记标题", "Note Title")) }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
-            OutlinedTextField(value = project, onValueChange = { project = it }, label = { Text(L("所属项目（可选）", "Project (optional)")) }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
+            OutlinedTextField(value = project, onValueChange = { project = it }, label = { Text(L("所属项目（留空则为自由笔记）", "Project (blank = Free Note)")) }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
+            if (knownProjects.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    SmallFilterChip(L("自由笔记", "Free Note"), project.isBlank()) { project = "" }
+                    knownProjects.take(8).forEach { name ->
+                        SmallFilterChip(name, project.equals(name, ignoreCase = true)) { project = name }
+                    }
+                }
+            }
             Button(
                 onClick = { onCreate(deviceId, title, project) },
                 modifier = Modifier.fillMaxWidth().height(46.dp),
@@ -1277,7 +2397,6 @@ private fun TaskDetailModal(
     onToggleDone: () -> Unit,
     onAccept: (() -> Unit)?,
     onReturnToTodo: (() -> Unit)?,
-    onWithdraw: (() -> Unit)?,
     onUpdateContent: (title: String, body: String, project: String) -> Unit,
     onSetDeadline: (dueAt: Long?, dueDate: String?) -> Unit,
     onUpdatePriority: (String) -> Unit,
@@ -1286,7 +2405,9 @@ private fun TaskDetailModal(
     onSnoozeMinutes: (Int) -> Unit,
     onUnsnooze: (() -> Unit)?,
     onToggleArchive: () -> Unit,
-    onDispatch: (agentId: String, immediate: Boolean) -> Unit,
+    onCancel: (() -> Unit)? = null,
+    onReopen: (() -> Unit)? = null,
+    onDispatch: (agentId: String, mode: String?) -> Unit,
     onOpenLinkedNote: (() -> Unit)?,
     onDelete: (() -> Unit)?,
 ) {
@@ -1299,7 +2420,7 @@ private fun TaskDetailModal(
     var projectDraft by remember(task.taskId, task.project) { mutableStateOf(task.project.orEmpty()) }
     var showCustomDeadline by remember(task.taskId) { mutableStateOf(false) }
     var customDateInput by remember(task.taskId, task.dueDate) { mutableStateOf(task.dueDate.orEmpty()) }
-    var dispatchImmediate by remember(task.taskId) { mutableStateOf(false) }
+    var dispatchKind by remember(task.taskId) { mutableStateOf("run") } // run | plan
 
     fun deadlineForOffsetDays(days: Int): Pair<Long, String> {
         val cal = Calendar.getInstance()
@@ -1597,10 +2718,11 @@ private fun TaskDetailModal(
                 if (onReturnToTodo != null) {
                     SmallFilterChip(L("退回待办", "Return to To-Do"), false, onReturnToTodo)
                 }
-                if (onWithdraw != null) {
-                    SmallFilterChip(L("撤回排队", "Withdraw"), false, onWithdraw)
+                if (onReopen != null) {
+                    SmallFilterChip(L("重新打开", "Reopen"), true, onReopen)
+                } else {
+                    SmallFilterChip(if (task.done) L("标记未完成", "Mark Incomplete") else L("标记完成", "Mark Done"), false, onToggleDone)
                 }
-                SmallFilterChip(if (task.done) L("标记未完成", "Mark Incomplete") else L("标记完成", "Mark Done"), false, onToggleDone)
                 if (onUnsnooze != null) {
                     SmallFilterChip(L("取消暂缓", "Unsnooze"), false, onUnsnooze)
                 } else if (!task.isCompletedOrClosed) {
@@ -1608,7 +2730,23 @@ private fun TaskDetailModal(
                     SmallFilterChip(L("暂缓 3 小时", "Snooze 3h"), false) { onSnoozeMinutes(180) }
                     SmallFilterChip(L("暂缓至明天", "Snooze Tomorrow"), false) { onSnoozeMinutes(24 * 60) }
                 }
+                if (onCancel != null) {
+                    SmallFilterChip(L("取消需求", "Cancel"), false, onCancel)
+                }
                 SmallFilterChip(if (task.isArchived) L("取消归档", "Unarchive") else L("归档", "Archive"), false, onToggleArchive)
+            }
+
+            if (task.isDecisionClosed && !task.decisionReason.isNullOrBlank()) {
+                Text(
+                    text = (if (task.isDuplicate) L("重复说明：", "Duplicate note: ") else L("取消原因：", "Cancelled reason: ")) + task.decisionReason,
+                    fontSize = 12.sp,
+                    color = colors.inkSecondary,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surfaceInset)
+                        .padding(horizontal = 11.dp, vertical = 8.dp),
+                )
             }
 
             if (agents.isNotEmpty() && task.sourceKind != "automation") {
@@ -1618,7 +2756,7 @@ private fun TaskDetailModal(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = if (hostOnline) L("派发给 Agent 执行", "Dispatch to Agent") else L("派发给 Agent（设备离线）", "Dispatch to Agent (offline)"),
+                        text = if (hostOnline) L("派发给 Agent", "Dispatch to Agent") else L("派发给 Agent（设备离线）", "Dispatch to Agent (offline)"),
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.inkSecondary,
                     )
@@ -1630,8 +2768,11 @@ private fun TaskDetailModal(
                                 .padding(2.dp),
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            listOf(false to L("加入队列", "Queue"), true to L("立即执行", "Run Now")).forEach { (imm, lbl) ->
-                                val picked = dispatchImmediate == imm
+                            listOf(
+                                "run" to L("立即执行", "Run Now"),
+                                "plan" to L("先出方案", "Plan"),
+                            ).forEach { (kind, lbl) ->
+                                val picked = dispatchKind == kind
                                 Text(
                                     text = lbl,
                                     fontSize = 11.sp,
@@ -1640,7 +2781,7 @@ private fun TaskDetailModal(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(if (picked) colors.segmentedThumb else Color.Transparent)
-                                        .iosPressClickable { dispatchImmediate = imm }
+                                        .iosPressClickable { dispatchKind = kind }
                                         .padding(horizontal = 8.dp, vertical = 3.dp),
                                 )
                             }
@@ -1650,7 +2791,9 @@ private fun TaskDetailModal(
                 if (hostOnline) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                         agents.forEach { a ->
-                            SmallFilterChip(a.name, false) { onDispatch(a.agentId, dispatchImmediate) }
+                            SmallFilterChip(a.name, false) {
+                                onDispatch(a.agentId, if (dispatchKind == "plan") "plan" else null)
+                            }
                         }
                     }
                 }

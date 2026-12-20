@@ -842,20 +842,16 @@ class LeverCoreLogicTest {
         val deleteJson = app.lever.mobile.ui.workspace.WorkspaceFileOpsApi.buildDeletePayload("/repo").toString()
         assertTrue(deleteJson.contains("\"operation\":\"delete\""))
 
-        // 2. Works batch / queue / source / note state payloads
+        // 2. Works batch / source / note state payloads
         val batchJson = app.lever.mobile.store.WorksIssueApi.buildBatchIssuesPayload(listOf("t1", "t2"), "archive").toString()
         assertTrue(batchJson.contains("\"ids\":[\"t1\",\"t2\"]"))
         assertTrue(batchJson.contains("\"action\":\"archive\""))
 
-        val queueJson = app.lever.mobile.store.WorksIssueApi.buildAgentTaskQueuePayload(concurrency = 6, startIntervalMinutes = 15, paused = true).toString()
-        assertTrue(queueJson.contains("\"taskConcurrency\":4"))
-        assertTrue(queueJson.contains("\"taskStartIntervalMinutes\":15"))
-        assertTrue(queueJson.contains("\"taskQueuePaused\":true"))
-
-        val srcJson = app.lever.mobile.store.WorksIssueApi.buildTaskSourceUpdatePayload(enabled = false, intakeMode = "auto_assign", defaultAgentId = "ag-1").toString()
+        val srcJson = app.lever.mobile.store.WorksIssueApi.buildTaskSourceUpdatePayload(enabled = false, intakeMode = "auto_assign", defaultAgentId = "ag-1", projectId = "proj-1").toString()
         assertTrue(srcJson.contains("\"enabled\":false"))
         assertTrue(srcJson.contains("\"intakeMode\":\"auto_assign\""))
         assertTrue(srcJson.contains("\"defaultAgentId\":\"ag-1\""))
+        assertTrue(srcJson.contains("\"projectId\":\"proj-1\""))
 
         val trashNoteJson = app.lever.mobile.store.WorksIssueApi.buildNoteStatePayload("deleted").toString()
         assertEquals("{\"state\":\"deleted\"}", trashNoteJson)

@@ -1059,7 +1059,7 @@ struct AutomationRunCardView: View {
             guard !item.done else { return false }
             let wf = works.workflow(deviceId, item.id)
             let ex = works.execution(deviceId, item.id)
-            return wf?.accepted != true && wf?.closed != true && wf?.queue == nil && ex == nil
+            return wf?.accepted != true && wf?.closed != true && ex == nil
         }
     }
     private var canControlActiveRun: Bool {
@@ -2869,7 +2869,7 @@ struct RunDetailView: View {
                     ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
                         let wf = works.workflow(deviceId, item.id)
                         let ex = works.execution(deviceId, item.id)
-                        let isPending = !item.done && wf?.accepted != true && wf?.closed != true && wf?.queue == nil && ex == nil
+                        let isPending = !item.done && wf?.accepted != true && wf?.closed != true && ex == nil
 
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(alignment: .top, spacing: 8) {
@@ -2888,7 +2888,7 @@ struct RunDetailView: View {
                                 Spacer(minLength: 4)
                                 if !isPending {
                                     WorkbenchStatusPill(
-                                        text: item.done ? L("已完成", "Done") : (wf?.closed == true ? L("已忽略", "Dismissed") : (ex != nil || wf?.queue != nil ? L("已派发", "Dispatched") : L("已在看板", "On Board"))),
+                                        text: item.done ? L("已完成", "Done") : (wf?.closed == true ? L("已忽略", "Dismissed") : (ex != nil ? L("已派发", "Dispatched") : L("已在看板", "On Board"))),
                                         tone: item.done ? .running : .neutral
                                     )
                                 }

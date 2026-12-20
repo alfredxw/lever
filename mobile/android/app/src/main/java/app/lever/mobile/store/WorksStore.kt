@@ -278,7 +278,6 @@ class WorksStore(private val parent: LeverStore) {
                         "return_to_todo" -> "todo"
                         else -> iss.status
                     },
-                    queue = if (archived == true || action == "withdraw" || action == "return_to_todo") null else iss.queue,
                     snoozedUntil = if (archived != null || action == "accept" || action == "return_to_todo") 0L else iss.snoozedUntil,
                     boardStatus = null,
                 )
@@ -343,23 +342,104 @@ class WorksStore(private val parent: LeverStore) {
         )
     }
 
-    fun dispatchTaskToAgent(deviceId: String, taskId: String, agentId: String, immediate: Boolean = false) {
+    fun dispatchTaskToAgent(
+        deviceId: String,
+        taskId: String,
+        agentId: String,
+        mode: String? = null,
+    ) {
         parent.scope.launch {
             runCatching {
                 val payload = WorksIssueApi.buildDispatchPayload(
                     commandId = UUID.randomUUID().toString().lowercase(),
                     agentId = agentId,
-                    immediate = immediate,
+                    mode = mode,
                 )
                 LeverBridge.requestVoid(
                     "POST",
                     WorksIssueApi.issueDispatchPath(deviceId, taskId),
                     LeverJson.encodeToString(payload),
                 )
-                parent.showBanner(if (immediate) L("已派发给 Agent 立即执行", "Dispatched to agent immediately") else L("已加入 Agent 执行队列", "Added to agent queue"))
+                val msg = if (mode == "plan") {
+                    L("已派发给 Agent 先出方案", "Dispatched to agent for planning")
+                } else {
+                    L("已派发给 Agent 执行", "Dispatched to agent")
+                }
+                parent.showBanner(msg)
                 refreshAll(silent = true)
             }.onFailure { parent.showBanner(it.message ?: L("派发失败（需在线且具备工作区权限）", "Dispatch failed (device must be online with Workspace permission)")) }
         }
+    }
+
+    fun cancelIssue(deviceId: String, issueId: String, reason: String? = null) {
+        val payload = WorksIssueApi.buildUpdateIssuePayload(
+            action = "cancel",
+            decisionReason = reason,
+        )
+        mutateLocalIssues(deviceId) { list ->
+            list.map { iss ->
+                if (iss.id != issueId) iss
+                else iss.copy(
+                    archived = true,
+                    done = false,
+                    resolution = "cancelled",
+                    decisionReason = reason?.trim()?.ifEmpty { null },
+                    duplicateOfIssueId = null,
+                    snoozedUntil = 0L,
+                    boardStatus = "archived",
+                )
+            }
+        }
+        queueOrSendChange(
+            deviceId,
+            "PATCH",
+            WorksIssueApi.issuePath(issueId),
+            payload,
+            successBanner = L("已取消并写入全局回顾留痕", "Cancelled and logged in Review"),
+        )
+    }
+
+    fun reopenIssue(deviceId: String, issueId: String) {
+        val payload = WorksIssueApi.buildUpdateIssuePayload(action = "reopen")
+        mutateLocalIssues(deviceId) { list ->
+            list.map { iss ->
+                if (iss.id != issueId) iss
+                else iss.copy(
+                    archived = false,
+                    done = false,
+                    status = "todo",
+                    resolution = null,
+                    decisionReason = null,
+                    duplicateOfIssueId = null,
+                    resolvedAt = null,
+                    snoozedUntil = 0L,
+                    boardStatus = "todo",
+                )
+            }
+        }
+        queueOrSendChange(
+            deviceId,
+            "PATCH",
+            WorksIssueApi.issuePath(issueId),
+            payload,
+            successBanner = L("已重新打开需求", "Work item reopened"),
+        )
+    }
+
+    fun projectsFor(deviceId: String): List<WorksProject> =
+        _state.value.worksByDevice[deviceId]?.projects.orEmpty()
+            .sortedBy { it.name.lowercase() }
+
+    fun preferredAgentIdFor(task: UnifiedTaskItem): String? {
+        task.assigneeAgentId?.takeIf { it.isNotBlank() }?.let { return it }
+        val projName = task.project?.trim().orEmpty()
+        if (projName.isNotEmpty()) {
+            val proj = projectsFor(task.deviceId).firstOrNull { it.name.equals(projName, ignoreCase = true) }
+            if (proj != null) {
+                parent.agentsForProject(task.deviceId, proj.id).firstOrNull()?.let { return it.id }
+            }
+        }
+        return parent.state.value.feedRows.firstOrNull { it.device.id == task.deviceId }?.agentId
     }
 
     fun batchUpdateIssues(
@@ -392,23 +472,6 @@ class WorksStore(private val parent: LeverStore) {
         }
     }
 
-    suspend fun updateAgentTaskQueue(
-        deviceId: String,
-        agentId: String,
-        concurrency: Int,
-        startIntervalMinutes: Int,
-        paused: Boolean,
-    ): Result<Unit> = runCatching {
-        val payload = WorksIssueApi.buildAgentTaskQueuePayload(concurrency, startIntervalMinutes, paused)
-        LeverBridge.requestVoid(
-            "PATCH",
-            "/api/nodes/${LeverStore.enc(deviceId)}/agents/${LeverStore.enc(agentId)}/task-queue",
-            LeverJson.encodeToString(payload),
-        )
-        parent.showBanner(L("已更新 Agent 队列设置", "Agent queue updated"))
-        refreshAll(silent = true)
-    }
-
     suspend fun saveTaskView(deviceId: String, view: TaskView): Result<TaskView> = runCatching {
         val saved = LeverBridge.request<TaskView>(
             "PUT",
@@ -437,10 +500,11 @@ class WorksStore(private val parent: LeverStore) {
         enabled: Boolean? = null,
         intakeMode: String? = null,
         defaultAgentId: String? = null,
+        projectId: String? = null,
     ) {
         parent.scope.launch {
             runCatching {
-                val payload = WorksIssueApi.buildTaskSourceUpdatePayload(enabled, intakeMode, defaultAgentId)
+                val payload = WorksIssueApi.buildTaskSourceUpdatePayload(enabled, intakeMode, defaultAgentId, projectId)
                 LeverBridge.requestVoid(
                     "PUT",
                     "/api/nodes/${LeverStore.enc(deviceId)}/tasks/sources/${LeverStore.enc(sourceId)}",

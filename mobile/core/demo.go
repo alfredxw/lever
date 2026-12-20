@@ -1532,13 +1532,20 @@ func (d *demoState) buildWorksSnapshotLocked() model.WorksSnapshot {
 			TaskStats: stats,
 		})
 	}
+	nowISO := time.Now().UTC().Format(time.RFC3339)
 	return model.WorksSnapshot{
+		Projects: []model.Project{{
+			ID:        "proj-lever",
+			Name:      "lever-app (Demo)",
+			Scope:     model.Scope{Roots: []model.Root{{ID: demoRootID, Path: demoRootPath}}, PrimaryRootID: demoRootID},
+			CreatedAt: nowISO,
+			UpdatedAt: nowISO,
+		}},
 		Issues:           slices.Clone(d.issues),
 		Notes:            summaries,
 		Views:            slices.Clone(d.views),
 		Sources:          slices.Clone(d.sources),
 		ReminderSettings: d.reminders,
-		AgentQueues:      map[string]model.AgentTaskQueueSettings{},
 	}
 }
 
@@ -1974,6 +1981,32 @@ func (c *core) demoNodeRequest(d *demoState, method, sub string, q url.Values, b
 			UpdatedAt: nowISO,
 		}})
 
+	case method == http.MethodPost && sub == "/projects":
+		var in struct {
+			Name          string       `json:"name"`
+			Roots         []model.Root `json:"roots"`
+			PrimaryRootID string       `json:"primaryRootId"`
+		}
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			return nil, "", err
+		}
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+		roots := in.Roots
+		if len(roots) == 0 {
+			roots = []model.Root{{ID: demoRootID, Path: demoRootPath}}
+		}
+		primary := in.PrimaryRootID
+		if primary == "" {
+			primary = roots[0].ID
+		}
+		return marshal(model.Project{
+			ID:        fmt.Sprintf("proj-demo-%d", time.Now().UnixMilli()),
+			Name:      strings.TrimSpace(in.Name),
+			Scope:     model.Scope{Roots: roots, PrimaryRootID: primary},
+			CreatedAt: nowISO,
+			UpdatedAt: nowISO,
+		})
+
 	case method == http.MethodGet && sub == "/skills":
 		return marshal(demoSkillsList())
 
@@ -2098,9 +2131,6 @@ func (c *core) demoNodeRequest(d *demoState, method, sub string, q url.Values, b
 		delete(d.attachments, attID)
 		d.mu.Unlock()
 		return marshal(map[string]bool{"deleted": true})
-
-	case method == http.MethodPatch && strings.HasPrefix(sub, "/agents/") && strings.HasSuffix(sub, "/task-queue"):
-		return json.RawMessage("true"), "", nil
 
 	case method == http.MethodPost && strings.HasPrefix(sub, "/sessions/") && strings.HasSuffix(sub, "/fork"):
 		sessionID := strings.TrimSuffix(strings.TrimPrefix(sub, "/sessions/"), "/fork")

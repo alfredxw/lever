@@ -751,6 +751,26 @@ private struct RootContainerView: View {
                 )
                 .id(noteRoute)
             }
+        case .project(let projectRoute):
+            if let works {
+                WorksProjectDetailView(
+                    works: works,
+                    route: projectRoute,
+                    onOpenNote: { nextRoute in
+                        navPath.append(.note(nextRoute))
+                    },
+                    onOpenTopic: { topicRoute in
+                        store.prepareTopicForOpen(
+                            deviceId: topicRoute.deviceId,
+                            chatId: topicRoute.chatId,
+                            isPrivate: topicRoute.isPrivate,
+                            topicId: topicRoute.topicId
+                        )
+                        navPath.append(.topic(topicRoute))
+                    }
+                )
+                .id(projectRoute)
+            }
         case .automationPlan(let planRoute):
             if let works {
                 PlanDetailView(works: works, deviceId: planRoute.deviceId, planId: planRoute.planId) { runRoute in
@@ -929,6 +949,9 @@ private struct RootContainerView: View {
                             },
                             onOpenNote: { noteRoute in
                                 navPath = [.note(noteRoute)]
+                            },
+                            onOpenProject: { projectRoute in
+                                navPath = [.project(projectRoute)]
                             },
                             onOpenPlan: { planRoute in
                                 navPath = [.automationPlan(planRoute)]
@@ -1179,7 +1202,7 @@ private struct RootContainerView: View {
                 if store.activeAgentTopicsKey != nil { store.activeAgentTopicsKey = nil }
                 if store.activeChatKey != nil { store.activeChatKey = nil }
                 store.scheduleFeedPreloadIfNeeded()
-            case .note, .automationPlan, .automationRun, .settings:
+            case .note, .project, .automationPlan, .automationRun, .settings:
                 if store.activeTopicId != nil { store.activeTopicId = nil }
                 if store.activeAgentTopicsKey != nil { store.activeAgentTopicsKey = nil }
                 if store.activeChatKey != nil { store.activeChatKey = nil }
@@ -1268,6 +1291,7 @@ private struct RootTabView: View {
     let onOpenChat: (ChatRoute) -> Void
     let onOpenTopic: (TopicRoute) -> Void
     let onOpenNote: (NoteRoute) -> Void
+    let onOpenProject: (ProjectRoute) -> Void
     let onOpenPlan: (PlanRoute) -> Void
     let onOpenRun: (RunRoute) -> Void
     let onOpenSettings: (SettingsDestination) -> Void
@@ -1310,6 +1334,7 @@ private struct RootTabView: View {
                         works: works,
                         searchPresentation: worksSearchPresentation,
                         onOpenNote: onOpenNote,
+                        onOpenProject: onOpenProject,
                         onOpenPending: onOpenPending
                     )
                     .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in

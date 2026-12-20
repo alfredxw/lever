@@ -1,9 +1,48 @@
 import SwiftUI
 
 private enum WorksSection: String, CaseIterable, Identifiable {
-    case board
+    case overview
+    case projects
     case notes
     var id: String { rawValue }
+}
+
+private enum WorksOverviewMode: String, CaseIterable, Identifiable {
+    case dashboard
+    case review
+    case all
+    var id: String { rawValue }
+}
+
+private struct ProjectDisplayGroup: Identifiable {
+    let deviceId: String
+    let projectId: String?
+    let name: String
+    let scopeDisplay: String?
+    let linkedAgentIds: [String]
+    let tasks: [BoardTask]
+    let notes: [TaskNoteSummary]
+    let customViews: [TaskView]
+    let isUnassigned: Bool
+
+    var id: String { "\(deviceId)|\(projectId ?? "__legacy__:\(name)")" }
+    var activeCount: Int { tasks.filter(\.isActiveWork).count }
+    var openCount: Int { tasks.filter { $0.status != .done && $0.status != .closed }.count }
+    var latestActivityScore: String {
+        tasks.map(\.updatedAt).max() ?? ""
+    }
+}
+
+private struct CreatingProjectDevice: Identifiable {
+    let deviceId: String
+    var id: String { deviceId }
+}
+
+private struct CreatingSubItemTarget: Identifiable {
+    let deviceId: String
+    let projectId: String?
+    let projectName: String
+    var id: String { "\(deviceId)|\(projectId ?? projectName)" }
 }
 
 private struct SnoozeTarget: Identifiable {
@@ -34,19 +73,21 @@ private struct EditingTaskView: Identifiable {
     var id: String { view?.id ?? "new:\(deviceId)" }
 }
 
-private struct QueueQuickTarget: Identifiable {
-    let metric: AgentQueueMetric
-    var id: String { metric.id }
-}
-
-/// Works across every paired device: Desktop-aligned Inbox triage, Agent Queue Dock, Saved Board Views, Notes, and Task Sources.
+/// Works across every paired device: Overview-first (In-Progress + Recent Projects + Recent Notes + Global Review),
+/// Scope-linked Projects tree, and independent Free Notes.
 struct WorksView: View {
     @Bindable var works: WorksStore
     var searchPresentation: SearchPresentationState
     let onOpenNote: (NoteRoute) -> Void
+    var onOpenProject: ((ProjectRoute) -> Void)? = nil
     var onOpenPending: ((MasterAttentionFilter) -> Void)? = nil
 
-    @State private var chromeState = WorkbenchTabChromeState(initial: WorksSection.board)
+    @State private var chromeState = WorkbenchTabChromeState(initial: WorksSection.overview)
+    @State private var overviewMode: WorksOverviewMode = .dashboard
+    @State private var collapsedProjectIds: Set<String> = []
+    @State private var creatingProjectTarget: CreatingProjectDevice?
+    @State private var creatingSubItemTarget: CreatingSubItemTarget?
+    @State private var cancelTargetTask: BoardTask?
     @State private var tabStripHeight: CGFloat = 40
     @State private var notesSwipeCoordinator = SwipeRowCoordinator()
     @State private var isSelectingBoard = false
@@ -62,7 +103,6 @@ struct WorksView: View {
     @State private var editingView: EditingTaskView?
     @State private var showingManage = false
     @State private var showingAccessGuide = false
-    @State private var quickQueueTarget: QueueQuickTarget?
 
     // Board view / grouping / sorting / quick filters
     @State private var activeView: SelectedTaskView?
@@ -175,30 +215,44 @@ struct WorksView: View {
         ).worksCount
         let snoozedItems = works.sortedSnoozedTasks(allTasks, now: now)
         let boardTasksList = filteredBoardTasks(from: allTasks, now: now)
-        let consumingCount = allTasks.filter { $0.status == .running || $0.status == .queued }.count
+        let consumingCount = allTasks.filter { $0.status == .running }.count
         let tabItems: [SegmentedOptionItem<WorksSection>] = [
             SegmentedOptionItem(
-                value: WorksSection.board,
-                title: L("看板", "Board"),
+                value: WorksSection.overview,
+                title: L("总览", "Overview"),
                 badge: consumingCount,
                 badgeTone: .running
+            ),
+            SegmentedOptionItem(
+                value: WorksSection.projects,
+                title: L("项目", "Projects")
             ),
             SegmentedOptionItem(
                 value: WorksSection.notes,
                 title: L("笔记", "Notes")
             ),
         ]
+        let projectGroups = buildProjectGroups(from: allTasks)
 
         ZStack(alignment: .top) {
             HorizontalTabPager(chromeState: chromeState) {
-                boardScrollView(
+                overviewScrollView(
+                    allTasks: allTasks,
                     boardTasks: boardTasksList,
                     snoozedTasks: snoozedItems,
+                    projectGroups: projectGroups,
                     pendingWorksCount: pendingWorksCount,
                     now: now
                 )
                     .containerRelativeFrame(.horizontal)
-                    .id(WorksSection.board)
+                    .id(WorksSection.overview)
+
+                projectsScrollView(
+                    projectGroups: projectGroups,
+                    now: now
+                )
+                    .containerRelativeFrame(.horizontal)
+                    .id(WorksSection.projects)
 
                 NotesListView(
                     works: works,
@@ -292,8 +346,40 @@ struct WorksView: View {
         .sheet(isPresented: $showingAccessGuide) {
             AdminAccessGuideSheet(store: works.store)
         }
-        .sheet(item: $quickQueueTarget) { target in
-            AgentQueueQuickSheet(works: works, metric: target.metric)
+        .sheet(item: $creatingProjectTarget) { target in
+            CreateProjectSheet(works: works, deviceId: target.deviceId) { created in
+                onOpenProject?(ProjectRoute(
+                    deviceId: target.deviceId,
+                    projectId: created.id,
+                    projectName: created.name,
+                    initialSubKind: .list
+                ))
+            }
+        }
+        .sheet(item: $creatingSubItemTarget) { target in
+            CreateProjectSubItemSheet(
+                works: works,
+                deviceId: target.deviceId,
+                projectId: target.projectId,
+                projectName: target.projectName,
+                onCreatedNote: { note in
+                    onOpenNote(NoteRoute(deviceId: target.deviceId, noteId: note.id))
+                },
+                onCreatedView: { view in
+                    onOpenProject?(ProjectRoute(
+                        deviceId: target.deviceId,
+                        projectId: target.projectId,
+                        projectName: target.projectName,
+                        initialSubKind: view.display == "board" ? .customBoard : .customList,
+                        initialSubId: view.id
+                    ))
+                }
+            )
+        }
+        .sheet(item: $cancelTargetTask) { task in
+            TaskCancelSheet(taskTitle: task.title) { reason in
+                works.cancelTask(task, reason: reason)
+            }
         }
         .sheet(item: $snoozeTarget) { target in
             TaskSnoozeSheet(
@@ -397,12 +483,19 @@ struct WorksView: View {
             } label: {
                 Label(L("新建工作项", "New Task"), systemImage: "checklist")
             }
+            if works.isAdmin(dev) && works.isOnline(dev) {
+                Button {
+                    creatingProjectTarget = CreatingProjectDevice(deviceId: dev)
+                } label: {
+                    Label(L("新建项目（共享 Scope）", "New Project (Shared Scope)"), systemImage: "folder.badge.plus")
+                }
+            }
             if works.canEditNotes(dev) {
                 Button {
                     let note = works.createNote(dev, title: L("未命名笔记", "Untitled Note"))
                     onOpenNote(NoteRoute(deviceId: dev, noteId: note.id))
                 } label: {
-                    Label(L("新建工作笔记", "New Note"), systemImage: "square.and.pencil")
+                    Label(L("新建自由笔记", "New Free Note"), systemImage: "square.and.pencil")
                 }
             }
         } else {
@@ -775,9 +868,967 @@ struct WorksView: View {
             guard geo.contentSize.height > geo.containerSize.height + 12 else { return 0 }
             return min(tabStripHeight + 12, scrollY)
         } action: { _, clampedY in
-            chromeState.updateScrollY(clampedY, for: .board)
+            chromeState.updateScrollY(clampedY, for: .overview)
         }
         .refreshable { await works.refresh(forceReconnect: true) }
+    }
+
+    // MARK: - Section 0: Overview-First Dashboard (Agent Status / In-Progress + Recent To-Do + Shared Projects + Recent Notes + Global Review)
+
+    private func buildProjectGroups(from allTasks: [BoardTask]) -> [ProjectDisplayGroup] {
+        var result: [ProjectDisplayGroup] = []
+        for dev in scopedDevices {
+            let devTasks = allTasks.filter { $0.deviceId == dev }
+            let devNotes = (works.works[dev]?.notes ?? []).filter { $0.state == "active" }
+            let devViews = works.works[dev]?.views ?? []
+            let syncedProjects = works.projects(on: dev)
+
+            // Only real shared Projects (same source of truth as Agent Scope) appear as Projects.
+            for proj in syncedProjects {
+                let norm = proj.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let pTasks = devTasks.filter { $0.project.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == norm }
+                let pNotes = devNotes
+                    .filter {
+                        let key = WorksStore.key(dev, $0.id)
+                        let np = (works.drafts[key]?.project ?? $0.project ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        return np == norm
+                    }
+                    .sorted { works.noteUpdatedAt(dev, $0) > works.noteUpdatedAt(dev, $1) }
+                let pViews = devViews.filter { $0.projectId == proj.id }
+                let linkedIds = works.linkedAgents(deviceId: dev, projectId: proj.id).map(\.id)
+                result.append(ProjectDisplayGroup(
+                    deviceId: dev,
+                    projectId: proj.id,
+                    name: proj.name,
+                    scopeDisplay: proj.compactScopeDisplay,
+                    linkedAgentIds: linkedIds,
+                    tasks: pTasks,
+                    notes: pNotes,
+                    customViews: pViews,
+                    isUnassigned: false
+                ))
+            }
+        }
+        return result
+    }
+
+    private var unboundExternalSources: [(device: String, source: TaskSource)] {
+        scopedDevices.flatMap { dev in
+            (works.works[dev]?.sources ?? [])
+                .filter { ($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .map { (dev, $0) }
+        }
+    }
+
+    @ViewBuilder
+    private func overviewScrollView(
+        allTasks: [BoardTask],
+        boardTasks: [BoardTask],
+        snoozedTasks: [BoardTask],
+        projectGroups: [ProjectDisplayGroup],
+        pendingWorksCount: Int,
+        now: Date
+    ) -> some View {
+        if overviewMode == .all {
+            VStack(spacing: 0) {
+                boardScrollView(
+                    boardTasks: boardTasks,
+                    snoozedTasks: snoozedTasks,
+                    pendingWorksCount: pendingWorksCount,
+                    now: now
+                )
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                overviewModeStrip(allTasks: allTasks, snoozedTasks: snoozedTasks, pendingWorksCount: pendingWorksCount, now: now)
+                    .padding(.top, tabStripHeight + 2)
+                    .padding(.bottom, 6)
+                    .background(LeverTheme.canvas.opacity(0.94))
+            }
+        } else {
+            let activeList = allTasks.filter { task in
+                guard task.isActiveWork else { return false }
+                if let agentFilterId, task.agentId != agentFilterId { return false }
+                return true
+            }
+            let recentTodos = allTasks
+                .filter { task in
+                    guard (task.status == .todo || task.status == .unconfirmed),
+                          !task.isTaskSnoozed(now: now) else { return false }
+                    if let agentFilterId {
+                        let effectiveAgent = task.agentId ?? works.sourceDefaultAgentId(
+                            on: task.deviceId,
+                            sourceId: task.sourceId,
+                            fallback: task.defaultAgentId
+                        )
+                        return effectiveAgent == agentFilterId
+                    }
+                    return true
+                }
+                .sorted { lhs, rhs in
+                    let lDue = lhs.dueAt ?? Int64.max
+                    let rDue = rhs.dueAt ?? Int64.max
+                    if (lDue < Int64.max) != (rDue < Int64.max) { return lDue < rDue }
+                    if lDue != rDue { return lDue < rDue }
+                    let lPrio = WorksStore.priorityRank(lhs.priority)
+                    let rPrio = WorksStore.priorityRank(rhs.priority)
+                    if lPrio != rPrio { return lPrio < rPrio }
+                    return lhs.updatedAt > rhs.updatedAt
+                }
+            let recentProjects = projectGroups
+                .filter { group in
+                    guard !group.isUnassigned else { return false }
+                    if let agentFilterId {
+                        return group.linkedAgentIds.contains(agentFilterId)
+                    }
+                    return true
+                }
+                .sorted { lhs, rhs in
+                    if lhs.activeCount != rhs.activeCount { return lhs.activeCount > rhs.activeCount }
+                    if lhs.latestActivityScore != rhs.latestActivityScore { return lhs.latestActivityScore > rhs.latestActivityScore }
+                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                }
+            let recentNotes: [(device: String, note: TaskNoteSummary)] = scopedDevices
+                .flatMap { dev in
+                    (works.works[dev]?.notes ?? [])
+                        .filter { $0.state == "active" }
+                        .map { (dev, $0) }
+                }
+                .sorted { lhs, rhs in
+                    let lPin = works.works[lhs.device]?.bookmarkNoteId == lhs.note.id
+                    let rPin = works.works[rhs.device]?.bookmarkNoteId == rhs.note.id
+                    if lPin != rPin { return lPin }
+                    return works.noteUpdatedAt(lhs.device, lhs.note) > works.noteUpdatedAt(rhs.device, rhs.note)
+                }
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 15) {
+                    overviewModeStrip(allTasks: allTasks, snoozedTasks: snoozedTasks, pendingWorksCount: pendingWorksCount, now: now)
+
+                    if overviewMode == .review {
+                        WorksGlobalReviewSection(
+                            works: works,
+                            tasks: allTasks,
+                            now: now,
+                            onSelectTask: { selected = $0 }
+                        )
+                        .padding(.horizontal, 16)
+                    } else {
+                        // 1. Live Agent Status Capsules + In-Progress Items (no empty hint box when 0)
+                        if !queueMetrics.isEmpty || !activeList.isEmpty {
+                            VStack(alignment: .leading, spacing: 9) {
+                                if !activeList.isEmpty {
+                                    HStack {
+                                        WorkbenchSectionHeader(title: L("进行中", "In Progress"), count: activeList.count)
+                                        Button {
+                                            Haptics.light()
+                                            withAnimation(.snappy(duration: 0.22)) {
+                                                overviewMode = .all
+                                            }
+                                        } label: {
+                                            HStack(spacing: 2) {
+                                                Text(L("全部需求", "All"))
+                                                Image(systemName: "chevron.right")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                            }
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(LeverTheme.inkTertiary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.horizontal, 16)
+                                }
+
+                                if !queueMetrics.isEmpty {
+                                    agentQueueDockStrip
+                                }
+
+                                if !activeList.isEmpty {
+                                    LazyVStack(spacing: 0) {
+                                        let shown = Array(activeList.prefix(3))
+                                        ForEach(Array(shown.enumerated()), id: \.element.id) { idx, task in
+                                            CompactProjectTaskRow(
+                                                works: works,
+                                                task: task,
+                                                showProject: true,
+                                                editable: works.canEditWorks(task.deviceId),
+                                                onTap: { selected = task },
+                                                onSnooze: { openSingleSnooze(task) },
+                                                onCancel: { cancelTargetTask = task }
+                                            )
+                                            if idx < shown.count - 1 {
+                                                Rectangle()
+                                                    .fill(LeverTheme.hairline)
+                                                    .frame(height: 0.5)
+                                                    .padding(.leading, 36)
+                                            }
+                                        }
+                                    }
+                                    .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+                                    .padding(.horizontal, 16)
+                                }
+                            }
+                        }
+
+                        // 2. Recent To-Do (Quick actionable workbench shortlist)
+                        VStack(alignment: .leading, spacing: 9) {
+                            HStack {
+                                WorkbenchSectionHeader(title: L("最近待办", "Recent To-Do"), count: recentTodos.count)
+                                Button {
+                                    Haptics.light()
+                                    withAnimation(.snappy(duration: 0.22)) {
+                                        overviewMode = .all
+                                    }
+                                } label: {
+                                    HStack(spacing: 2) {
+                                        Text(L("全部待办", "All To-Do"))
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 16)
+
+                            if recentTodos.isEmpty {
+                                WorkbenchCard {
+                                    HStack(spacing: 10) {
+                                        Text(agentFilterId != nil
+                                            ? L("该 Agent 暂无待办事项", "No to-do items for this Agent")
+                                            : L("暂无待办事项", "No open to-do items"))
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(LeverTheme.inkSecondary)
+                                        Spacer(minLength: 8)
+                                        if agentFilterId != nil {
+                                            LiquidGlassCapsuleButton(title: L("查看全部", "Show All"), size: .xs) {
+                                                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                                    agentFilterId = nil
+                                                }
+                                            }
+                                        } else if let dev = primaryWritableDevice {
+                                            LiquidGlassCapsuleButton(title: L("新建", "New"), systemImage: "plus", size: .xs) {
+                                                editingItem = EditingWorkItem(deviceId: dev, item: nil)
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                            } else {
+                                LazyVStack(spacing: 0) {
+                                    let shown = Array(recentTodos.prefix(3))
+                                    ForEach(Array(shown.enumerated()), id: \.element.id) { idx, task in
+                                        CompactProjectTaskRow(
+                                            works: works,
+                                            task: task,
+                                            showProject: true,
+                                            editable: works.canEditWorks(task.deviceId),
+                                            onTap: { selected = task },
+                                            onSnooze: { openSingleSnooze(task) },
+                                            onCancel: { cancelTargetTask = task }
+                                        )
+                                        if idx < shown.count - 1 {
+                                            Rectangle()
+                                                .fill(LeverTheme.hairline)
+                                                .frame(height: 0.5)
+                                                .padding(.leading, 36)
+                                        }
+                                    }
+                                }
+                                .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+                                .padding(.horizontal, 16)
+                            }
+                        }
+
+                        // 3. Recent Projects (Strictly shared Projects linked to Agents Scope)
+                        VStack(alignment: .leading, spacing: 9) {
+                            HStack {
+                                WorkbenchSectionHeader(title: L("最近项目", "Recent Projects"), count: recentProjects.count)
+                                Button {
+                                    Haptics.light()
+                                    chromeState.select(.projects, animated: true)
+                                } label: {
+                                    HStack(spacing: 2) {
+                                        Text(L("全部项目", "All Projects"))
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 16)
+
+                            if recentProjects.isEmpty {
+                                WorkbenchCard {
+                                    HStack {
+                                        Text(L("暂无同步的项目，可新建项目并与 Agent 共享目录 Scope", "No projects yet. Create one to share workspace Scope with Agents."))
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(LeverTheme.inkSecondary)
+                                        Spacer(minLength: 8)
+                                        if let dev = primaryWritableDevice, works.isAdmin(dev), works.isOnline(dev) {
+                                            LiquidGlassCapsuleButton(title: L("新建", "New"), systemImage: "plus", size: .xs) {
+                                                creatingProjectTarget = CreatingProjectDevice(deviceId: dev)
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                            } else {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 10) {
+                                        ForEach(recentProjects.prefix(6)) { group in
+                                            recentProjectCard(group)
+                                        }
+                                    }
+                                    .padding(.horizontal, 16)
+                                }
+                            }
+                        }
+
+                        // 3. Recent Notes (Direct open without switching tabs)
+                        VStack(alignment: .leading, spacing: 9) {
+                            HStack {
+                                WorkbenchSectionHeader(title: L("最近笔记", "Recent Notes"), count: min(recentNotes.count, 3))
+                                Button {
+                                    Haptics.light()
+                                    chromeState.select(.notes, animated: true)
+                                } label: {
+                                    HStack(spacing: 2) {
+                                        Text(L("全部笔记", "All Notes"))
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 16)
+
+                            if recentNotes.isEmpty {
+                                WorkbenchCard {
+                                    HStack {
+                                        Text(L("随手记录想法，成熟后随时归入项目或转需求", "Jot down ideas anytime and move or promote them later."))
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(LeverTheme.inkSecondary)
+                                        Spacer(minLength: 8)
+                                        if let createNoteAction {
+                                            LiquidGlassCapsuleButton(title: L("新建笔记", "New Note"), systemImage: "square.and.pencil", size: .xs, action: createNoteAction)
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                            } else {
+                                let shownNotes = Array(recentNotes.prefix(3))
+                                LazyVStack(spacing: 0) {
+                                    ForEach(Array(shownNotes.enumerated()), id: \.element.note.id) { idx, entry in
+                                        recentNoteRow(entry)
+                                        if idx < shownNotes.count - 1 {
+                                            Rectangle()
+                                                .fill(LeverTheme.hairline)
+                                                .frame(height: 0.5)
+                                                .padding(.leading, 50)
+                                        }
+                                    }
+                                }
+                                .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+                                .padding(.horizontal, 16)
+                            }
+                        }
+
+                        // 4. Compact Global Review Entry Card
+                        let doneCount = allTasks.filter { $0.status == .done }.count
+                        let deferCount = snoozedTasks.count
+                        let auditCount = allTasks.filter { $0.isDecisionClosed || $0.status == .closed }.count
+                        Button {
+                            Haptics.light()
+                            withAnimation(.snappy(duration: 0.22)) {
+                                overviewMode = .review
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                    .frame(width: 32, height: 32)
+                                    .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L("全局回顾 · 交付与决策留痕", "Global Review · Delivery & Decisions"))
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                    Text(L("\(doneCount) 已完成 · \(deferCount) 已延后 · \(auditCount) 取消/标重留痕", "\(doneCount) done · \(deferCount) deferred · \(auditCount) logged"))
+                                        .font(.system(size: 11.5).monospacedDigit())
+                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                            }
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 11)
+                            .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 16)
+                    }
+                }
+                .padding(.top, tabStripHeight + 2)
+                .padding(.bottom, 32)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                let scrollY = geo.contentOffset.y + geo.contentInsets.top
+                if scrollY < 0 { return max(-120, scrollY) }
+                guard geo.contentSize.height > geo.containerSize.height + 12 else { return 0 }
+                return min(tabStripHeight + 12, scrollY)
+            } action: { _, clampedY in
+                chromeState.updateScrollY(clampedY, for: .overview)
+            }
+            .refreshable { await works.refresh(forceReconnect: true) }
+        }
+    }
+
+    private func overviewModeStrip(
+        allTasks: [BoardTask],
+        snoozedTasks: [BoardTask],
+        pendingWorksCount: Int,
+        now: Date
+    ) -> some View {
+        let reviewTotal = allTasks.filter { $0.status == .done || $0.status == .closed || $0.isDecisionClosed }.count + snoozedTasks.count
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                filterCapsule(title: L("工作台", "Dashboard"), count: nil, selected: overviewMode == .dashboard) {
+                    overviewMode = .dashboard
+                }
+                filterCapsule(title: L("全局回顾", "Review"), count: reviewTotal > 0 ? reviewTotal : nil, selected: overviewMode == .review) {
+                    overviewMode = .review
+                }
+                filterCapsule(title: L("全部需求", "All Tasks"), count: allTasks.count > 0 ? allTasks.count : nil, selected: overviewMode == .all) {
+                    overviewMode = .all
+                }
+                if pendingWorksCount > 0 {
+                    Button {
+                        Haptics.light()
+                        openTriageInbox()
+                    } label: {
+                        HStack(spacing: 4.5) {
+                            Circle()
+                                .fill(LeverTheme.approvalAmberDot)
+                                .frame(width: 6, height: 6)
+                            Text(L("待拍板 \(pendingWorksCount)", "Triage \(pendingWorksCount)"))
+                                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                        }
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .padding(.horizontal, 11)
+                        .frame(height: 30)
+                        .background(
+                            Capsule()
+                                .fill(LeverTheme.surface)
+                                .overlay(Capsule().strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.6))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+    }
+
+    private func recentProjectCard(_ group: ProjectDisplayGroup) -> some View {
+        let accent = ProjectAccentPalette.color(for: group.projectId, name: group.name)
+        return VStack(alignment: .leading, spacing: 9) {
+            Button {
+                Haptics.light()
+                onOpenProject?(ProjectRoute(
+                    deviceId: group.deviceId,
+                    projectId: group.projectId,
+                    projectName: group.name,
+                    initialSubKind: .list
+                ))
+            } label: {
+                HStack(spacing: 7) {
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(accent)
+                        .frame(width: 8, height: 8)
+                    Text(group.name)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if !group.linkedAgentIds.isEmpty {
+                        AgentAvatarStack(
+                            store: works.store,
+                            deviceId: group.deviceId,
+                            agentIds: group.linkedAgentIds,
+                            size: 19
+                        )
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            HStack(spacing: 6) {
+                if let scope = group.scopeDisplay {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 9.5))
+                        Text(scope)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(LeverTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                Spacer(minLength: 2)
+                if group.activeCount > 0 {
+                    WorkbenchStatusPill(text: L("\(group.activeCount) 进行中", "\(group.activeCount) Active"), tone: .running)
+                }
+            }
+
+            HStack(spacing: 6) {
+                projectQuickChip(title: L("需求 \(group.openCount)", "Items \(group.openCount)"), systemImage: "checklist") {
+                    onOpenProject?(ProjectRoute(
+                        deviceId: group.deviceId,
+                        projectId: group.projectId,
+                        projectName: group.name,
+                        initialSubKind: .list
+                    ))
+                }
+                projectQuickChip(title: L("看板", "Board"), systemImage: "rectangle.split.3x1") {
+                    onOpenProject?(ProjectRoute(
+                        deviceId: group.deviceId,
+                        projectId: group.projectId,
+                        projectName: group.name,
+                        initialSubKind: .board
+                    ))
+                }
+                if let firstNote = group.notes.first {
+                    projectQuickChip(title: String(firstNote.title.prefix(6)), systemImage: "doc.text") {
+                        onOpenNote(NoteRoute(deviceId: group.deviceId, noteId: firstNote.id))
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 248, alignment: .leading)
+        .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+    }
+
+    private func projectQuickChip(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.light()
+            action()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 10.5, weight: .medium))
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(LeverTheme.inkPrimary)
+            .padding(.horizontal, 9)
+            .frame(height: 27)
+            .background(LeverTheme.surfaceInset, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func recentNoteRow(_ entry: (device: String, note: TaskNoteSummary)) -> some View {
+        let key = WorksStore.key(entry.device, entry.note.id)
+        let title = (works.drafts[key]?.title ?? entry.note.title).trimmedFast
+        let shownTitle = title.isEmpty ? L("未命名笔记", "Untitled Note") : title
+        let proj = (works.drafts[key]?.project ?? entry.note.project)?.trimmedFast ?? ""
+        let isPinned = works.works[entry.device]?.bookmarkNoteId == entry.note.id
+        let preview = works.noteFirstPreviewLine(entry.device, entry.note.id, excludingTitle: shownTitle)
+
+        return Button {
+            Haptics.light()
+            onOpenNote(NoteRoute(deviceId: entry.device, noteId: entry.note.id))
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: isPinned ? "pin.fill" : "doc.text")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .frame(width: 30, height: 30)
+                    .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text(shownTitle)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .lineLimit(1)
+
+                    if let preview, !preview.isEmpty {
+                        Text(preview)
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .lineLimit(1)
+                    }
+
+                    Text(proj.isEmpty ? (isPinned ? L("置顶自由速记", "Pinned Free Note") : L("自由笔记", "Free Note")) : proj)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Section 1: Projects Tree (Unified with Agents Scope)
+
+    private func projectsScrollView(projectGroups: [ProjectDisplayGroup], now: Date) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 11) {
+                HStack {
+                    WorkbenchSectionHeader(title: L("项目 · 与 Agents Scope 同步", "Projects · Synced with Agent Scope"), count: projectGroups.count)
+                    if let dev = primaryWritableDevice, works.isAdmin(dev) && works.isOnline(dev) {
+                        LiquidGlassCapsuleButton(title: L("新建项目", "New Project"), systemImage: "plus", size: .xs) {
+                            creatingProjectTarget = CreatingProjectDevice(deviceId: dev)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+
+                if projectGroups.isEmpty {
+                    WorkbenchCard {
+                        VStack(spacing: 10) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 28, weight: .light))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                            Text(L("还没有同步的项目", "No synced projects yet"))
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                            Text(L("新建项目后，工作页需求与 Agent 工作区目录 Scope 自动联动共用。", "Projects share workspace Scope directly with your Agents."))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                                .multilineTextAlignment(.center)
+                            if let dev = primaryWritableDevice, works.isAdmin(dev) && works.isOnline(dev) {
+                                LiquidGlassProminentButton(title: L("新建项目", "New Project"), systemImage: "folder.badge.plus", size: .sm) {
+                                    creatingProjectTarget = CreatingProjectDevice(deviceId: dev)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                    }
+                    .padding(.horizontal, 16)
+                } else {
+                    ForEach(projectGroups) { group in
+                        projectTreeCard(group)
+                            .padding(.horizontal, 16)
+                    }
+                }
+
+                let unbound = unboundExternalSources
+                if !unbound.isEmpty {
+                    WorkbenchCard {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "tray.2")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                Text(L("待绑定共享项目的外部来源（\(unbound.count)）", "Unbound External Sources (\(unbound.count))"))
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                Spacer(minLength: 6)
+                                Button {
+                                    Haptics.light()
+                                    showingManage = true
+                                } label: {
+                                    HStack(spacing: 2) {
+                                        Text(L("去绑定", "Bind"))
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Text(
+                                unbound.map(\.source.name).joined(separator: " · ")
+                            )
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .lineLimit(2)
+                            Text(L("给来源绑定共享项目后，同步需求会自动归入项目并继承该项目关联的 Agent。", "Bind a source to a shared Project so synced tasks join the project and inherit its linked Agent."))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+            .padding(.top, tabStripHeight + 2)
+            .padding(.bottom, 32)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .onScrollGeometryChange(for: CGFloat.self) { geo in
+            let scrollY = geo.contentOffset.y + geo.contentInsets.top
+            if scrollY < 0 { return max(-120, scrollY) }
+            guard geo.contentSize.height > geo.containerSize.height + 12 else { return 0 }
+            return min(tabStripHeight + 12, scrollY)
+        } action: { _, clampedY in
+            chromeState.updateScrollY(clampedY, for: .projects)
+        }
+        .refreshable { await works.refresh(forceReconnect: true) }
+    }
+
+    private func projectTreeCard(_ group: ProjectDisplayGroup) -> some View {
+        let isCollapsed = collapsedProjectIds.contains(group.id)
+        let accent = ProjectAccentPalette.color(for: group.projectId, name: group.name)
+        let editable = works.canEditWorks(group.deviceId)
+
+        return VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 10) {
+                Button {
+                    Haptics.light()
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                        if isCollapsed {
+                            collapsedProjectIds.remove(group.id)
+                        } else {
+                            collapsedProjectIds.insert(group.id)
+                        }
+                    }
+                } label: {
+                    HStack(alignment: .top, spacing: 9) {
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .fill(accent)
+                            .frame(width: 9, height: 9)
+                            .padding(.top, 5)
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Text(group.name)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .lineLimit(1)
+                                if group.activeCount > 0 {
+                                    WorkbenchStatusPill(text: L("\(group.activeCount) 进行中", "\(group.activeCount) Active"), tone: .running)
+                                }
+                                if devices.count > 1 && deviceFilter == nil, let devName = works.device(group.deviceId)?.name {
+                                    Text(devName)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                        .lineLimit(1)
+                                }
+                            }
+
+                            HStack(spacing: 8) {
+                                if let scope = group.scopeDisplay {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "folder")
+                                            .font(.system(size: 9.5))
+                                        Text(scope)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(LeverTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }
+
+                                if !group.linkedAgentIds.isEmpty {
+                                    HStack(spacing: 4) {
+                                        AgentAvatarStack(
+                                            store: works.store,
+                                            deviceId: group.deviceId,
+                                            agentIds: group.linkedAgentIds,
+                                            size: 18
+                                        )
+                                        Text(L("\(group.linkedAgentIds.count) 个关联 Agent", "\(group.linkedAgentIds.count) linked"))
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(LeverTheme.inkTertiary)
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if editable && !group.isUnassigned {
+                    Button {
+                        Haptics.light()
+                        creatingSubItemTarget = CreatingSubItemTarget(
+                            deviceId: group.deviceId,
+                            projectId: group.projectId,
+                            projectName: group.name
+                        )
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .frame(width: 28, height: 28)
+                            .background(LeverTheme.surfaceInset, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L("在 \(group.name) 下新建笔记或视图", "Add note or view in \(group.name)"))
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                    .padding(.top, 8)
+                    .onTapGesture {
+                        Haptics.light()
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                            if isCollapsed { collapsedProjectIds.remove(group.id) } else { collapsedProjectIds.insert(group.id) }
+                        }
+                    }
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 12)
+
+            if !isCollapsed {
+                Rectangle().fill(LeverTheme.hairline).frame(height: 0.5)
+
+                VStack(spacing: 0) {
+                    projectSubItemRow(
+                        title: L("需求列表", "Requirements"),
+                        tag: L("固定", "Pinned"),
+                        count: group.openCount,
+                        systemImage: "checklist"
+                    ) {
+                        onOpenProject?(ProjectRoute(
+                            deviceId: group.deviceId,
+                            projectId: group.projectId,
+                            projectName: group.isUnassigned ? "" : group.name,
+                            initialSubKind: .list
+                        ))
+                    }
+
+                    Rectangle().fill(LeverTheme.hairline).frame(height: 0.5).padding(.leading, 44)
+
+                    projectSubItemRow(
+                        title: L("看板", "Board"),
+                        tag: L("默认", "Default"),
+                        count: group.activeCount,
+                        systemImage: "rectangle.split.3x1"
+                    ) {
+                        onOpenProject?(ProjectRoute(
+                            deviceId: group.deviceId,
+                            projectId: group.projectId,
+                            projectName: group.isUnassigned ? "" : group.name,
+                            initialSubKind: .board
+                        ))
+                    }
+
+                    if !group.notes.isEmpty || !group.customViews.isEmpty {
+                        Rectangle().fill(LeverTheme.hairline).frame(height: 0.5).padding(.horizontal, 13)
+
+                        ForEach(group.notes) { note in
+                            let key = WorksStore.key(group.deviceId, note.id)
+                            let title = (works.drafts[key]?.title ?? note.title).trimmedFast
+                            projectSubItemRow(
+                                title: title.isEmpty ? L("未命名笔记", "Untitled Note") : title,
+                                tag: L("笔记", "Note"),
+                                count: nil,
+                                systemImage: "doc.text"
+                            ) {
+                                onOpenNote(NoteRoute(deviceId: group.deviceId, noteId: note.id))
+                            }
+                        }
+
+                        ForEach(group.customViews) { view in
+                            let isBoard = view.display == "board"
+                            projectSubItemRow(
+                                title: view.name,
+                                tag: isBoard ? L("看板视图", "Board View") : L("列表视图", "List View"),
+                                count: nil,
+                                systemImage: isBoard ? "rectangle.split.3x1" : "list.bullet"
+                            ) {
+                                onOpenProject?(ProjectRoute(
+                                    deviceId: group.deviceId,
+                                    projectId: group.projectId,
+                                    projectName: group.name,
+                                    initialSubKind: isBoard ? .customBoard : .customList,
+                                    initialSubId: view.id
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+    }
+
+    private func projectSubItemRow(
+        title: String,
+        tag: String,
+        count: Int?,
+        systemImage: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            Haptics.light()
+            action()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .frame(width: 24, height: 24)
+                    .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                Text(title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Text(tag)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(LeverTheme.surfaceInset, in: Capsule())
+
+                if let count {
+                    Text("\(count)")
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func boardControlsBar(pendingWorksCount: Int, snoozedCount: Int, hasEditableTasks: Bool) -> some View {
@@ -943,107 +1994,75 @@ struct WorksView: View {
             HStack(spacing: 8) {
                 ForEach(queueMetrics) { metric in
                     let isFiltered = agentFilterId == metric.agentId
-                    HStack(spacing: 0) {
-                        Button {
-                            Haptics.light()
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                                agentFilterId = isFiltered ? nil : metric.agentId
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                AgentAvatarView(
-                                    name: metric.name,
-                                    avatar: metric.avatar,
-                                    avatarSpec: metric.avatarSpec,
-                                    deviceId: metric.deviceId,
-                                    store: works.store,
-                                    seed: metric.agentId,
-                                    size: 26
-                                )
-
-                                VStack(alignment: .leading, spacing: 1.5) {
-                                    Text(metric.name)
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(isFiltered ? LeverTheme.canvas : LeverTheme.inkPrimary)
-                                        .lineLimit(1)
-
-                                    HStack(spacing: 4) {
-                                        slotPips(metric: metric, inverted: isFiltered)
-
-                                        Text("\(metric.running)/\(metric.concurrency)")
-                                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-
-                                        if metric.queued > 0 {
-                                            Text(L("· +\(metric.queued)排", "· +\(metric.queued)Q"))
-                                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                                        }
-                                        if metric.paused {
-                                            Text(L("· 暂停", "· Paused"))
-                                                .font(.system(size: 10.5, weight: .semibold))
-                                                .foregroundStyle(isFiltered ? LeverTheme.canvas.opacity(0.85) : LeverTheme.approvalAmber)
-                                        }
-                                    }
-                                    .foregroundStyle(isFiltered ? LeverTheme.canvas.opacity(0.8) : LeverTheme.inkTertiary)
-                                }
-                            }
-                            .padding(.leading, 8)
-                            .padding(.trailing, 7)
-                            .padding(.vertical, 6)
-                            .contentShape(Rectangle())
+                    let statusDotColor: Color = metric.attention > 0
+                        ? LeverTheme.approvalAmber
+                        : (metric.running > 0
+                            ? LeverTheme.runningEmerald
+                            : (isFiltered ? LeverTheme.canvas.opacity(0.35) : LeverTheme.inkTertiary.opacity(0.35)))
+                    let statusText: String = {
+                        if metric.attention > 0 {
+                            return metric.running > 0
+                                ? L("\(metric.running) 运行中 · 需审批", "\(metric.running) running · Approval")
+                                : L("需审批 \(metric.attention)", "Approval \(metric.attention)")
                         }
-                        .buttonStyle(.plain)
-
-                        Rectangle()
-                            .fill(isFiltered ? LeverTheme.canvas.opacity(0.18) : LeverTheme.hairline)
-                            .frame(width: 0.5, height: 22)
-
-                        Button {
-                            Haptics.light()
-                            quickQueueTarget = QueueQuickTarget(metric: metric)
-                        } label: {
-                            Image(systemName: metric.paused ? "play.fill" : "slider.horizontal.3")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(isFiltered ? LeverTheme.canvas : (metric.paused ? LeverTheme.approvalAmber : LeverTheme.inkSecondary))
-                                .frame(width: 30, height: 38)
-                                .contentShape(Rectangle())
+                        if metric.running > 0 {
+                            return L("\(metric.running) 运行中", "\(metric.running) running")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L("\(metric.name) 队列设置", "\(metric.name) queue settings"))
-                    }
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(isFiltered ? LeverTheme.inkPrimary : LeverTheme.surface)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(isFiltered ? Color.clear : LeverTheme.hairline, lineWidth: 0.5)
+                        return L("空闲", "Idle")
+                    }()
+                    Button {
+                        Haptics.light()
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                            agentFilterId = isFiltered ? nil : metric.agentId
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            AgentAvatarView(
+                                name: metric.name,
+                                avatar: metric.avatar,
+                                avatarSpec: metric.avatarSpec,
+                                deviceId: metric.deviceId,
+                                store: works.store,
+                                seed: metric.agentId,
+                                size: 26
                             )
-                    )
+
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(metric.name)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(isFiltered ? LeverTheme.canvas : LeverTheme.inkPrimary)
+                                    .lineLimit(1)
+
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(statusDotColor)
+                                        .frame(width: 5.5, height: 5.5)
+
+                                    Text(statusText)
+                                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(isFiltered ? LeverTheme.canvas.opacity(0.8) : LeverTheme.inkTertiary)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(isFiltered ? LeverTheme.inkPrimary : LeverTheme.surface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(isFiltered ? Color.clear : LeverTheme.hairline, lineWidth: 0.5)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 16)
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-    }
-
-    private func slotPips(metric: AgentQueueMetric, inverted: Bool) -> some View {
-        let count = min(max(1, metric.concurrency), 4)
-        return HStack(spacing: 2.5) {
-            ForEach(0..<count, id: \.self) { idx in
-                let filled = idx < metric.running
-                let isAttn = filled && idx < metric.attention
-                Circle()
-                    .fill(
-                        metric.paused
-                            ? LeverTheme.approvalAmber.opacity(0.75)
-                            : isAttn
-                                ? LeverTheme.approvalAmber
-                                : filled
-                                    ? LeverTheme.runningEmerald
-                                    : (inverted ? LeverTheme.canvas.opacity(0.3) : LeverTheme.inkTertiary.opacity(0.28))
-                    )
-                    .frame(width: 5, height: 5)
-            }
-        }
     }
 
     private func boardEmptyView(pendingTriageCount: Int) -> some View {
@@ -1131,7 +2150,7 @@ struct WorksView: View {
 
     // MARK: - Grouping, Filtering & Sorting
 
-    private let statusOrder: [BoardTask.Status] = [.unconfirmed, .attention, .review, .running, .queued, .todo, .done, .closed]
+    private let statusOrder: [BoardTask.Status] = [.unconfirmed, .attention, .review, .running, .todo, .done, .closed]
 
     private func groupedSections(_ list: [BoardTask], by mode: String) -> [(title: String, status: BoardTask.Status?, items: [BoardTask])] {
         switch mode {
@@ -1317,7 +2336,7 @@ private struct WorksTopRowHeader<CreateMenu: View>: View {
 
                     LiquidGlassIconButton(
                         systemImage: "tray.2",
-                        accessibilityLabel: L("队列并发与外部任务源", "Queues & external task sources"),
+                        accessibilityLabel: L("外部任务来源", "External task sources"),
                         size: 36,
                         badgeDotColor: hasSourceWarning
                             ? LeverTheme.approvalAmber
@@ -1455,7 +2474,6 @@ private struct InboxTaskCard: View {
             if let t = req.text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
             if let title = req.title, !title.isEmpty { return title }
         }
-        if let qErr = task.queue?.error, !qErr.isEmpty { return qErr }
         if !task.body.isEmpty {
             let firstLine = task.body.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
             if !firstLine.isEmpty { return firstLine }
@@ -1906,7 +2924,7 @@ private struct BoardTaskRowView: View {
             ? task.taskSnoozedUntil.map { TaskSnoozePreset.formatSnoozeLabel(untilMs: $0, now: now) }
             : nil
         let pBadge = priorityMeta(task.priority)
-        let hasMeta = pBadge != nil || dlLabel != nil || snoozeLabel != nil || task.queue != nil || !task.project.isEmpty || !task.source.isEmpty || (showDevice && works.device(task.deviceId) != nil)
+        let hasMeta = pBadge != nil || dlLabel != nil || snoozeLabel != nil || !task.project.isEmpty || !task.source.isEmpty || (showDevice && works.device(task.deviceId) != nil)
 
         if hasMeta {
             HStack(spacing: 6) {
@@ -1941,12 +2959,6 @@ private struct BoardTaskRowView: View {
                                     ? LeverTheme.approvalAmber
                                     : LeverTheme.inkTertiary
                         )
-                }
-
-                if let pos = task.queue?.position {
-                    Text(L("队列 #\(pos)", "Queue #\(pos)"))
-                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(LeverTheme.runningEmerald)
                 }
 
                 if !task.source.isEmpty {
@@ -2047,10 +3059,6 @@ struct TaskStatusGlyph: View {
             Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(LeverTheme.runningEmerald)
-        case .queued:
-            Image(systemName: "clock.fill")
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(LeverTheme.runningEmerald)
         case .attention:
             Image(systemName: "exclamationmark.circle.fill")
                 .font(.system(size: 17, weight: .medium))
@@ -2067,161 +3075,6 @@ struct TaskStatusGlyph: View {
             Circle()
                 .strokeBorder(LeverTheme.inkTertiary, lineWidth: 1.6)
                 .frame(width: 16, height: 16)
-        }
-    }
-}
-
-// MARK: - Quick Agent Queue Sheet (Desktop `TaskAgentDock` Popover Parity)
-
-private struct AgentQueueQuickSheet: View {
-    @Bindable var works: WorksStore
-    let metric: AgentQueueMetric
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var paused: Bool = false
-    @State private var concurrency: Int = 1
-    @State private var interval: Int = 0
-    @State private var error: String?
-
-    private var adminOnline: Bool {
-        works.isAdmin(metric.deviceId) && works.isOnline(metric.deviceId)
-    }
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    WorkbenchCard {
-                        HStack(spacing: 12) {
-                            AgentAvatarView(
-                                name: metric.name,
-                                avatar: metric.avatar,
-                                avatarSpec: metric.avatarSpec,
-                                deviceId: metric.deviceId,
-                                store: works.store,
-                                seed: metric.agentId,
-                                size: 42
-                            )
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(metric.name)
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(LeverTheme.inkPrimary)
-                                Text(L("运行中 \(metric.running)/\(concurrency) · 排队 \(metric.queued)", "Running \(metric.running)/\(concurrency) · Queued \(metric.queued)"))
-                                    .font(.system(size: 12.5).monospacedDigit())
-                                    .foregroundStyle(LeverTheme.inkSecondary)
-                            }
-                            Spacer()
-                        }
-                    }
-
-                    if !adminOnline {
-                        Text(works.isAdmin(metric.deviceId) ? L("设备当前离线，连接后可调整队列参数。", "Device is offline. Queue settings can be changed when online.") : L("修改队列并发需在桌面端「远程与设备」开放管理权限。", "Changing queue concurrency requires Admin access in Desktop → Remote & Devices."))
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(LeverTheme.inkSecondary)
-                            .padding(.horizontal, 4)
-                    }
-
-                    WorkbenchCard {
-                        VStack(alignment: .leading, spacing: 14) {
-                            Toggle(isOn: Binding(
-                                get: { !paused },
-                                set: { autoConsume in
-                                    paused = !autoConsume
-                                    apply(AgentTaskQueueSettings(taskQueuePaused: paused))
-                                }
-                            )) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(L("自动消费队列", "Auto-Consume Queue"))
-                                        .font(.system(size: 14.5, weight: .medium))
-                                        .foregroundStyle(LeverTheme.inkPrimary)
-                                    Text(L("暂停后排队中的任务会保留，恢复后继续按顺序执行", "Queued tasks remain waiting while paused and resume in order"))
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(LeverTheme.inkTertiary)
-                                }
-                            }
-                            .tint(LeverTheme.switchTint)
-                            .disabled(!adminOnline)
-
-                            Divider().overlay(LeverTheme.hairline)
-
-                            VStack(alignment: .leading, spacing: 7) {
-                                Text(L("最大并发槽位", "Max Concurrency"))
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(LeverTheme.inkSecondary)
-                                MonochromeSegmentedControl(
-                                    options: [1, 2, 3, 4].map { ($0, L("\($0) 并发", "\($0)")) },
-                                    selection: Binding(
-                                        get: { concurrency },
-                                        set: { val in
-                                            concurrency = val
-                                            apply(AgentTaskQueueSettings(taskConcurrency: val))
-                                        }
-                                    )
-                                )
-                                .disabled(!adminOnline)
-                                .opacity(adminOnline ? 1 : 0.5)
-                            }
-
-                            VStack(alignment: .leading, spacing: 7) {
-                                Text(L("任务启动间隔", "Start Interval"))
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(LeverTheme.inkSecondary)
-                                MonochromeSegmentedControl(
-                                    options: [(0, L("不限", "None")), (1, L("1 分", "1m")), (5, L("5 分", "5m")), (15, L("15 分", "15m")), (30, L("30 分", "30m"))],
-                                    selection: Binding(
-                                        get: { [0, 1, 5, 15, 30].contains(interval) ? interval : 15 },
-                                        set: { val in
-                                            interval = val
-                                            apply(AgentTaskQueueSettings(taskStartIntervalMinutes: val))
-                                        }
-                                    )
-                                )
-                                .disabled(!adminOnline)
-                                .opacity(adminOnline ? 1 : 0.5)
-                            }
-                        }
-                    }
-
-                    if let error {
-                        Text(error)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(LeverTheme.unreadRed)
-                            .padding(.horizontal, 4)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 24)
-            }
-            .background(LeverTheme.canvas.ignoresSafeArea())
-            .navigationTitle(L("队列消费设置", "Queue Settings"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L("完成", "Done")) { dismiss() }
-                        .fontWeight(.semibold)
-                        .foregroundStyle(LeverTheme.inkPrimary)
-                }
-            }
-            .onAppear {
-                let q = works.agentQueue(metric.deviceId, metric.agentId)
-                paused = q.taskQueuePaused ?? metric.paused
-                concurrency = max(1, q.taskConcurrency ?? metric.concurrency)
-                interval = max(0, q.taskStartIntervalMinutes ?? metric.intervalMinutes)
-            }
-        }
-        .presentationDetents([.height(390), .large])
-        .presentationDragIndicator(.visible)
-    }
-
-    private func apply(_ settings: AgentTaskQueueSettings) {
-        Task {
-            do {
-                try await works.updateAgentQueue(metric.deviceId, agentId: metric.agentId, settings)
-                error = nil
-            } catch {
-                self.error = error.localizedDescription
-            }
         }
     }
 }
@@ -2250,7 +3103,6 @@ private struct TaskViewEditorSheet: View {
             ("attention", L("需处理", "Attention")),
             ("review", L("待验收", "Review")),
             ("running", L("进行中", "In Progress")),
-            ("queued", L("排队中", "Queued")),
             ("todo", L("待办", "To Do")),
             ("done", L("已完成", "Done")),
         ]
@@ -2434,12 +3286,13 @@ private struct WorksManageSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedDevice: String = ""
     @State private var editingDefaultAgentSource: TaskSource?
+    @State private var creatingProjectForSource: TaskSource?
     @State private var error: String?
 
     private var devices: [DeviceInfo] { works.devices }
     private var adminOnline: Bool { works.isAdmin(selectedDevice) && works.isOnline(selectedDevice) }
     private var sources: [TaskSource] { works.works[selectedDevice]?.sources ?? [] }
-    private var metrics: [AgentQueueMetric] { selectedDevice.isEmpty ? [] : works.agentQueueMetrics(for: [selectedDevice]) }
+    private var sharedProjects: [WorksProject] { works.projects(on: selectedDevice) }
 
     var body: some View {
         NavigationStack {
@@ -2461,7 +3314,7 @@ private struct WorksManageSheet: View {
                                 Image(systemName: "lock.circle")
                                     .font(.system(size: 15))
                                     .foregroundStyle(LeverTheme.inkSecondary)
-                                Text(L("当前设备未开启管理权限，仅供查看。如需修改队列并发或同步外部来源，请在电脑端「设置 → 远程与设备」设为管理权限。", "Admin access is off for this device (read-only). Enable Admin access in Desktop → Settings → Remote & Devices to manage queues or sources."))
+                                Text(L("当前设备未开启管理权限，仅供查看。如需配置或同步外部来源，请在电脑端「设置 → 远程与设备」设为管理权限。", "Admin access is off for this device (read-only). Enable Admin access in Desktop → Settings → Remote & Devices to manage external sources."))
                                     .font(.system(size: 12.5))
                                     .foregroundStyle(LeverTheme.inkSecondary)
                             }
@@ -2528,6 +3381,97 @@ private struct WorksManageSheet: View {
                                                 .foregroundStyle(LeverTheme.approvalAmber)
                                         }
 
+                                        let currentProjectId = source.projectId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                        let boundProject = currentProjectId.isEmpty ? nil : sharedProjects.first(where: { $0.id == currentProjectId })
+                                        let linkedProjectAgents = currentProjectId.isEmpty ? [] : works.linkedAgents(deviceId: selectedDevice, projectId: currentProjectId)
+                                        let inheritedProjectAgent = linkedProjectAgents.count == 1 ? linkedProjectAgents[0] : nil
+
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            HStack(spacing: 8) {
+                                                Text(L("所属项目", "Project"))
+                                                    .font(.system(size: 12, weight: .medium))
+                                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                                    .fixedSize()
+                                                Spacer(minLength: 6)
+                                                Menu {
+                                                    Button {
+                                                        guard !currentProjectId.isEmpty else { return }
+                                                        run { try await works.setSourceProject(selectedDevice, sourceId: source.id, projectId: "") }
+                                                    } label: {
+                                                        Label(L("不归属项目", "No Project"), systemImage: currentProjectId.isEmpty ? "checkmark" : "minus")
+                                                    }
+                                                    if !sharedProjects.isEmpty {
+                                                        Divider()
+                                                        ForEach(sharedProjects) { proj in
+                                                            let isPicked = proj.id == currentProjectId
+                                                            let pAgents = works.linkedAgents(deviceId: selectedDevice, projectId: proj.id)
+                                                            let agentHint = pAgents.count == 1 ? " · \(pAgents[0].title ?? "Agent")" : (pAgents.count > 1 ? " · \(pAgents.count) Agents" : "")
+                                                            Button {
+                                                                guard !isPicked else { return }
+                                                                run { try await works.setSourceProject(selectedDevice, sourceId: source.id, projectId: proj.id) }
+                                                            } label: {
+                                                                Label("\(proj.name)\(agentHint)", systemImage: isPicked ? "checkmark" : "folder")
+                                                            }
+                                                        }
+                                                    }
+                                                    Divider()
+                                                    Button {
+                                                        creatingProjectForSource = source
+                                                    } label: {
+                                                        Label(L("新建共享项目…", "New Shared Project…"), systemImage: "folder.badge.plus")
+                                                    }
+                                                } label: {
+                                                    HStack(spacing: 6) {
+                                                        if let proj = boundProject {
+                                                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                                                .fill(ProjectAccentPalette.color(for: proj.id, name: proj.name))
+                                                                .frame(width: 8, height: 8)
+                                                            Text(proj.name)
+                                                                .font(.system(size: 12.5, weight: .medium))
+                                                                .foregroundStyle(LeverTheme.inkPrimary)
+                                                                .lineLimit(1)
+                                                        } else {
+                                                            Text(L("未绑定共享项目", "Not Bound"))
+                                                                .font(.system(size: 12.5))
+                                                                .foregroundStyle(LeverTheme.inkTertiary)
+                                                        }
+                                                        if adminOnline {
+                                                            Image(systemName: "chevron.up.chevron.down")
+                                                                .font(.system(size: 9.5, weight: .semibold))
+                                                                .foregroundStyle(LeverTheme.inkTertiary)
+                                                        }
+                                                    }
+                                                    .padding(.horizontal, 10)
+                                                    .frame(height: 30)
+                                                    .background(LeverTheme.surfaceInset, in: Capsule())
+                                                }
+                                                .disabled(!adminOnline)
+                                                .opacity(adminOnline ? 1 : 0.65)
+                                            }
+                                            if let inherited = inheritedProjectAgent {
+                                                HStack(spacing: 5) {
+                                                    Circle()
+                                                        .fill(LeverTheme.runningEmerald)
+                                                        .frame(width: 5.5, height: 5.5)
+                                                    Text(L("已自动关联项目 Agent：\(inherited.title ?? "Agent")", "Auto-linked to project Agent: \(inherited.title ?? "Agent")"))
+                                                        .font(.system(size: 11.5))
+                                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                                }
+                                            } else if linkedProjectAgents.count > 1 {
+                                                Text(L("该项目关联了 \(linkedProjectAgents.count) 个 Agent，可在下方按需指定默认 Agent。", "This project has \(linkedProjectAgents.count) linked Agents. Pick a default Agent below if needed."))
+                                                    .font(.system(size: 11.5))
+                                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                            } else if boundProject != nil {
+                                                Text(L("同步需求将自动归入该共享项目，在 Agent 绑定此项目后将自动联动。", "Synced items join this shared project and auto-link once an Agent uses it."))
+                                                    .font(.system(size: 11.5))
+                                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                            } else {
+                                                Text(L("与 Agent 共享目录 Scope 一致；绑定后单 Agent 项目自动继承负责人。", "Shared with Agent Scope; binding auto-links when a single Agent owns the project."))
+                                                    .font(.system(size: 11.5))
+                                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                            }
+                                        }
+
                                         VStack(alignment: .leading, spacing: 5) {
                                             HStack(spacing: 8) {
                                                 Text(L("同步后进入", "Intake"))
@@ -2591,6 +3535,20 @@ private struct WorksManageSheet: View {
                                                             Text(L("原默认已归档", "Previous Archived"))
                                                                 .font(.system(size: 12.5, weight: .medium))
                                                                 .foregroundStyle(LeverTheme.approvalAmber)
+                                                        } else if let inherited = inheritedProjectAgent {
+                                                            AgentAvatarView(
+                                                                name: inherited.title ?? "AG",
+                                                                avatar: inherited.avatar,
+                                                                avatarSpec: inherited.avatarSpec,
+                                                                deviceId: selectedDevice,
+                                                                store: works.store,
+                                                                seed: inherited.id,
+                                                                size: 18
+                                                            )
+                                                            Text(L("跟随项目（\(inherited.title ?? "Agent")）", "Follow Project (\(inherited.title ?? "Agent"))"))
+                                                                .font(.system(size: 12.5, weight: .medium))
+                                                                .foregroundStyle(LeverTheme.inkSecondary)
+                                                                .lineLimit(1)
                                                         } else {
                                                             Text(L("未指定", "None"))
                                                                 .font(.system(size: 12.5))
@@ -2610,9 +3568,15 @@ private struct WorksManageSheet: View {
                                                 .disabled(!adminOnline)
                                                 .opacity(adminOnline ? 1 : 0.65)
                                             }
-                                            Text(archivedDefault ? L("原默认 Agent 已归档或不可用，请重新选择或清除。", "The previous default Agent is archived or unavailable. Choose another or clear it.") : L("派发该来源任务时自动预选，派发前仍可临时改选。", "Preselected when dispatching tasks from this source. Can still be changed per task."))
-                                                .font(.system(size: 11.5))
-                                                .foregroundStyle(archivedDefault ? LeverTheme.approvalAmber : LeverTheme.inkTertiary)
+                                            Text(
+                                                archivedDefault
+                                                    ? L("原默认 Agent 已归档或不可用，请重新选择或清除。", "The previous default Agent is archived or unavailable. Choose another or clear it.")
+                                                    : (defaultAgent == nil && inheritedProjectAgent != nil
+                                                        ? L("已自动跟随项目绑定的 Agent；仅在需要指定其他 Agent 时覆盖。", "Automatically follows the project's Agent; pick here only to override.")
+                                                        : L("派发该来源任务时自动预选，派发前仍可临时改选。", "Preselected when dispatching tasks from this source. Can still be changed per task."))
+                                            )
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(archivedDefault ? LeverTheme.approvalAmber : LeverTheme.inkTertiary)
                                         }
 
                                         HStack(spacing: 8) {
@@ -2649,116 +3613,13 @@ private struct WorksManageSheet: View {
                             }
                         }
                     }
-
-                    // Agent Task Queues
-                    VStack(alignment: .leading, spacing: 8) {
-                        WorkbenchSectionHeader(title: L("Agent 任务消费队列", "Agent Task Queues"), count: metrics.count)
-
-                        if metrics.isEmpty {
-                            WorkbenchCard {
-                                Text(L("暂无可用 Agent", "No Agents available"))
-                                    .font(.system(size: 13.5))
-                                    .foregroundStyle(LeverTheme.inkTertiary)
-                            }
-                        } else {
-                            ForEach(metrics) { metric in
-                                WorkbenchCard {
-                                    VStack(alignment: .leading, spacing: 11) {
-                                        HStack(spacing: 10) {
-                                            AgentAvatarView(
-                                                name: metric.name,
-                                                avatar: metric.avatar,
-                                                avatarSpec: metric.avatarSpec,
-                                                deviceId: metric.deviceId,
-                                                store: works.store,
-                                                seed: metric.agentId,
-                                                size: 34
-                                            )
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(metric.name)
-                                                    .font(.system(size: 15, weight: .semibold))
-                                                    .foregroundStyle(LeverTheme.inkPrimary)
-                                                Text(L("进行中 \(metric.running)/\(metric.concurrency) · 排队 \(metric.queued)", "Running \(metric.running)/\(metric.concurrency) · Queued \(metric.queued)"))
-                                                    .font(.system(size: 12).monospacedDigit())
-                                                    .foregroundStyle(LeverTheme.inkSecondary)
-                                            }
-                                            Spacer()
-                                            Toggle(L("自动消费", "Auto-Consume"), isOn: Binding(
-                                                get: { !metric.paused },
-                                                set: { auto in
-                                                    run {
-                                                        try await works.updateAgentQueue(
-                                                            selectedDevice,
-                                                            agentId: metric.agentId,
-                                                            AgentTaskQueueSettings(taskQueuePaused: !auto)
-                                                        )
-                                                    }
-                                                }
-                                            ))
-                                            .labelsHidden()
-                                            .tint(LeverTheme.switchTint)
-                                            .disabled(!adminOnline)
-                                        }
-
-                                        HStack(spacing: 8) {
-                                            Text(L("并发", "Slots"))
-                                                .font(.system(size: 12, weight: .medium))
-                                                .foregroundStyle(LeverTheme.inkSecondary)
-                                                .frame(minWidth: 34, alignment: .leading)
-                                            MonochromeSegmentedControl(
-                                                options: [1, 2, 3, 4].map { ($0, "\($0)") },
-                                                selection: Binding(
-                                                    get: { min(4, max(1, metric.concurrency)) },
-                                                    set: { val in
-                                                        run {
-                                                            try await works.updateAgentQueue(
-                                                                selectedDevice,
-                                                                agentId: metric.agentId,
-                                                                AgentTaskQueueSettings(taskConcurrency: val)
-                                                            )
-                                                        }
-                                                    }
-                                                )
-                                            )
-                                            .disabled(!adminOnline)
-                                            .opacity(adminOnline ? 1 : 0.5)
-                                        }
-
-                                        HStack(spacing: 8) {
-                                            Text(L("间隔", "Pace"))
-                                                .font(.system(size: 12, weight: .medium))
-                                                .foregroundStyle(LeverTheme.inkSecondary)
-                                                .frame(minWidth: 34, alignment: .leading)
-                                            MonochromeSegmentedControl(
-                                                options: [(0, L("不限", "None")), (1, "1m"), (5, "5m"), (15, "15m"), (30, "30m")],
-                                                selection: Binding(
-                                                    get: { [0, 1, 5, 15, 30].contains(metric.intervalMinutes) ? metric.intervalMinutes : 15 },
-                                                    set: { val in
-                                                        run {
-                                                            try await works.updateAgentQueue(
-                                                                selectedDevice,
-                                                                agentId: metric.agentId,
-                                                                AgentTaskQueueSettings(taskStartIntervalMinutes: val)
-                                                            )
-                                                        }
-                                                    }
-                                                )
-                                            )
-                                            .disabled(!adminOnline)
-                                            .opacity(adminOnline ? 1 : 0.5)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
                 .padding(.bottom, 28)
             }
             .background(LeverTheme.canvas.ignoresSafeArea())
-            .navigationTitle(L("队列与外部来源", "Queues & Sources"))
+            .navigationTitle(L("外部任务来源", "External Sources"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -2771,13 +3632,20 @@ private struct WorksManageSheet: View {
                 selectedDevice = initialDevice ?? devices.first(where: { works.isAdmin($0.id) })?.id ?? devices.first?.id ?? ""
             }
             .sheet(item: $editingDefaultAgentSource) { source in
+                let linked = (source.projectId ?? "").isEmpty
+                    ? []
+                    : works.linkedAgents(deviceId: selectedDevice, projectId: source.projectId!)
                 WorksAgentPickerSheet(
                     works: works,
                     deviceId: selectedDevice,
                     title: L("默认 Agent · \(source.name)", "Default Agent · \(source.name)"),
                     selectedAgentId: source.defaultAgentId,
+                    recommendedAgentId: linked.first?.id,
+                    recommendedLabel: linked.isEmpty ? nil : L("同项目", "Same Project"),
                     allowClear: true,
-                    clearLabel: L("不指定（清除默认）", "None (Clear Default)"),
+                    clearLabel: linked.count == 1
+                        ? L("跟随项目（\(linked[0].title ?? "Agent")）", "Follow Project (\(linked[0].title ?? "Agent"))")
+                        : L("不指定（清除默认）", "None (Clear Default)"),
                     showLoadTelemetry: false
                 ) { nextId in
                     let prev = source.defaultAgentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2785,6 +3653,13 @@ private struct WorksManageSheet: View {
                     guard prev != next else { return }
                     run {
                         try await works.setSourceDefaultAgent(selectedDevice, sourceId: source.id, agentId: nextId)
+                    }
+                }
+            }
+            .sheet(item: $creatingProjectForSource) { source in
+                CreateProjectSheet(works: works, deviceId: selectedDevice) { created in
+                    run {
+                        try await works.setSourceProject(selectedDevice, sourceId: source.id, projectId: created.id)
                     }
                 }
             }
@@ -2805,7 +3680,6 @@ extension BoardTask.Status {
         switch self {
         case .unconfirmed: L("待确认", "Unconfirmed")
         case .todo: L("待办", "To Do")
-        case .queued: L("排队中", "Queued")
         case .running: L("进行中", "In Progress")
         case .attention: L("需处理", "Needs Attention")
         case .review: L("待验收", "Ready for Review")
@@ -2816,7 +3690,7 @@ extension BoardTask.Status {
 
     var pillTone: StatusPillTone {
         switch self {
-        case .running, .queued: .running
+        case .running: .running
         case .attention, .review, .unconfirmed: .attention
         case .done, .closed, .todo: .neutral
         }
@@ -2834,7 +3708,7 @@ struct TaskStatusDot: View {
     }
     private var color: Color {
         switch status {
-        case .running, .queued: LeverTheme.runningEmerald
+        case .running: LeverTheme.runningEmerald
         case .attention, .review, .unconfirmed: LeverTheme.approvalAmber
         case .done, .closed, .todo: LeverTheme.inkTertiary
         }
@@ -2850,11 +3724,12 @@ struct NoteRoute: Hashable, Identifiable {
 struct EditingWorkItem: Identifiable {
     let deviceId: String
     let item: Issue?
-    var id: String { item?.id ?? "new:\(deviceId)" }
+    var initialProject: String = ""
+    var id: String { item?.id ?? "new:\(deviceId):\(initialProject)" }
 }
 
 /// Isolates `chromeState.selection` observation for board batch-selection controls so
-/// switching Board <-> Notes never invalidates `WorksView.body`.
+/// switching Overview <-> Projects <-> Notes never invalidates `WorksView.body`.
 private struct WorksBoardBatchOverlayGate<Bar: View>: View {
     var chromeState: WorkbenchTabChromeState<WorksSection>
     @Binding var isSelectingBoard: Bool
@@ -2863,7 +3738,7 @@ private struct WorksBoardBatchOverlayGate<Bar: View>: View {
 
     var body: some View {
         ZStack {
-            if chromeState.selection == .board && isSelectingBoard {
+            if chromeState.selection == .overview && isSelectingBoard {
                 bar()
             }
         }

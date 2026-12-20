@@ -34,6 +34,9 @@ struct MasterFloatingDeckView: View {
     @State private var armedDangerKey: String? = nil
     @State private var selectedIds: Set<String> = []
     @State private var expandedRowId: String? = nil
+    @State private var snoozeTaskTarget: (item: MasterAttentionItem, task: BoardTask)? = nil
+    @State private var duplicateTaskTarget: (item: MasterAttentionItem, task: BoardTask)? = nil
+    @State private var cancelTaskTarget: (item: MasterAttentionItem, task: BoardTask)? = nil
 
     private var filteredItems: [MasterAttentionItem] {
         let list = snapshot.filtered(by: filter)
@@ -142,6 +145,61 @@ struct MasterFloatingDeckView: View {
                 }
                 if activeIndex >= filteredItems.count {
                     activeIndex = max(0, filteredItems.count - 1)
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { snoozeTaskTarget != nil },
+            set: { if !$0 { snoozeTaskTarget = nil } }
+        )) {
+            if let target = snoozeTaskTarget {
+                TaskSnoozeSheet(
+                    title: L("延后决定", "Defer Work Item"),
+                    currentSnoozedUntil: target.task.taskSnoozedUntil,
+                    onSnooze: { untilMs in
+                        mutateWorkTask(
+                            item: target.item,
+                            task: target.task,
+                            action: "snooze",
+                            snoozedUntil: untilMs,
+                            label: L("已延后至 \(TaskSnoozePreset.formatSnoozeLabel(untilMs: untilMs))", "Deferred until \(TaskSnoozePreset.formatSnoozeLabel(untilMs: untilMs))")
+                        )
+                    },
+                    onUnsnooze: nil
+                )
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { duplicateTaskTarget != nil },
+            set: { if !$0 { duplicateTaskTarget = nil } }
+        )) {
+            if let target = duplicateTaskTarget, let works {
+                TaskDuplicateSheet(works: works, task: target.task) { dupOfId in
+                    works.markTaskDuplicate(target.task, of: dupOfId)
+                    store.recordMasterResolved(
+                        id: target.item.id,
+                        domain: .works,
+                        agentName: target.item.agentName,
+                        title: target.item.title,
+                        summary: L("已标重复", "Marked duplicate")
+                    )
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { cancelTaskTarget != nil },
+            set: { if !$0 { cancelTaskTarget = nil } }
+        )) {
+            if let target = cancelTaskTarget, let works {
+                TaskCancelSheet(taskTitle: target.task.title) { reason in
+                    works.cancelTask(target.task, reason: reason)
+                    store.recordMasterResolved(
+                        id: target.item.id,
+                        domain: .works,
+                        agentName: target.item.agentName,
+                        title: target.item.title,
+                        summary: L("已取消留痕", "Cancelled")
+                    )
                 }
             }
         }
@@ -1201,7 +1259,24 @@ struct MasterFloatingDeckView: View {
         reason: InboxReason,
         disabled: Bool
     ) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        let preferredAgentId = works?.preferredAgentId(for: task)
+        let preferredAgentName = preferredAgentId.flatMap { works?.agentRecord(task.deviceId, $0)?.title } ?? "Agent"
+
+        VStack(alignment: .leading, spacing: 8) {
+            if !task.project.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(task.project)
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(LeverTheme.inkSecondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(LeverTheme.surfaceInset, in: Capsule())
+            }
+
             Text(item.title)
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(LeverTheme.inkPrimary)
@@ -1214,39 +1289,144 @@ struct MasterFloatingDeckView: View {
                     .lineLimit(3)
             }
 
-            HStack(spacing: 8) {
-                if reason == .unconfirmed {
-                    deckPrimaryButton(title: L("纳入待办", "Accept"), systemImage: "checkmark", disabled: disabled) {
-                        mutateWorkTask(item: item, task: task, action: "accept", label: L("已纳入待办", "Accepted"))
-                    }
-                    deckSecondaryButton(title: L("归档", "Close"), disabled: disabled) {
-                        mutateWorkTask(item: item, task: task, action: "close", label: L("已归档", "Closed"))
-                    }
-                } else if reason == .review {
-                    deckPrimaryButton(title: L("确认完成", "Complete"), systemImage: "checkmark", disabled: disabled) {
-                        completeWorkTask(item: item, task: task)
-                    }
-                    deckSecondaryButton(title: L("退回待办", "To Do"), disabled: disabled) {
-                        mutateWorkTask(item: item, task: task, action: "todo", label: L("已退回待办", "Returned to To Do"))
-                    }
-                } else {
-                    deckPrimaryButton(title: L("打开查看", "Open"), systemImage: "arrow.up.right", disabled: false) {
-                        openOrigin(item)
-                    }
-                }
+            if reason == .unconfirmed {
+                VStack(spacing: 6) {
+                    // Row 1: Primary plan-first CTA + split chevron menu (direct execute / accept to list)
+                    HStack(spacing: 6) {
+                        if let agentId = preferredAgentId, item.isOnline, works != nil {
+                            deckPrimaryButton(
+                                title: L("让 \(preferredAgentName) 出方案", "Plan with \(preferredAgentName)"),
+                                systemImage: "sparkles",
+                                disabled: disabled
+                            ) {
+                                dispatchWorkTaskFromDeck(item: item, task: task, agentId: agentId, mode: "plan")
+                            }
+                        } else {
+                            deckPrimaryButton(title: L("纳入需求列表", "Accept"), systemImage: "checkmark", disabled: disabled) {
+                                mutateWorkTask(item: item, task: task, action: "accept", label: L("已纳入需求列表", "Accepted"))
+                            }
+                        }
 
-                if task.canSnooze {
-                    deckGhostButton(title: L("延后", "Snooze"), disabled: disabled) {
-                        let untilMs = Int64(MasterDateFormat.tomorrowMorning().timeIntervalSince1970 * 1000)
-                        mutateWorkTask(
-                            item: item,
-                            task: task,
-                            action: "snooze",
-                            snoozedUntil: untilMs,
-                            label: L("已延后至明早 09:00", "Snoozed until tomorrow 09:00")
-                        )
+                        Menu {
+                            if let agentId = preferredAgentId, item.isOnline, works != nil {
+                                Button {
+                                    dispatchWorkTaskFromDeck(item: item, task: task, agentId: agentId, mode: nil)
+                                } label: {
+                                    Label(L("跳过方案，直接让 \(preferredAgentName) 执行", "Skip Plan & Execute with \(preferredAgentName)"), systemImage: "play.fill")
+                                }
+                            }
+                            Button {
+                                mutateWorkTask(item: item, task: task, action: "accept", label: L("已纳入需求列表", "Accepted"))
+                            } label: {
+                                Label(L("仅纳入需求列表", "Accept to List Only"), systemImage: "checklist")
+                            }
+                            Button {
+                                openOrigin(item)
+                            } label: {
+                                Label(L("打开详情调整 Agent…", "Open Details…"), systemImage: "slider.horizontal.3")
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .frame(width: 32, height: 32)
+                                .background(LeverTheme.surfaceInset, in: Circle())
+                                .overlay(Circle().strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.5))
+                        }
+                        .disabled(disabled)
+                        .opacity(disabled ? 0.45 : 1)
+                    }
+
+                    // Row 2: Compact 3-button decision row (Defer / Duplicate / Cancel)
+                    HStack(spacing: 6) {
+                        if task.canSnooze {
+                            deckSecondaryButton(title: L("延后", "Defer"), disabled: disabled) {
+                                snoozeTaskTarget = (item, task)
+                            }
+                        }
+                        deckSecondaryButton(title: L("标重复", "Duplicate"), disabled: disabled) {
+                            duplicateTaskTarget = (item, task)
+                        }
+                        Button {
+                            Haptics.light()
+                            cancelTaskTarget = (item, task)
+                        } label: {
+                            Text(L("取消", "Cancel"))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(LeverTheme.unreadRed)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 30)
+                                .background(LeverTheme.surfaceElevated, in: Capsule())
+                                .overlay(Capsule().strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(disabled)
+                        .opacity(disabled ? 0.45 : 1)
                     }
                 }
+            } else {
+                HStack(spacing: 8) {
+                    if reason == .review {
+                        deckPrimaryButton(title: L("确认完成", "Complete"), systemImage: "checkmark", disabled: disabled) {
+                            completeWorkTask(item: item, task: task)
+                        }
+                        deckSecondaryButton(title: L("退回待办", "To Do"), disabled: disabled) {
+                            mutateWorkTask(item: item, task: task, action: "todo", label: L("已退回待办", "Returned to To Do"))
+                        }
+                    } else {
+                        deckPrimaryButton(title: L("打开查看", "Open"), systemImage: "arrow.up.right", disabled: false) {
+                            openOrigin(item)
+                        }
+                    }
+
+                    if task.canSnooze {
+                        deckGhostButton(title: L("延后", "Snooze"), disabled: disabled) {
+                            snoozeTaskTarget = (item, task)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func dispatchWorkTaskFromDeck(
+        item: MasterAttentionItem,
+        task: BoardTask,
+        agentId: String,
+        mode: String?
+    ) {
+        guard let works else { return }
+        guard submittingIds.insert(item.id).inserted else { return }
+        errorById[item.id] = nil
+        Haptics.medium()
+        let agentName = works.agentRecord(task.deviceId, agentId)?.title ?? "Agent"
+        let label = mode == "plan"
+            ? L("已派发 \(agentName) 先出方案", "Planning started with \(agentName)")
+            : L("已派发 \(agentName) 开始执行", "Dispatched to \(agentName)")
+
+        withAnimation(deckAnimation) {
+            store.markMasterOptimisticDismissed(item.id)
+        }
+
+        Task {
+            defer { submittingIds.remove(item.id) }
+            do {
+                try await works.dispatch(task, agentId: agentId, note: "", mode: mode)
+                store.recordMasterResolved(
+                    id: item.id,
+                    domain: .works,
+                    agentName: agentName,
+                    title: item.title,
+                    summary: label
+                )
+                store.showBanner(label)
+                try? await Task.sleep(for: .seconds(4))
+                store.clearMasterOptimisticDismissed(item.id)
+            } catch {
+                withAnimation(deckAnimation) {
+                    store.clearMasterOptimisticDismissed(item.id)
+                }
+                errorById[item.id] = error.localizedDescription
             }
         }
     }

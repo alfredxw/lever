@@ -86,6 +86,7 @@ enum DispatchAgentReason: Equatable, Sendable {
     case manual
     case assigned
     case sourceDefault
+    case projectLinked
     case noteDefault
     case recent
     case only
@@ -94,6 +95,7 @@ enum DispatchAgentReason: Equatable, Sendable {
         switch self {
         case .assigned: L("已指派", "Assigned")
         case .sourceDefault: L("来源默认", "Source Default")
+        case .projectLinked: L("同项目绑定", "Project Agent")
         case .noteDefault: L("笔记默认", "Note Default")
         case .recent: L("上次使用", "Last Used")
         case .manual, .only: nil
@@ -369,7 +371,7 @@ enum InboxReason: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
-/// Per-Agent live queue & slot telemetry, aligned with Desktop `TaskAgentDock`.
+/// Per-Agent live activity telemetry, aligned with Desktop `TaskAgentDock`.
 struct AgentQueueMetric: Identifiable, Hashable {
     var id: String { "\(deviceId)|\(agentId)" }
     let deviceId: String
@@ -378,16 +380,12 @@ struct AgentQueueMetric: Identifiable, Hashable {
     let avatar: String?
     let avatarSpec: AvatarSpec?
     var running: Int
-    var concurrency: Int
-    var queued: Int
     var attention: Int
-    var paused: Bool
-    var intervalMinutes: Int
 }
 
 /// A task as the Works board shows it, from any record kind and device.
 struct BoardTask: Identifiable, Hashable {
-    enum Status: String { case unconfirmed, todo, queued, running, attention, review, done, closed }
+    enum Status: String { case unconfirmed, todo, running, attention, review, done, closed }
     var id: String { "\(deviceId)|\(taskId)" }
     let deviceId: String
     let taskId: String
@@ -411,7 +409,6 @@ struct BoardTask: Identifiable, Hashable {
     var localNote = ""
     var url: String? = nil
     var execution: TaskExecution? = nil
-    var queue: TaskQueueEntry? = nil
     var dueAt: Int64? = nil
     var dueDate: String? = nil
     var localDueOverride = false
@@ -419,6 +416,16 @@ struct BoardTask: Identifiable, Hashable {
     var deadlineSnoozedUntil: Int64? = nil
     var taskSnoozedUntil: Int64? = nil
     var automationId: String? = nil
+    var resolution: String? = nil
+    var decisionReason: String? = nil
+    var duplicateOfIssueId: String? = nil
+    var resolvedAt: String? = nil
+    var updatedAt: String = ""
+
+    var isCancelled: Bool { resolution == "cancelled" }
+    var isDuplicate: Bool { resolution == "duplicate" }
+    var isDecisionClosed: Bool { isCancelled || isDuplicate }
+    var isActiveWork: Bool { [.running, .attention, .review].contains(status) }
 
     var canSnooze: Bool {
         status != .done && status != .closed
@@ -442,14 +449,14 @@ struct BoardTask: Identifiable, Hashable {
         if status == .unconfirmed && explicitStatuses?.contains("unconfirmed") != true {
             return true
         }
-        if !hasPendingRequest && status != .running && status != .queued && isTaskSnoozed(now: now) {
+        if !hasPendingRequest && status != .running && isTaskSnoozed(now: now) {
             return true
         }
         return false
     }
 
     var needsAttention: Bool {
-        status == .attention || status == .review || status == .unconfirmed || (queue?.error?.isEmpty == false)
+        status == .attention || status == .review || status == .unconfirmed
     }
 
     var canHandOff: Bool {
@@ -680,7 +687,11 @@ final class WorksStore {
         if let sourceId, !sourceId.isEmpty,
            let source = works[device]?.sources.first(where: { $0.id == sourceId }) {
             let trimmed = source.defaultAgentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return trimmed.isEmpty ? nil : trimmed
+            if !trimmed.isEmpty { return trimmed }
+            if let inherited = uniqueProjectAgent(on: device, projectId: source.projectId) {
+                return inherited.id
+            }
+            return nil
         }
         let trimmed = fallback?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
@@ -695,9 +706,27 @@ final class WorksStore {
             return active.contains(explicit) ? (explicit, .assigned) : nil
         }
 
-        if let srcDef = sourceDefaultAgentId(on: task.deviceId, sourceId: task.sourceId, fallback: task.defaultAgentId),
-           active.contains(srcDef) {
-            return (srcDef, .sourceDefault)
+        if let sourceId = task.sourceId, !sourceId.isEmpty,
+           let source = works[task.deviceId]?.sources.first(where: { $0.id == sourceId }) {
+            let explicitDef = source.defaultAgentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !explicitDef.isEmpty, active.contains(explicitDef) {
+                return (explicitDef, .sourceDefault)
+            }
+            if let inherited = uniqueProjectAgent(on: task.deviceId, projectId: source.projectId),
+               active.contains(inherited.id) {
+                return (inherited.id, .projectLinked)
+            }
+        }
+
+        if !task.project.isEmpty,
+           let proj = project(on: task.deviceId, named: task.project),
+           let inherited = uniqueProjectAgent(on: task.deviceId, projectId: proj.id),
+           active.contains(inherited.id) {
+            return (inherited.id, .projectLinked)
+        }
+
+        if let fallbackDef = task.defaultAgentId, !fallbackDef.isEmpty, active.contains(fallbackDef) {
+            return (fallbackDef, .sourceDefault)
         }
 
         if let noteId = task.noteId,
@@ -1203,6 +1232,7 @@ final class WorksStore {
 
     private nonisolated static let worksEventTypes: Set<String> = [
         "reset",
+        "projects",
         "issues",
         "task-reminder",
         "task-note",
@@ -1472,7 +1502,6 @@ final class WorksStore {
         switch issue.boardStatus {
         case "triage": return .unconfirmed
         case "todo": return .todo
-        case "queued": return .queued
         case "running": return .running
         case "attention": return .attention
         case "review": return .review
@@ -1482,7 +1511,7 @@ final class WorksStore {
         }
         if issue.archived == true { return .closed }
         if issue.returnedTodo == true {
-            return issue.queue != nil ? .queued : (issue.done ? .done : .todo)
+            return issue.done ? .done : .todo
         }
         switch issue.execution?.status ?? "" {
         case "queued", "starting", "running", "cancelling": return .running
@@ -1492,9 +1521,6 @@ final class WorksStore {
         if issue.done { return .done }
         if let execution = issue.execution {
             return execution.status == "completed" ? .review : .attention
-        }
-        if let queue = issue.queue {
-            return queue.error?.isEmpty == false ? .attention : .queued
         }
         return issue.status == "triage" ? .unconfirmed : .todo
     }
@@ -1510,7 +1536,6 @@ final class WorksStore {
         out.reserveCapacity(snapshot.issues.count)
         for issue in snapshot.issues {
             let execution = issue.execution
-            let queue = execution == nil ? issue.queue : nil
             let record = issue.recordKind
             let sourceRec = issue.sourceId.flatMap { sourcesById[$0] }
             let task = BoardTask(
@@ -1521,7 +1546,7 @@ final class WorksStore {
                 status: Self.boardStatus(for: issue),
                 noteId: issue.noteId?.isEmpty == false ? issue.noteId : nil,
                 noteTitle: issue.noteId.flatMap { noteTitles[$0] },
-                agentId: execution?.agentId ?? queue?.agentId ?? (issue.assigneeAgentId?.isEmpty == false ? issue.assigneeAgentId : nil),
+                agentId: execution?.agentId ?? (issue.assigneeAgentId?.isEmpty == false ? issue.assigneeAgentId : nil),
                 project: issue.project ?? "",
                 priority: issue.priority ?? "",
                 sourceId: issue.sourceId?.isEmpty == false ? issue.sourceId : nil,
@@ -1536,14 +1561,18 @@ final class WorksStore {
                 localNote: issue.localNote ?? "",
                 url: issue.externalUrl?.isEmpty == false ? issue.externalUrl : nil,
                 execution: execution,
-                queue: queue,
                 dueAt: issue.dueAt,
                 dueDate: issue.dueDate?.isEmpty == false ? issue.dueDate : nil,
                 localDueOverride: issue.localDueOverride == true,
                 remindOffsets: issue.remindOffsets,
                 deadlineSnoozedUntil: nil,
                 taskSnoozedUntil: issue.snoozedUntil,
-                automationId: issue.automationId?.isEmpty == false ? issue.automationId : execution?.automationId
+                automationId: issue.automationId?.isEmpty == false ? issue.automationId : execution?.automationId,
+                resolution: issue.resolution?.isEmpty == false ? issue.resolution : nil,
+                decisionReason: issue.decisionReason?.isEmpty == false ? issue.decisionReason : nil,
+                duplicateOfIssueId: issue.duplicateOfIssueId?.isEmpty == false ? issue.duplicateOfIssueId : nil,
+                resolvedAt: issue.resolvedAt?.isEmpty == false ? issue.resolvedAt : nil,
+                updatedAt: issue.updatedAt
             )
             out.append(task)
         }
@@ -2554,21 +2583,6 @@ final class WorksStore {
         works[device]?.views.removeAll { $0.id == view.id }
     }
 
-    func agentQueue(_ device: String, _ agentId: String) -> AgentTaskQueueSettings {
-        works[device]?.agentQueues?[agentId] ?? AgentTaskQueueSettings(taskConcurrency: 1, taskStartIntervalMinutes: 0, taskQueuePaused: false)
-    }
-
-    func updateAgentQueue(_ device: String, agentId: String, _ settings: AgentTaskQueueSettings) async throws {
-        try await perform(device, "PATCH", "/agents/\(agentId)/task-queue", body: settings)
-        var map = works[device]?.agentQueues ?? [:]
-        var cur = map[agentId] ?? AgentTaskQueueSettings()
-        if let c = settings.taskConcurrency { cur.taskConcurrency = c }
-        if let i = settings.taskStartIntervalMinutes { cur.taskStartIntervalMinutes = i }
-        if let p = settings.taskQueuePaused { cur.taskQueuePaused = p }
-        map[agentId] = cur
-        works[device]?.agentQueues = map
-    }
-
     func setSourceEnabled(_ device: String, _ source: TaskSource, _ enabled: Bool) async throws {
         try await perform(device, "PUT", "/tasks/sources/\(source.id)", body: JSONValue.object(["enabled": .bool(enabled)]))
         if let idx = works[device]?.sources.firstIndex(where: { $0.id == source.id }) {
@@ -2583,6 +2597,33 @@ final class WorksStore {
         }
         if var snap = serverWorks[device], let idx = snap.sources.firstIndex(where: { $0.id == source.id }) {
             snap.sources[idx].intakeMode = intakeMode
+            commitWorks(snap, for: device, persist: true)
+        }
+        scheduleCoalescedRefresh(delayMs: 150)
+    }
+
+    func setSourceProject(_ device: String, sourceId: String, projectId: String?) async throws {
+        let clean = projectId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stored: String? = clean.isEmpty ? nil : clean
+        let nextProjectName = stored.flatMap { pid in
+            projects(on: device).first(where: { $0.id == pid })?.name
+        }
+        try await perform(device, "PUT", "/tasks/sources/\(sourceId)", body: JSONValue.object(["projectId": .string(clean)]))
+        if let idx = works[device]?.sources.firstIndex(where: { $0.id == sourceId }) {
+            works[device]?.sources[idx].projectId = stored
+        }
+        if let count = works[device]?.issues.count {
+            for i in 0..<count where works[device]?.issues[i].sourceId == sourceId {
+                works[device]?.issues[i].project = nextProjectName ?? ""
+            }
+        }
+        if var snap = serverWorks[device] {
+            if let idx = snap.sources.firstIndex(where: { $0.id == sourceId }) {
+                snap.sources[idx].projectId = stored
+            }
+            for i in snap.issues.indices where snap.issues[i].sourceId == sourceId {
+                snap.issues[i].project = nextProjectName ?? ""
+            }
             commitWorks(snap, for: device, persist: true)
         }
         scheduleCoalescedRefresh(delayMs: 150)
@@ -2669,7 +2710,6 @@ final class WorksStore {
         }
         if let archived = patch["archived"]?.bool {
             snapshot.issues[idx].archived = archived
-            if archived { snapshot.issues[idx].queue = nil }
             snapshot.issues[idx].snoozedUntil = 0
             snapshot.issues[idx].boardStatus = nil
         }
@@ -2692,6 +2732,15 @@ final class WorksStore {
                 snapshot.issues[idx].dueDate = dueDate.isEmpty ? nil : dueDate
             }
         }
+        if let resolution = patch["resolution"]?.string {
+            snapshot.issues[idx].resolution = resolution.isEmpty ? nil : resolution
+        }
+        if let reason = patch["decisionReason"]?.string {
+            snapshot.issues[idx].decisionReason = reason.isEmpty ? nil : reason
+        }
+        if let dupId = patch["duplicateOfIssueId"]?.string {
+            snapshot.issues[idx].duplicateOfIssueId = dupId.isEmpty ? nil : dupId
+        }
         if let action = patch["action"]?.string {
             switch action {
             case "accept":
@@ -2702,17 +2751,38 @@ final class WorksStore {
                 snapshot.issues[idx].status = "triage"
                 snapshot.issues[idx].snoozedUntil = 0
                 snapshot.issues[idx].boardStatus = nil
-            case "withdraw":
-                snapshot.issues[idx].queue = nil
-                snapshot.issues[idx].boardStatus = nil
             case "return_to_todo":
                 snapshot.issues[idx].status = "todo"
                 snapshot.issues[idx].archived = false
                 snapshot.issues[idx].returnedTodo = true
-                snapshot.issues[idx].queue = nil
                 snapshot.issues[idx].execution = nil
                 snapshot.issues[idx].snoozedUntil = 0
                 snapshot.issues[idx].boardStatus = nil
+            case "cancel":
+                snapshot.issues[idx].archived = true
+                snapshot.issues[idx].done = false
+                snapshot.issues[idx].resolution = "cancelled"
+                snapshot.issues[idx].duplicateOfIssueId = nil
+                snapshot.issues[idx].resolvedAt = LeverDate.isoString()
+                snapshot.issues[idx].snoozedUntil = 0
+                snapshot.issues[idx].boardStatus = "closed"
+            case "duplicate":
+                snapshot.issues[idx].archived = true
+                snapshot.issues[idx].done = false
+                snapshot.issues[idx].resolution = "duplicate"
+                snapshot.issues[idx].resolvedAt = LeverDate.isoString()
+                snapshot.issues[idx].snoozedUntil = 0
+                snapshot.issues[idx].boardStatus = "closed"
+            case "reopen":
+                snapshot.issues[idx].archived = false
+                snapshot.issues[idx].done = false
+                snapshot.issues[idx].status = "todo"
+                snapshot.issues[idx].resolution = nil
+                snapshot.issues[idx].decisionReason = nil
+                snapshot.issues[idx].duplicateOfIssueId = nil
+                snapshot.issues[idx].resolvedAt = nil
+                snapshot.issues[idx].snoozedUntil = 0
+                snapshot.issues[idx].boardStatus = "todo"
             default:
                 break
             }
@@ -2740,7 +2810,7 @@ final class WorksStore {
             applyIssuePatch(to: &snapshot, issueId: issueId, patch: .object(["snoozedUntil": .int(0)]))
         case "todo", "return_to_todo":
             applyIssuePatch(to: &snapshot, issueId: issueId, patch: .object(["action": .string("return_to_todo")]))
-        case "accept", "unaccept", "withdraw":
+        case "accept", "unaccept":
             applyIssuePatch(to: &snapshot, issueId: issueId, patch: .object(["action": .string(action)]))
         case "done":
             applyIssuePatch(to: &snapshot, issueId: issueId, patch: .object(["done": .bool(true)]))
@@ -2778,9 +2848,6 @@ final class WorksStore {
                 body["action"] = .string("return_to_todo")
             case "accept", "unaccept":
                 body["action"] = .string(action)
-            case "withdraw":
-                body["action"] = .string("withdraw")
-                if let queueId = task.queue?.id { body["queueId"] = .string(queueId) }
             default:
                 return
             }
@@ -3011,16 +3078,16 @@ final class WorksStore {
         }
     }
 
-    /// Starts an Agent on a task immediately or enqueues it on the Agent's task queue. The device must be online.
+    /// Starts an Agent on a task immediately. The device must be online.
     func dispatch(
         _ task: BoardTask,
         agentId: String,
         note: String,
         workingCopyId: String? = nil,
         selection: AutomationSelection? = nil,
-        queued: Bool = false,
         promptOverride: String? = nil,
-        images: [JSONValue]? = nil
+        images: [JSONValue]? = nil,
+        mode: String? = nil
     ) async throws {
         _ = images // Server resolves note attachments directly from the saved note.
         let command = UUID().uuidString.lowercased()
@@ -3032,8 +3099,8 @@ final class WorksStore {
         var body: [String: JSONValue] = [
             "commandId": .string(command),
             "agentId": .string(agentId),
-            "immediate": .bool(!queued),
         ]
+        if let mode, !mode.isEmpty { body["mode"] = .string(mode) }
         if !trimmedNote.isEmpty { body["note"] = .string(trimmedNote) }
         if let wc = workingCopyId, !wc.isEmpty { body["workingCopyId"] = .string(wc) }
         if let selectionJSON { body["selection"] = selectionJSON }
@@ -3550,7 +3617,7 @@ final class WorksStore {
             execution: task.execution,
             overlay: activeOverlay
         )
-        if task.status == .attention || (task.queue?.error?.isEmpty == false) {
+        if task.status == .attention {
             if (task.execution?.replyCount ?? 0) > 0 && task.execution?.status == "completed" {
                 return nil
             }
@@ -3627,17 +3694,220 @@ final class WorksStore {
         }
     }
 
-    func existingProjects(on device: String) -> [String] {
-        var set = Set<String>()
-        if let snap = works[device] {
-            for item in snap.issues {
-                if let p = item.project?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty { set.insert(p) }
+    // MARK: Structured Projects (Unified with Agents Scope) & Decision Audit Actions
+
+    func projects(on device: String) -> [WorksProject] {
+        (works[device]?.projects ?? []).sorted {
+            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
+
+    func allProjects(for scopedDevices: [String]) -> [(device: String, project: WorksProject)] {
+        scopedDevices.flatMap { dev in
+            projects(on: dev).map { (dev, $0) }
+        }
+    }
+
+    /// Returns active Agents bound to the same `projectId` (shared workspace Scope).
+    func linkedAgents(deviceId: String, projectId: String) -> [ArchiveRecord] {
+        store.mergedIndex(for: deviceId).filter {
+            $0.kind == "agent" && $0.archived != true && $0.projectId == projectId
+        }
+    }
+
+    /// Returns the sole active Agent bound to `projectId`, or `nil` when 0 or 2+ Agents share it.
+    func uniqueProjectAgent(on deviceId: String, projectId: String?) -> ArchiveRecord? {
+        guard let pid = projectId?.trimmingCharacters(in: .whitespacesAndNewlines), !pid.isEmpty else {
+            return nil
+        }
+        let linked = linkedAgents(deviceId: deviceId, projectId: pid)
+        return linked.count == 1 ? linked[0] : nil
+    }
+
+    func project(on device: String, named name: String) -> WorksProject? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return projects(on: device).first {
+            $0.name.compare(trimmed, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+        }
+    }
+
+    func preferredAgentId(for task: BoardTask) -> String? {
+        if let assigned = task.agentId, !assigned.isEmpty { return assigned }
+        if let srcDef = sourceDefaultAgentId(on: task.deviceId, sourceId: task.sourceId, fallback: task.defaultAgentId),
+           !srcDef.isEmpty {
+            return srcDef
+        }
+        if !task.project.isEmpty,
+           let proj = project(on: task.deviceId, named: task.project),
+           let sole = uniqueProjectAgent(on: task.deviceId, projectId: proj.id) {
+            return sole.id
+        }
+        return agents(on: task.deviceId).first?.id
+    }
+
+    @discardableResult
+    func createProject(deviceId: String, name: String, rootPaths: [String]) async throws -> WorksProject {
+        struct CreateProjectPayload: Encodable {
+            struct RootInput: Encodable {
+                let id: String
+                let path: String
             }
-            for note in snap.notes {
-                if let p = note.project?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty { set.insert(p) }
+            let name: String
+            let roots: [RootInput]
+            let primaryRootId: String
+        }
+        let cleanedRoots = rootPaths
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let inputs = cleanedRoots.enumerated().map { idx, path in
+            CreateProjectPayload.RootInput(id: idx == 0 ? "root" : UUID().uuidString.lowercased(), path: path)
+        }
+        let payload = CreateProjectPayload(
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            roots: inputs,
+            primaryRootId: inputs.first?.id ?? "root"
+        )
+        let created: WorksProject = try await perform(
+            deviceId,
+            "POST",
+            "/projects",
+            body: payload,
+            as: WorksProject.self
+        )
+        if var snap = works[deviceId] {
+            var list = snap.projects ?? []
+            list.removeAll { $0.id == created.id }
+            list.append(created)
+            snap.projects = list
+            works[deviceId] = snap
+        }
+        if var raw = serverWorks[deviceId] {
+            var list = raw.projects ?? []
+            list.removeAll { $0.id == created.id }
+            list.append(created)
+            raw.projects = list
+            commitWorks(raw, for: deviceId, persist: true)
+        }
+        return created
+    }
+
+    func cancelTask(_ task: BoardTask, reason: String?) {
+        guard canEditWorks(task.deviceId) else {
+            store.showBanner(L("当前设备为只读权限，无法取消工作项", "This device is read-only; cannot cancel work item"))
+            return
+        }
+        let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var fields: [String: JSONValue] = ["action": .string("cancel")]
+        if !trimmed.isEmpty { fields["decisionReason"] = .string(trimmed) }
+        if let seq = task.execution?.resultSequence { fields["resultSequence"] = .int(seq) }
+        let payload = JSONValue.object(fields)
+        queue(task.deviceId, "PATCH", "/tasks/issues/\(task.taskId)", body: payload)
+        if var snap = works[task.deviceId] {
+            Self.applyIssuePatch(to: &snap, issueId: task.taskId, patch: payload)
+            works[task.deviceId] = snap
+        }
+        Task { await scheduleReminders() }
+        store.showBanner(L("已取消并写入全局回顾留痕", "Cancelled and logged in Review"), actionLabel: L("撤销", "Undo"), duration: 8) { [weak self] in
+            self?.reopenTask(task, showUndo: false)
+        }
+    }
+
+    func markTaskDuplicate(_ task: BoardTask, of targetIssueId: String, reason: String? = nil) {
+        guard canEditWorks(task.deviceId) else {
+            store.showBanner(L("当前设备为只读权限，无法标记重复", "This device is read-only; cannot mark duplicate"))
+            return
+        }
+        let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var fields: [String: JSONValue] = [
+            "action": .string("duplicate"),
+            "duplicateOfIssueId": .string(targetIssueId),
+        ]
+        if !trimmed.isEmpty { fields["decisionReason"] = .string(trimmed) }
+        if let seq = task.execution?.resultSequence { fields["resultSequence"] = .int(seq) }
+        let payload = JSONValue.object(fields)
+        queue(task.deviceId, "PATCH", "/tasks/issues/\(task.taskId)", body: payload)
+        if var snap = works[task.deviceId] {
+            Self.applyIssuePatch(to: &snap, issueId: task.taskId, patch: payload)
+            works[task.deviceId] = snap
+        }
+        Task { await scheduleReminders() }
+        store.showBanner(L("已标为重复并留痕", "Marked duplicate and logged"), actionLabel: L("撤销", "Undo"), duration: 8) { [weak self] in
+            self?.reopenTask(task, showUndo: false)
+        }
+    }
+
+    func reopenTask(_ task: BoardTask, showUndo: Bool = true) {
+        guard canEditWorks(task.deviceId) else {
+            store.showBanner(L("当前设备为只读权限，无法重开工作项", "This device is read-only; cannot reopen work item"))
+            return
+        }
+        let payload: JSONValue = .object(["action": .string("reopen")])
+        queue(task.deviceId, "PATCH", "/tasks/issues/\(task.taskId)", body: payload)
+        if var snap = works[task.deviceId] {
+            Self.applyIssuePatch(to: &snap, issueId: task.taskId, patch: payload)
+            works[task.deviceId] = snap
+        }
+        Task { await scheduleReminders() }
+        if showUndo {
+            store.showBanner(L("已重新打开该需求", "Work item reopened"))
+        }
+    }
+
+    /// Moves a note between Free Notes (`nil` / empty) and a Project (conflict-safe draft save).
+    func setNoteProject(_ device: String, noteId: String, project: String?, showBanner: Bool = true) async {
+        guard canEditNotes(device) else {
+            store.showBanner(L("当前设备为只读权限，无法修改笔记归属", "This device is read-only; cannot move note"))
+            return
+        }
+        let key = Self.key(device, noteId)
+        let target = project?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let prevProject = drafts[key]?.project
+            ?? notes[key]?.project
+            ?? works[device]?.notes.first(where: { $0.id == noteId })?.project
+            ?? ""
+        let baseNote: TaskNote?
+        if let existing = notes[key] {
+            baseNote = existing
+        } else {
+            baseNote = await reloadNote(device, noteId)
+        }
+        guard let base = baseNote else {
+            store.showBanner(L("请待宿主机在线同步笔记后再移动", "Sync this note while host is online to move it"))
+            return
+        }
+        let curTitle = drafts[key]?.title ?? base.title
+        let curMarkdown = drafts[key]?.markdown ?? base.markdown
+        editNote(
+            device,
+            base: base,
+            title: curTitle,
+            project: target,
+            markdown: curMarkdown,
+            immediate: true
+        )
+        if showBanner {
+            let msg = target.isEmpty
+                ? L("已移至自由笔记", "Moved to Free Notes")
+                : L("已归入项目「\(target)」", "Moved to \"\(target)\"")
+            store.showBanner(msg, actionLabel: L("撤销", "Undo"), duration: 8) { [weak self] in
+                Task { @MainActor in
+                    await self?.setNoteProject(device, noteId: noteId, project: prevProject, showBanner: false)
+                }
             }
         }
-        return set.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    func existingProjects(on device: String) -> [String] {
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for proj in projects(on: device) {
+            let name = proj.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty && seen.insert(name).inserted {
+                ordered.append(name)
+            }
+        }
+        return ordered
     }
 
     func agentQueueMetrics(for scopedDevices: [String]) -> [AgentQueueMetric] {
@@ -3646,18 +3916,11 @@ final class WorksStore {
             let devTasks = boardTasks(dev)
             let records = store.mergedIndex(for: dev).filter { $0.kind == "agent" && $0.archived != true }
             for rec in records {
-                let q = agentQueue(dev, rec.id)
-                let concurrency = max(1, q.taskConcurrency ?? 1)
-                let paused = q.taskQueuePaused ?? false
-                let interval = max(0, q.taskStartIntervalMinutes ?? 0)
                 var running = 0
-                var queued = 0
                 var attention = 0
                 for t in devTasks where t.agentId == rec.id {
                     if let st = t.execution?.status, ["queued", "starting", "running", "cancelling"].contains(st) {
                         running += 1
-                    } else if t.status == .queued {
-                        queued += 1
                     }
                     if t.status == .attention || t.execution?.status == "waiting_user" {
                         attention += 1
@@ -3670,30 +3933,11 @@ final class WorksStore {
                     avatar: rec.avatar,
                     avatarSpec: rec.avatarSpec,
                     running: running,
-                    concurrency: concurrency,
-                    queued: queued,
-                    attention: attention,
-                    paused: paused,
-                    intervalMinutes: interval
+                    attention: attention
                 ))
             }
         }
         return result
-    }
-
-    func queueWaitSummary(for task: BoardTask) -> String? {
-        guard let q = task.queue else { return nil }
-        if let err = q.error, !err.isEmpty { return err }
-        let settings = agentQueue(task.deviceId, q.agentId)
-        if settings.taskQueuePaused == true { return L("队列已暂停消费", "Queue paused") }
-        let concurrency = max(1, settings.taskConcurrency ?? 1)
-        let activeCount = boardTasks(task.deviceId).filter {
-            $0.agentId == q.agentId && ["queued", "starting", "running", "cancelling"].contains($0.execution?.status ?? "")
-        }.count
-        if activeCount >= concurrency {
-            return L("槽位已满 (\(activeCount)/\(concurrency))", "Slots full (\(activeCount)/\(concurrency))")
-        }
-        return L("准备启动", "Ready to start")
     }
 
     func patchWorkItem(
@@ -3723,7 +3967,15 @@ final class WorksStore {
     }
 
     @discardableResult
-    func createWorkItem(_ device: String, title: String, body: String, project: String, priority: String, assignee: String?) -> Issue {
+    func createWorkItem(
+        _ device: String,
+        title: String,
+        body: String,
+        project: String,
+        priority: String,
+        assignee: String?,
+        originRunId: String? = nil
+    ) -> Issue {
         let id = UUID().uuidString.lowercased()
         let nowISO = LeverDate.isoString()
         var fields: [String: JSONValue] = [
@@ -3734,6 +3986,7 @@ final class WorksStore {
             "priority": .string(priority),
         ]
         if let assignee, !assignee.isEmpty { fields["assigneeAgentId"] = .string(assignee) }
+        if let originRunId, !originRunId.isEmpty { fields["originRunId"] = .string(originRunId) }
         queue(device, "POST", "/tasks/issues", body: .object(fields))
         let item = Issue(
             id: id,
@@ -3857,7 +4110,7 @@ final class WorksStore {
             if item.done { continue }
             let wf = item.workflowBridge
             let ex = item.execution
-            if wf.accepted != true && wf.closed != true && wf.queue == nil && ex == nil {
+            if wf.accepted != true && wf.closed != true && ex == nil {
                 return true
             }
         }

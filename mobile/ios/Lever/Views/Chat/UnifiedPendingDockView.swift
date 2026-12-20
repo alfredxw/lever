@@ -1237,6 +1237,8 @@ struct UnifiedPendingSheetView: View {
     @State private var expandedPayloadIds: Set<String> = []
     @State private var snoozeRequest: UnifiedSnoozeRequest? = nil
     @State private var dispatchWorkTask: BoardTask? = nil
+    @State private var cancelWorkTarget: (item: MasterAttentionItem, task: BoardTask)? = nil
+    @State private var duplicateWorkTarget: (item: MasterAttentionItem, task: BoardTask)? = nil
     @State private var readingReport: PendingReport?
 
     init(
@@ -1435,6 +1437,40 @@ struct UnifiedPendingSheetView: View {
         .sheet(item: $dispatchWorkTask) { task in
             if let works {
                 DispatchSheet(works: works, task: task)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { cancelWorkTarget != nil },
+            set: { if !$0 { cancelWorkTarget = nil } }
+        )) {
+            if let target = cancelWorkTarget, let works {
+                TaskCancelSheet(taskTitle: target.task.title) { reason in
+                    works.cancelTask(target.task, reason: reason)
+                    store.recordMasterResolved(
+                        id: target.item.id,
+                        domain: .works,
+                        agentName: target.item.agentName,
+                        title: target.item.title,
+                        summary: L("已取消留痕", "Cancelled")
+                    )
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { duplicateWorkTarget != nil },
+            set: { if !$0 { duplicateWorkTarget = nil } }
+        )) {
+            if let target = duplicateWorkTarget, let works {
+                TaskDuplicateSheet(works: works, task: target.task) { dupOfId in
+                    works.markTaskDuplicate(target.task, of: dupOfId)
+                    store.recordMasterResolved(
+                        id: target.item.id,
+                        domain: .works,
+                        agentName: target.item.agentName,
+                        title: target.item.title,
+                        summary: L("已标重复", "Marked duplicate")
+                    )
+                }
             }
         }
     }
@@ -2892,7 +2928,6 @@ struct UnifiedPendingSheetView: View {
         let deadlineInfo = formatDeadlinePill(task)
         let trimmedBody = task.body.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedNote = task.localNote.trimmingCharacters(in: .whitespacesAndNewlines)
-        let queueErr = task.queue?.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let targetRunId = targetDecisionRunId(for: item)
         let liveRecord = targetRunId.flatMap { runContextLoader.record(deviceId: task.deviceId, runId: $0) }
         let liveReply = liveRecord.flatMap { PendingRunContextLoader.extractAssistantReply(from: $0) }
@@ -2922,22 +2957,6 @@ struct UnifiedPendingSheetView: View {
                 .font(.system(size: 15.5, weight: .semibold))
                 .foregroundStyle(LeverTheme.inkPrimary)
                 .fixedSize(horizontal: false, vertical: true)
-
-            if !queueErr.isEmpty {
-                HStack(alignment: .top, spacing: 7) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(LeverTheme.unreadRed)
-                        .padding(.top, 1.5)
-                    Text(queueErr)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(LeverTheme.unreadRed)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(LeverTheme.unreadRed.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            }
 
             if !trimmedBody.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
@@ -2996,40 +3015,166 @@ struct UnifiedPendingSheetView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            LiquidGlassGroup(spacing: 7) {
-                HStack(spacing: 7) {
-                    if reason == .unconfirmed {
-                        LiquidGlassProminentButton(title: L("收下待办", "Accept"), systemImage: "checkmark", size: .sm, fullWidth: true) {
-                            mutateWorkTask(item: item, task: task, action: "accept", label: L("已收下到看板", "Accepted to board"))
+            if reason == .unconfirmed {
+                let preferredAgentId = works?.preferredAgentId(for: task)
+                let preferredAgentName = preferredAgentId.flatMap { works?.agentRecord(task.deviceId, $0)?.title } ?? "Agent"
+
+                VStack(spacing: 8) {
+                    LiquidGlassGroup(spacing: 7) {
+                        HStack(spacing: 7) {
+                            if let agentId = preferredAgentId, item.isOnline, works != nil {
+                                LiquidGlassProminentButton(
+                                    title: L("让 \(preferredAgentName) 出方案", "Plan with \(preferredAgentName)"),
+                                    systemImage: "sparkles",
+                                    size: .sm,
+                                    fullWidth: true
+                                ) {
+                                    dispatchWorkTaskPlanOrDirect(item: item, task: task, agentId: agentId, mode: "plan")
+                                }
+                                .disabled(disabled)
+                            } else {
+                                LiquidGlassProminentButton(title: L("纳入需求列表", "Accept"), systemImage: "checkmark", size: .sm, fullWidth: true) {
+                                    mutateWorkTask(item: item, task: task, action: "accept", label: L("已纳入需求列表", "Accepted"))
+                                }
+                                .disabled(disabled)
+                            }
+
+                            Menu {
+                                if let agentId = preferredAgentId, item.isOnline, works != nil {
+                                    Button {
+                                        dispatchWorkTaskPlanOrDirect(item: item, task: task, agentId: agentId, mode: nil)
+                                    } label: {
+                                        Label(L("跳过方案，直接执行", "Skip Plan & Execute"), systemImage: "play.fill")
+                                    }
+                                }
+                                Button {
+                                    mutateWorkTask(item: item, task: task, action: "accept", label: L("已纳入需求列表", "Accepted"))
+                                } label: {
+                                    Label(L("仅纳入需求列表", "Accept to List Only"), systemImage: "checklist")
+                                }
+                                if item.isOnline && works != nil {
+                                    Button {
+                                        dispatchWorkTask = task
+                                    } label: {
+                                        Label(L("选择 Agent / 模型派发…", "Choose Agent / Model…"), systemImage: "paperplane")
+                                    }
+                                }
+                            } label: {
+                                let glyph = Image(systemName: "chevron.down")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Circle())
+                                if #available(iOS 26.0, *) {
+                                    glyph.glassEffect(.regular.interactive(), in: Circle())
+                                } else {
+                                    glyph
+                                        .background(LeverTheme.surfaceInset, in: Circle())
+                                        .overlay(Circle().strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+                                }
+                            }
+                            .disabled(disabled)
+                            .opacity(disabled ? 0.45 : 1)
                         }
-                        .disabled(disabled)
-                    } else {
-                        LiquidGlassProminentButton(title: L("完成", "Done"), systemImage: "checkmark", size: .sm, fullWidth: true) {
+                    }
+
+                    LiquidGlassGroup(spacing: 6) {
+                        HStack(spacing: 6) {
+                            if task.canSnooze {
+                                LiquidGlassCapsuleButton(title: L("延后", "Defer"), systemImage: "alarm", size: .xs, fullWidth: true) {
+                                    snoozeRequest = UnifiedSnoozeRequest(
+                                        title: task.title,
+                                        currentSnoozedUntil: task.taskSnoozedUntil,
+                                        items: [item],
+                                        snoozedEntry: nil,
+                                        onApplied: nil
+                                    )
+                                }
+                                .disabled(disabled)
+                            }
+                            LiquidGlassCapsuleButton(title: L("标重复", "Duplicate"), systemImage: "doc.on.doc", size: .xs, fullWidth: true) {
+                                duplicateWorkTarget = (item, task)
+                            }
+                            .disabled(disabled)
+
+                            LiquidGlassCapsuleButton(title: L("取消", "Cancel"), systemImage: "nosign", size: .xs, role: .destructive, fullWidth: true) {
+                                cancelWorkTarget = (item, task)
+                            }
+                            .disabled(disabled)
+                        }
+                    }
+                }
+            } else {
+                LiquidGlassGroup(spacing: 7) {
+                    HStack(spacing: 7) {
+                        LiquidGlassProminentButton(title: L("确认完成", "Done"), systemImage: "checkmark", size: .sm, fullWidth: true) {
                             completeWorkTask(item: item, task: task)
                         }
                         .disabled(disabled)
-                    }
 
-                    if item.isOnline && works != nil {
-                        LiquidGlassCapsuleButton(title: L("派发", "Dispatch"), systemImage: "paperplane", size: .sm) {
-                            dispatchWorkTask = task
+                        if item.isOnline && works != nil {
+                            LiquidGlassCapsuleButton(title: L("派发", "Dispatch"), systemImage: "paperplane", size: .sm) {
+                                dispatchWorkTask = task
+                            }
+                            .disabled(disabled)
                         }
-                        .disabled(disabled)
-                    }
 
-                    if task.canSnooze {
-                        LiquidGlassCapsuleButton(title: L("延后", "Snooze"), systemImage: "alarm", size: .sm) {
-                            snoozeRequest = UnifiedSnoozeRequest(
-                                title: task.title,
-                                currentSnoozedUntil: task.taskSnoozedUntil,
-                                items: [item],
-                                snoozedEntry: nil,
-                                onApplied: nil
-                            )
+                        if task.canSnooze {
+                            LiquidGlassCapsuleButton(title: L("延后", "Snooze"), systemImage: "alarm", size: .sm) {
+                                snoozeRequest = UnifiedSnoozeRequest(
+                                    title: task.title,
+                                    currentSnoozedUntil: task.taskSnoozedUntil,
+                                    items: [item],
+                                    snoozedEntry: nil,
+                                    onApplied: nil
+                                )
+                            }
+                            .disabled(disabled)
                         }
-                        .disabled(disabled)
                     }
                 }
+            }
+        }
+    }
+
+    private func dispatchWorkTaskPlanOrDirect(
+        item: MasterAttentionItem,
+        task: BoardTask,
+        agentId: String,
+        mode: String?
+    ) {
+        guard let works else { return }
+        guard submittingIds.insert(item.id).inserted else { return }
+        errorById[item.id] = nil
+        Haptics.medium()
+        let agentName = works.agentRecord(task.deviceId, agentId)?.title ?? "Agent"
+        let label = mode == "plan"
+            ? L("已派发 \(agentName) 先出方案", "Planning started with \(agentName)")
+            : L("已派发 \(agentName) 开始执行", "Dispatched to \(agentName)")
+
+        withAnimation(motionAnimation) {
+            store.markMasterOptimisticDismissed(item.id)
+        }
+
+        Task {
+            defer { submittingIds.remove(item.id) }
+            do {
+                try await works.dispatch(task, agentId: agentId, note: "", mode: mode)
+                store.recordMasterResolved(
+                    id: item.id,
+                    domain: .works,
+                    agentName: agentName,
+                    title: item.title,
+                    summary: label
+                )
+                store.showBanner(label)
+                try? await Task.sleep(for: .seconds(4))
+                store.clearMasterOptimisticDismissed(item.id)
+            } catch {
+                withAnimation(motionAnimation) {
+                    store.clearMasterOptimisticDismissed(item.id)
+                }
+                errorById[item.id] = error.localizedDescription
             }
         }
     }
@@ -3131,7 +3276,7 @@ struct UnifiedPendingSheetView: View {
                       issue.archived != true else { continue }
                 let wf = works.workflow(deviceId, wid)
                 let ex = works.execution(deviceId, wid)
-                if wf?.accepted != true && wf?.closed != true && wf?.queue == nil && ex == nil {
+                if wf?.accepted != true && wf?.closed != true && ex == nil {
                     out.append(issue)
                 }
             }

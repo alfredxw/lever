@@ -25,6 +25,8 @@ struct NotesListView: View {
     @Environment(\.colorScheme) private var scheme
     @State private var stateFilter = "active"
     @State private var projectFilter: String? = nil
+    @State private var freeNotesOnly = true
+    @State private var movingNoteTarget: (device: String, note: TaskNoteSummary, currentProject: String)? = nil
     @State private var localSwipeCoordinator = SwipeRowCoordinator()
     @State private var ftsMatchedKeys: Set<String> = []
 
@@ -98,12 +100,21 @@ struct NotesListView: View {
         let scoped = stateScopedNotes
         let projects = computeAvailableProjects(from: scoped)
         let activeProject: String? = (projectFilter != nil && projects.contains(projectFilter!)) ? projectFilter : nil
+        let hasProjectNotes = !projects.isEmpty
         let visibleNotes: [NoteListEntry] = {
-            guard let proj = activeProject else { return scoped }
-            return scoped.filter { entry in
-                let resolved = (works.drafts[entry.id]?.project ?? entry.note.project)?.trimmedFast ?? ""
-                return resolved == proj
+            if let proj = activeProject {
+                return scoped.filter { entry in
+                    let resolved = (works.drafts[entry.id]?.project ?? entry.note.project)?.trimmedFast ?? ""
+                    return resolved == proj
+                }
             }
+            if freeNotesOnly && hasProjectNotes && stateFilter == "active" && term.isEmpty {
+                return scoped.filter { entry in
+                    let resolved = (works.drafts[entry.id]?.project ?? entry.note.project)?.trimmedFast ?? ""
+                    return resolved.isEmpty
+                }
+            }
+            return scoped
         }()
         let archived = archivedCount
         let deleted = deletedCount
@@ -156,9 +167,50 @@ struct NotesListView: View {
                             }
 
                             if !projects.isEmpty {
-                                if !showStatePills {
-                                    projectPill(label: L("全部", "All"), value: nil, active: activeProject)
+                                Button {
+                                    Haptics.light()
+                                    swipeCoordinator.closeOpenRow()
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                                        projectFilter = nil
+                                        freeNotesOnly = true
+                                    }
+                                } label: {
+                                    let active = activeProject == nil && freeNotesOnly
+                                    Text(L("自由笔记", "Free Notes"))
+                                        .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                                        .foregroundStyle(active ? LeverTheme.canvas : LeverTheme.inkSecondary)
+                                        .padding(.horizontal, 11)
+                                        .frame(height: 30)
+                                        .background(
+                                            Capsule()
+                                                .fill(active ? LeverTheme.inkPrimary : LeverTheme.surface)
+                                                .overlay(Capsule().strokeBorder(active ? Color.clear : LeverTheme.hairline, lineWidth: 0.5))
+                                        )
                                 }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    Haptics.light()
+                                    swipeCoordinator.closeOpenRow()
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                                        projectFilter = nil
+                                        freeNotesOnly = false
+                                    }
+                                } label: {
+                                    let active = activeProject == nil && !freeNotesOnly
+                                    Text(L("全部笔记", "All Notes"))
+                                        .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                                        .foregroundStyle(active ? LeverTheme.canvas : LeverTheme.inkSecondary)
+                                        .padding(.horizontal, 11)
+                                        .frame(height: 30)
+                                        .background(
+                                            Capsule()
+                                                .fill(active ? LeverTheme.inkPrimary : LeverTheme.surface)
+                                                .overlay(Capsule().strokeBorder(active ? Color.clear : LeverTheme.hairline, lineWidth: 0.5))
+                                        )
+                                }
+                                .buttonStyle(.plain)
+
                                 ForEach(projects, id: \.self) { proj in
                                     projectPill(label: "#\(proj)", value: proj, active: activeProject)
                                 }
@@ -244,6 +296,20 @@ struct NotesListView: View {
             try? await Task.sleep(for: .milliseconds(380))
             guard !Task.isCancelled else { return }
             NoteWebViewPool.shared.warmIfNeeded(store: works.store, isDark: scheme == .dark)
+        }
+        .sheet(isPresented: Binding(
+            get: { movingNoteTarget != nil },
+            set: { if !$0 { movingNoteTarget = nil } }
+        )) {
+            if let target = movingNoteTarget {
+                MoveNoteToProjectSheet(
+                    works: works,
+                    deviceId: target.device,
+                    noteId: target.note.id,
+                    noteTitle: target.note.title.isEmpty ? L("未命名笔记", "Untitled Note") : target.note.title,
+                    currentProject: target.currentProject
+                )
+            }
         }
     }
 
@@ -475,6 +541,26 @@ struct NotesListView: View {
         .contextMenu {
             if canManage {
                 if entry.note.state == "active" {
+                    Button {
+                        movingNoteTarget = (entry.device, entry.note, shownProject ?? "")
+                    } label: {
+                        Label(
+                            (shownProject?.isEmpty == false)
+                                ? L("调整所属项目…", "Move to Project…")
+                                : L("归入项目…", "Move to Project…"),
+                            systemImage: "folder"
+                        )
+                    }
+                    if shownProject?.isEmpty == false {
+                        Button {
+                            Task {
+                                await works.setNoteProject(entry.device, noteId: entry.note.id, project: "")
+                            }
+                        } label: {
+                            Label(L("移至自由笔记", "Move to Free Notes"), systemImage: "folder.badge.minus")
+                        }
+                    }
+                    Divider()
                     Button {
                         works.setNoteState(entry.device, entry.note.id, state: "archived")
                     } label: {
@@ -1472,7 +1558,6 @@ struct NoteEditorView: View {
                         resolvedTask,
                         agentId: oneClickId,
                         note: "",
-                        queued: false,
                         promptOverride: action.prompt,
                         images: action.images
                     )

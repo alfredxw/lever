@@ -5,6 +5,7 @@ enum NavDestination: Hashable {
     case chat(ChatRoute)
     case topic(TopicRoute)
     case note(NoteRoute)
+    case project(ProjectRoute)
     case automationPlan(PlanRoute)
     case automationRun(RunRoute)
     case settings(SettingsDestination)

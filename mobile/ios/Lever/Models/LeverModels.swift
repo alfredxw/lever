@@ -1075,9 +1075,6 @@ struct PeerAgentProfileBody: Encodable, Sendable {
     var allowRemoteDelegation: Bool? = nil
     var maxDelegationDepth: Int? = nil
     var delegationWaitMode: String? = nil
-    var taskConcurrency: Int? = nil
-    var taskStartIntervalMinutes: Int? = nil
-    var taskQueuePaused: Bool? = nil
     var memoryEnabled: Bool? = nil
     var memoryIsolateExternal: Bool? = nil
     var disableNativeMemory: Bool? = nil
@@ -1469,9 +1466,6 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var backgroundTopicModel: ModelTargetSpec?
     var subagentModel: ModelTargetSpec?
     var delegationWaitMode: String?
-    var taskConcurrency: Int?
-    var taskStartIntervalMinutes: Int?
-    var taskQueuePaused: Bool?
     var memoryEnabled: Bool?
     var memoryIsolateExternal: Bool?
     var disableNativeMemory: Bool?
@@ -1498,6 +1492,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var autoRetryReason: String? = nil
     var clarifications: [RequestClarification]? = nil
     var channelTurn: ChannelTurnSpec? = nil
+    var disableWriteTools: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case kind, id, agentId, chatId, sessionId, runId, taskId, dispatchId
@@ -1511,11 +1506,11 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case questions, options, answer, allowOnce, expiresAt, autoAnswered
         case instructions, projectId, skills, disabledSkills
         case backgroundTopicModel, subagentModel, delegationPolicy, delegations, acceptDelegations, allowRemoteDelegation, maxDelegationDepth, delegationWaitMode
-        case taskConcurrency, taskStartIntervalMinutes, taskQueuePaused, localOnly, archived
+        case localOnly, archived
         case memoryEnabled, memoryIsolateExternal, disableNativeMemory
         case source, channel, delegationSender, backgroundOnly, parentRunId
         case localDelegation, createdAgents, createdTopics, notifications, opening, handoffFrom, delegationReceipts, delegationAgentId, subagentId, evidences
-        case quote, autoRetryAt, autoRetryCount, autoRetryReason, clarifications, channelTurn
+        case quote, autoRetryAt, autoRetryCount, autoRetryReason, clarifications, channelTurn, disableWriteTools
         case privateFlag = "private"
     }
 
@@ -3730,8 +3725,6 @@ struct PeerIndex: Decodable {
             let subagentModel: ModelTargetSpec?
             let delegationWaitMode: String?
             let memoryEnabled, memoryIsolateExternal, disableNativeMemory: Bool?
-            let taskConcurrency, taskStartIntervalMinutes: Int?
-            let taskQueuePaused: Bool?
         }
         let id, name: String
         let createdAt, updatedAt: String?
@@ -3770,9 +3763,6 @@ struct PeerIndex: Decodable {
             r.backgroundTopicModel = profile.backgroundTopicModel
             r.subagentModel = profile.subagentModel
             r.delegationWaitMode = profile.delegationWaitMode
-            r.taskConcurrency = profile.taskConcurrency
-            r.taskStartIntervalMinutes = profile.taskStartIntervalMinutes
-            r.taskQueuePaused = profile.taskQueuePaused
             return r
         }
     }

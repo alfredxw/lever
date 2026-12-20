@@ -85,6 +85,8 @@ object WorksIssueApi {
         deadlineDueDate: String? = null,
         clearDeadline: Boolean = false,
         action: String? = null,
+        decisionReason: String? = null,
+        duplicateOfIssueId: String? = null,
         resultSequence: Long? = null,
     ): JsonObject = buildJsonObject {
         resultSequence?.let { put("resultSequence", it) }
@@ -108,6 +110,8 @@ object WorksIssueApi {
             )
         }
         action?.takeIf { it.isNotBlank() }?.let { put("action", it) }
+        decisionReason?.takeIf { it.isNotBlank() }?.let { put("decisionReason", it.trim()) }
+        duplicateOfIssueId?.takeIf { it.isNotBlank() }?.let { put("duplicateOfIssueId", it.trim()) }
     }
 
     fun buildSnoozePayload(snoozedUntilMs: Long): JsonObject = buildJsonObject {
@@ -117,13 +121,13 @@ object WorksIssueApi {
     fun buildDispatchPayload(
         commandId: String,
         agentId: String,
-        immediate: Boolean = false,
         note: String? = null,
+        mode: String? = null,
     ): JsonObject = buildJsonObject {
         put("commandId", commandId)
         put("agentId", agentId.trim())
-        put("immediate", immediate)
         note?.trim()?.takeIf { it.isNotEmpty() }?.let { put("note", it) }
+        mode?.trim()?.takeIf { it.isNotEmpty() }?.let { put("mode", it) }
     }
 
     fun buildBatchIssuesPayload(
@@ -166,24 +170,16 @@ object WorksIssueApi {
         }
     }
 
-    fun buildAgentTaskQueuePayload(
-        concurrency: Int,
-        startIntervalMinutes: Int,
-        paused: Boolean,
-    ): JsonObject = buildJsonObject {
-        put("taskConcurrency", concurrency.coerceIn(1, 4))
-        put("taskStartIntervalMinutes", startIntervalMinutes.coerceAtLeast(0))
-        put("taskQueuePaused", paused)
-    }
-
     fun buildTaskSourceUpdatePayload(
         enabled: Boolean? = null,
         intakeMode: String? = null,
         defaultAgentId: String? = null,
+        projectId: String? = null,
     ): JsonObject = buildJsonObject {
         enabled?.let { put("enabled", it) }
         intakeMode?.let { put("intakeMode", it) }
         defaultAgentId?.let { put("defaultAgentId", it) }
+        projectId?.let { put("projectId", it) }
     }
 
     fun buildNoteStatePayload(state: String): JsonObject = buildJsonObject {
@@ -200,11 +196,7 @@ object WorksIssueApi {
         issue.boardStatus?.takeIf { it.isNotBlank() }?.let { return it }
         if (issue.archived == true) return "archived"
         if (issue.returnedTodo == true) {
-            return when {
-                issue.queue != null -> "queued"
-                issue.done -> "done"
-                else -> "todo"
-            }
+            return if (issue.done) "done" else "todo"
         }
         when (issue.execution?.status) {
             "queued", "starting", "running", "cancelling" -> return "running"
@@ -213,9 +205,6 @@ object WorksIssueApi {
         if (issue.done) return "done"
         issue.execution?.let { exec ->
             return if (exec.status == "completed") "review" else "attention"
-        }
-        issue.queue?.let { q ->
-            return if (!q.error.isNullOrBlank()) "attention" else "queued"
         }
         return if (issue.status == "triage") "triage" else "todo"
     }
@@ -229,10 +218,8 @@ object WorksIssueApi {
             val devName = deviceNames[devId]?.takeIf { it.isNotBlank() } ?: devId
             for (issue in snap.issues) {
                 val exec = issue.execution
-                val queue = if (exec == null) issue.queue else null
                 val boardStatus = resolveBoardStatus(issue)
                 val agentId = exec?.agentId?.takeIf { it.isNotBlank() }
-                    ?: queue?.agentId?.takeIf { it.isNotBlank() }
                     ?: issue.assigneeAgentId?.takeIf { it.isNotBlank() }
                 items.add(
                     UnifiedTaskItem(
@@ -259,9 +246,12 @@ object WorksIssueApi {
                         localDueOverride = issue.localDueOverride == true,
                         snoozedUntil = issue.snoozedUntil?.takeIf { it > 0L },
                         execution = exec,
-                        queue = queue,
                         externalUrl = issue.externalUrl?.takeIf { it.isNotBlank() },
                         createdAt = issue.createdAt,
+                        resolution = issue.resolution?.takeIf { it.isNotBlank() },
+                        decisionReason = issue.decisionReason?.takeIf { it.isNotBlank() },
+                        duplicateOfIssueId = issue.duplicateOfIssueId?.takeIf { it.isNotBlank() },
+                        resolvedAt = issue.resolvedAt?.takeIf { it.isNotBlank() },
                     ),
                 )
             }
@@ -270,7 +260,6 @@ object WorksIssueApi {
             compareBy<UnifiedTaskItem> { it.isCompletedOrClosed }
                 .thenByDescending { it.needsAttention }
                 .thenByDescending { it.isActiveExecution }
-                .thenByDescending { it.isQueued }
                 .thenBy { it.dueAt ?: Long.MAX_VALUE }
                 .thenBy { prioritySortRank(it.priority) }
                 .thenByDescending { LeverDate.timestamp(it.createdAt) },

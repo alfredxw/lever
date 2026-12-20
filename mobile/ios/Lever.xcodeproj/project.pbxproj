@@ -217,6 +217,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		7ED866ED6BA8C8E1A5C2AC44 /* LiquidGlassControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 413571EA39889A08E45D12B5 /* LiquidGlassControls.swift */; };
 		0A360C455C7E7E181177CD6B /* NotesViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4361E1B4ED63F27FAEB7F65 /* NotesViews.swift */; };
 		03D401D761120F5A43A01617 /* TaskDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD57AB27F8AB712CD346C12E /* TaskDetailView.swift */; };
+		A802A812778BFA6DBB3E9BEB /* WorksProjectsUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 858642969EE11DD4727198A9 /* WorksProjectsUI.swift */; };
 		3163E2B221EB08DE6633348A /* WorksSearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59E9E50275BF24E7A2F2B570 /* WorksSearchView.swift */; };
 		BA3C19F23602F91A4520DBC2 /* WorksView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB8B77069A42C77F77B2FA90 /* WorksView.swift */; };
 		E62E36B416ECA772F53D7627 /* RemoteDesktopView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66F5041F63B2D7DE7C046D42 /* RemoteDesktopView.swift */; };
@@ -329,6 +330,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		413571EA39889A08E45D12B5 /* LiquidGlassControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LiquidGlassControls.swift"; path = "Lever/Views/Works/LiquidGlassControls.swift"; sourceTree = "<group>"; };
 		A4361E1B4ED63F27FAEB7F65 /* NotesViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "NotesViews.swift"; path = "Lever/Views/Works/NotesViews.swift"; sourceTree = "<group>"; };
 		FD57AB27F8AB712CD346C12E /* TaskDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TaskDetailView.swift"; path = "Lever/Views/Works/TaskDetailView.swift"; sourceTree = "<group>"; };
+		858642969EE11DD4727198A9 /* WorksProjectsUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorksProjectsUI.swift"; path = "Lever/Views/Works/WorksProjectsUI.swift"; sourceTree = "<group>"; };
 		59E9E50275BF24E7A2F2B570 /* WorksSearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorksSearchView.swift"; path = "Lever/Views/Works/WorksSearchView.swift"; sourceTree = "<group>"; };
 		EB8B77069A42C77F77B2FA90 /* WorksView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorksView.swift"; path = "Lever/Views/Works/WorksView.swift"; sourceTree = "<group>"; };
 		66F5041F63B2D7DE7C046D42 /* RemoteDesktopView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RemoteDesktopView.swift"; path = "Lever/Views/Workspace/RemoteDesktopView.swift"; sourceTree = "<group>"; };
@@ -449,6 +451,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				413571EA39889A08E45D12B5 /* LiquidGlassControls.swift */,
 				A4361E1B4ED63F27FAEB7F65 /* NotesViews.swift */,
 				FD57AB27F8AB712CD346C12E /* TaskDetailView.swift */,
+				858642969EE11DD4727198A9 /* WorksProjectsUI.swift */,
 				59E9E50275BF24E7A2F2B570 /* WorksSearchView.swift */,
 				EB8B77069A42C77F77B2FA90 /* WorksView.swift */,
 				66F5041F63B2D7DE7C046D42 /* RemoteDesktopView.swift */,
@@ -640,6 +643,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				7ED866ED6BA8C8E1A5C2AC44 /* LiquidGlassControls.swift in Sources */,
 				0A360C455C7E7E181177CD6B /* NotesViews.swift in Sources */,
 				03D401D761120F5A43A01617 /* TaskDetailView.swift in Sources */,
+				A802A812778BFA6DBB3E9BEB /* WorksProjectsUI.swift in Sources */,
 				3163E2B221EB08DE6633348A /* WorksSearchView.swift in Sources */,
 				BA3C19F23602F91A4520DBC2 /* WorksView.swift in Sources */,
 				E62E36B416ECA772F53D7627 /* RemoteDesktopView.swift in Sources */,

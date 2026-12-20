@@ -99,14 +99,22 @@ class WorksIssuesContractTest {
                     updatedAt = "2026-12-10T03:00:00Z",
                 ),
                 Issue(
-                    id = "i-queued",
+                    id = "i-running",
                     sourceKind = "note",
                     noteId = "n-1",
                     title = "Promoted note task",
-                    status = "todo",
-                    boardStatus = "queued",
+                    status = "in_progress",
+                    boardStatus = "running",
                     priority = "high",
-                    queue = TaskQueueEntry(id = "q-1", agentId = "agent-2", position = 1),
+                    assigneeAgentId = "agent-2",
+                    execution = TaskExecution(
+                        taskId = "i-running",
+                        agentId = "agent-2",
+                        chatId = "chat-1",
+                        sessionId = "sess-1",
+                        runId = "run-1",
+                        status = "running",
+                    ),
                     done = false,
                     createdAt = "2026-12-10T02:00:00Z",
                     updatedAt = "2026-12-10T02:00:00Z",
@@ -127,9 +135,9 @@ class WorksIssuesContractTest {
         )
         // Unpromoted note tasks in n-2 never flood the board.
         assertEquals(3, projected.size)
-        // Active queued task sorts first ahead of done/archived items.
-        assertEquals("i-queued", projected[0].taskId)
-        assertTrue(projected[0].isQueued)
+        // Active running task sorts first ahead of done/archived items.
+        assertEquals("i-running", projected[0].taskId)
+        assertTrue(projected[0].isActiveExecution)
         assertEquals("agent-2", projected[0].assigneeAgentId)
         assertEquals("n-1", projected[0].noteId)
 
@@ -196,11 +204,12 @@ class WorksIssuesContractTest {
         val dispatchPayload = WorksIssueApi.buildDispatchPayload(
             commandId = "dddddddd-dddd-dddd-dddd-dddddddddddd",
             agentId = "agent-9",
-            immediate = false,
+            mode = "plan",
         )
         assertEquals("dddddddd-dddd-dddd-dddd-dddddddddddd", dispatchPayload["commandId"]?.jsonPrimitive?.content)
         assertEquals("agent-9", dispatchPayload["agentId"]?.jsonPrimitive?.content)
-        assertFalse(dispatchPayload["immediate"]?.jsonPrimitive?.boolean == true)
+        assertEquals("plan", dispatchPayload["mode"]?.jsonPrimitive?.content)
+        assertNull(dispatchPayload["immediate"])
         assertNull(dispatchPayload["taskId"])
     }
 

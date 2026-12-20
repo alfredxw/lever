@@ -599,8 +599,7 @@ object MasterAttentionProjector {
                 WorkAttentionReason.TRIAGE -> L("待分诊", "Triage") to MasterAttentionBadgeTone.NEUTRAL
             }
 
-            val subtitle = task.queue?.error?.trim()?.takeIf { it.isNotEmpty() }
-                ?: task.localNote?.trim()?.takeIf { it.isNotEmpty() }
+            val subtitle = task.localNote?.trim()?.takeIf { it.isNotEmpty() }
                 ?: task.body?.trim()?.takeIf { it.isNotEmpty() }
                 ?: when (reason) {
                     WorkAttentionReason.TRIAGE -> L("新捕获的工作项，待确认是否纳入待办", "Captured work item awaiting triage")

@@ -46,6 +46,8 @@ struct TopicDetailView: View {
     @State private var inspectingAgentRef: CreatedAgentRef? = nil
     @State private var inspectingEvidence: SessionEvidence? = nil
     @State private var showPinEvidenceSheet = false
+    @State private var inspectingWorkTask: BoardTask? = nil
+    @State private var isStartingPlanExecution = false
     @State private var visibleRunLimit = TopicDetailView.initialVisibleRunLimit
     @State private var isSending = false
     @State private var inlineError: String?
@@ -1556,6 +1558,13 @@ struct TopicDetailView: View {
         .sheet(item: $renameTarget) { target in
             RenameConversationSheetView(store: store, target: target)
         }
+        .sheet(item: $inspectingWorkTask) { task in
+            if let works {
+                TaskDetailView(works: works, task: task) { _ in
+                    inspectingWorkTask = nil
+                }
+            }
+        }
     }
 
     // MARK: - Subviews
@@ -1890,6 +1899,22 @@ struct TopicDetailView: View {
                         Label(L("重命名话题", "Rename Topic"), systemImage: "pencil")
                     }
                 }
+                if let works,
+                   works.canEditWorks(route.deviceId),
+                   boundWorkTask == nil,
+                   agentRecord?.archived != true,
+                   !isMainSession {
+                    Button {
+                        Haptics.light()
+                        promoteCurrentTopicToWorkItem(works: works)
+                    } label: {
+                        Label(L("转为工作项", "Promote to Work Item"), systemImage: "checklist")
+                    }
+                }
+            }
+
+            if let works, let task = boundWorkTask {
+                topicWorkItemRibbon(works: works, task: task)
             }
 
             if let evidences = topic?.evidences, !evidences.isEmpty {
@@ -3975,6 +4000,177 @@ struct TopicDetailView: View {
                 inlineError = error.localizedDescription
             }
         }
+    }
+
+    // MARK: - Bound Work Item Lifecycle Ribbon & Casual Promote
+
+    private var boundWorkTask: BoardTask? {
+        guard let works else { return nil }
+        let tasks = works.boardTasks(route.deviceId)
+        if let byExec = tasks.first(where: { $0.execution?.sessionId == currentTopicId }) {
+            return byExec
+        }
+        if let issues = works.works[route.deviceId]?.issues,
+           let matchedIssue = issues.first(where: { $0.origin?.sessionId == currentTopicId }),
+           let task = tasks.first(where: { $0.taskId == matchedIssue.id }) {
+            return task
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func topicWorkItemRibbon(works: WorksStore, task: BoardTask) -> some View {
+        let latestRun = contiguousRuns.last
+        let isRunning = activeTopicRun != nil
+        let isDone = task.status == .done
+        let isCancelled = task.isDecisionClosed || task.status == .closed
+        let isPlanRun = latestRun?.disableWriteTools == true
+        let isPlanReady = !isRunning && !isDone && !isCancelled && isPlanRun && latestRun?.status == "completed"
+        let editable = works.canEditWorks(route.deviceId) && works.isOnline(route.deviceId) && agentRecord?.archived != true
+
+        let stageInfo: (label: String, dot: Color) = {
+            if isDone { return (L("已完成", "Done"), LeverTheme.runningEmerald) }
+            if isCancelled {
+                return (
+                    task.isDuplicate ? L("已标重", "Duplicate") : L("已取消", "Cancelled"),
+                    LeverTheme.inkTertiary
+                )
+            }
+            if isRunning {
+                return (
+                    isPlanRun ? L("出方案中", "Planning") : L("执行中", "Executing"),
+                    isPlanRun ? LeverTheme.syncBlue : LeverTheme.runningEmerald
+                )
+            }
+            if isPlanReady { return (L("方案待确认", "Plan Ready"), LeverTheme.approvalAmber) }
+            if task.status == .review { return (L("待验收", "Ready for Review"), LeverTheme.approvalAmber) }
+            return (task.status.label, LeverTheme.inkTertiary)
+        }()
+
+        let pill = HStack(spacing: 8) {
+            Button {
+                Haptics.light()
+                inspectingWorkTask = task
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(stageInfo.dot)
+                        .frame(width: 7, height: 7)
+                    if !task.project.isEmpty {
+                        Text(task.project)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .lineLimit(1)
+                        Text("·")
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                    }
+                    Text(stageInfo.label)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+
+            if isPlanReady && editable {
+                LiquidGlassProminentButton(
+                    title: L("按方案开始执行", "Start Execution"),
+                    systemImage: "play.fill",
+                    size: .xs,
+                    isLoading: isStartingPlanExecution
+                ) {
+                    startPlanExecution()
+                }
+                .disabled(isStartingPlanExecution)
+            } else if task.status == .review && editable {
+                LiquidGlassProminentButton(
+                    title: L("确认完成", "Approve & Done"),
+                    systemImage: "checkmark",
+                    size: .xs
+                ) {
+                    works.setDone(task, true)
+                    store.showBanner(L("已确认完成", "Marked done"))
+                }
+            } else {
+                Button {
+                    Haptics.light()
+                    inspectingWorkTask = task
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 7)
+        .frame(height: 38)
+
+        Group {
+            if #available(iOS 26.0, *) {
+                pill.glassEffect(.regular.interactive(), in: Capsule())
+            } else {
+                pill
+                    .background(LeverTheme.surfaceElevated, in: Capsule())
+                    .overlay(Capsule().strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.5))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
+    }
+
+    private func startPlanExecution() {
+        guard !isStartingPlanExecution else { return }
+        isStartingPlanExecution = true
+        inlineError = nil
+        let targetChatId = currentChatId
+        let targetIsPrivate = currentIsPrivate
+        let targetTopicId = currentTopicId
+        Task {
+            defer { isStartingPlanExecution = false }
+            do {
+                _ = try await store.sendMessage(
+                    deviceId: route.deviceId,
+                    agentId: route.agentId,
+                    chatId: targetChatId,
+                    isPrivate: targetIsPrivate,
+                    text: L("方案清晰，按确认的方案开始执行。", "Plan approved. Proceed with executing the plan."),
+                    mode: isMainSession ? .main : .topicReply(targetTopicId),
+                    delivery: "queue"
+                )
+                store.showBanner(L("已开始按方案执行", "Execution started"))
+            } catch {
+                inlineError = error.localizedDescription
+            }
+        }
+    }
+
+    private func promoteCurrentTopicToWorkItem(works: WorksStore) {
+        let projectName: String = {
+            if let pid = agentRecord?.projectId, !pid.isEmpty,
+               let proj = works.projects(on: route.deviceId).first(where: { $0.id == pid }) {
+                return proj.name
+            }
+            return ""
+        }()
+        let safeTitle = String(topicTitle.prefix(80))
+        let originRunId = contiguousRuns.last?.id
+        _ = works.createWorkItem(
+            route.deviceId,
+            title: safeTitle,
+            body: "",
+            project: projectName,
+            priority: "",
+            assignee: route.agentId,
+            originRunId: originRunId
+        )
+        let suffix = projectName.isEmpty ? "" : L("（归入「\(projectName)」）", " (in \"\(projectName)\")")
+        store.showBanner(L("已转为工作项\(suffix)", "Promoted to work item\(suffix)"))
     }
 
     private func handleStop(runId: String) {

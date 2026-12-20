@@ -116,13 +116,33 @@ data class TaskExecution(
 
 @Immutable
 @Serializable
-data class TaskQueueEntry(
+data class WorksProject(
     val id: String,
-    val agentId: String = "",
-    val position: Int? = null,
-    val nextStartAt: Long? = null,
-    val error: String? = null,
-)
+    val name: String = "",
+    val roots: List<WorkspaceRoot>? = null,
+    val primaryRootId: String? = null,
+    val createdAt: String? = null,
+    val updatedAt: String? = null,
+) {
+    val primaryRootPath: String?
+        get() {
+            val list = roots.orEmpty()
+            if (list.isEmpty()) return null
+            if (!primaryRootId.isNullOrBlank()) {
+                list.firstOrNull { it.id == primaryRootId }?.let { return it.path }
+            }
+            return list.firstOrNull()?.path
+        }
+
+    val compactScopeDisplay: String?
+        get() {
+            val raw = primaryRootPath?.trim().orEmpty()
+            if (raw.isEmpty()) return null
+            val parts = raw.split('/').filter { it.isNotEmpty() }
+            if (parts.size <= 2) return raw
+            return "…/" + parts.takeLast(2).joinToString("/")
+        }
+}
 
 /**
  * Unified Works issue returned by `/api/tasks/issues` and `/api/tasks/snapshot`.
@@ -154,6 +174,10 @@ data class Issue(
     val project: String? = null,
     val status: String = "todo",
     val boardStatus: String? = null,
+    val resolution: String? = null,
+    val decisionReason: String? = null,
+    val duplicateOfIssueId: String? = null,
+    val resolvedAt: String? = null,
     val returnedTodo: Boolean? = null,
     val priority: String? = null,
     val assigneeAgentId: String? = null,
@@ -166,7 +190,6 @@ data class Issue(
     val archived: Boolean? = null,
     val done: Boolean = false,
     val execution: TaskExecution? = null,
-    val queue: TaskQueueEntry? = null,
     val createdAt: String = "",
     val updatedAt: String = "",
 )
@@ -189,6 +212,8 @@ data class TaskViewFilters(
 data class TaskView(
     val id: String,
     val name: String = "",
+    val projectId: String? = null,
+    val display: String? = null,
     val group: String = "",
     val sort: String? = null,
     val filters: TaskViewFilters = TaskViewFilters(),
@@ -203,11 +228,10 @@ data class TaskSource(
     val pluginId: String = "",
     val contributionId: String = "",
     val name: String = "",
+    val projectId: String? = null,
     val summary: String? = null,
     val intakeMode: String? = null,
     val defaultAgentId: String? = null,
-    val autoQueue: Boolean = false,
-    val safePlanOnly: Boolean = true,
     val enabled: Boolean = false,
     val pluginEnabled: Boolean = false,
     val syncPending: Boolean = false,
@@ -229,21 +253,14 @@ data class TaskReminderSettings(
 
 @Immutable
 @Serializable
-data class AgentTaskQueueSettings(
-    val taskConcurrency: Int? = null,
-    val taskStartIntervalMinutes: Int? = null,
-    val taskQueuePaused: Boolean? = null,
-)
-
-@Immutable
-@Serializable
 data class WorksSnapshot(
+    val projects: List<WorksProject> = emptyList(),
     val issues: List<Issue> = emptyList(),
     val notes: List<TaskNoteSummary> = emptyList(),
     val views: List<TaskView> = emptyList(),
     val sources: List<TaskSource> = emptyList(),
     val reminderSettings: TaskReminderSettings = TaskReminderSettings(),
-    val agentQueues: Map<String, AgentTaskQueueSettings>? = null,
+    val bookmarkNoteId: String? = null,
     val notesError: String? = null,
 )
 
@@ -565,7 +582,7 @@ data class UnifiedTaskItem(
     val priority: String? = null,
     val noteId: String? = null,
     val assigneeAgentId: String? = null,
-    val boardStatus: String = "todo", // triage | todo | queued | running | attention | review | done | archived
+    val boardStatus: String = "todo", // triage | todo | running | attention | review | done | archived
     val done: Boolean = false,
     val closed: Boolean = false,
     val accepted: Boolean = true,
@@ -574,23 +591,29 @@ data class UnifiedTaskItem(
     val localDueOverride: Boolean = false,
     val snoozedUntil: Long? = null,
     val execution: TaskExecution? = null,
-    val queue: TaskQueueEntry? = null,
     val externalUrl: String? = null,
     val createdAt: String = "",
+    val resolution: String? = null,
+    val decisionReason: String? = null,
+    val duplicateOfIssueId: String? = null,
+    val resolvedAt: String? = null,
 ) {
     val compositeId: String get() = "$deviceId:$taskId"
+    val isCancelled: Boolean get() = resolution == "cancelled"
+    val isDuplicate: Boolean get() = resolution == "duplicate"
+    val isDecisionClosed: Boolean get() = isCancelled || isDuplicate
     val isArchived: Boolean get() = closed || boardStatus == "archived"
     val isCompletedOrClosed: Boolean get() = done || isArchived || boardStatus == "done"
-    val isQueued: Boolean get() = boardStatus == "queued" || (execution == null && queue != null)
     val isActiveExecution: Boolean
         get() = boardStatus == "running" || (execution != null && isActiveRunStatus(execution.status))
+    val isActiveWork: Boolean
+        get() = isActiveExecution || needsAttention || boardStatus == "review"
     val needsAttention: Boolean
         get() = boardStatus == "attention" ||
             execution?.status == "waiting_user" ||
-            execution?.status == "failed" ||
-            !queue?.error.isNullOrBlank()
+            execution?.status == "failed"
     val canEditIssue: Boolean
-        get() = sourceKind != "automation" && !isActiveExecution && !isQueued
+        get() = sourceKind != "automation" && !isActiveExecution
 
     fun isSnoozed(nowMs: Long = System.currentTimeMillis()): Boolean =
         !isCompletedOrClosed && (snoozedUntil ?: 0L) > nowMs

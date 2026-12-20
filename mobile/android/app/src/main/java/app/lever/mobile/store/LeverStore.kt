@@ -2039,6 +2039,11 @@ class LeverStore(context: Context) {
         }
     }
 
+    fun agentsForProject(deviceId: String, projectId: String): List<ArchiveRecord> =
+        indexByDevice[deviceId].orEmpty().filter {
+            it.kind == "agent" && it.archived != true && it.projectId == projectId
+        }
+
     fun sendMessage(
         deviceId: String,
         agentId: String,

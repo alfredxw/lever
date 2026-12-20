@@ -1753,37 +1753,74 @@ private fun MasterDecisionCard(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         when (kind.reason) {
                             WorkAttentionReason.TRIAGE -> {
-                                DeckPrimaryBtn(
-                                    text = L("纳入待办", "Accept"),
-                                    icon = Icons.Outlined.Check,
-                                    enabled = !disabled,
-                                    onClick = {
-                                        LeverHaptics.light(view)
-                                        val label = L("已纳入待办", "Accepted")
-                                        store.worksStore.updateIssue(
-                                            deviceId = task.deviceId,
-                                            issueId = task.taskId,
-                                            action = "accept",
-                                            successBanner = label,
+                                val preferredAgentId = store.worksStore.preferredAgentIdFor(task)
+                                val preferredAgentName = preferredAgentId?.let { aid ->
+                                    state.feedRows.firstOrNull { it.device.id == task.deviceId && it.agentId == aid }?.name
+                                } ?: "Agent"
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        if (preferredAgentId != null && item.isOnline) {
+                                            DeckPrimaryBtn(
+                                                text = L("让 $preferredAgentName 出方案", "Plan with $preferredAgentName"),
+                                                icon = Icons.Outlined.AutoAwesome,
+                                                enabled = !disabled,
+                                                onClick = {
+                                                    LeverHaptics.light(view)
+                                                    val label = L("已派发 $preferredAgentName 出方案", "Planning with $preferredAgentName")
+                                                    store.worksStore.dispatchTaskToAgent(
+                                                        deviceId = task.deviceId,
+                                                        taskId = task.taskId,
+                                                        agentId = preferredAgentId,
+                                                        mode = "plan",
+                                                    )
+                                                    store.recordMasterResolved(item.id, MasterAttentionDomain.WORKS, preferredAgentName, item.title, label)
+                                                },
+                                            )
+                                        } else {
+                                            DeckPrimaryBtn(
+                                                text = L("纳入需求列表", "Accept"),
+                                                icon = Icons.Outlined.Check,
+                                                enabled = !disabled,
+                                                onClick = {
+                                                    LeverHaptics.light(view)
+                                                    val label = L("已纳入需求列表", "Accepted")
+                                                    store.worksStore.updateIssue(
+                                                        deviceId = task.deviceId,
+                                                        issueId = task.taskId,
+                                                        action = "accept",
+                                                        successBanner = label,
+                                                    )
+                                                    store.recordMasterResolved(item.id, MasterAttentionDomain.WORKS, item.agentName, item.title, label)
+                                                },
+                                            )
+                                        }
+                                        DeckSecondaryBtn(
+                                            text = L("入列表", "List"),
+                                            enabled = !disabled,
+                                            onClick = {
+                                                LeverHaptics.light(view)
+                                                val label = L("已纳入需求列表", "Accepted")
+                                                store.worksStore.updateIssue(
+                                                    deviceId = task.deviceId,
+                                                    issueId = task.taskId,
+                                                    action = "accept",
+                                                    successBanner = label,
+                                                )
+                                                store.recordMasterResolved(item.id, MasterAttentionDomain.WORKS, item.agentName, item.title, label)
+                                            },
                                         )
-                                        store.recordMasterResolved(item.id, MasterAttentionDomain.WORKS, item.agentName, item.title, label)
-                                    },
-                                )
-                                DeckSecondaryBtn(
-                                    text = L("归档", "Archive"),
-                                    enabled = !disabled,
-                                    onClick = {
-                                        LeverHaptics.light(view)
-                                        val label = L("已归档", "Archived")
-                                        store.worksStore.updateIssue(
-                                            deviceId = task.deviceId,
-                                            issueId = task.taskId,
-                                            archived = true,
-                                            successBanner = label,
+                                        DeckSecondaryBtn(
+                                            text = L("取消", "Cancel"),
+                                            enabled = !disabled,
+                                            onClick = {
+                                                LeverHaptics.light(view)
+                                                val label = L("已取消留痕", "Cancelled")
+                                                store.worksStore.cancelIssue(task.deviceId, task.taskId)
+                                                store.recordMasterResolved(item.id, MasterAttentionDomain.WORKS, item.agentName, item.title, label)
+                                            },
                                         )
-                                        store.recordMasterResolved(item.id, MasterAttentionDomain.WORKS, item.agentName, item.title, label)
-                                    },
-                                )
+                                    }
+                                }
                             }
                             WorkAttentionReason.REVIEW -> {
                                 DeckPrimaryBtn(

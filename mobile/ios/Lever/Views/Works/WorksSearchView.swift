@@ -401,10 +401,9 @@ struct WorksSearchView: View {
         case .review: 1
         case .unconfirmed: 2
         case .running: 3
-        case .queued: 4
-        case .todo: 5
-        case .done: 6
-        case .closed: 7
+        case .todo: 4
+        case .done: 5
+        case .closed: 6
         }
     }
 

@@ -24,6 +24,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.lever.mobile.ui.workspace.RemoteDesktopDialog
@@ -187,6 +188,94 @@ fun TopicDetailScreen(
                 else onOpenTerminal(device, route.agentId, route.topicId, activeDraftKey)
             },
         )
+
+        val boundWorkTask = remember(worksState.unifiedTasks, route.deviceId, route.topicId) {
+            worksState.unifiedTasks.firstOrNull {
+                it.deviceId == route.deviceId && it.execution?.sessionId == route.topicId
+            }
+        }
+        val latestRun = remember(runs) { runs.lastOrNull() }
+        val isTopicRunning = remember(runs) { runs.any { isActiveRunStatus(it.status) } }
+
+        if (boundWorkTask != null) {
+            val isPlanRun = latestRun?.disableWriteTools == true
+            val isPlanReady = !isTopicRunning && !boundWorkTask.isCompletedOrClosed && isPlanRun && latestRun?.status == "completed"
+            val canControlWork = device?.online == true && device.node?.readOnlyFs != true && agent?.archived != true
+            val stageLabel = when {
+                boundWorkTask.done -> L("已完成", "Done")
+                boundWorkTask.isDuplicate -> L("已标重", "Duplicate")
+                boundWorkTask.isCancelled || boundWorkTask.isArchived -> L("已取消", "Cancelled")
+                isTopicRunning -> if (isPlanRun) L("出方案中", "Planning") else L("执行中", "Executing")
+                isPlanReady -> L("方案待确认", "Plan Ready")
+                boundWorkTask.boardStatus == "review" -> L("待验收", "Ready for Review")
+                else -> L("待办", "To Do")
+            }
+            val dotColor = when {
+                boundWorkTask.done || (isTopicRunning && !isPlanRun) -> colors.runningEmerald
+                isPlanReady || boundWorkTask.boardStatus == "review" -> colors.approvalAmber
+                isTopicRunning -> colors.accentBlue
+                else -> colors.inkTertiary
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.surface)
+                    .border(0.5.dp, colors.hairlineStrong, RoundedCornerShape(999.dp))
+                    .padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                Text(
+                    text = buildString {
+                        boundWorkTask.project?.takeIf { it.isNotBlank() }?.let { append(it).append(" · ") }
+                        append(stageLabel)
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isPlanReady && canControlWork) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.inkPrimary)
+                            .iosPressClickable {
+                                LeverHaptics.confirm(view)
+                                store.sendMessage(
+                                    deviceId = route.deviceId,
+                                    agentId = route.agentId,
+                                    chatId = route.chatId,
+                                    isPrivate = route.isPrivate,
+                                    mode = SendTargetMode.TopicReply(route.topicId),
+                                    text = L("方案清晰，按确认的方案开始执行。", "Plan approved. Proceed with executing the plan."),
+                                )
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text(L("按方案开始执行", "Start Execution"), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = colors.surface)
+                    }
+                } else if (boundWorkTask.boardStatus == "review" && canControlWork) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.inkPrimary)
+                            .iosPressClickable {
+                                LeverHaptics.confirm(view)
+                                store.worksStore.toggleTaskDone(boundWorkTask)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text(L("确认完成", "Approve & Done"), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = colors.surface)
+                    }
+                }
+            }
+        }
 
         if (evidences.isNotEmpty()) {
             SessionEvidenceBar(

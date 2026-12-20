@@ -3,7 +3,7 @@ import SwiftUI
 /// Desktop-aligned Task Workbench Sheet (`BoardTaskDetail`):
 /// - In-place property pills (Status, Assignee Avatar, Priority, Project)
 /// - 1-tap Liquid Glass deadline presets + custom DatePicker
-/// - Live execution / queue telemetry + inline quick follow-up composer
+/// - Live execution telemetry + inline quick follow-up composer
 /// - Context-aware floating Liquid Glass action bar
 struct TaskDetailView: View {
     @Bindable var works: WorksStore
@@ -12,9 +12,11 @@ struct TaskDetailView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var dispatching = false
-    @State private var dispatchInitialQueued = false
     @State private var editing: EditingWorkItem?
     @State private var showSnoozeSheet = false
+    @State private var showCancelSheet = false
+    @State private var showDuplicateSheet = false
+    @State private var showCreateProjectSheet = false
     @State private var showCustomDatePicker = false
     @State private var customDueDate: Date = .now
     @State private var editingProjectAlert = false
@@ -41,6 +43,10 @@ struct TaskDetailView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     heroCard
 
+                    if current.isDecisionClosed {
+                        decisionAuditCard
+                    }
+
                     if current.isTaskSnoozed() || current.isTaskSnoozeEnded() {
                         snoozeStatusCard
                     }
@@ -55,7 +61,7 @@ struct TaskDetailView: View {
                         localNoteCard
                     }
 
-                    if current.execution != nil || current.queue != nil {
+                    if current.execution != nil {
                         executionAndFollowUpCard
                     }
                 }
@@ -85,7 +91,7 @@ struct TaskDetailView: View {
                 }
             }
             .sheet(isPresented: $dispatching) {
-                DispatchSheet(works: works, task: current, initialQueued: dispatchInitialQueued)
+                DispatchSheet(works: works, task: current)
             }
             .sheet(item: $editing) {
                 WorkItemEditor(works: works, editing: $0)
@@ -101,6 +107,21 @@ struct TaskDetailView: View {
                         works.applyWorkflowWithUndo(current, action: "unsnooze")
                     } : nil
                 )
+            }
+            .sheet(isPresented: $showCancelSheet) {
+                TaskCancelSheet(taskTitle: current.title) { reason in
+                    works.cancelTask(current, reason: reason)
+                }
+            }
+            .sheet(isPresented: $showDuplicateSheet) {
+                TaskDuplicateSheet(works: works, task: current) { targetId in
+                    works.markTaskDuplicate(current, of: targetId)
+                }
+            }
+            .sheet(isPresented: $showCreateProjectSheet) {
+                CreateProjectSheet(works: works, deviceId: current.deviceId) { created in
+                    works.patchWorkItem(current.deviceId, id: current.taskId, project: created.name)
+                }
             }
             .alert(L("设置项目标签", "Set Project Tag"), isPresented: $editingProjectAlert) {
                 TextField(L("项目名称（留空清除）", "Project name (blank to clear)"), text: $projectDraft)
@@ -120,7 +141,7 @@ struct TaskDetailView: View {
                 }
                 Button(L("取消", "Cancel"), role: .cancel) {}
             } message: {
-                Text(L("排队中的派发会撤回；原始笔记、外部记录和已有对话历史会保留。", "Queued dispatches will be withdrawn. Source notes, external records, and existing conversations will be kept."))
+                Text(L("原始笔记、外部记录和已有对话历史会保留。", "Source notes, external records, and existing conversations will be kept."))
             }
             .onAppear {
                 localNoteDraft = current.localNote
@@ -238,6 +259,56 @@ struct TaskDetailView: View {
         }
     }
 
+    // MARK: - Decision Audit Banner (Cancelled / Duplicate)
+
+    private var decisionAuditCard: some View {
+        let dupTarget = current.duplicateOfIssueId.flatMap { dupId in
+            works.boardTasks(current.deviceId).first { $0.taskId == dupId }
+        }
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 7) {
+                Image(systemName: current.isDuplicate ? "doc.on.doc" : "nosign")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                Text(
+                    current.isDuplicate
+                        ? L("已标记为重复需求", "Marked as Duplicate")
+                        : L("此需求已取消留痕", "Cancelled (Logged)")
+                )
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkPrimary)
+                Spacer()
+            }
+
+            if let reason = current.decisionReason, !reason.isEmpty {
+                Text(reason)
+                    .font(.system(size: 13))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let dupTarget {
+                Text(L("重复原需求：\(dupTarget.title)", "Duplicate of: \(dupTarget.title)"))
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .lineLimit(2)
+            }
+
+            if editable {
+                LiquidGlassCapsuleButton(title: L("重新打开需求", "Reopen Work Item"), systemImage: "arrow.uturn.backward", size: .xs) {
+                    works.reopenTask(current)
+                }
+            }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(LeverTheme.surfaceInset)
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.5))
+        )
+    }
+
     // MARK: - Snooze Status Banner
 
     @ViewBuilder
@@ -306,7 +377,7 @@ struct TaskDetailView: View {
     // MARK: - In-Place Properties Grid
 
     private var propertiesCard: some View {
-        let canPatchIssue = editable && current.record != "automation" && workItem != nil && current.execution == nil && current.queue == nil
+        let canPatchIssue = editable && current.record != "automation" && workItem != nil && current.execution == nil
         let canPatchProject = canPatchIssue && workItem?.sourceKind != "external" && workItem?.sourceKind != "note"
 
         return WorkbenchCard(padding: 0) {
@@ -416,11 +487,18 @@ struct TaskDetailView: View {
                                     }
                                 }
                             }
+                            if works.isAdmin(current.deviceId) && works.isOnline(current.deviceId) {
+                                Button {
+                                    showCreateProjectSheet = true
+                                } label: {
+                                    Label(L("新建项目（共享 Scope）…", "New Project (Shared Scope)…"), systemImage: "folder.badge.plus")
+                                }
+                            }
                             Button {
                                 projectDraft = current.project
                                 editingProjectAlert = true
                             } label: {
-                                Label(L("输入新项目名…", "Enter New Project…"), systemImage: "pencil")
+                                Label(L("输入自定义标签…", "Enter Custom Tag…"), systemImage: "pencil")
                             }
                         } label: {
                             HStack(spacing: 5) {
@@ -615,12 +693,7 @@ struct TaskDetailView: View {
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(LeverTheme.inkPrimary)
 
-                        if let q = current.queue {
-                            let wait = works.queueWaitSummary(for: current) ?? L("排队中", "Queued")
-                            Text(q.position.map { L("队列第 \($0) 位 · \(wait)", "Queue #\($0) · \(wait)") } ?? wait)
-                                .font(.system(size: 12).monospacedDigit())
-                                .foregroundStyle(q.error != nil ? LeverTheme.approvalAmber : LeverTheme.inkSecondary)
-                        } else if let ex = current.execution {
+                        if let ex = current.execution {
                             Text(L("会话状态：\(executionStatusLabel(ex.status))", "Status: \(executionStatusLabel(ex.status))"))
                                 .font(.system(size: 12))
                                 .foregroundStyle(LeverTheme.inkSecondary)
@@ -739,8 +812,7 @@ struct TaskDetailView: View {
                             works.applyWorkflowWithUndo(current, action: "accept")
                         }
                         if online {
-                            LiquidGlassCapsuleButton(title: L("收下并入队", "Accept & Queue"), systemImage: "paperplane", size: .md) {
-                                dispatchInitialQueued = true
+                            LiquidGlassCapsuleButton(title: L("收下并派发", "Accept & Dispatch"), systemImage: "paperplane", size: .md) {
                                 dispatching = true
                             }
                         }
@@ -765,19 +837,6 @@ struct TaskDetailView: View {
                     } else if let ex = current.execution {
                         LiquidGlassProminentButton(title: L("打开对话", "Open Chat"), systemImage: "bubble.left.fill", size: .md, fullWidth: true) {
                             jumpToChat(ex)
-                        }
-                    }
-
-                case .queued:
-                    if editable {
-                        LiquidGlassCapsuleButton(title: L("撤回待办", "Withdraw"), systemImage: "arrow.uturn.backward", size: .md) {
-                            works.workflow(current, "withdraw")
-                        }
-                        if online {
-                            LiquidGlassProminentButton(title: L("立即开始", "Start Now"), systemImage: "play.fill", size: .md, fullWidth: true) {
-                                dispatchInitialQueued = false
-                                dispatching = true
-                            }
                         }
                     }
 
@@ -812,11 +871,6 @@ struct TaskDetailView: View {
                     if editable {
                         if online && current.record != "automation" {
                             LiquidGlassProminentButton(title: L("交给 Agent", "Dispatch"), systemImage: "paperplane.fill", size: .md, fullWidth: true) {
-                                dispatchInitialQueued = false
-                                dispatching = true
-                            }
-                            LiquidGlassCapsuleButton(title: L("入队", "Queue"), systemImage: "clock.badge.checkmark", size: .md) {
-                                dispatchInitialQueued = true
                                 dispatching = true
                             }
                         }
@@ -893,6 +947,26 @@ struct TaskDetailView: View {
                 } label: {
                     Label(L("编辑标题与描述", "Edit Title & Details"), systemImage: "pencil")
                 }
+            }
+            if current.record != "automation" && current.status != .done && current.status != .closed {
+                Button {
+                    showDuplicateSheet = true
+                } label: {
+                    Label(L("标记为重复…", "Mark as Duplicate…"), systemImage: "doc.on.doc")
+                }
+                Button(role: .destructive) {
+                    showCancelSheet = true
+                } label: {
+                    Label(L("取消并留痕…", "Cancel with Reason…"), systemImage: "nosign")
+                }
+                Divider()
+            } else if current.isDecisionClosed {
+                Button {
+                    works.reopenTask(current)
+                } label: {
+                    Label(L("重新打开", "Reopen"), systemImage: "arrow.uturn.backward")
+                }
+                Divider()
             }
             if let noteId = current.noteId {
                 Button {
@@ -1109,7 +1183,7 @@ struct WorksAgentPickerSheet: View {
                                 if showLoadTelemetry {
                                     Text(formatAgentLoadSubtitle(metric))
                                         .font(.system(size: 12).monospacedDigit())
-                                        .foregroundStyle(metric.paused ? LeverTheme.approvalAmber : LeverTheme.inkTertiary)
+                                        .foregroundStyle(metric.attention > 0 ? LeverTheme.approvalAmber : LeverTheme.inkTertiary)
                                 }
                             }
 
@@ -1156,18 +1230,23 @@ struct WorksAgentPickerSheet: View {
 }
 
 private func formatAgentLoadSubtitle(_ m: AgentQueueMetric) -> String {
-    var parts = [L("并发 \(m.running)/\(m.concurrency)", "Load \(m.running)/\(m.concurrency)")]
-    if m.queued > 0 { parts.append(L("排队 +\(m.queued)", "Queued +\(m.queued)")) }
-    if m.paused { parts.append(L("队列已暂停", "Queue Paused")) }
+    var parts: [String] = []
+    if m.running > 0 {
+        parts.append(L("\(m.running) 运行中", "\(m.running) running"))
+    } else {
+        parts.append(L("空闲", "Idle"))
+    }
+    if m.attention > 0 {
+        parts.append(L("需审批 \(m.attention)", "Approval \(m.attention)"))
+    }
     return parts.joined(separator: " · ")
 }
 
-// MARK: - Redesigned Task Dispatch & Queue Sheet
+// MARK: - Task Dispatch Sheet
 
 struct DispatchSheet: View {
     private var notePresets: [String] {
         [
-            L("只出方案", "Plan only"),
             L("先排查原因", "Investigate first"),
             L("不改代码", "Do not edit code"),
             L("先写测试", "Write tests first"),
@@ -1176,12 +1255,11 @@ struct DispatchSheet: View {
 
     @Bindable var works: WorksStore
     let task: BoardTask
-    var initialQueued: Bool = false
     var promptOverride: String? = nil
     var images: [JSONValue]? = nil
     @Environment(\.dismiss) private var dismiss
 
-    @State private var queued = false
+    @State private var planMode = false
     @State private var agentId: String = ""
     @State private var agentReason: DispatchAgentReason? = nil
     @State private var didManuallyPickAgent = false
@@ -1347,7 +1425,7 @@ struct DispatchSheet: View {
                                                     .lineLimit(1)
                                                 Text(formatAgentLoadSubtitle(metric))
                                                     .font(.system(size: 12).monospacedDigit())
-                                                    .foregroundStyle(metric.paused ? LeverTheme.approvalAmber : LeverTheme.inkTertiary)
+                                                    .foregroundStyle(metric.attention > 0 ? LeverTheme.approvalAmber : LeverTheme.inkTertiary)
                                                     .lineLimit(1)
                                             }
                                         } else {
@@ -1473,11 +1551,13 @@ struct DispatchSheet: View {
                     VStack(alignment: .leading, spacing: 8) {
                         WorkbenchSectionHeader(
                             title: L("执行方式", "Execution Mode"),
-                            subtitle: queued ? L("按空闲槽位自动消费", "Starts automatically when a slot is free") : L("立即发起新会话", "Starts a new session immediately")
+                            subtitle: planMode
+                                ? L("先调研并给出实现方案，确认后再动手", "Research and propose a plan before editing")
+                                : L("立即发起新会话执行任务", "Starts a new session immediately")
                         )
                         MonochromeSegmentedControl(
-                            options: [(false, L("立即开始", "Start Now")), (true, L("排入队列", "Enqueue"))],
-                            selection: $queued
+                            options: [(false, L("立即执行", "Start Now")), (true, L("先出方案", "Plan First"))],
+                            selection: $planMode
                         )
                         .disabled(sending)
                     }
@@ -1564,13 +1644,13 @@ struct DispatchSheet: View {
                 LiquidGlassGroup(spacing: 10) {
                     let buttonTitle: String = {
                         if let name = selectedMetric?.name {
-                            return queued ? L("排入 \(name) 队列", "Enqueue to \(name)") : L("立即交给 \(name)", "Dispatch to \(name)")
+                            return planMode ? L("让 \(name) 先出方案", "Plan with \(name)") : L("立即交给 \(name)", "Dispatch to \(name)")
                         }
                         return L("选择接手 Agent", "Select Agent")
                     }()
                     let buttonIcon: String = {
                         if selectedMetric == nil { return "person.crop.circle.badge.plus" }
-                        return queued ? "clock.badge.checkmark" : "paperplane.fill"
+                        return planMode ? "list.bullet.clipboard" : "paperplane.fill"
                     }()
                     LiquidGlassProminentButton(
                         title: buttonTitle,
@@ -1592,7 +1672,7 @@ struct DispatchSheet: View {
                     .padding(.bottom, 10)
                 }
             }
-            .navigationTitle(queued ? L("排入任务队列", "Enqueue Task") : L("交给 Agent", "Dispatch"))
+            .navigationTitle(L("交给 Agent", "Dispatch"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1626,7 +1706,6 @@ struct DispatchSheet: View {
                 }
             }
             .onAppear {
-                queued = initialQueued
                 if agentId.isEmpty, let resolved = works.resolveDispatchAgent(for: task) {
                     agentId = resolved.agentId
                     agentReason = resolved.reason
@@ -1707,19 +1786,19 @@ struct DispatchSheet: View {
                     note: note,
                     workingCopyId: workingCopyId.isEmpty ? nil : workingCopyId,
                     selection: selection.cleaned,
-                    queued: queued,
                     promptOverride: promptOverride,
-                    images: images
+                    images: images,
+                    mode: planMode ? "plan" : nil
                 )
                 if shouldSaveDefault, let sourceId, !sourceId.isEmpty {
                     do {
                         try await works.setSourceDefaultAgent(task.deviceId, sourceId: sourceId, agentId: chosenAgentId)
-                        works.store.showBanner(queued ? L("已加入队列并设为来源默认", "Queued and set as source default") : L("已交给 Agent 并设为来源默认", "Dispatched and set as source default"))
+                        works.store.showBanner(planMode ? L("已交给 Agent 先出方案并设为来源默认", "Plan dispatched and set as source default") : L("已交给 Agent 并设为来源默认", "Dispatched and set as source default"))
                     } catch {
                         works.store.showBanner(L("任务已派发，但更新来源默认 Agent 失败", "Dispatched, but failed to update source default Agent"))
                     }
                 } else {
-                    works.store.showBanner(queued ? L("已加入队列", "Added to queue") : L("已交给 Agent 执行", "Dispatched to Agent"))
+                    works.store.showBanner(planMode ? L("已交给 Agent 先出方案", "Dispatched to plan") : L("已交给 Agent 执行", "Dispatched to Agent"))
                 }
                 dismiss()
             } catch {
@@ -2101,7 +2180,7 @@ struct WorkItemEditor: View {
     @State private var project = ""
     @State private var priority = ""
     @State private var assignee: String?
-    @State private var enqueuing = false
+    @State private var dispatching = false
     @State private var error: String?
 
     private var priorities: [(String, String)] {
@@ -2124,7 +2203,7 @@ struct WorkItemEditor: View {
     }
 
     private var canSubmit: Bool {
-        !trimmedTitle.isEmpty && trimmedTitle.count <= 120 && !enqueuing
+        !trimmedTitle.isEmpty && trimmedTitle.count <= 120 && !dispatching
     }
 
     var body: some View {
@@ -2249,13 +2328,13 @@ struct WorkItemEditor: View {
                             .disabled(!canSubmit)
 
                             LiquidGlassProminentButton(
-                                title: L("创建并入队", "Create & Queue"),
-                                systemImage: "clock.badge.checkmark",
+                                title: L("创建并派发", "Create & Dispatch"),
+                                systemImage: "paperplane.fill",
                                 size: .md,
-                                isLoading: enqueuing,
+                                isLoading: dispatching,
                                 fullWidth: true
                             ) {
-                                createAndEnqueue(agentId: targetAgent)
+                                createAndDispatch(agentId: targetAgent)
                             }
                             .disabled(!canSubmit)
                         } else {
@@ -2286,12 +2365,19 @@ struct WorkItemEditor: View {
             }
             .onAppear {
                 targetDevice = editing.deviceId
-                guard let item = editing.item else { return }
-                title = item.title
-                detail = item.body ?? ""
-                project = item.project ?? ""
-                priority = item.priority ?? ""
-                assignee = item.assigneeAgentId
+                if let item = editing.item {
+                    title = item.title
+                    detail = item.body ?? ""
+                    project = item.project ?? ""
+                    priority = item.priority ?? ""
+                    assignee = item.assigneeAgentId
+                } else if !editing.initialProject.isEmpty {
+                    project = editing.initialProject
+                    if let proj = works.project(on: editing.deviceId, named: editing.initialProject),
+                       let linked = works.linkedAgents(deviceId: editing.deviceId, projectId: proj.id).first {
+                        assignee = linked.id
+                    }
+                }
             }
         }
         .presentationDetents([.large])
@@ -2348,8 +2434,8 @@ struct WorkItemEditor: View {
         dismiss()
     }
 
-    private func createAndEnqueue(agentId: String) {
-        enqueuing = true
+    private func createAndDispatch(agentId: String) {
+        dispatching = true
         let cleanProject = project.trimmingCharacters(in: .whitespacesAndNewlines)
         let created = works.createWorkItem(
             targetDevice,
@@ -2372,14 +2458,14 @@ struct WorkItemEditor: View {
         )
         Task {
             do {
-                try await works.dispatch(boardTask, agentId: agentId, note: "", queued: true)
+                try await works.dispatch(boardTask, agentId: agentId, note: "")
                 let aName = works.agentName(targetDevice, agentId) ?? "Agent"
-                works.store.showBanner(L("已创建并排入 \(aName) 队列", "Created and queued to \(aName)"))
+                works.store.showBanner(L("已创建并交给 \(aName) 执行", "Created and dispatched to \(aName)"))
                 dismiss()
             } catch {
                 self.error = error.localizedDescription
             }
-            enqueuing = false
+            dispatching = false
         }
     }
 }
