@@ -25,9 +25,14 @@ import type {
   TaskSource,
   TaskTriageSnapshot,
   TaskView,
+  WorksOrganizationSettings,
 } from "@/api/types.gen";
 import { hostDisplayName } from "@/features/nodes/useHostScope";
 import { taskNotesQuery } from "./noteQueries";
+import {
+  emptyWorksOrganization,
+  worksOrganizationQuery,
+} from "./worksOrganization";
 import {
   buildAgentQueueMetrics,
   pendingRequestRunIds,
@@ -66,6 +71,7 @@ export interface HostWorksData {
   readonly issuesById: Map<string, BoardTask>;
   readonly sourceLabels: Map<string, string>;
   readonly reminderSettings: TaskReminderSettings;
+  readonly organization: WorksOrganizationSettings;
   readonly boardLoading: boolean;
   readonly boardFailed?: { error: unknown; refetch: () => unknown };
   readonly executions: Map<string, TaskExecution>;
@@ -129,6 +135,7 @@ export function createMultiHostWorksStore() {
         prev.issuesById === next.issuesById &&
         prev.sourceLabels === next.sourceLabels &&
         prev.reminderSettings === next.reminderSettings &&
+        prev.organization === next.organization &&
         prev.boardLoading === next.boardLoading &&
         prev.boardFailed === next.boardFailed &&
         prev.executions === next.executions &&
@@ -192,6 +199,11 @@ const HostWorksObserver = memo(function HostWorksObserver({
   const views = useTaskViews(activeQuery);
   const sources = useTaskSources(activeQuery);
   const notes = useQuery({ ...taskNotesQuery, enabled: activeQuery });
+  const organizationQuery = useQuery({
+    ...worksOrganizationQuery,
+    enabled: activeQuery,
+  });
+  const organization = organizationQuery.data ?? emptyWorksOrganization;
   const liveNotes = useMemo(
     () =>
       notes.data?.filter(
@@ -304,6 +316,7 @@ const HostWorksObserver = memo(function HostWorksObserver({
       issuesById: boardData.issuesById,
       sourceLabels: boardData.sourceLabels,
       reminderSettings: boardData.reminderSettings ?? defaultReminderSettings,
+      organization,
       boardLoading: activeQuery && boardData.loading,
       boardFailed: boardData.failed,
       executions,
@@ -344,6 +357,7 @@ const HostWorksObserver = memo(function HostWorksObserver({
     boardData.issuesById,
     boardData.sourceLabels,
     boardData.reminderSettings,
+    organization,
     boardData.loading,
     boardData.failed,
     executions,

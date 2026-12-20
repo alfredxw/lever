@@ -1029,6 +1029,16 @@ export interface TaskNoteSummary {
   taskStats?: NoteTaskStats;
 }
 /**
+ * WorksOrganizationSettings stores user-chosen pinning and custom ordering for
+ * Projects and Notes, synced across Desktop, Hub Web, and paired mobile clients.
+ */
+export interface WorksOrganizationSettings {
+  pinnedProjectIds?: string[];
+  projectOrder?: string[];
+  pinnedNoteIds?: string[];
+  noteOrder?: string[];
+}
+/**
  * WorksSnapshot contains everything a remote Works board reads in one request.
  */
 export interface WorksSnapshot {
@@ -1040,6 +1050,7 @@ export interface WorksSnapshot {
   reminderSettings: TaskReminderSettings;
   dispatchSettings: TaskDispatchSettings;
   bookmarkNoteId?: string;
+  organization: WorksOrganizationSettings;
   triageSnapshot?: TaskTriageSnapshot;
   notesError?: string;
 }

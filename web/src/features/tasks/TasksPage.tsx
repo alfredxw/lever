@@ -22,12 +22,16 @@ import {
   LayoutGrid,
   List,
   ListTodo,
+  Pin,
+  PinOff,
   Plus,
+  RotateCcw,
   Search,
   Settings2,
   SquareKanban,
   Trash2,
 } from "lucide-react";
+import { ContextMenu, Slot } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { APIError, clientApi } from "@/api/client";
@@ -177,6 +181,13 @@ import {
   useMultiHostWorksStore,
   type HostWorksData,
 } from "./useMultiHostWorks";
+import {
+  emptyWorksOrganization,
+  reorderTieredItems,
+  saveWorksOrganization,
+  sortByPinnedAndOrder,
+  togglePinnedId,
+} from "./worksOrganization";
 import "./tasks.css";
 
 const defaultBoard: BoardView = {
@@ -733,7 +744,13 @@ export default function TasksPage({
       }
       tasks.push(...data.tasks);
       agents.push(...data.agents);
-      for (const project of data.projects) {
+      const sortedHostProjects = sortByPinnedAndOrder(
+        data.projects,
+        (project) => project.id,
+        data.organization.pinnedProjectIds,
+        data.organization.projectOrder,
+      );
+      for (const project of sortedHostProjects) {
         projects.push({ host, hostName: data.hostName, project });
       }
       agentsByHost.set(host.id, data.agents);
@@ -784,6 +801,17 @@ export default function TasksPage({
     const primaryData = dataByHost.get(primaryActiveHost.id);
     const reminderSettings =
       primaryData?.reminderSettings ?? defaultReminderSettings;
+
+    // Across multiple hosts, keep pinned projects grouped before unpinned projects
+    // while preserving each host's relative pinned and custom order.
+    projects.sort((a, b) => {
+      const aOrg = dataByHost.get(a.host.id)?.organization;
+      const bOrg = dataByHost.get(b.host.id)?.organization;
+      const aPinned = (aOrg?.pinnedProjectIds ?? []).includes(a.project.id);
+      const bPinned = (bOrg?.pinnedProjectIds ?? []).includes(b.project.id);
+      if (aPinned !== bPinned) return aPinned ? -1 : 1;
+      return 0;
+    });
 
     return {
       tasks,
@@ -1807,10 +1835,111 @@ export default function TasksPage({
                         className="task-project-list"
                         aria-label={t("tasks.projectsSection")}
                       >
-                        {aggregated.projects.map(
-                          ({ host, hostName, project }) => {
-                            const projKey = `${host.id}::${project.id}`;
+                        <TaskSidebarItems
+                          scope="projects"
+                          preserveInputOrder
+                          items={aggregated.projects
+                            .map((entry) => ({
+                              ...entry,
+                              id: `${entry.host.id}::${entry.project.id}`,
+                            }))
+                            .filter(({ host, project }) => {
+                              if (!sourceSearch) return true;
+                              if (
+                                project.name
+                                  .toLocaleLowerCase()
+                                  .includes(sourceSearch)
+                              ) {
+                                return true;
+                              }
+                              const hostData = dataByHost.get(host.id);
+                              const normName = project.name.trim().toLowerCase();
+                              const hasNoteMatch = (hostData?.notes ?? []).some(
+                                (n) =>
+                                  n.state === "active" &&
+                                  (n.project ?? "").trim().toLowerCase() ===
+                                    normName &&
+                                  (
+                                    drafts.get(n.id)?.note.title ??
+                                    (n.title.trim() || t("tasks.note"))
+                                  )
+                                    .toLocaleLowerCase()
+                                    .includes(sourceSearch),
+                              );
+                              if (hasNoteMatch) return true;
+                              return (hostData?.views ?? []).some(
+                                (v) =>
+                                  v.projectId === project.id &&
+                                  v.name
+                                    .toLocaleLowerCase()
+                                    .includes(sourceSearch),
+                              );
+                            })}
+                          onReorder={(activeKey, overKey, visibleKeys) => {
+                            const activeSep = activeKey.indexOf("::");
+                            if (activeSep <= 0) return;
+                            const hostId = activeKey.slice(0, activeSep);
+                            const activeProjectId = activeKey.slice(
+                              activeSep + 2,
+                            );
+                            const overSep = overKey.indexOf("::");
+                            const overHostId =
+                              overSep > 0 ? overKey.slice(0, overSep) : "";
+                            const overProjectId =
+                              overSep > 0 ? overKey.slice(overSep + 2) : "";
+                            const hostData = dataByHost.get(hostId);
+                            if (!hostData) return;
+                            const canMutateHost =
+                              !hostData.host.isRemote ||
+                              hostData.host.capabilities.online;
+                            if (!canMutateHost) return;
+                            const hostVisibleIds = visibleKeys
+                              .filter((k) => k.startsWith(`${hostId}::`))
+                              .map((k) => k.slice(hostId.length + 2));
+                            if (hostVisibleIds.length < 2) return;
+                            const targetOverId =
+                              overHostId === hostId &&
+                              hostVisibleIds.includes(overProjectId)
+                                ? overProjectId
+                                : visibleKeys.indexOf(overKey) <
+                                    visibleKeys.indexOf(activeKey)
+                                  ? hostVisibleIds[0]
+                                  : hostVisibleIds[hostVisibleIds.length - 1];
+                            const org =
+                              hostData.organization ?? emptyWorksOrganization;
+                            const next = reorderTieredItems({
+                              visibleIds: hostVisibleIds,
+                              activeId: activeProjectId,
+                              overId: targetOverId,
+                              pinnedIds: org.pinnedProjectIds,
+                              customOrder: org.projectOrder,
+                            });
+                            if (!next.changed) return;
+                            void saveWorksOrganization(
+                              {
+                                ...org,
+                                pinnedProjectIds: next.pinnedIds,
+                                projectOrder: next.customOrder,
+                              },
+                              hostData.host.client,
+                            ).catch((error) =>
+                              toast.error(
+                                error instanceof Error
+                                  ? error.message
+                                  : String(error),
+                              ),
+                            );
+                          }}
+                        >
+                          {({ id: projKey, host, hostName, project }, drag) => {
                             const hostData = dataByHost.get(host.id);
+                            const hostOrg =
+                              hostData?.organization ?? emptyWorksOrganization;
+                            const isPinnedProject = (
+                              hostOrg.pinnedProjectIds ?? []
+                            ).includes(project.id);
+                            const hasCustomProjectOrder =
+                              (hostOrg.projectOrder ?? []).length > 0;
                             const normName = project.name.trim().toLowerCase();
                             const openCount = (hostData?.tasks ?? []).filter(
                               (task) =>
@@ -1865,175 +1994,283 @@ export default function TasksPage({
                               !host.isRemote || host.capabilities.online;
                             const canWriteNotes = canWriteNotesOnHost(host);
 
-                            if (
-                              sourceSearch &&
-                              !project.name
-                                .toLocaleLowerCase()
-                                .includes(sourceSearch) &&
-                              !subItems.some((sub) =>
-                                sub.title
-                                  .toLocaleLowerCase()
-                                  .includes(sourceSearch),
+                            const togglePinProject = () => {
+                              const nextPinned = togglePinnedId(
+                                hostOrg.pinnedProjectIds,
+                                project.id,
+                              );
+                              void saveWorksOrganization(
+                                { ...hostOrg, pinnedProjectIds: nextPinned },
+                                host.client,
                               )
-                            ) {
-                              return null;
-                            }
+                                .then(() =>
+                                  toast.success(
+                                    isPinnedProject
+                                      ? t("tasks.projectUnpinned")
+                                      : t("tasks.projectPinned"),
+                                  ),
+                                )
+                                .catch((error) =>
+                                  toast.error(
+                                    error instanceof Error
+                                      ? error.message
+                                      : String(error),
+                                  ),
+                                );
+                            };
+
+                            const resetProjectOrder = () => {
+                              void saveWorksOrganization(
+                                { ...hostOrg, projectOrder: [] },
+                                host.client,
+                              )
+                                .then(() =>
+                                  toast.success(t("tasks.projectOrderReset")),
+                                )
+                                .catch((error) =>
+                                  toast.error(
+                                    error instanceof Error
+                                      ? error.message
+                                      : String(error),
+                                  ),
+                                );
+                            };
 
                             return (
-                              <li key={projKey} className="task-project-node">
-                                <div
-                                  className="task-project-head"
-                                  data-active={hasSelectedSub || undefined}
-                                >
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    className="sidebar-nav-item task-project-trigger"
-                                    aria-expanded={isOpen}
-                                    onClick={() =>
-                                      setExpandedProjects((prev) => ({
-                                        ...prev,
-                                        [projKey]: !isOpen,
-                                      }))
-                                    }
+                              <div className="task-project-node">
+                                <ContextMenu.Root modal={false}>
+                                  <div
+                                    className="task-project-head"
+                                    data-active={hasSelectedSub || undefined}
                                   >
-                                    {isOpen ? (
-                                      <ChevronDown
-                                        className="task-project-chevron"
-                                        aria-hidden="true"
-                                      />
-                                    ) : (
-                                      <ChevronRight
-                                        className="task-project-chevron"
-                                        aria-hidden="true"
-                                      />
-                                    )}
-                                    <Folder
-                                      className="task-nav-child-icon"
-                                      aria-hidden="true"
-                                    />
-                                    <span className="truncate font-medium">
-                                      {project.name}
-                                    </span>
-                                    {showHostBadge && (
-                                      <span className="shrink-0 text-[10px] text-muted-foreground">
-                                        {hostName}
-                                      </span>
-                                    )}
-                                    {openCount > 0 && (
-                                      <span className="task-project-count tabular-nums">
-                                        {openCount}
-                                      </span>
-                                    )}
-                                  </Button>
-                                  {canMutateHost && (
-                                    <div className="task-project-actions">
-                                      <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon-xs"
-                                        className="task-project-action-btn"
-                                        aria-label={t(
-                                          "tasks.projectTree.addSubItem",
-                                        )}
-                                        title={t(
-                                          "tasks.projectTree.addSubItem",
-                                        )}
-                                        onClick={(event) => {
-                                          createTrigger.current =
-                                            event.currentTarget;
-                                          setSubItemDialog({
-                                            open: true,
-                                            host,
-                                            project,
-                                            initialKind: "note",
-                                          });
-                                        }}
-                                      >
-                                        <Plus />
-                                      </Button>
-                                      <DropdownMenu>
-                                        <DropdownMenuTrigger asChild>
-                                          <Button
-                                            type="button"
-                                            variant="ghost"
-                                            size="icon-xs"
-                                            className="task-project-action-btn"
-                                            aria-label={t(
-                                              "tasks.projectTree.projectActions",
-                                              { name: project.name },
-                                            )}
-                                          >
-                                            <Ellipsis />
-                                          </Button>
-                                        </DropdownMenuTrigger>
-                                        <DropdownMenuContent
-                                          align="end"
-                                          className="w-44"
+                                    <ContextMenu.Trigger
+                                      asChild
+                                      disabled={!canMutateHost}
+                                    >
+                                      <Slot.Root {...drag}>
+                                        <Button
+                                          type="button"
+                                          variant="ghost"
+                                          className="sidebar-nav-item task-project-trigger"
+                                          aria-expanded={isOpen}
+                                          onClick={() =>
+                                            setExpandedProjects((prev) => ({
+                                              ...prev,
+                                              [projKey]: !isOpen,
+                                            }))
+                                          }
                                         >
-                                          <DropdownMenuItem
-                                            onSelect={() =>
-                                              setSubItemDialog({
-                                                open: true,
-                                                host,
-                                                project,
-                                                initialKind: "note",
-                                              })
-                                            }
-                                          >
-                                            <FileText className="size-3.5" />
-                                            <span>
-                                              {t("tasks.projectTree.kindNote")}
+                                          {isOpen ? (
+                                            <ChevronDown
+                                              className="task-project-chevron"
+                                              aria-hidden="true"
+                                            />
+                                          ) : (
+                                            <ChevronRight
+                                              className="task-project-chevron"
+                                              aria-hidden="true"
+                                            />
+                                          )}
+                                          <Folder
+                                            className="task-nav-child-icon"
+                                            aria-hidden="true"
+                                          />
+                                          <span className="truncate font-medium">
+                                            {project.name}
+                                          </span>
+                                          {isPinnedProject && (
+                                            <Pin
+                                              className="size-3 shrink-0 text-muted-foreground"
+                                              aria-label={t(
+                                                "tasks.pinnedNoteBadge",
+                                              )}
+                                            />
+                                          )}
+                                          {showHostBadge && (
+                                            <span className="shrink-0 text-[10px] text-muted-foreground">
+                                              {hostName}
                                             </span>
-                                          </DropdownMenuItem>
-                                          <DropdownMenuItem
-                                            onSelect={() =>
-                                              setSubItemDialog({
-                                                open: true,
-                                                host,
-                                                project,
-                                                initialKind: "board",
-                                              })
-                                            }
-                                          >
-                                            <Kanban className="size-3.5" />
-                                            <span>
-                                              {t("tasks.projectTree.kindBoard")}
+                                          )}
+                                          {openCount > 0 && (
+                                            <span className="task-project-count tabular-nums">
+                                              {openCount}
                                             </span>
-                                          </DropdownMenuItem>
-                                          <DropdownMenuItem
-                                            onSelect={() =>
-                                              setSubItemDialog({
-                                                open: true,
-                                                host,
-                                                project,
-                                                initialKind: "list",
-                                              })
-                                            }
+                                          )}
+                                        </Button>
+                                      </Slot.Root>
+                                    </ContextMenu.Trigger>
+                                    {canMutateHost && (
+                                      <div className="task-project-actions">
+                                        <Button
+                                          type="button"
+                                          variant="ghost"
+                                          size="icon-xs"
+                                          className="task-project-action-btn"
+                                          aria-label={t(
+                                            "tasks.projectTree.addSubItem",
+                                          )}
+                                          title={t(
+                                            "tasks.projectTree.addSubItem",
+                                          )}
+                                          onClick={(event) => {
+                                            createTrigger.current =
+                                              event.currentTarget;
+                                            setSubItemDialog({
+                                              open: true,
+                                              host,
+                                              project,
+                                              initialKind: "note",
+                                            });
+                                          }}
+                                        >
+                                          <Plus />
+                                        </Button>
+                                        <DropdownMenu>
+                                          <DropdownMenuTrigger asChild>
+                                            <Button
+                                              type="button"
+                                              variant="ghost"
+                                              size="icon-xs"
+                                              className="task-project-action-btn"
+                                              aria-label={t(
+                                                "tasks.projectTree.projectActions",
+                                                { name: project.name },
+                                              )}
+                                            >
+                                              <Ellipsis />
+                                            </Button>
+                                          </DropdownMenuTrigger>
+                                          <DropdownMenuContent
+                                            align="end"
+                                            className="w-44"
                                           >
-                                            <List className="size-3.5" />
-                                            <span>
-                                              {t("tasks.projectTree.kindList")}
-                                            </span>
-                                          </DropdownMenuItem>
-                                          <DropdownMenuSeparator />
-                                          <DropdownMenuItem
-                                            onSelect={() =>
-                                              setProjectDialog({
-                                                open: true,
-                                                hostId: host.id,
-                                                project,
-                                              })
-                                            }
-                                          >
-                                            <Settings2 className="size-3.5" />
-                                            <span>{t("projects.edit")}</span>
-                                          </DropdownMenuItem>
-                                        </DropdownMenuContent>
-                                      </DropdownMenu>
-                                    </div>
-                                  )}
-                                </div>
+                                            <DropdownMenuItem
+                                              onSelect={togglePinProject}
+                                            >
+                                              {isPinnedProject ? (
+                                                <PinOff className="size-3.5" />
+                                              ) : (
+                                                <Pin className="size-3.5" />
+                                              )}
+                                              <span>
+                                                {t(
+                                                  isPinnedProject
+                                                    ? "tasks.unpinProject"
+                                                    : "tasks.pinProject",
+                                                )}
+                                              </span>
+                                            </DropdownMenuItem>
+                                            {hasCustomProjectOrder && (
+                                              <DropdownMenuItem
+                                                onSelect={resetProjectOrder}
+                                              >
+                                                <RotateCcw className="size-3.5" />
+                                                <span>
+                                                  {t("tasks.resetProjectOrder")}
+                                                </span>
+                                              </DropdownMenuItem>
+                                            )}
+                                            <DropdownMenuSeparator />
+                                            <DropdownMenuItem
+                                              onSelect={() =>
+                                                setSubItemDialog({
+                                                  open: true,
+                                                  host,
+                                                  project,
+                                                  initialKind: "note",
+                                                })
+                                              }
+                                            >
+                                              <FileText className="size-3.5" />
+                                              <span>
+                                                {t("tasks.projectTree.kindNote")}
+                                              </span>
+                                            </DropdownMenuItem>
+                                            <DropdownMenuItem
+                                              onSelect={() =>
+                                                setSubItemDialog({
+                                                  open: true,
+                                                  host,
+                                                  project,
+                                                  initialKind: "board",
+                                                })
+                                              }
+                                            >
+                                              <Kanban className="size-3.5" />
+                                              <span>
+                                                {t("tasks.projectTree.kindBoard")}
+                                              </span>
+                                            </DropdownMenuItem>
+                                            <DropdownMenuItem
+                                              onSelect={() =>
+                                                setSubItemDialog({
+                                                  open: true,
+                                                  host,
+                                                  project,
+                                                  initialKind: "list",
+                                                })
+                                              }
+                                            >
+                                              <List className="size-3.5" />
+                                              <span>
+                                                {t("tasks.projectTree.kindList")}
+                                              </span>
+                                            </DropdownMenuItem>
+                                            <DropdownMenuSeparator />
+                                            <DropdownMenuItem
+                                              onSelect={() =>
+                                                setProjectDialog({
+                                                  open: true,
+                                                  hostId: host.id,
+                                                  project,
+                                                })
+                                              }
+                                            >
+                                              <Settings2 className="size-3.5" />
+                                              <span>{t("projects.edit")}</span>
+                                            </DropdownMenuItem>
+                                          </DropdownMenuContent>
+                                        </DropdownMenu>
+                                      </div>
+                                    )}
+                                  </div>
+                                  <ContextMenu.Portal>
+                                    <ContextMenu.Content
+                                      aria-label={project.name}
+                                      className="task-note-menu floating-surface"
+                                      collisionPadding={8}
+                                    >
+                                      <ContextMenu.Item
+                                        onSelect={togglePinProject}
+                                      >
+                                        {t(
+                                          isPinnedProject
+                                            ? "tasks.unpinProject"
+                                            : "tasks.pinProject",
+                                        )}
+                                      </ContextMenu.Item>
+                                      {hasCustomProjectOrder && (
+                                        <ContextMenu.Item
+                                          onSelect={resetProjectOrder}
+                                        >
+                                          {t("tasks.resetProjectOrder")}
+                                        </ContextMenu.Item>
+                                      )}
+                                      <ContextMenu.Separator />
+                                      <ContextMenu.Item
+                                        onSelect={() =>
+                                          setProjectDialog({
+                                            open: true,
+                                            hostId: host.id,
+                                            project,
+                                          })
+                                        }
+                                      >
+                                        {t("projects.edit")}
+                                      </ContextMenu.Item>
+                                    </ContextMenu.Content>
+                                  </ContextMenu.Portal>
+                                </ContextMenu.Root>
 
                                 {isOpen && (
                                   <ul
@@ -2509,10 +2746,10 @@ export default function TasksPage({
                                     )}
                                   </ul>
                                 )}
-                              </li>
+                              </div>
                             );
-                          },
-                        )}
+                          }}
+                        </TaskSidebarItems>
                       </ul>
                     )}
                     {activeHosts.map((h) => {

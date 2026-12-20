@@ -24,6 +24,8 @@ import {
   Folder,
   List,
   Paperclip,
+  Pin,
+  PinOff,
   Plus,
   SquareKanban,
   UserCog,
@@ -94,6 +96,12 @@ import {
   useTaskDispatch,
 } from "./useTaskDispatch";
 import { bookmarkNoteQuery } from "./noteQueries";
+import {
+  emptyWorksOrganization,
+  saveWorksOrganization,
+  togglePinnedId,
+  worksOrganizationQuery,
+} from "./worksOrganization";
 import {
   changeTaskNote,
   finishTaskNoteComposition,
@@ -175,6 +183,15 @@ export function TaskNoteView({
   });
   const isDefaultBookmark =
     note.state === "active" && bookmarkNote.data?.noteId === note.id;
+  const worksOrg = useQuery({
+    ...worksOrganizationQuery,
+    enabled: visible,
+    retry: false,
+  });
+  const organization = worksOrg.data ?? emptyWorksOrganization;
+  const isPinnedNote =
+    note.state === "active" &&
+    (organization.pinnedNoteIds ?? []).includes(note.id);
   const [sendingIds, setSendingIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -808,7 +825,36 @@ export function TaskNoteView({
             {note.state === "active" && (
               <DropdownMenuItem
                 onSelect={() => {
-                  void setBookmarkNote(isDefaultBookmark ? "" : note.id)
+                  const nextPinned = togglePinnedId(
+                    organization.pinnedNoteIds,
+                    note.id,
+                  );
+                  void saveWorksOrganization(
+                    { ...organization, pinnedNoteIds: nextPinned },
+                    host.client,
+                  )
+                    .then(() =>
+                      toast.success(
+                        isPinnedNote
+                          ? t("tasks.noteUnpinned")
+                          : t("tasks.notePinned"),
+                      ),
+                    )
+                    .catch((error) =>
+                      toast.error(
+                        error instanceof Error ? error.message : String(error),
+                      ),
+                    );
+                }}
+              >
+                {isPinnedNote ? <PinOff /> : <Pin />}
+                {t(isPinnedNote ? "tasks.unpinNote" : "tasks.pinNote")}
+              </DropdownMenuItem>
+            )}
+            {note.state === "active" && (
+              <DropdownMenuItem
+                onSelect={() => {
+                  void setBookmarkNote(isDefaultBookmark ? "" : note.id, host.client)
                     .then((saved) =>
                       toast.success(
                         saved.noteId

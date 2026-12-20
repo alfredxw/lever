@@ -9,6 +9,8 @@ import {
   FileText,
   Folder,
   FolderOutput,
+  Pin,
+  PinOff,
   RotateCcw,
   Trash2,
 } from "lucide-react";
@@ -45,6 +47,14 @@ import {
 import { Input } from "@/components/ui/input";
 import { TaskSidebarItems, type TaskDragTrigger } from "./TaskSidebar";
 import { bookmarkNoteQuery } from "./noteQueries";
+import {
+  emptyWorksOrganization,
+  reorderTieredItems,
+  saveWorksOrganization,
+  sortByPinnedAndOrder,
+  togglePinnedId,
+  worksOrganizationQuery,
+} from "./worksOrganization";
 import {
   renameTaskNote,
   setBookmarkNote,
@@ -110,6 +120,12 @@ export function TaskNoteList({
 
   const bookmarkNote = useQuery({ ...bookmarkNoteQuery, retry: false });
   const bookmarkNoteId = bookmarkNote.data?.noteId ?? "";
+  const orgQuery = useQuery({ ...worksOrganizationQuery, retry: false });
+  const organization = orgQuery.data ?? emptyWorksOrganization;
+  const pinnedNoteIds = organization.pinnedNoteIds ?? [];
+  const noteOrder = organization.noteOrder ?? [];
+  const pinnedNoteSet = new Set(pinnedNoteIds);
+
   const toggleBookmarkNote = useMutation({
     mutationFn: (noteId: string) => setBookmarkNote(noteId, host.client),
     onSuccess: (saved, requested) => {
@@ -125,6 +141,40 @@ export function TaskNoteList({
       toast.error(error instanceof Error ? error.message : String(error));
     },
   });
+
+  const saveOrganization = useMutation({
+    mutationFn: (next: typeof organization) =>
+      saveWorksOrganization(next, host.client),
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const togglePinNote = (noteId: string) => {
+    const wasPinned = pinnedNoteSet.has(noteId);
+    const nextPinned = togglePinnedId(pinnedNoteIds, noteId);
+    saveOrganization.mutate(
+      { ...organization, pinnedNoteIds: nextPinned },
+      {
+        onSuccess: () => {
+          toast.success(
+            wasPinned ? t("tasks.noteUnpinned") : t("tasks.notePinned"),
+          );
+        },
+      },
+    );
+  };
+
+  const resetNoteOrder = () => {
+    saveOrganization.mutate(
+      { ...organization, noteOrder: [] },
+      {
+        onSuccess: () => {
+          toast.success(t("tasks.noteOrderReset"));
+        },
+      },
+    );
+  };
 
   const move = useMutation({
     mutationFn: ({
@@ -190,7 +240,9 @@ export function TaskNoteList({
         drag={drag}
         title={title}
         current={currentId === note.id}
+        isPinned={note.state === "active" && pinnedNoteSet.has(note.id)}
         isDefaultBookmark={note.state === "active" && bookmarkNoteId === note.id}
+        hasCustomOrder={noteOrder.length > 0}
         pending={move.isPending || moveProject.isPending || readOnly}
         unsaved={!!draft?.error}
         onOpen={() => onOpen(note.id)}
@@ -202,6 +254,8 @@ export function TaskNoteList({
             project,
           })
         }
+        onTogglePin={() => togglePinNote(note.id)}
+        onResetOrder={resetNoteOrder}
         onToggleDefaultBookmark={() =>
           toggleBookmarkNote.mutate(bookmarkNoteId === note.id ? "" : note.id)
         }
@@ -218,14 +272,41 @@ export function TaskNoteList({
     );
   };
 
+  const activeNotes = sortByPinnedAndOrder(
+    notes.filter(
+      (note) => note.state !== "archived" && note.state !== "deleted",
+    ),
+    (note) => note.id,
+    pinnedNoteIds,
+    noteOrder,
+  );
+
   return (
     <>
       <ul className="task-nav-children" ref={list}>
         <TaskSidebarItems
           scope={scopeKey ? `notes:${scopeKey}` : "notes"}
-          items={notes.filter(
-            (note) => note.state !== "archived" && note.state !== "deleted",
-          )}
+          items={activeNotes}
+          preserveInputOrder
+          onReorder={
+            readOnly
+              ? undefined
+              : (activeId, overId, visibleIds) => {
+                  const next = reorderTieredItems({
+                    visibleIds,
+                    activeId,
+                    overId,
+                    pinnedIds: pinnedNoteIds,
+                    customOrder: noteOrder,
+                  });
+                  if (!next.changed) return;
+                  saveOrganization.mutate({
+                    ...organization,
+                    pinnedNoteIds: next.pinnedIds,
+                    noteOrder: next.customOrder,
+                  });
+                }
+          }
         >
           {row}
         </TaskSidebarItems>
@@ -317,12 +398,16 @@ function TaskNoteRow({
   drag,
   title,
   current,
+  isPinned,
   isDefaultBookmark,
+  hasCustomOrder,
   pending,
   unsaved,
   onOpen,
   onRename,
   onAssignProject,
+  onTogglePin,
+  onResetOrder,
   onToggleDefaultBookmark,
   onMove,
   onDelete,
@@ -332,12 +417,16 @@ function TaskNoteRow({
   drag?: TaskDragTrigger;
   title: string;
   current: boolean;
+  isPinned: boolean;
   isDefaultBookmark: boolean;
+  hasCustomOrder: boolean;
   pending: boolean;
   unsaved: boolean;
   onOpen: () => void;
   onRename: (value: string) => Promise<unknown>;
   onAssignProject: (project: Project) => void;
+  onTogglePin: () => void;
+  onResetOrder: () => void;
   onToggleDefaultBookmark: () => void;
   onMove: (state: TaskNoteState) => void;
   onDelete: (trigger: HTMLButtonElement | null) => void;
@@ -453,12 +542,21 @@ function TaskNoteRow({
                 onClick={onOpen}
                 onKeyDown={pending ? undefined : openNoteMenu}
                 title={
-                  isDefaultBookmark
-                    ? `${displayTitle} · ${t("tasks.defaultBookmarkNoteBadge")}`
-                    : displayTitle
+                  isPinned && isDefaultBookmark
+                    ? `${displayTitle} · ${t("tasks.pinnedNoteBadge")} · ${t("tasks.defaultBookmarkNoteBadge")}`
+                    : isPinned
+                      ? `${displayTitle} · ${t("tasks.pinnedNoteBadge")}`
+                      : isDefaultBookmark
+                        ? `${displayTitle} · ${t("tasks.defaultBookmarkNoteBadge")}`
+                        : displayTitle
                 }
               >
-                {isDefaultBookmark ? (
+                {isPinned ? (
+                  <Pin
+                    className="task-nav-child-icon"
+                    aria-hidden="true"
+                  />
+                ) : isDefaultBookmark ? (
                   <Bookmark
                     className="task-nav-child-icon"
                     aria-hidden="true"
@@ -518,12 +616,29 @@ function TaskNoteRow({
                   </DropdownMenuSub>
                 )}
                 {note.state === "active" && (
+                  <DropdownMenuItem onSelect={onTogglePin}>
+                    {isPinned ? (
+                      <PinOff className="size-3.5" aria-hidden="true" />
+                    ) : (
+                      <Pin className="size-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      {t(isPinned ? "tasks.unpinNote" : "tasks.pinNote")}
+                    </span>
+                  </DropdownMenuItem>
+                )}
+                {note.state === "active" && (
                   <DropdownMenuItem onSelect={onToggleDefaultBookmark}>
                     {t(
                       isDefaultBookmark
                         ? "tasks.unsetDefaultBookmarkNote"
                         : "tasks.setDefaultBookmarkNote",
                     )}
+                  </DropdownMenuItem>
+                )}
+                {note.state === "active" && hasCustomOrder && (
+                  <DropdownMenuItem onSelect={onResetOrder}>
+                    {t("tasks.resetNoteOrder")}
                   </DropdownMenuItem>
                 )}
                 <DropdownMenuItem
@@ -589,12 +704,22 @@ function TaskNoteRow({
             </ContextMenu.Sub>
           )}
           {note.state === "active" && (
+            <ContextMenu.Item onSelect={onTogglePin}>
+              {t(isPinned ? "tasks.unpinNote" : "tasks.pinNote")}
+            </ContextMenu.Item>
+          )}
+          {note.state === "active" && (
             <ContextMenu.Item onSelect={onToggleDefaultBookmark}>
               {t(
                 isDefaultBookmark
                   ? "tasks.unsetDefaultBookmarkNote"
                   : "tasks.setDefaultBookmarkNote",
               )}
+            </ContextMenu.Item>
+          )}
+          {note.state === "active" && hasCustomOrder && (
+            <ContextMenu.Item onSelect={onResetOrder}>
+              {t("tasks.resetNoteOrder")}
             </ContextMenu.Item>
           )}
           <ContextMenu.Item

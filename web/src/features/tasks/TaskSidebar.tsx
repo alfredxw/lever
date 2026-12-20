@@ -54,6 +54,8 @@ export function TaskSidebarItems<T extends { id: string }>({
   scope,
   items,
   matches,
+  preserveInputOrder = false,
+  onReorder,
   children,
 }: {
   scope:
@@ -66,12 +68,15 @@ export function TaskSidebarItems<T extends { id: string }>({
     | `project-subitems:${string}`;
   items: readonly T[];
   matches?: (item: T) => boolean;
+  preserveInputOrder?: boolean;
+  onReorder?: (activeId: string, overId: string, visibleIds: string[]) => void;
   children: (item: T, drag: TaskDragTrigger) => ReactNode;
 }) {
   const { t } = useTranslation();
   const key = "lever:works-order:" + scope;
   const [order, setOrder] = useState(() => readOrder(key));
   useEffect(() => {
+    if (preserveInputOrder) return;
     function onStorage(event: StorageEvent) {
       if (
         event.storageArea === localStorage &&
@@ -81,12 +86,17 @@ export function TaskSidebarItems<T extends { id: string }>({
     }
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, [key]);
-  const ranks = new Map(order.map((id, index) => [id, index]));
-  const ordered = [...items].sort(
-    (a, b) =>
-      (ranks.get(a.id) ?? order.length) - (ranks.get(b.id) ?? order.length),
-  );
+  }, [key, preserveInputOrder]);
+  const ordered = preserveInputOrder
+    ? [...items]
+    : (() => {
+        const ranks = new Map(order.map((id, index) => [id, index]));
+        return [...items].sort(
+          (a, b) =>
+            (ranks.get(a.id) ?? order.length) -
+            (ranks.get(b.id) ?? order.length),
+        );
+      })();
   const shown = matches ? ordered.filter(matches) : ordered;
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: { y: 10 } } }),
@@ -110,6 +120,14 @@ export function TaskSidebarItems<T extends { id: string }>({
       }}
       onDragEnd={({ active, over }) => {
         if (!over || active.id === over.id) return;
+        if (onReorder) {
+          onReorder(
+            String(active.id),
+            String(over.id),
+            shown.map((item) => item.id),
+          );
+          return;
+        }
         const ids = ordered.map((item) => item.id);
         const from = ids.indexOf(String(active.id));
         const to = ids.indexOf(String(over.id));

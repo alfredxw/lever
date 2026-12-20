@@ -83,6 +83,7 @@ export function resetTaskNotes(client: QueryClient = localQueryClient) {
   void client.resetQueries({ queryKey: ["task-notes"] });
   void client.resetQueries({ queryKey: ["task-note"] });
   void client.invalidateQueries({ queryKey: ["task-bookmark-note"] });
+  void client.invalidateQueries({ queryKey: ["works-organization"] });
   void client.invalidateQueries({ queryKey: ["issues"] });
 }
 
@@ -932,6 +933,12 @@ export function connectEvents(
     if (event.type === "task-bookmark-note") {
       void queryClient.invalidateQueries({
         queryKey: ["task-bookmark-note"],
+      });
+      return;
+    }
+    if (event.type === "works-organization") {
+      void queryClient.invalidateQueries({
+        queryKey: ["works-organization"],
       });
       return;
     }
