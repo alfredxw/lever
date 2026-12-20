@@ -110,28 +110,57 @@ func TestTaskTriageAndBatchQueueHTTP(t *testing.T) {
 	}
 	f.request("GET", "/runs/"+started.RunID, nil, 200, &run)
 
-	// Pause both queues so we can verify batch enqueue across distinct agents and clean withdraw.
-	paused := true
-	f.request("PATCH", "/agents/"+codexAgent.ID+"/task-queue", model.AgentTaskQueueSettings{TaskQueuePaused: &paused}, 200, nil)
-	f.request("PATCH", "/agents/"+claudeAgent.ID+"/task-queue", model.AgentTaskQueueSettings{TaskQueuePaused: &paused}, 200, nil)
+	// Add a third open item so we verify multi-task grouping on codexAgent (2 tasks -> 1 unified Topic)
+	// alongside a single task on claudeAgent (1 task -> 1 Topic), while skipping closed items.
+	var w3 model.Issue
+	f.request("POST", "/tasks/issues", model.IssueCreate{Title: "Third codex item", Body: "Extra context"}, 200, &w3)
 
-	// Triaged tasks were NOT linked to the triage topic, so batch enqueue accepts them cleanly.
-	q1, q2 := app.ID(), app.ID()
-	var batch model.TaskQueueBatchResult
-	f.request("POST", "/tasks/queue/batch", model.TaskQueueBatchInput{
-		Items: []model.TaskQueueInput{
-			{Record: model.TaskRecordWorkItem, TaskDispatch: model.TaskDispatch{TaskID: w1.ID, CommandID: q1, AgentID: codexAgent.ID}},
-			{Record: model.TaskRecordWorkItem, TaskDispatch: model.TaskDispatch{TaskID: w2.ID, CommandID: q2, AgentID: claudeAgent.ID}},
-			{Record: model.TaskRecordWorkItem, TaskDispatch: model.TaskDispatch{TaskID: wClosed.ID, CommandID: app.ID(), AgentID: codexAgent.ID}},
+	// Triaged tasks were NOT linked to the triage topic, so batch-dispatch groups them cleanly by Agent.
+	var batch model.IssueBatchDispatchResult
+	f.request("POST", "/tasks/issues/batch-dispatch", model.IssueBatchDispatchInput{
+		CommandID: app.ID(),
+		Items: []model.IssueBatchDispatchItem{
+			{TaskID: w1.ID, Record: model.TaskRecordWorkItem, AgentID: codexAgent.ID},
+			{TaskID: w3.ID, Record: model.TaskRecordWorkItem, AgentID: codexAgent.ID},
+			{TaskID: w2.ID, Record: model.TaskRecordWorkItem, AgentID: claudeAgent.ID},
+			{TaskID: wClosed.ID, Record: model.TaskRecordWorkItem, AgentID: codexAgent.ID},
 		},
 	}, 200, &batch)
-	if batch.Enqueued != 2 || batch.Skipped != 1 {
-		t.Fatalf("unexpected batch enqueue HTTP result: %+v", batch)
+	if batch.Dispatched != 3 || batch.Skipped != 1 || len(batch.Groups) != 2 {
+		t.Fatalf("unexpected batch dispatch HTTP result: %+v", batch)
 	}
-	if iss := f.taskIssue(w1.ID); iss.Queue == nil || iss.Queue.ID != q1 || iss.Queue.AgentID != codexAgent.ID {
-		t.Fatalf("unexpected w1 queue: %+v", iss)
+	codexGroup := batch.Groups[0]
+	claudeGroup := batch.Groups[1]
+	if codexGroup.AgentID != codexAgent.ID || len(codexGroup.TaskIDs) != 2 || codexGroup.SessionID == "" {
+		t.Fatalf("expected 1 unified Topic group for 2 codex tasks, got %+v", codexGroup)
 	}
-	if iss := f.taskIssue(w2.ID); iss.Queue == nil || iss.Queue.ID != q2 || iss.Queue.AgentID != claudeAgent.ID {
-		t.Fatalf("unexpected w2 queue: %+v", iss)
+	if claudeGroup.AgentID != claudeAgent.ID || len(claudeGroup.TaskIDs) != 1 || claudeGroup.SessionID == "" {
+		t.Fatalf("expected 1 Topic group for 1 claude task, got %+v", claudeGroup)
+	}
+
+	f.wait(codexGroup.RunID, "completed")
+	f.wait(claudeGroup.RunID, "completed")
+
+	iss1 := f.taskIssue(w1.ID)
+	iss3 := f.taskIssue(w3.ID)
+	iss2 := f.taskIssue(w2.ID)
+	if iss1.Execution == nil || iss3.Execution == nil || iss1.Execution.SessionID != codexGroup.SessionID || iss3.Execution.SessionID != codexGroup.SessionID {
+		t.Fatalf("expected w1 and w3 to share the unified codex Topic session: iss1=%+v iss3=%+v", iss1, iss3)
+	}
+	if iss1.BoardStatus != model.IssueBoardStatusReview || iss3.BoardStatus != model.IssueBoardStatusReview {
+		t.Fatalf("expected both batch tasks to enter review after unified run completed: iss1=%+v iss3=%+v", iss1, iss3)
+	}
+	if iss2.Execution == nil || iss2.Execution.SessionID != claudeGroup.SessionID {
+		t.Fatalf("unexpected w2 execution: %+v", iss2)
+	}
+
+	// Returning one task from a unified batch Topic to todo unlinks ONLY that task.
+	var returned model.Issue
+	f.request("PATCH", "/tasks/issues/"+w1.ID, model.IssueUpdate{Action: "return_to_todo"}, 200, &returned)
+	if returned.BoardStatus != model.IssueBoardStatusTodo || returned.Execution != nil {
+		t.Fatalf("expected w1 returned cleanly to todo without execution, got %+v", returned)
+	}
+	if stillBound := f.taskIssue(w3.ID); stillBound.Execution == nil || stillBound.Execution.SessionID != codexGroup.SessionID {
+		t.Fatalf("returning w1 should not unlink sibling w3 from unified Topic: %+v", stillBound)
 	}
 }

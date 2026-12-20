@@ -382,9 +382,6 @@ type Profile struct {
 	DelegationWaitMode       DelegationWaitMode    `json:"delegationWaitMode,omitempty" tstype:"'' | 'async' | 'auto'"`
 	WorktreeSetup            map[string]string     `json:"worktreeSetup,omitempty"` // Keyed by the Git common directory.
 	ChangeActions            []ChangeAction        `json:"changeActions,omitempty"`
-	TaskConcurrency          int                   `json:"taskConcurrency,omitempty"`
-	TaskStartIntervalMinutes int                   `json:"taskStartIntervalMinutes,omitempty"`
-	TaskQueuePaused          bool                  `json:"taskQueuePaused,omitempty"`
 	MemoryEnabled            *bool                 `json:"memoryEnabled,omitempty"`
 	MemoryIsolateExternal    *bool                 `json:"memoryIsolateExternal,omitempty"`
 	DisableNativeMemory      bool                  `json:"disableNativeMemory,omitempty"`

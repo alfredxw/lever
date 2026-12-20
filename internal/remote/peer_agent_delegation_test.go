@@ -104,7 +104,6 @@ func TestPeerAgentCreateEditArchiveRestoreAndAvatar(t *testing.T) {
 			"allowRemoteDelegation": false,
 			"maxDelegationDepth":    2,
 			"delegationWaitMode":    "auto",
-			"taskConcurrency":       3,
 		},
 	}, http.StatusOK)
 	if err := json.Unmarshal(createResp, &created); err != nil {
@@ -118,8 +117,7 @@ func TestPeerAgentCreateEditArchiveRestoreAndAvatar(t *testing.T) {
 		len(created.Profile.Delegations) != 1 ||
 		!created.Profile.Delegations[0].Confirm ||
 		created.Profile.MaxDelegationDepth != 2 ||
-		created.Profile.DelegationWaitMode != model.DelegationWaitModeAuto ||
-		created.Profile.TaskConcurrency != 3 {
+		created.Profile.DelegationWaitMode != model.DelegationWaitModeAuto {
 		t.Fatalf("created profile fields mismatch: %+v", created.Profile)
 	}
 

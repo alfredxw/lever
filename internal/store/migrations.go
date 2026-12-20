@@ -18,7 +18,9 @@ import (
 // Version 12 records SSH sharing consent per peer and personal account.
 // Version 13 persists automation_runs.snoozed_until for cross-device pending snooze sync.
 // Version 14 indexes current notification revisions across automation runs.
-const CurrentSchemaVersion = 14
+// Version 15 adds decision audit columns to issues and project binding to task_sources.
+// Version 16 reconciles any previously queued issues back to todo and drops issue_queue.
+const CurrentSchemaVersion = 16
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -30,7 +32,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v14",
+		FreshName:    "init_v16",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -81,6 +83,16 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 				_, err := tx.ExecContext(ctx, automationFollowDDL)
 				return err
 			},
+			},
+			{
+				Version: 15,
+				Name:    "works_decision_and_project_binding",
+				Up:      migrateWorksDecisionAndProjectBinding,
+			},
+			{
+				Version: 16,
+				Name:    "remove_issue_queue",
+				Up:      reconcileRemovedIssueQueueTx,
 			},
 		},
 		OnProgress: onProgress,
@@ -222,6 +234,31 @@ func migrateAutomationRunSnooze(ctx context.Context, tx *sql.Tx) error {
 	if !hasSnoozed {
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE automation_runs ADD COLUMN snoozed_until INTEGER NOT NULL DEFAULT 0"); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func migrateWorksDecisionAndProjectBinding(ctx context.Context, tx *sql.Tx) error {
+	for _, col := range []struct {
+		table string
+		name  string
+		ddl   string
+	}{
+		{"issues", "resolution", "ALTER TABLE issues ADD COLUMN resolution TEXT NOT NULL DEFAULT ''"},
+		{"issues", "decision_reason", "ALTER TABLE issues ADD COLUMN decision_reason TEXT NOT NULL DEFAULT ''"},
+		{"issues", "duplicate_of_issue_id", "ALTER TABLE issues ADD COLUMN duplicate_of_issue_id TEXT NOT NULL DEFAULT ''"},
+		{"issues", "resolved_at", "ALTER TABLE issues ADD COLUMN resolved_at TEXT NOT NULL DEFAULT ''"},
+		{"task_sources", "project_id", "ALTER TABLE task_sources ADD COLUMN project_id TEXT NOT NULL DEFAULT ''"},
+	} {
+		var hasCol bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('"+col.table+"') WHERE name=?)", col.name).Scan(&hasCol); err != nil {
+			return err
+		}
+		if !hasCol {
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -456,6 +493,7 @@ CREATE TABLE task_sources(
   contribution_id TEXT NOT NULL,
   target_id TEXT NOT NULL,
   name TEXT NOT NULL,
+  project_id TEXT NOT NULL DEFAULT '',
   summary TEXT NOT NULL DEFAULT '',
   ` + taskSourceSyncKindColumn + `,
   intake_mode TEXT NOT NULL DEFAULT 'triage' CHECK(intake_mode IN ('triage','todo','auto_assign')),

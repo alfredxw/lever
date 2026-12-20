@@ -6,13 +6,12 @@ import (
 	"testing"
 	"time"
 
-	"lever/internal/app"
 	"lever/internal/model"
 )
 
-func TestTaskDeadlinesRemindersAndEDFQueue(t *testing.T) {
+func TestTaskDeadlinesAndReminders(t *testing.T) {
 	f := newFixture(t)
-	agent := f.agent("codex")
+	_ = f.agent("codex")
 	ctx := context.Background()
 
 	// 1. Default reminder settings and update.
@@ -33,11 +32,6 @@ func TestTaskDeadlinesRemindersAndEDFQueue(t *testing.T) {
 		AllDayReminderTime:   "25:99",
 	}, 400, nil)
 
-	// 2. Create work items: one blocking the agent slot, then no-DDL, late-DDL, early-DDL.
-	blocker := f.queuedWorkItem(agent, "Blocker", "[approval]")
-	f.request("POST", "/tasks/queue", blocker, 200, nil)
-	f.waitForTask(blocker.TaskID, "waiting_user")
-
 	now := time.Now().Truncate(time.Minute)
 	lateDue := now.Add(48 * time.Hour).UnixMilli()
 	earlyDue := now.Add(2 * time.Hour).UnixMilli()
@@ -56,45 +50,10 @@ func TestTaskDeadlinesRemindersAndEDFQueue(t *testing.T) {
 			RemindOffsets: &earlyOffsets,
 		},
 	}, 200, &earlyItem)
+	_ = noDDL
+	_ = lateItem
 
-	// Enqueue in reverse order: noDDL -> late -> early.
-	noDDLQueue := model.TaskQueueInput{
-		Record:       model.TaskRecordWorkItem,
-		TaskDispatch: model.TaskDispatch{TaskID: noDDL.ID, AgentID: agent.ID, CommandID: app.ID()},
-	}
-	lateQueue := model.TaskQueueInput{
-		Record:       model.TaskRecordWorkItem,
-		TaskDispatch: model.TaskDispatch{TaskID: lateItem.ID, AgentID: agent.ID, CommandID: app.ID()},
-	}
-	earlyQueue := model.TaskQueueInput{
-		Record:       model.TaskRecordWorkItem,
-		TaskDispatch: model.TaskDispatch{TaskID: earlyItem.ID, AgentID: agent.ID, CommandID: app.ID()},
-	}
-	f.request("POST", "/tasks/queue", noDDLQueue, 200, nil)
-	f.request("POST", "/tasks/queue", lateQueue, 200, nil)
-	f.request("POST", "/tasks/queue", earlyQueue, 200, nil)
-
-	// Verify EDF insertion order: early (#1) -> late (#2) -> noDDL (#3).
-	if pos := f.taskIssue(earlyItem.ID).Queue.Position; pos != 1 {
-		t.Fatalf("expected early DDL at position 1, got %d", pos)
-	}
-	if pos := f.taskIssue(lateItem.ID).Queue.Position; pos != 2 {
-		t.Fatalf("expected late DDL at position 2, got %d", pos)
-	}
-	if pos := f.taskIssue(noDDL.ID).Queue.Position; pos != 3 {
-		t.Fatalf("expected no-DDL at position 3, got %d", pos)
-	}
-
-	// Manual reorder still works after EDF insertion.
-	f.request("PUT", "/tasks/queue/order", map[string]any{
-		"agentId": agent.ID,
-		"ids":     []string{noDDLQueue.CommandID, earlyQueue.CommandID, lateQueue.CommandID},
-	}, 200, nil)
-	if pos := f.taskIssue(noDDL.ID).Queue.Position; pos != 1 {
-		t.Fatalf("manual reorder should move no-DDL to position 1, got %d", pos)
-	}
-
-	// 3. Reminder evaluation: multi-offset anti-storm & exact trigger.
+	// 2. Reminder evaluation: multi-offset anti-storm & exact trigger.
 	var overview model.Overview
 	f.request("GET", "/overview", nil, 200, &overview)
 	cursor := overview.Cursor

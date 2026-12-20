@@ -1162,11 +1162,29 @@ func (e *execution) persistOutcome(ctx context.Context) (bool, error) {
 		}
 		task := run.Task
 		delivered := run.TaskCompletionRequested && run.Status == "completed" && !hadInterruptions
-		if task != nil && run.Status == "completed" && !delivered {
-			_, _ = tx.ExecContext(ctx, `
+		if run.Status == "completed" && !delivered {
+			var moved bool
+			if task != nil {
+				if res, err := tx.ExecContext(ctx, `
 UPDATE issues SET status='in_review', updated_at=?
-WHERE id=? AND deleted=0 AND archived=0 AND status='in_progress'`, now(), task.ID)
-			_ = store.Event(tx, model.Event{Type: "issues"})
+WHERE id=? AND deleted=0 AND archived=0 AND status='in_progress'`, now(), task.ID); err == nil {
+					if n, _ := res.RowsAffected(); n > 0 {
+						moved = true
+					}
+				}
+			}
+			if run.SessionID != "" {
+				if res, err := tx.ExecContext(ctx, `
+UPDATE issues SET status='in_review', updated_at=?
+WHERE session_id=? AND deleted=0 AND archived=0 AND status='in_progress'`, now(), run.SessionID); err == nil {
+					if n, _ := res.RowsAffected(); n > 0 {
+						moved = true
+					}
+				}
+			}
+			if moved {
+				_ = store.Event(tx, model.Event{Type: "issues"})
+			}
 		}
 		if !delivered || task == nil || e.app.isReadOnlyRun(ctx, e.provider, e.session.Scope, run) {
 			return nil

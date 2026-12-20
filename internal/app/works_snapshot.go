@@ -6,7 +6,6 @@ import (
 	"sort"
 
 	"lever/internal/model"
-	"lever/internal/store"
 )
 
 // WorksSnapshot reads the complete Works state for a remote board in one request.
@@ -34,6 +33,9 @@ func (a *App) WorksSnapshot(ctx context.Context) (model.WorksSnapshot, error) {
 		} else {
 			out.NotesError = fmt.Sprintf("%s（另有 %d 篇笔记读取失败）", first, len(paths)-1)
 		}
+	}
+	if out.Projects, err = a.Projects(ctx); err != nil {
+		return out, err
 	}
 	if out.Issues, err = a.Issues(ctx); err != nil {
 		return out, err
@@ -64,7 +66,7 @@ func (a *App) WorksSnapshot(ctx context.Context) (model.WorksSnapshot, error) {
 				switch iss.BoardStatus {
 				case model.IssueBoardStatusDone:
 					stats.Done++
-				case model.IssueBoardStatusRunning, model.IssueBoardStatusQueued:
+				case model.IssueBoardStatusRunning:
 					stats.Running++
 				case model.IssueBoardStatusAttention:
 					stats.Attention++
@@ -99,19 +101,6 @@ func (a *App) WorksSnapshot(ctx context.Context) (model.WorksSnapshot, error) {
 	out.BookmarkNoteID = bookmark.NoteID
 	if out.TriageSnapshot, err = a.LatestTaskTriage(ctx); err != nil {
 		return out, err
-	}
-	agents, err := store.List[model.Agent](ctx, a.Store.DB, "SELECT data FROM agents WHERE coalesce(json_extract(data,'$.archived'),0)=0")
-	if err != nil {
-		return out, err
-	}
-	out.AgentQueues = make(map[string]model.AgentTaskQueueSettings, len(agents))
-	for _, ag := range agents {
-		tc, ti, tp := ag.Profile.TaskConcurrency, ag.Profile.TaskStartIntervalMinutes, ag.Profile.TaskQueuePaused
-		out.AgentQueues[ag.ID] = model.AgentTaskQueueSettings{
-			TaskConcurrency:          &tc,
-			TaskStartIntervalMinutes: &ti,
-			TaskQueuePaused:          &tp,
-		}
 	}
 	return out, nil
 }

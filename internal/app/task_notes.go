@@ -494,9 +494,6 @@ func (a *App) writeTaskNote(ctx context.Context, id string, input model.TaskNote
 			if err := checkTaskNotClosed(ctx, a.Store.DB, taskID); err != nil {
 				return result, err
 			}
-			if err := checkTaskNotQueued(ctx, a.Store.DB, taskID); err != nil {
-				return result, err
-			}
 		}
 	}
 	sum := sha256.Sum256([]byte(source))
@@ -636,9 +633,6 @@ func (a *App) softDeleteNoteIssues(ctx context.Context, noteID, reason string) e
 		return err
 	}
 	return a.Store.Write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, "UPDATE issue_queue SET state='withdrawn', dispatch_json='{}' WHERE state='queued' AND issue_id IN (SELECT id FROM issues WHERE source_kind='note' AND note_id=? AND deleted=0)", noteID); err != nil {
-			return err
-		}
 		res, err := tx.ExecContext(ctx, "UPDATE issues SET deleted=1, delete_reason=?, snoozed_until=0, updated_at=? WHERE source_kind='note' AND note_id=? AND deleted=0", reason, now(), noteID)
 		if err != nil {
 			return err
@@ -688,9 +682,6 @@ func (a *App) syncPromotedNoteIssues(ctx context.Context, noteID, noteProject, n
 		for _, item := range existing {
 			marker, present := byID[item.id]
 			if !present {
-				if _, err := tx.ExecContext(ctx, "UPDATE issue_queue SET state='withdrawn', dispatch_json='{}' WHERE issue_id=? AND state='queued'", item.id); err != nil {
-					return err
-				}
 				if _, err := tx.ExecContext(ctx, "UPDATE issues SET deleted=1, delete_reason='task_removed', snoozed_until=0, updated_at=? WHERE id=?", ts, item.id); err != nil {
 					return err
 				}

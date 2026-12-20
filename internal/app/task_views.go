@@ -15,8 +15,18 @@ func (a *App) TaskViews(ctx context.Context) ([]model.TaskView, error) {
 
 func (a *App) SaveTaskView(ctx context.Context, id string, view model.TaskView) (model.TaskView, error) {
 	view.Name = strings.TrimSpace(view.Name)
+	view.ProjectID = strings.TrimSpace(view.ProjectID)
+	view.Display = strings.TrimSpace(view.Display)
 	if id != view.ID || !taskIDPattern.MatchString(id) || view.Name == "" || !validTaskLabel(view.Name) {
 		return model.TaskView{}, invalid("Enter a view name up to 100 characters")
+	}
+	if view.ProjectID != "" && !validTaskLabel(view.ProjectID) {
+		return model.TaskView{}, invalid("Invalid project identifier")
+	}
+	switch view.Display {
+	case "", "list", "board":
+	default:
+		return model.TaskView{}, invalid("Unknown task display mode")
 	}
 	switch view.Group {
 	case "status", "project", "agent":

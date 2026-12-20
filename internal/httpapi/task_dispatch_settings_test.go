@@ -6,11 +6,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	"lever/internal/app"
-	"lever/internal/httpapi"
 	"lever/internal/model"
 )
 
@@ -92,7 +90,6 @@ func TestTaskDispatchChatModes(t *testing.T) {
 
 	dispatchNow := func(id string, in model.IssueDispatchInput) model.Run {
 		t.Helper()
-		in.Immediate = true
 		var res model.IssueDispatchResult
 		f.request("POST", "/tasks/issues/"+id+"/dispatch", in, 200, &res)
 		if res.Run == nil {
@@ -285,7 +282,7 @@ func TestTaskDispatchModelSelection(t *testing.T) {
 	sameProviderSel := &model.Selection{Provider: "codex", Model: "gpt-5.4", Effort: "high", Fast: true}
 	var res1 model.IssueDispatchResult
 	f.request("POST", "/tasks/issues/"+item1.ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: cmd1, AgentID: agent.ID, Selection: sameProviderSel, Immediate: true,
+		CommandID: cmd1, AgentID: agent.ID, Selection: sameProviderSel,
 	}, 200, &res1)
 	done1 := f.wait(res1.Run.ID, "completed")
 	if done1.Selection.Provider != "codex" || done1.Selection.Model != "gpt-5.4" ||
@@ -296,13 +293,13 @@ func TestTaskDispatchModelSelection(t *testing.T) {
 	// Idempotency: identical retry returns the same run, changing Selection returns 409.
 	var replay model.IssueDispatchResult
 	f.request("POST", "/tasks/issues/"+item1.ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: cmd1, AgentID: agent.ID, Selection: sameProviderSel, Immediate: true,
+		CommandID: cmd1, AgentID: agent.ID, Selection: sameProviderSel,
 	}, 200, &replay)
 	if replay.Run == nil || replay.Run.ID != res1.Run.ID {
 		t.Fatalf("idempotent retry returned different run: %+v vs %+v", replay.Run, res1.Run)
 	}
 	f.request("POST", "/tasks/issues/"+item1.ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: cmd1, AgentID: agent.ID, Selection: &model.Selection{Provider: "codex", Model: "gpt-5.3-codex"}, Immediate: true,
+		CommandID: cmd1, AgentID: agent.ID, Selection: &model.Selection{Provider: "codex", Model: "gpt-5.3-codex"},
 	}, 409, nil)
 
 	// 2. Direct dispatch switching provider maps the Agent's cross-provider permission policy (full_access -> full_access).
@@ -312,7 +309,6 @@ func TestTaskDispatchModelSelection(t *testing.T) {
 	f.request("POST", "/tasks/issues/"+item2.ID+"/dispatch", model.IssueDispatchInput{
 		CommandID: app.ID(), AgentID: agent.ID,
 		Selection: &model.Selection{Provider: "claude", Model: "claude-opus-4-6", Effort: "medium"},
-		Immediate: true,
 	}, 200, &res2)
 	done2 := f.wait(res2.Run.ID, "completed")
 	if done2.Selection.Provider != "claude" || done2.Selection.Model != "claude-opus-4-6" ||
@@ -331,71 +327,17 @@ func TestTaskDispatchModelSelection(t *testing.T) {
 		NoteID: note.ID, Version: note.Version, CommandID: app.ID(),
 		AgentID: agent.ID, Title: "Note model task", Text: "Run with chosen model",
 		Selection: &model.Selection{Provider: "claude", Model: "claude-sonnet-4-6"},
-		Immediate: true,
 	}, 200, &noteRes)
 	noteDone := f.wait(noteRes.Run.ID, "completed")
 	if noteDone.Selection.Provider != "claude" || noteDone.Selection.Model != "claude-sonnet-4-6" || noteDone.Selection.Permission != "full_access" {
 		t.Fatalf("note dispatch did not honor selection: %+v", noteDone.Selection)
 	}
 
-	// 4. Queued task validates Selection at enqueue time and preserves it across restart.
-	paused := true
-	f.request("PATCH", "/agents/"+agent.ID+"/task-queue", model.AgentTaskQueueSettings{TaskQueuePaused: &paused}, 200, nil)
-
-	var badItem, queuedItem model.Issue
+	// 4. Invalid provider selection is rejected directly on dispatch.
+	var badItem model.Issue
 	f.request("POST", "/tasks/issues", model.IssueCreate{Title: "Bad provider"}, 200, &badItem)
-	f.request("POST", "/tasks/issues", model.IssueCreate{Title: "Queued model survival"}, 200, &queuedItem)
-
-	f.request("POST", "/tasks/queue", model.TaskQueueInput{
-		Record: model.TaskRecordWorkItem,
-		TaskDispatch: model.TaskDispatch{
-			TaskID: badItem.ID, AgentID: agent.ID, CommandID: app.ID(),
-			Selection: &model.Selection{Provider: "nonexistent-provider", Model: "foo"},
-		},
+	f.request("POST", "/tasks/issues/"+badItem.ID+"/dispatch", model.IssueDispatchInput{
+		CommandID: app.ID(), AgentID: agent.ID,
+		Selection: &model.Selection{Provider: "nonexistent-provider", Model: "foo"},
 	}, 400, nil)
-
-	f.request("POST", "/tasks/queue", model.TaskQueueInput{
-		Record: model.TaskRecordWorkItem,
-		TaskDispatch: model.TaskDispatch{
-			TaskID: queuedItem.ID, AgentID: agent.ID, CommandID: app.ID(),
-			Selection: &model.Selection{Provider: "claude", Model: "claude-opus-4-6", Effort: "high"},
-		},
-	}, 200, nil)
-
-	// Restart App to confirm queued Selection survives SQLite persistence.
-	dataDir := f.a.Store.Dir
-	_ = f.s.HTTP.Close()
-	if err := f.a.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := app.Open(dataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { reopened.Close() })
-	server, err := httpapi.New(reopened, "127.0.0.1:0", "", fstest.MapFS{"index.html": {Data: []byte("Lever")}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go server.Serve()
-	t.Cleanup(func() { server.HTTP.Close() })
-	next := &fixture{t: t, a: reopened, s: server, root: f.root}
-
-	paused = false
-	next.request("PATCH", "/agents/"+agent.ID+"/task-queue", model.AgentTaskQueueSettings{TaskQueuePaused: &paused}, 200, nil)
-	exec := next.waitForTask(queuedItem.ID, "completed")
-	var view model.ChatView
-	next.request("GET", "/chats/"+exec.ChatID, nil, 200, &view)
-	var queuedRun *model.Run
-	for i := range view.Runs {
-		if view.Runs[i].ID == exec.RunID {
-			queuedRun = &view.Runs[i]
-			break
-		}
-	}
-	if queuedRun == nil || queuedRun.Selection.Provider != "claude" ||
-		queuedRun.Selection.Model != "claude-opus-4-6" || queuedRun.Selection.Effort != "high" ||
-		queuedRun.Selection.Permission != "full_access" {
-		t.Fatalf("queued task lost its selection after restart: %+v", queuedRun)
-	}
 }

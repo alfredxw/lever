@@ -111,29 +111,25 @@ func TestWorksThroughPeer(t *testing.T) {
 		expect("PATCH", base+"tasks/notes/"+note.ID, map[string]string{"state": "archived"}, nil)
 		expect("PATCH", base+"tasks/notes/"+note.ID, map[string]string{"state": "active"}, nil)
 
-		if call("PATCH", base+"agents/"+agent.ID+"/task-queue", map[string]any{"taskConcurrency": 3}, nil) != 403 {
-			t.Fatal("workspace peer changed agent task queue settings")
+		var batchRes model.IssueBatchDispatchResult
+		expect("POST", base+"tasks/issues/batch-dispatch", model.IssueBatchDispatchInput{
+			CommandID: app.ID(),
+			Items: []model.IssueBatchDispatchItem{
+				{TaskID: itemID, Record: model.TaskRecordWorkItem, AgentID: agent.ID},
+			},
+		}, &batchRes)
+		if batchRes.Dispatched != 1 || len(batchRes.Groups) != 1 {
+			t.Fatalf("peer batch-dispatch result = %+v", batchRes)
 		}
 
 		if _, err := f.s.Remote.Manage(ctx, remote.Management{Action: "access", Scope: paired, AccessLevel: p.AccessAdmin}); err != nil {
 			t.Fatal(err)
 		}
-		paused := true
-		concurrency := 3
-		expect("PATCH", base+"agents/"+agent.ID+"/task-queue", model.AgentTaskQueueSettings{
-			TaskConcurrency: &concurrency, TaskQueuePaused: &paused,
-		}, nil)
-		expect("POST", base+"tasks/queue", model.TaskQueueInput{
-			Record: model.TaskRecordWorkItem,
-			TaskDispatch: model.TaskDispatch{
-				TaskID: itemID, CommandID: app.ID(), AgentID: agent.ID, Title: "Queued item", Text: "Queued item",
-			},
-		}, nil)
 
 		var snap model.WorksSnapshot
 		expect("GET", base+"tasks/snapshot", nil, &snap)
-		if q := snap.AgentQueues[agent.ID]; q.TaskConcurrency == nil || *q.TaskConcurrency != 3 || q.TaskQueuePaused == nil || !*q.TaskQueuePaused {
-			t.Fatalf("agent queue snapshot %+v", q)
+		if len(snap.Issues) == 0 {
+			t.Fatalf("expected issues in works snapshot: %+v", snap)
 		}
 
 		var created model.Automation
@@ -154,6 +150,51 @@ func TestWorksThroughPeer(t *testing.T) {
 		expect("GET", base+"tasks/automation-snapshot", nil, &redacted)
 		if len(redacted.Automations) != 1 || redacted.Automations[0].EventToken != "" || redacted.Automations[0].EventURL != "" {
 			t.Fatalf("workspace peer received webhook secret: %+v", redacted.Automations)
+		}
+	})
+
+	t.Run("projects sync in works snapshot and require admin to create", func(t *testing.T) {
+		if call("POST", base+"projects", map[string]any{
+			"name":  "Denied Workspace Project",
+			"roots": []map[string]any{{"path": f.root}},
+		}, nil) != 403 {
+			t.Fatal("workspace peer created a project without admin access")
+		}
+
+		if _, err := f.s.Remote.Manage(ctx, remote.Management{Action: "access", Scope: paired, AccessLevel: p.AccessAdmin}); err != nil {
+			t.Fatal(err)
+		}
+		// Admin peer cannot bind a directory outside configured remote browse roots.
+		if call("POST", base+"projects", map[string]any{
+			"name":  "Unallowed Root Project",
+			"roots": []map[string]any{{"path": f.root}},
+		}, nil) != 403 {
+			t.Fatal("admin peer created a project outside allowed browse roots")
+		}
+
+		if _, err := f.s.Remote.Manage(ctx, remote.Management{Action: "add_browse_root", Path: f.root}); err != nil {
+			t.Fatal(err)
+		}
+		var created model.Project
+		expect("POST", base+"projects", map[string]any{
+			"name":  "Mobile Scope Project",
+			"roots": []map[string]any{{"path": f.root}},
+		}, &created)
+		if created.ID == "" || created.Name != "Mobile Scope Project" || len(created.Roots) != 1 {
+			t.Fatalf("created project = %+v", created)
+		}
+
+		var snap model.WorksSnapshot
+		expect("GET", base+"tasks/snapshot", nil, &snap)
+		found := false
+		for _, proj := range snap.Projects {
+			if proj.ID == created.ID && proj.Name == "Mobile Scope Project" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected created project %q in works snapshot, got %+v", created.ID, snap.Projects)
 		}
 	})
 }

@@ -150,8 +150,6 @@ func TestUnifiedIssuesSnapshotProjectionBatchAndCLI(t *testing.T) {
 		}
 	})
 	agent := f.agent("codex")
-	agent.Profile.TaskQueuePaused = true
-	f.request("PUT", "/agents/"+agent.ID, agent, 200, nil)
 
 	// Legacy routes are removed.
 	f.request("GET", "/tasks/work-items", nil, 404, nil)
@@ -213,16 +211,16 @@ VALUES('src-gh','lever.github','github','example/repo','example/repo','triage',?
 	}
 	f.request("PATCH", "/tasks/issues/"+extID, model.IssueUpdate{Action: "accept"}, 200, &extIssue)
 
-	// Queue promoted note issue and verify boardStatus='queued' + withdraw action.
-	var queuedRes model.IssueDispatchResult
+	// Dispatch promoted note issue immediately and verify execution + return_to_todo.
+	var dispatchRes model.IssueDispatchResult
 	f.request("POST", "/tasks/issues/"+promotedID+"/dispatch", model.IssueDispatchInput{
 		CommandID: app.ID(),
 		AgentID:   agent.ID,
-		Immediate: false,
-	}, 200, &queuedRes)
-	if !queuedRes.Queued || queuedRes.Issue.Queue == nil || queuedRes.Issue.BoardStatus != model.IssueBoardStatusQueued {
-		t.Fatalf("expected queued issue projection: %+v", queuedRes)
+	}, 200, &dispatchRes)
+	if dispatchRes.Run == nil || dispatchRes.Issue.Execution == nil {
+		t.Fatalf("expected immediate dispatched issue execution: %+v", dispatchRes)
 	}
+	f.wait(dispatchRes.Run.ID, "completed")
 
 	// Snapshot carries unified Issues (excluding unpromoted note tasks) and accurate Note TaskStats.
 	var snap model.WorksSnapshot
@@ -241,11 +239,11 @@ VALUES('src-gh','lever.github','github','example/repo','example/repo','triage',?
 		t.Fatalf("expected note taskStats total=3 done=1, got %+v", noteSummary)
 	}
 
-	// Withdraw queued issue via PATCH.
-	var withdrawn model.Issue
-	f.request("PATCH", "/tasks/issues/"+promotedID, model.IssueUpdate{Action: "withdraw"}, 200, &withdrawn)
-	if withdrawn.Queue != nil || withdrawn.BoardStatus != model.IssueBoardStatusTodo {
-		t.Fatalf("expected todo after withdraw: %+v", withdrawn)
+	// Return dispatched issue to todo via PATCH.
+	var returned model.Issue
+	f.request("PATCH", "/tasks/issues/"+promotedID, model.IssueUpdate{Action: "return_to_todo"}, 200, &returned)
+	if returned.BoardStatus != model.IssueBoardStatusTodo {
+		t.Fatalf("expected todo after return_to_todo: %+v", returned)
 	}
 
 	// Batch update reports per-item outcomes (updated + skipped for missing ID).
@@ -443,6 +441,88 @@ func TestNoteIssuesSingleSourceBoundaryDeleteReasonAndExternalEdit(t *testing.T)
 	f.request("GET", "/tasks/issues/"+keepIssue.ID, nil, 200, &keepIssue)
 	if !keepIssue.Done {
 		t.Fatalf("expected SQLite done=true to roll back when .md write fails, got %+v", keepIssue)
+	}
+}
+
+func TestIssueDecisionAuditAndProjectScopedViews(t *testing.T) {
+	f := newFixture(t)
+
+	// 1. Create a real project and bind a custom project-scoped Kanban view to it.
+	var project model.Project
+	f.request("POST", "/projects", model.Project{
+		Name: "Lever iOS",
+		Scope: model.Scope{
+			Roots:         []model.Root{{ID: "r1", Path: f.root}},
+			PrimaryRootID: "r1",
+		},
+	}, 200, &project)
+
+	viewID := "11111111-1111-4111-8111-111111111111"
+	var savedView model.TaskView
+	f.request("PUT", "/tasks/views/"+viewID, model.TaskView{
+		ID:        viewID,
+		Name:      "发版追踪看板",
+		ProjectID: project.ID,
+		Display:   "board",
+		Group:     "status",
+		Sort:      "priority",
+		Filters:   model.TaskViewFilters{Project: []string{project.Name}},
+	}, 200, &savedView)
+	if savedView.ProjectID != project.ID || savedView.Display != "board" {
+		t.Fatalf("expected project-scoped board view, got %+v", savedView)
+	}
+
+	// 2. Create two issues under the project, mark one duplicate and cancel the other with reason.
+	var canonical, dup, cancelled model.Issue
+	f.request("POST", "/tasks/issues", model.IssueCreate{
+		Title:   "统一认证刷新锁",
+		Project: project.Name,
+		Status:  model.IssueStatusTodo,
+	}, 200, &canonical)
+	f.request("POST", "/tasks/issues", model.IssueCreate{
+		Title:   "修复登录并发 401",
+		Project: project.Name,
+		Status:  model.IssueStatusTriage,
+	}, 200, &dup)
+	f.request("POST", "/tasks/issues", model.IssueCreate{
+		Title:   "旧版主题兼容补丁",
+		Project: project.Name,
+		Status:  model.IssueStatusTriage,
+	}, 200, &cancelled)
+
+	dupReason := "与统一认证刷新锁重叠"
+	f.request("PATCH", "/tasks/issues/"+dup.ID, model.IssueUpdate{
+		Action:             "duplicate",
+		DuplicateOfIssueID: &canonical.ID,
+		DecisionReason:     &dupReason,
+	}, 200, &dup)
+	if dup.Status != model.IssueStatusCancelled || dup.BoardStatus != model.IssueBoardStatusCancelled || dup.Resolution != "duplicate" || dup.DuplicateOfIssueID != canonical.ID || dup.DecisionReason != dupReason || dup.ResolvedAt == "" {
+		t.Fatalf("expected duplicate audit metadata, got %+v", dup)
+	}
+
+	cancelReason := "当前版本暂不做"
+	f.request("PATCH", "/tasks/issues/"+cancelled.ID, model.IssueUpdate{
+		Action:         "cancel",
+		DecisionReason: &cancelReason,
+	}, 200, &cancelled)
+	if cancelled.Status != model.IssueStatusCancelled || cancelled.Resolution != "cancelled" || cancelled.DecisionReason != cancelReason || cancelled.ResolvedAt == "" {
+		t.Fatalf("expected cancel audit metadata, got %+v", cancelled)
+	}
+
+	// 3. Reopening clears resolution/reason/duplicate link cleanly.
+	f.request("PATCH", "/tasks/issues/"+dup.ID, model.IssueUpdate{
+		Action: "reopen",
+	}, 200, &dup)
+	if dup.Status != model.IssueStatusTodo || dup.Resolution != "" || dup.DuplicateOfIssueID != "" || dup.DecisionReason != "" || dup.ResolvedAt != "" {
+		t.Fatalf("expected reopen to clear decision metadata, got %+v", dup)
+	}
+
+	// 4. Renaming the project propagates to existing issues cleanly.
+	project.Name = "Lever Mobile"
+	f.request("PUT", "/projects/"+project.ID, project, 200, &project)
+	f.request("GET", "/tasks/issues/"+canonical.ID, nil, 200, &canonical)
+	if canonical.Project != "Lever Mobile" {
+		t.Fatalf("expected renamed project to propagate to issue, got %q", canonical.Project)
 	}
 }
 

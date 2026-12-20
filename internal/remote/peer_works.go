@@ -12,6 +12,7 @@ import (
 	"lever/internal/app"
 	"lever/internal/model"
 	p "lever/internal/remoteproto"
+	"lever/internal/workspace"
 )
 
 // worksAccess is the access a peer needs for a local Works or Automations
@@ -40,12 +41,11 @@ func worksAccess(method, path string) (level p.AccessLevel, writesFiles, allowed
 	return p.AccessWorkspace, false, true
 }
 
-// startsWork reports routes that start or schedule Agent turns.
+// startsWork reports routes that start Agent turns.
 func startsWork(method, path string) bool {
-	return method == http.MethodPost && (path == "/tasks/queue" ||
-		path == "/tasks/queue/batch" || path == "/tasks/triage" ||
-		strings.HasSuffix(path, "/dispatch") || strings.HasSuffix(path, "/run")) ||
-		method == http.MethodPut && path == "/tasks/queue/order"
+	return method == http.MethodPost && (path == "/tasks/issues/batch-dispatch" ||
+		path == "/tasks/triage" ||
+		strings.HasSuffix(path, "/dispatch") || strings.HasSuffix(path, "/run"))
 }
 
 // works forwards a paired device's request to the local Works API after
@@ -111,6 +111,34 @@ func (q *peerRequest) works(w http.ResponseWriter, r *http.Request) (any, error)
 			return mem, nil
 		}
 	}
+	if r.Method == http.MethodGet && path == "/tasks/snapshot" {
+		snap, err := q.host.App.WorksSnapshot(r.Context())
+		if err != nil {
+			return nil, err
+		}
+		if len(snap.Projects) > 0 {
+			dataDir, cErr := workspace.Canonical(q.host.App.Store.Dir)
+			if cErr != nil {
+				snap.Projects = nil
+			} else {
+				allowed := make([]model.Project, 0, len(snap.Projects))
+				for _, proj := range snap.Projects {
+					ok := true
+					for _, root := range proj.Roots {
+						if !workspace.PeerAllowsRoot(root.Path, dataDir) {
+							ok = false
+							break
+						}
+					}
+					if ok {
+						allowed = append(allowed, proj)
+					}
+				}
+				snap.Projects = allowed
+			}
+		}
+		return snap, nil
+	}
 	if r.Method == http.MethodGet && !q.policy.level.Allows(p.AccessAdmin) {
 		switch path {
 		case "/tasks/automation-snapshot":
@@ -159,7 +187,7 @@ func (q *peerRequest) checkWorkAgents(r *http.Request, path string, body []byte)
 		for _, target := range input.EffectiveTargets() {
 			agents = append(agents, target.AgentID)
 		}
-	case path == "/tasks/queue/batch" && r.Method == http.MethodPost:
+	case path == "/tasks/issues/batch-dispatch" && r.Method == http.MethodPost:
 		var input struct {
 			Items []struct {
 				AgentID string `json:"agentId"`

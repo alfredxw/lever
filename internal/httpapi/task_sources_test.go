@@ -116,7 +116,7 @@ func TestGitHubTaskSourceKeepsCursorAndChatAcrossFailedPages(t *testing.T) {
 		t.Fatal("referenced issue did not read its saved content", issue)
 	}
 	var dispatchRes model.IssueDispatchResult
-	dispatch := model.IssueDispatchInput{CommandID: app.ID(), AgentID: agent.ID, Immediate: true}
+	dispatch := model.IssueDispatchInput{CommandID: app.ID(), AgentID: agent.ID}
 	dispatchPath := "/tasks/issues/" + pr.ID + "/dispatch"
 	f.request("POST", dispatchPath, dispatch, 200, &dispatchRes)
 	run := *dispatchRes.Run
@@ -279,7 +279,7 @@ func TestGitHubTaskSourceScopeReconcilesOpenTasksAndPreservesLocalWork(t *testin
 	}
 	var dispatchRes model.IssueDispatchResult
 	f.request("POST", "/tasks/issues/"+pr.ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: app.ID(), AgentID: f.agent("codex").ID, Immediate: true,
+		CommandID: app.ID(), AgentID: f.agent("codex").ID,
 	}, 200, &dispatchRes)
 	run := *dispatchRes.Run
 	f.wait(run.ID, "completed")
@@ -392,30 +392,27 @@ func TestExternalTaskDispatchGroupsBySourceChatAndKeepsOpenTopicOutOfScope(t *te
 		t.Fatalf("expected 4 synced tasks, got %+v", all)
 	}
 
-	var alphaOneRes, betaRes model.IssueDispatchResult
+	var alphaOneRes, alphaTwoRes, betaRes model.IssueDispatchResult
 	f.request("POST", "/tasks/issues/"+byTitle["Alpha one"].ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: app.ID(), AgentID: agentA.ID, Immediate: true,
+		CommandID: app.ID(), AgentID: agentA.ID,
 	}, 200, &alphaOneRes)
 	alphaOneRun := *alphaOneRes.Run
 	f.wait(alphaOneRun.ID, "completed")
 
-	// Queue the second task from example/alpha on agentA to verify the queue path also routes to the same source Chat Topic.
-	f.request("POST", "/tasks/queue", model.TaskQueueInput{
-		Record: model.TaskRecordExternal,
-		TaskDispatch: model.TaskDispatch{
-			TaskID: byTitle["Alpha two"].ID, AgentID: agentA.ID, CommandID: app.ID(),
-		},
-	}, 200, nil)
-	alphaTwoExec := f.waitForTask(byTitle["Alpha two"].ID, "completed")
+	f.request("POST", "/tasks/issues/"+byTitle["Alpha two"].ID+"/dispatch", model.IssueDispatchInput{
+		CommandID: app.ID(), AgentID: agentA.ID,
+	}, 200, &alphaTwoRes)
+	alphaTwoRun := *alphaTwoRes.Run
+	f.wait(alphaTwoRun.ID, "completed")
 
 	f.request("POST", "/tasks/issues/"+byTitle["Beta ten"].ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: app.ID(), AgentID: agentA.ID, Immediate: true,
+		CommandID: app.ID(), AgentID: agentA.ID,
 	}, 200, &betaRes)
 	betaRun := *betaRes.Run
 	f.wait(betaRun.ID, "completed")
 
-	if !alphaTwoExec.Topic || alphaTwoExec.ChatID != alphaOneRun.ChatID || alphaTwoExec.SessionID == alphaOneRun.SessionID {
-		t.Fatalf("tasks from the same external source did not share one Chat with distinct Topics: one=%+v two=%+v", alphaOneRun, alphaTwoExec)
+	if alphaTwoRun.ChatID != alphaOneRun.ChatID || alphaTwoRun.SessionID == alphaOneRun.SessionID {
+		t.Fatalf("tasks from the same external source did not share one Chat with distinct Topics: one=%+v two=%+v", alphaOneRun, alphaTwoRun)
 	}
 	if betaRun.ChatID == alphaOneRun.ChatID {
 		t.Fatal("tasks from different external sources shared the same Chat")
@@ -434,7 +431,7 @@ func TestExternalTaskDispatchGroupsBySourceChatAndKeepsOpenTopicOutOfScope(t *te
 	// Dispatching a task from example/alpha to another Agent creates that Agent's own source Chat.
 	var otherAgentRes model.IssueDispatchResult
 	f.request("POST", "/tasks/issues/"+byTitle["Alpha untouched"].ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: app.ID(), AgentID: agentB.ID, Immediate: true,
+		CommandID: app.ID(), AgentID: agentB.ID,
 	}, 200, &otherAgentRes)
 	otherAgentRun := *otherAgentRes.Run
 	f.wait(otherAgentRun.ID, "completed")
@@ -727,5 +724,108 @@ func TestTaskSourceDefaultAgent(t *testing.T) {
 	}, 200, &restored)
 	if restored.ID != source.ID || restored.DefaultAgentID != firstAgent.ID {
 		t.Fatalf("expected restored source id=%s defaultAgentId=%s, got %+v", source.ID, firstAgent.ID, restored)
+	}
+}
+
+func TestTaskSourceProjectAutoBindsAgent(t *testing.T) {
+	t.Setenv("GH_TOKEN", "fixture")
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	const issue = `{"node_id":"issue955","number":21,"state":"open","title":"Shared project task","body":"Body","html_url":"https://github.com/example/projbind/issues/21","updated_at":"2026-11-13T06:00:00Z"}`
+	http.DefaultTransport = githubFixture(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "api.github.com" {
+			return original.RoundTrip(req)
+		}
+		h := http.Header{
+			"Content-Type": {"application/json"},
+			"Date":         {time.Date(2026, 11, 13, 6, 0, 0, 0, time.UTC).Format(http.TimeFormat)},
+		}
+		switch req.URL.Path {
+		case "/repos/example/projbind", "/repositories/105":
+			return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(`{"id":105,"full_name":"example/projbind"}`))}, nil
+		case "/repositories/105/issues":
+			return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("[" + issue + "]"))}, nil
+		default:
+			t.Errorf("unexpected GitHub path %s", req.URL.Path)
+			return &http.Response{StatusCode: 404, Header: h, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		}
+	})
+
+	f := newFixture(t)
+	var proj model.Project
+	f.request("POST", "/projects", model.Project{
+		Name: "Lever Core",
+		Scope: model.Scope{
+			Roots: []model.Root{{ID: "r1", Path: f.root}},
+		},
+	}, 200, &proj)
+
+	firstAgent := f.agent("codex")
+	firstAgent.Profile.ProjectID = proj.ID
+	f.request("PUT", "/agents/"+firstAgent.ID, firstAgent, 200, &firstAgent)
+
+	// 1. Unbound source does NOT pollute issue.Project with source.Name.
+	var source model.TaskSource
+	f.request("POST", "/tasks/sources", model.TaskSourceCreate{
+		PluginID: "lever.github", ContributionID: "github", Target: "example/projbind",
+		IntakeMode: model.TaskSourceIntakeModeAutoAssign,
+	}, 200, &source)
+	deadline := time.Now().Add(5 * time.Second)
+	var synced []model.Issue
+	for {
+		f.request("GET", "/tasks/issues", nil, 200, &synced)
+		var list []model.TaskSource
+		f.request("GET", "/tasks/sources", nil, 200, &list)
+		if len(synced) == 1 && len(list) == 1 && !list[0].SyncPending && list[0].LastSyncedAt != 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("source did not finish initial sync: tasks=%+v sources=%+v", synced, list)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if synced[0].Project != "" || synced[0].SourceName != "example/projbind" {
+		t.Fatalf("unbound source should keep Project empty and preserve SourceName, got %+v", synced[0])
+	}
+	if synced[0].DefaultAgentID != "" || synced[0].AssigneeAgentID != "" {
+		t.Fatalf("unbound source without explicit defaultAgent should have empty agent fields, got %+v", synced[0])
+	}
+
+	// 2. Binding source to shared Project with 1 active Agent automatically propagates Project + DefaultAgentID + AssigneeAgentID.
+	f.request("PUT", "/tasks/sources/"+source.ID, model.TaskSourceUpdate{ProjectID: &proj.ID}, 200, nil)
+	synced = nil
+	f.request("GET", "/tasks/issues", nil, 200, &synced)
+	if synced[0].Project != "Lever Core" {
+		t.Fatalf("expected issue.Project=Lever Core after project bind, got %+v", synced[0])
+	}
+	if synced[0].DefaultAgentID != firstAgent.ID || synced[0].AssigneeAgentID != firstAgent.ID {
+		t.Fatalf("expected unique project agent %s inherited & auto-assigned, got default=%s assignee=%s", firstAgent.ID, synced[0].DefaultAgentID, synced[0].AssigneeAgentID)
+	}
+
+	// 3. Adding a 2nd active Agent to the same Project stops implicit unique-agent inheritance (never guesses),
+	//    while explicit source.defaultAgentId override still wins.
+	secondAgent := f.agent("codex")
+	secondAgent.Profile.ProjectID = proj.ID
+	f.request("PUT", "/agents/"+secondAgent.ID, secondAgent, 200, &secondAgent)
+
+	synced = nil
+	f.request("GET", "/tasks/issues", nil, 200, &synced)
+	if synced[0].DefaultAgentID != "" {
+		t.Fatalf("expected empty implicit defaultAgentId with 2 project agents, got %+v", synced[0])
+	}
+	f.request("PUT", "/tasks/sources/"+source.ID, model.TaskSourceUpdate{DefaultAgentID: &secondAgent.ID}, 200, nil)
+	synced = nil
+	f.request("GET", "/tasks/issues", nil, 200, &synced)
+	if synced[0].DefaultAgentID != secondAgent.ID {
+		t.Fatalf("expected explicit override defaultAgentId=%s, got %+v", secondAgent.ID, synced[0])
+	}
+
+	// 4. Unbinding projectId clears issue.Project back to "".
+	empty := ""
+	f.request("PUT", "/tasks/sources/"+source.ID, model.TaskSourceUpdate{ProjectID: &empty}, 200, nil)
+	synced = nil
+	f.request("GET", "/tasks/issues", nil, 200, &synced)
+	if synced[0].Project != "" {
+		t.Fatalf("expected unbound source to clear issue.Project, got %+v", synced[0])
 	}
 }

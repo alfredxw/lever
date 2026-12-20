@@ -256,21 +256,13 @@ func (s *Server) taskRoutes(mux *http.ServeMux) {
 		w.Header().Set("ETag", `"`+r.PathValue("asset")+`"`)
 		http.ServeContent(w, r, "", time.Time{}, file)
 	})
-	mux.HandleFunc("POST /api/tasks/queue", func(w http.ResponseWriter, r *http.Request) {
-		var input model.TaskQueueInput
-		if err := readLimit(w, r, &input, 2<<20); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		respond(w, nil, s.App.EnqueueTask(r.Context(), input))
-	})
-	mux.HandleFunc("POST /api/tasks/queue/batch", func(w http.ResponseWriter, r *http.Request) {
-		var input model.TaskQueueBatchInput
+	mux.HandleFunc("POST /api/tasks/issues/batch-dispatch", func(w http.ResponseWriter, r *http.Request) {
+		var input model.IssueBatchDispatchInput
 		if err := readLimit(w, r, &input, 4<<20); err != nil {
 			respond(w, nil, err)
 			return
 		}
-		result, err := s.App.BatchEnqueueTasks(r.Context(), input)
+		result, err := s.App.BatchDispatchIssues(r.Context(), input)
 		respond(w, result, err)
 	})
 	mux.HandleFunc("GET /api/tasks/triage/capabilities", func(w http.ResponseWriter, r *http.Request) {
@@ -292,26 +284,6 @@ func (s *Server) taskRoutes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("DELETE /api/tasks/triage/latest", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, nil, s.App.ClearLatestTaskTriage(r.Context()))
-	})
-	mux.HandleFunc("PUT /api/tasks/queue/order", func(w http.ResponseWriter, r *http.Request) {
-		var input struct {
-			AgentID string   `json:"agentId"`
-			IDs     []string `json:"ids"`
-		}
-		if err := read(w, r, &input); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		respond(w, nil, s.App.ReorderTaskQueue(r.Context(), input.AgentID, input.IDs))
-	})
-	mux.HandleFunc("PATCH /api/agents/{id}/task-queue", func(w http.ResponseWriter, r *http.Request) {
-		var input model.AgentTaskQueueSettings
-		if err := read(w, r, &input); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		agent, err := s.App.UpdateAgentTaskQueue(r.Context(), r.PathValue("id"), input)
-		respond(w, agent, err)
 	})
 	mux.HandleFunc("GET /api/tasks/locate/{id}", func(w http.ResponseWriter, r *http.Request) {
 		note, err := s.App.LocateTask(r.Context(), r.PathValue("id"))

@@ -140,20 +140,17 @@ func TestTaskSourcesCLILifecycle(t *testing.T) {
 		t.Fatalf("unexpected synced issue: %+v", syncedIssues[0])
 	}
 
-	// 5. Update sync kind, intake mode, auto-queue, safe-plan-only, and clear default agent.
+	// 5. Update sync kind and intake mode (auto_assign preserves default agent assignment), then clear default agent.
 	var updated model.TaskSource
 	if _, err := runCLI("", []string{
 		"task-sources", "update",
 		"--id", created.ID,
 		"--sync-kind", "both",
 		"--intake-mode", "auto_assign",
-		"--auto-queue=true",
-		"--safe-plan-only=false",
 	}, &updated); err != nil {
 		t.Fatalf("task-sources update failed: %v", err)
 	}
-	if updated.SyncKind != model.TaskSourceKindBoth || updated.IntakeMode != model.TaskSourceIntakeModeAutoAssign ||
-		!updated.AutoQueue || updated.SafePlanOnly {
+	if updated.SyncKind != model.TaskSourceKindBoth || updated.IntakeMode != model.TaskSourceIntakeModeAutoAssign {
 		t.Fatalf("unexpected updated source: %+v", updated)
 	}
 	var cleared model.TaskSource

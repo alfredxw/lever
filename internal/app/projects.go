@@ -183,6 +183,7 @@ func (a *App) SaveProject(ctx context.Context, project model.Project) (model.Pro
 	}
 	project.ChangeActions = normalizedActions
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		var oldName string
 		if !creating {
 			old, err := store.Get[model.Project](ctx, tx, "SELECT data FROM projects WHERE id=?", project.ID)
 			if err != nil {
@@ -191,6 +192,7 @@ func (a *App) SaveProject(ctx context.Context, project model.Project) (model.Pro
 			if project.UpdatedAt != old.UpdatedAt {
 				return conflict("Project changed elsewhere. Reload before saving.")
 			}
+			oldName = old.Name
 			project.CreatedAt = old.CreatedAt
 		}
 		project.UpdatedAt = now()
@@ -198,6 +200,17 @@ func (a *App) SaveProject(ctx context.Context, project model.Project) (model.Pro
 			return err
 		}
 		if !creating {
+			if oldName != "" && oldName != project.Name {
+				res, err := tx.ExecContext(ctx, "UPDATE issues SET project=?, updated_at=? WHERE project=? AND deleted=0", project.Name, project.UpdatedAt, oldName)
+				if err != nil {
+					return err
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					if err := store.Event(tx, model.Event{Type: "issues"}); err != nil {
+						return err
+					}
+				}
+			}
 			linked, err := store.List[model.Agent](ctx, tx, "SELECT data FROM agents WHERE json_extract(data,'$.profile.projectId')=?", project.ID)
 			if err != nil {
 				return err
@@ -253,6 +266,20 @@ func (a *App) DeleteProject(ctx context.Context, id string) error {
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM projects WHERE id=?", id); err != nil {
 			return err
+		}
+		if res, err := tx.ExecContext(ctx, "UPDATE task_sources SET project_id='' WHERE project_id=?", id); err != nil {
+			return err
+		} else if n, _ := res.RowsAffected(); n > 0 {
+			if err := store.Event(tx, model.Event{Type: "task-sources"}); err != nil {
+				return err
+			}
+		}
+		if res, err := tx.ExecContext(ctx, "UPDATE task_views SET data=json_remove(data,'$.projectId') WHERE json_extract(data,'$.projectId')=?", id); err != nil {
+			return err
+		} else if n, _ := res.RowsAffected(); n > 0 {
+			if err := store.Event(tx, model.Event{Type: "task-views"}); err != nil {
+				return err
+			}
 		}
 		if len(linked) > 0 {
 			if err := store.Event(tx, model.Event{Type: "agents"}); err != nil {

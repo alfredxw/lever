@@ -160,30 +160,20 @@ func TestResolveTriagePermissionAndIsReadOnlyRun(t *testing.T) {
 	}
 }
 
-func TestBatchEnqueueTasksPerItemAgentsIsolationAndUndo(t *testing.T) {
+func TestBatchDispatchIssuesGroupsByAgentAndSkipsClosed(t *testing.T) {
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	a := &App{Store: db, taskQueueWake: make(chan struct{}, 1)}
+	a := &App{Store: db}
 	ctx := t.Context()
 	if err := a.initPlugins(ctx); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
 	seedTestAgent(t, db, "ag-core", "Core", "codex", dir)
-	seedTestAgent(t, db, "ag-web", "Web", "claude", dir)
 
-	// Create two unconfirmed agent-proposed issues and one archived issue.
-	w1, err := a.CreateAgentIssue(ctx, "ag-core", nil, model.WorkItemInput{Title: "Item 1", RequestKey: "k1", Status: model.IssueStatusTriage})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w2, err := a.CreateAgentIssue(ctx, "ag-core", nil, model.WorkItemInput{Title: "Item 2", RequestKey: "k2", Status: model.IssueStatusTriage})
-	if err != nil {
-		t.Fatal(err)
-	}
 	wClosed, err := a.CreateAgentIssue(ctx, "ag-core", nil, model.WorkItemInput{Title: "Closed", RequestKey: "k3", Status: model.IssueStatusTriage})
 	if err != nil {
 		t.Fatal(err)
@@ -193,61 +183,18 @@ func TestBatchEnqueueTasksPerItemAgentsIsolationAndUndo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := a.BatchEnqueueTasks(ctx, model.TaskQueueBatchInput{
-		Items: []model.TaskQueueInput{
-			{Record: model.TaskRecordWorkItem, TaskDispatch: model.TaskDispatch{TaskID: w1.ID, CommandID: "cmd-1", AgentID: "ag-core"}},
-			{Record: model.TaskRecordWorkItem, TaskDispatch: model.TaskDispatch{TaskID: w2.ID, CommandID: "cmd-2", AgentID: "ag-web"}},
-			{Record: model.TaskRecordWorkItem, TaskDispatch: model.TaskDispatch{TaskID: wClosed.ID, CommandID: "cmd-3", AgentID: "ag-core"}},
-			// Duplicate taskId should be deduped silently.
-			{Record: model.TaskRecordWorkItem, TaskDispatch: model.TaskDispatch{TaskID: w1.ID, CommandID: "cmd-dup", AgentID: "ag-web"}},
+	res, err := a.BatchDispatchIssues(ctx, model.IssueBatchDispatchInput{
+		CommandID: "cmd-batch",
+		Items: []model.IssueBatchDispatchItem{
+			{TaskID: wClosed.ID, Record: model.TaskRecordWorkItem, AgentID: "ag-core"},
+			{TaskID: "missing-id", Record: model.TaskRecordWorkItem, AgentID: ""},
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Enqueued != 2 || res.Skipped != 1 || len(res.Results) != 3 {
-		t.Fatalf("unexpected batch enqueue result: %+v", res)
-	}
-	if res.Results[0].QueueID != "cmd-1" || res.Results[1].QueueID != "cmd-2" || res.Results[2].Outcome != "skipped" {
-		t.Fatalf("unexpected per-item results: %+v", res.Results)
-	}
-
-	// Verify distinct agents assigned and both auto-accepted.
-	list, err := a.Issues(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	byID := map[string]model.Issue{}
-	for _, iss := range list {
-		byID[iss.ID] = iss
-	}
-	if byID[w1.ID].Queue == nil || byID[w1.ID].Queue.AgentID != "ag-core" || byID[w1.ID].Status == model.IssueStatusTriage {
-		t.Fatalf("unexpected w1 issue: %+v", byID[w1.ID])
-	}
-	if byID[w2.ID].Queue == nil || byID[w2.ID].Queue.AgentID != "ag-web" || byID[w2.ID].Status == model.IssueStatusTriage {
-		t.Fatalf("unexpected w2 issue: %+v", byID[w2.ID])
-	}
-
-	// Undo: withdraw then unaccept returns unconfirmed items cleanly.
-	wd, err := a.BatchUpdateIssues(ctx, model.IssueBatchUpdate{
-		Action: "withdraw",
-		IDs:    []string{w1.ID, w2.ID},
-	})
-	if err != nil || wd.Updated != 2 {
-		t.Fatalf("withdraw failed: %+v, %v", wd, err)
-	}
-	ua, err := a.BatchUpdateIssues(ctx, model.IssueBatchUpdate{
-		Action: "unaccept",
-		IDs:    []string{w1.ID, w2.ID},
-	})
-	if err != nil || ua.Updated != 2 {
-		t.Fatalf("unaccept failed: %+v, %v", ua, err)
-	}
-	list, _ = a.Issues(ctx)
-	for _, iss := range list {
-		if (iss.ID == w1.ID || iss.ID == w2.ID) && (iss.Status != model.IssueStatusTriage || iss.Queue != nil) {
-			t.Fatalf("expected undone item returned to triage, got %+v", iss)
-		}
+	if res.Dispatched != 0 || res.Skipped != 2 || len(res.Results) != 2 {
+		t.Fatalf("unexpected batch dispatch result: %+v", res)
 	}
 }
 

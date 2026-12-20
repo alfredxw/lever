@@ -21,7 +21,7 @@ func TestAgentCompletesOnlyTheAssignedItem(t *testing.T) {
 		t.Fatal(err)
 	}
 	var dispatchRes model.IssueDispatchResult
-	f.request("POST", "/tasks/issues/"+item.ID+"/dispatch", model.IssueDispatchInput{AgentID: agent.ID, CommandID: app.ID(), Immediate: true}, 200, &dispatchRes)
+	f.request("POST", "/tasks/issues/"+item.ID+"/dispatch", model.IssueDispatchInput{AgentID: agent.ID, CommandID: app.ID()}, 200, &dispatchRes)
 	run := *dispatchRes.Run
 	delivered := f.wait(run.ID, "completed")
 	f.request("GET", "/tasks/issues/"+item.ID, nil, 200, &item)
@@ -73,7 +73,7 @@ func TestAgentCompletesOnlyTheAssignedItem(t *testing.T) {
 }
 
 func TestNoteTaskCompletionWaitsForSuccessfulDelivery(t *testing.T) {
-	for _, outcome := range []string{"delivered", "edited", "sibling edited", "queued edit", "interrupted", "failed"} {
+	for _, outcome := range []string{"delivered", "edited", "sibling edited", "interrupted", "failed"} {
 		t.Run(outcome, func(t *testing.T) {
 			f := newFixture(t)
 			agent := f.agent("codex")
@@ -84,32 +84,19 @@ func TestNoteTaskCompletionWaitsForSuccessfulDelivery(t *testing.T) {
 			note.Markdown = fmt.Sprintf("- [ ] Deliver <!-- lever:task=%s -->\n- [ ] Other <!-- lever:task=%s -->", id, sibling)
 			f.request("PUT", path, note, 200, &note)
 			dispatch := model.TaskDispatch{AgentID: agent.ID, NoteID: note.ID, Version: note.Version, TaskID: id, CommandID: app.ID(), Title: "Deliver", Text: deliverTask + " [approval]"}
-			var run model.Run
-			if outcome == "queued edit" {
-				blocker := f.queuedWorkItem(agent, "First", "[hang]")
-				f.request("POST", "/tasks/queue", blocker, 200, nil)
-				first := f.waitForTask(blocker.TaskID, "running")
-				f.request("POST", "/tasks/queue", model.TaskQueueInput{TaskDispatch: dispatch, Record: model.TaskRecordNote}, 200, nil)
-				note.Markdown = strings.Replace(note.Markdown, "Deliver", "New requirements", 1)
-				f.request("PUT", path, note, 200, &note)
-				f.request("POST", "/runs/"+first.RunID+"/stop", nil, 200, nil)
-				run.ID = f.waitForTask(id, "waiting_user").RunID
-			} else {
-				if outcome == "failed" {
-					dispatch.Text = deliverTask + " [approval-fail]"
-				}
-				var res model.IssueDispatchResult
-				f.request("POST", "/tasks/issues/"+id+"/dispatch", model.IssueDispatchInput{
-					CommandID: dispatch.CommandID,
-					AgentID:   dispatch.AgentID,
-					NoteID:    dispatch.NoteID,
-					Version:   dispatch.Version,
-					Title:     dispatch.Title,
-					Text:      dispatch.Text,
-					Immediate: true,
-				}, 200, &res)
-				run = *res.Run
+			if outcome == "failed" {
+				dispatch.Text = deliverTask + " [approval-fail]"
 			}
+			var res model.IssueDispatchResult
+			f.request("POST", "/tasks/issues/"+id+"/dispatch", model.IssueDispatchInput{
+				CommandID: dispatch.CommandID,
+				AgentID:   dispatch.AgentID,
+				NoteID:    dispatch.NoteID,
+				Version:   dispatch.Version,
+				Title:     dispatch.Title,
+				Text:      dispatch.Text,
+			}, 200, &res)
+			run := *res.Run
 			waiting := f.wait(run.ID, "waiting_user")
 			if !waiting.TaskCompletionRequested {
 				t.Fatal("runtime did not record delivery before asking for approval")

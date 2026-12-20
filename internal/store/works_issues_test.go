@@ -14,13 +14,13 @@ func TestFreshStoreHasNoLegacyWorksGhostTables(t *testing.T) {
 	}
 	defer s.Close()
 
-	for _, table := range []string{"issues", "issue_queue"} {
+	for _, table := range []string{"issues"} {
 		ok, err := TableExists(s.DB, table)
 		if err != nil || !ok {
 			t.Fatalf("expected %s table to exist, ok=%v err=%v", table, ok, err)
 		}
 	}
-	for _, ghost := range []string{"work_items", "external_tasks", "task_triage", "task_deadlines", "task_queue"} {
+	for _, ghost := range []string{"work_items", "external_tasks", "task_triage", "task_deadlines", "task_queue", "issue_queue"} {
 		ok, err := TableExists(s.DB, ghost)
 		if err != nil || ok {
 			t.Fatalf("fresh DB must not create ghost table %s: ok=%v err=%v", ghost, ok, err)
@@ -48,7 +48,7 @@ func TestLegacyV03WorksMigrationAndCleanup(t *testing.T) {
 	if err := seed.Write(context.Background(), func(tx *sql.Tx) error {
 		stmts := []string{
 			`PRAGMA user_version=6`,
-			`DROP TABLE issue_queue`,
+			`DROP TABLE IF EXISTS issue_queue`,
 			`DROP TABLE issues`,
 			`DELETE FROM settings WHERE key IN ('` + WorksIssuesMigratedKey + `','` + WorksNoteIssuesMigratedKey + `')`,
 			`INSERT INTO plugins(id,data) VALUES('lever.github','{"id":"lever.github"}')`,
@@ -93,19 +93,15 @@ VALUES('` + queueID + `','` + manualID + `','` + agentID + `','qh1',1,'{}','queu
 	}
 	defer reopened.Close()
 
-	// Verify migrated manual issue + deadline + queue entry.
-	var title, priority, status, dueDate string
+	// Verify migrated manual issue + deadline (legacy queued item cleanly lands in todo with assignee preserved).
+	var title, priority, status, dueDate, assignee string
 	var dueAt int64
-	if err := reopened.DB.QueryRow(`SELECT title, priority, status, due_at, due_date FROM issues WHERE id=?`, manualID).
-		Scan(&title, &priority, &status, &dueAt, &dueDate); err != nil {
+	if err := reopened.DB.QueryRow(`SELECT title, priority, status, COALESCE(assignee_agent_id,''), due_at, due_date FROM issues WHERE id=?`, manualID).
+		Scan(&title, &priority, &status, &assignee, &dueAt, &dueDate); err != nil {
 		t.Fatalf("manual issue not migrated: %v", err)
 	}
-	if title != "Legacy manual" || priority != "high" || status != "in_progress" || dueAt != 1900003600000 || dueDate != "2030-03-19" {
-		t.Fatalf("unexpected migrated manual issue: title=%q priority=%q status=%q dueAt=%d dueDate=%q", title, priority, status, dueAt, dueDate)
-	}
-	var qState string
-	if err := reopened.DB.QueryRow(`SELECT state FROM issue_queue WHERE id=? AND issue_id=?`, queueID, manualID).Scan(&qState); err != nil || qState != "queued" {
-		t.Fatalf("queue entry not migrated: state=%q err=%v", qState, err)
+	if title != "Legacy manual" || priority != "high" || status != "todo" || assignee != agentID || dueAt != 1900003600000 || dueDate != "2030-03-19" {
+		t.Fatalf("unexpected migrated manual issue: title=%q priority=%q status=%q assignee=%q dueAt=%d dueDate=%q", title, priority, status, assignee, dueAt, dueDate)
 	}
 
 	// Verify external issue (accepted + snoozed) and deleted tombstone preserved.
@@ -143,5 +139,53 @@ VALUES('` + queueID + `','` + manualID + `','` + agentID + `','qh1',1,'{}','queu
 	}
 	if filepath.Base(reopened.Dir) == "" {
 		t.Fatal("unexpected store dir")
+	}
+}
+
+func TestReconcileRemovedIssueQueueReturnsQueuedIssuesToTodo(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		agentID = "11111111-1111-4111-8111-111111111112"
+		issueID = "33333333-3333-4333-8333-333333333334"
+	)
+	if err := s.Write(context.Background(), func(tx *sql.Tx) error {
+		for _, stmt := range []string{
+			`PRAGMA user_version=15`,
+			`INSERT INTO agents(id,data) VALUES('` + agentID + `','{"id":"` + agentID + `","name":"Codex"}')`,
+			`INSERT INTO issues(id,source_kind,title,status,accepted,created_at,updated_at) VALUES('` + issueID + `','manual','Queued before upgrade','in_progress',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`,
+			`CREATE TABLE issue_queue(id TEXT PRIMARY KEY, issue_id TEXT NOT NULL, agent_id TEXT NOT NULL, state TEXT NOT NULL)`,
+			`INSERT INTO issue_queue(id,issue_id,agent_id,state) VALUES('q1','` + issueID + `','` + agentID + `','queued')`,
+		} {
+			if _, err := tx.Exec(stmt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	var status, assignee string
+	if err := reopened.DB.QueryRow(`SELECT status, COALESCE(assignee_agent_id,'') FROM issues WHERE id=?`, issueID).Scan(&status, &assignee); err != nil {
+		t.Fatal(err)
+	}
+	if status != "todo" || assignee != agentID {
+		t.Fatalf("expected queued issue returned to todo with assignee preserved, got status=%q assignee=%q", status, assignee)
+	}
+	if ok, err := TableExists(reopened.DB, "issue_queue"); err != nil || ok {
+		t.Fatalf("expected issue_queue dropped after upgrade: ok=%v err=%v", ok, err)
 	}
 }

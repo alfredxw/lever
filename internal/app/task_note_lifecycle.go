@@ -100,7 +100,6 @@ func (a *App) SetTaskNoteState(ctx context.Context, id string, state model.TaskN
 		note.Path, note.State = entry.Path, state
 		if state == model.TaskNoteDeleted {
 			_ = a.Store.Write(ctx, func(tx *sql.Tx) error {
-				_, _ = tx.ExecContext(ctx, "UPDATE issue_queue SET state='withdrawn', dispatch_json='{}' WHERE state='queued' AND issue_id IN (SELECT id FROM issues WHERE source_kind='note' AND note_id=?)", id)
 				res, err := tx.ExecContext(ctx, "UPDATE issues SET deleted=1, delete_reason='note_trashed', snoozed_until=0, updated_at=? WHERE source_kind='note' AND note_id=? AND deleted=0", now(), id)
 				if err != nil {
 					return err

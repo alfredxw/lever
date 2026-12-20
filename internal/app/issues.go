@@ -19,18 +19,23 @@ import (
 	"lever/internal/store"
 )
 
-const maxIssueLocalNoteBytes = 16 << 10
+const (
+	maxIssueLocalNoteBytes = 16 << 10
+	maxTaskWorkflowBatch   = 200
+	maxTaskSnoozeWindow    = 366 * 24 * time.Hour
+)
+
+func validateTaskSnoozeUntil(snoozedUntil int64, now time.Time) error {
+	nowMs := now.UnixMilli()
+	maxMs := now.Add(maxTaskSnoozeWindow).UnixMilli()
+	if snoozedUntil <= nowMs || snoozedUntil > maxMs {
+		return invalid("Choose a future snooze time within a year")
+	}
+	return nil
+}
 
 var issueProjectionCTE = `
 WITH task_sess AS (` + taskSessions + `),
-pending AS (
-  SELECT id, issue_id, agent_id, error,
-    CASE WHEN error='' THEN ROW_NUMBER() OVER (PARTITION BY agent_id,(error='') ORDER BY position,id) END AS rank
-  FROM issue_queue WHERE state='queued'
-),
-last_starts AS (
-  SELECT agent_id, MAX(started_at) AS started_at FROM issue_queue WHERE state='started' GROUP BY agent_id
-),
 non_auto_exec AS (
   SELECT ts.task_id,
     json_object(
@@ -89,40 +94,41 @@ auto_exec AS (
   ) AS exec_json
   ` + automationCycleJoin + `
   WHERE r.id IS NOT NULL AND ar.work_item = 1
+),
+unique_project_agent AS (
+  SELECT json_extract(a.data,'$.profile.projectId') AS project_id,
+         lower(trim(json_extract(p.data,'$.name'))) AS project_name_norm,
+         MIN(a.id) AS agent_id
+  FROM agents a
+  JOIN projects p ON p.id = json_extract(a.data,'$.profile.projectId')
+  WHERE coalesce(json_extract(a.data,'$.archived'),0) = 0
+    AND coalesce(json_extract(a.data,'$.profile.projectId'),'') <> ''
+  GROUP BY project_id
+  HAVING COUNT(*) = 1
 )
 `
 
 const issueSelectColumns = `
   i.id, i.source_kind, COALESCE(i.source_id,''), COALESCE(s.name,''), COALESCE(s.plugin_id,''), COALESCE(s.contribution_id,''),
-  COALESCE(s.default_agent_id,''), COALESCE(s.intake_mode,''),
+  COALESCE(NULLIF(s.default_agent_id,''), upa_src.agent_id, upa_proj.agent_id, ''), COALESCE(s.intake_mode,''),
   COALESCE(i.external_id,''), i.external_ref, i.external_url, i.external_kind, i.external_state, i.in_scope,
   i.note_id, i.note_task_id, i.automation_id, i.origin_json,
   i.title, i.body, i.summary, i.local_note, i.meta_json, i.project,
-  i.status, i.priority, COALESCE(i.assignee_agent_id,''), i.created_by_agent_id,
+  i.status, COALESCE(i.resolution,''), COALESCE(i.decision_reason,''), COALESCE(i.duplicate_of_issue_id,''), COALESCE(i.resolved_at,''),
+  i.priority, COALESCE(i.assignee_agent_id,''), i.created_by_agent_id,
   i.due_at, i.due_date, i.local_due_override, i.remind_offsets_json,
   i.snoozed_until, i.archived, i.created_at, i.updated_at,
   COALESCE(nae.exec_json, ae.exec_json, ''),
-  CASE WHEN p.id IS NOT NULL THEN json_object(
-    'id', p.id,
-    'agentId', p.agent_id,
-    'position', p.rank,
-    'error', NULLIF(p.error, ''),
-    'nextStartAt', CASE
-      WHEN COALESCE(json_extract(ag.data,'$.profile.taskStartIntervalMinutes'),0) > 0 AND COALESCE(ls.started_at,0) > 0
-      THEN ls.started_at + CAST(json_extract(ag.data,'$.profile.taskStartIntervalMinutes') AS INTEGER) * 60000
-      ELSE 0 END
-  ) ELSE '' END,
   CASE WHEN i.status = 'todo' AND i.archived = 0 AND i.session_id IS NULL AND COALESCE(nae.exec_json, ae.exec_json) IS NOT NULL THEN 1 ELSE 0 END
 `
 
 const issueFromJoins = `
 FROM issues i
 LEFT JOIN task_sources s ON s.id = i.source_id
+LEFT JOIN unique_project_agent upa_src ON COALESCE(s.project_id,'') <> '' AND upa_src.project_id = s.project_id
+LEFT JOIN unique_project_agent upa_proj ON i.project <> '' AND upa_proj.project_name_norm = lower(trim(i.project))
 LEFT JOIN non_auto_exec nae ON nae.task_id = i.id AND i.source_kind <> 'automation'
 LEFT JOIN auto_exec ae ON ae.task_id = i.id AND i.source_kind = 'automation'
-LEFT JOIN pending p ON p.issue_id = i.id
-LEFT JOIN agents ag ON ag.id = p.agent_id
-LEFT JOIN last_starts ls ON ls.agent_id = p.agent_id
 `
 
 const issueVisibleWhere = `
@@ -130,27 +136,23 @@ i.deleted = 0 AND (
   i.source_kind <> 'external'
   OR (s.id IS NOT NULL AND s.status <> 'removed' AND i.in_scope = 1 AND (s.sync_kind = 'both' OR s.sync_kind = i.external_kind))
   OR i.accepted = 1
-  OR i.status IN ('in_progress','in_review','done')
+  OR i.status IN ('in_progress','in_review','done','cancelled')
   OR i.archived = 1
   OR i.snoozed_until > 0
   OR i.local_note <> ''
   OR i.local_due_override = 1
   OR i.priority <> ''
   OR EXISTS(SELECT 1 FROM (` + taskSessions + `) ts WHERE ts.task_id = i.id)
-  OR EXISTS(SELECT 1 FROM issue_queue q WHERE q.issue_id = i.id AND q.state = 'queued')
 )`
 
 func computeIssueBoardStatus(iss model.Issue) model.IssueBoardStatus {
 	if iss.Archived {
 		return model.IssueBoardStatusArchived
 	}
+	if iss.Status == model.IssueStatusCancelled {
+		return model.IssueBoardStatusCancelled
+	}
 	if iss.ReturnedTodo {
-		if iss.Queue != nil {
-			if iss.Queue.Error != "" {
-				return model.IssueBoardStatusAttention
-			}
-			return model.IssueBoardStatusQueued
-		}
 		if iss.Done {
 			return model.IssueBoardStatusDone
 		}
@@ -173,12 +175,6 @@ func computeIssueBoardStatus(iss model.Issue) model.IssueBoardStatus {
 		}
 		return model.IssueBoardStatusAttention
 	}
-	if iss.Queue != nil {
-		if iss.Queue.Error != "" {
-			return model.IssueBoardStatusAttention
-		}
-		return model.IssueBoardStatusQueued
-	}
 	if iss.Status == model.IssueStatusTriage {
 		return model.IssueBoardStatusTriage
 	}
@@ -200,7 +196,6 @@ func scanIssueRow(scanner interface{ Scan(...any) error }, includeBody bool) (mo
 		remindRaw    sql.NullString
 		archived     int
 		execRaw      string
-		queueRaw     string
 		returnedTodo int
 	)
 	if err := scanner.Scan(
@@ -209,10 +204,11 @@ func scanIssueRow(scanner interface{ Scan(...any) error }, includeBody bool) (mo
 		&iss.ExternalID, &iss.ExternalRef, &iss.ExternalURL, &iss.ExternalKind, &iss.ExternalState, &inScope,
 		&iss.NoteID, &iss.NoteTaskID, &iss.AutomationID, &originRaw,
 		&iss.Title, &body, &iss.Summary, &iss.LocalNote, &metaRaw, &iss.Project,
-		&status, &priority, &iss.AssigneeAgentID, &iss.CreatedByAgentID,
+		&status, &iss.Resolution, &iss.DecisionReason, &iss.DuplicateOfIssueID, &iss.ResolvedAt,
+		&priority, &iss.AssigneeAgentID, &iss.CreatedByAgentID,
 		&iss.DueAt, &iss.DueDate, &localDue, &remindRaw,
 		&iss.SnoozedUntil, &archived, &iss.CreatedAt, &iss.UpdatedAt,
-		&execRaw, &queueRaw, &returnedTodo,
+		&execRaw, &returnedTodo,
 	); err != nil {
 		return iss, err
 	}
@@ -258,18 +254,9 @@ func scanIssueRow(scanner interface{ Scan(...any) error }, includeBody bool) (mo
 			iss.Execution = &exec
 		}
 	}
-	if queueRaw != "" && (iss.Execution == nil || iss.ReturnedTodo) {
-		var q model.TaskQueueEntry
-		if json.Unmarshal([]byte(queueRaw), &q) == nil && q.ID != "" {
-			iss.Queue = &q
-		}
-	}
 	switch iss.SourceKind {
 	case model.IssueSourceExternal:
 		iss.Source = cmp.Or(iss.ContributionID, "external")
-		if iss.Project == "" {
-			iss.Project = iss.SourceName
-		}
 	case model.IssueSourceNote:
 		iss.Source = "written"
 	case model.IssueSourceAutomation:
@@ -506,21 +493,6 @@ ON CONFLICT(id) DO NOTHING`,
 				); err != nil {
 					return err
 				}
-			}
-		}
-		if hasQueue {
-			if _, err := tx.ExecContext(ctx, `
-INSERT INTO issue_queue(
-  id, issue_id, agent_id, input_hash, position, dispatch_mode, dispatch_json, state, error, started_at, run_id
-)
-SELECT
-  q.id, q.task_id, q.agent_id, q.input_hash, q.position, '', q.data, q.state, q.error, q.started_at,
-  (SELECT r.id FROM runs r WHERE r.id=q.run_id)
-FROM task_queue q
-WHERE EXISTS(SELECT 1 FROM issues i WHERE i.id=q.task_id)
-  AND EXISTS(SELECT 1 FROM agents ag WHERE ag.id=q.agent_id)
-ON CONFLICT(id) DO NOTHING`); err != nil {
-				return err
 			}
 		}
 		_, err := tx.ExecContext(ctx, "INSERT OR REPLACE INTO settings(key,value) VALUES(?, '1')", store.WorksNoteIssuesMigratedKey)
@@ -994,22 +966,23 @@ func (a *App) UpdateIssue(ctx context.Context, id string, patch model.IssueUpdat
 	var (
 		out        model.Issue
 		wakeRemind bool
-		wakeQueue  bool
 	)
 	switch patch.Action {
-	case "", "accept", "unaccept", "withdraw", "return_to_todo":
+	case "", "accept", "unaccept", "return_to_todo", "cancel", "duplicate", "reopen":
 	default:
 		return model.Issue{}, invalid("Choose a valid issue action")
 	}
 	if patch.Action == "" && patch.Title == nil && patch.Body == nil && patch.LocalNote == nil &&
-		patch.Project == nil && patch.Status == nil && patch.Priority == nil &&
-		patch.AssigneeAgentID == nil && patch.Done == nil && patch.Archived == nil &&
+		patch.Project == nil && patch.Status == nil && patch.Resolution == nil &&
+		patch.DecisionReason == nil && patch.DuplicateOfIssueID == nil &&
+		patch.Priority == nil && patch.AssigneeAgentID == nil &&
+		patch.Done == nil && patch.Archived == nil &&
 		patch.SnoozedUntil == nil && patch.Deadline == nil && !patch.ClearDeadline {
 		return model.Issue{}, invalid("Specify at least one field to update")
 	}
 
 	var lockedNotes bool
-	if patch.Done != nil || patch.Status != nil || patch.Action == "return_to_todo" {
+	if patch.Done != nil || patch.Status != nil || patch.Action == "return_to_todo" || patch.Action == "reopen" || patch.Action == "cancel" || patch.Action == "duplicate" {
 		var sourceKind string
 		if qErr := a.Store.ReadDB().QueryRowContext(ctx, "SELECT source_kind FROM issues WHERE id=? AND deleted=0", id).Scan(&sourceKind); qErr == nil && sourceKind == string(model.IssueSourceNote) {
 			a.notesMu.Lock()
@@ -1032,37 +1005,6 @@ func (a *App) UpdateIssue(ctx context.Context, id string, patch model.IssueUpdat
 			if err := readRunTx(ctx, tx, current.Execution.RunID); err != nil {
 				return err
 			}
-		}
-
-		// Workflow actions first so they can compose cleanly with optional field edits.
-		if patch.Action == "withdraw" {
-			var res sql.Result
-			if strings.TrimSpace(patch.QueueID) != "" {
-				res, err = tx.ExecContext(ctx, `UPDATE issue_queue SET state='withdrawn', dispatch_json='{}'
-WHERE id=? AND issue_id=? AND state IN ('queued','withdrawn')`, strings.TrimSpace(patch.QueueID), id)
-			} else {
-				res, err = tx.ExecContext(ctx, `UPDATE issue_queue SET state='withdrawn', dispatch_json='{}'
-WHERE issue_id=? AND state='queued'`, id)
-			}
-			if err != nil {
-				return err
-			}
-			if changed, err := res.RowsAffected(); err != nil || changed == 0 {
-				if err != nil {
-					return err
-				}
-				return conflict("This task has already left the queue")
-			}
-			_, _ = tx.ExecContext(ctx, `
-UPDATE issues SET status='todo', updated_at=?
-WHERE id=? AND status='in_progress' AND session_id IS NULL
-  AND NOT EXISTS(SELECT 1 FROM (`+taskSessions+`) ts WHERE ts.task_id=issues.id)`, now(), id)
-			if err := store.Event(tx, model.Event{Type: "issues"}); err != nil {
-				return err
-			}
-			wakeQueue = true
-			out, err = getIssue(ctx, tx, id, true)
-			return err
 		}
 
 		title := current.Title
@@ -1128,11 +1070,6 @@ WHERE id=? AND status='in_progress' AND session_id IS NULL
 				} else if hasActive {
 					return conflict("Wait for the current execution to finish before reassigning")
 				}
-				if queued, err := issueIsQueued(ctx, tx, id); err != nil {
-					return err
-				} else if queued {
-					return conflict("Withdraw this issue from the Agent's queue before reassigning")
-				}
 				if clean != "" {
 					if err := checkWorkItemAgent(ctx, tx, clean); err != nil {
 						return err
@@ -1143,10 +1080,48 @@ WHERE id=? AND status='in_progress' AND session_id IS NULL
 		}
 
 		status := current.Status
+		resolution := current.Resolution
+		decisionReason := current.DecisionReason
+		duplicateOf := current.DuplicateOfIssueID
+		resolvedAt := current.ResolvedAt
 		archived := current.Archived
 		snoozed := current.SnoozedUntil
 		clearSession := false
 		forceAccept := 0 // 0=unchanged, 1=set 1, -1=set 0
+		ts := now()
+
+		if patch.DecisionReason != nil {
+			clean := strings.TrimSpace(*patch.DecisionReason)
+			if len(clean) > 2000 || strings.ContainsRune(clean, 0) {
+				return invalid("Keep the decision reason within 2000 characters")
+			}
+			decisionReason = clean
+		}
+		if patch.Resolution != nil {
+			clean := strings.TrimSpace(*patch.Resolution)
+			switch clean {
+			case "", "cancelled", "duplicate":
+				resolution = clean
+			default:
+				return invalid("Choose a valid issue resolution")
+			}
+		}
+		if patch.DuplicateOfIssueID != nil {
+			clean := strings.TrimSpace(*patch.DuplicateOfIssueID)
+			if clean == id {
+				return invalid("An issue cannot duplicate itself")
+			}
+			if clean != "" {
+				var targetExists bool
+				if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM issues WHERE id=? AND deleted=0)", clean).Scan(&targetExists); err != nil {
+					return err
+				}
+				if !targetExists {
+					return invalid("Choose an existing issue as duplicate target")
+				}
+			}
+			duplicateOf = clean
+		}
 
 		switch patch.Action {
 		case "accept":
@@ -1162,13 +1137,13 @@ WHERE id=? AND status='in_progress' AND session_id IS NULL
 			if err := checkTaskUnlinked(ctx, tx, id); err != nil {
 				return err
 			}
-			if err := checkTaskNotQueued(ctx, tx, id); err != nil {
-				return err
-			}
 			forceAccept = 1
 			if status == model.IssueStatusTriage {
 				status = model.IssueStatusTodo
 			}
+			resolution = ""
+			duplicateOf = ""
+			resolvedAt = ""
 			snoozed = 0
 		case "unaccept":
 			if current.SourceKind != model.IssueSourceManual && current.SourceKind != model.IssueSourceExternal {
@@ -1183,12 +1158,13 @@ WHERE id=? AND status='in_progress' AND session_id IS NULL
 			if err := checkTaskUnlinked(ctx, tx, id); err != nil {
 				return err
 			}
-			if err := checkTaskNotQueued(ctx, tx, id); err != nil {
-				return err
-			}
 			forceAccept = -1
 			clearSession = true
 			snoozed = 0
+			resolution = ""
+			duplicateOf = ""
+			decisionReason = ""
+			resolvedAt = ""
 			var triageSource bool
 			if current.SourceKind == model.IssueSourceManual && current.CreatedByAgentID != "" {
 				triageSource = true
@@ -1203,23 +1179,44 @@ WHERE id=? AND status='in_progress' AND session_id IS NULL
 				status = model.IssueStatusTodo
 			}
 		case "return_to_todo":
-			if _, err := tx.ExecContext(ctx, "UPDATE issue_queue SET state='withdrawn', dispatch_json='{}' WHERE issue_id=? AND state='queued'", id); err != nil {
-				return err
-			}
-			wakeQueue = true
 			forceAccept = 1
 			status = model.IssueStatusTodo
+			resolution = ""
+			duplicateOf = ""
+			decisionReason = ""
+			resolvedAt = ""
 			archived = false
 			snoozed = 0
 			clearSession = true
+		case "cancel":
+			status = model.IssueStatusCancelled
+			resolution = "cancelled"
+			duplicateOf = ""
+			archived = false
+			snoozed = 0
+			resolvedAt = ts
+		case "duplicate":
+			if duplicateOf == "" {
+				return invalid("Choose an existing issue to mark as duplicate of")
+			}
+			status = model.IssueStatusCancelled
+			resolution = "duplicate"
+			archived = false
+			snoozed = 0
+			resolvedAt = ts
+		case "reopen":
+			forceAccept = 1
+			status = model.IssueStatusTodo
+			resolution = ""
+			duplicateOf = ""
+			decisionReason = ""
+			resolvedAt = ""
+			archived = false
+			snoozed = 0
 		}
 
 		if patch.Archived != nil {
 			if *patch.Archived && !archived {
-				if _, err := tx.ExecContext(ctx, "UPDATE issue_queue SET state='withdrawn', dispatch_json='{}' WHERE issue_id=? AND state='queued'", id); err != nil {
-					return err
-				}
-				wakeQueue = true
 				snoozed = 0
 			} else if !*patch.Archived && archived {
 				snoozed = 0
@@ -1235,12 +1232,28 @@ WHERE id=? AND status='in_progress' AND session_id IS NULL
 					return err
 				}
 				snoozed = 0
+				resolution = ""
+				duplicateOf = ""
+				resolvedAt = ts
+			}
+			if *patch.Status == model.IssueStatusCancelled && status != model.IssueStatusCancelled {
+				snoozed = 0
+				if resolution == "" {
+					resolution = "cancelled"
+				}
+				resolvedAt = ts
 			}
 			if *patch.Status == model.IssueStatusTodo && status != model.IssueStatusTodo {
 				snoozed = 0
+				resolution = ""
+				duplicateOf = ""
+				resolvedAt = ""
 			}
 			if *patch.Status == model.IssueStatusTriage {
 				snoozed = 0
+				resolution = ""
+				duplicateOf = ""
+				resolvedAt = ""
 			}
 			status = *patch.Status
 		}
@@ -1250,15 +1263,19 @@ WHERE id=? AND status='in_progress' AND session_id IS NULL
 					return err
 				}
 				status = model.IssueStatusDone
+				resolution = ""
+				duplicateOf = ""
+				resolvedAt = ts
 				snoozed = 0
 			} else if !*patch.Done && status == model.IssueStatusDone {
 				status = model.IssueStatusTodo
+				resolvedAt = ""
 			}
 		}
 		if patch.SnoozedUntil != nil {
 			if *patch.SnoozedUntil > 0 {
-				if status == model.IssueStatusDone || archived {
-					return conflict("Completed or archived issues cannot be snoozed")
+				if status == model.IssueStatusDone || status == model.IssueStatusCancelled || archived {
+					return conflict("Completed, cancelled, or archived issues cannot be snoozed")
 				}
 				if err := validateTaskSnoozeUntil(*patch.SnoozedUntil, time.Now()); err != nil {
 					return err
@@ -1310,7 +1327,6 @@ WHERE id=? AND status='in_progress' AND session_id IS NULL
 		if assignee != "" {
 			assigneeArg = assignee
 		}
-		ts := now()
 		acceptedExpr := `CASE WHEN ?='todo' THEN 1 WHEN ?='triage' THEN 0 ELSE accepted END`
 		if forceAccept == 1 {
 			acceptedExpr = `1`
@@ -1319,19 +1335,19 @@ WHERE id=? AND status='in_progress' AND session_id IS NULL
 		}
 		query := `
 UPDATE issues SET
-  title=?, body=?, summary=?, local_note=?, project=?, status=?, priority=?,
+  title=?, body=?, summary=?, local_note=?, project=?, status=?, resolution=?, decision_reason=?, duplicate_of_issue_id=?, resolved_at=?, priority=?,
   assignee_agent_id=?, due_at=?, due_date=?, local_due_override=?, remind_offsets_json=?,
   snoozed_until=?, accepted=` + acceptedExpr + `, archived=?, updated_at=?`
 		var args []any
 		if forceAccept == 0 {
 			args = []any{
-				title, body, summaryOf(body), localNote, project, status, priority,
+				title, body, summaryOf(body), localNote, project, status, resolution, decisionReason, duplicateOf, resolvedAt, priority,
 				assigneeArg, dueAt, dueDate, boolInt(localDue), remindJSON,
 				snoozed, status, status, boolInt(archived), ts,
 			}
 		} else {
 			args = []any{
-				title, body, summaryOf(body), localNote, project, status, priority,
+				title, body, summaryOf(body), localNote, project, status, resolution, decisionReason, duplicateOf, resolvedAt, priority,
 				assigneeArg, dueAt, dueDate, boolInt(localDue), remindJSON,
 				snoozed, boolInt(archived), ts,
 			}
@@ -1373,9 +1389,6 @@ UPDATE issues SET
 		out, err = getIssue(ctx, tx, id, true)
 		return err
 	})
-	if err == nil && wakeQueue {
-		a.wakeTaskQueue()
-	}
 	if err == nil && wakeRemind {
 		a.wakeTaskReminders()
 	}
@@ -1394,16 +1407,12 @@ func (a *App) DeleteIssue(ctx context.Context, id string) error {
 			alreadyDeleted = true
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE issue_queue SET state='withdrawn', dispatch_json='{}' WHERE issue_id=? AND state='queued'", id); err != nil {
-			return err
-		}
 		if _, err := tx.ExecContext(ctx, "UPDATE issues SET archived=1, deleted=1, delete_reason='user', snoozed_until=0, updated_at=? WHERE id=?", now(), id); err != nil {
 			return err
 		}
 		return store.Event(tx, model.Event{Type: "issues"})
 	})
 	if err == nil && !alreadyDeleted {
-		a.wakeTaskQueue()
 		a.wakeTaskReminders()
 	}
 	return err
@@ -1442,8 +1451,6 @@ func (a *App) BatchUpdateIssues(ctx context.Context, input model.IssueBatchUpdat
 			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Action: "accept", ResultSequence: input.ResultSequences[id]})
 		case "unaccept":
 			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Action: "unaccept"})
-		case "withdraw":
-			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Action: "withdraw"})
 		case "return_to_todo":
 			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Action: "return_to_todo"})
 		case "todo":
@@ -1453,7 +1460,16 @@ func (a *App) BatchUpdateIssues(ctx context.Context, input model.IssueBatchUpdat
 		case "done":
 			d := true
 			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Done: &d, ResultSequence: input.ResultSequences[id]})
-		case "reopen", "unarchive":
+		case "cancel":
+			var reason *string
+			if strings.TrimSpace(input.DecisionReason) != "" {
+				r := strings.TrimSpace(input.DecisionReason)
+				reason = &r
+			}
+			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Action: "cancel", DecisionReason: reason, ResultSequence: input.ResultSequences[id]})
+		case "reopen":
+			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Action: "reopen", ResultSequence: input.ResultSequences[id]})
+		case "unarchive":
 			ar := false
 			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Archived: &ar, ResultSequence: input.ResultSequences[id]})
 		case "archive":
@@ -1491,12 +1507,6 @@ func (a *App) BatchUpdateIssues(ctx context.Context, input model.IssueBatchUpdat
 		}
 	}
 	return res, nil
-}
-
-func issueIsQueued(ctx context.Context, q store.Queryer, id string) (bool, error) {
-	var queued bool
-	err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM issue_queue WHERE issue_id=? AND state='queued')", id).Scan(&queued)
-	return queued, err
 }
 
 func issueRecordKind(kind model.IssueSourceKind) model.TaskRecord {
@@ -1669,51 +1679,369 @@ func (a *App) DispatchIssue(ctx context.Context, id string, input model.IssueDis
 		}
 	}
 
-	if input.Immediate {
-		run, err := a.dispatchIssueImmediate(ctx, iss, model.IssueDispatchInput{
-			CommandID:          input.CommandID,
-			AgentID:            input.AgentID,
-			NoteID:             iss.NoteID,
-			Version:            noteVersion,
-			Title:              cmp.Or(input.Title, clipIssueTitle(iss.Title)),
-			Text:               noteText,
-			WorkingCopyID:      workingCopyID,
-			Selection:          input.Selection,
-			Note:               input.Note,
-			Mode:               input.Mode,
-			IncludeDefaultNote: input.IncludeDefaultNote,
-			ReadOnly:           input.ReadOnly,
-		})
-		if err != nil {
-			return model.IssueDispatchResult{}, err
-		}
-		updated, _ := a.Issue(ctx, id)
-		return model.IssueDispatchResult{Issue: updated, Run: &run, Queued: false}, nil
-	}
-
-	qInput := model.TaskQueueInput{
-		Record: issueRecordKind(iss.SourceKind),
-		TaskDispatch: model.TaskDispatch{
-			TaskID:             id,
-			NoteID:             iss.NoteID,
-			Version:            noteVersion,
-			CommandID:          input.CommandID,
-			AgentID:            input.AgentID,
-			WorkingCopyID:      workingCopyID,
-			Selection:          input.Selection,
-			Title:              cmp.Or(input.Title, clipIssueTitle(iss.Title)),
-			Text:               noteText,
-			Note:               input.Note,
-			Mode:               input.Mode,
-			IncludeDefaultNote: input.IncludeDefaultNote,
-			ReadOnly:           input.ReadOnly,
-		},
-	}
-	if err := a.EnqueueTask(ctx, qInput); err != nil {
+	run, err := a.dispatchIssueImmediate(ctx, iss, model.IssueDispatchInput{
+		CommandID:          input.CommandID,
+		AgentID:            input.AgentID,
+		NoteID:             iss.NoteID,
+		Version:            noteVersion,
+		Title:              cmp.Or(input.Title, clipIssueTitle(iss.Title)),
+		Text:               noteText,
+		WorkingCopyID:      workingCopyID,
+		Selection:          input.Selection,
+		Note:               input.Note,
+		Mode:               input.Mode,
+		IncludeDefaultNote: input.IncludeDefaultNote,
+		ReadOnly:           input.ReadOnly,
+	})
+	if err != nil {
 		return model.IssueDispatchResult{}, err
 	}
 	updated, _ := a.Issue(ctx, id)
-	return model.IssueDispatchResult{Issue: updated, Queued: true}, nil
+	return model.IssueDispatchResult{Issue: updated, Run: &run}, nil
+}
+
+// BatchDispatchIssues dispatches multiple tasks grouped by Agent:
+//   - If an Agent has 1 task, launches a normal single-task Topic.
+//   - If an Agent has N > 1 tasks, launches ONE unified Topic for that Agent
+//     containing all N tasks and binds all N issues to that single Topic session.
+func (a *App) BatchDispatchIssues(ctx context.Context, input model.IssueBatchDispatchInput) (model.IssueBatchDispatchResult, error) {
+	if len(input.Items) == 0 || len(input.Items) > maxTaskWorkflowBatch {
+		return model.IssueBatchDispatchResult{}, invalid("Select between 1 and 200 tasks")
+	}
+	if !input.Mode.Valid() {
+		return model.IssueBatchDispatchResult{}, invalid("Choose a valid dispatch mode")
+	}
+	baseCmd := strings.TrimSpace(input.CommandID)
+	if baseCmd == "" {
+		baseCmd = ID()
+	}
+
+	seen := make(map[string]bool, len(input.Items))
+	agentOrder := make([]string, 0)
+	byAgent := make(map[string][]model.IssueBatchDispatchItem)
+	out := model.IssueBatchDispatchResult{
+		Results: make([]model.IssueBatchDispatchItemResult, 0, len(input.Items)),
+	}
+
+	for _, item := range input.Items {
+		tid := strings.TrimSpace(item.TaskID)
+		aid := strings.TrimSpace(item.AgentID)
+		if tid == "" || seen[tid] {
+			continue
+		}
+		seen[tid] = true
+		if aid == "" {
+			out.Skipped++
+			out.Results = append(out.Results, model.IssueBatchDispatchItemResult{
+				TaskID: tid, Outcome: "skipped", Message: "Choose an Agent",
+			})
+			continue
+		}
+		item.TaskID = tid
+		item.AgentID = aid
+		if _, exists := byAgent[aid]; !exists {
+			agentOrder = append(agentOrder, aid)
+		}
+		byAgent[aid] = append(byAgent[aid], item)
+	}
+	if len(agentOrder) == 0 {
+		if out.Skipped > 0 {
+			return out, nil
+		}
+		return model.IssueBatchDispatchResult{}, invalid("Select at least one task")
+	}
+
+	for gIdx, agentID := range agentOrder {
+		groupItems := byAgent[agentID]
+		if len(groupItems) == 1 {
+			item := groupItems[0]
+			cmdID := fmt.Sprintf("%s:%d", baseCmd, gIdx)
+			if len(cmdID) > 100 {
+				cmdID = ID()
+			}
+			res, err := a.DispatchIssue(ctx, item.TaskID, model.IssueDispatchInput{
+				CommandID: cmdID,
+				AgentID:   agentID,
+				NoteID:    item.NoteID,
+				Version:   item.Version,
+				Title:     item.Title,
+				Text:      item.Text,
+				Mode:      input.Mode,
+				ReadOnly:  input.ReadOnly,
+				Note:      input.Note,
+			})
+			if err != nil {
+				out.Skipped++
+				out.Results = append(out.Results, model.IssueBatchDispatchItemResult{
+					TaskID: item.TaskID, AgentID: agentID, Outcome: "skipped", Message: err.Error(),
+				})
+				continue
+			}
+			out.Dispatched++
+			var chatID, sessionID, runID string
+			if res.Run != nil {
+				chatID, sessionID, runID = res.Run.ChatID, res.Run.SessionID, res.Run.ID
+			}
+			out.Groups = append(out.Groups, model.IssueBatchDispatchGroup{
+				AgentID:   agentID,
+				ChatID:    chatID,
+				SessionID: sessionID,
+				RunID:     runID,
+				TaskIDs:   []string{item.TaskID},
+			})
+			out.Results = append(out.Results, model.IssueBatchDispatchItemResult{
+				TaskID:    item.TaskID,
+				AgentID:   agentID,
+				ChatID:    chatID,
+				SessionID: sessionID,
+				RunID:     runID,
+				Outcome:   "dispatched",
+			})
+			continue
+		}
+
+		// Multi-task group for one Agent: validate each item individually so one invalid
+		// item does not block the rest of the batch, then launch ONE unified Topic.
+		type preparedBatchItem struct {
+			item        model.IssueBatchDispatchItem
+			iss         model.Issue
+			record      model.TaskRecord
+			noteVersion string
+			noteText    string
+		}
+		valid := make([]preparedBatchItem, 0, len(groupItems))
+		hasNote := false
+		for _, item := range groupItems {
+			iss, err := a.resolveIssueForDispatch(ctx, item.TaskID, item.NoteID, item.Title)
+			if err != nil {
+				out.Skipped++
+				out.Results = append(out.Results, model.IssueBatchDispatchItemResult{
+					TaskID: item.TaskID, AgentID: agentID, Outcome: "skipped", Message: err.Error(),
+				})
+				continue
+			}
+			if iss.SourceKind == model.IssueSourceAutomation {
+				out.Skipped++
+				out.Results = append(out.Results, model.IssueBatchDispatchItemResult{
+					TaskID: item.TaskID, AgentID: agentID, Outcome: "skipped", Message: "Run an automation from its plan",
+				})
+				continue
+			}
+			if iss.Done || iss.Archived || iss.Status == model.IssueStatusCancelled {
+				out.Skipped++
+				out.Results = append(out.Results, model.IssueBatchDispatchItemResult{
+					TaskID: item.TaskID, AgentID: agentID, Outcome: "skipped", Message: "The task must be present and open",
+				})
+				continue
+			}
+			if err := checkTaskUnlinked(ctx, a.Store.ReadDB(), iss.ID); err != nil {
+				out.Skipped++
+				out.Results = append(out.Results, model.IssueBatchDispatchItemResult{
+					TaskID: item.TaskID, AgentID: agentID, Outcome: "skipped", Message: err.Error(),
+				})
+				continue
+			}
+			noteVersion := item.Version
+			noteText := item.Text
+			if iss.SourceKind == model.IssueSourceNote {
+				hasNote = true
+				if iss.NoteID != "" && (noteVersion == "" || noteText == "") {
+					if note, nErr := a.TaskNote(ctx, iss.NoteID); nErr == nil {
+						if noteVersion == "" {
+							noteVersion = note.Version
+						}
+						if noteText == "" {
+							noteText = cmp.Or(strings.TrimSpace(notes.Text(note.Markdown, cmp.Or(iss.NoteTaskID, iss.ID))), iss.Title)
+						}
+					}
+				}
+			}
+			valid = append(valid, preparedBatchItem{
+				item:        item,
+				iss:         iss,
+				record:      issueRecordKind(iss.SourceKind),
+				noteVersion: noteVersion,
+				noteText:    noteText,
+			})
+		}
+
+		if len(valid) == 0 {
+			continue
+		}
+		if len(valid) == 1 {
+			v := valid[0]
+			cmdID := fmt.Sprintf("%s:%d", baseCmd, gIdx)
+			if len(cmdID) > 100 {
+				cmdID = ID()
+			}
+			res, err := a.DispatchIssue(ctx, v.iss.ID, model.IssueDispatchInput{
+				CommandID: cmdID,
+				AgentID:   agentID,
+				NoteID:    v.iss.NoteID,
+				Version:   v.noteVersion,
+				Title:     v.item.Title,
+				Text:      v.noteText,
+				Mode:      input.Mode,
+				ReadOnly:  input.ReadOnly,
+				Note:      input.Note,
+			})
+			if err != nil {
+				out.Skipped++
+				out.Results = append(out.Results, model.IssueBatchDispatchItemResult{
+					TaskID: v.iss.ID, AgentID: agentID, Outcome: "skipped", Message: err.Error(),
+				})
+				continue
+			}
+			out.Dispatched++
+			var chatID, sessionID, runID string
+			if res.Run != nil {
+				chatID, sessionID, runID = res.Run.ChatID, res.Run.SessionID, res.Run.ID
+			}
+			out.Groups = append(out.Groups, model.IssueBatchDispatchGroup{
+				AgentID:   agentID,
+				ChatID:    chatID,
+				SessionID: sessionID,
+				RunID:     runID,
+				TaskIDs:   []string{v.iss.ID},
+			})
+			out.Results = append(out.Results, model.IssueBatchDispatchItemResult{
+				TaskID:    v.iss.ID,
+				AgentID:   agentID,
+				ChatID:    chatID,
+				SessionID: sessionID,
+				RunID:     runID,
+				Outcome:   "dispatched",
+			})
+			continue
+		}
+
+		// Launch ONE unified Topic for all N valid tasks belonging to this Agent.
+		var b strings.Builder
+		fmt.Fprintf(&b, "请在此统一会话中按顺序处理以下 %d 项任务，并在最后按条目简明汇总每项任务的完成状态、关键改动与验证结果：\n", len(valid))
+		bindings := make([]batchTaskBinding, 0, len(valid))
+		taskIDs := make([]string, 0, len(valid))
+		for idx, v := range valid {
+			bindings = append(bindings, batchTaskBinding{
+				issueID: v.iss.ID,
+				record:  v.record,
+				noteID:  v.iss.NoteID,
+				version: v.noteVersion,
+			})
+			taskIDs = append(taskIDs, v.iss.ID)
+			fmt.Fprintf(&b, "\n### %d. %s\n", idx+1, strings.TrimSpace(v.iss.Title))
+			if v.iss.Project != "" || v.iss.ExternalRef != "" {
+				var meta []string
+				if v.iss.Project != "" {
+					meta = append(meta, "项目："+v.iss.Project)
+				}
+				if v.iss.ExternalRef != "" {
+					meta = append(meta, "引用："+v.iss.ExternalRef)
+				}
+				if v.iss.ExternalURL != "" {
+					meta = append(meta, v.iss.ExternalURL)
+				}
+				b.WriteString(strings.Join(meta, " · ") + "\n")
+			}
+			detail := strings.TrimSpace(v.iss.Body)
+			if v.iss.SourceKind == model.IssueSourceNote && strings.TrimSpace(v.noteText) != "" {
+				detail = strings.TrimSpace(v.noteText)
+			}
+			if detail != "" && detail != strings.TrimSpace(v.iss.Title) {
+				b.WriteString(detail + "\n")
+			}
+			if cleanNote := strings.TrimSpace(v.iss.LocalNote); cleanNote != "" {
+				b.WriteString("补充说明：" + cleanNote + "\n")
+			}
+		}
+
+		settings, _ := taskDispatchSettings(ctx, a.Store.ReadDB())
+		mode := cmp.Or(input.Mode, settings.DefaultMode)
+		prompt := composeIssueDispatchPrompt(b.String(), "", mode, settings.DefaultNote, input.Note, nil, input.ReadOnly)
+		sessionTitle := clipIssueTitle(fmt.Sprintf("批量处理 %d 项：%s", len(valid), valid[0].iss.Title))
+		cmdID := fmt.Sprintf("%s:batch:%d", baseCmd, gIdx)
+		if len(cmdID) > 100 {
+			cmdID = ID()
+		}
+
+		origin := sendOrigin{
+			batchTasks: &batchTaskOrigin{
+				sessionTitle: sessionTitle,
+				items:        bindings,
+			},
+		}
+		if input.ReadOnly {
+			if ag, aErr := store.Get[model.Agent](ctx, a.Store.ReadDB(), "SELECT data FROM agents WHERE id=?", agentID); aErr == nil {
+				origin.maxPermissionMode = resolveIssueReadOnlyCeiling(ctx, a.Store.ReadDB(), ag, ag.Profile.Scope)
+				origin.disableWriteTools = true
+			}
+		}
+
+		a.mu.Lock()
+		if hasNote {
+			a.notesMu.Lock()
+		}
+		run, err := a.sendLocked(ctx, model.SendInput{
+			CommandID: cmdID,
+			AgentID:   agentID,
+			Operation: "topic",
+			Text:      prompt,
+		}, origin)
+		if hasNote {
+			a.notesMu.Unlock()
+		}
+		a.mu.Unlock()
+
+		if err != nil {
+			for _, v := range valid {
+				out.Skipped++
+				out.Results = append(out.Results, model.IssueBatchDispatchItemResult{
+					TaskID: v.iss.ID, AgentID: agentID, Outcome: "skipped", Message: err.Error(),
+				})
+			}
+			continue
+		}
+		out.Dispatched += len(valid)
+		out.Groups = append(out.Groups, model.IssueBatchDispatchGroup{
+			AgentID:   agentID,
+			ChatID:    run.ChatID,
+			SessionID: run.SessionID,
+			RunID:     run.ID,
+			TaskIDs:   taskIDs,
+		})
+		for _, v := range valid {
+			out.Results = append(out.Results, model.IssueBatchDispatchItemResult{
+				TaskID:    v.iss.ID,
+				AgentID:   agentID,
+				ChatID:    run.ChatID,
+				SessionID: run.SessionID,
+				RunID:     run.ID,
+				Outcome:   "dispatched",
+			})
+		}
+	}
+	return out, nil
+}
+
+func (a *App) resolveIssueForDispatch(ctx context.Context, id, noteID, title string) (model.Issue, error) {
+	iss, err := a.Issue(ctx, id)
+	if err == nil {
+		return iss, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) && noteID != "" {
+		note, nErr := a.TaskNote(ctx, noteID)
+		if nErr != nil {
+			return model.Issue{}, nErr
+		}
+		if wErr := a.Store.Write(ctx, func(tx *sql.Tx) error {
+			_, eErr := ensureNoteIssueTx(ctx, tx, note, id)
+			return eErr
+		}); wErr != nil {
+			return model.Issue{}, wErr
+		}
+		return a.Issue(ctx, id)
+	}
+	_ = title
+	return model.Issue{}, err
 }
 
 func (a *App) dispatchIssueImmediate(ctx context.Context, iss model.Issue, input model.IssueDispatchInput) (model.Run, error) {

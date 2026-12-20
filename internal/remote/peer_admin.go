@@ -403,6 +403,89 @@ func (q *peerRequest) adminInfo(w http.ResponseWriter, r *http.Request) (any, er
 	}
 }
 
+func (q *peerRequest) createProject(w http.ResponseWriter, r *http.Request) (any, error) {
+	q.host.configMu.Lock()
+	defer q.host.configMu.Unlock()
+	ctx := r.Context()
+	a := q.host.App
+	policy, err := q.host.peerPolicy(ctx, q.actor)
+	if err != nil || !policy.level.Allows(p.AccessAdmin) {
+		return nil, os.ErrPermission
+	}
+	var in struct {
+		Name          string       `json:"name"`
+		Roots         []model.Root `json:"roots"`
+		PrimaryRootID string       `json:"primaryRootId,omitempty"`
+	}
+	if err := peerBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	if len(in.Roots) == 0 {
+		return nil, &app.Error{Status: http.StatusBadRequest, Message: "Select an allowed directory"}
+	}
+	dataDir, err := workspace.Canonical(a.Store.Dir)
+	if err != nil {
+		return nil, err
+	}
+	browseRoots, err := q.host.browseRoots(ctx)
+	if err != nil {
+		return nil, err
+	}
+	allowedBases := make([]string, 0, len(browseRoots))
+	for _, br := range browseRoots {
+		if canon, cErr := workspace.Canonical(br.Path); cErr == nil && workspace.PeerAllowsRoot(canon, dataDir) {
+			allowedBases = append(allowedBases, canon)
+		}
+	}
+	resolved := make([]model.Root, 0, len(in.Roots))
+	for idx, item := range in.Roots {
+		raw := strings.TrimSpace(item.Path)
+		nativePath := filepath.FromSlash(raw)
+		if raw == "" || !filepath.IsAbs(nativePath) {
+			return nil, &app.Error{Status: http.StatusBadRequest, Message: "Invalid directory selection"}
+		}
+		canon, cErr := workspace.Canonical(nativePath)
+		if cErr != nil || !workspace.PeerAllowsRoot(canon, dataDir) {
+			return nil, os.ErrPermission
+		}
+		allowed := false
+		for _, base := range allowedBases {
+			if workspace.Contains(base, canon) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return nil, os.ErrPermission
+		}
+		rid := strings.TrimSpace(item.ID)
+		if rid == "" {
+			if idx == 0 {
+				rid = "root"
+			} else {
+				rid = p.NewID()
+			}
+		}
+		resolved = append(resolved, model.Root{ID: rid, Path: canon})
+	}
+	primary := resolved[0].ID
+	if in.PrimaryRootID != "" {
+		for _, rt := range resolved {
+			if rt.ID == in.PrimaryRootID {
+				primary = rt.ID
+				break
+			}
+		}
+	}
+	return a.SaveProject(ctx, model.Project{
+		Name: strings.TrimSpace(in.Name),
+		Scope: model.Scope{
+			Roots:         resolved,
+			PrimaryRootID: primary,
+		},
+	})
+}
+
 func (q *peerRequest) saveAgent(w http.ResponseWriter, r *http.Request) (any, error) {
 	q.host.configMu.Lock()
 	defer q.host.configMu.Unlock()

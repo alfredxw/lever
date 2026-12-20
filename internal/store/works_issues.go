@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS issues(
   meta_json TEXT NOT NULL DEFAULT '[]',
   project TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'todo' CHECK(status IN ('triage','todo','in_progress','in_review','done','cancelled')),
+  resolution TEXT NOT NULL DEFAULT '' CHECK(resolution IN ('','cancelled','duplicate')),
+  decision_reason TEXT NOT NULL DEFAULT '',
+  duplicate_of_issue_id TEXT NOT NULL DEFAULT '',
+  resolved_at TEXT NOT NULL DEFAULT '',
   priority TEXT NOT NULL DEFAULT '' CHECK(priority IN ('','urgent','high','medium','low')),
   assignee_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
   created_by_agent_id TEXT NOT NULL DEFAULT '',
@@ -57,23 +61,6 @@ CREATE TABLE IF NOT EXISTS issues(
   UNIQUE(source_id, external_id),
   UNIQUE(dedupe_scope, dedupe_key)
 );
-CREATE TABLE IF NOT EXISTS issue_queue(
-  id TEXT PRIMARY KEY,
-  issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-  agent_id TEXT NOT NULL REFERENCES agents(id),
-  input_hash TEXT NOT NULL,
-  position INTEGER NOT NULL,
-  dispatch_mode TEXT NOT NULL DEFAULT '' CHECK(dispatch_mode IN ('','execute','plan','clarify')),
-  dispatch_json TEXT NOT NULL DEFAULT '{}',
-  state TEXT NOT NULL CHECK(state IN ('queued','withdrawn','started')),
-  error TEXT NOT NULL DEFAULT '',
-  started_at INTEGER NOT NULL DEFAULT 0,
-  run_id TEXT REFERENCES runs(id) ON DELETE SET NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS one_queued_issue ON issue_queue(issue_id) WHERE state='queued';
-CREATE INDEX IF NOT EXISTS issue_queue_order ON issue_queue(agent_id,position) WHERE state='queued';
-CREATE INDEX IF NOT EXISTS issue_queue_starts ON issue_queue(agent_id,started_at) WHERE state='started';
-CREATE INDEX IF NOT EXISTS issue_queue_run ON issue_queue(run_id) WHERE run_id IS NOT NULL;
 `
 
 func createWorksIssuesIndexes(tx *sql.Tx) error {
@@ -169,9 +156,35 @@ func (s *Store) DropLegacyWorksTables(ctx context.Context) error {
 	})
 }
 
+// reconcileRemovedIssueQueueTx smoothly returns any previously queued issues
+// (in_progress without an active session) back to todo while preserving their
+// assignee and local context, then drops the superseded issue_queue table.
+func reconcileRemovedIssueQueueTx(ctx context.Context, tx *sql.Tx) error {
+	hasQueue, err := TableExists(tx, "issue_queue")
+	if err != nil || !hasQueue {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE issues SET
+  status = 'todo',
+  assignee_agent_id = COALESCE(assignee_agent_id, (
+    SELECT q.agent_id FROM issue_queue q
+    WHERE q.issue_id = issues.id AND q.state = 'queued'
+    LIMIT 1
+  ))
+WHERE status = 'in_progress' AND session_id IS NULL AND deleted = 0`); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DROP TABLE IF EXISTS issue_queue`)
+	return err
+}
+
 // migrateWorksToUnifiedIssuesTx migrates legacy v0.3.x Works tables (when present
-// on disk) into unified issues and issue_queue inside a migration transaction.
+// on disk) into unified issues inside a migration transaction.
 func migrateWorksToUnifiedIssuesTx(ctx context.Context, tx *sql.Tx) error {
+	if err := reconcileRemovedIssueQueueTx(ctx, tx); err != nil {
+		return err
+	}
 	var migrated string
 	err := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", WorksIssuesMigratedKey).Scan(&migrated)
 	if err == nil && migrated == "1" {
@@ -239,7 +252,7 @@ func migrateWorksToUnifiedIssuesTx(ctx context.Context, tx *sql.Tx) error {
 			}
 		}
 		if hasLegacy {
-			if _, err := tx.Exec("DELETE FROM issue_queue; DELETE FROM issues WHERE source_kind IN ('manual','external','automation');"); err != nil {
+			if _, err := tx.Exec("DELETE FROM issues WHERE source_kind IN ('manual','external','automation');"); err != nil {
 				return err
 			}
 		}
@@ -258,10 +271,6 @@ func migrateWorksToUnifiedIssuesTx(ctx context.Context, tx *sql.Tx) error {
 		deadlinesSub := "(SELECT '' AS task_id, 0 AS due_at, '' AS due_date, NULL AS remind_offsets_json, 0 AS fired_due_at, '[]' AS fired_offsets_json, 0 AS snoozed_until WHERE 0)"
 		if hasTaskDeadlines {
 			deadlinesSub = "task_deadlines"
-		}
-		queueSub := "(SELECT '' AS id, '' AS task_id, '' AS agent_id, '' AS input_hash, 0 AS position, '{}' AS data, 'withdrawn' AS state, '' AS error, 0 AS started_at, NULL AS run_id WHERE 0)"
-		if hasTaskQueue {
-			queueSub = "task_queue"
 		}
 
 		// 1. Migrate manual & Agent-proposed work_items.
@@ -297,7 +306,7 @@ SELECT
     WHEN COALESCE(json_extract(w.data,'$.done'),0)=1 THEN 'done'
     WHEN COALESCE(t.disposition,'')='todo' THEN 'todo'
     WHEN lr.run_status='completed' THEN 'in_review'
-    WHEN lr.session_id IS NOT NULL OR EXISTS(SELECT 1 FROM `+queueSub+` q WHERE q.task_id=w.id AND q.state='queued') THEN 'in_progress'
+    WHEN lr.session_id IS NOT NULL THEN 'in_progress'
     WHEN COALESCE(json_extract(w.data,'$.createdByAgentId'),'')<>'' AND COALESCE(t.accepted,0)=0 THEN 'triage'
     ELSE 'todo'
   END,
@@ -363,7 +372,7 @@ SELECT
     WHEN e.done=1 THEN 'done'
     WHEN COALESCE(t.disposition,'')='todo' THEN 'todo'
     WHEN lr.run_status='completed' THEN 'in_review'
-    WHEN lr.session_id IS NOT NULL OR EXISTS(SELECT 1 FROM `+queueSub+` q WHERE q.task_id=e.id AND q.state='queued') THEN 'in_progress'
+    WHEN lr.session_id IS NOT NULL THEN 'in_progress'
     WHEN COALESCE(s.intake_mode,'triage')='triage' AND COALESCE(t.accepted,0)=0 THEN 'triage'
     ELSE 'todo'
   END,
@@ -432,24 +441,6 @@ WHERE ar.work_item=1
 ON CONFLICT(id) DO NOTHING
 `, nowISO, nowISO); err != nil {
 			return err
-		}
-
-		// 4. Migrate task_queue into issue_queue for migrated issues.
-		if hasTaskQueue {
-			if _, err := tx.Exec(`
-INSERT INTO issue_queue(
-  id, issue_id, agent_id, input_hash, position, dispatch_mode, dispatch_json, state, error, started_at, run_id
-)
-SELECT
-  q.id, q.task_id, q.agent_id, q.input_hash, q.position, '', q.data, q.state, q.error, q.started_at,
-  (SELECT r.id FROM runs r WHERE r.id=q.run_id)
-FROM task_queue q
-WHERE EXISTS(SELECT 1 FROM issues i WHERE i.id=q.task_id)
-  AND EXISTS(SELECT 1 FROM agents a WHERE a.id=q.agent_id)
-ON CONFLICT(id) DO NOTHING
-`); err != nil {
-				return err
-			}
 		}
 
 	if _, err := tx.Exec("DROP TABLE IF EXISTS work_items; DROP TABLE IF EXISTS external_tasks;"); err != nil {

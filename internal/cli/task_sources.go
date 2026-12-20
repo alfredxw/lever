@@ -149,7 +149,6 @@ func runTaskSources(args []string, dataDir string, in io.Reader, out, errOut io.
 		flags.SetOutput(errOut)
 		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
 		var jsonRaw, pluginID, contributionID, target, name, syncKind, intakeMode, defaultAgent, configRaw, larkScopeRaw string
-		var autoQueue, safePlanOnly optionalBool
 		flags.StringVar(&jsonRaw, "json", "", "Full model.TaskSourceCreate JSON payload, or '-' to read stdin")
 		flags.StringVar(&pluginID, "plugin", "", "Plugin ID (e.g. lever.github, github, lark-todos, or <pluginId>/<contributionId>)")
 		flags.StringVar(&contributionID, "contribution", "", "Task source contribution ID (optional for github and lark-todos)")
@@ -158,8 +157,6 @@ func runTaskSources(args []string, dataDir string, in io.Reader, out, errOut io.
 		flags.StringVar(&syncKind, "sync-kind", "", "GitHub sync kind (issue, pr, both)")
 		flags.StringVar(&intakeMode, "intake-mode", "", "Intake mode (triage, todo, auto_assign)")
 		flags.StringVar(&defaultAgent, "default-agent", "", "Optional default Agent ID")
-		flags.Var(&autoQueue, "auto-queue", "Auto-enqueue newly synced open items when intake-mode is auto_assign (true/false)")
-		flags.Var(&safePlanOnly, "safe-plan-only", "Restrict auto-queued items to read-only plan mode (true/false)")
 		flags.StringVar(&configRaw, "config", "", "JSON object config for external task sources (or '-' to read stdin)")
 		flags.StringVar(&larkScopeRaw, "lark-scope", "", "JSON LarkTaskScope for Lark Todos (or '-' to read stdin)")
 		if err := parseFlags(flags, args[1:]); err != nil {
@@ -172,7 +169,7 @@ func runTaskSources(args []string, dataDir string, in io.Reader, out, errOut io.
 		flags.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 		var input model.TaskSourceCreate
 		if strings.TrimSpace(jsonRaw) != "" {
-			for _, other := range []string{"plugin", "contribution", "target", "name", "sync-kind", "intake-mode", "default-agent", "auto-queue", "safe-plan-only", "config", "lark-scope"} {
+			for _, other := range []string{"plugin", "contribution", "target", "name", "sync-kind", "intake-mode", "default-agent", "config", "lark-scope"} {
 				if setFlags[other] {
 					return errors.New("--json cannot be combined with other create flags")
 				}
@@ -195,13 +192,6 @@ func runTaskSources(args []string, dataDir string, in io.Reader, out, errOut io.
 				IntakeMode:     model.TaskSourceIntakeMode(strings.TrimSpace(intakeMode)),
 				DefaultAgentID: strings.TrimSpace(defaultAgent),
 			}
-			if autoQueue.set {
-				input.AutoQueue = autoQueue.value
-			}
-			if safePlanOnly.set {
-				v := safePlanOnly.value
-				input.SafePlanOnly = &v
-			}
 			if setFlags["config"] {
 				var raw json.RawMessage
 				if err := readJSONArg(configRaw, in, 256<<10, &raw); err != nil {
@@ -223,7 +213,7 @@ func runTaskSources(args []string, dataDir string, in io.Reader, out, errOut io.
 		flags.SetOutput(errOut)
 		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
 		var id, jsonRaw, name, syncKind, intakeMode, defaultAgent, configRaw, larkScopeRaw string
-		var enabled, autoQueue, safePlanOnly optionalBool
+		var enabled optionalBool
 		flags.StringVar(&id, "id", "", "Task source ID (required)")
 		flags.StringVar(&jsonRaw, "json", "", "Full model.TaskSourceUpdate JSON payload, or '-' to read stdin")
 		flags.StringVar(&name, "name", "", "Updated custom display name")
@@ -231,8 +221,6 @@ func runTaskSources(args []string, dataDir string, in io.Reader, out, errOut io.
 		flags.StringVar(&syncKind, "sync-kind", "", "Updated GitHub sync kind (issue, pr, both)")
 		flags.StringVar(&intakeMode, "intake-mode", "", "Updated intake mode (triage, todo, auto_assign)")
 		flags.StringVar(&defaultAgent, "default-agent", "", "Updated default Agent ID (pass empty string to clear)")
-		flags.Var(&autoQueue, "auto-queue", "Auto-enqueue newly synced open items when intake-mode is auto_assign (true/false)")
-		flags.Var(&safePlanOnly, "safe-plan-only", "Restrict auto-queued items to read-only plan mode (true/false)")
 		flags.StringVar(&configRaw, "config", "", "Updated JSON object config for external task sources (or '-' to read stdin)")
 		flags.StringVar(&larkScopeRaw, "lark-scope", "", "Updated JSON LarkTaskScope for Lark Todos (or '-' to read stdin)")
 		if err := parseFlags(flags, args[1:]); err != nil {
@@ -249,7 +237,7 @@ func runTaskSources(args []string, dataDir string, in io.Reader, out, errOut io.
 		flags.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 		var update model.TaskSourceUpdate
 		if strings.TrimSpace(jsonRaw) != "" {
-			for _, other := range []string{"name", "enabled", "sync-kind", "intake-mode", "default-agent", "auto-queue", "safe-plan-only", "config", "lark-scope"} {
+			for _, other := range []string{"name", "enabled", "sync-kind", "intake-mode", "default-agent", "config", "lark-scope"} {
 				if setFlags[other] {
 					return errors.New("--json cannot be combined with other update flags")
 				}
@@ -284,16 +272,6 @@ func runTaskSources(args []string, dataDir string, in io.Reader, out, errOut io.
 				update.DefaultAgentID = &v
 				updatedAny = true
 			}
-			if autoQueue.set {
-				v := autoQueue.value
-				update.AutoQueue = &v
-				updatedAny = true
-			}
-			if safePlanOnly.set {
-				v := safePlanOnly.value
-				update.SafePlanOnly = &v
-				updatedAny = true
-			}
 			if setFlags["config"] {
 				var raw json.RawMessage
 				if err := readJSONArg(configRaw, in, 256<<10, &raw); err != nil {
@@ -311,7 +289,7 @@ func runTaskSources(args []string, dataDir string, in io.Reader, out, errOut io.
 				updatedAny = true
 			}
 			if !updatedAny {
-				return errors.New("specify at least one update flag (--name, --enabled, --sync-kind, --intake-mode, --default-agent, --auto-queue, --safe-plan-only, --config, --lark-scope, or --json)")
+				return errors.New("specify at least one update flag (--name, --enabled, --sync-kind, --intake-mode, --default-agent, --config, --lark-scope, or --json)")
 			}
 		}
 		return requestWithTimeout(dataDir, http.MethodPut, "/task-sources/"+url.PathEscape(id), token, nil, update, taskSourceRequestTimeout, out)

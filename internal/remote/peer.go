@@ -277,6 +277,7 @@ func (h *Host) peerRoutes() http.Handler {
 	for _, route := range []string{"providers", "providers/{id}/models", "projects", "skills", "mcp-servers", "automation/environment", "text-generators", "fs/browse"} {
 		handle("GET /peer/v1/"+route, p.AccessAdmin, "", (*peerRequest).adminInfo)
 	}
+	handle("POST /peer/v1/projects", p.AccessAdmin, "", (*peerRequest).createProject)
 	handle("PATCH /peer/v1/mcp-servers/{id}/enabled", p.AccessAdmin, "", (*peerRequest).setMCPServerEnabled)
 	handle("PATCH /peer/v1/mcp-servers/{id}/scope", p.AccessAdmin, "", (*peerRequest).setMCPServerScope)
 	handle("PATCH /peer/v1/mcp-servers/{id}/tool-loading", p.AccessAdmin, "", (*peerRequest).setMCPServerToolLoading)
@@ -324,7 +325,6 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("POST /peer/v1/tasks/note-assets", p.AccessWorkspace, "", (*peerRequest).noteAsset)
 	handle("/peer/v1/settings/task-reminders", p.AccessWorkspace, "", (*peerRequest).works)
 	handle("/peer/v1/settings/task-dispatch", p.AccessWorkspace, "", (*peerRequest).works)
-	handle("PATCH /peer/v1/agents/{id}/task-queue", p.AccessAdmin, "agent", (*peerRequest).works)
 	for _, route := range []string{"git-roots", "git-summary", "diff", "branches", "commits"} {
 		handle("GET /peer/v1/agents/{id}/"+route, p.AccessWorkspace, "agent", (*peerRequest).git)
 	}

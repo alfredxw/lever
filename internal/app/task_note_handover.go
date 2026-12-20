@@ -79,18 +79,11 @@ func handoverChat(ctx context.Context, q store.Queryer, id, agentID string) (mod
 	return chat, err
 }
 
-// Resolve the explicit Chat chosen for a note handover. A queued task keeps
-// its chosen Chat, while direct dispatches read the note's current handover.
-func explicitNoteHandoverChat(ctx context.Context, q store.Queryer, task model.TaskDispatch, queued *queuedTask) (model.Chat, error) {
-	var id string
-	if queued != nil {
-		id = queued.DestinationChatID
-	} else {
-		var err error
-		id, err = configuredNoteChat(ctx, q, task.NoteID, task.AgentID)
-		if err != nil {
-			return model.Chat{}, err
-		}
+// Resolve the explicit Chat chosen for a note handover.
+func explicitNoteHandoverChat(ctx context.Context, q store.Queryer, task model.TaskDispatch) (model.Chat, error) {
+	id, err := configuredNoteChat(ctx, q, task.NoteID, task.AgentID)
+	if err != nil {
+		return model.Chat{}, err
 	}
 	if id == "" {
 		return model.Chat{}, nil

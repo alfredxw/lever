@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
-	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -86,7 +85,6 @@ type App struct {
 	eventAdapters            map[[2]string]plugin.EventSourceAdapter
 	resourceAdapters         map[[2]string]plugin.ResourceSourceAdapter
 	taskSyncWake             chan struct{}
-	taskQueueWake            chan struct{}
 	taskReminderWake         chan struct{}
 	keepAwakeWake            chan struct{}
 	preventIdleSleep         func(context.Context) (func(), error)
@@ -179,7 +177,7 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 	a := &App{
 		Store: s, ctx: ctx, cancel: cancel, active: map[string]*execution{},
 		localStats:   localstats.NewService(s.ReadDB(), dir),
-		taskAdapters: builtin.TaskSourceAdapters(), taskSyncWake: make(chan struct{}, 1), taskQueueWake: make(chan struct{}, 1), taskReminderWake: make(chan struct{}, 1),
+		taskAdapters: builtin.TaskSourceAdapters(), taskSyncWake: make(chan struct{}, 1), taskReminderWake: make(chan struct{}, 1),
 		keepAwakeWake: make(chan struct{}, 1), preRunActive: map[string]bool{}, sessionNotifyKeys: map[string]map[string]time.Time{},
 		eventAdapters: builtin.EventSourceAdapters(), resourceAdapters: map[[2]string]plugin.ResourceSourceAdapter{}, personal: make(map[string]*personalWorker), pluginPreviews: make(map[string]*packagePreview), viewActionSem: make(map[string]chan struct{}),
 		remoteDelegationWake:     make(chan struct{}, 1),
@@ -235,9 +233,8 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		slog.Warn("migrate historical note issues", "error", err)
 	}
 	a.advanceReadyDependentRuns()
-	a.wg.Add(5)
+	a.wg.Add(4)
 	go a.runTaskSourceSync()
-	go a.runTaskQueue()
 	go a.runTaskReminders()
 	go a.runSubscriptionUpdates()
 	go func() {
@@ -531,10 +528,6 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 	if len([]rune(p.Description)) > 240 {
 		return agent, invalid("Agent description must be at most 240 characters")
 	}
-	if p.TaskConcurrency < 0 || p.TaskStartIntervalMinutes < 0 ||
-		int64(p.TaskStartIntervalMinutes) > math.MaxInt64/int64(time.Minute) {
-		return agent, invalid("Choose a positive task concurrency and a valid start interval")
-	}
 	p.Provider = strings.TrimSpace(p.Provider)
 	p.Model = strings.TrimSpace(p.Model)
 	p.Effort = strings.TrimSpace(p.Effort)
@@ -737,7 +730,6 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 		if visibilityChanged {
 			a.notifyVisibilityChanged()
 		}
-		a.wakeTaskQueue()
 		if creating {
 			a.analytics.ActionCompleted(analytics.ActionAgentCreated)
 		}
@@ -1070,6 +1062,18 @@ func (a *App) SendCLI(ctx context.Context, input model.SendInput, uploads []CLIU
 	return a.sendLocked(ctx, input, sendOrigin{cliUploads: uploads})
 }
 
+type batchTaskBinding struct {
+	issueID string
+	record  model.TaskRecord
+	noteID  string
+	version string
+}
+
+type batchTaskOrigin struct {
+	sessionTitle string
+	items        []batchTaskBinding
+}
+
 type sendOrigin struct {
 	cliUploads             []CLIUpload // Metadata only. Does not change isZero or scheduling.
 	remote                 *remoteOrigin
@@ -1090,7 +1094,7 @@ type sendOrigin struct {
 	delegationWake         *delegationReceiptWake
 	task                   *model.TaskDispatch
 	taskRecord             model.TaskRecord
-	taskQueue              *queuedTask
+	batchTasks             *batchTaskOrigin
 	retry                  *model.Run
 	autoRetry              bool
 	autoRetryCount         int
@@ -1120,7 +1124,7 @@ func (o sendOrigin) isZero() bool {
 		o.delegationWake == nil &&
 		o.task == nil &&
 		o.taskRecord == "" &&
-		o.taskQueue == nil &&
+		o.batchTasks == nil &&
 		o.retry == nil &&
 		o.channel == nil &&
 		o.feishu == nil &&
@@ -1261,9 +1265,33 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 		var err error
 		task := origin.task
 		if task != nil {
-			delivery, err = a.acceptTask(ctx, tx, origin.taskRecord, *task, origin.taskQueue)
+			delivery, err = a.acceptTask(ctx, tx, origin.taskRecord, *task)
 			if err != nil {
 				return err
+			}
+		} else if origin.batchTasks != nil {
+			for _, item := range origin.batchTasks.items {
+				note, err := a.openTaskSource(ctx, tx, item.record, item.issueID, item.noteID)
+				if err != nil {
+					return err
+				}
+				if item.record == model.TaskRecordNote && note.ID != "" {
+					if _, err := ensureNoteIssueTx(ctx, tx, note, item.issueID); err != nil {
+						return err
+					}
+					if item.version != "" && note.Version != item.version {
+						return conflict("The task note changed before dispatch")
+					}
+				}
+				if err := prepareTaskHandoff(ctx, tx, item.issueID); err != nil {
+					return err
+				}
+				if err := checkTaskNotClosed(ctx, tx, item.issueID); err != nil {
+					return err
+				}
+				if _, err := clearTaskSnooze(ctx, tx, item.issueID); err != nil {
+					return err
+				}
 			}
 		}
 		var destination taskDestination
@@ -1293,7 +1321,12 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 			if settingsErr != nil {
 				return settingsErr
 			}
-			destination, err = resolveTaskDestination(ctx, tx, settings.ChatMode, origin.taskRecord, *task, delivery, origin.taskQueue)
+			destination, err = resolveTaskDestination(ctx, tx, settings.ChatMode, origin.taskRecord, *task, delivery)
+			chat = destination.chat
+			input.Operation = destination.operation
+			newChat = chat.ID == ""
+		} else if origin.batchTasks != nil {
+			destination, err = resolveBatchTaskDestination(ctx, tx, input.AgentID)
 			chat = destination.chat
 			input.Operation = destination.operation
 			newChat = chat.ID == ""
@@ -1336,7 +1369,7 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 				}
 				chat.Source, chat.Channel, chat.Title = "channel", larkbot.ChannelID, title
 			}
-			if task != nil {
+			if task != nil || origin.batchTasks != nil {
 				chat.Title, chat.Source = destination.title, destination.source
 				chat.NoteID, chat.TaskSourceID, chat.TaskID = destination.noteID, destination.taskSourceID, destination.taskID
 			}
@@ -1588,6 +1621,8 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 				}
 			} else if task != nil && kind == "topic" {
 				session.Title, session.TaskID = task.Title, task.TaskID
+			} else if origin.batchTasks != nil && kind == "topic" {
+				session.Title = origin.batchTasks.sessionTitle
 			} else if origin.automation != nil && kind == "topic" {
 				session.Title = origin.automation.plan.Name
 			} else if origin.triage != nil && kind == "topic" && origin.triage.sessionTitle != "" {
@@ -1647,7 +1682,7 @@ ORDER BY position DESC LIMIT 1`, sourceSession.ID).Scan(&upToRunID, &upTo)
 			}
 		}
 		if input.WorkingCopyID != "" {
-			if !create || (origin.parentRunID != "" && origin.remoteDelegation == nil) || (!newChat && input.Operation != "topic" && origin.task == nil && origin.automation == nil) {
+			if !create || (origin.parentRunID != "" && origin.remoteDelegation == nil) || (!newChat && input.Operation != "topic" && origin.task == nil && origin.batchTasks == nil && origin.automation == nil) {
 				return invalid("A directory group can only be selected for a new Chat, Topic or task")
 			}
 			copy, err := a.selectGroupForTarget(ctx, tx, agent, session.ProjectID, input.WorkingCopyID)
@@ -1657,10 +1692,6 @@ ORDER BY position DESC LIMIT 1`, sourceSession.ID).Scan(&upToRunID, &upTo)
 			session.WorkingCopyID = copy.ID
 			session.WorkingCopyName = copy.Name
 			session.Scope = copy.Scope
-		}
-		if queued := origin.taskQueue; queued != nil &&
-			(session.PrimaryRootID != queued.Scope.PrimaryRootID || !slices.Equal(session.Roots, queued.Scope.Roots)) {
-			return conflict("The task's working directory changed. Withdraw it and select a directory again.")
 		}
 		// An explicit retry or replacement can establish a binding after an unbound stop.
 		if origin.retry == nil && replaced.ID == "" && !create && session.NativeID == "" && input.EditRunID == "" {
@@ -1807,6 +1838,20 @@ EXISTS(SELECT 1 FROM runs WHERE session_id=? AND status='queued')`, session.ID, 
 			}
 			if task != nil && task.TaskID != "" {
 				_, _ = tx.ExecContext(ctx, "UPDATE issues SET session_id=?, status='in_progress', snoozed_until=0, updated_at=? WHERE id=?", session.ID, now(), task.TaskID)
+			} else if origin.batchTasks != nil {
+				ts := now()
+				for _, item := range origin.batchTasks.items {
+					_, _ = tx.ExecContext(ctx, `
+UPDATE issues SET
+  assignee_agent_id = CASE WHEN source_kind='manual' OR assignee_agent_id IS NULL THEN ? ELSE assignee_agent_id END,
+  accepted = 1,
+  status = 'in_progress',
+  session_id = ?,
+  snoozed_until = 0,
+  updated_at = ?
+WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
+				}
+				_ = store.Event(tx, model.Event{Type: "issues"})
 			}
 		}
 		if isRemember {
@@ -1981,7 +2026,7 @@ EXISTS(SELECT 1 FROM runs WHERE session_id=? AND status='queued')`, session.ID, 
 				// manual retries; automatic retries restore queue progression on success.
 				session.QueuePaused = !origin.autoRetry
 			}
-			if origin.retry != nil || replaced.ID != "" || origin.taskQueue != nil || startAfterPause {
+			if origin.retry != nil || replaced.ID != "" || startAfterPause {
 				if err = reserveRun(tx, &run, &session, config); err != nil {
 					return err
 				}
@@ -2015,22 +2060,6 @@ EXISTS(SELECT 1 FROM runs WHERE session_id=? AND status='queued')`, session.ID, 
 			}
 			if len(afterRunIDs) > 0 {
 				if err = saveRunDependencies(ctx, tx, run.ID, afterRunIDs); err != nil {
-					return err
-				}
-			}
-			if queued := origin.taskQueue; queued != nil {
-				result, err := tx.ExecContext(ctx, `UPDATE issue_queue SET state='started',dispatch_json='{}',run_id=?,started_at=?
-WHERE id=? AND state='queued' AND error=''`, run.ID, time.Now().UnixMilli(), queued.CommandID)
-				if err != nil {
-					return err
-				}
-				if n, err := result.RowsAffected(); err != nil || n == 0 {
-					if err != nil {
-						return err
-					}
-					return conflict("This task has already left the queue")
-				}
-				if err := store.Event(tx, model.Event{Type: "issues"}); err != nil {
 					return err
 				}
 			}
@@ -2259,7 +2288,6 @@ func (a *App) completeExecutionLocked(e *execution, completeNote bool) {
 			slog.Warn("advance memory review watermark", "agent", run.AgentID, "run", run.ID, "error", err)
 		}
 	}
-	a.wakeTaskQueue()
 	if err := a.advanceQueueLocked(sessionID); err != nil {
 		slog.Error("advance message queue", "session", sessionID, "error", err)
 	}
@@ -2477,7 +2505,6 @@ func (a *App) reconcileOrphanedRunLocked(ctx context.Context, runID string) erro
 		return err
 	}
 	a.Store.LiveText.Forget(run.ID)
-	a.wakeTaskQueue()
 	a.advanceDependentRunsLocked(run.ID)
 	if session.ParentRunID != "" || run.LocalDelegation {
 		a.onDelegatedChildFinishedLocked(run)

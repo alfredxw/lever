@@ -35,8 +35,8 @@ func TestWorkItemLifecycleAcrossAssignments(t *testing.T) {
 	f.request("POST", items, model.IssueCreate{Title: "Review release notes"}, 200, &item)
 	location := model.TaskLocation{Record: model.TaskRecordWorkItem}
 	path := items + "/" + item.ID
-	first := model.IssueDispatchInput{AgentID: owner.ID, CommandID: app.ID(), Note: "[pausable]", Immediate: true}
-	next := model.IssueDispatchInput{AgentID: nextOwner.ID, CommandID: app.ID(), Note: "[hang]", Immediate: true}
+	first := model.IssueDispatchInput{AgentID: owner.ID, CommandID: app.ID(), Note: "[pausable]"}
+	next := model.IssueDispatchInput{AgentID: nextOwner.ID, CommandID: app.ID(), Note: "[hang]"}
 	var firstRes, replayRes, replacementRes model.IssueDispatchResult
 	f.request("POST", path+"/dispatch", first, 200, &firstRes)
 	run := *firstRes.Run
@@ -82,25 +82,16 @@ func TestWorkItemLifecycleAcrossAssignments(t *testing.T) {
 	f.request("POST", "/runs/"+replacement.ID+"/stop", nil, 200, nil)
 }
 
-func TestWorkItemLifecycleWithdrawsQueuedDispatch(t *testing.T) {
-	f := newFixture(t)
-	agent := f.agent("codex")
-	agent.Profile.TaskQueuePaused = true
-	f.request("PUT", "/agents/"+agent.ID, agent, 200, nil)
-	for _, action := range []string{"todo", "close", "delete"} {
-		item := f.queuedWorkItem(agent, action, "")
-		f.request("POST", "/tasks/queue", item, 200, nil)
-		f.boardAction(item.TaskID, model.TaskLocation{Record: item.Record}, action, 200)
-		f.request("POST", "/tasks/queue", item, 200, nil)
-		iss := f.taskIssue(item.TaskID)
-		if action == "delete" {
-			if iss.ID != "" {
-				t.Fatalf("a delayed retry undid delete: %+v", iss)
-			}
-		} else if iss.Queue != nil || iss.Archived != (action == "close") {
-			t.Fatalf("a delayed retry undid %s: %+v", action, iss)
+func (f *fixture) taskIssue(id string) model.Issue {
+	f.t.Helper()
+	var issues []model.Issue
+	f.request("GET", "/tasks/issues", nil, 200, &issues)
+	for _, iss := range issues {
+		if iss.ID == id {
+			return iss
 		}
 	}
+	return model.Issue{}
 }
 
 func TestWorkItemLifecycleNoteKeepsManualDecisionOnDelivery(t *testing.T) {
@@ -128,7 +119,7 @@ func TestWorkItemLifecycleNoteKeepsManualDecisionOnDelivery(t *testing.T) {
 	var dispatched model.IssueDispatchResult
 	f.request("POST", "/tasks/issues/"+id+"/dispatch", model.IssueDispatchInput{
 		NoteID: note.ID, Version: note.Version, CommandID: app.ID(), AgentID: agent.ID,
-		Title: "Verify delivery", Text: deliverTask + " [approval]", Immediate: true,
+		Title: "Verify delivery", Text: deliverTask + " [approval]",
 	}, 200, &dispatched)
 	run := *dispatched.Run
 	if !f.wait(run.ID, "waiting_user").TaskCompletionRequested {

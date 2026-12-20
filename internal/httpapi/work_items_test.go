@@ -91,7 +91,7 @@ func TestWorkItemsWithLocalCLIAndUnavailableNotes(t *testing.T) {
 	}
 	var dispatchRes model.IssueDispatchResult
 	f.request("POST", path+"/"+item.ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: app.ID(), AgentID: assignee.ID, Note: "[hang]", Immediate: true,
+		CommandID: app.ID(), AgentID: assignee.ID, Note: "[hang]",
 	}, 200, &dispatchRes)
 	run := *dispatchRes.Run
 	f.wait(run.ID, "running")
@@ -219,30 +219,28 @@ func TestWorkItemDispatchUsesDedicatedChatTopicAndOriginReference(t *testing.T) 
 	f.request("POST", "/tasks/issues", model.IssueCreate{Title: "Second board item", Body: "Detail two"}, 200, &secondItem)
 	f.request("POST", "/tasks/issues", model.IssueCreate{Title: "Other agent item"}, 200, &otherItem)
 
-	var firstRes model.IssueDispatchResult
+	var firstRes, secondRes model.IssueDispatchResult
 	f.request("POST", "/tasks/issues/"+firstItem.ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: app.ID(), AgentID: owner.ID, Immediate: true,
+		CommandID: app.ID(), AgentID: owner.ID,
 	}, 200, &firstRes)
 	firstRun := *firstRes.Run
 	f.wait(firstRun.ID, "completed")
 
-	f.request("POST", "/tasks/queue", model.TaskQueueInput{
-		Record: model.TaskRecordWorkItem,
-		TaskDispatch: model.TaskDispatch{
-			TaskID: secondItem.ID, AgentID: owner.ID, CommandID: app.ID(),
-		},
-	}, 200, nil)
-	secondExec := f.waitForTask(secondItem.ID, "completed")
+	f.request("POST", "/tasks/issues/"+secondItem.ID+"/dispatch", model.IssueDispatchInput{
+		CommandID: app.ID(), AgentID: owner.ID,
+	}, 200, &secondRes)
+	secondRun := *secondRes.Run
+	f.wait(secondRun.ID, "completed")
 
 	var otherRes model.IssueDispatchResult
 	f.request("POST", "/tasks/issues/"+otherItem.ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: app.ID(), AgentID: other.ID, Immediate: true,
+		CommandID: app.ID(), AgentID: other.ID,
 	}, 200, &otherRes)
 	otherRun := *otherRes.Run
 	f.wait(otherRun.ID, "completed")
 
-	if !secondExec.Topic || secondExec.ChatID != firstRun.ChatID || secondExec.SessionID == firstRun.SessionID {
-		t.Fatalf("work items on the same Agent did not share one Chat with distinct Topics: first=%+v second=%+v", firstRun, secondExec)
+	if secondRun.ChatID != firstRun.ChatID || secondRun.SessionID == firstRun.SessionID {
+		t.Fatalf("work items on the same Agent did not share one Chat with distinct Topics: first=%+v second=%+v", firstRun, secondRun)
 	}
 	if otherRun.ChatID == firstRun.ChatID {
 		t.Fatal("different Agents shared a workItem Chat")
@@ -295,13 +293,13 @@ func TestWorkItemDispatchUsesDedicatedChatTopicAndOriginReference(t *testing.T) 
 
 	var topicOriginRes model.IssueDispatchResult
 	f.request("POST", "/tasks/issues/"+topicOriginItem.ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: app.ID(), AgentID: owner.ID, Note: readPair(topicSeed.SessionID, mainSeed.SessionID), Immediate: true,
+		CommandID: app.ID(), AgentID: owner.ID, Note: readPair(topicSeed.SessionID, mainSeed.SessionID),
 	}, 200, &topicOriginRes)
 	topicOriginRun := f.wait(topicOriginRes.Run.ID, "completed")
 
 	var mainOriginRes model.IssueDispatchResult
 	f.request("POST", "/tasks/issues/"+mainOriginItem.ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: app.ID(), AgentID: owner.ID, Note: readPair(mainSeed.SessionID, topicSeed.SessionID), Immediate: true,
+		CommandID: app.ID(), AgentID: owner.ID, Note: readPair(mainSeed.SessionID, topicSeed.SessionID),
 	}, 200, &mainOriginRes)
 	mainOriginRun := f.wait(mainOriginRes.Run.ID, "completed")
 
@@ -367,7 +365,7 @@ func TestWorkItemDispatchUsesDedicatedChatTopicAndOriginReference(t *testing.T) 
 	}, 200, &nonMCPItem)
 	var nonMCPRes model.IssueDispatchResult
 	f.request("POST", "/tasks/issues/"+nonMCPItem.ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: app.ID(), AgentID: limited.ID, Immediate: true,
+		CommandID: app.ID(), AgentID: limited.ID,
 	}, 200, &nonMCPRes)
 	nonMCPRun := f.wait(nonMCPRes.Run.ID, "completed")
 	if len(nonMCPRun.References) != 0 {
@@ -420,7 +418,7 @@ func TestUserWorkItemsCreateAndUpdate(t *testing.T) {
 	// Once dispatched, assignee cannot be reassigned directly via PATCH.
 	var dispatchRes model.IssueDispatchResult
 	f.request("POST", path+"/"+item.ID+"/dispatch", model.IssueDispatchInput{
-		CommandID: app.ID(), AgentID: other.ID, Note: "[hang]", Immediate: true,
+		CommandID: app.ID(), AgentID: other.ID, Note: "[hang]",
 	}, 200, &dispatchRes)
 	run := *dispatchRes.Run
 	f.wait(run.ID, "running")

@@ -108,7 +108,6 @@ func TestAgentSelectionPersistenceGlobalInheritanceAndPermissionPolicies(t *test
 	f.request("POST", "/tasks/issues/"+item.ID+"/dispatch", model.IssueDispatchInput{
 		CommandID: app.ID(),
 		AgentID:   updated.ID,
-		Immediate: true,
 	}, http.StatusOK, &dispatchRes)
 	if dispatchRes.Run == nil {
 		t.Fatalf("expected immediate dispatch run, got %+v", dispatchRes)

@@ -57,8 +57,28 @@ func (a *App) readBoardSource(ctx context.Context, q store.Queryer, record model
 	return model.TaskNote{}, invalid("Choose a task")
 }
 
-// A task owns one Topic, or the main session of its original task Chat.
+type taskDelivery struct {
+	Images      []NoteAsset    `json:"images,omitempty"`
+	Task        *model.RunTask `json:"completionTask,omitempty"`
+	noteTitle   string
+	sourceID    string
+	sourceTitle string
+	origin      *model.RunLocation
+}
+
+// A task owns one Topic (either directly via issues.session_id — which also
+// supports unified multi-task batch Topics — or via legacy session/chat taskId).
 const taskSessions = `
+SELECT s.id AS session_id,s.chat_id,
+  COALESCE(NULLIF(json_extract(s.data,'$.agentId'),''),c.agent_id) AS agent_id,
+  i.id AS task_id,
+  COALESCE(NULLIF(json_extract(s.data,'$.createdAt'),''),i.updated_at) AS dispatched_at,
+  CASE WHEN s.kind='topic' THEN 1 ELSE 0 END AS topic
+FROM issues i
+JOIN sessions s ON s.id=i.session_id
+JOIN chats c ON c.id=s.chat_id
+WHERE i.deleted=0 AND i.source_kind<>'automation' AND i.session_id IS NOT NULL
+UNION ALL
 SELECT s.id AS session_id,s.chat_id,json_extract(s.data,'$.agentId') AS agent_id,
   json_extract(s.data,'$.taskId') AS task_id,json_extract(s.data,'$.createdAt') AS dispatched_at,1 AS topic
 FROM sessions s WHERE s.kind='topic' AND json_type(s.data,'$.taskId')='text'
@@ -138,17 +158,6 @@ func checkTaskInBoard(ctx context.Context, q store.Queryer, id string) error {
 	return nil
 }
 
-func checkTaskNotQueued(ctx context.Context, q store.Queryer, id string) error {
-	var queued bool
-	if err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM issue_queue WHERE issue_id=? AND state='queued')", id).Scan(&queued); err != nil {
-		return err
-	}
-	if queued {
-		return conflict("Withdraw this task from the Agent's queue first")
-	}
-	return nil
-}
-
 func markTaskAccepted(ctx context.Context, tx *sql.Tx, id string) error {
 	_, err := tx.ExecContext(ctx, `
 UPDATE issues SET
@@ -192,7 +201,7 @@ func validateSelection(selection *model.Selection) error {
 	return nil
 }
 
-func (a *App) acceptTask(ctx context.Context, tx *sql.Tx, record model.TaskRecord, input model.TaskDispatch, queued *queuedTask) (taskDelivery, error) {
+func (a *App) acceptTask(ctx context.Context, tx *sql.Tx, record model.TaskRecord, input model.TaskDispatch) (taskDelivery, error) {
 	note, err := a.openTaskSource(ctx, tx, record, input.TaskID, input.NoteID)
 	if err != nil {
 		return taskDelivery{}, err
@@ -208,13 +217,8 @@ func (a *App) acceptTask(ctx context.Context, tx *sql.Tx, record model.TaskRecor
 	if err := checkTaskNotClosed(ctx, tx, input.TaskID); err != nil {
 		return taskDelivery{}, err
 	}
-	if queued == nil {
-		if err := checkTaskNotQueued(ctx, tx, input.TaskID); err != nil {
-			return taskDelivery{}, err
-		}
-		if note.ID != "" && note.Version != input.Version {
-			return taskDelivery{}, conflict("The task note changed before dispatch")
-		}
+	if note.ID != "" && note.Version != input.Version {
+		return taskDelivery{}, conflict("The task note changed before dispatch")
 	}
 	if _, err := clearTaskSnooze(ctx, tx, input.TaskID); err != nil {
 		return taskDelivery{}, err
@@ -267,10 +271,8 @@ WHERE id = ?`, input.AgentID, now(), input.TaskID); err != nil {
 	if note.ID == "" {
 		return taskDelivery{}, nil
 	}
-	var delivery taskDelivery
-	if queued != nil && (queued.Task != nil || note.Version != input.Version) {
-		delivery = queued.taskDelivery
-	} else if delivery, err = noteDispatch(note, input.TaskID); err != nil {
+	delivery, err := noteDispatch(note, input.TaskID)
+	if err != nil {
 		return taskDelivery{}, err
 	}
 	delivery.noteTitle = note.Title
@@ -299,9 +301,9 @@ type taskDestination struct {
 	taskID       string
 }
 
-func resolveTaskDestination(ctx context.Context, q store.Queryer, mode model.TaskChatMode, record model.TaskRecord, task model.TaskDispatch, delivery taskDelivery, queued *queuedTask) (taskDestination, error) {
+func resolveTaskDestination(ctx context.Context, q store.Queryer, mode model.TaskChatMode, record model.TaskRecord, task model.TaskDispatch, delivery taskDelivery) (taskDestination, error) {
 	if record == model.TaskRecordNote {
-		chat, err := explicitNoteHandoverChat(ctx, q, task, queued)
+		chat, err := explicitNoteHandoverChat(ctx, q, task)
 		if err != nil {
 			return taskDestination{}, err
 		}
@@ -380,6 +382,20 @@ WHERE agent_id=? AND json_extract(data,'$.source')='works'`, task.AgentID)
 	}
 }
 
+func resolveBatchTaskDestination(ctx context.Context, q store.Queryer, agentID string) (taskDestination, error) {
+	chat, err := store.Get[model.Chat](ctx, q, `SELECT data FROM chats
+WHERE agent_id=? AND json_extract(data,'$.source')='works'`, agentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return taskDestination{
+		chat:      chat,
+		operation: "topic",
+		source:    "works",
+		title:     worksChatTitle,
+	}, err
+}
+
 func originConversationReference(ctx context.Context, q store.Queryer, origin *model.RunLocation) (*model.Reference, error) {
 	if origin == nil {
 		return nil, nil
@@ -452,9 +468,6 @@ func taskMessage(text, note string) string {
 
 func checkTaskCompletable(ctx context.Context, tx *sql.Tx, id string) error {
 	if err := checkTaskNotClosed(ctx, tx, id); err != nil {
-		return err
-	}
-	if err := checkTaskNotQueued(ctx, tx, id); err != nil {
 		return err
 	}
 	running, err := taskHasUnfinishedRuns(ctx, tx, id)

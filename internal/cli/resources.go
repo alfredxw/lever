@@ -809,14 +809,12 @@ func runIssues(args []string, dataDir string, out, errOut io.Writer, legacyAlias
 		flags.SetOutput(errOut)
 		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
 		var id, agentID, workingCopyID, note, commandID, mode string
-		var immediate bool
 		var sel selectionFlags
 		flags.StringVar(&id, "id", "", "Issue ID (required)")
 		flags.StringVar(&agentID, "agent", "", "Target Agent ID (required)")
 		flags.StringVar(&workingCopyID, "working-copy", "", "Optional working copy ID")
 		flags.StringVar(&note, "note", "", "Optional dispatch note")
 		flags.StringVar(&mode, "mode", "", "Optional dispatch mode (execute, plan, clarify)")
-		flags.BoolVar(&immediate, "immediate", false, "Start immediately instead of queuing")
 		flags.StringVar(&commandID, "command-id", "", "Optional idempotency command ID")
 		sel.register(flags)
 		if err := parseFlags(flags, args[1:]); err != nil {
@@ -833,10 +831,7 @@ func runIssues(args []string, dataDir string, out, errOut io.Writer, legacyAlias
 		if strings.TrimSpace(commandID) == "" {
 			commandID = app.ID()
 		}
-		if legacyAlias && !immediate {
-			// Legacy `lever work-items dispatch` historically dispatched immediately.
-			immediate = true
-		}
+		_ = legacyAlias
 		input := model.IssueDispatchInput{
 			CommandID:     strings.TrimSpace(commandID),
 			AgentID:       agentID,
@@ -844,7 +839,6 @@ func runIssues(args []string, dataDir string, out, errOut io.Writer, legacyAlias
 			Selection:     sel.toSelection(),
 			Note:          note,
 			Mode:          model.TaskDispatchMode(strings.TrimSpace(mode)),
-			Immediate:     immediate,
 		}
 		return request(dataDir, http.MethodPost, "/issues/"+url.PathEscape(id)+"/dispatch", token, input, out)
 	default:

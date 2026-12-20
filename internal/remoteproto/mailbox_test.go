@@ -25,6 +25,7 @@ func TestMailboxAllowsUnifiedIssueSingleAndBatch(t *testing.T) {
 		path   string
 	}{
 		{"POST", "/tasks/issues/task-123/dispatch"},
+		{"POST", "/tasks/issues/batch-dispatch"},
 		{"POST", "/tasks/dispatch"},
 		{"POST", "/tasks/queue"},
 		{"PATCH", "/tasks/workflows/task-123"},

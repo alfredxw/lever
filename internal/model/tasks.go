@@ -63,16 +63,16 @@ type TaskNoteSummary struct {
 
 // WorksSnapshot contains everything a remote Works board reads in one request.
 type WorksSnapshot struct {
-	Issues           []Issue                           `json:"issues"`
-	Notes            []TaskNoteSummary                 `json:"notes"`
-	Views            []TaskView                        `json:"views"`
-	Sources          []TaskSource                      `json:"sources"`
-	ReminderSettings TaskReminderSettings              `json:"reminderSettings"`
-	DispatchSettings TaskDispatchSettings              `json:"dispatchSettings"`
-	BookmarkNoteID   string                            `json:"bookmarkNoteId,omitempty"`
-	AgentQueues      map[string]AgentTaskQueueSettings `json:"agentQueues,omitempty"`
-	TriageSnapshot   *TaskTriageSnapshot               `json:"triageSnapshot,omitempty"`
-	NotesError       string                            `json:"notesError,omitempty"`
+	Projects         []Project            `json:"projects,omitempty"`
+	Issues           []Issue              `json:"issues"`
+	Notes            []TaskNoteSummary    `json:"notes"`
+	Views            []TaskView           `json:"views"`
+	Sources          []TaskSource         `json:"sources"`
+	ReminderSettings TaskReminderSettings `json:"reminderSettings"`
+	DispatchSettings TaskDispatchSettings `json:"dispatchSettings"`
+	BookmarkNoteID   string               `json:"bookmarkNoteId,omitempty"`
+	TriageSnapshot   *TaskTriageSnapshot  `json:"triageSnapshot,omitempty"`
+	NotesError       string               `json:"notesError,omitempty"`
 }
 
 type NoteHandover struct {
@@ -98,6 +98,8 @@ type TaskNotesDirectoryUpdate struct {
 type TaskView struct {
 	ID          string          `json:"id"`
 	Name        string          `json:"name"`
+	ProjectID   string          `json:"projectId,omitempty"`
+	Display     string          `json:"display,omitempty" tstype:"'' | 'list' | 'board'"`
 	Group       string          `json:"group" tstype:"'status' | 'project' | 'agent'"`
 	Sort        string          `json:"sort,omitempty" tstype:"'' | 'deadline' | 'priority'"`
 	Filters     TaskViewFilters `json:"filters"`
@@ -145,26 +147,47 @@ type ExternalTaskDispatch struct {
 	CreateWorktree     bool             `json:"createWorktree,omitempty"`
 }
 
-type TaskQueueInput struct {
-	TaskDispatch `tstype:",extends"`
-	Record       TaskRecord `json:"record"`
+type IssueBatchDispatchItem struct {
+	TaskID  string     `json:"taskId"`
+	Record  TaskRecord `json:"record,omitempty"`
+	AgentID string     `json:"agentId"`
+	NoteID  string     `json:"noteId,omitempty"`
+	Version string     `json:"version,omitempty"`
+	Title   string     `json:"title,omitempty"`
+	Text    string     `json:"text,omitempty"`
 }
 
-type TaskQueueBatchInput struct {
-	Items []TaskQueueInput `json:"items"`
+type IssueBatchDispatchInput struct {
+	CommandID string                   `json:"commandId"`
+	Mode      TaskDispatchMode         `json:"mode,omitempty"`
+	ReadOnly  bool                     `json:"readOnly,omitempty"`
+	Note      string                   `json:"note,omitempty"`
+	Items     []IssueBatchDispatchItem `json:"items"`
 }
 
-type TaskQueueBatchItemResult struct {
-	TaskID  string `json:"taskId"`
-	QueueID string `json:"queueId,omitempty"`
-	Outcome string `json:"outcome" tstype:"'enqueued' | 'skipped'"`
-	Message string `json:"message,omitempty"`
+type IssueBatchDispatchGroup struct {
+	AgentID   string   `json:"agentId"`
+	ChatID    string   `json:"chatId"`
+	SessionID string   `json:"sessionId"`
+	RunID     string   `json:"runId"`
+	TaskIDs   []string `json:"taskIds"`
 }
 
-type TaskQueueBatchResult struct {
-	Enqueued int                        `json:"enqueued"`
-	Skipped  int                        `json:"skipped"`
-	Results  []TaskQueueBatchItemResult `json:"results"`
+type IssueBatchDispatchItemResult struct {
+	TaskID    string `json:"taskId"`
+	AgentID   string `json:"agentId,omitempty"`
+	ChatID    string `json:"chatId,omitempty"`
+	SessionID string `json:"sessionId,omitempty"`
+	RunID     string `json:"runId,omitempty"`
+	Outcome   string `json:"outcome" tstype:"'dispatched' | 'skipped'"`
+	Message   string `json:"message,omitempty"`
+}
+
+type IssueBatchDispatchResult struct {
+	Dispatched int                            `json:"dispatched"`
+	Skipped    int                            `json:"skipped"`
+	Groups     []IssueBatchDispatchGroup      `json:"groups,omitempty"`
+	Results    []IssueBatchDispatchItemResult `json:"results"`
 }
 
 type TaskTriagePermissionTier string
@@ -245,20 +268,6 @@ type TaskTriageSnapshot struct {
 	Fallback            bool                     `json:"fallback,omitempty"`
 	RawMarkdown         string                   `json:"rawMarkdown,omitempty"`
 	Steps               []TaskTriageStep         `json:"steps,omitempty"`
-}
-
-type TaskQueueEntry struct {
-	ID          string `json:"id"`
-	AgentID     string `json:"agentId"`
-	Position    int    `json:"position,omitempty"`
-	Error       string `json:"error,omitempty"`
-	NextStartAt int64  `json:"nextStartAt,omitempty"` // Unix milliseconds when start interval permits the next start.
-}
-
-type AgentTaskQueueSettings struct {
-	TaskConcurrency          *int  `json:"taskConcurrency,omitempty"`
-	TaskStartIntervalMinutes *int  `json:"taskStartIntervalMinutes,omitempty"`
-	TaskQueuePaused          *bool `json:"taskQueuePaused,omitempty"`
 }
 
 type TaskExecution struct {
@@ -521,11 +530,10 @@ type TaskSourceCreate struct {
 	Target         string `json:"target,omitempty"`
 	// Name overrides the default display name for sources that support renaming.
 	Name           string               `json:"name,omitempty"`
+	ProjectID      string               `json:"projectId,omitempty"`
 	SyncKind       TaskSourceKind       `json:"syncKind,omitempty"`
 	IntakeMode     TaskSourceIntakeMode `json:"intakeMode,omitempty"`
 	DefaultAgentID string               `json:"defaultAgentId,omitempty"`
-	AutoQueue      bool                 `json:"autoQueue,omitempty"`
-	SafePlanOnly   *bool                `json:"safePlanOnly,omitempty"`
 	LarkScope      *LarkTaskScope       `json:"larkScope,omitempty"`
 	Config         json.RawMessage      `json:"config,omitempty" tstype:"{ [key: string]: unknown }"`
 }
@@ -535,12 +543,11 @@ type TaskSource struct {
 	PluginID       string               `json:"pluginId"`
 	ContributionID string               `json:"contributionId"`
 	Name           string               `json:"name"`
+	ProjectID      string               `json:"projectId,omitempty"`
 	Summary        string               `json:"summary,omitempty"`
 	SyncKind       TaskSourceKind       `json:"syncKind"`
 	IntakeMode     TaskSourceIntakeMode `json:"intakeMode,omitempty"`
 	DefaultAgentID string               `json:"defaultAgentId,omitempty"`
-	AutoQueue      bool                 `json:"autoQueue,omitempty"`
-	SafePlanOnly   bool                 `json:"safePlanOnly"`
 	LarkScope      *LarkTaskScope       `json:"larkScope,omitempty"`
 	Config         json.RawMessage      `json:"config,omitempty" tstype:"{ [key: string]: unknown }"`
 	Enabled        bool                 `json:"enabled"`
@@ -552,12 +559,11 @@ type TaskSource struct {
 
 type TaskSourceUpdate struct {
 	Name           *string               `json:"name,omitempty"`
+	ProjectID      *string               `json:"projectId,omitempty"`
 	Enabled        *bool                 `json:"enabled,omitempty"`
 	SyncKind       *TaskSourceKind       `json:"syncKind,omitempty"`
 	IntakeMode     *TaskSourceIntakeMode `json:"intakeMode,omitempty"`
 	DefaultAgentID *string               `json:"defaultAgentId,omitempty"`
-	AutoQueue      *bool                 `json:"autoQueue,omitempty"`
-	SafePlanOnly   *bool                 `json:"safePlanOnly,omitempty"`
 	LarkScope      *LarkTaskScope        `json:"larkScope,omitempty"`
 	Config         json.RawMessage       `json:"config,omitempty" tstype:"{ [key: string]: unknown }"`
 }
@@ -642,55 +648,58 @@ type IssueBoardStatus string
 const (
 	IssueBoardStatusTriage    IssueBoardStatus = "triage"
 	IssueBoardStatusTodo      IssueBoardStatus = "todo"
-	IssueBoardStatusQueued    IssueBoardStatus = "queued"
 	IssueBoardStatusRunning   IssueBoardStatus = "running"
 	IssueBoardStatusAttention IssueBoardStatus = "attention"
 	IssueBoardStatusReview    IssueBoardStatus = "review"
 	IssueBoardStatusDone      IssueBoardStatus = "done"
+	IssueBoardStatusCancelled IssueBoardStatus = "cancelled"
 	IssueBoardStatusArchived  IssueBoardStatus = "archived"
 )
 
 type Issue struct {
-	ID               string           `json:"id"`
-	SourceKind       IssueSourceKind  `json:"sourceKind"`
-	Source           string           `json:"source"`
-	SourceID         string           `json:"sourceId,omitempty"`
-	SourceName       string           `json:"sourceName,omitempty"`
-	PluginID         string           `json:"pluginId,omitempty"`
-	ContributionID   string           `json:"contributionId,omitempty"`
-	DefaultAgentID   string           `json:"defaultAgentId,omitempty"`
-	ExternalID       string           `json:"externalId,omitempty"`
-	ExternalRef      string           `json:"externalRef,omitempty"`
-	ExternalURL      string           `json:"externalUrl,omitempty"`
-	ExternalKind     string           `json:"externalKind,omitempty"`
-	ExternalState    string           `json:"externalState,omitempty"`
-	NoteID           string           `json:"noteId,omitempty"`
-	NoteTaskID       string           `json:"noteTaskId,omitempty"`
-	AutomationID     string           `json:"automationId,omitempty"`
-	Origin           *RunLocation     `json:"origin,omitempty"`
-	Title            string           `json:"title"`
-	Body             string           `json:"body,omitempty"`
-	Summary          string           `json:"summary,omitempty"`
-	LocalNote        string           `json:"localNote,omitempty"`
-	Meta             []string         `json:"meta,omitempty"`
-	Project          string           `json:"project,omitempty"`
-	Status           IssueStatus      `json:"status"`
-	BoardStatus      IssueBoardStatus `json:"boardStatus,omitempty" tstype:"'triage' | 'todo' | 'queued' | 'running' | 'attention' | 'review' | 'done' | 'archived'"`
-	ReturnedTodo     bool             `json:"returnedTodo,omitempty"`
-	Priority         WorkItemPriority `json:"priority,omitempty" tstype:"'' | 'urgent' | 'high' | 'medium' | 'low'"`
-	AssigneeAgentID  string           `json:"assigneeAgentId,omitempty"`
-	CreatedByAgentID string           `json:"createdByAgentId,omitempty"`
-	DueAt            int64            `json:"dueAt,omitempty"`
-	DueDate          string           `json:"dueDate,omitempty"`
-	LocalDueOverride bool             `json:"localDueOverride,omitempty"`
-	RemindOffsets    *[]int           `json:"remindOffsets,omitempty"`
-	SnoozedUntil     int64            `json:"snoozedUntil,omitempty"`
-	Archived         bool             `json:"archived,omitempty"`
-	Done             bool             `json:"done"`
-	Execution        *TaskExecution   `json:"execution,omitempty"`
-	Queue            *TaskQueueEntry  `json:"queue,omitempty"`
-	CreatedAt        string           `json:"createdAt"`
-	UpdatedAt        string           `json:"updatedAt"`
+	ID                 string           `json:"id"`
+	SourceKind         IssueSourceKind  `json:"sourceKind"`
+	Source             string           `json:"source"`
+	SourceID           string           `json:"sourceId,omitempty"`
+	SourceName         string           `json:"sourceName,omitempty"`
+	PluginID           string           `json:"pluginId,omitempty"`
+	ContributionID     string           `json:"contributionId,omitempty"`
+	DefaultAgentID     string           `json:"defaultAgentId,omitempty"`
+	ExternalID         string           `json:"externalId,omitempty"`
+	ExternalRef        string           `json:"externalRef,omitempty"`
+	ExternalURL        string           `json:"externalUrl,omitempty"`
+	ExternalKind       string           `json:"externalKind,omitempty"`
+	ExternalState      string           `json:"externalState,omitempty"`
+	NoteID             string           `json:"noteId,omitempty"`
+	NoteTaskID         string           `json:"noteTaskId,omitempty"`
+	AutomationID       string           `json:"automationId,omitempty"`
+	Origin             *RunLocation     `json:"origin,omitempty"`
+	Title              string           `json:"title"`
+	Body               string           `json:"body,omitempty"`
+	Summary            string           `json:"summary,omitempty"`
+	LocalNote          string           `json:"localNote,omitempty"`
+	Meta               []string         `json:"meta,omitempty"`
+	Project            string           `json:"project,omitempty"`
+	Status             IssueStatus      `json:"status"`
+	BoardStatus        IssueBoardStatus `json:"boardStatus,omitempty" tstype:"'triage' | 'todo' | 'running' | 'attention' | 'review' | 'done' | 'cancelled' | 'archived'"`
+	Resolution         string           `json:"resolution,omitempty" tstype:"'' | 'cancelled' | 'duplicate'"`
+	DecisionReason     string           `json:"decisionReason,omitempty"`
+	DuplicateOfIssueID string           `json:"duplicateOfIssueId,omitempty"`
+	ResolvedAt         string           `json:"resolvedAt,omitempty"`
+	ReturnedTodo       bool             `json:"returnedTodo,omitempty"`
+	Priority           WorkItemPriority `json:"priority,omitempty" tstype:"'' | 'urgent' | 'high' | 'medium' | 'low'"`
+	AssigneeAgentID    string           `json:"assigneeAgentId,omitempty"`
+	CreatedByAgentID   string           `json:"createdByAgentId,omitempty"`
+	DueAt              int64            `json:"dueAt,omitempty"`
+	DueDate            string           `json:"dueDate,omitempty"`
+	LocalDueOverride   bool             `json:"localDueOverride,omitempty"`
+	RemindOffsets      *[]int           `json:"remindOffsets,omitempty"`
+	SnoozedUntil       int64            `json:"snoozedUntil,omitempty"`
+	Archived           bool             `json:"archived,omitempty"`
+	Done               bool             `json:"done"`
+	Execution          *TaskExecution   `json:"execution,omitempty"`
+	CreatedAt          string           `json:"createdAt"`
+	UpdatedAt          string           `json:"updatedAt"`
 }
 
 type IssueCreate struct {
@@ -711,27 +720,30 @@ type IssueCreate struct {
 }
 
 type IssueUpdate struct {
-	ResultSequence  int64              `json:"resultSequence,omitempty"`
-	Title           *string            `json:"title,omitempty"`
-	Body            *string            `json:"body,omitempty"`
-	LocalNote       *string            `json:"localNote,omitempty"`
-	Project         *string            `json:"project,omitempty"`
-	Status          *IssueStatus       `json:"status,omitempty"`
-	Priority        *WorkItemPriority  `json:"priority,omitempty" tstype:"'' | 'urgent' | 'high' | 'medium' | 'low'"`
-	AssigneeAgentID *string            `json:"assigneeAgentId,omitempty"`
-	Done            *bool              `json:"done,omitempty"`
-	Archived        *bool              `json:"archived,omitempty"`
-	SnoozedUntil    *int64             `json:"snoozedUntil,omitempty"`
-	Deadline        *TaskDeadlineInput `json:"deadline,omitempty"`
-	ClearDeadline   bool               `json:"clearDeadline,omitempty"`
-	Action          string             `json:"action,omitempty" tstype:"'' | 'accept' | 'unaccept' | 'withdraw' | 'return_to_todo'"`
-	QueueID         string             `json:"queueId,omitempty"`
+	ResultSequence     int64              `json:"resultSequence,omitempty"`
+	Title              *string            `json:"title,omitempty"`
+	Body               *string            `json:"body,omitempty"`
+	LocalNote          *string            `json:"localNote,omitempty"`
+	Project            *string            `json:"project,omitempty"`
+	Status             *IssueStatus       `json:"status,omitempty"`
+	Resolution         *string            `json:"resolution,omitempty" tstype:"'' | 'cancelled' | 'duplicate'"`
+	DecisionReason     *string            `json:"decisionReason,omitempty"`
+	DuplicateOfIssueID *string            `json:"duplicateOfIssueId,omitempty"`
+	Priority           *WorkItemPriority  `json:"priority,omitempty" tstype:"'' | 'urgent' | 'high' | 'medium' | 'low'"`
+	AssigneeAgentID    *string            `json:"assigneeAgentId,omitempty"`
+	Done               *bool              `json:"done,omitempty"`
+	Archived           *bool              `json:"archived,omitempty"`
+	SnoozedUntil       *int64             `json:"snoozedUntil,omitempty"`
+	Deadline           *TaskDeadlineInput `json:"deadline,omitempty"`
+	ClearDeadline      bool               `json:"clearDeadline,omitempty"`
+	Action             string             `json:"action,omitempty" tstype:"'' | 'accept' | 'unaccept' | 'return_to_todo' | 'cancel' | 'duplicate' | 'reopen'"`
 }
 
 type IssueBatchUpdate struct {
 	ResultSequences map[string]int64  `json:"resultSequences,omitempty"`
 	IDs             []string          `json:"ids"`
-	Action          string            `json:"action" tstype:"'accept' | 'unaccept' | 'todo' | 'return_to_todo' | 'done' | 'reopen' | 'archive' | 'unarchive' | 'delete' | 'snooze' | 'unsnooze' | 'withdraw' | 'assign' | 'priority'"`
+	Action          string            `json:"action" tstype:"'accept' | 'unaccept' | 'todo' | 'return_to_todo' | 'done' | 'cancel' | 'reopen' | 'archive' | 'unarchive' | 'delete' | 'snooze' | 'unsnooze' | 'assign' | 'priority'"`
+	DecisionReason  string            `json:"decisionReason,omitempty"`
 	SnoozedUntil    int64             `json:"snoozedUntil,omitempty"`
 	AssigneeAgentID string            `json:"assigneeAgentId,omitempty"`
 	Priority        *WorkItemPriority `json:"priority,omitempty" tstype:"'' | 'urgent' | 'high' | 'medium' | 'low'"`
@@ -763,13 +775,11 @@ type IssueDispatchInput struct {
 	IncludeDefaultNote *bool            `json:"includeDefaultNote,omitempty"`
 	ReadOnly           bool             `json:"readOnly,omitempty"`
 	CreateWorktree     bool             `json:"createWorktree,omitempty"`
-	Immediate          bool             `json:"immediate,omitempty"`
 }
 
 type IssueDispatchResult struct {
-	Issue  Issue `json:"issue"`
-	Run    *Run  `json:"run,omitempty"`
-	Queued bool  `json:"queued,omitempty"`
+	Issue Issue `json:"issue"`
+	Run   *Run  `json:"run,omitempty"`
 }
 
 type TaskReminderNotice struct {

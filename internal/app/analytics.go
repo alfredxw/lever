@@ -209,7 +209,7 @@ func classifyAcceptedRun(ctx context.Context, run model.Run, session model.Sessi
 			mode:     mode,
 			delivery: delivery,
 		}
-	case origin.automation != nil || origin.taskQueue != nil || origin.triage != nil || run.AutomationID != "" || run.MemoryReview == "auto":
+	case origin.automation != nil || origin.triage != nil || run.AutomationID != "" || run.MemoryReview == "auto":
 		return runAnalyticsMeta{
 			feature:  analytics.FeatureAutomation,
 			trigger:  analytics.TriggerAutomation,

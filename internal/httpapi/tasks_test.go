@@ -47,7 +47,7 @@ func TestTaskDispatchUsesSavedNoteAndKeepsTopicLink(t *testing.T) {
 
 	input := model.IssueDispatchInput{
 		NoteID: note.ID, Version: draft.Version, CommandID: app.ID(),
-		AgentID: agent.ID, Title: "Check search", Text: "Check search\n\nSteps to reproduce", Immediate: true,
+		AgentID: agent.ID, Title: "Check search", Text: "Check search\n\nSteps to reproduce",
 	}
 	dispatchPath := "/tasks/issues/" + taskID + "/dispatch"
 	f.request("POST", dispatchPath, input, 409, nil)
@@ -126,13 +126,13 @@ func TestTaskDispatchUsesSavedNoteAndKeepsTopicLink(t *testing.T) {
 	}
 }
 
-func TestNoteHandoverReusesChatAndKeepsQueuedDestination(t *testing.T) {
+func TestNoteHandoverReusesChatAndRespectsOverrides(t *testing.T) {
 	f := newFixture(t)
 	agent, other := f.agent("codex"), f.agent("claude")
 	var note model.TaskNote
 	f.request("POST", "/tasks/notes", model.TaskNoteSummary{ID: app.ID(), Title: "Release"}, 200, &note)
 	path := "/tasks/notes/" + note.ID
-	titles := []string{"First", "Queued", "Follow-up", "Other Agent"}
+	titles := []string{"First", "Pinned", "Follow-up", "Other Agent"}
 	ids := make(map[string]string)
 	lines := make([]string, 0, len(titles))
 	for _, title := range titles {
@@ -142,17 +142,17 @@ func TestNoteHandoverReusesChatAndKeepsQueuedDestination(t *testing.T) {
 	}
 	note.Markdown = strings.Join(lines, "\n")
 	f.request("PUT", path, note, 200, &note)
-	queue := func(agentID, title, text string) {
+	dispatch := func(agentID, title, text string) model.Run {
 		t.Helper()
-		f.request("POST", "/tasks/queue", model.TaskQueueInput{
-			Record: model.TaskRecordNote, TaskDispatch: model.TaskDispatch{
-				TaskID: ids[title], NoteID: note.ID, Version: note.Version, AgentID: agentID,
-				CommandID: app.ID(), Title: title, Text: text,
-			},
-		}, 200, nil)
+		var res model.IssueDispatchResult
+		f.request("POST", "/tasks/issues/"+ids[title]+"/dispatch", model.IssueDispatchInput{
+			NoteID: note.ID, Version: note.Version, AgentID: agentID,
+			CommandID: app.ID(), Title: title, Text: text,
+		}, 200, &res)
+		return *res.Run
 	}
-	queue(agent.ID, "First", "[approval]")
-	first := f.waitForTask(ids["First"], "waiting_user")
+	firstRun := dispatch(agent.ID, "First", "[approval]")
+	f.wait(firstRun.ID, "waiting_user")
 	existing := f.chat(agent)
 	settings := model.NoteHandover{AgentID: other.ID, ChatID: existing.ID, OneClick: true}
 	f.request("PUT", path+"/handover", settings, 400, nil)
@@ -163,28 +163,25 @@ func TestNoteHandoverReusesChatAndKeepsQueuedDestination(t *testing.T) {
 	if saved != settings {
 		t.Fatalf("saved handover settings: %+v", saved)
 	}
-	queue(agent.ID, "Queued", "Queued for the existing Chat")
-	if f.taskIssue(ids["Queued"]).Queue == nil {
-		t.Fatal("queued task started before the first task left the queue slot")
-	}
-	queue(other.ID, "Other Agent", "Use the selected Agent's own Chat")
-	separate := f.waitForTask(ids["Other Agent"], "completed")
-	if !separate.Topic || separate.ChatID == existing.ID || separate.ChatID == first.ChatID || separate.AgentID != other.ID {
-		t.Fatalf("Agent override did not resolve its own Chat: %+v", separate)
+	pinnedRun := dispatch(agent.ID, "Pinned", "Direct for the existing Chat")
+	f.wait(pinnedRun.ID, "completed")
+	otherRun := dispatch(other.ID, "Other Agent", "Use the selected Agent's own Chat")
+	f.wait(otherRun.ID, "completed")
+	if otherRun.ChatID == existing.ID || otherRun.ChatID == firstRun.ChatID || otherRun.AgentID != other.ID {
+		t.Fatalf("Agent override did not resolve its own Chat: %+v", otherRun)
 	}
 
 	f.request("PUT", path+"/handover", model.NoteHandover{}, 200, nil)
-	queue(agent.ID, "Follow-up", "Use the dedicated Chat again")
-	f.request("POST", "/runs/"+first.RunID+"/stop", nil, 200, nil)
-	pinned := f.waitForTask(ids["Queued"], "completed")
-	again := f.waitForTask(ids["Follow-up"], "completed")
-	if !pinned.Topic || pinned.ChatID != existing.ID {
-		t.Fatalf("queued handover changed destination: %+v", pinned)
+	againRun := dispatch(agent.ID, "Follow-up", "Use the dedicated Chat again")
+	f.wait(againRun.ID, "completed")
+	f.request("POST", "/runs/"+firstRun.ID+"/stop", nil, 200, nil)
+	if pinnedRun.ChatID != existing.ID {
+		t.Fatalf("handover did not target configured Chat: %+v", pinnedRun)
 	}
-	if !first.Topic || !again.Topic || again.ChatID != first.ChatID || again.SessionID == first.SessionID {
-		t.Fatalf("handover did not reuse the note Chat with a new Topic: %+v and %+v", first, again)
+	if againRun.ChatID != firstRun.ChatID || againRun.SessionID == firstRun.SessionID {
+		t.Fatalf("handover did not reuse the note Chat with a new Topic: %+v and %+v", firstRun, againRun)
 	}
-	reply := f.send(again.ChatID, "reply", again.SessionID, deliverTask)
+	reply := f.send(againRun.ChatID, "reply", againRun.SessionID, deliverTask)
 	if delivered := f.wait(reply.ID, "completed"); delivered.Task == nil || delivered.Task.ID != ids["Follow-up"] || !delivered.TaskCompletionRequested {
 		t.Fatalf("Topic follow-up lost its task binding: %+v", delivered)
 	}
@@ -261,7 +258,7 @@ func TestTaskDispatchSendsOwnedImages(t *testing.T) {
 	}
 	input := model.IssueDispatchInput{
 		NoteID: note.ID, CommandID: app.ID(), AgentID: agent.ID,
-		Title: "Compare the screenshots", Text: "[wire] Compare the screenshots", Immediate: true,
+		Title: "Compare the screenshots", Text: "[wire] Compare the screenshots",
 	}
 	dispatchPath := "/tasks/issues/" + taskID + "/dispatch"
 	for _, rejected := range []app.NoteAsset{
