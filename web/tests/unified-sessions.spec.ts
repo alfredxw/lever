@@ -140,11 +140,19 @@ test("unified all-sessions hub merges main and topic sessions, stays in list on 
   expect(await page.evaluate(() => getSelection()?.toString())).toBe("核");
   await textbox.press("Alt+KeyT");
   await expect(reply).toHaveText("继续核对");
-  await reply.fill("");
-  await zoom.click();
+
+  // The Agent shortcut opens the list without moving the reply into a new topic.
+  await page.getByRole("button", { name: agent.name, exact: true }).hover();
+  await page
+    .getByRole("button", { name: `打开 ${agent.name} 的对话`, exact: true })
+    .click();
+  await expect(hubTab).toHaveAttribute("aria-selected", "true");
+  await expect(inline).toBeHidden();
+  await expect(textbox).toBeVisible();
+  await expect(textbox).toHaveText("");
   await textbox.fill("独立的列表草稿");
   await zoom.click();
-  await expect(reply).toHaveText("");
+  await expect(reply).toHaveText("继续核对");
   await reply.fill("只属于这个话题");
   await zoom.click();
   await expect(textbox).toHaveText("独立的列表草稿");

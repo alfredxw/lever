@@ -330,7 +330,7 @@ export function AgentSidebar({
 }) {
   const { t, i18n } = useTranslation();
   const registry = useHostRegistry();
-  const { onShared, onOpen, onChat, onOpenChat, onNewChat } = navigation;
+  const { onShared, onOpen, onOpenChat, onNewChat } = navigation;
   const secretaryHost = secretaryEntry && registry.getHost(secretaryEntry.hostId);
   const onConversation = useEventCallback(navigation.onConversation);
   const [menu, setMenu] = useState<{
@@ -1406,7 +1406,7 @@ export function AgentSidebar({
             ? () => onOpen(toolTab("profile"), agentKey)
             : undefined
         }
-        onChat={() => onChat(hostId, agent)}
+        onChat={() => onNewChat(hostId, agent.id)}
         onTerminal={
           caps.terminal && caps.online && !caps.draining
             ? () => onOpen(toolTab("terminal"), agentKey)
