@@ -27,9 +27,59 @@ const (
 )
 
 var defaultTaskReminderSettings = model.TaskReminderSettings{
-	KeepReadReports:      new(false),
-	DefaultRemindOffsets: []int{30},
-	AllDayReminderTime:   "09:00",
+	KeepReadReports:               new(false),
+	DefaultRemindOffsets:          []int{30},
+	AllDayReminderTime:            "09:00",
+	SidebarAutoClearMinutes:       new(0),
+	SidebarAutoClearNoticeMinutes: new(1440),
+	CardDoneClearMode:             "off",
+	RecoveryAutoConverge:          new(true),
+}
+
+func isValidSidebarAutoClearMinutes(m int) bool {
+	switch m {
+	case 0, 10, 1440, 4320, 10080, 20160:
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidSidebarAutoClearNoticeMinutes(m int) bool {
+	switch m {
+	case 0, 3, 360, 720, 1440, 2880, 4320:
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidCardDoneClearMode(mode string) bool {
+	switch mode {
+	case "", "off", "10m", "immediate":
+		return true
+	default:
+		return false
+	}
+}
+
+func applyTaskReminderDefaults(s model.TaskReminderSettings) model.TaskReminderSettings {
+	if s.KeepReadReports == nil {
+		s.KeepReadReports = new(false)
+	}
+	if s.SidebarAutoClearMinutes == nil {
+		s.SidebarAutoClearMinutes = new(0)
+	}
+	if s.SidebarAutoClearNoticeMinutes == nil {
+		s.SidebarAutoClearNoticeMinutes = new(1440)
+	}
+	if s.CardDoneClearMode == "" {
+		s.CardDoneClearMode = "off"
+	}
+	if s.RecoveryAutoConverge == nil {
+		s.RecoveryAutoConverge = new(true)
+	}
+	return s
 }
 
 func parseReminderWallTime(raw string) (int, int, error) {
@@ -75,6 +125,16 @@ func normalizeTaskReminderSettings(s model.TaskReminderSettings) (model.TaskRemi
 		return model.TaskReminderSettings{}, err
 	}
 	s.DefaultRemindOffsets = offsets
+	if s.SidebarAutoClearMinutes != nil && !isValidSidebarAutoClearMinutes(*s.SidebarAutoClearMinutes) {
+		return model.TaskReminderSettings{}, invalid("Choose a valid sidebar auto-clear duration")
+	}
+	if s.SidebarAutoClearNoticeMinutes != nil && !isValidSidebarAutoClearNoticeMinutes(*s.SidebarAutoClearNoticeMinutes) {
+		return model.TaskReminderSettings{}, invalid("Choose a valid sidebar auto-clear notice lead time")
+	}
+	s.CardDoneClearMode = strings.TrimSpace(s.CardDoneClearMode)
+	if !isValidCardDoneClearMode(s.CardDoneClearMode) {
+		return model.TaskReminderSettings{}, invalid("Choose a valid post-card sidebar clear mode")
+	}
 	return s, nil
 }
 
@@ -193,10 +253,7 @@ func (a *App) TaskReminderSettings(ctx context.Context) (model.TaskReminderSetti
 	if err != nil {
 		return defaultTaskReminderSettings, nil
 	}
-	if normalized.KeepReadReports == nil {
-		normalized.KeepReadReports = new(false)
-	}
-	return normalized, nil
+	return applyTaskReminderDefaults(normalized), nil
 }
 
 func (a *App) SaveTaskReminderSettings(ctx context.Context, input model.TaskReminderSettings) (model.TaskReminderSettings, error) {
@@ -205,12 +262,28 @@ func (a *App) SaveTaskReminderSettings(ctx context.Context, input model.TaskRemi
 		return model.TaskReminderSettings{}, err
 	}
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		var existingRaw string
+		var existing model.TaskReminderSettings
+		if scanErr := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", taskReminderSettingsKey).Scan(&existingRaw); scanErr == nil {
+			_ = json.Unmarshal([]byte(existingRaw), &existing)
+		} else if !errors.Is(scanErr, sql.ErrNoRows) {
+			return scanErr
+		}
+		existing = applyTaskReminderDefaults(existing)
 		if normalized.KeepReadReports == nil {
-			keep, err := keepReadReportsTx(ctx, tx)
-			if err != nil {
-				return err
-			}
-			normalized.KeepReadReports = &keep
+			normalized.KeepReadReports = existing.KeepReadReports
+		}
+		if normalized.SidebarAutoClearMinutes == nil {
+			normalized.SidebarAutoClearMinutes = existing.SidebarAutoClearMinutes
+		}
+		if normalized.SidebarAutoClearNoticeMinutes == nil {
+			normalized.SidebarAutoClearNoticeMinutes = existing.SidebarAutoClearNoticeMinutes
+		}
+		if normalized.CardDoneClearMode == "" {
+			normalized.CardDoneClearMode = existing.CardDoneClearMode
+		}
+		if normalized.RecoveryAutoConverge == nil {
+			normalized.RecoveryAutoConverge = existing.RecoveryAutoConverge
 		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO settings(key,value) VALUES(?,?)

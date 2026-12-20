@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"time"
 
 	"lever/internal/model"
 	"lever/internal/store"
@@ -50,10 +51,24 @@ func markReadTx(ctx context.Context, tx *sql.Tx, session string, r model.ReadRan
 	if err != nil {
 		return err
 	}
+	clearManual := r.After == 0 && c.ManualUnreadSequence > 0
 	r.Through = min(r.Through, c.UnreadSequence)
 	r.After = max(r.After, c.ReadSequence)
+	readAt := time.Now().UnixMilli()
 	if r.Through <= r.After {
-		return nil
+		if !clearManual {
+			return nil
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE sessions SET activity=json_set(json_remove(activity,'$.manualUnreadSequence'),'$.readAt',?) WHERE id=?`, readAt, session); err != nil {
+			return err
+		}
+		if err = store.Event(tx, model.Event{
+			Type: "conversation-read", ChatID: c.ChatID, SessionID: session,
+			ReadSequence: c.ReadSequence, ReadAt: readAt,
+		}); err != nil {
+			return err
+		}
+		return emitSessionLinkedWorkEventsTx(ctx, tx, session, false)
 	}
 	start := r.After
 	for _, prev := range c.ReadAhead {
@@ -64,7 +79,19 @@ func markReadTx(ctx context.Context, tx *sql.Tx, session string, r model.ReadRan
 			break
 		}
 		if start == r.After && prev.After <= start && prev.Through >= r.Through {
-			return nil
+			if !clearManual {
+				return nil
+			}
+			if _, err = tx.ExecContext(ctx, `UPDATE sessions SET activity=json_set(json_remove(activity,'$.manualUnreadSequence'),'$.readAt',?) WHERE id=?`, readAt, session); err != nil {
+				return err
+			}
+			if err = store.Event(tx, model.Event{
+				Type: "conversation-read", ChatID: c.ChatID, SessionID: session,
+				ReadSequence: c.ReadSequence, ReadAt: readAt,
+			}); err != nil {
+				return err
+			}
+			return emitSessionLinkedWorkEventsTx(ctx, tx, session, false)
 		}
 		if keep {
 			c.KeptReports = addReadRange(c.KeptReports, model.ReadRange{After: start, Through: prev.After})
@@ -80,17 +107,98 @@ func markReadTx(ctx context.Context, tx *sql.Tx, session string, r model.ReadRan
 		c.ReadSequence = c.ReadAhead[0].Through
 		c.ReadAhead = c.ReadAhead[1:]
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE sessions SET activity=json_set(activity,'$.readSequence',?,
-'$.readAhead',json(?),'$.keptReports',json(?)) WHERE id=?`, c.ReadSequence, store.JSON(c.ReadAhead), store.JSON(c.KeptReports), session); err != nil {
+	dropManual := clearManual || (c.ManualUnreadSequence > 0 && c.ReadSequence >= c.ManualUnreadSequence)
+	updateSQL := `UPDATE sessions SET activity=json_set(activity,'$.readSequence',?,
+'$.readAt',?,'$.readAhead',json(?),'$.keptReports',json(?)) WHERE id=?`
+	if dropManual {
+		updateSQL = `UPDATE sessions SET activity=json_set(json_remove(activity,'$.manualUnreadSequence'),'$.readSequence',?,
+'$.readAt',?,'$.readAhead',json(?),'$.keptReports',json(?)) WHERE id=?`
+		c.ManualUnreadSequence = 0
+	}
+	if _, err = tx.ExecContext(ctx, updateSQL, c.ReadSequence, readAt, store.JSON(c.ReadAhead), store.JSON(c.KeptReports), session); err != nil {
 		return err
 	}
 	if err = store.Event(tx, model.Event{
 		Type: "conversation-read", ChatID: c.ChatID, SessionID: session,
-		ReadSequence: c.ReadSequence, ReadAheadChanged: hadReadAhead || len(c.ReadAhead) > 0,
+		ReadSequence: c.ReadSequence, ReadAt: readAt,
+		ManualUnreadSequence: c.ManualUnreadSequence,
+		ReadAheadChanged:     hadReadAhead || len(c.ReadAhead) > 0,
 	}); err != nil {
 		return err
 	}
 	return emitSessionLinkedWorkEventsTx(ctx, tx, session, false)
+}
+
+// markManualUnreadTx marks a conversation unread in the sidebar without
+// rolling back readSequence/readAhead/keptReports, so older clients and
+// already-dismissed attention reports are never corrupted.
+func markManualUnreadTx(ctx context.Context, tx *sql.Tx, session string) error {
+	if session == "" {
+		return nil
+	}
+	c, err := store.Get[model.Conversation](ctx, tx, "SELECT activity FROM sessions WHERE id=? AND activity IS NOT NULL", session)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	manualSeq := max(c.UnreadSequence, int64(1))
+	wasCleared := c.ClearedSequence > 0
+	if c.ManualUnreadSequence == manualSeq && !wasCleared {
+		return nil
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE sessions
+SET activity=json_set(json_remove(activity,'$.clearedSequence','$.clearedAt'),'$.manualUnreadSequence',?)
+WHERE id=? AND activity IS NOT NULL`, manualSeq, session); err != nil {
+		return err
+	}
+	if err = store.Event(tx, model.Event{
+		Type:                 "conversation-read",
+		ChatID:               c.ChatID,
+		SessionID:            session,
+		ReadSequence:         c.ReadSequence,
+		ReadAt:               c.ReadAt,
+		ManualUnreadSequence: manualSeq,
+	}); err != nil {
+		return err
+	}
+	if wasCleared {
+		if err = store.Event(tx, model.Event{
+			Type:      "conversation-cleared",
+			ChatID:    c.ChatID,
+			SessionID: session,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sessionHasProtectedAttentionTx reports whether a session owns an unresolved
+// decision notification or failed automation run that must never be silently
+// cleared from the sidebar.
+func sessionHasProtectedAttentionTx(ctx context.Context, tx *sql.Tx, sessionID string) (bool, error) {
+	if sessionID == "" {
+		return false, nil
+	}
+	var protected bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+  SELECT 1 `+automationAttentionJoin+`
+  WHERE ar.done=0
+    AND r.session_id=?1
+    AND (
+      notified.id IS NOT NULL
+      OR COALESCE(lr.status, r.status, ar.status) IN ('waiting_user','failed')
+      OR (
+        CASE
+          WHEN lr.id IS NOT NULL AND lr.id <> r.id THEN COALESCE(lr.data->>'$.error', '')
+          ELSE COALESCE(NULLIF(ar.error, ''), r.data->>'$.error', '')
+        END
+      ) <> ''
+    )
+)`, sessionID).Scan(&protected)
+	return protected, err
 }
 
 func readRequestTx(ctx context.Context, tx *sql.Tx, req model.Request) error {

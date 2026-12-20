@@ -1142,13 +1142,14 @@ func (s *Server) routes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("POST /api/desktop/presence", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Active bool `json:"active"`
+			Active         bool     `json:"active"`
+			OpenSessionIDs []string `json:"openSessionIds,omitempty"`
 		}
 		if err := read(w, r, &in); err != nil {
 			respond(w, nil, err)
 			return
 		}
-		a.SetDesktopPresence(in.Active)
+		a.SetDesktopPresenceWithSessions(in.Active, in.OpenSessionIDs)
 		respond(w, map[string]bool{"active": a.DesktopActive()}, nil)
 	})
 	mux.HandleFunc("POST /api/messages", func(w http.ResponseWriter, r *http.Request) {

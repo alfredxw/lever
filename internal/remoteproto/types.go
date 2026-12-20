@@ -386,6 +386,7 @@ type PushPreferences struct {
 type ReadMark struct {
 	SessionID string `json:"sessionId"`
 	Sequence  int64  `json:"sequence"`
+	Unread    bool   `json:"unread,omitempty"`
 }
 type ReadSync struct {
 	DeviceID string     `json:"deviceId,omitempty"`

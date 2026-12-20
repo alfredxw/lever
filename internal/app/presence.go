@@ -17,6 +17,12 @@ var hostInactiveProbe = isHostInactive
 
 // SetDesktopPresence records whether a local Desktop UI window is currently open.
 func (a *App) SetDesktopPresence(active bool) {
+	a.SetDesktopPresenceWithSessions(active, nil)
+}
+
+// SetDesktopPresenceWithSessions records whether Desktop is open and optionally
+// updates the set of session IDs currently open in workspace tabs.
+func (a *App) SetDesktopPresenceWithSessions(active bool, openSessionIDs []string) {
 	a.presenceMu.Lock()
 	wasActive := a.desktopActive
 	wasInactive := a.screenLocked
@@ -27,12 +33,37 @@ func (a *App) SetDesktopPresence(active bool) {
 		if !wasActive || wasInactive {
 			a.screenLockCheckedAt = time.Time{}
 		}
+		if openSessionIDs != nil {
+			next := make(map[string]struct{}, len(openSessionIDs))
+			for _, id := range openSessionIDs {
+				if id != "" {
+					next[id] = struct{}{}
+				}
+			}
+			a.desktopOpenSessions = next
+		}
 	} else {
 		a.desktopSeenAt = time.Time{}
 		a.screenLockCheckedAt = time.Time{}
 		a.screenLocked = false
+		a.desktopOpenSessions = nil
 	}
 	a.presenceMu.Unlock()
+}
+
+// IsSessionOpenOnDesktop reports whether the Desktop UI is currently open and
+// has the given session open in an active workspace tab.
+func (a *App) IsSessionOpenOnDesktop(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	a.presenceMu.Lock()
+	defer a.presenceMu.Unlock()
+	if !a.desktopActive || a.desktopSeenAt.IsZero() || time.Since(a.desktopSeenAt) >= desktopPresenceTTL {
+		return false
+	}
+	_, ok := a.desktopOpenSessions[sessionID]
+	return ok
 }
 
 // DesktopActive reports whether the Desktop UI is open and the host user is

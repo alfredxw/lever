@@ -163,3 +163,110 @@ func TestAttentionRequestReadStopsBeforeNextResult(t *testing.T) {
 		})
 	}
 }
+
+func TestManualUnreadAndClearProtections(t *testing.T) {
+	f := newFixture(t)
+	chat := f.chat(f.agent("codex"))
+	topic := f.send(chat.ID, "topic", "", "Long report")
+	run := f.wait(topic.ID, "completed")
+
+	loadConv := func() model.Conversation {
+		t.Helper()
+		c, err := store.Get[model.Conversation](t.Context(), f.a.Store.ReadDB(), "SELECT activity FROM sessions WHERE id=?", run.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	// Mark read stamps readAt and advances readSequence.
+	f.request("POST", "/sessions/read", map[string]any{
+		"items": []model.ReadMark{{SessionID: run.SessionID, Sequence: run.UnreadSequence}},
+	}, 200, nil)
+	c := loadConv()
+	if c.ReadSequence != run.UnreadSequence || c.ReadAt <= 0 || c.ManualUnreadSequence != 0 {
+		t.Fatalf("after read: %+v", c)
+	}
+
+	// Mark unread via Unread:true keeps readSequence intact and protects from clear.
+	f.request("POST", "/sessions/read", map[string]any{
+		"items": []model.ReadMark{{SessionID: run.SessionID, Unread: true}},
+	}, 200, nil)
+	c = loadConv()
+	if c.ReadSequence != run.UnreadSequence || c.ManualUnreadSequence != run.UnreadSequence {
+		t.Fatalf("after mark unread: %+v", c)
+	}
+	f.request("POST", "/sessions/cleared", map[string]any{
+		"items": []model.ClearMark{{SessionID: run.SessionID, Sequence: run.UnreadSequence}},
+	}, 200, nil)
+	if c = loadConv(); c.ClearedSequence != 0 {
+		t.Fatalf("manually unread session should be protected from clear: %+v", c)
+	}
+
+	// Marking read again clears manualUnreadSequence and updates readAt, allowing clear.
+	f.request("POST", "/sessions/read", map[string]any{
+		"items": []model.ReadMark{{SessionID: run.SessionID, Sequence: run.UnreadSequence}},
+	}, 200, nil)
+	c = loadConv()
+	if c.ManualUnreadSequence != 0 || c.ReadAt <= 0 {
+		t.Fatalf("after re-read: %+v", c)
+	}
+	f.request("POST", "/sessions/cleared", map[string]any{
+		"items": []model.ClearMark{{SessionID: run.SessionID, Sequence: run.UnreadSequence}},
+	}, 200, nil)
+	if c = loadConv(); c.ClearedSequence < run.UnreadSequence {
+		t.Fatalf("expected session to clear after re-read: %+v", c)
+	}
+
+	// Marking a cleared session unread restores it out of cleared history.
+	f.request("POST", "/sessions/read", map[string]any{
+		"items": []model.ReadMark{{SessionID: run.SessionID, Unread: true}},
+	}, 200, nil)
+	if c = loadConv(); c.ClearedSequence != 0 || c.ManualUnreadSequence != run.UnreadSequence {
+		t.Fatalf("mark unread should restore cleared session: %+v", c)
+	}
+}
+
+func TestSidebarLinkageSettingsDefaultsAndPartialSave(t *testing.T) {
+	f := newFixture(t)
+	var settings model.TaskReminderSettings
+	f.request("GET", "/settings/task-reminders", nil, 200, &settings)
+	if settings.SidebarAutoClearMinutes == nil || *settings.SidebarAutoClearMinutes != 0 {
+		t.Fatalf("expected auto-clear disabled by default, got %+v", settings.SidebarAutoClearMinutes)
+	}
+	if settings.CardDoneClearMode != "off" {
+		t.Fatalf("expected cardDoneClearMode=off, got %q", settings.CardDoneClearMode)
+	}
+	if settings.RecoveryAutoConverge == nil || !*settings.RecoveryAutoConverge {
+		t.Fatalf("expected recoveryAutoConverge=true by default, got %+v", settings.RecoveryAutoConverge)
+	}
+
+	// Enable 10m auto-clear + 3m notice + immediate post-card clear.
+	f.request("PUT", "/settings/task-reminders", model.TaskReminderSettings{
+		SidebarAutoClearMinutes:       new(10),
+		SidebarAutoClearNoticeMinutes: new(3),
+		CardDoneClearMode:             "immediate",
+		RecoveryAutoConverge:          new(false),
+	}, 200, &settings)
+	if *settings.SidebarAutoClearMinutes != 10 || *settings.SidebarAutoClearNoticeMinutes != 3 ||
+		settings.CardDoneClearMode != "immediate" || *settings.RecoveryAutoConverge {
+		t.Fatalf("unexpected saved settings: %+v", settings)
+	}
+
+	// Partial save from an older client that only sends keepReadReports must preserve new fields.
+	f.request("PUT", "/settings/task-reminders", model.TaskReminderSettings{
+		KeepReadReports: new(true),
+	}, 200, &settings)
+	if !*settings.KeepReadReports || *settings.SidebarAutoClearMinutes != 10 ||
+		*settings.SidebarAutoClearNoticeMinutes != 3 || settings.CardDoneClearMode != "immediate" || *settings.RecoveryAutoConverge {
+		t.Fatalf("partial save clobbered sidebar/linkage settings: %+v", settings)
+	}
+
+	// Invalid values are rejected with 400.
+	f.request("PUT", "/settings/task-reminders", model.TaskReminderSettings{
+		SidebarAutoClearMinutes: new(999),
+	}, 400, nil)
+	f.request("PUT", "/settings/task-reminders", model.TaskReminderSettings{
+		CardDoneClearMode: "bogus",
+	}, 400, nil)
+}

@@ -525,14 +525,16 @@ type Conversation struct {
 	CreatedAt       string            `json:"createdAt,omitempty"`
 	MessageAt       string            `json:"messageAt"`
 	FinishedAt      string            `json:"finishedAt,omitempty"`
-	UnreadSequence  int64             `json:"unreadSequence"`
-	ReadSequence    int64             `json:"readSequence,omitempty"`
-	ReadAhead       []ReadRange       `json:"readAhead,omitempty"`
-	KeptReports     []ReadRange       `json:"keptReports,omitempty"`
-	ClearedSequence int64             `json:"clearedSequence,omitempty"`
-	ClearedAt       int64             `json:"clearedAt,omitempty"`
-	PinnedAt        int64             `json:"pinnedAt,omitempty"`
-	Evidences       []SessionEvidence `json:"evidences,omitempty"`
+	UnreadSequence       int64             `json:"unreadSequence"`
+	ReadSequence         int64             `json:"readSequence,omitempty"`
+	ReadAt               int64             `json:"readAt,omitempty"`
+	ManualUnreadSequence int64             `json:"manualUnreadSequence,omitempty"`
+	ReadAhead            []ReadRange       `json:"readAhead,omitempty"`
+	KeptReports          []ReadRange       `json:"keptReports,omitempty"`
+	ClearedSequence      int64             `json:"clearedSequence,omitempty"`
+	ClearedAt            int64             `json:"clearedAt,omitempty"`
+	PinnedAt             int64             `json:"pinnedAt,omitempty"`
+	Evidences            []SessionEvidence `json:"evidences,omitempty"`
 }
 
 // ReadRange covers (After, Through] in one session's event sequence.
@@ -544,6 +546,7 @@ type ReadRange struct {
 type ReadMark struct {
 	SessionID string `json:"sessionId"`
 	Sequence  int64  `json:"sequence"`
+	Unread    bool   `json:"unread,omitempty"`
 }
 
 type ClearMark struct {
@@ -1790,10 +1793,12 @@ type Overview struct {
 type Event struct {
 	ReadAheadChanged bool `json:"readAheadChanged,omitempty"`
 
-	Progress        *TextProgress `json:"progress,omitempty"`
-	ReadSequence    int64         `json:"readSequence,omitempty"`
-	ClearedSequence int64         `json:"clearedSequence,omitempty"`
-	ClearedAt       int64         `json:"clearedAt,omitempty"`
+	Progress             *TextProgress `json:"progress,omitempty"`
+	ReadSequence         int64         `json:"readSequence,omitempty"`
+	ReadAt               int64         `json:"readAt,omitempty"`
+	ManualUnreadSequence int64         `json:"manualUnreadSequence,omitempty"`
+	ClearedSequence      int64         `json:"clearedSequence,omitempty"`
+	ClearedAt            int64         `json:"clearedAt,omitempty"`
 	NodeID          string        `json:"nodeId,omitempty"` // Assigned by the multi-device HTTP gateway.
 	Epoch           string        `json:"epoch,omitempty"`  // Durable SQLite db_epoch for monotonic reset detection.
 

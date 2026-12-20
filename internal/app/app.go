@@ -121,6 +121,7 @@ type App struct {
 	desktopSeenAt            time.Time
 	screenLockCheckedAt      time.Time
 	screenLocked             bool
+	desktopOpenSessions      map[string]struct{}
 	textGenClient            *textgen.Client
 	textGenMu                sync.Mutex
 	attachmentUploadMu       sync.Mutex
@@ -848,6 +849,12 @@ func (a *App) MarkSessionsRead(ctx context.Context, items []model.ReadMark) erro
 			return err
 		}
 		for _, item := range items {
+			if item.Unread {
+				if err := markManualUnreadTx(ctx, tx, item.SessionID); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := markReadTx(ctx, tx, item.SessionID, model.ReadRange{Through: item.Sequence}, keep); err != nil {
 				return err
 			}
@@ -897,7 +904,8 @@ RETURNING chat_id`, item.SessionID).Scan(&chatID)
 				}
 				continue
 			}
-			// Running, waiting-for-approval, queued, and pinned sessions cannot be cleared.
+			// Running, waiting-for-approval, queued, pinned, manually unread, and
+			// unresolved decision/failure attention sessions cannot be cleared.
 			var blocked bool
 			if err := tx.QueryRow(`SELECT EXISTS(
   SELECT 1 FROM runs r
@@ -909,9 +917,23 @@ RETURNING chat_id`, item.SessionID).Scan(&chatID)
   WHERE r.session_id=?1 AND q.status='pending'
 ) OR EXISTS(
   SELECT 1 FROM sessions s
-  WHERE s.id=?1 AND coalesce(json_extract(s.activity,'$.pinnedAt'),0) > 0
+  WHERE s.id=?1 AND (
+    coalesce(json_extract(s.activity,'$.pinnedAt'),0) > 0
+    OR (
+      coalesce(json_extract(s.activity,'$.manualUnreadSequence'),0) > 0
+      AND coalesce(json_extract(s.activity,'$.manualUnreadSequence'),0) >= coalesce(json_extract(s.activity,'$.unreadSequence'),0)
+    )
+  )
 )`, item.SessionID).Scan(&blocked); err != nil {
 				return err
+			}
+			if !blocked {
+				var protectedAttention bool
+				protectedAttention, err := sessionHasProtectedAttentionTx(ctx, tx, item.SessionID)
+				if err != nil {
+					return err
+				}
+				blocked = protectedAttention
 			}
 			if blocked {
 				continue

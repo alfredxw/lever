@@ -55,7 +55,7 @@ func controllerPeerChatCond(hubP, spaceP, ctrlP string) string {
 func (h *Host) markScopeSessionsRead(ctx context.Context, hubID, spaceID, controllerID string, items []p.ReadMark) error {
 	allowed := make([]model.ReadMark, 0, len(items))
 	for _, item := range items {
-		if item.SessionID == "" || item.Sequence <= 0 {
+		if item.SessionID == "" || (!item.Unread && item.Sequence <= 0) {
 			continue
 		}
 		var visible bool
@@ -70,7 +70,7 @@ func (h *Host) markScopeSessionsRead(ctx context.Context, hubID, spaceID, contro
 			return err
 		}
 		if visible {
-			allowed = append(allowed, model.ReadMark{SessionID: item.SessionID, Sequence: item.Sequence})
+			allowed = append(allowed, model.ReadMark{SessionID: item.SessionID, Sequence: item.Sequence, Unread: item.Unread})
 		}
 	}
 	return h.App.MarkSessionsRead(ctx, allowed)

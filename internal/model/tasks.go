@@ -569,9 +569,13 @@ type TaskDeadlineInput struct {
 }
 
 type TaskReminderSettings struct {
-	KeepReadReports      *bool  `json:"keepReadReports,omitempty"`
-	DefaultRemindOffsets []int  `json:"defaultRemindOffsets"` // Lead minutes (e.g. [30]); empty = disabled by default
-	AllDayReminderTime   string `json:"allDayReminderTime"`   // "HH:MM" local wall time, default "09:00"
+	KeepReadReports               *bool  `json:"keepReadReports,omitempty"`
+	DefaultRemindOffsets          []int  `json:"defaultRemindOffsets"` // Lead minutes (e.g. [30]); empty = disabled by default
+	AllDayReminderTime            string `json:"allDayReminderTime"`   // "HH:MM" local wall time, default "09:00"
+	SidebarAutoClearMinutes       *int   `json:"sidebarAutoClearMinutes,omitempty"`       // nil or 0 = disabled (default); 10, 1440, 4320, 10080, 20160
+	SidebarAutoClearNoticeMinutes *int   `json:"sidebarAutoClearNoticeMinutes,omitempty"` // nil or 0 = disabled; 3, 360, 720, 1440, 2880, 4320
+	CardDoneClearMode             string `json:"cardDoneClearMode,omitempty" tstype:"'' | 'off' | '10m' | 'immediate'"`
+	RecoveryAutoConverge          *bool  `json:"recoveryAutoConverge,omitempty"` // nil/true = auto-converge failed automation when follow-up succeeds
 }
 
 type TaskChatMode string
