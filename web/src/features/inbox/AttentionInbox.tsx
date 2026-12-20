@@ -130,7 +130,7 @@ import {
   type SecretaryAgentMatch,
 } from "./attentionModel";
 import {
-  MasterTasksPad,
+  MasterTasksFloat,
   useMasterPadSummary,
   type MasterSideOpenTarget,
 } from "./MasterTasksPad";
@@ -1450,6 +1450,7 @@ export function AttentionInbox({
   legacyMasterChats = [],
   sideSplitOpen = false,
   activeSideSessionId,
+  masterReadCursors,
   keyboardActive,
   resolved: receipts,
   readReports,
@@ -1481,6 +1482,7 @@ export function AttentionInbox({
   legacyMasterChats?: Chat[];
   sideSplitOpen?: boolean;
   activeSideSessionId?: string;
+  masterReadCursors?: Readonly<Record<string, number>>;
   keyboardActive: boolean;
   resolved: ResolvedAttentionEntry[];
   focusHostId?: HostId;
@@ -1516,39 +1518,15 @@ export function AttentionInbox({
   const inboxRef = useRef<HTMLElement>(null);
   const shortPane = useCompactPanel(inboxRef, 520, "height");
   const narrowForPad = useCompactPanel(inboxRef, 860, "width");
-  const [padOpen, setPadOpen] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem("lever:master:tasksPadOpen");
-      return saved === null ? true : saved === "1";
-    } catch {
-      return true;
-    }
-  });
-  const [padPopoverOpen, setPadPopoverOpen] = useState(false);
-  const toggleEmbeddedPad = useCallback(() => {
-    setPadOpen((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem("lever:master:tasksPadOpen", next ? "1" : "0");
-      } catch {
-        // Ignore storage errors in restricted environments.
-      }
-      return next;
-    });
-  }, []);
   const padSummary = useMasterPadSummary({
     secretary,
     masterChatId,
     pendingItems: items,
+    readCursors: masterReadCursors,
   });
   const hasMasterPad = Boolean(secretary && masterChatId && children && padSummary.host);
-  const usePopoverPad = sideSplitOpen || narrowForPad;
-  const showEmbeddedPad = Boolean(hasMasterPad && !usePopoverPad && padOpen);
-  useEffect(() => {
-    if (!usePopoverPad && padPopoverOpen) {
-      setPadPopoverOpen(false);
-    }
-  }, [usePopoverPad, padPopoverOpen]);
+  const compactPad = sideSplitOpen || narrowForPad;
+  const [padColumn, setPadColumn] = useState<HTMLDivElement | null>(null);
   const [deckMode, setDeckMode] = useState<DeckMode>("focused");
   const [domainFilter, setDomainFilter] = useState<DomainFilter>("all");
   const [dockIndex, setDockIndex] = useState(0);
@@ -3493,81 +3471,19 @@ export function AttentionInbox({
                 : t("attentionInbox.historyButtonShort")}
             </span>
           </button>
-
-          {hasMasterPad &&
-            (usePopoverPad ? (
-              <Popover open={padPopoverOpen} onOpenChange={setPadPopoverOpen}>
-                <PopoverTrigger asChild>
-                  <button
-                    type="button"
-                    className="master-topbar-ghost-btn"
-                    data-active={padPopoverOpen || undefined}
-                  >
-                    <Layers className="size-3.5" />
-                    <span className="tabular-nums">
-                      {t("masterPad.button")}
-                      {padSummary.activeItems.length > 0
-                        ? ` ${padSummary.activeItems.length}`
-                        : ""}
-                    </span>
-                    {padSummary.waitingCount > 0 && (
-                      <span
-                        className="size-1.5 rounded-full bg-(--status-attention)"
-                        aria-hidden="true"
-                      />
-                    )}
-                  </button>
-                </PopoverTrigger>
-                <PopoverContent
-                  align="end"
-                  side="bottom"
-                  sideOffset={8}
-                  className="w-80 max-w-[calc(100vw-24px)] overflow-hidden p-0"
-                >
-                  <MasterTasksPad
-                    host={padSummary.host}
-                    activeItems={padSummary.activeItems}
-                    doneItems={padSummary.doneItems}
-                    waitingCount={padSummary.waitingCount}
-                    embedded={false}
-                    activeSideSessionId={activeSideSessionId}
-                    onOpenSideItem={onOpenMasterSideItem}
-                    onFocusPendingItem={(item) => {
-                      const idx = visibleItems.findIndex(
-                        (candidate) => candidate.id === item.id,
-                      );
-                      if (idx >= 0) {
-                        setDockIndex(idx);
-                        setDeckMode("focused");
-                      }
-                    }}
-                    onClosePopover={() => setPadPopoverOpen(false)}
-                  />
-                </PopoverContent>
-              </Popover>
-            ) : (
-              <button
-                type="button"
-                className="master-topbar-ghost-btn"
-                data-active={padOpen || undefined}
-                aria-pressed={padOpen}
-                onClick={toggleEmbeddedPad}
-              >
-                <Layers className="size-3.5" />
-                <span className="tabular-nums">
-                  {t("masterPad.button")}
-                  {padSummary.activeItems.length > 0
-                    ? ` ${padSummary.activeItems.length}`
-                    : ""}
-                </span>
-                {padSummary.waitingCount > 0 && !padOpen && (
-                  <span
-                    className="size-1.5 rounded-full bg-(--status-attention)"
-                    aria-hidden="true"
-                  />
-                )}
-              </button>
-            ))}
+          {hasMasterPad && (
+            <MasterTasksFloat
+              host={padSummary.host}
+              masterChatId={masterChatId}
+              activeItems={padSummary.activeItems}
+              doneItems={padSummary.doneItems}
+              waitingCount={padSummary.waitingCount}
+              compact={compactPad}
+              columnSlot={padColumn}
+              activeSideSessionId={activeSideSessionId}
+              onOpenSideItem={onOpenMasterSideItem}
+            />
+          )}
         </div>
       </header>
       {orphanDrafts.length > 0 && (
@@ -3601,27 +3517,10 @@ export function AttentionInbox({
             {(!children || (shortPane && isExpanded)) && (
               <div className="master-standalone-inbox">{dockSlotContent}</div>
             )}
+            {hasMasterPad && (
+              <div ref={setPadColumn} className="master-pad-float" />
+            )}
           </div>
-          {showEmbeddedPad && (
-            <MasterTasksPad
-              host={padSummary.host}
-              activeItems={padSummary.activeItems}
-              doneItems={padSummary.doneItems}
-              waitingCount={padSummary.waitingCount}
-              embedded
-              activeSideSessionId={activeSideSessionId}
-              onOpenSideItem={onOpenMasterSideItem}
-              onFocusPendingItem={(item) => {
-                const idx = visibleItems.findIndex(
-                  (candidate) => candidate.id === item.id,
-                );
-                if (idx >= 0) {
-                  setDockIndex(idx);
-                  setDeckMode("focused");
-                }
-              }}
-            />
-          )}
         </div>
 
         <AnimatePresence initial={false}>

@@ -1,29 +1,51 @@
-import { useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { createPortal } from "react-dom";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   Check,
   ChevronDown,
   ChevronRight,
+  CircleAlert,
+  CirclePause,
   CircleUser,
+  Clock,
+  Hourglass,
+  Layers,
+  LoaderCircle,
+  MessageSquare,
   Monitor,
 } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { HostProvider, useHostRegistry, type HostRuntime } from "@/api/hostContext";
 import type { Answer, Overview } from "@/api/types.gen";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
+import { formatCompactTime } from "@/features/chat/messageTime";
 import { chatDelegationsQuery } from "@/features/chat/queries";
 import {
   RemoteDelegationDialog,
   type RemoteDelegationTarget,
 } from "@/features/chat/RemoteDelegationDialog";
+import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { cn } from "@/lib/utils";
-import type { AttentionItem, SecretaryAgentMatch } from "./attentionModel";
+import type { SecretaryAgentMatch, AttentionItem } from "./attentionModel";
 import {
+  arrangeMasterPad,
+  nextPadPhaseChangeAt,
   selectMasterPadItems,
+  type PadClearedRow,
   type PadTaskDetailStatus,
   type PadTaskItem,
-  type PadTaskStatus,
+  type PadVisibleRow,
 } from "./masterTasksPadModel";
 
 export interface MasterSideOpenTarget {
@@ -35,81 +57,21 @@ export interface MasterSideOpenTarget {
   topic?: boolean;
 }
 
-function TopicStatusRing({
-  status,
-  detailStatus,
-}: {
-  status: PadTaskStatus;
-  detailStatus?: PadTaskDetailStatus;
-}) {
-  if (status === "waiting") {
-    return (
-      <span
-        className="size-1.5 shrink-0 rounded-full bg-(--status-attention)"
-        aria-hidden="true"
-      />
-    );
-  }
-  if (status === "running") {
-    const animate =
-      detailStatus !== "paused" && detailStatus !== "queued";
-    return (
-      <svg
-        width="16"
-        height="16"
-        viewBox="0 0 18 18"
-        className={cn(
-          "shrink-0",
-          animate ? "text-foreground/75" : "text-muted-foreground",
-        )}
-        aria-hidden="true"
-      >
-        <circle
-          cx="9"
-          cy="9"
-          r="6.5"
-          fill="none"
-          stroke="currentColor"
-          strokeOpacity="0.2"
-          strokeWidth="2"
-        />
-        <path
-          d="M9 2.5a6.5 6.5 0 0 1 6.5 6.5"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-        >
-          {animate && (
-            <animateTransform
-              attributeName="transform"
-              type="rotate"
-              from="0 9 9"
-              to="360 9 9"
-              dur="1.1s"
-              repeatCount="indefinite"
-            />
-          )}
-        </path>
-      </svg>
-    );
-  }
-  return (
-    <Check
-      className="size-3.5 shrink-0 text-(--status-positive)"
-      aria-hidden="true"
-    />
-  );
-}
+const EXPANDED_STORAGE_KEY = "lever:master:tasksPadOpen";
+const TOUCH_RETENTION_MS = 2 * 24 * 60 * 60 * 1000;
+const MAX_CLEARED_ROWS = 8;
+const MAX_TIMER_MS = 60 * 60 * 1000;
 
 export function useMasterPadSummary({
   secretary,
   masterChatId,
   pendingItems,
+  readCursors,
 }: {
   secretary?: SecretaryAgentMatch;
   masterChatId?: string;
   pendingItems: AttentionItem[];
+  readCursors?: Readonly<Record<string, number>>;
 }) {
   const registry = useHostRegistry();
   const host = secretary ? registry.getHost(secretary.hostId) : undefined;
@@ -143,39 +105,197 @@ export function useMasterPadSummary({
       overview: overview.data,
       delegations: delegations.data,
       pendingItems,
+      readCursors,
     });
     return { ...result, host };
-  }, [secretary, masterChatId, overview.data, delegations.data, pendingItems, host]);
+  }, [
+    secretary,
+    masterChatId,
+    overview.data,
+    delegations.data,
+    pendingItems,
+    readCursors,
+    host,
+  ]);
 }
 
-function MasterTasksPadInner({
+function readStoredExpanded(): boolean {
+  try {
+    return localStorage.getItem(EXPANDED_STORAGE_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+function readTouches(key: string): Record<string, number> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(key) ?? "{}");
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, number> = {};
+    for (const [id, value] of Object.entries(parsed)) {
+      if (typeof value === "number" && Number.isFinite(value)) out[id] = value;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Local "last viewed" timestamps for pad items. They restart the grace period
+ * when the user leaves a result, and mark remote results as seen.
+ */
+function usePadTouches(storageKey: string) {
+  const [state, setState] = useState(() => ({
+    key: storageKey,
+    touched: readTouches(storageKey),
+  }));
+  const touched =
+    state.key === storageKey ? state.touched : readTouches(storageKey);
+
+  const touch = useCallback(
+    (id: string) => {
+      setState((prev) => {
+        const base = prev.key === storageKey ? prev.touched : readTouches(storageKey);
+        const now = Date.now();
+        const next: Record<string, number> = {};
+        for (const [key, value] of Object.entries(base)) {
+          if (now - value < TOUCH_RETENTION_MS) next[key] = value;
+        }
+        next[id] = now;
+        return { key: storageKey, touched: next };
+      });
+    },
+    [storageKey],
+  );
+
+  useEffect(() => {
+    if (state.key !== storageKey) return;
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(state.touched));
+    } catch {
+      // Ignore storage errors in restricted environments.
+    }
+  }, [state, storageKey]);
+
+  return { touched, touch };
+}
+
+function PadStatus({ row }: { row: PadVisibleRow }) {
+  const { item, phase } = row;
+  switch (item.detailStatus) {
+    case "approval":
+    case "waiting_reply":
+      return <CirclePause className="master-pad-status is-attention" aria-hidden="true" />;
+    case "needs_check":
+      return <CircleAlert className="master-pad-status is-attention" aria-hidden="true" />;
+    case "running":
+      return (
+        <LoaderCircle
+          className="master-pad-status animate-spin motion-reduce:animate-none"
+          aria-hidden="true"
+        />
+      );
+    case "queued":
+    case "paused":
+      return <Clock className="master-pad-status" aria-hidden="true" />;
+    default:
+      break;
+  }
+  if (phase === "unread") {
+    return <span className="master-pad-unread" aria-hidden="true" />;
+  }
+  if (phase === "warning") {
+    return <Hourglass className="master-pad-fading" aria-hidden="true" />;
+  }
+  return <Check className="master-pad-status is-done" aria-hidden="true" />;
+}
+
+function PadLead({ item }: { item: PadTaskItem }) {
+  if (item.kind === "topic") {
+    return <MessageSquare className="size-3 text-muted-foreground" aria-hidden="true" />;
+  }
+  if (item.agent) return <AgentAvatar agent={item.agent} size="xs" />;
+  if (item.remoteDeviceName) {
+    return (
+      <span className="master-pad-device" aria-hidden="true">
+        <Monitor className="size-2.5" />
+      </span>
+    );
+  }
+  return <CircleUser className="size-3.5 text-muted-foreground" aria-hidden="true" />;
+}
+
+function MasterTasksFloatInner({
   host,
+  masterChatId,
   activeItems,
   doneItems,
   waitingCount,
-  embedded,
+  compact,
+  columnSlot,
   activeSideSessionId,
   onOpenSideItem,
-  onFocusPendingItem,
-  onClosePopover,
 }: {
   host: HostRuntime;
+  masterChatId: string;
   activeItems: PadTaskItem[];
   doneItems: PadTaskItem[];
   waitingCount: number;
-  embedded: boolean;
+  compact: boolean;
+  columnSlot: HTMLElement | null;
   activeSideSessionId?: string;
   onOpenSideItem?: (target: MasterSideOpenTarget) => void;
-  onFocusPendingItem?: (item: AttentionItem) => void;
-  onClosePopover?: () => void;
 }) {
-  const { t } = useTranslation();
-  const [doneExpandedOverride, setDoneExpandedOverride] = useState<
-    boolean | null
-  >(null);
-  const doneExpanded = doneExpandedOverride ?? activeItems.length === 0;
+  const { t, i18n } = useTranslation();
+  const reducedMotion = usePrefersReducedMotion();
+  const [expanded, setExpanded] = useState(readStoredExpanded);
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const [clearedOpen, setClearedOpen] = useState(false);
   const [remoteTarget, setRemoteTarget] =
     useState<RemoteDelegationTarget | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const { touched, touch } = usePadTouches(
+    `lever:master:padTouched:${host.id}:${masterChatId}`,
+  );
+
+  const { visible, cleared } = useMemo(
+    () =>
+      arrangeMasterPad({
+        activeItems,
+        doneItems,
+        nowMs,
+        openSessionId: activeSideSessionId,
+        touched,
+      }),
+    [activeItems, doneItems, nowMs, activeSideSessionId, touched],
+  );
+
+  // Wake up exactly when the next row dims or is tidied away.
+  useEffect(() => {
+    const next = nextPadPhaseChangeAt(visible, nowMs);
+    if (next === undefined) return;
+    const delay = Math.min(Math.max(0, next - Date.now()) + 50, MAX_TIMER_MS);
+    const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [visible, nowMs]);
+
+  // Leaving a result in the side pane restarts its grace period.
+  const itemsRef = useRef<PadTaskItem[]>([]);
+  useEffect(() => {
+    itemsRef.current = [...activeItems, ...doneItems];
+  }, [activeItems, doneItems]);
+  const previousSideRef = useRef(activeSideSessionId);
+  useEffect(() => {
+    const previous = previousSideRef.current;
+    previousSideRef.current = activeSideSessionId;
+    if (!previous || previous === activeSideSessionId) return;
+    const left = itemsRef.current.find((item) => item.sessionId === previous);
+    if (left) {
+      touch(left.id);
+      setNowMs(Date.now());
+    }
+  }, [activeSideSessionId, touch]);
 
   const approveMutation = useMutation({
     mutationFn: (item: PadTaskItem) => {
@@ -198,10 +318,21 @@ function MasterTasksPadInner({
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const setStoredExpanded = (next: boolean) => {
+    setExpanded(next);
+    try {
+      localStorage.setItem(EXPANDED_STORAGE_KEY, next ? "1" : "0");
+    } catch {
+      // Ignore storage errors in restricted environments.
+    }
+  };
+
   const handleOpen = (item: PadTaskItem) => {
+    setPopoverOpen(false);
     if (item.remoteTarget) {
+      touch(item.id);
+      setNowMs(Date.now());
       setRemoteTarget(item.remoteTarget);
-      onClosePopover?.();
       return;
     }
     onOpenSideItem?.({
@@ -212,7 +343,6 @@ function MasterTasksPadInner({
       title: item.title,
       topic: item.kind === "topic",
     });
-    onClosePopover?.();
   };
 
   const statusText = (detailStatus: PadTaskDetailStatus) => {
@@ -234,203 +364,217 @@ function MasterTasksPadInner({
     }
   };
 
-  return (
-    <div
-      className={cn(
-        "master-tasks-pad",
-        embedded ? "is-embedded" : "is-popover",
-      )}
-      aria-label={t("masterPad.button")}
-    >
-      <div className="master-tasks-pad-head">
-        <span className="master-tasks-pad-title tabular-nums">
-          <span>
-            {t("masterPad.inProgress")} {activeItems.length}
-          </span>
-          {waitingCount > 0 && (
-            <span
-              className="size-1.5 rounded-full bg-(--status-attention)"
-              aria-hidden="true"
-            />
+  const describe = (item: PadTaskItem, extra?: string) =>
+    [
+      item.title,
+      [
+        item.kind === "delegation" ? item.agentName : t("masterPad.topicMeta"),
+        item.remoteDeviceName,
+        statusText(item.detailStatus),
+      ]
+        .filter(Boolean)
+        .join(" · "),
+      extra,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+  const unreadCount = visible.filter((row) => row.phase === "unread").length;
+  const quick = { duration: reducedMotion ? 0 : 0.18, ease: [0.2, 0.8, 0.2, 1] as const };
+
+  const renderRow = (row: PadVisibleRow) => {
+    const { item, phase } = row;
+    const selected = Boolean(
+      activeSideSessionId && activeSideSessionId === item.sessionId,
+    );
+    const hint =
+      phase === "unread"
+        ? t("masterPad.unread")
+        : phase === "warning"
+          ? t("masterPad.fading")
+          : undefined;
+    return (
+      <motion.li
+        key={item.id}
+        layout={reducedMotion ? false : "position"}
+        className="master-pad-row-wrap"
+        initial={reducedMotion ? false : { opacity: 0, y: -4 }}
+        animate={{ opacity: 1, y: 0, height: 28 }}
+        exit={
+          reducedMotion
+            ? undefined
+            : { opacity: 0, x: 6, height: 0, transition: { duration: 0.24 } }
+        }
+        transition={quick}
+      >
+        <div
+          role="button"
+          tabIndex={0}
+          className={cn(
+            "master-pad-row",
+            selected && "is-selected",
+            phase === "warning" && "is-fading",
           )}
-        </span>
-      </div>
-
-      <div className="master-tasks-pad-list">
-        {activeItems.length === 0 ? (
-          <div className="master-tasks-pad-empty">{t("masterPad.empty")}</div>
-        ) : (
-          activeItems.map((item) => {
-            const isSelected = Boolean(
-              activeSideSessionId && activeSideSessionId === item.sessionId,
-            );
-            return (
-              <div
-                key={item.id}
-                role="button"
-                tabIndex={0}
-                className={cn(
-                  "master-pad-row",
-                  item.status === "waiting" && "is-waiting",
-                  isSelected && "is-selected",
-                )}
-                onClick={() => handleOpen(item)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    handleOpen(item);
-                  }
-                }}
-              >
-                <span className="master-pad-row-icon">
-                  {item.kind === "delegation" ? (
-                    item.agent ? (
-                      <AgentAvatar agent={item.agent} size="xs" />
-                    ) : item.remoteDeviceName ? (
-                      <span className="flex size-5 items-center justify-center rounded-full border border-border bg-muted/60">
-                        <Monitor className="size-3 text-muted-foreground" />
-                      </span>
-                    ) : (
-                      <CircleUser className="size-4 text-muted-foreground" />
-                    )
-                  ) : (
-                    <TopicStatusRing
-                      status={item.status}
-                      detailStatus={item.detailStatus}
-                    />
-                  )}
-                </span>
-
-                <span className="master-pad-row-body">
-                  <span className="master-pad-row-title">{item.title}</span>
-                  <span className="master-pad-row-meta">
-                    <span>
-                      {item.kind === "delegation"
-                        ? item.agentName
-                        : t("masterPad.topicMeta")}
-                    </span>
-                    {item.remoteDeviceName && (
-                      <>
-                        <span className="opacity-45">·</span>
-                        <span className="truncate max-w-24">
-                          {item.remoteDeviceName}
-                        </span>
-                      </>
-                    )}
-                    {item.autoCreated && (
-                      <>
-                        <span className="opacity-45">·</span>
-                        <span>{t("masterPad.autoTag")}</span>
-                      </>
-                    )}
-                    <span className="opacity-45">·</span>
-                    <span
-                      className={cn(
-                        item.status === "waiting" &&
-                          "font-medium text-(--status-attention)",
-                      )}
-                    >
-                      {statusText(item.detailStatus)}
-                    </span>
-                  </span>
-
-                  {item.status === "waiting" && (
-                    <span
-                      className="master-pad-row-actions"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {item.directApprovalRequest && (
-                        <button
-                          type="button"
-                          disabled={approveMutation.isPending}
-                          className="master-pad-btn-primary"
-                          onClick={() => approveMutation.mutate(item)}
-                        >
-                          {t("masterPad.approve")}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="master-pad-btn-ghost"
-                        onClick={() => {
-                          if (item.attentionItem && onFocusPendingItem) {
-                            onFocusPendingItem(item.attentionItem);
-                            onClosePopover?.();
-                          } else {
-                            handleOpen(item);
-                          }
-                        }}
-                      >
-                        {t("masterPad.viewDetail")}
-                      </button>
-                    </span>
-                  )}
-                </span>
-              </div>
-            );
-          })
-        )}
-
-        {doneItems.length > 0 && (
-          <>
+          title={describe(item, hint)}
+          aria-label={describe(item, hint).replace(/\n/g, ", ")}
+          aria-current={selected ? "true" : undefined}
+          onClick={() => handleOpen(item)}
+          onKeyDown={(event) => {
+            if (event.target !== event.currentTarget) return;
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              handleOpen(item);
+            }
+          }}
+        >
+          <span className="master-pad-row-lead">
+            <PadLead item={item} />
+          </span>
+          <span className="master-pad-row-title">{item.title}</span>
+          <PadStatus row={row} />
+          {item.directApprovalRequest && (
             <button
               type="button"
-              className="master-pad-done-toggle tabular-nums"
-              aria-expanded={doneExpanded}
-              onClick={() => setDoneExpandedOverride(!doneExpanded)}
+              className="master-pad-approve"
+              disabled={approveMutation.isPending}
+              onClick={(event) => {
+                event.stopPropagation();
+                approveMutation.mutate(item);
+              }}
+              onKeyDown={(event) => event.stopPropagation()}
             >
-              <span>
-                {t("masterPad.done")} ({doneItems.length})
-              </span>
-              {doneExpanded ? (
-                <ChevronDown className="size-3.5" />
-              ) : (
-                <ChevronRight className="size-3.5" />
-              )}
+              {t("masterPad.approve")}
             </button>
+          )}
+        </div>
+      </motion.li>
+    );
+  };
 
-            {doneExpanded &&
-              doneItems.map((item) => {
-                const isSelected = Boolean(
-                  activeSideSessionId && activeSideSessionId === item.sessionId,
-                );
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={cn(
-                      "master-pad-row is-done",
-                      isSelected && "is-selected",
-                    )}
-                    onClick={() => handleOpen(item)}
-                  >
-                    <span className="master-pad-row-icon">
-                      {item.kind === "delegation" && item.agent ? (
-                        <AgentAvatar agent={item.agent} size="xs" />
-                      ) : (
-                        <TopicStatusRing status="done" />
-                      )}
-                    </span>
-                    <span className="master-pad-row-body">
-                      <span className="master-pad-row-title">{item.title}</span>
-                      <span className="master-pad-row-meta">
-                        <span>
-                          {item.kind === "delegation"
-                            ? item.agentName
-                            : t("masterPad.topicMeta")}
-                        </span>
-                      </span>
-                    </span>
-                  </button>
-                );
-              })}
-          </>
-        )}
+  const renderCleared = (row: PadClearedRow) => (
+    <li key={row.item.id}>
+      <button
+        type="button"
+        className="master-pad-row is-cleared"
+        title={describe(row.item)}
+        onClick={() => handleOpen(row.item)}
+      >
+        <span className="master-pad-row-lead">
+          <PadLead item={row.item} />
+        </span>
+        <span className="master-pad-row-title">{row.item.title}</span>
+        <span className="master-pad-cleared-time tabular-nums">
+          {formatCompactTime(row.clearedAt, i18n.language)}
+        </span>
+      </button>
+    </li>
+  );
+
+  const panel = (): ReactNode => (
+    <>
+      <div className="master-pad-head">
+        <span className="master-pad-title tabular-nums">
+          <span>{t("masterPad.button")}</span>
+          <b>{activeItems.length}</b>
+          {waitingCount > 0 && <span className="master-pad-attention" aria-hidden="true" />}
+        </span>
       </div>
-
-      {!embedded && (
-        <div className="master-tasks-pad-foot">{t("masterPad.popoverHint")}</div>
+      <ul className="master-pad-list">
+        <AnimatePresence initial={false}>{visible.map(renderRow)}</AnimatePresence>
+      </ul>
+      {cleared.length > 0 && (
+        <div className="master-pad-foot">
+          <button
+            type="button"
+            className="master-pad-foot-btn tabular-nums"
+            aria-expanded={clearedOpen}
+            onClick={() => setClearedOpen((open) => !open)}
+          >
+            <span>{t("masterPad.cleared", { count: cleared.length })}</span>
+            {clearedOpen ? (
+              <ChevronDown className="size-3.5" />
+            ) : (
+              <ChevronRight className="size-3.5" />
+            )}
+          </button>
+          {clearedOpen && (
+            <ul className="master-pad-cleared">
+              {cleared.slice(0, MAX_CLEARED_ROWS).map(renderCleared)}
+            </ul>
+          )}
+        </div>
       )}
+    </>
+  );
+
+  const triggerDot =
+    waitingCount > 0 ? (
+      <span className="master-pad-attention" aria-hidden="true" />
+    ) : unreadCount > 0 ? (
+      <span className="master-pad-unread" aria-hidden="true" />
+    ) : null;
+
+  const trigger = (active: boolean, onClick?: () => void) => (
+    <button
+      type="button"
+      className="master-topbar-ghost-btn master-pad-trigger"
+      data-active={active || undefined}
+      aria-pressed={onClick ? active : undefined}
+      aria-label={t(active ? "masterPad.collapse" : "masterPad.expand")}
+      title={t(active ? "masterPad.collapse" : "masterPad.expand")}
+      onClick={onClick}
+    >
+      <Layers className="size-3.5" aria-hidden="true" />
+      <span className="tabular-nums">
+        {t("masterPad.button")}
+        {activeItems.length > 0 ? ` ${activeItems.length}` : ""}
+      </span>
+      {!active && triggerDot}
+    </button>
+  );
+
+  const hasRows = visible.length > 0;
+  const showCard = hasRows && !compact && expanded;
+
+  return (
+    <>
+      {hasRows &&
+        (compact ? (
+          <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
+            <PopoverTrigger asChild>{trigger(popoverOpen)}</PopoverTrigger>
+            <PopoverContent
+              align="end"
+              side="bottom"
+              className="master-pad-card is-popover w-[272px] max-w-[calc(100vw-24px)] p-0"
+            >
+              {panel()}
+            </PopoverContent>
+          </Popover>
+        ) : (
+          trigger(expanded, () => setStoredExpanded(!expanded))
+        ))}
+
+      {columnSlot &&
+        createPortal(
+          <AnimatePresence initial={false}>
+            {showCard && (
+              <motion.section
+                key="card"
+                className="master-pad-card floating-surface"
+                aria-label={t("masterPad.button")}
+                initial={reducedMotion ? false : { opacity: 0, scale: 0.97, y: -4 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={
+                  reducedMotion ? undefined : { opacity: 0, scale: 0.97, y: -4 }
+                }
+                transition={quick}
+              >
+                {panel()}
+              </motion.section>
+            )}
+          </AnimatePresence>,
+          columnSlot,
+        )}
 
       <RemoteDelegationDialog
         target={remoteTarget}
@@ -438,44 +582,50 @@ function MasterTasksPadInner({
           if (!open) setRemoteTarget(null);
         }}
       />
-    </div>
+    </>
   );
 }
 
-export function MasterTasksPad({
+/**
+ * Master's "在办" list. The top-bar trigger toggles a floating card rendered
+ * into its own column beside the chat (never covering messages); on narrow
+ * layouts the trigger opens the same list as a popover. Rows mirror the
+ * sidebar topic rows and finished results are tidied away automatically.
+ */
+export function MasterTasksFloat({
   host,
+  masterChatId,
   activeItems,
   doneItems,
   waitingCount,
-  embedded,
+  compact,
+  columnSlot,
   activeSideSessionId,
   onOpenSideItem,
-  onFocusPendingItem,
-  onClosePopover,
 }: {
   host?: HostRuntime;
+  masterChatId?: string;
   activeItems: PadTaskItem[];
   doneItems: PadTaskItem[];
   waitingCount: number;
-  embedded: boolean;
+  compact: boolean;
+  columnSlot: HTMLElement | null;
   activeSideSessionId?: string;
   onOpenSideItem?: (target: MasterSideOpenTarget) => void;
-  onFocusPendingItem?: (item: AttentionItem) => void;
-  onClosePopover?: () => void;
 }) {
-  if (!host) return null;
+  if (!host || !masterChatId) return null;
   return (
     <HostProvider host={host}>
-      <MasterTasksPadInner
+      <MasterTasksFloatInner
         host={host}
+        masterChatId={masterChatId}
         activeItems={activeItems}
         doneItems={doneItems}
         waitingCount={waitingCount}
-        embedded={embedded}
+        compact={compact}
+        columnSlot={columnSlot}
         activeSideSessionId={activeSideSessionId}
         onOpenSideItem={onOpenSideItem}
-        onFocusPendingItem={onFocusPendingItem}
-        onClosePopover={onClosePopover}
       />
     </HostProvider>
   );

@@ -156,76 +156,134 @@
   color: var(--foreground);
 }
 
-/* ── V2 Adaptive Tasks Pad (Embedded Right Column & Floating Popover) ── */
-.master-tasks-pad {
+/* ── "在办" floating card (top-right of Master's chat column) ── */
+.master-chat-column {
+  /* Card width + inset from the column edge + breathing room. */
+  --master-pad-reserve: 296px;
+}
+.master-pad-float {
+  position: absolute;
+  top: 10px;
+  inset-inline-end: 12px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  width: 272px;
+  max-width: calc(100% - 24px);
+  max-height: max(160px, calc(100% - 220px));
+}
+.master-pad-float:empty {
+  display: none;
+}
+/*
+ * While the card is open, readable content keeps clear of it: it stays
+ * centred when there is room beside the card, slides left just enough when
+ * there is not, and only narrows once it no longer fits.
+ */
+.master-chat-column:has(> .master-pad-float > .master-pad-card)
+  .chat-scroll
+  .conversation {
+  max-width: min(
+    var(--chat-content-width, 850px),
+    100cqw - var(--master-pad-reserve)
+  );
+  margin-inline-start: auto;
+  margin-inline-end: max(
+    (100cqw - min(var(--chat-content-width, 850px), 100cqw - var(--master-pad-reserve))) / 2,
+    var(--master-pad-reserve)
+  );
+}
+.master-chat-column:has(> .master-pad-float > .master-pad-card)
+  .composer-dock-floating {
+  --master-pad-content: min(
+    var(--chat-content-width, 850px),
+    100% - var(--master-pad-reserve)
+  );
+  --master-pad-end: max(
+    (100% - var(--master-pad-content)) / 2,
+    var(--master-pad-reserve)
+  );
+  padding-inline-start: calc(
+    100% - var(--master-pad-content) - var(--master-pad-end) +
+      var(--conversation-gutter)
+  );
+  padding-inline-end: calc(var(--master-pad-end) + var(--conversation-gutter));
+}
+.master-pad-card {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--background);
+  overflow: hidden;
+  transform-origin: top right;
 }
-.dark .agents-frame .master-tasks-pad.is-embedded {
-  background: #0e0e0e;
+.master-pad-float .master-pad-card {
+  width: 100%;
+  max-height: 100%;
 }
-.master-tasks-pad.is-embedded {
-  width: 268px;
-  flex: none;
-  border-inline-start: 1px solid var(--surface-border);
-}
-.master-tasks-pad.is-popover {
+.master-pad-card.is-popover {
   max-height: min(460px, 72dvh);
 }
 
-.master-tasks-pad-head {
-  height: 40px;
+.master-pad-head {
+  height: 38px;
   flex: none;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 0 12px 0 15px;
+  padding: 0 14px;
 }
-.master-tasks-pad-title {
+.master-pad-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 12px;
   font-weight: 600;
   color: var(--muted-foreground);
-  letter-spacing: 0.01em;
 }
-
-.master-tasks-pad-list {
+.master-pad-title b {
+  font-weight: 600;
+  color: var(--foreground);
+}
+.master-pad-attention {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--status-attention);
+}
+.master-pad-list {
   flex: 1;
   min-height: 0;
+  margin: 0;
+  padding: 0 6px 6px;
+  list-style: none;
   overflow-y: auto;
-  padding: 2px 10px 14px;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
-
-.master-tasks-pad-empty {
-  padding: 28px 12px;
-  text-align: center;
-  font-size: 12px;
-  color: var(--muted-foreground);
-  line-height: 1.5;
-}
-.master-tasks-pad-empty:has(+ .master-pad-done-toggle) {
-  padding: 6px 10px 4px;
-  text-align: left;
-}
-
-.master-pad-row {
+.master-pad-row-wrap {
   position: relative;
-  width: 100%;
-  padding: 9px 10px;
-  border-radius: 9px;
+  flex: none;
+  height: 28px;
+  overflow: hidden;
+}
+
+/* Single-line rows mirror the sidebar's sub-topic rows. */
+.master-pad-row {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 12px;
   text-align: left;
+  color: var(--sidebar-foreground);
   cursor: pointer;
-  transition: background-color 120ms ease;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
 }
 .master-pad-row:hover {
   background: var(--control-hover);
@@ -238,131 +296,144 @@
   box-shadow: none;
   background: var(--control-focus);
 }
-.master-pad-row.is-waiting::before {
-  content: "";
-  position: absolute;
-  inset-inline-start: 0;
-  top: 9px;
-  bottom: 9px;
-  width: 2.5px;
-  border-radius: 999px;
-  background: var(--status-attention);
+.master-pad-row.is-fading {
+  color: color-mix(in oklab, var(--sidebar-foreground) 72%, var(--muted-foreground));
 }
-.master-pad-row.is-done {
-  opacity: 0.68;
+.master-pad-row.is-fading:is(:hover, .is-selected, :focus-visible) {
+  color: var(--sidebar-foreground);
 }
-.master-pad-row.is-done:hover {
-  opacity: 1;
-}
-
-.master-pad-row-icon {
-  margin-top: 1px;
-  width: 20px;
-  height: 20px;
+.master-pad-row-lead {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex-shrink: 0;
-}
-.master-pad-row-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
 }
 .master-pad-row-title {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--foreground);
-  line-height: 1.38;
-  letter-spacing: -0.008em;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
-  word-break: break-word;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.master-pad-row-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  font-size: 11.5px;
+.master-pad-status {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
   color: var(--muted-foreground);
 }
-.master-pad-row-actions {
-  margin-top: 6px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.master-pad-status.is-attention {
+  color: var(--status-attention);
 }
-.master-pad-btn-primary {
-  height: 23px;
-  padding: 0 9px;
-  border-radius: 6px;
-  font-size: 11.5px;
+.master-pad-status.is-done {
+  color: var(--status-positive);
+  opacity: 0.8;
+}
+.master-pad-fading {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  color: var(--muted-foreground);
+  opacity: 0.72;
+}
+.master-pad-unread {
+  width: 5px;
+  height: 5px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--destructive);
+}
+.master-pad-device {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1px solid var(--surface-border);
+  color: var(--muted-foreground);
+}
+.master-pad-approve {
+  height: 20px;
+  flex-shrink: 0;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
   font-weight: 500;
   background: var(--primary);
   color: var(--primary-foreground);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   transition: opacity 120ms ease;
 }
-.master-pad-btn-primary:hover {
+.master-pad-approve:hover {
   opacity: 0.86;
 }
-.master-pad-btn-primary:disabled {
+.master-pad-approve:focus-visible {
+  outline: none;
+  box-shadow: none;
+  opacity: 0.8;
+}
+.master-pad-approve:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
-.master-pad-btn-ghost {
-  height: 23px;
+
+.master-pad-foot {
+  flex: none;
+  padding: 4px 6px 6px;
+  border-top: 1px dashed var(--surface-border);
+}
+.master-pad-foot-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: 26px;
   padding: 0 8px;
   border-radius: 6px;
   font-size: 11.5px;
-  font-weight: 500;
   color: var(--muted-foreground);
-  border: 1px solid var(--surface-border);
-  background: var(--background);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   transition:
     background-color 120ms ease,
     color 120ms ease;
 }
-.master-pad-btn-ghost:hover {
+.master-pad-foot-btn:hover {
   background: var(--control-hover);
   color: var(--foreground);
 }
-
-.master-pad-done-toggle {
-  margin-top: 10px;
-  padding: 8px 10px 4px;
-  border-top: 1px solid var(--surface-border);
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--muted-foreground);
-  transition: color 120ms ease;
-}
-.master-pad-done-toggle:hover {
+.master-pad-foot-btn:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: var(--control-focus);
   color: var(--foreground);
 }
-
-.master-tasks-pad-foot {
-  flex: none;
-  padding: 8px 14px;
-  font-size: 11px;
-  line-height: 1.45;
+.master-pad-cleared {
+  max-height: 172px;
+  margin: 0;
+  padding: 2px 0 0;
+  list-style: none;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.master-pad-row.is-cleared {
+  height: 26px;
   color: var(--muted-foreground);
-  background: var(--sidebar);
-  border-top: 1px solid var(--surface-border);
+}
+.master-pad-row.is-cleared:is(:hover, :focus-visible) {
+  color: var(--sidebar-foreground);
+}
+.master-pad-cleared-time {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  opacity: 0.85;
+}
+
+.master-pad-trigger .master-pad-attention,
+.master-pad-trigger .master-pad-unread {
+  width: 6px;
+  height: 6px;
 }
 
 .master-standalone-inbox {

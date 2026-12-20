@@ -6101,6 +6101,11 @@ export default function App({
           legacyMasterChats={legacyMasterChats}
           sideSplitOpen={split}
           activeSideSessionId={activeSideSessionId}
+          masterReadCursors={
+            secretaryEntry
+              ? readState.cursorsByHost.get(secretaryEntry.hostId)
+              : undefined
+          }
           keyboardActive={
             page === "agents" && (standaloneInbox || activeTab?.id === inboxTabId)
           }

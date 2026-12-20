@@ -11,7 +11,7 @@ function context() {
   ) as { url: string; scope: string };
 }
 
-test("Master single-chat + V2 adaptive tasks pad + native Files/Browser split pane + context reset", async ({
+test("Master single-chat + floating tasks pad + native Files/Browser split pane + context reset", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1380, height: 860 });
@@ -95,17 +95,40 @@ test("Master single-chat + V2 adaptive tasks pad + native Files/Browser split pa
   // 1. Old ChatActiveStrip second bar must NOT appear inside Master.
   await expect(inboxPage.locator(".chat-active-strip")).toHaveCount(0);
 
-  // 2. V2 embedded right tasks column is visible and lists the created topic;
-  // once finished, it must settle cleanly into Completed (never stuck in In progress).
-  const embeddedPad = inboxPage.locator(".master-tasks-pad.is-embedded");
-  await expect(embeddedPad).toBeVisible({ timeout: 10_000 });
-  await expect(embeddedPad.locator(".master-pad-row").first()).toBeVisible({
+  // 2. Floating 在办 card is expanded by default and lists the created topic;
+  // once finished, it settles as a finished result (never stuck in progress).
+  const padCard = inboxPage.locator(".master-pad-float .master-pad-card");
+  await expect(padCard).toBeVisible({ timeout: 10_000 });
+  await expect(padCard.locator(".master-pad-row").first()).toBeVisible({
     timeout: 10_000,
   });
-  await expect(embeddedPad.locator(".master-pad-row.is-done").first()).toBeVisible({
-    timeout: 15_000,
-  });
-  await expect(embeddedPad.locator(".master-tasks-pad-title")).toContainText("0");
+  await expect(
+    padCard
+      .locator(".master-pad-row")
+      .filter({ has: page.locator(".master-pad-unread, .master-pad-status.is-done") })
+      .first(),
+  ).toBeVisible({ timeout: 15_000 });
+  await expect(padCard.locator(".master-pad-title")).toContainText("0");
+
+  // The card floats over the chat column, while readable content moves aside.
+  const conversationBox = await inboxPage
+    .locator(".chat-scroll .conversation")
+    .first()
+    .boundingBox();
+  const cardBox = await padCard.boundingBox();
+  expect(
+    conversationBox &&
+      cardBox &&
+      conversationBox.x + conversationBox.width <= cardBox.x,
+  ).toBeTruthy();
+
+  // The top-bar trigger collapses and expands the card; the choice is remembered.
+  const padTrigger = inboxPage.locator(".master-pad-trigger");
+  await padTrigger.click();
+  await expect(padCard).toHaveCount(0);
+  await expect(inboxPage.locator(".master-pad-float")).toBeHidden();
+  await padTrigger.click();
+  await expect(padCard).toBeVisible();
 
   // 3. Native Lever right split pane (Files / Browser / Terminal via PanelRight) is 100% preserved!
   // Open Files directly in the right split pane via the PanelRight menu button.
@@ -117,26 +140,22 @@ test("Master single-chat + V2 adaptive tasks pad + native Files/Browser split pa
   await panelRightTrigger.click();
   await page.getByRole("menuitem", { name: /文件|Files/ }).click();
 
-  // Wait for right split pane to open; V2 embedded column MUST yield immediately (no 4-column squish).
+  // With the split pane open the card yields to the top-bar trigger.
   await expect(page.locator('.workspace-layout[data-view="split"]')).toBeVisible({
     timeout: 10_000,
   });
-  await expect(inboxPage.locator(".master-tasks-pad.is-embedded")).toHaveCount(0);
+  await expect(padCard).toHaveCount(0);
 
-  // Clicking Master topbar "在办" opens the floating quick-inspector popover without closing Files!
-  const padTrigger = inboxPage.locator(".master-topbar-ghost-btn").last();
-  await expect(padTrigger).toBeVisible();
+  // The trigger opens the same list as a popover without closing Files.
   await padTrigger.click();
-  const popoverPad = page.locator(".master-tasks-pad.is-popover");
+  const popoverPad = page.locator(".master-pad-card.is-popover");
   await expect(popoverPad).toBeVisible();
   await expect(page.locator('.workspace-layout[data-view="split"]')).toBeVisible();
 
-  // Close popover & collapse right split pane back to pure Master + V2 embedded column.
+  // Close popover & collapse the split pane back to the expanded floating card.
   await page.keyboard.press("Escape");
   await panelRightTrigger.click();
-  await expect(inboxPage.locator(".master-tasks-pad.is-embedded")).toBeVisible({
-    timeout: 10_000,
-  });
+  await expect(padCard).toBeVisible({ timeout: 10_000 });
 
   // 4. Test /new Context Reset from Composer -> quiet ContextResetDivider -> expand -> Undo!
   // Wait for any active run to finish before resetting.

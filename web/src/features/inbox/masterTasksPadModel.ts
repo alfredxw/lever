@@ -40,6 +40,10 @@ export interface PadTaskItem {
   status: PadTaskStatus;
   detailStatus: PadTaskDetailStatus;
   sortTime: number;
+  /** Epoch ms when the item finished; 0 while live or when unknown. */
+  doneAt: number;
+  /** Finished output the user has not viewed yet. Always false while live. */
+  unread: boolean;
   chatId: string;
   sessionId: string;
   runId?: string;
@@ -55,7 +59,7 @@ export interface PadTaskItem {
   attentionItem?: AttentionItem;
 }
 
-export const MAX_DONE_ITEMS = 12;
+export const MAX_DONE_ITEMS = 30;
 
 const LIVE_STATUS_RANK: Record<string, number> = {
   waiting_user: 5,
@@ -108,11 +112,13 @@ export function selectMasterPadItems({
   overview,
   delegations,
   pendingItems,
+  readCursors,
 }: {
   masterChatId?: string;
   overview?: Pick<Overview, "agents" | "conversations" | "runs" | "requests">;
   delegations?: ChatDelegations;
   pendingItems: readonly AttentionItem[];
+  readCursors?: Readonly<Record<string, number>>;
 }): {
   activeItems: PadTaskItem[];
   doneItems: PadTaskItem[];
@@ -125,6 +131,12 @@ export function selectMasterPadItems({
   const agentsById = new Map<string, Agent>(
     overview.agents.map((a) => [a.id, a]),
   );
+  const conversationsById = new Map<string, Conversation>(
+    overview.conversations.map((c) => [c.id, c]),
+  );
+  const isUnread = (conversation: Conversation) =>
+    conversation.unreadSequence >
+    Math.max(readCursors?.[conversation.id] ?? 0, conversation.readSequence ?? 0);
   const activeRunBySession = new Map<string, string>();
   const runTimeById = new Map<string, number>();
   const runSessionById = new Map<string, string>();
@@ -191,15 +203,19 @@ export function selectMasterPadItems({
       liveStatus,
       pendingReq,
     );
+    const sortTime = parseSortTime(
+      topic.finishedAt || topic.messageAt || topic.createdAt,
+    );
+    const done = status === "done";
     items.push({
       id: `topic:${topic.id}`,
       kind: "topic",
       title: topic.title || topic.preview || "Topic",
       status,
       detailStatus,
-      sortTime: parseSortTime(
-        topic.finishedAt || topic.messageAt || topic.createdAt,
-      ),
+      sortTime,
+      doneAt: done ? sortTime : 0,
+      unread: done && isUnread(topic),
       chatId: topic.chatId,
       sessionId: topic.id,
       agentId: topic.agentId,
@@ -244,6 +260,14 @@ export function selectMasterPadItems({
     const attn = attentionBySession.get(run.sessionId);
 
     const { status, detailStatus } = classifyExecutionState(liveStatus, req);
+    const done = status === "done";
+    const session = !isRemote ? conversationsById.get(run.sessionId) : undefined;
+    const doneAt = done
+      ? parseSortTime(session?.finishedAt) || runTimeById.get(run.runId) || 0
+      : 0;
+    // Remote results have no local read cursor, so they stay unread until
+    // the user opens them from the pad.
+    const unread = done && (session ? isUnread(session) : isRemote);
 
     items.push({
       id: `deleg:${key}`,
@@ -252,6 +276,8 @@ export function selectMasterPadItems({
       status,
       detailStatus,
       sortTime: runTimeById.get(run.runId) || order,
+      doneAt,
+      unread,
       chatId: run.chatId,
       sessionId: run.sessionId,
       runId: run.runId,
@@ -295,7 +321,9 @@ export function selectMasterPadItems({
 
   const doneItems = items
     .filter((item) => item.status === "done")
-    .sort((a, b) => b.sortTime - a.sortTime)
+    .sort(
+      (a, b) => (b.doneAt || b.sortTime) - (a.doneAt || a.sortTime),
+    )
     .slice(0, MAX_DONE_ITEMS);
 
   return {
@@ -303,4 +331,110 @@ export function selectMasterPadItems({
     doneItems,
     waitingCount: activeItems.filter((i) => i.status === "waiting").length,
   };
+}
+
+/** Viewed results stay this long after the user leaves them. */
+export const PAD_READ_GRACE_MS = 10 * 60 * 1000;
+/** Viewed results dim with an hourglass during the final stretch. */
+export const PAD_READ_WARNING_MS = 3 * 60 * 1000;
+/** Unviewed results are kept for a day before they are tidied away. */
+export const PAD_UNREAD_TTL_MS = 24 * 60 * 60 * 1000;
+
+export type PadRowPhase =
+  | "live"
+  | "open"
+  | "unread"
+  | "read"
+  | "warning";
+
+export interface PadVisibleRow {
+  item: PadTaskItem;
+  phase: PadRowPhase;
+  /** Remaining time before a viewed result is tidied away. */
+  remainingMs?: number;
+}
+
+export interface PadClearedRow {
+  item: PadTaskItem;
+  clearedAt: number;
+}
+
+/**
+ * Splits pad items into the visible list and the automatically tidied history.
+ * Live work and the result currently open beside Master are always kept.
+ * Results stay until viewed (up to a day); viewed results leave a short grace
+ * period after the user last touched them. Purely derived, so nothing needs to
+ * be cleared by hand or stored besides local view touches.
+ */
+export function arrangeMasterPad({
+  activeItems,
+  doneItems,
+  nowMs,
+  openSessionId,
+  touched,
+}: {
+  activeItems: readonly PadTaskItem[];
+  doneItems: readonly PadTaskItem[];
+  nowMs: number;
+  openSessionId?: string;
+  touched: Readonly<Record<string, number>>;
+}): { visible: PadVisibleRow[]; cleared: PadClearedRow[] } {
+  const visible: PadVisibleRow[] = activeItems.map((item) => ({
+    item,
+    phase: "live",
+  }));
+  const cleared: PadClearedRow[] = [];
+
+  for (const item of doneItems) {
+    if (openSessionId && item.sessionId === openSessionId) {
+      visible.push({ item, phase: "open" });
+      continue;
+    }
+    const touchedAt = touched[item.id] ?? 0;
+    const viewed = !item.unread || (touchedAt > 0 && touchedAt >= item.doneAt);
+    if (!viewed) {
+      const clearAt = item.doneAt > 0 ? item.doneAt + PAD_UNREAD_TTL_MS : 0;
+      if (clearAt > 0 && nowMs >= clearAt) {
+        cleared.push({ item, clearedAt: clearAt });
+      } else {
+        visible.push({ item, phase: "unread" });
+      }
+      continue;
+    }
+    const clearAt = Math.max(item.doneAt, touchedAt) + PAD_READ_GRACE_MS;
+    const remainingMs = clearAt - nowMs;
+    if (remainingMs <= 0) {
+      cleared.push({ item, clearedAt: clearAt });
+    } else {
+      visible.push({
+        item,
+        phase: remainingMs <= PAD_READ_WARNING_MS ? "warning" : "read",
+        remainingMs,
+      });
+    }
+  }
+
+  cleared.sort((a, b) => b.clearedAt - a.clearedAt);
+  return { visible, cleared };
+}
+
+/** Earliest future moment at which a visible row changes phase. */
+export function nextPadPhaseChangeAt(
+  rows: readonly PadVisibleRow[],
+  nowMs: number,
+): number | undefined {
+  let next: number | undefined;
+  const consider = (at: number) => {
+    if (at > nowMs && (next === undefined || at < next)) next = at;
+  };
+  for (const row of rows) {
+    if (row.phase === "read" && row.remainingMs !== undefined) {
+      consider(nowMs + row.remainingMs - PAD_READ_WARNING_MS);
+    } else if (row.phase === "warning" && row.remainingMs !== undefined) {
+      consider(nowMs + row.remainingMs);
+    } else if (row.phase === "unread" && row.item.doneAt > 0) {
+      consider(row.item.doneAt + PAD_UNREAD_TTL_MS);
+    }
+  }
+  return next;
 }
