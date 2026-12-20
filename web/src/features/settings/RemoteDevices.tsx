@@ -36,6 +36,7 @@ import type { CloudDeviceView } from "@/features/cloud/cloudStatusModel";
 import {
   SSHDeviceControls,
   SSHHostConnectDialog,
+  type ResolvedSSHTransport,
   type SSHPeerConfig,
 } from "./SSHHostDialog";
 import {
@@ -172,6 +173,8 @@ interface UnifiedDevice {
   viaDirectController: boolean;
   viaDirectPeer: boolean;
   viaSSH: boolean;
+  sshManaged: boolean;
+  sshTransport?: ResolvedSSHTransport;
   sshHost?: string;
   remoteOs?: string;
   remoteArch?: string;
@@ -489,6 +492,7 @@ export function RemoteDevices({
         viaDirectController: false,
         viaDirectPeer: false,
         viaSSH: false,
+        sshManaged: false,
         route: liveEntry?.route,
         rttMs: liveEntry?.rttMs,
         accessMode: liveEntry?.accessMode,
@@ -499,23 +503,30 @@ export function RemoteDevices({
       });
     }
 
-    // 2. Merge Direct LAN peers & SSH hosts
+    // 2. Merge Direct LAN peers & SSH-managed hosts
     for (const peer of pairedPeers.data ?? []) {
       const sshInfo = sshMap.get(peer.nodeId);
       const liveEntry = nodeMap.get(peer.nodeId);
       const liveNode = liveEntry?.node;
-      const isSSH = peer.address.startsWith("ssh://") || !!sshInfo;
+      const isSSHTunnel = peer.address.startsWith("ssh://");
+      const isSSHManaged = isSSHTunnel || !!sshInfo;
+      const sshTransport: ResolvedSSHTransport | undefined = sshInfo?.transport
+        ? sshInfo.transport
+        : isSSHTunnel
+          ? "ssh"
+          : undefined;
       const sshHost =
         sshInfo?.sshHost ??
-        (peer.address.startsWith("ssh://")
-          ? peer.address.slice("ssh://".length)
-          : undefined);
+        (isSSHTunnel ? peer.address.slice("ssh://".length) : undefined);
       const existing = map.get(peer.nodeId);
       if (existing) {
         existing.viaDirectPeer = true;
         existing.peerAddress = peer.address;
-        if (isSSH) {
-          existing.viaSSH = true;
+        if (isSSHManaged) {
+          existing.sshManaged = true;
+          existing.viaSSH = isSSHTunnel;
+          existing.sshTransport =
+            sshTransport ?? (existing.viaCloud ? "cloud" : "direct");
           existing.sshHost = sshHost;
           existing.remoteOs = sshInfo?.remoteOs;
           existing.remoteArch = sshInfo?.remoteArch;
@@ -544,7 +555,7 @@ export function RemoteDevices({
           name: peer.name || liveNode?.name || peer.nodeId.slice(0, 8),
           role: "workstation",
           platform: sshInfo?.remoteOs || peer.platform || "darwin",
-          online: liveNode ? liveNode.online : !isSSH,
+          online: liveNode ? liveNode.online : !isSSHTunnel,
           draining: liveNode?.draining ?? false,
           revoked: false,
           isSelf: false,
@@ -553,7 +564,9 @@ export function RemoteDevices({
           cloudEndorsed: true,
           viaDirectController: false,
           viaDirectPeer: true,
-          viaSSH: isSSH,
+          viaSSH: isSSHTunnel,
+          sshManaged: isSSHManaged,
+          sshTransport,
           sshHost,
           remoteOs: sshInfo?.remoteOs,
           remoteArch: sshInfo?.remoteArch,
@@ -590,6 +603,7 @@ export function RemoteDevices({
         viaDirectController: false,
         viaDirectPeer: false,
         viaSSH: false,
+        sshManaged: false,
         route: entry.route,
         accessMode: entry.accessMode,
         rttMs: entry.rttMs,
@@ -619,6 +633,7 @@ export function RemoteDevices({
           viaDirectController: true,
           viaDirectPeer: false,
           viaSSH: false,
+          sshManaged: false,
         });
       }
     }
@@ -642,6 +657,7 @@ export function RemoteDevices({
         viaDirectController: false,
         viaDirectPeer: false,
         viaSSH: false,
+        sshManaged: false,
       });
     }
 
@@ -940,9 +956,17 @@ export function RemoteDevices({
             if (d.viaSSH) {
               channelLabels.push("SSH");
             } else if (
-              (d.isSelf && effectivePolicy.lan && !!lanAddr) ||
-              d.viaDirectController ||
-              d.viaDirectPeer
+              d.sshTransport === "relay" ||
+              d.accessMode === "standalone_relay"
+            ) {
+              channelLabels.push("独立中继");
+            } else if (d.sshTransport === "direct") {
+              channelLabels.push("内网直连");
+            } else if (
+              !d.viaCloud &&
+              ((d.isSelf && effectivePolicy.lan && !!lanAddr) ||
+                d.viaDirectController ||
+                d.viaDirectPeer)
             ) {
               channelLabels.push("局域网");
             }
@@ -972,9 +996,14 @@ export function RemoteDevices({
               if (!d.isSelf && d.online && d.route) {
                 const routeName =
                   d.route === "lan"
-                    ? "局域网"
+                    ? d.sshTransport === "direct"
+                      ? "内网直连"
+                      : "局域网"
                     : d.route === "relay"
-                      ? "盲中继"
+                      ? d.accessMode === "standalone_relay" ||
+                        d.sshTransport === "relay"
+                        ? "独立中继"
+                        : "云端中继"
                       : d.route.toUpperCase();
                 return `${routeName}${d.rttMs && d.rttMs > 0 ? ` ${d.rttMs}ms` : ""}`;
               }
@@ -985,15 +1014,18 @@ export function RemoteDevices({
                   lastRoute: d.lastRoute,
                   disconnectStage: d.disconnectStage,
                   disconnectReason: d.disconnectReason,
+                  canWakeSsh: d.sshManaged,
                 }).headline;
               }
-              if (d.peerAddress) return d.peerAddress;
+              if (d.peerAddress && !d.peerAddress.startsWith("relay://")) {
+                return d.peerAddress;
+              }
               return d.online ? "" : "离线";
             })();
 
             const metaItems = [
               ROLE_LABELS[d.role] ?? d.role,
-              d.viaSSH && d.remoteOs && d.remoteArch
+              d.sshManaged && d.remoteOs && d.remoteArch
                 ? `${d.remoteOs}/${d.remoteArch}`
                 : d.platform || "unknown",
               routeText,
@@ -1011,7 +1043,7 @@ export function RemoteDevices({
                     <DeviceIcon
                       platform={d.platform}
                       role={d.role}
-                      viaSSH={d.viaSSH}
+                      viaSSH={d.sshManaged}
                     />
                   </span>
                   <div className="min-w-0 flex-1">
@@ -1075,6 +1107,30 @@ export function RemoteDevices({
                 </div>
 
                 <div className="flex items-center gap-1.5">
+                  {!d.isSelf &&
+                    !d.online &&
+                    !isPendingEndorse &&
+                    d.sshManaged &&
+                    !d.viaSSH && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={mutation.isPending}
+                        onClick={() =>
+                          mutation.mutate(
+                            { action: "ssh_wake", id: d.id },
+                            {
+                              onSuccess: () => {
+                                toast.success(`已通过 SSH 唤醒「${d.name}」`);
+                              },
+                            },
+                          )
+                        }
+                      >
+                        <Terminal data-icon="inline-start" />
+                        唤醒
+                      </Button>
+                    )}
                   {!d.isSelf &&
                     !d.online &&
                     !isPendingEndorse &&
@@ -1665,6 +1721,8 @@ export function RemoteDevices({
       <SSHHostConnectDialog
         open={sshModalOpen}
         onOpenChange={setSshModalOpen}
+        localCloudReady={Boolean(cloud?.enabled && cloud?.endorsed)}
+        localRelayReady={Boolean(relay?.enabled && relay?.endpoint)}
       />
 
       {/* Unified Manage Device Dialog (Cloud + Direct LAN + SSH) */}
@@ -1673,6 +1731,8 @@ export function RemoteDevices({
           device={editingDevice}
           ownDeviceId={ownDeviceId}
           cloudEndorsedSelf={Boolean(cloud?.endorsed)}
+          localCloudReady={Boolean(cloud?.enabled && cloud?.endorsed)}
+          localRelayReady={Boolean(relay?.enabled && relay?.endpoint)}
           directScope={directScope}
           onClose={() => setEditingDeviceId(undefined)}
           onInvalidate={cloudRelay.invalidateAll}
@@ -1985,7 +2045,7 @@ function AddDeviceModal({
                       连接 SSH 主机 / Devbox
                     </div>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      免开端口，一键部署远端 Lever 并通过 SSH 加密隧道接入。
+                      一键通过 SSH 部署远端 Lever 并引导接入原生通信通道，无需手动配置。
                     </p>
                   </div>
                   <Button variant="outline" size="sm" onClick={onOpenSSH}>
@@ -2083,6 +2143,8 @@ function DeviceManageDialog({
   device,
   ownDeviceId,
   cloudEndorsedSelf,
+  localCloudReady,
+  localRelayReady,
   directScope,
   onClose,
   onInvalidate,
@@ -2092,6 +2154,8 @@ function DeviceManageDialog({
   device: UnifiedDevice;
   ownDeviceId: string;
   cloudEndorsedSelf: boolean;
+  localCloudReady: boolean;
+  localRelayReady: boolean;
   directScope?: SharedScope;
   onClose: () => void;
   onInvalidate: () => void;
@@ -2134,8 +2198,18 @@ function DeviceManageDialog({
 
   const channelSummary = [
     device.viaCloud ? "Lever Cloud" : null,
-    device.viaSSH ? "SSH 直连" : null,
-    !device.viaSSH && (device.viaDirectController || device.viaDirectPeer)
+    device.viaSSH ? "SSH 隧道" : null,
+    !device.viaSSH &&
+    (device.sshTransport === "relay" ||
+      device.accessMode === "standalone_relay")
+      ? "独立中继"
+      : null,
+    !device.viaSSH && device.sshTransport === "direct" ? "内网直连" : null,
+    !device.viaSSH &&
+    device.sshTransport !== "direct" &&
+    device.sshTransport !== "relay" &&
+    !device.viaCloud &&
+    (device.viaDirectController || device.viaDirectPeer)
       ? "局域网直连"
       : null,
   ]
@@ -2164,7 +2238,7 @@ function DeviceManageDialog({
             <DeviceIcon
               platform={device.platform}
               role={device.role}
-              viaSSH={device.viaSSH}
+              viaSSH={device.sshManaged}
             />
             <span>{device.name}</span>
             {device.isSelf && <Badge variant="secondary">本机</Badge>}
@@ -2180,10 +2254,14 @@ function DeviceManageDialog({
           <DialogDescription>
             {[
               ROLE_LABELS[device.role] ?? device.role,
-              device.viaSSH && device.remoteOs && device.remoteArch
+              device.sshManaged && device.remoteOs && device.remoteArch
                 ? `${device.remoteOs}/${device.remoteArch}`
                 : device.platform,
-              device.viaSSH ? device.sshHost : device.peerAddress,
+              device.sshManaged
+                ? device.sshHost
+                : device.peerAddress && !device.peerAddress.startsWith("relay://")
+                  ? device.peerAddress
+                  : undefined,
               device.draining ? "暂停接单" : device.online ? "在线" : "离线",
             ]
               .filter(Boolean)
@@ -2192,7 +2270,7 @@ function DeviceManageDialog({
         </DialogHeader>
 
         <div className="flex flex-col gap-3.5 py-1">
-          {device.viaSSH && (
+          {device.sshManaged && (
             <SSHDeviceControls
               nodeId={device.id}
               shared={Boolean(device.sshShared)}
@@ -2200,13 +2278,23 @@ function DeviceManageDialog({
               remoteOs={device.remoteOs}
               remoteArch={device.remoteArch}
               remoteVersion={device.remoteVersion}
+              transport={
+                device.sshTransport ??
+                (device.viaSSH
+                  ? "ssh"
+                  : device.viaCloud
+                    ? "cloud"
+                    : "direct")
+              }
+              peerAddress={device.peerAddress}
+              route={device.route}
               online={device.online}
               rttMs={device.rttMs}
               lastError={device.sshLastError}
               canAdmin={device.accessLevel === "admin" || !device.accessLevel}
-              onUpdated={() => {
-                /* query invalidation handled inside SSHDeviceControls */
-              }}
+              localCloudReady={localCloudReady}
+              localRelayReady={localRelayReady}
+              onUpdated={onInvalidate}
             />
           )}
 

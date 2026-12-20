@@ -11,6 +11,8 @@ export interface NodeDiagnostics {
   lastRoute?: string;
   disconnectStage?: string;
   disconnectReason?: string;
+  sshHost?: string;
+  canWakeSsh?: boolean;
 }
 
 export interface NodeOverview extends PeerNodeOverview, NodeDiagnostics {
@@ -22,7 +24,9 @@ const ROUTE_DISPLAY_LABEL: Record<string, string> = {
   via: "SSH 共享",
   ssh: "SSH 直连",
   lan: "局域网直连",
+  lan_only: "内网直连",
   relay: "云端中继",
+  standalone_relay: "独立中继",
   cloud: "云端中继",
   cloud_lan: "云端 / 局域网",
 };
@@ -38,14 +42,16 @@ export function resolveRouteDisplayLabel(opts: {
   if (route === "via" || mode === "via") return "SSH 共享";
   if (route === "ssh" || mode === "ssh") return "SSH 直连";
   if (route === "lan") {
-    return mode === "cloud_lan" ? "局域网直连" : "局域网直连";
+    return mode === "lan_only" ? "内网直连" : "局域网直连";
   }
   if (route === "relay") {
-    return mode === "relay" ? "独立中继" : "云端中继";
+    return mode === "relay" || mode === "standalone_relay"
+      ? "独立中继"
+      : "云端中继";
   }
   if (mode === "cloud" || mode === "cloud_lan") return "云端中继";
-  if (mode === "relay") return "独立中继";
-  if (mode === "lan") return "局域网直连";
+  if (mode === "relay" || mode === "standalone_relay") return "独立中继";
+  if (mode === "lan" || mode === "lan_only") return "内网直连";
   if (last && ROUTE_DISPLAY_LABEL[last]) return ROUTE_DISPLAY_LABEL[last];
   return "远程连接";
 }
@@ -57,6 +63,7 @@ export function formatDisconnectSummary(opts: {
   disconnectStage?: string;
   disconnectReason?: string;
   reconnecting?: boolean;
+  canWakeSsh?: boolean;
 }): { headline: string; detail?: string } {
   if (opts.reconnecting) {
     return { headline: "正在自动重连，当前显示只读缓存" };
@@ -82,17 +89,24 @@ export function formatDisconnectSummary(opts: {
       return { headline: "等待目标电脑响应超时，请检查两端网络后重试" };
     case "relay_unreachable":
       return {
-        headline: "本机与云端中继连接断开",
+        headline:
+          mode === "standalone_relay"
+            ? "本机与独立中继连接断开"
+            : "本机与云端中继连接断开",
         detail: reason || undefined,
       };
     case "host_offline":
       return {
-        headline: "已连上云端中继，目标电脑离线或未上线",
+        headline: opts.canWakeSsh
+          ? "已连上中继，远端 Lever 节点未运行，可点击「SSH 唤醒」拉起"
+          : "已连上中继，目标设备离线或未启动 Lever",
         detail: reason || undefined,
       };
     case "lan_unreachable":
       return {
-        headline: "局域网无法连接目标电脑",
+        headline: opts.canWakeSsh
+          ? "内网直连不可达，可重试或点击「SSH 唤醒」刷新地址"
+          : "局域网无法连接目标电脑",
         detail: reason || undefined,
       };
     case "ssh_unreachable":
@@ -107,7 +121,7 @@ export function formatDisconnectSummary(opts: {
           detail: reason || undefined,
         };
       }
-      if (mode === "relay") {
+      if (mode === "relay" || mode === "standalone_relay") {
         return {
           headline: "中继连接已断开，当前显示只读缓存",
           detail: reason || undefined,

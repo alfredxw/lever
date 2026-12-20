@@ -3747,9 +3747,10 @@ function AuthenticatedCloudWorkbench({
         if (lowerErr.includes("控制面") || lowerErr.includes("cloud")) {
           disconnectStage = "cloud_unreachable";
         } else if (
-          sessionMode === "cloud" &&
-          cloudHost &&
-          !cloudHost.online
+          (sessionMode === "cloud" && cloudHost && !cloudHost.online) ||
+          lowerErr.includes("host_offline") ||
+          lowerErr.includes("offline") ||
+          lowerErr.includes("离线")
         ) {
           disconnectStage = "host_offline";
         } else {
@@ -3757,7 +3758,7 @@ function AuthenticatedCloudWorkbench({
         }
       }
       const diagnostics: NodeDiagnostics = {
-        accessMode: sessionMode === "cloud" ? "cloud" : "relay",
+        accessMode: sessionMode === "cloud" ? "cloud" : "standalone_relay",
         cloudManaged: sessionMode === "cloud",
         lastRoute: "relay",
         disconnectStage,

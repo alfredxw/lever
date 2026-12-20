@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { RefreshCw, Server, WifiOff } from "lucide-react";
+import { RefreshCw, Server, Terminal, WifiOff } from "lucide-react";
 import { localApi } from "@/api/client";
 import type { NodeDescriptor } from "@/api/hub.gen";
 import { Badge } from "@/components/ui/badge";
@@ -45,14 +45,17 @@ export function RemoteWorkbenchBanner({
   diagnostics,
   reconnecting: hostReconnecting = false,
   onReconnect,
+  onWakeSSH,
 }: {
   node: NodeDescriptor;
   route?: string;
   diagnostics?: NodeDiagnostics;
   reconnecting?: boolean;
   onReconnect?: () => Promise<void>;
+  onWakeSSH?: () => Promise<void>;
 }) {
   const [reconnecting, setReconnecting] = useState(false);
+  const [waking, setWaking] = useState(false);
   // Grace period suppresses layout-shifting offline banners during brief 1-2s
   // reconnect blips while surfacing confirmed offline/draining states immediately.
   const transientReconnect = !node.online && !node.draining && hostReconnecting;
@@ -81,8 +84,15 @@ export function RemoteWorkbenchBanner({
     lastRoute: diagnostics?.lastRoute,
     disconnectStage: diagnostics?.disconnectStage,
     disconnectReason: diagnostics?.disconnectReason,
-    reconnecting: hostReconnecting || reconnecting,
+    reconnecting: hostReconnecting || reconnecting || waking,
+    canWakeSsh: diagnostics?.canWakeSsh,
   });
+  const showWakeSSH =
+    offline &&
+    Boolean(diagnostics?.canWakeSsh) &&
+    diagnostics?.accessMode !== "ssh" &&
+    route !== "ssh" &&
+    Boolean(onWakeSSH);
 
   return (
     <div className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1 text-xs text-foreground">
@@ -117,12 +127,31 @@ export function RemoteWorkbenchBanner({
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
+        {showWakeSSH && onWakeSSH && (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={waking || reconnecting}
+            onClick={async () => {
+              setWaking(true);
+              try {
+                await onWakeSSH();
+              } finally {
+                setWaking(false);
+              }
+            }}
+          >
+            <Terminal className="size-3" data-icon="inline-start" />
+            {waking ? "唤醒中…" : "SSH 唤醒"}
+          </Button>
+        )}
         {offline && onReconnect && (
           <Button
             type="button"
             size="xs"
             variant="outline"
-            disabled={reconnecting}
+            disabled={reconnecting || waking}
             onClick={async () => {
               setReconnecting(true);
               try {

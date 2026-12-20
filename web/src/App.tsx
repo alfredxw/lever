@@ -6384,6 +6384,11 @@ export default function App({
                             )
                         : undefined
                     }
+                    onWakeSSH={
+                      registry.wakeSSH
+                        ? () => registry.wakeSSH!(selectedHost.id)
+                        : undefined
+                    }
                   />
                 )}
                 <WorkspaceLayout

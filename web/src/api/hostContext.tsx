@@ -492,6 +492,7 @@ export interface HostRegistry {
   readonly overviews: ReadonlyMap<HostId, HostOverviewEntry>;
   readonly reconnectSSH?: (nodeId: string) => Promise<void>;
   readonly reconnectPeer?: (nodeId: string) => Promise<void>;
+  readonly wakeSSH?: (nodeId: string) => Promise<void>;
 }
 
 const defaultOverviewMap: ReadonlyMap<HostId, HostOverviewEntry> = new Map();
@@ -675,6 +676,7 @@ export function HostRegistryProvider({
   nodeDirectoryLoaded,
   reconnectSSH,
   reconnectPeer,
+  wakeSSH,
   children,
 }: {
   hosts: readonly HostRuntime[];
@@ -683,6 +685,7 @@ export function HostRegistryProvider({
   nodeDirectoryLoaded: boolean;
   reconnectSSH?: (nodeId: string) => Promise<void>;
   reconnectPeer?: (nodeId: string) => Promise<void>;
+  wakeSSH?: (nodeId: string) => Promise<void>;
   children: ReactNode;
 }) {
   const storeRef = useRef<HostOverviewStore | null>(null);
@@ -730,6 +733,7 @@ export function HostRegistryProvider({
       overviews: resolvedOverviews,
       reconnectSSH,
       reconnectPeer: reconnectPeer ?? reconnectSSH,
+      wakeSSH,
     };
   }, [
     hosts,
@@ -739,6 +743,7 @@ export function HostRegistryProvider({
     overviews,
     reconnectSSH,
     reconnectPeer,
+    wakeSSH,
   ]);
 
   return (

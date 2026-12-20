@@ -79,6 +79,8 @@ export function DesktopApp() {
             lastRoute: entry.lastRoute,
             disconnectStage: entry.disconnectStage,
             disconnectReason: entry.disconnectReason,
+            sshHost: entry.sshHost,
+            canWakeSsh: entry.canWakeSsh,
           },
         });
         peerHostsRef.current.set(nodeId, host);
@@ -123,6 +125,8 @@ export function DesktopApp() {
           lastRoute: entry.lastRoute,
           disconnectStage: entry.disconnectStage,
           disconnectReason: entry.disconnectReason,
+          sshHost: entry.sshHost,
+          canWakeSsh: entry.canWakeSsh,
         },
       );
       if (entry.agents?.length) {
@@ -191,6 +195,25 @@ export function DesktopApp() {
     [localClient],
   );
 
+  const handleWakeSSH = useCallback(
+    async (nodeId: string) => {
+      try {
+        const peerHost = peerHostsRef.current.get(nodeId);
+        await localApi("/remote", { action: "ssh_wake", id: nodeId });
+        await Promise.all([
+          localClient.invalidateQueries({ queryKey: ["remote", "nodes"] }),
+          localClient.invalidateQueries({ queryKey: ["remote", "ssh"] }),
+          localClient.invalidateQueries({ queryKey: ["remote", "cloud-status"] }),
+          peerHost?.client.invalidateQueries({ queryKey: ["overview"] }),
+        ]);
+        toast.success("已通过 SSH 唤醒远端节点，正在恢复连接");
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [localClient],
+  );
+
   return (
     <HostRegistryProvider
       hosts={hosts}
@@ -199,6 +222,7 @@ export function DesktopApp() {
       nodeDirectoryLoaded={nodeDirectory.isSuccess}
       reconnectSSH={handleReconnectPeer}
       reconnectPeer={handleReconnectPeer}
+      wakeSSH={handleWakeSSH}
     >
       <DesktopDraftMigrator />
       <HostProvider host={localHost}>

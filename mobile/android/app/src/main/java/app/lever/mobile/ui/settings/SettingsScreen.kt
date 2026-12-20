@@ -676,15 +676,26 @@ fun SettingsScreen(
             ?: (peer.cloudManaged == true || peer.accessMode == "cloud" || peer.accessMode == "standalone_relay")
         val stage = liveDev?.let { state.effectiveDisconnectStage(it) }
             ?: (peer.disconnectStage?.takeIf { it.isNotBlank() } ?: if (isCloudOrRelay) "relay_unreachable" else "lan_unreachable")
+        val isStandaloneRelay = peer.accessMode == "standalone_relay" || liveDev?.accessMode == "standalone_relay"
+        val isRemoteServer = liveDev?.role == "executor" || liveDev?.platform?.equals("linux", ignoreCase = true) == true
+        val relayLabel = if (isStandaloneRelay) L("独立中继", "Standalone Relay") else L("云端中继", "Cloud Relay")
         val diagnosisText = when {
             liveDev?.online == true -> L("当前已在线，可点按立即刷新连接状态。", "Connected. Tap below to refresh the connection.")
             stage == "local_offline" -> L("本机无可用网络，请检查 Wi-Fi 或移动数据后重试。", "No internet on this phone. Check Wi-Fi or mobile data and retry.")
             stage == "cloud_auth_expired" -> L("Lever Cloud 登录态已过期，请前往账号页重新登录。", "Lever Cloud session expired. Sign in again to restore access.")
             stage == "cloud_unreachable" -> L("本机无法连接 Lever Cloud 控制面，请检查网络后重试。", "Cannot reach Lever Cloud control plane. Check network and retry.")
-            stage == "relay_timeout" -> L("等待电脑响应超时。请检查手机和电脑的网络，确认电脑已唤醒并运行 Lever 后重试。", "Timed out waiting for the computer. Check both devices’ connections and make sure the computer is awake and running Lever, then retry.")
-            stage == "relay_unreachable" -> L("本机 ↔ 云端中继连接中断，请检查当前网络/代理后点击立即重连。", "Phone ↔ Cloud Relay disconnected. Check network/proxy and retry.")
-            stage == "host_offline" -> L("本机已连上云端中继，但目标电脑当前离线（可能已休眠或未启动 Lever）。", "Phone ↔ Cloud Relay is reachable, but the target computer is offline.")
-            else -> L("局域网未连接，可点按立即重试或在下方更新电脑的局域网 IP:Port。", "LAN disconnected. Retry or update the computer's LAN IP:Port below.")
+            stage == "relay_timeout" -> L("等待目标节点响应超时。请检查两端网络，确认节点在线并运行 Lever 后重试。", "Timed out waiting for the host. Check both connections and make sure Lever is running, then retry.")
+            stage == "relay_unreachable" -> if (isStandaloneRelay) {
+                L("本机 ↔ 独立中继连接中断，请检查网络或中继服务状态后重试。", "Phone ↔ Standalone Relay disconnected. Check network or relay server and retry.")
+            } else {
+                L("本机 ↔ 云端中继连接中断，请检查当前网络/代理后点击立即重连。", "Phone ↔ Cloud Relay disconnected. Check network/proxy and retry.")
+            }
+            stage == "host_offline" -> if (isRemoteServer) {
+                L("本机已连上$relayLabel，但远端节点当前离线（可能容器已重启或 Lever 服务未运行，可在桌面端通过 SSH 一键唤醒）。", "Phone ↔ $relayLabel is reachable, but the remote node is offline (its daemon may have stopped; wake it via SSH from Desktop).")
+            } else {
+                L("本机已连上$relayLabel，但目标电脑当前离线（可能已休眠或未启动 Lever）。", "Phone ↔ $relayLabel is reachable, but the target computer is offline.")
+            }
+            else -> L("局域网未连接，可点按立即重试或在下方更新目标节点的局域网 IP:Port。", "LAN disconnected. Retry or update the host's LAN IP:Port below.")
         }
         var addrInput by remember(peer.nodeId) { mutableStateOf(peer.lanAddr.orEmpty()) }
         var showLanOverride by remember(peer.nodeId) { mutableStateOf(!isCloudOrRelay) }
@@ -706,7 +717,7 @@ fun SettingsScreen(
                         val hop1Ok = liveDev?.online == true || stage == "host_offline"
                         val hop2Ok = liveDev?.online == true
                         Text(
-                            text = "${L("本机", "Phone")} ${if (hop1Ok) "✓" else if (stage == "relay_timeout") "?" else "✗"} → ${L("云端中继", "Cloud Relay")} ${if (hop2Ok) "✓" else if (hop1Ok) "✗" else "?"} → ${peer.hostName.ifBlank { L("目标电脑", "Host") }}",
+                            text = "${L("本机", "Phone")} ${if (hop1Ok) "✓" else if (stage == "relay_timeout") "?" else "✗"} → $relayLabel ${if (hop2Ok) "✓" else if (hop1Ok) "✗" else "?"} → ${peer.hostName.ifBlank { L("目标节点", "Host") }}",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = if (hop2Ok) colors.runningEmerald else if (hop1Ok) colors.approvalAmber else colors.unreadRed,

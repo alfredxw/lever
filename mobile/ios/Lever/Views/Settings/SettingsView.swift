@@ -1009,8 +1009,13 @@ struct DirectReconnectSheet: View {
         case "relay_timeout":
             return L("等待电脑响应超时。请检查手机和电脑的网络，确认电脑已唤醒并运行 Lever 后重试。", "Timed out waiting for the computer. Check both devices’ connections and make sure the computer is awake and running Lever, then retry.")
         case "relay_unreachable":
-            return L("手机无法连接到云端中继节点（本机 ↔ Relay 中断），请检查当前网络、VPN 或代理设置后重试。", "Cannot reach the Cloud Relay server (Phone ↔ Relay disconnected). Check your network, VPN, or proxy and retry.")
+            return liveDevice.accessMode == "standalone_relay"
+                ? L("手机无法连接到独立中继服务器（本机 ↔ 中继中断），请检查网络或中继状态后重试。", "Cannot reach the Standalone Relay server. Check your network or relay server and retry.")
+                : L("手机无法连接到云端中继节点（本机 ↔ Relay 中断），请检查当前网络、VPN 或代理设置后重试。", "Cannot reach the Cloud Relay server (Phone ↔ Relay disconnected). Check your network, VPN, or proxy and retry.")
         case "host_offline":
+            if liveDevice.role == "executor" || liveDevice.platform.lowercased() == "linux" {
+                return L("手机已连上中继，但远端节点「\(liveDevice.name)」当前离线（可能容器已重启或 Lever 进程未运行，可在桌面端通过 SSH 一键唤醒）。", "Connected to Relay, but remote node \"\(liveDevice.name)\" is offline (its daemon may have stopped; wake it via SSH from Desktop).")
+            }
             return L("手机已连上云端中继，但目标电脑「\(liveDevice.name)」当前未在线（可能已休眠、断网或未启动 Lever）。", "Connected to Cloud Relay, but \"\(liveDevice.name)\" is offline (it may be asleep, disconnected, or Lever is not running).")
         case "revoked", "denied":
             return L("目标电脑已撤销本设备的访问授权，请在电脑端重新背书或重新配对。", "Access for this device was revoked by the host computer. Re-endorse or pair again from Desktop.")
@@ -1026,7 +1031,11 @@ struct DirectReconnectSheet: View {
                 Section {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 12) {
-                            Image(systemName: liveDevice.platform == "darwin" ? "laptopcomputer" : "desktopcomputer")
+                            Image(
+                                systemName: (liveDevice.role == "executor" || liveDevice.platform.lowercased() == "linux")
+                                    ? "server.rack"
+                                    : (liveDevice.platform == "darwin" ? "laptopcomputer" : "desktopcomputer")
+                            )
                                 .font(.system(size: 20))
                                 .foregroundStyle(LeverTheme.inkPrimary)
                                 .frame(width: 38, height: 38)

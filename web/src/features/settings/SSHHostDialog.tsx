@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { QRCodeSVG } from "qrcode.react";
 import {
+  ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
@@ -33,6 +34,9 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
+export type SSHTransportMode = "auto" | "cloud" | "relay" | "direct" | "ssh";
+export type ResolvedSSHTransport = "cloud" | "relay" | "direct" | "ssh";
+
 export interface SSHPeerConfig {
   shared?: boolean;
   nodeId: string;
@@ -44,6 +48,8 @@ export interface SSHPeerConfig {
   lastError?: string;
   name?: string;
   platform?: string;
+  transport?: ResolvedSSHTransport;
+  peerAddress?: string;
 }
 
 export interface SSHProbeResult {
@@ -58,11 +64,21 @@ export interface SSHProbeResult {
   localVersion?: string;
   needsDeploy: boolean;
   supportsSharing?: boolean;
+  supportsNativeBootstrap?: boolean;
   systemdUser: boolean;
   detectedRuntimes?: string[];
   binaryAvailable: boolean;
   binarySource?: string;
   binaryUnavailable?: string;
+  localCloudReady?: boolean;
+  localRelayReady?: boolean;
+  remoteCloudReachable?: boolean;
+  remoteRelayReachable?: boolean;
+  remoteProxyDetected?: string;
+  remoteLanIps?: string[];
+  directCandidateHost?: string;
+  recommendedTransport?: ResolvedSSHTransport;
+  transportReason?: string;
 }
 
 export interface SSHAddResult {
@@ -73,6 +89,8 @@ export interface SSHAddResult {
   remoteOs: string;
   remoteArch: string;
   remoteVersion: string;
+  transport?: ResolvedSSHTransport;
+  peerAddress?: string;
   deployed: boolean;
   browseRoots?: string[];
   probe: SSHProbeResult;
@@ -95,6 +113,46 @@ const ACCESS_HINT: Record<SSHAccess, string> = {
   workspace: "允许对话、浏览/编辑工作区文件与 Diff，不含远程创建 Agent 与终端。",
   chat: "仅允许与该主机上已开放的 Agent 对话，不开放工作区文件。",
 };
+
+const TRANSPORT_LABEL: Record<ResolvedSSHTransport, string> = {
+  cloud: "Lever Cloud",
+  relay: "独立中继",
+  direct: "内网直连",
+  ssh: "SSH 隧道",
+};
+
+function transportDescription(
+  mode: SSHTransportMode,
+  probe: SSHProbeResult | null,
+  localCloudReady: boolean,
+  localRelayReady: boolean,
+): string {
+  switch (mode) {
+    case "auto":
+      if (probe?.transportReason) return probe.transportReason;
+      return "SSH 仅用于初次部署与引导；完成后自动优先走 Lever Cloud / 独立中继或内网直连，端口受限时自动回退 SSH 隧道。";
+    case "cloud":
+      if (!localCloudReady) {
+        return "需先在本机登录并背书 Lever Cloud 后才能自动接入云端通道。";
+      }
+      if (probe && !probe.remoteCloudReachable) {
+        return "探测显示远端暂不可直连 Lever Cloud 控制面，请确认远端出网或代理设置。";
+      }
+      return "通过 SSH 完成一次性零扫码注册与背书；后续走 Lever 原生加密通道，手机和所有设备可直接连接，不再依赖 SSH。";
+    case "relay":
+      if (!localRelayReady) {
+        return "需先在本机配置并启用独立中继后才能自动接入。";
+      }
+      if (probe && !probe.remoteRelayReachable) {
+        return "探测显示远端暂不可达当前独立中继，请确认中继地址和远端出网策略。";
+      }
+      return "通过 SSH 一次性签发中继接入凭证；后续由远端主动连上你的独立中继，摆脱 SSH 断连。";
+    case "direct":
+      return "开启远端内网 TLS 1.3 监听并直连配对（零云端、零外网），脱离 SSH 与 Kerberos 过期断连；需办公网或 VPN 放行节点端口。";
+    case "ssh":
+      return "不开放任何远端端口且不依赖外部中继，所有流量持续经由本机 SSH 加密隧道传输。";
+  }
+}
 
 function SSHSharingSwitch({
   checked,
@@ -122,15 +180,20 @@ export function SSHHostConnectDialog({
   open,
   onOpenChange,
   onConnected,
+  localCloudReady = false,
+  localRelayReady = false,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onConnected?: (result: SSHAddResult) => void;
+  localCloudReady?: boolean;
+  localRelayReady?: boolean;
 }) {
   const qc = useQueryClient();
   const [sshHost, setSshHost] = useState("");
   const [name, setName] = useState("");
   const [access, setAccess] = useState<SSHAccess>("admin");
+  const [transport, setTransport] = useState<SSHTransportMode>("auto");
   const [shared, setShared] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [remoteBin, setRemoteBin] = useState("");
@@ -138,7 +201,23 @@ export function SSHHostConnectDialog({
   const [rebuildBinary, setRebuildBinary] = useState(false);
   const [installSystemd, setInstallSystemd] = useState(true);
   const [probe, setProbe] = useState<SSHProbeResult | null>(null);
-  const needsDeploy = probe?.needsDeploy || (shared && !probe?.supportsSharing);
+  const cloudReady = probe?.localCloudReady ?? localCloudReady;
+  const relayReady = probe?.localRelayReady ?? localRelayReady;
+  const remoteRelayValue: SSHTransportMode = cloudReady
+    ? "cloud"
+    : relayReady
+      ? "relay"
+      : "cloud";
+  const effectiveTransport: ResolvedSSHTransport =
+    transport === "auto"
+      ? (probe?.recommendedTransport ??
+        (cloudReady ? "cloud" : relayReady ? "relay" : "direct"))
+      : transport;
+  const wantsNative = effectiveTransport !== "ssh";
+  const needsDeploy =
+    probe?.needsDeploy ||
+    (wantsNative && !probe?.supportsNativeBootstrap) ||
+    (shared && !probe?.supportsSharing);
   const [testing, setTesting] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState("");
@@ -150,6 +229,7 @@ export function SSHHostConnectDialog({
     if (!nextOpen && !connecting) {
       setError("");
       setShared(false);
+      setTransport("auto");
     }
     if (!connecting) {
       onOpenChange(nextOpen);
@@ -191,7 +271,8 @@ export function SSHHostConnectDialog({
           name: name.trim() || undefined,
           remoteBin: remoteBin.trim() || undefined,
           access,
-          shared: shared && access === "admin",
+          transport,
+          shared: shared && access === "admin" && effectiveTransport === "ssh",
           rebuildBinary,
           installSystemd,
           browseRoots: browseRoots.length > 0 ? browseRoots : undefined,
@@ -201,16 +282,21 @@ export function SSHHostConnectDialog({
         qc.invalidateQueries({ queryKey: ["remote"] }),
         qc.invalidateQueries({ queryKey: ["remote", "ssh"] }),
         qc.invalidateQueries({ queryKey: ["remote", "nodes"] }),
+        qc.invalidateQueries({ queryKey: ["remote", "cloud-status"] }),
         qc.invalidateQueries({ queryKey: ["nodes"] }),
       ]);
+      const modeLabel = res.transport
+        ? TRANSPORT_LABEL[res.transport]
+        : "SSH 隧道";
       toast.success(
         res.deployed
-          ? `已部署并连接 ${res.name}`
-          : `已连接 SSH 主机 ${res.name}`,
+          ? `已部署并通过 ${modeLabel} 连接 ${res.name}`
+          : `已通过 ${modeLabel} 连接 ${res.name}`,
       );
       setShared(false);
       setSshHost("");
       setName("");
+      setTransport("auto");
       setProbe(null);
       setError("");
       onConnected?.(res);
@@ -231,8 +317,7 @@ export function SSHHostConnectDialog({
             连接 SSH 主机 / Devbox
           </DialogTitle>
           <DialogDescription>
-            通过本机 SSH 直连远端 Linux/macOS 主机，自动部署并建立加密隧道，无需开放远端端口或接入
-            Hub。
+            使用本机 SSH 自动部署并引导远端主机接入 Lever；配置完成后优先切换为 Lever 原生通信（云端/中继或内网直连），脱离 SSH 长连。
           </DialogDescription>
         </DialogHeader>
 
@@ -329,6 +414,37 @@ export function SSHHostConnectDialog({
                   ))}
                 </div>
               )}
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span className="text-[11px] text-muted-foreground">
+                  网络探测：
+                </span>
+                {probe.recommendedTransport && (
+                  <Badge variant="secondary" className="text-[10.5px]">
+                    推荐 {TRANSPORT_LABEL[probe.recommendedTransport]}
+                  </Badge>
+                )}
+                {probe.remoteCloudReachable && (
+                  <Badge variant="outline" className="text-[10.5px]">
+                    Cloud 可达
+                  </Badge>
+                )}
+                {probe.remoteRelayReachable && (
+                  <Badge variant="outline" className="text-[10.5px]">
+                    独立中继可达
+                  </Badge>
+                )}
+                {((probe.remoteLanIps?.length ?? 0) > 0 ||
+                  probe.directCandidateHost) && (
+                  <Badge variant="outline" className="font-mono text-[10.5px]">
+                    {probe.directCandidateHost || probe.remoteLanIps?.[0]}
+                  </Badge>
+                )}
+                {probe.remoteProxyDetected && (
+                  <Badge variant="outline" className="text-[10.5px]">
+                    经代理出站
+                  </Badge>
+                )}
+              </div>
               {needsDeploy && !probe.binaryAvailable && (
                 <p className="rounded-md bg-destructive/10 px-2.5 py-1.5 text-[11.5px] text-destructive">
                   {probe.binaryUnavailable ||
@@ -352,6 +468,52 @@ export function SSHHostConnectDialog({
               disabled={busy}
               onChange={(e) => setName(e.target.value)}
             />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[13px] font-medium">后续通信方式</span>
+            <ToggleGroup
+              type="single"
+              variant="segmented"
+              className="w-full"
+              value={transport}
+              onValueChange={(v) => {
+                if (
+                  v === "auto" ||
+                  v === "cloud" ||
+                  v === "relay" ||
+                  v === "direct" ||
+                  v === "ssh"
+                ) {
+                  if (v !== "ssh") setShared(false);
+                  setTransport(v);
+                }
+              }}
+            >
+              <ToggleGroupItem value="auto" className="flex-1" disabled={busy}>
+                自动（推荐）
+              </ToggleGroupItem>
+              <ToggleGroupItem
+                value={remoteRelayValue}
+                className="flex-1"
+                disabled={busy || (!cloudReady && !relayReady)}
+              >
+                {cloudReady ? "Cloud" : relayReady ? "独立中继" : "云端/中继"}
+              </ToggleGroupItem>
+              <ToggleGroupItem
+                value="direct"
+                className="flex-1"
+                disabled={busy}
+              >
+                内网直连
+              </ToggleGroupItem>
+              <ToggleGroupItem value="ssh" className="flex-1" disabled={busy}>
+                仅 SSH
+              </ToggleGroupItem>
+            </ToggleGroup>
+            <p className="text-[11.5px] text-muted-foreground">
+              {transportDescription(transport, probe, cloudReady, relayReady)}
+            </p>
           </div>
 
           <div className="flex flex-col gap-1.5">
@@ -387,8 +549,12 @@ export function SSHHostConnectDialog({
             </p>
           </div>
 
-          {access === "admin" && (
-            <SSHSharingSwitch checked={shared} disabled={busy} onChange={setShared} />
+          {access === "admin" && effectiveTransport === "ssh" && (
+            <SSHSharingSwitch
+              checked={shared}
+              disabled={busy}
+              onChange={setShared}
+            />
           )}
 
           <div className="border-t border-border pt-2">
@@ -481,7 +647,7 @@ export function SSHHostConnectDialog({
             <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
               <Loader2 className="size-3.5 shrink-0 animate-spin" />
               <span>
-                正在检测环境、部署远端 Lever 并建立加密隧道（首次编译或上传可能需要数十秒）…
+                正在探测网络、部署远端 Lever 并完成原生通道接入（首次编译或上传可能需要数十秒）…
               </span>
             </div>
           )}
@@ -538,10 +704,15 @@ export function SSHDeviceControls({
   remoteOs,
   remoteArch,
   remoteVersion,
+  transport = "ssh",
+  peerAddress,
+  route,
   online,
   rttMs,
   lastError,
   canAdmin,
+  localCloudReady = false,
+  localRelayReady = false,
   onUpdated,
 }: {
   shared: boolean;
@@ -550,15 +721,22 @@ export function SSHDeviceControls({
   remoteOs?: string;
   remoteArch?: string;
   remoteVersion?: string;
+  transport?: ResolvedSSHTransport;
+  peerAddress?: string;
+  route?: string;
   online: boolean;
   rttMs?: number;
   lastError?: string;
   canAdmin: boolean;
+  localCloudReady?: boolean;
+  localRelayReady?: boolean;
   onUpdated: () => void;
 }) {
   const qc = useQueryClient();
   const [sharing, setSharing] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const [waking, setWaking] = useState(false);
+  const [upgrading, setUpgrading] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [ticketLoading, setTicketLoading] = useState(false);
   const [disablingLan, setDisablingLan] = useState(false);
@@ -566,11 +744,20 @@ export function SSHDeviceControls({
   const [lanErr, setLanErr] = useState("");
   const [copied, setCopied] = useState(false);
 
+  const isSSHTunnel = transport === "ssh";
+  const busy = reconnecting || waking || upgrading || deploying;
+  const preferredNativeTransport: ResolvedSSHTransport = localCloudReady
+    ? "cloud"
+    : localRelayReady
+      ? "relay"
+      : "direct";
+
   const refreshAll = async () => {
     await Promise.all([
       qc.invalidateQueries({ queryKey: ["remote"] }),
       qc.invalidateQueries({ queryKey: ["remote", "ssh"] }),
       qc.invalidateQueries({ queryKey: ["remote", "nodes"] }),
+      qc.invalidateQueries({ queryKey: ["remote", "cloud-status"] }),
       qc.invalidateQueries({ queryKey: ["nodes"] }),
     ]);
     onUpdated();
@@ -591,13 +778,50 @@ export function SSHDeviceControls({
   const handleReconnect = async () => {
     setReconnecting(true);
     try {
-      await localApi("/remote", { action: "ssh_reconnect", id: nodeId });
+      await localApi("/remote", {
+        action: isSSHTunnel ? "ssh_reconnect" : "peer_reconnect",
+        id: nodeId,
+      });
       await refreshAll();
-      toast.success("已发起 SSH 隧道重连");
+      toast.success(isSSHTunnel ? "已发起 SSH 隧道重连" : "已重新发起节点连接");
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
       setReconnecting(false);
+    }
+  };
+
+  const handleWake = async () => {
+    setWaking(true);
+    try {
+      await localApi("/remote", { action: "ssh_wake", id: nodeId });
+      await refreshAll();
+      toast.success("已通过 SSH 唤醒远端 Lever 节点");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setWaking(false);
+    }
+  };
+
+  const handleSwitchTransport = async (next: ResolvedSSHTransport) => {
+    if (next === transport || busy) return;
+    setUpgrading(true);
+    try {
+      const res = await localApi<SSHPeerConfig>("/remote", {
+        action: "ssh_upgrade_transport",
+        id: nodeId,
+        transport: next,
+      });
+      await refreshAll();
+      const label = res?.transport
+        ? TRANSPORT_LABEL[res.transport]
+        : TRANSPORT_LABEL[next];
+      toast.success(`已切换为「${label}」通信`);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setUpgrading(false);
     }
   };
 
@@ -644,7 +868,7 @@ export function SSHDeviceControls({
     try {
       await localApi(nodePath(nodeId, "/admin/lan-disable"), {}, "POST");
       setLanTicket(null);
-      toast.success("已恢复为仅 SSH 隧道访问（关闭内网监听端口）");
+      toast.success("已关闭远端内网监听端口");
     } catch (e) {
       setLanErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -663,11 +887,37 @@ export function SSHDeviceControls({
     }
   };
 
+  const liveRouteLabel =
+    route === "lan"
+      ? "直连"
+      : route === "relay"
+        ? transport === "relay"
+          ? "独立中继"
+          : "云端中继"
+        : route === "ssh"
+          ? "SSH 隧道"
+          : TRANSPORT_LABEL[transport];
+
+  const remoteRelayValue: ResolvedSSHTransport = localCloudReady
+    ? "cloud"
+    : localRelayReady
+      ? "relay"
+      : transport === "relay"
+        ? "relay"
+        : "cloud";
+
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-col gap-2 rounded-xl border border-border bg-muted/25 p-3.5 text-xs">
+      <div className="flex flex-col gap-2.5 rounded-xl border border-border bg-muted/25 p-3.5 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="font-medium text-foreground">SSH 隧道状态</span>
+          <div className="flex items-center gap-1.5">
+            <span className="font-medium text-foreground">
+              {isSSHTunnel ? "SSH 隧道连接" : "Lever 原生连接（SSH 运维）"}
+            </span>
+            <Badge variant="outline" className="text-[10.5px]">
+              {TRANSPORT_LABEL[transport]}
+            </Badge>
+          </div>
           <Badge variant={online ? "secondary" : "outline"}>
             <span
               className={`size-1.5 rounded-full ${
@@ -676,15 +926,22 @@ export function SSHDeviceControls({
             />
             {online
               ? rttMs && rttMs > 0
-                ? `已连接 · ${rttMs}ms`
-                : "已连接"
+                ? `${liveRouteLabel} · ${rttMs}ms`
+                : liveRouteLabel
               : "未连接"}
           </Badge>
         </div>
+
         <div className="flex flex-col gap-1 text-muted-foreground">
           {sshHost && (
             <div>
-              主机：<code className="font-mono text-foreground">{sshHost}</code>
+              SSH 入口：<code className="font-mono text-foreground">{sshHost}</code>
+            </div>
+          )}
+          {!isSSHTunnel && peerAddress && !peerAddress.startsWith("relay://") && (
+            <div>
+              直连地址：
+              <code className="font-mono text-foreground">{peerAddress}</code>
             </div>
           )}
           {(remoteOs || remoteArch || remoteVersion) && (
@@ -699,10 +956,76 @@ export function SSHDeviceControls({
             </div>
           )}
         </div>
-        {(canAdmin || shared) && (
+
+        <div className="flex flex-col gap-1.5 pt-0.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11.5px] font-medium text-muted-foreground">
+              通信方式
+            </span>
+            {isSSHTunnel && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={busy}
+                onClick={() =>
+                  void handleSwitchTransport(preferredNativeTransport)
+                }
+              >
+                {upgrading ? (
+                  <Loader2 className="size-3 animate-spin" data-icon="inline-start" />
+                ) : (
+                  <ArrowUpRight className="size-3" data-icon="inline-start" />
+                )}
+                升级为 {TRANSPORT_LABEL[preferredNativeTransport]}
+              </Button>
+            )}
+          </div>
+          <ToggleGroup
+            type="single"
+            variant="segmented"
+            size="sm"
+            className="w-full"
+            value={transport}
+            onValueChange={(v) => {
+              if (
+                v === "cloud" ||
+                v === "relay" ||
+                v === "direct" ||
+                v === "ssh"
+              ) {
+                void handleSwitchTransport(v);
+              }
+            }}
+          >
+            <ToggleGroupItem
+              value={remoteRelayValue}
+              className="flex-1"
+              disabled={busy || (!localCloudReady && !localRelayReady && transport !== "cloud" && transport !== "relay")}
+            >
+              {localCloudReady || transport === "cloud"
+                ? "Cloud"
+                : localRelayReady || transport === "relay"
+                  ? "独立中继"
+                  : "云端/中继"}
+            </ToggleGroupItem>
+            <ToggleGroupItem
+              value="direct"
+              className="flex-1"
+              disabled={busy}
+            >
+              内网直连
+            </ToggleGroupItem>
+            <ToggleGroupItem value="ssh" className="flex-1" disabled={busy}>
+              SSH 隧道
+            </ToggleGroupItem>
+          </ToggleGroup>
+        </div>
+
+        {(isSSHTunnel || shared) && (canAdmin || shared) && (
           <SSHSharingSwitch
             checked={shared}
-            disabled={sharing || deploying || (!shared && !online)}
+            disabled={sharing || busy || (!shared && !online)}
             onChange={(value) => void handleSharing(value)}
           />
         )}
@@ -712,11 +1035,27 @@ export function SSHDeviceControls({
           </p>
         )}
         <div className="flex flex-wrap items-center gap-2 pt-1">
+          {!isSSHTunnel && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              onClick={() => void handleWake()}
+            >
+              {waking ? (
+                <Loader2 className="animate-spin" data-icon="inline-start" />
+              ) : (
+                <Terminal data-icon="inline-start" />
+              )}
+              SSH 唤醒
+            </Button>
+          )}
           <Button
             type="button"
             variant="outline"
             size="sm"
-            disabled={reconnecting || deploying}
+            disabled={busy}
             onClick={() => void handleReconnect()}
           >
             {reconnecting ? (
@@ -730,7 +1069,7 @@ export function SSHDeviceControls({
             type="button"
             variant="outline"
             size="sm"
-            disabled={deploying || reconnecting}
+            disabled={busy}
             onClick={() => void handleDeploy()}
           >
             {deploying ? (
@@ -743,7 +1082,7 @@ export function SSHDeviceControls({
         </div>
       </div>
 
-      {canAdmin && (
+      {canAdmin && transport !== "cloud" && (
         <div className="flex flex-col gap-2.5 rounded-xl border border-border bg-muted/20 p-3.5 text-xs">
           <div className="flex flex-col gap-0.5">
             <div className="flex items-center gap-1.5 text-[13px] font-medium text-foreground">
@@ -751,7 +1090,7 @@ export function SSHDeviceControls({
               手机办公网 / VPN 直连
             </div>
             <p className="text-muted-foreground">
-              不经过任何 Hub，按需开启该主机内网 TLS 直连监听并签发 10 分钟一次性配对码，供同办公网或
+              不经过云端，按需开启该主机内网 TLS 直连监听并签发 10 分钟一次性配对码，供同办公网或
               VPN 下的手机 Lever App 扫码直连。
             </p>
           </div>
