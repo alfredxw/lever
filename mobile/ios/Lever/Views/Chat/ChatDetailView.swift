@@ -490,29 +490,35 @@ struct ChatDetailView: View {
         )
     }
 
-    private var visibleEntries: [TimelineEntry] {
+    private var visibleEntries: [TimelineEntry] { visibleTimeline.entries }
+
+    private var visibleTimeline: (entries: [TimelineEntry], embedded: [String: TopicSummary]) {
         let all = allTimelineEntries
         let window = all.count <= visibleEntryLimit ? all : Array(all.suffix(visibleEntryLimit))
         guard !isAllTopicsMode, let outgoing = snapshot.delegations?.outgoing, !outgoing.isEmpty else {
-            return window
+            return (window, [:])
         }
         // Keep the standalone card until the parent is in the loaded window.
         let parents = Set(window.compactMap { entry -> String? in
             if case .mainRun(let run, _) = entry { return run.id }
             return nil
         })
-        return window.filter { entry in
+        var embedded: [String: TopicSummary] = [:]
+        let entries = window.filter { entry in
             guard case .topicCard(let topic) = entry,
-                  let parent = topic.opening?.originRunId, parents.contains(parent) else { return true }
-            return outgoing[parent]?.contains {
-                $0.isBackgroundTopic && $0.chatId == topic.chatId && $0.sessionId == topic.id
-            } != true
+                  let parent = topic.opening?.originRunId, parents.contains(parent),
+                  outgoing[parent]?.contains(where: {
+                      $0.isBackgroundTopic && $0.chatId == topic.chatId && $0.sessionId == topic.id
+                  }) == true else { return true }
+            embedded[topic.id] = topic
+            return false
         }
+        return (entries, embedded)
     }
 
     private var displayEntries: [DisplayEntry] {
         if shouldShowPartialSkeleton { return [] }
-        let entries = visibleEntries
+        let (entries, embedded) = visibleTimeline
         guard !entries.isEmpty else { return [] }
         let viewIDs = entries.map { store.stableViewID(for: $0.id) }
         let childRequestsByRun = localChildRequestsByRun
@@ -541,19 +547,13 @@ struct ChatDetailView: View {
             switch entry {
             case .mainRun(let run, _):
                 let delegations = (outgoingDelegations?[run.id] ?? []).compactMap { item -> DelegatedRunSpec? in
-                    guard item.isBackgroundTopic, item.chatId == currentChatId,
-                          let topic = snapshot.topics.first(where: { $0.id == item.sessionId }) else { return item }
-                    if let origin = topic.opening?.originRunId, outgoingDelegations?[origin]?.contains(where: {
-                        $0.isBackgroundTopic && $0.sessionId == item.sessionId
-                    }) == true, entries.contains(where: {
-                        if case .mainRun(let parent, _) = $0 { return parent.id == origin }
-                        return false
-                    }), origin != run.id || (item.turn ?? 1) > 1 { return nil }
+                    guard item.isBackgroundTopic, let topic = embedded[item.sessionId] else { return item }
+                    guard topic.opening?.originRunId == run.id, (item.turn ?? 1) == 1 else { return nil }
                     var card = item
-                    if !topic.latestReplyIsUser, !topic.latestReplyText.isEmpty {
-                        card.summary = topic.latestReplyText
+                    if !topic.latestReplyIsUser, !topic.latestReplyText.isEmpty, !topic.runs.isEmpty {
+                        card.summary = String(topic.latestReplyText.prefix(480))
                     }
-                    if let latest = topic.activeRun ?? topic.runs.last {
+                    if let latest = topic.activeRun ?? topic.runs.last, latest.localDelegation == true {
                         card.runId = latest.id
                         card.status = latest.status ?? item.status
                     }

@@ -308,7 +308,6 @@ object LeverStoreProjections {
 
         val entries = mutableListOf<TimelineEntry>()
 
-
         val chatTitleById = records
             .filter { it.kind == "chat" }
             .associate { it.id to it.title.orEmpty() }
@@ -428,8 +427,11 @@ object LeverStoreProjections {
         for (run in mainRuns) {
             val children = run.createdTopics.orEmpty().mapNotNull { ref ->
                 val child = topicsById[ref.sessionId] ?: return@mapNotNull null
-                if (child.chatId == run.chatId && child.opening?.autoCreated == true &&
-                    child.opening.originRunId == run.id && embedded.add(child.id)) child else null
+                if (child.chatId != run.chatId || child.opening?.autoCreated != true ||
+                    child.opening.originRunId != run.id || child.runs.firstOrNull()?.localDelegation != true ||
+                    !embedded.add(child.id)
+                ) return@mapNotNull null
+                child
             }
             entries.add(TimelineEntry.MainRun(run, requestsByRun[run.id].orEmpty(), children))
         }

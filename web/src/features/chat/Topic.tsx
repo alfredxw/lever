@@ -21,11 +21,11 @@ import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
-  ArrowUpRight,
-  ChevronDown,
   ArrowRight,
+  ArrowUpRight,
   BookmarkPlus,
   Check,
+  ChevronDown,
   ChevronRight,
   CirclePause,
   CircleX,
@@ -225,6 +225,7 @@ const emptyRequests: Request[] = [];
 
 type EmbeddedTopic = {
   requests: Request[];
+  summary?: string;
   conversation: (focus: boolean) => ReactNode;
 };
 
@@ -405,8 +406,15 @@ export const Topic = memo(function Topic({
   const [detail, setDetail] = useState<"preview" | "reply" | null>(null);
   if (embedded) {
     const expanded = detail !== null && !selected;
-    const message = preview.items.slice().reverse().find((item) => !item.user)?.text;
-    const status = embedded.requests.length ? "waiting_user" : latest.status;
+    const message =
+      preview.items.filter((item) => !item.user).at(-1)?.text || embedded.summary;
+    const status = embedded.requests.length
+      ? "waiting_user"
+      : lifecycle === "queued" ||
+          lifecycle === "running" ||
+          lifecycle === "waiting_user"
+        ? lifecycle
+        : latest.status;
     return (
       <Collapsible
         className={cn(
@@ -425,40 +433,104 @@ export const Topic = memo(function Topic({
             <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
               <RunStatus status={status} />
               {session.workingCopyName && <span>{session.workingCopyName}</span>}
-              <span className="truncate">{latest.selection.model}</span>
+              {latest.selection.model && (
+                <span className="truncate">{latest.selection.model}</span>
+              )}
+              {diff && onOpenDiff && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  type="button"
+                  title={t("chat.topicOpenDiff")}
+                  onClick={() => onOpenDiff(session.id)}
+                >
+                  <span className="text-(--diff-added)">+{diff.additions}</span>
+                  <span className="text-(--diff-removed)">-{diff.deletions}</span>
+                </Button>
+              )}
               {summary?.unread && <span>{t("chat.topicStatus.unread")}</span>}
             </div>
             {!expanded && (latest.error || message) && (
-              <p className={cn("line-clamp-2 text-xs wrap-break-word text-muted-foreground",
-                latest.error && "text-destructive")}>{latest.error || message}</p>
+              <p
+                className={cn(
+                  "line-clamp-2 text-xs wrap-break-word text-muted-foreground",
+                  latest.error && "text-destructive",
+                )}
+              >
+                {latest.error || message}
+              </p>
             )}
           </div>
           {pinFooterAction}
         </div>
         <div className="flex flex-wrap items-center gap-1 px-2 py-1.5 text-muted-foreground">
           {!expanded && !agent.archived && (
-            <Button type="button" variant="ghost" size="sm"
-              onClick={() => selected ? handleOpen() : setDetail("reply")}>
-              <MessageCircle />{t("chat.replyAction")}
-              {props.replyCount > 0 && props.replyCount}
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => (selected ? handleOpen() : setDetail("reply"))}
+            >
+              <MessageCircle />
+              {t("chat.replyAction")}
+              {props.replyCount > 0 && (
+                <span className="text-xs tabular-nums">{props.replyCount}</span>
+              )}
             </Button>
           )}
           {!selected && (
             <CollapsibleTrigger asChild>
               <Button type="button" variant="ghost" size="sm">
                 <ChevronDown className={cn(expanded && "rotate-180")} />
-                {t(expanded ? "chat.collapseCurrentTopic" : "chat.expandTaskDetails")}
+                {t(
+                  expanded
+                    ? "chat.collapseCurrentTopic"
+                    : "chat.expandTaskDetails",
+                )}
               </Button>
             </CollapsibleTrigger>
           )}
-          <Button type="button" variant="ghost" size="sm" className="ms-auto"
-            onClick={() => { setDetail(null); handleOpen(); }} {...intent}>
-            {t("chat.openDelegation")}<ArrowUpRight />
+          {summary?.canClear && onClear && !agent.archived && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => onClear(session.id, summary.unreadSequence, title)}
+            >
+              <Check />
+              {t("chat.topicAction.clear")}
+            </Button>
+          )}
+          {cleared && onRestore && !agent.archived && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => onRestore(session.id, title)}
+            >
+              <RotateCcw />
+              {t("chat.topicAction.restore")}
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="ms-auto"
+            onClick={() => {
+              setDetail(null);
+              handleOpen();
+            }}
+            {...intent}
+          >
+            {t("chat.openDelegation")}
+            <ArrowUpRight />
           </Button>
         </div>
-        {!expanded && embedded.requests.map((request) => (
-          <RequestCard key={request.id} request={request} />
-        ))}
+        {!expanded &&
+          embedded.requests.map((request) => (
+            <RequestCard key={request.id} request={request} />
+          ))}
         <CollapsibleContent className="relative h-[clamp(20rem,55vh,36rem)] overflow-hidden rounded-b-lg border-t bg-background">
           {expanded && embedded.conversation(detail === "reply")}
         </CollapsibleContent>
@@ -2152,7 +2224,7 @@ function TopicConversationContent({
                 <RunContent
                   hideUserMessage={
                     run.localDelegation && session.opening?.autoCreated &&
-                    run.sequence === props.root?.sequence && run.input === session.opening.brief
+                    run.id === props.root?.id && !query.hasNextPage && run.input === session.opening.brief
                   }
                   showRuntimeHandoff={
                     run !== runs[0] ||

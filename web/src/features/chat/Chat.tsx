@@ -1215,7 +1215,13 @@ function ChatContent(props: ChatProps) {
     topicSummaries,
   ]);
   const embedded = useMemo(
-    () => embeddedTopics(visibleEntries, sessions, runs, aggregateAll ? undefined : delegations),
+    () =>
+      embeddedTopics(
+        visibleEntries,
+        sessions,
+        runs,
+        aggregateAll ? undefined : delegations,
+      ),
     [visibleEntries, sessions, runs, aggregateAll, delegations],
   );
   const readCursor = view.hasPreviousPage ? undefined : latestPage?.cursor;
@@ -1224,7 +1230,9 @@ function ChatContent(props: ChatProps) {
     useFloatingDockHeight<HTMLDivElement>();
   const pendingComposerFocus = useRef(false);
   const focusActiveComposerNow = useCallback(() => {
-    const editor = panel.current?.querySelector<HTMLElement>(":scope > .chat-composer-wrap .prompt-editor, :scope.chat-topic-view .prompt-editor");
+    const editor = panel.current?.querySelector<HTMLElement>(
+      ":scope > .chat-composer-wrap .prompt-editor, :scope.chat-topic-view .prompt-editor",
+    );
     if (!editor) return false;
     if (document.activeElement !== editor) {
       editor.focus({ preventScroll: true });
@@ -1680,9 +1688,12 @@ function ChatContent(props: ChatProps) {
       | { rowKind: "context-reset"; reset: ContextReset; isTrailing: boolean };
     const out: TimelineRowItem[] = [];
     // Search needs the original root entry to highlight its text.
-    const rows = embedded.size && !find.open
-      ? visibleEntries.filter((e) => e.kind !== "topic" || !embedded.has(e.sessionId))
-      : visibleEntries;
+    const rows =
+      embedded.size && !find.open
+        ? visibleEntries.filter(
+            (e) => e.kind !== "topic" || !embedded.has(e.sessionId),
+          )
+        : visibleEntries;
     const resets =
       aggregateAll || !main?.contextResets?.length ? [] : main.contextResets;
     if (resets.length === 0) {
@@ -1741,40 +1752,50 @@ function ChatContent(props: ChatProps) {
     const topicDelegationSource = activeDelegations?.sources?.[session.id];
     const topicDelegationSenderName =
       topicDelegationSource && !topicDelegationSource.deviceId
-        ? (agents.find(
-            (item) => item.id === topicDelegationSource.agentId,
-          )?.name ?? topicDelegationSource.agentName)
+        ? (agents.find((item) => item.id === topicDelegationSource.agentId)
+            ?.name ?? topicDelegationSource.agentName)
         : topicDelegationSource?.agentName;
     return (
       <Topic
         key={entry.runId}
-        embedded={background ? {
-          requests: activeRequestsList.filter((req) =>
-            req.status === "pending" &&
-            (req.sessionId === session.id || req.runId === background.runId)),
-          conversation: (focus) => (
-            <ComposerDockSlotProvider content={null}>
-              <TopicConversation
-                positions={props.positions}
-                chatId={session.chatId}
-                sessionId={session.id}
-                agent={agent}
-                onOpenFile={onOpenFile}
-                onOpenTool={openInlineTopicTool}
-                onOpenRun={onOpenRun}
-                onOpenAgent={onOpenAgent}
-                onForward={onForward}
-                onRead={onRead}
-                lastReadCursor={readCursors[session.id]}
-                unreadSequence={topicSummaries.get(session.id)?.unreadSequence}
-                enabled={enabled}
-                visible={visible}
-                focus={focus}
-                focusedPane={false}
-              />
-            </ComposerDockSlotProvider>
-          ),
-        } : undefined}
+        embedded={
+          background
+            ? {
+                requests: activeRequestsList.filter(
+                  (req) =>
+                    req.status === "pending" &&
+                    (req.sessionId === session.id ||
+                      req.runId === background.runId ||
+                      liveRuns?.get(req.runId)?.sessionId === session.id),
+                ),
+                summary: background.summary,
+                conversation: (focus) => (
+                  <ComposerDockSlotProvider content={null}>
+                    <TopicConversation
+                      positions={props.positions}
+                      chatId={session.chatId}
+                      sessionId={session.id}
+                      agent={agent}
+                      onOpenFile={onOpenFile}
+                      onOpenTool={openInlineTopicTool}
+                      onOpenRun={onOpenRun}
+                      onOpenAgent={onOpenAgent}
+                      onForward={onForward}
+                      onRead={onRead}
+                      lastReadCursor={readCursors[session.id]}
+                      unreadSequence={
+                        topicSummaries.get(session.id)?.unreadSequence
+                      }
+                      enabled={enabled}
+                      visible={visible}
+                      focus={focus}
+                      focusedPane={false}
+                    />
+                  </ComposerDockSlotProvider>
+                ),
+              }
+            : undefined
+        }
         session={session}
         root={run}
         agent={agent}
@@ -1785,9 +1806,7 @@ function ChatContent(props: ChatProps) {
             ? emptyRuns
             : (activeRunsBySession.get(session.id) ?? emptyRuns)
         }
-        hasLiveRun={
-          aggregateAll ? liveSessionIds.has(session.id) : false
-        }
+        hasLiveRun={aggregateAll ? liveSessionIds.has(session.id) : false}
         replyCount={entry.replyCount}
         previewRuns={topicPreviews.get(session.id)}
         previewUpdatedAt={activeView.dataUpdatedAt}
@@ -1803,9 +1822,7 @@ function ChatContent(props: ChatProps) {
         onClear={onClearTopic}
         onRestore={onRestoreTopic}
         onOpenDiff={openTopicDiff}
-        onOpenChat={
-          aggregateAll ? toggleChatFacet : selectSpecificChat
-        }
+        onOpenChat={aggregateAll ? toggleChatFacet : selectSpecificChat}
         onRevealTopic={revealLocalTopic}
         onLocateTask={onLocateTask}
         onExpand={aggregateAll || !botChat ? onExpand : undefined}
@@ -2398,7 +2415,7 @@ function ChatContent(props: ChatProps) {
                     renderDelegatedTopic={children && embedded.size ? (child) => {
                       const link = embedded.get(child.sessionId);
                       if (!link || !isBackgroundTopic(child, chatId)) return null;
-                      if (find.open || child.runId !== link.entry.runId) return false;
+                      if (find.open || child !== link.child) return false;
                       return renderTopic(link.entry, child);
                     } : undefined}
                     onOpenRun={onOpenRun}

@@ -17,6 +17,25 @@ import org.junit.Test
 
 class LeverCoreLogicTest {
     @Test
+    fun backgroundTopicStaysInDrawerAndOnlyFoldsWithLoadedParent() {
+        val main = ArchiveRecord("session", "main", chatId = "chat", type = "main")
+        val topic = ArchiveRecord("session", "task", chatId = "chat", type = "topic", title = "Review",
+            opening = TopicOpening(originRunId = "parent", autoCreated = true))
+        val child = ArchiveRecord("run", "child", chatId = "chat", sessionId = "task", localDelegation = true)
+        val parent = ArchiveRecord("run", "parent", chatId = "chat", sessionId = "main",
+            createdTopics = listOf(CreatedTopicRef("task", "chat", "Review")))
+        fun snapshot(vararg records: ArchiveRecord) = LeverStoreProjections.buildTimelineSnapshot(
+            "mac", "chat", "agent", listOf(main, topic, *records),
+            emptyList(), emptyList(), emptyList(), emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap(),
+        )
+        val complete = snapshot(parent, child)
+        assertEquals("task", complete.topics.single().id)
+        assertEquals("task", (complete.entries.single() as TimelineEntry.MainRun).backgroundTopics.single().id)
+        assertTrue(snapshot(child).entries.single() is TimelineEntry.TopicCard)
+        assertEquals(2, snapshot(parent, child.copy(localDelegation = false)).entries.size)
+    }
+
+    @Test
     fun compactsModelNamesMatchingIOS() {
         assertEquals("6.2 Sol", compactModelDisplayName("openai/gpt-6.2-sol"))
         assertEquals("4 Neon", compactModelDisplayName("Gemini 4 Neon"))
