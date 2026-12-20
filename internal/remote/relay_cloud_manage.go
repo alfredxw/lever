@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"errors"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"lever/internal/cloudclient"
 	"lever/internal/pushclient"
+	"lever/internal/relay"
 	p "lever/internal/remoteproto"
 )
 
@@ -62,6 +64,38 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 			// Preserve existing secret when updating endpoint/quicPort/tlsPin without re-entering secret.
 			existing := m.loadRelayConfig(ctx)
 			cfg.Secret = existing.Secret
+		}
+		if err := m.saveRelayConfig(ctx, cfg); err != nil {
+			return nil, err
+		}
+		return m.RelayStatus(ctx), nil
+
+	case "relay_enroll":
+		h.configMu.Lock()
+		defer h.configMu.Unlock()
+		if in.Relay == nil || strings.TrimSpace(in.Relay.Endpoint) == "" {
+			return nil, errors.New("relay endpoint is required")
+		}
+		if strings.TrimSpace(cin.TargetDeviceID) == "" || strings.TrimSpace(cin.Code) == "" {
+			return nil, errors.New("inviter host ID and enrollment token are required")
+		}
+		var tc *tls.Config
+		if pin := strings.TrimSpace(in.Relay.TLSPin); pin != "" {
+			if !p.ValidTLSPin(pin) {
+				return nil, errors.New("invalid relay TLS SPKI pin")
+			}
+			tc = p.PinnedTLSConfig(pin)
+		}
+		secret, err := relay.RedeemEnrollment(ctx, strings.TrimSpace(in.Relay.Endpoint), strings.TrimSpace(cin.TargetDeviceID), strings.TrimSpace(cin.Code), tc)
+		if err != nil {
+			return nil, err
+		}
+		cfg := RelayConfig{
+			Enabled:  true,
+			Endpoint: strings.TrimSpace(in.Relay.Endpoint),
+			QUICPort: in.Relay.QUICPort,
+			Secret:   secret,
+			TLSPin:   strings.TrimSpace(in.Relay.TLSPin),
 		}
 		if err := m.saveRelayConfig(ctx, cfg); err != nil {
 			return nil, err
@@ -423,135 +457,13 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		}, nil
 
 	case "cloud_invite_start":
-		cfg := m.loadCloudConfig(ctx)
-		if cfg.AccessToken == "" || cfg.AccountID == "" || !cfg.Endorsed {
-			return nil, errors.New("请先在本机登录并背书 Lever Cloud 账号")
-		}
-		cli, err := m.cloudClientFor(ctx, cfg)
-		if err != nil {
-			return nil, err
-		}
-		qrSecret, err := cloudclient.GenerateInviteSecret()
-		if err != nil {
-			return nil, err
-		}
-		_, serverSecretHash, macKey := cloudclient.DeriveInviteKeys(qrSecret)
-		inviterName := strings.TrimSpace(cin.DeviceName)
-		if inviterName == "" {
-			m.mu.RLock()
-			inviterName = m.cloudDeviceName
-			m.mu.RUnlock()
-		}
-		if inviterName == "" {
-			inviterName, _ = os.Hostname()
-		}
-		if inviterName == "" {
-			inviterName = "Lever"
-		}
-		inviteID, expiresAt, err := cli.CreateDeviceInvite(ctx, serverSecretHash, inviterName)
-		if err != nil {
-			return nil, err
-		}
-		m.mu.Lock()
-		now := time.Now().UTC()
-		for k, v := range m.activeInvites {
-			if now.After(v.ExpiresAt) {
-				delete(m.activeInvites, k)
-			}
-		}
-		m.activeInvites[inviteID] = activeCloudInvite{
-			InviteID:  inviteID,
-			MACKey:    macKey,
-			ExpiresAt: expiresAt,
-		}
-		m.mu.Unlock()
-		qrLink := cloudclient.BuildDeviceInviteLink(cfg.ControlPlaneURL, inviteID, qrSecret, cfg.PinnedRootPub, inviterName)
-		return map[string]any{
-			"inviteId":  inviteID,
-			"expiresAt": expiresAt,
-			"qrLink":    qrLink,
-		}, nil
+		return m.startCloudInvite(ctx, cin.DeviceName)
 
 	case "cloud_invite_poll":
-		inviteID := strings.TrimSpace(cin.InviteID)
-		if inviteID == "" {
-			return nil, errors.New("inviteId is required")
-		}
-		cfg := m.loadCloudConfig(ctx)
-		if cfg.AccessToken == "" || cfg.AccountID == "" || !cfg.Endorsed {
-			return nil, errors.New("请先在本机登录并背书 Lever Cloud 账号")
-		}
-		m.mu.RLock()
-		active, ok := m.activeInvites[inviteID]
-		m.mu.RUnlock()
-		if !ok {
-			return map[string]any{"status": "expired"}, nil
-		}
-		cli, err := m.cloudClientFor(ctx, cfg)
-		if err != nil {
-			return nil, err
-		}
-		st, err := cli.GetDeviceInvite(ctx, inviteID)
-		if err != nil {
-			return nil, err
-		}
-		switch st.Status {
-		case "pending":
-			return map[string]any{"status": "pending", "expiresAt": st.ExpiresAt}, nil
-		case "claimed":
-			if st.Joiner == nil {
-				return map[string]any{"status": "pending", "expiresAt": st.ExpiresAt}, nil
-			}
-			if !cloudclient.VerifyDeviceInviteMAC(
-				active.MACKey,
-				inviteID,
-				st.Joiner.DeviceID,
-				ed25519.PublicKey(st.Joiner.PublicKey),
-				st.Joiner.Platform,
-				st.Joiner.Role,
-				st.Joiner.ClaimMAC,
-			) {
-				m.mu.Lock()
-				delete(m.activeInvites, inviteID)
-				m.mu.Unlock()
-				_ = cli.CancelDeviceInvite(ctx, inviteID)
-				return nil, errors.New("二维码安全校验失败，请关闭后重新生成")
-			}
-			dev, err := cli.ApproveDeviceInvite(ctx, cfg.AccountID, inviteID, *st.Joiner)
-			if err != nil {
-				return nil, err
-			}
-			m.mu.Lock()
-			delete(m.activeInvites, inviteID)
-			m.mu.Unlock()
-			views, _ := m.SyncCloudDevices(ctx)
-			return map[string]any{
-				"status":  "approved",
-				"device":  dev,
-				"devices": views,
-			}, nil
-		default:
-			m.mu.Lock()
-			delete(m.activeInvites, inviteID)
-			m.mu.Unlock()
-			return map[string]any{"status": st.Status}, nil
-		}
+		return m.pollCloudInvite(ctx, cin.InviteID)
 
 	case "cloud_invite_cancel":
-		inviteID := strings.TrimSpace(cin.InviteID)
-		if inviteID == "" {
-			return map[string]any{"ok": true}, nil
-		}
-		m.mu.Lock()
-		delete(m.activeInvites, inviteID)
-		m.mu.Unlock()
-		cfg := m.loadCloudConfig(ctx)
-		if cfg.AccessToken != "" {
-			if cli, err := m.cloudClientFor(ctx, cfg); err == nil {
-				_ = cli.CancelDeviceInvite(ctx, inviteID)
-			}
-		}
-		return map[string]any{"ok": true}, nil
+		return m.cancelCloudInvite(ctx, cin.InviteID)
 
 	case "cloud_invite_join":
 		return m.joinCloudInvite(ctx, cin.QRLink, cin.DeviceName, cin.Role)
@@ -1068,6 +980,140 @@ func (m *relayCloudManager) completeQRCloudSignIn(
 		out["entitlements"] = *polled.Entitlements
 	}
 	return out, nil
+}
+
+func (m *relayCloudManager) startCloudInvite(ctx context.Context, deviceName string) (map[string]any, error) {
+	cfg := m.loadCloudConfig(ctx)
+	if cfg.AccessToken == "" || cfg.AccountID == "" || !cfg.Endorsed {
+		return nil, errors.New("请先在本机登录并背书 Lever Cloud 账号")
+	}
+	cli, err := m.cloudClientFor(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	qrSecret, err := cloudclient.GenerateInviteSecret()
+	if err != nil {
+		return nil, err
+	}
+	_, serverSecretHash, macKey := cloudclient.DeriveInviteKeys(qrSecret)
+	inviterName := strings.TrimSpace(deviceName)
+	if inviterName == "" {
+		m.mu.RLock()
+		inviterName = m.cloudDeviceName
+		m.mu.RUnlock()
+	}
+	if inviterName == "" {
+		inviterName, _ = os.Hostname()
+	}
+	if inviterName == "" {
+		inviterName = "Lever"
+	}
+	inviteID, expiresAt, err := cli.CreateDeviceInvite(ctx, serverSecretHash, inviterName)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	now := time.Now().UTC()
+	for k, v := range m.activeInvites {
+		if now.After(v.ExpiresAt) {
+			delete(m.activeInvites, k)
+		}
+	}
+	m.activeInvites[inviteID] = activeCloudInvite{
+		InviteID:  inviteID,
+		MACKey:    macKey,
+		ExpiresAt: expiresAt,
+	}
+	m.mu.Unlock()
+	qrLink := cloudclient.BuildDeviceInviteLink(cfg.ControlPlaneURL, inviteID, qrSecret, cfg.PinnedRootPub, inviterName)
+	return map[string]any{
+		"inviteId":  inviteID,
+		"expiresAt": expiresAt,
+		"qrLink":    qrLink,
+	}, nil
+}
+
+func (m *relayCloudManager) pollCloudInvite(ctx context.Context, inviteID string) (map[string]any, error) {
+	inviteID = strings.TrimSpace(inviteID)
+	if inviteID == "" {
+		return nil, errors.New("inviteId is required")
+	}
+	cfg := m.loadCloudConfig(ctx)
+	if cfg.AccessToken == "" || cfg.AccountID == "" || !cfg.Endorsed {
+		return nil, errors.New("请先在本机登录并背书 Lever Cloud 账号")
+	}
+	m.mu.RLock()
+	active, ok := m.activeInvites[inviteID]
+	m.mu.RUnlock()
+	if !ok {
+		return map[string]any{"status": "expired"}, nil
+	}
+	cli, err := m.cloudClientFor(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	st, err := cli.GetDeviceInvite(ctx, inviteID)
+	if err != nil {
+		return nil, err
+	}
+	switch st.Status {
+	case "pending":
+		return map[string]any{"status": "pending", "expiresAt": st.ExpiresAt}, nil
+	case "claimed":
+		if st.Joiner == nil {
+			return map[string]any{"status": "pending", "expiresAt": st.ExpiresAt}, nil
+		}
+		if !cloudclient.VerifyDeviceInviteMAC(
+			active.MACKey,
+			inviteID,
+			st.Joiner.DeviceID,
+			ed25519.PublicKey(st.Joiner.PublicKey),
+			st.Joiner.Platform,
+			st.Joiner.Role,
+			st.Joiner.ClaimMAC,
+		) {
+			m.mu.Lock()
+			delete(m.activeInvites, inviteID)
+			m.mu.Unlock()
+			_ = cli.CancelDeviceInvite(ctx, inviteID)
+			return nil, errors.New("二维码安全校验失败，请关闭后重新生成")
+		}
+		dev, err := cli.ApproveDeviceInvite(ctx, cfg.AccountID, inviteID, *st.Joiner)
+		if err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		delete(m.activeInvites, inviteID)
+		m.mu.Unlock()
+		views, _ := m.SyncCloudDevices(ctx)
+		return map[string]any{
+			"status":  "approved",
+			"device":  dev,
+			"devices": views,
+		}, nil
+	default:
+		m.mu.Lock()
+		delete(m.activeInvites, inviteID)
+		m.mu.Unlock()
+		return map[string]any{"status": st.Status}, nil
+	}
+}
+
+func (m *relayCloudManager) cancelCloudInvite(ctx context.Context, inviteID string) (map[string]any, error) {
+	inviteID = strings.TrimSpace(inviteID)
+	if inviteID == "" {
+		return map[string]any{"ok": true}, nil
+	}
+	m.mu.Lock()
+	delete(m.activeInvites, inviteID)
+	m.mu.Unlock()
+	cfg := m.loadCloudConfig(ctx)
+	if cfg.AccessToken != "" {
+		if cli, err := m.cloudClientFor(ctx, cfg); err == nil {
+			_ = cli.CancelDeviceInvite(ctx, inviteID)
+		}
+	}
+	return map[string]any{"ok": true}, nil
 }
 
 func (m *relayCloudManager) joinCloudInvite(ctx context.Context, qrLink, deviceName, role string) (map[string]any, error) {

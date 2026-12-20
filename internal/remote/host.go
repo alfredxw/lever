@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,6 +43,7 @@ type Host struct {
 	works                     http.Handler
 	lanClient                 lanclient.Client
 	sshPool                   *sshTunnelPool
+	sshOps                    *sshRemoteOps
 	relayCloud                *relayCloudManager
 	lanMu                     sync.Mutex
 	listenAddr, advertiseAddr string
@@ -312,6 +314,28 @@ func (h *Host) bindings(ctx context.Context, includeLogin bool) ([]Binding, erro
 	return list, nil
 }
 
+// SavedPeerListenAddr returns the persisted peer listener address when a
+// headless node has opted into non-loopback intranet listening, or "".
+func (h *Host) SavedPeerListenAddr(ctx context.Context) string {
+	var raw string
+	if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", peerListenAddrSetting).Scan(&raw); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(raw)
+}
+
+func (h *Host) savePeerListenAddr(ctx context.Context, bind string) error {
+	bind = strings.TrimSpace(bind)
+	return h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+		if bind == "" {
+			_, err := tx.Exec("DELETE FROM settings WHERE key=?", peerListenAddrSetting)
+			return err
+		}
+		_, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", peerListenAddrSetting, bind)
+		return err
+	})
+}
+
 // ListenPeer configures the dedicated, authenticated TLS listener for a headless
 // Node. Its full local workbench continues to use a separate loopback listener.
 func (h *Host) ListenPeer(bind, advertise string) (string, error) {
@@ -348,6 +372,7 @@ func (h *Host) syncLANLocked(want bool) (string, error) {
 				NodeID:    h.App.Store.DeviceID,
 				LocalAddr: localDialAddr(lan.ln),
 				Advertise: lan.addr,
+				LANAddrs:  lan.allAddrs(),
 			})
 		}
 		h.mu.Unlock()

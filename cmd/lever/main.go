@@ -150,8 +150,8 @@ func main() {
 		}
 		return
 	}
-	// Older SSH clients invoke both commands without a data directory.
-	if (flag.Arg(0) == "remote" && flag.Arg(1) == "bootstrap" && flag.Arg(2) != "--help") || (flag.Arg(0) == "serve" && flag.Arg(1) == "--stdio") {
+	// Older SSH clients invoke these commands without a data directory.
+	if (flag.Arg(0) == "remote" && (flag.Arg(1) == "bootstrap" || flag.Arg(1) == "cloud" || flag.Arg(1) == "relay") && flag.Arg(2) != "--help") || (flag.Arg(0) == "serve" && (flag.Arg(1) == "--stdio" || flag.Arg(1) == "--daemon")) {
 		explicit := os.Getenv("LEVER_DATA_DIR") != ""
 		flag.Visit(func(f *flag.Flag) {
 			if f.Name == "data-dir" {
@@ -228,6 +228,9 @@ func serveNode(args []string, dir, defaultBind string) error {
 	if opts.stdio {
 		return serveNodeStdio(opts.dir, opts.bind)
 	}
+	if opts.daemon {
+		return ensureDaemonMode(opts.dir, opts.bind, os.Stdout)
+	}
 	if opts.caCert != "" {
 		if err := remoteproto.ConfigureRootCA(opts.caCert); err != nil {
 			return err
@@ -250,12 +253,18 @@ func serveNode(args []string, dir, defaultBind string) error {
 	if err != nil {
 		return err
 	}
-	addr, err := server.Remote.ListenPeer(opts.bind, opts.advertise)
+	effectiveBind := opts.bind
+	if opts.advertise == "" && (effectiveBind == "127.0.0.1:8091" || !opts.bindExplicit) {
+		if saved := server.Remote.SavedPeerListenAddr(ctx); saved != "" {
+			effectiveBind = saved
+		}
+	}
+	addr, err := server.Remote.ListenPeer(effectiveBind, opts.advertise)
 	if err != nil {
 		return errors.Join(err, host.Stop(server))
 	}
 	if opts.jsonReady {
-		err = json.NewEncoder(os.Stdout).Encode(map[string]any{"version": 1, "ready": true, "nodeId": server.App.Store.DeviceID, "listen": opts.bind, "advertise": addr})
+		err = json.NewEncoder(os.Stdout).Encode(map[string]any{"version": 1, "ready": true, "nodeId": server.App.Store.DeviceID, "listen": effectiveBind, "advertise": addr})
 	} else {
 		_, err = fmt.Fprintln(os.Stdout, "Lever Node", server.App.Store.DeviceID, addr)
 	}
@@ -269,6 +278,7 @@ type serveOptions struct {
 	dir                     string
 	bind, advertise, caCert string
 	jsonReady, stdio        bool
+	daemon, bindExplicit    bool
 }
 
 func parseServeFlags(args []string, dir, defaultBind string) (*serveOptions, error) {
@@ -279,11 +289,18 @@ func parseServeFlags(args []string, dir, defaultBind string) (*serveOptions, err
 	caCert := fs.String("ca-cert", "", "custom Root CA PEM file for Relay/Cloud TLS")
 	jsonReady := fs.Bool("json", false, "emit one versioned JSON readiness record")
 	stdio := fs.Bool("stdio", false, "bridge stdin/stdout via SMUX to the resident peer listener (for SSH)")
+	daemon := fs.Bool("daemon", false, "ensure resident peer daemon is running, print JSON status, and exit")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
 	if fs.NArg() != 0 {
 		return nil, errors.New("unexpected serve argument")
 	}
-	return &serveOptions{dir, *bind, *advertise, *caCert, *jsonReady, *stdio}, nil
+	bindExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "listen" {
+			bindExplicit = true
+		}
+	})
+	return &serveOptions{dir, *bind, *advertise, *caCert, *jsonReady, *stdio, *daemon, bindExplicit}, nil
 }

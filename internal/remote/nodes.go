@@ -38,6 +38,7 @@ type connectedNode struct {
 	cancel      context.CancelFunc
 	view        NodeOverview
 	customName  string
+	sshHost     string
 	lastLANAddr string
 	watchWake   chan struct{}
 	probeDirty  atomic.Bool
@@ -67,6 +68,8 @@ type NodeView struct {
 	LastRoute        string `json:"lastRoute,omitempty"`
 	DisconnectStage  string `json:"disconnectStage,omitempty"`
 	DisconnectReason string `json:"disconnectReason,omitempty"`
+	SSHHost          string `json:"sshHost,omitempty"`
+	CanWakeSSH       bool   `json:"canWakeSsh,omitempty"`
 }
 
 func (h *Host) directPeers(ctx context.Context) ([]p.ClientState, error) {
@@ -171,8 +174,14 @@ func (h *Host) refreshNodes(ctx context.Context) bool {
 		return false
 	}
 	sshChanged := map[string]bool{}
+	sshHosts := map[string]string{}
 	if h.sshPool != nil {
 		if sshConfigs, serr := h.sshPeerConfigs(ctx); serr == nil {
+			for _, cfg := range sshConfigs {
+				if cfg.SSHHost != "" {
+					sshHosts[cfg.NodeID] = cfg.SSHHost
+				}
+			}
 			for _, id := range h.sshPool.SyncConfigs(sshConfigs) {
 				sshChanged[id] = true
 			}
@@ -186,7 +195,7 @@ func (h *Host) refreshNodes(ctx context.Context) bool {
 	for _, st := range direct {
 		st.Key = key
 		id := st.Membership.Hub.ID
-		if p.IsSSHAddr(st.LANAddr) && strings.TrimSpace(st.HostName) != "" {
+		if (p.IsSSHAddr(st.LANAddr) || sshHosts[id] != "") && strings.TrimSpace(st.HostName) != "" {
 			customNames[id] = strings.TrimSpace(st.HostName)
 		}
 		targets[id] = multinode.Target{Info: p.Device{Identity: st.Membership.Hub, Name: st.HostName, Platform: st.HostPlatform}, LAN: &st}
@@ -217,6 +226,7 @@ func (h *Host) refreshNodes(ctx context.Context) bool {
 			shouldWake := sshChanged[id] || n.lastLANAddr != lanAddr
 			n.lastLANAddr = lanAddr
 			n.customName = customNames[id]
+			n.sshHost = sshHosts[id]
 			n.router.Update(t)
 			if shouldWake {
 				n.wakeWatch()
@@ -231,6 +241,7 @@ func (h *Host) refreshNodes(ctx context.Context) bool {
 				h.desktop.forwards.StopNode(id)
 			},
 			customName:  customNames[id],
+			sshHost:     sshHosts[id],
 			lastLANAddr: lanAddr,
 			watchWake:   make(chan struct{}, 1),
 		}
@@ -553,6 +564,8 @@ func (h *Host) Nodes() []NodeView {
 			LastRoute:        status.LastRoute,
 			DisconnectStage:  status.DisconnectStage,
 			DisconnectReason: status.DisconnectReason,
+			SSHHost:          n.sshHost,
+			CanWakeSSH:       n.sshHost != "",
 		})
 	}
 	slices.SortFunc(out, func(a, b NodeView) int { return strings.Compare(a.Node.NodeID, b.Node.NodeID) })

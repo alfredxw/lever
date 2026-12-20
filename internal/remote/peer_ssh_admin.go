@@ -78,6 +78,35 @@ func (h *Host) bootstrapLocalNode(ctx context.Context, in Management) (any, erro
 			rootPaths = append(rootPaths, r.Path)
 		}
 	}
+
+	// Optionally upgrade or revert the peer TLS listener for Direct Intranet mode.
+	if in.DirectLAN || in.DisableDirectLAN {
+		h.lanMu.Lock()
+		port := 8091
+		isLoopback := h.lan == nil || h.lan.loopback
+		if h.lan != nil && h.lan.port > 0 {
+			port = h.lan.port
+		}
+		h.lanMu.Unlock()
+		if in.DirectLAN && isLoopback {
+			bind := "0.0.0.0:" + strconv.Itoa(port)
+			if _, lerr := h.ListenPeer(bind, ""); lerr != nil {
+				h.configMu.Unlock()
+				return nil, &app.Error{Status: 400, Message: "无法开启内网直连监听: " + lerr.Error()}
+			}
+			_ = h.savePeerListenAddr(ctx, bind)
+		} else if in.DirectLAN && !isLoopback {
+			_ = h.savePeerListenAddr(ctx, "0.0.0.0:"+strconv.Itoa(port))
+		} else if in.DisableDirectLAN && !isLoopback {
+			if _, lerr := h.ListenPeer("127.0.0.1:"+strconv.Itoa(port), ""); lerr != nil {
+				h.configMu.Unlock()
+				return nil, lerr
+			}
+			_ = h.savePeerListenAddr(ctx, "")
+		} else if in.DisableDirectLAN {
+			_ = h.savePeerListenAddr(ctx, "")
+		}
+	}
 	h.configMu.Unlock()
 
 	var ticket LANTicketResult
@@ -95,6 +124,13 @@ func (h *Host) bootstrapLocalNode(ctx context.Context, in Management) (any, erro
 	if hostName == "" {
 		hostName = "Lever"
 	}
+	h.mu.Lock()
+	lanAddr := h.lanAddr
+	lanAddrs := append([]string(nil), h.lanAddrs...)
+	h.mu.Unlock()
+	if isLoopbackPeerAddr(lanAddr) {
+		lanAddr = ""
+	}
 	return remoteBootstrapOutput{
 		SupportsSharing: true,
 		NodeID:          h.App.Store.DeviceID,
@@ -102,6 +138,8 @@ func (h *Host) bootstrapLocalNode(ctx context.Context, in Management) (any, erro
 		Version:         h.App.Version,
 		Access:          access,
 		BrowseRoots:     rootPaths,
+		LANAddr:         lanAddr,
+		LANAddrs:        lanAddrs,
 		Ticket:          ticket,
 	}, nil
 }
@@ -201,16 +239,18 @@ func (q *peerRequest) issueAdminLANTicket(_ http.ResponseWriter, r *http.Request
 	h.lanMu.Unlock()
 
 	if needUpgrade {
-		if _, err := h.ListenPeer("0.0.0.0:"+strconv.Itoa(port), ""); err != nil {
+		bind := "0.0.0.0:" + strconv.Itoa(port)
+		if _, err := h.ListenPeer(bind, ""); err != nil {
 			return nil, &app.Error{Status: 400, Message: "无法开启内网直连监听: " + err.Error()}
 		}
+		_ = h.savePeerListenAddr(r.Context(), bind)
 	}
 	return h.IssueLANTicket(r.Context())
 }
 
 // disableAdminLAN switches a non-loopback peer listener back to 127.0.0.1 so
 // only local / SSH-tunneled connections can reach the node.
-func (q *peerRequest) disableAdminLAN(_ http.ResponseWriter, _ *http.Request) (any, error) {
+func (q *peerRequest) disableAdminLAN(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if q.actor.lan != nil && q.actor.lan.Via != "" {
 		return nil, os.ErrPermission
 	}
@@ -231,5 +271,6 @@ func (q *peerRequest) disableAdminLAN(_ http.ResponseWriter, _ *http.Request) (a
 			return nil, err
 		}
 	}
+	_ = h.savePeerListenAddr(r.Context(), "")
 	return map[string]bool{"loopback": true}, nil
 }

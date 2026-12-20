@@ -166,7 +166,26 @@ func issueSelfSignedCert(priv ed25519.PrivateKey) (*tls.Certificate, time.Time, 
 	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, now.Add(60 * 24 * time.Hour), nil
 }
 
-const lanListenPortSetting = "lan_listen_port"
+const (
+	lanListenPortSetting  = "lan_listen_port"
+	peerListenAddrSetting = "remote_peer_listen_addr"
+)
+
+func isLoopbackPeerAddr(addr string) bool {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = strings.Trim(addr, "[]")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
 
 func (l *lanServer) allAddrs() []string {
 	if l == nil {
@@ -175,8 +194,11 @@ func (l *lanServer) allAddrs() []string {
 	if l.explicitAdvertise {
 		return p.SanitizePeerAddrs([]string{l.addr})
 	}
+	if l.loopback {
+		return nil
+	}
 	raw := make([]string, 0, len(l.ips)+1)
-	if l.addr != "" {
+	if l.addr != "" && !isLoopbackPeerAddr(l.addr) {
 		raw = append(raw, l.addr)
 	}
 	if l.port > 0 {
@@ -518,6 +540,9 @@ func (h *Host) handleDirectPair(w http.ResponseWriter, r *http.Request, body []b
 	h.mu.Lock()
 	lanAddr := h.lanAddr
 	h.mu.Unlock()
+	if isLoopbackPeerAddr(lanAddr) {
+		lanAddr = ""
+	}
 	h.App.RecordAnalyticsAction(analytics.ActionDevicePairedLAN)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

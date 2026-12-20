@@ -39,16 +39,19 @@ type Management struct {
 	Method          string            `json:"method,omitempty"`
 	Path            string            `json:"path,omitempty"`
 	Body            json.RawMessage   `json:"body,omitempty"`
-	SSH             *SSHAddConfig     `json:"ssh,omitempty"`
-	RelayAddress    string            `json:"relayAddress,omitempty"`
-	SSHHost         string            `json:"sshHost,omitempty"`
-	RemoteBin       string            `json:"remoteBin,omitempty"`
-	Rebuild         bool              `json:"rebuild,omitempty"`
-	BinaryPath      string            `json:"binaryPath,omitempty"`
-	BrowseRoots     []string          `json:"browseRoots,omitempty"`
-	AddDefaultRoots bool              `json:"addDefaultRoots,omitempty"`
-	IssueTicket     bool              `json:"issueTicket,omitempty"`
-	ExposeAll       *bool             `json:"exposeAll,omitempty"`
+	SSH              *SSHAddConfig     `json:"ssh,omitempty"`
+	Transport        string            `json:"transport,omitempty"`
+	RelayAddress     string            `json:"relayAddress,omitempty"`
+	SSHHost          string            `json:"sshHost,omitempty"`
+	RemoteBin        string            `json:"remoteBin,omitempty"`
+	Rebuild          bool              `json:"rebuild,omitempty"`
+	BinaryPath       string            `json:"binaryPath,omitempty"`
+	BrowseRoots      []string          `json:"browseRoots,omitempty"`
+	AddDefaultRoots  bool              `json:"addDefaultRoots,omitempty"`
+	IssueTicket      bool              `json:"issueTicket,omitempty"`
+	DirectLAN        bool              `json:"directLan,omitempty"`
+	DisableDirectLAN bool              `json:"disableDirectLan,omitempty"`
+	ExposeAll        *bool             `json:"exposeAll,omitempty"`
 	Relay           *RelayConfig      `json:"relay,omitempty"`
 	Cloud           *CloudManageInput `json:"cloud,omitempty"`
 }
@@ -204,6 +207,10 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		return h.relayInvitation(ctx)
 	case "ssh_deploy":
 		return h.RedeploySSHHost(ctx, in.ID, in.Rebuild, in.BinaryPath)
+	case "ssh_upgrade_transport":
+		return h.UpgradeSSHHostTransport(ctx, in.ID, in.Transport)
+	case "ssh_wake":
+		return h.WakeSSHHost(ctx, in.ID)
 	case "ssh_reconnect", "peer_reconnect":
 		if strings.TrimSpace(in.ID) == "" {
 			return nil, errors.New("select a remote host")
@@ -222,7 +229,7 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 	case "system_resume":
 		h.HandleSystemResume()
 		return map[string]any{"ok": true}, nil
-	case "relay_status", "relay_save", "relay_disconnect", "relay_pair",
+	case "relay_status", "relay_save", "relay_enroll", "relay_disconnect", "relay_pair",
 		"cloud_status", "cloud_providers", "cloud_reconnect", "cloud_email_start", "cloud_email_verify",
 		"cloud_oauth_start", "cloud_oauth_poll", "cloud_identities", "cloud_unlink_identity",
 		"cloud_register", "cloud_reset_root", "cloud_recover_root",

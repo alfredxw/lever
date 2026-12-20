@@ -375,10 +375,10 @@ esac`)
 	t.Setenv("MODE", "current")
 	t.Setenv("TEST_DIR", dir)
 	target := write("original", "exit 1")
-	if _, err := deployBinarySSH(t.Context(), "devbox", target, bin, true, true); err == nil || !strings.Contains(err.Error(), "不支持共享") {
+	if _, err := deployBinarySSH(t.Context(), "devbox", target, bin, true, true, ""); err == nil || !strings.Contains(err.Error(), "不支持共享") {
 		t.Fatalf("incompatible sharing deployment: %v", err)
 	}
-	_, err := deployBinarySSH(t.Context(), "devbox", target, bin, true, false)
+	_, err := deployBinarySSH(t.Context(), "devbox", target, bin, true, false, "")
 	if err == nil || !strings.Contains(err.Error(), "任务") {
 		t.Fatalf("busy deployment: %v", err)
 	}

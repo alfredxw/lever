@@ -25,7 +25,7 @@ func manageRemote(dir string, v remote.Management, out io.Writer) error {
 
 func runRemoteRelay(args []string, dir string, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
-		fmt.Fprintln(out, "lever remote relay status|set|disconnect|pair [flags]")
+		fmt.Fprintln(out, "lever remote relay status|set|enroll|disconnect|pair [flags]")
 		return nil
 	}
 	sub := args[0]
@@ -70,6 +70,43 @@ func runRemoteRelay(args []string, dir string, in io.Reader, out, errOut io.Writ
 			},
 		}, out)
 
+	case "enroll":
+		fs := flag.NewFlagSet("remote relay enroll", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+		endpoint := fs.String("endpoint", "", "standalone lever-relay HTTPS endpoint")
+		hostID := fs.String("host", "", "inviting host device ID")
+		token := fs.String("token", "", "one-time relay enrollment token")
+		tokenStdin := fs.Bool("token-stdin", false, "read one-time relay enrollment token from stdin")
+		quicPort := fs.Int("quic-port", 0, "optional UDP QUIC port (e.g. 443 or 8443)")
+		tlsPin := fs.String("tls-pin", "", "optional self-signed relay TLS SPKI pin")
+		if err := parseFlags(fs, args); err != nil {
+			return err
+		}
+		tokVal := strings.TrimSpace(*token)
+		if *tokenStdin {
+			s := bufio.NewScanner(in)
+			if s.Scan() {
+				tokVal = strings.TrimSpace(s.Text())
+			}
+		}
+		if strings.TrimSpace(*endpoint) == "" || strings.TrimSpace(*hostID) == "" || tokVal == "" {
+			return errors.New("usage: lever remote relay enroll --endpoint URL --host HOST_ID (--token TOKEN | --token-stdin)")
+		}
+		return requestWithTimeout(dir, "POST", "/remote", strings.TrimSpace(os.Getenv(executionTokenEnv)), nil, remote.Management{
+			Action: "relay_enroll",
+			Relay: &remote.RelayConfig{
+				Enabled:  true,
+				Endpoint: strings.TrimSpace(*endpoint),
+				QUICPort: *quicPort,
+				TLSPin:   strings.TrimSpace(*tlsPin),
+			},
+			Cloud: &remote.CloudManageInput{
+				TargetDeviceID: strings.TrimSpace(*hostID),
+				Code:           tokVal,
+			},
+		}, 30*time.Second, out)
+
 	case "disconnect":
 		fs := flag.NewFlagSet("remote relay disconnect", flag.ContinueOnError)
 		fs.SetOutput(errOut)
@@ -112,7 +149,7 @@ func runRemoteRelay(args []string, dir string, in io.Reader, out, errOut io.Writ
 	}
 }
 
-func runRemoteCloud(args []string, dir string, out, errOut io.Writer) error {
+func runRemoteCloud(args []string, dir string, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
 		fmt.Fprintln(out, "lever remote cloud status|profile|sessions|providers|login|verify|identities|link|unlink|register|reset-root|devices|rename|drain|endorse|approve-qr|join-invite|config|revoke|sync|logout|delete-account|checkout|portal [flags]")
 		return nil
@@ -459,20 +496,30 @@ func runRemoteCloud(args []string, dir string, out, errOut io.Writer) error {
 		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
 		name := fs.String("name", "", "device display name")
 		role := fs.String("role", "workstation", "device role: workstation, executor, or controller")
+		linkStdin := fs.Bool("link-stdin", false, "read one-time cloud invite link from stdin")
 		if err := parseFlags(fs, args); err != nil {
 			return err
 		}
-		if fs.NArg() != 1 {
-			return errors.New("usage: lever remote cloud join-invite 'leverdevice://cloud-invite?...'")
+		var qrLink string
+		if *linkStdin {
+			s := bufio.NewScanner(in)
+			if s.Scan() {
+				qrLink = strings.TrimSpace(s.Text())
+			}
+		} else if fs.NArg() == 1 {
+			qrLink = strings.TrimSpace(fs.Arg(0))
 		}
-		return manageRemote(dir, remote.Management{
+		if qrLink == "" {
+			return errors.New("usage: lever remote cloud join-invite ('leverdevice://cloud-invite?...' | --link-stdin)")
+		}
+		return requestWithTimeout(dir, "POST", "/remote", strings.TrimSpace(os.Getenv(executionTokenEnv)), nil, remote.Management{
 			Action: "cloud_invite_join",
 			Cloud: &remote.CloudManageInput{
-				QRLink:     strings.TrimSpace(fs.Arg(0)),
+				QRLink:     qrLink,
 				DeviceName: strings.TrimSpace(*name),
 				Role:       strings.TrimSpace(*role),
 			},
-		}, out)
+		}, 45*time.Second, out)
 
 	case "config":
 		fs := flag.NewFlagSet("remote cloud config", flag.ContinueOnError)

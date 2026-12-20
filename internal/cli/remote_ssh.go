@@ -26,6 +26,8 @@ func runRemoteBootstrap(args []string, dir string, out, errOut io.Writer) error 
 	exposeAll := fs.Bool("expose-all", true, "expose all non-archived Agents")
 	addDefaults := fs.Bool("add-default-roots", true, "add $HOME and common code roots when browse roots are empty")
 	ticket := fs.Bool("ticket", true, "issue a one-time direct pairing ticket")
+	directLAN := fs.Bool("direct-lan", false, "bind peer TLS listener on intranet/LAN interfaces (0.0.0.0) for direct Lever connections")
+	disableDirectLAN := fs.Bool("disable-direct-lan", false, "revert peer TLS listener back to loopback (127.0.0.1)")
 	var roots stringList
 	fs.Var(&roots, "browse-root", "additional allowed directory root (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -36,12 +38,14 @@ func runRemoteBootstrap(args []string, dir string, out, errOut io.Writer) error 
 	}
 
 	reqBody := remote.Management{
-		Action:          "bootstrap",
-		AccessLevel:     p.AccessLevel(*access),
-		ExposeAll:       exposeAll,
-		AddDefaultRoots: *addDefaults,
-		IssueTicket:     *ticket,
-		BrowseRoots:     roots,
+		Action:           "bootstrap",
+		AccessLevel:      p.AccessLevel(*access),
+		ExposeAll:        exposeAll,
+		AddDefaultRoots:  *addDefaults,
+		IssueTicket:      *ticket,
+		DirectLAN:        *directLAN,
+		DisableDirectLAN: *disableDirectLAN,
+		BrowseRoots:      roots,
 	}
 	token := strings.TrimSpace(os.Getenv(executionTokenEnv))
 	err := requestWithTimeout(dir, "POST", "/remote", token, nil, reqBody, 25*time.Second, out)
@@ -89,7 +93,7 @@ func runRemoteBootstrap(args []string, dir string, out, errOut io.Writer) error 
 
 func runRemoteSSH(args []string, dir string, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
-		fmt.Fprintln(out, "lever remote ssh list|test|add|deploy|reconnect [flags]")
+		fmt.Fprintln(out, "lever remote ssh list|test|add|deploy|upgrade|wake|reconnect [flags]")
 		return nil
 	}
 	token := strings.TrimSpace(os.Getenv(executionTokenEnv))
@@ -127,6 +131,7 @@ func runRemoteSSH(args []string, dir string, out, errOut io.Writer) error {
 		name := fs.String("name", "", "display name for the remote host")
 		remoteBin := fs.String("remote-bin", "", "remote lever binary path")
 		access := fs.String("access", string(p.AccessAdmin), "chat, workspace or admin")
+		transport := fs.String("transport", "auto", "post-bootstrap transport: auto, cloud, relay, direct, or ssh")
 		binaryPath := fs.String("binary", "", "explicit local lever binary to upload")
 		rebuild := fs.Bool("rebuild", false, "force rebuilding cross-compiled binary from local source")
 		var deploy, systemd optionalBool
@@ -138,13 +143,14 @@ func runRemoteSSH(args []string, dir string, out, errOut io.Writer) error {
 			return err
 		}
 		if fs.NArg() != 1 {
-			return errors.New("usage: lever remote ssh add HOST [--name NAME] [--access admin] [--binary PATH]")
+			return errors.New("usage: lever remote ssh add HOST [--name NAME] [--transport auto|cloud|relay|direct|ssh] [--access admin] [--binary PATH]")
 		}
 		cfg := remote.SSHAddConfig{
 			SSHHost:       strings.TrimSpace(fs.Arg(0)),
 			Name:          strings.TrimSpace(*name),
 			RemoteBin:     strings.TrimSpace(*remoteBin),
 			Access:        p.AccessLevel(*access),
+			Transport:     strings.TrimSpace(*transport),
 			RebuildBinary: *rebuild,
 			BinaryPath:    strings.TrimSpace(*binaryPath),
 			BrowseRoots:   roots,
@@ -179,6 +185,36 @@ func runRemoteSSH(args []string, dir string, out, errOut io.Writer) error {
 			Rebuild:    *rebuild,
 			BinaryPath: strings.TrimSpace(*binaryPath),
 		}, 6*time.Minute, out)
+	case "upgrade":
+		fs := flag.NewFlagSet("remote ssh upgrade", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+		transport := fs.String("transport", "auto", "target transport: auto, cloud, relay, direct, or ssh")
+		if err := fs.Parse(reorderFlagsFirst(args, fs, nil)); err != nil {
+			return err
+		}
+		if fs.NArg() != 1 {
+			return errors.New("usage: lever remote ssh upgrade NODE_ID [--transport auto|cloud|relay|direct|ssh]")
+		}
+		return requestWithTimeout(dir, "POST", "/remote", token, nil, remote.Management{
+			Action:    "ssh_upgrade_transport",
+			ID:        strings.TrimSpace(fs.Arg(0)),
+			Transport: strings.TrimSpace(*transport),
+		}, 6*time.Minute, out)
+	case "wake":
+		fs := flag.NewFlagSet("remote ssh wake", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+		if err := fs.Parse(reorderFlagsFirst(args, fs, nil)); err != nil {
+			return err
+		}
+		if fs.NArg() != 1 {
+			return errors.New("usage: lever remote ssh wake NODE_ID")
+		}
+		return requestWithTimeout(dir, "POST", "/remote", token, nil, remote.Management{
+			Action: "ssh_wake",
+			ID:     strings.TrimSpace(fs.Arg(0)),
+		}, 45*time.Second, out)
 	case "reconnect":
 		fs := flag.NewFlagSet("remote ssh reconnect", flag.ContinueOnError)
 		fs.SetOutput(errOut)
@@ -194,6 +230,6 @@ func runRemoteSSH(args []string, dir string, out, errOut io.Writer) error {
 			ID:     strings.TrimSpace(fs.Arg(0)),
 		}, out)
 	default:
-		return fmt.Errorf("unknown remote ssh subcommand %q (expected list|test|add|deploy|reconnect)", sub)
+		return fmt.Errorf("unknown remote ssh subcommand %q (expected list|test|add|deploy|upgrade|wake|reconnect)", sub)
 	}
 }

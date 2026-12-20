@@ -1701,14 +1701,23 @@ func (m *relayCloudManager) ensureCloudPeerPaired(parent context.Context, accoun
 	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
 
-	// Skip if already paired in remote_peers with matching public key.
-	var existingGrant string
-	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT grant FROM remote_peers WHERE node_id=?", target.ID).Scan(&existingGrant); err == nil && existingGrant != "" {
+	// Skip if already paired in remote_peers with a non-SSH native route.
+	// An existing ssh:// peer is intentionally upgraded to native Cloud routing.
+	var existingGrant, existingAddr string
+	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT grant, address FROM remote_peers WHERE node_id=?", target.ID).Scan(&existingGrant, &existingAddr); err == nil && existingGrant != "" && !p.IsSSHAddr(existingAddr) {
 		return
 	}
+	_, _ = m.pairCloudPeerViaRelay(ctx, accountID, target, "")
+}
+
+// pairCloudPeerViaRelay performs a zero-code Ed25519 Cloud handshake with
+// target over Blind Relay, persists the DirectPairReceipt in remote_peers
+// (replacing any legacy ssh:// route), and returns the receipt.
+func (m *relayCloudManager) pairCloudPeerViaRelay(ctx context.Context, accountID string, target cloudclient.Device, displayName string) (p.DirectPairReceipt, error) {
+	var zero p.DirectPairReceipt
 	devID, priv, pub, err := m.hostIdentity(ctx)
 	if err != nil {
-		return
+		return zero, err
 	}
 	name, _ := os.Hostname()
 	if name == "" {
@@ -1736,32 +1745,44 @@ func (m *relayCloudManager) ensureCloudPeerPaired(parent context.Context, accoun
 	httpCli := &http.Client{Timeout: 10 * time.Second, Transport: tr}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://relay-peer.invalid/cloud-handshake", bytes.NewReader(raw))
 	if err != nil {
-		return
+		return zero, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := httpCli.Do(req)
 	if err != nil {
-		return
+		return zero, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return zero, fmt.Errorf("cloud handshake failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	var receipt p.DirectPairReceipt
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&receipt); err != nil {
-		return
+		return zero, err
 	}
-	if receipt.LANAddr == "" {
-		if len(target.LANHints) > 0 {
+	if receipt.LANAddr == "" || isLoopbackPeerAddr(receipt.LANAddr) {
+		if len(target.LANHints) > 0 && !isLoopbackPeerAddr(target.LANHints[0]) {
 			receipt.LANAddr = target.LANHints[0]
 		} else {
 			receipt.LANAddr = p.RelayAddrPrefix + target.ID
 		}
 	}
-	_ = m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
+	if strings.TrimSpace(displayName) != "" {
+		receipt.Host.Name = strings.TrimSpace(displayName)
+	} else if strings.TrimSpace(target.Name) != "" {
+		receipt.Host.Name = strings.TrimSpace(target.Name)
+	}
+	if err := m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
 		return savePeer(tx, receipt)
-	})
+	}); err != nil {
+		return zero, err
+	}
+	if m.host.sshPool != nil {
+		m.host.sshPool.Reset(target.ID)
+	}
 	m.host.reload()
+	return receipt, nil
 }
 
 // handleCloudHandshake is served inside Host.ServeLAN on POST /cloud-handshake.
@@ -1837,6 +1858,9 @@ func (h *Host) handleCloudHandshake(w http.ResponseWriter, r *http.Request, body
 	h.mu.Lock()
 	lanAddr := h.lanAddr
 	h.mu.Unlock()
+	if isLoopbackPeerAddr(lanAddr) {
+		lanAddr = ""
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(p.DirectPairReceipt{
@@ -2462,8 +2486,11 @@ func (m *relayCloudManager) PairViaStandaloneRelay(ctx context.Context, targetHo
 	if err != nil {
 		return zero, err
 	}
-	if receipt.LANAddr == "" || receipt.LANAddr == "relay-peer.invalid:443" {
+	if receipt.LANAddr == "" || receipt.LANAddr == "relay-peer.invalid:443" || isLoopbackPeerAddr(receipt.LANAddr) {
 		receipt.LANAddr = p.RelayAddrPrefix + targetHostID
+	}
+	if strings.TrimSpace(hostName) != "" {
+		receipt.Host.Name = strings.TrimSpace(hostName)
 	}
 	if err := m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
 		return savePeer(tx, receipt)

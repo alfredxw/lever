@@ -542,6 +542,7 @@ const (
 	FeatureSSHGateway        = "ssh_gateway_v1"
 	FeatureSSHIngress        = "ssh_ingress_v1"
 	FeatureAgentSkills       = "agent_skills_v1"
+	FeatureNativeBootstrap   = "native_bootstrap_v1"
 	FeatureHealth            = "peer_health_v1"
 	FeatureChatControls      = "chat_controls_v1"
 	FeatureDesktop           = "desktop_v1"

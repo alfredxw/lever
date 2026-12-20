@@ -16,11 +16,12 @@ const peerAddrFileName = "peer.addr"
 // resident `lever serve` process so `lever serve --stdio` can bridge SSH
 // connections to it without tearing down active Agents on disconnect.
 type PeerAddrRecord struct {
-	PID       int    `json:"pid"`
-	NodeID    string `json:"nodeId"`
-	LocalAddr string `json:"localAddr"`
-	Advertise string `json:"advertise,omitempty"`
-	UpdatedAt int64  `json:"updatedAt"`
+	PID       int      `json:"pid"`
+	NodeID    string   `json:"nodeId"`
+	LocalAddr string   `json:"localAddr"`
+	Advertise string   `json:"advertise,omitempty"`
+	LANAddrs  []string `json:"lanAddrs,omitempty"`
+	UpdatedAt int64    `json:"updatedAt"`
 }
 
 // PeerAddrPath returns the metadata file path inside a Lever data directory.

@@ -4,13 +4,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"lever/internal/analytics"
 	"lever/internal/device"
 	p "lever/internal/remoteproto"
 	"lever/internal/store"
@@ -26,22 +22,33 @@ import (
 
 // SSHProbeResult reports remote environment capabilities discovered over SSH.
 type SSHProbeResult struct {
-	SSHHost           string   `json:"sshHost"`
-	Hostname          string   `json:"hostname"`
-	OS                string   `json:"os"`
-	Arch              string   `json:"arch"`
-	Home              string   `json:"home"`
-	RemoteBin         string   `json:"remoteBin"`
-	Installed         bool     `json:"installed"`
-	RemoteVersion     string   `json:"remoteVersion,omitempty"`
-	LocalVersion      string   `json:"localVersion,omitempty"`
-	SupportsSharing   bool     `json:"supportsSharing"`
-	NeedsDeploy       bool     `json:"needsDeploy"`
-	SystemdUser       bool     `json:"systemdUser"`
-	DetectedRuntimes  []string `json:"detectedRuntimes,omitempty"`
-	BinaryAvailable   bool     `json:"binaryAvailable"`
-	BinarySource      string   `json:"binarySource,omitempty"`
-	BinaryUnavailable string   `json:"binaryUnavailable,omitempty"`
+	SSHHost                 string   `json:"sshHost"`
+	Hostname                string   `json:"hostname"`
+	OS                      string   `json:"os"`
+	Arch                    string   `json:"arch"`
+	Home                    string   `json:"home"`
+	RemoteBin               string   `json:"remoteBin"`
+	Installed               bool     `json:"installed"`
+	RemoteVersion           string   `json:"remoteVersion,omitempty"`
+	LocalVersion            string   `json:"localVersion,omitempty"`
+	SupportsSharing         bool     `json:"supportsSharing"`
+	SupportsNativeBootstrap bool     `json:"supportsNativeBootstrap"`
+	NeedsDeploy             bool     `json:"needsDeploy"`
+	SystemdUser             bool     `json:"systemdUser"`
+	DetectedRuntimes        []string `json:"detectedRuntimes,omitempty"`
+	BinaryAvailable         bool     `json:"binaryAvailable"`
+	BinarySource            string   `json:"binarySource,omitempty"`
+	BinaryUnavailable       string   `json:"binaryUnavailable,omitempty"`
+	LocalCloudReady         bool     `json:"localCloudReady"`
+	LocalRelayReady         bool     `json:"localRelayReady"`
+	RemoteCloudReachable    bool     `json:"remoteCloudReachable"`
+	RemoteRelayReachable    bool     `json:"remoteRelayReachable"`
+	RemoteProxyDetected     string   `json:"remoteProxyDetected,omitempty"`
+	RemoteLANIPs            []string `json:"remoteLanIps,omitempty"`
+	DirectCandidateHost     string   `json:"directCandidateHost,omitempty"`
+	RecommendedTransport    string   `json:"recommendedTransport,omitempty"`
+	TransportReason         string   `json:"transportReason,omitempty"`
+	remoteProxySystemd      string
 }
 
 // SSHAddConfig configures probing, deploying, bootstrapping, and pairing an SSH node.
@@ -51,6 +58,7 @@ type SSHAddConfig struct {
 	Name           string        `json:"name,omitempty"`
 	RemoteBin      string        `json:"remoteBin,omitempty"`
 	Access         p.AccessLevel `json:"access,omitempty"`
+	Transport      string        `json:"transport,omitempty"` // "auto" | "cloud" | "relay" | "direct" | "ssh"
 	Deploy         *bool         `json:"deploy,omitempty"`
 	RebuildBinary  bool          `json:"rebuildBinary,omitempty"`
 	BinaryPath     string        `json:"binaryPath,omitempty"`
@@ -67,6 +75,8 @@ type SSHAddResult struct {
 	RemoteOS      string         `json:"remoteOs"`
 	RemoteArch    string         `json:"remoteArch"`
 	RemoteVersion string         `json:"remoteVersion"`
+	Transport     string         `json:"transport"`
+	PeerAddress   string         `json:"peerAddress,omitempty"`
 	Deployed      bool           `json:"deployed"`
 	BrowseRoots   []string       `json:"browseRoots,omitempty"`
 	Probe         SSHProbeResult `json:"probe"`
@@ -107,11 +117,19 @@ supports_ssh() {
 supports_sharing() {
   "$1" version --json 2>/dev/null | grep -q '"sshIngress":"` + p.FeatureSSHIngress + `"'
 }
+supports_native_bootstrap() {
+  "$1" version --json 2>/dev/null | grep -q '"nativeBootstrap":"` + p.FeatureNativeBootstrap + `"'
+}
 `
 
 // ProbeSSH checks SSH connectivity, remote OS/Arch, installed lever binary,
-// systemd user service availability, and detected local agent CLIs.
+// systemd user service availability, detected local agent CLIs, and network
+// reachability for Lever native transports (Cloud / Standalone Relay / Direct).
 func (h *Host) ProbeSSH(ctx context.Context, sshHost, remoteBin string) (SSHProbeResult, error) {
+	return h.effectiveSSHOps().probe(ctx, sshHost, remoteBin)
+}
+
+func (h *Host) probeSSHExec(ctx context.Context, sshHost, remoteBin string) (SSHProbeResult, error) {
 	var out SSHProbeResult
 	if err := validateSSHHost(sshHost); err != nil {
 		return out, err
@@ -121,6 +139,24 @@ func (h *Host) ProbeSSH(ctx context.Context, sshHost, remoteBin string) (SSHProb
 	}
 	bin := effectiveRemoteBin(remoteBin)
 	quotedBin := shellQuoteRemotePath(bin)
+
+	var cloudCheckURL, relayCheckURL string
+	relayInsecure := "0"
+	if h.relayCloud != nil {
+		ccfg := h.relayCloud.loadCloudConfig(ctx)
+		if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Endorsed && strings.TrimSpace(ccfg.ControlPlaneURL) != "" {
+			out.LocalCloudReady = true
+			cloudCheckURL = strings.TrimRight(strings.TrimSpace(ccfg.ControlPlaneURL), "/") + "/.well-known/lever-control.json"
+		}
+		rcfg := h.relayCloud.loadRelayConfig(ctx)
+		if rcfg.Enabled && strings.TrimSpace(rcfg.Endpoint) != "" && strings.TrimSpace(rcfg.Secret) != "" {
+			out.LocalRelayReady = true
+			relayCheckURL = strings.TrimRight(strings.TrimSpace(rcfg.Endpoint), "/") + "/healthz"
+			if strings.TrimSpace(rcfg.TLSPin) != "" {
+				relayInsecure = "1"
+			}
+		}
+	}
 
 	script := sshCapabilityCheck + fmt.Sprintf(`
 set -e
@@ -139,6 +175,7 @@ if [ -x "$BIN" ]; then
   VER=""
   if supports_ssh "$BIN"; then
     if supports_sharing "$BIN"; then echo SHARING=1; fi
+    if supports_native_bootstrap "$BIN"; then echo NATIVE_BOOTSTRAP=1; fi
     VER="$("$BIN" version --short 2>/dev/null || true)"
   fi
   printf 'VER=%%s\n' "$(printf '%%s' "$VER" | head -n 1)"
@@ -153,9 +190,51 @@ for cmd in codex claude agy pi dsh traex; do
   fi
 done
 printf 'RUNTIMES=%%s\n' "$RUNTIMES"
-`, quotedBin)
+PROXY_URL="${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}"
+if [ -z "$PROXY_URL" ] && command -v systemctl >/dev/null 2>&1; then
+  PROXY_URL="$(systemctl --user show-environment 2>/dev/null | sed -n 's/^HTTPS_PROXY=//p;s/^https_proxy=//p;s/^HTTP_PROXY=//p;s/^http_proxy=//p' | head -n 1 || true)"
+fi
+printf 'PROXY=%%s\n' "$PROXY_URL"
+check_url() {
+  url="$1"; insecure="$2"
+  [ -n "$url" ] || return 1
+  if command -v curl >/dev/null 2>&1; then
+    if [ "$insecure" = "1" ]; then
+      curl -fsSk --max-time 3 -o /dev/null "$url" 2>/dev/null && return 0
+    else
+      curl -fsS --max-time 3 -o /dev/null "$url" 2>/dev/null && return 0
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if [ "$insecure" = "1" ]; then
+      wget --no-check-certificate -q -T 3 -O /dev/null "$url" 2>/dev/null && return 0
+    else
+      wget -q -T 3 -O /dev/null "$url" 2>/dev/null && return 0
+    fi
+  fi
+  return 1
+}
+CLOUD_URL=%s
+if [ -n "$CLOUD_URL" ] && check_url "$CLOUD_URL" 0; then
+  printf 'CLOUD_OK=1\n'
+else
+  printf 'CLOUD_OK=0\n'
+fi
+RELAY_URL=%s
+if [ -n "$RELAY_URL" ] && check_url "$RELAY_URL" %s; then
+  printf 'RELAY_OK=1\n'
+else
+  printf 'RELAY_OK=0\n'
+fi
+LAN_IPS=""
+if command -v ip >/dev/null 2>&1; then
+  LAN_IPS="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ' || true)"
+elif command -v hostname >/dev/null 2>&1; then
+  LAN_IPS="$(hostname -I 2>/dev/null || true)"
+fi
+printf 'LAN_IPS=%%s\n' "$LAN_IPS"
+`, quotedBin, posixSingleQuote(cloudCheckURL), posixSingleQuote(relayCheckURL), posixSingleQuote(relayInsecure))
 
-	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, "ssh", sshExecArgs(sshHost, "sh -c "+posixSingleQuote(script), false)...)
 	device.HideWindow(cmd)
@@ -169,6 +248,7 @@ printf 'RUNTIMES=%%s\n' "$RUNTIMES"
 	out.SSHHost = sshHost
 	out.RemoteBin = bin
 	out.LocalVersion = h.App.Version
+	out.DirectCandidateHost = resolveSSHDirectCandidate(ctx, sshHost)
 	for _, line := range strings.Split(stdout.String(), "\n") {
 		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
 		if !ok {
@@ -190,12 +270,24 @@ printf 'RUNTIMES=%%s\n' "$RUNTIMES"
 			out.Installed = v == "1"
 		case "SHARING":
 			out.SupportsSharing = v == "1"
+		case "NATIVE_BOOTSTRAP":
+			out.SupportsNativeBootstrap = v == "1"
 		case "VER":
 			out.RemoteVersion = v
 		case "RUNTIMES":
 			for _, rt := range strings.Fields(v) {
 				out.DetectedRuntimes = append(out.DetectedRuntimes, rt)
 			}
+		case "PROXY":
+			display, systemdSafe := sanitizeProxyURL(v)
+			out.RemoteProxyDetected = display
+			out.remoteProxySystemd = systemdSafe
+		case "CLOUD_OK":
+			out.RemoteCloudReachable = v == "1"
+		case "RELAY_OK":
+			out.RemoteRelayReachable = v == "1"
+		case "LAN_IPS":
+			out.RemoteLANIPs = filterRoutableRemoteIPs(v)
 		}
 	}
 	if out.OS != "linux" && out.OS != "darwin" {
@@ -212,6 +304,7 @@ printf 'RUNTIMES=%%s\n' "$RUNTIMES"
 	} else {
 		out.BinaryUnavailable = err.Error()
 	}
+	out.RecommendedTransport, out.TransportReason = recommendSSHTransport(out)
 	return out, nil
 }
 
@@ -359,7 +452,7 @@ func (h *Host) resolveNodeBinary(ctx context.Context, targetOS, targetArch, expl
 // deployBinarySSH streams a gzip-compressed binary over SSH, runs `version`
 // self-check before swapping atomically (backing up `.prev`), and optionally
 // installs/restarts the systemd user service (or stops an older detached daemon).
-func deployBinarySSH(ctx context.Context, sshHost, remoteBin, localBinPath string, installSystemd, requireSharing bool) (string, error) {
+func deployBinarySSH(ctx context.Context, sshHost, remoteBin, localBinPath string, installSystemd, requireSharing bool, proxyEnv string) (string, error) {
 	if err := validateSSHHost(sshHost); err != nil {
 		return "", err
 	}
@@ -376,6 +469,11 @@ func deployBinarySSH(ctx context.Context, sshHost, remoteBin, localBinPath strin
 	systemdFlag := "0"
 	if installSystemd {
 		systemdFlag = "1"
+	}
+	_, safeProxy := sanitizeProxyURL(proxyEnv)
+	proxyUnitLines := ""
+	if safeProxy != "" {
+		proxyUnitLines = fmt.Sprintf("Environment=\"HTTPS_PROXY=%s\"\nEnvironment=\"HTTP_PROXY=%s\"\n", safeProxy, safeProxy)
 	}
 
 	script := sshCapabilityCheck + fmt.Sprintf(`
@@ -464,7 +562,7 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-ExecStart=$BIN serve --listen 127.0.0.1:8091 --json
+%sExecStart=$BIN serve --listen 127.0.0.1:8091 --json
 Restart=on-failure
 RestartSec=5
 UMask=0077
@@ -497,7 +595,7 @@ if [ -n "$UNIT" ]; then
   fi
 fi
 printf 'DEPLOYED_VERSION=%%s\n' "$NEW_VER"
-`, quotedBin, requireSharing, systemdFlag)
+`, quotedBin, requireSharing, systemdFlag, proxyUnitLines)
 
 	pr, pw := io.Pipe()
 	go func() {
@@ -543,10 +641,12 @@ type remoteBootstrapOutput struct {
 	Version         string          `json:"version"`
 	Access          p.AccessLevel   `json:"access"`
 	BrowseRoots     []string        `json:"browseRoots"`
+	LANAddr         string          `json:"lanAddr,omitempty"`
+	LANAddrs        []string        `json:"lanAddrs,omitempty"`
 	Ticket          LANTicketResult `json:"ticket"`
 }
 
-func runRemoteBootstrapSSH(ctx context.Context, sshHost, remoteBin string, access p.AccessLevel, browseRoots []string) (remoteBootstrapOutput, error) {
+func runRemoteBootstrapSSHWithOptions(ctx context.Context, sshHost, remoteBin string, access p.AccessLevel, browseRoots []string, directLAN, disableDirectLAN, issueTicket bool) (remoteBootstrapOutput, error) {
 	var out remoteBootstrapOutput
 	if !access.Allows(p.AccessChat) {
 		access = p.AccessAdmin
@@ -557,7 +657,17 @@ func runRemoteBootstrapSSH(ctx context.Context, sshHost, remoteBin string, acces
 		"--access", posixSingleQuote(string(access)),
 		"--expose-all",
 		"--add-default-roots",
-		"--ticket",
+	}
+	if issueTicket {
+		args = append(args, "--ticket")
+	} else {
+		args = append(args, "--ticket=false")
+	}
+	if directLAN {
+		args = append(args, "--direct-lan")
+	}
+	if disableDirectLAN {
+		args = append(args, "--disable-direct-lan")
 	}
 	for _, root := range browseRoots {
 		root = strings.TrimSpace(root)
@@ -589,9 +699,9 @@ func runRemoteBootstrapSSH(ctx context.Context, sshHost, remoteBin string, acces
 	return out, fmt.Errorf("远端节点初始化返回格式无效: %s", firstLine(raw+"\n"+stderr.String(), errors.New("empty response")))
 }
 
-// AddSSHHost probes, optionally deploys, bootstraps, and zero-code pairs a
-// remote host over an SSH SMUX tunnel without exposing any network port on the
-// remote machine or touching any Hub.
+// AddSSHHost uses SSH to probe, deploy, and bootstrap a remote host, then
+// establishes the optimal data-plane transport (Lever Cloud, Standalone Relay,
+// Direct Intranet TLS, or SSH SMUX tunnel fallback).
 func (h *Host) AddSSHHost(ctx context.Context, in SSHAddConfig) (SSHAddResult, error) {
 	var res SSHAddResult
 	in.SSHHost = strings.TrimSpace(in.SSHHost)
@@ -609,12 +719,17 @@ func (h *Host) AddSSHHost(ctx context.Context, in SSHAddConfig) (SSHAddResult, e
 	if !in.Access.Allows(p.AccessChat) {
 		return res, errors.New("access must be chat, workspace or admin")
 	}
+	requestedTransport, err := normalizeSSHTransport(in.Transport)
+	if err != nil {
+		return res, err
+	}
 
 	account := h.sharingAccount(ctx)
 	if in.Shared && (account == "" || in.Access != p.AccessAdmin) {
 		return res, errSSHSharing
 	}
-	probe, err := h.ProbeSSH(ctx, in.SSHHost, in.RemoteBin)
+	ops := h.effectiveSSHOps()
+	probe, err := ops.probe(ctx, in.SSHHost, in.RemoteBin)
 	if err != nil {
 		return res, err
 	}
@@ -625,8 +740,11 @@ func (h *Host) AddSSHHost(ctx context.Context, in SSHAddConfig) (SSHAddResult, e
 	res.RemoteArch = probe.Arch
 	res.RemoteVersion = probe.RemoteVersion
 
+	wantNative := requestedTransport != SSHTransportSSH &&
+		(requestedTransport != SSHTransportAuto || probe.RecommendedTransport != SSHTransportSSH)
+	needsNativeUpgrade := wantNative && !probe.SupportsNativeBootstrap
 	needsSharingUpgrade := in.Shared && !probe.SupportsSharing
-	shouldDeploy := probe.NeedsDeploy || needsSharingUpgrade || in.RebuildBinary || in.BinaryPath != ""
+	shouldDeploy := probe.NeedsDeploy || needsNativeUpgrade || needsSharingUpgrade || in.RebuildBinary || in.BinaryPath != ""
 	if in.Deploy != nil {
 		shouldDeploy = *in.Deploy
 	}
@@ -639,152 +757,75 @@ func (h *Host) AddSSHHost(ctx context.Context, in SSHAddConfig) (SSHAddResult, e
 		if in.InstallSystemd != nil {
 			installSystemd = *in.InstallSystemd
 		}
-		ver, err := deployBinarySSH(ctx, in.SSHHost, in.RemoteBin, localBin, installSystemd, in.Shared)
+		ver, err := ops.deploy(ctx, in.SSHHost, in.RemoteBin, localBin, installSystemd, in.Shared, probe.remoteProxySystemd)
 		if err != nil {
 			return res, err
 		}
 		res.Deployed = true
 		if ver != "" {
 			res.RemoteVersion = ver
+			probe.RemoteVersion = ver
 		}
+		probe.SupportsNativeBootstrap = true
 	} else if needsSharingUpgrade || !probe.Installed || probe.RemoteVersion == "" {
 		return res, errors.New("远端缺少兼容的 Lever 节点程序，请开启自动部署后重试")
-	}
-
-	boot, err := runRemoteBootstrapSSH(ctx, in.SSHHost, in.RemoteBin, in.Access, in.BrowseRoots)
-	if err != nil {
-		return res, err
-	}
-	if in.Shared && !boot.SupportsSharing {
-		return res, errors.New("远端运行中的节点程序不支持共享，请更新节点后重试")
-	}
-	if boot.NodeID == h.App.Store.DeviceID {
-		return res, errors.New("不能将本机与自身配对")
-	}
-	if boot.Version != "" {
-		res.RemoteVersion = boot.Version
-	}
-	res.BrowseRoots = boot.BrowseRoots
-
-	// Open an SSH SMUX tunnel and redeem the one-time ticket over TLS 1.3 with
-	// Ed25519 leaf-key pinning (zero remote ports exposed).
-	h.sshPool.mu.Lock()
-	dialFn := h.sshPool.dialFn
-	h.sshPool.mu.Unlock()
-	tunnel, err := dialFn(ctx, in.SSHHost, in.RemoteBin)
-	if err != nil {
-		return res, err
-	}
-	adopted := false
-	defer func() {
-		if !adopted {
-			_ = tunnel.Close()
+	} else if needsNativeUpgrade {
+		if requestedTransport == SSHTransportAuto {
+			requestedTransport = SSHTransportSSH
+		} else {
+			return res, errors.New("远端节点版本较旧，不支持 Lever 原生引导，请开启自动部署升级后重试")
 		}
-	}()
-
-	params, direct, err := p.ParseDirectPairLink(boot.Ticket.Link)
-	if err != nil || !direct {
-		return res, fmt.Errorf("解析远端配对凭据失败: %w", err)
-	}
-	params.LANAddr = p.SSHAddrPrefix + in.SSHHost
-	params.DialContext = func(dctx context.Context, _, _ string) (net.Conn, error) {
-		return tunnel.OpenStream(dctx)
 	}
 
-	var key []byte
-	if err := h.App.Store.DB.QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); err != nil {
-		return res, err
-	}
-	if len(key) != ed25519.PrivateKeySize {
-		return res, errors.New("invalid local identity key")
-	}
-	priv := ed25519.PrivateKey(key)
-	localName, _ := os.Hostname()
-	if localName == "" {
-		localName = "Lever"
-	}
-	pi := p.PairInput{
-		Code:     params.Code,
-		Name:     localName,
-		Platform: runtime.GOOS,
-		Role:     p.Controller,
-		Identity: p.Identity{ID: h.App.Store.DeviceID, PublicKey: priv.Public().(ed25519.PublicKey)},
-	}
-	st, receipt, err := p.PairDirect(ctx, params, pi, priv)
-	if err != nil {
-		return res, err
-	}
 	displayName := in.Name
 	if displayName == "" {
-		displayName = boot.HostName
-	}
-	if displayName == "" {
-		displayName = st.HostName
+		displayName = probe.Hostname
 	}
 	if displayName == "" {
 		displayName = in.SSHHost
 	}
-	receipt.LANAddr = p.SSHAddrPrefix + in.SSHHost
-	receipt.Host.Name = displayName
 
-	sshCfg := SSHPeerConfig{
-		NodeID:        st.Membership.Hub.ID,
-		SSHHost:       in.SSHHost,
-		RemoteBin:     in.RemoteBin,
-		RemoteOS:      res.RemoteOS,
-		RemoteArch:    res.RemoteArch,
-		RemoteVersion: res.RemoteVersion,
-		Name:          displayName,
-		Platform:      receipt.Host.Platform,
-	}
-	err = h.App.Store.Write(ctx, func(tx *sql.Tx) error {
-		if err := savePeer(tx, receipt); err != nil {
-			return err
-		}
-		_, err := tx.Exec(`INSERT INTO remote_ssh_peers(node_id,ssh_host,remote_bin,remote_os,remote_arch,remote_version,last_error)
-			VALUES(?,?,?,?,?,?,'')
-			ON CONFLICT(node_id) DO UPDATE SET
-				ssh_host=excluded.ssh_host,
-				remote_bin=excluded.remote_bin,
-				remote_os=excluded.remote_os,
-				remote_arch=excluded.remote_arch,
-				remote_version=excluded.remote_version,
-				last_error=''`,
-			sshCfg.NodeID, sshCfg.SSHHost, sshCfg.RemoteBin, sshCfg.RemoteOS, sshCfg.RemoteArch, sshCfg.RemoteVersion)
-		if err != nil {
-			return err
-		}
-		return saveSSHSharing(tx, sshCfg.NodeID, account, in.Shared)
-	})
+	chosenTransport, receipt, err := h.establishSSHNodeTransport(
+		ctx,
+		ops,
+		requestedTransport,
+		in.SSHHost,
+		in.RemoteBin,
+		displayName,
+		in.Access,
+		in.BrowseRoots,
+		in.Shared,
+		account,
+		probe,
+	)
 	if err != nil {
 		return res, err
 	}
-
-	h.sshPool.Adopt(sshCfg, tunnel)
-	adopted = true
-	h.wakeNode(sshCfg.NodeID)
-	h.reload()
-	h.App.RecordAnalyticsAction(analytics.ActionDevicePairedLAN)
-
-	res.NodeID = sshCfg.NodeID
-	res.Name = displayName
+	res.NodeID = receipt.Membership.Hub.ID
+	res.Name = receipt.Host.Name
+	res.Transport = chosenTransport
+	res.PeerAddress = receipt.LANAddr
+	if res.Name == "" {
+		res.Name = displayName
+	}
 	return res, nil
 }
 
 // RedeploySSHHost upgrades the Lever binary on an already-paired SSH node and
-// reconnects its tunnel.
+// reconnects it over its active transport (Cloud, Relay, Direct, or SSH).
 func (h *Host) RedeploySSHHost(ctx context.Context, nodeID string, rebuild bool, explicitBin string) (SSHPeerConfig, error) {
 	var cfg SSHPeerConfig
 	if strings.TrimSpace(nodeID) == "" {
 		return cfg, errors.New("select an SSH host")
 	}
-	err := h.App.Store.DB.QueryRowContext(ctx, `SELECT s.node_id,s.ssh_host,s.remote_bin,s.remote_os,s.remote_arch,s.remote_version,s.last_error,p.name,p.platform
+	err := h.App.Store.DB.QueryRowContext(ctx, `SELECT s.node_id,s.ssh_host,s.remote_bin,s.remote_os,s.remote_arch,s.remote_version,s.last_error,p.name,p.platform,p.address
 		FROM remote_ssh_peers s JOIN remote_peers p ON p.node_id=s.node_id WHERE s.node_id=?`, nodeID).
-		Scan(&cfg.NodeID, &cfg.SSHHost, &cfg.RemoteBin, &cfg.RemoteOS, &cfg.RemoteArch, &cfg.RemoteVersion, &cfg.LastError, &cfg.Name, &cfg.Platform)
+		Scan(&cfg.NodeID, &cfg.SSHHost, &cfg.RemoteBin, &cfg.RemoteOS, &cfg.RemoteArch, &cfg.RemoteVersion, &cfg.LastError, &cfg.Name, &cfg.Platform, &cfg.PeerAddress)
 	if err != nil {
 		return cfg, err
 	}
-	probe, err := h.ProbeSSH(ctx, cfg.SSHHost, cfg.RemoteBin)
+	ops := h.effectiveSSHOps()
+	probe, err := ops.probe(ctx, cfg.SSHHost, cfg.RemoteBin)
 	if err != nil {
 		return cfg, err
 	}
@@ -792,7 +833,7 @@ func (h *Host) RedeploySSHHost(ctx context.Context, nodeID string, rebuild bool,
 	if err != nil {
 		return cfg, err
 	}
-	ver, err := deployBinarySSH(ctx, cfg.SSHHost, cfg.RemoteBin, localBin, probe.SystemdUser, probe.SupportsSharing)
+	ver, err := ops.deploy(ctx, cfg.SSHHost, cfg.RemoteBin, localBin, probe.SystemdUser, probe.SupportsSharing, probe.remoteProxySystemd)
 	if err != nil {
 		return cfg, err
 	}
@@ -802,9 +843,16 @@ func (h *Host) RedeploySSHHost(ctx context.Context, nodeID string, rebuild bool,
 	cfg.RemoteOS = probe.OS
 	cfg.RemoteArch = probe.Arch
 	cfg.LastError = ""
+	cfg.Transport = h.inferSSHPeerTransport(ctx, cfg.NodeID, cfg.PeerAddress)
 	_, _ = h.App.Store.DB.ExecContext(ctx, `UPDATE remote_ssh_peers SET remote_os=?,remote_arch=?,remote_version=?,last_error='' WHERE node_id=?`,
 		cfg.RemoteOS, cfg.RemoteArch, cfg.RemoteVersion, cfg.NodeID)
-	h.sshPool.Reset(cfg.NodeID)
+	if h.sshPool != nil {
+		h.sshPool.Reset(cfg.NodeID)
+	}
+	h.lanClient.ResetIdle()
+	if h.relayCloud != nil {
+		h.relayCloud.invalidateConnectLease(cfg.NodeID)
+	}
 	h.wakeNode(cfg.NodeID)
 	h.reload()
 	return cfg, nil
@@ -814,7 +862,7 @@ func (h *Host) sshPeerConfigs(ctx context.Context) ([]SSHPeerConfig, error) {
 	return h.sshPeerConfigsForAccount(ctx, h.sharingAccount(ctx))
 }
 func (h *Host) sshPeerConfigsForAccount(ctx context.Context, account string) ([]SSHPeerConfig, error) {
-	return store.List[SSHPeerConfig](ctx, h.App.Store.DB, `SELECT json_object(
+	list, err := store.List[SSHPeerConfig](ctx, h.App.Store.DB, `SELECT json_object(
 		'nodeId', s.node_id,
 		'shared', json(CASE WHEN EXISTS(SELECT 1 FROM remote_ssh_shares sh WHERE sh.node_id=s.node_id AND sh.account_id=?) THEN 'true' ELSE 'false' END),
 		'sshHost', s.ssh_host,
@@ -824,8 +872,16 @@ func (h *Host) sshPeerConfigsForAccount(ctx context.Context, account string) ([]
 		'remoteVersion', s.remote_version,
 		'lastError', s.last_error,
 		'name', p.name,
-		'platform', p.platform
+		'platform', p.platform,
+		'peerAddress', p.address
 	) FROM remote_ssh_peers s JOIN remote_peers p ON p.node_id=s.node_id ORDER BY p.name, s.node_id`, account)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		list[i].Transport = h.inferSSHPeerTransport(ctx, list[i].NodeID, list[i].PeerAddress)
+	}
+	return list, nil
 }
 
 func (h *Host) recordSSHPeerError(nodeID, message string) {

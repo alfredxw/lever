@@ -55,11 +55,12 @@ func runVersion(args []string, out io.Writer) error {
 	}
 	if *asJSON {
 		return json.NewEncoder(out).Encode(map[string]string{
-			"version":    ver,
-			"sshIngress": remoteproto.FeatureSSHIngress,
-			"commit":     commit,
-			"os":         runtime.GOOS,
-			"arch":       runtime.GOARCH,
+			"version":         ver,
+			"sshIngress":      remoteproto.FeatureSSHIngress,
+			"nativeBootstrap": remoteproto.FeatureNativeBootstrap,
+			"commit":          commit,
+			"os":              runtime.GOOS,
+			"arch":            runtime.GOARCH,
 		})
 	}
 	if *short {
@@ -124,6 +125,28 @@ func ensureResidentNode(ctx context.Context, dir, bind string) (remote.PeerAddrR
 		}
 	}
 	return remote.PeerAddrRecord{}, errors.New("timed out waiting for resident lever node to start; check node.log")
+}
+
+// ensureDaemonMode guarantees the resident `lever serve` daemon is running
+// for dir, emits one JSON status line (including its current LAN addresses),
+// and exits immediately. Used by Wake-on-SSH so SSH never stays open.
+func ensureDaemonMode(dir, bind string, out io.Writer) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	rec, err := ensureResidentNode(ctx, dir, bind)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(map[string]any{
+		"version":   1,
+		"ready":     true,
+		"nodeId":    rec.NodeID,
+		"localAddr": rec.LocalAddr,
+		"advertise": rec.Advertise,
+		"lanAddrs":  rec.LANAddrs,
+		"pid":       rec.PID,
+	})
 }
 
 // serveNodeStdio bridges an SSH stdio pipe via SMUX to the co-located resident

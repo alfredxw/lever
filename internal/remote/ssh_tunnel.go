@@ -24,7 +24,9 @@ const (
 
 var sshFailureCooldown = 3 * time.Second
 
-// SSHPeerConfig holds persisted SSH transport settings for a paired remote node.
+// SSHPeerConfig holds persisted SSH provisioning/ops metadata for a paired
+// remote node. Data-plane traffic may run over Lever Cloud, Standalone Relay,
+// Direct Intranet TLS, or SSH tunnel fallback depending on Transport/PeerAddress.
 type SSHPeerConfig struct {
 	Shared        bool   `json:"shared"`
 	NodeID        string `json:"nodeId"`
@@ -36,6 +38,8 @@ type SSHPeerConfig struct {
 	LastError     string `json:"lastError,omitempty"`
 	Name          string `json:"name,omitempty"`
 	Platform      string `json:"platform,omitempty"`
+	Transport     string `json:"transport,omitempty"`   // "cloud" | "relay" | "direct" | "ssh"
+	PeerAddress   string `json:"peerAddress,omitempty"` // actual data-plane address in remote_peers
 }
 
 // SSHDialFunc overrides how an SSH SMUX session is created (used by tests).
@@ -372,6 +376,13 @@ func (pool *sshTunnelPool) SetDialFunc(fn SSHDialFunc) {
 func (pool *sshTunnelPool) SyncConfigs(configs []SSHPeerConfig) []string {
 	wanted := make(map[string]SSHPeerConfig, len(configs))
 	for _, cfg := range configs {
+		// Only maintain SSH tunnel entries for nodes whose active data-plane route is ssh://.
+		if cfg.PeerAddress != "" && !p.IsSSHAddr(cfg.PeerAddress) {
+			continue
+		}
+		if cfg.Transport != "" && cfg.Transport != SSHTransportSSH {
+			continue
+		}
 		wanted[cfg.NodeID] = cfg
 	}
 	var toClose []*sshTunnel

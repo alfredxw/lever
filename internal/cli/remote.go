@@ -41,7 +41,7 @@ func runRemote(args []string, dir string, in io.Reader, out, errOut io.Writer) e
 	case "relay":
 		return runRemoteRelay(args, dir, in, out, errOut)
 	case "cloud":
-		return runRemoteCloud(args, dir, out, errOut)
+		return runRemoteCloud(args, dir, in, out, errOut)
 	}
 	v := remote.Management{Action: op}
 	switch op {
