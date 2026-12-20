@@ -4741,6 +4741,8 @@ export const enUS = {
   "chat.description":
     "Continue the conversation, or turn a message into its own topic.",
   "chat.latest": "Jump to latest message",
+  "chat.resumedReadingPosition": "Resumed where you left off",
+  "chat.jumpToBottom": "Jump to bottom",
   "chat.loadNewer": "Load newer messages",
   "chat.yesterdayTime": "Yesterday {{time}}",
   "status.starting": "Starting",

@@ -277,7 +277,7 @@ import { skillEntryTarget } from "@/features/skills/skillsQuery";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import type { MessagePositions } from "@/components/ui/message-scroller";
-import { messagePositionKeyForRemovedQuery } from "@/components/ui/messageScrollerState";
+import { createPersistentMessagePositions } from "@/components/ui/messageScrollerState";
 import { ErrorNotice, Loading } from "@/components/common";
 import { Skeleton } from "@/components/ui/skeleton";
 import { scopeParams, WorkspaceSession } from "@/features/worktrees/scope";
@@ -1571,27 +1571,15 @@ export default function App({
   const getMessagePositions = useCallback((hostId: HostId): MessagePositions => {
     let map = messagePositionsByHostRef.current.get(hostId);
     if (!map) {
-      map = new Map();
+      const storageKey =
+        hostId === LOCAL_HOST_ID
+          ? "lever:reading-positions"
+          : `lever:node:${hostId}:reading-positions`;
+      map = createPersistentMessagePositions(storageKey);
       messagePositionsByHostRef.current.set(hostId, map);
     }
     return map;
   }, []);
-  useEffect(() => {
-    const unsubs = registry.hosts.map((host) =>
-      host.client.getQueryCache().subscribe((event) => {
-        if (event.type !== "removed") return;
-        const positionKey = messagePositionKeyForRemovedQuery(
-          event.query.queryKey,
-        );
-        if (positionKey) {
-          messagePositionsByHostRef.current.get(host.id)?.delete(positionKey);
-        }
-      }),
-    );
-    return () => {
-      for (const unsub of unsubs) unsub();
-    };
-  }, [registry.hosts]);
   const lastConversation = useRef(new Map<string, string>());
   const [floatingBrowser, setFloatingBrowser] = useState("");
   const [closingTerminals, setClosingTerminals] = useState<Set<string>>(
@@ -4594,11 +4582,6 @@ export default function App({
         const ids = byAgent.get(agentId) ?? new Set<string>();
         ids.add(tab.id);
         byAgent.set(agentId, ids);
-        const targetHostId =
-          agentId === sharedWorkspaceId
-            ? shellHost.id
-            : parseAgentAddress(agentId).hostId;
-        messagePositionsByHostRef.current.get(targetHostId)?.delete(tab.id);
         if (restoreFocus && agentId === selected)
           focusAfterClose.current = { agentId, id: tab.id };
       }

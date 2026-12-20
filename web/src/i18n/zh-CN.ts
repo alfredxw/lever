@@ -4560,6 +4560,8 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "chat.welcome": "和 {{name}} 开始协作",
   "chat.description": "继续聊，或把一条消息展开成独立话题。",
   "chat.latest": "回到最新消息",
+  "chat.resumedReadingPosition": "已回到上次读到的位置",
+  "chat.jumpToBottom": "跳到底部",
   "chat.loadNewer": "加载较新的消息",
   "chat.yesterdayTime": "昨天 {{time}}",
   "status.starting": "启动中",

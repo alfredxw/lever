@@ -4,6 +4,111 @@ export type SavedMessagePositionMeta = {
   activitySequence?: number;
 };
 
+export type PersistedVirtualItem = {
+  key: string | number;
+  index: number;
+  start: number;
+  end: number;
+  size: number;
+  lane: number;
+};
+
+export type PersistedMessagePosition = {
+  item: PersistedVirtualItem;
+  offset: number;
+  anchor?: string;
+  tailKey?: string;
+  activitySequence?: number;
+  updatedAt?: number;
+};
+
+const MAX_PERSISTED_POSITIONS = 120;
+
+/**
+ * Creates a Map-compatible reading position store backed by `localStorage` so
+ * unfinished reading positions survive tab closes and page reloads, and clear
+ * automatically when the user scrolls to the bottom.
+ */
+export function createPersistentMessagePositions<
+  T extends PersistedMessagePosition,
+>(
+  storageKey: string,
+  storage?: Pick<Storage, "getItem" | "setItem"> | null,
+): Map<string, T> {
+  const backing =
+    storage !== undefined
+      ? storage
+      : typeof globalThis !== "undefined" && "localStorage" in globalThis
+        ? globalThis.localStorage
+        : undefined;
+  const map = new Map<string, T>();
+  try {
+    const raw = backing?.getItem(storageKey);
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [key, entry] of Object.entries(parsed)) {
+          if (
+            entry &&
+            typeof entry === "object" &&
+            "item" in entry &&
+            entry.item &&
+            typeof entry.item === "object" &&
+            "key" in entry.item &&
+            typeof (entry as { offset?: unknown }).offset === "number" &&
+            Number.isFinite((entry as { offset: number }).offset)
+          ) {
+            map.set(key, entry as T);
+          }
+        }
+      }
+    }
+  } catch {
+    // Corrupted or unavailable storage falls back to in-memory positions.
+  }
+
+  const persist = () => {
+    if (!backing) return;
+    try {
+      const entries = Array.from(map.entries());
+      if (entries.length > MAX_PERSISTED_POSITIONS) {
+        entries.sort(
+          (a, b) => (b[1].updatedAt ?? 0) - (a[1].updatedAt ?? 0),
+        );
+        const kept = entries.slice(0, MAX_PERSISTED_POSITIONS);
+        map.clear();
+        for (const [k, v] of kept) map.set(k, v);
+      }
+      backing.setItem(storageKey, JSON.stringify(Object.fromEntries(map)));
+    } catch {
+      // Quota errors still retain in-memory scroll restoration for this window.
+    }
+  };
+
+  const baseSet = map.set.bind(map);
+  const baseDelete = map.delete.bind(map);
+  const baseClear = map.clear.bind(map);
+
+  map.set = (key: string, value: T) => {
+    const stamped = { ...value, updatedAt: Date.now() } as T;
+    baseSet(key, stamped);
+    persist();
+    return map;
+  };
+  map.delete = (key: string) => {
+    const existed = baseDelete(key);
+    if (existed) persist();
+    return existed;
+  };
+  map.clear = () => {
+    if (map.size === 0) return;
+    baseClear();
+    persist();
+  };
+
+  return map;
+}
+
 export type TimelineVisibleSnapshot = {
   itemsSig: string;
   activitySequence: number;

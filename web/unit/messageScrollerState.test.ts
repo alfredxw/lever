@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  createPersistentMessagePositions,
   isSavedMessagePositionFresh,
   messagePositionKeyForRemovedQuery,
   resolveVisibleReadCursor,
@@ -150,4 +151,34 @@ test("messagePositionKeyForRemovedQuery evicts both Chat and Topic run queries",
     messagePositionKeyForRemovedQuery(["chat", "c1", "around", "r1"]),
     undefined,
   );
+});
+
+test("createPersistentMessagePositions persists unfinished positions and deletes when finished", () => {
+  const backing = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => backing.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      backing.set(k, v);
+    },
+  };
+
+  const pos1 = createPersistentMessagePositions("lever:test-pos", storage);
+  pos1.set("topic:s1", {
+    item: { key: "r2", index: 1, start: 260, end: 520, size: 260, lane: 0 },
+    offset: 80,
+    tailKey: "r4",
+    activitySequence: 42,
+  });
+
+  // Reloading creates a new Map hydrated from storage with the exact saved offset.
+  const pos2 = createPersistentMessagePositions("lever:test-pos", storage);
+  const restored = pos2.get("topic:s1");
+  assert.equal(restored?.item.key, "r2");
+  assert.equal(restored?.offset, 80);
+  assert.equal(restored?.activitySequence, 42);
+
+  // Scrolling to bottom deletes from both memory and persisted storage.
+  pos2.delete("topic:s1");
+  const pos3 = createPersistentMessagePositions("lever:test-pos", storage);
+  assert.equal(pos3.get("topic:s1"), undefined);
 });

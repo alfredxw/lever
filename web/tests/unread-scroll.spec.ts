@@ -552,6 +552,7 @@ test("reopening a Topic whose newly completed reply was already read elsewhere d
     },
   });
   expect(readRes3.ok()).toBe(true);
+  await expect(topicRow.locator(".agent-unread")).toHaveCount(0);
 
   await topicRow.click();
   await expect(topicPanel).toHaveAttribute("data-visible", "true");
@@ -706,10 +707,25 @@ test("switching back to an already-read Topic lands at the bottom after untouche
     panelB.getByRole("button", { name: "回到最新消息", exact: true }),
   ).toHaveCount(0);
 
-  // 3. Switch back to Topic A (now already read!) -> must land at the bottom
-  //    of turn 3 rather than staying stuck on the old unread-start turn 1.
+  // 3. Switch back to Topic A (marked read on first click, left unfinished at turn 1)
+  //    -> resumes where the user left off with a subtle jump-to-bottom pill;
+  //    closing and reopening the tab also restores the saved position until
+  //    the user clicks "跳到底部", which clears the saved position cleanly.
   await rowA.click();
   await expect(panelA).toHaveAttribute("data-visible", "true");
+  await expectAlignedAtStartOfRun(panelA, topicARoot.id);
+  await expect(panelA.getByText("已回到上次读到的位置")).toBeVisible();
+  const tabA = page.locator(
+    `[id="tab-${encodeURIComponent(`topic:${topicARoot.sessionId}`)}"]`,
+  );
+  await tabA.hover();
+  await page.getByRole("button", { name: "关闭 话题A-第1轮", exact: true }).click();
+  await expect(panelA).toHaveCount(0);
+  await rowA.click();
+  await expect(panelA).toHaveAttribute("data-visible", "true");
+  await expectAlignedAtStartOfRun(panelA, topicARoot.id);
+  await expect(panelA.getByText("已回到上次读到的位置")).toBeVisible();
+  await panelA.getByRole("button", { name: "跳到底部", exact: true }).click();
   await expect(panelA.locator(`[data-run-id="${topicALast.id}"]`)).toBeVisible();
   await expect
     .poll(() =>

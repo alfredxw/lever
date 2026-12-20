@@ -27,9 +27,17 @@ export type MessagePositions = Map<
 
 export type ScrollAlign = "start" | "center";
 
+export type ScrollToMessageOptions = {
+  rememberPosition?: boolean;
+};
+
 type ScrollControls = {
   scrollToEnd: () => void;
-  scrollToMessage: (id: string, align?: ScrollAlign) => boolean;
+  scrollToMessage: (
+    id: string,
+    align?: ScrollAlign,
+    options?: ScrollToMessageOptions,
+  ) => boolean;
   getViewport: () => HTMLDivElement | null;
   scrollRangeIntoView: (range: Range, topInset?: number) => void;
 };
@@ -312,6 +320,7 @@ export function MessageTimeline<Item>({
     return saved;
   });
   const [atEnd, setAtEnd] = React.useState(!initial);
+  const [resumedSaved, setResumedSaved] = React.useState(Boolean(initial));
   // Observe the rendered end, not the virtualizer's estimated height. A
   // retained panel, a prefetched page or a jump into history is not a read.
   React.useEffect(() => {
@@ -339,6 +348,7 @@ export function MessageTimeline<Item>({
   const atEndRef = React.useRef(!initial);
   const stickingToEndRef = React.useRef(!initial);
   const programmaticPositionRef = React.useRef(false);
+  const rememberProgrammaticRef = React.useRef(false);
   const lastScrollMetricsRef = React.useRef<{
     top: number;
     height: number;
@@ -372,6 +382,22 @@ export function MessageTimeline<Item>({
   const initializedRef = React.useRef(false);
   const wasActiveRef = React.useRef(false);
   const lastHistoryIdRef = React.useRef<string | undefined>(historyId);
+  const lastKnownActivitySeqRef = React.useRef<{
+    historyId?: string;
+    seq: number;
+  }>({ historyId, seq: activitySequence });
+  if (lastKnownActivitySeqRef.current.historyId !== historyId) {
+    lastKnownActivitySeqRef.current = { historyId, seq: activitySequence };
+  } else if (activitySequence > lastKnownActivitySeqRef.current.seq) {
+    lastKnownActivitySeqRef.current.seq = activitySequence;
+  }
+  // Hidden retained panels may receive `activitySequence = 0` one render before
+  // `MessageScrollerProvider` flips `active` to false; retain the last known
+  // positive sequence for this historyId so deactivation never stamps a stale 0.
+  const resolvedActivitySequence =
+    activitySequence > 0
+      ? activitySequence
+      : lastKnownActivitySeqRef.current.seq;
   const prevTailKeyRef = React.useRef<string | undefined>(tailKey);
   const itemsSig =
     items.length === 0 ? "0" : `${items.length}:${itemKey(items[0])}:${tailKey}`;
@@ -379,13 +405,13 @@ export function MessageTimeline<Item>({
     TimelineVisibleSnapshot & { tailKey?: string }
   >({
     itemsSig,
-    activitySequence,
+    activitySequence: resolvedActivitySequence,
     tailContentSig,
     tailKey,
   });
   currentStateRef.current = {
     itemsSig,
-    activitySequence,
+    activitySequence: resolvedActivitySequence,
     tailContentSig,
     tailKey,
   };
@@ -401,26 +427,36 @@ export function MessageTimeline<Item>({
     [],
   );
   const recordScrollPosition = React.useCallback(
-    (top: number, end: boolean) => {
-      if (!activeRef.current) return;
+    (top: number, end: boolean, allowInactive = false, preferredIndex?: number) => {
+      if (!allowInactive && !activeRef.current) return;
       const instance = listRef.current;
       if (!instance) return;
       atEndRef.current = end;
       setAtEnd(end);
+      if (end) setResumedSaved(false);
       if (!historyId || !positions) return;
-      const item = instance.getVirtualItemForOffset(top);
+      const item =
+        (preferredIndex !== undefined
+          ? instance.measurementsCache[preferredIndex]
+          : undefined) ??
+        instance.getVirtualItemForOffset(top) ??
+        instance.getVirtualItemForOffset(top + paddingStart) ??
+        instance.getVirtualItems()[0];
       if (end && !windowRef.current.hasNewer) positions.delete(historyId);
-      else if (item)
+      else if (item) {
         positions.set(historyId, {
           item,
-          offset: top - item.start,
+          offset: Math.max(0, top - item.start),
           anchor: windowRef.current.anchor,
           tailKey: currentStateRef.current.tailKey,
           activitySequence: currentStateRef.current.activitySequence,
         });
+      }
     },
     [historyId, positions],
   );
+  const recordScrollPositionRef = React.useRef(recordScrollPosition);
+  recordScrollPositionRef.current = recordScrollPosition;
   const syncScrollPosition = React.useCallback(
     (element: HTMLDivElement | null) => {
       if (!activeRef.current || !element || !element.clientHeight) return;
@@ -435,8 +471,10 @@ export function MessageTimeline<Item>({
       const instance = listRef.current;
       if (!instance) return;
       programmaticPositionRef.current = false;
+      rememberProgrammaticRef.current = false;
       lastWrittenScrollTop.current = null;
       stickingToEndRef.current = true;
+      setResumedSaved(false);
       if (historyId && !windowRef.current.hasNewer) positions?.delete(historyId);
       instance.scrollToEnd({ behavior });
       lastScrollMetricsRef.current = {
@@ -466,6 +504,9 @@ export function MessageTimeline<Item>({
           element.scrollHeight - element.clientHeight - element.scrollTop <= 2;
         atEndRef.current = end;
         setAtEnd(end);
+        if (rememberProgrammaticRef.current) {
+          recordScrollPositionRef.current(element.scrollTop, end, false, index);
+        }
       }
     },
     [],
@@ -482,6 +523,7 @@ export function MessageTimeline<Item>({
   }, []);
   const markManualInteraction = React.useCallback(() => {
     programmaticPositionRef.current = false;
+    rememberProgrammaticRef.current = false;
     stickingToEndRef.current = false;
     lastWrittenScrollTop.current = null;
     clearPendingReveal();
@@ -592,6 +634,7 @@ export function MessageTimeline<Item>({
       const viewportHeight =
         viewport.current?.clientHeight || lastMeasuredViewportRect?.height || 0;
       if (initial) {
+        if (initial.item.index === 0 && initial.offset === 0) return 0;
         let sum = paddingStart;
         for (let i = 0; i < initial.item.index && i < items.length; i++) {
           sum += estimateSize(i) + rowGap;
@@ -618,6 +661,14 @@ export function MessageTimeline<Item>({
       ) {
         atEndRef.current = end;
         setAtEnd(end);
+        if (rememberProgrammaticRef.current && !end) {
+          recordScrollPositionRef.current(
+            instance.scrollOffset ?? 0,
+            false,
+            false,
+            pendingReveal.current?.index,
+          );
+        }
       }
       const size = instance.getTotalSize();
       if (size !== lastTotalSize.current) {
@@ -641,12 +692,15 @@ export function MessageTimeline<Item>({
       clearPendingReveal();
       scrollToEndNow("auto");
     },
-    scrollToMessage: (id, align = "center") => {
+    scrollToMessage: (id, align = "center", options) => {
       const index = itemIndex(id);
       if (index < 0) return false;
+      const remember = Boolean(options?.rememberPosition);
       programmaticPositionRef.current = true;
+      rememberProgrammaticRef.current = remember;
       stickingToEndRef.current = false;
-      if (historyId) positions?.delete(historyId);
+      setResumedSaved(false);
+      if (historyId && !remember) positions?.delete(historyId);
       pendingReveal.current = {
         id,
         index,
@@ -733,6 +787,20 @@ export function MessageTimeline<Item>({
 
   React.useLayoutEffect(() => {
     if (!active) {
+      // Preserve unfinished reading position before leaving this panel so
+      // reopening returns to the exact paragraph the user stopped at.
+      if (
+        wasActiveRef.current &&
+        !atEndRef.current &&
+        !stickingToEndRef.current &&
+        (!programmaticPositionRef.current || rememberProgrammaticRef.current)
+      ) {
+        const el = viewport.current;
+        if (el && el.clientHeight > 0) {
+          const end = el.scrollHeight - el.clientHeight - el.scrollTop <= 2;
+          recordScrollPositionRef.current(el.scrollTop, end, true);
+        }
+      }
       wasActiveRef.current = false;
       clearPendingReveal();
       return;
@@ -771,9 +839,12 @@ export function MessageTimeline<Item>({
       staleSavedCleared = true;
     }
     const leftOnProgrammaticJump =
-      reactivating && programmaticPositionRef.current;
+      reactivating &&
+      programmaticPositionRef.current &&
+      !rememberProgrammaticRef.current;
     if (leftOnProgrammaticJump) {
       programmaticPositionRef.current = false;
+      rememberProgrammaticRef.current = false;
       lastWrittenScrollTop.current = null;
     }
     const initialMountAtEnd =
@@ -803,6 +874,12 @@ export function MessageTimeline<Item>({
       tailContentSig: current.tailContentSig,
     };
     if (!needsRestore) {
+      if (reactivating && saved && !atEndRef.current) {
+        programmaticPositionRef.current = false;
+        rememberProgrammaticRef.current = false;
+        lastWrittenScrollTop.current = null;
+        setResumedSaved(true);
+      }
       // Passive post-layout safety net: on initial mount (where useVirtualizer
       // already scrolled to initialOffset and anchorTo="end" pins through
       // ResizeObserver) or when unhiding an unchanged panel, verify bottom
@@ -841,12 +918,35 @@ export function MessageTimeline<Item>({
     const anchor =
       saved &&
       list.measurementsCache.find((item) => item.key === saved.item.key);
-    if (saved && anchor) {
+    const savedIndex =
+      saved && !anchor ? itemIndex(String(saved.item.key)) : -1;
+    if (saved && (anchor || savedIndex >= 0)) {
       programmaticPositionRef.current = false;
+      rememberProgrammaticRef.current = false;
       stickingToEndRef.current = false;
-      list.scrollToOffset(anchor.start + saved.offset);
+      if (anchor) {
+        const targetOffset =
+          anchor.index === 0 && saved.offset === 0
+            ? 0
+            : anchor.start + saved.offset;
+        list.scrollToOffset(targetOffset);
+      } else {
+        list.scrollToIndex(savedIndex, { align: "start", behavior: "instant" });
+        if (saved.offset > 0) {
+          const extraOffset = saved.offset;
+          requestAnimationFrame(() => {
+            const el = viewport.current;
+            if (!el || !activeRef.current || stickingToEndRef.current) return;
+            el.scrollTop = Math.min(
+              Math.max(0, el.scrollHeight - el.clientHeight),
+              el.scrollTop + extraOffset,
+            );
+          });
+        }
+      }
       atEndRef.current = false;
       setAtEnd(false);
+      setResumedSaved(true);
     } else {
       scrollToEndNow("instant");
     }
@@ -883,10 +983,10 @@ export function MessageTimeline<Item>({
     if (!active) return;
     lastVisibleStateRef.current = {
       itemsSig,
-      activitySequence,
+      activitySequence: resolvedActivitySequence,
       tailContentSig,
     };
-  }, [active, itemsSig, activitySequence, tailContentSig]);
+  }, [active, itemsSig, resolvedActivitySequence, tailContentSig]);
 
   React.useLayoutEffect(() => {
     const pending = pendingReveal.current;
@@ -909,6 +1009,18 @@ export function MessageTimeline<Item>({
 
   React.useEffect(
     () => () => {
+      if (
+        activeRef.current &&
+        !atEndRef.current &&
+        !stickingToEndRef.current &&
+        (!programmaticPositionRef.current || rememberProgrammaticRef.current)
+      ) {
+        const el = viewport.current;
+        if (el && el.clientHeight > 0) {
+          const end = el.scrollHeight - el.clientHeight - el.scrollTop <= 2;
+          recordScrollPositionRef.current(el.scrollTop, end, true);
+        }
+      }
       if (realignFrame.current !== null) {
         cancelAnimationFrame(realignFrame.current);
         realignFrame.current = null;
@@ -1118,6 +1230,31 @@ export function MessageTimeline<Item>({
           {notice}
         </div>
       )}
+      {!notice && resumedSaved && !atEnd && !inert && (
+        <div className="pointer-events-none absolute inset-x-0 top-2.5 z-10 flex justify-center px-3">
+          <div className="floating-surface pointer-events-auto inline-flex items-center gap-2 rounded-full border border-[var(--surface-border)] px-3 py-1 text-xs text-muted-foreground">
+            <span>{t("chat.resumedReadingPosition")}</span>
+            <button
+              type="button"
+              className="font-medium text-foreground transition-colors hover:text-foreground/80"
+              onClick={() => {
+                clearPendingReveal();
+                programmaticPositionRef.current = false;
+                rememberProgrammaticRef.current = false;
+                lastWrittenScrollTop.current = null;
+                if (onLatest) {
+                  if (historyId) positions?.delete(historyId);
+                  setResumedSaved(false);
+                  onLatest();
+                  requestAnimationFrame(() => controls.current?.scrollToEnd());
+                } else scrollToEndNow("instant");
+              }}
+            >
+              {t("chat.jumpToBottom")}
+            </button>
+          </div>
+        </div>
+      )}
       {(!atEnd || onLoadNewer) && !inert && (
         <Button
           type="button"
@@ -1130,9 +1267,11 @@ export function MessageTimeline<Item>({
           onClick={() => {
             clearPendingReveal();
             programmaticPositionRef.current = false;
+            rememberProgrammaticRef.current = false;
             lastWrittenScrollTop.current = null;
             if (onLatest) {
               if (historyId) positions?.delete(historyId);
+              setResumedSaved(false);
               onLatest();
               requestAnimationFrame(() => controls.current?.scrollToEnd());
             } else scrollToEndNow("instant");

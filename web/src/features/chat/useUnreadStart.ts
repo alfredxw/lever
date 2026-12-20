@@ -90,7 +90,9 @@ export function useUnreadStart({
         matched &&
         target &&
         pending.scrolledId !== target.id &&
-        scroller.current?.scrollToMessage(target.id, "start")
+        scroller.current?.scrollToMessage(target.id, "start", {
+          rememberPosition: true,
+        })
       ) {
         pending.scrolledId = target.id;
       }
@@ -119,7 +121,9 @@ export function useUnreadStart({
     if (!scroller.current) return;
     if (
       pending.scrolledId === target.id ||
-      scroller.current.scrollToMessage(target.id, "start")
+      scroller.current.scrollToMessage(target.id, "start", {
+        rememberPosition: true,
+      })
     ) {
       pendingRef.current = null;
     }
