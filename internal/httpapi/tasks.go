@@ -110,6 +110,19 @@ func (s *Server) taskRoutes(mux *http.ServeMux) {
 		settings, err := s.App.SaveBookmarkNote(r.Context(), input)
 		respond(w, settings, err)
 	})
+	mux.HandleFunc("GET /api/tasks/organization", func(w http.ResponseWriter, r *http.Request) {
+		settings, err := s.App.WorksOrganization(r.Context())
+		respond(w, settings, err)
+	})
+	mux.HandleFunc("PUT /api/tasks/organization", func(w http.ResponseWriter, r *http.Request) {
+		var input model.WorksOrganizationSettings
+		if err := read(w, r, &input); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		settings, err := s.App.SaveWorksOrganization(r.Context(), input)
+		respond(w, settings, err)
+	})
 	mux.HandleFunc("GET /api/tasks/board/references", func(w http.ResponseWriter, r *http.Request) {
 		refs, err := s.App.BoardReferences(r.Context())
 		respond(w, refs, err)

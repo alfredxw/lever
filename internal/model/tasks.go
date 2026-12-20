@@ -61,18 +61,28 @@ type TaskNoteSummary struct {
 	TaskStats    *NoteTaskStats `json:"taskStats,omitempty"`
 }
 
+// WorksOrganizationSettings stores user-chosen pinning and custom ordering for
+// Projects and Notes, synced across Desktop, Hub Web, and paired mobile clients.
+type WorksOrganizationSettings struct {
+	PinnedProjectIDs []string `json:"pinnedProjectIds,omitempty"`
+	ProjectOrder     []string `json:"projectOrder,omitempty"`
+	PinnedNoteIDs    []string `json:"pinnedNoteIds,omitempty"`
+	NoteOrder        []string `json:"noteOrder,omitempty"`
+}
+
 // WorksSnapshot contains everything a remote Works board reads in one request.
 type WorksSnapshot struct {
-	Projects         []Project            `json:"projects,omitempty"`
-	Issues           []Issue              `json:"issues"`
-	Notes            []TaskNoteSummary    `json:"notes"`
-	Views            []TaskView           `json:"views"`
-	Sources          []TaskSource         `json:"sources"`
-	ReminderSettings TaskReminderSettings `json:"reminderSettings"`
-	DispatchSettings TaskDispatchSettings `json:"dispatchSettings"`
-	BookmarkNoteID   string               `json:"bookmarkNoteId,omitempty"`
-	TriageSnapshot   *TaskTriageSnapshot  `json:"triageSnapshot,omitempty"`
-	NotesError       string               `json:"notesError,omitempty"`
+	Projects         []Project                 `json:"projects,omitempty"`
+	Issues           []Issue                   `json:"issues"`
+	Notes            []TaskNoteSummary         `json:"notes"`
+	Views            []TaskView                `json:"views"`
+	Sources          []TaskSource              `json:"sources"`
+	ReminderSettings TaskReminderSettings      `json:"reminderSettings"`
+	DispatchSettings TaskDispatchSettings      `json:"dispatchSettings"`
+	BookmarkNoteID   string                    `json:"bookmarkNoteId,omitempty"`
+	Organization     WorksOrganizationSettings `json:"organization"`
+	TriageSnapshot   *TaskTriageSnapshot       `json:"triageSnapshot,omitempty"`
+	NotesError       string                    `json:"notesError,omitempty"`
 }
 
 type NoteHandover struct {

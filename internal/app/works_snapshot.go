@@ -99,6 +99,11 @@ func (a *App) WorksSnapshot(ctx context.Context) (model.WorksSnapshot, error) {
 		return out, err
 	}
 	out.BookmarkNoteID = bookmark.NoteID
+	org, err := a.WorksOrganization(ctx)
+	if err != nil {
+		return out, err
+	}
+	out.Organization = org
 	if out.TriageSnapshot, err = a.LatestTaskTriage(ctx); err != nil {
 		return out, err
 	}

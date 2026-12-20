@@ -50,6 +50,7 @@ var (
 	}{
 		{"POST", regexp.MustCompile(`^/tasks/notes$`)},
 		{"PUT", regexp.MustCompile(`^/tasks/notes/bookmark$`)},
+		{"PUT", regexp.MustCompile(`^/tasks/organization$`)},
 		{"PUT PATCH", regexp.MustCompile(`^/tasks/notes/` + mailboxID + `$`)},
 		{"PATCH", regexp.MustCompile(`^/tasks/notes/` + mailboxID + `/tasks/` + mailboxID + `$`)},
 		{"PUT", regexp.MustCompile(`^/tasks/notes/` + mailboxID + `/handover$`)},
