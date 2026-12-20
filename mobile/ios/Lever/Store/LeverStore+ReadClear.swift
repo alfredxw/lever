@@ -19,8 +19,11 @@ extension LeverStore {
 
     func isSessionUnread(deviceId: String, session: ArchiveRecord) -> Bool {
         let unread = session.unreadSequence ?? 0
-        guard unread > 0 else { return false }
-        return unread > effectiveReadCursor(deviceId: deviceId, session: session)
+        if unread > 0 && unread > effectiveReadCursor(deviceId: deviceId, session: session) {
+            return true
+        }
+        let manual = session.manualUnreadSequence ?? 0
+        return manual > 0 && manual >= unread
     }
 
     func effectiveClearedCursor(deviceId: String, session: ArchiveRecord) -> Int64 {

@@ -4,7 +4,23 @@ import {
   type HostId,
   type HostRegistry,
 } from "@/api/hostContext";
-import type { Conversation } from "@/api/types.gen";
+import type { Conversation, Overview } from "@/api/types.gen";
+
+export function isConversationUnread(
+  conversation: Pick<
+    Conversation,
+    "unreadSequence" | "readSequence" | "manualUnreadSequence"
+  >,
+  localReadCursor = 0,
+): boolean {
+  const effectiveRead = Math.max(
+    conversation.readSequence ?? 0,
+    localReadCursor,
+  );
+  if (conversation.unreadSequence > effectiveRead) return true;
+  const manual = conversation.manualUnreadSequence ?? 0;
+  return manual > 0 && manual >= conversation.unreadSequence;
+}
 
 const EMPTY_CURSORS: Record<string, number> = {};
 const DESKTOP_PRESENCE_HEARTBEAT_MS = 15_000;
@@ -42,6 +58,7 @@ function saveHostCursors(hostId: HostId, cursors: Record<string, number>) {
 export function useConversationReadState(
   registry: HostRegistry,
   onSessionsRead?: (hostId: HostId, ids: string[]) => void,
+  getLocalOpenSessionIds?: () => ReadonlySet<string> | undefined,
 ) {
   const [cursorsByHost, setCursorsByHost] = useState<
     Map<HostId, Record<string, number>>
@@ -63,6 +80,8 @@ export function useConversationReadState(
   const hadKnownStateRef = useRef<Map<HostId, boolean>>(new Map());
   const onSessionsReadRef = useRef(onSessionsRead);
   onSessionsReadRef.current = onSessionsRead;
+  const getLocalOpenSessionIdsRef = useRef(getLocalOpenSessionIds);
+  getLocalOpenSessionIdsRef.current = getLocalOpenSessionIds;
 
   // Ensure newly connected hosts have their persisted read cursors loaded.
   useEffect(() => {
@@ -86,7 +105,10 @@ export function useConversationReadState(
   }, [registry.hosts, legacyLocal]);
 
   const pushReadMarks = useCallback(
-    (hostId: HostId, items: { sessionId: string; sequence: number }[]) => {
+    (
+      hostId: HostId,
+      items: { sessionId: string; sequence: number; force?: boolean }[],
+    ) => {
       const host = registryRef.current.getHost(hostId);
       if (!host || !host.capabilities.online) return;
       let synced = syncedRef.current.get(hostId);
@@ -96,9 +118,9 @@ export function useConversationReadState(
       }
       const pending: { sessionId: string; sequence: number }[] = [];
       for (const item of items) {
-        if (item.sequence <= (synced[item.sessionId] ?? 0)) continue;
-        synced[item.sessionId] = item.sequence;
-        pending.push(item);
+        if (!item.force && item.sequence <= (synced[item.sessionId] ?? 0)) continue;
+        synced[item.sessionId] = Math.max(synced[item.sessionId] ?? 0, item.sequence);
+        pending.push({ sessionId: item.sessionId, sequence: item.sequence });
       }
       if (!pending.length) return;
       void host.api("/sessions/read", { items: pending }).catch(() => {
@@ -231,7 +253,12 @@ export function useConversationReadState(
       void fetch("/api/desktop/presence", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ active }),
+        body: JSON.stringify({
+          active,
+          openSessionIds: active
+            ? Array.from(getLocalOpenSessionIdsRef.current?.() ?? [])
+            : undefined,
+        }),
         keepalive,
       })
         .then((res) => (keepalive || !res.ok ? null : res.json()))
@@ -320,16 +347,40 @@ export function useConversationReadState(
     windowFocused && (!hasLocalDesktopHost || hostActive || !localIdle);
 
   const markConversationsRead = useCallback(
-    (hostId: HostId, items: Pick<Conversation, "id" | "unreadSequence">[]) => {
+    (
+      hostId: HostId,
+      items: Pick<Conversation, "id" | "unreadSequence" | "manualUnreadSequence">[],
+    ) => {
       const currentCursors = cursorsRef.current.get(hostId) ?? EMPTY_CURSORS;
-      const syncItems: { sessionId: string; sequence: number }[] = [];
+      const host = registryRef.current.getHost(hostId);
+      const overviewConvs =
+        registryRef.current.overviews.get(hostId)?.data?.conversations;
+      const convById = overviewConvs
+        ? new Map(overviewConvs.map((c) => [c.id, c]))
+        : undefined;
+      const syncItems: { sessionId: string; sequence: number; force?: boolean }[] = [];
       const newlyRead: string[] = [];
-      for (const { id, unreadSequence } of items) {
-        if (unreadSequence > 0) {
-          syncItems.push({ sessionId: id, sequence: unreadSequence });
+      const clearedManualIds = new Set<string>();
+      const readAtNow = Date.now();
+      for (const item of items) {
+        const liveConv = convById?.get(item.id);
+        const manualSeq =
+          item.manualUnreadSequence ?? liveConv?.manualUnreadSequence ?? 0;
+        const hasManualUnread =
+          manualSeq > 0 && manualSeq >= item.unreadSequence;
+        const targetSeq = Math.max(item.unreadSequence, hasManualUnread ? 1 : 0);
+        if (targetSeq > 0) {
+          syncItems.push({
+            sessionId: item.id,
+            sequence: targetSeq,
+            force: hasManualUnread,
+          });
         }
-        if (unreadSequence > (currentCursors[id] ?? 0)) {
-          newlyRead.push(id);
+        if (item.unreadSequence > (currentCursors[item.id] ?? 0) || hasManualUnread) {
+          newlyRead.push(item.id);
+        }
+        if (hasManualUnread) {
+          clearedManualIds.add(item.id);
         }
       }
       setCursorsByHost((current) => {
@@ -346,6 +397,28 @@ export function useConversationReadState(
         copy.set(hostId, nextHost);
         return copy;
       });
+      if (host && (clearedManualIds.size > 0 || newlyRead.length > 0)) {
+        const patchSeq = new Map(
+          items.map((item) => [item.id, item.unreadSequence]),
+        );
+        host.client.setQueryData<Overview>(["overview"], (data) =>
+          data
+            ? {
+                ...data,
+                conversations: data.conversations.map((conv) => {
+                  const seq = patchSeq.get(conv.id);
+                  if (seq === undefined) return conv;
+                  return {
+                    ...conv,
+                    readSequence: Math.max(conv.readSequence ?? 0, seq),
+                    readAt: Math.max(conv.readAt ?? 0, readAtNow),
+                    manualUnreadSequence: undefined,
+                  };
+                }),
+              }
+            : data,
+        );
+      }
       if (newlyRead.length) onSessionsReadRef.current?.(hostId, newlyRead);
       if (syncItems.length) pushReadMarks(hostId, syncItems);
     },
@@ -356,6 +429,54 @@ export function useConversationReadState(
     (hostId: HostId, id: string, unreadSequence: number) =>
       markConversationsRead(hostId, [{ id, unreadSequence }]),
     [markConversationsRead],
+  );
+
+  const markConversationsUnread = useCallback(
+    (hostId: HostId, items: Pick<Conversation, "id" | "unreadSequence">[]) => {
+      if (!items.length) return;
+      const host = registryRef.current.getHost(hostId);
+      const unreadMap = new Map(
+        items.map((item) => [item.id, Math.max(item.unreadSequence, 1)]),
+      );
+      if (host) {
+        host.client.setQueryData<Overview>(["overview"], (data) =>
+          data
+            ? {
+                ...data,
+                conversations: data.conversations.map((conv) => {
+                  const manualSeq = unreadMap.get(conv.id);
+                  if (manualSeq === undefined) return conv;
+                  return {
+                    ...conv,
+                    manualUnreadSequence: manualSeq,
+                    clearedSequence: undefined,
+                    clearedAt: undefined,
+                  };
+                }),
+              }
+            : data,
+        );
+      }
+      if (!host || !host.capabilities.online) return;
+      void host
+        .api("/sessions/read", {
+          items: items.map((item) => ({
+            sessionId: item.id,
+            sequence: 0,
+            unread: true,
+          })),
+        })
+        .catch(() => {
+          void host.client.invalidateQueries({ queryKey: ["overview"] });
+        });
+    },
+    [],
+  );
+
+  const markUnread = useCallback(
+    (hostId: HostId, id: string, unreadSequence: number) =>
+      markConversationsUnread(hostId, [{ id, unreadSequence }]),
+    [markConversationsUnread],
   );
 
   const prevMergedRef = useRef<Map<HostId, Record<string, number>>>(new Map());
@@ -398,5 +519,7 @@ export function useConversationReadState(
     focused,
     markRead,
     markConversationsRead,
+    markUnread,
+    markConversationsUnread,
   };
 }

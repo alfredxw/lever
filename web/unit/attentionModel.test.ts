@@ -14,9 +14,11 @@ import type {
 } from "../src/api/types.gen.ts";
 import type { NodeDescriptor } from "../src/api/hub.gen.ts";
 import {
+  bindingModeOfAttentionItem,
   buildCardQuoteForSecretary,
   findSecretaryAgent,
   formatWaitDuration,
+  isProtectedAttentionSessionItem,
   selectAttentionItems,
   selectUnifiedAttentionItems,
   type RemoteNodeSnapshot,
@@ -558,15 +560,26 @@ test("selectUnifiedAttentionItems syncs cards with Topic follow-up progress unde
   ];
 
   const automationRuns: AutomationRun[] = [
-    // 1) Topic explicitly cleared -> auto-graduated!
+    // 1) Plain report Topic explicitly cleared -> auto-graduated!
     {
       id: "arun-cleared",
       automationId: "auto-1",
       name: "Stability Check",
-      status: "failed",
-      error: "Old timeout",
+      status: "completed",
+      summary: "Daily stability summary",
+      reportItems: ["All probes nominal"],
       createdAt: "2026-12-14T09:00:00Z",
       execution: { chatId: "chat-1", sessionId: "sess-cleared", runId: "r-c1", topic: true },
+    } as unknown as AutomationRun,
+    // 1b) Unresolved failed automation even if session has clearedSequence -> protected!
+    {
+      id: "arun-cleared-failed",
+      automationId: "auto-1",
+      name: "Stability Check",
+      status: "failed",
+      error: "Old timeout",
+      createdAt: "2026-12-14T09:05:00Z",
+      execution: { chatId: "chat-1", sessionId: "sess-cleared", runId: "r-cf1", topic: true },
     } as unknown as AutomationRun,
     // 2) Failed round 1, user replied in Topic, round 2 completed & user read it -> auto-graduated!
     {
@@ -683,6 +696,7 @@ test("selectUnifiedAttentionItems syncs cards with Topic follow-up progress unde
     [
       "auto:local:arun-replied-unread",
       "auto:local:arun-glanced-decision",
+      "auto:local:arun-cleared-failed",
       "work:local:iss-triage-keep",
     ],
   );
@@ -813,4 +827,99 @@ test("an explicit snooze wins over automatic report dismissal", () => {
   const hosts = [{ hostId: "local", isRemote: false, automationRuns: [run] }];
   assert.equal(selectUnifiedAttentionItems({ hosts, nowMs: 2000 }).snoozed.length, 1);
   assert.equal(selectUnifiedAttentionItems({ hosts, nowMs: 4000 }).pending.length, 1);
+});
+
+test("binding modes protect recovery & decision cards and decouple board_state from sidebar clear", () => {
+  const now = Date.parse("2026-12-18T10:00:00Z");
+  const convCleared = {
+    id: "sess-cleared",
+    chatId: "chat-1",
+    agentId: "ag-1",
+    kind: "topic",
+    title: "Cleared topic",
+    unreadSequence: 5,
+    readSequence: 5,
+    clearedSequence: 5,
+  };
+  const overview = {
+    agents: [makeAgent("ag-1", "Ops")],
+    chats: [makeChat("chat-1", "ag-1", "Ops")],
+    conversations: [convCleared],
+    runs: [],
+    requests: [],
+  } as unknown as Overview;
+
+  const failedRun = {
+    id: "arun-fail",
+    automationId: "plan-1",
+    name: "Nightly Sync",
+    status: "failed",
+    error: "401 expired",
+    createdAt: "2026-12-18T08:00:00Z",
+    execution: { sessionId: "sess-cleared", chatId: "chat-1", runId: "r-f1", topic: true },
+  } as unknown as AutomationRun;
+  const recoveredRun = {
+    id: "arun-recovered",
+    automationId: "plan-2",
+    name: "Retry Sync",
+    status: "failed",
+    error: "initial 401",
+    replyCount: 1,
+    latestRunId: "r-rec2",
+    latestStatus: "completed",
+    latestSummary: "Recovered cleanly",
+    createdAt: "2026-12-18T08:30:00Z",
+    execution: {
+      sessionId: "sess-cleared",
+      chatId: "chat-1",
+      runId: "r-rec1",
+      topic: true,
+      reportState: "read",
+      resultSequence: 5,
+    },
+  } as unknown as AutomationRun;
+  const reviewIssue = {
+    id: "iss-review-board",
+    title: "PR #418 review",
+    status: "in_review",
+    boardStatus: "review",
+    done: false,
+    execution: {
+      chatId: "chat-1",
+      sessionId: "sess-cleared",
+      runId: "r-rev1",
+      status: "completed",
+      sessionCleared: true,
+    },
+    createdAt: "2026-12-18T07:00:00Z",
+    updatedAt: "2026-12-18T07:30:00Z",
+  } as unknown as Issue;
+
+  const host = {
+    hostId: "local",
+    isRemote: false,
+    overview,
+    automations: [],
+    automationRuns: [failedRun, recoveredRun],
+    issues: [reviewIssue],
+  };
+
+  // Default recoveryAutoConverge=true: recoveredRun auto-converges, while
+  // unresolved failedRun and board_state reviewIssue stay visible despite cleared session.
+  const autoOn = selectUnifiedAttentionItems({ hosts: [host], nowMs: now, recoveryAutoConverge: true });
+  assert.deepEqual(
+    autoOn.pending.map((i) => i.id),
+    ["auto:local:arun-fail", "work:local:iss-review-board"],
+  );
+  assert.equal(bindingModeOfAttentionItem(autoOn.pending[0]), "recovery");
+  assert.equal(isProtectedAttentionSessionItem(autoOn.pending[0]), true);
+  assert.equal(bindingModeOfAttentionItem(autoOn.pending[1]), "board_state");
+  assert.equal(isProtectedAttentionSessionItem(autoOn.pending[1]), false);
+
+  // With recoveryAutoConverge=false: recoveredRun remains pending until explicitly dismissed.
+  const autoOff = selectUnifiedAttentionItems({ hosts: [host], nowMs: now, recoveryAutoConverge: false });
+  assert.deepEqual(
+    autoOff.pending.map((i) => i.id),
+    ["auto:local:arun-recovered", "auto:local:arun-fail", "work:local:iss-review-board"],
+  );
 });

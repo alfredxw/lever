@@ -1,12 +1,24 @@
 import type { Chat, Conversation } from "../../api/types.gen.ts";
 
-export const HOUR_MS = 60 * 60 * 1000;
+export const MINUTE_MS = 60 * 1000;
+export const HOUR_MS = 60 * MINUTE_MS;
 export const DAY_MS = 24 * HOUR_MS;
 
 export const sidebarAutoClearDaysOptions = [1, 3, 7, 14] as const;
 export type SidebarAutoClearDaysOption =
   (typeof sidebarAutoClearDaysOptions)[number];
 export type SidebarAutoClearDays = SidebarAutoClearDaysOption | null;
+
+export const sidebarAutoClearMinuteOptions = [
+  10,
+  1440,
+  4320,
+  10080,
+  20160,
+] as const;
+export type SidebarAutoClearMinutesOption =
+  (typeof sidebarAutoClearMinuteOptions)[number];
+export type SidebarAutoClearMinutes = SidebarAutoClearMinutesOption | null;
 
 export const sidebarAutoClearNoticeHourOptions = [6, 12, 24, 48, 72] as const;
 export type SidebarAutoClearNoticeHoursOption =
@@ -15,8 +27,24 @@ export type SidebarAutoClearNoticeHours =
   | SidebarAutoClearNoticeHoursOption
   | null;
 
+export const sidebarAutoClearNoticeMinuteOptions = [
+  3,
+  360,
+  720,
+  1440,
+  2880,
+  4320,
+] as const;
+export type SidebarAutoClearNoticeMinutesOption =
+  (typeof sidebarAutoClearNoticeMinuteOptions)[number];
+export type SidebarAutoClearNoticeMinutes =
+  | SidebarAutoClearNoticeMinutesOption
+  | null;
+
 export const defaultSidebarAutoClearDays: SidebarAutoClearDays = null;
 export const defaultSidebarAutoClearNoticeHours: SidebarAutoClearNoticeHours = 24;
+export const defaultSidebarAutoClearMinutes: SidebarAutoClearMinutes = null;
+export const defaultSidebarAutoClearNoticeMinutes: SidebarAutoClearNoticeMinutes = 1440;
 
 export function isSidebarAutoClearDays(
   value: unknown,
@@ -27,6 +55,15 @@ export function isSidebarAutoClearDays(
   );
 }
 
+export function isSidebarAutoClearMinutes(
+  value: unknown,
+): value is SidebarAutoClearMinutesOption {
+  return (
+    typeof value === "number" &&
+    (sidebarAutoClearMinuteOptions as readonly number[]).includes(value)
+  );
+}
+
 export function isSidebarAutoClearNoticeHours(
   value: unknown,
 ): value is SidebarAutoClearNoticeHoursOption {
@@ -34,6 +71,42 @@ export function isSidebarAutoClearNoticeHours(
     typeof value === "number" &&
     (sidebarAutoClearNoticeHourOptions as readonly number[]).includes(value)
   );
+}
+
+export function isSidebarAutoClearNoticeMinutes(
+  value: unknown,
+): value is SidebarAutoClearNoticeMinutesOption {
+  return (
+    typeof value === "number" &&
+    (sidebarAutoClearNoticeMinuteOptions as readonly number[]).includes(value)
+  );
+}
+
+export function noticeMinuteOptionsForMinutes(
+  minutes: SidebarAutoClearMinutesOption,
+): readonly SidebarAutoClearNoticeMinutes[] {
+  if (minutes === 10) return [null, 3];
+  if (minutes === 1440) return [null, 360, 720];
+  return [
+    null,
+    ...([1440, 2880, 4320] as const).filter((lead) => lead < minutes),
+  ];
+}
+
+export function resolveAutoClearNoticeMinutes(
+  minutes: SidebarAutoClearMinutes,
+  preferred: SidebarAutoClearNoticeMinutes,
+): SidebarAutoClearNoticeMinutes {
+  if (minutes === null || preferred === null) return null;
+  const valid = noticeMinuteOptionsForMinutes(minutes).filter(
+    (lead): lead is SidebarAutoClearNoticeMinutesOption => lead !== null,
+  );
+  if (!valid.length) return null;
+  if (valid.includes(preferred)) return preferred;
+  if (preferred > valid[valid.length - 1]) {
+    return minutes <= 1440 ? valid[0] : valid[valid.length - 1];
+  }
+  return valid[0];
 }
 
 /**
@@ -87,13 +160,18 @@ function parseIsoMs(timestamp?: string): number {
  * same Chat never extends an unrelated Topic's idle clock.
  */
 export function conversationAutoClearBaseMs(
-  conversation: Pick<Conversation, "createdAt" | "messageAt" | "finishedAt">,
+  conversation: Pick<Conversation, "createdAt" | "messageAt" | "finishedAt" | "readAt">,
   chat?: Pick<Chat, "createdAt" | "updatedAt">,
   touchedAtMs?: number,
 ): number {
   const sessionActivityMs = Math.max(
     parseIsoMs(conversation.finishedAt),
     parseIsoMs(conversation.messageAt),
+    typeof conversation.readAt === "number" &&
+      Number.isFinite(conversation.readAt) &&
+      conversation.readAt > 0
+      ? conversation.readAt
+      : 0,
   );
   const fallbackMs =
     sessionActivityMs > 0
@@ -207,6 +285,7 @@ export type AutoClearCandidate = {
   hasActiveOrWaitingRun: boolean;
   hasPausedOrQueuedRun: boolean;
   pending: boolean;
+  hasProtectedAttention?: boolean;
   hasDraft: boolean;
   hasActiveWatch?: boolean;
   pinned: boolean;
@@ -225,18 +304,27 @@ export type AutoClearEvaluation = {
 export function evaluateAutoClear(
   candidate: AutoClearCandidate,
   options: {
-    autoClearDays: SidebarAutoClearDays;
-    noticeHours: SidebarAutoClearNoticeHours;
+    autoClearDays?: SidebarAutoClearDays;
+    noticeHours?: SidebarAutoClearNoticeHours;
+    autoClearMinutes?: SidebarAutoClearMinutes;
+    noticeMinutes?: SidebarAutoClearNoticeMinutes;
     nowMs: number;
   },
 ): AutoClearEvaluation {
-  const { autoClearDays, noticeHours, nowMs } = options;
-  if (autoClearDays === null || autoClearDays <= 0) {
+  const { nowMs } = options;
+  const effectiveMinutes: SidebarAutoClearMinutes =
+    options.autoClearMinutes !== undefined
+      ? options.autoClearMinutes
+      : options.autoClearDays !== undefined && options.autoClearDays !== null
+        ? ((options.autoClearDays * 1440) as SidebarAutoClearMinutesOption)
+        : null;
+  if (effectiveMinutes === null || effectiveMinutes <= 0) {
     return { phase: "protected" };
   }
 
   // Only sessions visible in the active activity list that are fully idle, read,
-  // unpinned, draft-free, not paused/queued, and closed in tabs can auto-clear.
+  // unpinned, draft-free, not paused/queued, without protected decision/failure
+  // cards, and closed in tabs can auto-clear.
   const hasActivity =
     candidate.hasForegroundActivity ?? candidate.unreadSequence > 0;
   const alreadyClearedOrInactive =
@@ -248,6 +336,7 @@ export function evaluateAutoClear(
     candidate.hasActiveOrWaitingRun ||
     candidate.hasPausedOrQueuedRun ||
     candidate.pending ||
+    candidate.hasProtectedAttention ||
     candidate.hasDraft ||
     candidate.hasActiveWatch ||
     candidate.pinned ||
@@ -257,19 +346,25 @@ export function evaluateAutoClear(
     return { phase: "protected" };
   }
 
-  const clearMs = autoClearDays * DAY_MS;
+  const clearMs = effectiveMinutes * MINUTE_MS;
   const dueAtMs = candidate.lastActiveAtMs + clearMs;
   const remainingMs = Math.max(0, dueAtMs - nowMs);
   if (remainingMs <= 0) {
     return { phase: "due", remainingMs: 0, dueAtMs };
   }
 
-  const effectiveNoticeHours = resolveAutoClearNoticeHours(
-    autoClearDays,
-    noticeHours,
+  const preferredNoticeMinutes: SidebarAutoClearNoticeMinutes =
+    options.noticeMinutes !== undefined
+      ? options.noticeMinutes
+      : options.noticeHours !== undefined && options.noticeHours !== null
+        ? ((options.noticeHours * 60) as SidebarAutoClearNoticeMinutesOption)
+        : null;
+  const effectiveNoticeMinutes = resolveAutoClearNoticeMinutes(
+    effectiveMinutes,
+    preferredNoticeMinutes,
   );
-  if (effectiveNoticeHours !== null) {
-    const noticeMs = effectiveNoticeHours * HOUR_MS;
+  if (effectiveNoticeMinutes !== null) {
+    const noticeMs = effectiveNoticeMinutes * MINUTE_MS;
     if (remainingMs <= noticeMs) {
       return { phase: "warning", remainingMs, dueAtMs };
     }

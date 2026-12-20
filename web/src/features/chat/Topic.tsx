@@ -1761,6 +1761,33 @@ function TopicConversationContent({
     runs,
     view: query,
   });
+  const topicManualUnreadSequence =
+    overview?.conversations.find((item) => item.id === session.id)
+      ?.manualUnreadSequence ?? 0;
+  const topicEntryKey = visible && enabled ? session.id : "";
+  const lastAcknowledgedTopicEntryRef = useRef("");
+  useEffect(() => {
+    if (!topicEntryKey) {
+      lastAcknowledgedTopicEntryRef.current = "";
+      return;
+    }
+    if (lastAcknowledgedTopicEntryRef.current === topicEntryKey) return;
+    lastAcknowledgedTopicEntryRef.current = topicEntryKey;
+    const isUnread =
+      unreadSequence > lastReadCursor ||
+      (topicManualUnreadSequence > 0 &&
+        topicManualUnreadSequence >= unreadSequence);
+    if (!isUnread) return;
+    const ack = Math.max(unreadSequence, lastReadCursor, 1);
+    onRead(session.id, ack);
+  }, [
+    topicEntryKey,
+    session.id,
+    unreadSequence,
+    lastReadCursor,
+    topicManualUnreadSequence,
+    onRead,
+  ]);
   useRevealEntry(
     panel,
     revealRun,

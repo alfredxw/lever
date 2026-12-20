@@ -33,8 +33,13 @@ export function issueLocalDeadline(issue?: Issue): TaskDeadline | undefined {
 }
 
 export const defaultReminderSettings: TaskReminderSettings = {
+  keepReadReports: false,
   defaultRemindOffsets: [30],
   allDayReminderTime: "09:00",
+  sidebarAutoClearMinutes: 0,
+  sidebarAutoClearNoticeMinutes: 1440,
+  cardDoneClearMode: "off",
+  recoveryAutoConverge: true,
 };
 
 export const exactReminderPresets = [0, 15, 30, 60, 120, 1440] as const;

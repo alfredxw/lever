@@ -3551,9 +3551,6 @@ final class WorksStore {
             overlay: activeOverlay
         )
         if task.status == .attention || (task.queue?.error?.isEmpty == false) {
-            if liveProg.isCleared {
-                return nil
-            }
             if (task.execution?.replyCount ?? 0) > 0 && task.execution?.status == "completed" {
                 return nil
             }
@@ -3567,9 +3564,6 @@ final class WorksStore {
             return .snoozed
         }
         if task.status == .review {
-            if liveProg.isCleared {
-                return nil
-            }
             if (task.execution?.replyCount ?? 0) > 0 && task.execution?.status == "completed" {
                 return nil
             }
@@ -3922,7 +3916,8 @@ final class WorksStore {
         let hasLinkedUnaccepted = hasPendingRunWorkItems(device, run)
         let reportState = run.execution?.reportState
         let explicitlyDeferred = (run.snoozedUntil ?? 0) > 0 || reportState == "kept"
-        if liveProg.isCleared && !hasLinkedUnaccepted && pendingRunId.isEmpty && !explicitlyDeferred {
+        if liveProg.isCleared && !hasLinkedUnaccepted && pendingRunId.isEmpty
+            && effectiveStatus != "failed" && effectiveError.isEmpty && !explicitlyDeferred {
             return false
         }
         let resultRead = reportState.map { $0 == "read" }

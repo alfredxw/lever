@@ -230,15 +230,23 @@ import {
   shouldShowInAppNotice,
   type AgentNotice,
 } from "@/features/agents/desktopNotifications";
-import { useConversationReadState } from "@/features/agents/useConversationReadState";
+import {
+  isConversationUnread,
+  useConversationReadState,
+} from "@/features/agents/useConversationReadState";
 import { useRecentState } from "@/features/agents/useRecentState";
 import {
   collectOpenSessionIds,
   conversationAutoClearBaseMs,
   evaluateAutoClear,
   hasSidebarActivity,
+  isSidebarAutoClearMinutes,
+  isSidebarAutoClearNoticeMinutes,
   type AutoClearEvaluation,
+  type SidebarAutoClearMinutes,
+  type SidebarAutoClearNoticeMinutes,
 } from "@/features/agents/autoClear";
+import { useTaskReminderSettings } from "@/features/tasks/taskDeadlines";
 import { RemoteWorkbenchBanner } from "@/features/nodes/NodeDirectory";
 import { useHostScope } from "@/features/nodes/useHostScope";
 import {
@@ -301,6 +309,7 @@ const AttentionInbox = lazy(() =>
 import {
   buildCardQuoteForSecretary,
   findSecretaryAgent,
+  isProtectedAttentionSessionItem,
   selectUnifiedAttentionItems,
   type AttentionDomain,
   type ResolvedAttentionEntry,
@@ -1377,9 +1386,33 @@ export default function App({
     anyOverviewReady,
   );
   const unifiedPendingStore = useUnifiedPendingStore(registry.hosts);
+  const taskRemindersQuery = useTaskReminderSettings(anyOverviewReady);
+  const hostAutoClearMinutes: SidebarAutoClearMinutes =
+    taskRemindersQuery.data?.sidebarAutoClearMinutes &&
+    isSidebarAutoClearMinutes(taskRemindersQuery.data.sidebarAutoClearMinutes)
+      ? taskRemindersQuery.data.sidebarAutoClearMinutes
+      : null;
+  const hostAutoClearNoticeMinutes: SidebarAutoClearNoticeMinutes =
+    taskRemindersQuery.data?.sidebarAutoClearNoticeMinutes === 0
+      ? null
+      : isSidebarAutoClearNoticeMinutes(
+            taskRemindersQuery.data?.sidebarAutoClearNoticeMinutes,
+          )
+        ? taskRemindersQuery.data.sidebarAutoClearNoticeMinutes
+        : 1440;
+  const cardDoneClearMode = taskRemindersQuery.data?.cardDoneClearMode || "off";
+  const recoveryAutoConverge =
+    taskRemindersQuery.data?.recoveryAutoConverge ?? true;
+  const [cardResolvedAtByHost, setCardResolvedAtByHost] = useState<
+    Map<HostId, Record<string, number>>
+  >(() => new Map());
+  const postCardResolveRef = useRef<
+    (entry: ResolvedAttentionEntry) => void
+  >(() => undefined);
   const recordResolvedAttention = useCallback(
     (entry: ResolvedAttentionEntry) => {
       setResolvedAttention((prev) => [entry, ...prev].slice(0, 50));
+      postCardResolveRef.current(entry);
     },
     [],
   );
@@ -1629,11 +1662,20 @@ export default function App({
   const reduceMotion = usePrefersReducedMotion();
   const { dark, theme, setTheme } = useTheme();
   useGlobalAnalyticsSignals(page, !isHub);
+  const localOpenSessionIdsRef = useRef<ReadonlySet<string> | undefined>(
+    undefined,
+  );
   const readState = useConversationReadState(
     registry,
     recentState.touchConversations,
+    () => localOpenSessionIdsRef.current,
   );
-  const { focused, markRead, markConversationsRead } = readState;
+  const {
+    focused,
+    markRead,
+    markConversationsRead,
+    markConversationsUnread,
+  } = readState;
   const readCursors = readState.getCursors(selectedHostId);
   const unifiedPending = useMemo(
     () =>
@@ -1656,6 +1698,7 @@ export default function App({
           };
         }),
         locallySnoozedUntil: locallySnoozedRuns,
+        recoveryAutoConverge,
         fallbackTopicTitle: t("chat.topic"),
         cliSourceFallback: t("script.cliRequest"),
       }),
@@ -1667,10 +1710,24 @@ export default function App({
       readState.cursorsByHost,
       recentState,
       locallySnoozedRuns,
+      recoveryAutoConverge,
       t,
     ],
   );
   const attentionItems = unifiedPending.pending;
+  const protectedAttentionSessionsByHost = useMemo(() => {
+    const map = new Map<HostId, Set<string>>();
+    for (const item of unifiedPending.pending) {
+      if (!item.sessionId || !isProtectedAttentionSessionItem(item)) continue;
+      let set = map.get(item.hostId);
+      if (!set) {
+        set = new Set();
+        map.set(item.hostId, set);
+      }
+      set.add(item.sessionId);
+    }
+    return map;
+  }, [unifiedPending.pending]);
   const secretaryMatch = useMemo(
     () =>
       findSecretaryAgent(
@@ -2374,14 +2431,23 @@ export default function App({
   const [sidebarInteracting, setSidebarInteracting] = useState(false);
   const [revealClearedNonce, setRevealClearedNonce] = useState(0);
   const [autoClearNowMs, setAutoClearNowMs] = useState(() => Date.now());
-  const autoClearDays = preferences.sidebarAutoClearDays;
-  const autoClearNoticeHours = preferences.sidebarAutoClearNoticeHours;
+  const autoClearMinutes = hostAutoClearMinutes;
+  const autoClearNoticeMinutes = hostAutoClearNoticeMinutes;
+  const hasCardResolvedTimers = useMemo(() => {
+    if (cardDoneClearMode !== "10m") return false;
+    for (const entries of cardResolvedAtByHost.values()) {
+      if (Object.keys(entries).length > 0) return true;
+    }
+    return false;
+  }, [cardDoneClearMode, cardResolvedAtByHost]);
 
   useEffect(() => {
-    if (autoClearDays === null) return;
+    if (autoClearMinutes === null && !hasCardResolvedTimers) return;
     const refresh = () => setAutoClearNowMs(Date.now());
     refresh();
-    const timer = window.setInterval(refresh, 60_000);
+    const intervalMs =
+      autoClearMinutes === 10 || hasCardResolvedTimers ? 30_000 : 60_000;
+    const timer = window.setInterval(refresh, intervalMs);
     const onVisibility = () => {
       if (document.visibilityState === "visible") refresh();
     };
@@ -2392,7 +2458,7 @@ export default function App({
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("focus", refresh);
     };
-  }, [autoClearDays, autoClearNoticeHours]);
+  }, [autoClearMinutes, autoClearNoticeMinutes, hasCardResolvedTimers]);
 
   const openSessionIdsByHost = useMemo(() => {
     const allWorkspaces = selected
@@ -2433,6 +2499,82 @@ export default function App({
     selectedHostId,
     selectedSessionId,
   ]);
+  localOpenSessionIdsRef.current = openSessionIdsByHost.get(LOCAL_HOST_ID);
+
+  postCardResolveRef.current = (entry: ResolvedAttentionEntry) => {
+    if (cardDoneClearMode === "off" || !entry.hostId || !entry.sessionId) return;
+    const targetHostId = entry.hostId;
+    const targetSessionId = entry.sessionId;
+    if (cardDoneClearMode === "10m") {
+      const now = Date.now();
+      setCardResolvedAtByHost((prev) => {
+        const copy = new Map(prev);
+        copy.set(targetHostId, {
+          ...(copy.get(targetHostId) ?? {}),
+          [targetSessionId]: now,
+        });
+        return copy;
+      });
+      return;
+    }
+    if (cardDoneClearMode !== "immediate") return;
+    const activity = activitiesByHost.get(targetHostId);
+    const conversation = activity?.conversations.find(
+      (c) => c.id === targetSessionId,
+    );
+    if (!conversation) return;
+    const hostRecent = recentState.forHost(targetHostId);
+    const pinned =
+      hostRecent.pinnedIds.has(conversation.id) ||
+      (conversation.pinnedAt ?? 0) > 0;
+    const hostOpen = openSessionIdsByHost.get(targetHostId) ?? emptyStringSet;
+    const hostDrafts = draftKeysByHost.get(targetHostId) ?? emptyStringSet;
+    const hasRun = Boolean(
+      activity?.runs.some(
+        (run) =>
+          run.sessionId === conversation.id &&
+          (run.status !== "completed" &&
+            run.status !== "failed" &&
+            run.status !== "stopped" &&
+            run.status !== "cancelled"),
+      ),
+    );
+    const hasPendingReq = Boolean(
+      activity?.requests.some((req) => req.sessionId === conversation.id),
+    );
+    const hasOtherProtected = unifiedPending.pending.some(
+      (item) =>
+        item.hostId === targetHostId &&
+        item.sessionId === conversation.id &&
+        item.id !== entry.id.split(":").slice(0, -1).join(":") &&
+        isProtectedAttentionSessionItem(item),
+    );
+    const hasWatch =
+      targetHostId === LOCAL_HOST_ID
+        ? Boolean(sessionWatchesBySession.get(conversation.id)?.hasActive)
+        : false;
+    if (
+      pinned ||
+      hostOpen.has(conversation.id) ||
+      hasConversationDraft(hostDrafts, conversation) ||
+      hasRun ||
+      hasPendingReq ||
+      hasOtherProtected ||
+      hasWatch
+    ) {
+      return;
+    }
+    recentState.clearConversations(targetHostId, [conversation]);
+    toast(t("agents.autoClearedToast", { count: 1 }), {
+      id: `card-done-clear:${targetHostId}:${conversation.id}`,
+      duration: 6000,
+      action: {
+        label: t("agents.autoClearUndo"),
+        onClick: () =>
+          recentState.restoreConversations(targetHostId, [conversation.id]),
+      },
+    });
+  };
 
   const prevOpenSessionIdsRef = useRef<Map<HostId, Set<string>> | null>(null);
   useEffect(() => {
@@ -2467,7 +2609,7 @@ export default function App({
   }, [page, selectedHostId, selectedSessionId, recentState.touchConversations]);
 
   const autoClearPlan = useMemo(() => {
-    if (autoClearDays === null) {
+    if (autoClearMinutes === null && !hasCardResolvedTimers) {
       return noAutoClearPlan;
     }
     const warningsByHost = new Map<HostId, Map<string, AutoClearEvaluation>>();
@@ -2481,6 +2623,9 @@ export default function App({
       const hostDrafts = draftKeysByHost.get(host.id) ?? emptyStringSet;
       const hostOpenSessions =
         openSessionIdsByHost.get(host.id) ?? emptyStringSet;
+      const hostProtectedAttention =
+        protectedAttentionSessionsByHost.get(host.id) ?? emptyStringSet;
+      const hostCardResolved = cardResolvedAtByHost.get(host.id);
       const agentsById = new Map(
         activity.agents.map((item) => [item.id, item]),
       );
@@ -2512,8 +2657,10 @@ export default function App({
             (run) => run.status === "paused" || run.status === "queued",
           ),
         );
-        const unread =
-          conversation.unreadSequence > (hostCursors[conversation.id] ?? 0);
+        const unread = isConversationUnread(
+          conversation,
+          hostCursors[conversation.id] ?? 0,
+        );
         const clearedSequence = Math.max(
           hostRecent.cleared[conversation.id] ?? 0,
           conversation.clearedSequence ?? 0,
@@ -2521,6 +2668,27 @@ export default function App({
         const pinned =
           hostRecent.pinnedIds.has(conversation.id) ||
           (conversation.pinnedAt ?? 0) > 0;
+        const cardResolvedAt =
+          cardDoneClearMode === "10m"
+            ? hostCardResolved?.[conversation.id]
+            : undefined;
+        const effectiveAutoClearMinutes: SidebarAutoClearMinutes =
+          cardResolvedAt !== undefined
+            ? autoClearMinutes !== null
+              ? (Math.min(autoClearMinutes, 10) as SidebarAutoClearMinutes)
+              : 10
+            : autoClearMinutes;
+        const effectiveNoticeMinutes: SidebarAutoClearNoticeMinutes =
+          effectiveAutoClearMinutes === 10 && cardResolvedAt !== undefined
+            ? autoClearMinutes === 10
+              ? autoClearNoticeMinutes
+              : 3
+            : autoClearNoticeMinutes;
+        const baseMs = conversationAutoClearBaseMs(
+          conversation,
+          chat,
+          hostRecent.touched[conversation.id],
+        );
         const evaluation = evaluateAutoClear(
           {
             id: conversation.id,
@@ -2531,6 +2699,7 @@ export default function App({
             hasActiveOrWaitingRun,
             hasPausedOrQueuedRun,
             pending: pendingSessions.has(conversation.id),
+            hasProtectedAttention: hostProtectedAttention.has(conversation.id),
             hasDraft: hasConversationDraft(hostDrafts, conversation),
             hasActiveWatch:
               host.id === LOCAL_HOST_ID
@@ -2538,15 +2707,14 @@ export default function App({
                 : false,
             pinned,
             openInTab: hostOpenSessions.has(conversation.id),
-            lastActiveAtMs: conversationAutoClearBaseMs(
-              conversation,
-              chat,
-              hostRecent.touched[conversation.id],
-            ),
+            lastActiveAtMs:
+              cardResolvedAt !== undefined
+                ? Math.max(baseMs, cardResolvedAt)
+                : baseMs,
           },
           {
-            autoClearDays,
-            noticeHours: autoClearNoticeHours,
+            autoClearMinutes: effectiveAutoClearMinutes,
+            noticeMinutes: effectiveNoticeMinutes,
             nowMs: autoClearNowMs,
           },
         );
@@ -2563,8 +2731,11 @@ export default function App({
       ? noAutoClearPlan
       : { warningsByHost, due };
   }, [
-    autoClearDays,
-    autoClearNoticeHours,
+    autoClearMinutes,
+    autoClearNoticeMinutes,
+    hasCardResolvedTimers,
+    cardDoneClearMode,
+    cardResolvedAtByHost,
     autoClearNowMs,
     registry.hosts,
     activitiesByHost,
@@ -2572,57 +2743,89 @@ export default function App({
     recentState,
     draftKeysByHost,
     openSessionIdsByHost,
+    protectedAttentionSessionsByHost,
     sessionWatchesBySession,
   ]);
 
   useEffect(() => {
     if (
       !anyOverviewReady ||
-      autoClearDays === null ||
+      (autoClearMinutes === null && !hasCardResolvedTimers) ||
       sidebarInteracting ||
       autoClearPlan.due.length === 0
     ) {
       return;
     }
-    const items = autoClearPlan.due;
-    const grouped = new Map<HostId, Conversation[]>();
-    for (const { hostId, conversation } of items) {
-      const list = grouped.get(hostId);
-      if (list) list.push(conversation);
-      else grouped.set(hostId, [conversation]);
-    }
-    for (const [hostId, list] of grouped) {
-      recentState.clearConversations(hostId, list);
-    }
-    const toastKey = items
-      .map((item) => `${item.hostId}:${item.conversation.id}`)
-      .join(",");
-    toast(t("agents.autoClearedToast", { count: items.length }), {
-      id: `sidebar-auto-clear:${toastKey}`,
-      duration: 8000,
-      action: {
-        label: t("agents.autoClearUndo"),
-        onClick: () => {
+    const runAutoClear = () => {
+      const items = autoClearPlan.due;
+      const grouped = new Map<HostId, Conversation[]>();
+      for (const { hostId, conversation } of items) {
+        const list = grouped.get(hostId);
+        if (list) list.push(conversation);
+        else grouped.set(hostId, [conversation]);
+      }
+      for (const [hostId, list] of grouped) {
+        recentState.clearConversations(hostId, list);
+      }
+      if (hasCardResolvedTimers) {
+        setCardResolvedAtByHost((prev) => {
+          let changed = false;
+          const copy = new Map(prev);
           for (const [hostId, list] of grouped) {
-            recentState.restoreConversations(
-              hostId,
-              list.map((c) => c.id),
-            );
+            const existing = copy.get(hostId);
+            if (!existing) continue;
+            const nextHost = { ...existing };
+            for (const c of list) {
+              if (Object.hasOwn(nextHost, c.id)) {
+                delete nextHost[c.id];
+                changed = true;
+              }
+            }
+            if (changed) copy.set(hostId, nextHost);
           }
+          return changed ? copy : prev;
+        });
+      }
+      const toastKey = items
+        .map((item) => `${item.hostId}:${item.conversation.id}`)
+        .join(",");
+      toast(t("agents.autoClearedToast", { count: items.length }), {
+        id: `sidebar-auto-clear:${toastKey}`,
+        duration: 8000,
+        action: {
+          label: t("agents.autoClearUndo"),
+          onClick: () => {
+            for (const [hostId, list] of grouped) {
+              recentState.restoreConversations(
+                hostId,
+                list.map((c) => c.id),
+              );
+            }
+          },
         },
-      },
-      cancel: {
-        label: t("agents.autoClearViewCleared"),
-        onClick: () => {
-          setPage("agents");
-          setSidebar(true);
-          setRevealClearedNonce((count) => count + 1);
+        cancel: {
+          label: t("agents.autoClearViewCleared"),
+          onClick: () => {
+            setPage("agents");
+            setSidebar(true);
+            setRevealClearedNonce((count) => count + 1);
+          },
         },
-      },
-    });
+      });
+    };
+    // Give users a brief settle window while actively adjusting auto-clear
+    // thresholds on Settings so toggling the switch on before choosing a
+    // longer duration (e.g. 3d / 7d) does not sweep on the intermediate default.
+    if (page === "settings") {
+      const timer = window.setTimeout(runAutoClear, 1200);
+      return () => window.clearTimeout(timer);
+    }
+    runAutoClear();
   }, [
     anyOverviewReady,
-    autoClearDays,
+    autoClearMinutes,
+    hasCardResolvedTimers,
+    page,
     sidebarInteracting,
     autoClearPlan.due,
     recentState.clearConversations,
@@ -6290,7 +6493,9 @@ export default function App({
                   selected={selected}
                   selectedHostId={selectedHostId}
                   readCursorsByHost={readState.cursorsByHost}
+                  protectedAttentionSessionsByHost={protectedAttentionSessionsByHost}
                   markRead={markConversationsRead}
+                  markUnread={markConversationsUnread}
                   canSplit={!compactWorkbench}
                   tabState={conversationTabState}
                   onNewChat={(hostId, agentId) => {

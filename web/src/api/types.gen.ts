@@ -1465,6 +1465,10 @@ export interface TaskReminderSettings {
   keepReadReports?: boolean;
   defaultRemindOffsets: number /* int */[]; // Lead minutes (e.g. [30]); empty = disabled by default
   allDayReminderTime: string; // "HH:MM" local wall time, default "09:00"
+  sidebarAutoClearMinutes?: number /* int */; // nil or 0 = disabled (default); 10, 1440, 4320, 10080, 20160
+  sidebarAutoClearNoticeMinutes?: number /* int */; // nil or 0 = disabled; 3, 360, 720, 1440, 2880, 4320
+  cardDoneClearMode?: '' | 'off' | '10m' | 'immediate';
+  recoveryAutoConverge?: boolean; // nil/true = auto-converge failed automation when follow-up succeeds
 }
 export const TaskChatModeSingle = "single";
 export const TaskChatModeBySource = "bySource";
@@ -2098,6 +2102,8 @@ export interface Conversation {
   finishedAt?: string;
   unreadSequence: number /* int64 */;
   readSequence?: number /* int64 */;
+  readAt?: number /* int64 */;
+  manualUnreadSequence?: number /* int64 */;
   readAhead?: ReadRange[];
   keptReports?: ReadRange[];
   clearedSequence?: number /* int64 */;
@@ -2115,6 +2121,7 @@ export interface ReadRange {
 export interface ReadMark {
   sessionId: string;
   sequence: number /* int64 */;
+  unread?: boolean;
 }
 export interface ClearMark {
   sessionId: string;
@@ -3269,6 +3276,8 @@ export interface Event {
   readAheadChanged?: boolean;
   progress?: TextProgress;
   readSequence?: number /* int64 */;
+  readAt?: number /* int64 */;
+  manualUnreadSequence?: number /* int64 */;
   clearedSequence?: number /* int64 */;
   clearedAt?: number /* int64 */;
   nodeId?: string; // Assigned by the multi-device HTTP gateway.

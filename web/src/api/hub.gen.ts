@@ -443,6 +443,7 @@ export interface PushPreferences {
 export interface ReadMark {
   sessionId: string;
   sequence: number /* int64 */;
+  unread?: boolean;
 }
 export interface ReadSync {
   deviceId?: string;

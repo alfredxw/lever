@@ -1622,6 +1622,36 @@ function ChatContent(props: ChatProps) {
     runs: mainRuns,
     view,
   });
+  const mainManualUnreadSequence =
+    overview?.conversations.find((item) => item.id === main?.id)
+      ?.manualUnreadSequence ?? 0;
+  const mainEntryKey =
+    visible && enabled && !inlineTopic && !draftActive && !aggregateAll && main
+      ? main.id
+      : "";
+  const lastAcknowledgedMainEntryRef = useRef("");
+  useEffect(() => {
+    if (!mainEntryKey || !main) {
+      lastAcknowledgedMainEntryRef.current = "";
+      return;
+    }
+    if (lastAcknowledgedMainEntryRef.current === mainEntryKey) return;
+    lastAcknowledgedMainEntryRef.current = mainEntryKey;
+    const isUnread =
+      unreadSequence > lastReadCursor ||
+      (mainManualUnreadSequence > 0 &&
+        mainManualUnreadSequence >= unreadSequence);
+    if (!isUnread) return;
+    const ack = Math.max(unreadSequence, lastReadCursor, 1);
+    onRead(main.id, ack);
+  }, [
+    mainEntryKey,
+    main,
+    unreadSequence,
+    lastReadCursor,
+    mainManualUnreadSequence,
+    onRead,
+  ]);
   const revealTopicInScope =
     !revealTopic ||
     aggregateAll ||

@@ -20,12 +20,63 @@ import { notifyPolicyOf } from "../automations/automationAttention.ts";
 
 export type AttentionDomain = "agent" | "automation" | "works";
 
+export type AttentionBindingMode =
+  | "decision"
+  | "read"
+  | "recovery"
+  | "board_state";
+
 export type AttentionItemKind =
   | "approval"
   | "question"
   | "script"
   | "automation_run"
   | "work_item";
+
+export function bindingModeOfAttentionItem(
+  item: Pick<
+    AttentionItem,
+    "kind" | "automationRun" | "effectiveStatus" | "linkedIssues" | "evidence"
+  >,
+): AttentionBindingMode {
+  if (
+    item.kind === "approval" ||
+    item.kind === "question" ||
+    item.kind === "script"
+  ) {
+    return "decision";
+  }
+  if (item.kind === "work_item") {
+    return "board_state";
+  }
+  const status = item.effectiveStatus || item.automationRun?.status;
+  if (
+    item.automationRun?.pendingNotificationRunId ||
+    status === "waiting_user"
+  ) {
+    return "decision";
+  }
+  const hasErrorEvidence = Boolean(
+    item.evidence?.some((e) => e.source === "Error" && e.text.trim()),
+  );
+  if (status === "failed" || hasErrorEvidence) {
+    return "recovery";
+  }
+  if ((item.linkedIssues?.length ?? 0) > 0) {
+    return "board_state";
+  }
+  return "read";
+}
+
+export function isProtectedAttentionSessionItem(
+  item: Pick<
+    AttentionItem,
+    "kind" | "automationRun" | "effectiveStatus" | "linkedIssues" | "evidence"
+  >,
+): boolean {
+  const mode = bindingModeOfAttentionItem(item);
+  return mode === "decision" || mode === "recovery";
+}
 
 export type WorkPendingReason =
   | "triage"
@@ -99,6 +150,7 @@ export interface ResolvedAttentionEntry {
   resolvedAtMs?: number;
   report?: AttentionItem["report"];
   chatId?: string;
+  sessionId?: string;
   topicId?: string;
 }
 
@@ -545,6 +597,7 @@ export function selectUnifiedAttentionItems(params: {
   worksFallbackLabel?: string;
   nowMs?: number;
   locallySnoozedUntil?: Readonly<Record<string, number>>;
+  recoveryAutoConverge?: boolean;
 }): UnifiedPendingResult {
   const {
     hosts,
@@ -554,6 +607,7 @@ export function selectUnifiedAttentionItems(params: {
     worksFallbackLabel = "Works",
     nowMs = Date.now(),
     locallySnoozedUntil = {},
+    recoveryAutoConverge = true,
   } = params;
 
   const agentItems = selectAttentionItems({
@@ -685,15 +739,25 @@ export function selectUnifiedAttentionItems(params: {
       const read = reportState
         ? reportState === "read"
         : hasFollowUp ? topicState.isRead : topicState.isExplicitlyRead;
+      const recoveredFromFailure =
+        run.status === "failed" &&
+        hasFollowUp &&
+        effectiveStatus === "completed" &&
+        !effectiveError;
       const plainReport = effectiveStatus === "completed" &&
-        !pendingRunId && !effectiveError && !hasLinkedUnaccepted;
+        !pendingRunId && !effectiveError && !hasLinkedUnaccepted &&
+        (!recoveredFromFailure || recoveryAutoConverge);
       const id = `auto:${host.hostId}:${run.id}`;
       const effectiveSnooze = Math.max(
         run.snoozedUntil ?? 0, locallySnoozedUntil[id] ?? 0,
       ) || undefined;
       const readReport = plainReport && read && !effectiveSnooze;
+      // Only read-bound plain reports converge on sidebar clear; unresolved
+      // failures (recovery), decisions, and linked board items stay protected.
       if (topicState.isCleared && !hasLinkedUnaccepted && !pendingRunId &&
-          effectiveStatus !== "waiting_user" && !effectiveSnooze && reportState !== "kept") {
+          !isFailed && !effectiveError &&
+          effectiveStatus !== "waiting_user" && !effectiveSnooze &&
+          reportState !== "kept" && (!recoveredFromFailure || recoveryAutoConverge)) {
         coverAutomationReview();
         continue;
       }
@@ -972,12 +1036,13 @@ export function selectUnifiedAttentionItems(params: {
         continue;
       }
 
-      // Execution-driven review/attention work items auto-converge once the user
-      // clears the origin Topic or replies in it and that follow-up completes cleanly.
-      // External triage and deadline items remain visible until explicitly acted on.
+      // Board work items are bound to board state and completely decoupled from
+      // sidebar session clearing: clearing an origin chat must never hide an
+      // open review or attention task. Only a clean completed follow-up on an
+      // execution-driven task auto-converges when recoveryAutoConverge is on.
       if (reason === "review" || reason === "attention") {
-        if (topicState.isCleared) continue;
         if (
+          recoveryAutoConverge &&
           workFollowUpCount &&
           workFollowUpCount > 0 &&
           issue.execution?.status === "completed"

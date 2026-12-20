@@ -31,6 +31,7 @@ import type { WorkbenchOverview } from "@/components/workbench/workbenchOverview
 import { displayChatTitle } from "@/features/chat/conversationTitle";
 import type { SessionWatchSummary } from "@/features/chat/sessionWatchModel";
 import { pinId, type MultiHostRecentState } from "./useRecentState";
+import { isConversationUnread } from "./useConversationReadState";
 
 const AddToNoteDialog = lazy(
   () => import("@/features/tasks/AddToNoteDialog"),
@@ -79,6 +80,7 @@ export type MenuTarget =
       hostId: HostId;
       conversation: Conversation;
       clearable?: boolean;
+      clearableAfterRead?: boolean;
       restorable?: boolean;
       draftKey?: string;
     }
@@ -101,6 +103,7 @@ export function AgentSidebarMenus({
   recent,
   readCursorsByHost,
   markRead,
+  markUnread,
   clear,
   restore,
   revealCleared,
@@ -117,6 +120,7 @@ export function AgentSidebarMenus({
   recent: MultiHostRecentState;
   readCursorsByHost: ReadonlyMap<HostId, Record<string, number>>;
   markRead: (hostId: HostId, items: Conversation[]) => void;
+  markUnread?: (hostId: HostId, items: Conversation[]) => void;
   clear: (hostId: HostId, conversations: Conversation[]) => void;
   restore: (hostId: HostId, id: string, agentKey?: string) => void;
   revealCleared: (agentKey: string) => void;
@@ -437,11 +441,27 @@ export function AgentSidebarMenus({
             },
           }),
       },
-      conversation.unreadSequence > (readCursors[conversation.id] ?? 0) && {
+      isConversationUnread(conversation, readCursors[conversation.id] ?? 0) && {
         id: "mark-read",
         label: t("agents.markRead"),
         run: () => markRead(hostId, [conversation]),
       },
+      isConversationUnread(conversation, readCursors[conversation.id] ?? 0) &&
+        target.clearableAfterRead && {
+          id: "mark-read-and-clear",
+          label: t("agents.markReadAndClear"),
+          run: () => {
+            markRead(hostId, [conversation]);
+            clear(hostId, [conversation]);
+          },
+        },
+      !isConversationUnread(conversation, readCursors[conversation.id] ?? 0) &&
+        !target.restorable &&
+        markUnread && {
+          id: "mark-unread",
+          label: t("agents.markUnread"),
+          run: () => markUnread(hostId, [conversation]),
+        },
       target.clearable && {
         id: "clear",
         label: t("agents.clearFromActivity"),

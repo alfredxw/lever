@@ -125,7 +125,9 @@ object LeverStoreProjections {
                         continue
                     }
                     val isCleared = clearSeq > 0L && clearSeq >= unreadSeq
-                    val isUnread = unreadSeq > readSeq && !isCleared
+                    val manualUnreadSeq = sess.manualUnreadSequence ?: 0L
+                    val isManualUnread = manualUnreadSeq > 0L && manualUnreadSeq >= unreadSeq
+                    val isUnread = (unreadSeq > readSeq || isManualUnread) && !isCleared
                     val sessRunning = isActiveRunStatus(activeSt)
                     val hasActivity = unreadSeq > 0L || !sess.messageAt.isNullOrBlank()
                     val canClear = !isCleared && !blocksClearingRunStatus(activeSt) && sessPending == 0 && !isPinned && hasActivity
@@ -344,7 +346,9 @@ object LeverStoreProjections {
             )
             val isQuiet = !isForeground
             val isCleared = isForeground && clearSeq > 0L && clearSeq >= unreadSeq && pinnedAt == 0L
-            val isUnread = isForeground && unreadSeq > readSeq && !isCleared
+            val manualUnreadSeq = sess.manualUnreadSequence ?: 0L
+            val isManualUnread = manualUnreadSeq > 0L && manualUnreadSeq >= unreadSeq
+            val isUnread = isForeground && (unreadSeq > readSeq || isManualUnread) && !isCleared
 
             val status = when {
                 pendingReq != null || activeRun?.status == "waiting_user" || sess.activeStatus == "waiting_user" -> "approval"
@@ -724,7 +728,9 @@ object LeverStoreProjections {
                 continue
             }
             val isCleared = clearSeq > 0L && clearSeq >= unreadSeq && pinnedAt == 0L
-            val isUnread = unreadSeq > readSeq && !isCleared
+            val manualUnreadSeq = sess.manualUnreadSequence ?: 0L
+            val isManualUnread = manualUnreadSeq > 0L && manualUnreadSeq >= unreadSeq
+            val isUnread = (unreadSeq > readSeq || isManualUnread) && !isCleared
             val running = isActiveRunStatus(sess.activeStatus)
             val hasActivity = unreadSeq > 0L || !sess.messageAt.isNullOrBlank()
             val canClear = !isCleared && !blocksClearingRunStatus(sess.activeStatus) && pending == 0 && pinnedAt == 0L && hasActivity

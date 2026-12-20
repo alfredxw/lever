@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   DAY_MS,
   HOUR_MS,
+  MINUTE_MS,
   autoClearRemainingDisplay,
   collectOpenSessionIds,
   conversationAutoClearBaseMs,
@@ -10,7 +11,9 @@ import {
   hasSidebarActivity,
   isConversationCleared,
   noticeHourOptionsForDays,
+  noticeMinuteOptionsForMinutes,
   resolveAutoClearNoticeHours,
+  resolveAutoClearNoticeMinutes,
   type AutoClearCandidate,
 } from "../src/features/agents/autoClear.ts";
 
@@ -126,6 +129,7 @@ test("evaluateAutoClear protects every safety guardrail even when past due", () 
     ["active or waiting run", { hasActiveOrWaitingRun: true }],
     ["paused or queued run", { hasPausedOrQueuedRun: true }],
     ["pending request", { pending: true }],
+    ["protected attention card", { hasProtectedAttention: true }],
     ["unsent draft", { hasDraft: true }],
     ["active session watch", { hasActiveWatch: true }],
     ["pinned", { pinned: true }],
@@ -273,5 +277,43 @@ test("hasSidebarActivity and isConversationCleared keep unreadSequence=0 standal
       opts,
     ).phase,
     "protected",
+  );
+});
+
+test("minute-level auto-clear (10m) and Host readAt baseline work cleanly", () => {
+  assert.deepEqual(noticeMinuteOptionsForMinutes(10), [null, 3]);
+  assert.equal(resolveAutoClearNoticeMinutes(10, 1440), 3);
+  assert.equal(resolveAutoClearNoticeMinutes(10, null), null);
+
+  const opts = { autoClearMinutes: 10 as const, noticeMinutes: 3 as const, nowMs: NOW };
+  // 5m idle -> 5m remaining (> 3m notice) -> active
+  assert.equal(
+    evaluateAutoClear(makeCandidate({ lastActiveAtMs: NOW - 5 * MINUTE_MS }), opts).phase,
+    "active",
+  );
+  // 8m idle -> 2m remaining (<= 3m notice) -> warning
+  assert.equal(
+    evaluateAutoClear(makeCandidate({ lastActiveAtMs: NOW - 8 * MINUTE_MS }), opts).phase,
+    "warning",
+  );
+  // 10m idle -> due
+  assert.equal(
+    evaluateAutoClear(makeCandidate({ lastActiveAtMs: NOW - 10 * MINUTE_MS }), opts).phase,
+    "due",
+  );
+
+  // Server-synced readAt advances the rolling baseline across devices.
+  const readAt = Date.parse("2026-12-01T11:55:00Z");
+  assert.equal(
+    conversationAutoClearBaseMs(
+      {
+        createdAt: "2026-11-20T00:00:00Z",
+        messageAt: "2026-11-20T01:00:00Z",
+        finishedAt: "2026-11-20T01:05:00Z",
+        readAt,
+      },
+      undefined,
+    ),
+    readAt,
   );
 });

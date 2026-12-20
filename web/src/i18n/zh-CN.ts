@@ -2803,6 +2803,8 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "agents.titleTooLong": "标题最多 120 个字符",
   "agents.pinToRecent": "置顶到「最近」",
   "agents.markRead": "标为已读",
+  "agents.markReadAndClear": "标为已读并清理",
+  "agents.markUnread": "标为未读",
   "agents.clearFromActivity": "从活动列表清除",
   "agents.stopExecution": "停止本次执行",
   "agents.clearReadChats": "清除已读会话",
@@ -3532,8 +3534,12 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "settings.agentTopicSort.recent": "最近活跃上移",
   "settings.sidebarAutoClear": "自动清理已读会话",
   "settings.sidebarAutoClearDescription":
-    "已读、空闲、未置顶且未在标签页打开的会话，静默超过设定时长后自动归入侧栏已清理列表，可随时恢复。",
+    "默认关闭。开启后将超过阈值的已读空闲会话收起至侧栏已清理列表（不删除内容）；打开中的标签页、置顶、草稿、Watch 以及未处理审批/异常自动受保护，且跨端同步。",
+  "settings.sidebarAutoClearDuration": "自动清理时间",
+  "settings.sidebarAutoClearDurationDescription":
+    "以会话最后已读或离开标签页的时间起算。",
   "settings.sidebarAutoClear.off": "关闭",
+  "settings.sidebarAutoClear.10m": "10 分钟",
   "settings.sidebarAutoClear.1": "1 天",
   "settings.sidebarAutoClear.3": "3 天",
   "settings.sidebarAutoClear.7": "7 天",
@@ -3542,6 +3548,7 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "settings.sidebarAutoClearNoticeDescription":
     "在自动清理前的窗口期内，于侧栏子列表行尾显示弱图标提示；打开会话或置顶即可保留。",
   "settings.sidebarAutoClearNotice.off": "关闭",
+  "settings.sidebarAutoClearNotice.3m": "提前 3 分钟",
   "settings.sidebarAutoClearNotice.6": "提前 6 小时",
   "settings.sidebarAutoClearNotice.12": "提前 12 小时",
   "settings.sidebarAutoClearNotice.24": "提前 1 天",
@@ -3680,7 +3687,16 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "settings.taskChatMode.bySource": "按来源分对话",
   "settings.taskChatMode.newChat": "每项新对话",
   "settings.autoRemoveReports": "已读后自动移出普通报告",
-  "settings.autoRemoveReportsDescription": "在会话或待处理中读完报告后，自动移出待处理。审批、提问和需要跟进的异常仍会保留。此设置对连接到本机的各端生效。",
+  "settings.autoRemoveReportsDescription": "点击查看普通报告或右键标为已读后，自动移出待处理并在「记录」中保留可放回。审批、提问、异常与看板事项不受影响，对连接到本机的各端生效。",
+  "settings.cardDoneClearMode": "待处理卡片处理完后自动清理侧栏",
+  "settings.cardDoneClearModeDescription":
+    "仅当原会话已空闲、无新未读、未置顶且未在标签页打开时生效，避免同一事项重复处理。",
+  "settings.cardDoneClearMode.off": "不联动",
+  "settings.cardDoneClearMode.10m": "10 分钟后",
+  "settings.cardDoneClearMode.immediate": "立即清理",
+  "settings.recoveryAutoConverge": "异常在原会话修复后自动收敛卡片",
+  "settings.recoveryAutoConvergeDescription":
+    "失败任务在原会话续聊跑通或重跑成功后，自动收敛旧异常待处理卡片。",
   "attentionInbox.partialUpdate": "部分事项已更新，请查看剩余卡片。",
   "attentionInbox.savedDraft": "原卡片已更新，未发送的回复仍可复制。",
   "attentionInbox.readReport": "已读",

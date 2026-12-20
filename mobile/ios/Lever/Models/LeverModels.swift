@@ -1436,6 +1436,8 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var answeredByUserId: String?
     var unreadSequence: Int64?
     var readSequence: Int64?
+    var readAt: Int64?
+    var manualUnreadSequence: Int64?
     var clearedSequence: Int64?
     var pinnedAt: Int64?
     var preview: String?
@@ -1504,7 +1506,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case groups, attachments, text, items, stepCount, files, diff, error, truncated, superseded, continued, canSteer, steerPending, modelQueuePosition, canPause, pauseRequested
         case allowApprovals, permissionMutable, operation, delivery, steerRunId, afterRunIds, waitingOn, scopePaths, references, comparisonId, comparison, automationId, quiet
         case queuePaused, workingCopyId, workingCopyName, answeredByUserId
-        case unreadSequence, readSequence, clearedSequence, pinnedAt, preview, messageAt, startedAt, finishedAt, activeStatus
+        case unreadSequence, readSequence, readAt, manualUnreadSequence, clearedSequence, pinnedAt, preview, messageAt, startedAt, finishedAt, activeStatus
         case pendingCount, replyCount, sourceRunId, sequence, createdAt, updatedAt
         case questions, options, answer, allowOnce, expiresAt, autoAnswered
         case instructions, projectId, skills, disabledSkills
@@ -3793,7 +3795,7 @@ struct PeerIndex: Decodable {
     struct Session: Decodable {
         let id, chatId, agentId, kind: String
         let title, preview, messageAt, finishedAt, sourceRunId, parentRunId, workingCopyId, workingCopyName: String?
-        let unreadSequence, readSequence, clearedSequence, pinnedAt: Int64?
+        let unreadSequence, readSequence, readAt, manualUnreadSequence, clearedSequence, pinnedAt: Int64?
         let queuePaused, backgroundOnly: Bool?
         let createdAt: String?
         let selection: ModelSelection?
@@ -3806,7 +3808,7 @@ struct PeerIndex: Decodable {
             r.preview = preview; r.messageAt = messageAt; r.finishedAt = finishedAt; r.sourceRunId = sourceRunId
             r.parentRunId = parentRunId; r.backgroundOnly = backgroundOnly
             r.workingCopyId = workingCopyId; r.workingCopyName = workingCopyName
-            r.unreadSequence = unreadSequence; r.readSequence = readSequence; r.clearedSequence = clearedSequence; r.pinnedAt = pinnedAt
+            r.unreadSequence = unreadSequence; r.readSequence = readSequence; r.readAt = readAt; r.manualUnreadSequence = manualUnreadSequence; r.clearedSequence = clearedSequence; r.pinnedAt = pinnedAt
             r.queuePaused = queuePaused; r.createdAt = createdAt; r.comparison = comparison; r.opening = opening; r.handoffFrom = handoffFrom; r.evidences = evidences
             r.provider = selection?.provider; r.model = selection?.model; r.effort = selection?.effort
             r.fast = selection?.fast; r.speed = selection?.speed; r.permission = selection?.permission

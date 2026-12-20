@@ -117,6 +117,7 @@ import {
   type MenuTarget,
   type SidebarNavigation,
 } from "./AgentSidebarMenus";
+import { isConversationUnread } from "./useConversationReadState";
 import {
   EraserFillIcon,
   MessageCircleFillIcon,
@@ -272,6 +273,7 @@ export function AgentSidebar({
   selected,
   selectedHostId,
   readCursorsByHost,
+  protectedAttentionSessionsByHost,
   selectedSessionId,
   selectedDraftKey,
   visible,
@@ -280,6 +282,7 @@ export function AgentSidebar({
   revealClearedNonce,
   onInteractingChange,
   markRead,
+  markUnread,
   onSearch,
   onCreate,
   onChoose,
@@ -302,6 +305,7 @@ export function AgentSidebar({
   selected: string;
   selectedHostId: HostId;
   readCursorsByHost: ReadonlyMap<HostId, Record<string, number>>;
+  protectedAttentionSessionsByHost?: ReadonlyMap<HostId, ReadonlySet<string>>;
   selectedSessionId?: string;
   selectedDraftKey?: string;
   visible: boolean;
@@ -313,6 +317,7 @@ export function AgentSidebar({
   revealClearedNonce?: number;
   onInteractingChange?: (interacting: boolean) => void;
   markRead: (hostId: HostId, items: Conversation[]) => void;
+  markUnread?: (hostId: HostId, items: Conversation[]) => void;
   onSearch: MouseEventHandler<HTMLButtonElement>;
   onCreate?: () => void;
   onChoose: (agentKey: string) => void;
@@ -426,6 +431,7 @@ export function AgentSidebar({
       unread: boolean;
       run: WorkbenchOverview["runs"][number] | undefined;
       pending: boolean;
+      hasProtectedAttention: boolean;
       draftKey: string;
       hasDraft: boolean;
       watchSummary: SessionWatchSummary | undefined;
@@ -433,6 +439,7 @@ export function AgentSidebar({
       pinIndex: number | undefined;
       readAndIdle: boolean;
       canClear: boolean;
+      canClearAfterRead: boolean;
     };
     type ClearedItem = ConversationItem & { lastActivity: number };
     type SidebarChildEntry =
@@ -485,6 +492,8 @@ export function AgentSidebar({
       const runsBySession = groupBy(runs, (run) => run.sessionId);
       const activityByAgent = groupBy(conversations, (item) => item.agentId);
       const pendingSessions = new Set(requests.map((req) => req.sessionId));
+      const protectedAttention =
+        protectedAttentionSessionsByHost?.get(hostId) ?? emptyStringSet;
       const pinOrder = new Map(
         hostRecent.pins.map((pin, index) => [pinId(pin), index]),
       );
@@ -501,18 +510,17 @@ export function AgentSidebar({
             conversation.kind === "main"
               ? displayChatTitle(chat, t)
               : conversation.title || t("chat.topic");
-          const unread =
-            conversation.unreadSequence >
-            Math.max(
-              readCursors[conversation.id] ?? 0,
-              conversation.readSequence ?? 0,
-            );
+          const unread = isConversationUnread(
+            conversation,
+            readCursors[conversation.id] ?? 0,
+          );
           const sessionRuns = runsBySession.get(conversation.id);
           const run =
             sessionRuns?.find(
               (run) => run.status !== "queued" && run.status !== "paused",
             ) ?? sessionRuns?.find((run) => run.waiting);
           const pending = pendingSessions.has(conversation.id);
+          const hasProtectedAttention = protectedAttention.has(conversation.id);
           const draftKey = draftKeys.has(conversation.id)
             ? conversation.id
             : conversationDraftKey(conversation);
@@ -523,8 +531,13 @@ export function AgentSidebar({
               ? sessionWatchesBySession?.get(conversation.id)
               : undefined;
           const hasActiveWatch = Boolean(watchSummary?.hasActive);
-          const readAndIdle =
-            !unread && !run && !pending && !hasDraft && !hasActiveWatch;
+          const idleForClear =
+            !run &&
+            !pending &&
+            !hasProtectedAttention &&
+            !hasDraft &&
+            !hasActiveWatch;
+          const readAndIdle = !unread && idleForClear;
           return [
             {
               hostId,
@@ -535,6 +548,7 @@ export function AgentSidebar({
               unread,
               run,
               pending,
+              hasProtectedAttention,
               draftKey,
               hasDraft,
               watchSummary,
@@ -542,6 +556,7 @@ export function AgentSidebar({
               pinIndex,
               readAndIdle,
               canClear: readAndIdle && pinIndex === undefined,
+              canClearAfterRead: idleForClear && pinIndex === undefined,
             },
           ];
         },
@@ -553,6 +568,7 @@ export function AgentSidebar({
           unread,
           run,
           pending,
+          hasProtectedAttention,
           hasDraft,
           hasActiveWatch,
           pinIndex,
@@ -568,6 +584,7 @@ export function AgentSidebar({
             unread ||
             run ||
             pending ||
+            hasProtectedAttention ||
             hasDraft ||
             hasActiveWatch ||
             hasUnclearedActivity(conversation, effectiveCleared)
@@ -685,10 +702,8 @@ export function AgentSidebar({
           clearable: agentConversations
             .filter(({ canClear }) => canClear)
             .map(({ conversation }) => conversation),
-          unread: agentActivity.some(
-            (item) =>
-              item.unreadSequence >
-              Math.max(readCursors[item.id] ?? 0, item.readSequence ?? 0),
+          unread: agentActivity.some((item) =>
+            isConversationUnread(item, readCursors[item.id] ?? 0),
           ),
           waiting: agentRuns.filter(
             (run) =>
@@ -709,6 +724,7 @@ export function AgentSidebar({
     visibleRows,
     activitiesByHost,
     readCursorsByHost,
+    protectedAttentionSessionsByHost,
     recent.byHost,
     draftKeysByHost,
     draftActivityByHost,
@@ -1291,6 +1307,7 @@ export function AgentSidebar({
             draftKeysByHost={draftKeysByHost}
             draftActivityByHost={draftActivityByHost}
             readCursorsByHost={readCursorsByHost}
+            protectedAttentionSessionsByHost={protectedAttentionSessionsByHost}
             sessionWatchesBySession={sessionWatchesBySession}
             recent={recent}
             onMenu={openMenu}
@@ -1317,6 +1334,7 @@ export function AgentSidebar({
         recent={recent}
         readCursorsByHost={readCursorsByHost}
         markRead={markRead}
+        markUnread={markUnread}
         clear={recent.clearConversations}
         restore={restoreConversation}
         revealCleared={revealAgentCleared}
@@ -1466,6 +1484,7 @@ export function AgentSidebar({
                   pending={entry.item.pending}
                   pinned={entry.item.pinIndex !== undefined}
                   canClear={entry.item.canClear}
+                  canClearAfterRead={entry.item.canClearAfterRead}
                   autoClearNotice={formatAutoClearWarning(
                     hostWarnings?.get(entry.item.conversation.id),
                     t,
@@ -2074,6 +2093,7 @@ const AgentActivityRow = memo(function AgentActivityRow({
   pending,
   pinned,
   canClear,
+  canClearAfterRead,
   autoClearNotice,
   selected,
   onConversation,
@@ -2094,6 +2114,7 @@ const AgentActivityRow = memo(function AgentActivityRow({
   pending: boolean;
   pinned: boolean;
   canClear: boolean;
+  canClearAfterRead: boolean;
   autoClearNotice?: string;
   selected: boolean;
   onConversation: SidebarNavigation["onConversation"];
@@ -2193,6 +2214,7 @@ const AgentActivityRow = memo(function AgentActivityRow({
             hostId,
             conversation,
             clearable: canClear,
+            clearableAfterRead: canClearAfterRead,
             draftKey: hasDraft ? draftKey : undefined,
           }),
         )}

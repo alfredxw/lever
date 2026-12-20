@@ -285,8 +285,13 @@ struct TaskSource: Codable, Sendable, Hashable, Identifiable {
 }
 
 struct TaskReminderSettings: Codable, Sendable, Hashable {
+    var keepReadReports: Bool? = nil
     var defaultRemindOffsets: [Int]
     var allDayReminderTime: String
+    var sidebarAutoClearMinutes: Int? = nil
+    var sidebarAutoClearNoticeMinutes: Int? = nil
+    var cardDoneClearMode: String? = nil
+    var recoveryAutoConverge: Bool? = nil
 }
 
 struct AgentTaskQueueSettings: Codable, Sendable, Hashable {

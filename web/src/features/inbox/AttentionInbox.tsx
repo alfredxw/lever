@@ -1962,6 +1962,7 @@ export function AttentionInbox({
         tuning,
         resolvedAtMs: Date.now(),
         chatId: item.chatId,
+        sessionId: item.sessionId,
         topicId: item.topicId,
       });
     },

@@ -94,7 +94,17 @@ data class MasterAttentionItem(
     val canControl: Boolean,
 ) {
     val isBlocker: Boolean get() = domain == MasterAttentionDomain.BLOCKER
-    val isBatchCleanable: Boolean get() = !isBlocker && isOnline && canControl
+    val isBatchCleanable: Boolean
+        get() {
+            if (isBlocker || !isOnline || !canControl) return false
+            val auto = kind as? MasterAttentionKind.AutomationRunItem ?: return true
+            if (!auto.run.pendingNotificationRunId.isNullOrEmpty()) return false
+            val hasFollowUp = (auto.run.replyCount ?: 0) > 0 ||
+                (!auto.run.latestRunId.isNullOrEmpty() && !auto.run.execution?.runId.isNullOrEmpty() && auto.run.latestRunId != auto.run.execution?.runId)
+            val status = if (hasFollowUp && !auto.run.latestStatus.isNullOrEmpty()) auto.run.latestStatus else (auto.run.latestStatus ?: auto.run.status)
+            val err = (if (hasFollowUp) auto.run.latestError else auto.run.error)?.trim().orEmpty()
+            return status != "waiting_user" && status != "failed" && err.isEmpty()
+        }
     val isReportOrFailedAutomation: Boolean
         get() {
             val auto = kind as? MasterAttentionKind.AutomationRunItem ?: return false
@@ -420,7 +430,7 @@ object MasterAttentionProjector {
                 val deferred = reportState == "kept" || (run.snoozedUntil ?: 0L) > 0 ||
                     (snoozedAutomationUntilMs["$deviceId:${run.id}"] ?: 0L) > nowMs
                 val plain = status == "completed" && !hasDecision && !hasExplicitProposal && effectiveError == null
-                if ((sessionCleared && !hasDecision && !hasExplicitProposal && status != "waiting_user" && !deferred) ||
+                if ((sessionCleared && !hasDecision && !hasExplicitProposal && status != "waiting_user" && status != "failed" && effectiveError == null && !deferred) ||
                     (plain && (state == "handled" || (read && !deferred)))) {
                     for (wid in run.workItemIds ?: emptyList()) coveredTaskKeys += "$deviceId|$wid"
                     continue
@@ -571,7 +581,6 @@ object MasterAttentionProjector {
             }
             if (reason == null) continue
             if (reason == WorkAttentionReason.REVIEW || reason == WorkAttentionReason.ATTENTION) {
-                if (task.execution?.sessionCleared == true) continue
                 if ((task.execution?.replyCount ?: 0) > 0 && task.execution?.status == "completed") continue
             }
 

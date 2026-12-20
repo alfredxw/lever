@@ -76,11 +76,12 @@ import { formatShortcut, isMac, pasteAsTextShortcut } from "./shortcuts";
 import { SecondarySidebar } from "@/components/workbench/SecondarySidebar";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import {
-  isSidebarAutoClearDays,
-  isSidebarAutoClearNoticeHours,
-  noticeHourOptionsForDays,
-  resolveAutoClearNoticeHours,
-  sidebarAutoClearDaysOptions,
+  isSidebarAutoClearMinutes,
+  isSidebarAutoClearNoticeMinutes,
+  noticeMinuteOptionsForMinutes,
+  resolveAutoClearNoticeMinutes,
+  sidebarAutoClearMinuteOptions,
+  type SidebarAutoClearMinutesOption,
 } from "@/features/agents/autoClear";
 import { hasDesktopNotifications } from "@/features/agents/desktopNotifications";
 import { useProviders } from "@/features/runtime/queries";
@@ -233,6 +234,8 @@ const sectionGroups = [
           "agentTopicSort.recent",
           "sidebarAutoClear",
           "sidebarAutoClearDescription",
+          "sidebarAutoClearDuration",
+          "sidebarAutoClearDurationDescription",
           "sidebarAutoClearNotice",
           "sidebarAutoClearNoticeDescription",
           "maxWorkspaceTabs",
@@ -241,6 +244,10 @@ const sectionGroups = [
           "notifications",
           "autoRemoveReports",
           "autoRemoveReportsDescription",
+          "cardDoneClearMode",
+          "cardDoneClearModeDescription",
+          "recoveryAutoConverge",
+          "recoveryAutoConvergeDescription",
           ...(hasDesktopNotifications
             ? ["desktopNotifications", "desktopNotificationsDescription"]
             : []),
@@ -1075,71 +1082,142 @@ export function SettingsPage({
                   label: t(`settings.agentTopicSort.${value}`),
                 }))}
               />
-              <SettingsChoiceRow
-                title={t("settings.sidebarAutoClear")}
-                description={t("settings.sidebarAutoClearDescription")}
-                value={
-                  preferences.sidebarAutoClearDays === null
-                    ? "off"
-                    : String(preferences.sidebarAutoClearDays)
-                }
-                onChange={(value) => {
-                  if (value === "off") {
-                    preference.mutate({ sidebarAutoClearDays: null });
-                    return;
-                  }
-                  const days = Number(value);
-                  if (!isSidebarAutoClearDays(days)) return;
-                  preference.mutate({
-                    sidebarAutoClearDays: days,
-                    sidebarAutoClearNoticeHours: resolveAutoClearNoticeHours(
-                      days,
-                      preferences.sidebarAutoClearNoticeHours,
-                    ),
-                  });
-                }}
-                options={[
-                  { value: "off", label: t("settings.sidebarAutoClear.off") },
-                  ...sidebarAutoClearDaysOptions.map((days) => ({
-                    value: String(days),
-                    label: t(`settings.sidebarAutoClear.${days}`),
-                  })),
-                ]}
-              />
-              {preferences.sidebarAutoClearDays !== null && (
-                <SettingsChoiceRow
-                  title={t("settings.sidebarAutoClearNotice")}
-                  description={t("settings.sidebarAutoClearNoticeDescription")}
-                  value={(() => {
-                    const resolved = resolveAutoClearNoticeHours(
-                      preferences.sidebarAutoClearDays,
-                      preferences.sidebarAutoClearNoticeHours,
-                    );
-                    return resolved === null ? "off" : String(resolved);
-                  })()}
-                  onChange={(value) => {
-                    if (value === "off") {
-                      preference.mutate({ sidebarAutoClearNoticeHours: null });
-                      return;
-                    }
-                    const hours = Number(value);
-                    if (!isSidebarAutoClearNoticeHours(hours)) return;
-                    preference.mutate({
-                      sidebarAutoClearNoticeHours: hours,
-                    });
-                  }}
-                  options={noticeHourOptionsForDays(
-                    preferences.sidebarAutoClearDays,
-                  ).map((hours) => ({
-                    value: hours === null ? "off" : String(hours),
-                    label: t(
-                      hours === null
-                        ? "settings.sidebarAutoClearNotice.off"
-                        : `settings.sidebarAutoClearNotice.${hours}`,
-                    ),
-                  }))}
-                />
-              )}
+              {(() => {
+                const rawClearMin = taskReminders.sidebarAutoClearMinutes ?? 0;
+                const activeClearMin: SidebarAutoClearMinutesOption | null =
+                  isSidebarAutoClearMinutes(rawClearMin) ? rawClearMin : null;
+                const autoClearEnabled = activeClearMin !== null;
+                const rawNoticeMin =
+                  taskReminders.sidebarAutoClearNoticeMinutes;
+                const preferredNoticeMin =
+                  rawNoticeMin === 0
+                    ? null
+                    : isSidebarAutoClearNoticeMinutes(rawNoticeMin)
+                      ? rawNoticeMin
+                      : 1440;
+                const resolvedNoticeMin = resolveAutoClearNoticeMinutes(
+                  activeClearMin,
+                  preferredNoticeMin,
+                );
+                const durationLabel = (minutes: SidebarAutoClearMinutesOption) =>
+                  minutes === 10
+                    ? t("settings.sidebarAutoClear.10m")
+                    : t(`settings.sidebarAutoClear.${minutes / 1440}`);
+                const noticeLabel = (minutes: number | null) =>
+                  minutes === null
+                    ? t("settings.sidebarAutoClearNotice.off")
+                    : minutes === 3
+                      ? t("settings.sidebarAutoClearNotice.3m")
+                      : t(`settings.sidebarAutoClearNotice.${minutes / 60}`);
+                return (
+                  <>
+                    <SettingsRow
+                      id="settings-sidebar-auto-clear"
+                      title={t("settings.sidebarAutoClear")}
+                      description={t("settings.sidebarAutoClearDescription")}
+                    >
+                      <Switch
+                        id="settings-sidebar-auto-clear"
+                        aria-describedby="settings-sidebar-auto-clear-description"
+                        checked={autoClearEnabled}
+                        disabled={saveTaskReminders.isPending}
+                        onCheckedChange={(enabled) => {
+                          const nextMinutes = enabled ? 1440 : 0;
+                          const nextNotice = enabled
+                            ? (resolveAutoClearNoticeMinutes(
+                                1440,
+                                preferredNoticeMin,
+                              ) ?? 0)
+                            : (rawNoticeMin ?? 1440);
+                          saveTaskReminders.mutate(
+                            {
+                              ...taskReminders,
+                              sidebarAutoClearMinutes: nextMinutes,
+                              sidebarAutoClearNoticeMinutes: nextNotice,
+                            },
+                            { onError: (error) => toast.error(error.message) },
+                          );
+                        }}
+                      />
+                    </SettingsRow>
+                    {activeClearMin !== null && (
+                      <>
+                        <SettingsChoiceRow
+                          title={t("settings.sidebarAutoClearDuration")}
+                          description={t(
+                            "settings.sidebarAutoClearDurationDescription",
+                          )}
+                          value={String(activeClearMin)}
+                          onChange={(value) => {
+                            const minutes = Number(value);
+                            if (!isSidebarAutoClearMinutes(minutes)) return;
+                            const nextNotice = resolveAutoClearNoticeMinutes(
+                              minutes,
+                              preferredNoticeMin,
+                            );
+                            saveTaskReminders.mutate(
+                              {
+                                ...taskReminders,
+                                sidebarAutoClearMinutes: minutes,
+                                sidebarAutoClearNoticeMinutes: nextNotice ?? 0,
+                              },
+                              { onError: (error) => toast.error(error.message) },
+                            );
+                          }}
+                          options={sidebarAutoClearMinuteOptions.map(
+                            (minutes) => ({
+                              value: String(minutes),
+                              label: durationLabel(minutes),
+                            }),
+                          )}
+                        />
+                        <SettingsChoiceRow
+                          title={t("settings.sidebarAutoClearNotice")}
+                          description={t(
+                            "settings.sidebarAutoClearNoticeDescription",
+                          )}
+                          value={
+                            resolvedNoticeMin === null
+                              ? "off"
+                              : String(resolvedNoticeMin)
+                          }
+                          onChange={(value) => {
+                            if (value === "off") {
+                              saveTaskReminders.mutate(
+                                {
+                                  ...taskReminders,
+                                  sidebarAutoClearNoticeMinutes: 0,
+                                },
+                                {
+                                  onError: (error) =>
+                                    toast.error(error.message),
+                                },
+                              );
+                              return;
+                            }
+                            const minutes = Number(value);
+                            if (!isSidebarAutoClearNoticeMinutes(minutes))
+                              return;
+                            saveTaskReminders.mutate(
+                              {
+                                ...taskReminders,
+                                sidebarAutoClearNoticeMinutes: minutes,
+                              },
+                              { onError: (error) => toast.error(error.message) },
+                            );
+                          }}
+                          options={noticeMinuteOptionsForMinutes(
+                            activeClearMin,
+                          ).map((minutes) => ({
+                            value: minutes === null ? "off" : String(minutes),
+                            label: noticeLabel(minutes),
+                          }))}
+                        />
+                      </>
+                    )}
+                  </>
+                );
+              })()}
               <WorkspaceTabLimitSetting
                 value={preferences.maxWorkspaceTabs}
                 onChange={(maxWorkspaceTabs) =>
@@ -1167,6 +1245,50 @@ export function SettingsPage({
                   />
                 </SettingsRow>
               )}
+              <SettingsChoiceRow
+                title={t("settings.cardDoneClearMode")}
+                description={t("settings.cardDoneClearModeDescription")}
+                value={taskReminders.cardDoneClearMode || "off"}
+                onChange={(value) => {
+                  if (
+                    value !== "off" &&
+                    value !== "10m" &&
+                    value !== "immediate"
+                  ) {
+                    return;
+                  }
+                  saveTaskReminders.mutate(
+                    { ...taskReminders, cardDoneClearMode: value },
+                    { onError: (error) => toast.error(error.message) },
+                  );
+                }}
+                options={[
+                  { value: "off", label: t("settings.cardDoneClearMode.off") },
+                  { value: "10m", label: t("settings.cardDoneClearMode.10m") },
+                  {
+                    value: "immediate",
+                    label: t("settings.cardDoneClearMode.immediate"),
+                  },
+                ]}
+              />
+              <SettingsRow
+                id="settings-recovery-auto-converge"
+                title={t("settings.recoveryAutoConverge")}
+                description={t("settings.recoveryAutoConvergeDescription")}
+              >
+                <Switch
+                  id="settings-recovery-auto-converge"
+                  aria-describedby="settings-recovery-auto-converge-description"
+                  checked={taskReminders.recoveryAutoConverge ?? true}
+                  disabled={saveTaskReminders.isPending}
+                  onCheckedChange={(enabled) =>
+                    saveTaskReminders.mutate(
+                      { ...taskReminders, recoveryAutoConverge: enabled },
+                      { onError: (error) => toast.error(error.message) },
+                    )
+                  }
+                />
+              </SettingsRow>
               {hasDesktopNotifications && (
                 <SettingsRow
                   id="settings-desktop-notifications"

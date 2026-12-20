@@ -13244,32 +13244,46 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
 }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await createAgent(page, "自动清理测试");
-  const agentId = await page.evaluate(
-    () => localStorage.getItem("lever:agent")!,
+  const createdOverview: Overview = await (
+    await page.request.get("/api/overview")
+  ).json();
+  const createdAgent = createdOverview.agents.find(
+    (agent) => agent.name === "自动清理测试",
   );
+  expect(createdAgent).toBeTruthy();
+  const agentId = createdAgent!.id;
   const sidebar = page.locator("#agent-sidebar");
   const list = sidebar.getByRole("tabpanel");
   const settings = page.locator(".settings-page");
   const item = (name: string) =>
     page.getByRole("menuitem", { name, exact: true });
 
-  // Phase A: default OFF and dynamic lead-time option clamping in Settings.
+  // Phase A: default OFF switch, dynamic duration + lead-time option clamping in Settings, and no auto-read setting.
   await openSettings(page);
-  const autoClearGroup = settings.getByRole("radiogroup", {
+  const autoClearSwitch = settings.getByRole("switch", {
     name: "自动清理已读会话",
+    exact: true,
+  });
+  const durationGroup = settings.getByRole("radiogroup", {
+    name: "自动清理时间",
     exact: true,
   });
   const noticeGroup = settings.getByRole("radiogroup", {
     name: "清理前提示",
     exact: true,
   });
-  await expect(
-    autoClearGroup.getByRole("radio", { name: "关闭", exact: true }),
-  ).toHaveAttribute("aria-checked", "true");
+  await expect(autoClearSwitch).toHaveAttribute("aria-checked", "false");
+  await expect(durationGroup).toHaveCount(0);
   await expect(noticeGroup).toHaveCount(0);
+  await expect(settings).not.toContainText("自动已读");
 
-  await autoClearGroup.getByRole("radio", { name: "1 天", exact: true }).click();
+  await autoClearSwitch.click();
+  await expect(autoClearSwitch).toHaveAttribute("aria-checked", "true");
+  await expect(durationGroup).toBeVisible();
   await expect(noticeGroup).toBeVisible();
+  await expect(
+    durationGroup.getByRole("radio", { name: "1 天", exact: true }),
+  ).toHaveAttribute("aria-checked", "true");
   await expect(
     noticeGroup.getByRole("radio", { name: "提前 6 小时", exact: true }),
   ).toHaveAttribute("aria-checked", "true");
@@ -13277,7 +13291,12 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
     noticeGroup.getByRole("radio", { name: "提前 12 小时", exact: true }),
   ).toBeVisible();
 
-  await autoClearGroup.getByRole("radio", { name: "7 天", exact: true }).click();
+  await durationGroup.getByRole("radio", { name: "10 分钟", exact: true }).click();
+  await expect(
+    noticeGroup.getByRole("radio", { name: "提前 3 分钟", exact: true }),
+  ).toHaveAttribute("aria-checked", "true");
+
+  await durationGroup.getByRole("radio", { name: "7 天", exact: true }).click();
   await expect(
     noticeGroup.getByRole("radio", { name: "提前 1 天", exact: true }),
   ).toHaveAttribute("aria-checked", "true");
@@ -13285,14 +13304,16 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
     .getByRole("radio", { name: "提前 3 天", exact: true })
     .click();
 
-  await autoClearGroup.getByRole("radio", { name: "3 天", exact: true }).click();
+  await durationGroup.getByRole("radio", { name: "3 天", exact: true }).click();
   await expect(
     noticeGroup.getByRole("radio", { name: "提前 2 天", exact: true }),
   ).toHaveAttribute("aria-checked", "true");
   await noticeGroup
     .getByRole("radio", { name: "提前 1 天", exact: true })
     .click();
-  await autoClearGroup.getByRole("radio", { name: "关闭", exact: true }).click();
+  await autoClearSwitch.click();
+  await expect(autoClearSwitch).toHaveAttribute("aria-checked", "false");
+  await expect(durationGroup).toHaveCount(0);
   await expect(noticeGroup).toHaveCount(0);
 
   // Phase B: create representative topics and backdate their activity timestamps.
@@ -13315,20 +13336,52 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
   const pinnedTopic = await start("已置顶话题");
   const pausedTopic = await start("暂停中话题 [hang]");
   const unreadTopic = await start("未读话题");
+  const manualUnreadTopic = await start("手动未读话题");
+  const readAndClearTopic = await start("已读并清理话题");
 
-  for (const topic of [warnTopic, dueTopic, openTopic, pinnedTopic, unreadTopic]) {
+  for (const topic of [
+    warnTopic,
+    dueTopic,
+    openTopic,
+    pinnedTopic,
+    unreadTopic,
+    manualUnreadTopic,
+    readAndClearTopic,
+  ]) {
     await expect(topic.row.locator(".agent-unread")).toBeVisible();
   }
+  // Unread rows keep the sidebar clean: no hover mark-read button; right-click handles mark read / read+clear.
+  await unreadTopic.row.hover();
+  await expect(
+    unreadTopic.row.locator("..").getByRole("button", { name: /标为已读/ }),
+  ).toHaveCount(0);
+
+  // Right-click "标为已读并清理" marks read and clears an idle unread row in one step.
+  await readAndClearTopic.row.click({ button: "right" });
+  await item("标为已读并清理").click();
+  await expect(readAndClearTopic.row).toHaveCount(0);
+
   await expect(pausedTopic.row.locator(".agent-working")).toBeVisible();
   await pausedTopic.row.click({ button: "right" });
   await item("暂停回复").click();
   await expect(pausedTopic.row.locator(".agent-unread")).toBeVisible();
 
-  for (const topic of [warnTopic, dueTopic, pinnedTopic, pausedTopic]) {
+  for (const topic of [
+    warnTopic,
+    dueTopic,
+    pinnedTopic,
+    pausedTopic,
+    manualUnreadTopic,
+  ]) {
     await topic.row.click({ button: "right" });
     await item("标为已读").click();
     await expect(topic.row.locator(".agent-unread")).toHaveCount(0);
   }
+  // Right-click "标为未读" restores unread indicator and protects the row from auto-clear.
+  await manualUnreadTopic.row.click({ button: "right" });
+  await item("标为未读").click();
+  await expect(manualUnreadTopic.row.locator(".agent-unread")).toBeVisible();
+
   await pinnedTopic.row.click({ button: "right" });
   await item("置顶话题").click();
 
@@ -13343,6 +13396,7 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
     pinnedTopic.id,
     pausedTopic.id,
     unreadTopic.id,
+    manualUnreadTopic.id,
   ];
   await page.route("**/api/overview*", async (route) => {
     const response = await route.fetch();
@@ -13351,13 +13405,17 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
     const day = 24 * 60 * 60 * 1000;
     for (const conv of overview.conversations) {
       if (conv.id === warnTopic.id) {
-        const stamp = new Date(now - 2.5 * day).toISOString();
+        const stampMs = now - 2.5 * day;
+        const stamp = new Date(stampMs).toISOString();
         conv.finishedAt = stamp;
         conv.messageAt = stamp;
+        if (conv.readAt) conv.readAt = stampMs;
       } else if (aged4dIds.includes(conv.id)) {
-        const stamp = new Date(now - 4 * day).toISOString();
+        const stampMs = now - 4 * day;
+        const stamp = new Date(stampMs).toISOString();
         conv.finishedAt = stamp;
         conv.messageAt = stamp;
+        if (conv.readAt) conv.readAt = stampMs;
       }
     }
     await route.fulfill({ response, json: overview });
@@ -13387,7 +13445,8 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
 
   // Phase C: enable 3-day auto-clear (with 1-day pre-clear hint) and verify Undo + Stage 1 + guardrails.
   await openSettings(page);
-  await autoClearGroup.getByRole("radio", { name: "3 天", exact: true }).click();
+  await autoClearSwitch.click();
+  await durationGroup.getByRole("radio", { name: "3 天", exact: true }).click();
   await expect(
     noticeGroup.getByRole("radio", { name: "提前 1 天", exact: true }),
   ).toHaveAttribute("aria-checked", "true");
@@ -13420,7 +13479,13 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
   ).toHaveCSS("opacity", "1");
 
   // Protected topics remain visible, never show warning, and pausedTopic stays resumable.
-  for (const protectedTopic of [openTopic, pinnedTopic, pausedTopic, unreadTopic]) {
+  for (const protectedTopic of [
+    openTopic,
+    pinnedTopic,
+    pausedTopic,
+    unreadTopic,
+    manualUnreadTopic,
+  ]) {
     await expect(protectedTopic.row).toBeVisible();
     await expect(protectedTopic.row).not.toHaveAttribute(
       "data-auto-clear-warning",
@@ -13448,7 +13513,8 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
 
   // Trigger Stage 2 again for dueTopic and verify Toast "查看" jumps to Cleared Lens.
   await openSettings(page);
-  await autoClearGroup.getByRole("radio", { name: "关闭", exact: true }).click();
+  await autoClearSwitch.click();
+  await expect(autoClearSwitch).toHaveAttribute("aria-checked", "false");
   await page.evaluate((id) => {
     const saved = JSON.parse(
       localStorage.getItem("lever:recent-conversations") ?? "{}",
@@ -13458,7 +13524,8 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
   }, dueTopic.id);
   await page.reload();
   await openSettings(page);
-  await autoClearGroup.getByRole("radio", { name: "3 天", exact: true }).click();
+  await autoClearSwitch.click();
+  await durationGroup.getByRole("radio", { name: "3 天", exact: true }).click();
 
   const secondToast = page
     .locator("[data-sonner-toast]")

@@ -723,22 +723,27 @@ export function connectEvents(
     }
     if (event.type === "conversation-read") {
       const state = queryClient.getQueryState<Overview>(["overview"]);
-      const sequence = event.readSequence;
+      const sequence = event.readSequence ?? 0;
+      const manualUnreadSequence = event.manualUnreadSequence ?? 0;
+      const readAt = event.readAt;
       const conversation = state?.data?.conversations.find(
         (item) =>
           item.id === event.sessionId &&
           (!event.nodeId || event.nodeId === item.nodeId),
       );
+      const changed =
+        !!conversation &&
+        ((conversation.readSequence ?? 0) < sequence ||
+          (conversation.manualUnreadSequence ?? 0) !== manualUnreadSequence ||
+          (readAt !== undefined && readAt > (conversation.readAt ?? 0)));
       if (
         !state ||
         !conversation ||
         event.readAheadChanged ||
-        !sequence ||
-        ((conversation.readSequence ?? 0) < sequence &&
-          (state.fetchStatus !== "idle" || state.isInvalidated))
+        (changed && (state.fetchStatus !== "idle" || state.isInvalidated))
       ) {
         invalidateOverview();
-      } else if ((conversation.readSequence ?? 0) < sequence) {
+      } else if (changed) {
         queryClient.setQueryData<Overview>(
           ["overview"],
           (old) =>
@@ -746,7 +751,18 @@ export function connectEvents(
               ...old,
               conversations: old.conversations.map((item) =>
                 item === conversation
-                  ? { ...item, readSequence: sequence }
+                  ? {
+                      ...item,
+                      readSequence: Math.max(item.readSequence ?? 0, sequence),
+                      manualUnreadSequence:
+                        manualUnreadSequence > 0
+                          ? manualUnreadSequence
+                          : undefined,
+                      readAt:
+                        readAt !== undefined && readAt > 0
+                          ? Math.max(item.readAt ?? 0, readAt)
+                          : item.readAt,
+                    }
                   : item,
               ),
             },

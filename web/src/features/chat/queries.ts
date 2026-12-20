@@ -57,10 +57,12 @@ export function useChatActivity(chatId: string, enabled: boolean) {
         chatId: string;
         agents: Overview["agents"];
         chats: Overview["chats"];
+        conversations: Overview["conversations"];
         requests: Overview["requests"];
         result: {
           agents: Overview["agents"];
           chat: Overview["chats"][number] | undefined;
+          conversations: Overview["conversations"];
           runs: Overview["runs"];
           requests: Overview["requests"];
         };
@@ -82,6 +84,7 @@ export function useChatActivity(chatId: string, enabled: boolean) {
           prev.chatId === chatId &&
           prev.agents === overview.agents &&
           prev.chats === overview.chats &&
+          prev.conversations === overview.conversations &&
           prev.requests === overview.requests &&
           sameRunRefs(prev.result.runs, runs)
         ) {
@@ -93,6 +96,7 @@ export function useChatActivity(chatId: string, enabled: boolean) {
             prev && prev.chatId === chatId && prev.chats === overview.chats
               ? prev.result.chat
               : overview.chats.find((item) => item.id === chatId),
+          conversations: overview.conversations,
           runs,
           // Comparison Topics can belong to other Chats. Each reply selects its own run's requests.
           requests: overview.requests,
@@ -101,6 +105,7 @@ export function useChatActivity(chatId: string, enabled: boolean) {
           chatId,
           agents: overview.agents,
           chats: overview.chats,
+          conversations: overview.conversations,
           requests: overview.requests,
           result,
         };

@@ -218,8 +218,13 @@ data class TaskSource(
 @Immutable
 @Serializable
 data class TaskReminderSettings(
+    val keepReadReports: Boolean? = null,
     val defaultRemindOffsets: List<Int> = listOf(15),
     val allDayReminderTime: String = "09:00",
+    val sidebarAutoClearMinutes: Int? = null,
+    val sidebarAutoClearNoticeMinutes: Int? = null,
+    val cardDoneClearMode: String? = null,
+    val recoveryAutoConverge: Boolean? = null,
 )
 
 @Immutable

@@ -53,6 +53,7 @@ import { useEventCallback } from "@/hooks/useEventCallback";
 import { cn } from "@/lib/utils";
 
 import { pinId, type MultiHostRecentState } from "./useRecentState";
+import { isConversationUnread } from "./useConversationReadState";
 import { EraserFillIcon } from "./sidebarIcons";
 import type { MenuTarget, SidebarNavigation } from "./AgentSidebarMenus";
 import {
@@ -139,6 +140,7 @@ export function RecentConversations({
   draftKeysByHost,
   draftActivityByHost,
   readCursorsByHost,
+  protectedAttentionSessionsByHost,
   sessionWatchesBySession,
   onConversation,
   onOpenChat,
@@ -159,6 +161,7 @@ export function RecentConversations({
   selected?: string;
   selectedDraftKey?: string;
   readCursorsByHost: ReadonlyMap<HostId, Record<string, number>>;
+  protectedAttentionSessionsByHost?: ReadonlyMap<HostId, ReadonlySet<string>>;
   sessionWatchesBySession?: ReadonlyMap<string, SessionWatchSummary>;
   onConversation: (hostId: HostId, conversation: Conversation) => void;
   onOpenChat: SidebarNavigation["onOpenChat"];
@@ -491,7 +494,10 @@ export function RecentConversations({
   const isUnread = (entry: RecentEntry) => {
     const hostCursors =
       readCursorsByHost.get(entry.hostId) ?? emptyReadCursors;
-    return (entry.sequence ?? 0) > (hostCursors[entry.id] ?? 0);
+    if ("runtime" in entry.source || isRecentDraft(entry.source)) {
+      return (entry.sequence ?? 0) > (hostCursors[entry.id] ?? 0);
+    }
+    return isConversationUnread(entry.source, hostCursors[entry.id] ?? 0);
   };
 
   const clearableByHost = useMemo(() => {
@@ -503,7 +509,8 @@ export function RecentConversations({
         entry.watchSummary?.hasActive ||
         isUnread(entry) ||
         "runtime" in entry.source ||
-        isRecentDraft(entry.source)
+        isRecentDraft(entry.source) ||
+        protectedAttentionSessionsByHost?.get(entry.hostId)?.has(entry.id)
       ) {
         continue;
       }
@@ -512,7 +519,7 @@ export function RecentConversations({
       else map.set(entry.hostId, [entry.source]);
     }
     return map;
-  }, [priority, readCursorsByHost]);
+  }, [priority, readCursorsByHost, protectedAttentionSessionsByHost]);
 
   const hasClearable = clearableByHost.size > 0;
   const clearAllRead = () => {

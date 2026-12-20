@@ -147,6 +147,41 @@ describe("floatingStackModel", () => {
       ),
       true,
     );
+    // Batch clean protects decision (pendingNotificationRunId) and recovery (failed) items.
+    assert.equal(
+      isBatchCleanableItem(
+        makeItem("b-plain", {
+          domain: "automation",
+          kind: "automation_run",
+          effectiveStatus: "completed",
+        }),
+      ),
+      true,
+    );
+    assert.equal(
+      isBatchCleanableItem(
+        makeItem("b-failed", {
+          domain: "automation",
+          kind: "automation_run",
+          effectiveStatus: "failed",
+        }),
+      ),
+      false,
+    );
+    assert.equal(
+      isBatchCleanableItem(
+        makeItem("b-notice", {
+          domain: "automation",
+          kind: "automation_run",
+          effectiveStatus: "completed",
+          automationRun: {
+            id: "ar-notice",
+            pendingNotificationRunId: "run-n1",
+          } as NonNullable<AttentionItem["automationRun"]>,
+        }),
+      ),
+      false,
+    );
   });
 
   it("partitions blockers vs async items and supports range multi-selection", () => {

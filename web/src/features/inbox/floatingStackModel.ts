@@ -1,4 +1,8 @@
-import type { AttentionDomain, AttentionItem } from "./attentionModel.ts";
+import {
+  bindingModeOfAttentionItem,
+  type AttentionDomain,
+  type AttentionItem,
+} from "./attentionModel.ts";
 
 export type DeckMode = "focused" | "expanded" | "minimized";
 export type DomainFilter = "all" | AttentionDomain;
@@ -12,7 +16,9 @@ export function isRunningBlockerItem(item: AttentionItem): boolean {
 }
 
 export function isBatchCleanableItem(item: AttentionItem): boolean {
-  return !isRunningBlockerItem(item) && item.online && item.canControl;
+  const mode = bindingModeOfAttentionItem(item);
+  if (mode === "decision" || mode === "recovery") return false;
+  return item.online && item.canControl;
 }
 
 export function isPlainAutomationReportItem(item: AttentionItem): boolean {

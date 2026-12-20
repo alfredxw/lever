@@ -2920,6 +2920,8 @@ export const enUS = {
   "agents.titleTooLong": "Use up to 120 characters",
   "agents.pinToRecent": "Pin to Recent",
   "agents.markRead": "Mark as read",
+  "agents.markReadAndClear": "Mark as read and clear",
+  "agents.markUnread": "Mark as unread",
   "agents.clearFromActivity": "Clear from activity list",
   "agents.stopExecution": "Stop this run",
   "agents.clearReadChats": "Clear read chats",
@@ -3669,8 +3671,12 @@ export const enUS = {
   "settings.agentTopicSort.recent": "Move active to top",
   "settings.sidebarAutoClear": "Auto-clear read conversations",
   "settings.sidebarAutoClearDescription":
-    "Automatically move read, idle, unpinned conversations closed in tabs to the cleared list after the selected period. They can be restored anytime.",
+    "Off by default. When enabled, read idle conversations move to the cleared history after the selected period (never deleted); open tabs, pinned items, drafts, active watches, and unresolved approvals or failures stay protected across all clients.",
+  "settings.sidebarAutoClearDuration": "Auto-clear delay",
+  "settings.sidebarAutoClearDurationDescription":
+    "Measured from the last read time or when the tab was closed.",
   "settings.sidebarAutoClear.off": "Off",
+  "settings.sidebarAutoClear.10m": "10 min",
   "settings.sidebarAutoClear.1": "1 day",
   "settings.sidebarAutoClear.3": "3 days",
   "settings.sidebarAutoClear.7": "7 days",
@@ -3679,6 +3685,7 @@ export const enUS = {
   "settings.sidebarAutoClearNoticeDescription":
     "Show a subtle trailing icon in the sidebar before auto-clear runs; open or pin the conversation to keep it.",
   "settings.sidebarAutoClearNotice.off": "Off",
+  "settings.sidebarAutoClearNotice.3m": "3 min before",
   "settings.sidebarAutoClearNotice.6": "6h before",
   "settings.sidebarAutoClearNotice.12": "12h before",
   "settings.sidebarAutoClearNotice.24": "1d before",
@@ -3817,7 +3824,16 @@ export const enUS = {
   "settings.taskChatMode.bySource": "By source",
   "settings.taskChatMode.newChat": "New chat",
   "settings.autoRemoveReports": "Remove reports after reading",
-  "settings.autoRemoveReportsDescription": "Reading a report in a conversation or the inbox removes it from pending on all clients connected to this host. Approvals, questions and failures still need your attention.",
+  "settings.autoRemoveReportsDescription": "Opening a plain report or marking it read removes it from pending on all clients connected to this host while keeping it restorable in history. Approvals, questions, failures, and board items stay untouched.",
+  "settings.cardDoneClearMode": "Auto-clear sidebar after handling card",
+  "settings.cardDoneClearModeDescription":
+    "Applies only when the origin conversation is idle, read, unpinned, and not open in any tab, preventing duplicate cleanup.",
+  "settings.cardDoneClearMode.off": "Off",
+  "settings.cardDoneClearMode.10m": "After 10 min",
+  "settings.cardDoneClearMode.immediate": "Immediately",
+  "settings.recoveryAutoConverge": "Auto-resolve failure cards after recovery",
+  "settings.recoveryAutoConvergeDescription":
+    "Automatically close old failure cards once a follow-up or rerun in the origin conversation succeeds cleanly.",
   "attentionInbox.partialUpdate": "Some items changed. Review the remaining cards.",
   "attentionInbox.savedDraft": "The original card changed. You can still copy your unsent reply.",
   "attentionInbox.readReport": "Read",

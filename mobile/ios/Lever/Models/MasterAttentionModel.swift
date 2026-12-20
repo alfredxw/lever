@@ -85,7 +85,18 @@ struct MasterAttentionItem: Identifiable, Equatable {
     var coalescedRuns: [AutomationRun] = []
 
     var isBlocker: Bool { domain == .blocker }
-    var isBatchCleanable: Bool { !isBlocker && isOnline && canControl }
+    var isBatchCleanable: Bool {
+        if isBlocker || !isOnline || !canControl { return false }
+        if case .automationRun(_, _, let run, _, _, _) = kind {
+            if !(run.pendingNotificationRunId ?? "").isEmpty { return false }
+            let hasFollowUp = (run.replyCount ?? 0) > 0
+                || (run.latestRunId != nil && !(run.latestRunId ?? "").isEmpty && run.latestRunId != run.execution?.runId)
+            let status = (hasFollowUp ? run.latestStatus : nil) ?? run.status
+            let err = (hasFollowUp ? run.latestError : run.error)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if status == "waiting_user" || status == "failed" || !err.isEmpty { return false }
+        }
+        return true
+    }
 
     func allAutomationRuns(primary: AutomationRun) -> [AutomationRun] {
         coalescedRuns.isEmpty ? [primary] : coalescedRuns
