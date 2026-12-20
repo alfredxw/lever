@@ -32,7 +32,7 @@ import {
 } from "@/components/ui/collapsible";
 
 const groups = [
-  { id: "board", label: "tasks.board", add: "tasks.newView" },
+  { id: "projects", label: "tasks.projectsSection", add: "projects.create" },
   { id: "note", label: "tasks.notes", add: "tasks.newNote" },
   { id: "sources", label: "tasks.sources", add: "tasks.addSource" },
 ] as const;
@@ -56,7 +56,14 @@ export function TaskSidebarItems<T extends { id: string }>({
   matches,
   children,
 }: {
-  scope: "groups" | "views" | "notes" | "sources" | `notes:${string}`;
+  scope:
+    | "groups"
+    | "views"
+    | "notes"
+    | "sources"
+    | "projects"
+    | `notes:${string}`
+    | `project-subitems:${string}`;
   items: readonly T[];
   matches?: (item: T) => boolean;
   children: (item: T, drag: TaskDragTrigger) => ReactNode;

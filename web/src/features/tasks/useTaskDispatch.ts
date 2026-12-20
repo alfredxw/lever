@@ -138,7 +138,6 @@ export function useTaskDispatch() {
         : {}),
       ...rest,
       ...(selection ? { selection } : {}),
-      immediate: false,
     };
 
     const payload = JSON.stringify(input);

@@ -17,6 +17,7 @@ import {
 import type {
   Agent,
   Chat,
+  Project,
   Request,
   TaskExecution,
   TaskNoteSummary,
@@ -43,7 +44,9 @@ import { useTaskViews } from "./useTaskViews";
 export interface HostWorksData {
   readonly host: HostRuntime;
   readonly hostName: string;
+  readonly homeDir: string;
   readonly agents: Agent[];
+  readonly projects: Project[];
   readonly chats: Chat[];
   readonly requests: Request[];
   readonly requestRunIds: ReadonlySet<string>;
@@ -78,6 +81,7 @@ export interface HostWorksData {
 }
 
 const emptyAgents: Agent[] = [];
+const emptyProjects: Project[] = [];
 const emptyChats: Chat[] = [];
 const emptyRequests: Request[] = [];
 const emptyNotes: TaskNoteSummary[] = [];
@@ -108,7 +112,9 @@ export function createMultiHostWorksStore() {
         prev &&
         prev.host === next.host &&
         prev.hostName === next.hostName &&
+        prev.homeDir === next.homeDir &&
         prev.agents === next.agents &&
+        prev.projects === next.projects &&
         prev.chats === next.chats &&
         prev.requests === next.requests &&
         prev.views === next.views &&
@@ -176,7 +182,9 @@ const HostWorksObserver = memo(function HostWorksObserver({
   const registry = useHostRegistry();
   const hostName = hostDisplayName(host, t);
   const overview = registry.overviews.get(host.id)?.data;
+  const homeDir = overview?.homeDir ?? "";
   const agents = overview?.agents ?? emptyAgents;
+  const projects = overview?.projects ?? emptyProjects;
   const chats = overview?.chats ?? emptyChats;
   const requests = overview?.requests ?? emptyRequests;
   const activeQuery = visible && (!host.isRemote || host.capabilities.online);
@@ -274,7 +282,9 @@ const HostWorksObserver = memo(function HostWorksObserver({
     store.set(host.id, {
       host,
       hostName,
+      homeDir,
       agents,
+      projects,
       chats,
       requests,
       requestRunIds,
@@ -311,7 +321,9 @@ const HostWorksObserver = memo(function HostWorksObserver({
     store,
     host,
     hostName,
+    homeDir,
     agents,
+    projects,
     chats,
     requests,
     requestRunIds,

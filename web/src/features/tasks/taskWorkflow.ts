@@ -9,7 +9,6 @@ import type {
   IssueBatchUpdate,
   IssueUpdate,
   TaskExecution,
-  TaskQueueEntry,
 } from "@/api/types.gen";
 import { getActiveNoteClient } from "./noteAsset";
 import type { TaskTarget } from "./useTaskDispatch";
@@ -20,23 +19,24 @@ export type TaskWorkflow = {
   closed: boolean;
   disposition?: "todo" | "deleted";
   snoozedUntil?: number;
-  queue?: TaskQueueEntry;
 };
 
 export type TaskWorkflowAction =
   | "accept"
   | "unaccept"
   | "close"
+  | "cancel"
+  | "duplicate"
   | "reopen"
-  | "withdraw"
   | "todo"
   | "delete"
   | "snooze"
   | "unsnooze";
 
 export type TaskWorkflowActionOptions = {
-  queueId?: string;
   snoozedUntil?: number;
+  decisionReason?: string;
+  duplicateOfIssueId?: string;
 };
 
 export type TaskWorkflowBatchResult = IssueBatchResult & {
@@ -50,7 +50,6 @@ export function issueToTaskWorkflow(issue: Issue): TaskWorkflow {
     closed: Boolean(issue.archived),
     disposition: issue.returnedTodo ? "todo" : undefined,
     snoozedUntil: issue.snoozedUntil || undefined,
-    queue: issue.queue,
   };
 }
 
@@ -76,13 +75,10 @@ async function invalidateIssueWorkflowQueries(
 export async function changeTaskWorkflow(
   target: TaskTarget,
   action: TaskWorkflowAction,
-  queueOrOptions?: string | TaskWorkflowActionOptions,
+  optionsInput?: TaskWorkflowActionOptions,
   client: QueryClient = getActiveNoteClient(),
 ) {
-  const options: TaskWorkflowActionOptions =
-    typeof queueOrOptions === "string"
-      ? { queueId: queueOrOptions }
-      : (queueOrOptions ?? {});
+  const options: TaskWorkflowActionOptions = optionsInput ?? {};
   if (action === "delete") {
     await clientApi(client, "/tasks/issues/" + target.id, undefined, "DELETE");
   } else {
@@ -91,8 +87,25 @@ export async function changeTaskWorkflow(
       case "close":
         patch = { archived: true };
         break;
+      case "cancel":
+        patch = {
+          action: "cancel",
+          ...(options.decisionReason !== undefined
+            ? { decisionReason: options.decisionReason }
+            : {}),
+        };
+        break;
+      case "duplicate":
+        patch = {
+          action: "duplicate",
+          duplicateOfIssueId: options.duplicateOfIssueId,
+          ...(options.decisionReason !== undefined
+            ? { decisionReason: options.decisionReason }
+            : {}),
+        };
+        break;
       case "reopen":
-        patch = { archived: false };
+        patch = { action: "reopen" };
         break;
       case "snooze":
         patch = { snoozedUntil: options.snoozedUntil ?? 0 };
@@ -105,8 +118,7 @@ export async function changeTaskWorkflow(
         break;
       case "accept":
       case "unaccept":
-      case "withdraw":
-        patch = { action, queueId: options.queueId };
+        patch = { action };
         break;
     }
     await clientApi<Issue>(client, "/tasks/issues/" + target.id, patch, "PATCH");
@@ -119,16 +131,18 @@ function mapBatchAction(action: TaskWorkflowAction): IssueBatchUpdate["action"] 
     case "close":
       return "archive";
     case "reopen":
-      return "unarchive";
+      return "reopen";
     case "todo":
       return "return_to_todo";
+    case "duplicate":
+      return "cancel";
     default:
       return action;
   }
 }
 
 export async function batchChangeTaskWorkflow(
-  targets: (TaskTarget & { queueId?: string })[],
+  targets: TaskTarget[],
   action: TaskWorkflowAction,
   options?: { snoozedUntil?: number },
   client: QueryClient = getActiveNoteClient(),
@@ -185,13 +199,11 @@ export type TaskWorkflowMutationInput =
   | {
       action: TaskWorkflowAction;
       snoozedUntil?: number;
-      queueId?: string;
+      decisionReason?: string;
+      duplicateOfIssueId?: string;
     };
 
-export function useTaskWorkflowUpdate(
-  target: TaskTarget | undefined,
-  queueId?: string,
-) {
+export function useTaskWorkflowUpdate(target: TaskTarget | undefined) {
   const host = useHost();
   const registry = useHostRegistry();
   return useMutation({
@@ -199,14 +211,15 @@ export function useTaskWorkflowUpdate(
       const targetHost =
         (target?.hostId && registry.getHost(target.hostId)) || host;
       if (typeof input === "string") {
-        return changeTaskWorkflow(target!, input, { queueId }, targetHost.client);
+        return changeTaskWorkflow(target!, input, undefined, targetHost.client);
       }
       return changeTaskWorkflow(
         target!,
         input.action,
         {
-          queueId: input.queueId ?? queueId,
           snoozedUntil: input.snoozedUntil,
+          decisionReason: input.decisionReason,
+          duplicateOfIssueId: input.duplicateOfIssueId,
         },
         targetHost.client,
       );

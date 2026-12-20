@@ -6,11 +6,8 @@ import {
   ArchiveRestore,
   ArrowUpRight,
   Check,
-  Clock,
   Folder,
-  PauseCircle,
   Sparkles,
-  Undo2,
   UserRound,
   X,
 } from "lucide-react";
@@ -57,18 +54,13 @@ import {
   canHandOffTask,
   compareTasksByDeadline,
   compareTasksByPriority,
-  formatWaitDuration,
   needsAttention,
-  queueWaitState,
   setTaskDoneState,
   type AgentQueueMetrics,
   type BoardTask,
 } from "./taskBoardModel";
 import type { TaskStatus } from "./taskDocument";
-import {
-  batchEnqueueTasksMultiHost,
-  undoBatchEnqueueMultiHost,
-} from "./useTaskAiTriage";
+import { batchDispatchTasksMultiHost } from "./useTaskAiTriage";
 import type { TaskDispatchTarget } from "./useTaskDispatch";
 
 function taskKey(task: Pick<BoardTask, "id" | "hostId">): string {
@@ -85,11 +77,11 @@ export type ActiveListDrag = {
 
 const statusGroupOrder = [
   "running",
-  "queued",
   "review",
   "unconfirmed",
   "todo",
   "done",
+  "cancelled",
   "closed",
 ] as const;
 
@@ -182,7 +174,6 @@ export function TaskListView({
       registry.overviews.get(singleDispatchHostId)?.data?.agents ?? agents;
     return hostAgents.filter((agent) => !agent.archived);
   }, [agents, registry.overviews, singleDispatchHostId]);
-  const queuedSelected = selectedTasks.filter((item) => !!item.queue);
   const completableSelected = selectedTasks.filter(
     (item) => item.status === "todo" || item.status === "review",
   );
@@ -257,16 +248,6 @@ export function TaskListView({
           const attDiff = Number(needsAttention(b)) - Number(needsAttention(a));
           if (attDiff !== 0) return attDiff;
           return comparator(a, b);
-        });
-      } else if (group === "status" && bucket.key === "queued") {
-        bucket.items.sort((a, b) => {
-          const agDiff = (a.agent?.name ?? "").localeCompare(
-            b.agent?.name ?? "",
-          );
-          if (agDiff !== 0) return agDiff;
-          return (
-            (a.queue?.position ?? Infinity) - (b.queue?.position ?? Infinity)
-          );
         });
       } else {
         bucket.items.sort(comparator);
@@ -366,7 +347,7 @@ export function TaskListView({
     setEnqueueOpen(false);
     setBatchBusy(true);
     try {
-      const outcome = await batchEnqueueTasksMultiHost(
+      const outcome = await batchDispatchTasksMultiHost(
         dispatchableSelected.map((task) => ({ task, agentId: agent.id })),
         {
           sourceRemoved: t("tasks.sourceRemoved"),
@@ -375,67 +356,25 @@ export function TaskListView({
         resolveClient,
       );
       if (outcome.applied.length > 0) {
-        const appliedSnapshot = outcome.applied;
         setSelectedIds(new Set());
-        toast(
+        toast.success(
           outcome.skipped.length > 0
-            ? t("tasks.aiTriage.toast.enqueuedPartial", {
-                enqueued: outcome.applied.length,
+            ? t("tasks.aiTriage.toast.dispatchedPartial", {
+                dispatched: outcome.applied.length,
+                agents: outcome.groups.length,
                 skipped: outcome.skipped.length,
+                defaultValue: `已按 ${outcome.groups.length} 个 Agent 统一启动 ${outcome.applied.length} 项任务（跳过 ${outcome.skipped.length} 项）`,
               })
-            : t("tasks.aiTriage.toast.enqueuedCount", {
+            : t("tasks.aiTriage.toast.dispatchedCount", {
                 count: outcome.applied.length,
+                agents: outcome.groups.length,
+                defaultValue: `已按 ${outcome.groups.length} 个 Agent 统一启动（共 ${outcome.applied.length} 项任务）`,
               }),
-          {
-            duration: 10_000,
-            action: {
-              label: t("tasks.undo"),
-              onClick: () => {
-                void undoBatchEnqueueMultiHost(appliedSnapshot, resolveClient)
-                  .then((undone) => {
-                    if (undone.alreadyStarted.length > 0) {
-                      toast(
-                        t("tasks.aiTriage.toast.undidEnqueuePartial", {
-                          withdrawn: undone.withdrawn.length,
-                          started: undone.alreadyStarted.length,
-                        }),
-                      );
-                    }
-                  })
-                  .catch((error: Error) => toast.error(error.message));
-              },
-            },
-          },
         );
       } else if (outcome.skipped.length > 0) {
         toast.error(
           t("tasks.batchPartialSkipped", { count: outcome.skipped.length }),
         );
-      }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setBatchBusy(false);
-    }
-  }
-
-  async function batchWithdraw() {
-    if (!queuedSelected.length || batchBusy) return;
-    setBatchBusy(true);
-    try {
-      const targets = queuedSelected
-        .filter((task) => !!task.queue)
-        .map((task) => ({ ...task, queueId: task.queue!.id }));
-      const result = await batchChangeTaskWorkflowMultiHost(
-        targets,
-        "withdraw",
-        resolveClient,
-      );
-      if (result.updated > 0) {
-        setSelectedIds(new Set());
-      }
-      if (result.skipped > 0) {
-        toast.error(t("tasks.batchPartialSkipped", { count: result.skipped }));
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -717,13 +656,12 @@ export function TaskListView({
                   <span className="task-list-group-count tabular-nums">
                     {bucket.items.length}
                   </span>
-                  {metrics && (
+                  {metrics && metrics.running > 0 && (
                     <span className="task-list-group-slots tabular-nums">
-                      {t("tasks.agentDockRunning", {
-                        running: metrics.running,
-                        concurrency: metrics.concurrency,
+                      {t("tasks.agentDockRunningCount", {
+                        count: metrics.running,
+                        defaultValue: `${metrics.running} 运行中`,
                       })}
-                      {metrics.paused ? ` · ${t("tasks.queuePaused")}` : ""}
                     </span>
                   )}
                 </h2>
@@ -732,13 +670,6 @@ export function TaskListView({
               <ul className="task-list-rows" role="list">
                 {bucket.items.map((task) => {
                   const key = taskKey(task);
-                  const rowMetrics = task.queue
-                    ? agentMetrics.get(
-                        task.hostId
-                          ? `${task.hostId}::${task.queue.agentId}`
-                          : task.queue.agentId,
-                      ) ?? agentMetrics.get(task.queue.agentId)
-                    : undefined;
                   return (
                     <TaskListRow
                       key={key}
@@ -755,7 +686,6 @@ export function TaskListView({
                           task.hostId === selectedTaskHostId)
                       }
                       activeDrag={activeDrag}
-                      waitState={queueWaitState(task.queue, rowMetrics, nowMs)}
                       onToggleCheck={(value, shiftKey) =>
                         toggleOne(key, value, shiftKey)
                       }
@@ -850,17 +780,6 @@ export function TaskListView({
                   </PopoverContent>
                 </Popover>
               )}
-            {queuedSelected.length > 0 && (
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={batchBusy}
-                onClick={() => void batchWithdraw()}
-              >
-                <Undo2 data-icon="inline-start" />
-                {t("tasks.batchWithdraw")}
-              </Button>
-            )}
             {completableSelected.length > 0 && (
               <Button
                 size="xs"
@@ -936,7 +855,6 @@ function TaskListRow({
   checked,
   selected,
   activeDrag,
-  waitState,
   onToggleCheck,
   onOpen,
   onAssign,
@@ -952,7 +870,6 @@ function TaskListRow({
   checked: boolean;
   selected: boolean;
   activeDrag?: ActiveListDrag;
-  waitState?: ReturnType<typeof queueWaitState>;
   onToggleCheck: (checked: boolean, shiftKey: boolean) => void;
   onOpen: (task: TaskDispatchTarget, trigger: HTMLButtonElement) => void;
   onAssign: (task: TaskDispatchTarget, trigger: HTMLButtonElement) => void;
@@ -965,14 +882,10 @@ function TaskListRow({
   const registry = useHostRegistry();
   const taskHost = (task.hostId && registry.getHost(task.hostId)) || host;
   const shiftPressedRef = useRef(false);
-  const dragId = task.queue
-    ? `${task.hostId ?? ""}::${task.queue.id}`
-    : `card:${taskKey(task)}`;
+  const dragId = `card:${taskKey(task)}`;
   const draggable =
     task.record !== "automation" &&
-    (task.status === "todo" ||
-      task.status === "unconfirmed" ||
-      task.status === "queued");
+    (task.status === "todo" || task.status === "unconfirmed");
 
   const {
     attributes,
@@ -1005,22 +918,11 @@ function TaskListRow({
       }),
     [task, contextTag, t],
   );
-  const waitText =
-    waitState?.kind === "paused"
-      ? t("tasks.waitReason.paused")
-      : waitState?.kind === "slots"
-        ? t("tasks.waitReason.slots")
-        : waitState?.kind === "cooldown"
-          ? t("tasks.waitReason.cooldown", {
-              time: formatWaitDuration(waitState.remainingMs, t),
-            })
-          : undefined;
 
   const chipStatus =
     task.status === "attention" &&
     (task.execution?.status === "failed" ||
-      task.execution?.status === "interrupted" ||
-      !!task.queue?.error)
+      task.execution?.status === "interrupted")
       ? "failed"
       : task.status;
 
@@ -1175,7 +1077,6 @@ function TaskListRow({
             ) : (
               <span className="task-status-chip" data-status={chipStatus}>
                 {t("tasks.status." + task.status)}
-                {task.queue?.position ? ` #${task.queue.position}` : ""}
               </span>
             )}
           </span>
@@ -1185,25 +1086,10 @@ function TaskListRow({
             </HostProvider>
           </span>
           <span className="task-list-row-meta tabular-nums">
-            {waitText ? (
-              <span
-                className="task-list-wait-inline"
-                data-reason={waitState?.kind}
-                title={waitText}
-              >
-                {waitState?.kind === "paused" ? (
-                  <PauseCircle className="size-3 shrink-0" aria-hidden="true" />
-                ) : (
-                  <Clock className="size-3 shrink-0" aria-hidden="true" />
-                )}
-                <span className="truncate">{waitText}</span>
-              </span>
-            ) : (
-              <ActivityTime
-                timestamp={task.execution?.activityAt ?? task.updatedAt}
-                compact
-              />
-            )}
+            <ActivityTime
+              timestamp={task.execution?.activityAt ?? task.updatedAt}
+              compact
+            />
           </span>
         </button>
         <div className="task-list-row-due">

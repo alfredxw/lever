@@ -11,11 +11,22 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   ChevronDown,
   ChevronRight,
+  Copy,
   Ellipsis,
+  FileText,
+  Folder,
+  FolderOutput,
+  History,
   Inbox,
+  Kanban,
+  LayoutGrid,
+  List,
+  ListTodo,
   Plus,
   Search,
+  Settings2,
   SquareKanban,
+  Trash2,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -69,6 +80,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
@@ -84,7 +96,14 @@ import {
   HostScopeFilterControl,
 } from "@/features/nodes/HostScopeMenu";
 import { hostDisplayName, useHostScope } from "@/features/nodes/useHostScope";
+import { ProjectDialog } from "@/features/projects/ProjectDialog";
 import { BoardTaskDetail } from "./BoardTaskDetail";
+import {
+  ProjectSubItemDialog,
+  type ProjectSubItemCreateInput,
+  type ProjectSubItemKind,
+} from "./ProjectSubItemDialog";
+import { TaskGlobalReview } from "./TaskGlobalReview";
 import {
   resolveTaskNoteId,
   selectedTaskNoteKey,
@@ -145,6 +164,9 @@ import {
 } from "./useTaskDispatch";
 import {
   createTaskNote,
+  renameTaskNote,
+  setTaskNoteProject,
+  setTaskNoteState,
   useTaskDrafts,
   useTaskDraftSummaries,
   useUnsavedTaskWarning,
@@ -163,13 +185,42 @@ const defaultBoard: BoardView = {
   filters: {},
 };
 
-type PageSection = TaskSection | "inbox";
+type PageSection = TaskSection | "board" | "inbox" | "review";
 
 type ScopedRef = { hostId: HostId; id: string };
 
+type ProjectSelection = {
+  hostId: HostId;
+  projectId: string;
+  kind: "requirements" | "kanban" | "view";
+  viewId?: string;
+};
+
 type ViewDialog =
-  | { mode: "new" | "saveAs"; from: BoardView; hostId: HostId }
+  | {
+      mode: "new" | "saveAs";
+      from: BoardView;
+      hostId: HostId;
+      projectId?: string;
+      display?: "" | "list" | "board";
+    }
   | { mode: "rename"; view: TaskView; host: HostRuntime };
+
+type ProjectSubItem =
+  | {
+      id: string;
+      kind: "note";
+      note: TaskNoteSummary;
+      host: HostRuntime;
+      title: string;
+    }
+  | {
+      id: string;
+      kind: "view";
+      view: TaskView;
+      host: HostRuntime;
+      title: string;
+    };
 
 function sameBoard(left: BoardView, right: BoardView) {
   if (left.group !== right.group) return false;
@@ -510,14 +561,34 @@ export default function TasksPage({
     useMultiHostWorksStore(eligibleHosts);
 
   const [sidebar, setSidebar] = useState(() => innerWidth >= 760);
-  const [section, setSection] = useState<PageSection>("note");
+  const [section, setSection] = useState<PageSection>("board");
   const [inboxFilterRequest, setInboxFilterRequest] = useState<{
     reason: InboxReason | "all";
     key: number;
   }>();
+  const showReview = section === "review";
   const showInbox = section === "inbox";
   const showBoard = section === "board";
   const showSources = section === "sources";
+  const [projectSelection, setProjectSelection] = useState<ProjectSelection>();
+  const [expandedProjects, setExpandedProjects] = useState<
+    Record<string, boolean>
+  >({});
+  const [projectDialog, setProjectDialog] = useState<{
+    open: boolean;
+    hostId: HostId;
+    project?: Project;
+  }>({ open: false, hostId: primaryActiveHost.id });
+  const [subItemDialog, setSubItemDialog] = useState<{
+    open: boolean;
+    host: HostRuntime;
+    project: Project;
+    initialKind?: ProjectSubItemKind;
+  }>();
+  const [renamingNote, setRenamingNote] = useState<{
+    host: HostRuntime;
+    note: TaskNoteSummary;
+  }>();
   const [boardTask, setBoardTask] = useState<TaskTarget>();
   const [assignment, setAssignment] = useState<{
     task: TaskDispatchTarget & { localNote?: string; sourceName?: string };
@@ -572,8 +643,8 @@ export default function TasksPage({
     primaryActiveHost.id,
   );
   const createTrigger = useRef<HTMLButtonElement>(null);
-  const [expanded, setExpanded] = useState({
-    board: true,
+  const [expanded, setExpanded] = useState<Record<TaskSection, boolean>>({
+    projects: true,
     note: true,
     sources: true,
   });
@@ -619,6 +690,11 @@ export default function TasksPage({
   const aggregated = useMemo(() => {
     const tasks: BoardTask[] = [];
     const agents: Agent[] = [];
+    const projects: Array<{
+      host: HostRuntime;
+      hostName: string;
+      project: Project;
+    }> = [];
     const agentsByHost = new Map<HostId, Agent[]>();
     const requests: Request[] = [];
     const requestRunIds = new Set<string>();
@@ -657,6 +733,9 @@ export default function TasksPage({
       }
       tasks.push(...data.tasks);
       agents.push(...data.agents);
+      for (const project of data.projects) {
+        projects.push({ host, hostName: data.hostName, project });
+      }
       agentsByHost.set(host.id, data.agents);
       requests.push(...data.requests);
       for (const runId of data.requestRunIds) requestRunIds.add(runId);
@@ -709,6 +788,7 @@ export default function TasksPage({
     return {
       tasks,
       agents,
+      projects,
       agentsByHost,
       requests,
       requestRunIds,
@@ -728,6 +808,30 @@ export default function TasksPage({
     };
   }, [activeHosts, dataByHost, primaryActiveHost.id]);
 
+  // Selected project entry (when navigating a project's Requirements / Kanban / custom view).
+  const selectedProjectEntry = useMemo(
+    () =>
+      projectSelection
+        ? aggregated.projects.find(
+            (item) =>
+              item.host.id === projectSelection.hostId &&
+              item.project.id === projectSelection.projectId,
+          )
+        : undefined,
+    [aggregated.projects, projectSelection],
+  );
+  useEffect(() => {
+    if (projectSelection && !selectedProjectEntry && aggregated.projects.length > 0) {
+      setProjectSelection(undefined);
+    }
+  }, [projectSelection, selectedProjectEntry, aggregated.projects.length]);
+
+  // Global (unscoped) saved views vs project-scoped views.
+  const globalViews = useMemo(
+    () => aggregated.views.filter((item) => !item.view.projectId),
+    [aggregated.views],
+  );
+
   // Selected saved view entry (if any).
   const selectedViewEntry = useMemo(
     () =>
@@ -742,30 +846,100 @@ export default function TasksPage({
   useEffect(() => {
     if (!viewRef) return;
     const hostData = dataByHost.get(viewRef.hostId);
-    if (hostData && !selectedViewEntry && hostData.viewsSuccess) {
+    const cachedViews = registry
+      .getHost(viewRef.hostId)
+      ?.client.getQueryData<TaskView[]>(["task-views"]);
+    if (
+      hostData &&
+      !selectedViewEntry &&
+      hostData.viewsSuccess &&
+      !cachedViews?.some((v) => v.id === viewRef.id)
+    ) {
       setViewRef(undefined);
       setBoardEdits(undefined);
     }
-  }, [viewRef, dataByHost, selectedViewEntry]);
+  }, [viewRef, dataByHost, selectedViewEntry, registry]);
 
-  const savedBoard = activePreset
-    ? defaultBoard
-    : (selectedViewEntry?.view ?? defaultBoard);
+  const savedBoard = useMemo<BoardView>(() => {
+    if (activePreset) return defaultBoard;
+    if (selectedViewEntry) {
+      if (selectedProjectEntry) {
+        return {
+          ...selectedViewEntry.view,
+          filters: {
+            ...selectedViewEntry.view.filters,
+            project: [selectedProjectEntry.project.name],
+          },
+        };
+      }
+      return selectedViewEntry.view;
+    }
+    if (selectedProjectEntry) {
+      return {
+        group: "status",
+        sort: "deadline",
+        filters: { project: [selectedProjectEntry.project.name] },
+      };
+    }
+    return defaultBoard;
+  }, [activePreset, selectedViewEntry, selectedProjectEntry]);
+
   const boardView = boardEdits?.view ?? savedBoard;
   const boardViewKey = boardViewStorageKey({
     activePreset,
     viewId: selectedViewEntry
       ? `${selectedViewEntry.host.id}:${selectedViewEntry.view.id}`
-      : undefined,
+      : selectedProjectEntry && projectSelection
+        ? `project:${selectedProjectEntry.host.id}:${selectedProjectEntry.project.id}:${projectSelection.kind}`
+        : undefined,
   });
 
-  // When a saved view is selected, scope board to its owning host so saved filters match accurately.
-  const boardViewHostData = selectedViewEntry
-    ? dataByHost.get(selectedViewEntry.host.id)
+  const boardProjectContext = useMemo(() => {
+    if (!selectedProjectEntry || !projectSelection) return undefined;
+    if (projectSelection.kind === "requirements") {
+      return {
+        projectName: selectedProjectEntry.project.name,
+        subItemName: t("tasks.projectTree.requirements"),
+        lockedDisplay: "list" as const,
+      };
+    }
+    if (projectSelection.kind === "kanban") {
+      return {
+        projectName: selectedProjectEntry.project.name,
+        subItemName: t("tasks.projectTree.kanban"),
+        lockedDisplay: "board" as const,
+      };
+    }
+    if (selectedViewEntry) {
+      return {
+        projectName: selectedProjectEntry.project.name,
+        subItemName: selectedViewEntry.view.name,
+        defaultDisplay:
+          selectedViewEntry.view.display === "board"
+            ? ("board" as const)
+            : selectedViewEntry.view.display === "list"
+              ? ("list" as const)
+              : undefined,
+      };
+    }
+    return undefined;
+  }, [selectedProjectEntry, projectSelection, selectedViewEntry, t]);
+
+  // When a saved view or project is selected, scope board to its owning host so filters match accurately.
+  const scopedHostForBoard =
+    selectedViewEntry?.host ?? selectedProjectEntry?.host;
+  const boardViewHostData = scopedHostForBoard
+    ? dataByHost.get(scopedHostForBoard.id)
     : undefined;
-  const effectiveBoardHost = selectedViewEntry?.host ?? primaryActiveHost;
+  const effectiveBoardHost = scopedHostForBoard ?? primaryActiveHost;
   const boardTasks = boardViewHostData?.tasks ?? aggregated.tasks;
   const boardAgents = boardViewHostData?.agents ?? aggregated.agents;
+  const boardProjects = useMemo(
+    () =>
+      boardViewHostData?.projects ??
+      aggregated.projects.map((entry) => entry.project),
+    [boardViewHostData?.projects, aggregated.projects],
+  );
   const boardRequests = boardViewHostData?.requests ?? aggregated.requests;
   const boardExecutions =
     boardViewHostData?.executions ?? aggregated.executions;
@@ -785,7 +959,7 @@ export default function TasksPage({
   const boardFailed = boardViewHostData
     ? boardViewHostData.boardFailed
     : aggregated.boardFailed;
-  const boardShowHostBadge = !selectedViewEntry && showHostBadge;
+  const boardShowHostBadge = !scopedHostForBoard && showHostBadge;
 
   // Selected source entry (if any).
   const selectedSourceEntry = useMemo(
@@ -810,11 +984,11 @@ export default function TasksPage({
       setSection("board");
       setSourceRef(undefined);
       setViewRef(undefined);
+      setProjectSelection(undefined);
       setActivePreset(false);
       setBoardEdits(undefined);
-      setGroupOpen("board", true);
     }
-  }, [section, sourceRef, dataByHost, selectedSourceEntry, setGroupOpen]);
+  }, [section, sourceRef, dataByHost, selectedSourceEntry]);
 
   // Active note host resolution.
   const activeNoteHost = useMemo(() => {
@@ -869,13 +1043,11 @@ export default function TasksPage({
 
   const consumingStats = useMemo(() => {
     let running = 0;
-    let queued = 0;
     for (const task of aggregated.tasks) {
       if (task.status === "running" || task.status === "attention")
         running += 1;
-      else if (task.status === "queued") queued += 1;
     }
-    return { running, queued, total: running + queued };
+    return { running, total: running };
   }, [aggregated.tasks]);
 
   // Resolve AI Triage host & snapshot.
@@ -982,10 +1154,23 @@ export default function TasksPage({
 
   useUnsavedTaskWarning();
 
+  function openReview() {
+    setBoardTask(undefined);
+    detailTrigger.current = null;
+    setActivePreset(false);
+    setProjectSelection(undefined);
+    setViewRef(undefined);
+    setBoardEdits(undefined);
+    setSection("review");
+    setReveal(undefined);
+    if (innerWidth < 760) setSidebar(false);
+  }
+
   function openInbox(initialReason?: InboxReason | "all") {
     setBoardTask(undefined);
     detailTrigger.current = null;
     setActivePreset(false);
+    setProjectSelection(undefined);
     if (initialReason) {
       setInboxFilterRequest((prev) => ({
         reason: initialReason,
@@ -1001,6 +1186,7 @@ export default function TasksPage({
     setBoardTask(undefined);
     detailTrigger.current = null;
     setViewRef(undefined);
+    setProjectSelection(undefined);
     setActivePreset(true);
     setBoardEdits(undefined);
     setSection("board");
@@ -1013,16 +1199,41 @@ export default function TasksPage({
     detailTrigger.current = null;
     const sameRef =
       next?.id === viewRef?.id && next?.hostId === viewRef?.hostId;
-    if (!sameRef || showBoard || activePreset) {
+    if (!sameRef || showBoard || activePreset || projectSelection) {
       setViewRef(next);
+      setProjectSelection(undefined);
       setActivePreset(false);
       setBoardEdits(undefined);
     }
-    setGroupOpen("board", true);
     setSection("board");
     setReveal(undefined);
     if (innerWidth < 760) setSidebar(false);
   }
+
+  const openProjectSubItem = useCallback(
+    (
+      hostId: HostId,
+      projectId: string,
+      kind: "requirements" | "kanban" | "view",
+      viewId?: string,
+    ) => {
+      setBoardTask(undefined);
+      detailTrigger.current = null;
+      setExpandedProjects((prev) => ({
+        ...prev,
+        [`${hostId}::${projectId}`]: true,
+      }));
+      setGroupOpen("projects", true);
+      setActivePreset(false);
+      setBoardEdits(undefined);
+      setProjectSelection({ hostId, projectId, kind, viewId });
+      setViewRef(kind === "view" && viewId ? { hostId, id: viewId } : undefined);
+      setSection("board");
+      setReveal(undefined);
+      if (innerWidth < 760) setSidebar(false);
+    },
+    [setGroupOpen],
+  );
 
   const deleteView = useMutation({
     mutationFn: ({ host, view }: { host: HostRuntime; view: TaskView }) =>
@@ -1084,9 +1295,27 @@ export default function TasksPage({
       setBoardTask(undefined);
       detailTrigger.current = null;
       setActivePreset(false);
+      setProjectSelection(undefined);
       setSection("note");
       setSelectedNote({ hostId, noteId });
-      setGroupOpen("note", true);
+      const hostData = dataByHost.get(hostId);
+      const matchedNote = hostData?.notes.find((n) => n.id === noteId);
+      const matchedProject =
+        matchedNote?.project &&
+        hostData?.projects.find(
+          (p) =>
+            p.name.trim().toLowerCase() ===
+            matchedNote.project!.trim().toLowerCase(),
+        );
+      if (matchedProject) {
+        setGroupOpen("projects", true);
+        setExpandedProjects((prev) => ({
+          ...prev,
+          [`${hostId}::${matchedProject.id}`]: true,
+        }));
+      } else {
+        setGroupOpen("note", true);
+      }
       setSearchStep(0);
       setReveal(task);
       localStorage.setItem(
@@ -1095,19 +1324,18 @@ export default function TasksPage({
       );
       if (innerWidth < 760) setSidebar(false);
     },
-    [setGroupOpen],
+    [dataByHost, setGroupOpen],
   );
 
   const openBoardTask = useCallback(
     (target: TaskTarget, trigger?: HTMLButtonElement) => {
       detailTrigger.current = trigger ?? null;
-      setGroupOpen("board", true);
-      setSection("board");
+      setSection((prev) => (prev === "review" ? "review" : "board"));
       setReveal(undefined);
       setBoardTask(target);
       if (innerWidth <= 760) setSidebar(false);
     },
-    [setGroupOpen],
+    [],
   );
 
   useEffect(() => {
@@ -1133,13 +1361,22 @@ export default function TasksPage({
     detailTrigger.current = null;
     setBoardTask(undefined);
     if (restoreFocus)
-      requestAnimationFrame(() =>
-        taskFocusTarget(trigger)?.focus({ preventScroll: true }),
-      );
+      requestAnimationFrame(() => {
+        const activeEl = document.activeElement;
+        if (
+          activeEl &&
+          activeEl !== document.body &&
+          activeEl.closest("#task-sidebar")
+        ) {
+          return;
+        }
+        taskFocusTarget(trigger)?.focus({ preventScroll: true });
+      });
   }
   function openSource(hostId: HostId, id: string) {
     closeBoardTask(false);
     setActivePreset(false);
+    setProjectSelection(undefined);
     setGroupOpen("sources", true);
     setSection("sources");
     setSourceRef({ hostId, id });
@@ -1338,14 +1575,24 @@ export default function TasksPage({
               <Button
                 variant="ghost"
                 className="sidebar-nav-item task-focus-item"
+                aria-current={showReview ? "page" : undefined}
+                onClick={openReview}
+              >
+                <History
+                  className="task-nav-child-icon"
+                  aria-hidden="true"
+                />
+                <span className="truncate">{t("tasks.review.title")}</span>
+              </Button>
+              <Button
+                variant="ghost"
+                className="sidebar-nav-item task-focus-item"
                 aria-current={showBoard && activePreset ? "page" : undefined}
                 onClick={openActiveBoard}
               >
                 <span
                   className="task-dot task-focus-dot"
-                  data-status={
-                    consumingStats.running > 0 ? "running" : "queued"
-                  }
+                  data-status="running"
                   aria-hidden="true"
                 />
                 <span className="truncate">{t("tasks.focus.active")}</span>
@@ -1354,12 +1601,126 @@ export default function TasksPage({
                     className="task-focus-badge tabular-nums"
                     data-tone="running"
                   >
-                    {consumingStats.running > 0 && consumingStats.queued > 0
-                      ? `${consumingStats.running}+${consumingStats.queued}`
-                      : consumingStats.total}
+                    {consumingStats.total}
                   </span>
                 )}
               </Button>
+              <Button
+                variant="ghost"
+                className="sidebar-nav-item task-focus-item"
+                aria-current={
+                  showBoard &&
+                  !selectedViewEntry &&
+                  !activePreset &&
+                  !selectedProjectEntry
+                    ? "page"
+                    : undefined
+                }
+                onClick={() => openBoard()}
+              >
+                <LayoutGrid
+                  className="task-nav-child-icon"
+                  aria-hidden="true"
+                />
+                <span className="truncate">{t("tasks.allView")}</span>
+              </Button>
+              {globalViews.length > 0 && (
+                <ul className="task-nav-children" aria-label={t("tasks.board")}>
+                  <TaskSidebarItems
+                    scope="views"
+                    items={globalViews.map((item) => ({
+                      ...item,
+                      id: `${item.host.id}::${item.view.id}`,
+                    }))}
+                  >
+                    {(item, drag) => {
+                      const canMutateView =
+                        !item.host.isRemote || item.host.capabilities.online;
+                      return (
+                        <div className="task-saved-view-row">
+                          <Button
+                            {...drag}
+                            variant="ghost"
+                            className="sidebar-nav-item task-nav-child"
+                            aria-current={
+                              showBoard &&
+                              !selectedProjectEntry &&
+                              selectedViewEntry?.host.id === item.host.id &&
+                              selectedViewEntry?.view.id === item.view.id
+                                ? "page"
+                                : undefined
+                            }
+                            title={
+                              showHostBadge
+                                ? `${item.view.name} · ${item.hostName}`
+                                : item.view.name
+                            }
+                            onClick={() =>
+                              openBoard({
+                                hostId: item.host.id,
+                                id: item.view.id,
+                              })
+                            }
+                          >
+                            <SquareKanban
+                              className="task-nav-child-icon"
+                              aria-hidden="true"
+                            />
+                            <span className="truncate">{item.view.name}</span>
+                            {showHostBadge && (
+                              <span className="ml-auto shrink-0 text-[10px] text-muted-foreground">
+                                {item.hostName}
+                              </span>
+                            )}
+                          </Button>
+                          {canMutateView && (
+                            <DropdownMenu>
+                              <DropdownMenuTrigger asChild>
+                                <Button
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  disabled={updateView.isPending}
+                                  className="task-saved-view-menu"
+                                  aria-label={t("tasks.viewActions", {
+                                    name: item.view.name,
+                                  })}
+                                >
+                                  <Ellipsis />
+                                </Button>
+                              </DropdownMenuTrigger>
+                              <DropdownMenuContent align="end" className="w-36">
+                                <DropdownMenuItem
+                                  onSelect={() =>
+                                    setViewDialog({
+                                      mode: "rename",
+                                      view: item.view,
+                                      host: item.host,
+                                    })
+                                  }
+                                >
+                                  {t("tasks.renameView")}
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  variant="destructive"
+                                  onSelect={() => {
+                                    deleteView.reset();
+                                    setDeletingView({
+                                      host: item.host,
+                                      view: item.view,
+                                    });
+                                  }}
+                                >
+                                  {t("tasks.deleteView")}
+                                </DropdownMenuItem>
+                              </DropdownMenuContent>
+                            </DropdownMenu>
+                          )}
+                        </div>
+                      );
+                    }}
+                  </TaskSidebarItems>
+                </ul>
+              )}
               {onOpenUnifiedInbox && (pendingWorksCount ?? inboxStats.count) > 0 && (
                 <Button
                   variant="ghost"
@@ -1384,7 +1745,7 @@ export default function TasksPage({
               onOpenChange={setGroupOpen}
               onCreate={(group, trigger) => {
                 createTrigger.current = trigger;
-                if (group === "board") {
+                if (group === "projects") {
                   const target =
                     onlineActiveHosts.find((h) => !h.isRemote) ??
                     onlineActiveHosts[0];
@@ -1392,11 +1753,7 @@ export default function TasksPage({
                     toast.error(t("hub.device.status.offline"));
                     return;
                   }
-                  setViewDialog({
-                    mode: "new",
-                    from: defaultBoard,
-                    hostId: target.id,
-                  });
+                  setProjectDialog({ open: true, hostId: target.id });
                 } else if (group === "note") {
                   const target =
                     noteWritableHosts.find((h) => h.id === activeNoteHost.id) ??
@@ -1420,129 +1777,744 @@ export default function TasksPage({
               }}
             >
               {{
-                board: (
-                  <>
-                    <ul
-                      className="task-nav-children"
-                      aria-label={t("tasks.board")}
-                    >
-                      <li>
+                projects: (
+                  <div className="task-project-tree">
+                    {aggregated.projects.length === 0 ? (
+                      <div className="px-2 py-1">
                         <Button
+                          type="button"
                           variant="ghost"
-                          className="sidebar-nav-item task-nav-child"
-                          aria-current={
-                            showBoard && !selectedViewEntry && !activePreset
-                              ? "page"
-                              : undefined
-                          }
-                          onClick={() => openBoard()}
+                          size="xs"
+                          className="task-project-empty-add"
+                          onClick={(event) => {
+                            createTrigger.current = event.currentTarget;
+                            const target =
+                              onlineActiveHosts.find((h) => !h.isRemote) ??
+                              onlineActiveHosts[0];
+                            if (!target) {
+                              toast.error(t("hub.device.status.offline"));
+                              return;
+                            }
+                            setProjectDialog({ open: true, hostId: target.id });
+                          }}
                         >
-                          <SquareKanban
-                            className="task-nav-child-icon"
-                            aria-hidden="true"
-                          />
-                          {t("tasks.allView")}
+                          <Plus className="size-3.5" aria-hidden="true" />
+                          <span>{t("tasks.projectTree.createFirst")}</span>
                         </Button>
-                      </li>
-                      <TaskSidebarItems
-                        scope="views"
-                        items={aggregated.views.map((item) => ({
-                          ...item,
-                          id: `${item.host.id}::${item.view.id}`,
-                        }))}
+                      </div>
+                    ) : (
+                      <ul
+                        className="task-project-list"
+                        aria-label={t("tasks.projectsSection")}
                       >
-                        {(item, drag) => {
-                          const canMutateView =
-                            !item.host.isRemote ||
-                            item.host.capabilities.online;
-                          return (
-                            <div className="task-saved-view-row">
-                              <Button
-                                {...drag}
-                                variant="ghost"
-                                className="sidebar-nav-item task-nav-child"
-                                aria-current={
-                                  showBoard &&
-                                  selectedViewEntry?.host.id === item.host.id &&
-                                  selectedViewEntry?.view.id === item.view.id
-                                    ? "page"
-                                    : undefined
-                                }
-                                title={
-                                  showHostBadge
-                                    ? `${item.view.name} · ${item.hostName}`
-                                    : item.view.name
-                                }
-                                onClick={() =>
-                                  openBoard({
-                                    hostId: item.host.id,
-                                    id: item.view.id,
-                                  })
-                                }
-                              >
-                                <SquareKanban
-                                  className="task-nav-child-icon"
-                                  aria-hidden="true"
-                                />
-                                <span className="truncate">
-                                  {item.view.name}
-                                </span>
-                                {showHostBadge && (
-                                  <span className="ml-auto shrink-0 text-[10px] text-muted-foreground">
-                                    {item.hostName}
-                                  </span>
-                                )}
-                              </Button>
-                              {canMutateView && (
-                                <DropdownMenu>
-                                  <DropdownMenuTrigger asChild>
-                                    <Button
-                                      variant="ghost"
-                                      size="icon-xs"
-                                      disabled={updateView.isPending}
-                                      className="task-saved-view-menu"
-                                      aria-label={t("tasks.viewActions", {
-                                        name: item.view.name,
-                                      })}
-                                    >
-                                      <Ellipsis />
-                                    </Button>
-                                  </DropdownMenuTrigger>
-                                  <DropdownMenuContent
-                                    align="end"
-                                    className="w-36"
+                        {aggregated.projects.map(
+                          ({ host, hostName, project }) => {
+                            const projKey = `${host.id}::${project.id}`;
+                            const hostData = dataByHost.get(host.id);
+                            const normName = project.name.trim().toLowerCase();
+                            const openCount = (hostData?.tasks ?? []).filter(
+                              (task) =>
+                                task.project.trim().toLowerCase() ===
+                                  normName &&
+                                task.status !== "done" &&
+                                task.status !== "cancelled" &&
+                                task.status !== "closed",
+                            ).length;
+                            const projectViews = (hostData?.views ?? []).filter(
+                              (v) => v.projectId === project.id,
+                            );
+                            const projectNotes = (hostData?.notes ?? []).filter(
+                              (n) =>
+                                n.state === "active" &&
+                                (n.project ?? "").trim().toLowerCase() ===
+                                  normName,
+                            );
+                            const subItems: ProjectSubItem[] = [
+                              ...projectNotes.map((note) => ({
+                                id: `note:${note.id}`,
+                                kind: "note" as const,
+                                note,
+                                host,
+                                title:
+                                  drafts.get(note.id)?.note.title ??
+                                  (note.title.trim() || t("tasks.note")),
+                              })),
+                              ...projectViews.map((view) => ({
+                                id: `view:${view.id}`,
+                                kind: "view" as const,
+                                view,
+                                host,
+                                title: view.name,
+                              })),
+                            ];
+                            const hasSelectedSub =
+                              (showBoard &&
+                                selectedProjectEntry?.host.id === host.id &&
+                                selectedProjectEntry?.project.id ===
+                                  project.id) ||
+                              (section === "note" &&
+                                activeNoteHost.id === host.id &&
+                                projectNotes.some(
+                                  (n) => n.id === activeNoteId,
+                                ));
+                            const isOpen =
+                              expandedProjects[projKey] ??
+                              (hasSelectedSub ||
+                                aggregated.projects.length <= 2);
+                            const canMutateHost =
+                              !host.isRemote || host.capabilities.online;
+                            const canWriteNotes = canWriteNotesOnHost(host);
+
+                            if (
+                              sourceSearch &&
+                              !project.name
+                                .toLocaleLowerCase()
+                                .includes(sourceSearch) &&
+                              !subItems.some((sub) =>
+                                sub.title
+                                  .toLocaleLowerCase()
+                                  .includes(sourceSearch),
+                              )
+                            ) {
+                              return null;
+                            }
+
+                            return (
+                              <li key={projKey} className="task-project-node">
+                                <div
+                                  className="task-project-head"
+                                  data-active={hasSelectedSub || undefined}
+                                >
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    className="sidebar-nav-item task-project-trigger"
+                                    aria-expanded={isOpen}
+                                    onClick={() =>
+                                      setExpandedProjects((prev) => ({
+                                        ...prev,
+                                        [projKey]: !isOpen,
+                                      }))
+                                    }
                                   >
-                                    <DropdownMenuItem
-                                      onSelect={() =>
-                                        setViewDialog({
-                                          mode: "rename",
-                                          view: item.view,
-                                          host: item.host,
-                                        })
-                                      }
-                                    >
-                                      {t("tasks.renameView")}
-                                    </DropdownMenuItem>
-                                    <DropdownMenuItem
-                                      variant="destructive"
-                                      onSelect={() => {
-                                        deleteView.reset();
-                                        setDeletingView({
-                                          host: item.host,
-                                          view: item.view,
-                                        });
-                                      }}
-                                    >
-                                      {t("tasks.deleteView")}
-                                    </DropdownMenuItem>
-                                  </DropdownMenuContent>
-                                </DropdownMenu>
-                              )}
-                            </div>
-                          );
-                        }}
-                      </TaskSidebarItems>
-                    </ul>
+                                    {isOpen ? (
+                                      <ChevronDown
+                                        className="task-project-chevron"
+                                        aria-hidden="true"
+                                      />
+                                    ) : (
+                                      <ChevronRight
+                                        className="task-project-chevron"
+                                        aria-hidden="true"
+                                      />
+                                    )}
+                                    <Folder
+                                      className="task-nav-child-icon"
+                                      aria-hidden="true"
+                                    />
+                                    <span className="truncate font-medium">
+                                      {project.name}
+                                    </span>
+                                    {showHostBadge && (
+                                      <span className="shrink-0 text-[10px] text-muted-foreground">
+                                        {hostName}
+                                      </span>
+                                    )}
+                                    {openCount > 0 && (
+                                      <span className="task-project-count tabular-nums">
+                                        {openCount}
+                                      </span>
+                                    )}
+                                  </Button>
+                                  {canMutateHost && (
+                                    <div className="task-project-actions">
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon-xs"
+                                        className="task-project-action-btn"
+                                        aria-label={t(
+                                          "tasks.projectTree.addSubItem",
+                                        )}
+                                        title={t(
+                                          "tasks.projectTree.addSubItem",
+                                        )}
+                                        onClick={(event) => {
+                                          createTrigger.current =
+                                            event.currentTarget;
+                                          setSubItemDialog({
+                                            open: true,
+                                            host,
+                                            project,
+                                            initialKind: "note",
+                                          });
+                                        }}
+                                      >
+                                        <Plus />
+                                      </Button>
+                                      <DropdownMenu>
+                                        <DropdownMenuTrigger asChild>
+                                          <Button
+                                            type="button"
+                                            variant="ghost"
+                                            size="icon-xs"
+                                            className="task-project-action-btn"
+                                            aria-label={t(
+                                              "tasks.projectTree.projectActions",
+                                              { name: project.name },
+                                            )}
+                                          >
+                                            <Ellipsis />
+                                          </Button>
+                                        </DropdownMenuTrigger>
+                                        <DropdownMenuContent
+                                          align="end"
+                                          className="w-44"
+                                        >
+                                          <DropdownMenuItem
+                                            onSelect={() =>
+                                              setSubItemDialog({
+                                                open: true,
+                                                host,
+                                                project,
+                                                initialKind: "note",
+                                              })
+                                            }
+                                          >
+                                            <FileText className="size-3.5" />
+                                            <span>
+                                              {t("tasks.projectTree.kindNote")}
+                                            </span>
+                                          </DropdownMenuItem>
+                                          <DropdownMenuItem
+                                            onSelect={() =>
+                                              setSubItemDialog({
+                                                open: true,
+                                                host,
+                                                project,
+                                                initialKind: "board",
+                                              })
+                                            }
+                                          >
+                                            <Kanban className="size-3.5" />
+                                            <span>
+                                              {t("tasks.projectTree.kindBoard")}
+                                            </span>
+                                          </DropdownMenuItem>
+                                          <DropdownMenuItem
+                                            onSelect={() =>
+                                              setSubItemDialog({
+                                                open: true,
+                                                host,
+                                                project,
+                                                initialKind: "list",
+                                              })
+                                            }
+                                          >
+                                            <List className="size-3.5" />
+                                            <span>
+                                              {t("tasks.projectTree.kindList")}
+                                            </span>
+                                          </DropdownMenuItem>
+                                          <DropdownMenuSeparator />
+                                          <DropdownMenuItem
+                                            onSelect={() =>
+                                              setProjectDialog({
+                                                open: true,
+                                                hostId: host.id,
+                                                project,
+                                              })
+                                            }
+                                          >
+                                            <Settings2 className="size-3.5" />
+                                            <span>{t("projects.edit")}</span>
+                                          </DropdownMenuItem>
+                                        </DropdownMenuContent>
+                                      </DropdownMenu>
+                                    </div>
+                                  )}
+                                </div>
+
+                                {isOpen && (
+                                  <ul
+                                    className="task-project-children"
+                                    aria-label={project.name}
+                                  >
+                                    <li>
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        className="sidebar-nav-item task-project-subitem"
+                                        aria-current={
+                                          showBoard &&
+                                          projectSelection?.hostId ===
+                                            host.id &&
+                                          projectSelection?.projectId ===
+                                            project.id &&
+                                          projectSelection?.kind ===
+                                            "requirements"
+                                            ? "page"
+                                            : undefined
+                                        }
+                                        onClick={() =>
+                                          openProjectSubItem(
+                                            host.id,
+                                            project.id,
+                                            "requirements",
+                                          )
+                                        }
+                                      >
+                                        <ListTodo
+                                          className="task-nav-child-icon"
+                                          aria-hidden="true"
+                                        />
+                                        <span className="truncate">
+                                          {t("tasks.projectTree.requirements")}
+                                        </span>
+                                      </Button>
+                                    </li>
+                                    <li>
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        className="sidebar-nav-item task-project-subitem"
+                                        aria-current={
+                                          showBoard &&
+                                          projectSelection?.hostId ===
+                                            host.id &&
+                                          projectSelection?.projectId ===
+                                            project.id &&
+                                          projectSelection?.kind === "kanban"
+                                            ? "page"
+                                            : undefined
+                                        }
+                                        onClick={() =>
+                                          openProjectSubItem(
+                                            host.id,
+                                            project.id,
+                                            "kanban",
+                                          )
+                                        }
+                                      >
+                                        <Kanban
+                                          className="task-nav-child-icon"
+                                          aria-hidden="true"
+                                        />
+                                        <span className="truncate">
+                                          {t("tasks.projectTree.kanban")}
+                                        </span>
+                                      </Button>
+                                    </li>
+
+                                    {subItems.length > 0 && (
+                                      <TaskSidebarItems
+                                        scope={`project-subitems:${host.id}:${project.id}`}
+                                        items={subItems}
+                                      >
+                                        {(sub, drag) => {
+                                          if (sub.kind === "note") {
+                                            const isCurrentNote =
+                                              section === "note" &&
+                                              activeNoteHost.id ===
+                                                sub.host.id &&
+                                              activeNoteId === sub.note.id;
+                                            return (
+                                              <div className="task-saved-view-row">
+                                                <Button
+                                                  {...drag}
+                                                  type="button"
+                                                  variant="ghost"
+                                                  className="sidebar-nav-item task-project-subitem"
+                                                  aria-current={
+                                                    isCurrentNote
+                                                      ? "page"
+                                                      : undefined
+                                                  }
+                                                  title={sub.title}
+                                                  onClick={() =>
+                                                    openNote(
+                                                      sub.host.id,
+                                                      sub.note.id,
+                                                    )
+                                                  }
+                                                >
+                                                  <FileText
+                                                    className="task-nav-child-icon"
+                                                    aria-hidden="true"
+                                                  />
+                                                  <span className="truncate">
+                                                    {sub.title}
+                                                  </span>
+                                                </Button>
+                                                {canWriteNotes && (
+                                                  <DropdownMenu>
+                                                    <DropdownMenuTrigger asChild>
+                                                      <Button
+                                                        type="button"
+                                                        variant="ghost"
+                                                        size="icon-xs"
+                                                        className="task-saved-view-menu"
+                                                        aria-label={t(
+                                                          "tasks.noteActions",
+                                                        )}
+                                                      >
+                                                        <Ellipsis />
+                                                      </Button>
+                                                    </DropdownMenuTrigger>
+                                                    <DropdownMenuContent
+                                                      align="end"
+                                                      className="w-44"
+                                                    >
+                                                      <DropdownMenuItem
+                                                        onSelect={() =>
+                                                          setRenamingNote({
+                                                            host: sub.host,
+                                                            note: sub.note,
+                                                          })
+                                                        }
+                                                      >
+                                                        {t("tasks.renameNote")}
+                                                      </DropdownMenuItem>
+                                                      <DropdownMenuItem
+                                                        onSelect={() => {
+                                                          const prevProj =
+                                                            sub.note.project ??
+                                                            project.name;
+                                                          void setTaskNoteProject(
+                                                            sub.note,
+                                                            "",
+                                                            sub.host.client,
+                                                          )
+                                                            .then(() => {
+                                                              toast(
+                                                                t(
+                                                                  "tasks.projectTree.movedNoteToFree",
+                                                                ),
+                                                                {
+                                                                  duration: 8_000,
+                                                                  action: {
+                                                                    label:
+                                                                      t(
+                                                                        "tasks.undo",
+                                                                      ),
+                                                                    onClick:
+                                                                      () => {
+                                                                        void setTaskNoteProject(
+                                                                          {
+                                                                            ...sub.note,
+                                                                            project:
+                                                                              "",
+                                                                          },
+                                                                          prevProj,
+                                                                          sub
+                                                                            .host
+                                                                            .client,
+                                                                        );
+                                                                      },
+                                                                  },
+                                                                },
+                                                              );
+                                                            })
+                                                            .catch(
+                                                              (err: Error) =>
+                                                                toast.error(
+                                                                  err.message,
+                                                                ),
+                                                            );
+                                                        }}
+                                                      >
+                                                        <FolderOutput className="size-3.5" />
+                                                        <span>
+                                                          {t(
+                                                            "tasks.projectTree.moveToFreeNotes",
+                                                          )}
+                                                        </span>
+                                                      </DropdownMenuItem>
+                                                      <DropdownMenuSeparator />
+                                                      <DropdownMenuItem
+                                                        variant="destructive"
+                                                        onSelect={() => {
+                                                          void setTaskNoteState(
+                                                            sub.note,
+                                                            "deleted",
+                                                            sub.host.client,
+                                                          )
+                                                            .then(() => {
+                                                              toast(
+                                                                t(
+                                                                  "tasks.projectTree.deletedNoteToast",
+                                                                  {
+                                                                    name: sub.title,
+                                                                  },
+                                                                ),
+                                                                {
+                                                                  duration: 8_000,
+                                                                  action: {
+                                                                    label:
+                                                                      t(
+                                                                        "tasks.undo",
+                                                                      ),
+                                                                    onClick:
+                                                                      () => {
+                                                                        void setTaskNoteState(
+                                                                          {
+                                                                            ...sub.note,
+                                                                            state:
+                                                                              "deleted",
+                                                                          },
+                                                                          "active",
+                                                                          sub
+                                                                            .host
+                                                                            .client,
+                                                                        );
+                                                                      },
+                                                                  },
+                                                                },
+                                                              );
+                                                            })
+                                                            .catch(
+                                                              (err: Error) =>
+                                                                toast.error(
+                                                                  err.message,
+                                                                ),
+                                                            );
+                                                        }}
+                                                      >
+                                                        <Trash2 className="size-3.5" />
+                                                        <span>
+                                                          {t("tasks.deleteNote")}
+                                                        </span>
+                                                      </DropdownMenuItem>
+                                                    </DropdownMenuContent>
+                                                  </DropdownMenu>
+                                                )}
+                                              </div>
+                                            );
+                                          }
+
+                                          const isCurrentView =
+                                            showBoard &&
+                                            projectSelection?.hostId ===
+                                              sub.host.id &&
+                                            projectSelection?.projectId ===
+                                              project.id &&
+                                            projectSelection?.kind === "view" &&
+                                            projectSelection?.viewId ===
+                                              sub.view.id;
+                                          const ViewIcon =
+                                            sub.view.display === "board"
+                                              ? Kanban
+                                              : List;
+                                          return (
+                                            <div className="task-saved-view-row">
+                                              <Button
+                                                {...drag}
+                                                type="button"
+                                                variant="ghost"
+                                                className="sidebar-nav-item task-project-subitem"
+                                                aria-current={
+                                                  isCurrentView
+                                                    ? "page"
+                                                    : undefined
+                                                }
+                                                title={sub.title}
+                                                onClick={() =>
+                                                  openProjectSubItem(
+                                                    sub.host.id,
+                                                    project.id,
+                                                    "view",
+                                                    sub.view.id,
+                                                  )
+                                                }
+                                              >
+                                                <ViewIcon
+                                                  className="task-nav-child-icon"
+                                                  aria-hidden="true"
+                                                />
+                                                <span className="truncate">
+                                                  {sub.title}
+                                                </span>
+                                              </Button>
+                                              {canMutateHost && (
+                                                <DropdownMenu>
+                                                  <DropdownMenuTrigger asChild>
+                                                    <Button
+                                                      type="button"
+                                                      variant="ghost"
+                                                      size="icon-xs"
+                                                      disabled={
+                                                        updateView.isPending
+                                                      }
+                                                      className="task-saved-view-menu"
+                                                      aria-label={t(
+                                                        "tasks.viewActions",
+                                                        {
+                                                          name: sub.view.name,
+                                                        },
+                                                      )}
+                                                    >
+                                                      <Ellipsis />
+                                                    </Button>
+                                                  </DropdownMenuTrigger>
+                                                  <DropdownMenuContent
+                                                    align="end"
+                                                    className="w-40"
+                                                  >
+                                                    <DropdownMenuItem
+                                                      onSelect={() =>
+                                                        setViewDialog({
+                                                          mode: "rename",
+                                                          view: sub.view,
+                                                          host: sub.host,
+                                                        })
+                                                      }
+                                                    >
+                                                      {t("tasks.renameView")}
+                                                    </DropdownMenuItem>
+                                                    <DropdownMenuItem
+                                                      onSelect={() => {
+                                                        const copyId =
+                                                          crypto.randomUUID();
+                                                        void saveTaskView(
+                                                          {
+                                                            ...sub.view,
+                                                            id: copyId,
+                                                            name: `${sub.view.name} ${t("tasks.projectTree.copySuffix")}`,
+                                                            revision: 0,
+                                                          },
+                                                          sub.host.client,
+                                                        )
+                                                          .then((saved) => {
+                                                            openProjectSubItem(
+                                                              sub.host.id,
+                                                              project.id,
+                                                              "view",
+                                                              saved.id,
+                                                            );
+                                                          })
+                                                          .catch(
+                                                            (err: Error) =>
+                                                              toast.error(
+                                                                err.message,
+                                                              ),
+                                                          );
+                                                      }}
+                                                    >
+                                                      <Copy className="size-3.5" />
+                                                      <span>
+                                                        {t(
+                                                          "tasks.projectTree.duplicateView",
+                                                        )}
+                                                      </span>
+                                                    </DropdownMenuItem>
+                                                    <DropdownMenuSeparator />
+                                                    <DropdownMenuItem
+                                                      variant="destructive"
+                                                      onSelect={() => {
+                                                        const snapshot = {
+                                                          ...sub.view,
+                                                        };
+                                                        void removeTaskView(
+                                                          sub.view,
+                                                          sub.host.client,
+                                                        )
+                                                          .then(() => {
+                                                            if (isCurrentView) {
+                                                              openProjectSubItem(
+                                                                sub.host.id,
+                                                                project.id,
+                                                                "requirements",
+                                                              );
+                                                            }
+                                                            toast(
+                                                              t(
+                                                                "tasks.projectTree.deletedViewToast",
+                                                                {
+                                                                  name: snapshot.name,
+                                                                },
+                                                              ),
+                                                              {
+                                                                duration: 8_000,
+                                                                action: {
+                                                                  label:
+                                                                    t(
+                                                                      "tasks.undo",
+                                                                    ),
+                                                                  onClick:
+                                                                    () => {
+                                                                      void saveTaskView(
+                                                                        {
+                                                                          ...snapshot,
+                                                                          id: crypto.randomUUID(),
+                                                                          revision: 0,
+                                                                        },
+                                                                        sub.host
+                                                                          .client,
+                                                                      );
+                                                                    },
+                                                                },
+                                                              },
+                                                            );
+                                                          })
+                                                          .catch(
+                                                            (err: Error) =>
+                                                              toast.error(
+                                                                err.message,
+                                                              ),
+                                                          );
+                                                      }}
+                                                    >
+                                                      <Trash2 className="size-3.5" />
+                                                      <span>
+                                                        {t("tasks.deleteView")}
+                                                      </span>
+                                                    </DropdownMenuItem>
+                                                  </DropdownMenuContent>
+                                                </DropdownMenu>
+                                              )}
+                                            </div>
+                                          );
+                                        }}
+                                      </TaskSidebarItems>
+                                    )}
+
+                                    {canMutateHost && (
+                                      <li>
+                                        <Button
+                                          type="button"
+                                          variant="ghost"
+                                          className="sidebar-nav-item task-project-add-row"
+                                          onClick={(event) => {
+                                            createTrigger.current =
+                                              event.currentTarget;
+                                            setSubItemDialog({
+                                              open: true,
+                                              host,
+                                              project,
+                                              initialKind: "note",
+                                            });
+                                          }}
+                                        >
+                                          <Plus
+                                            className="task-nav-child-icon"
+                                            aria-hidden="true"
+                                          />
+                                          <span className="truncate">
+                                            {t(
+                                              "tasks.projectTree.addSubItemInline",
+                                            )}
+                                          </span>
+                                        </Button>
+                                      </li>
+                                    )}
+                                  </ul>
+                                )}
+                              </li>
+                            );
+                          },
+                        )}
+                      </ul>
+                    )}
                     {activeHosts.map((h) => {
                       const err = dataByHost.get(h.id)?.viewsError;
                       if (!err) return null;
@@ -1554,7 +2526,7 @@ export default function TasksPage({
                         />
                       );
                     })}
-                  </>
+                  </div>
                 ),
                 note:
                   activeHosts.length > 1 ? (
@@ -1568,7 +2540,18 @@ export default function TasksPage({
                         const readOnly =
                           host.isRemote && Boolean(host.node?.readOnlyFs);
                         const canCreateHere = online && !readOnly;
-                        const noteList = hostData?.notes ?? [];
+                        const hostProjects = hostData?.projects ?? [];
+                        const projectNamesLower = new Set(
+                          hostProjects.map((p) => p.name.trim().toLowerCase()),
+                        );
+                        const freeNoteList = (hostData?.notes ?? []).filter(
+                          (n) =>
+                            n.state !== "active" ||
+                            !n.project ||
+                            !projectNamesLower.has(
+                              n.project.trim().toLowerCase(),
+                            ),
+                        );
                         return (
                           <div
                             key={host.id}
@@ -1631,7 +2614,8 @@ export default function TasksPage({
                               <HostProvider host={host}>
                                 <TaskNoteList
                                   scopeKey={host.id}
-                                  notes={noteList}
+                                  notes={freeNoteList}
+                                  projects={hostProjects}
                                   readOnly={!canCreateHere}
                                   currentId={
                                     section === "note" &&
@@ -1640,6 +2624,22 @@ export default function TasksPage({
                                       : undefined
                                   }
                                   onOpen={(noteId) => openNote(host.id, noteId)}
+                                  onAssignedToProject={(proj, noteId) => {
+                                    setGroupOpen("projects", true);
+                                    setExpandedProjects((prev) => ({
+                                      ...prev,
+                                      [`${host.id}::${proj.id}`]: true,
+                                    }));
+                                    if (
+                                      section === "note" &&
+                                      activeNoteId === noteId
+                                    ) {
+                                      setSelectedNote({
+                                        hostId: host.id,
+                                        noteId,
+                                      });
+                                    }
+                                  }}
                                 />
                               </HostProvider>
                             )}
@@ -1647,21 +2647,41 @@ export default function TasksPage({
                         );
                       })}
                     </div>
-                  ) : activeHosts.length === 1 ? (
-                    <HostProvider host={activeHosts[0]}>
-                      <TaskNoteList
-                        scopeKey={activeHosts[0].id}
-                        notes={dataByHost.get(activeHosts[0].id)?.notes ?? []}
-                        readOnly={!canWriteNotesOnHost(activeHosts[0])}
-                        currentId={
-                          section === "note" ? activeNoteId : undefined
-                        }
-                        onOpen={(noteId) =>
-                          openNote(activeHosts[0].id, noteId)
-                        }
-                      />
-                    </HostProvider>
-                  ) : null,
+                  ) : activeHosts.length === 1 ? (() => {
+                    const onlyHost = activeHosts[0];
+                    const hostData = dataByHost.get(onlyHost.id);
+                    const hostProjects = hostData?.projects ?? [];
+                    const projectNamesLower = new Set(
+                      hostProjects.map((p) => p.name.trim().toLowerCase()),
+                    );
+                    const freeNotes = (hostData?.notes ?? []).filter(
+                      (n) =>
+                        n.state !== "active" ||
+                        !n.project ||
+                        !projectNamesLower.has(n.project.trim().toLowerCase()),
+                    );
+                    return (
+                      <HostProvider host={onlyHost}>
+                        <TaskNoteList
+                          scopeKey={onlyHost.id}
+                          notes={freeNotes}
+                          projects={hostProjects}
+                          readOnly={!canWriteNotesOnHost(onlyHost)}
+                          currentId={
+                            section === "note" ? activeNoteId : undefined
+                          }
+                          onOpen={(noteId) => openNote(onlyHost.id, noteId)}
+                          onAssignedToProject={(proj) => {
+                            setGroupOpen("projects", true);
+                            setExpandedProjects((prev) => ({
+                              ...prev,
+                              [`${onlyHost.id}::${proj.id}`]: true,
+                            }));
+                          }}
+                        />
+                      </HostProvider>
+                    );
+                  })() : null,
                 sources: (
                   <>
                     {!!aggregated.sources.length && (
@@ -1777,6 +2797,9 @@ export default function TasksPage({
                   agents={
                     dataByHost.get(selectedSourceEntry.host.id)?.agents ?? []
                   }
+                  projects={
+                    dataByHost.get(selectedSourceEntry.host.id)?.projects ?? []
+                  }
                   visible={visible}
                   showHostBadge={showHostBadge}
                 />
@@ -1784,6 +2807,84 @@ export default function TasksPage({
             ) : (
               <Loading />
             )
+          ) : showReview ? (
+            <>
+              <TaskGlobalReview
+                tasks={aggregated.tasks}
+                projects={aggregated.projects}
+                nowMs={nowMs}
+                search={search}
+                onOpenTask={(task, trigger) =>
+                  openBoardTask(
+                    {
+                      hostId: task.hostId,
+                      id: task.id,
+                      record: task.record,
+                      noteId: task.noteId,
+                    },
+                    trigger,
+                  )
+                }
+                onOpenChat={onOpenChat}
+                onOpenProject={(hostId, projectId) =>
+                  openProjectSubItem(hostId, projectId, "requirements")
+                }
+              />
+              {visible && boardTask && (
+                <HostProvider host={boardTaskHost}>
+                  <BoardTaskDetail
+                    key={scopedTaskKey(boardTaskHost.id, boardTask.id)}
+                    target={boardTask}
+                    showHostBadge={showHostBadge}
+                    agents={boardTaskHostData?.agents ?? boardAgents}
+                    execution={
+                      boardTaskHostData?.executions.get(boardTask.id) ??
+                      boardExecutions.get(boardTask.id)
+                    }
+                    workflow={
+                      boardTaskHostData?.workflows.get(boardTask.id) ??
+                      boardWorkflows.get(boardTask.id)
+                    }
+                    requests={boardTaskHostData?.requests ?? boardRequests}
+                    agentMetrics={
+                      boardTaskHostData?.agentMetricsMap ?? boardAgentMetricsMap
+                    }
+                    reminderSettings={
+                      boardTaskHostData?.reminderSettings ??
+                      boardReminderSettings
+                    }
+                    onClose={() => closeBoardTask()}
+                    onLocate={(noteId, taskId) =>
+                      openNote(boardTaskHost.id, noteId, {
+                        id: taskId,
+                        detail: false,
+                      })
+                    }
+                    onOpenChat={(execution, title) => {
+                      closeBoardTask(false);
+                      onOpenChat(boardTaskHost.id, execution, title);
+                    }}
+                    onOpenRun={(run, title, opts) => {
+                      closeBoardTask(false);
+                      onOpenRun(boardTaskHost.id, run, title, opts);
+                    }}
+                    onOpenAutomation={(id) => {
+                      closeBoardTask(false);
+                      onOpenAutomation(id, boardTaskHost.id);
+                    }}
+                    onOpenOrigin={(item) => {
+                      if (!item.origin || !item.createdByAgentId) return;
+                      closeBoardTask(false);
+                      onOpenRun(
+                        boardTaskHost.id,
+                        { ...item.origin, agentId: item.createdByAgentId },
+                        item.title,
+                      );
+                    }}
+                  />
+                </HostProvider>
+              )}
+            </>
           ) : showInbox ? (
             aggregated.workflowPending ? (
               <Loading />
@@ -1839,10 +2940,14 @@ export default function TasksPage({
             <HostProvider host={effectiveBoardHost}>
               <TaskBoard
                 viewKey={boardViewKey}
+                projectContext={boardProjectContext}
+                configuredProjects={boardProjects}
                 name={
                   activePreset
                     ? t("tasks.focus.active")
-                    : (selectedViewEntry?.view.name ?? t("tasks.allView"))
+                    : (selectedViewEntry?.view.name ??
+                        boardProjectContext?.subItemName ??
+                        t("tasks.allView"))
                 }
                 consumingOnly={activePreset}
                 tasks={boardTasks}
@@ -1957,6 +3062,10 @@ export default function TasksPage({
                           mode: "saveAs",
                           from: boardView,
                           hostId: selectedViewEntry.host.id,
+                          projectId: selectedViewEntry.view.projectId,
+                          display:
+                            selectedViewEntry.view.display ||
+                            getBoardDisplayMode(boardViewKey),
                         })
                     : undefined
                 }
@@ -1967,6 +3076,7 @@ export default function TasksPage({
                       view: {
                         ...selectedViewEntry.view,
                         group: boardView.group,
+                        sort: boardView.sort,
                         filters: boardView.filters,
                         quickFilter: boardView.quickFilter,
                         revision:
@@ -1976,6 +3086,7 @@ export default function TasksPage({
                     });
                   } else {
                     const targetHost =
+                      selectedProjectEntry?.host ??
                       onlineActiveHosts.find((h) => !h.isRemote) ??
                       onlineActiveHosts[0];
                     if (targetHost) {
@@ -1983,6 +3094,10 @@ export default function TasksPage({
                         mode: "saveAs",
                         from: boardView,
                         hostId: targetHost.id,
+                        projectId: selectedProjectEntry?.project.id,
+                        display:
+                          boardProjectContext?.lockedDisplay ??
+                          getBoardDisplayMode(boardViewKey),
                       });
                     }
                   }
@@ -2120,6 +3235,7 @@ export default function TasksPage({
               <AddTaskSourceDialog
                 key={targetHost.id}
                 agents={dataByHost.get(targetHost.id)?.agents ?? []}
+                projects={dataByHost.get(targetHost.id)?.projects ?? []}
                 hostPicker={
                   <HostTargetSelect
                     hosts={sourceAdminHosts}
@@ -2214,6 +3330,8 @@ export default function TasksPage({
                     ...viewDialog.from,
                     id,
                     name,
+                    projectId: viewDialog.projectId,
+                    display: viewDialog.display,
                     revision: 0,
                   },
                   targetHost.client,
@@ -2227,7 +3345,16 @@ export default function TasksPage({
                   );
                 }
                 if (viewDialog.mode === "new") setSearch("");
-                openBoard({ hostId: targetHost.id, id: saved.id });
+                if (saved.projectId) {
+                  openProjectSubItem(
+                    targetHost.id,
+                    saved.projectId,
+                    "view",
+                    saved.id,
+                  );
+                } else {
+                  openBoard({ hostId: targetHost.id, id: saved.id });
+                }
               }}
             />
           );
@@ -2268,6 +3395,112 @@ export default function TasksPage({
               </DialogFooter>
             </DialogContent>
           </Dialog>
+        )}
+
+        {visible && projectDialog.open && (() => {
+          const targetHost =
+            registry.getHost(projectDialog.hostId) ??
+            onlineActiveHosts[0] ??
+            primaryActiveHost;
+          const targetData = dataByHost.get(targetHost.id);
+          return (
+            <HostProvider host={targetHost}>
+              <ProjectDialog
+                open={projectDialog.open}
+                onOpenChange={(open) =>
+                  setProjectDialog((prev) => ({ ...prev, open }))
+                }
+                project={projectDialog.project}
+                agents={targetData?.agents ?? []}
+                homeDir={targetData?.homeDir ?? ""}
+                onSaved={(saved) => {
+                  openProjectSubItem(targetHost.id, saved.id, "requirements");
+                }}
+                onDeleted={(removedId) => {
+                  if (
+                    projectSelection?.hostId === targetHost.id &&
+                    projectSelection?.projectId === removedId
+                  ) {
+                    openBoard();
+                  }
+                }}
+              />
+            </HostProvider>
+          );
+        })()}
+
+        {visible && subItemDialog?.open && (
+          <ProjectSubItemDialog
+            open={subItemDialog.open}
+            projectName={subItemDialog.project.name}
+            initialKind={subItemDialog.initialKind}
+            onClose={() => setSubItemDialog(undefined)}
+            onCloseAutoFocus={restoreCreateFocus}
+            onCreate={async (input: ProjectSubItemCreateInput) => {
+              const { host: targetHost, project } = subItemDialog;
+              if (input.kind === "note") {
+                const created = await createTaskNote(
+                  {
+                    id: crypto.randomUUID(),
+                    title: input.name,
+                    project: project.name,
+                  },
+                  targetHost.client,
+                );
+                void targetHost.client.invalidateQueries({
+                  queryKey: taskNotesQuery.queryKey,
+                });
+                openNote(targetHost.id, created.id);
+                return;
+              }
+              const viewId = crypto.randomUUID();
+              const statusFilter =
+                input.scope === "cancelled"
+                  ? ["cancelled"]
+                  : input.scope === "all"
+                    ? ["todo", "running", "attention", "review", "done", "cancelled"]
+                    : undefined;
+              const saved = await saveTaskView(
+                {
+                  id: viewId,
+                  name: input.name,
+                  projectId: project.id,
+                  display: input.kind,
+                  group: input.group,
+                  sort: "deadline",
+                  filters: {
+                    project: [project.name],
+                    ...(statusFilter ? { status: statusFilter } : {}),
+                  },
+                  revision: 0,
+                },
+                targetHost.client,
+              );
+              setBoardDisplayMode(
+                boardViewStorageKey({
+                  viewId: `${targetHost.id}:${saved.id}`,
+                }),
+                input.kind,
+              );
+              openProjectSubItem(targetHost.id, project.id, "view", saved.id);
+            }}
+          />
+        )}
+
+        {visible && renamingNote && (
+          <TaskLabelDialog
+            title={t("tasks.renameNote")}
+            label={t("tasks.noteTitle")}
+            initialValue={renamingNote.note.title}
+            onClose={() => setRenamingNote(undefined)}
+            onSave={async (nextTitle) => {
+              await renameTaskNote(
+                renamingNote.note,
+                nextTitle,
+                renamingNote.host.client,
+              );
+            }}
+          />
         )}
 
         {visible && creating?.kind === "note" && (() => {

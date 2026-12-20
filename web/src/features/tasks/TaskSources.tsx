@@ -13,6 +13,7 @@ import {
   TaskSourceKindIssue,
   TaskSourceKindPR,
   type Agent,
+  type Project,
   type TaskSource,
   type TaskSourceCreate,
   type TaskSourceIntakeMode,
@@ -90,12 +91,14 @@ export function useTaskSources(visible: boolean) {
 export function TaskSourceDetail({
   source,
   agents = [],
+  projects = [],
   visible,
   embedded = false,
   showHostBadge = false,
 }: {
   source: TaskSource;
   agents?: Agent[];
+  projects?: Project[];
   visible: boolean;
   embedded?: boolean;
   showHostBadge?: boolean;
@@ -114,6 +117,18 @@ export function TaskSourceDetail({
       queryClient.invalidateQueries({ queryKey: ["issues"] }),
     ]);
   const activeAgents = agents.filter((agent) => !agent.archived);
+  const projectLinkedAgents = source.projectId
+    ? activeAgents.filter((agent) => agent.profile.projectId === source.projectId)
+    : [];
+  const inheritedProjectAgent =
+    projectLinkedAgents.length === 1 ? projectLinkedAgents[0] : undefined;
+  const orderedAgents =
+    projectLinkedAgents.length > 0
+      ? [
+          ...projectLinkedAgents,
+          ...activeAgents.filter((agent) => agent.profile.projectId !== source.projectId),
+        ]
+      : activeAgents;
   const defaultAgentId = source.defaultAgentId ?? "";
   const defaultAgent = activeAgents.find((agent) => agent.id === defaultAgentId);
   const archivedDefault = !!defaultAgentId && !defaultAgent;
@@ -144,8 +159,7 @@ export function TaskSourceDetail({
       update.syncKind ||
       update.intakeMode ||
       update.defaultAgentId !== undefined ||
-      update.autoQueue !== undefined ||
-      update.safePlanOnly !== undefined ||
+      update.projectId !== undefined ||
       update.larkScope ||
       update.config ||
       update.name
@@ -167,9 +181,8 @@ export function TaskSourceDetail({
   const syncId = useId();
   const kindId = useId();
   const intakeId = useId();
+  const projectFieldId = useId();
   const defaultAgentFieldId = useId();
-  const autoQueueId = useId();
-  const safePlanId = useId();
   const [removeOpen, setRemoveOpen] = useState(false);
   const remove = useMutation({
     mutationFn: () => host.api("/tasks/sources/" + source.id, {}, "DELETE"),
@@ -272,21 +285,71 @@ export function TaskSourceDetail({
                 onChange={(intakeMode) => change.mutate({ intakeMode })}
               />
             </SettingsRow>
+            {projects.length > 0 && (
+              <SettingsRow
+                id={projectFieldId}
+                title={t("tasks.sourceProject")}
+                description={t("tasks.sourceProjectHint")}
+              >
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <Select
+                    value={source.projectId || "__none__"}
+                    disabled={change.isPending}
+                    onValueChange={(value) => {
+                      const nextId = value === "__none__" ? "" : value;
+                      if (nextId !== (source.projectId ?? "")) {
+                        change.mutate({ projectId: nextId });
+                      }
+                    }}
+                  >
+                    <SelectTrigger id={projectFieldId} className="w-56 max-w-full">
+                      <SelectValue placeholder={t("tasks.noProject")} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        <SelectItem value="__none__">
+                          {t("tasks.noProject")}
+                        </SelectItem>
+                        {projects.map((proj) => (
+                          <SelectItem key={proj.id} value={proj.id}>
+                            {proj.name}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </SettingsRow>
+            )}
             <SettingsRow
               id={defaultAgentFieldId}
               title={t("tasks.sourceDefaultAgent")}
-              description={t(
+              description={
                 archivedDefault
-                  ? "tasks.sourceDefaultAgentArchived"
-                  : "tasks.sourceDefaultAgentHint",
-              )}
+                  ? t("tasks.sourceDefaultAgentArchived")
+                  : !defaultAgentId && inheritedProjectAgent
+                    ? t("tasks.sourceDefaultAgentAutoFromProject", {
+                        agent: inheritedProjectAgent.name,
+                      })
+                    : !defaultAgentId && projectLinkedAgents.length > 1
+                      ? t("tasks.sourceDefaultAgentMultiProject", {
+                          count: projectLinkedAgents.length,
+                        })
+                      : t("tasks.sourceDefaultAgentHint")
+              }
             >
               <div className="flex min-w-0 flex-wrap items-center gap-2">
                 <TaskAgentSelect
                   id={defaultAgentFieldId}
-                  agents={activeAgents}
+                  agents={orderedAgents}
                   label={t("tasks.sourceDefaultAgent")}
-                  placeholder={t("tasks.sourceDefaultAgentPlaceholder")}
+                  placeholder={
+                    inheritedProjectAgent
+                      ? t("tasks.sourceDefaultAgentFollowProject", {
+                          agent: inheritedProjectAgent.name,
+                        })
+                      : t("tasks.sourceDefaultAgentPlaceholder")
+                  }
                   value={defaultAgent?.id}
                   disabled={change.isPending}
                   className="w-56 max-w-full"
@@ -309,41 +372,6 @@ export function TaskSourceDetail({
                 )}
               </div>
             </SettingsRow>
-            {source.intakeMode === TaskSourceIntakeModeAutoAssign &&
-              !!defaultAgent && (
-                <>
-                  <SettingsRow
-                    id={autoQueueId}
-                    title={t("tasks.sourceAutoQueue")}
-                    description={t("tasks.sourceAutoQueueHint")}
-                  >
-                    <Switch
-                      id={autoQueueId}
-                      checked={!!source.autoQueue}
-                      disabled={change.isPending}
-                      onCheckedChange={(autoQueue) =>
-                        change.mutate({ autoQueue })
-                      }
-                    />
-                  </SettingsRow>
-                  {source.autoQueue && (
-                    <SettingsRow
-                      id={safePlanId}
-                      title={t("tasks.sourceSafePlanOnly")}
-                      description={t("tasks.sourceSafePlanOnlyHint")}
-                    >
-                      <Switch
-                        id={safePlanId}
-                        checked={source.safePlanOnly !== false}
-                        disabled={change.isPending}
-                        onCheckedChange={(safePlanOnly) =>
-                          change.mutate({ safePlanOnly })
-                        }
-                      />
-                    </SettingsRow>
-                  )}
-                </>
-              )}
             {source.contributionId === "github" && (
               <SettingsRow labelId={kindId} title={t("tasks.syncKind")}>
                 <SyncKindPicker
@@ -579,6 +607,7 @@ function IntakeModePicker({
 export function AddTaskSourceDialog({
   pluginId,
   agents = [],
+  projects = [],
   hostPicker,
   onAdded,
   onClose,
@@ -586,6 +615,7 @@ export function AddTaskSourceDialog({
 }: {
   pluginId?: string;
   agents?: Agent[];
+  projects?: Project[];
   hostPicker?: ReactNode;
   onAdded: (source: TaskSource) => void;
   onClose: () => void;
@@ -620,7 +650,20 @@ export function AddTaskSourceDialog({
   const [intakeMode, setIntakeMode] = useState<TaskSourceIntakeMode>(
     TaskSourceIntakeModeTriage,
   );
+  const [projectId, setProjectId] = useState("");
   const [defaultAgentId, setDefaultAgentId] = useState("");
+  const dialogLinkedAgents = projectId
+    ? activeAgents.filter((agent) => agent.profile.projectId === projectId)
+    : [];
+  const dialogInheritedAgent =
+    dialogLinkedAgents.length === 1 ? dialogLinkedAgents[0] : undefined;
+  const dialogOrderedAgents =
+    dialogLinkedAgents.length > 0
+      ? [
+          ...dialogLinkedAgents,
+          ...activeAgents.filter((agent) => agent.profile.projectId !== projectId),
+        ]
+      : activeAgents;
   const type =
     types.find((item) => sourceTypeKey(item) === selection) ?? types[0];
   const github = type?.contributionId === "github";
@@ -770,6 +813,32 @@ export function AddTaskSourceDialog({
           onChange={setIntakeMode}
         />
       </Field>
+      {projects.length > 0 && (
+        <Field data-disabled={add.isPending || undefined}>
+          <FieldLabel htmlFor="task-source-project">
+            {t("tasks.sourceProject")}
+          </FieldLabel>
+          <Select
+            value={projectId || "__none__"}
+            disabled={add.isPending}
+            onValueChange={(value) => setProjectId(value === "__none__" ? "" : value)}
+          >
+            <SelectTrigger id="task-source-project" className="w-full">
+              <SelectValue placeholder={t("tasks.noProject")} />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                <SelectItem value="__none__">{t("tasks.noProject")}</SelectItem>
+                {projects.map((proj) => (
+                  <SelectItem key={proj.id} value={proj.id}>
+                    {proj.name}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        </Field>
+      )}
       {activeAgents.length > 0 && (
         <Field data-disabled={add.isPending || undefined}>
           <FieldLabel htmlFor="task-source-default-agent">
@@ -778,9 +847,15 @@ export function AddTaskSourceDialog({
           <div className="flex min-w-0 items-center gap-2">
             <TaskAgentSelect
               id="task-source-default-agent"
-              agents={activeAgents}
+              agents={dialogOrderedAgents}
               label={t("tasks.sourceDefaultAgent")}
-              placeholder={t("tasks.sourceDefaultAgentPlaceholder")}
+              placeholder={
+                dialogInheritedAgent
+                  ? t("tasks.sourceDefaultAgentFollowProject", {
+                      agent: dialogInheritedAgent.name,
+                    })
+                  : t("tasks.sourceDefaultAgentPlaceholder")
+              }
               value={defaultAgentId || undefined}
               disabled={add.isPending}
               className="flex-1"
@@ -863,6 +938,7 @@ export function AddTaskSourceDialog({
                   contributionId: type.contributionId,
                   name: (name ?? suggestedName)?.trim() || undefined,
                   intakeMode,
+                  ...(projectId ? { projectId } : {}),
                   ...(defaultAgentId ? { defaultAgentId } : {}),
                   config,
                 })
@@ -880,6 +956,7 @@ export function AddTaskSourceDialog({
                   contributionId: type.contributionId,
                   target: target.trim(),
                   intakeMode,
+                  ...(projectId ? { projectId } : {}),
                   ...(defaultAgentId ? { defaultAgentId } : {}),
                   ...(github && { syncKind }),
                 });
@@ -899,6 +976,7 @@ export function AddTaskSourceDialog({
                     target,
                     name: name?.trim() || undefined,
                     intakeMode,
+                    ...(projectId ? { projectId } : {}),
                     ...(defaultAgentId ? { defaultAgentId } : {}),
                     larkScope,
                   })

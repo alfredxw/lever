@@ -61,11 +61,10 @@ import {
 import { canSnoozeTask, formatSnoozeUntilLabel } from "./taskTriageLogic";
 import { batchChangeTaskWorkflow } from "./taskWorkflow";
 import {
-  batchEnqueueTasks,
+  batchDispatchTasks,
   clearTaskTriage,
   isTriageSnapshotActive,
   stopTaskTriageRun,
-  undoBatchEnqueue,
 } from "./useTaskAiTriage";
 
 type UndoEntry = {
@@ -105,7 +104,6 @@ function liveTaskTerminalLabel(
   if (task.status === "done") return t("tasks.status.done");
   if (task.status === "closed") return t("tasks.status.closed");
   if (action === "enqueue" || action === "review") {
-    if (task.status === "queued") return t("tasks.status.queued");
     if (task.status === "running" || task.status === "attention")
       return t("tasks.status.running");
     if (task.status === "review") return t("tasks.status.review");
@@ -511,7 +509,7 @@ export function TaskAiTriageSheet({
     setBusy(true);
     setPartialBanner(null);
     try {
-      const outcome = await batchEnqueueTasks(
+      const outcome = await batchDispatchTasks(
         entries,
         {
           sourceRemoved: t("tasks.sourceRemoved"),
@@ -526,8 +524,11 @@ export function TaskAiTriageSheet({
       for (const entry of outcome.applied) {
         const agentName = agentsById.get(entry.agentId)?.name;
         nextApplied[entry.task.id] = agentName
-          ? t("tasks.aiTriage.appliedQueuedAgent", { agent: agentName })
-          : t("tasks.aiTriage.appliedQueued");
+          ? t("tasks.aiTriage.appliedDispatchedAgent", {
+              agent: agentName,
+              defaultValue: `已派发给 ${agentName}`,
+            })
+          : t("tasks.status.running");
         clearedErrorIds.push(entry.task.id);
         appliedIds.add(entry.task.id);
       }
@@ -560,47 +561,44 @@ export function TaskAiTriageSheet({
       }
 
       if (outcome.applied.length > 0) {
-        const appliedSnapshot = outcome.applied;
+        const groupCount = outcome.groups.length;
         const msg =
           outcome.skipped.length > 0
-            ? t("tasks.aiTriage.toast.enqueuedPartial", {
-                enqueued: outcome.applied.length,
+            ? t("tasks.aiTriage.toast.dispatchedPartial", {
+                dispatched: outcome.applied.length,
+                agents: groupCount,
                 skipped: outcome.skipped.length,
+                defaultValue: `已按 ${groupCount} 个 Agent 统一启动 ${outcome.applied.length} 项任务（跳过 ${outcome.skipped.length} 项）`,
               })
-            : t("tasks.aiTriage.toast.enqueuedCount", {
+            : t("tasks.aiTriage.toast.dispatchedCount", {
                 count: outcome.applied.length,
+                agents: groupCount,
+                defaultValue: `已按 ${groupCount} 个 Agent 统一启动（共 ${outcome.applied.length} 项任务）`,
               });
-        registerUndo(msg, async () => {
-          const undone = await undoBatchEnqueue(appliedSnapshot, host.client);
-          const withdrawnIds = new Set(undone.withdrawn.map((e) => e.task.id));
-          setAppliedLabels((prev) => {
-            const next = { ...prev };
-            for (const id of withdrawnIds) delete next[id];
-            for (const started of undone.alreadyStarted) {
-              next[started.task.id] = t("tasks.status.running");
-            }
-            return next;
+        const firstGroup = outcome.groups[0];
+        if (groupCount === 1 && firstGroup?.chatId && firstGroup?.sessionId && firstGroup?.runId) {
+          toast.success(msg, {
+            duration: 8000,
+            action: {
+              label: t("automations.openTopic"),
+              onClick: () => {
+                onOpenChange(false);
+                onOpenRun(
+                  {
+                    chatId: firstGroup.chatId,
+                    sessionId: firstGroup.sessionId,
+                    runId: firstGroup.runId,
+                    topic: true,
+                    agentId: firstGroup.agentId,
+                  },
+                  agentsById.get(firstGroup.agentId)?.name ?? t("tasks.aiTriage.title"),
+                );
+              },
+            },
           });
-          setCheckedIds((prev) => {
-            const next = new Set(prev);
-            for (const id of withdrawnIds) next.add(id);
-            return next;
-          });
-          if (undone.alreadyStarted.length > 0) {
-            toast(
-              t("tasks.aiTriage.toast.undidEnqueuePartial", {
-                withdrawn: undone.withdrawn.length,
-                started: undone.alreadyStarted.length,
-              }),
-            );
-          } else {
-            toast(
-              t("tasks.aiTriage.toast.undidEnqueue", {
-                count: undone.withdrawn.length,
-              }),
-            );
-          }
-        });
+        } else {
+          toast.success(msg);
+        }
       } else if (outcome.skipped.length > 0) {
         toast.error(
           t("tasks.batchPartialSkipped", { count: outcome.skipped.length }),

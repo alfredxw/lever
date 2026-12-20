@@ -33,10 +33,13 @@ import { active } from "@/api/client";
 import type {
   Agent,
   Chat,
+  Overview,
+  Project,
   TaskExecution,
   TaskNoteSummary,
   TaskNote,
 } from "@/api/types.gen";
+import { useHost } from "@/api/hostContext";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { ToolbarButton } from "@/components/ui/toolbar-button";
@@ -154,6 +157,9 @@ export function TaskNoteView({
   onOpenRun: OpenRun;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const configuredProjects: Project[] =
+    host.client.getQueryData<Overview>(["overview"])?.projects ?? [];
   const [editor, setEditor] = useState<Editor | null>(null);
   const [assignment, setAssignment] = useState<TaskBlock>();
   const assignmentTrigger = useRef<HTMLButtonElement>(null);
@@ -223,9 +229,7 @@ export function TaskNoteView({
       const promotedIssue = block.id ? issuesById?.get(block.id) : undefined;
       const status = promotedIssue?.status ?? taskStatus(block, execution, workflow);
       const executionAgentId =
-        execution?.agentId ??
-        workflow?.queue?.agentId ??
-        promotedIssue?.agentId;
+        execution?.agentId ?? promotedIssue?.agentId;
       const agentId = executionAgentId ?? block.agentId;
       const sending = !!block.id && sendingIds.has(block.id);
       return {
@@ -238,10 +242,9 @@ export function TaskNoteView({
         sending,
         owner: agentId ? agentNames.get(agentId) : undefined,
         executionAgentId,
-        linked: !!execution || status === "queued" || status === "closed",
+        linked: !!execution || status === "closed",
         busy:
           sending ||
-          status === "queued" ||
           status === "closed" ||
           (!!execution &&
             (active(execution.status) || execution.status === "queued")),
@@ -274,11 +277,8 @@ export function TaskNoteView({
     );
   const detailTask = lines.find((line) => detail && line.id === detail);
   const detailExecution = detail ? executions.get(detail) : undefined;
-  const detailQueue =
-    detail && !detailExecution ? workflows.get(detail)?.queue : undefined;
   const workflowUpdate = useTaskWorkflowUpdate(
     detail ? { id: detail, noteId: note.id, record: "note" } : undefined,
-    detailQueue?.id,
   );
 
   useEffect(() => {
@@ -388,9 +388,7 @@ export function TaskNoteView({
         task.done ||
         task.mention ||
         (task.id &&
-          (executions.has(task.id) ||
-            workflows.get(task.id)?.queue ||
-            workflows.get(task.id)?.closed))
+          (executions.has(task.id) || workflows.get(task.id)?.closed))
       )
         return;
       const lastText = task.paragraph.lastChild?.text;
@@ -537,13 +535,7 @@ export function TaskNoteView({
       onOpenRun={onOpenRun}
       task={detailTask}
       execution={detailExecution}
-      queue={detailQueue}
       workflowError={workflowUpdate.error}
-      onWithdraw={
-        detailQueue && !workflowUpdate.isPending
-          ? () => workflowUpdate.mutate("withdraw")
-          : undefined
-      }
       onLocate={closeDetail}
       onClose={closeDetail}
       onComplete={() => editor && setTaskMarker(editor, detailTask, true)}
@@ -663,6 +655,15 @@ export function TaskNoteView({
     <div ref={layout} className="task-note-workspace">
       <header className="task-document-toolbar">
         <div className="task-document-crumb" title={path.join("/")}>
+          {note.project && (
+            <>
+              <span className="inline-flex items-center gap-1 font-medium text-muted-foreground">
+                <Folder className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>{note.project}</span>
+              </span>
+              <ChevronRight aria-hidden="true" />
+            </>
+          )}
           {folder.length > 0 && (
             <>
               <span>{folder.join(" / ")}</span>
@@ -736,13 +737,74 @@ export function TaskNoteView({
             >
               {t("tasks.printPDF")}
             </DropdownMenuItem>
-            <DropdownMenuItem
-              aria-label={t("tasks.noteProject")}
-              onSelect={() => setEditingProject(true)}
-            >
-              <Folder />
-              {note.project || t("tasks.noteProject")}
-            </DropdownMenuItem>
+            {configuredProjects.length > 0 ? (
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger>
+                  <Folder />
+                  <span>
+                    {note.project
+                      ? `${t("tasks.project")}: ${note.project}`
+                      : t("tasks.projectTree.moveToProject")}
+                  </span>
+                </DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="w-44">
+                  {note.project && (
+                    <DropdownMenuItem
+                      onSelect={() => {
+                        const prev = note.project;
+                        changeTaskNote(note, { project: "" });
+                        toast(t("tasks.projectTree.movedNoteToFree"), {
+                          duration: 8_000,
+                          action: {
+                            label: t("tasks.undo"),
+                            onClick: () =>
+                              changeTaskNote(note, { project: prev }),
+                          },
+                        });
+                      }}
+                    >
+                      {t("tasks.projectTree.moveToFreeNotes")}
+                    </DropdownMenuItem>
+                  )}
+                  {configuredProjects.map((proj) => (
+                    <DropdownMenuItem
+                      key={proj.id}
+                      onSelect={() => {
+                        const prev = note.project;
+                        changeTaskNote(note, { project: proj.name });
+                        toast(
+                          t("tasks.projectTree.movedNoteToProject", {
+                            project: proj.name,
+                          }),
+                          {
+                            duration: 8_000,
+                            action: {
+                              label: t("tasks.undo"),
+                              onClick: () =>
+                                changeTaskNote(note, { project: prev }),
+                            },
+                          },
+                        );
+                      }}
+                    >
+                      <Folder className="size-3.5" aria-hidden="true" />
+                      <span className="truncate">{proj.name}</span>
+                    </DropdownMenuItem>
+                  ))}
+                  <DropdownMenuItem onSelect={() => setEditingProject(true)}>
+                    {t("tasks.noteProject")}…
+                  </DropdownMenuItem>
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+            ) : (
+              <DropdownMenuItem
+                aria-label={t("tasks.noteProject")}
+                onSelect={() => setEditingProject(true)}
+              >
+                <Folder />
+                {note.project || t("tasks.noteProject")}
+              </DropdownMenuItem>
+            )}
             {note.state === "active" && (
               <DropdownMenuItem
                 onSelect={() => {

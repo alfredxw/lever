@@ -6,16 +6,11 @@ import {
   Check,
   MessageCircle,
   RotateCcw,
-  Undo2,
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { active, clientApi } from "@/api/client";
-import type {
-  SessionRuns,
-  TaskExecution,
-  TaskQueueEntry,
-} from "@/api/types.gen";
+import type { SessionRuns, TaskExecution } from "@/api/types.gen";
 import { MessageResponse } from "@/components/ai-elements/message-response";
 import { ErrorNotice, Loading } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -29,7 +24,6 @@ export function TaskDetail({
   task,
   agents,
   execution,
-  queue,
   workflowError,
   onLocate,
   onClose,
@@ -37,12 +31,10 @@ export function TaskDetail({
   onReopen,
   onOpenChat,
   onOpenRun,
-  onWithdraw,
 }: {
   task: { title: string; status: TaskStatus; owner?: string };
   agents: Agent[];
   execution?: TaskExecution;
-  queue?: TaskQueueEntry;
   workflowError?: unknown;
   onLocate?: () => void;
   onClose?: () => void;
@@ -50,7 +42,6 @@ export function TaskDetail({
   onReopen?: () => void;
   onOpenChat: () => void;
   onOpenRun: OpenRun;
-  onWithdraw?: () => void;
 }) {
   const { t } = useTranslation();
   const result = useQuery({
@@ -110,7 +101,6 @@ export function TaskDetail({
             <RunStatus status={execution.status} />
           )}
         </div>
-        <TaskQueueInfo queue={queue} />
         {!!workflowError && <ErrorNotice error={workflowError} />}
         {execution && (
           <section className="task-result">
@@ -159,28 +149,9 @@ export function TaskDetail({
           }
           onComplete={onComplete}
           onReopen={onReopen}
-          onWithdraw={onWithdraw}
         />
       </div>
     </aside>
-  );
-}
-
-export function TaskQueueInfo({
-  queue,
-  waitLabel,
-}: {
-  queue?: TaskQueueEntry;
-  waitLabel?: string;
-}) {
-  const { t } = useTranslation();
-  if (queue?.error) return <ErrorNotice error={queue.error} />;
-  if (!queue?.position) return null;
-  return (
-    <p className="text-sm text-muted-foreground">
-      {t("tasks.queuePosition", { count: queue.position })}
-      {waitLabel ? ` · ${waitLabel}` : ""}
-    </p>
   );
 }
 
@@ -194,7 +165,6 @@ export function TaskDetailActions({
   onReopen,
   onAccept,
   onAcceptAndEnqueue,
-  onWithdraw,
 }: {
   task: { title: string; status: TaskStatus };
   onOpenChat?: () => void;
@@ -205,17 +175,10 @@ export function TaskDetailActions({
   onReopen?: () => void;
   onAccept?: () => void;
   onAcceptAndEnqueue?: () => void;
-  onWithdraw?: () => void;
 }) {
   const { t } = useTranslation();
   return (
     <div className="task-detail-actions flex flex-wrap items-center justify-end gap-2">
-      {onWithdraw && (
-        <Button size="sm" variant="outline" onClick={onWithdraw}>
-          <Undo2 data-icon="inline-start" />
-          {t("tasks.withdraw")}
-        </Button>
-      )}
       {onOpenChat && (
         <Button size="sm" variant="outline" onClick={onOpenChat}>
           <MessageCircle data-icon="inline-start" />

@@ -1,9 +1,11 @@
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { active, clientApi } from "@/api/client";
 import type {
-  TaskQueueBatchInput,
-  TaskQueueBatchResult,
-  TaskQueueInput,
+  IssueBatchDispatchGroup,
+  IssueBatchDispatchInput,
+  IssueBatchDispatchItem,
+  IssueBatchDispatchResult,
+  TaskDispatchMode,
   TaskTriageAgentCapability,
   TaskTriageInput,
   TaskTriageSnapshot,
@@ -17,7 +19,6 @@ import {
   taskNoteSchema,
   taskPrompt,
 } from "./taskDocument";
-import { batchChangeTaskWorkflow } from "./taskWorkflow";
 import { saveTaskNote } from "./useTaskNote";
 
 export const LAST_TRIAGE_AGENT_STORAGE_KEY = "lever:works-last-triage-agent";
@@ -97,25 +98,28 @@ export async function stopTaskTriageRun(
   void client.invalidateQueries({ queryKey: ["task-triage-latest"] });
 }
 
-export type AppliedBatchEnqueue = {
+export type AppliedBatchDispatch = {
   task: BoardTask;
-  queueId: string;
   agentId: string;
-  wasUnconfirmed: boolean;
+  chatId?: string;
+  sessionId?: string;
+  runId?: string;
 };
 
-export type BatchEnqueueOutcome = {
-  result: TaskQueueBatchResult;
-  applied: AppliedBatchEnqueue[];
+export type BatchDispatchOutcome = {
+  result: IssueBatchDispatchResult;
+  groups: IssueBatchDispatchGroup[];
+  applied: AppliedBatchDispatch[];
   skipped: Array<{ task: BoardTask; message: string }>;
 };
 
-export async function batchEnqueueTasks(
+export async function batchDispatchTasks(
   entries: ReadonlyArray<{ task: BoardTask; agentId: string }>,
   messages: { sourceRemoved: string; imagesChanged: string },
   client: QueryClient = getActiveNoteClient(),
-): Promise<BatchEnqueueOutcome> {
-  const queueInputs: TaskQueueInput[] = [];
+  options?: { mode?: TaskDispatchMode; readOnly?: boolean; note?: string },
+): Promise<BatchDispatchOutcome> {
+  const dispatchItems: IssueBatchDispatchItem[] = [];
   const entryById = new Map<string, { task: BoardTask; agentId: string }>();
   const preSkipped: Array<{ task: BoardTask; message: string }> = [];
   const savedNotes = new Map<
@@ -130,7 +134,6 @@ export async function batchEnqueueTasks(
       preSkipped.push({ task, message: messages.sourceRemoved });
       continue;
     }
-    const commandId = crypto.randomUUID();
     if (task.record === "note") {
       if (!task.noteId) {
         preSkipped.push({ task, message: messages.sourceRemoved });
@@ -163,12 +166,11 @@ export async function batchEnqueueTasks(
           continue;
         }
         entryById.set(task.id, entry);
-        queueInputs.push({
+        dispatchItems.push({
           record: "note",
           taskId: task.id,
           noteId: task.noteId,
           version: saved.version,
-          commandId,
           agentId,
           title: Array.from(block.title).slice(0, 80).join(""),
           text: taskPrompt(block),
@@ -182,44 +184,52 @@ export async function batchEnqueueTasks(
       continue;
     }
     entryById.set(task.id, entry);
-    queueInputs.push({
+    dispatchItems.push({
       record: task.record,
       taskId: task.id,
-      commandId,
       agentId,
-      title: "",
-      text: "",
     });
   }
 
-  let apiResult: TaskQueueBatchResult = {
-    enqueued: 0,
+  let apiResult: IssueBatchDispatchResult = {
+    dispatched: 0,
     skipped: 0,
+    groups: [],
     results: [],
   };
-  if (queueInputs.length > 0) {
-    apiResult = await clientApi<TaskQueueBatchResult>(
+  if (dispatchItems.length > 0) {
+    apiResult = await clientApi<IssueBatchDispatchResult>(
       client,
-      "/tasks/queue/batch",
-      { items: queueInputs } satisfies TaskQueueBatchInput,
+      "/tasks/issues/batch-dispatch",
+      {
+        commandId: crypto.randomUUID(),
+        mode: options?.mode,
+        readOnly: options?.readOnly,
+        note: options?.note,
+        items: dispatchItems,
+      } satisfies IssueBatchDispatchInput,
       "POST",
     );
-    if (apiResult.enqueued > 0) {
-      await client.invalidateQueries({ queryKey: ["issues"] });
+    if (apiResult.dispatched > 0) {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["issues"] }),
+        client.invalidateQueries({ queryKey: ["overview"] }),
+      ]);
     }
   }
 
-  const applied: AppliedBatchEnqueue[] = [];
+  const applied: AppliedBatchDispatch[] = [];
   const skipped = [...preSkipped];
-  for (const item of apiResult.results) {
+  for (const item of apiResult.results ?? []) {
     const entry = entryById.get(item.taskId);
     if (!entry) continue;
-    if (item.outcome === "enqueued" && item.queueId) {
+    if (item.outcome === "dispatched") {
       applied.push({
         task: entry.task,
-        queueId: item.queueId,
-        agentId: entry.agentId,
-        wasUnconfirmed: entry.task.status === "unconfirmed",
+        agentId: item.agentId || entry.agentId,
+        chatId: item.chatId,
+        sessionId: item.sessionId,
+        runId: item.runId,
       });
     } else {
       skipped.push({
@@ -229,29 +239,33 @@ export async function batchEnqueueTasks(
     }
   }
 
+  const groups = apiResult.groups ?? [];
   return {
     result: {
-      enqueued: applied.length,
+      dispatched: applied.length,
       skipped: skipped.length,
+      groups,
       results: [
         ...preSkipped.map(({ task, message }) => ({
           taskId: task.id,
           outcome: "skipped" as const,
           message,
         })),
-        ...apiResult.results,
+        ...(apiResult.results ?? []),
       ],
     },
+    groups,
     applied,
     skipped,
   };
 }
 
-export async function batchEnqueueTasksMultiHost(
+export async function batchDispatchTasksMultiHost(
   entries: ReadonlyArray<{ task: BoardTask; agentId: string }>,
   messages: { sourceRemoved: string; imagesChanged: string },
   resolveClient: (hostId?: string) => QueryClient,
-): Promise<BatchEnqueueOutcome> {
+  options?: { mode?: TaskDispatchMode; readOnly?: boolean; note?: string },
+): Promise<BatchDispatchOutcome> {
   const byClient = new Map<
     QueryClient,
     Array<{ task: BoardTask; agentId: string }>
@@ -264,97 +278,22 @@ export async function batchEnqueueTasksMultiHost(
   }
   const outcomes = await Promise.all(
     [...byClient.entries()].map(([client, group]) =>
-      batchEnqueueTasks(group, messages, client),
+      batchDispatchTasks(group, messages, client, options),
     ),
   );
+  const groups = outcomes.flatMap((item) => item.groups);
   return {
     result: {
-      enqueued: outcomes.reduce((sum, item) => sum + item.result.enqueued, 0),
+      dispatched: outcomes.reduce(
+        (sum, item) => sum + item.result.dispatched,
+        0,
+      ),
       skipped: outcomes.reduce((sum, item) => sum + item.result.skipped, 0),
+      groups,
       results: outcomes.flatMap((item) => item.result.results),
     },
+    groups,
     applied: outcomes.flatMap((item) => item.applied),
     skipped: outcomes.flatMap((item) => item.skipped),
   };
-}
-
-export async function undoBatchEnqueueMultiHost(
-  applied: readonly AppliedBatchEnqueue[],
-  resolveClient: (hostId?: string) => QueryClient,
-): Promise<{
-  withdrawn: AppliedBatchEnqueue[];
-  alreadyStarted: AppliedBatchEnqueue[];
-}> {
-  if (!applied.length) return { withdrawn: [], alreadyStarted: [] };
-  const byClient = new Map<QueryClient, AppliedBatchEnqueue[]>();
-  for (const entry of applied) {
-    const client = resolveClient(entry.task.hostId);
-    const list = byClient.get(client);
-    if (list) list.push(entry);
-    else byClient.set(client, [entry]);
-  }
-  const outcomes = await Promise.all(
-    [...byClient.entries()].map(([client, group]) =>
-      undoBatchEnqueue(group, client),
-    ),
-  );
-  return {
-    withdrawn: outcomes.flatMap((item) => item.withdrawn),
-    alreadyStarted: outcomes.flatMap((item) => item.alreadyStarted),
-  };
-}
-
-/**
- * Best-effort undo for batch enqueue:
- * 1. Withdraws still-queued items via their exact queueId (= commandId).
- * 2. Restores `accepted=0` (`unaccept`) only for withdrawn items that were
- *    originally `unconfirmed`.
- * 3. Reports any items that already left the queue (started running).
- */
-export async function undoBatchEnqueue(
-  applied: readonly AppliedBatchEnqueue[],
-  client: QueryClient = getActiveNoteClient(),
-): Promise<{
-  withdrawn: AppliedBatchEnqueue[];
-  alreadyStarted: AppliedBatchEnqueue[];
-}> {
-  if (applied.length === 0) return { withdrawn: [], alreadyStarted: [] };
-  const withdrawResult = await batchChangeTaskWorkflow(
-    applied.map(({ task, queueId }) => ({
-      id: task.id,
-      record: task.record,
-      noteId: task.noteId,
-      queueId,
-    })),
-    "withdraw",
-    undefined,
-    client,
-  );
-  const withdrawnIds = new Set(
-    withdrawResult.results
-      .filter((entry) => entry.outcome === "updated")
-      .map((entry) => entry.id),
-  );
-  const withdrawn = applied.filter((entry) => withdrawnIds.has(entry.task.id));
-  const alreadyStarted = applied.filter(
-    (entry) => !withdrawnIds.has(entry.task.id),
-  );
-  const restoreUnconfirmed = withdrawn.filter(
-    (entry) =>
-      entry.wasUnconfirmed &&
-      (entry.task.record === "workItem" || entry.task.record === "external"),
-  );
-  if (restoreUnconfirmed.length > 0) {
-    await batchChangeTaskWorkflow(
-      restoreUnconfirmed.map(({ task }) => ({
-        id: task.id,
-        record: task.record,
-        noteId: task.noteId,
-      })),
-      "unaccept",
-      undefined,
-      client,
-    );
-  }
-  return { withdrawn, alreadyStarted };
 }

@@ -96,6 +96,9 @@ export function TaskQuickCreate({
   const queryClient = host.client;
   const [project, setProject] = useState(defaultProject ?? "");
   const [assigneeAgentId, setAssigneeAgentId] = useState(defaultAgentId ?? "");
+  useEffect(() => {
+    setProject(defaultProject ?? "");
+  }, [defaultProject]);
   const [deadline, setDeadline] = useState<TaskDeadlineInput | null>(null);
   const [submitting, setSubmitting] = useState(false);
 

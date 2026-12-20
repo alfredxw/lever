@@ -790,7 +790,6 @@ export function TaskInbox({
     if (reason === "deadline" && task.deadline) {
       return formatDeadlineLabel(task.deadline, nowMs, t, i18n.language);
     }
-    if (task.queue?.error) return task.queue.error;
     if (task.localNote?.trim()) return task.localNote.trim().split("\n")[0];
     if (task.body) return task.body.split("\n")[0];
     if (task.summary) return task.summary.split("\n")[0];

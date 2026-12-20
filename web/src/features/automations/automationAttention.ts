@@ -4,7 +4,6 @@ import type {
   Issue,
   Request,
   TaskExecution,
-  TaskQueueEntry,
 } from "../../api/types.gen.ts";
 
 export function notifyPolicyOf(
@@ -35,7 +34,6 @@ export type AutomationTaskWorkflow = {
   taskId?: string;
   accepted?: boolean;
   closed?: boolean;
-  queue?: TaskQueueEntry;
 };
 
 export function isAutomationRunDone(
@@ -87,13 +85,7 @@ export function runNeedsAttention(
     if (!item || item.done) continue;
     const workflow = workflows.get(id);
     const execution = executions.get(id);
-    if (
-      !workflow?.accepted &&
-      !workflow?.closed &&
-      !workflow?.queue &&
-      !execution
-    )
-      return true;
+    if (!workflow?.accepted && !workflow?.closed && !execution) return true;
   }
   return false;
 }

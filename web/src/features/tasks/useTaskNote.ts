@@ -130,6 +130,7 @@ export async function createTaskNote(
             {
               id: created.id,
               title: created.title,
+              project: created.project,
               state: created.state,
               directory: created.directory,
             },
@@ -159,15 +160,47 @@ async function cacheChangedNote(
 ) {
   if (note.state !== "deleted") await cacheTaskNote(note, client);
   await client.cancelQueries({ queryKey: taskNotesQuery.queryKey });
-  const { id, title, state, directory } = note;
+  const { id, title, project, state, directory } = note;
   client.setQueryData<TaskNoteSummary[]>(
     taskNotesQuery.queryKey,
     (notes) =>
       notes?.map((item) =>
-        item.id === id ? { ...item, id, title, state, directory } : item,
+        item.id === id
+          ? { ...item, id, title, project, state, directory }
+          : item,
       ),
   );
   void client.invalidateQueries({ queryKey: taskNotesQuery.queryKey });
+}
+
+export async function setTaskNoteProject(
+  summary: TaskNoteSummary,
+  project: string,
+  client: QueryClient = getActiveNoteClient(),
+) {
+  await flushNoteEdits(summary.id, client);
+  const path = taskNotePath(summary.id);
+  const note = await clientApi<TaskNote>(client, path);
+  const clean = project.trim();
+  if (clean === (note.project ?? "").trim()) return note;
+  const saved = await clientApi<TaskNote>(
+    client,
+    path,
+    {
+      ...note,
+      project: clean,
+      directory: summary.directory ?? note.directory,
+      base: {
+        title: note.title,
+        project: note.project,
+        markdown: note.markdown,
+      },
+    },
+    "PUT",
+  );
+  await cacheChangedNote(saved, client);
+  void client.invalidateQueries({ queryKey: ["issues"] });
+  return saved;
 }
 
 export async function renameTaskNote(

@@ -341,12 +341,12 @@ export function TaskDispatchPanel({
                 </code>
                 {agent && agentMetrics?.get(agent.id) && (
                   <span className="shrink-0 tabular-nums">
-                    {agentMetrics.get(agent.id)!.paused
-                      ? t("tasks.queuePaused")
-                      : t("tasks.dispatchLoad", {
-                          running: agentMetrics.get(agent.id)!.running,
-                          concurrency: agentMetrics.get(agent.id)!.concurrency,
-                        })}
+                    {agentMetrics.get(agent.id)!.running > 0
+                      ? t("tasks.agentDockRunningCount", {
+                          count: agentMetrics.get(agent.id)!.running,
+                          defaultValue: `${agentMetrics.get(agent.id)!.running} 运行中`,
+                        })
+                      : t("tasks.agentDockIdle", { defaultValue: "空闲" })}
                   </span>
                 )}
               </div>
@@ -363,15 +363,12 @@ export function TaskDispatchPanel({
                     const dir = primaryDirectory(item.profile);
                     const metrics = agentMetrics?.get(item.id);
                     const loadLabel = metrics
-                      ? metrics.paused
-                        ? t("tasks.queuePaused")
-                        : t("tasks.dispatchLoad", {
-                            running: metrics.running,
-                            concurrency: metrics.concurrency,
-                          }) +
-                          (metrics.queued > 0
-                            ? ` · ${t("tasks.agentDockQueuedShort", { count: metrics.queued })}`
-                            : "")
+                      ? metrics.running > 0
+                        ? t("tasks.agentDockRunningCount", {
+                            count: metrics.running,
+                            defaultValue: `${metrics.running} 运行中`,
+                          })
+                        : t("tasks.agentDockIdle", { defaultValue: "空闲" })
                       : item.profile.provider;
                     return (
                       <button

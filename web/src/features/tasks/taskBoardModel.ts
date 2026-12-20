@@ -15,7 +15,6 @@ import type {
   TaskExecution,
   TaskNote,
   TaskNoteSummary,
-  TaskQueueEntry,
   TaskRecord,
   WorkItemPriority,
 } from "@/api/types.gen";
@@ -57,11 +56,14 @@ export type BoardTask = TaskDispatchTarget & {
   hostName?: string;
   issue?: Issue;
   status: TaskStatus;
+  resolution?: "" | "cancelled" | "duplicate";
+  decisionReason?: string;
+  duplicateOfIssueId?: string;
+  resolvedAt?: string;
   snoozedUntil?: number;
   noteTitle?: string;
   agent?: Agent;
   execution?: TaskExecution;
-  queue?: TaskQueueEntry;
   project: string;
   source: string;
   sourceName?: string;
@@ -83,7 +85,6 @@ export type BoardTask = TaskDispatchTarget & {
 
 export const columnsByStatus = [
   "todo",
-  "queued",
   "running",
   "review",
   "done",
@@ -96,7 +97,7 @@ export function taskColumn(status: TaskStatus) {
 }
 
 export function needsAttention(task: BoardTask) {
-  return task.status === "attention" || !!task.queue?.error;
+  return task.status === "attention";
 }
 
 export function hasUnfinishedTaskRun(execution?: TaskExecution) {
@@ -119,11 +120,7 @@ export function canHandOffTask(
 }
 
 export function isActiveConsumption(task: BoardTask) {
-  return (
-    task.status === "running" ||
-    task.status === "attention" ||
-    task.status === "queued"
-  );
+  return task.status === "running" || task.status === "attention";
 }
 
 export function pendingRequestRunIds(requests: Request[]) {
@@ -234,13 +231,7 @@ export type AgentQueueMetrics = {
   hostName?: string;
   agent: Agent;
   running: number;
-  concurrency: number;
-  queued: number;
-  queueErrors: number;
   attention: number;
-  paused: boolean;
-  intervalMinutes: number;
-  nextStartAt: number;
 };
 
 export function buildAgentQueueMetrics(
@@ -257,13 +248,7 @@ export function buildAgentQueueMetrics(
       hostName: hostMeta?.hostName,
       agent,
       running: 0,
-      concurrency: Math.max(1, agent.profile.taskConcurrency ?? 1),
-      queued: 0,
-      queueErrors: 0,
       attention: 0,
-      paused: !!agent.profile.taskQueuePaused,
-      intervalMinutes: agent.profile.taskStartIntervalMinutes ?? 0,
-      nextStartAt: 0,
     });
   }
   for (const task of tasks) {
@@ -285,45 +270,8 @@ export function buildAgentQueueMetrics(
         }
       }
     }
-    const queue = task.queue;
-    if (queue) {
-      const metrics = byAgent.get(queue.agentId);
-      if (metrics) {
-        if (queue.error) {
-          metrics.queueErrors += 1;
-        } else {
-          metrics.queued += 1;
-          if (queue.nextStartAt && queue.nextStartAt > metrics.nextStartAt) {
-            metrics.nextStartAt = queue.nextStartAt;
-          }
-        }
-      }
-    }
   }
   return [...byAgent.values()];
-}
-
-export type QueueWaitState =
-  | { kind: "error"; message: string }
-  | { kind: "paused" }
-  | { kind: "cooldown"; remainingMs: number }
-  | { kind: "slots" }
-  | { kind: "ready" };
-
-export function queueWaitState(
-  queue: TaskQueueEntry | undefined,
-  metrics: AgentQueueMetrics | undefined,
-  nowMs: number,
-): QueueWaitState | undefined {
-  if (!queue) return undefined;
-  if (queue.error) return { kind: "error", message: queue.error };
-  if (metrics?.paused) return { kind: "paused" };
-  if (metrics && metrics.running >= metrics.concurrency)
-    return { kind: "slots" };
-  if (queue.nextStartAt && queue.nextStartAt > nowMs) {
-    return { kind: "cooldown", remainingMs: queue.nextStartAt - nowMs };
-  }
-  return { kind: "ready" };
 }
 
 export function formatWaitDuration(ms: number, t?: TFunction) {
@@ -432,16 +380,18 @@ export function issueToTaskStatus(issue: Issue): TaskStatus {
   switch (issue.boardStatus) {
     case "triage":
       return "unconfirmed";
+    case "cancelled":
+      return "cancelled";
     case "archived":
       return "closed";
     case "todo":
-    case "queued":
     case "running":
     case "attention":
     case "review":
     case "done":
       return issue.boardStatus;
     default:
+      if (issue.status === "cancelled") return "cancelled";
       return taskStatus(
         { done: issue.done },
         issue.execution,
@@ -527,11 +477,8 @@ export function useBoardTasks({
       }
 
       const execution = issue.execution;
-      const queue = !execution ? issue.queue : undefined;
       const agentId =
-        execution?.agentId ??
-        queue?.agentId ??
-        (issue.assigneeAgentId || undefined);
+        execution?.agentId ?? (issue.assigneeAgentId || undefined);
       const status = issueToTaskStatus(issue);
       const deadline = resolveTaskDeadline({
         local: issueLocalDeadline(issue),
@@ -540,7 +487,7 @@ export function useBoardTasks({
         externalDueDate:
           issue.sourceKind === "external" ? issue.dueDate : undefined,
         done: status === "done",
-        closed: status === "closed",
+        closed: status === "closed" || status === "cancelled",
         settings: reminderSettings,
         nowMs,
       });
@@ -551,6 +498,10 @@ export function useBoardTasks({
         record,
         title: issue.title,
         status,
+        resolution: issue.resolution ?? "",
+        decisionReason: issue.decisionReason || undefined,
+        duplicateOfIssueId: issue.duplicateOfIssueId || undefined,
+        resolvedAt: issue.resolvedAt || undefined,
         snoozedUntil: issue.snoozedUntil || undefined,
         noteId: issue.noteId || undefined,
         noteTitle: issue.noteId ? noteTitlesById.get(issue.noteId) : undefined,
@@ -563,7 +514,6 @@ export function useBoardTasks({
         defaultAgentId: issue.defaultAgentId || undefined,
         externalUrl: issue.externalUrl || undefined,
         localNote: issue.localNote || "",
-        queue,
         execution,
         deadline,
         project: issue.project ?? "",

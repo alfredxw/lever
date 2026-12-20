@@ -150,11 +150,11 @@ export type TaskBlock = {
 export type TaskStatus =
   | "todo"
   | "unconfirmed"
-  | "queued"
   | "running"
   | "attention"
   | "review"
   | "done"
+  | "cancelled"
   | "closed";
 
 export function taskStatus(
@@ -165,7 +165,6 @@ export function taskStatus(
 ): TaskStatus {
   if (workflow?.closed) return "closed";
   if (workflow?.disposition === "todo") {
-    if (workflow.queue) return "queued";
     return block.done ? "done" : "todo";
   }
   switch (execution?.status) {
@@ -181,7 +180,6 @@ export function taskStatus(
   if (block.done) return "done";
   if (execution)
     return execution.status === "completed" ? "review" : "attention";
-  if (workflow?.queue) return "queued";
   return proposed && !workflow?.accepted ? "unconfirmed" : "todo";
 }
 

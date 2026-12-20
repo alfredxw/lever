@@ -10,7 +10,7 @@ import {
 import { isDesktopApp } from "@/api/desktop";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { Dialogs } from "@/api/desktop";
 import type {
   Agent,
@@ -89,9 +89,11 @@ export function ProjectDialog({
   onDeleted?: (projectId: string) => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const queryClient = host.client;
   const fieldId = useId();
   const formId = useId();
-  const desktop = isDesktopApp();
+  const desktop = isDesktopApp() && !host.isRemote;
   const nameInput = useRef<HTMLInputElement>(null);
   const editing = !!project;
 
@@ -116,8 +118,8 @@ export function ProjectDialog({
         updatedAt: project?.updatedAt ?? "",
       };
       return editing
-        ? api<Project>(`/projects/${project.id}`, payload, "PUT")
-        : api<Project>("/projects", payload, "POST");
+        ? host.api<Project>(`/projects/${project.id}`, payload, "PUT")
+        : host.api<Project>("/projects", payload, "POST");
     },
     onSuccess: (saved) => {
       queryClient.setQueryData<Overview>(["overview"], (data) =>
@@ -142,7 +144,7 @@ export function ProjectDialog({
   });
 
   const remove = useMutation({
-    mutationFn: () => api(`/projects/${project!.id}`, {}, "DELETE"),
+    mutationFn: () => host.api(`/projects/${project!.id}`, {}, "DELETE"),
     onSuccess: () => {
       const removedId = project!.id;
       setConfirmDelete(false);

@@ -23,6 +23,7 @@ export function isTaskSnoozed(
     !!task.snoozedUntil &&
     task.snoozedUntil > nowMs &&
     task.status !== "done" &&
+    task.status !== "cancelled" &&
     task.status !== "closed"
   );
 }
@@ -35,12 +36,17 @@ export function isTaskSnoozeEnded(
     !!task.snoozedUntil &&
     task.snoozedUntil <= nowMs &&
     task.status !== "done" &&
+    task.status !== "cancelled" &&
     task.status !== "closed"
   );
 }
 
 export function canSnoozeTask(task: { status: TaskStatus }): boolean {
-  return task.status !== "done" && task.status !== "closed";
+  return (
+    task.status !== "done" &&
+    task.status !== "cancelled" &&
+    task.status !== "closed"
+  );
 }
 
 /**
@@ -171,6 +177,12 @@ export function isHiddenFromDefaultBoard(
     return true;
   }
   if (
+    task.status === "cancelled" &&
+    !options.statusFilter?.includes("cancelled")
+  ) {
+    return true;
+  }
+  if (
     task.status === "unconfirmed" &&
     !options.statusFilter?.includes("unconfirmed")
   ) {
@@ -181,7 +193,6 @@ export function isHiddenFromDefaultBoard(
     !options.hasSearch &&
     !options.hasPendingRequest &&
     task.status !== "running" &&
-    task.status !== "queued" &&
     isTaskSnoozed(task, options.nowMs)
   ) {
     return true;
@@ -208,7 +219,12 @@ export function resolveInboxReason(
   requestRunIds: ReadonlySet<string>,
   nowMs: number,
 ): TriageInboxReason | undefined {
-  if (task.status === "closed" || task.status === "done") return undefined;
+  if (
+    task.status === "closed" ||
+    task.status === "cancelled" ||
+    task.status === "done"
+  )
+    return undefined;
   if (task.execution?.runId && requestRunIds.has(task.execution.runId)) {
     return "request";
   }

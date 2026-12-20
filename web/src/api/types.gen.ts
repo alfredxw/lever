@@ -1032,6 +1032,7 @@ export interface TaskNoteSummary {
  * WorksSnapshot contains everything a remote Works board reads in one request.
  */
 export interface WorksSnapshot {
+  projects?: Project[];
   issues: Issue[];
   notes: TaskNoteSummary[];
   views: TaskView[];
@@ -1039,7 +1040,6 @@ export interface WorksSnapshot {
   reminderSettings: TaskReminderSettings;
   dispatchSettings: TaskDispatchSettings;
   bookmarkNoteId?: string;
-  agentQueues?: { [key: string]: AgentTaskQueueSettings};
   triageSnapshot?: TaskTriageSnapshot;
   notesError?: string;
 }
@@ -1062,6 +1062,8 @@ export interface TaskNotesDirectoryUpdate {
 export interface TaskView {
   id: string;
   name: string;
+  projectId?: string;
+  display?: '' | 'list' | 'board';
   group: 'status' | 'project' | 'agent';
   sort?: '' | 'deadline' | 'priority';
   filters: TaskViewFilters;
@@ -1105,22 +1107,43 @@ export interface ExternalTaskDispatch {
   readOnly?: boolean;
   createWorktree?: boolean;
 }
-export interface TaskQueueInput extends TaskDispatch {
-  record: TaskRecord;
-}
-export interface TaskQueueBatchInput {
-  items: TaskQueueInput[];
-}
-export interface TaskQueueBatchItemResult {
+export interface IssueBatchDispatchItem {
   taskId: string;
-  queueId?: string;
-  outcome: 'enqueued' | 'skipped';
+  record?: TaskRecord;
+  agentId: string;
+  noteId?: string;
+  version?: string;
+  title?: string;
+  text?: string;
+}
+export interface IssueBatchDispatchInput {
+  commandId: string;
+  mode?: TaskDispatchMode;
+  readOnly?: boolean;
+  note?: string;
+  items: IssueBatchDispatchItem[];
+}
+export interface IssueBatchDispatchGroup {
+  agentId: string;
+  chatId: string;
+  sessionId: string;
+  runId: string;
+  taskIds: string[];
+}
+export interface IssueBatchDispatchItemResult {
+  taskId: string;
+  agentId?: string;
+  chatId?: string;
+  sessionId?: string;
+  runId?: string;
+  outcome: 'dispatched' | 'skipped';
   message?: string;
 }
-export interface TaskQueueBatchResult {
-  enqueued: number /* int */;
+export interface IssueBatchDispatchResult {
+  dispatched: number /* int */;
   skipped: number /* int */;
-  results: TaskQueueBatchItemResult[];
+  groups?: IssueBatchDispatchGroup[];
+  results: IssueBatchDispatchItemResult[];
 }
 export type TaskTriagePermissionTier = string;
 export const TaskTriagePermSandboxReadOnly: TaskTriagePermissionTier = "sandbox_readonly";
@@ -1186,18 +1209,6 @@ export interface TaskTriageSnapshot {
   fallback?: boolean;
   rawMarkdown?: string;
   steps?: TaskTriageStep[];
-}
-export interface TaskQueueEntry {
-  id: string;
-  agentId: string;
-  position?: number /* int */;
-  error?: string;
-  nextStartAt?: number /* int64 */; // Unix milliseconds when start interval permits the next start.
-}
-export interface AgentTaskQueueSettings {
-  taskConcurrency?: number /* int */;
-  taskStartIntervalMinutes?: number /* int */;
-  taskQueuePaused?: boolean;
 }
 export interface TaskExecution {
   automationId?: string;
@@ -1418,11 +1429,10 @@ export interface TaskSourceCreate {
    * Name overrides the default display name for sources that support renaming.
    */
   name?: string;
+  projectId?: string;
   syncKind?: TaskSourceKind;
   intakeMode?: TaskSourceIntakeMode;
   defaultAgentId?: string;
-  autoQueue?: boolean;
-  safePlanOnly?: boolean;
   larkScope?: LarkTaskScope;
   config?: { [key: string]: unknown };
 }
@@ -1431,12 +1441,11 @@ export interface TaskSource {
   pluginId: string;
   contributionId: string;
   name: string;
+  projectId?: string;
   summary?: string;
   syncKind: TaskSourceKind;
   intakeMode?: TaskSourceIntakeMode;
   defaultAgentId?: string;
-  autoQueue?: boolean;
-  safePlanOnly: boolean;
   larkScope?: LarkTaskScope;
   config?: { [key: string]: unknown };
   enabled: boolean;
@@ -1447,12 +1456,11 @@ export interface TaskSource {
 }
 export interface TaskSourceUpdate {
   name?: string;
+  projectId?: string;
   enabled?: boolean;
   syncKind?: TaskSourceKind;
   intakeMode?: TaskSourceIntakeMode;
   defaultAgentId?: string;
-  autoQueue?: boolean;
-  safePlanOnly?: boolean;
   larkScope?: LarkTaskScope;
   config?: { [key: string]: unknown };
 }
@@ -1497,13 +1505,13 @@ export const IssueStatusCancelled = "cancelled";
 export type IssueStatus = typeof IssueStatusTriage | typeof IssueStatusTodo | typeof IssueStatusInProgress | typeof IssueStatusInReview | typeof IssueStatusDone | typeof IssueStatusCancelled;
 export const IssueBoardStatusTriage = "triage";
 export const IssueBoardStatusTodo = "todo";
-export const IssueBoardStatusQueued = "queued";
 export const IssueBoardStatusRunning = "running";
 export const IssueBoardStatusAttention = "attention";
 export const IssueBoardStatusReview = "review";
 export const IssueBoardStatusDone = "done";
+export const IssueBoardStatusCancelled = "cancelled";
 export const IssueBoardStatusArchived = "archived";
-export type IssueBoardStatus = typeof IssueBoardStatusTriage | typeof IssueBoardStatusTodo | typeof IssueBoardStatusQueued | typeof IssueBoardStatusRunning | typeof IssueBoardStatusAttention | typeof IssueBoardStatusReview | typeof IssueBoardStatusDone | typeof IssueBoardStatusArchived;
+export type IssueBoardStatus = typeof IssueBoardStatusTriage | typeof IssueBoardStatusTodo | typeof IssueBoardStatusRunning | typeof IssueBoardStatusAttention | typeof IssueBoardStatusReview | typeof IssueBoardStatusDone | typeof IssueBoardStatusCancelled | typeof IssueBoardStatusArchived;
 export interface Issue {
   id: string;
   sourceKind: IssueSourceKind;
@@ -1529,7 +1537,11 @@ export interface Issue {
   meta?: string[];
   project?: string;
   status: IssueStatus;
-  boardStatus?: 'triage' | 'todo' | 'queued' | 'running' | 'attention' | 'review' | 'done' | 'archived';
+  boardStatus?: 'triage' | 'todo' | 'running' | 'attention' | 'review' | 'done' | 'cancelled' | 'archived';
+  resolution?: '' | 'cancelled' | 'duplicate';
+  decisionReason?: string;
+  duplicateOfIssueId?: string;
+  resolvedAt?: string;
   returnedTodo?: boolean;
   priority?: '' | 'urgent' | 'high' | 'medium' | 'low';
   assigneeAgentId?: string;
@@ -1542,7 +1554,6 @@ export interface Issue {
   archived?: boolean;
   done: boolean;
   execution?: TaskExecution;
-  queue?: TaskQueueEntry;
   createdAt: string;
   updatedAt: string;
 }
@@ -1569,6 +1580,9 @@ export interface IssueUpdate {
   localNote?: string;
   project?: string;
   status?: IssueStatus;
+  resolution?: '' | 'cancelled' | 'duplicate';
+  decisionReason?: string;
+  duplicateOfIssueId?: string;
   priority?: '' | 'urgent' | 'high' | 'medium' | 'low';
   assigneeAgentId?: string;
   done?: boolean;
@@ -1576,13 +1590,13 @@ export interface IssueUpdate {
   snoozedUntil?: number /* int64 */;
   deadline?: TaskDeadlineInput;
   clearDeadline?: boolean;
-  action?: '' | 'accept' | 'unaccept' | 'withdraw' | 'return_to_todo';
-  queueId?: string;
+  action?: '' | 'accept' | 'unaccept' | 'return_to_todo' | 'cancel' | 'duplicate' | 'reopen';
 }
 export interface IssueBatchUpdate {
   resultSequences?: { [key: string]: number /* int64 */};
   ids: string[];
-  action: 'accept' | 'unaccept' | 'todo' | 'return_to_todo' | 'done' | 'reopen' | 'archive' | 'unarchive' | 'delete' | 'snooze' | 'unsnooze' | 'withdraw' | 'assign' | 'priority';
+  action: 'accept' | 'unaccept' | 'todo' | 'return_to_todo' | 'done' | 'cancel' | 'reopen' | 'archive' | 'unarchive' | 'delete' | 'snooze' | 'unsnooze' | 'assign' | 'priority';
+  decisionReason?: string;
   snoozedUntil?: number /* int64 */;
   assigneeAgentId?: string;
   priority?: '' | 'urgent' | 'high' | 'medium' | 'low';
@@ -1611,12 +1625,10 @@ export interface IssueDispatchInput {
   includeDefaultNote?: boolean;
   readOnly?: boolean;
   createWorktree?: boolean;
-  immediate?: boolean;
 }
 export interface IssueDispatchResult {
   issue: Issue;
   run?: Run;
-  queued?: boolean;
 }
 export interface TaskReminderNotice {
   id: string;
@@ -2013,9 +2025,6 @@ export interface Profile extends Scope {
   delegationWaitMode?: '' | 'async' | 'auto';
   worktreeSetup?: { [key: string]: string}; // Keyed by the Git common directory.
   changeActions?: ChangeAction[];
-  taskConcurrency?: number /* int */;
-  taskStartIntervalMinutes?: number /* int */;
-  taskQueuePaused?: boolean;
   memoryEnabled?: boolean;
   memoryIsolateExternal?: boolean;
   disableNativeMemory?: boolean;

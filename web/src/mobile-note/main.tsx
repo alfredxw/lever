@@ -1161,15 +1161,14 @@ function NoteEditor({
       const execution = block.id ? executionsMap.get(block.id) : undefined;
       const workflow = block.id ? workflowsMap.get(block.id) : undefined;
       const status = taskStatus(block, execution, workflow);
-      const executionAgentId = execution?.agentId ?? workflow?.queue?.agentId;
+      const executionAgentId = execution?.agentId;
       const agentId = executionAgentId ?? block.agentId;
       const oneClickAgentId = note.handover?.oneClick
         ? taskDispatchAgent(availableAgents, block.agentId, note.handover)?.id
         : undefined;
-      const linked = !!execution || status === "queued" || status === "closed";
+      const linked = !!execution || status === "closed";
       const busy =
         !note.editable ||
-        status === "queued" ||
         status === "closed" ||
         (!!execution &&
           (active(execution.status) || execution.status === "queued"));

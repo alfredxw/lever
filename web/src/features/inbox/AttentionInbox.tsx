@@ -11,6 +11,7 @@ import { useMutation } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowUpRight,
+  Ban,
   Brain,
   Check,
   ChevronDown,
@@ -18,10 +19,12 @@ import {
   ChevronRight,
   ChevronUp,
   Clock,
+  Copy,
   History,
   Inbox,
   Laptop,
   Layers,
+  ListTodo,
   LoaderCircle,
   Lock,
   MessageSquare,
@@ -55,7 +58,10 @@ import type {
   Issue,
   IssueBatchResult,
   IssueBatchUpdate,
+  IssueDispatchInput,
+  IssueDispatchResult,
   IssueUpdate,
+  Overview,
   Run,
   ScriptDecision,
   ScriptDecisionAnswer,
@@ -63,6 +69,12 @@ import type {
   SendInput,
 } from "@/api/types.gen";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Popover,
   PopoverContent,
@@ -96,6 +108,7 @@ import { RequestCard } from "@/features/chat/RequestCard";
 import {
   computeSnoozePresetUntil,
   formatSnoozeUntilLabel,
+  type SnoozePresetId,
 } from "@/features/tasks/taskTriageLogic";
 import { useCompactPanel } from "@/hooks/useCompactPanel";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
@@ -636,7 +649,71 @@ function DecisionStreamCard({
   const host = useHost();
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectDraft, setRejectDraft] = useState("");
+  const [workDecisionPanel, setWorkDecisionPanel] = useState<
+    "cancel" | "duplicate" | null
+  >(null);
+  const [workCancelReason, setWorkCancelReason] = useState("");
+  const [workDuplicateId, setWorkDuplicateId] = useState("");
+  const [workPlanPickerOpen, setWorkPlanPickerOpen] = useState(false);
+  const [workSnoozeOpen, setWorkSnoozeOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  const cachedOverview = host.client.getQueryData<Overview>(["overview"]);
+  const cachedHostIssues = host.client.getQueryData<Issue[]>(["issues"]) ?? [];
+  const activeHostAgents = useMemo(
+    () => (cachedOverview?.agents ?? []).filter((a) => !a.archived),
+    [cachedOverview?.agents],
+  );
+  const resolvedWorkTargetAgent = useMemo(() => {
+    if (item.kind !== "work_item" || !item.issue) return undefined;
+    const preferred =
+      item.issue.assigneeAgentId || item.issue.defaultAgentId || item.agentId;
+    if (preferred) {
+      const matched = activeHostAgents.find((a) => a.id === preferred);
+      if (matched) return matched;
+    }
+    if (item.issue.project) {
+      const matchedProject = (cachedOverview?.projects ?? []).find(
+        (p) =>
+          p.name.trim().toLowerCase() ===
+          item.issue!.project!.trim().toLowerCase(),
+      );
+      if (matchedProject) {
+        const projAgents = activeHostAgents.filter(
+          (a) => a.profile.projectId === matchedProject.id,
+        );
+        if (projAgents.length === 1) return projAgents[0];
+      }
+    }
+    if (activeHostAgents.length === 1) return activeHostAgents[0];
+    return undefined;
+  }, [item, activeHostAgents, cachedOverview?.projects]);
+
+  const workDuplicateCandidates = useMemo(() => {
+    if (item.kind !== "work_item" || !item.issue) return [];
+    const current = item.issue;
+    const sameProj: Issue[] = [];
+    const other: Issue[] = [];
+    for (const candidate of cachedHostIssues) {
+      if (
+        candidate.id === current.id ||
+        candidate.archived ||
+        candidate.status === "cancelled"
+      ) {
+        continue;
+      }
+      if (
+        current.project &&
+        candidate.project &&
+        current.project.toLowerCase() === candidate.project.toLowerCase()
+      ) {
+        sameProj.push(candidate);
+      } else {
+        other.push(candidate);
+      }
+    }
+    return [...sameProj, ...other].slice(0, 10);
+  }, [item, cachedHostIssues]);
 
   const liveState = useLiveSessionTurnContext(item, pendingInlineText);
   const livePhase = liveState.live.phase;
@@ -828,18 +905,49 @@ function DecisionStreamCard({
     }
   };
 
-  const handleSnooze = async () => {
+  const handleSnooze = async (preset: SnoozePresetId = "tomorrow") => {
     if (!canAct || busyAction) return;
-    const untilMs = computeSnoozePresetUntil("tomorrow", Date.now());
+    const untilMs = computeSnoozePresetUntil(preset, Date.now());
     setBusyAction("snooze");
+    setWorkSnoozeOpen(false);
     try {
       if (item.kind === "work_item" && item.issue) {
+        const issueId = item.issue.id;
         await host.api<Issue>(
-          `/tasks/issues/${encodeURIComponent(item.issue.id)}`,
+          `/tasks/issues/${encodeURIComponent(issueId)}`,
           { snoozedUntil: untilMs } satisfies IssueUpdate,
           "PATCH",
         );
         invalidateDomainQueries();
+        toast(
+          t("tasks.toast.snoozedOne", {
+            time: formatSnoozeUntilLabel(
+              untilMs,
+              Date.now(),
+              {
+                today: t("tasks.deadline.today"),
+                tomorrow: t("tasks.deadline.tomorrow"),
+              },
+              locale,
+            ),
+          }),
+          {
+            duration: 8_000,
+            action: {
+              label: t("tasks.undo"),
+              onClick: () => {
+                void host
+                  .api<Issue>(
+                    `/tasks/issues/${encodeURIComponent(issueId)}`,
+                    { snoozedUntil: 0 } satisfies IssueUpdate,
+                    "PATCH",
+                  )
+                  .then(() => invalidateDomainQueries())
+                  .catch((err: Error) => toast.error(err.message));
+              },
+            },
+          },
+        );
       } else if (item.kind === "automation_run" && item.automationRun) {
         try {
           await host.api(
@@ -852,11 +960,139 @@ function DecisionStreamCard({
         } catch {
           onSnoozeLocal?.(item.id, untilMs);
         }
+        toast.success(t("attentionInbox.snoozedTomorrowToast"));
       } else if (item.kind === "automation_run") {
         onSnoozeLocal?.(item.id, untilMs);
+        toast.success(t("attentionInbox.snoozedTomorrowToast"));
       }
       onSnoozed?.(item);
-      toast.success(t("attentionInbox.snoozedTomorrowToast"));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDispatchWorkItem = async (
+    agent: Agent,
+    mode: "plan" | "execute",
+  ) => {
+    if (!canAct || busyAction || item.kind !== "work_item" || !item.issue)
+      return;
+    setBusyAction(mode);
+    setWorkPlanPickerOpen(false);
+    try {
+      const payload: IssueDispatchInput = {
+        commandId: crypto.randomUUID(),
+        agentId: agent.id,
+        mode,
+        readOnly: mode === "plan",
+      };
+      await host.api<IssueDispatchResult>(
+        `/tasks/issues/${encodeURIComponent(item.issue.id)}/dispatch`,
+        payload,
+        "POST",
+      );
+      invalidateDomainQueries();
+      const summary =
+        mode === "plan"
+          ? t("attentionInbox.receiptPlanDispatched", { name: agent.name })
+          : t("attentionInbox.receiptExecDispatched", { name: agent.name });
+      toast.success(summary);
+      onResolved(item, summary);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleWorkCancel = async () => {
+    if (!canAct || busyAction || item.kind !== "work_item" || !item.issue)
+      return;
+    const issueId = item.issue.id;
+    const reason = workCancelReason.trim();
+    setBusyAction("cancel");
+    try {
+      await host.api<Issue>(
+        `/tasks/issues/${encodeURIComponent(issueId)}`,
+        {
+          action: "cancel",
+          ...(reason ? { decisionReason: reason } : {}),
+          resultSequence: item.issue.execution?.resultSequence,
+        } satisfies IssueUpdate,
+        "PATCH",
+      );
+      invalidateDomainQueries();
+      setWorkDecisionPanel(null);
+      setWorkCancelReason("");
+      const summary = t("tasks.decision.cancelledToast");
+      toast(summary, {
+        duration: 8_000,
+        action: {
+          label: t("tasks.undo"),
+          onClick: () => {
+            void host
+              .api<Issue>(
+                `/tasks/issues/${encodeURIComponent(issueId)}`,
+                { action: "reopen" } satisfies IssueUpdate,
+                "PATCH",
+              )
+              .then(() => invalidateDomainQueries())
+              .catch((err: Error) => toast.error(err.message));
+          },
+        },
+      });
+      onResolved(item, summary);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleWorkDuplicate = async () => {
+    if (
+      !canAct ||
+      busyAction ||
+      item.kind !== "work_item" ||
+      !item.issue ||
+      !workDuplicateId
+    )
+      return;
+    const issueId = item.issue.id;
+    setBusyAction("duplicate");
+    try {
+      await host.api<Issue>(
+        `/tasks/issues/${encodeURIComponent(issueId)}`,
+        {
+          action: "duplicate",
+          duplicateOfIssueId: workDuplicateId,
+          resultSequence: item.issue.execution?.resultSequence,
+        } satisfies IssueUpdate,
+        "PATCH",
+      );
+      invalidateDomainQueries();
+      setWorkDecisionPanel(null);
+      setWorkDuplicateId("");
+      const summary = t("tasks.decision.duplicateToast");
+      toast(summary, {
+        duration: 8_000,
+        action: {
+          label: t("tasks.undo"),
+          onClick: () => {
+            void host
+              .api<Issue>(
+                `/tasks/issues/${encodeURIComponent(issueId)}`,
+                { action: "reopen" } satisfies IssueUpdate,
+                "PATCH",
+              )
+              .then(() => invalidateDomainQueries())
+              .catch((err: Error) => toast.error(err.message));
+          },
+        },
+      });
+      onResolved(item, summary);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1116,6 +1352,132 @@ function DecisionStreamCard({
           </div>
         )}
 
+        {workDecisionPanel &&
+          item.kind === "work_item" &&
+          item.issue &&
+          !isRunningBlocker &&
+          !isSnoozed &&
+          !isLiveExecuting && (
+            <div className="reject-tune-panel">
+              {workDecisionPanel === "cancel" ? (
+                <>
+                  <div className="reject-tune-title">
+                    {t("tasks.decision.cancelReasonTitle")}
+                  </div>
+                  <div className="reject-tune-chips">
+                    {[
+                      t("tasks.decision.presetOutOfScope"),
+                      t("tasks.decision.presetNotRepro"),
+                      t("tasks.decision.presetDeferred"),
+                    ].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        className="secretary-chip-btn"
+                        data-selected={workCancelReason === preset || undefined}
+                        onClick={() => setWorkCancelReason(preset)}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      value={workCancelReason}
+                      onChange={(event) =>
+                        setWorkCancelReason(event.target.value)
+                      }
+                      placeholder={t("tasks.decision.cancelReasonPlaceholder")}
+                      className="h-8 text-xs"
+                      onKeyDown={(event) => {
+                        if (
+                          event.key === "Enter" &&
+                          !event.nativeEvent.isComposing
+                        ) {
+                          event.preventDefault();
+                          void handleWorkCancel();
+                        }
+                      }}
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="h-8 shrink-0"
+                      disabled={!canAct || busyAction !== null}
+                      onClick={() => void handleWorkCancel()}
+                    >
+                      {busyAction === "cancel" && (
+                        <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />
+                      )}
+                      <span>{t("tasks.decision.confirmCancel")}</span>
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="reject-tune-title">
+                    {t("tasks.decision.duplicatePickTitle")}
+                  </div>
+                  <div className="decision-dup-list">
+                    {workDuplicateCandidates.length === 0 ? (
+                      <span className="text-xs text-muted-foreground">
+                        {t("tasks.decision.noDuplicateCandidates")}
+                      </span>
+                    ) : (
+                      workDuplicateCandidates.map((cand) => (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          className="decision-dup-option"
+                          data-selected={
+                            workDuplicateId === cand.id || undefined
+                          }
+                          onClick={() => setWorkDuplicateId(cand.id)}
+                        >
+                          {cand.externalRef && (
+                            <span className="decision-dup-ref">
+                              {cand.externalRef}
+                            </span>
+                          )}
+                          <span className="truncate">{cand.title}</span>
+                          {workDuplicateId === cand.id && (
+                            <Check className="ml-auto size-3.5 shrink-0" />
+                          )}
+                        </button>
+                      ))
+                    )}
+                  </div>
+                  <div className="flex items-center justify-end gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        setWorkDecisionPanel(null);
+                        setWorkDuplicateId("");
+                      }}
+                    >
+                      {t("common.cancel")}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={
+                        !canAct || !workDuplicateId || busyAction !== null
+                      }
+                      onClick={() => void handleWorkDuplicate()}
+                    >
+                      {busyAction === "duplicate" && (
+                        <LoaderCircle className="size-3 animate-spin" />
+                      )}
+                      <span>{t("tasks.decision.confirmDuplicate")}</span>
+                    </Button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
         {rejectOpen && !isRunningBlocker && !isSnoozed && !isLiveExecuting && (
           <div className="reject-tune-panel">
             <div className="reject-tune-title">
@@ -1308,6 +1670,210 @@ function DecisionStreamCard({
                   >
                     <Clock className="size-3" />
                     <span>{t("attentionInbox.actionSnooze")}</span>
+                  </Button>
+                </>
+              ) : item.kind === "work_item" &&
+                item.issue &&
+                item.workReason !== "review" &&
+                !item.issue.execution ? (
+                <>
+                  {resolvedWorkTargetAgent ? (
+                    <div className="decision-split-cta">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="default"
+                        className="rounded-l-full rounded-r-none pr-2"
+                        disabled={!canAct || busyAction !== null}
+                        onClick={() =>
+                          void handleDispatchWorkItem(
+                            resolvedWorkTargetAgent,
+                            "plan",
+                          )
+                        }
+                      >
+                        {busyAction === "plan" ? (
+                          <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                        ) : (
+                          <Sparkles className="size-3" />
+                        )}
+                        <span>
+                          {t("attentionInbox.actionAgentPlan", {
+                            name: resolvedWorkTargetAgent.name,
+                          })}
+                        </span>
+                      </Button>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="default"
+                            className="rounded-l-none rounded-r-full border-l border-primary-foreground/20 px-1.5"
+                            disabled={!canAct || busyAction !== null}
+                            aria-label={t("attentionInbox.moreStartOptions")}
+                          >
+                            <ChevronDown className="size-3" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="start" className="w-48">
+                          <DropdownMenuItem
+                            onSelect={() =>
+                              void handleDispatchWorkItem(
+                                resolvedWorkTargetAgent,
+                                "execute",
+                              )
+                            }
+                          >
+                            <Play className="size-3.5" />
+                            <span>
+                              {t("attentionInbox.actionDirectExecute")}
+                            </span>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            onSelect={() => void handleAccept()}
+                          >
+                            <ListTodo className="size-3.5" />
+                            <span>{t("attentionInbox.actionAcceptOnly")}</span>
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  ) : activeHostAgents.length > 0 ? (
+                    <Popover
+                      open={workPlanPickerOpen}
+                      onOpenChange={setWorkPlanPickerOpen}
+                    >
+                      <PopoverTrigger asChild>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="default"
+                          className="rounded-full"
+                          disabled={!canAct || busyAction !== null}
+                        >
+                          <Sparkles className="size-3" />
+                          <span>{t("attentionInbox.actionChooseAgentPlan")}</span>
+                          <ChevronDown className="size-3" />
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent align="start" className="w-56 p-1.5">
+                        <div className="mb-1 px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                          {t("attentionInbox.pickAgentForPlan")}
+                        </div>
+                        <div className="grid gap-0.5">
+                          {activeHostAgents.map((ag) => (
+                            <button
+                              key={ag.id}
+                              type="button"
+                              className="decision-dup-option"
+                              onClick={() =>
+                                void handleDispatchWorkItem(ag, "plan")
+                              }
+                            >
+                              <AgentAvatar agent={ag} size="xs" />
+                              <span className="truncate">{ag.name}</span>
+                            </button>
+                          ))}
+                        </div>
+                        <div className="mt-1 border-t border-border/60 pt-1">
+                          <button
+                            type="button"
+                            className="decision-dup-option text-muted-foreground"
+                            onClick={() => {
+                              setWorkPlanPickerOpen(false);
+                              void handleAccept();
+                            }}
+                          >
+                            <ListTodo className="size-3.5" />
+                            <span>{t("attentionInbox.actionAcceptOnly")}</span>
+                          </button>
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="default"
+                      className="rounded-full"
+                      disabled={!canAct || busyAction !== null}
+                      onClick={() => void handleAccept()}
+                    >
+                      <Check className="size-3" />
+                      <span>{t("attentionInbox.actionAcceptBoard")}</span>
+                    </Button>
+                  )}
+
+                  <Popover
+                    open={workSnoozeOpen}
+                    onOpenChange={setWorkSnoozeOpen}
+                  >
+                    <PopoverTrigger asChild>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        className="rounded-full"
+                        disabled={!canAct || busyAction !== null}
+                      >
+                        <Clock className="size-3" />
+                        <span>{t("attentionInbox.actionDefer")}</span>
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent align="start" className="w-40 p-1">
+                      {(
+                        [
+                          ["tomorrow", t("tasks.snooze.preset.tomorrow")],
+                          ["3days", t("tasks.snooze.preset.3days")],
+                          ["nextMonday", t("tasks.snooze.preset.nextMonday")],
+                        ] as const
+                      ).map(([preset, label]) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          className="decision-dup-option"
+                          onClick={() => void handleSnooze(preset)}
+                        >
+                          <Clock className="size-3 text-muted-foreground" />
+                          <span>{label}</span>
+                        </button>
+                      ))}
+                    </PopoverContent>
+                  </Popover>
+
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="rounded-full"
+                    disabled={!canAct || busyAction !== null}
+                    onClick={() => {
+                      setRejectOpen(false);
+                      setWorkDecisionPanel((prev) =>
+                        prev === "duplicate" ? null : "duplicate",
+                      );
+                    }}
+                  >
+                    <Copy className="size-3" />
+                    <span>{t("tasks.decision.markDuplicate")}</span>
+                  </Button>
+
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="rounded-full"
+                    disabled={!canAct || busyAction !== null}
+                    onClick={() => {
+                      setRejectOpen(false);
+                      setWorkDecisionPanel((prev) =>
+                        prev === "cancel" ? null : "cancel",
+                      );
+                    }}
+                  >
+                    <Ban className="size-3" />
+                    <span>{t("tasks.decision.cancelWork")}</span>
                   </Button>
                 </>
               ) : (

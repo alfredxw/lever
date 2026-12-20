@@ -5,7 +5,10 @@ import {
   Archive,
   Bookmark,
   ChevronRight,
+  Ellipsis,
   FileText,
+  Folder,
+  FolderOutput,
   RotateCcw,
   Trash2,
 } from "lucide-react";
@@ -13,7 +16,7 @@ import { ContextMenu, Slot } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useHost } from "@/api/hostContext";
-import type { TaskNoteState, TaskNoteSummary } from "@/api/types.gen";
+import type { Project, TaskNoteState, TaskNoteSummary } from "@/api/types.gen";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import {
@@ -29,12 +32,23 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { TaskSidebarItems, type TaskDragTrigger } from "./TaskSidebar";
 import { bookmarkNoteQuery } from "./noteQueries";
 import {
   renameTaskNote,
   setBookmarkNote,
+  setTaskNoteProject,
   setTaskNoteState,
   useTaskDraftSummaries,
 } from "./useTaskNote";
@@ -62,16 +76,20 @@ function openNoteMenu(event: KeyboardEvent<HTMLButtonElement>) {
 
 export function TaskNoteList({
   notes,
+  projects = [],
   currentId,
   scopeKey,
   readOnly = false,
   onOpen,
+  onAssignedToProject,
 }: {
   notes: TaskNoteSummary[];
+  projects?: readonly Project[];
   currentId?: string;
   scopeKey?: string;
   readOnly?: boolean;
   onOpen: (id: string) => void;
+  onAssignedToProject?: (project: Project, noteId: string) => void;
 }) {
   const { t } = useTranslation();
   const host = useHost();
@@ -124,20 +142,66 @@ export function TaskNoteList({
     },
   });
 
+  const moveProject = useMutation({
+    mutationFn: ({
+      note,
+      projectName,
+    }: {
+      note: TaskNoteSummary;
+      projectName: string;
+      project?: Project;
+    }) => setTaskNoteProject(note, projectName, host.client),
+    onSuccess: (saved, { note, project, projectName }) => {
+      const prevProject = note.project ?? "";
+      if (project) {
+        onAssignedToProject?.(project, saved.id);
+      }
+      toast(
+        projectName
+          ? t("tasks.projectTree.movedNoteToProject", { project: projectName })
+          : t("tasks.projectTree.movedNoteToFree"),
+        {
+          duration: 8_000,
+          action: {
+            label: t("tasks.undo"),
+            onClick: () => {
+              void setTaskNoteProject(
+                { ...note, project: projectName },
+                prevProject,
+                host.client,
+              ).catch((err: Error) => toast.error(err.message));
+            },
+          },
+        },
+      );
+    },
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
   const row = (note: TaskNoteSummary, drag?: TaskDragTrigger) => {
     const draft = drafts.get(note.id);
     const title = draft?.note.title ?? note.title;
     return (
       <TaskNoteRow
         note={note}
+        projects={projects}
         drag={drag}
         title={title}
         current={currentId === note.id}
         isDefaultBookmark={note.state === "active" && bookmarkNoteId === note.id}
-        pending={move.isPending || readOnly}
+        pending={move.isPending || moveProject.isPending || readOnly}
         unsaved={!!draft?.error}
         onOpen={() => onOpen(note.id)}
         onRename={(nextTitle) => renameTaskNote(note, nextTitle, host.client)}
+        onAssignProject={(project) =>
+          moveProject.mutate({
+            note,
+            projectName: project.name,
+            project,
+          })
+        }
         onToggleDefaultBookmark={() =>
           toggleBookmarkNote.mutate(bookmarkNoteId === note.id ? "" : note.id)
         }
@@ -249,6 +313,7 @@ export function TaskNoteList({
 
 function TaskNoteRow({
   note,
+  projects,
   drag,
   title,
   current,
@@ -257,11 +322,13 @@ function TaskNoteRow({
   unsaved,
   onOpen,
   onRename,
+  onAssignProject,
   onToggleDefaultBookmark,
   onMove,
   onDelete,
 }: {
   note: TaskNoteSummary;
+  projects: readonly Project[];
   drag?: TaskDragTrigger;
   title: string;
   current: boolean;
@@ -270,6 +337,7 @@ function TaskNoteRow({
   unsaved: boolean;
   onOpen: () => void;
   onRename: (value: string) => Promise<unknown>;
+  onAssignProject: (project: Project) => void;
   onToggleDefaultBookmark: () => void;
   onMove: (state: TaskNoteState) => void;
   onDelete: (trigger: HTMLButtonElement | null) => void;
@@ -368,45 +436,115 @@ function TaskNoteRow({
           </div>
         </ContextMenu.Trigger>
       ) : (
-        <ContextMenu.Trigger asChild disabled={pending}>
-          <Slot.Root {...drag}>
-            <Button
-              ref={trigger}
-              variant="ghost"
-              className="sidebar-nav-item task-nav-child"
-              aria-current={current ? "page" : undefined}
-              aria-haspopup="menu"
-              aria-keyshortcuts={
-                drag?.["aria-keyshortcuts"]
-                  ? "Shift+F10 Shift+Space"
-                  : "Shift+F10"
-              }
-              onClick={onOpen}
-              onKeyDown={pending ? undefined : openNoteMenu}
-              title={
-                isDefaultBookmark
-                  ? `${displayTitle} · ${t("tasks.defaultBookmarkNoteBadge")}`
-                  : displayTitle
-              }
-            >
-              {isDefaultBookmark ? (
-                <Bookmark
-                  className="task-nav-child-icon"
-                  aria-hidden="true"
-                />
-              ) : (
-                <FileText
-                  className="task-nav-child-icon"
-                  aria-hidden="true"
-                />
-              )}
-              {label}
-              {unsaved && (
-                <span className="task-unsaved-dot" title={t("tasks.unsaved")} />
-              )}
-            </Button>
-          </Slot.Root>
-        </ContextMenu.Trigger>
+        <div className="task-saved-view-row">
+          <ContextMenu.Trigger asChild disabled={pending}>
+            <Slot.Root {...drag}>
+              <Button
+                ref={trigger}
+                variant="ghost"
+                className="sidebar-nav-item task-nav-child"
+                aria-current={current ? "page" : undefined}
+                aria-haspopup="menu"
+                aria-keyshortcuts={
+                  drag?.["aria-keyshortcuts"]
+                    ? "Shift+F10 Shift+Space"
+                    : "Shift+F10"
+                }
+                onClick={onOpen}
+                onKeyDown={pending ? undefined : openNoteMenu}
+                title={
+                  isDefaultBookmark
+                    ? `${displayTitle} · ${t("tasks.defaultBookmarkNoteBadge")}`
+                    : displayTitle
+                }
+              >
+                {isDefaultBookmark ? (
+                  <Bookmark
+                    className="task-nav-child-icon"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <FileText
+                    className="task-nav-child-icon"
+                    aria-hidden="true"
+                  />
+                )}
+                {label}
+                {unsaved && (
+                  <span className="task-unsaved-dot" title={t("tasks.unsaved")} />
+                )}
+              </Button>
+            </Slot.Root>
+          </ContextMenu.Trigger>
+          {!pending && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  className="task-saved-view-menu"
+                  aria-label={t("tasks.noteActions")}
+                >
+                  <Ellipsis />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-44">
+                <DropdownMenuItem
+                  onSelect={() => {
+                    actionOwnsFocus.current = true;
+                    setName(title);
+                  }}
+                >
+                  {t("tasks.renameNote")}
+                </DropdownMenuItem>
+                {note.state === "active" && projects.length > 0 && (
+                  <DropdownMenuSub>
+                    <DropdownMenuSubTrigger>
+                      <FolderOutput className="size-3.5" aria-hidden="true" />
+                      <span>{t("tasks.projectTree.moveToProject")}</span>
+                    </DropdownMenuSubTrigger>
+                    <DropdownMenuSubContent className="w-44">
+                      {projects.map((proj) => (
+                        <DropdownMenuItem
+                          key={proj.id}
+                          onSelect={() => onAssignProject(proj)}
+                        >
+                          <Folder className="size-3.5" aria-hidden="true" />
+                          <span className="truncate">{proj.name}</span>
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuSubContent>
+                  </DropdownMenuSub>
+                )}
+                {note.state === "active" && (
+                  <DropdownMenuItem onSelect={onToggleDefaultBookmark}>
+                    {t(
+                      isDefaultBookmark
+                        ? "tasks.unsetDefaultBookmarkNote"
+                        : "tasks.setDefaultBookmarkNote",
+                    )}
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuItem
+                  onSelect={() => onMove(canArchive ? "archived" : "active")}
+                >
+                  {t(canArchive ? "tasks.archiveNote" : "tasks.restoreNote")}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  variant="destructive"
+                  onSelect={() => {
+                    actionOwnsFocus.current = true;
+                    onDelete(trigger.current);
+                  }}
+                >
+                  {t("tasks.deleteNote")}…
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+        </div>
       )}
       <ContextMenu.Portal>
         <ContextMenu.Content
@@ -429,6 +567,26 @@ function TaskNoteRow({
             >
               {t("tasks.renameNote")}
             </ContextMenu.Item>
+          )}
+          {note.state === "active" && projects.length > 0 && (
+            <ContextMenu.Sub>
+              <ContextMenu.SubTrigger className="flex items-center justify-between gap-2">
+                <span>{t("tasks.projectTree.moveToProject")}</span>
+                <ChevronRight className="size-3.5 opacity-60" />
+              </ContextMenu.SubTrigger>
+              <ContextMenu.Portal>
+                <ContextMenu.SubContent className="task-note-menu floating-surface">
+                  {projects.map((proj) => (
+                    <ContextMenu.Item
+                      key={proj.id}
+                      onSelect={() => onAssignProject(proj)}
+                    >
+                      {proj.name}
+                    </ContextMenu.Item>
+                  ))}
+                </ContextMenu.SubContent>
+              </ContextMenu.Portal>
+            </ContextMenu.Sub>
           )}
           {note.state === "active" && (
             <ContextMenu.Item onSelect={onToggleDefaultBookmark}>

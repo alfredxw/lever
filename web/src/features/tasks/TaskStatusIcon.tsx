@@ -1,4 +1,5 @@
 import {
+  Ban,
   Circle,
   CircleAlert,
   CircleCheck,
@@ -6,18 +7,17 @@ import {
   CircleDot,
   CircleHelp,
   CircleX,
-  ListOrdered,
 } from "lucide-react";
 import type { TaskStatus } from "./taskDocument";
 
 const icons = {
   todo: Circle,
   unconfirmed: CircleHelp,
-  queued: ListOrdered,
   running: CircleDashed,
   attention: CircleAlert,
   review: CircleDot,
   done: CircleCheck,
+  cancelled: Ban,
   closed: CircleX,
 } satisfies Record<TaskStatus, typeof Circle>;
 

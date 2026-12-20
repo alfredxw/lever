@@ -11,6 +11,7 @@ import {
   AlarmClockOff,
   AlertTriangle,
   ArrowUpRight,
+  Ban,
   Bell,
   BellOff,
   CalendarClock,
@@ -19,6 +20,7 @@ import {
   ChevronRight,
   ChevronUp,
   CircleDot,
+  Copy,
   Flag,
   Folder,
   GitPullRequest,
@@ -38,6 +40,8 @@ import type {
   Agent,
   Issue,
   IssueUpdate,
+  Overview,
+  Project,
   Request,
   TaskDeadlineInput,
   TaskExecution,
@@ -82,7 +86,7 @@ import {
   useSnoozeTaskDeadline,
 } from "./taskDeadlines";
 import { TaskDeadlinePicker } from "./TaskDeadlinePicker";
-import { TaskDetailActions, TaskQueueInfo } from "./TaskDetail";
+import { TaskDetailActions } from "./TaskDetail";
 import { TaskDispatchPanel } from "./TaskDispatchPanel";
 import { TaskPriorityIcon, workItemPriorities } from "./TaskPriorityIcon";
 import {
@@ -92,11 +96,9 @@ import {
 import { TaskSourceIcon } from "./TaskSourceIcon";
 import {
   canHandOffTask,
-  formatWaitDuration,
   hasUnfinishedTaskRun,
   issueToTaskStatus,
   patchIssue,
-  queueWaitState,
   setTaskDoneState,
   type AgentQueueMetrics,
 } from "./taskBoardModel";
@@ -186,8 +188,14 @@ export function BoardTaskDetail({
   const [assigneeOpen, setAssigneeOpen] = useState(false);
   const [projectDraft, setProjectDraft] = useState("");
   const [localNoteDraft, setLocalNoteDraft] = useState("");
+  const [decisionMode, setDecisionMode] = useState<"cancel" | "duplicate" | null>(null);
+  const [cancelReasonDraft, setCancelReasonDraft] = useState("");
+  const [duplicateTargetId, setDuplicateTargetId] = useState("");
   const host = useHost();
   const queryClient = host.client;
+  const overviewProjects =
+    queryClient.getQueryData<Overview>(["overview"])?.projects ?? [];
+  const cachedAllIssues = queryClient.getQueryData<Issue[]>(["issues"]) ?? [];
   const localNoteFocusedRef = useRef(false);
   const dispatch = useTaskDispatch();
   const pendingDispatch = usePendingDispatch();
@@ -240,13 +248,11 @@ export function BoardTaskDetail({
     (issue ? { id: issue.id, title: issue.title, done: issue.done } : undefined) ??
     automation;
   const resolvedExecution = issue?.execution ?? execution;
-  const queue = !resolvedExecution ? (issue?.queue ?? workflow?.queue) : undefined;
   const status = issue
     ? issueToTaskStatus(issue)
     : task && taskStatus(task, resolvedExecution, workflow, false);
   const agentId =
     resolvedExecution?.agentId ??
-    queue?.agentId ??
     written?.agentId ??
     (issue?.assigneeAgentId || undefined);
   const agent = agents.find(({ id }) => id === agentId);
@@ -305,12 +311,42 @@ export function BoardTaskDetail({
   const activeSnooze = !!status && isTaskSnoozed({ status, snoozedUntil }, nowMs);
   const snoozeEnded = !!status && isTaskSnoozeEnded({ status, snoozedUntil }, nowMs);
   const canEditIssue =
-    record !== "automation" && !!issue && !execution && !queue;
+    record !== "automation" && !!issue && !execution;
   const canEditProject =
-    canEditIssue && issue.sourceKind !== "external" && issue.sourceKind !== "note";
+    record !== "automation" && !!issue && issue.sourceKind !== "note";
   const canHaveDeadline = record !== "automation";
   const canEditDeadline =
-    canHaveDeadline && status !== "done" && status !== "closed";
+    canHaveDeadline &&
+    status !== "done" &&
+    status !== "cancelled" &&
+    status !== "closed";
+  const duplicateCandidates = useMemo(() => {
+    if (!issue) return [];
+    const sameProject: Issue[] = [];
+    const others: Issue[] = [];
+    for (const candidate of cachedAllIssues) {
+      if (
+        candidate.id === issue.id ||
+        candidate.archived ||
+        candidate.status === "cancelled"
+      ) {
+        continue;
+      }
+      if (
+        issue.project &&
+        candidate.project &&
+        candidate.project.toLowerCase() === issue.project.toLowerCase()
+      ) {
+        sameProject.push(candidate);
+      } else {
+        others.push(candidate);
+      }
+    }
+    return [...sameProject, ...others].slice(0, 12);
+  }, [cachedAllIssues, issue]);
+  const duplicateTargetIssue = issue?.duplicateOfIssueId
+    ? cachedAllIssues.find((item) => item.id === issue.duplicateOfIssueId)
+    : undefined;
   const effectiveDeadline = useMemo(
     () =>
       canHaveDeadline
@@ -373,22 +409,6 @@ export function BoardTaskDetail({
       (req) => req.status === "pending" && req.runId === execution.runId,
     );
   }, [requests, execution?.runId]);
-
-  const waitState = queueWaitState(
-    queue,
-    queue ? agentMetrics?.get(queue.agentId) : undefined,
-    Date.now(),
-  );
-  const waitLabel =
-    waitState?.kind === "paused"
-      ? t("tasks.waitReason.paused")
-      : waitState?.kind === "slots"
-        ? t("tasks.waitReason.slots")
-        : waitState?.kind === "cooldown"
-          ? t("tasks.waitReason.cooldown", {
-              time: formatWaitDuration(waitState.remainingMs, t),
-            })
-          : undefined;
 
   useEffect(() => {
     if (!onPrev && !onNext) return;
@@ -484,7 +504,7 @@ export function BoardTaskDetail({
     onError: (err) => toast.error(err.message),
   });
 
-  const workflowUpdate = useTaskWorkflowUpdate(target, queue?.id);
+  const workflowUpdate = useTaskWorkflowUpdate(target);
   const error =
     workflowUpdate.error ?? update.error ?? draft?.error ?? query?.error;
   const conflict = error instanceof TaskNoteConflict;
@@ -698,6 +718,53 @@ export function BoardTaskDetail({
                 {task.title || t("tasks.untitled")}
               </DialogTitle>
             )}
+            {status === "cancelled" && issue && (
+              <div className="task-detail-decision-banner">
+                <div className="task-detail-decision-copy">
+                  <span className="task-detail-decision-badge">
+                    {issue.resolution === "duplicate" || issue.duplicateOfIssueId ? (
+                      <>
+                        <Copy className="size-3" aria-hidden="true" />
+                        <span>{t("tasks.decision.duplicateBadge")}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Ban className="size-3" aria-hidden="true" />
+                        <span>{t("tasks.status.cancelled")}</span>
+                      </>
+                    )}
+                  </span>
+                  {duplicateTargetIssue && (
+                    <span className="text-xs text-muted-foreground">
+                      {t("tasks.decision.duplicateOf", {
+                        title:
+                          duplicateTargetIssue.externalRef ||
+                          duplicateTargetIssue.title,
+                      })}
+                    </span>
+                  )}
+                  {issue.decisionReason && (
+                    <p className="text-xs text-foreground">
+                      {issue.decisionReason}
+                    </p>
+                  )}
+                </div>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={actionsDisabled}
+                  onClick={() =>
+                    workflowUpdate.mutate("reopen", {
+                      onSuccess: () => onTriageAction?.("reopen"),
+                    })
+                  }
+                >
+                  <RotateCcw data-icon="inline-start" />
+                  {t("tasks.decision.reopen")}
+                </Button>
+              </div>
+            )}
             <div className="task-detail-props-grid">
               <div className="task-detail-prop-cell">
                 <span className="task-detail-prop-label">
@@ -898,8 +965,50 @@ export function BoardTaskDetail({
                         </PopoverTrigger>
                         <PopoverContent
                           align="start"
-                          className="task-quick-popover w-56 p-2"
+                          className="task-quick-popover w-56 p-1.5"
                         >
+                          {overviewProjects.length > 0 && (
+                            <div className="mb-1.5 grid gap-0.5 border-b border-border/60 pb-1.5">
+                              <button
+                                type="button"
+                                className="task-quick-option"
+                                data-selected={!issue.project || undefined}
+                                onClick={() => {
+                                  updateIssueMutation.mutate({ project: "" });
+                                  setProjectOpen(false);
+                                }}
+                              >
+                                <span className="truncate text-muted-foreground">
+                                  {t("tasks.noProject")}
+                                </span>
+                                {!issue.project && (
+                                  <Check className="ml-auto size-3.5" />
+                                )}
+                              </button>
+                              {overviewProjects.map((proj: Project) => (
+                                <button
+                                  key={proj.id}
+                                  type="button"
+                                  className="task-quick-option"
+                                  data-selected={
+                                    issue.project === proj.name || undefined
+                                  }
+                                  onClick={() => {
+                                    updateIssueMutation.mutate({
+                                      project: proj.name,
+                                    });
+                                    setProjectOpen(false);
+                                  }}
+                                >
+                                  <Folder className="size-3.5 text-muted-foreground" />
+                                  <span className="truncate">{proj.name}</span>
+                                  {issue.project === proj.name && (
+                                    <Check className="ml-auto size-3.5" />
+                                  )}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                           <form
                             className="flex items-center gap-1"
                             onSubmit={(event) => {
@@ -1489,21 +1598,208 @@ export function BoardTaskDetail({
                 </Button>
               </div>
             )}
-            {queue ? (
-              <TaskQueueInfo queue={queue} waitLabel={waitLabel} />
-            ) : (
-              <TaskActivity
-                execution={execution}
-                agent={agent}
-                agents={agents}
-                onOpenRun={onOpenRun}
-              />
-            )}
+            <TaskActivity
+              execution={execution}
+              agent={agent}
+              agents={agents}
+              onOpenRun={onOpenRun}
+            />
           </div>
         )}
       </div>
       {task && status && (
         <footer className="task-board-detail-footer">
+          {decisionMode && issue && (
+            <div className="task-detail-decision-tray">
+              {decisionMode === "cancel" ? (
+                <>
+                  <div className="task-detail-decision-chips">
+                    {[
+                      t("tasks.decision.presetOutOfScope"),
+                      t("tasks.decision.presetNotRepro"),
+                      t("tasks.decision.presetDeferred"),
+                    ].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        className="task-decision-chip"
+                        data-selected={cancelReasonDraft === preset || undefined}
+                        onClick={() => setCancelReasonDraft(preset)}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      className="h-7 text-xs"
+                      placeholder={t("tasks.decision.cancelReasonPlaceholder")}
+                      value={cancelReasonDraft}
+                      onChange={(event) =>
+                        setCancelReasonDraft(event.target.value)
+                      }
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                          event.preventDefault();
+                          workflowUpdate.mutate(
+                            {
+                              action: "cancel",
+                              decisionReason: cancelReasonDraft.trim(),
+                            },
+                            {
+                              onSuccess: () => {
+                                setDecisionMode(null);
+                                setCancelReasonDraft("");
+                                toast(t("tasks.decision.cancelledToast"), {
+                                  duration: 8_000,
+                                  action: {
+                                    label: t("tasks.undo"),
+                                    onClick: () => {
+                                      void changeTaskWorkflow(
+                                        target,
+                                        "reopen",
+                                        undefined,
+                                        queryClient,
+                                      );
+                                    },
+                                  },
+                                });
+                              },
+                            },
+                          );
+                        }
+                      }}
+                    />
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => setDecisionMode(null)}
+                    >
+                      {t("common.cancel")}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="default"
+                      disabled={workflowUpdate.isPending}
+                      onClick={() => {
+                        workflowUpdate.mutate(
+                          {
+                            action: "cancel",
+                            decisionReason: cancelReasonDraft.trim(),
+                          },
+                          {
+                            onSuccess: () => {
+                              setDecisionMode(null);
+                              setCancelReasonDraft("");
+                              toast(t("tasks.decision.cancelledToast"), {
+                                duration: 8_000,
+                                action: {
+                                  label: t("tasks.undo"),
+                                  onClick: () => {
+                                    void changeTaskWorkflow(
+                                      target,
+                                      "reopen",
+                                      undefined,
+                                      queryClient,
+                                    );
+                                  },
+                                },
+                              });
+                            },
+                          },
+                        );
+                      }}
+                    >
+                      {t("tasks.decision.confirmCancel")}
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="task-detail-dup-list">
+                    {duplicateCandidates.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">
+                        {t("tasks.decision.noDuplicateCandidates")}
+                      </p>
+                    ) : (
+                      duplicateCandidates.map((cand) => (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          className="task-detail-dup-option"
+                          data-selected={
+                            duplicateTargetId === cand.id || undefined
+                          }
+                          onClick={() => setDuplicateTargetId(cand.id)}
+                        >
+                          {cand.externalRef && (
+                            <span className="task-review-ref">
+                              {cand.externalRef}
+                            </span>
+                          )}
+                          <span className="truncate">{cand.title}</span>
+                          {duplicateTargetId === cand.id && (
+                            <Check className="ml-auto size-3.5 shrink-0" />
+                          )}
+                        </button>
+                      ))
+                    )}
+                  </div>
+                  <div className="flex items-center justify-end gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        setDecisionMode(null);
+                        setDuplicateTargetId("");
+                      }}
+                    >
+                      {t("common.cancel")}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="default"
+                      disabled={!duplicateTargetId || workflowUpdate.isPending}
+                      onClick={() => {
+                        workflowUpdate.mutate(
+                          {
+                            action: "duplicate",
+                            duplicateOfIssueId: duplicateTargetId,
+                          },
+                          {
+                            onSuccess: () => {
+                              setDecisionMode(null);
+                              setDuplicateTargetId("");
+                              toast(t("tasks.decision.duplicateToast"), {
+                                duration: 8_000,
+                                action: {
+                                  label: t("tasks.undo"),
+                                  onClick: () => {
+                                    void changeTaskWorkflow(
+                                      target,
+                                      "reopen",
+                                      undefined,
+                                      queryClient,
+                                    );
+                                  },
+                                },
+                              });
+                            },
+                          },
+                        );
+                      }}
+                    >
+                      {t("tasks.decision.confirmDuplicate")}
+                    </Button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
           {canFollowup && (
             <form
               className="task-detail-followup"
@@ -1535,23 +1831,61 @@ export function BoardTaskDetail({
             </form>
           )}
           <div className="task-board-detail-footer-actions">
-            <TaskBoardActions
-              task={{ ...target, title: task.title }}
-              status={status}
-              snoozedUntil={snoozedUntil}
-              nowMs={nowMs}
-              snoozeOpen={snoozeOpen}
-              onSnoozeOpenChange={onSnoozeOpenChange}
-              disabled={actionsDisabled}
-              inline
-              onDeleted={() => {
-                onTriageAction?.("delete");
-                onClose?.();
-              }}
-              onActionApplied={(action, meta) => {
-                onTriageAction?.(action, meta);
-              }}
-            />
+            <div className="flex items-center gap-1">
+              <TaskBoardActions
+                task={{ ...target, title: task.title }}
+                status={status}
+                snoozedUntil={snoozedUntil}
+                nowMs={nowMs}
+                snoozeOpen={snoozeOpen}
+                onSnoozeOpenChange={onSnoozeOpenChange}
+                disabled={actionsDisabled}
+                inline
+                onDeleted={() => {
+                  onTriageAction?.("delete");
+                  onClose?.();
+                }}
+                onActionApplied={(action, meta) => {
+                  onTriageAction?.(action, meta);
+                }}
+              />
+              {issue &&
+                record !== "automation" &&
+                status !== "done" &&
+                status !== "cancelled" &&
+                status !== "closed" && (
+                  <>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      disabled={actionsDisabled}
+                      onClick={() =>
+                        setDecisionMode((prev) =>
+                          prev === "duplicate" ? null : "duplicate",
+                        )
+                      }
+                    >
+                      <Copy className="size-3" aria-hidden="true" />
+                      <span>{t("tasks.decision.markDuplicate")}</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      disabled={actionsDisabled}
+                      onClick={() =>
+                        setDecisionMode((prev) =>
+                          prev === "cancel" ? null : "cancel",
+                        )
+                      }
+                    >
+                      <Ban className="size-3" aria-hidden="true" />
+                      <span>{t("tasks.decision.cancelWork")}</span>
+                    </Button>
+                  </>
+                )}
+            </div>
             <TaskDetailActions
               task={{ title: task.title, status }}
               onOpenChat={
@@ -1578,9 +1912,7 @@ export function BoardTaskDetail({
                   : undefined
               }
               onComplete={
-                !actionsDisabled &&
-                !workflow?.queue &&
-                !hasUnfinishedTaskRun(execution)
+                !actionsDisabled && !hasUnfinishedTaskRun(execution)
                   ? () =>
                       update.mutate(true, {
                         onSuccess: () => onTriageAction?.("complete"),
@@ -1590,7 +1922,7 @@ export function BoardTaskDetail({
               onReopen={
                 actionsDisabled
                   ? undefined
-                  : status === "closed"
+                  : status === "closed" || status === "cancelled"
                     ? () =>
                         workflowUpdate.mutate("reopen", {
                           onSuccess: () => onTriageAction?.("reopen"),
@@ -1629,11 +1961,6 @@ export function BoardTaskDetail({
                 activeAgents.length > 0 &&
                 !pendingDispatch
                   ? () => void acceptAndEnqueue()
-                  : undefined
-              }
-              onWithdraw={
-                !actionsDisabled && queue
-                  ? () => workflowUpdate.mutate("withdraw")
                   : undefined
               }
             />

@@ -135,6 +135,7 @@ import {
   SessionEvidencePills,
 } from "./SessionEvidences";
 import { SessionWatchBar, useSessionWatches } from "./SessionWatchBar";
+import { TopicWorkItemRibbon } from "./TopicWorkItemRibbon";
 import { buildTopicPreview } from "./topicPreview";
 import {
   summarizeTopicDiff,
@@ -2006,6 +2007,20 @@ function TopicConversationContent({
           )}
         </div>
       )}
+      <TopicWorkItemRibbon
+        session={session}
+        agent={agent}
+        effectiveTaskId={effectiveTaskId}
+        title={topicTitle(session, props.root) || t("chat.topic")}
+        latestRun={latestRun}
+        activeRun={activeRun}
+        enabled={enabled}
+        onLocateWorkItem={
+          onLocate
+            ? (issueId) => onLocate({ ...session, taskId: issueId })
+            : undefined
+        }
+      />
       {hasToolbar && (
         <div className="topic-toolbar">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">

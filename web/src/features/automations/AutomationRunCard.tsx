@@ -110,7 +110,7 @@ export function LinkedWorkItemsList({
     if (item.done) return false;
     const wf = workflows.get(item.id);
     const ex = executions.get(item.id);
-    return !wf?.accepted && !wf?.closed && !wf?.queue && !ex;
+    return !wf?.accepted && !wf?.closed && !ex;
   }).length;
 
   return (
@@ -137,7 +137,7 @@ export function LinkedWorkItemsList({
         const ex = executions.get(item.id);
         const isDone = item.done;
         const isClosed = !!wf?.closed;
-        const isDispatched = !!wf?.queue || (!!ex && wf?.disposition !== "todo");
+        const isDispatched = !!ex && wf?.disposition !== "todo";
         const isAccepted = !!wf?.accepted;
         const isPending = !isDone && !isClosed && !isDispatched && !isAccepted;
         return (
