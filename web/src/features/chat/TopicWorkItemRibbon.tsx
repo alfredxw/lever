@@ -10,7 +10,6 @@ import {
   ListTodo,
   LoaderCircle,
   Play,
-  RotateCcw,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -21,7 +20,6 @@ import type {
   Issue,
   IssueCreate,
   IssueUpdate,
-  Overview,
   Run,
   SendInput,
   Session,
@@ -41,6 +39,10 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { computeSnoozePresetUntil } from "@/features/tasks/taskTriageLogic";
+import {
+  findBoundExecutionIssue,
+  resolveActionableWorkRibbonStage,
+} from "./topicWorkItemRibbonModel";
 
 export function TopicWorkItemRibbon({
   session,
@@ -89,18 +91,15 @@ export function TopicWorkItemRibbon({
     staleTime: 15_000,
   });
 
-  const issue = useMemo(() => {
-    const list = issuesQuery.data ?? [];
-    if (effectiveTaskId) {
-      const byId = list.find((item) => item.id === effectiveTaskId);
-      if (byId) return byId;
-    }
-    return list.find(
-      (item) =>
-        item.execution?.sessionId === session.id ||
-        item.origin?.sessionId === session.id,
-    );
-  }, [issuesQuery.data, effectiveTaskId, session.id]);
+  const issue = useMemo(
+    () =>
+      findBoundExecutionIssue(
+        issuesQuery.data ?? [],
+        session.id,
+        effectiveTaskId,
+      ),
+    [issuesQuery.data, effectiveTaskId, session.id],
+  );
 
   const defaultProjectName = useMemo(() => {
     if (agent.profile.projectId) {
@@ -272,36 +271,23 @@ export function TopicWorkItemRibbon({
     );
   }
 
-  // Bound work-item topic: compact 36-38px lifecycle ribbon.
+  // Bound work-item topic: show the top ribbon only when a user decision is required
+  // (plan ready to start execution, or completed execution ready for review).
   const isRunning = Boolean(activeRun && active(activeRun.status));
-  const isDone = issue.done || issue.status === "done";
-  const isCancelled = issue.status === "cancelled";
-  const isPlanRun = Boolean(latestRun?.disableWriteTools);
-  const planReady =
-    !isRunning && !isDone && !isCancelled && isPlanRun && latestRun?.status === "completed";
+  const actionableStage = resolveActionableWorkRibbonStage(issue, {
+    isRunning,
+    latestRun,
+  });
+  if (!actionableStage) return null;
 
-  const stage = isDone
-    ? { key: "done", label: t("tasks.status.done") }
-    : isCancelled
-      ? {
-          key: "cancelled",
-          label:
-            issue.resolution === "duplicate" || issue.duplicateOfIssueId
-              ? t("tasks.decision.duplicateBadge")
-              : t("tasks.status.cancelled"),
-        }
-      : isRunning
-        ? {
-            key: "running",
-            label: isPlanRun
-              ? t("tasks.topicRibbon.stagePlanning")
-              : t("tasks.topicRibbon.stageExecuting"),
-          }
-        : planReady
-          ? { key: "plan_ready", label: t("tasks.topicRibbon.stagePlanReady") }
-          : issue.boardStatus === "review"
-            ? { key: "review", label: t("tasks.status.review") }
-            : { key: "todo", label: t("tasks.status.todo") };
+  const planReady = actionableStage === "plan_ready";
+  const stage = planReady
+    ? { key: "plan_ready", label: t("tasks.topicRibbon.stagePlanReady") }
+    : { key: "review", label: t("tasks.status.review") };
+  const workItemLabel = issue.title.trim() || issue.project?.trim() || "";
+  const showProjectTag = Boolean(
+    issue.project && issue.project.trim() !== workItemLabel,
+  );
 
   const busy = patchIssue.isPending || startExecution.isPending;
 
@@ -312,19 +298,32 @@ export function TopicWorkItemRibbon({
           <span className="topic-work-dot" data-stage={stage.key} aria-hidden="true" />
           <span>{stage.label}</span>
         </span>
+        {workItemLabel &&
+          (onLocateWorkItem ? (
+            <button
+              type="button"
+              className="topic-work-title"
+              title={workItemLabel}
+              onClick={() => onLocateWorkItem(issue.id)}
+            >
+              <ListTodo className="size-3 shrink-0 opacity-75" aria-hidden="true" />
+              <span className="truncate">{workItemLabel}</span>
+              <ArrowUpRight className="size-3 shrink-0 opacity-65" aria-hidden="true" />
+            </button>
+          ) : (
+            <span className="topic-work-title" title={workItemLabel}>
+              <ListTodo className="size-3 shrink-0 opacity-75" aria-hidden="true" />
+              <span className="truncate">{workItemLabel}</span>
+            </span>
+          ))}
         {issue.externalRef && (
           <span className="topic-work-ref">{issue.externalRef}</span>
         )}
-        {issue.project && (
-          <button
-            type="button"
-            className="topic-work-project"
-            onClick={() => onLocateWorkItem?.(issue.id)}
-          >
+        {showProjectTag && (
+          <span className="topic-work-project">
             <Folder className="size-3 shrink-0" aria-hidden="true" />
             <span className="truncate">{issue.project}</span>
-            <ArrowUpRight className="size-3 shrink-0 opacity-65" aria-hidden="true" />
-          </button>
+          </span>
         )}
       </div>
 
@@ -345,11 +344,11 @@ export function TopicWorkItemRibbon({
             <span>{t("tasks.topicRibbon.startExecution")}</span>
           </Button>
         )}
-        {!isRunning && !isDone && !isCancelled && canWrite && (
+        {canWrite && (
           <Button
             type="button"
             size="xs"
-            variant={planReady ? "ghost" : "outline"}
+            variant={planReady ? "ghost" : "default"}
             disabled={busy}
             onClick={() => {
               patchIssue.mutate(
@@ -374,23 +373,6 @@ export function TopicWorkItemRibbon({
           >
             <Check className="size-3" />
             <span>{t("tasks.topicRibbon.markDone")}</span>
-          </Button>
-        )}
-        {(isDone || isCancelled) && canWrite && (
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            disabled={busy}
-            onClick={() =>
-              patchIssue.mutate({
-                id: issue.id,
-                patch: isCancelled ? { action: "reopen" } : { done: false },
-              })
-            }
-          >
-            <RotateCcw className="size-3" />
-            <span>{t("tasks.decision.reopen")}</span>
           </Button>
         )}
         <Popover open={cancelOpen} onOpenChange={setCancelOpen}>
@@ -470,7 +452,7 @@ export function TopicWorkItemRibbon({
                 <span>{t("tasks.topicRibbon.viewInWorks")}</span>
               </DropdownMenuItem>
             )}
-            {!isDone && !isCancelled && canWrite && (
+            {canWrite && (
               <>
                 <DropdownMenuItem
                   onSelect={() => {

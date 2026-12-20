@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.CircularProgressIndicator
@@ -28,6 +29,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.lever.mobile.ui.workspace.RemoteDesktopDialog
+import app.lever.mobile.ui.works.BoundWorkTaskDetailSheet
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.*
 import app.lever.mobile.store.LeverStore
@@ -106,6 +108,7 @@ fun TopicDetailScreen(
     var editingSentRun by remember(route.deviceId, route.chatId, route.topicId) { mutableStateOf<ArchiveRecord?>(null) }
     var forwardQuote by remember { mutableStateOf<MessageQuote?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var inspectingWorkTask by remember { mutableStateOf<UnifiedTaskItem?>(null) }
     var showDrawer by remember { mutableStateOf(false) }
     var isLaunchingNewTopic by remember(route.deviceId, route.chatId, route.topicId) { mutableStateOf(false) }
     val worksState by store.worksStore.state.collectAsState()
@@ -123,6 +126,20 @@ fun TopicDetailScreen(
     ObserveTimelineScrollAnchor(anchor)
 
     val runs = topic?.runs.orEmpty()
+    val topicTaskId = store.sessionRecord(route.deviceId, route.topicId)?.taskId?.takeIf { it.isNotBlank() }
+    val boundWorkTask = remember(worksState.unifiedTasks, route.deviceId, route.topicId, topicTaskId) {
+        findBoundExecutionTask(
+            tasks = worksState.unifiedTasks,
+            deviceId = route.deviceId,
+            topicId = route.topicId,
+            sessionTaskId = topicTaskId,
+        )
+    }
+    val latestRun = remember(runs) { runs.lastOrNull() }
+    val isTopicRunning = remember(runs) { runs.any { isActiveRunStatus(it.status) } }
+    val actionableWorkStage = remember(boundWorkTask, isTopicRunning, latestRun) {
+        boundWorkTask?.let { resolveActionableWorkStage(it, isTopicRunning, latestRun) }
+    }
 
     val (newTopicChatId, newTopicIsPrivate) = store.resolveNewTopicDestination(
         deviceId = route.deviceId,
@@ -171,6 +188,9 @@ fun TopicDetailScreen(
             } else {
                 null
             },
+            onInspectWorkItem = boundWorkTask?.let { task ->
+                { inspectingWorkTask = task }
+            },
             onBack = { store.closeTopic() },
             onOpenDrawer = {
                 LeverHaptics.light(view)
@@ -189,33 +209,13 @@ fun TopicDetailScreen(
             },
         )
 
-        val boundWorkTask = remember(worksState.unifiedTasks, route.deviceId, route.topicId) {
-            worksState.unifiedTasks.firstOrNull {
-                it.deviceId == route.deviceId && it.execution?.sessionId == route.topicId
-            }
-        }
-        val latestRun = remember(runs) { runs.lastOrNull() }
-        val isTopicRunning = remember(runs) { runs.any { isActiveRunStatus(it.status) } }
-
-        if (boundWorkTask != null) {
-            val isPlanRun = latestRun?.disableWriteTools == true
-            val isPlanReady = !isTopicRunning && !boundWorkTask.isCompletedOrClosed && isPlanRun && latestRun?.status == "completed"
+        if (boundWorkTask != null && actionableWorkStage != null) {
             val canControlWork = device?.online == true && device.node?.readOnlyFs != true && agent?.archived != true
-            val stageLabel = when {
-                boundWorkTask.done -> L("已完成", "Done")
-                boundWorkTask.isDuplicate -> L("已标重", "Duplicate")
-                boundWorkTask.isCancelled || boundWorkTask.isArchived -> L("已取消", "Cancelled")
-                isTopicRunning -> if (isPlanRun) L("出方案中", "Planning") else L("执行中", "Executing")
-                isPlanReady -> L("方案待确认", "Plan Ready")
-                boundWorkTask.boardStatus == "review" -> L("待验收", "Ready for Review")
-                else -> L("待办", "To Do")
+            val stageLabel = when (actionableWorkStage) {
+                BoundWorkActionStage.PLAN_READY -> L("方案待确认", "Plan Ready")
+                BoundWorkActionStage.REVIEW -> L("待验收", "Ready for Review")
             }
-            val dotColor = when {
-                boundWorkTask.done || (isTopicRunning && !isPlanRun) -> colors.runningEmerald
-                isPlanReady || boundWorkTask.boardStatus == "review" -> colors.approvalAmber
-                isTopicRunning -> colors.accentBlue
-                else -> colors.inkTertiary
-            }
+            val workItemTitle = boundWorkTask.title.trim().ifBlank { boundWorkTask.project.orEmpty().trim() }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -227,20 +227,43 @@ fun TopicDetailScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
-                Text(
-                    text = buildString {
-                        boundWorkTask.project?.takeIf { it.isNotBlank() }?.let { append(it).append(" · ") }
-                        append(stageLabel)
-                    },
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.inkPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (isPlanReady && canControlWork) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .iosPressClickable {
+                            LeverHaptics.light(view)
+                            inspectingWorkTask = boundWorkTask
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(colors.approvalAmber))
+                    Text(
+                        text = stageLabel,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.inkPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    if (workItemTitle.isNotEmpty()) {
+                        Text(
+                            text = "·",
+                            fontSize = 12.sp,
+                            color = colors.inkTertiary,
+                        )
+                        Text(
+                            text = workItemTitle,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                }
+                if (actionableWorkStage == BoundWorkActionStage.PLAN_READY && canControlWork) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
@@ -260,7 +283,7 @@ fun TopicDetailScreen(
                     ) {
                         Text(L("按方案开始执行", "Start Execution"), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = colors.surface)
                     }
-                } else if (boundWorkTask.boardStatus == "review" && canControlWork) {
+                } else if (actionableWorkStage == BoundWorkActionStage.REVIEW && canControlWork) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
@@ -273,6 +296,18 @@ fun TopicDetailScreen(
                     ) {
                         Text(L("确认完成", "Approve & Done"), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = colors.surface)
                     }
+                } else {
+                    Icon(
+                        imageVector = Icons.Outlined.ChevronRight,
+                        contentDescription = L("查看关联工作项", "View Work Item"),
+                        tint = colors.inkTertiary,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .iosPressClickable {
+                                LeverHaptics.light(view)
+                                inspectingWorkTask = boundWorkTask
+                            },
+                    )
                 }
             }
         }
@@ -1121,5 +1156,49 @@ fun TopicDetailScreen(
             onDismiss = { forwardQuote = null },
         )
     }
+
+    inspectingWorkTask?.let { task ->
+        BoundWorkTaskDetailSheet(
+            initialTask = task,
+            store = store,
+            state = state,
+            onDismiss = { inspectingWorkTask = null },
+        )
     }
+    }
+}
+
+internal enum class BoundWorkActionStage {
+    PLAN_READY,
+    REVIEW,
+}
+
+internal fun findBoundExecutionTask(
+    tasks: List<UnifiedTaskItem>,
+    deviceId: String,
+    topicId: String,
+    sessionTaskId: String? = null,
+): UnifiedTaskItem? {
+    val deviceTasks = tasks.filter { it.deviceId == deviceId }
+    if (!sessionTaskId.isNullOrBlank()) {
+        deviceTasks.firstOrNull { it.taskId == sessionTaskId }?.let { return it }
+    }
+    if (topicId.isBlank()) return null
+    return deviceTasks.firstOrNull { it.execution?.sessionId == topicId }
+}
+
+internal fun resolveActionableWorkStage(
+    task: UnifiedTaskItem,
+    isTopicRunning: Boolean,
+    latestRun: ArchiveRecord?,
+): BoundWorkActionStage? {
+    if (isTopicRunning) return null
+    if (task.isCompletedOrClosed || task.isDecisionClosed) return null
+    if (latestRun?.disableWriteTools == true && latestRun.status == "completed") {
+        return BoundWorkActionStage.PLAN_READY
+    }
+    if (task.boardStatus == "review") {
+        return BoundWorkActionStage.REVIEW
+    }
+    return null
 }

@@ -6163,6 +6163,9 @@ button.pending-mark:focus-visible {
   gap: 8px;
   min-width: 0;
 }
+.topic-work-ribbon-meta {
+  flex: 1 1 auto;
+}
 .topic-work-stage {
   display: inline-flex;
   align-items: center;
@@ -6170,6 +6173,30 @@ button.pending-mark:focus-visible {
   font-weight: 560;
   color: var(--foreground);
   white-space: nowrap;
+}
+.topic-work-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: min(360px, 100%);
+  border: 0;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 500;
+  outline: none;
+  box-shadow: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+button.topic-work-title {
+  cursor: pointer;
+}
+button.topic-work-title:hover,
+button.topic-work-title:focus-visible {
+  background: var(--control-hover);
 }
 .topic-work-dot {
   width: 7px;
@@ -6198,22 +6225,12 @@ button.pending-mark:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  max-width: 180px;
-  border: 0;
-  padding: 2px 6px;
+  max-width: 160px;
+  padding: 1px 5px;
   border-radius: 5px;
-  background: transparent;
   color: var(--muted-foreground);
   font-size: 11.5px;
-  cursor: pointer;
-  outline: none;
-  box-shadow: none;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-.topic-work-project:hover,
-.topic-work-project:focus-visible {
-  background: var(--control-hover);
-  color: var(--foreground);
+  white-space: nowrap;
 }
 .topic-promote-bar {
   display: flex;

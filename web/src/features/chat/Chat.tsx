@@ -2075,6 +2075,7 @@ function ChatContent(props: ChatProps) {
             }
             onSelect={onExpand}
             onCollapseTopic={collapseTopic}
+            onLocateTask={onLocateTask}
             onOpenTool={openInlineTopicTool}
           />
         ) : (

@@ -728,6 +728,7 @@ fun ConversationTopBar(
     masterHistoryCount: Int? = null,
     onOpenMasterHistory: (() -> Unit)? = null,
     onRename: (() -> Unit)? = null,
+    onInspectWorkItem: (() -> Unit)? = null,
     onBack: () -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenWorkspace: () -> Unit,
@@ -735,6 +736,8 @@ fun ConversationTopBar(
     onOpenTerminal: () -> Unit,
 ) {
     val colors = LeverTheme.colors
+    var titleMenuExpanded by remember { mutableStateOf(false) }
+    val showTitleMenu = onInspectWorkItem != null
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -755,33 +758,79 @@ fun ConversationTopBar(
             Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = L("返回", "Back"), tint = colors.inkPrimary, modifier = Modifier.size(19.dp))
         }
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier
-                .weight(1f)
-                .clip(RoundedCornerShape(18.dp))
-                .iosPressClickable { (onRename ?: onOpenDrawer)() }
-                .padding(horizontal = 4.dp, vertical = 6.dp),
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.inkPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-            if (onRename != null) {
-                Icon(
-                    Icons.Outlined.Edit,
-                    contentDescription = L("重命名", "Rename"),
-                    tint = colors.inkTertiary,
-                    modifier = Modifier.size(13.dp),
+        Box(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .iosPressClickable {
+                        if (showTitleMenu) {
+                            titleMenuExpanded = true
+                        } else {
+                            (onRename ?: onOpenDrawer)()
+                        }
+                    }
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
+                if (showTitleMenu) {
+                    Icon(
+                        Icons.Outlined.KeyboardArrowDown,
+                        contentDescription = L("话题选项", "Topic options"),
+                        tint = colors.inkTertiary,
+                        modifier = Modifier.size(15.dp),
+                    )
+                } else if (onRename != null) {
+                    Icon(
+                        Icons.Outlined.Edit,
+                        contentDescription = L("重命名", "Rename"),
+                        tint = colors.inkTertiary,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+                if (isSyncing) {
+                    CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.6.dp, color = colors.inkTertiary)
+                }
             }
-            if (isSyncing) {
-                CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.6.dp, color = colors.inkTertiary)
+
+            if (showTitleMenu) {
+                DropdownMenu(
+                    expanded = titleMenuExpanded,
+                    containerColor = colors.surface,
+                    onDismissRequest = { titleMenuExpanded = false },
+                ) {
+                    if (onRename != null) {
+                        DropdownMenuItem(
+                            text = { Text(L("重命名话题", "Rename Topic"), color = colors.inkPrimary, fontSize = 14.sp) },
+                            leadingIcon = {
+                                Icon(Icons.Outlined.Edit, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = {
+                                titleMenuExpanded = false
+                                onRename()
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text(L("查看关联工作项", "View Work Item"), color = colors.inkPrimary, fontSize = 14.sp) },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.CheckBox, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(18.dp))
+                        },
+                        onClick = {
+                            titleMenuExpanded = false
+                            onInspectWorkItem?.invoke()
+                        },
+                    )
+                }
             }
         }
 

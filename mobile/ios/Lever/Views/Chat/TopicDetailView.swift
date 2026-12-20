@@ -1899,11 +1899,17 @@ struct TopicDetailView: View {
                         Label(L("重命名话题", "Rename Topic"), systemImage: "pencil")
                     }
                 }
-                if let works,
-                   works.canEditWorks(route.deviceId),
-                   boundWorkTask == nil,
-                   agentRecord?.archived != true,
-                   !isMainSession {
+                if let task = boundWorkTask {
+                    Button {
+                        Haptics.light()
+                        inspectingWorkTask = task
+                    } label: {
+                        Label(L("查看关联工作项", "View Work Item"), systemImage: "checklist")
+                    }
+                } else if let works,
+                          works.canEditWorks(route.deviceId),
+                          agentRecord?.archived != true,
+                          !isMainSession {
                     Button {
                         Haptics.light()
                         promoteCurrentTopicToWorkItem(works: works)
@@ -1913,8 +1919,8 @@ struct TopicDetailView: View {
                 }
             }
 
-            if let works, let task = boundWorkTask {
-                topicWorkItemRibbon(works: works, task: task)
+            if let works, let task = boundWorkTask, let stage = actionableWorkStage(for: task) {
+                topicWorkItemRibbon(works: works, task: task, stage: stage)
             }
 
             if let evidences = topic?.evidences, !evidences.isEmpty {
@@ -4004,47 +4010,49 @@ struct TopicDetailView: View {
 
     // MARK: - Bound Work Item Lifecycle Ribbon & Casual Promote
 
+    private enum BoundWorkActionStage {
+        case planReady
+        case review
+    }
+
     private var boundWorkTask: BoardTask? {
-        guard let works else { return nil }
+        guard let works, !currentTopicId.isEmpty else { return nil }
         let tasks = works.boardTasks(route.deviceId)
-        if let byExec = tasks.first(where: { $0.execution?.sessionId == currentTopicId }) {
-            return byExec
+        if let taskId = store.sessionRecord(deviceId: route.deviceId, sessionId: currentTopicId)?.taskId,
+           !taskId.isEmpty,
+           let byTaskId = tasks.first(where: { $0.taskId == taskId }) {
+            return byTaskId
         }
-        if let issues = works.works[route.deviceId]?.issues,
-           let matchedIssue = issues.first(where: { $0.origin?.sessionId == currentTopicId }),
-           let task = tasks.first(where: { $0.taskId == matchedIssue.id }) {
-            return task
+        return tasks.first(where: { $0.execution?.sessionId == currentTopicId })
+    }
+
+    private func actionableWorkStage(for task: BoardTask) -> BoundWorkActionStage? {
+        guard activeTopicRun == nil else { return nil }
+        guard task.status != .done, !task.isDecisionClosed, task.status != .closed else { return nil }
+        let latestRun = contiguousRuns.last
+        if latestRun?.disableWriteTools == true && latestRun?.status == "completed" {
+            return .planReady
+        }
+        if task.status == .review {
+            return .review
         }
         return nil
     }
 
     @ViewBuilder
-    private func topicWorkItemRibbon(works: WorksStore, task: BoardTask) -> some View {
-        let latestRun = contiguousRuns.last
-        let isRunning = activeTopicRun != nil
-        let isDone = task.status == .done
-        let isCancelled = task.isDecisionClosed || task.status == .closed
-        let isPlanRun = latestRun?.disableWriteTools == true
-        let isPlanReady = !isRunning && !isDone && !isCancelled && isPlanRun && latestRun?.status == "completed"
+    private func topicWorkItemRibbon(
+        works: WorksStore,
+        task: BoardTask,
+        stage: BoundWorkActionStage
+    ) -> some View {
         let editable = works.canEditWorks(route.deviceId) && works.isOnline(route.deviceId) && agentRecord?.archived != true
-
-        let stageInfo: (label: String, dot: Color) = {
-            if isDone { return (L("已完成", "Done"), LeverTheme.runningEmerald) }
-            if isCancelled {
-                return (
-                    task.isDuplicate ? L("已标重", "Duplicate") : L("已取消", "Cancelled"),
-                    LeverTheme.inkTertiary
-                )
-            }
-            if isRunning {
-                return (
-                    isPlanRun ? L("出方案中", "Planning") : L("执行中", "Executing"),
-                    isPlanRun ? LeverTheme.syncBlue : LeverTheme.runningEmerald
-                )
-            }
-            if isPlanReady { return (L("方案待确认", "Plan Ready"), LeverTheme.approvalAmber) }
-            if task.status == .review { return (L("待验收", "Ready for Review"), LeverTheme.approvalAmber) }
-            return (task.status.label, LeverTheme.inkTertiary)
+        let stageLabel = stage == .planReady
+            ? L("方案待确认", "Plan Ready")
+            : L("待验收", "Ready for Review")
+        let workItemTitle: String = {
+            let trimmedTitle = task.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedTitle.isEmpty { return trimmedTitle }
+            return task.project.trimmingCharacters(in: .whitespacesAndNewlines)
         }()
 
         let pill = HStack(spacing: 8) {
@@ -4054,21 +4062,23 @@ struct TopicDetailView: View {
             } label: {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(stageInfo.dot)
+                        .fill(LeverTheme.approvalAmber)
                         .frame(width: 7, height: 7)
-                    if !task.project.isEmpty {
-                        Text(task.project)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                            .lineLimit(1)
+                    Text(stageLabel)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    if !workItemTitle.isEmpty {
                         Text("·")
                             .font(.system(size: 12))
                             .foregroundStyle(LeverTheme.inkTertiary)
+                        Text(workItemTitle)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
-                    Text(stageInfo.label)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(LeverTheme.inkSecondary)
-                        .lineLimit(1)
                 }
                 .contentShape(Rectangle())
             }
@@ -4076,7 +4086,7 @@ struct TopicDetailView: View {
 
             Spacer(minLength: 4)
 
-            if isPlanReady && editable {
+            if stage == .planReady && editable {
                 LiquidGlassProminentButton(
                     title: L("按方案开始执行", "Start Execution"),
                     systemImage: "play.fill",
@@ -4086,7 +4096,7 @@ struct TopicDetailView: View {
                     startPlanExecution()
                 }
                 .disabled(isStartingPlanExecution)
-            } else if task.status == .review && editable {
+            } else if stage == .review && editable {
                 LiquidGlassProminentButton(
                     title: L("确认完成", "Approve & Done"),
                     systemImage: "checkmark",

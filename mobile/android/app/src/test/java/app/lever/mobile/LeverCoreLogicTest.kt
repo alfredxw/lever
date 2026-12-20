@@ -12,6 +12,7 @@ import app.lever.mobile.ui.terminal.TerminalSurfaceCommand
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -1027,5 +1028,95 @@ class LeverCoreLogicTest {
 
         val empty = LeverJson.decodeFromString(PushTargets.serializer(), """{"hub":true,"cloud":false}""")
         assertFalse(empty.anyAvailable)
+    }
+
+    @Test
+    fun boundTopicWorkRibbonOnlyShowsForActionableExecutionStages() {
+        val execTask = UnifiedTaskItem(
+            deviceId = "mac-1",
+            deviceName = "Studio",
+            taskId = "task-1",
+            sourceKind = "manual",
+            title = "PR Watch",
+            project = "lever",
+            boardStatus = "review",
+            execution = TaskExecution(
+                record = "workItem",
+                taskId = "task-1",
+                sessionId = "topic-exec",
+                status = "completed",
+            ),
+        )
+        val unrelatedTask = UnifiedTaskItem(
+            deviceId = "mac-1",
+            deviceName = "Studio",
+            taskId = "task-2",
+            sourceKind = "manual",
+            title = "Unrelated Todo",
+            project = "lever",
+            boardStatus = "todo",
+        )
+
+        assertNull(
+            app.lever.mobile.ui.chat.findBoundExecutionTask(
+                tasks = listOf(execTask, unrelatedTask),
+                deviceId = "mac-1",
+                topicId = "topic-discussion",
+            ),
+        )
+        assertEquals(
+            "task-1",
+            app.lever.mobile.ui.chat.findBoundExecutionTask(
+                tasks = listOf(execTask, unrelatedTask),
+                deviceId = "mac-1",
+                topicId = "topic-exec",
+            )?.taskId,
+        )
+        assertEquals(
+            "task-2",
+            app.lever.mobile.ui.chat.findBoundExecutionTask(
+                tasks = listOf(execTask, unrelatedTask),
+                deviceId = "mac-1",
+                topicId = "topic-exec",
+                sessionTaskId = "task-2",
+            )?.taskId,
+        )
+
+        val completedRun = ArchiveRecord(kind = "run", id = "r1", status = "completed", disableWriteTools = false)
+        val completedPlanRun = ArchiveRecord(kind = "run", id = "r2", status = "completed", disableWriteTools = true)
+
+        assertNull(app.lever.mobile.ui.chat.resolveActionableWorkStage(execTask, isTopicRunning = true, latestRun = completedRun))
+        assertNull(app.lever.mobile.ui.chat.resolveActionableWorkStage(execTask, isTopicRunning = true, latestRun = completedPlanRun))
+        assertEquals(
+            app.lever.mobile.ui.chat.BoundWorkActionStage.PLAN_READY,
+            app.lever.mobile.ui.chat.resolveActionableWorkStage(
+                execTask.copy(boardStatus = "running"),
+                isTopicRunning = false,
+                latestRun = completedPlanRun,
+            ),
+        )
+        assertEquals(
+            app.lever.mobile.ui.chat.BoundWorkActionStage.REVIEW,
+            app.lever.mobile.ui.chat.resolveActionableWorkStage(
+                execTask,
+                isTopicRunning = false,
+                latestRun = completedRun,
+            ),
+        )
+        assertNull(app.lever.mobile.ui.chat.resolveActionableWorkStage(unrelatedTask, isTopicRunning = false, latestRun = completedRun))
+        assertNull(
+            app.lever.mobile.ui.chat.resolveActionableWorkStage(
+                execTask.copy(done = true, boardStatus = "done"),
+                isTopicRunning = false,
+                latestRun = completedPlanRun,
+            ),
+        )
+        assertNull(
+            app.lever.mobile.ui.chat.resolveActionableWorkStage(
+                execTask.copy(resolution = "cancelled"),
+                isTopicRunning = false,
+                latestRun = completedRun,
+            ),
+        )
     }
 }

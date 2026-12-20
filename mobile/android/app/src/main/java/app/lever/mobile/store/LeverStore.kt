@@ -3093,6 +3093,9 @@ class LeverStore(context: Context) {
     fun agentRecord(deviceId: String, agentId: String): ArchiveRecord? =
         indexByDevice[deviceId].orEmpty().firstOrNull { it.kind == "agent" && it.id == agentId }
 
+    fun sessionRecord(deviceId: String, sessionId: String): ArchiveRecord? =
+        indexByDevice[deviceId].orEmpty().firstOrNull { it.kind == "session" && it.id == sessionId }
+
     fun resolveNewTopicDestination(
         deviceId: String,
         agentId: String,

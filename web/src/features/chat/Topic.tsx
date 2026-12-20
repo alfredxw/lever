@@ -36,6 +36,7 @@ import {
   GitBranch,
   GitFork,
   Link2,
+  ListTodo,
   LoaderCircle,
   Maximize2,
   MessageCircle,
@@ -1260,6 +1261,7 @@ export type TopicConversationProps = {
   onOpenSiblingTopic?: (sessionId: string) => void;
   onCollapseTopic?: () => void;
   onLocate?: (session: Session) => void;
+  onLocateTask?: (taskId: string) => void;
   onLocateChannel?: (channel: string) => void;
   focus: boolean | number;
   onFocused?: (key?: number) => void;
@@ -1487,6 +1489,7 @@ function TopicConversationContent({
   onOpenSiblingTopic,
   onCollapseTopic,
   onLocate,
+  onLocateTask,
   onLocateChannel,
   focus,
   onFocused,
@@ -1873,6 +1876,16 @@ function TopicConversationContent({
       }
     />
   ) : null;
+  const locateWorkItemAction =
+    onCollapseTopic && effectiveTaskId && onLocateTask ? (
+      <TopicCornerButton
+        icon={<ListTodo />}
+        label={t("tasks.topicRibbon.viewInWorks")}
+        className="topic-corner-action-quiet"
+        visible={visible}
+        onClick={() => onLocateTask(effectiveTaskId)}
+      />
+    ) : null;
   const sessionWatches = useSessionWatches(session.id, enabled);
   if (!overview)
     return (
@@ -2018,7 +2031,7 @@ function TopicConversationContent({
         onLocateWorkItem={
           onLocate
             ? (issueId) => onLocate({ ...session, taskId: issueId })
-            : undefined
+            : onLocateTask
         }
       />
       {hasToolbar && (
@@ -2111,10 +2124,14 @@ function TopicConversationContent({
         }}
       >
         {!preview.file &&
-          (cornerAction || hasFloatingEvidences || showFloatingQuietPin) && (
+          (cornerAction ||
+            locateWorkItemAction ||
+            hasFloatingEvidences ||
+            showFloatingQuietPin) && (
             <div className="topic-floating-actions gap-1">
               {cornerAction}
-              {hasFloatingEvidences && cornerAction && (
+              {locateWorkItemAction}
+              {hasFloatingEvidences && (cornerAction || locateWorkItemAction) && (
                 <span className="topic-evidence-divider" aria-hidden="true" />
               )}
               {hasFloatingEvidences && (
