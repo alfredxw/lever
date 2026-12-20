@@ -942,8 +942,11 @@ struct UsageOverviewView: View {
                 store: store,
                 now: now
             )
+            let visibleIssues = aggregated.subscriptions.isEmpty
+                ? aggregated.issues
+                : aggregated.issues.filter { $0.kind != .offline }
 
-            if !aggregated.subscriptions.isEmpty || aggregated.issues.isEmpty {
+            if !aggregated.subscriptions.isEmpty || visibleIssues.isEmpty {
                 Section {
                     if aggregated.subscriptions.isEmpty {
                         Text(L("当前未检测到支持订阅额度查询的 Provider", "No quota-reporting providers detected"))
@@ -974,9 +977,9 @@ struct UsageOverviewView: View {
                 }
             }
 
-            if !aggregated.issues.isEmpty {
+            if !visibleIssues.isEmpty {
                 Section {
-                    ForEach(aggregated.issues) { issue in
+                    ForEach(visibleIssues) { issue in
                         hostStatusIssueBlock(issue: issue, now: now)
                     }
                 } header: {

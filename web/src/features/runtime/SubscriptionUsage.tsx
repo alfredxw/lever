@@ -35,6 +35,7 @@ import {
   formatUsageRingTitle,
   selectSummaryWindows,
   summarizeUsageRing,
+  visibleOtherHostIssues,
   type AggregatedMultiHostUsage,
   type DeduplicatedSubscription,
   type Subscription,
@@ -339,10 +340,14 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
   }, [multiHost, activeSnapshot]);
 
   const liveItems: DeduplicatedSubscription[] = aggregated.subscriptions;
+  const otherIssues = useMemo(
+    () => visibleOtherHostIssues(aggregated),
+    [aggregated],
+  );
   const hasAnyQuotaSection = multiHost
     ? liveItems.length > 0 ||
       aggregated.activeHostIssues.length > 0 ||
-      aggregated.otherHostIssues.length > 0
+      otherIssues.length > 0
     : singleHostFallbackSubs.length > 0;
 
   const hasAnyPaceTick = multiHost
@@ -351,7 +356,7 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
           (w) => computeWindowPace(w, now).elapsedPercent !== null,
         ),
       ) ||
-      [...aggregated.activeHostIssues, ...aggregated.otherHostIssues].some(
+      [...aggregated.activeHostIssues, ...otherIssues].some(
         (issue) =>
           issue.cachedSubscriptions.some((s) =>
             s.windows.some(
@@ -576,8 +581,7 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
                   <div
                     className={cn(
                       "usage-host-issues-block",
-                      liveItems.length > 0 ||
-                        aggregated.otherHostIssues.length > 0
+                      liveItems.length > 0 || otherIssues.length > 0
                         ? "usage-host-issues-block--top"
                         : "usage-host-issues-block--standalone",
                     )}
@@ -615,7 +619,7 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
                   </div>
                 )}
 
-                {aggregated.otherHostIssues.length > 0 && (
+                {otherIssues.length > 0 && (
                   <div
                     className={cn(
                       "usage-host-issues-block",
@@ -624,7 +628,7 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
                         "usage-host-issues-block--standalone",
                     )}
                   >
-                    {aggregated.otherHostIssues.map((issue) => (
+                    {otherIssues.map((issue) => (
                       <UsageHostIssueCard
                         key={issue.key}
                         issue={issue}

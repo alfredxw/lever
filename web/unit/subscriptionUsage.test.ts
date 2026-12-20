@@ -13,6 +13,7 @@ import {
   selectSummaryWindows,
   summarizeUsageRing,
   usageSources,
+  visibleOtherHostIssues,
   type HostUsageSnapshot,
 } from "../src/features/runtime/subscriptionUsageModel.ts";
 import {
@@ -648,6 +649,54 @@ test("deduplicateHostSubscriptions omits online remote hosts without quota-repor
   assert.deepEqual(aggRemoteActive.activeHostIssues, []);
   assert.deepEqual(aggRemoteActive.otherHostIssues, []);
   assert.deepEqual(aggRemoteActive.activeHostSubscriptions, []);
+});
+
+test("visibleOtherHostIssues hides offline non-active hosts while keeping online issues", () => {
+  const now = Date.parse("2026-12-14T10:00:00Z");
+  const localHost = { id: "local", name: "Local", isRemote: false, online: true, supportsUsage: true };
+  const offlineDevbox = { id: "ssh-devbox", name: "Devbox", isRemote: true, route: "ssh", online: false, supportsUsage: true };
+  const legacyHost = { id: "ssh-legacy", name: "Legacy", isRemote: true, route: "ssh", online: true, supportsUsage: false };
+  const erroredHost = { id: "win-err", name: "Windows", isRemote: true, route: "relay", online: true, supportsUsage: true };
+
+  const agg = deduplicateHostSubscriptions(
+    [
+      {
+        host: localHost,
+        status: "ready",
+        subscriptions: [
+          {
+            provider: providerInfo({ id: "codex", type: "codex", name: "Codex" }),
+            sampledAt: "2026-12-14T09:59:00Z",
+            windows: [{ id: "primary", minutes: 300, usedPercent: 20, resetsAt: "2026-12-14T12:00:00Z" }],
+          },
+        ],
+      },
+      {
+        host: offlineDevbox,
+        status: "offline",
+        subscriptions: [],
+      },
+      {
+        host: legacyHost,
+        status: "unsupported",
+        subscriptions: [],
+      },
+      {
+        host: erroredHost,
+        status: "error",
+        errorMessage: "timeout",
+        subscriptions: [],
+      },
+    ],
+    "local",
+    now,
+  );
+
+  assert.equal(agg.otherHostIssues.length, 3);
+  assert.deepEqual(
+    visibleOtherHostIssues(agg).map((issue) => `${issue.host.id}:${issue.kind}`),
+    ["ssh-legacy:unsupported", "win-err:error"],
+  );
 });
 
 test("peerUsageCache isolates by nodeId + publicKey and prunes removed or expired entries", () => {

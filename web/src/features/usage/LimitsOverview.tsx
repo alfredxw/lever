@@ -8,10 +8,11 @@ import {
   EmptyHeader,
   EmptyTitle,
 } from "@/components/ui/empty";
-import type {
-  AggregatedMultiHostUsage,
-  DeduplicatedSubscription,
-  Subscription,
+import {
+  visibleOtherHostIssues,
+  type AggregatedMultiHostUsage,
+  type DeduplicatedSubscription,
+  type Subscription,
 } from "@/features/runtime/subscriptionUsageModel";
 import { cn } from "@/lib/utils";
 import {
@@ -71,7 +72,7 @@ export function LimitsOverview({
     : [];
   const allIssues = [
     ...aggregated.activeHostIssues,
-    ...aggregated.otherHostIssues,
+    ...visibleOtherHostIssues(aggregated),
   ];
   const isEmpty = multiHost
     ? aggregated.subscriptions.length === 0 && allIssues.length === 0

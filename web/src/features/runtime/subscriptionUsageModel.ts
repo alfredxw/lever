@@ -436,6 +436,18 @@ export interface AggregatedMultiHostUsage {
   activeHostSnapshot?: HostUsageSnapshot;
 }
 
+/**
+ * Filters non-active host issues for presentation. Offline non-active hosts
+ * do not need persistent status cards inside subscription usage views (node
+ * connectivity and reconnect live in the host switcher and device settings),
+ * whereas online hosts with read/upgrade issues remain visible.
+ */
+export function visibleOtherHostIssues(
+  aggregated: Pick<AggregatedMultiHostUsage, "otherHostIssues">,
+): HostUsageIssue[] {
+  return aggregated.otherHostIssues.filter((issue) => issue.kind !== "offline");
+}
+
 function parseAccountKey(key?: string): { prefix: string; value: string } | null {
   const trimmed = key?.trim();
   if (!trimmed) return null;
