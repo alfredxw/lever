@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"lever/internal/model"
+	"lever/internal/provider"
 	"lever/internal/store"
+	"lever/internal/workspace"
 )
 
 const (
@@ -186,6 +189,80 @@ WHERE s.chat_id=? AND s.kind='topic' AND s.id<>?
 	return nil
 }
 
+// Model discovery may launch a runtime. Keep it outside the admission lock,
+// and skip previously accepted requests even if their model is now offline.
+func (a *App) checkBackgroundTopicModel(ctx context.Context, owner *execution, items []TopicCreateItem) error {
+	target := owner.profile.BackgroundTopicModel
+	if target == nil {
+		return nil
+	}
+	owner.mu.Lock()
+	allowed := owner.canCreateTopicsLocked()
+	created := slices.Clone(owner.run.CreatedTopics)
+	owner.mu.Unlock()
+	if !allowed {
+		return conflict("Topic creation requires an active interactive run with write or plan permissions")
+	}
+	checked := make(map[string]bool)
+	for _, item := range items {
+		if !item.AutoRun || checked[item.WorkingCopyID] || slices.ContainsFunc(created, func(c model.CreatedTopic) bool { return c.RequestKey == item.RequestKey }) {
+			continue
+		}
+		scope := owner.session.Scope
+		if item.WorkingCopyID != "" {
+			agent := model.Agent{ID: owner.session.AgentID, Profile: owner.profile}
+			group, err := a.selectGroupForTarget(ctx, a.Store.ReadDB(), agent, owner.session.ProjectID, item.WorkingCopyID)
+			if err != nil {
+				return err
+			}
+			scope = group.Scope
+		}
+		catalog, _, err := a.runtimeCatalog(ctx, target.Provider, workspace.CWD(scope), false)
+		if err != nil {
+			return fmt.Errorf("background Topic model %s unavailable: %w", target.Model, err)
+		}
+		if !provider.HasSelectableModel(catalog, target.Model) {
+			return invalid("Background Topic model unavailable: " + target.Provider + " / " + target.Model)
+		}
+		checked[item.WorkingCopyID] = true
+	}
+	return nil
+}
+
+func backgroundTopicSelection(ctx context.Context, tx *sql.Tx, owner *execution, session model.Session) (model.Selection, error) {
+	target := owner.profile.BackgroundTopicModel
+	base := session.Selection
+	if target == nil || (target.Provider == base.Provider && target.Model == base.Model) {
+		return base, nil
+	}
+	// Reasoning effort and speed can be specific to the original model.
+	sel := model.Selection{Provider: target.Provider, Model: target.Model}
+	if target.Provider == base.Provider {
+		sel.Permission = owner.run.Selection.Permission
+		return sel, nil
+	}
+	limit, err := delegationPermissionLimit(ctx, tx, owner, owner.run.Selection.Permission)
+	if err != nil {
+		return sel, err
+	}
+	// This is the same Agent continuing work. Match the active conversation's
+	// permission, even when the Profile default differs from that conversation.
+	config, err := configuredProvider(ctx, tx, target.Provider)
+	if err != nil {
+		return sel, err
+	}
+	catalog, err := cachedCatalogForProvider(ctx, tx, config, session.Scope)
+	if err != nil {
+		return sel, err
+	}
+	permission, ok := provider.CapPermission(config, catalog, "", limit)
+	if !ok {
+		return sel, invalid("The background runtime has no permission mode within the current conversation's limit")
+	}
+	sel.Permission = permission
+	return sel, nil
+}
+
 func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, items []TopicCreateItem) ([]TopicCreateResult, error) {
 	owner := a.activeExecutionByToken(authHeader)
 	if owner == nil {
@@ -200,6 +277,9 @@ func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, 
 			return nil, invalid("A requestKey is required inside an active Lever execution")
 		}
 		digests[i] = hash(item)
+	}
+	if err := a.checkBackgroundTopicModel(ctx, owner, items); err != nil {
+		return nil, err
 	}
 
 	a.mu.Lock()
@@ -329,6 +409,12 @@ func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, 
 			}
 			if err := a.checkSessionScope(session); err != nil {
 				return err
+			}
+			if item.AutoRun {
+				session.Selection, err = backgroundTopicSelection(ctx, tx, owner, session)
+				if err != nil {
+					return err
+				}
 			}
 			if err := store.InsertTopic(tx, session, item.Brief); err != nil {
 				return err

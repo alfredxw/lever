@@ -90,6 +90,7 @@ func TestPeerAgentCreateEditArchiveRestoreAndAvatar(t *testing.T) {
 			"instructions":          "Follow strict monochrome design.",
 			"provider":              "codex",
 			"model":                 "gpt-5.4",
+			"backgroundTopicModel":  map[string]string{"provider": "codex", "model": "gpt-background"},
 			"subagentModel":         map[string]string{"provider": "codex", "model": "gpt-5.4"},
 			"effort":                "high",
 			"speed":                 "fast",
@@ -170,6 +171,7 @@ func TestPeerAgentCreateEditArchiveRestoreAndAvatar(t *testing.T) {
 		t.Fatal(err)
 	}
 	if patched.Profile.SubagentModel == nil || patched.Profile.SubagentModel.Model != "gpt-5.4" ||
+		patched.Profile.BackgroundTopicModel == nil || patched.Profile.BackgroundTopicModel.Model != "gpt-background" ||
 		patched.Profile.Description != "Patched summary" ||
 		patched.Profile.Instructions != "Updated via full PUT" ||
 		len(patched.Profile.MCPServers) != 1 || patched.Profile.MCPServers[0] != "srv-1" {
@@ -181,15 +183,16 @@ func TestPeerAgentCreateEditArchiveRestoreAndAvatar(t *testing.T) {
 	reRootResp := callPeer(t, h, actor, http.MethodPatch, "/peer/v1/agents/"+created.ID, map[string]any{
 		"updatedAt": patched.UpdatedAt,
 		"profile": map[string]any{
-			"subagentModel": nil,
-			"roots":         []map[string]any{{"id": "root", "path": roots[0].Path}},
-			"primaryRootId": "root",
+			"backgroundTopicModel": nil,
+			"subagentModel":        nil,
+			"roots":                []map[string]any{{"id": "root", "path": roots[0].Path}},
+			"primaryRootId":        "root",
 		},
 	}, http.StatusOK)
 	if err := json.Unmarshal(reRootResp, &reRooted); err != nil {
 		t.Fatal(err)
 	}
-	if reRooted.Profile.SubagentModel != nil || reRooted.Profile.Model != "gpt-5.4" {
+	if reRooted.Profile.BackgroundTopicModel != nil || reRooted.Profile.SubagentModel != nil || reRooted.Profile.Model != "gpt-5.4" {
 		t.Fatalf("PATCH did not reset the subagent model independently: %+v", reRooted.Profile)
 	}
 	storedAfterRoot, err := store.Get[model.Agent](t.Context(), h.App.Store.DB, "SELECT data FROM agents WHERE id=?", created.ID)

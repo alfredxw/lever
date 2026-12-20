@@ -53,7 +53,7 @@ type execution struct {
 	profile            model.Profile
 	profileUpdatedAt   string
 	mainAgent          bool
-	managedSubagent     *model.SubagentModel
+	managedSubagent     *model.ModelTarget
 	nativeSubagentModel string
 	delegationPolicy   model.DelegationPolicy
 	delegationMaxDepth int

@@ -75,7 +75,7 @@ func (h *Host) peerPolicy(ctx context.Context, a peerActor) (peerPolicy, error) 
 }
 
 func (h *Host) descriptor(ctx context.Context, m p.Membership) (p.NodeDescriptor, error) {
-	features := []string{p.FeatureSSHIngress, p.FeaturePeer, p.FeatureFiles, p.FeatureHostFiles, p.FeatureWorkspaceAssets, p.FeatureManage, p.FeatureTerminal, p.FeatureTerminalV2, p.FeatureDelegate, p.FeatureGit, p.FeaturePushNotices, p.FeatureChatControls, p.FeatureHealth, p.FeatureAgentSkills, p.FeatureDelegationTargets, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureUsage, p.FeatureModelRefresh, p.FeatureSubagentModel}
+	features := []string{p.FeatureSSHIngress, p.FeaturePeer, p.FeatureFiles, p.FeatureHostFiles, p.FeatureWorkspaceAssets, p.FeatureManage, p.FeatureTerminal, p.FeatureTerminalV2, p.FeatureDelegate, p.FeatureGit, p.FeaturePushNotices, p.FeatureChatControls, p.FeatureHealth, p.FeatureAgentSkills, p.FeatureDelegationTargets, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureUsage, p.FeatureModelRefresh, p.FeatureSubagentModel, p.FeatureBackgroundTopicModel}
 	n := p.NodeDescriptor{NodeID: h.App.Store.DeviceID, Platform: runtime.GOOS, Online: true, CanControl: m.Role.Controls(), ProtocolVersion: p.Version, MinCompatibleProtocol: p.Version}
 	n.Name, _ = os.Hostname()
 	if id := h.directScopeID(); id != "" && m.Hub.ID == id && m.SpaceID == id {

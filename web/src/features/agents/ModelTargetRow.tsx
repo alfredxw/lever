@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQueries } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import type { ModelInfo, ProviderInfo, SubagentModel } from "@/api/types.gen";
+import type { ModelInfo, ProviderInfo, ModelTarget } from "@/api/types.gen";
 import { RuntimeIcon } from "@/components/RuntimeIcon";
 import { SearchableSelect } from "@/components/ui/searchable-select";
 import { nodeApi } from "@/features/nodes/nodes";
@@ -23,11 +23,12 @@ type RemoteChoice = {
   capabilities?: { mcp: boolean };
 };
 
-export function SubagentModelRow(
+export function ModelTargetRow(
   props: {
+    purpose: "backgroundTopic" | "subagent";
     mainProvider: string;
-    value?: SubagentModel;
-    onChange: (model?: SubagentModel) => void;
+    value?: ModelTarget;
+    onChange: (model?: ModelTarget) => void;
   } & (
     | { providers: ProviderInfo[]; cwd: string }
     | { providers: RemoteChoice[]; nodeId: string }
@@ -99,21 +100,29 @@ export function SubagentModelRow(
             o.target.model === value.model &&
             !o.disabled,
         )));
-  const hint = unavailable
-    ? "profile.subagentUnavailable"
-    : value && main?.capabilities?.mcp === false
-      ? "profile.subagentNoTools"
-      : value && main?.type !== "codex" && main?.type !== "claude"
-        ? "profile.subagentLimited"
-        : "profile.subagentModelHint";
+  const topic = props.purpose === "backgroundTopic";
+  const label = t(
+    topic ? "profile.backgroundTopicModel" : "profile.subagentModel",
+  );
+  const hint = topic
+    ? unavailable
+      ? "profile.backgroundTopicUnavailable"
+      : "profile.backgroundTopicModelHint"
+    : unavailable
+      ? "profile.subagentUnavailable"
+      : value && main?.capabilities?.mcp === false
+        ? "profile.subagentNoTools"
+        : value && main?.type !== "codex" && main?.type !== "claude"
+          ? "profile.subagentLimited"
+          : "profile.subagentModelHint";
   return (
     <div className="profile-panel-row is-responsive">
       <div className="profile-row-copy">
-        <span className="profile-row-label">{t("profile.subagentModel")}</span>
+        <span className="profile-row-label">{label}</span>
         <span className="profile-note">{t(hint)}</span>
       </div>
       <SearchableSelect
-        label={t("profile.subagentModel")}
+        label={label}
         searchLabel={t("models.search")}
         emptyLabel={t("models.noMatches")}
         className="w-64 max-w-full"
@@ -125,7 +134,14 @@ export function SubagentModelRow(
           `${props.providers.find((p) => p.id === value.provider)?.name ?? value.provider} · ${value.model}`
         }
         options={[
-          { id: "default", label: t("profile.subagentDefault") },
+          {
+            id: "default",
+            label: t(
+              topic
+                ? "profile.backgroundTopicDefault"
+                : "profile.subagentDefault",
+            ),
+          },
           ...options,
           ...catalogs.flatMap((q, i) =>
             q.isFetching || q.isError

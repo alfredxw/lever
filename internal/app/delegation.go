@@ -210,7 +210,11 @@ func (a *App) delegationPermissionMode(ctx context.Context, parent *execution) (
 	parent.mu.Lock()
 	permission := parent.run.Selection.Permission
 	parent.mu.Unlock()
-	catalog, err := cachedCatalogForProvider(ctx, a.Store.DB, parent.provider, parent.session.Scope)
+	return delegationPermissionLimit(ctx, a.Store.DB, parent, permission)
+}
+
+func delegationPermissionLimit(ctx context.Context, q store.Queryer, parent *execution, permission string) (string, error) {
+	catalog, err := cachedCatalogForProvider(ctx, q, parent.provider, parent.session.Scope)
 	if err != nil {
 		return "", err
 	}
@@ -685,7 +689,7 @@ func (a *App) delegate(ctx context.Context, parent *execution, in delegateInput)
 
 // Only the host may select a subagent target. The public delegate_start schema
 // cannot override a collaborator's model or bypass its acceptance policy.
-func (a *App) startDelegation(ctx context.Context, parent *execution, in delegateInput, sub *model.SubagentModel) (model.Delegation, error) {
+func (a *App) startDelegation(ctx context.Context, parent *execution, in delegateInput, sub *model.ModelTarget) (model.Delegation, error) {
 	parent.delegationMu.Lock()
 	defer parent.delegationMu.Unlock()
 	var d model.Delegation
@@ -734,7 +738,7 @@ func (a *App) startDelegation(ctx context.Context, parent *execution, in delegat
 	if sub != nil {
 		digest = hash(struct {
 			Task  delegateInput
-			Model model.SubagentModel
+			Model model.ModelTarget
 		}{in, *sub})
 	}
 	existing, err := store.Get[model.Delegation](ctx, a.Store.DB, "SELECT data FROM delegations WHERE parent_run_id=? AND request_key=?", parent.run.ID, in.RequestKey)

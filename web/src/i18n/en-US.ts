@@ -4053,6 +4053,10 @@ export const enUS = {
   "profile.provider": "Provider",
   "profile.chooseAvailableRuntime":
     "This runtime is unavailable. Choose another runtime.",
+  "profile.backgroundTopicModel": "Background topic model",
+  "profile.backgroundTopicDefault": "Use current conversation model",
+  "profile.backgroundTopicModelHint": "Only for new topics this agent starts automatically. Existing and manually created topics are unaffected.",
+  "profile.backgroundTopicUnavailable": "This model is unavailable. Background topics won’t switch to the main model automatically.",
   "profile.subagentModel": "Subagent model",
   "profile.subagentDefault": "Runtime default",
   "profile.subagentUnavailable": "Model unavailable. Subagents won’t fall back to the main model.",

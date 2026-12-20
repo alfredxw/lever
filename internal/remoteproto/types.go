@@ -541,8 +541,8 @@ const (
 	FeatureWorkspaceAssets   = "workspace_assets_v1"
 	FeatureSSHGateway        = "ssh_gateway_v1"
 	FeatureSSHIngress        = "ssh_ingress_v1"
-	FeatureAgentSkills       = "agent_skills_v1"
 	FeatureNativeBootstrap   = "native_bootstrap_v1"
+	FeatureAgentSkills       = "agent_skills_v1"
 	FeatureHealth            = "peer_health_v1"
 	FeatureChatControls      = "chat_controls_v1"
 	FeatureDesktop           = "desktop_v1"
@@ -563,6 +563,7 @@ const (
 	FeaturePushNotices       = "push_notices_v1"
 	FeatureClearSync         = "clear_sync_v1"
 	FeatureUsage             = "usage_v1"
+	FeatureBackgroundTopicModel = "background_topic_model_v1"
 	FeatureSubagentModel     = "subagent_model_v1"
 	FeatureModelRefresh      = "model_refresh_v1"
 )

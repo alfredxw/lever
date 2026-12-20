@@ -54,6 +54,7 @@ fun AgentProfileSheet(
     var instructions by remember(agent.id) { mutableStateOf(agent.instructions.orEmpty()) }
     var avatarSpec by remember(agent.id) { mutableStateOf(agent.avatarSpec) }
     var showAvatarPicker by remember(agent.id) { mutableStateOf(false) }
+    var backgroundTopicModel by remember(device.id, agent.id) { mutableStateOf(agent.backgroundTopicModel) }
     var subagentModel by remember(device.id, agent.id) { mutableStateOf(agent.subagentModel) }
     var selectedProvider by remember(agent.id) { mutableStateOf(agent.provider.orEmpty()) }
     var selectedModel by remember(agent.id) { mutableStateOf(agent.model.orEmpty()) }
@@ -167,6 +168,7 @@ fun AgentProfileSheet(
                                         profile = PeerAgentProfilePatch(
                                             description = description.trim(),
                                             instructions = instructions,
+                                            backgroundTopicModel = if (backgroundTopicModel != agent.backgroundTopicModel) LeverJson.encodeToJsonElement(backgroundTopicModel) else null,
                                             subagentModel = if (subagentModel != agent.subagentModel) LeverJson.encodeToJsonElement(subagentModel) else null,
                                             provider = selectedProvider.ifBlank { null },
                                             model = selectedModel.ifBlank { null },
@@ -366,8 +368,11 @@ fun AgentProfileSheet(
                             }
                         }
                     }
+                    if (device.node?.features?.contains("background_topic_model_v1") == true) {
+                        ModelTargetRow(store, device.id, providers, selectedProvider, backgroundTopicModel, backgroundTopic = true) { backgroundTopicModel = it }
+                    }
                     if (device.node?.features?.contains("subagent_model_v1") == true) {
-                        SubagentModelRow(store, device.id, providers, selectedProvider, subagentModel) { subagentModel = it }
+                        ModelTargetRow(store, device.id, providers, selectedProvider, subagentModel) { subagentModel = it }
                     }
                     val currentModelInfo = models.firstOrNull { it.id == selectedModel }
                     val effortList = currentModelInfo?.efforts.orEmpty()
@@ -1160,17 +1165,18 @@ private fun formatMemoryBytes(bytes: Int): String {
 }
 
 @Composable
-internal fun SubagentModelRow(
+internal fun ModelTargetRow(
     store: LeverStore,
     deviceId: String,
     providers: List<PeerAdminChoice>,
     mainProvider: String,
-    value: SubagentModelSpec?,
-    onSelect: (SubagentModelSpec?) -> Unit,
+    value: ModelTargetSpec?,
+    backgroundTopic: Boolean = false,
+    onSelect: (ModelTargetSpec?) -> Unit,
 ) {
     val main = providers.find { it.id == mainProvider }
-    val label = L("子 Agent 模型", "Subagent model")
-    val defaultLabel = L("跟随运行时", "Runtime default")
+    val label = if (backgroundTopic) L("后台话题模型", "Background topic model") else L("子 Agent 模型", "Subagent model")
+    val defaultLabel = if (backgroundTopic) L("跟随当前会话", "Use current conversation model") else L("跟随运行时", "Runtime default")
     var expanded by remember(deviceId) { mutableStateOf(false) }
     TextButton(onClick = { expanded = true }) {
         Text(label, modifier = Modifier.weight(1f))
@@ -1185,7 +1191,9 @@ internal fun SubagentModelRow(
         title = { Text(label) },
         text = {
             Column {
-                if (main?.capabilities?.mcp == false) {
+                if (backgroundTopic) {
+                    Text(L("仅用于此 Agent 新建并自动运行的话题。", "Only for new topics this agent starts automatically."))
+                } else if (main?.capabilities?.mcp == false) {
                     Text(L("当前连接已关闭工具，无法启动 Lever 子 Agent。", "Tools are disabled on this connection. Lever can’t start subagents."))
                 } else if (main != null && main.type != "codex" && main.type != "claude") {
                     Text(L("用于 Lever 启动的子 Agent。运行时自带的工具可能自行选择模型。", "Applies to subagents started by Lever. Native tools may choose their own model."))
@@ -1201,7 +1209,7 @@ internal fun SubagentModelRow(
                             Text(p.name + " · " + if (models == null) L("加载中", "Loading") else L("暂无模型", "No models"))
                         }
                         models.orEmpty().filter { it.id.isNotBlank() && "${p.name} ${it.name} ${it.id}".contains(filter, true) }.forEach { m ->
-                            TextButton(enabled = m.requiresVersion.isNullOrEmpty(), onClick = { onSelect(SubagentModelSpec(p.id, m.id)); expanded = false }) {
+                            TextButton(enabled = m.requiresVersion.isNullOrEmpty(), onClick = { onSelect(ModelTargetSpec(p.id, m.id)); expanded = false }) {
                                 Text("${p.name} · ${m.name.ifBlank { m.id }}")
                             }
                         }

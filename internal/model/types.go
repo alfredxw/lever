@@ -352,14 +352,15 @@ type Project struct {
 	UpdatedAt     string            `json:"updatedAt"`
 }
 
-// SubagentModel pins a connection and model, never a permission or workspace.
-type SubagentModel struct {
+// ModelTarget pins a connection and model, never a permission or workspace.
+type ModelTarget struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
 }
 
 type Profile struct {
-	SubagentModel            *SubagentModel `json:"subagentModel,omitempty"`
+	BackgroundTopicModel     *ModelTarget `json:"backgroundTopicModel,omitempty"`
+	SubagentModel            *ModelTarget `json:"subagentModel,omitempty"`
 	ProjectID                string         `json:"projectId,omitempty"`
 	Description              string `json:"description,omitempty"`
 	Scope                    `tstype:",extends"`

@@ -132,7 +132,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { SubagentModelRow } from "./SubagentModelRow";
+import { ModelTargetRow } from "./ModelTargetRow";
 import AvatarPicker from "./AvatarPicker";
 import { resolveBakedAvatar } from "./bakeAvatar";
 
@@ -1947,8 +1947,19 @@ export function Profile({
             </div>
           </div>
         </div>
+        {(!host.peer || host.node?.features.includes("background_topic_model_v1")) && (
+          <ModelTargetRow
+            purpose="backgroundTopic"
+            mainProvider={p.provider}
+            providers={providers.data ?? []}
+            cwd={cwd}
+            value={p.backgroundTopicModel}
+            onChange={(backgroundTopicModel) => change({ backgroundTopicModel })}
+          />
+        )}
         {(!host.peer || host.node?.features.includes("subagent_model_v1")) && (
-          <SubagentModelRow
+          <ModelTargetRow
+            purpose="subagent"
             mainProvider={p.provider}
             providers={providers.data ?? []}
             cwd={cwd}

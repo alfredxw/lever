@@ -921,11 +921,12 @@ data class AdminProjectChoice(
 )
 
 @Serializable
-data class SubagentModelSpec(val provider: String, val model: String)
+data class ModelTargetSpec(val provider: String, val model: String)
 
 @Serializable
 data class PeerAgentProfilePatch(
     // null omits this PATCH field, JsonNull explicitly resets a saved model.
+    val backgroundTopicModel: JsonElement? = null,
     val subagentModel: JsonElement? = null,
     val description: String? = null,
     val instructions: String? = null,
@@ -1394,7 +1395,8 @@ data class ArchiveRecord(
     val acceptDelegations: Boolean? = null,
     val allowRemoteDelegation: Boolean? = null,
     val maxDelegationDepth: Int? = null,
-    val subagentModel: SubagentModelSpec? = null,
+    val backgroundTopicModel: ModelTargetSpec? = null,
+    val subagentModel: ModelTargetSpec? = null,
     val delegationWaitMode: String? = null,
     val taskConcurrency: Int? = null,
     val taskStartIntervalMinutes: Int? = null,
@@ -2000,7 +2002,8 @@ data class PeerIndex(
             val memoryEnabled: Boolean? = null,
             val memoryIsolateExternal: Boolean? = null,
             val disableNativeMemory: Boolean? = null,
-            val subagentModel: SubagentModelSpec? = null,
+            val backgroundTopicModel: ModelTargetSpec? = null,
+            val subagentModel: ModelTargetSpec? = null,
             val delegationWaitMode: String? = null,
             val taskConcurrency: Int? = null,
             val taskStartIntervalMinutes: Int? = null,
@@ -2037,6 +2040,7 @@ data class PeerIndex(
             memoryEnabled = profile.memoryEnabled,
             memoryIsolateExternal = profile.memoryIsolateExternal,
             disableNativeMemory = profile.disableNativeMemory,
+            backgroundTopicModel = profile.backgroundTopicModel,
             subagentModel = profile.subagentModel,
             delegationWaitMode = profile.delegationWaitMode,
             taskConcurrency = profile.taskConcurrency,

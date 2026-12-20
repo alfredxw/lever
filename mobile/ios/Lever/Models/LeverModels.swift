@@ -1047,14 +1047,15 @@ struct PeerRootInput: Encodable, Sendable, Equatable, Hashable, Identifiable {
     }
 }
 
-struct SubagentModelSpec: Codable, Sendable, Hashable {
+struct ModelTargetSpec: Codable, Sendable, Hashable {
     var provider: String
     var model: String
 }
 
 struct PeerAgentProfileBody: Encodable, Sendable {
     // PATCH distinguishes omitted (unchanged) from explicit null (reset).
-    var subagentModel: SubagentModelSpec?? = nil
+    var backgroundTopicModel: ModelTargetSpec?? = nil
+    var subagentModel: ModelTargetSpec?? = nil
     var description: String? = nil
     var instructions: String? = nil
     var provider: String? = nil
@@ -1463,7 +1464,8 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var acceptDelegations: Bool?
     var allowRemoteDelegation: Bool?
     var maxDelegationDepth: Int?
-    var subagentModel: SubagentModelSpec?
+    var backgroundTopicModel: ModelTargetSpec?
+    var subagentModel: ModelTargetSpec?
     var delegationWaitMode: String?
     var taskConcurrency: Int?
     var taskStartIntervalMinutes: Int?
@@ -1506,7 +1508,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case pendingCount, replyCount, sourceRunId, sequence, createdAt, updatedAt
         case questions, options, answer, allowOnce, expiresAt, autoAnswered
         case instructions, projectId, skills, disabledSkills
-        case subagentModel, delegationPolicy, delegations, acceptDelegations, allowRemoteDelegation, maxDelegationDepth, delegationWaitMode
+        case backgroundTopicModel, subagentModel, delegationPolicy, delegations, acceptDelegations, allowRemoteDelegation, maxDelegationDepth, delegationWaitMode
         case taskConcurrency, taskStartIntervalMinutes, taskQueuePaused, localOnly, archived
         case memoryEnabled, memoryIsolateExternal, disableNativeMemory
         case source, channel, delegationSender, backgroundOnly, parentRunId
@@ -3722,7 +3724,8 @@ struct PeerIndex: Decodable {
             let delegations: [DelegationRuleSpec]?
             let acceptDelegations, allowRemoteDelegation: Bool?
             let maxDelegationDepth: Int?
-            let subagentModel: SubagentModelSpec?
+            let backgroundTopicModel: ModelTargetSpec?
+            let subagentModel: ModelTargetSpec?
             let delegationWaitMode: String?
             let memoryEnabled, memoryIsolateExternal, disableNativeMemory: Bool?
             let taskConcurrency, taskStartIntervalMinutes: Int?
@@ -3762,6 +3765,7 @@ struct PeerIndex: Decodable {
             r.memoryEnabled = profile.memoryEnabled
             r.memoryIsolateExternal = profile.memoryIsolateExternal
             r.disableNativeMemory = profile.disableNativeMemory
+            r.backgroundTopicModel = profile.backgroundTopicModel
             r.subagentModel = profile.subagentModel
             r.delegationWaitMode = profile.delegationWaitMode
             r.taskConcurrency = profile.taskConcurrency

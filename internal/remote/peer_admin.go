@@ -421,6 +421,10 @@ func (q *peerRequest) saveAgent(w http.ResponseWriter, r *http.Request) (any, er
 		}
 		if r.Method == http.MethodPatch {
 			next = saved
+			if saved.Profile.BackgroundTopicModel != nil {
+				target := *saved.Profile.BackgroundTopicModel
+				next.Profile.BackgroundTopicModel = &target
+			}
 			if saved.Profile.SubagentModel != nil {
 				sub := *saved.Profile.SubagentModel
 				next.Profile.SubagentModel = &sub

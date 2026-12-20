@@ -23,7 +23,7 @@ import type {
   Root,
 } from "@/api/types.gen";
 import type { NodeDescriptor } from "@/api/hub.gen";
-import { SubagentModelRow } from "@/features/agents/SubagentModelRow";
+import { ModelTargetRow } from "@/features/agents/ModelTargetRow";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import AvatarPicker from "@/features/agents/AvatarPicker";
 import { AgentMemoryCard } from "@/features/agents/AgentMemoryCard";
@@ -230,6 +230,7 @@ export function NodeAgentForm({
   );
   const [provider, setProvider] = useState(agent?.profile.provider ?? "");
   const [model, setModel] = useState(agent?.profile.model ?? "");
+  const [backgroundTopicModel, setBackgroundTopicModel] = useState(agent?.profile.backgroundTopicModel);
   const [subagentModel, setSubagentModel] = useState(agent?.profile.subagentModel);
   const [effort, setEffort] = useState(agent?.profile.effort ?? "");
   const [permission, setPermission] = useState<string>(
@@ -443,6 +444,7 @@ export function NodeAgentForm({
         instructions,
         provider,
         model,
+        backgroundTopicModel: node.features.includes("background_topic_model_v1") ? backgroundTopicModel ?? null : undefined,
         subagentModel: node.features.includes("subagent_model_v1") ? subagentModel ?? null : undefined,
         effort,
         permission,
@@ -762,8 +764,19 @@ export function NodeAgentForm({
             />
           )}
 
+          {node.features.includes("background_topic_model_v1") && (
+            <ModelTargetRow
+              purpose="backgroundTopic"
+              mainProvider={provider}
+              providers={providers.data ?? []}
+              nodeId={id}
+              value={backgroundTopicModel}
+              onChange={setBackgroundTopicModel}
+            />
+          )}
           {node.features.includes("subagent_model_v1") && (
-            <SubagentModelRow
+            <ModelTargetRow
+              purpose="subagent"
               mainProvider={provider}
               providers={providers.data ?? []}
               nodeId={id}

@@ -1980,14 +1980,15 @@ export interface Project extends Scope {
   updatedAt: string;
 }
 /**
- * SubagentModel pins a connection and model, never a permission or workspace.
+ * ModelTarget pins a connection and model, never a permission or workspace.
  */
-export interface SubagentModel {
+export interface ModelTarget {
   provider: string;
   model: string;
 }
 export interface Profile extends Scope {
-  subagentModel?: SubagentModel;
+  backgroundTopicModel?: ModelTarget;
+  subagentModel?: ModelTarget;
   projectId?: string;
   description?: string;
   instructions: string;

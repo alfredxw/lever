@@ -67,6 +67,9 @@ fun CreateAgentSheet(
     var instructions by remember(initialTemplate?.id) { mutableStateOf(initialTemplate?.instructions.orEmpty()) }
 
     var providers by remember { mutableStateOf<List<PeerAdminChoice>>(emptyList()) }
+    var backgroundTopicModel by remember(selectedDeviceId, initialTemplate?.id) {
+        mutableStateOf(initialTemplate?.backgroundTopicModel?.takeIf { selectedDeviceId == initialDeviceId })
+    }
     var subagentModel by remember(selectedDeviceId, initialTemplate?.id) {
         mutableStateOf(initialTemplate?.subagentModel?.takeIf { selectedDeviceId == initialDeviceId })
     }
@@ -219,6 +222,7 @@ fun CreateAgentSheet(
                             val profile = PeerAgentProfilePatch(
                                 description = description.trim(),
                                 instructions = instructions,
+                                backgroundTopicModel = backgroundTopicModel?.takeIf { selectedDevice?.node?.features?.contains("background_topic_model_v1") == true }?.let { LeverJson.encodeToJsonElement(it) },
                                 subagentModel = subagentModel?.takeIf { selectedDevice?.node?.features?.contains("subagent_model_v1") == true }?.let { LeverJson.encodeToJsonElement(it) },
                                 provider = selectedProvider,
                                 model = selectedModel.ifBlank { null },
@@ -389,8 +393,11 @@ fun CreateAgentSheet(
                 }
             }
 
+            if (selectedDevice?.node?.features?.contains("background_topic_model_v1") == true) {
+                ModelTargetRow(store, selectedDeviceId, providers, selectedProvider, backgroundTopicModel, backgroundTopic = true) { backgroundTopicModel = it }
+            }
             if (selectedDevice?.node?.features?.contains("subagent_model_v1") == true) {
-                SubagentModelRow(store, selectedDeviceId, providers, selectedProvider, subagentModel) { subagentModel = it }
+                ModelTargetRow(store, selectedDeviceId, providers, selectedProvider, subagentModel) { subagentModel = it }
             }
 
             // Remote directory / project selector

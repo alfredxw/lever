@@ -21,7 +21,7 @@ func TestSubagentModel(t *testing.T) {
 	}
 	no := false
 	parent.Profile.AcceptDelegations = &no
-	parent.Profile.SubagentModel = &model.SubagentModel{Provider: "claude", Model: "claude-review"}
+	parent.Profile.SubagentModel = &model.ModelTarget{Provider: "claude", Model: "claude-review"}
 	f.request("PUT", "/agents/"+parent.ID, parent, 200, &parent)
 	call := mcpCall{Name: "subagent_start", Arguments: map[string]any{"task": "inspect parsing", "requestKey": "parse"}}
 	run, got := runMCPTurn(f, chat.ID, "main", "", call, call,
@@ -76,7 +76,7 @@ func TestSubagentModel(t *testing.T) {
 func TestSubagentModelUnavailable(t *testing.T) {
 	f := newFixture(t)
 	a := f.agent("codex")
-	a.Profile.SubagentModel = &model.SubagentModel{Provider: "claude"}
+	a.Profile.SubagentModel = &model.ModelTarget{Provider: "claude"}
 	f.request("PUT", "/agents/"+a.ID, a, 400, nil)
 	a.Profile.SubagentModel.Model = "removed-model"
 	f.request("PUT", "/agents/"+a.ID, a, 200, &a)
@@ -111,7 +111,7 @@ func TestSubagentTargetProviders(t *testing.T) {
 			}
 			target := catalog.Models[0].ID
 			parent := f.agent("codex")
-			parent.Profile.SubagentModel = &model.SubagentModel{Provider: id, Model: target}
+			parent.Profile.SubagentModel = &model.ModelTarget{Provider: id, Model: target}
 			parent.Profile.Permission = "auto"
 			if kind == "codex" {
 				parent.Profile.Permission = "read_only"
@@ -150,7 +150,7 @@ func TestSubagentParentProviders(t *testing.T) {
 				id = f.acpProvider("caller", "--named-permissions").ID
 			}
 			parent := f.agent(id)
-			parent.Profile.SubagentModel = &model.SubagentModel{Provider: "codex", Model: "gpt-test"}
+			parent.Profile.SubagentModel = &model.ModelTarget{Provider: "codex", Model: "gpt-test"}
 			f.request("PUT", "/agents/"+parent.ID, parent, 200, &parent)
 			chat := f.chat(parent)
 			_, got := runMCPTurn(f, chat.ID, "main", "", mcpCall{Name: "subagent_start", Arguments: map[string]any{"task": "check", "requestKey": "check"}})
@@ -171,7 +171,7 @@ func TestSubagentParentProviders(t *testing.T) {
 func TestSubagentWithNamedCollaborator(t *testing.T) {
 	f := newFixture(t)
 	main := f.agent("codex")
-	main.Profile.SubagentModel = &model.SubagentModel{Provider: "claude", Model: "claude-review"}
+	main.Profile.SubagentModel = &model.ModelTarget{Provider: "claude", Model: "claude-review"}
 	main.Profile.DelegationPolicy = model.DelegationPolicyAll
 	main.Profile.Permission = "full_access"
 	f.request("PUT", "/agents/"+main.ID, main, 200, &main)

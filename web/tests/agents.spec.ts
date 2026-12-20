@@ -9050,6 +9050,40 @@ test("model picker hides unready providers and opens connection settings", async
   await expect(setup).toBeVisible();
 });
 
+test("background topic and subagent models can be saved and cleared independently", async ({
+  page,
+}) => {
+  await createAgent(page, "后台模型测试");
+  await openMoreTool(page);
+  const profile = page.locator('[id="panel-profile"]');
+  const topic = profile.getByRole("button", { name: "后台话题模型" });
+  const subagent = profile.getByRole("button", { name: "子 Agent 模型" });
+  const select = async (button: Locator, name: RegExp) => {
+    await button.click();
+    const saved = page.waitForResponse(
+      (res) =>
+        res.request().method() === "PUT" &&
+        new URL(res.url()).pathname.startsWith("/api/agents/"),
+    );
+    await page.getByRole("option", { name, disabled: false }).click();
+    const response = await saved;
+    expect(response.ok()).toBeTruthy();
+    return ((await response.json()) as Agent).profile;
+  };
+  await expect(topic).toContainText("跟随当前会话");
+  await expect(subagent).toContainText("跟随运行时");
+  const first = await select(topic, /Claude Opus$/i);
+  expect(first.backgroundTopicModel?.provider).toBe("claude");
+  expect(first.subagentModel).toBeUndefined();
+  const both = await select(subagent, /GPT Test/i);
+  expect(both.subagentModel?.provider).toBe("codex");
+  expect(both.backgroundTopicModel).toEqual(first.backgroundTopicModel);
+  const reset = await select(topic, /跟随当前会话/);
+  expect(reset.backgroundTopicModel).toBeUndefined();
+  expect(reset.subagentModel).toEqual(both.subagentModel);
+  await expect(topic).toContainText("跟随当前会话");
+});
+
 test("new Chats and Topics remember each Agent’s model and permission choices", async ({
   page,
 }) => {

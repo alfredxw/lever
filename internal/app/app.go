@@ -445,6 +445,26 @@ func (a *App) SaveAgent(ctx context.Context, agent model.Agent) (model.Agent, er
 	return a.saveAgentLocked(ctx, agent, nil)
 }
 
+func normalizeModelTarget(ctx context.Context, q store.Queryer, target, previous *model.ModelTarget) (*model.ModelTarget, error) {
+	if target == nil {
+		return nil, nil
+	}
+	clean := model.ModelTarget{Provider: strings.TrimSpace(target.Provider), Model: strings.TrimSpace(target.Model)}
+	if clean.Provider == "" || clean.Model == "" {
+		return nil, invalid("Choose a connection and model")
+	}
+	if err := validateSelection(&model.Selection{Model: clean.Model}); err != nil {
+		return nil, err
+	}
+	// An offline connection shouldn't block unrelated Profile edits.
+	if previous == nil || clean != *previous {
+		if _, err := configuredProvider(ctx, q, clean.Provider); err != nil {
+			return nil, err
+		}
+	}
+	return &clean, nil
+}
+
 func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave func(*sql.Tx, model.Agent) error) (model.Agent, error) {
 	agent.NodeID = ""
 	agent.Name = strings.TrimSpace(agent.Name)
@@ -516,16 +536,6 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 	}
 	p.Provider = strings.TrimSpace(p.Provider)
 	p.Model = strings.TrimSpace(p.Model)
-	if sub := p.SubagentModel; sub != nil {
-		sub = &model.SubagentModel{Provider: strings.TrimSpace(sub.Provider), Model: strings.TrimSpace(sub.Model)}
-		p.SubagentModel = sub
-		if sub.Provider == "" || sub.Model == "" {
-			return agent, invalid("Choose a connection and model for subagents")
-		}
-		if err := validateSelection(&model.Selection{Model: sub.Model}); err != nil {
-			return agent, err
-		}
-	}
 	p.Effort = strings.TrimSpace(p.Effort)
 	p.Speed = strings.TrimSpace(p.Speed)
 	if _, ok := model.NormalizeSpeed(p.Speed); !ok {
@@ -628,18 +638,17 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 	var profileChanged bool
 	var visibilityChanged bool
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
-		var oldSubagent *model.SubagentModel
+		var old model.Agent
+		var err error
 		checkAvatarImage := agent.Avatar != nil && agent.Avatar.Kind == "image"
 		if !creating {
-			old, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", agent.ID)
+			old, err = store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", agent.ID)
 			if err != nil {
 				return err
 			}
 			if agent.UpdatedAt != old.UpdatedAt {
 				return conflict("Profile changed elsewhere. Reload before saving.")
 			}
-			oldSubagent = old.Profile.SubagentModel
-			profileChanged = store.JSON(old.Profile) != store.JSON(agent.Profile) || old.Archived != agent.Archived
 			visibilityChanged = old.Archived != agent.Archived || old.LocalOnly != agent.LocalOnly
 			if !available && old.Profile.Provider != p.Provider {
 				return invalid("Runtime is disabled")
@@ -667,11 +676,15 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 				}
 			}
 		}
-		if sub := p.SubagentModel; sub != nil && (oldSubagent == nil || *oldSubagent != *sub) {
-			if _, err := configuredProvider(ctx, tx, sub.Provider); err != nil {
-				return err
-			}
+		p.BackgroundTopicModel, err = normalizeModelTarget(ctx, tx, p.BackgroundTopicModel, old.Profile.BackgroundTopicModel)
+		if err != nil {
+			return err
 		}
+		p.SubagentModel, err = normalizeModelTarget(ctx, tx, p.SubagentModel, old.Profile.SubagentModel)
+		if err != nil {
+			return err
+		}
+		profileChanged = !creating && (store.JSON(old.Profile) != store.JSON(agent.Profile) || old.Archived != agent.Archived)
 		if checkAvatarImage && !a.hasAvatarImage(agent.Avatar.Value) {
 			return invalid("Select a valid avatar")
 		}
@@ -704,7 +717,7 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 				return err
 			}
 		}
-		_, err := tx.Exec("INSERT INTO agents(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", agent.ID, store.JSON(agent))
+		_, err = tx.Exec("INSERT INTO agents(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", agent.ID, store.JSON(agent))
 		if err != nil {
 			return err
 		}
