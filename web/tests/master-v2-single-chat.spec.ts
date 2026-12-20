@@ -157,7 +157,14 @@ test("Master single-chat + floating tasks pad + native Files/Browser split pane 
   await panelRightTrigger.click();
   await expect(padCard).toBeVisible({ timeout: 10_000 });
 
-  // 4. Test /new Context Reset from Composer -> quiet ContextResetDivider -> expand -> Undo!
+  // 4. Main chat composer stays clean without the ContextMeter button, while
+  // /new Context Reset from Composer -> quiet ContextResetDivider -> expand -> Undo still works.
+  await expect(
+    inboxPage
+      .locator(".chat-composer-wrap")
+      .getByRole("button", { name: /上下文窗口|Context window/ }),
+  ).toHaveCount(0);
+
   // Wait for any active run to finish before resetting.
   await expect(inboxPage.locator(".composer-stop-button")).toHaveCount(0, {
     timeout: 15_000,

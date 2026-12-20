@@ -2568,12 +2568,6 @@ export const enUS = {
   "context.resetHistoryKept": "Messages above remain intact",
   "context.resetUndo": "Undo",
   "context.resetUndone": "Restored previous context",
-  "context.resetNewTitle": "Summarize & start fresh (/new)",
-  "context.resetNewDesc": "Carry active topics & delegations forward and refresh memory",
-  "context.resetCompactTitle": "Compact current context (/compact)",
-  "context.resetCompactDesc": "Keep prompt cache warm while trimming earlier output",
-  "context.resetClearTitle": "Clear context (/clear)",
-  "context.resetClearDesc": "Start completely fresh; history above stays visible",
   "context.resetDoneSummary": "Context summarized — undo before sending your next message",
   "context.resetDoneClear": "Context cleared — undo before sending your next message",
   "context.resetBusy": "Wait for the active turn to finish before resetting context",
@@ -3862,7 +3856,7 @@ export const enUS = {
     "Applies when creating from within a topic. Turn off to stay on the current topic.",
   "settings.showContextUsage": "Show context usage",
   "settings.showContextUsageDescription":
-    "Show the current session’s context window indicator in the composer when reported by the runtime.",
+    "Show the context window indicator in the topic composer when reported by the runtime.",
   "settings.desktopNotifications": "Agent system notifications",
   "settings.desktopNotificationsDescription":
     "Get notified of Agent replies, failures, and requests for approval or input while Lever is in the background.",

@@ -1316,12 +1316,6 @@ export const Composer = memo(function Composer({
       session.kind === "main" &&
       (hasHistory || Boolean(sessionRuntime?.context)),
   );
-  const supportsNativeCompact = Boolean(
-    sessionRuntime?.commands?.some((cmd) => cmd.name === "compact") ||
-      runtime?.type === "claude" ||
-      runtime?.type === "codex" ||
-      runtime?.type === "pi",
-  );
   const bareContextResetCommand: "summary" | "clear" | null = (() => {
     if (
       !canResetContext ||
@@ -2805,26 +2799,15 @@ export const Composer = memo(function Composer({
               <div className="composer-submit">
                 {!comparisonAgents && (
                   <>
-                    {(appPreferences.showContextUsage ||
-                      (defaultToMain && canResetContext)) &&
+                    {appPreferences.showContextUsage &&
                       !topicMode &&
                       !editingSent &&
                       !archived &&
                       !draftAgentId &&
                       session &&
-                      (sessionRuntime?.context || canResetContext) && (
-                        <ContextMeter
-                          context={sessionRuntime?.context}
-                          canReset={canResetContext}
-                          busy={running || queuedRuns.length > 0 || sending}
-                          resetting={resetContext.isPending}
-                          onResetContext={(mode) => resetContext.mutate(mode)}
-                          onCompactContext={
-                            supportsNativeCompact
-                              ? () => dispatchQuickActionSend("/compact")
-                              : undefined
-                          }
-                        />
+                      session.kind !== "main" &&
+                      sessionRuntime?.context && (
+                        <ContextMeter context={sessionRuntime.context} />
                       )}
                     <PermissionMenu
                       providerType={runtime?.type}

@@ -2454,12 +2454,6 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "context.resetHistoryKept": "上方记录完整保留",
   "context.resetUndo": "撤销",
   "context.resetUndone": "已撤销整理，恢复原上下文",
-  "context.resetNewTitle": "整理并开启新上下文 (/new)",
-  "context.resetNewDesc": "结转进行中的话题与委派要点，刷新长期记忆",
-  "context.resetCompactTitle": "压缩当前上下文 (/compact)",
-  "context.resetCompactDesc": "保留当前会话缓存，释放冗余过程输出",
-  "context.resetClearTitle": "彻底清空上下文 (/clear)",
-  "context.resetClearDesc": "不带本段摘要重新开始，上方记录完整保留",
   "context.resetDoneSummary": "已整理上一段对话，发下一句前可撤销",
   "context.resetDoneClear": "已清空当前上下文，发下一句前可撤销",
   "context.resetBusy": "当前有任务在运行，待完成后可整理上下文",
@@ -3722,7 +3716,7 @@ export const zhCN: Record<keyof typeof enUS, string> = {
     "仅在话题视图内创建时生效。关闭后留在当前话题。",
   "settings.showContextUsage": "显示上下文用量",
   "settings.showContextUsageDescription":
-    "当运行时上报上下文用量时，在输入框工具栏显示当前会话的上下文窗口占用。",
+    "当运行时上报上下文用量时，在话题输入框工具栏显示上下文窗口占用。",
   "settings.desktopNotifications": "Agent 系统通知",
   "settings.desktopNotificationsDescription":
     "Lever 在后台时，Agent 回复完成、运行失败或需要审批或输入，都会通过系统通知提醒。",
