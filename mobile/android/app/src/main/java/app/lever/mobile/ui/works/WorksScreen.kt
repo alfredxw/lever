@@ -112,6 +112,9 @@ private data class ProjectCardModel(
     val activeTaskCount: Int,
     val noteCount: Int,
     val sortStamp: Long,
+    val isPinned: Boolean = false,
+    val pinRank: Int? = null,
+    val orderRank: Int? = null,
 )
 
 private data class ActiveProjectNav(
@@ -245,6 +248,8 @@ fun WorksScreen(
                 val pNotes = devNotes.filter { it.project.orEmpty().equals(pName, ignoreCase = true) }
                 val latestNoteAt = pNotes.maxOfOrNull { it.updatedAt ?: 0L } ?: 0L
                 val linked = store.agentsForProject(devId, proj.id)
+                val pPinRank = worksStore.projectPinRank(devId, proj.id)
+                val pOrderRank = worksStore.projectOrderRank(devId, proj.id)
                 out.add(
                     ProjectCardModel(
                         deviceId = devId,
@@ -257,12 +262,17 @@ fun WorksScreen(
                         activeTaskCount = activeCount,
                         noteCount = pNotes.size,
                         sortStamp = maxOf(latestNoteAt, if (activeCount > 0) Long.MAX_VALUE / 2 else 0L),
+                        isPinned = pPinRank != null,
+                        pinRank = pPinRank,
+                        orderRank = pOrderRank,
                     ),
                 )
             }
         }
         out.sortedWith(
-            compareByDescending<ProjectCardModel> { it.activeTaskCount > 0 }
+            compareBy<ProjectCardModel> { it.pinRank ?: Int.MAX_VALUE }
+                .thenBy { it.orderRank ?: Int.MAX_VALUE }
+                .thenByDescending { it.activeTaskCount > 0 }
                 .thenByDescending { it.sortStamp }
                 .thenByDescending { it.openTaskCount }
                 .thenBy { it.name.lowercase() },
@@ -291,7 +301,11 @@ fun WorksScreen(
                     add(Triple(devId, devName, n))
                 }
             }
-        }.sortedByDescending { it.third.updatedAt ?: 0L }
+        }.sortedWith(
+            compareBy<Triple<String, String, TaskNoteSummary>> { worksStore.notePinRank(it.first, it.third.id) ?: Int.MAX_VALUE }
+                .thenBy { worksStore.noteOrderRank(it.first, it.third.id) ?: Int.MAX_VALUE }
+                .thenByDescending { it.third.updatedAt ?: 0L },
+        )
     }
 
     val hasAnyProjectNotes = remember(allActiveNotes) {
@@ -326,7 +340,15 @@ fun WorksScreen(
                     }
                 }
             }
-        }.sortedByDescending { it.third.updatedAt ?: 0L }
+        }.sortedWith(
+            if (noteStateFilter == "active") {
+                compareBy<Triple<String, String, TaskNoteSummary>> { worksStore.notePinRank(it.first, it.third.id) ?: Int.MAX_VALUE }
+                    .thenBy { worksStore.noteOrderRank(it.first, it.third.id) ?: Int.MAX_VALUE }
+                    .thenByDescending { it.third.updatedAt ?: 0L }
+            } else {
+                compareByDescending { it.third.updatedAt ?: 0L }
+            },
+        )
     }
 
     val allSources = remember(worksState.worksByDevice, deviceFilter) {
@@ -684,7 +706,7 @@ fun WorksScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Text(
-                                                L("进行中 (${activeWorkTasks.size})", "In Progress (${activeWorkTasks.size})"),
+                                                L("进行中", "In Progress"),
                                                 style = MaterialTheme.typography.labelLarge,
                                                 color = colors.inkPrimary,
                                             )
@@ -731,7 +753,7 @@ fun WorksScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Text(
-                                            L("最近待办 (${recentTodoTasks.size})", "Recent To-Do (${recentTodoTasks.size})"),
+                                            L("最近待办", "Recent To-Do"),
                                             style = MaterialTheme.typography.labelLarge,
                                             color = colors.inkPrimary,
                                         )
@@ -806,7 +828,7 @@ fun WorksScreen(
                                             color = colors.inkPrimary,
                                         )
                                         Text(
-                                            L("全部项目 (${allProjects.size}) ›", "All (${allProjects.size}) ›"),
+                                            L("全部项目 ›", "All ›"),
                                             fontSize = 12.sp,
                                             color = colors.inkSecondary,
                                             modifier = Modifier.iosPressClickable {
@@ -867,6 +889,14 @@ fun WorksScreen(
                                                             overflow = TextOverflow.Ellipsis,
                                                             modifier = Modifier.weight(1f),
                                                         )
+                                                        if (proj.isPinned) {
+                                                            Icon(
+                                                                imageVector = Icons.Outlined.PushPin,
+                                                                contentDescription = L("已置顶", "Pinned"),
+                                                                tint = colors.inkTertiary,
+                                                                modifier = Modifier.size(13.dp),
+                                                            )
+                                                        }
                                                     }
                                                     val scopeLine = proj.scopeDisplay ?: L("${proj.openTaskCount} 项待办", "${proj.openTaskCount} open")
                                                     Text(
@@ -928,7 +958,7 @@ fun WorksScreen(
                                             color = colors.inkPrimary,
                                         )
                                         Text(
-                                            L("全部笔记 (${allActiveNotes.size}) ›", "All (${allActiveNotes.size}) ›"),
+                                            L("全部笔记 ›", "All ›"),
                                             fontSize = 12.sp,
                                             color = colors.inkSecondary,
                                             modifier = Modifier.iosPressClickable { activeTab = WorksSubTab.NOTES },
@@ -951,6 +981,17 @@ fun WorksScreen(
                                     }
                                 } else {
                                     items(allActiveNotes.take(3), key = { "ov-note-${it.first}:${it.third.id}" }) { (devId, devName, note) ->
+                                        val isPinned = worksStore.isNotePinned(devId, note.id)
+                                        val isBookmark = worksStore.isBookmarkNote(devId, note.id)
+                                        var ovNoteMenu by remember(devId, note.id) { mutableStateOf(false) }
+                                        val subtitle = when {
+                                            isPinned && !note.project.isNullOrBlank() -> L("已置顶 · ${note.project}", "Pinned · ${note.project}")
+                                            isPinned && isBookmark -> L("已置顶 · 默认收藏", "Pinned · Default Bookmark")
+                                            isPinned -> L("已置顶 · 自由笔记", "Pinned · Free Note")
+                                            isBookmark && !note.project.isNullOrBlank() -> L("默认收藏 · ${note.project}", "Default Bookmark · ${note.project}")
+                                            isBookmark -> L("默认收藏", "Default Bookmark")
+                                            else -> note.project?.takeIf { it.isNotBlank() } ?: L("自由笔记", "Free Note")
+                                        }
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -966,7 +1007,11 @@ fun WorksScreen(
                                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         ) {
                                             Icon(
-                                                imageVector = Icons.AutoMirrored.Outlined.Article,
+                                                imageVector = when {
+                                                    isPinned -> Icons.Outlined.PushPin
+                                                    isBookmark -> Icons.Outlined.Bookmark
+                                                    else -> Icons.AutoMirrored.Outlined.Article
+                                                },
                                                 contentDescription = null,
                                                 tint = colors.inkSecondary,
                                                 modifier = Modifier.size(18.dp),
@@ -981,7 +1026,7 @@ fun WorksScreen(
                                                 )
                                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                                     Text(
-                                                        text = note.project?.takeIf { it.isNotBlank() } ?: L("自由笔记", "Free Note"),
+                                                        text = subtitle,
                                                         fontSize = 11.sp,
                                                         color = colors.inkTertiary,
                                                     )
@@ -990,12 +1035,39 @@ fun WorksScreen(
                                                     }
                                                 }
                                             }
-                                            Icon(
-                                                imageVector = Icons.Outlined.ChevronRight,
-                                                contentDescription = null,
-                                                tint = colors.inkTertiary,
-                                                modifier = Modifier.size(16.dp),
-                                            )
+                                            Box {
+                                                IconButton(
+                                                    onClick = { ovNoteMenu = true },
+                                                    modifier = Modifier.size(26.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Outlined.MoreVert,
+                                                        contentDescription = L("更多", "More"),
+                                                        tint = colors.inkTertiary,
+                                                        modifier = Modifier.size(16.dp),
+                                                    )
+                                                }
+                                                DropdownMenu(
+                                                    expanded = ovNoteMenu,
+                                                    onDismissRequest = { ovNoteMenu = false },
+                                                    containerColor = colors.surface,
+                                                ) {
+                                                    DropdownMenuItem(
+                                                        text = { Text(if (isPinned) L("取消置顶", "Unpin Note") else L("置顶笔记", "Pin Note"), color = colors.inkPrimary) },
+                                                        onClick = {
+                                                            ovNoteMenu = false
+                                                            worksStore.togglePinNote(devId, note.id)
+                                                        },
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = { Text(if (isBookmark) L("取消默认收藏笔记", "Unset Default Bookmark") else L("设为默认收藏笔记", "Set as Default Bookmark"), color = colors.inkPrimary) },
+                                                        onClick = {
+                                                            ovNoteMenu = false
+                                                            worksStore.setBookmarkNote(devId, if (isBookmark) "" else note.id)
+                                                        },
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1577,6 +1649,11 @@ fun WorksScreen(
                                         val projNotes = allActiveNotes.filter {
                                             it.first == proj.deviceId && it.third.project.orEmpty().equals(proj.name, ignoreCase = true)
                                         }
+                                        val sameHostTierIds = allProjects
+                                            .filter { it.deviceId == proj.deviceId && it.isPinned == proj.isPinned }
+                                            .mapNotNull { it.projectId }
+                                        val tierIndex = proj.projectId?.let { sameHostTierIds.indexOf(it) } ?: -1
+                                        var projMenuExpanded by remember(proj.deviceId, proj.projectId) { mutableStateOf(false) }
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -1605,6 +1682,14 @@ fun WorksScreen(
                                                     overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier.weight(1f),
                                                 )
+                                                if (proj.isPinned) {
+                                                    Icon(
+                                                        imageVector = Icons.Outlined.PushPin,
+                                                        contentDescription = L("已置顶", "Pinned"),
+                                                        tint = colors.inkTertiary,
+                                                        modifier = Modifier.size(14.dp),
+                                                    )
+                                                }
                                                 if (proj.activeTaskCount > 0) {
                                                     Text(
                                                         text = L("${proj.activeTaskCount} 进行中", "${proj.activeTaskCount} active"),
@@ -1616,6 +1701,68 @@ fun WorksScreen(
                                                             .background(colors.runningEmeraldSoft)
                                                             .padding(horizontal = 7.dp, vertical = 2.dp),
                                                     )
+                                                }
+                                                proj.projectId?.let { pid ->
+                                                    Box {
+                                                        IconButton(
+                                                            onClick = { projMenuExpanded = true },
+                                                            modifier = Modifier.size(26.dp),
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Outlined.MoreVert,
+                                                                contentDescription = L("项目操作", "Project actions"),
+                                                                tint = colors.inkTertiary,
+                                                                modifier = Modifier.size(17.dp),
+                                                            )
+                                                        }
+                                                        DropdownMenu(
+                                                            expanded = projMenuExpanded,
+                                                            onDismissRequest = { projMenuExpanded = false },
+                                                            containerColor = colors.surface,
+                                                        ) {
+                                                            DropdownMenuItem(
+                                                                text = { Text(if (proj.isPinned) L("取消置顶", "Unpin Project") else L("置顶项目", "Pin Project"), color = colors.inkPrimary) },
+                                                                onClick = {
+                                                                    projMenuExpanded = false
+                                                                    worksStore.togglePinProject(proj.deviceId, pid)
+                                                                },
+                                                            )
+                                                            if (tierIndex > 0) {
+                                                                DropdownMenuItem(
+                                                                    text = { Text(L("移至顶部", "Move to Top"), color = colors.inkPrimary) },
+                                                                    onClick = {
+                                                                        projMenuExpanded = false
+                                                                        worksStore.moveProjectToTop(proj.deviceId, pid, sameHostTierIds)
+                                                                    },
+                                                                )
+                                                                DropdownMenuItem(
+                                                                    text = { Text(L("上移", "Move Up"), color = colors.inkPrimary) },
+                                                                    onClick = {
+                                                                        projMenuExpanded = false
+                                                                        worksStore.moveProject(proj.deviceId, pid, -1, sameHostTierIds)
+                                                                    },
+                                                                )
+                                                            }
+                                                            if (tierIndex >= 0 && tierIndex < sameHostTierIds.lastIndex) {
+                                                                DropdownMenuItem(
+                                                                    text = { Text(L("下移", "Move Down"), color = colors.inkPrimary) },
+                                                                    onClick = {
+                                                                        projMenuExpanded = false
+                                                                        worksStore.moveProject(proj.deviceId, pid, 1, sameHostTierIds)
+                                                                    },
+                                                                )
+                                                            }
+                                                            if (worksStore.hasCustomProjectOrder(proj.deviceId)) {
+                                                                DropdownMenuItem(
+                                                                    text = { Text(L("恢复默认排序", "Reset Order"), color = colors.inkSecondary) },
+                                                                    onClick = {
+                                                                        projMenuExpanded = false
+                                                                        worksStore.resetProjectOrder(proj.deviceId)
+                                                                    },
+                                                                )
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                             proj.scopeDisplay?.let { path ->
@@ -1728,6 +1875,15 @@ fun WorksScreen(
                         ) {
                             items(allNotes, key = { "${it.first}:${it.third.id}" }) { (devId, devName, note) ->
                                 val hasLocalDraft = worksState.noteDrafts.containsKey("$devId|${note.id}")
+                                val isActiveNote = note.state != "archived" && note.state != "deleted"
+                                val isPinned = isActiveNote && worksStore.isNotePinned(devId, note.id)
+                                val isBookmark = isActiveNote && worksStore.isBookmarkNote(devId, note.id)
+                                val sameHostNoteTierIds = if (isActiveNote) {
+                                    allNotes
+                                        .filter { it.first == devId && worksStore.isNotePinned(devId, it.third.id) == isPinned }
+                                        .map { it.third.id }
+                                } else emptyList()
+                                val noteTierIdx = sameHostNoteTierIds.indexOf(note.id)
                                 var noteMenuExpanded by remember(devId, note.id) { mutableStateOf(false) }
                                 Row(
                                     modifier = Modifier
@@ -1744,7 +1900,11 @@ fun WorksScreen(
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     Icon(
-                                        imageVector = Icons.AutoMirrored.Outlined.Article,
+                                        imageVector = when {
+                                            isPinned -> Icons.Outlined.PushPin
+                                            isBookmark -> Icons.Outlined.Bookmark
+                                            else -> Icons.AutoMirrored.Outlined.Article
+                                        },
                                         contentDescription = null,
                                         tint = colors.inkSecondary,
                                         modifier = Modifier.size(20.dp),
@@ -1763,6 +1923,12 @@ fun WorksScreen(
                                             }
                                         }
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            if (isPinned) {
+                                                Text(L("已置顶", "Pinned"), fontSize = 11.sp, color = colors.inkSecondary)
+                                            }
+                                            if (isBookmark) {
+                                                Text(L("默认收藏", "Default Bookmark"), fontSize = 11.sp, color = colors.inkSecondary)
+                                            }
                                             note.project?.takeIf { it.isNotBlank() }?.let { proj ->
                                                 Text(proj, fontSize = 11.5.sp, color = colors.inkSecondary)
                                             }
@@ -1791,6 +1957,49 @@ fun WorksScreen(
                                             onDismissRequest = { noteMenuExpanded = false },
                                             containerColor = colors.surface,
                                         ) {
+                                            if (isActiveNote) {
+                                                DropdownMenuItem(
+                                                    text = { Text(if (isPinned) L("取消置顶", "Unpin Note") else L("置顶笔记", "Pin Note"), color = colors.inkPrimary) },
+                                                    onClick = {
+                                                        noteMenuExpanded = false
+                                                        worksStore.togglePinNote(devId, note.id)
+                                                    },
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text(if (isBookmark) L("取消默认收藏笔记", "Unset Default Bookmark") else L("设为默认收藏笔记", "Set as Default Bookmark"), color = colors.inkPrimary) },
+                                                    onClick = {
+                                                        noteMenuExpanded = false
+                                                        worksStore.setBookmarkNote(devId, if (isBookmark) "" else note.id)
+                                                    },
+                                                )
+                                                if (noteTierIdx > 0) {
+                                                    DropdownMenuItem(
+                                                        text = { Text(L("上移", "Move Up"), color = colors.inkPrimary) },
+                                                        onClick = {
+                                                            noteMenuExpanded = false
+                                                            worksStore.moveNote(devId, note.id, -1, sameHostNoteTierIds)
+                                                        },
+                                                    )
+                                                }
+                                                if (noteTierIdx >= 0 && noteTierIdx < sameHostNoteTierIds.lastIndex) {
+                                                    DropdownMenuItem(
+                                                        text = { Text(L("下移", "Move Down"), color = colors.inkPrimary) },
+                                                        onClick = {
+                                                            noteMenuExpanded = false
+                                                            worksStore.moveNote(devId, note.id, 1, sameHostNoteTierIds)
+                                                        },
+                                                    )
+                                                }
+                                                if (worksStore.hasCustomNoteOrder(devId)) {
+                                                    DropdownMenuItem(
+                                                        text = { Text(L("恢复默认排序", "Reset Order"), color = colors.inkSecondary) },
+                                                        onClick = {
+                                                            noteMenuExpanded = false
+                                                            worksStore.resetNoteOrder(devId)
+                                                        },
+                                                    )
+                                                }
+                                            }
                                             if (note.state == "archived" || note.state == "deleted") {
                                                 DropdownMenuItem(
                                                     text = { Text(L("恢复为活跃", "Restore to Active"), color = colors.inkPrimary) },
@@ -1934,99 +2143,12 @@ fun WorksScreen(
 
     // Task Detail Sheet
     selectedTask?.let { initialTask ->
-        val task = worksState.unifiedTasks.firstOrNull { it.compositeId == initialTask.compositeId } ?: initialTask
-        val hostOnline = store.deviceById(task.deviceId)?.online == true
-        TaskDetailModal(
-            task = task,
-            agents = state.feedRows.filter { it.device.id == task.deviceId },
-            hostOnline = hostOnline,
+        BoundWorkTaskDetailSheet(
+            initialTask = initialTask,
+            store = store,
+            state = state,
+            onOpenNote = onOpenNote,
             onDismiss = { selectedTask = null },
-            onToggleDone = {
-                worksStore.toggleTaskDone(task)
-                selectedTask = null
-            },
-            onAccept = if (task.boardStatus == "triage") {
-                {
-                    worksStore.updateIssue(task.deviceId, task.taskId, action = "accept", successBanner = L("已采纳进看板", "Accepted to board"))
-                    selectedTask = null
-                }
-            } else null,
-            onReturnToTodo = if (task.sourceKind != "automation" && (task.boardStatus in setOf("review", "done", "attention") || (task.done && !task.isArchived))) {
-                {
-                    worksStore.updateIssue(task.deviceId, task.taskId, action = "return_to_todo", successBanner = L("已退回待办", "Returned to To-Do"))
-                    selectedTask = null
-                }
-            } else null,
-            onUpdateContent = { newTitle, newBody, newProject ->
-                worksStore.updateIssue(
-                    task.deviceId,
-                    task.taskId,
-                    title = newTitle,
-                    body = newBody,
-                    project = newProject,
-                    successBanner = L("已保存任务修改", "Task updated"),
-                )
-            },
-            onSetDeadline = { dueAt, dueDate ->
-                worksStore.setTaskDeadline(task.deviceId, task.taskId, dueAt, dueDate)
-            },
-            onUpdatePriority = { prio ->
-                worksStore.updateIssue(task.deviceId, task.taskId, priority = prio)
-            },
-            onUpdateAssignee = { agentId ->
-                worksStore.updateIssue(task.deviceId, task.taskId, assigneeAgentId = agentId)
-            },
-            onUpdateLocalNote = { noteText ->
-                worksStore.updateIssue(task.deviceId, task.taskId, localNote = noteText, successBanner = L("已保存补充说明", "Note saved"))
-            },
-            onSnoozeMinutes = { mins ->
-                val until = System.currentTimeMillis() + mins * 60_000L
-                worksStore.snoozeTask(task.deviceId, task.taskId, until)
-                selectedTask = null
-            },
-            onUnsnooze = if (task.isSnoozed()) {
-                {
-                    worksStore.snoozeTask(task.deviceId, task.taskId, 0L)
-                    selectedTask = null
-                }
-            } else null,
-            onToggleArchive = {
-                worksStore.updateIssue(
-                    task.deviceId,
-                    task.taskId,
-                    archived = !task.isArchived,
-                    successBanner = if (task.isArchived) L("已重新打开", "Reopened") else L("已归档", "Archived"),
-                )
-                selectedTask = null
-            },
-            onCancel = if (!task.isCompletedOrClosed && !task.isDecisionClosed && task.sourceKind != "automation") {
-                {
-                    worksStore.cancelIssue(task.deviceId, task.taskId)
-                    selectedTask = null
-                }
-            } else null,
-            onReopen = if (task.isDecisionClosed || task.isArchived || task.done) {
-                {
-                    worksStore.reopenIssue(task.deviceId, task.taskId)
-                    selectedTask = null
-                }
-            } else null,
-            onDispatch = { agentId, mode ->
-                worksStore.dispatchTaskToAgent(task.deviceId, task.taskId, agentId, mode = mode)
-                selectedTask = null
-            },
-            onOpenLinkedNote = task.noteId?.takeIf { it.isNotBlank() }?.let { noteId ->
-                {
-                    selectedTask = null
-                    onOpenNote(task.deviceId, noteId)
-                }
-            },
-            onDelete = if (task.sourceKind != "automation") {
-                {
-                    worksStore.deleteWorkItem(task.deviceId, task.taskId)
-                    selectedTask = null
-                }
-            } else null,
         )
     }
 
@@ -2385,6 +2507,114 @@ private fun CreateNoteModal(
             }
         }
     }
+}
+
+@Composable
+internal fun BoundWorkTaskDetailSheet(
+    initialTask: UnifiedTaskItem,
+    store: LeverStore,
+    state: LeverUiState,
+    onOpenNote: ((deviceId: String, noteId: String) -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
+    val worksStore = store.worksStore
+    val worksState by worksStore.state.collectAsState()
+    val task = worksState.unifiedTasks.firstOrNull { it.compositeId == initialTask.compositeId } ?: initialTask
+    val hostOnline = store.deviceById(task.deviceId)?.online == true
+    TaskDetailModal(
+        task = task,
+        agents = state.feedRows.filter { it.device.id == task.deviceId },
+        hostOnline = hostOnline,
+        onDismiss = onDismiss,
+        onToggleDone = {
+            worksStore.toggleTaskDone(task)
+            onDismiss()
+        },
+        onAccept = if (task.boardStatus == "triage") {
+            {
+                worksStore.updateIssue(task.deviceId, task.taskId, action = "accept", successBanner = L("已采纳进看板", "Accepted to board"))
+                onDismiss()
+            }
+        } else null,
+        onReturnToTodo = if (task.sourceKind != "automation" && (task.boardStatus in setOf("review", "done", "attention") || (task.done && !task.isArchived))) {
+            {
+                worksStore.updateIssue(task.deviceId, task.taskId, action = "return_to_todo", successBanner = L("已退回待办", "Returned to To-Do"))
+                onDismiss()
+            }
+        } else null,
+        onUpdateContent = { newTitle, newBody, newProject ->
+            worksStore.updateIssue(
+                task.deviceId,
+                task.taskId,
+                title = newTitle,
+                body = newBody,
+                project = newProject,
+                successBanner = L("已保存任务修改", "Task updated"),
+            )
+        },
+        onSetDeadline = { dueAt, dueDate ->
+            worksStore.setTaskDeadline(task.deviceId, task.taskId, dueAt, dueDate)
+        },
+        onUpdatePriority = { prio ->
+            worksStore.updateIssue(task.deviceId, task.taskId, priority = prio)
+        },
+        onUpdateAssignee = { agentId ->
+            worksStore.updateIssue(task.deviceId, task.taskId, assigneeAgentId = agentId)
+        },
+        onUpdateLocalNote = { noteText ->
+            worksStore.updateIssue(task.deviceId, task.taskId, localNote = noteText, successBanner = L("已保存补充说明", "Note saved"))
+        },
+        onSnoozeMinutes = { mins ->
+            val until = System.currentTimeMillis() + mins * 60_000L
+            worksStore.snoozeTask(task.deviceId, task.taskId, until)
+            onDismiss()
+        },
+        onUnsnooze = if (task.isSnoozed()) {
+            {
+                worksStore.snoozeTask(task.deviceId, task.taskId, 0L)
+                onDismiss()
+            }
+        } else null,
+        onToggleArchive = {
+            worksStore.updateIssue(
+                task.deviceId,
+                task.taskId,
+                archived = !task.isArchived,
+                successBanner = if (task.isArchived) L("已重新打开", "Reopened") else L("已归档", "Archived"),
+            )
+            onDismiss()
+        },
+        onCancel = if (!task.isCompletedOrClosed && !task.isDecisionClosed && task.sourceKind != "automation") {
+            {
+                worksStore.cancelIssue(task.deviceId, task.taskId)
+                onDismiss()
+            }
+        } else null,
+        onReopen = if (task.isDecisionClosed || task.isArchived || task.done) {
+            {
+                worksStore.reopenIssue(task.deviceId, task.taskId)
+                onDismiss()
+            }
+        } else null,
+        onDispatch = { agentId, mode ->
+            worksStore.dispatchTaskToAgent(task.deviceId, task.taskId, agentId, mode = mode)
+            onDismiss()
+        },
+        onOpenLinkedNote = onOpenNote?.let { open ->
+            task.noteId?.takeIf { it.isNotBlank() }?.let { noteId ->
+                {
+                    onDismiss()
+                    open(task.deviceId, noteId)
+                }
+            }
+        },
+        onDelete = if (task.sourceKind != "automation") {
+            {
+                worksStore.deleteWorkItem(task.deviceId, task.taskId)
+                onDismiss()
+            }
+        } else null,
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

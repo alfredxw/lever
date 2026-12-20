@@ -333,6 +333,19 @@ struct WorksProjectDetailView: View {
                         }
                     }
 
+                    if let pid = route.projectId, !isUnassignedBucket {
+                        Divider()
+                        let isPinned = works.isProjectPinned(route.deviceId, projectId: pid)
+                        Button {
+                            works.togglePinProject(route.deviceId, projectId: pid)
+                        } label: {
+                            Label(
+                                isPinned ? L("取消置顶项目", "Unpin Project") : L("置顶项目", "Pin Project"),
+                                systemImage: isPinned ? "pin.slash" : "pin"
+                            )
+                        }
+                    }
+
                     if editable && !isUnassignedBucket {
                         Divider()
                         Button {
@@ -1741,5 +1754,479 @@ struct MoveNoteToProjectSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+    }
+}
+
+// MARK: - Native Project Pin & Reorder Sheet (Synced Across Devices)
+
+struct WorksProjectReorderSheet: View {
+    @Bindable var works: WorksStore
+    let scopedDevices: [String]
+    var initialDeviceId: String? = nil
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedDeviceId: String = ""
+
+    private var candidateDevices: [String] {
+        let withProjects = scopedDevices.filter { !works.projects(on: $0).isEmpty }
+        return withProjects.isEmpty ? scopedDevices : withProjects
+    }
+
+    private var activeDeviceId: String {
+        if candidateDevices.contains(selectedDeviceId) {
+            return selectedDeviceId
+        }
+        if let initialDeviceId, candidateDevices.contains(initialDeviceId) {
+            return initialDeviceId
+        }
+        return candidateDevices.first ?? ""
+    }
+
+    private var allProjects: [WorksProject] {
+        guard !activeDeviceId.isEmpty else { return [] }
+        return works.projects(on: activeDeviceId)
+    }
+
+    private var pinnedProjects: [WorksProject] {
+        allProjects.filter { works.isProjectPinned(activeDeviceId, projectId: $0.id) }
+    }
+
+    private var unpinnedProjects: [WorksProject] {
+        allProjects.filter { !works.isProjectPinned(activeDeviceId, projectId: $0.id) }
+    }
+
+    private var hasCustomOrder: Bool {
+        !activeDeviceId.isEmpty && works.hasCustomProjectOrder(for: [activeDeviceId])
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                VStack(spacing: 8) {
+                    if candidateDevices.count > 1 {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 7) {
+                                ForEach(candidateDevices, id: \.self) { devId in
+                                    let selected = devId == activeDeviceId
+                                    let name = works.device(devId)?.name ?? devId
+                                    Button {
+                                        Haptics.light()
+                                        selectedDeviceId = devId
+                                    } label: {
+                                        Text(name)
+                                            .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                                            .foregroundStyle(selected ? LeverTheme.canvas : LeverTheme.inkSecondary)
+                                            .padding(.horizontal, 11)
+                                            .frame(height: 28)
+                                            .background(
+                                                Capsule()
+                                                    .fill(selected ? LeverTheme.inkPrimary : LeverTheme.surfaceInset)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                        Text(L("点按图钉可置顶或取消置顶，拖动右侧手柄调整顺序并跨端同步", "Tap pin to pin/unpin. Drag handles to reorder and sync across devices."))
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .padding(.vertical, 10)
+                .background(LeverTheme.surface)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(LeverTheme.hairline).frame(height: 0.5)
+                }
+
+                if allProjects.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 28, weight: .light))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                        Text(L("暂无可排序的项目", "No projects to reorder"))
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(LeverTheme.canvas)
+                } else {
+                    List {
+                        if !pinnedProjects.isEmpty {
+                            Section {
+                                ForEach(pinnedProjects) { project in
+                                    projectReorderRow(project, isPinned: true)
+                                }
+                                .onMove { from, to in
+                                    Haptics.light()
+                                    works.reorderPinnedProjects(
+                                        activeDeviceId,
+                                        visibleIds: pinnedProjects.map(\.id),
+                                        fromOffsets: from,
+                                        toOffset: to
+                                    )
+                                }
+                            } header: {
+                                Text(L("已置顶", "Pinned"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                            }
+                        }
+
+                        if !unpinnedProjects.isEmpty {
+                            Section {
+                                ForEach(unpinnedProjects) { project in
+                                    projectReorderRow(project, isPinned: false)
+                                }
+                                .onMove { from, to in
+                                    Haptics.light()
+                                    works.reorderUnpinnedProjects(
+                                        activeDeviceId,
+                                        visibleIds: unpinnedProjects.map(\.id),
+                                        fromOffsets: from,
+                                        toOffset: to
+                                    )
+                                }
+                            } header: {
+                                Text(pinnedProjects.isEmpty ? L("全部项目", "All Projects") : L("其他项目", "Other Projects"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                            }
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
+                    .background(LeverTheme.canvas)
+                    .environment(\.editMode, .constant(.active))
+                }
+            }
+            .background(LeverTheme.canvas)
+            .navigationTitle(L("项目置顶与排序", "Pin & Reorder Projects"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(L("恢复默认", "Reset")) {
+                        works.resetProjectOrder(for: [activeDeviceId])
+                    }
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(hasCustomOrder ? LeverTheme.inkSecondary : LeverTheme.inkTertiary)
+                    .disabled(!hasCustomOrder)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L("完成", "Done")) {
+                        Haptics.light()
+                        dismiss()
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                }
+            }
+        }
+        .onAppear {
+            if selectedDeviceId.isEmpty {
+                selectedDeviceId = initialDeviceId ?? candidateDevices.first ?? ""
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func projectReorderRow(_ project: WorksProject, isPinned: Bool) -> some View {
+        let accent = ProjectAccentPalette.color(for: project.id, name: project.name)
+        return HStack(spacing: 10) {
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    works.togglePinProject(activeDeviceId, projectId: project.id)
+                }
+            } label: {
+                Image(systemName: isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(isPinned ? LeverTheme.inkPrimary : LeverTheme.inkTertiary)
+                    .frame(width: 28, height: 28)
+                    .background(LeverTheme.surfaceInset, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isPinned ? L("取消置顶 \(project.name)", "Unpin \(project.name)") : L("置顶 \(project.name)", "Pin \(project.name)"))
+
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .fill(accent)
+                .frame(width: 8, height: 8)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(project.name)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .lineLimit(1)
+
+                if let scope = project.compactScopeDisplay {
+                    Text(scope)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+        }
+        .padding(.vertical, 3)
+        .deleteDisabled(true)
+        .listRowBackground(LeverTheme.surface)
+        .listRowSeparatorTint(LeverTheme.hairline)
+    }
+}
+
+// MARK: - Native Note Pin & Reorder Sheet (Synced Across Devices)
+
+struct WorksNoteReorderSheet: View {
+    @Bindable var works: WorksStore
+    let scopedDevices: [String]
+    var initialDeviceId: String? = nil
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedDeviceId: String = ""
+
+    private var candidateDevices: [String] {
+        let withNotes = scopedDevices.filter { dev in
+            (works.works[dev]?.notes ?? []).contains { $0.state == "active" }
+        }
+        return withNotes.isEmpty ? scopedDevices : withNotes
+    }
+
+    private var activeDeviceId: String {
+        if candidateDevices.contains(selectedDeviceId) {
+            return selectedDeviceId
+        }
+        if let initialDeviceId, candidateDevices.contains(initialDeviceId) {
+            return initialDeviceId
+        }
+        return candidateDevices.first ?? ""
+    }
+
+    private var activeNotes: [TaskNoteSummary] {
+        guard !activeDeviceId.isEmpty else { return [] }
+        let org = works.organization(for: activeDeviceId)
+        let pinned = org.effectivePinnedNoteIds
+        let order = org.effectiveNoteOrder
+        return (works.works[activeDeviceId]?.notes ?? [])
+            .filter { $0.state == "active" }
+            .sorted { lhs, rhs in
+                let lPin = pinned.firstIndex(of: lhs.id)
+                let rPin = pinned.firstIndex(of: rhs.id)
+                if lPin != nil || rPin != nil {
+                    if let lp = lPin, let rp = rPin { return lp < rp }
+                    return lPin != nil
+                }
+                let lOrd = order.firstIndex(of: lhs.id)
+                let rOrd = order.firstIndex(of: rhs.id)
+                if lOrd != nil || rOrd != nil {
+                    if let lo = lOrd, let ro = rOrd { return lo < ro }
+                    return lOrd != nil
+                }
+                return works.noteUpdatedAt(activeDeviceId, lhs) > works.noteUpdatedAt(activeDeviceId, rhs)
+            }
+    }
+
+    private var pinnedNotes: [TaskNoteSummary] {
+        activeNotes.filter { works.isNotePinned(activeDeviceId, noteId: $0.id) }
+    }
+
+    private var unpinnedNotes: [TaskNoteSummary] {
+        activeNotes.filter { !works.isNotePinned(activeDeviceId, noteId: $0.id) }
+    }
+
+    private var hasCustomOrder: Bool {
+        !activeDeviceId.isEmpty && works.hasCustomNoteOrder(for: [activeDeviceId])
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                VStack(spacing: 8) {
+                    if candidateDevices.count > 1 {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 7) {
+                                ForEach(candidateDevices, id: \.self) { devId in
+                                    let selected = devId == activeDeviceId
+                                    let name = works.device(devId)?.name ?? devId
+                                    Button {
+                                        Haptics.light()
+                                        selectedDeviceId = devId
+                                    } label: {
+                                        Text(name)
+                                            .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                                            .foregroundStyle(selected ? LeverTheme.canvas : LeverTheme.inkSecondary)
+                                            .padding(.horizontal, 11)
+                                            .frame(height: 28)
+                                            .background(
+                                                Capsule()
+                                                    .fill(selected ? LeverTheme.inkPrimary : LeverTheme.surfaceInset)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                        Text(L("点按图钉可置顶或取消置顶，拖动右侧手柄调整顺序并跨端同步", "Tap pin to pin/unpin. Drag handles to reorder and sync across devices."))
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .padding(.vertical, 10)
+                .background(LeverTheme.surface)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(LeverTheme.hairline).frame(height: 0.5)
+                }
+
+                if activeNotes.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 28, weight: .light))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                        Text(L("暂无可排序的笔记", "No notes to reorder"))
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(LeverTheme.canvas)
+                } else {
+                    List {
+                        if !pinnedNotes.isEmpty {
+                            Section {
+                                ForEach(pinnedNotes) { note in
+                                    noteReorderRow(note, isPinned: true)
+                                }
+                                .onMove { from, to in
+                                    Haptics.light()
+                                    works.reorderPinnedNotes(
+                                        activeDeviceId,
+                                        visibleIds: pinnedNotes.map(\.id),
+                                        fromOffsets: from,
+                                        toOffset: to
+                                    )
+                                }
+                            } header: {
+                                Text(L("已置顶", "Pinned"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                            }
+                        }
+
+                        if !unpinnedNotes.isEmpty {
+                            Section {
+                                ForEach(unpinnedNotes) { note in
+                                    noteReorderRow(note, isPinned: false)
+                                }
+                                .onMove { from, to in
+                                    Haptics.light()
+                                    works.reorderUnpinnedNotes(
+                                        activeDeviceId,
+                                        visibleIds: unpinnedNotes.map(\.id),
+                                        fromOffsets: from,
+                                        toOffset: to
+                                    )
+                                }
+                            } header: {
+                                Text(pinnedNotes.isEmpty ? L("全部笔记", "All Notes") : L("其他笔记", "Other Notes"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                            }
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
+                    .background(LeverTheme.canvas)
+                    .environment(\.editMode, .constant(.active))
+                }
+            }
+            .background(LeverTheme.canvas)
+            .navigationTitle(L("笔记置顶与排序", "Pin & Reorder Notes"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(L("恢复默认", "Reset")) {
+                        works.resetNoteOrder(for: [activeDeviceId])
+                    }
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(hasCustomOrder ? LeverTheme.inkSecondary : LeverTheme.inkTertiary)
+                    .disabled(!hasCustomOrder)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L("完成", "Done")) {
+                        Haptics.light()
+                        dismiss()
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                }
+            }
+        }
+        .onAppear {
+            if selectedDeviceId.isEmpty {
+                selectedDeviceId = initialDeviceId ?? candidateDevices.first ?? ""
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func noteReorderRow(_ note: TaskNoteSummary, isPinned: Bool) -> some View {
+        let key = WorksStore.key(activeDeviceId, note.id)
+        let rawTitle = (works.drafts[key]?.title ?? note.title).trimmedFast
+        let shownTitle = rawTitle.isEmpty ? L("未命名笔记", "Untitled Note") : rawTitle
+        let proj = (works.drafts[key]?.project ?? note.project)?.trimmedFast ?? ""
+        let isBookmark = works.isBookmarkNote(activeDeviceId, noteId: note.id)
+        let subtitle: String = {
+            if isBookmark && !proj.isEmpty { return L("默认收藏 · \(proj)", "Default Bookmark · \(proj)") }
+            if isBookmark { return L("默认收藏", "Default Bookmark") }
+            return proj.isEmpty ? L("自由笔记", "Free Note") : proj
+        }()
+
+        return HStack(spacing: 10) {
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    works.togglePinNote(activeDeviceId, noteId: note.id)
+                }
+            } label: {
+                Image(systemName: isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(isPinned ? LeverTheme.inkPrimary : LeverTheme.inkTertiary)
+                    .frame(width: 28, height: 28)
+                    .background(LeverTheme.surfaceInset, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isPinned ? L("取消置顶 \(shownTitle)", "Unpin \(shownTitle)") : L("置顶 \(shownTitle)", "Pin \(shownTitle)"))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(shownTitle)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+        }
+        .padding(.vertical, 3)
+        .deleteDisabled(true)
+        .listRowBackground(LeverTheme.surface)
+        .listRowSeparatorTint(LeverTheme.hairline)
     }
 }

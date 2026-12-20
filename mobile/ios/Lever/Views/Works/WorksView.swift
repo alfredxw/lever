@@ -103,6 +103,10 @@ struct WorksView: View {
     @State private var editingView: EditingTaskView?
     @State private var showingManage = false
     @State private var showingAccessGuide = false
+    @State private var showingProjectReorder = false
+    @State private var projectReorderInitialDevice: String? = nil
+    @State private var showingNoteReorder = false
+    @State private var noteReorderInitialDevice: String? = nil
 
     // Board view / grouping / sorting / quick filters
     @State private var activeView: SelectedTaskView?
@@ -345,6 +349,20 @@ struct WorksView: View {
         }
         .sheet(isPresented: $showingAccessGuide) {
             AdminAccessGuideSheet(store: works.store)
+        }
+        .sheet(isPresented: $showingProjectReorder) {
+            WorksProjectReorderSheet(
+                works: works,
+                scopedDevices: scopedDevices,
+                initialDeviceId: projectReorderInitialDevice
+            )
+        }
+        .sheet(isPresented: $showingNoteReorder) {
+            WorksNoteReorderSheet(
+                works: works,
+                scopedDevices: scopedDevices,
+                initialDeviceId: noteReorderInitialDevice
+            )
         }
         .sheet(item: $creatingProjectTarget) { target in
             CreateProjectSheet(works: works, deviceId: target.deviceId) { created in
@@ -909,7 +927,27 @@ struct WorksView: View {
                 ))
             }
         }
-        return result
+        return result.sorted { lhs, rhs in
+            let lPin = lhs.projectId.flatMap { works.projectPinRank(lhs.deviceId, projectId: $0) }
+            let rPin = rhs.projectId.flatMap { works.projectPinRank(rhs.deviceId, projectId: $0) }
+            if lPin != nil || rPin != nil {
+                if let lp = lPin, let rp = rPin {
+                    if lp != rp { return lp < rp }
+                } else {
+                    return lPin != nil
+                }
+            }
+            let lOrd = lhs.projectId.flatMap { works.projectOrderRank(lhs.deviceId, projectId: $0) }
+            let rOrd = rhs.projectId.flatMap { works.projectOrderRank(rhs.deviceId, projectId: $0) }
+            if lOrd != nil || rOrd != nil {
+                if let lo = lOrd, let ro = rOrd {
+                    if lo != ro { return lo < ro }
+                } else {
+                    return lOrd != nil
+                }
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
     }
 
     private var unboundExternalSources: [(device: String, source: TaskSource)] {
@@ -983,6 +1021,24 @@ struct WorksView: View {
                     return true
                 }
                 .sorted { lhs, rhs in
+                    let lPin = lhs.projectId.flatMap { works.projectPinRank(lhs.deviceId, projectId: $0) }
+                    let rPin = rhs.projectId.flatMap { works.projectPinRank(rhs.deviceId, projectId: $0) }
+                    if lPin != nil || rPin != nil {
+                        if let lp = lPin, let rp = rPin {
+                            if lp != rp { return lp < rp }
+                        } else {
+                            return lPin != nil
+                        }
+                    }
+                    let lOrd = lhs.projectId.flatMap { works.projectOrderRank(lhs.deviceId, projectId: $0) }
+                    let rOrd = rhs.projectId.flatMap { works.projectOrderRank(rhs.deviceId, projectId: $0) }
+                    if lOrd != nil || rOrd != nil {
+                        if let lo = lOrd, let ro = rOrd {
+                            if lo != ro { return lo < ro }
+                        } else {
+                            return lOrd != nil
+                        }
+                    }
                     if lhs.activeCount != rhs.activeCount { return lhs.activeCount > rhs.activeCount }
                     if lhs.latestActivityScore != rhs.latestActivityScore { return lhs.latestActivityScore > rhs.latestActivityScore }
                     return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
@@ -994,9 +1050,24 @@ struct WorksView: View {
                         .map { (dev, $0) }
                 }
                 .sorted { lhs, rhs in
-                    let lPin = works.works[lhs.device]?.bookmarkNoteId == lhs.note.id
-                    let rPin = works.works[rhs.device]?.bookmarkNoteId == rhs.note.id
-                    if lPin != rPin { return lPin }
+                    let lPin = works.notePinRank(lhs.device, noteId: lhs.note.id)
+                    let rPin = works.notePinRank(rhs.device, noteId: rhs.note.id)
+                    if lPin != nil || rPin != nil {
+                        if let lp = lPin, let rp = rPin {
+                            if lp != rp { return lp < rp }
+                        } else {
+                            return lPin != nil
+                        }
+                    }
+                    let lOrd = works.noteOrderRank(lhs.device, noteId: lhs.note.id)
+                    let rOrd = works.noteOrderRank(rhs.device, noteId: rhs.note.id)
+                    if lOrd != nil || rOrd != nil {
+                        if let lo = lOrd, let ro = rOrd {
+                            if lo != ro { return lo < ro }
+                        } else {
+                            return lOrd != nil
+                        }
+                    }
                     return works.noteUpdatedAt(lhs.device, lhs.note) > works.noteUpdatedAt(rhs.device, rhs.note)
                 }
 
@@ -1018,7 +1089,7 @@ struct WorksView: View {
                             VStack(alignment: .leading, spacing: 9) {
                                 if !activeList.isEmpty {
                                     HStack {
-                                        WorkbenchSectionHeader(title: L("进行中", "In Progress"), count: activeList.count)
+                                        WorkbenchSectionHeader(title: L("进行中", "In Progress"))
                                         Button {
                                             Haptics.light()
                                             withAnimation(.snappy(duration: 0.22)) {
@@ -1073,7 +1144,7 @@ struct WorksView: View {
                         // 2. Recent To-Do (Quick actionable workbench shortlist)
                         VStack(alignment: .leading, spacing: 9) {
                             HStack {
-                                WorkbenchSectionHeader(title: L("最近待办", "Recent To-Do"), count: recentTodos.count)
+                                WorkbenchSectionHeader(title: L("最近待办", "Recent To-Do"))
                                 Button {
                                     Haptics.light()
                                     withAnimation(.snappy(duration: 0.22)) {
@@ -1145,7 +1216,7 @@ struct WorksView: View {
                         // 3. Recent Projects (Strictly shared Projects linked to Agents Scope)
                         VStack(alignment: .leading, spacing: 9) {
                             HStack {
-                                WorkbenchSectionHeader(title: L("最近项目", "Recent Projects"), count: recentProjects.count)
+                                WorkbenchSectionHeader(title: L("最近项目", "Recent Projects"))
                                 Button {
                                     Haptics.light()
                                     chromeState.select(.projects, animated: true)
@@ -1192,7 +1263,7 @@ struct WorksView: View {
                         // 3. Recent Notes (Direct open without switching tabs)
                         VStack(alignment: .leading, spacing: 9) {
                             HStack {
-                                WorkbenchSectionHeader(title: L("最近笔记", "Recent Notes"), count: min(recentNotes.count, 3))
+                                WorkbenchSectionHeader(title: L("最近笔记", "Recent Notes"))
                                 Button {
                                     Haptics.light()
                                     chromeState.select(.notes, animated: true)
@@ -1345,6 +1416,7 @@ struct WorksView: View {
 
     private func recentProjectCard(_ group: ProjectDisplayGroup) -> some View {
         let accent = ProjectAccentPalette.color(for: group.projectId, name: group.name)
+        let isPinned = group.projectId.map { works.isProjectPinned(group.deviceId, projectId: $0) } ?? false
         return VStack(alignment: .leading, spacing: 9) {
             Button {
                 Haptics.light()
@@ -1363,6 +1435,11 @@ struct WorksView: View {
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(LeverTheme.inkPrimary)
                         .lineLimit(1)
+                    if isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                    }
                     Spacer(minLength: 4)
                     if !group.linkedAgentIds.isEmpty {
                         AgentAvatarStack(
@@ -1425,6 +1502,57 @@ struct WorksView: View {
         .frame(width: 248, alignment: .leading)
         .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+        .contextMenu {
+            if let pid = group.projectId {
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        works.togglePinProject(group.deviceId, projectId: pid)
+                    }
+                } label: {
+                    Label(
+                        isPinned ? L("取消置顶", "Unpin Project") : L("置顶项目", "Pin Project"),
+                        systemImage: isPinned ? "pin.slash" : "pin"
+                    )
+                }
+                Button {
+                    let unpinnedIds = works.projects(on: group.deviceId)
+                        .filter { !works.isProjectPinned(group.deviceId, projectId: $0.id) }
+                        .map(\.id)
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        works.moveProjectToTop(group.deviceId, projectId: pid, currentUnpinnedIds: unpinnedIds)
+                    }
+                } label: {
+                    Label(L("移至顶部", "Move to Top"), systemImage: "arrow.up.to.line")
+                }
+                Button {
+                    projectReorderInitialDevice = group.deviceId
+                    showingProjectReorder = true
+                } label: {
+                    Label(L("置顶与排序…", "Pin & Reorder…"), systemImage: "arrow.up.arrow.down")
+                }
+                Divider()
+            }
+            Button {
+                onOpenProject?(ProjectRoute(
+                    deviceId: group.deviceId,
+                    projectId: group.projectId,
+                    projectName: group.name,
+                    initialSubKind: .list
+                ))
+            } label: {
+                Label(L("打开需求列表", "Open Requirements"), systemImage: "checklist")
+            }
+            Button {
+                onOpenProject?(ProjectRoute(
+                    deviceId: group.deviceId,
+                    projectId: group.projectId,
+                    projectName: group.name,
+                    initialSubKind: .board
+                ))
+            } label: {
+                Label(L("打开看板", "Open Board"), systemImage: "rectangle.split.3x1")
+            }
+        }
     }
 
     private func projectQuickChip(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
@@ -1452,15 +1580,29 @@ struct WorksView: View {
         let title = (works.drafts[key]?.title ?? entry.note.title).trimmedFast
         let shownTitle = title.isEmpty ? L("未命名笔记", "Untitled Note") : title
         let proj = (works.drafts[key]?.project ?? entry.note.project)?.trimmedFast ?? ""
-        let isPinned = works.works[entry.device]?.bookmarkNoteId == entry.note.id
+        let isPinned = works.isNotePinned(entry.device, noteId: entry.note.id)
+        let isBookmark = works.isBookmarkNote(entry.device, noteId: entry.note.id)
+        let canManage = works.canEditNotes(entry.device)
         let preview = works.noteFirstPreviewLine(entry.device, entry.note.id, excludingTitle: shownTitle)
+        let iconName = isPinned ? "pin.fill" : (isBookmark ? "bookmark.fill" : "doc.text")
+        let subtitle: String = {
+            if isPinned {
+                if !proj.isEmpty { return L("已置顶 · \(proj)", "Pinned · \(proj)") }
+                if isBookmark { return L("已置顶 · 默认收藏", "Pinned · Default Bookmark") }
+                return L("已置顶 · 自由笔记", "Pinned · Free Note")
+            }
+            if isBookmark {
+                return proj.isEmpty ? L("默认收藏", "Default Bookmark") : L("默认收藏 · \(proj)", "Default Bookmark · \(proj)")
+            }
+            return proj.isEmpty ? L("自由笔记", "Free Note") : proj
+        }()
 
         return Button {
             Haptics.light()
             onOpenNote(NoteRoute(deviceId: entry.device, noteId: entry.note.id))
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: isPinned ? "pin.fill" : "doc.text")
+                Image(systemName: iconName)
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(LeverTheme.inkSecondary)
                     .frame(width: 30, height: 30)
@@ -1479,7 +1621,7 @@ struct WorksView: View {
                             .lineLimit(1)
                     }
 
-                    Text(proj.isEmpty ? (isPinned ? L("置顶自由速记", "Pinned Free Note") : L("自由笔记", "Free Note")) : proj)
+                    Text(subtitle)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(LeverTheme.inkTertiary)
                 }
@@ -1495,6 +1637,47 @@ struct WorksView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    works.togglePinNote(entry.device, noteId: entry.note.id)
+                }
+            } label: {
+                Label(
+                    isPinned ? L("取消置顶", "Unpin Note") : L("置顶笔记", "Pin Note"),
+                    systemImage: isPinned ? "pin.slash" : "pin"
+                )
+            }
+            if canManage {
+                Button {
+                    works.setBookmarkNote(entry.device, noteId: isBookmark ? "" : entry.note.id)
+                } label: {
+                    Label(
+                        isBookmark ? L("取消默认收藏笔记", "Unset Default Bookmark") : L("设为默认收藏笔记", "Set as Default Bookmark"),
+                        systemImage: isBookmark ? "bookmark.slash" : "bookmark"
+                    )
+                }
+            }
+            Button {
+                noteReorderInitialDevice = entry.device
+                showingNoteReorder = true
+            } label: {
+                Label(L("置顶与排序…", "Pin & Reorder…"), systemImage: "arrow.up.arrow.down")
+            }
+            if canManage {
+                Divider()
+                Button {
+                    works.setNoteState(entry.device, entry.note.id, state: "archived")
+                } label: {
+                    Label(L("归档笔记", "Archive Note"), systemImage: "archivebox")
+                }
+                Button(role: .destructive) {
+                    works.setNoteState(entry.device, entry.note.id, state: "deleted")
+                } label: {
+                    Label(L("移入最近删除", "Move to Recently Deleted"), systemImage: "trash")
+                }
+            }
+        }
     }
 
     // MARK: - Section 1: Projects Tree (Unified with Agents Scope)
@@ -1502,8 +1685,14 @@ struct WorksView: View {
     private func projectsScrollView(projectGroups: [ProjectDisplayGroup], now: Date) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 11) {
-                HStack {
-                    WorkbenchSectionHeader(title: L("项目 · 与 Agents Scope 同步", "Projects · Synced with Agent Scope"), count: projectGroups.count)
+                HStack(spacing: 8) {
+                    WorkbenchSectionHeader(title: L("项目 · 与 Agents Scope 同步", "Projects · Synced with Agent Scope"))
+                    if !projectGroups.isEmpty {
+                        LiquidGlassCapsuleButton(title: L("排序", "Reorder"), systemImage: "arrow.up.arrow.down", size: .xs) {
+                            projectReorderInitialDevice = deviceFilter ?? projectGroups.first?.deviceId
+                            showingProjectReorder = true
+                        }
+                    }
                     if let dev = primaryWritableDevice, works.isAdmin(dev) && works.isOnline(dev) {
                         LiquidGlassCapsuleButton(title: L("新建项目", "New Project"), systemImage: "plus", size: .xs) {
                             creatingProjectTarget = CreatingProjectDevice(deviceId: dev)
@@ -1601,6 +1790,7 @@ struct WorksView: View {
         let isCollapsed = collapsedProjectIds.contains(group.id)
         let accent = ProjectAccentPalette.color(for: group.projectId, name: group.name)
         let editable = works.canEditWorks(group.deviceId)
+        let isPinned = group.projectId.map { works.isProjectPinned(group.deviceId, projectId: $0) } ?? false
 
         return VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 10) {
@@ -1626,6 +1816,11 @@ struct WorksView: View {
                                     .font(.system(size: 15, weight: .semibold))
                                     .foregroundStyle(LeverTheme.inkPrimary)
                                     .lineLimit(1)
+                                if isPinned {
+                                    Image(systemName: "pin.fill")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                }
                                 if group.activeCount > 0 {
                                     WorkbenchStatusPill(text: L("\(group.activeCount) 进行中", "\(group.activeCount) Active"), tone: .running)
                                 }
@@ -1706,6 +1901,68 @@ struct WorksView: View {
             }
             .padding(.horizontal, 13)
             .padding(.vertical, 12)
+            .contextMenu {
+                if let pid = group.projectId {
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            works.togglePinProject(group.deviceId, projectId: pid)
+                        }
+                    } label: {
+                        Label(
+                            isPinned ? L("取消置顶", "Unpin Project") : L("置顶项目", "Pin Project"),
+                            systemImage: isPinned ? "pin.slash" : "pin"
+                        )
+                    }
+                    Button {
+                        let unpinnedIds = works.projects(on: group.deviceId)
+                            .filter { !works.isProjectPinned(group.deviceId, projectId: $0.id) }
+                            .map(\.id)
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            works.moveProjectToTop(group.deviceId, projectId: pid, currentUnpinnedIds: unpinnedIds)
+                        }
+                    } label: {
+                        Label(L("移至顶部", "Move to Top"), systemImage: "arrow.up.to.line")
+                    }
+                    Button {
+                        projectReorderInitialDevice = group.deviceId
+                        showingProjectReorder = true
+                    } label: {
+                        Label(L("置顶与排序…", "Pin & Reorder…"), systemImage: "arrow.up.arrow.down")
+                    }
+                    Divider()
+                }
+                if editable && !group.isUnassigned {
+                    Button {
+                        creatingSubItemTarget = CreatingSubItemTarget(
+                            deviceId: group.deviceId,
+                            projectId: group.projectId,
+                            projectName: group.name
+                        )
+                    } label: {
+                        Label(L("新建笔记或视图…", "New Note or View…"), systemImage: "plus")
+                    }
+                }
+                Button {
+                    onOpenProject?(ProjectRoute(
+                        deviceId: group.deviceId,
+                        projectId: group.projectId,
+                        projectName: group.isUnassigned ? "" : group.name,
+                        initialSubKind: .list
+                    ))
+                } label: {
+                    Label(L("打开需求列表", "Open Requirements"), systemImage: "checklist")
+                }
+                Button {
+                    onOpenProject?(ProjectRoute(
+                        deviceId: group.deviceId,
+                        projectId: group.projectId,
+                        projectName: group.isUnassigned ? "" : group.name,
+                        initialSubKind: .board
+                    ))
+                } label: {
+                    Label(L("打开看板", "Open Board"), systemImage: "rectangle.split.3x1")
+                }
+            }
 
             if !isCollapsed {
                 Rectangle().fill(LeverTheme.hairline).frame(height: 0.5)

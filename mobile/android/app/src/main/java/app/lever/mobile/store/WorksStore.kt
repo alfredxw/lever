@@ -64,6 +64,7 @@ class WorksStore(private val parent: LeverStore) {
     val state: StateFlow<WorksUiState> = _state.asStateFlow()
 
     private val outboxChanges = mutableListOf<WorkChange>()
+    private val localOrgFallback = mutableMapOf<String, WorksOrganizationSettings>()
     private val lastAutomationRefreshMs = mutableMapOf<String, Long>()
     private val inFlightAutomationRefresh = mutableSetOf<String>()
     private val noteAssetsDir: File = File(parent.appContext.filesDir, "NoteAssets").apply { mkdirs() }
@@ -73,12 +74,20 @@ class WorksStore(private val parent: LeverStore) {
             val savedChanges = parent.db.loadKV<List<WorkChange>>("works-outbox").orEmpty()
             outboxChanges.clear()
             outboxChanges.addAll(savedChanges)
+            val savedOrg = parent.db.loadKV<Map<String, WorksOrganizationSettings>>("works-org-fallback").orEmpty()
+            localOrgFallback.clear()
+            localOrgFallback.putAll(savedOrg)
             val savedDrafts = parent.db.loadKV<Map<String, NoteDraft>>("note-drafts").orEmpty()
 
             val cachedWorks = mutableMapOf<String, WorksSnapshot>()
             val cachedAutos = mutableMapOf<String, AutomationSnapshot>()
             for (dev in parent.state.value.hostDevices) {
-                parent.db.loadKV<WorksSnapshot>("works:${dev.id}")?.let { cachedWorks[dev.id] = it }
+                parent.db.loadKV<WorksSnapshot>("works:${dev.id}")?.let { snap ->
+                    val merged = if (snap.organization.isEmpty && localOrgFallback[dev.id]?.isEmpty == false) {
+                        snap.copy(organization = localOrgFallback[dev.id]!!)
+                    } else snap
+                    cachedWorks[dev.id] = merged
+                }
                 parent.db.loadKV<AutomationSnapshot>("automations:${dev.id}")?.let { cachedAutos[dev.id] = it }
             }
             _state.update {
@@ -132,8 +141,11 @@ class WorksStore(private val parent: LeverStore) {
                                     "/api/nodes/${LeverStore.enc(host.id)}/tasks/snapshot",
                                 )
                             }.getOrNull()?.let { res ->
-                                nextWorks[host.id] = res.value
-                                parent.db.saveKV("works:${host.id}", res.value)
+                                val snap = if (res.value.organization.isEmpty && localOrgFallback[host.id]?.isEmpty == false) {
+                                    res.value.copy(organization = localOrgFallback[host.id]!!)
+                                } else res.value
+                                nextWorks[host.id] = snap
+                                parent.db.saveKV("works:${host.id}", snap)
                             }
                         }
                         if (host.node?.supportsAutomations != false) {
@@ -1047,6 +1059,191 @@ class WorksStore(private val parent: LeverStore) {
         refreshAll(silent = true)
     }
 
+    // MARK: - Works Organization (Pinning, Custom Ordering & Default Bookmark Note)
+
+    fun organization(deviceId: String): WorksOrganizationSettings {
+        val snapOrg = _state.value.worksByDevice[deviceId]?.organization
+        if (snapOrg != null && !snapOrg.isEmpty) return snapOrg
+        return localOrgFallback[deviceId] ?: WorksOrganizationSettings()
+    }
+
+    fun isProjectPinned(deviceId: String, projectId: String): Boolean =
+        projectId in organization(deviceId).pinnedProjectIds
+
+    fun projectPinRank(deviceId: String, projectId: String): Int? =
+        organization(deviceId).pinnedProjectIds.indexOf(projectId).takeIf { it >= 0 }
+
+    fun projectOrderRank(deviceId: String, projectId: String): Int? =
+        organization(deviceId).projectOrder.indexOf(projectId).takeIf { it >= 0 }
+
+    fun hasCustomProjectOrder(deviceId: String): Boolean =
+        organization(deviceId).projectOrder.isNotEmpty()
+
+    fun isNotePinned(deviceId: String, noteId: String): Boolean =
+        noteId in organization(deviceId).pinnedNoteIds
+
+    fun notePinRank(deviceId: String, noteId: String): Int? =
+        organization(deviceId).pinnedNoteIds.indexOf(noteId).takeIf { it >= 0 }
+
+    fun noteOrderRank(deviceId: String, noteId: String): Int? =
+        organization(deviceId).noteOrder.indexOf(noteId).takeIf { it >= 0 }
+
+    fun hasCustomNoteOrder(deviceId: String): Boolean =
+        organization(deviceId).noteOrder.isNotEmpty()
+
+    fun isBookmarkNote(deviceId: String, noteId: String): Boolean =
+        _state.value.worksByDevice[deviceId]?.bookmarkNoteId == noteId
+
+    private fun persistOrganization(deviceId: String, next: WorksOrganizationSettings, banner: String? = null) {
+        if (next.isEmpty) localOrgFallback.remove(deviceId) else localOrgFallback[deviceId] = next
+        _state.update { s ->
+            val snap = s.worksByDevice[deviceId] ?: return@update s
+            s.copy(worksByDevice = s.worksByDevice + (deviceId to snap.copy(organization = next)))
+        }
+        val payload = LeverJson.encodeToJsonElement(WorksOrganizationSettings.serializer(), next)
+        parent.scope.launch {
+            parent.db.saveKV("works-org-fallback", localOrgFallback.toMap())
+            _state.value.worksByDevice[deviceId]?.let { parent.db.saveKV("works:$deviceId", it) }
+            val raw = LeverJson.encodeToString(JsonElement.serializer(), payload)
+            runCatching {
+                LeverBridge.requestVoid("PUT", "/api/nodes/${LeverStore.enc(deviceId)}/tasks/organization", raw)
+                banner?.let { parent.showBanner(it) }
+                refreshAll(silent = true)
+            }.onFailure { err ->
+                if (err is LeverCoreException.Http && (err.status == 404 || err.status == 405 || err.status == 501)) {
+                    banner?.let { parent.showBanner(it) }
+                } else if (err is LeverCoreException.Http && err.status in 400..499) {
+                    parent.showBanner(err.message ?: L("操作被拒绝", "Action rejected"))
+                } else {
+                    enqueueWorkChange(
+                        WorkChange(
+                            id = UUID.randomUUID().toString().lowercase(),
+                            deviceId = deviceId,
+                            method = "PUT",
+                            path = "/tasks/organization",
+                            body = payload,
+                        ),
+                    )
+                    banner?.let { parent.showBanner(it) }
+                }
+            }
+        }
+    }
+
+    private fun mergeTierOrder(base: List<String>, visible: List<String>, reordered: List<String>): List<String> {
+        val visibleSet = visible.toSet()
+        val full = LinkedHashSet<String>()
+        visible.forEach { full.add(it) }
+        base.forEach { full.add(it) }
+        var cursor = 0
+        return full.map { id ->
+            if (id in visibleSet && cursor < reordered.size) reordered[cursor++] else id
+        }
+    }
+
+    fun togglePinProject(deviceId: String, projectId: String) {
+        val clean = projectId.trim()
+        if (clean.isEmpty()) return
+        val org = organization(deviceId)
+        val wasPinned = clean in org.pinnedProjectIds
+        val nextPinned = if (wasPinned) {
+            org.pinnedProjectIds.filterNot { it == clean }
+        } else {
+            listOf(clean) + org.pinnedProjectIds.filterNot { it == clean }
+        }
+        persistOrganization(
+            deviceId,
+            org.copy(pinnedProjectIds = nextPinned),
+            banner = if (wasPinned) L("已取消项目置顶", "Project unpinned") else L("已置顶项目", "Project pinned"),
+        )
+    }
+
+    fun moveProject(deviceId: String, projectId: String, delta: Int, tierVisibleIds: List<String>) {
+        val idx = tierVisibleIds.indexOf(projectId)
+        val target = (idx + delta).coerceIn(0, tierVisibleIds.lastIndex)
+        if (idx < 0 || idx == target) return
+        val reordered = tierVisibleIds.toMutableList().apply { add(target, removeAt(idx)) }
+        val org = organization(deviceId)
+        val next = if (projectId in org.pinnedProjectIds) {
+            org.copy(pinnedProjectIds = mergeTierOrder(org.pinnedProjectIds, tierVisibleIds, reordered))
+        } else {
+            org.copy(projectOrder = mergeTierOrder(org.projectOrder, tierVisibleIds, reordered))
+        }
+        persistOrganization(deviceId, next)
+    }
+
+    fun moveProjectToTop(deviceId: String, projectId: String, tierVisibleIds: List<String>) {
+        val idx = tierVisibleIds.indexOf(projectId)
+        if (idx <= 0) return
+        val reordered = listOf(projectId) + tierVisibleIds.filterNot { it == projectId }
+        val org = organization(deviceId)
+        val next = if (projectId in org.pinnedProjectIds) {
+            org.copy(pinnedProjectIds = mergeTierOrder(org.pinnedProjectIds, tierVisibleIds, reordered))
+        } else {
+            org.copy(projectOrder = mergeTierOrder(org.projectOrder, tierVisibleIds, reordered))
+        }
+        persistOrganization(deviceId, next, banner = L("已移至顶部", "Moved to top"))
+    }
+
+    fun resetProjectOrder(deviceId: String) {
+        val org = organization(deviceId)
+        if (org.projectOrder.isEmpty()) return
+        persistOrganization(deviceId, org.copy(projectOrder = emptyList()), banner = L("已恢复默认项目排序", "Project order reset"))
+    }
+
+    fun togglePinNote(deviceId: String, noteId: String) {
+        val clean = noteId.trim()
+        if (clean.isEmpty()) return
+        val org = organization(deviceId)
+        val wasPinned = clean in org.pinnedNoteIds
+        val nextPinned = if (wasPinned) {
+            org.pinnedNoteIds.filterNot { it == clean }
+        } else {
+            listOf(clean) + org.pinnedNoteIds.filterNot { it == clean }
+        }
+        persistOrganization(
+            deviceId,
+            org.copy(pinnedNoteIds = nextPinned),
+            banner = if (wasPinned) L("已取消置顶", "Note unpinned") else L("已置顶笔记", "Note pinned"),
+        )
+    }
+
+    fun moveNote(deviceId: String, noteId: String, delta: Int, tierVisibleIds: List<String>) {
+        val idx = tierVisibleIds.indexOf(noteId)
+        val target = (idx + delta).coerceIn(0, tierVisibleIds.lastIndex)
+        if (idx < 0 || idx == target) return
+        val reordered = tierVisibleIds.toMutableList().apply { add(target, removeAt(idx)) }
+        val org = organization(deviceId)
+        val next = if (noteId in org.pinnedNoteIds) {
+            org.copy(pinnedNoteIds = mergeTierOrder(org.pinnedNoteIds, tierVisibleIds, reordered))
+        } else {
+            org.copy(noteOrder = mergeTierOrder(org.noteOrder, tierVisibleIds, reordered))
+        }
+        persistOrganization(deviceId, next)
+    }
+
+    fun resetNoteOrder(deviceId: String) {
+        val org = organization(deviceId)
+        if (org.noteOrder.isEmpty()) return
+        persistOrganization(deviceId, org.copy(noteOrder = emptyList()), banner = L("已恢复默认笔记排序", "Note order reset"))
+    }
+
+    fun setBookmarkNote(deviceId: String, noteId: String) {
+        val clean = noteId.trim()
+        _state.update { s ->
+            val snap = s.worksByDevice[deviceId] ?: return@update s
+            s.copy(worksByDevice = s.worksByDevice + (deviceId to snap.copy(bookmarkNoteId = clean.ifEmpty { null })))
+        }
+        val payload = if (clean.isEmpty()) buildJsonObject {} else buildJsonObject { put("noteId", clean) }
+        queueOrSendChange(
+            deviceId,
+            "PUT",
+            "/tasks/notes/bookmark",
+            payload,
+            successBanner = if (clean.isEmpty()) L("已取消默认收藏笔记", "Cleared default bookmark note") else L("已设为默认收藏笔记", "Set as default bookmark note"),
+        )
+    }
+
     // MARK: - Offline Outbox & Relay Encrypted Dropbox Sync
 
     private fun queueOrSendChange(
@@ -1081,6 +1278,9 @@ class WorksStore(private val parent: LeverStore) {
     }
 
     private suspend fun enqueueWorkChange(change: WorkChange) {
+        if (change.method == "PUT" && (change.path == "/tasks/organization" || change.path == "/tasks/notes/bookmark")) {
+            outboxChanges.removeAll { it.deviceId == change.deviceId && it.method == change.method && it.path == change.path }
+        }
         outboxChanges.add(change)
         parent.db.saveKV("works-outbox", outboxChanges.toList())
         _state.update { it.copy(pendingChangesCount = outboxChanges.size) }

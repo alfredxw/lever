@@ -87,6 +87,8 @@ type demoState struct {
 	views        []model.TaskView
 	sources      []model.TaskSource
 	reminders    model.TaskReminderSettings
+	bookmarkNote string
+	worksOrg     model.WorksOrganizationSettings
 	automations  []model.Automation
 	autoRuns     []model.AutomationRun
 	autoMemory   map[string]string
@@ -1546,6 +1548,8 @@ func (d *demoState) buildWorksSnapshotLocked() model.WorksSnapshot {
 		Views:            slices.Clone(d.views),
 		Sources:          slices.Clone(d.sources),
 		ReminderSettings: d.reminders,
+		BookmarkNoteID:   d.bookmarkNote,
+		Organization:     d.worksOrg,
 	}
 }
 
@@ -3110,6 +3114,39 @@ func (c *core) demoWorksRequest(d *demoState, method, sub string, q url.Values, 
 		}
 		d.mu.Lock()
 		d.reminders = in
+		d.mu.Unlock()
+		return marshal(in)
+
+	case method == http.MethodGet && sub == "/tasks/notes/bookmark":
+		d.mu.Lock()
+		res := model.BookmarkNoteSettings{NoteID: d.bookmarkNote}
+		d.mu.Unlock()
+		return marshal(res)
+
+	case method == http.MethodPut && sub == "/tasks/notes/bookmark":
+		var in model.BookmarkNoteSettings
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			return nil, "", err
+		}
+		d.mu.Lock()
+		d.bookmarkNote = strings.TrimSpace(in.NoteID)
+		res := model.BookmarkNoteSettings{NoteID: d.bookmarkNote}
+		d.mu.Unlock()
+		return marshal(res)
+
+	case method == http.MethodGet && sub == "/tasks/organization":
+		d.mu.Lock()
+		res := d.worksOrg
+		d.mu.Unlock()
+		return marshal(res)
+
+	case method == http.MethodPut && sub == "/tasks/organization":
+		var in model.WorksOrganizationSettings
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			return nil, "", err
+		}
+		d.mu.Lock()
+		d.worksOrg = in
 		d.mu.Unlock()
 		return marshal(in)
 

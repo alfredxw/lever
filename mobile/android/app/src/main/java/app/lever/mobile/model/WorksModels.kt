@@ -253,6 +253,18 @@ data class TaskReminderSettings(
 
 @Immutable
 @Serializable
+data class WorksOrganizationSettings(
+    val pinnedProjectIds: List<String> = emptyList(),
+    val projectOrder: List<String> = emptyList(),
+    val pinnedNoteIds: List<String> = emptyList(),
+    val noteOrder: List<String> = emptyList(),
+) {
+    val isEmpty: Boolean
+        get() = pinnedProjectIds.isEmpty() && projectOrder.isEmpty() && pinnedNoteIds.isEmpty() && noteOrder.isEmpty()
+}
+
+@Immutable
+@Serializable
 data class WorksSnapshot(
     val projects: List<WorksProject> = emptyList(),
     val issues: List<Issue> = emptyList(),
@@ -261,6 +273,7 @@ data class WorksSnapshot(
     val sources: List<TaskSource> = emptyList(),
     val reminderSettings: TaskReminderSettings = TaskReminderSettings(),
     val bookmarkNoteId: String? = null,
+    val organization: WorksOrganizationSettings = WorksOrganizationSettings(),
     val notesError: String? = null,
 )
 

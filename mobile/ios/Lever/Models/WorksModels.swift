@@ -320,6 +320,25 @@ struct WorksProject: Codable, Sendable, Equatable, Hashable, Identifiable {
     }
 }
 
+struct WorksOrganizationSettings: Codable, Sendable, Equatable {
+    var pinnedProjectIds: [String]? = nil
+    var projectOrder: [String]? = nil
+    var pinnedNoteIds: [String]? = nil
+    var noteOrder: [String]? = nil
+
+    var effectivePinnedProjectIds: [String] { pinnedProjectIds ?? [] }
+    var effectiveProjectOrder: [String] { projectOrder ?? [] }
+    var effectivePinnedNoteIds: [String] { pinnedNoteIds ?? [] }
+    var effectiveNoteOrder: [String] { noteOrder ?? [] }
+
+    var isEmpty: Bool {
+        effectivePinnedProjectIds.isEmpty
+            && effectiveProjectOrder.isEmpty
+            && effectivePinnedNoteIds.isEmpty
+            && effectiveNoteOrder.isEmpty
+    }
+}
+
 struct WorksSnapshot: Codable, Sendable, Equatable {
     var projects: [WorksProject]? = nil
     var issues: [Issue]
@@ -328,10 +347,11 @@ struct WorksSnapshot: Codable, Sendable, Equatable {
     var sources: [TaskSource]
     var reminderSettings: TaskReminderSettings
     var bookmarkNoteId: String? = nil
+    var organization: WorksOrganizationSettings? = nil
     var notesError: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case projects, issues, notes, views, sources, reminderSettings, bookmarkNoteId, notesError
+        case projects, issues, notes, views, sources, reminderSettings, bookmarkNoteId, organization, notesError
     }
 
     init(
@@ -342,6 +362,7 @@ struct WorksSnapshot: Codable, Sendable, Equatable {
         sources: [TaskSource] = [],
         reminderSettings: TaskReminderSettings = TaskReminderSettings(defaultRemindOffsets: [30], allDayReminderTime: "09:00"),
         bookmarkNoteId: String? = nil,
+        organization: WorksOrganizationSettings? = nil,
         notesError: String? = nil
     ) {
         self.projects = projects
@@ -351,6 +372,7 @@ struct WorksSnapshot: Codable, Sendable, Equatable {
         self.sources = sources
         self.reminderSettings = reminderSettings
         self.bookmarkNoteId = bookmarkNoteId
+        self.organization = organization
         self.notesError = notesError
     }
 
@@ -364,6 +386,7 @@ struct WorksSnapshot: Codable, Sendable, Equatable {
         reminderSettings = try c.decodeIfPresent(TaskReminderSettings.self, forKey: .reminderSettings)
             ?? TaskReminderSettings(defaultRemindOffsets: [30], allDayReminderTime: "09:00")
         bookmarkNoteId = try c.decodeIfPresent(String.self, forKey: .bookmarkNoteId)
+        organization = try c.decodeIfPresent(WorksOrganizationSettings.self, forKey: .organization)
         notesError = try c.decodeIfPresent(String.self, forKey: .notesError)
     }
 }

@@ -542,6 +542,7 @@ final class WorksStore {
     @ObservationIgnored private var saveAckSeq: Int = 0
     @ObservationIgnored private var knownLocalVersions: [String: [String]] = [:]
     @ObservationIgnored private var serverWorks: [String: WorksSnapshot] = [:]
+    @ObservationIgnored private var localWorksOrgFallback: [String: WorksOrganizationSettings] = [:]
     @ObservationIgnored private var serverAutomations: [String: AutomationSnapshot] = [:]
     @ObservationIgnored private var hasLiveWorks: Set<String> = []
     @ObservationIgnored private var cachedAccess: [String: CachedDeviceAccess] = [:]
@@ -819,6 +820,7 @@ final class WorksStore {
         drafts = await db.loadKVAsync("note-drafts", as: [String: NoteDraft].self) ?? [:]
         cachedAccess = await db.loadKVAsync("works-access", as: [String: CachedDeviceAccess].self) ?? [:]
         recentDispatch = await db.loadKVAsync("works-recent-dispatch", as: [String: RecentDispatchMemory].self) ?? [:]
+        localWorksOrgFallback = await db.loadKVAsync("works-org-fallback", as: [String: WorksOrganizationSettings].self) ?? [:]
         let maxDraftGen = drafts.values.map(\.editGeneration).max() ?? 0
         nextEditGeneration = max(nextEditGeneration, maxDraftGen + 1)
 
@@ -1059,7 +1061,15 @@ final class WorksStore {
                     guard let issueId = entry.string, !issueId.isEmpty else { continue }
                     Self.applyIssueBatchAction(to: &out, issueId: issueId, action: action, snoozedUntil: snoozedUntil)
                 }
+            } else if change.method == "PUT", change.path == "/tasks/notes/bookmark", let body = change.body {
+                let noteId = body["noteId"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                out.bookmarkNoteId = noteId.isEmpty ? nil : noteId
+            } else if change.method == "PUT", change.path == "/tasks/organization", let body = change.body {
+                out.organization = Self.decodeOrganization(from: body)
             }
+        }
+        if out.organization == nil, let fallback = loadLocalOrganizationFallback(for: device) {
+            out.organization = fallback
         }
         // 4. Overlay active local drafts (title, project, recency).
         for idx in out.notes.indices {
@@ -1237,6 +1247,8 @@ final class WorksStore {
         "task-reminder",
         "task-note",
         "note-handover",
+        "task-bookmark-note",
+        "works-organization",
         "task-views",
         "task-reminder-settings",
         "task-dispatch-settings",
@@ -1627,6 +1639,12 @@ final class WorksStore {
                   }) {
             // Coalesce rapid mark-handled / undo toggles for the same automation run before dispatch.
             changes[index].body = body
+        } else if method == "PUT", (path == "/tasks/organization" || path == "/tasks/notes/bookmark"),
+                  let index = changes.lastIndex(where: {
+                      $0.deviceId == device && $0.method == method && $0.path == path && !$0.attempted && $0.id != inFlightChangeID
+                  }) {
+            // Coalesce rapid pin / reorder / bookmark toggles into a single latest state write.
+            changes[index].body = body
         } else {
             let id = changeId ?? UUID().uuidString.lowercased()
             let stampedBody = noteId != nil ? withMutationId(body, mutationId: id) : body
@@ -1924,6 +1942,12 @@ final class WorksStore {
                 } else if handleLegacyAutomationRunError(change, error: error) {
                     // Transparently downgraded for older Desktop hosts lacking `/batch`,
                     // `dismissLinkedIssues`, or server-side `snoozedUntil`.
+                } else if change.method == "PUT", change.path == "/tasks/organization",
+                          case LeverCoreError.http(let status, _) = error,
+                          status == 404 || status == 405 || status == 501 {
+                    // Older host without `/tasks/organization`: keep local fallback silently.
+                    remove(change)
+                    reprojectWorks(for: change.deviceId)
                 } else {
                     let message = error.localizedDescription
                     notice = message
@@ -2058,6 +2082,25 @@ final class WorksStore {
                 for runId in ids where !runId.isEmpty {
                     applyAutomationRunDoneOnServerSnapshot(device: change.deviceId, runId: runId, done: done)
                 }
+            }
+            return
+        }
+        if change.method == "PUT", change.path == "/tasks/notes/bookmark" {
+            let noteId = (result?["noteId"]?.string ?? change.body?["noteId"]?.string ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if var raw = serverWorks[change.deviceId] ?? works[change.deviceId] {
+                raw.bookmarkNoteId = noteId.isEmpty ? nil : noteId
+                commitWorks(raw, for: change.deviceId, persist: true)
+            }
+            return
+        }
+        if change.method == "PUT", change.path == "/tasks/organization" {
+            let saved = (result.map(Self.decodeOrganization(from:)) ?? change.body.map(Self.decodeOrganization(from:)))
+                ?? WorksOrganizationSettings()
+            saveLocalOrganizationFallback(saved, for: change.deviceId)
+            if var raw = serverWorks[change.deviceId] ?? works[change.deviceId] {
+                raw.organization = saved
+                commitWorks(raw, for: change.deviceId, persist: true)
             }
             return
         }
@@ -3694,11 +3737,310 @@ final class WorksStore {
         }
     }
 
-    // MARK: Structured Projects (Unified with Agents Scope) & Decision Audit Actions
+    // MARK: Structured Projects (Unified with Agents Scope), Organization (Pin / Custom Sort), & Decision Audit Actions
+
+    private static func decodeOrganization(from body: JSONValue) -> WorksOrganizationSettings {
+        let cleanList: (String) -> [String]? = { key in
+            guard let arr = body[key]?.array else { return nil }
+            var seen = Set<String>()
+            var out: [String] = []
+            for entry in arr {
+                guard let raw = entry.string else { continue }
+                let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !id.isEmpty, seen.insert(id).inserted {
+                    out.append(id)
+                }
+            }
+            return out.isEmpty ? nil : out
+        }
+        return WorksOrganizationSettings(
+            pinnedProjectIds: cleanList("pinnedProjectIds"),
+            projectOrder: cleanList("projectOrder"),
+            pinnedNoteIds: cleanList("pinnedNoteIds"),
+            noteOrder: cleanList("noteOrder")
+        )
+    }
+
+    private static func encodeOrganization(_ org: WorksOrganizationSettings) -> JSONValue {
+        var obj: [String: JSONValue] = [:]
+        if let v = org.pinnedProjectIds, !v.isEmpty { obj["pinnedProjectIds"] = .array(v.map { .string($0) }) }
+        if let v = org.projectOrder, !v.isEmpty { obj["projectOrder"] = .array(v.map { .string($0) }) }
+        if let v = org.pinnedNoteIds, !v.isEmpty { obj["pinnedNoteIds"] = .array(v.map { .string($0) }) }
+        if let v = org.noteOrder, !v.isEmpty { obj["noteOrder"] = .array(v.map { .string($0) }) }
+        return .object(obj)
+    }
+
+    private func loadLocalOrganizationFallback(for device: String) -> WorksOrganizationSettings? {
+        if let cached = localWorksOrgFallback[device] {
+            return cached.isEmpty ? nil : cached
+        }
+        return nil
+    }
+
+    private func saveLocalOrganizationFallback(_ org: WorksOrganizationSettings, for device: String) {
+        if org.isEmpty {
+            localWorksOrgFallback.removeValue(forKey: device)
+        } else {
+            localWorksOrgFallback[device] = org
+        }
+        db.saveKV(localWorksOrgFallback, forKey: "works-org-fallback")
+    }
+
+    func organization(for device: String) -> WorksOrganizationSettings {
+        if let snapOrg = works[device]?.organization {
+            return snapOrg
+        }
+        return loadLocalOrganizationFallback(for: device) ?? WorksOrganizationSettings()
+    }
+
+    func isProjectPinned(_ device: String, projectId: String) -> Bool {
+        organization(for: device).effectivePinnedProjectIds.contains(projectId)
+    }
+
+    func projectPinRank(_ device: String, projectId: String) -> Int? {
+        organization(for: device).effectivePinnedProjectIds.firstIndex(of: projectId)
+    }
+
+    func projectOrderRank(_ device: String, projectId: String) -> Int? {
+        organization(for: device).effectiveProjectOrder.firstIndex(of: projectId)
+    }
+
+    func hasCustomProjectOrder(for devices: [String]) -> Bool {
+        devices.contains { !organization(for: $0).effectiveProjectOrder.isEmpty }
+    }
+
+    func isNotePinned(_ device: String, noteId: String) -> Bool {
+        organization(for: device).effectivePinnedNoteIds.contains(noteId)
+    }
+
+    func notePinRank(_ device: String, noteId: String) -> Int? {
+        organization(for: device).effectivePinnedNoteIds.firstIndex(of: noteId)
+    }
+
+    func noteOrderRank(_ device: String, noteId: String) -> Int? {
+        organization(for: device).effectiveNoteOrder.firstIndex(of: noteId)
+    }
+
+    func hasCustomNoteOrder(for devices: [String]) -> Bool {
+        devices.contains { !organization(for: $0).effectiveNoteOrder.isEmpty }
+    }
+
+    func isBookmarkNote(_ device: String, noteId: String) -> Bool {
+        works[device]?.bookmarkNoteId == noteId
+    }
+
+    private func persistOrganization(_ next: WorksOrganizationSettings, for device: String) {
+        saveLocalOrganizationFallback(next, for: device)
+        if var snap = works[device] {
+            snap.organization = next
+            works[device] = snap
+        }
+        if canEditWorks(device) {
+            queue(device, "PUT", "/tasks/organization", body: Self.encodeOrganization(next))
+        }
+    }
+
+    private static func mergeSubsequenceOrder(
+        base: [String],
+        visibleIds: [String],
+        reorderedVisible: [String]
+    ) -> [String] {
+        let visibleSet = Set(visibleIds)
+        var full: [String] = []
+        var seen = Set<String>()
+        for id in visibleIds where seen.insert(id).inserted {
+            full.append(id)
+        }
+        for id in base where seen.insert(id).inserted {
+            full.append(id)
+        }
+        var cursor = 0
+        return full.map { id in
+            if visibleSet.contains(id), cursor < reorderedVisible.count {
+                defer { cursor += 1 }
+                return reorderedVisible[cursor]
+            }
+            return id
+        }
+    }
+
+    func togglePinProject(_ device: String, projectId: String) {
+        let clean = projectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        Haptics.light()
+        var org = organization(for: device)
+        var pinned = org.effectivePinnedProjectIds
+        let wasPinned = pinned.contains(clean)
+        if wasPinned {
+            pinned.removeAll { $0 == clean }
+        } else {
+            pinned.insert(clean, at: 0)
+        }
+        org.pinnedProjectIds = pinned.isEmpty ? nil : pinned
+        persistOrganization(org, for: device)
+        store.showBanner(wasPinned ? L("已取消项目置顶", "Project unpinned") : L("已置顶项目", "Project pinned"))
+    }
+
+    func moveProjectToTop(_ device: String, projectId: String, currentUnpinnedIds: [String]) {
+        let clean = projectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        Haptics.light()
+        var org = organization(for: device)
+        if org.effectivePinnedProjectIds.contains(clean) {
+            var pinned = org.effectivePinnedProjectIds
+            pinned.removeAll { $0 == clean }
+            pinned.insert(clean, at: 0)
+            org.pinnedProjectIds = pinned
+        } else {
+            var base = currentUnpinnedIds
+            for existing in org.effectiveProjectOrder where !base.contains(existing) {
+                base.append(existing)
+            }
+            base.removeAll { $0 == clean }
+            base.insert(clean, at: 0)
+            org.projectOrder = base.isEmpty ? nil : base
+        }
+        persistOrganization(org, for: device)
+        store.showBanner(L("已移至顶部", "Moved to top"))
+    }
+
+    func reorderPinnedProjects(_ device: String, visibleIds: [String], fromOffsets: IndexSet, toOffset: Int) {
+        guard !visibleIds.isEmpty else { return }
+        var reordered = visibleIds
+        reordered.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        guard reordered != visibleIds else { return }
+        var org = organization(for: device)
+        let merged = Self.mergeSubsequenceOrder(
+            base: org.effectivePinnedProjectIds,
+            visibleIds: visibleIds,
+            reorderedVisible: reordered
+        )
+        org.pinnedProjectIds = merged.isEmpty ? nil : merged
+        persistOrganization(org, for: device)
+    }
+
+    func reorderUnpinnedProjects(_ device: String, visibleIds: [String], fromOffsets: IndexSet, toOffset: Int) {
+        guard !visibleIds.isEmpty else { return }
+        var reordered = visibleIds
+        reordered.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        guard reordered != visibleIds else { return }
+        var org = organization(for: device)
+        let merged = Self.mergeSubsequenceOrder(
+            base: org.effectiveProjectOrder,
+            visibleIds: visibleIds,
+            reorderedVisible: reordered
+        )
+        org.projectOrder = merged.isEmpty ? nil : merged
+        persistOrganization(org, for: device)
+    }
+
+    func resetProjectOrder(for devices: [String]) {
+        Haptics.light()
+        for dev in devices {
+            var org = organization(for: dev)
+            guard !org.effectiveProjectOrder.isEmpty else { continue }
+            org.projectOrder = nil
+            persistOrganization(org, for: dev)
+        }
+        store.showBanner(L("已恢复默认项目排序", "Project order reset"))
+    }
+
+    func togglePinNote(_ device: String, noteId: String) {
+        let clean = noteId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        Haptics.light()
+        var org = organization(for: device)
+        var pinned = org.effectivePinnedNoteIds
+        let wasPinned = pinned.contains(clean)
+        if wasPinned {
+            pinned.removeAll { $0 == clean }
+        } else {
+            pinned.insert(clean, at: 0)
+        }
+        org.pinnedNoteIds = pinned.isEmpty ? nil : pinned
+        persistOrganization(org, for: device)
+        store.showBanner(wasPinned ? L("已取消置顶", "Note unpinned") : L("已置顶笔记", "Note pinned"))
+    }
+
+    func reorderPinnedNotes(_ device: String, visibleIds: [String], fromOffsets: IndexSet, toOffset: Int) {
+        guard !visibleIds.isEmpty else { return }
+        var reordered = visibleIds
+        reordered.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        guard reordered != visibleIds else { return }
+        var org = organization(for: device)
+        let merged = Self.mergeSubsequenceOrder(
+            base: org.effectivePinnedNoteIds,
+            visibleIds: visibleIds,
+            reorderedVisible: reordered
+        )
+        org.pinnedNoteIds = merged.isEmpty ? nil : merged
+        persistOrganization(org, for: device)
+    }
+
+    func reorderUnpinnedNotes(_ device: String, visibleIds: [String], fromOffsets: IndexSet, toOffset: Int) {
+        guard !visibleIds.isEmpty else { return }
+        var reordered = visibleIds
+        reordered.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        guard reordered != visibleIds else { return }
+        var org = organization(for: device)
+        let merged = Self.mergeSubsequenceOrder(
+            base: org.effectiveNoteOrder,
+            visibleIds: visibleIds,
+            reorderedVisible: reordered
+        )
+        org.noteOrder = merged.isEmpty ? nil : merged
+        persistOrganization(org, for: device)
+    }
+
+    func resetNoteOrder(for devices: [String]) {
+        Haptics.light()
+        for dev in devices {
+            var org = organization(for: dev)
+            guard !org.effectiveNoteOrder.isEmpty else { continue }
+            org.noteOrder = nil
+            persistOrganization(org, for: dev)
+        }
+        store.showBanner(L("已恢复默认笔记排序", "Note order reset"))
+    }
+
+    func setBookmarkNote(_ device: String, noteId: String) {
+        guard canEditNotes(device) else {
+            store.showBanner(L("当前设备为只读权限，无法修改默认收藏笔记", "This device is read-only; cannot update default bookmark note"))
+            return
+        }
+        Haptics.light()
+        let clean = noteId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if var snap = works[device] {
+            snap.bookmarkNoteId = clean.isEmpty ? nil : clean
+            works[device] = snap
+        }
+        let body: JSONValue = clean.isEmpty ? .object([:]) : .object(["noteId": .string(clean)])
+        queue(device, "PUT", "/tasks/notes/bookmark", body: body)
+        store.showBanner(
+            clean.isEmpty
+                ? L("已取消默认收藏笔记", "Cleared default bookmark note")
+                : L("已设为默认收藏笔记", "Set as default bookmark note")
+        )
+    }
 
     func projects(on device: String) -> [WorksProject] {
-        (works[device]?.projects ?? []).sorted {
-            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        let org = organization(for: device)
+        let pinned = org.effectivePinnedProjectIds
+        let order = org.effectiveProjectOrder
+        return (works[device]?.projects ?? []).sorted { lhs, rhs in
+            let lPin = pinned.firstIndex(of: lhs.id)
+            let rPin = pinned.firstIndex(of: rhs.id)
+            if lPin != nil || rPin != nil {
+                if let lp = lPin, let rp = rPin { return lp < rp }
+                return lPin != nil
+            }
+            let lOrd = order.firstIndex(of: lhs.id)
+            let rOrd = order.firstIndex(of: rhs.id)
+            if lOrd != nil || rOrd != nil {
+                if let lo = lOrd, let ro = rOrd { return lo < ro }
+                return lOrd != nil
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
     }
 

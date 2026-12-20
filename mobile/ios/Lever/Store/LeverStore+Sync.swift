@@ -4696,6 +4696,8 @@ extension LeverStore {
         "task-reminder",
         "task-note",
         "note-handover",
+        "task-bookmark-note",
+        "works-organization",
         "task-views",
         "task-reminder-settings",
         "task-dispatch-settings",

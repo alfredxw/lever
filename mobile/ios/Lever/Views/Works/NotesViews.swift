@@ -27,6 +27,8 @@ struct NotesListView: View {
     @State private var projectFilter: String? = nil
     @State private var freeNotesOnly = true
     @State private var movingNoteTarget: (device: String, note: TaskNoteSummary, currentProject: String)? = nil
+    @State private var showingNoteReorder = false
+    @State private var noteReorderDeviceId: String? = nil
     @State private var localSwipeCoordinator = SwipeRowCoordinator()
     @State private var ftsMatchedKeys: Set<String> = []
 
@@ -75,6 +77,26 @@ struct NotesListView: View {
                 || ftsMatchedKeys.contains(entry.id)
         }
         .sorted { lhs, rhs in
+            if stateFilter == "active" {
+                let lPin = works.notePinRank(lhs.device, noteId: lhs.note.id)
+                let rPin = works.notePinRank(rhs.device, noteId: rhs.note.id)
+                if lPin != nil || rPin != nil {
+                    if let lp = lPin, let rp = rPin {
+                        if lp != rp { return lp < rp }
+                    } else {
+                        return lPin != nil
+                    }
+                }
+                let lOrd = works.noteOrderRank(lhs.device, noteId: lhs.note.id)
+                let rOrd = works.noteOrderRank(rhs.device, noteId: rhs.note.id)
+                if lOrd != nil || rOrd != nil {
+                    if let lo = lOrd, let ro = rOrd {
+                        if lo != ro { return lo < ro }
+                    } else {
+                        return lOrd != nil
+                    }
+                }
+            }
             let lt = works.noteUpdatedAt(lhs.device, lhs.note)
             let rt = works.noteUpdatedAt(rhs.device, rhs.note)
             if lt != rt { return lt > rt }
@@ -119,7 +141,8 @@ struct NotesListView: View {
         let archived = archivedCount
         let deleted = deletedCount
         let showStatePills = archived > 0 || deleted > 0 || stateFilter != "active"
-        let showFilterBar = showStatePills || !projects.isEmpty
+        let showReorderPill = stateFilter == "active" && !scoped.isEmpty
+        let showFilterBar = showStatePills || !projects.isEmpty || showReorderPill
 
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
@@ -215,6 +238,31 @@ struct NotesListView: View {
                                     projectPill(label: "#\(proj)", value: proj, active: activeProject)
                                 }
                             }
+
+                            if showReorderPill {
+                                Button {
+                                    Haptics.light()
+                                    swipeCoordinator.closeOpenRow()
+                                    noteReorderDeviceId = scoped.first?.device
+                                    showingNoteReorder = true
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "arrow.up.arrow.down")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                        Text(L("排序", "Reorder"))
+                                            .font(.system(size: 12.5, weight: .medium))
+                                    }
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                    .padding(.horizontal, 11)
+                                    .frame(height: 30)
+                                    .background(
+                                        Capsule()
+                                            .fill(LeverTheme.surface)
+                                            .overlay(Capsule().strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                         .padding(.horizontal, 16)
                     }
@@ -241,7 +289,7 @@ struct NotesListView: View {
                             rowId: rowKey,
                             coordinator: swipeCoordinator,
                             style: .standard,
-                            leadingActions: [],
+                            leadingActions: leadingSwipeActions(for: (entry.device, entry.note)),
                             trailingActions: trailingSwipeActions(for: (entry.device, entry.note))
                         ) {
                             noteRow((entry.device, entry.note))
@@ -311,6 +359,32 @@ struct NotesListView: View {
                 )
             }
         }
+        .sheet(isPresented: $showingNoteReorder) {
+            WorksNoteReorderSheet(
+                works: works,
+                scopedDevices: devices,
+                initialDeviceId: noteReorderDeviceId
+            )
+        }
+    }
+
+    private func leadingSwipeActions(for entry: (device: String, note: TaskNoteSummary)) -> [SwipeActionItem] {
+        guard entry.note.state == "active" else { return [] }
+        let isPinned = works.isNotePinned(entry.device, noteId: entry.note.id)
+        return [
+            SwipeActionItem(
+                id: "pin",
+                title: isPinned ? L("取消置顶", "Unpin") : L("置顶", "Pin"),
+                systemImage: isPinned ? "pin.slash.fill" : "pin.fill",
+                background: LeverTheme.inkPrimary,
+                foreground: LeverTheme.surface,
+                action: {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                        works.togglePinNote(entry.device, noteId: entry.note.id)
+                    }
+                }
+            ),
+        ]
     }
 
     private func trailingSwipeActions(for entry: (device: String, note: TaskNoteSummary)) -> [SwipeActionItem] {
@@ -430,6 +504,9 @@ struct NotesListView: View {
             : works.noteFirstPreviewLine(entry.device, entry.note.id, excludingTitle: shownTitle)
         let stats = works.noteTaskStats(entry.device, noteId: entry.note.id)
         let canManage = works.canEditNotes(entry.device)
+        let isPinned = entry.note.state == "active" && works.isNotePinned(entry.device, noteId: entry.note.id)
+        let isBookmark = entry.note.state == "active" && works.isBookmarkNote(entry.device, noteId: entry.note.id)
+        let iconName = isPinned ? "pin.fill" : (isBookmark ? "bookmark.fill" : "doc.text")
         let folderName: String? = {
             guard let dir = entry.note.directory?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty else {
                 return nil
@@ -447,7 +524,7 @@ struct NotesListView: View {
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .fill(LeverTheme.surfaceInset)
                         .frame(width: 34, height: 34)
-                    Image(systemName: "doc.text")
+                    Image(systemName: iconName)
                         .font(.system(size: 14.5, weight: .medium))
                         .foregroundStyle(
                             stats.running > 0
@@ -486,12 +563,22 @@ struct NotesListView: View {
                     }
 
                     let hasFooter = stats.total > 0
+                        || isPinned
+                        || isBookmark
                         || (shownProject?.isEmpty == false)
                         || folderName != nil
                         || (devices.count > 1 && works.device(entry.device) != nil)
 
                     if hasFooter {
                         HStack(spacing: 7) {
+                            if isPinned {
+                                Text(L("已置顶", "Pinned"))
+                            }
+
+                            if isBookmark {
+                                Text(L("默认收藏", "Default Bookmark"))
+                            }
+
                             if stats.total > 0 {
                                 HStack(spacing: 3) {
                                     Image(systemName: stats.done == stats.total ? "checkmark.circle.fill" : "checklist")
@@ -539,6 +626,37 @@ struct NotesListView: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
+            if entry.note.state == "active" {
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        works.togglePinNote(entry.device, noteId: entry.note.id)
+                    }
+                } label: {
+                    Label(
+                        isPinned ? L("取消置顶", "Unpin Note") : L("置顶笔记", "Pin Note"),
+                        systemImage: isPinned ? "pin.slash" : "pin"
+                    )
+                }
+                if canManage {
+                    Button {
+                        works.setBookmarkNote(entry.device, noteId: isBookmark ? "" : entry.note.id)
+                    } label: {
+                        Label(
+                            isBookmark ? L("取消默认收藏笔记", "Unset Default Bookmark") : L("设为默认收藏笔记", "Set as Default Bookmark"),
+                            systemImage: isBookmark ? "bookmark.slash" : "bookmark"
+                        )
+                    }
+                }
+                Button {
+                    noteReorderDeviceId = entry.device
+                    showingNoteReorder = true
+                } label: {
+                    Label(L("置顶与排序…", "Pin & Reorder…"), systemImage: "arrow.up.arrow.down")
+                }
+                if canManage {
+                    Divider()
+                }
+            }
             if canManage {
                 if entry.note.state == "active" {
                     Button {
@@ -1204,6 +1322,8 @@ struct NoteEditorView: View {
     // MARK: - Overflow Menus & Agent Picker Sheet
 
     private var noteOverflowMenu: some View {
+        let isPinned = currentState == "active" && works.isNotePinned(deviceId, noteId: noteId)
+        let isBookmark = currentState == "active" && works.isBookmarkNote(deviceId, noteId: noteId)
         let icon = Image(systemName: "ellipsis")
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(LeverTheme.inkPrimary)
@@ -1211,6 +1331,27 @@ struct NoteEditorView: View {
             .contentShape(Circle())
 
         return Menu {
+            if currentState == "active" {
+                Button {
+                    works.togglePinNote(deviceId, noteId: noteId)
+                } label: {
+                    Label(
+                        isPinned ? L("取消置顶", "Unpin Note") : L("置顶笔记", "Pin Note"),
+                        systemImage: isPinned ? "pin.slash" : "pin"
+                    )
+                }
+                if works.canEditNotes(deviceId) {
+                    Button {
+                        works.setBookmarkNote(deviceId, noteId: isBookmark ? "" : noteId)
+                    } label: {
+                        Label(
+                            isBookmark ? L("取消默认收藏笔记", "Unset Default Bookmark") : L("设为默认收藏笔记", "Set as Default Bookmark"),
+                            systemImage: isBookmark ? "bookmark.slash" : "bookmark"
+                        )
+                    }
+                }
+                Divider()
+            }
             Button {
                 dismissNoteKeyboard()
                 showingHandover = true
