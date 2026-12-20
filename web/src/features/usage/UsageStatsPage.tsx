@@ -369,6 +369,8 @@ export function UsageStatsPage({
         <div className="usage-controls-row">
           <ToggleGroup
             type="single"
+            variant="segmented"
+            size="sm"
             value={scope}
             onValueChange={(next) => {
               if (next) {
@@ -377,61 +379,60 @@ export function UsageStatsPage({
               }
             }}
             aria-label={t("usage.scopeLabel")}
-            className="usage-toggle-group"
           >
-            <ToggleGroupItem value="all" className="usage-toggle-item">
+            <ToggleGroupItem value="all">
               {t("usage.scopeAll")}
             </ToggleGroupItem>
-            <ToggleGroupItem value="lever" className="usage-toggle-item">
+            <ToggleGroupItem value="lever">
               {t("usage.scopeLever")}
             </ToggleGroupItem>
           </ToggleGroup>
 
           <ToggleGroup
             type="single"
+            variant="segmented"
+            size="sm"
             value={period}
             onValueChange={(next) => {
               if (next) setPeriod(next as LocalStatsPeriod);
             }}
             aria-label={t("usage.periodLabel")}
-            className={cn(
-              "usage-toggle-group",
-              isLimits && "pointer-events-none opacity-40",
-            )}
+            className={cn(isLimits && "pointer-events-none opacity-40")}
           >
-            <ToggleGroupItem value="24h" className="usage-toggle-item">
+            <ToggleGroupItem value="24h">
               24h
             </ToggleGroupItem>
-            <ToggleGroupItem value="7d" className="usage-toggle-item">
+            <ToggleGroupItem value="7d">
               7d
             </ToggleGroupItem>
-            <ToggleGroupItem value="30d" className="usage-toggle-item">
+            <ToggleGroupItem value="30d">
               30d
             </ToggleGroupItem>
-            <ToggleGroupItem value="90d" className="usage-toggle-item">
+            <ToggleGroupItem value="90d">
               90d
             </ToggleGroupItem>
           </ToggleGroup>
 
           <ToggleGroup
             type="single"
+            variant="segmented"
+            size="sm"
             value={metric}
             onValueChange={(next) => {
               if (next) setMetric(next as MetricMode);
             }}
             aria-label={t("usage.metricLabel")}
-            className="usage-toggle-group"
           >
-            <ToggleGroupItem value="tokens" className="usage-toggle-item">
+            <ToggleGroupItem value="tokens">
               {t("usage.metricTokens")}
             </ToggleGroupItem>
-            <ToggleGroupItem value="cost" className="usage-toggle-item">
+            <ToggleGroupItem value="cost">
               {t("usage.metricCost")}
             </ToggleGroupItem>
-            <ToggleGroupItem value="tps" className="usage-toggle-item">
+            <ToggleGroupItem value="tps">
               {t("usage.metricTps")}
             </ToggleGroupItem>
-            <ToggleGroupItem value="limits" className="usage-toggle-item">
+            <ToggleGroupItem value="limits">
               {t("usage.metricLimits")}
             </ToggleGroupItem>
           </ToggleGroup>
@@ -615,6 +616,8 @@ export function UsageStatsPage({
 
                 <ToggleGroup
                   type="single"
+                  variant="segmented"
+                  size="sm"
                   value={groupBy}
                   onValueChange={(next) => {
                     if (next) {
@@ -623,15 +626,11 @@ export function UsageStatsPage({
                     }
                   }}
                   aria-label={t("usage.groupByLabel")}
-                  className="usage-toggle-group"
                 >
-                  <ToggleGroupItem
-                    value="provider"
-                    className="usage-toggle-item"
-                  >
+                  <ToggleGroupItem value="provider">
                     {t("usage.groupByProvider")}
                   </ToggleGroupItem>
-                  <ToggleGroupItem value="model" className="usage-toggle-item">
+                  <ToggleGroupItem value="model">
                     {t("usage.groupByModel")}
                   </ToggleGroupItem>
                 </ToggleGroup>

@@ -522,8 +522,7 @@ function SyncKindPicker({
     <ToggleGroup
       type="single"
       size="sm"
-      variant="outline"
-      spacing={0}
+      variant="segmented"
       className="max-w-full flex-wrap"
       aria-labelledby={labelId}
       value={value}
@@ -558,8 +557,7 @@ function IntakeModePicker({
     <ToggleGroup
       type="single"
       size="sm"
-      variant="outline"
-      spacing={0}
+      variant="segmented"
       className="max-w-full flex-wrap"
       aria-labelledby={labelId}
       value={value}

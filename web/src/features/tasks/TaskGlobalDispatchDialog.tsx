@@ -138,10 +138,9 @@ export function TaskGlobalDispatchDialog({
             <ToggleGroup
               type="single"
               size="sm"
-              variant="outline"
-              spacing={0}
+              variant="segmented"
               aria-labelledby={modeLabelId}
-              className="grid w-full grid-cols-3"
+              className="w-full flex-wrap"
               value={mode}
               disabled={save.isPending}
               onValueChange={(next) => {
@@ -150,7 +149,7 @@ export function TaskGlobalDispatchDialog({
               }}
             >
               {taskDispatchModes.map((item) => (
-                <ToggleGroupItem key={item} value={item} className="w-full">
+                <ToggleGroupItem key={item} value={item} className="flex-1">
                   {t(`tasks.dispatchMode.${item}`)}
                 </ToggleGroupItem>
               ))}
@@ -217,8 +216,7 @@ export function TaskGlobalDispatchDialog({
             <ToggleGroup
               type="single"
               size="sm"
-              variant="outline"
-              spacing={0}
+              variant="segmented"
               aria-labelledby={chatModeLabelId}
               className="w-full flex-wrap"
               value={chatMode}

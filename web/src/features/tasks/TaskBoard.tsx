@@ -1196,9 +1196,8 @@ export function TaskBoard({
           />
           <ToggleGroup
             type="single"
-            variant="outline"
-            spacing={0}
-            className="task-segmented-toggle task-board-sort"
+            variant="segmented"
+            size="sm"
             aria-label={t("tasks.sort.label")}
             value={sort}
             onValueChange={(value) => {
@@ -1215,9 +1214,9 @@ export function TaskBoard({
           </ToggleGroup>
           <ToggleGroup
             type="single"
-            variant="outline"
-            spacing={0}
-            className="task-segmented-toggle task-board-group"
+            variant="segmented"
+            size="sm"
+            className="task-board-group"
             aria-label={t("tasks.group")}
             value={group}
             onValueChange={(value) => {

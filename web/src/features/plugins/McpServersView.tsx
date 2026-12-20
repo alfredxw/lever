@@ -1269,9 +1269,9 @@ export function McpServersView({
           <div className="plugins-overview-actions">
             <ToggleGroup
               type="single"
+              variant="segmented"
               size="sm"
-              spacing={0}
-              className="catalog-segments"
+              className="flex-wrap"
               aria-label={t("plugins.filterStatus")}
               value={statusFilter}
               onValueChange={(value) => {

@@ -323,10 +323,8 @@ export function TaskDeadlinePicker({
               </span>
               <ToggleGroup
                 type="single"
-                variant="outline"
+                variant="segmented"
                 size="sm"
-                spacing={0}
-                className="task-deadline-mode-toggle"
                 aria-label={t("tasks.deadline.timeLabel")}
                 value={isAllDay ? "allDay" : "exact"}
                 onValueChange={(val) => {
@@ -483,10 +481,8 @@ export function TaskDeadlinePicker({
                   />
                   <ToggleGroup
                     type="single"
-                    variant="outline"
+                    variant="segmented"
                     size="sm"
-                    spacing={0}
-                    className="task-deadline-unit-toggle"
                     aria-label={t("tasks.reminder.customUnit")}
                     value={isAllDay ? "days" : customUnit}
                     onValueChange={(unit) => {

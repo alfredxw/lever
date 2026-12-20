@@ -779,9 +779,8 @@ export function NodeAgentForm({
               </div>
               <ToggleGroup
                 type="single"
-                variant="outline"
+                variant="segmented"
                 size="sm"
-                spacing={0}
                 value={effort || selectedModelInfo?.defaultEffort || ""}
                 onValueChange={(v) => setEffort(v)}
               >
@@ -802,9 +801,8 @@ export function NodeAgentForm({
             </div>
             <ToggleGroup
               type="single"
-              variant="outline"
+              variant="segmented"
               size="sm"
-              spacing={0}
               className="flex-wrap"
               aria-label="权限"
               value={permissionToggleValue}
@@ -1094,9 +1092,8 @@ export function NodeAgentForm({
             </div>
             <ToggleGroup
               type="single"
-              variant="outline"
+              variant="segmented"
               size="sm"
-              spacing={0}
               className="flex-wrap"
               aria-label="委派策略"
               value={delegationPolicy || "none"}
@@ -1181,9 +1178,8 @@ export function NodeAgentForm({
                 </div>
                 <ToggleGroup
                   type="single"
-                  variant="outline"
+                  variant="segmented"
                   size="sm"
-                  spacing={0}
                   aria-label="等待方式"
                   value={delegationWaitMode || "inherit"}
                   onValueChange={(v) => {
@@ -1206,9 +1202,8 @@ export function NodeAgentForm({
                 </div>
                 <ToggleGroup
                   type="single"
-                  variant="outline"
+                  variant="segmented"
                   size="sm"
-                  spacing={0}
                   aria-label="最大嵌套深度"
                   value={String(maxDelegationDepth || 1)}
                   onValueChange={(v) => {

@@ -591,50 +591,6 @@
   gap: 6px;
 }
 
-/* Compact segmented toggle group matching Option 1 aesthetic */
-.usage-toggle-group {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--surface-border);
-  border-radius: var(--radius);
-  background: var(--control-background);
-  padding: 2px;
-  gap: 1px;
-}
-
-.usage-toggle-item {
-  height: 26px !important;
-  min-width: unset !important;
-  padding: 0 8px !important;
-  border-radius: calc(var(--radius) - 2px) !important;
-  font-size: 12px !important;
-  font-weight: 500 !important;
-  color: var(--muted-foreground);
-  background: transparent;
-  transition: background-color 150ms, color 150ms;
-  white-space: nowrap;
-  outline: none !important;
-  box-shadow: none !important;
-}
-
-.usage-toggle-item:hover {
-  color: var(--foreground);
-  background: var(--control-hover);
-}
-
-.usage-toggle-item:focus-visible {
-  outline: none !important;
-  box-shadow: none !important;
-  background: var(--control-selected);
-  color: var(--foreground);
-}
-
-.usage-toggle-item[data-state="on"],
-.usage-toggle-item[aria-pressed="true"] {
-  background: var(--control-selected) !important;
-  color: var(--foreground) !important;
-}
-
 /* Hero + Trend Split */
 .usage-hero-grid {
   display: grid;

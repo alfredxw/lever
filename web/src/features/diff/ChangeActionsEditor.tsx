@@ -167,10 +167,9 @@ function ActionDraftForm({
         <FieldLabel>{t("changeActions.mode")}</FieldLabel>
         <ToggleGroup
           type="single"
-          variant="outline"
-          spacing={0}
+          variant="segmented"
           value={draft.mode}
-          className="change-action-mode-group"
+          className="flex-wrap"
           aria-label={t("changeActions.mode")}
           onValueChange={(value) => {
             if (!changeActionModes.includes(value as ChangeActionMode)) return;
@@ -182,7 +181,7 @@ function ActionDraftForm({
               key={option}
               value={option}
               disabled={disabled}
-              className="gap-1.5 px-2.5 text-xs"
+              className="gap-1.5"
             >
               <ChangeActionModeIcon
                 mode={option}

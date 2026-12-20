@@ -610,9 +610,8 @@ function EditShortcut({
             </span>
             <ToggleGroup
               type="single"
-              variant="outline"
+              variant="segmented"
               size="sm"
-              spacing={1}
               className="flex-wrap"
               value={draftPreset}
               aria-label={t("settings.whenScopeLabel")}

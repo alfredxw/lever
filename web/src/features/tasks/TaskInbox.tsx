@@ -812,10 +812,8 @@ export function TaskInbox({
           {showSnoozedTab ? (
             <ToggleGroup
               type="single"
-              variant="outline"
+              variant="segmented"
               size="sm"
-              spacing={0}
-              className="task-segmented-toggle"
               aria-label={t("tasks.inboxTabs")}
               value={tab}
               onValueChange={(value) => {
@@ -850,10 +848,8 @@ export function TaskInbox({
             activeCategories.length > 1 ? (
               <ToggleGroup
                 type="single"
-                variant="outline"
+                variant="segmented"
                 size="sm"
-                spacing={0}
-                className="task-segmented-toggle"
                 aria-label={t("tasks.filter")}
                 value={reasonFilter}
                 onValueChange={(value) => {

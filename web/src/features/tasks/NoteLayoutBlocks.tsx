@@ -68,6 +68,7 @@ export function CalloutView({ editor, node, updateAttributes }: NodeViewProps) {
           <PopoverContent className="w-auto p-1.5">
             <ToggleGroup
               type="single"
+              variant="segmented"
               size="sm"
               value={kind}
               onValueChange={(next) =>

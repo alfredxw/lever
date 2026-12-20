@@ -904,9 +904,9 @@ function ExternalFieldRow({
         >
           <ToggleGroup
             type="single"
-            variant="outline"
+            variant={field.joined ? "segmented" : "outline"}
             size="sm"
-            spacing={field.joined ? 0 : 1}
+            spacing={field.joined ? undefined : 1}
             className="max-w-full flex-wrap"
             aria-labelledby={labelId}
             value={asString(value)}

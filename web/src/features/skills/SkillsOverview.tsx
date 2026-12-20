@@ -572,10 +572,10 @@ export function SkillsOverview({
             )}
 
             <ToggleGroup
-              className="catalog-segments"
+              className="flex-wrap"
               type="single"
+              variant="segmented"
               size="sm"
-              spacing={0}
               value={viewMode}
               onValueChange={(value) => {
                 if (value === "cards" || value === "list") setViewMode(value);
@@ -607,10 +607,10 @@ export function SkillsOverview({
             <div className="skills-toolbar-group">
               <span>{t("skills.sourceLabel")}</span>
               <ToggleGroup
-                className="catalog-segments"
+                className="flex-wrap"
                 type="single"
+                variant="segmented"
                 size="sm"
-                spacing={0}
                 aria-label={t("skills.sourceFilter")}
                 value={selectedOrigin}
                 onValueChange={(source) => source && onFilter({ source })}
@@ -652,10 +652,10 @@ export function SkillsOverview({
             <div className="skills-toolbar-group">
               <span>{t("skills.statusLabel")}</span>
               <ToggleGroup
-                className="catalog-segments"
+                className="flex-wrap"
                 type="single"
+                variant="segmented"
                 size="sm"
-                spacing={0}
                 aria-label={t("skills.statusFilter")}
                 value={selectedStatus}
                 onValueChange={(value) =>

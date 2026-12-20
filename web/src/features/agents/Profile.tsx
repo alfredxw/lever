@@ -1963,9 +1963,8 @@ export function Profile({
           </div>
           <ToggleGroup
             type="single"
-            variant="outline"
+            variant="segmented"
             size="sm"
-            spacing={0}
             className="flex-wrap"
             value={permissionToggleValue}
             aria-label={t("profile.permission")}
@@ -2073,9 +2072,8 @@ export function Profile({
           </div>
           <ToggleGroup
             type="single"
-            variant="outline"
+            variant="segmented"
             size="sm"
-            spacing={0}
             className="flex-wrap"
             value={effectivePolicy}
             aria-label={t("profile.delegationPolicy")}
@@ -2216,9 +2214,8 @@ export function Profile({
             </div>
             <ToggleGroup
               type="single"
-              variant="outline"
+              variant="segmented"
               size="sm"
-              spacing={0}
               aria-label={t("profile.delegationWaitMode")}
               value={p.delegationWaitMode || "inherit"}
               disabled={busy}
@@ -2255,9 +2252,8 @@ export function Profile({
             </div>
             <ToggleGroup
               type="single"
-              variant="outline"
+              variant="segmented"
               size="sm"
-              spacing={0}
               aria-label={t("profile.delegationNested")}
               value={String(
                 effectiveMaxDelegationDepth(p, delegationDefaults),
@@ -2332,10 +2328,9 @@ export function Profile({
             </DialogDescription>
             <ToggleGroup
               type="single"
-              className="agent-create-modes"
+              variant="segmented"
               aria-label={t("agents.creationMode")}
               value={createMode}
-              spacing={1}
               disabled={busy}
               onValueChange={(value) => {
                 if (value !== "new" && value !== "copy") return;

@@ -207,7 +207,7 @@ function SettingsForm({
           <ToggleGroup
             type="single"
             value={mode}
-            variant="outline"
+            variant="segmented"
             aria-label={t("automations.chatSource")}
             onValueChange={(value) => {
               if (value && value !== mode)

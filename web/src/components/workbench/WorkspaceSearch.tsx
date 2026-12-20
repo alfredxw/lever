@@ -1742,12 +1742,12 @@ function WorkspaceSearchInner({
             {!activeSubView && effectiveType === "message" ? (
               <ToggleGroup
                 type="single"
+                variant="segmented"
+                size="sm"
                 value={messageKind}
                 onValueChange={(value) =>
                   value && setMessageKind(value as MessageKind)
                 }
-                spacing={1}
-                className="workspace-search-segments"
                 aria-label={t("conversationSearch.messageKind")}
               >
                 {messageKinds.map((item) => (

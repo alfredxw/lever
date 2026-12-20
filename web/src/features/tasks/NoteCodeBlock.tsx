@@ -150,6 +150,7 @@ function CodeView({
         {language === "mermaid" && (
           <ToggleGroup
             type="single"
+            variant="segmented"
             size="sm"
             value={mode}
             onValueChange={(v) => v && setMode(v)}

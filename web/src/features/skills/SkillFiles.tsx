@@ -90,8 +90,8 @@ export function SkillFiles({
             {document?.status}
             <ToggleGroup
               type="single"
+              variant="segmented"
               size="sm"
-              className="catalog-segments"
               aria-label={t("files.viewMode")}
               value={document ? (document.preview ? "preview" : "source") : ""}
               onValueChange={(mode) => {

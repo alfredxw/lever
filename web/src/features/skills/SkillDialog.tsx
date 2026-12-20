@@ -296,9 +296,8 @@ export function SkillDialog({
                 <ToggleGroup
                   type="single"
                   size="sm"
-                  variant="outline"
-                  spacing={0}
-                  className="w-full"
+                  variant="segmented"
+                  className="w-full flex-wrap"
                   disabled={busy}
                   value={template}
                   onValueChange={(next) => {
@@ -306,11 +305,7 @@ export function SkillDialog({
                   }}
                 >
                   {templates.map((item) => (
-                    <ToggleGroupItem
-                      key={item}
-                      value={item}
-                      className="flex-1 text-xs"
-                    >
+                    <ToggleGroupItem key={item} value={item} className="flex-1">
                       {t(`skills.template.${item}`)}
                     </ToggleGroupItem>
                   ))}
@@ -383,9 +378,8 @@ export function SkillDialog({
                 <ToggleGroup
                   type="single"
                   size="sm"
-                  variant="outline"
-                  spacing={0}
-                  className="w-full"
+                  variant="segmented"
+                  className="w-full flex-wrap"
                   disabled={busy}
                   value={subPolicy}
                   onValueChange={(next) => {
@@ -394,11 +388,7 @@ export function SkillDialog({
                   }}
                 >
                   {policyOptions.map((item) => (
-                    <ToggleGroupItem
-                      key={item}
-                      value={item}
-                      className="flex-1 text-xs"
-                    >
+                    <ToggleGroupItem key={item} value={item} className="flex-1">
                       {t(`updates.policy.${item}`)}
                     </ToggleGroupItem>
                   ))}
@@ -448,9 +438,8 @@ export function SkillDialog({
                   <ToggleGroup
                     type="single"
                     size="sm"
-                    variant="outline"
-                    spacing={0}
-                    className="w-full"
+                    variant="segmented"
+                    className="w-full flex-wrap"
                     disabled={busy}
                     value={attachScope}
                     onValueChange={(next) => {
@@ -459,13 +448,10 @@ export function SkillDialog({
                       }
                     }}
                   >
-                    <ToggleGroupItem value="none" className="flex-1 text-xs">
+                    <ToggleGroupItem value="none" className="flex-1">
                       {t("skills.scopeChoiceNone")}
                     </ToggleGroupItem>
-                    <ToggleGroupItem
-                      value="selected"
-                      className="flex-1 text-xs"
-                    >
+                    <ToggleGroupItem value="selected" className="flex-1">
                       {t("skills.scopeChoiceSelected", {
                         count: selectedAgentIds.length,
                       })}

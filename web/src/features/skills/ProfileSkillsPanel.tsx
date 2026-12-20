@@ -219,9 +219,8 @@ export function ProfileSkillsPanel({
               </InputGroup>
               <ToggleGroup
                 type="single"
-                variant="outline"
+                variant="segmented"
                 size="sm"
-                spacing={0}
                 value={filter}
                 aria-label={t("skills.statusFilter")}
                 onValueChange={(value) => {

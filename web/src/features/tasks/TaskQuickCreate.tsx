@@ -679,9 +679,8 @@ export function TaskQuickCreate({
                 </span>
                 <ToggleGroup
                   type="single"
-                  variant="outline"
+                  variant="segmented"
                   size="sm"
-                  spacing={0}
                   aria-label={t("tasks.priority")}
                   value={priority || "none"}
                   onValueChange={(value) => {

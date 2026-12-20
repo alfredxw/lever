@@ -70,9 +70,8 @@ export function UpdatePolicyPopover({
           <ToggleGroup
             type="single"
             size="sm"
-            variant="outline"
-            spacing={0}
-            className="w-full"
+            variant="segmented"
+            className="w-full flex-wrap"
             aria-labelledby={modeId}
             disabled={pending}
             value={settings.mode}
@@ -83,11 +82,7 @@ export function UpdatePolicyPopover({
             }}
           >
             {modes.map((mode) => (
-              <ToggleGroupItem
-                key={mode}
-                value={mode}
-                className="flex-1 text-xs"
-              >
+              <ToggleGroupItem key={mode} value={mode} className="flex-1">
                 {t(`updates.mode.${mode}`)}
               </ToggleGroupItem>
             ))}
@@ -107,9 +102,8 @@ export function UpdatePolicyPopover({
             <ToggleGroup
               type="single"
               size="sm"
-              variant="outline"
-              spacing={0}
-              className="w-full"
+              variant="segmented"
+              className="w-full flex-wrap"
               aria-labelledby={intervalId}
               disabled={pending}
               value={settings.interval}
@@ -123,11 +117,7 @@ export function UpdatePolicyPopover({
               }}
             >
               {intervals.map((interval) => (
-                <ToggleGroupItem
-                  key={interval}
-                  value={interval}
-                  className="flex-1 text-xs tabular-nums"
-                >
+                <ToggleGroupItem key={interval} value={interval} className="flex-1">
                   {t(`updates.interval.${interval}`)}
                 </ToggleGroupItem>
               ))}

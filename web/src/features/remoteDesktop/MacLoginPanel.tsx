@@ -278,9 +278,8 @@ export default function MacLoginPanel({
 
         <ToggleGroup
           type="single"
-          variant="outline"
+          variant="segmented"
           size="sm"
-          spacing={0}
           value={viewOnly ? "view" : "control"}
           onValueChange={(value) => {
             if (value === "view") setViewOnly(true);
@@ -291,7 +290,6 @@ export default function MacLoginPanel({
           <ToggleGroupItem
             ref={viewButton}
             value="view"
-            className="h-7 gap-1 px-2 text-xs"
             aria-label={t("desktop.viewOnly")}
             aria-keyshortcuts="Control+Alt+Escape"
             title={t("desktop.release")}
@@ -299,11 +297,7 @@ export default function MacLoginPanel({
             <Eye size={13} />
             <span className="hidden sm:inline">{t("desktop.viewOnly")}</span>
           </ToggleGroupItem>
-          <ToggleGroupItem
-            value="control"
-            className="h-7 gap-1 px-2 text-xs"
-            title={t("desktop.control")}
-          >
+          <ToggleGroupItem value="control" title={t("desktop.control")}>
             <MousePointerClick size={13} />
             <span className="hidden sm:inline">{t("desktop.control")}</span>
           </ToggleGroupItem>

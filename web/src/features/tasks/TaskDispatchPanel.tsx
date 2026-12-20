@@ -464,10 +464,9 @@ export function TaskDispatchPanel({
             <ToggleGroup
               type="single"
               size="sm"
-              variant="outline"
-              spacing={0}
+              variant="segmented"
               aria-labelledby={modeGroupId}
-              className="grid w-full grid-cols-3"
+              className="w-full flex-wrap"
               value={mode}
               disabled={sending}
               onValueChange={(next) => {
@@ -476,7 +475,7 @@ export function TaskDispatchPanel({
               }}
             >
               {taskDispatchModes.map((item) => (
-                <ToggleGroupItem key={item} value={item} className="w-full">
+                <ToggleGroupItem key={item} value={item} className="flex-1">
                   {t(`tasks.dispatchMode.${item}`)}
                 </ToggleGroupItem>
               ))}
@@ -592,20 +591,19 @@ export function TaskDispatchPanel({
                   <ToggleGroup
                     type="single"
                     size="sm"
-                    variant="outline"
-                    spacing={0}
+                    variant="segmented"
                     aria-labelledby={permGroupId}
-                    className="grid w-full grid-cols-2"
+                    className="w-full flex-wrap"
                     value={readOnly ? "read_only" : "default"}
                     disabled={sending}
                     onValueChange={(val) => {
                       if (val) setReadOnly(val === "read_only");
                     }}
                   >
-                    <ToggleGroupItem value="default">
+                    <ToggleGroupItem value="default" className="flex-1">
                       {t("tasks.dispatchPermissionDefault")}
                     </ToggleGroupItem>
-                    <ToggleGroupItem value="read_only">
+                    <ToggleGroupItem value="read_only" className="flex-1">
                       {t("tasks.dispatchPermissionReadOnly")}
                     </ToggleGroupItem>
                   </ToggleGroup>

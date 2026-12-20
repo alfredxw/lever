@@ -269,10 +269,9 @@ export function TaskAiTriageDialog({
             </span>
             <ToggleGroup
               type="single"
-              variant="outline"
+              variant="segmented"
               size="sm"
-              spacing={0}
-              className="task-segmented-toggle task-ai-triage-scope-toggle"
+              className="task-ai-triage-scope-toggle"
               aria-label={t("tasks.aiTriage.scopeLabel")}
               value={scope}
               onValueChange={(value) => {

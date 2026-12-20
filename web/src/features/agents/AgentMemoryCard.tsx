@@ -660,7 +660,7 @@ export function AgentMemoryCard({
               </div>
               <ToggleGroup
                 type="single"
-                variant="outline"
+                variant="segmented"
                 size="sm"
                 value={activeReviewMode}
                 disabled={

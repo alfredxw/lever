@@ -334,24 +334,25 @@ export function BreakdownTable({
 
         <ToggleGroup
           type="single"
+          variant="segmented"
+          size="sm"
           value={tab}
           onValueChange={handleTabChange}
           aria-label={t("usage.breakdownGroupLabel")}
-          className="usage-toggle-group"
         >
-          <ToggleGroupItem value="model" className="usage-toggle-item">
+          <ToggleGroupItem value="model">
             {t("usage.tabModel")}
           </ToggleGroupItem>
-          <ToggleGroupItem value="agent" className="usage-toggle-item">
+          <ToggleGroupItem value="agent">
             {t("usage.tabAgent")}
           </ToggleGroupItem>
-          <ToggleGroupItem value="project" className="usage-toggle-item">
+          <ToggleGroupItem value="project">
             {t("usage.tabProject")}
           </ToggleGroupItem>
-          <ToggleGroupItem value="session" className="usage-toggle-item">
+          <ToggleGroupItem value="session">
             {t("usage.tabSession")}
           </ToggleGroupItem>
-          <ToggleGroupItem value="time" className="usage-toggle-item">
+          <ToggleGroupItem value="time">
             {t("usage.tabTime")}
           </ToggleGroupItem>
         </ToggleGroup>

@@ -115,15 +115,12 @@
 .skill-file-path strong {
   font-weight: 600;
 }
-.skill-file-actions .catalog-segments {
-  flex-wrap: nowrap;
-}
 .skill-file-actions .file-save-status {
   display: inline;
   margin: 0;
   font-size: 11px;
 }
-.skill-file-actions .catalog-segments svg {
+.skill-file-actions [data-slot="toggle-group"] svg {
   width: 13px;
   height: 13px;
 }

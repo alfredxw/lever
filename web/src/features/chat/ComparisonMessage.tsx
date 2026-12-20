@@ -154,9 +154,8 @@ export function ComparisonMessage({
           </span>
           <ToggleGroup
             type="single"
-            variant="outline"
+            variant="segmented"
             size="sm"
-            spacing={0}
             value={view}
             onValueChange={(value) => {
               if (!value) return;

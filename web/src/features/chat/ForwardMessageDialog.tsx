@@ -279,9 +279,8 @@ export function ForwardMessageDialog({
           <ToggleGroup
             type="single"
             required
-            variant="outline"
+            variant="segmented"
             size="sm"
-            spacing={0}
             value={mode}
             disabled={forward.isPending}
             aria-label={t("chat.forwardDestination")}

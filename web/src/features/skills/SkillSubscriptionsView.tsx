@@ -180,8 +180,7 @@ export function SkillSubscriptionsView({
                 <ToggleGroup
                   type="single"
                   size="sm"
-                  variant="outline"
-                  spacing={0}
+                  variant="segmented"
                   aria-labelledby={modeId}
                   disabled={settingsPending}
                   value={settings.mode}
@@ -195,7 +194,7 @@ export function SkillSubscriptionsView({
                   }}
                 >
                   {modes.map((mode) => (
-                    <ToggleGroupItem key={mode} value={mode} className="text-xs">
+                    <ToggleGroupItem key={mode} value={mode}>
                       {t(`updates.mode.${mode}`)}
                     </ToggleGroupItem>
                   ))}
@@ -214,8 +213,7 @@ export function SkillSubscriptionsView({
                   <ToggleGroup
                     type="single"
                     size="sm"
-                    variant="outline"
-                    spacing={0}
+                    variant="segmented"
                     aria-labelledby={intervalId}
                     disabled={settingsPending}
                     value={settings.interval}
@@ -229,11 +227,7 @@ export function SkillSubscriptionsView({
                     }}
                   >
                     {intervals.map((interval) => (
-                      <ToggleGroupItem
-                        key={interval}
-                        value={interval}
-                        className="text-xs tabular-nums"
-                      >
+                      <ToggleGroupItem key={interval} value={interval}>
                         {t(`updates.interval.${interval}`)}
                       </ToggleGroupItem>
                     ))}
@@ -341,8 +335,7 @@ export function SkillSubscriptionsView({
                         <ToggleGroup
                           type="single"
                           size="sm"
-                          variant="outline"
-                          spacing={0}
+                          variant="segmented"
                           aria-label={t("updates.policy")}
                           value={sub.updatePolicy || "inherit"}
                           disabled={updatePolicy.isPending}
@@ -357,11 +350,7 @@ export function SkillSubscriptionsView({
                           }}
                         >
                           {policyValues.map((value) => (
-                            <ToggleGroupItem
-                              key={value}
-                              value={value}
-                              className="text-xs"
-                            >
+                            <ToggleGroupItem key={value} value={value}>
                               {t(`updates.policy.${value}`)}
                             </ToggleGroupItem>
                           ))}

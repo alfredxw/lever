@@ -608,9 +608,8 @@ export function BrowserImportDialog({
                   <ToggleGroup
                     type="single"
                     required
-                    variant="outline"
+                    variant="segmented"
                     size="sm"
-                    spacing={0}
                     value={scopeMode}
                     onValueChange={(value) => {
                       if (value === "domains" || value === "all") {
@@ -619,10 +618,10 @@ export function BrowserImportDialog({
                     }}
                     aria-label={t("browser.import.scopeLabel")}
                   >
-                    <ToggleGroupItem value="domains" className="h-7 px-2.5 text-xs">
+                    <ToggleGroupItem value="domains">
                       {t("browser.import.scopeDomains")}
                     </ToggleGroupItem>
-                    <ToggleGroupItem value="all" className="h-7 px-2.5 text-xs">
+                    <ToggleGroupItem value="all">
                       {t("browser.import.scopeAll")}
                     </ToggleGroupItem>
                   </ToggleGroup>

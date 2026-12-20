@@ -5269,38 +5269,6 @@ button.pending-mark:focus-visible {
 .chat-topic-filter-scroll::-webkit-scrollbar {
   display: none;
 }
-.chat-topic-filter-group {
-  padding: 2px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--foreground) 5%, transparent);
-}
-.chat-topic-filter-item {
-  height: 22px;
-  min-width: 0;
-  padding: 0 8px;
-  border-radius: 6px;
-  font-size: 11.5px;
-  font-weight: 400;
-  color: var(--muted-foreground);
-  gap: 4px;
-}
-.chat-topic-filter-item[data-state="on"] {
-  background: var(--background);
-  color: var(--foreground);
-  font-weight: 500;
-  box-shadow:
-    0 1px 2px var(--surface-shadow),
-    0 0 0 1px color-mix(in srgb, var(--foreground) 4%, transparent);
-}
-.chat-topic-filter-item:focus,
-.chat-topic-filter-item:focus-visible {
-  outline: none;
-  box-shadow: none;
-}
-.chat-topic-filter-item:focus-visible {
-  background: var(--control-focus);
-  color: var(--foreground);
-}
 .chat-topic-filter-count {
   font-size: 10.5px;
   font-weight: 400;
@@ -7237,11 +7205,6 @@ button.pending-mark:focus-visible {
   line-height: 1.4;
   letter-spacing: -0.025em;
 }
-.agent-create-modes {
-  max-width: 100%;
-  padding: 3px;
-  background: var(--control-background);
-}
 .agent-create-body {
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -7514,9 +7477,8 @@ button.pending-mark:focus-visible {
   --segment-pad: 2px;
   --segment-radius: 6px;
   display: inline-flex;
-  flex-wrap: nowrap;
   align-items: center;
-  gap: 2px;
+  gap: 4px 2px;
   padding: var(--segment-pad);
   border-radius: calc(var(--segment-radius) + var(--segment-pad) + 1px);
   border: 1px solid var(--surface-border);
@@ -7532,10 +7494,10 @@ button.pending-mark:focus-visible {
   --segment-pad: 2px;
   --segment-radius: 5px;
 }
-[data-slot="toggle-group"][data-variant="segmented"]
-  [data-slot="toggle-group-item"] {
+[data-slot="toggle-group-item"][data-variant="segmented"] {
+  position: relative;
   height: 26px;
-  min-width: 0;
+  min-width: auto;
   margin: 0;
   padding-inline: 11px;
   border: 0;
@@ -7552,35 +7514,35 @@ button.pending-mark:focus-visible {
     color 150ms ease,
     background-color 150ms ease;
 }
-[data-slot="toggle-group"][data-variant="segmented"][data-size="sm"]
-  [data-slot="toggle-group-item"] {
+:where([data-slot="toggle-group-item"])[data-variant="segmented"][data-size="sm"] {
   height: 24px;
   padding-inline: 9px;
   font-size: 12px;
 }
-[data-slot="toggle-group"][data-variant="segmented"]
-  [data-slot="toggle-group-item"]:hover:where(:not(:disabled)) {
+/* Extend the hit area through the inset without enlarging the selected surface. */
+[data-slot="toggle-group-item"][data-variant="segmented"]::before {
+  content: "";
+  position: absolute;
+  inset: calc(-1 * var(--segment-pad)) -1px;
+}
+[data-slot="toggle-group-item"][data-variant="segmented"]:hover:where(:not(:disabled)) {
   background: var(--control-hover);
   color: var(--foreground);
 }
-[data-slot="toggle-group"][data-variant="segmented"]
-  [data-slot="toggle-group-item"][data-state="on"],
-[data-slot="toggle-group"][data-variant="segmented"]
-  [data-slot="toggle-group-item"][aria-pressed="true"] {
+[data-slot="toggle-group-item"][data-variant="segmented"][data-state="on"],
+[data-slot="toggle-group-item"][data-variant="segmented"][aria-pressed="true"] {
   background: var(--control-selected);
   color: var(--foreground);
   font-weight: 600;
 }
-[data-slot="toggle-group"][data-variant="segmented"]
-  [data-slot="toggle-group-item"]:focus-visible {
+[data-slot="toggle-group-item"][data-variant="segmented"]:focus-visible {
   outline: none;
   box-shadow: none;
   background: var(--control-focus);
   color: var(--foreground);
 }
 @media (prefers-reduced-motion: reduce) {
-  [data-slot="toggle-group"][data-variant="segmented"]
-    [data-slot="toggle-group-item"] {
+  [data-slot="toggle-group-item"][data-variant="segmented"] {
     transition: none;
   }
 }
@@ -9251,11 +9213,6 @@ button.pending-mark:focus-visible {
 .change-action-form:last-child {
   border-bottom: 0;
 }
-.change-action-mode-group {
-  display: inline-flex;
-  flex-wrap: wrap;
-  max-width: 100%;
-}
 .change-actions-footer {
   display: flex;
   flex-direction: column;
@@ -9779,63 +9736,6 @@ button.pending-mark:focus-visible {
 .workspace-search-tabs
   [data-slot="toggle-group-item"][aria-checked="true"]::after {
   opacity: 1;
-}
-
-.workspace-search-segments[data-slot="toggle-group"] {
-  gap: 2px;
-  padding: 2px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--foreground) 5%, transparent);
-}
-.dark .workspace-search-segments[data-slot="toggle-group"] {
-  background: color-mix(in srgb, var(--foreground) 6%, transparent);
-}
-.workspace-search-segments [data-slot="toggle-group-item"] {
-  height: 24px;
-  min-width: 0;
-  padding: 0 10px;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--muted-foreground);
-  font-size: 12px;
-  font-weight: 500;
-  box-shadow: none;
-}
-.workspace-search-segments [data-slot="toggle-group-item"]:hover {
-  background: transparent;
-  color: var(--foreground);
-}
-.workspace-search-segments [data-slot="toggle-group-item"]:focus-visible {
-  background: var(--control-focus);
-  color: var(--foreground);
-}
-.workspace-search-segments [data-slot="toggle-group-item"][data-state="on"],
-.workspace-search-segments
-  [data-slot="toggle-group-item"][aria-checked="true"] {
-  background: var(--background);
-  color: var(--foreground);
-  box-shadow:
-    0 1px 2px oklch(0 0 0 / 8%),
-    0 0 0 1px oklch(0 0 0 / 5%);
-}
-.dark
-  .workspace-search-segments
-  [data-slot="toggle-group-item"][data-state="on"],
-.dark
-  .workspace-search-segments
-  [data-slot="toggle-group-item"][aria-checked="true"] {
-  background: var(--control-selected);
-  color: var(--foreground);
-  box-shadow:
-    inset 0 1px 0 oklch(1 0 0 / 8%),
-    0 0 0 1px oklch(1 0 0 / 8%);
-}
-.workspace-search-segments
-  [data-slot="toggle-group-item"][data-state="on"]:focus-visible,
-.workspace-search-segments
-  [data-slot="toggle-group-item"][aria-checked="true"]:focus-visible {
-  background: var(--control-focus);
-  color: var(--foreground);
 }
 
 .conversation-find-input::-webkit-search-cancel-button,

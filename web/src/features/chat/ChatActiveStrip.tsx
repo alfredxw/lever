@@ -1061,11 +1061,10 @@ export const ChatActiveStrip = memo(function ChatActiveStrip({
               <div className="chat-topic-filter-scroll">
                 <ToggleGroup
                   type="single"
+                  variant="segmented"
                   size="sm"
-                  spacing={0.5}
                   value={filter}
                   aria-label={t("chat.topicFilter.ariaLabel")}
-                  className="chat-topic-filter-group"
                   onValueChange={(value) => {
                     if (value) onFilterChange(value as TopicStatusFilter);
                   }}

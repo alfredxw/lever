@@ -161,8 +161,7 @@ export function ChangeActionsDialog({
           <div className="change-actions-dialog-scope">
             <ToggleGroup
               type="single"
-              variant="outline"
-              spacing={0}
+              variant="segmented"
               value={activeScope}
               aria-label={t("changeActions.dialogTitle")}
               onValueChange={(value) => {

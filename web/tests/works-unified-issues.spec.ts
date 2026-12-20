@@ -19,6 +19,38 @@ function taskFixture() {
   ) as { url: string; scope: string; otherScope: string };
 }
 
+test("dispatch choices stay evenly spaced and keyboard accessible on narrow screens", async ({
+  page,
+}) => {
+  await page.goto(taskFixture().url);
+  await page.waitForURL((address) => !address.hash);
+  await page
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("button", { name: "工作", exact: true })
+    .click();
+  await page
+    .locator("#task-sidebar")
+    .getByRole("button", { name: "全部", exact: true })
+    .click();
+  await page.getByRole("button", { name: /派发默认：/ }).click();
+  const modes = page
+    .getByRole("dialog", { name: "默认派发偏好" })
+    .getByRole("radiogroup", { name: "执行方式" });
+  await expect(modes).toHaveAttribute("data-variant", "segmented");
+  await page.setViewportSize({ width: 320, height: 800 });
+  const plan = modes.getByRole("radio", { name: "先出方案" });
+  await modes.getByRole("radio", { name: "直接执行" }).press("ArrowRight");
+  await expect(plan).toBeFocused();
+  await plan.press("Space");
+  await expect(plan).toBeChecked();
+  await expect(modes).toBeInViewport({ ratio: 1 });
+  const sizes = await modes.getByRole("radio").evaluateAll((items) =>
+    items.map((item) => item.getBoundingClientRect().width),
+  );
+  expect(sizes).toHaveLength(3);
+  expect(Math.max(...sizes) - Math.min(...sizes)).toBeLessThan(1);
+});
+
 test("unified Works preserves layout isolation, custom views, brand source icons, safe 5s undo dispatch, localNote, and on-demand note promotion", async ({
   page,
 }) => {
