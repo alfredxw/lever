@@ -16,19 +16,60 @@ const maxNotificationNoteRunes = 2000
 
 type notificationActHook struct {
 	sourceRunID      string
+	commandID        string
 	digest           string
 	quote            *model.MessageQuote
 	items            []resolvedNotificationActItem
+	linkSilentToRun  bool
 	updatedSourceRun *model.Run
 }
 
 type resolvedNotificationActItem struct {
-	noticeID   string
-	actionID   string
-	label      string
-	editedText string
-	note       string
-	muted      bool
+	noticeID        string
+	actionID        string
+	label           string
+	reply           string
+	editedText      string
+	note            string
+	muted           bool
+	silent          bool
+	heading         string
+	payloadLabel    string
+	includePayload  bool
+	hasChosenAction bool
+}
+
+func isSilentDismissNotificationItem(chosen *model.NotificationAction, payloadModified bool, itemNote string) bool {
+	return chosen != nil && chosen.Style == "subtle" && !payloadModified && itemNote == ""
+}
+
+func syncActiveRunNotifications(activeExec *execution, notifications []model.ScriptNotification) {
+	if activeExec == nil {
+		return
+	}
+	actedByID := make(map[string]*model.NotificationActionReceipt, len(notifications))
+	for _, n := range notifications {
+		if n.Acted != nil {
+			cp := *n.Acted
+			actedByID[n.ID] = &cp
+		}
+	}
+	if len(actedByID) == 0 {
+		return
+	}
+	activeExec.mu.Lock()
+	if len(activeExec.run.Notifications) > 0 {
+		next := append([]model.ScriptNotification(nil), activeExec.run.Notifications...)
+		for i := range next {
+			if next[i].Acted == nil {
+				if acted, ok := actedByID[next[i].ID]; ok {
+					next[i].Acted = acted
+				}
+			}
+		}
+		activeExec.run.Notifications = next
+	}
+	activeExec.mu.Unlock()
 }
 
 func (h *notificationActHook) apply(ctx context.Context, tx *sql.Tx, createdRun model.Run) error {
@@ -41,6 +82,11 @@ func (h *notificationActHook) apply(ctx context.Context, tx *sql.Tx, createdRun 
 	}
 	if source.Superseded {
 		return conflict("This run has already been replaced")
+	}
+	for _, n := range source.Notifications {
+		if n.Acted != nil && h.commandID != "" && n.Acted.CommandID == h.commandID {
+			return errCommandConflict
+		}
 	}
 	byID := make(map[string]int, len(source.Notifications))
 	for i, n := range source.Notifications {
@@ -61,12 +107,21 @@ func (h *notificationActHook) apply(ctx context.Context, tx *sql.Tx, createdRun 
 				return err
 			}
 		}
+		runID := createdRun.ID
+		editedText := item.editedText
+		if item.silent {
+			editedText = ""
+			if !h.linkSilentToRun {
+				runID = ""
+			}
+		}
 		updated[idx].Acted = &model.NotificationActionReceipt{
 			ActionID:   item.actionID,
 			Label:      item.label,
-			EditedText: item.editedText,
+			EditedText: editedText,
 			Note:       item.note,
-			RunID:      createdRun.ID,
+			RunID:      runID,
+			CommandID:  h.commandID,
 			ActedAt:    ts,
 			Muted:      item.muted,
 		}
@@ -76,7 +131,112 @@ func (h *notificationActHook) apply(ctx context.Context, tx *sql.Tx, createdRun 
 		return err
 	}
 	h.updatedSourceRun = &source
-	return readRunTx(ctx, tx, source.ID)
+	if err := readRunTx(ctx, tx, source.ID); err != nil {
+		return err
+	}
+	return emitLinkedWorkEventsTx(ctx, tx, source)
+}
+
+func (a *App) dismissRunNotifications(ctx context.Context, sourceRunID, commandID string, items []resolvedNotificationActItem) (model.NotificationActResult, error) {
+	var updatedSource model.Run
+	var replayed bool
+
+	a.mu.Lock()
+	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		var existingRunID string
+		if err := tx.QueryRowContext(ctx, "SELECT id FROM runs WHERE command_id=?", commandID).Scan(&existingRunID); err == nil {
+			return errCommandConflict
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+
+		source, err := store.Get[model.Run](ctx, tx, "SELECT data FROM runs WHERE id=?", sourceRunID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return notFound("Notification run not found")
+		}
+		if err != nil {
+			return err
+		}
+		if source.Superseded {
+			return conflict("This run has already been replaced")
+		}
+
+		matchedByCmd := make(map[string]*model.NotificationActionReceipt)
+		for i := range source.Notifications {
+			n := &source.Notifications[i]
+			if n.Acted != nil && n.Acted.CommandID == commandID {
+				matchedByCmd[n.ID] = n.Acted
+			}
+		}
+		if len(matchedByCmd) > 0 {
+			if len(matchedByCmd) != len(items) {
+				return errCommandConflict
+			}
+			for _, item := range items {
+				rec, ok := matchedByCmd[item.noticeID]
+				if !ok || rec.RunID != "" || rec.ActionID != item.actionID || rec.Label != item.label || rec.EditedText != "" || rec.Note != "" || rec.Muted != item.muted {
+					return errCommandConflict
+				}
+			}
+			updatedSource = source
+			replayed = true
+			return nil
+		}
+
+		byID := make(map[string]int, len(source.Notifications))
+		for i, n := range source.Notifications {
+			byID[n.ID] = i
+		}
+		ts := now()
+		updated := append([]model.ScriptNotification(nil), source.Notifications...)
+		for _, item := range items {
+			idx, ok := byID[item.noticeID]
+			if !ok {
+				return notFound("Notification not found")
+			}
+			if updated[idx].Acted != nil {
+				return conflict("This notification action has already been executed")
+			}
+			if source.AutomationID != "" {
+				if _, err := tx.ExecContext(ctx, "DELETE FROM automation_followups WHERE run_id=? AND data->>'$.noticeId'=?", source.ID, item.noticeID); err != nil {
+					return err
+				}
+			}
+			updated[idx].Acted = &model.NotificationActionReceipt{
+				ActionID:  item.actionID,
+				Label:     item.label,
+				RunID:     "",
+				CommandID: commandID,
+				ActedAt:   ts,
+				Muted:     item.muted,
+			}
+		}
+		source.Notifications = updated
+		if err := store.SaveRunSnapshot(tx, &source); err != nil {
+			return err
+		}
+		if err := readRunTx(ctx, tx, source.ID); err != nil {
+			return err
+		}
+		if err := emitLinkedWorkEventsTx(ctx, tx, source); err != nil {
+			return err
+		}
+		updatedSource = source
+		return nil
+	})
+	activeExec := a.active[sourceRunID]
+	a.mu.Unlock()
+	if err != nil {
+		return model.NotificationActResult{}, err
+	}
+	if !replayed {
+		syncActiveRunNotifications(activeExec, updatedSource.Notifications)
+	}
+	return model.NotificationActResult{
+		Run:       updatedSource,
+		SourceRun: updatedSource,
+		Dismissed: true,
+	}, nil
 }
 
 func formatNotificationHeading(n model.ScriptNotification) string {
@@ -157,10 +317,8 @@ func (a *App) ActOnRunNotifications(ctx context.Context, sourceRunID string, inp
 	seenNotice := make(map[string]bool, len(input.Items))
 	normalizedItems := make([]model.NotificationActItem, 0, len(input.Items))
 	resolvedItems := make([]resolvedNotificationActItem, 0, len(input.Items))
-	var msgLines []string
-	var quoteParts []string
 
-	for idx, raw := range input.Items {
+	for _, raw := range input.Items {
 		noticeID := strings.TrimSpace(raw.NoticeID)
 		if noticeID == "" {
 			return model.NotificationActResult{}, invalid("noticeId is required")
@@ -205,7 +363,7 @@ func (a *App) ActOnRunNotifications(ctx context.Context, sourceRunID string, inp
 			}
 			// Inline clients send the current draft with the first action. Never
 			// turn a cleared draft into an instruction to send unspecified text.
-			if notice.Inline && notice.Acted == nil && notice.Payload != nil && chosen.ID == notice.Actions[0].ID && editedText == "" {
+			if notice.Inline && notice.Acted == nil && notice.Payload != nil && chosen.ID == notice.Actions[0].ID && chosen.Style != "subtle" && editedText == "" {
 				return model.NotificationActResult{}, invalid("Draft text is required for this action")
 			}
 		} else {
@@ -233,77 +391,119 @@ func (a *App) ActOnRunNotifications(ctx context.Context, sourceRunID string, inp
 		})
 
 		heading := formatNotificationHeading(notice)
-		quoteParts = append(quoteParts, clipNotificationSnippet(heading, 90))
+		payloadLabel := ""
+		if notice.Payload != nil {
+			payloadLabel = strings.TrimSpace(notice.Payload.Label)
+		}
 
 		if chosen != nil {
+			silent := isSilentDismissNotificationItem(chosen, payloadModified, itemNote)
+			includePayload := editedText != "" && (payloadModified || (notice.Payload != nil && chosen.ID == notice.Actions[0].ID && chosen.Style != "subtle"))
 			resolvedItems = append(resolvedItems, resolvedNotificationActItem{
-				noticeID:   noticeID,
-				actionID:   chosen.ID,
-				label:      chosen.Label,
-				editedText: editedText,
-				note:       itemNote,
-				muted:      chosen.Style == "subtle",
+				noticeID:        noticeID,
+				actionID:        chosen.ID,
+				label:           chosen.Label,
+				reply:           strings.TrimSpace(chosen.Reply),
+				editedText:      editedText,
+				note:            itemNote,
+				muted:           chosen.Style == "subtle",
+				silent:          silent,
+				heading:         heading,
+				payloadLabel:    payloadLabel,
+				includePayload:  includePayload,
+				hasChosenAction: true,
 			})
-			replyText := strings.TrimSpace(chosen.Reply)
-			if len(input.Items) == 1 {
-				primaryLine := replyText
-				if primaryLine == "" {
-					primaryLine = chosen.Label
-				}
-				var sb strings.Builder
-				sb.WriteString(primaryLine)
-				if editedText != "" && (payloadModified || (notice.Payload != nil && chosen.ID == notice.Actions[0].ID)) {
-					sb.WriteString("\n\n")
-					if notice.Payload != nil && strings.TrimSpace(notice.Payload.Label) != "" {
-						sb.WriteString(strings.TrimSpace(notice.Payload.Label))
-						sb.WriteString("：\n")
-					}
-					sb.WriteString(editedText)
-				}
-				if itemNote != "" {
-					sb.WriteString("\n\n")
-					sb.WriteString(itemNote)
-				}
-				msgLines = append(msgLines, sb.String())
-			} else {
-				var sb strings.Builder
-				fmt.Fprintf(&sb, "%d. %s → %s", idx+1, heading, chosen.Label)
-				if replyText != "" && replyText != chosen.Label {
-					sb.WriteString("\n   ")
-					sb.WriteString(replyText)
-				}
-				if editedText != "" && (payloadModified || (notice.Payload != nil && chosen.ID == notice.Actions[0].ID)) {
-					sb.WriteString("\n   ")
-					if notice.Payload != nil && strings.TrimSpace(notice.Payload.Label) != "" {
-						sb.WriteString(strings.TrimSpace(notice.Payload.Label))
-						sb.WriteString("：")
-					}
-					sb.WriteString(editedText)
-				}
-				if itemNote != "" {
-					sb.WriteString("\n   ")
-					sb.WriteString(itemNote)
-				}
-				msgLines = append(msgLines, sb.String())
-			}
 		} else {
 			resolvedItems = append(resolvedItems, resolvedNotificationActItem{
-				noticeID:   noticeID,
-				actionID:   "reply",
-				label:      "",
-				editedText: editedText,
-				note:       itemNote,
+				noticeID:       noticeID,
+				actionID:       "reply",
+				label:          "",
+				editedText:     editedText,
+				note:           itemNote,
+				heading:        heading,
+				payloadLabel:   payloadLabel,
+				includePayload: editedText != "",
 			})
-			content := itemNote
-			if content == "" {
-				content = editedText
-			} else if editedText != "" {
-				content = editedText + "\n\n" + itemNote
-			}
-			if len(input.Items) == 1 {
-				msgLines = append(msgLines, content)
+		}
+	}
+
+	sentItems := make([]resolvedNotificationActItem, 0, len(resolvedItems))
+	for _, item := range resolvedItems {
+		if !item.silent {
+			sentItems = append(sentItems, item)
+		}
+	}
+
+	if len(sentItems) == 0 && globalNote == "" {
+		return a.dismissRunNotifications(ctx, source.ID, commandID, resolvedItems)
+	}
+
+	var msgLines []string
+	var quoteParts []string
+	linkSilentToRun := false
+
+	if len(sentItems) == 0 {
+		linkSilentToRun = true
+		for _, item := range resolvedItems {
+			quoteParts = append(quoteParts, clipNotificationSnippet(item.heading, 90))
+		}
+	} else {
+		for idx, item := range sentItems {
+			quoteParts = append(quoteParts, clipNotificationSnippet(item.heading, 90))
+			if item.hasChosenAction {
+				if len(sentItems) == 1 {
+					primaryLine := item.reply
+					if primaryLine == "" {
+						primaryLine = item.label
+					}
+					var sb strings.Builder
+					sb.WriteString(primaryLine)
+					if item.includePayload {
+						sb.WriteString("\n\n")
+						if item.payloadLabel != "" {
+							sb.WriteString(item.payloadLabel)
+							sb.WriteString("：\n")
+						}
+						sb.WriteString(item.editedText)
+					}
+					if item.note != "" {
+						sb.WriteString("\n\n")
+						sb.WriteString(item.note)
+					}
+					msgLines = append(msgLines, sb.String())
+				} else {
+					var sb strings.Builder
+					fmt.Fprintf(&sb, "%d. %s → %s", idx+1, item.heading, item.label)
+					if item.reply != "" && item.reply != item.label {
+						sb.WriteString("\n   ")
+						sb.WriteString(item.reply)
+					}
+					if item.includePayload {
+						sb.WriteString("\n   ")
+						if item.payloadLabel != "" {
+							sb.WriteString(item.payloadLabel)
+							sb.WriteString("：")
+						}
+						sb.WriteString(item.editedText)
+					}
+					if item.note != "" {
+						sb.WriteString("\n   ")
+						sb.WriteString(item.note)
+					}
+					msgLines = append(msgLines, sb.String())
+				}
 			} else {
-				msgLines = append(msgLines, fmt.Sprintf("%d. %s → %s", idx+1, heading, content))
+				content := item.note
+				if content == "" {
+					content = item.editedText
+				} else if item.editedText != "" {
+					content = item.editedText + "\n\n" + item.note
+				}
+				if len(sentItems) == 1 {
+					msgLines = append(msgLines, content)
+				} else {
+					msgLines = append(msgLines, fmt.Sprintf("%d. %s → %s", idx+1, item.heading, content))
+				}
 			}
 		}
 	}
@@ -313,7 +513,7 @@ func (a *App) ActOnRunNotifications(ctx context.Context, sourceRunID string, inp
 	}
 
 	messageText := strings.Join(msgLines, "\n")
-	if len(input.Items) == 1 && globalNote != "" {
+	if len(sentItems) == 1 && globalNote != "" {
 		messageText = strings.Join(msgLines, "\n\n")
 	}
 
@@ -347,6 +547,7 @@ func (a *App) ActOnRunNotifications(ctx context.Context, sourceRunID string, inp
 
 	hook := &notificationActHook{
 		sourceRunID: source.ID,
+		commandID:   commandID,
 		digest: hash(struct {
 			RunID string
 			Input model.NotificationActInput
@@ -358,8 +559,9 @@ func (a *App) ActOnRunNotifications(ctx context.Context, sourceRunID string, inp
 				Note:      globalNote,
 			},
 		}),
-		quote: quote,
-		items: resolvedItems,
+		quote:           quote,
+		items:           resolvedItems,
+		linkSilentToRun: linkSilentToRun,
 	}
 
 	a.mu.Lock()
@@ -373,28 +575,7 @@ func (a *App) ActOnRunNotifications(ctx context.Context, sourceRunID string, inp
 	var updatedSource model.Run
 	if hook.updatedSourceRun != nil {
 		updatedSource = *hook.updatedSourceRun
-		if activeExec != nil {
-			actedByID := make(map[string]*model.NotificationActionReceipt, len(updatedSource.Notifications))
-			for _, n := range updatedSource.Notifications {
-				if n.Acted != nil {
-					cp := *n.Acted
-					actedByID[n.ID] = &cp
-				}
-			}
-			activeExec.mu.Lock()
-			if len(activeExec.run.Notifications) > 0 {
-				next := append([]model.ScriptNotification(nil), activeExec.run.Notifications...)
-				for i := range next {
-					if next[i].Acted == nil {
-						if acted, ok := actedByID[next[i].ID]; ok {
-							next[i].Acted = acted
-						}
-					}
-				}
-				activeExec.run.Notifications = next
-			}
-			activeExec.mu.Unlock()
-		}
+		syncActiveRunNotifications(activeExec, updatedSource.Notifications)
 	} else {
 		// Idempotent replay of an earlier commandId; return the persisted source run.
 		updatedSource, err = a.Store.ReadRun(ctx, source.ID, false)

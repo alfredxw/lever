@@ -39,9 +39,9 @@ lever watch stop --id <id>
 ## Control notifications during a watch cycle
 
 - Promote an `actionable` cycle so Lever notifies the user (and delivers to the channel if `--deliver channel` is enabled), or emit an immediate deduplicated mid-run interactive card across desktop, Hub, and mobile:
-  `lever run notify --title "<short alert>" [--body "<details>"] [--inline] [--badge "<category>"] [--meta "<chip>"]... [--payload "<editable draft/command/note>"] [--payload-label "<label>"] [--action "primary:<Label>=<Reply>"] [--action "subtle:<Label>=<Reply>"] [--actions-json '[...]'] [--key "<dedupe-key>"] [--error]`
+  `lever run notify --title "<short alert>" [--body "<details>"] [--inline] [--badge "<category>"] [--meta "<chip>"]... [--payload "<editable draft/command/note>"] [--payload-label "<label>"] [--action "primary:<Label>=<Reply>"] [--action "subtle:<Label>"] [--actions-json '[...]'] [--key "<dedupe-key>"] [--error]`
   For an actionable report in chat, use `--inline` once per finding. Put the Markdown conclusion, evidence and source links in `--body`, and the literal draft only in `--payload`. After successful delivery, give only a short overall summary in the final reply. Include any undelivered findings in full.
-  - Whenever a patrol finding expects user confirmation or follow-up (e.g. approving a drafted reply, advancing a rollout, retrying CI, or ignoring an alert), attach 2–4 concise `--action` capsules (plus `--payload` if there is editable text) so the user can act in one click—or batch multiple cards into a single turn—instead of typing manually.
+  - Whenever a patrol finding expects user confirmation or follow-up (e.g. approving a drafted reply, advancing a rollout, retrying CI, or ignoring an alert), attach 2–4 concise `--action` capsules (plus `--payload` if there is editable text) so the user can act in one click—or batch multiple cards into a single turn—instead of typing manually. Use `subtle:<Label>` for dismiss/skip actions so clicking it clears the linked pending card locally without sending a chat message.
 - Explicitly silence a normal no-change cycle (applies only when completed cleanly without `notify`):
   `lever run silence`
 

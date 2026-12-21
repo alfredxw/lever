@@ -2084,6 +2084,7 @@ type NotificationActionReceipt struct {
 	EditedText string `json:"editedText,omitempty"`
 	Note       string `json:"note,omitempty"`
 	RunID      string `json:"runId"`
+	CommandID  string `json:"commandId,omitempty"`
 	ActedAt    string `json:"actedAt"`
 	Muted      bool   `json:"muted,omitempty"`
 }
@@ -2117,8 +2118,9 @@ type NotificationActInput struct {
 }
 
 type NotificationActResult struct {
-	Run       Run `json:"run"`
-	SourceRun Run `json:"sourceRun"`
+	Run       Run  `json:"run"`
+	SourceRun Run  `json:"sourceRun"`
+	Dismissed bool `json:"dismissed,omitempty"`
 }
 
 type FileTransferRequest struct {

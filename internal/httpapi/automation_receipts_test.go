@@ -34,7 +34,7 @@ func TestAutomationNotificationReceiptsFollowTheirSource(t *testing.T) {
 		for _, id := range ids {
 			run.Notifications = append(run.Notifications, model.ScriptNotification{
 				ID: id, Title: id, Severity: "info", CreatedAt: run.CreatedAt,
-				Actions: []model.NotificationAction{{ID: "skip", Label: "Skip", Style: "subtle"}},
+				Actions: []model.NotificationAction{{ID: "send", Label: "Send", Style: "primary"}},
 			})
 		}
 		if err := f.a.Store.Write(t.Context(), func(tx *sql.Tx) error {
@@ -47,7 +47,7 @@ func TestAutomationNotificationReceiptsFollowTheirSource(t *testing.T) {
 		t.Helper()
 		input := model.NotificationActInput{CommandID: app.ID()}
 		for _, id := range ids {
-			input.Items = append(input.Items, model.NotificationActItem{NoticeID: id, ActionID: "skip"})
+			input.Items = append(input.Items, model.NotificationActItem{NoticeID: id, ActionID: "send"})
 		}
 		var result, replay model.NotificationActResult
 		endpoint := "/runs/" + run.ID + "/notifications/act"
@@ -267,6 +267,128 @@ func TestBatchUpdateAutomationRunsAndUndo(t *testing.T) {
 	for _, r := range feed {
 		if r.Done {
 			t.Fatalf("expected run %s done=false after batch undo", r.ID)
+		}
+	}
+}
+
+func TestAutomationSilentDismissClearsPendingWithoutFollowUp(t *testing.T) {
+	f := newFixture(t)
+	agent := f.agent("codex")
+	plan := f.createAutomation(model.AutomationInput{
+		Name: "Message assistant", Prompt: "Check messages", NotifyPolicy: "actionable",
+		Trigger:     model.AutomationTrigger{Kind: "schedule", Schedule: &model.AutomationSchedule{IntervalMinutes: 30}},
+		Destination: model.AutomationDestination{Mode: "topic", AgentID: agent.ID},
+		WorkItem:    new(true),
+	})
+	path := "/tasks/automations/" + plan.ID
+	f.request("POST", path+"/run", map[string]string{"commandId": app.ID()}, 200, nil)
+	fire := f.waitAutomationRuns(plan.ID, 1)[0]
+	run := f.wait(fire.Execution.RunID, "completed")
+
+	run.CustomNotified, run.Quiet = true, false
+	run.Notifications = []model.ScriptNotification{
+		{
+			ID: "n1", Title: "Draft 1", Severity: "info", CreatedAt: run.CreatedAt, Inline: true,
+			Payload: &model.NotificationPayload{Label: "建议回复草稿", Text: "草稿一"},
+			Actions: []model.NotificationAction{
+				{ID: "send", Label: "确认代发", Reply: "按草稿发送", Style: "primary"},
+				{ID: "ignore", Label: "暂不回复", Reply: "暂不代发，本人自行处理或忽略此条（无需发消息）。", Style: "subtle"},
+			},
+		},
+		{
+			ID: "n2", Title: "Draft 2", Severity: "info", CreatedAt: run.CreatedAt, Inline: true,
+			Payload: &model.NotificationPayload{Label: "建议回复草稿", Text: "草稿二"},
+			Actions: []model.NotificationAction{
+				{ID: "send", Label: "确认代发", Reply: "按草稿发送", Style: "primary"},
+				{ID: "ignore", Label: "暂不回复", Style: "subtle"},
+			},
+		},
+	}
+	if err := f.a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		if err := store.SaveRunSnapshot(tx, &run); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO automation_followups(automation_id,target_id,agent_id,item_key,run_id,data) VALUES(?,?,?,?,?,?)`,
+			plan.ID, "", agent.ID, "msg-1", run.ID, store.JSON(model.AutomationFollowUp{Key: "msg-1", NoticeID: "n1", State: "active", Revision: "rev-1", Evidence: "ev-1"}))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mark session read first (simulates user viewing the conversation when clicking 暂不回复).
+	f.request("POST", "/sessions/read", map[string]any{
+		"items": []map[string]any{{"sessionId": run.SessionID, "sequence": 999999}},
+	}, 200, nil)
+
+	var rows []model.AutomationRun
+	f.request("GET", "/tasks/automation-runs", nil, 200, &rows)
+	if len(rows) != 1 || rows[0].PendingNotificationRunID != run.ID || rows[0].NotificationState != "active" {
+		t.Fatalf("expected active pending notification before dismiss, got %+v", rows)
+	}
+
+	// Dismiss n1 silently -> no new run, automation_followups removed, n2 keeps card pending.
+	cmd1 := app.ID()
+	var res1, replay1 model.NotificationActResult
+	endpoint := "/runs/" + run.ID + "/notifications/act"
+	input1 := model.NotificationActInput{
+		CommandID: cmd1,
+		Items:     []model.NotificationActItem{{NoticeID: "n1", ActionID: "ignore"}},
+	}
+	f.request("POST", endpoint, input1, 200, &res1)
+	f.request("POST", endpoint, input1, 200, &replay1)
+	if !res1.Dismissed || !replay1.Dismissed || res1.Run.ID != run.ID || replay1.Run.ID != run.ID {
+		t.Fatalf("expected idempotent silent dismiss without new run, res=%+v replay=%+v", res1, replay1)
+	}
+
+	var followCount int
+	if err := f.a.Store.ReadDB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM automation_followups WHERE run_id=?", run.ID).Scan(&followCount); err != nil {
+		t.Fatal(err)
+	}
+	if followCount != 0 {
+		t.Fatalf("expected automation_followups for n1 to be deleted, got %d", followCount)
+	}
+
+	f.request("GET", "/tasks/automation-runs", nil, 200, &rows)
+	if len(rows) != 1 || rows[0].PendingNotificationRunID != run.ID || rows[0].ReplyCount != 0 {
+		t.Fatalf("partial silent dismiss should keep n2 pending with 0 follow-up replies: %+v", rows)
+	}
+
+	// Dismiss n2 silently -> clears pending automation card and review issue with zero follow-up runs!
+	var res2 model.NotificationActResult
+	f.request("POST", endpoint, model.NotificationActInput{
+		CommandID: app.ID(),
+		Items:     []model.NotificationActItem{{NoticeID: "n2", ActionID: "ignore"}},
+	}, 200, &res2)
+	if !res2.Dismissed || res2.Run.ID != run.ID {
+		t.Fatalf("expected silent dismiss for n2, got %+v", res2)
+	}
+
+	var sessionRunCount int
+	if err := f.a.Store.ReadDB().QueryRowContext(t.Context(), "SELECT COUNT(*) FROM runs WHERE session_id=?", run.SessionID).Scan(&sessionRunCount); err != nil {
+		t.Fatal(err)
+	}
+	if sessionRunCount != 1 {
+		t.Fatalf("silent dismiss must not create any follow-up runs in session, got %d", sessionRunCount)
+	}
+
+	f.request("GET", "/tasks/automation-runs", nil, 200, &rows)
+	if len(rows) != 1 || rows[0].PendingNotificationRunID != "" || rows[0].NotificationState != "handled" || rows[0].LatestNotificationState != "handled" || rows[0].ReplyCount != 0 || rows[0].Done {
+		t.Fatalf("expected silent dismiss to clear pending card with 0 replies: %+v", rows)
+	}
+
+	var issue model.Issue
+	f.request("GET", "/tasks/issues/"+fire.ID, nil, 200, &issue)
+	if issue.Execution == nil || issue.Execution.NotificationState != "handled" {
+		t.Fatalf("expected linked automation review issue to settle to handled, got %+v", issue)
+	}
+
+	summary, err := f.a.AttentionSummary(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range summary.Pending {
+		if item.AutomationRunID == fire.ID {
+			t.Fatalf("dismissed automation run still present in AttentionSummary: %+v", item)
 		}
 	}
 }
