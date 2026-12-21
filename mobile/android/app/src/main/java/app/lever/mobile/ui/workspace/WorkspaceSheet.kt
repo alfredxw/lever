@@ -1415,13 +1415,11 @@ private fun WorkspaceFileReaderPane(
                         }
                     }
                     (kind == WorkspaceFileKind.HTML || kind == WorkspaceFileKind.SVG) && previewMode -> {
-                        val isSvg = kind == WorkspaceFileKind.SVG
                         InlineHtmlArtifactPreview(
                             htmlSource = loaded.content,
                             isDark = colors.isDark,
                             filePath = entry.path,
-                            allowJavaScript = !isSvg,
-                            assetBinaryPath = if (isSvg) null else { assetRel ->
+                            assetBinaryPath = { assetRel ->
                                 if (!isAllowedPreviewAssetPath(assetRel)) {
                                     null
                                 } else if (isHost) {

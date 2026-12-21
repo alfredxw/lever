@@ -1167,15 +1167,18 @@ struct HTMLPreviewAssetContext: Equatable, Sendable {
         self.isHost = root.isHost
     }
 
-    private static let allowedWebAssetExtensions: Set<String> = [
+    private static let broadHomeWebAssetExtensions: Set<String> = [
         "html", "htm",
         "css", "js", "mjs", "cjs",
         "json", "map", "webmanifest", "wasm",
-        "txt", "md", "csv", "tsv", "xml", "yaml", "yml",
-        "glsl", "vert", "frag", "obj", "mtl", "glb", "gltf", "bin",
+        "glsl", "vert", "frag", "obj", "mtl", "glb", "gltf",
         "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "avif", "bmp",
         "woff", "woff2", "ttf", "otf", "eot",
         "mp3", "mp4", "webm", "wav", "ogg", "m4a", "oga", "ogv", "m4v", "aac", "flac", "opus",
+    ]
+
+    private static let safeEnvTemplateNames: Set<String> = [
+        ".env.example", ".env.sample", ".env.template", ".env.dist",
     ]
 
     private static let sensitiveDirectorySegments: Set<String> = [
@@ -1191,16 +1194,18 @@ struct HTMLPreviewAssetContext: Equatable, Sendable {
         ".htaccess", ".htpasswd",
     ]
 
+    private static func isSensitiveEnvSegment(_ seg: String) -> Bool {
+        guard seg == ".env" || seg.hasPrefix(".env.") else { return false }
+        return !safeEnvTemplateNames.contains(seg)
+    }
+
     static func isSensitivePath(_ path: String) -> Bool {
         let normalized = path.replacingOccurrences(of: "\\", with: "/")
         let segments = normalized.split(separator: "/", omittingEmptySubsequences: true)
             .map { $0.lowercased() }
         guard let last = segments.last else { return true }
         for seg in segments {
-            if seg == "." || seg == ".." || sensitiveDirectorySegments.contains(seg) {
-                return true
-            }
-            if seg == ".env" || seg.hasPrefix(".env.") {
+            if seg == "." || seg == ".." || sensitiveDirectorySegments.contains(seg) || isSensitiveEnvSegment(seg) {
                 return true
             }
         }
@@ -1215,10 +1220,22 @@ struct HTMLPreviewAssetContext: Equatable, Sendable {
         guard let last = normalized.split(separator: "/", omittingEmptySubsequences: true).last?.lowercased() else {
             return true
         }
-        if last == "." || last == ".." || last == ".env" || last.hasPrefix(".env.") {
+        if last == "." || last == ".." || isSensitiveEnvSegment(last) {
             return true
         }
         return sensitiveFilenames.contains(last)
+    }
+
+    static func isAllowedBroadHomeAssetPath(_ relPath: String) -> Bool {
+        let segments = relPath.split(separator: "/", omittingEmptySubsequences: true)
+        guard !segments.isEmpty else { return false }
+        for seg in segments {
+            if seg == "." || seg == ".." || seg.hasPrefix(".") {
+                return false
+            }
+        }
+        let ext = (relPath as NSString).pathExtension.lowercased()
+        return broadHomeWebAssetExtensions.contains(ext)
     }
 
     static func isAllowedWebAssetPath(_ path: String) -> Bool {
@@ -1234,11 +1251,7 @@ struct HTMLPreviewAssetContext: Equatable, Sendable {
         if segments.isEmpty || segments.contains(".") || segments.contains("..") {
             return false
         }
-        guard !isSensitiveFilename(path) else {
-            return false
-        }
-        let ext = (path as NSString).pathExtension.lowercased()
-        return allowedWebAssetExtensions.contains(ext)
+        return !isSensitiveFilename(path)
     }
 
     func fetchAsset(path: String) async throws -> (Data, String) {
@@ -1518,17 +1531,25 @@ struct SandboxedInteractiveHTMLWebView: UIViewRepresentable {
         }
 
         let confinedRoot: String
+        let isBroadHomeRoot: Bool
         if prefix == "/__rel__/" {
             // Workspace files are already confined to the workspace root on the backend;
             // allow multi-directory relative assets/links like `../assets/app.js` or `../other.html`.
             confinedRoot = "/__rel__/"
+            isBroadHomeRoot = false
+        } else if prefix == "/__home__/" && baseDir.count == prefix.count {
+            // HTML directly in $HOME (`~/demo.html`) can still load sibling web assets
+            // (`~/style.css`, `~/app.js`, `~/assets/logo.png`) while blocking dotfiles & personal docs.
+            confinedRoot = "/__home__/"
+            isBroadHomeRoot = true
         } else {
-            // Host files stay confined to the HTML file's own directory, and broad roots `/` & `~/`
-            // are never allowed to read or navigate to arbitrary sibling entries.
+            // Host files stay confined to the HTML file's own directory; filesystem root `/`
+            // does not expose arbitrary sibling entries.
             guard baseDir.count > prefix.count else {
                 return nil
             }
             confinedRoot = baseDir
+            isBroadHomeRoot = false
         }
 
         let resolvedPath = url.standardized.path
@@ -1552,6 +1573,9 @@ struct SandboxedInteractiveHTMLWebView: UIViewRepresentable {
         }
         guard !sensitivityPath.isEmpty,
               !HTMLPreviewAssetContext.isSensitivePath(sensitivityPath) else {
+            return nil
+        }
+        if isBroadHomeRoot && !HTMLPreviewAssetContext.isAllowedBroadHomeAssetPath(sensitivityPath) {
             return nil
         }
 

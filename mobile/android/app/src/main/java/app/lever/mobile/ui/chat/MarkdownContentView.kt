@@ -602,7 +602,6 @@ private fun CodeBlockCard(
             InlineHtmlArtifactPreview(
                 htmlSource = code,
                 isDark = colors.isDark,
-                allowJavaScript = language != "svg",
             )
         } else {
             val isDiff = language == "diff" || language == "patch"
@@ -677,15 +676,18 @@ private fun highlightCodeMonochrome(code: String, isDiff: Boolean, colors: Lever
 
 private const val HTML_PREVIEW_HOST = "lever-preview.invalid"
 
-private val ALLOWED_PREVIEW_WEB_ASSET_EXTENSIONS = setOf(
+private val BROAD_HOME_PREVIEW_WEB_ASSET_EXTENSIONS = setOf(
     "html", "htm",
     "css", "js", "mjs", "cjs",
     "json", "map", "webmanifest", "wasm",
-    "txt", "md", "csv", "tsv", "xml", "yaml", "yml",
-    "glsl", "vert", "frag", "obj", "mtl", "glb", "gltf", "bin",
+    "glsl", "vert", "frag", "obj", "mtl", "glb", "gltf",
     "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "avif", "bmp",
     "woff", "woff2", "ttf", "otf", "eot",
     "mp3", "mp4", "webm", "wav", "ogg", "m4a", "oga", "ogv", "m4v", "aac", "flac", "opus",
+)
+
+private val SAFE_ENV_TEMPLATE_FILENAMES = setOf(
+    ".env.example", ".env.sample", ".env.template", ".env.dist",
 )
 
 private val SENSITIVE_PREVIEW_DIR_SEGMENTS = setOf(
@@ -701,20 +703,32 @@ private val SENSITIVE_PREVIEW_FILENAMES = setOf(
     ".htaccess", ".htpasswd",
 )
 
+private fun isSensitiveEnvSegment(seg: String): Boolean {
+    if (seg != ".env" && !seg.startsWith(".env.")) return false
+    return seg !in SAFE_ENV_TEMPLATE_FILENAMES
+}
+
 internal fun isSensitivePreviewPath(path: String): Boolean {
     val segments = path.replace('\\', '/').split('/').filter { it.isNotEmpty() }.map { it.lowercase() }
     val last = segments.lastOrNull() ?: return true
     for (seg in segments) {
-        if (seg == "." || seg == ".." || seg in SENSITIVE_PREVIEW_DIR_SEGMENTS) return true
-        if (seg == ".env" || seg.startsWith(".env.")) return true
+        if (seg == "." || seg == ".." || seg in SENSITIVE_PREVIEW_DIR_SEGMENTS || isSensitiveEnvSegment(seg)) return true
     }
     return last in SENSITIVE_PREVIEW_FILENAMES
 }
 
 private fun isSensitivePreviewFilename(path: String): Boolean {
     val last = path.replace('\\', '/').split('/').lastOrNull { it.isNotEmpty() }?.lowercase() ?: return true
-    if (last == "." || last == ".." || last == ".env" || last.startsWith(".env.")) return true
+    if (last == "." || last == ".." || isSensitiveEnvSegment(last)) return true
     return last in SENSITIVE_PREVIEW_FILENAMES
+}
+
+internal fun isAllowedBroadHomePreviewAssetPath(relPath: String): Boolean {
+    val segments = relPath.split('/').filter { it.isNotEmpty() }
+    if (segments.isEmpty()) return false
+    if (segments.any { it == "." || it == ".." || it.startsWith(".") }) return false
+    val ext = relPath.substringAfterLast('/', relPath).substringAfterLast('.', "").lowercase()
+    return ext in BROAD_HOME_PREVIEW_WEB_ASSET_EXTENSIONS
 }
 
 internal fun isAllowedPreviewAssetPath(path: String): Boolean {
@@ -731,9 +745,7 @@ internal fun isAllowedPreviewAssetPath(path: String): Boolean {
     if (segments.isEmpty() || segments.any { it == "." || it == ".." }) {
         return false
     }
-    if (isSensitivePreviewFilename(path)) return false
-    val ext = path.substringAfterLast('/', path).substringAfterLast('.', "").lowercase()
-    return ext in ALLOWED_PREVIEW_WEB_ASSET_EXTENSIONS
+    return !isSensitivePreviewFilename(path)
 }
 
 private fun htmlPreviewMimeType(path: String, fallback: String): Pair<String, String?> {
@@ -821,15 +833,16 @@ internal fun resolveAndroidPreviewAssetPathStrings(rawPath: String, basePath: St
     val baseDir = basePath.substring(0, lastSlash + 1)
     if (!baseDir.startsWith(prefix)) return null
 
-    val confinedRoot = if (prefix == "/__rel__/") {
-        // Workspace files are already confined to the workspace root on the backend;
-        // allow multi-directory relative assets/links like `../assets/app.js` or `../other.html`.
-        "/__rel__/"
-    } else {
-        // Host files stay confined to the HTML file's own directory, and broad roots `/` & `~/`
-        // are never allowed to read sibling entries.
-        if (baseDir.length <= prefix.length) return null
-        baseDir
+    val isBroadHomeRoot = prefix == "/__home__/" && baseDir.length == prefix.length
+    val confinedRoot = when {
+        prefix == "/__rel__/" -> "/__rel__/"
+        isBroadHomeRoot -> "/__home__/"
+        else -> {
+            // Host files stay confined to the HTML file's own directory; filesystem root `/`
+            // does not expose arbitrary sibling entries.
+            if (baseDir.length <= prefix.length) return null
+            baseDir
+        }
     }
 
     if (rawPath.endsWith("/") || rawPath.length <= confinedRoot.length || !rawPath.startsWith(confinedRoot)) {
@@ -848,6 +861,9 @@ internal fun resolveAndroidPreviewAssetPathStrings(rawPath: String, basePath: St
         rawPath.removePrefix(confinedRoot)
     }
     if (sensitivityPath.isEmpty() || isSensitivePreviewPath(sensitivityPath)) {
+        return null
+    }
+    if (isBroadHomeRoot && !isAllowedBroadHomePreviewAssetPath(sensitivityPath)) {
         return null
     }
 
@@ -873,9 +889,7 @@ internal fun InlineHtmlArtifactPreview(
     assetBinaryPath: ((String) -> String?)? = null,
 ) {
     val baseUrl = remember(filePath) { htmlPreviewBaseUrl(filePath) }
-    val effectiveAllowJs = remember(allowJavaScript, filePath) {
-        allowJavaScript && !filePath.orEmpty().trim().lowercase().endsWith(".svg")
-    }
+    val effectiveAllowJs = allowJavaScript
     val currentBaseUrl = rememberUpdatedState(baseUrl)
     val currentAllowJs = rememberUpdatedState(effectiveAllowJs)
     val currentAssetPath = rememberUpdatedState(assetBinaryPath)

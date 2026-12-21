@@ -139,4 +139,70 @@ class ChatLinkResolverTest {
         assertTrue(supported.supportsHostFiles)
         assertFalse(legacy.supportsHostFiles)
     }
+
+    @Test
+    fun previewAssetPathPreservesMultiDirPrototypesAndHomeWebAssetsWhileBlockingSecrets() {
+        // Multi-directory workspace prototype assets (including parent `../` and non-standard extensions) stay allowed.
+        assertEquals(
+            "shared/theme.css",
+            app.lever.mobile.ui.chat.resolveAndroidPreviewAssetPathStrings(
+                "/__rel__/shared/theme.css",
+                "/__rel__/pages/demo.html",
+            ),
+        )
+        assertEquals(
+            "shared/schema.proto",
+            app.lever.mobile.ui.chat.resolveAndroidPreviewAssetPathStrings(
+                "/__rel__/shared/schema.proto",
+                "/__rel__/pages/demo.html",
+            ),
+        )
+        assertEquals(
+            "shared/.env.example",
+            app.lever.mobile.ui.chat.resolveAndroidPreviewAssetPathStrings(
+                "/__rel__/shared/.env.example",
+                "/__rel__/pages/demo.html",
+            ),
+        )
+        // Sensitive workspace files stay blocked.
+        assertNull(
+            app.lever.mobile.ui.chat.resolveAndroidPreviewAssetPathStrings(
+                "/__rel__/.env",
+                "/__rel__/pages/demo.html",
+            ),
+        )
+        assertNull(
+            app.lever.mobile.ui.chat.resolveAndroidPreviewAssetPathStrings(
+                "/__rel__/.git/config",
+                "/__rel__/pages/demo.html",
+            ),
+        )
+        // HTML directly in $HOME (`~/demo.html`) can load sibling web assets while blocking dotfiles and personal docs.
+        assertEquals(
+            "~/style.css",
+            app.lever.mobile.ui.chat.resolveAndroidPreviewAssetPathStrings(
+                "/__home__/style.css",
+                "/__home__/demo.html",
+            ),
+        )
+        assertNull(
+            app.lever.mobile.ui.chat.resolveAndroidPreviewAssetPathStrings(
+                "/__home__/notes.txt",
+                "/__home__/demo.html",
+            ),
+        )
+        assertNull(
+            app.lever.mobile.ui.chat.resolveAndroidPreviewAssetPathStrings(
+                "/__home__/.ssh/id_rsa",
+                "/__home__/demo.html",
+            ),
+        )
+        // Filesystem root `/` never exposes sibling files.
+        assertNull(
+            app.lever.mobile.ui.chat.resolveAndroidPreviewAssetPathStrings(
+                "/__abs__/etc/passwd",
+                "/__abs__/demo.html",
+            ),
+        )
+    }
 }
