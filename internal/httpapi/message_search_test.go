@@ -64,6 +64,30 @@ func TestMessageSearchFiltersChatMessageKinds(t *testing.T) {
 	}
 }
 
+func TestMessageSearchReturnsCreatedAtNewestFirst(t *testing.T) {
+	f := newFixture(t)
+	agent := f.agent("codex")
+	chat := f.chat(agent)
+
+	first := f.wait(f.send(chat.ID, "main", "", "chrono-needle oldest").ID, "completed")
+	second := f.wait(f.send(chat.ID, "topic", "", "chrono-needle middle").ID, "completed")
+	third := f.wait(f.send(chat.ID, "main", "", "chrono-needle newest").ID, "completed")
+
+	var matches []model.MessageMatch
+	f.request("GET", "/search/messages?query=chrono-needle", nil, 200, &matches)
+	gotIDs := make([]string, len(matches))
+	for i, m := range matches {
+		if m.CreatedAt == "" {
+			t.Fatalf("expected CreatedAt on match %+v", m)
+		}
+		gotIDs[i] = m.RunID
+	}
+	wantIDs := []string{third.ID, second.ID, first.ID}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("message search order = %v, want newest-first %v", gotIDs, wantIDs)
+	}
+}
+
 func TestConversationFindScopesAndCounts(t *testing.T) {
 	f := newFixture(t)
 	agent := f.agent("codex")

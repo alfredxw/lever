@@ -3514,6 +3514,7 @@ export interface MessageMatch {
   chatId: string;
   topicId?: string;
   runId: string;
+  createdAt?: string;
   text: string;
   preview?: MessageMatchPart[];
 }

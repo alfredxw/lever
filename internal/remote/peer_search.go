@@ -121,5 +121,6 @@ func (h *Host) SearchMessagesAcrossNodes(ctx context.Context, query, kind string
 		}(node)
 	}
 	wg.Wait()
+	model.SortMessageMatchesNewestFirst(all)
 	return all
 }

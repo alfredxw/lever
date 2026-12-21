@@ -101,7 +101,11 @@ func extractRunMessages(run model.Run) []runMessageRow {
 	for _, item := range run.Items {
 		switch {
 		case item.Kind == "user" && item.Message != nil && item.Status == "completed":
-			add(item.ID, "user", item.Message.CreatedAt, item.Message.Input)
+			createdAt := item.Message.CreatedAt
+			if createdAt == "" {
+				createdAt = run.CreatedAt
+			}
+			add(item.ID, "user", createdAt, item.Message.Input)
 		case item.Kind == "text" && item.Status == "completed":
 			add(item.ID, "assistant", run.CreatedAt, item.Text)
 		}
@@ -126,7 +130,11 @@ func extractPayloadMessages(run runSearchPayload) []runMessageRow {
 	for _, item := range run.Items {
 		switch {
 		case item.Kind == "user" && item.Message != nil && item.Status == "completed":
-			add(item.ID, "user", item.Message.CreatedAt, item.Message.Input)
+			createdAt := item.Message.CreatedAt
+			if createdAt == "" {
+				createdAt = run.CreatedAt
+			}
+			add(item.ID, "user", createdAt, item.Message.Input)
 		case item.Kind == "text" && item.Status == "completed":
 			add(item.ID, "assistant", run.CreatedAt, item.Text)
 		}

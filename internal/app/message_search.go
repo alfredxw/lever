@@ -78,9 +78,12 @@ func (a *App) SearchMessages(ctx context.Context, query, agentID, chatID, kind s
 			chatAgents[message.ChatID] = resolvedAgent
 		}
 		result := model.MessageMatch{
-			AgentID: resolvedAgent,
-			ChatID:  message.ChatID, RunID: message.RunID, Text: snippet,
-			Preview: markdownSearchPreview(message.Text, match),
+			AgentID:   resolvedAgent,
+			ChatID:    message.ChatID,
+			RunID:     message.RunID,
+			CreatedAt: message.CreatedAt,
+			Text:      snippet,
+			Preview:   markdownSearchPreview(message.Text, match),
 		}
 		if message.SessionKind == "topic" {
 			result.TopicID = message.SessionID
@@ -88,6 +91,9 @@ func (a *App) SearchMessages(ctx context.Context, query, agentID, chatID, kind s
 		matches = append(matches, result)
 		return len(matches) < limit, nil
 	})
+	if err == nil {
+		model.SortMessageMatchesNewestFirst(matches)
+	}
 	return matches, err
 }
 

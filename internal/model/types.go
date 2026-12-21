@@ -1620,14 +1620,15 @@ type ChatTopicsPage struct {
 }
 
 type MessageMatch struct {
-	NodeID   string             `json:"nodeId,omitempty"`
-	NodeName string             `json:"nodeName,omitempty"`
-	AgentID  string             `json:"agentId,omitempty"`
-	ChatID   string             `json:"chatId"`
-	TopicID  string             `json:"topicId,omitempty"`
-	RunID    string             `json:"runId"`
-	Text     string             `json:"text"`
-	Preview  []MessageMatchPart `json:"preview,omitempty"`
+	NodeID    string             `json:"nodeId,omitempty"`
+	NodeName  string             `json:"nodeName,omitempty"`
+	AgentID   string             `json:"agentId,omitempty"`
+	ChatID    string             `json:"chatId"`
+	TopicID   string             `json:"topicId,omitempty"`
+	RunID     string             `json:"runId"`
+	CreatedAt string             `json:"createdAt,omitempty"`
+	Text      string             `json:"text"`
+	Preview   []MessageMatchPart `json:"preview,omitempty"`
 }
 
 type ConversationFindMatch struct {

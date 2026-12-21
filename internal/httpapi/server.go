@@ -843,6 +843,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 		}
 		if err == nil && len(remoteMatches) > 0 {
 			v = append(v, remoteMatches...)
+			model.SortMessageMatchesNewestFirst(v)
 			if len(v) > 60 {
 				v = v[:60]
 			}

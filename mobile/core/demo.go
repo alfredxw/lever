@@ -2434,16 +2434,18 @@ func (c *core) demoNodeRequest(d *demoState, method, sub string, q url.Values, b
 				}
 				if strings.Contains(strings.ToLower(haystack), query) {
 					matches = append(matches, model.MessageMatch{
-						NodeID:   demoNodeID,
-						NodeName: demoHostName,
-						AgentID:  r.AgentID,
-						ChatID:   r.ChatID,
-						RunID:    r.ID,
-						Text:     runPreviewText(r),
+						NodeID:    demoNodeID,
+						NodeName:  demoHostName,
+						AgentID:   r.AgentID,
+						ChatID:    r.ChatID,
+						RunID:     r.ID,
+						CreatedAt: r.CreatedAt,
+						Text:      runPreviewText(r),
 					})
 				}
 			}
 			d.mu.Unlock()
+			model.SortMessageMatchesNewestFirst(matches)
 		}
 		return marshal(matches)
 
