@@ -31,6 +31,7 @@ import {
   type DiffTarget,
 } from "./useGitSummary";
 import { ChangeActionPanelSection } from "./ChangeActionControls";
+import { SessionPRStatusSection } from "./SessionPRStatusSection";
 
 const previewCommitCount = 3;
 
@@ -435,6 +436,19 @@ export function GitStatusControl({
                   </span>
                 </button>
               </div>
+            )}
+
+            {!activeRepo.error && (actionSessionId ?? sessionId) && (
+              <SessionPRStatusSection
+                key={actionSessionId ?? sessionId}
+                sessionId={actionSessionId ?? sessionId}
+                open={open}
+                readOnly={agent.archived}
+                onAfterSendFix={() => {
+                  suppressCloseFocus.current = true;
+                  setOpen(false);
+                }}
+              />
             )}
 
             {!activeRepo.error && !agent.archived && (

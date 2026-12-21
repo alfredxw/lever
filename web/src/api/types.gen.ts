@@ -819,6 +819,114 @@ export interface PluginStorageEntry {
 }
 
 //////////
+// source: pr_watch.go
+
+/**
+ * PRCheckItem represents a single CI check run / commit status / pipeline job
+ * on a GitHub PR or GitLab MR.
+ */
+export interface PRCheckItem {
+  name: string;
+  status: 'pending' | 'running' | 'passed' | 'failed' | 'neutral';
+  url?: string;
+  jobId?: string;
+  summary?: string;
+}
+/**
+ * PRReviewComment represents an unresolved review comment or discussion thread
+ * on a GitHub PR or GitLab MR.
+ */
+export interface PRReviewComment {
+  id: string;
+  author: string;
+  path?: string;
+  line?: number /* int */;
+  body: string;
+  url?: string;
+  commitSha?: string;
+  createdAt?: string;
+  resolved?: boolean;
+}
+/**
+ * SessionPRBinding links a Lever Session to a GitHub Pull Request or GitLab
+ * Merge Request at a concrete head commit SHA.
+ */
+export interface SessionPRBinding {
+  provider: 'github' | 'gitlab';
+  host: string;
+  repo: string;
+  number: number /* int */;
+  title?: string;
+  url: string;
+  branch?: string;
+  baseBranch?: string;
+  headSha: string;
+  state: 'open' | 'draft' | 'merged' | 'closed';
+  mergeable: boolean;
+  hasConflicts?: boolean;
+  mergeStatus?: string;
+  approved?: boolean;
+  watchEnabled: boolean;
+  watchIntervalSec?: number /* int */;
+  watchPausedReason?: string;
+  consecutiveFailures?: number /* int */;
+  checks?: PRCheckItem[];
+  unresolvedComments?: PRReviewComment[];
+  lastPolledAt?: string;
+  updatedAt?: string;
+}
+/**
+ * PRWatchAlert is a deduplicated actionable alert surfaced by PR/MR Watch
+ * (CI failure, new review comments, merge conflict, or consecutive read failures).
+ */
+export interface PRWatchAlert {
+  id: string;
+  sessionId: string;
+  chatId: string;
+  agentId: string;
+  provider: 'github' | 'gitlab';
+  host: string;
+  repo: string;
+  prNumber: number /* int */;
+  headSha?: string;
+  kind: 'ci_failure' | 'review_comments' | 'merge_conflict' | 'watch_paused';
+  dedupeKey: string;
+  title: string;
+  summary?: string;
+  logExcerpt?: string;
+  url?: string;
+  status: 'open' | 'sent' | 'resolved';
+  sentAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+/**
+ * SessionPRStatusResponse returns detected remote metadata, active PR/MR binding,
+ * and open alerts for a Session (used by GitStatusControl and Topic views).
+ */
+export interface SessionPRStatusResponse {
+  detectedProvider?: 'github' | 'gitlab' | '';
+  detectedHost?: string;
+  detectedRepo?: string;
+  detectedBranch?: string;
+  detectedHeadSha?: string;
+  binding?: SessionPRBinding;
+  alerts: PRWatchAlert[];
+  authError?: string;
+}
+/**
+ * BindPRWatchInput binds or refreshes a PR/MR Watch on a Session.
+ */
+export interface BindPRWatchInput {
+  url?: string;
+  provider?: string;
+  host?: string;
+  repo?: string;
+  number?: number /* int */;
+  enabled?: boolean;
+}
+
+//////////
 // source: resources.go
 
 /**
@@ -2130,6 +2238,7 @@ export interface Conversation {
   clearedAt?: number /* int64 */;
   pinnedAt?: number /* int64 */;
   evidences?: SessionEvidence[];
+  prBinding?: SessionPRBinding;
 }
 /**
  * ReadRange covers (After, Through] in one session's event sequence.
@@ -2652,6 +2761,15 @@ export interface SessionEvidence {
   summary?: string;
   url?: string;
   source?: string;
+  provider?: 'github' | 'gitlab' | '';
+  host?: string;
+  repo?: string;
+  prNumber?: number /* int */;
+  headSha?: string;
+  stale?: boolean;
+  staleReason?: string;
+  supersededBySha?: string;
+  checkedAt?: string;
   updatedAt?: string;
 }
 /**
@@ -2666,6 +2784,11 @@ export interface SessionEvidenceInput {
   summary?: string;
   url?: string;
   source?: string;
+  provider?: string;
+  host?: string;
+  repo?: string;
+  prNumber?: number /* int */;
+  headSha?: string;
 }
 export interface Session extends Scope {
   subagent?: boolean;
@@ -2692,6 +2815,7 @@ export interface Session extends Scope {
   handoffFrom?: SessionHandoff;
   comparison?: ComparisonOrigin;
   evidences?: SessionEvidence[];
+  prBinding?: SessionPRBinding;
   contextResets?: ContextReset[];
   queuePaused?: boolean;
   createdAt: string;

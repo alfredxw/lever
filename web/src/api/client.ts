@@ -617,20 +617,29 @@ export function connectEvents(
   };
 
   // Deduplicate persisted events received across overview, works, and active
-  // chat channels, scoped by database epoch so Host DB resets never mask events.
+  // chat channels using exact (nodeId, epoch, sequence) keys so an out-of-order
+  // lower-sequence signal from a sibling channel (e.g. conversation-read,
+  // conversation-title, session-evidences, session-pr, issues, automations,
+  // task-note) is never dropped by a higher-sequence full run/request event.
   // Keep signal-only dedup separate so a signal arriving before its full chat
   // event never blocks the full payload, while duplicate signal deliveries
   // (e.g. works events emitted on both overview and works channels) run once.
-  const seenSeq = new Map<string, { epoch: string; seq: number }>();
+  const seenEpochs = new Map<string, string>();
+  const seenFullKeys = new Set<string>();
   const seenSignalKeys = new Set<string>();
-  const rememberSignal = (signalKey: string) => {
-    if (seenSignalKeys.has(signalKey)) return false;
-    if (seenSignalKeys.size >= 512) {
-      const oldest = seenSignalKeys.keys().next().value;
-      if (oldest !== undefined) seenSignalKeys.delete(oldest);
+  const rememberBounded = (set: Set<string>, key: string) => {
+    if (set.has(key)) return false;
+    if (set.size >= 512) {
+      const oldest = set.keys().next().value;
+      if (oldest !== undefined) set.delete(oldest);
     }
-    seenSignalKeys.add(signalKey);
+    set.add(key);
     return true;
+  };
+  const clearKeysForNode = (set: Set<string>, nodePrefix: string) => {
+    for (const key of set) {
+      if (key.startsWith(nodePrefix)) set.delete(key);
+    }
   };
   const handleEvent = (event: Event) => {
     if (!event || typeof event !== "object") return;
@@ -639,7 +648,8 @@ export function connectEvents(
       return;
     }
     if (event.type === "reset") {
-      seenSeq.clear();
+      seenEpochs.clear();
+      seenFullKeys.clear();
       seenSignalKeys.clear();
       pendingProgress.clear();
       if (progressFrame !== undefined) {
@@ -652,26 +662,24 @@ export function connectEvents(
       return;
     }
     if (event.sequence > 0) {
-      const key = event.chatId || "";
+      const nodeKey = event.nodeId || "";
       const epoch = event.epoch || "";
-      const prev = seenSeq.get(key);
-      const sameEpoch = prev && (!epoch || !prev.epoch || prev.epoch === epoch);
-      if (prev && !sameEpoch) {
-        seenSeq.delete(key);
-      }
-      if (!event.run && !event.request) {
-        if (sameEpoch && event.sequence <= prev.seq) return;
-        if (!rememberSignal(`${event.nodeId || ""}:${epoch}:${event.sequence}`))
-          return;
-      } else {
-        const nextSeq = sameEpoch
-          ? Math.max(prev.seq, event.sequence)
-          : event.sequence;
-        if (!seenSeq.has(key) && seenSeq.size >= 512) {
-          const oldest = seenSeq.keys().next().value;
-          if (oldest !== undefined) seenSeq.delete(oldest);
+      const prevEpoch = seenEpochs.get(nodeKey);
+      if (epoch) {
+        if (prevEpoch && prevEpoch !== epoch) {
+          const nodePrefix = `${nodeKey}:`;
+          clearKeysForNode(seenFullKeys, nodePrefix);
+          clearKeysForNode(seenSignalKeys, nodePrefix);
         }
-        seenSeq.set(key, { epoch: epoch || prev?.epoch || "", seq: nextSeq });
+        seenEpochs.set(nodeKey, epoch);
+      }
+      const effectiveEpoch = epoch || prevEpoch || "";
+      const seqKey = `${nodeKey}:${effectiveEpoch}:${event.sequence}`;
+      if (!event.run && !event.request) {
+        if (seenFullKeys.has(seqKey)) return;
+        if (!rememberBounded(seenSignalKeys, seqKey)) return;
+      } else {
+        rememberBounded(seenFullKeys, seqKey);
       }
     }
     if (event.type === "run" && event.run) {
@@ -685,11 +693,13 @@ export function connectEvents(
     if (
       event.type === "conversation-title" ||
       event.type === "session-runtime" ||
-      event.type === "session-evidences"
+      event.type === "session-evidences" ||
+      event.type === "session-pr"
     ) {
       if (
         event.type === "conversation-title" ||
-        event.type === "session-evidences"
+        event.type === "session-evidences" ||
+        event.type === "session-pr"
       ) {
         invalidateOverview();
         if (event.type === "conversation-title") {
@@ -703,10 +713,16 @@ export function connectEvents(
           ? ["agent-topics", event.agentId]
           : ["agent-topics"],
       });
-      if (event.sessionId)
+      if (event.sessionId) {
         void queryClient.invalidateQueries({
           queryKey: ["session", event.sessionId],
         });
+        if (event.type === "session-pr") {
+          void queryClient.invalidateQueries({
+            queryKey: ["session-pr", event.sessionId],
+          });
+        }
+      }
       return;
     }
     if (event.type === "comparison" || event.type === "topic-created") {
@@ -877,6 +893,15 @@ export function connectEvents(
     }
     if (event.type === "script-decision") {
       void queryClient.invalidateQueries({ queryKey: ["script-decisions"] });
+      return;
+    }
+    if (event.type === "pr-alert") {
+      void queryClient.invalidateQueries({ queryKey: ["pr-alerts"] });
+      if (event.sessionId) {
+        void queryClient.invalidateQueries({
+          queryKey: ["session-pr", event.sessionId],
+        });
+      }
       return;
     }
     if (event.type === "script-notification") {
@@ -1708,7 +1733,10 @@ export function connectEvents(
       (event.type === "observerAdded" ||
         event.type === "observerRemoved" ||
         event.type === "removed" ||
-        (event.type === "updated" && (head === "agent-topics" || head === "overview")))
+        (event.type === "updated" &&
+          (head === "agent-topics" ||
+            head === "overview" ||
+            (head === "session" && event.query.queryKey[2] === "info"))))
     ) {
       syncActiveChats();
     }

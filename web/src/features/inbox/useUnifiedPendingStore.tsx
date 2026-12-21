@@ -12,7 +12,8 @@ import {
   type HostId,
   type HostRuntime,
 } from "@/api/hostContext";
-import type { Automation, AutomationRun, Issue } from "@/api/types.gen";
+import type { Automation, AutomationRun, Issue, PRWatchAlert } from "@/api/types.gen";
+import { clientApi } from "@/api/client";
 import {
   automationRunsFeedQuery,
   automationsQuery,
@@ -23,11 +24,13 @@ export interface HostUnifiedPendingData {
   readonly automations: readonly Automation[];
   readonly automationRuns: readonly AutomationRun[];
   readonly issues: readonly Issue[];
+  readonly prAlerts: readonly PRWatchAlert[];
 }
 
 const emptyAutomations: readonly Automation[] = [];
 const emptyRuns: readonly AutomationRun[] = [];
 const emptyIssues: readonly Issue[] = [];
+const emptyPRAlerts: readonly PRWatchAlert[] = [];
 
 export function createUnifiedPendingStore() {
   const listeners = new Set<() => void>();
@@ -53,7 +56,8 @@ export function createUnifiedPendingStore() {
         prev &&
         prev.automations === next.automations &&
         prev.automationRuns === next.automationRuns &&
-        prev.issues === next.issues
+        prev.issues === next.issues &&
+        prev.prAlerts === next.prAlerts
       ) {
         return;
       }
@@ -114,14 +118,23 @@ const HostUnifiedPendingObserver = memo(function HostUnifiedPendingObserver({
     staleTime: 5_000,
     retry: false,
   });
+  const prAlerts = useQuery({
+    queryKey: ["pr-alerts"],
+    queryFn: ({ client, signal }) =>
+      clientApi<PRWatchAlert[]>(client, "/pr/alerts", undefined, "GET", signal),
+    enabled: online && (!host.isRemote || host.capabilities.files || host.capabilities.works),
+    staleTime: 10_000,
+    retry: false,
+  });
 
   useLayoutEffect(() => {
     store.set(host.id, {
       automations: plans.data ?? emptyAutomations,
       automationRuns: runs.data ?? emptyRuns,
       issues: issues.data ?? emptyIssues,
+      prAlerts: prAlerts.data ?? emptyPRAlerts,
     });
-  }, [store, host.id, plans.data, runs.data, issues.data]);
+  }, [store, host.id, plans.data, runs.data, issues.data, prAlerts.data]);
 
   return null;
 });

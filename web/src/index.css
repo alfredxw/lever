@@ -5572,6 +5572,17 @@ button.pending-mark:focus-visible {
 .evidence-pill.is-positive.is-interactive:active {
   background: color-mix(in srgb, var(--status-positive) 16%, var(--background));
 }
+.evidence-pill.is-stale {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--foreground) 18%, transparent);
+  background: color-mix(in srgb, var(--foreground) 2.5%, var(--background));
+  color: var(--muted-foreground);
+}
+.evidence-pill.is-stale.is-interactive:hover {
+  border-color: color-mix(in srgb, var(--foreground) 28%, transparent);
+  background: color-mix(in srgb, var(--foreground) 5%, var(--background));
+  color: var(--foreground);
+}
 .evidence-pill.is-selected {
   border-color: color-mix(in srgb, currentColor 42%, transparent);
 }
@@ -5651,6 +5662,17 @@ button.pending-mark:focus-visible {
 }
 .dark .evidence-pill.is-compact.is-positive.is-interactive:hover {
   background: color-mix(in srgb, var(--status-positive) 18%, transparent);
+}
+.dark .evidence-pill.is-stale {
+  border-style: dashed;
+  border-color: oklch(1 0 0 / 18%);
+  background: color-mix(in srgb, var(--foreground) 4%, var(--background));
+  color: var(--muted-foreground);
+}
+.dark .evidence-pill.is-stale.is-interactive:hover {
+  border-color: oklch(1 0 0 / 28%);
+  background: color-mix(in srgb, var(--foreground) 8%, var(--background));
+  color: var(--foreground);
 }
 .dark .evidence-pill.is-selected {
   border-color: color-mix(in srgb, currentColor 46%, transparent);

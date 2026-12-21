@@ -582,33 +582,46 @@ test("peerApi POST /sessions/cleared syncs to node when online and skips when of
   assert.deepEqual(calls, []);
 });
 
-test("reset and epoch rollover clear seenSeq so non-run events are not dropped", () => {
+test("exact (nodeId, epoch, sequence) dedup keeps out-of-order sibling signals and resets cleanly on reset/epoch rollover", () => {
   const received: Event[] = [];
   const stream = mockRunStream((event) => received.push(event));
   try {
-    // Advance watermark to sequence 50 under epoch ep-1.
+    // Full run event at sequence 50 under epoch ep-1.
     stream.send({ type: "run", sequence: 50, epoch: "ep-1", chatId: "chat", run });
-    // Duplicate lower-sequence signal in the same epoch must be deduplicated.
+    // Exact duplicate signal-only delivery for sequence 50 in the same epoch must be deduplicated.
+    stream.send({ type: "run", sequence: 50, epoch: "ep-1", chatId: "chat", runId: run.id, runStatus: "running" });
+    // Older-sequence sibling signals arriving out of order from overview/works must NOT be dropped.
     stream.send({ type: "conversation-read", sequence: 40, epoch: "ep-1", chatId: "chat" });
-    assert.deepEqual(received.map((e) => `${e.type}:${e.sequence}`), ["run:50"]);
+    stream.send({ type: "conversation-title", sequence: 41, epoch: "ep-1", chatId: "chat" });
+    stream.send({ type: "session-evidences", sequence: 42, epoch: "ep-1", chatId: "chat" });
+    stream.send({ type: "session-pr", sequence: 43, epoch: "ep-1", chatId: "chat" });
+    stream.send({ type: "issues", sequence: 44, epoch: "ep-1" });
+    stream.send({ type: "automations", sequence: 45, epoch: "ep-1" });
+    stream.send({ type: "task-note", sequence: 46, epoch: "ep-1", taskNoteId: "n1" });
+    // Duplicate delivery of one of those signals is deduplicated.
+    stream.send({ type: "conversation-read", sequence: 40, epoch: "ep-1", chatId: "chat" });
+    assert.deepEqual(received.map((e) => `${e.type}:${e.sequence}`), [
+      "run:50",
+      "conversation-read:40",
+      "conversation-title:41",
+      "session-evidences:42",
+      "session-pr:43",
+      "issues:44",
+      "automations:45",
+      "task-note:46",
+    ]);
 
-    // A lower-sequence reset event must still clear seenSeq (not be dropped by sequence <= 50).
+    // A reset clears exact dedup caches so a re-issued sequence 50 is delivered again.
     stream.send({ type: "reset", sequence: 1, epoch: "ep-1", chatId: "chat" });
-    stream.send({ type: "conversation-read", sequence: 2, epoch: "ep-1", chatId: "chat" });
-    assert.deepEqual(received.map((e) => `${e.type}:${e.sequence}`), [
-      "run:50",
-      "conversation-read:2",
-    ]);
+    stream.send({ type: "conversation-read", sequence: 50, epoch: "ep-1", chatId: "chat" });
+    assert.equal(received.at(-1)?.type, "conversation-read");
+    assert.equal(received.at(-1)?.sequence, 50);
 
-    // Advance watermark again, then roll over to a new epoch without an explicit reset.
+    // Epoch rollover without an explicit reset clears old epoch entries.
     stream.send({ type: "run", sequence: 80, epoch: "ep-1", chatId: "chat", run });
-    stream.send({ type: "queue", sequence: 3, epoch: "ep-2", chatId: "chat" });
-    assert.deepEqual(received.map((e) => `${e.type}:${e.sequence}`), [
-      "run:50",
-      "conversation-read:2",
-      "run:80",
-      "queue:3",
-    ]);
+    stream.send({ type: "queue", sequence: 80, epoch: "ep-2", chatId: "chat" });
+    assert.equal(received.at(-1)?.type, "queue");
+    assert.equal(received.at(-1)?.sequence, 80);
   } finally {
     stream.close();
   }
@@ -1160,3 +1173,55 @@ test("chat channel onGap invalidates chat, its sessions, agent-topics, and overv
     setRealtimeSubscribeOverride(null);
   }
 });
+
+test("updating session info for an older topic not in overview immediately subscribes to chat and live channels", () => {
+  const subs = new Map<string, Set<ChannelHandlers<unknown>>>();
+  setRealtimeSubscribeOverride((_wsPath, channel, handlers) => {
+    let set = subs.get(channel);
+    if (!set) {
+      set = new Set();
+      subs.set(channel, set);
+    }
+    set.add(handlers);
+    return () => {
+      set?.delete(handlers);
+    };
+  });
+
+  const client = createQueryClient();
+  const sessionId = "sess-older-topic";
+  const chatId = "chat-older-topic";
+  client.setQueryData(["overview"], {
+    conversations: [],
+    chats: [],
+    runs: [],
+    requests: [],
+  });
+
+  const infoObs = new QueryObserver(client, {
+    queryKey: ["session", sessionId, "info"],
+    queryFn: async () => ({ session: { id: sessionId, chatId, agentId: "a1" } }),
+    enabled: false,
+  });
+  const unsubInfo = infoObs.subscribe(() => {});
+  const close = connectEvents(0, undefined, { client, peer: null });
+  try {
+    // Before session info resolves, chatId is unknown so chat/live channels are not subscribed yet.
+    assert.equal(subs.get(`local:chat:${chatId}`)?.size ?? 0, 0);
+    assert.equal(subs.get(`local:live:${chatId}`)?.size ?? 0, 0);
+
+    // Once ["session", sessionId, "info"] populates with session.chatId, subscriptions attach immediately.
+    client.setQueryData(["session", sessionId, "info"], {
+      session: { id: sessionId, chatId, agentId: "a1" },
+    });
+    assert.equal(subs.get(`local:chat:${chatId}`)?.size ?? 0, 1);
+    assert.equal(subs.get(`local:live:${chatId}`)?.size ?? 0, 1);
+  } finally {
+    unsubInfo();
+    infoObs.destroy();
+    close();
+    client.clear();
+    setRealtimeSubscribeOverride(null);
+  }
+});
+

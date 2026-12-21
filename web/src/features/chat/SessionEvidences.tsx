@@ -46,6 +46,8 @@ export function sortSessionEvidences(
 ): SessionEvidence[] {
   if (!items?.length) return [];
   return [...items].sort((a, b) => {
+    const staleDiff = Number(Boolean(a.stale)) - Number(Boolean(b.stale));
+    if (staleDiff !== 0) return staleDiff;
     const ra = STATUS_RANK[a.status ?? "info"] ?? 4;
     const rb = STATUS_RANK[b.status ?? "info"] ?? 4;
     if (ra !== rb) return ra - rb;
@@ -85,9 +87,9 @@ export function deriveEvidenceLabel(raw?: string): string {
   if (isHttpEvidenceUrl(v)) {
     try {
       const parsed = new URL(v);
-      const pr = parsed.pathname.match(
-        /\/(?:pull|pulls|merge_requests)\/(\d+)(?:\/|$)/i,
-      );
+      const mr = parsed.pathname.match(/\/merge_requests\/(\d+)(?:\/|$)/i);
+      if (mr) return `MR !${mr[1]}`;
+      const pr = parsed.pathname.match(/\/(?:pull|pulls)\/(\d+)(?:\/|$)/i);
       if (pr) return `PR #${pr[1]}`;
       const issue = parsed.pathname.match(/\/issues\/(\d+)(?:\/|$)/i);
       if (issue) return `Issue #${issue[1]}`;
@@ -173,7 +175,8 @@ export async function removeSessionEvidence(
   return result;
 }
 
-function statusClass(status?: string): string {
+function statusClass(status?: string, stale?: boolean): string {
+  if (stale) return "is-stale";
   switch (status) {
     case "failed":
       return "is-danger";
@@ -192,13 +195,18 @@ function EvidenceIcon({
   kind,
   url,
   compact,
+  stale,
 }: {
   status?: string;
   kind?: string;
   url?: string;
   compact?: boolean;
+  stale?: boolean;
 }) {
   const iconCls = compact ? "size-2.5 shrink-0" : "size-3 shrink-0";
+  if (stale) {
+    return <Clock className={iconCls} strokeWidth={2} aria-hidden="true" />;
+  }
   if (status === "failed") {
     return <X className={iconCls} strokeWidth={2.25} aria-hidden="true" />;
   }
@@ -270,10 +278,25 @@ function EvidenceDetailBody({
   const host = useHost();
   const [removing, setRemoving] = useState(false);
   const [updatingStatus, setUpdatingStatus] = useState(false);
+  const [sendingFix, setSendingFix] = useState(false);
   const status = item.status ?? "info";
+  const isStale = Boolean(item.stale);
   const httpUrl = isHttpEvidenceUrl(item.url);
   const remoteLocalhost = host.isRemote && isLocalhostEvidenceUrl(item.url);
   const age = formatUpdatedAt(item.updatedAt, t("chat.evidence.justNow"));
+  const shortSha = item.headSha ? item.headSha.slice(0, 7) : "";
+  const shortSuperseded = item.supersededBySha
+    ? item.supersededBySha.slice(0, 7)
+    : "";
+  const forgeBadge = item.provider
+    ? item.provider === "gitlab"
+      ? item.prNumber
+        ? `GitLab MR !${item.prNumber}`
+        : "GitLab"
+      : item.prNumber
+        ? `GitHub PR #${item.prNumber}`
+        : "GitHub"
+    : "";
 
   const handleStatusChange = async (next: string) => {
     if (!next || next === status || updatingStatus) return;
@@ -290,6 +313,11 @@ function EvidenceDetailBody({
           summary: item.summary,
           url: item.url,
           source: item.source,
+          provider: item.provider,
+          host: item.host,
+          repo: item.repo,
+          prNumber: item.prNumber,
+          headSha: item.headSha,
         },
         host.client,
       );
@@ -312,7 +340,39 @@ function EvidenceDetailBody({
     }
   };
 
-  const handleFix = () => {
+  const canSendPrWatchFix =
+    item.source === "pr_watch" &&
+    host.capabilities.online &&
+    host.capabilities.canControl;
+
+  const handleFix = async () => {
+    if (item.source === "pr_watch") {
+      if (sendingFix || !canSendPrWatchFix) return;
+      setSendingFix(true);
+      try {
+        await host.api(
+          `/sessions/${encodeURIComponent(sessionId)}/pr/send-fix`,
+          {},
+          "POST",
+        );
+        void host.client.invalidateQueries({ queryKey: ["pr-alerts"] });
+        void host.client.invalidateQueries({
+          queryKey: ["session-pr", sessionId],
+        });
+        toast.success(
+          t("prWatch.sentFixToast", {
+            defaultValue: "已携带日志与评论送回原会话修复（不自动 push / merge）",
+          }),
+        );
+        onClose();
+        return;
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+        return;
+      } finally {
+        setSendingFix(false);
+      }
+    }
     const lines = [
       t("chat.evidence.fixPromptHead", { label: item.label }),
       ...(item.summary ? [`- ${item.summary}`] : []),
@@ -321,6 +381,16 @@ function EvidenceDetailBody({
     onFillPrompt?.(lines.join("\n"));
     onClose();
   };
+
+  const showFixButton =
+    status === "failed" &&
+    !isStale &&
+    !readOnly &&
+    (item.source === "pr_watch" ? canSendPrWatchFix : Boolean(onFillPrompt));
+  const showOpenLink = Boolean(httpUrl && item.url);
+  const showOpenFile = Boolean(!httpUrl && item.url && onOpenPath);
+  const showRecheck = Boolean(!readOnly && onFillPrompt);
+  const showFooter = showFixButton || showOpenLink || showOpenFile || showRecheck;
 
   const handleRecheck = () => {
     const lines = [
@@ -334,15 +404,56 @@ function EvidenceDetailBody({
   return (
     <div className="flex flex-col gap-2.5 text-xs">
       <div className="flex items-center justify-between gap-2">
-        <span className={cn("evidence-pill max-w-48", statusClass(status))}>
-          <EvidenceIcon status={status} kind={item.kind} url={item.url} />
+        <span
+          className={cn("evidence-pill max-w-48", statusClass(status, isStale))}
+        >
+          <EvidenceIcon
+            status={status}
+            kind={item.kind}
+            url={item.url}
+            stale={isStale}
+          />
           <span className="truncate">{item.label}</span>
         </span>
         <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
-          {t(`chat.evidence.status.${status}`, { defaultValue: status })}
+          {isStale
+            ? t("chat.evidence.staleLabel", { defaultValue: "旧提交（已过期）" })
+            : t(`chat.evidence.status.${status}`, { defaultValue: status })}
           {age ? ` · ${age}` : ""}
         </span>
       </div>
+
+      {(forgeBadge || shortSha) && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+          {forgeBadge && (
+            <span className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
+              {forgeBadge}
+            </span>
+          )}
+          {item.repo && <span className="truncate">{item.repo}</span>}
+          {shortSha && (
+            <span className="font-mono text-[10.5px] tabular-nums">
+              @{shortSha}
+            </span>
+          )}
+        </div>
+      )}
+
+      {isStale && (
+        <div className="rounded-md border border-dashed border-border bg-muted/40 px-2.5 py-1.5 text-[11px] leading-snug text-muted-foreground">
+          {shortSuperseded
+            ? t("chat.evidence.staleSuperseded", {
+                sha: shortSha || "—",
+                newSha: shortSuperseded,
+                defaultValue:
+                  "旧提交（已过期）：属于提交 {{sha}}，已被新提交 {{newSha}} 取代，不再代表当前代码状态。",
+              })
+            : t("chat.evidence.staleNotice", {
+                defaultValue:
+                  "旧提交（已过期）：代码已有新提交推送，此结果不再代表当前 HEAD 状态。",
+              })}
+        </div>
+      )}
 
       {item.url && (
         <div
@@ -365,7 +476,7 @@ function EvidenceDetailBody({
         </div>
       )}
 
-      {!readOnly && (
+      {!readOnly && !isStale && (
         <ToggleGroup
           type="single"
           size="sm"
@@ -419,20 +530,25 @@ function EvidenceDetailBody({
         )}
       </div>
 
-      {(item.url || (!readOnly && onFillPrompt)) && (
+      {showFooter && (
         <div className="flex flex-wrap items-center gap-1.5 border-t border-border pt-2">
-          {status === "failed" && !readOnly && onFillPrompt && (
+          {showFixButton && (
             <Button
               type="button"
               size="xs"
               className="h-6 px-2 text-[11px]"
-              onClick={handleFix}
+              disabled={sendingFix}
+              onClick={() => void handleFix()}
             >
-              <Wrench className="size-3" />
+              {sendingFix ? (
+                <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+              ) : (
+                <Wrench className="size-3" />
+              )}
               <span>{t("chat.evidence.sendFix")}</span>
             </Button>
           )}
-          {httpUrl && item.url && (
+          {showOpenLink && item.url && (
             <Button
               asChild
               variant="outline"
@@ -450,7 +566,7 @@ function EvidenceDetailBody({
               </a>
             </Button>
           )}
-          {!httpUrl && item.url && onOpenPath && (
+          {showOpenFile && item.url && onOpenPath && (
             <Button
               type="button"
               variant="outline"
@@ -465,7 +581,7 @@ function EvidenceDetailBody({
               <span>{t("chat.evidence.openFile")}</span>
             </Button>
           )}
-          {!readOnly && onFillPrompt && (
+          {showRecheck && (
             <Button
               type="button"
               variant="ghost"
@@ -500,7 +616,20 @@ function EvidencePill({
   onFillPrompt?: (text: string) => void;
   onOpenPath?: (path: string) => void;
 }) {
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  const isStale = Boolean(item.stale);
+  const staleTag = t("chat.evidence.staleShort", { defaultValue: "旧提交" });
+  const titleText = [
+    item.label,
+    isStale
+      ? t("chat.evidence.staleLabel", { defaultValue: "旧提交（已过期）" })
+      : "",
+    item.headSha ? `@${item.headSha.slice(0, 7)}` : "",
+    item.summary ?? "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
@@ -509,9 +638,9 @@ function EvidencePill({
           className={cn(
             "evidence-pill is-interactive",
             compact && "is-compact",
-            statusClass(item.status),
+            statusClass(item.status, isStale),
           )}
-          title={item.summary ? `${item.label} · ${item.summary}` : item.label}
+          title={titleText}
           onClick={(e) => e.stopPropagation()}
         >
           <EvidenceIcon
@@ -519,10 +648,14 @@ function EvidencePill({
             kind={item.kind}
             url={item.url}
             compact={compact}
+            stale={isStale}
           />
           <span className={cn("truncate", compact ? "max-w-28" : "max-w-36")}>
             {item.label}
           </span>
+          {isStale && (
+            <span className="shrink-0 text-[10px] opacity-80">{staleTag}</span>
+          )}
         </button>
       </PopoverTrigger>
       <PopoverContent
@@ -623,7 +756,7 @@ export function SessionEvidencePills({
                   type="button"
                   className={cn(
                     "evidence-pill is-interactive is-compact",
-                    statusClass(item.status),
+                    statusClass(item.status, item.stale),
                     selectedItem?.key === item.key && "is-selected",
                   )}
                   onClick={() => setSelectedKey(item.key)}
@@ -633,6 +766,7 @@ export function SessionEvidencePills({
                     kind={item.kind}
                     url={item.url}
                     compact
+                    stale={item.stale}
                   />
                   <span className="max-w-32 truncate">{item.label}</span>
                 </button>
