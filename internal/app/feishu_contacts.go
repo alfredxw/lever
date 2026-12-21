@@ -19,10 +19,26 @@ import (
 const (
 	feishuContactCacheTTL       = 3 * time.Minute
 	feishuUserHydrateCooldown   = 2 * time.Minute
+	feishuUserCacheTTL          = 24 * time.Hour
+	feishuMaxCachedUsersPerBot  = 2000
+	feishuMaxHydratingPerBot    = 2000
+	feishuMaxHydrateConcurrency = 4
+	feishuMaxHydrateQueue       = 512
 	feishuMaxAccessRequests     = 20
+	feishuAccessRequestTTL      = 24 * time.Hour
 	feishuMaxSearchResults      = 50
 	feishuAccessPreviewMaxRunes = 80
 )
+
+type feishuCachedUser struct {
+	contact   model.FeishuContact
+	updatedAt time.Time
+}
+
+type feishuHydrateTask struct {
+	runtime *channelRuntime
+	openID  string
+}
 
 var (
 	feishuFullEmailRe = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
@@ -99,6 +115,86 @@ func clipRunes(s string, max int) string {
 	return s
 }
 
+func pruneTimestampMap(m map[string]time.Time, nowTime time.Time, ttl time.Duration, maxAfter int) {
+	if len(m) == 0 {
+		return
+	}
+	if maxAfter < 0 {
+		maxAfter = 0
+	}
+	if ttl > 0 {
+		for k, ts := range m {
+			if nowTime.Sub(ts) >= ttl {
+				delete(m, k)
+			}
+		}
+	}
+	if len(m) <= maxAfter {
+		return
+	}
+	type entry struct {
+		key string
+		ts  time.Time
+	}
+	items := make([]entry, 0, len(m))
+	for k, ts := range m {
+		items = append(items, entry{key: k, ts: ts})
+	}
+	slices.SortFunc(items, func(a, b entry) int {
+		if a.ts.Before(b.ts) {
+			return -1
+		}
+		if a.ts.After(b.ts) {
+			return 1
+		}
+		return strings.Compare(a.key, b.key)
+	})
+	evict := len(m) - maxAfter
+	for i := 0; i < evict; i++ {
+		delete(m, items[i].key)
+	}
+}
+
+func pruneFeishuUserCache(m map[string]feishuCachedUser, nowTime time.Time, ttl time.Duration, maxAfter int) {
+	if len(m) == 0 {
+		return
+	}
+	if maxAfter < 0 {
+		maxAfter = 0
+	}
+	if ttl > 0 {
+		for k, u := range m {
+			if !u.updatedAt.IsZero() && nowTime.Sub(u.updatedAt) >= ttl {
+				delete(m, k)
+			}
+		}
+	}
+	if len(m) <= maxAfter {
+		return
+	}
+	type entry struct {
+		key string
+		ts  time.Time
+	}
+	items := make([]entry, 0, len(m))
+	for k, u := range m {
+		items = append(items, entry{key: k, ts: u.updatedAt})
+	}
+	slices.SortFunc(items, func(a, b entry) int {
+		if a.ts.Before(b.ts) {
+			return -1
+		}
+		if a.ts.After(b.ts) {
+			return 1
+		}
+		return strings.Compare(a.key, b.key)
+	})
+	evict := len(m) - maxAfter
+	for i := 0; i < evict; i++ {
+		delete(m, items[i].key)
+	}
+}
+
 func (a *App) clearFeishuBotCachesLocked(botID string) {
 	if a.feishu.userCache != nil {
 		delete(a.feishu.userCache, botID)
@@ -112,6 +208,14 @@ func (a *App) clearFeishuBotCachesLocked(botID string) {
 	if a.feishu.hydrating != nil {
 		delete(a.feishu.hydrating, botID)
 	}
+	if len(a.feishu.hydrateQueue) > 0 {
+		a.feishu.hydrateQueue = slices.DeleteFunc(a.feishu.hydrateQueue, func(t feishuHydrateTask) bool {
+			return t.runtime == nil || t.runtime.botID == botID
+		})
+		if len(a.feishu.hydrateQueue) == 0 {
+			a.feishu.hydrateQueue = nil
+		}
+	}
 	if a.feishu.msgCache != nil {
 		delete(a.feishu.msgCache, botID)
 	}
@@ -121,30 +225,85 @@ func (a *App) clearFeishuBotCachesLocked(botID string) {
 }
 
 func (a *App) rememberFeishuUserLocked(botID string, c model.FeishuContact) {
+	a.rememberFeishuUserAtLocked(botID, c, time.Now())
+}
+
+func (a *App) rememberFeishuUserAtLocked(botID string, c model.FeishuContact, nowTime time.Time) {
 	c.OpenID = strings.TrimSpace(c.OpenID)
 	if botID == "" || c.OpenID == "" {
 		return
 	}
 	if a.feishu.userCache == nil {
-		a.feishu.userCache = make(map[string]map[string]model.FeishuContact)
+		a.feishu.userCache = make(map[string]map[string]feishuCachedUser)
 	}
 	m := a.feishu.userCache[botID]
 	if m == nil {
-		m = make(map[string]model.FeishuContact)
+		m = make(map[string]feishuCachedUser)
 		a.feishu.userCache[botID] = m
 	}
 	if existing, ok := m[c.OpenID]; ok {
-		m[c.OpenID] = mergeFeishuContact(existing, c)
-	} else {
-		m[c.OpenID] = c
+		if !existing.updatedAt.IsZero() && nowTime.Sub(existing.updatedAt) >= feishuUserCacheTTL {
+			m[c.OpenID] = feishuCachedUser{contact: c, updatedAt: nowTime}
+		} else {
+			m[c.OpenID] = feishuCachedUser{contact: mergeFeishuContact(existing.contact, c), updatedAt: nowTime}
+		}
+		return
 	}
+	if len(m) >= feishuMaxCachedUsersPerBot {
+		pruneFeishuUserCache(m, nowTime, feishuUserCacheTTL, feishuMaxCachedUsersPerBot-1)
+	}
+	m[c.OpenID] = feishuCachedUser{contact: c, updatedAt: nowTime}
+}
+
+func (a *App) cachedFeishuUserLocked(botID, openID string, nowTime time.Time) (model.FeishuContact, bool) {
+	if a.feishu.userCache == nil || botID == "" || openID == "" {
+		return model.FeishuContact{}, false
+	}
+	m := a.feishu.userCache[botID]
+	if m == nil {
+		return model.FeishuContact{}, false
+	}
+	u, ok := m[openID]
+	if !ok {
+		return model.FeishuContact{}, false
+	}
+	if !u.updatedAt.IsZero() && nowTime.Sub(u.updatedAt) >= feishuUserCacheTTL {
+		delete(m, openID)
+		return model.FeishuContact{}, false
+	}
+	return u.contact, true
 }
 
 func (a *App) cachedFeishuUserNameLocked(botID, openID string) string {
-	if a.feishu.userCache == nil {
+	c, ok := a.cachedFeishuUserLocked(botID, openID, time.Now())
+	if !ok {
 		return ""
 	}
-	return strings.TrimSpace(a.feishu.userCache[botID][openID].Name)
+	return strings.TrimSpace(c.Name)
+}
+
+func (a *App) activeFeishuAccessRequestsLocked(botID string, nowTime time.Time) []feishuAccessReqRecord {
+	reqs := a.feishu.accessRequests[botID]
+	if len(reqs) == 0 {
+		return nil
+	}
+	active := make([]feishuAccessReqRecord, 0, len(reqs))
+	expired := false
+	for _, r := range reqs {
+		if ts := parseFeishuRFC3339(r.RequestedAt); !ts.IsZero() && nowTime.Sub(ts) >= feishuAccessRequestTTL {
+			expired = true
+			continue
+		}
+		active = append(active, r)
+	}
+	if expired {
+		if len(active) == 0 {
+			delete(a.feishu.accessRequests, botID)
+		} else {
+			a.feishu.accessRequests[botID] = active
+		}
+	}
+	return active
 }
 
 func (a *App) knownUsersForBotLocked(cfg feishuBotConfig, settings model.FeishuBotSettings) []model.FeishuContact {
@@ -152,6 +311,7 @@ func (a *App) knownUsersForBotLocked(cfg feishuBotConfig, settings model.FeishuB
 	if len(cache) == 0 {
 		return nil
 	}
+	nowTime := time.Now()
 	want := make(map[string]bool)
 	if cfg.Binding.UserID != "" {
 		want[cfg.Binding.UserID] = true
@@ -165,7 +325,7 @@ func (a *App) knownUsersForBotLocked(cfg feishuBotConfig, settings model.FeishuB
 	for _, id := range settings.Advanced.BlockedUsers {
 		want[id] = true
 	}
-	for _, req := range a.feishu.accessRequests[cfg.ID] {
+	for _, req := range a.activeFeishuAccessRequestsLocked(cfg.ID, nowTime) {
 		want[req.OpenID] = true
 	}
 	if len(want) == 0 {
@@ -173,7 +333,7 @@ func (a *App) knownUsersForBotLocked(cfg feishuBotConfig, settings model.FeishuB
 	}
 	out := make([]model.FeishuContact, 0, len(want))
 	for id := range want {
-		if c, ok := cache[id]; ok && (c.Name != "" || c.EnName != "" || c.Email != "" || c.AvatarURL != "") {
+		if c, ok := a.cachedFeishuUserLocked(cfg.ID, id, nowTime); ok && (c.Name != "" || c.EnName != "" || c.Email != "" || c.AvatarURL != "") {
 			out = append(out, c)
 		}
 	}
@@ -187,16 +347,16 @@ func (a *App) knownUsersForBotLocked(cfg feishuBotConfig, settings model.FeishuB
 }
 
 func (a *App) pendingRequestsForBotLocked(botID string) []model.FeishuAccessRequest {
-	reqs := a.feishu.accessRequests[botID]
+	nowTime := time.Now()
+	reqs := a.activeFeishuAccessRequestsLocked(botID, nowTime)
 	if len(reqs) == 0 {
 		return nil
 	}
-	cache := a.feishu.userCache[botID]
 	out := make([]model.FeishuAccessRequest, 0, len(reqs))
 	for _, r := range reqs {
 		name := r.Name
 		avatar := r.AvatarURL
-		if c, ok := cache[r.OpenID]; ok {
+		if c, ok := a.cachedFeishuUserLocked(botID, r.OpenID, nowTime); ok {
 			if c.Name != "" {
 				name = c.Name
 			}
@@ -215,36 +375,50 @@ func (a *App) pendingRequestsForBotLocked(botID string) []model.FeishuAccessRequ
 	return out
 }
 
-func (a *App) recordFeishuAccessRequestLocked(botID string, m plugin.ChannelMessage) {
+func (a *App) recordFeishuAccessRequestLocked(botID string, m plugin.ChannelMessage) bool {
 	if botID == "" || m.UserID == "" {
-		return
+		return false
 	}
 	if a.feishu.accessRequests == nil {
 		a.feishu.accessRequests = make(map[string][]feishuAccessReqRecord)
 	}
-	preview := clipRunes(m.Text, feishuAccessPreviewMaxRunes)
-	cached := a.feishu.userCache[botID][m.UserID]
+	nowTime := time.Now()
+	existing := a.feishu.accessRequests[botID]
+	active := make([]feishuAccessReqRecord, 0, len(existing))
+	alreadyPresent := false
+	for _, item := range existing {
+		if item.OpenID == m.UserID {
+			alreadyPresent = true
+			continue
+		}
+		if ts := parseFeishuRFC3339(item.RequestedAt); !ts.IsZero() && nowTime.Sub(ts) >= feishuAccessRequestTTL {
+			continue
+		}
+		active = append(active, item)
+	}
+	if !alreadyPresent && len(active) >= feishuMaxAccessRequests {
+		a.feishu.accessRequests[botID] = active
+		return false
+	}
+	cached, _ := a.cachedFeishuUserLocked(botID, m.UserID, nowTime)
 	rec := feishuAccessReqRecord{
 		OpenID:      m.UserID,
 		Name:        cached.Name,
 		AvatarURL:   cached.AvatarURL,
 		ChatID:      m.ChatID,
-		Preview:     preview,
+		Preview:     clipRunes(m.Text, feishuAccessPreviewMaxRunes),
 		RequestedAt: now(),
 	}
-	existing := a.feishu.accessRequests[botID]
-	filtered := make([]feishuAccessReqRecord, 0, min(len(existing)+1, feishuMaxAccessRequests))
+	filtered := make([]feishuAccessReqRecord, 0, min(len(active)+1, feishuMaxAccessRequests))
 	filtered = append(filtered, rec)
-	for _, item := range existing {
-		if item.OpenID == m.UserID {
-			continue
-		}
+	for _, item := range active {
 		if len(filtered) >= feishuMaxAccessRequests {
 			break
 		}
 		filtered = append(filtered, item)
 	}
 	a.feishu.accessRequests[botID] = filtered
+	return true
 }
 
 func (a *App) pruneFeishuAccessRequestsLocked(botID string, removeIDs ...string) {
@@ -270,10 +444,12 @@ func (a *App) pruneFeishuAccessRequestsLocked(botID string, removeIDs ...string)
 }
 
 // scheduleFeishuUserHydrationLocked asynchronously fetches Feishu contact profiles
-// (name, avatar, email) for open_ids not yet hydrated, optionally backfilling
-// cfg.Binding.Name if updateBindingName is true.
-func (a *App) scheduleFeishuUserHydrationLocked(r *channelRuntime, openIDs []string, updateBindingName bool) {
-	if a.closed || r == nil || r.bot == nil || len(openIDs) == 0 {
+// (name, avatar, email) for open_ids not yet hydrated, automatically backfilling
+// cfg.Binding.Name when the hydrated user matches the owner binding. Concurrent
+// GetUser calls are bounded across a small worker pool so bursts cannot spawn
+// unbounded goroutines.
+func (a *App) scheduleFeishuUserHydrationLocked(r *channelRuntime, openIDs []string) {
+	if a.closed || r == nil || (r.bot == nil && a.feishu.hydrateGetUser == nil) || len(openIDs) == 0 {
 		return
 	}
 	if a.feishu.hydrating == nil {
@@ -284,75 +460,129 @@ func (a *App) scheduleFeishuUserHydrationLocked(r *channelRuntime, openIDs []str
 		seen = make(map[string]time.Time)
 		a.feishu.hydrating[r.botID] = seen
 	}
-	cache := a.feishu.userCache[r.botID]
 	nowTime := time.Now()
-	todo := make([]string, 0, len(openIDs))
+	if len(seen) >= feishuMaxHydratingPerBot {
+		pruneTimestampMap(seen, nowTime, feishuUserHydrateCooldown, feishuMaxHydratingPerBot-1)
+	}
+	enqueued := 0
 	for _, id := range openIDs {
 		id = strings.TrimSpace(id)
 		if id == "" || !strings.HasPrefix(id, "ou_") {
 			continue
 		}
-		if c, ok := cache[id]; ok && c.Name != "" && c.AvatarURL != "" {
+		if c, ok := a.cachedFeishuUserLocked(r.botID, id, nowTime); ok && c.Name != "" && c.AvatarURL != "" {
 			continue
 		}
 		if last, ok := seen[id]; ok && nowTime.Sub(last) < feishuUserHydrateCooldown {
 			continue
 		}
+		if len(a.feishu.hydrateQueue) >= feishuMaxHydrateQueue {
+			break
+		}
+		if _, existed := seen[id]; !existed && len(seen) >= feishuMaxHydratingPerBot {
+			pruneTimestampMap(seen, nowTime, feishuUserHydrateCooldown, feishuMaxHydratingPerBot-1)
+		}
 		seen[id] = nowTime
-		todo = append(todo, id)
+		a.feishu.hydrateQueue = append(a.feishu.hydrateQueue, feishuHydrateTask{
+			runtime: r,
+			openID:  id,
+		})
+		enqueued++
 	}
-	if len(todo) == 0 {
+	if enqueued == 0 {
 		return
 	}
-	botClient := r.bot
-	botID := r.botID
-	a.wg.Add(1)
-	go func() {
-		defer a.wg.Done()
-		for _, openID := range todo {
-			if r.ctx.Err() != nil {
-				return
-			}
-			callCtx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
-			contact, err := botClient.GetUser(callCtx, openID, "open_id")
-			cancel()
-			if err != nil {
-				if larkbot.IsScopeError(err) {
-					return // Avoid spamming contact API when scope is absent.
-				}
-				continue
-			}
-			if contact.Name == "" && contact.AvatarURL == "" && contact.Email == "" {
-				continue
-			}
-			a.mu.Lock()
-			if a.closed || a.feishu.runtimes[botID] != r {
-				a.mu.Unlock()
-				return
-			}
-			a.rememberFeishuUserLocked(botID, contact)
-			if contact.Name != "" {
-				if idx, existing := a.findFeishuBotLocked(botID); idx >= 0 &&
-					existing.Binding.ID != "" &&
-					existing.Binding.UserID == openID &&
-					(existing.Binding.Name == "" || existing.Binding.Name == "DM") {
-					updated := *existing
-					updated.Binding.Name = contact.Name
-					bots := append([]feishuBotConfig(nil), a.feishu.bots...)
-					bots[idx] = updated
-					wctx, wcancel := context.WithTimeout(a.ctx, 5*time.Second)
-					err := a.Store.Write(wctx, func(tx *sql.Tx) error { return saveFeishuBots(wctx, tx, bots) })
-					wcancel()
-					if err == nil {
-						a.feishu.bots = bots
-					} else {
-						slog.Warn("could not persist hydrated Feishu owner name", "bot", botID, "error", err)
+	need := min(feishuMaxHydrateConcurrency-a.feishu.hydrateWorkers, len(a.feishu.hydrateQueue))
+	for range need {
+		a.feishu.hydrateWorkers++
+		a.wg.Add(1)
+		go a.runFeishuHydrateWorker()
+	}
+}
+
+func (a *App) runFeishuHydrateWorker() {
+	defer a.wg.Done()
+	for {
+		a.mu.Lock()
+		if a.closed || len(a.feishu.hydrateQueue) == 0 {
+			a.feishu.hydrateWorkers--
+			a.mu.Unlock()
+			return
+		}
+		task := a.feishu.hydrateQueue[0]
+		a.feishu.hydrateQueue[0] = feishuHydrateTask{}
+		a.feishu.hydrateQueue = a.feishu.hydrateQueue[1:]
+		if len(a.feishu.hydrateQueue) == 0 {
+			a.feishu.hydrateQueue = nil
+		}
+		r := task.runtime
+		fetchUser := a.feishu.hydrateGetUser
+		if r == nil || (r.bot == nil && fetchUser == nil) || a.feishu.runtimes[r.botID] != r || r.ctx.Err() != nil {
+			a.mu.Unlock()
+			continue
+		}
+		botClient := r.bot
+		botID := r.botID
+		a.mu.Unlock()
+
+		callCtx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
+		var (
+			contact model.FeishuContact
+			err     error
+		)
+		if fetchUser != nil {
+			contact, err = fetchUser(callCtx, r, task.openID)
+		} else {
+			contact, err = botClient.GetUser(callCtx, task.openID, "open_id")
+		}
+		cancel()
+		if err != nil {
+			if larkbot.IsScopeError(err) {
+				// Avoid spamming contact API when scope is absent.
+				a.mu.Lock()
+				if len(a.feishu.hydrateQueue) > 0 {
+					a.feishu.hydrateQueue = slices.DeleteFunc(a.feishu.hydrateQueue, func(t feishuHydrateTask) bool {
+						return t.runtime == r
+					})
+					if len(a.feishu.hydrateQueue) == 0 {
+						a.feishu.hydrateQueue = nil
 					}
 				}
+				a.mu.Unlock()
 			}
-			a.mu.Unlock()
+			continue
 		}
-	}()
+		if contact.Name == "" && contact.AvatarURL == "" && contact.Email == "" {
+			continue
+		}
+
+		a.mu.Lock()
+		if a.closed || a.feishu.runtimes[botID] != r {
+			a.mu.Unlock()
+			continue
+		}
+		a.rememberFeishuUserLocked(botID, contact)
+		if contact.Name != "" {
+			if idx, existing := a.findFeishuBotLocked(botID); idx >= 0 &&
+				existing.Binding.ID != "" &&
+				existing.Binding.UserID == task.openID &&
+				(existing.Binding.Name == "" || existing.Binding.Name == "DM") {
+				updated := *existing
+				updated.Binding.Name = contact.Name
+				bots := append([]feishuBotConfig(nil), a.feishu.bots...)
+				bots[idx] = updated
+				wctx, wcancel := context.WithTimeout(a.ctx, 5*time.Second)
+				err := a.Store.Write(wctx, func(tx *sql.Tx) error { return saveFeishuBots(wctx, tx, bots) })
+				wcancel()
+				if err == nil {
+					a.feishu.bots = bots
+				} else {
+					slog.Warn("could not persist hydrated Feishu owner name", "bot", botID, "error", err)
+				}
+			}
+		}
+		a.mu.Unlock()
+	}
 }
 
 func collectBotUserIDs(cfg feishuBotConfig) []string {
@@ -387,12 +617,17 @@ func (a *App) SearchFeishuBotContacts(ctx context.Context, botID, query string, 
 	cachedDir, hasDirCache := a.feishu.contactCache[botID]
 	useDirCache := hasDirCache && !refresh && time.Since(cachedDir.fetchedAt) < feishuContactCacheTTL
 	// Snapshot observed / cached users and pending requesters.
+	nowTime := time.Now()
 	observed := make(map[string]model.FeishuContact, len(a.feishu.userCache[botID]))
-	for id, c := range a.feishu.userCache[botID] {
-		observed[id] = c
+	for id, u := range a.feishu.userCache[botID] {
+		if !u.updatedAt.IsZero() && nowTime.Sub(u.updatedAt) >= feishuUserCacheTTL {
+			delete(a.feishu.userCache[botID], id)
+			continue
+		}
+		observed[id] = u.contact
 	}
 	pendingSet := make(map[string]bool)
-	for _, req := range a.feishu.accessRequests[botID] {
+	for _, req := range a.activeFeishuAccessRequestsLocked(botID, nowTime) {
 		pendingSet[req.OpenID] = true
 		c := observed[req.OpenID]
 		c.OpenID = req.OpenID
@@ -785,7 +1020,7 @@ func (a *App) ResolveFeishuAccessRequest(ctx context.Context, botID string, inpu
 	a.feishu.bots = bots
 	a.pruneFeishuAccessRequestsLocked(botID, openID)
 	rt := a.feishu.runtimes[botID]
-	a.scheduleFeishuUserHydrationLocked(rt, []string{openID}, false)
+	a.scheduleFeishuUserHydrationLocked(rt, []string{openID})
 	view := a.feishuViewLocked()
 	a.mu.Unlock()
 

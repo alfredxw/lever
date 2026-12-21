@@ -28,10 +28,13 @@ type feishuChannel struct {
 	runtimes           map[string]*channelRuntime
 	pairs              map[string]channelPair
 	registration       *feishuRegistration
-	userCache          map[string]map[string]model.FeishuContact
+	userCache          map[string]map[string]feishuCachedUser
 	contactCache       map[string]feishuContactDirCache
 	accessRequests     map[string][]feishuAccessReqRecord
 	hydrating          map[string]map[string]time.Time
+	hydrateQueue       []feishuHydrateTask
+	hydrateWorkers     int
+	hydrateGetUser     func(ctx context.Context, r *channelRuntime, openID string) (model.FeishuContact, error)
 	msgCache           map[string]*feishuBotMsgCache
 	chatMembersFetched map[string]map[string]time.Time
 }
@@ -738,7 +741,7 @@ func (a *App) startFeishuBotRuntimeLocked(cfg feishuBotConfig) {
 	r.bot = bot
 	r.streams = newFeishuStreamManager()
 	r.lastInfoSync = time.Now()
-	a.scheduleFeishuUserHydrationLocked(r, collectBotUserIDs(cfg), true)
+	a.scheduleFeishuUserHydrationLocked(r, collectBotUserIDs(cfg))
 	a.wg.Add(3)
 	go func() {
 		defer a.wg.Done()
@@ -1512,7 +1515,7 @@ func (a *App) UpdateFeishuBotSettings(ctx context.Context, botID string, setting
 	a.pruneFeishuAccessRequestsLocked(botID, settings.Admins...)
 	a.pruneFeishuAccessRequestsLocked(botID, settings.DMWhitelist...)
 	a.pruneFeishuAccessRequestsLocked(botID, settings.Advanced.BlockedUsers...)
-	a.scheduleFeishuUserHydrationLocked(a.feishu.runtimes[botID], collectBotUserIDs(updated), false)
+	a.scheduleFeishuUserHydrationLocked(a.feishu.runtimes[botID], collectBotUserIDs(updated))
 	return a.feishuViewLocked(), nil
 }
 
@@ -1889,10 +1892,10 @@ func writeFeishuBotTarget(ctx context.Context, tx *sql.Tx, bot *feishuBotConfig,
 
 func (a *App) UnbindFeishuBotDM(ctx context.Context, botID string) (model.ChannelView, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	f := &a.feishu
 	idx, existing := a.findFeishuBotLocked(botID)
 	if idx < 0 || a.closed || !f.enabled || existing.Binding.ID == "" {
+		a.mu.Unlock()
 		return model.ChannelView{}, conflict("Bind a Feishu private chat first")
 	}
 	oldBinding := existing.Binding
@@ -1900,13 +1903,37 @@ func (a *App) UnbindFeishuBotDM(ctx context.Context, botID string) (model.Channe
 	updated.Binding = channelBinding{}
 	bots := append([]feishuBotConfig(nil), f.bots...)
 	bots[idx] = updated
+	var cancelledRunIDs []string
 	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		cancelledRunIDs = cancelledRunIDs[:0]
 		if err := saveFeishuBots(ctx, tx, bots); err != nil {
 			return err
 		}
 		// Remove only DM session routes and orphaned DM chat routes so active
 		// group conversations and in-flight group deliveries continue unaffected.
 		if oldBinding.ChatID != "" {
+			rows, err := tx.QueryContext(ctx, `SELECT run_id FROM channel_deliveries
+WHERE binding_id=? AND status IN ('pending','failed')
+  AND run_id IN (SELECT run_id FROM feishu_delivery_meta WHERE json_extract(data,'$.remoteChatId')=?)`,
+				botID, oldBinding.ChatID)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var rid string
+				if err := rows.Scan(&rid); err != nil {
+					rows.Close()
+					return err
+				}
+				if rid != "" {
+					cancelledRunIDs = append(cancelledRunIDs, rid)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
 			if _, err := tx.ExecContext(ctx, `DELETE FROM channel_routes
 WHERE channel=? AND bot_id=? AND route_kind='session' AND (route_key=? OR route_key LIKE ?)`,
 				larkbot.ChannelID, botID, oldBinding.ChatID+":dm", oldBinding.ChatID+":%"); err != nil {
@@ -1932,11 +1959,25 @@ WHERE channel=? AND bot_id=? AND route_kind='chat' AND chat_id=?
 		return nil
 	})
 	if err != nil {
+		a.mu.Unlock()
 		return model.ChannelView{}, err
 	}
 	f.bots = bots
 	delete(f.pairs, botID)
-	return a.feishuViewLocked(), nil
+	rt := f.runtimes[botID]
+	oldChatID := oldBinding.ChatID
+	view := a.feishuViewLocked()
+	a.mu.Unlock()
+
+	// Cancel live streams outside a.mu to preserve lock order (streams -> a.mu)
+	// and avoid AB-BA deadlocks with active stream ticks.
+	if rt != nil && rt.streams != nil {
+		rt.streams.cancelRuns(cancelledRunIDs)
+		if oldChatID != "" {
+			rt.streams.cancelRemoteChat(oldChatID)
+		}
+	}
+	return view, nil
 }
 
 func cancelChannelDeliveries(ctx context.Context, tx *sql.Tx, bindingID string) error {

@@ -113,7 +113,7 @@ func TestMCPGatewayLazySchemaCacheAvoidsColdStart(t *testing.T) {
 	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
 	sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:   gwHTTP.URL + "/mcp/s/lazy-demo",
-		HTTPClient: buildMCPHTTPClient(a, "", map[string]string{"Authorization": "Bearer " + tok}, false, false),
+		HTTPClient: buildMCPHTTPClient(a, "", gwHTTP.URL+"/mcp/s/lazy-demo", map[string]string{"Authorization": "Bearer " + tok}, false, false),
 	}, nil)
 	if err != nil {
 		t.Fatalf("connect gateway: %v", err)
@@ -380,7 +380,7 @@ func TestMCPHubSearchReadOnlyAndInvoke(t *testing.T) {
 		client := mcp.NewClient(&mcp.Implementation{Name: "test-hub", Version: "1.0.0"}, nil)
 		sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 			Endpoint:   gwHTTP.URL + "/mcp/hub",
-			HTTPClient: buildMCPHTTPClient(a, "", map[string]string{"Authorization": "Bearer " + tok}, false, false),
+			HTTPClient: buildMCPHTTPClient(a, "", gwHTTP.URL+"/mcp/hub", map[string]string{"Authorization": "Bearer " + tok}, false, false),
 		}, nil)
 		if err != nil {
 			t.Fatalf("connect /mcp/hub: %v", err)

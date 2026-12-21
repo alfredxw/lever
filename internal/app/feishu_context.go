@@ -19,13 +19,14 @@ import (
 )
 
 const (
-	feishuMaxCachedChats       = 200
-	feishuMaxCachedMsgsPerChat = 60
-	feishuMaxCachedMsgsPerBot  = 1200
-	feishuChatMembersTTL       = 5 * time.Minute
-	feishuQuoteMaxRunes        = 2000
-	feishuHistoryItemMaxRunes  = 500
-	feishuMaxContextBytes      = 32 << 10
+	feishuMaxCachedChats        = 200
+	feishuMaxCachedMsgsPerChat  = 60
+	feishuMaxCachedMsgsPerBot   = 1200
+	feishuChatMembersTTL        = 5 * time.Minute
+	feishuMaxChatMembersTracked = 500
+	feishuQuoteMaxRunes         = 2000
+	feishuHistoryItemMaxRunes   = 500
+	feishuMaxContextBytes       = 32 << 10
 )
 
 type feishuCachedMessage struct {
@@ -164,6 +165,10 @@ func (m feishuCachedMessage) toDetail() larkbot.MessageDetail {
 }
 
 func (a *App) shouldFetchFeishuChatMembersLocked(botID, chatID string) bool {
+	return a.shouldFetchFeishuChatMembersAtLocked(botID, chatID, time.Now())
+}
+
+func (a *App) shouldFetchFeishuChatMembersAtLocked(botID, chatID string, nowTime time.Time) bool {
 	if botID == "" || chatID == "" {
 		return false
 	}
@@ -175,10 +180,13 @@ func (a *App) shouldFetchFeishuChatMembersLocked(botID, chatID string) bool {
 		perBot = make(map[string]time.Time)
 		a.feishu.chatMembersFetched[botID] = perBot
 	}
-	if last, ok := perBot[chatID]; ok && time.Since(last) < feishuChatMembersTTL {
+	if last, ok := perBot[chatID]; ok && nowTime.Sub(last) < feishuChatMembersTTL {
 		return false
 	}
-	perBot[chatID] = time.Now()
+	if len(perBot) >= feishuMaxChatMembersTracked {
+		pruneTimestampMap(perBot, nowTime, feishuChatMembersTTL, feishuMaxChatMembersTracked-1)
+	}
+	perBot[chatID] = nowTime
 	return true
 }
 

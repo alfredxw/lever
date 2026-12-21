@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os/exec"
 	"runtime"
@@ -73,6 +74,7 @@ type pendingMCPOAuthFlow struct {
 	redirectURI string
 	resource    string
 	issuer      string
+	httpPolicy  mcpOAuthHTTPPolicy
 	oauthCfg    oauth2.Config
 	scopes      []string
 	expiresAt   time.Time
@@ -178,11 +180,394 @@ func effectiveMCPAuthMode(srv model.MCPServer, secrets mcpSecretsFile) string {
 	}
 }
 
-func mcpOAuthHTTPClient() *http.Client {
+var (
+	mcpOAuthCGNATPrefix       = netip.MustParsePrefix("100.64.0.0/10")
+	mcpOAuthThisNetworkPrefix = netip.MustParsePrefix("0.0.0.0/8")
+	mcpOAuthAlibabaMetaAddr   = netip.MustParseAddr("100.100.100.200")
+	mcpOAuthAWSIPv6MetaAddr   = netip.MustParseAddr("fd00:ec2::254")
+)
+
+type mcpOAuthHTTPPolicy struct {
+	allowLoopback bool
+	allowPrivate  bool
+}
+
+func parseMCPOAuthAddr(host string) (netip.Addr, bool) {
+	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
+	if trimmed == "" {
+		return netip.Addr{}, false
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.WithZone("").Unmap(), true
+}
+
+func isNumericIPv4Label(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		if len(s) <= 2 {
+			return false
+		}
+		for i := 2; i < len(s); i++ {
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isNonCanonicalIPv4Host detects obfuscated numeric IPv4 host forms accepted by
+// browsers or OS resolvers (e.g. decimal "2130706433", hex "0x7f000001", octal
+// "0177.0.0.1", or shorthand "127.1") that netip.ParseAddr rejects.
+func isNonCanonicalIPv4Host(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" || strings.Contains(h, ":") {
+		return false
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return false
+	}
+	parts := strings.Split(h, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if !isNumericIPv4Label(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func classifyMCPOAuthAddr(addr netip.Addr) (blockedAlways bool, isLoopback bool, isPrivate bool) {
+	addr = addr.WithZone("").Unmap()
+	if !addr.IsValid() ||
+		addr.IsUnspecified() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		mcpOAuthThisNetworkPrefix.Contains(addr) ||
+		addr == mcpOAuthAlibabaMetaAddr ||
+		addr == mcpOAuthAWSIPv6MetaAddr {
+		return true, false, false
+	}
+	if addr.IsLoopback() {
+		return false, true, false
+	}
+	if addr.IsPrivate() || mcpOAuthCGNATPrefix.Contains(addr) {
+		return false, false, true
+	}
+	return false, false, false
+}
+
+func classifyMCPOAuthIP(ip net.IP) (blockedAlways bool, isLoopback bool, isPrivate bool) {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true, false, false
+	}
+	return classifyMCPOAuthAddr(addr)
+}
+
+func validateMCPOAuthAddr(addr netip.Addr, policy mcpOAuthHTTPPolicy) error {
+	addr = addr.WithZone("").Unmap()
+	blockedAlways, isLoop, isPriv := classifyMCPOAuthAddr(addr)
+	if blockedAlways {
+		return fmt.Errorf("OAuth request to disallowed IP address %s blocked", addr.String())
+	}
+	if isLoop && !policy.allowLoopback {
+		return fmt.Errorf("OAuth request to loopback address %s blocked for remote MCP server", addr.String())
+	}
+	if isPriv && !policy.allowPrivate {
+		return fmt.Errorf("OAuth request to private address %s blocked for public MCP server", addr.String())
+	}
+	return nil
+}
+
+func isLocalMachineAddr(addr netip.Addr) bool {
+	addr = addr.WithZone("").Unmap()
+	if !addr.IsValid() {
+		return false
+	}
+	if addr.IsLoopback() || addr.IsUnspecified() {
+		return true
+	}
+	ifAddrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, ifa := range ifAddrs {
+		var ip net.IP
+		switch v := ifa.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if localAddr, ok := netip.AddrFromSlice(ip); ok && localAddr.WithZone("").Unmap() == addr {
+			return true
+		}
+	}
+	return false
+}
+
+func isLocalMachineHost(host string) bool {
+	if isLoopbackHost(host) {
+		return true
+	}
+	if addr, ok := parseMCPOAuthAddr(host); ok {
+		return isLocalMachineAddr(addr)
+	}
+	return false
+}
+
+func parseEffectiveURLPort(u *url.URL) (int, bool) {
+	if u == nil {
+		return 0, false
+	}
+	if p := u.Port(); p != "" {
+		port, err := strconv.Atoi(p)
+		if err != nil || port < 1 || port > 65535 {
+			return 0, false
+		}
+		return port, true
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return 80, true
+	case "https":
+		return 443, true
+	default:
+		return 0, false
+	}
+}
+
+func validateMCPOAuthURL(u *url.URL, policy mcpOAuthHTTPPolicy) error {
+	if u == nil || u.Hostname() == "" {
+		return errors.New("OAuth endpoint URL is invalid")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := u.Hostname()
+	if isNonCanonicalIPv4Host(host) {
+		return fmt.Errorf("OAuth endpoint host %q uses non-canonical IPv4 syntax", host)
+	}
+	if scheme != "https" {
+		if !(policy.allowLoopback && scheme == "http" && isLoopbackHost(host)) {
+			return fmt.Errorf("OAuth endpoint must use https:// (got %q)", u.Scheme)
+		}
+	}
+	if !policy.allowLoopback && isLoopbackHost(host) {
+		return fmt.Errorf("OAuth request to loopback host %q blocked for remote MCP server", host)
+	}
+	port, ok := parseEffectiveURLPort(u)
+	if !ok {
+		return errors.New("OAuth endpoint URL has an invalid port")
+	}
+	if device.IsInternalPort(port) && isLocalMachineHost(host) {
+		return fmt.Errorf("OAuth request to Lever internal port %d blocked", port)
+	}
+	if addr, ok := parseMCPOAuthAddr(host); ok {
+		if err := validateMCPOAuthAddr(addr, policy); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func policyForResolvedAddrs(addrs []netip.Addr) mcpOAuthHTTPPolicy {
+	if len(addrs) == 0 {
+		return mcpOAuthHTTPPolicy{}
+	}
+	hasPrivate, hasBlocked, hasLoop := false, false, false
+	for _, addr := range addrs {
+		blockedAlways, isLoop, isPriv := classifyMCPOAuthAddr(addr)
+		if blockedAlways {
+			hasBlocked = true
+		}
+		if isLoop {
+			hasLoop = true
+		}
+		if isPriv {
+			hasPrivate = true
+		}
+	}
+	return mcpOAuthHTTPPolicy{
+		allowLoopback: false,
+		allowPrivate:  hasPrivate && !hasBlocked && !hasLoop,
+	}
+}
+
+func deriveMCPOAuthHTTPPolicy(ctx context.Context, serverURL string) mcpOAuthHTTPPolicy {
+	u, err := url.Parse(strings.TrimSpace(serverURL))
+	if err != nil || u.Hostname() == "" {
+		return mcpOAuthHTTPPolicy{}
+	}
+	host := u.Hostname()
+	if isNonCanonicalIPv4Host(host) {
+		return mcpOAuthHTTPPolicy{}
+	}
+	if isLoopbackHost(host) {
+		return mcpOAuthHTTPPolicy{allowLoopback: true, allowPrivate: true}
+	}
+	if addr, ok := parseMCPOAuthAddr(host); ok {
+		blockedAlways, isLoop, isPriv := classifyMCPOAuthAddr(addr)
+		if !blockedAlways && !isLoop && isPriv {
+			return mcpOAuthHTTPPolicy{allowLoopback: false, allowPrivate: true}
+		}
+		return mcpOAuthHTTPPolicy{}
+	}
+	// Resolve the configured MCP server host once: if it resolves to an
+	// enterprise/intranet private IP (including dual-stack private IPv4 + global
+	// IPv6) with no loopback or link-local/metadata addresses, allow private IPs
+	// for its OAuth discovery and IdP while still blocking loopback, metadata,
+	// and local Lever internal ports.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ipAddrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if err != nil || len(ipAddrs) == 0 {
+		return mcpOAuthHTTPPolicy{}
+	}
+	resolved := make([]netip.Addr, 0, len(ipAddrs))
+	for _, a := range ipAddrs {
+		if addr, ok := netip.AddrFromSlice(a.IP); ok {
+			resolved = append(resolved, addr.WithZone("").Unmap())
+		}
+	}
+	return policyForResolvedAddrs(resolved)
+}
+
+func stripCrossOriginHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for k := range h {
+		switch http.CanonicalHeaderKey(k) {
+		case "Accept", "Accept-Encoding", "Accept-Language", "Content-Type", "User-Agent":
+		default:
+			h.Del(k)
+		}
+	}
+}
+
+type mcpOAuthRoundTripper struct {
+	base   http.RoundTripper
+	policy mcpOAuthHTTPPolicy
+}
+
+func (t *mcpOAuthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := validateMCPOAuthURL(req.URL, t.policy); err != nil {
+		return nil, err
+	}
+	return t.base.RoundTrip(req)
+}
+
+func mcpOAuthDialContext(policy mcpOAuthHTTPPolicy) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, portStr, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid OAuth target address %q: %w", addr, err)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("invalid OAuth target port %q", portStr)
+		}
+		if isNonCanonicalIPv4Host(host) {
+			return nil, fmt.Errorf("OAuth target host %q uses non-canonical IPv4 syntax", host)
+		}
+
+		var addrs []netip.Addr
+		if parsed, ok := parseMCPOAuthAddr(host); ok {
+			addrs = []netip.Addr{parsed}
+		} else {
+			if !policy.allowLoopback && isLoopbackHost(host) {
+				return nil, fmt.Errorf("OAuth request to loopback host %q blocked for remote MCP server", host)
+			}
+			resolved, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if len(resolved) == 0 {
+				return nil, fmt.Errorf("OAuth host %q did not resolve to any IP address", host)
+			}
+			addrs = make([]netip.Addr, 0, len(resolved))
+			for _, ipAddr := range resolved {
+				parsed, ok := netip.AddrFromSlice(ipAddr.IP)
+				if !ok {
+					return nil, fmt.Errorf("OAuth host %q resolved to invalid IP %q", host, ipAddr.IP.String())
+				}
+				addrs = append(addrs, parsed.WithZone("").Unmap())
+			}
+		}
+
+		isInternalPort := device.IsInternalPort(port)
+		for _, a := range addrs {
+			if err := validateMCPOAuthAddr(a, policy); err != nil {
+				return nil, err
+			}
+			if isInternalPort && isLocalMachineAddr(a) {
+				return nil, fmt.Errorf("OAuth request to Lever internal port %d blocked", port)
+			}
+		}
+
+		var lastErr error
+		for _, a := range addrs {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(a.String(), portStr))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+}
+
+func mcpOAuthHTTPClient(allowLoopback bool) *http.Client {
+	return mcpOAuthHTTPClientForPolicy(mcpOAuthHTTPPolicy{
+		allowLoopback: allowLoopback,
+		allowPrivate:  allowLoopback,
+	})
+}
+
+func mcpOAuthHTTPClientForPolicy(policy mcpOAuthHTTPPolicy) *http.Client {
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext:       mcpOAuthDialContext(policy),
+	}
 	return &http.Client{
 		Timeout: mcpOAuthHTTPTimeout,
-		Transport: &http.Transport{
-			DisableKeepAlives: true,
+		Transport: &mcpOAuthRoundTripper{
+			base:   transport,
+			policy: policy,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if err := validateMCPOAuthURL(req.URL, policy); err != nil {
+				return err
+			}
+			if len(via) > 0 && (!sameParsedURLOrigin(req.URL, via[0].URL) || !sameParsedURLOrigin(req.URL, via[len(via)-1].URL)) {
+				stripCrossOriginHeaders(req.Header)
+			}
+			return nil
 		},
 	}
 }
@@ -234,12 +619,20 @@ func normalizeURLNoTrailingSlash(raw string) string {
 }
 
 func discoverMCPOAuthMetadata(ctx context.Context, serverURL string, headers map[string]string, cfg *model.MCPOAuthConfig, client *http.Client) (*mcpOAuthDiscovery, error) {
-	if client == nil {
-		client = mcpOAuthHTTPClient()
-	}
 	parsedServer, err := url.Parse(serverURL)
 	if err != nil || (parsedServer.Scheme != "http" && parsedServer.Scheme != "https") || parsedServer.Host == "" {
 		return nil, invalid("OAuth requires a valid http:// or https:// MCP server URL")
+	}
+	var policy mcpOAuthHTTPPolicy
+	if client != nil {
+		if rt, ok := client.Transport.(*mcpOAuthRoundTripper); ok {
+			policy = rt.policy
+		} else {
+			policy = deriveMCPOAuthHTTPPolicy(ctx, serverURL)
+		}
+	} else {
+		policy = deriveMCPOAuthHTTPPolicy(ctx, serverURL)
+		client = mcpOAuthHTTPClientForPolicy(policy)
 	}
 	originURL := parsedServer.Scheme + "://" + parsedServer.Host
 
@@ -365,20 +758,67 @@ func discoverMCPOAuthMetadata(ctx context.Context, serverURL string, headers map
 		scopes = slices.Clone(authMeta.ScopesSupported)
 	}
 
+	parsedAuth, parseErr := url.Parse(authMeta.AuthorizationEndpoint)
+	if parseErr != nil || validateMCPOAuthURL(parsedAuth, policy) != nil {
+		return nil, errors.New("OAuth authorization endpoint is not allowed for this MCP server")
+	}
+	parsedToken, parseErr := url.Parse(authMeta.TokenEndpoint)
+	if parseErr != nil || validateMCPOAuthURL(parsedToken, policy) != nil {
+		return nil, errors.New("OAuth token endpoint is not allowed for this MCP server")
+	}
+	regEndpoint := authMeta.RegistrationEndpoint
+	if regEndpoint != "" {
+		parsedReg, regErr := url.Parse(regEndpoint)
+		if regErr != nil || validateMCPOAuthURL(parsedReg, policy) != nil {
+			if cfg == nil || strings.TrimSpace(cfg.ClientID) == "" {
+				return nil, errors.New("OAuth registration endpoint is not allowed for this MCP server")
+			}
+			regEndpoint = ""
+		}
+	}
+
 	return &mcpOAuthDiscovery{
 		Issuer:                resolvedIssuer,
 		AuthorizationEndpoint: authMeta.AuthorizationEndpoint,
 		TokenEndpoint:         authMeta.TokenEndpoint,
-		RegistrationEndpoint:  authMeta.RegistrationEndpoint,
+		RegistrationEndpoint:  regEndpoint,
 		Resource:              resource,
 		Scopes:                scopes,
 	}, nil
 }
 
-func openURLInSystemBrowser(rawURL string) error {
+func validateMCPOAuthBrowserURL(rawURL string, allowLoopback bool) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || (u.Scheme != "https" && (u.Scheme != "http" || !isLoopbackHost(u.Hostname()))) {
+	if err != nil || u.Hostname() == "" {
+		return errors.New("refusing to open invalid authorization URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := u.Hostname()
+	if isNonCanonicalIPv4Host(host) {
+		return errors.New("refusing to open non-canonical IPv4 authorization URL")
+	}
+	if scheme != "https" && !(allowLoopback && scheme == "http" && isLoopbackHost(host)) {
 		return errors.New("refusing to open non-HTTPS authorization URL")
+	}
+	if !allowLoopback && isLoopbackHost(host) {
+		return errors.New("refusing to open loopback authorization URL for remote MCP server")
+	}
+	port, ok := parseEffectiveURLPort(u)
+	if !ok || (device.IsInternalPort(port) && isLocalMachineHost(host)) {
+		return errors.New("refusing to open disallowed authorization port in browser")
+	}
+	if addr, ok := parseMCPOAuthAddr(host); ok {
+		blockedAlways, isLoop, _ := classifyMCPOAuthAddr(addr)
+		if blockedAlways || (isLoop && !allowLoopback) {
+			return errors.New("refusing to open disallowed IP authorization URL")
+		}
+	}
+	return nil
+}
+
+func openURLInSystemBrowser(rawURL string, allowLoopback bool) error {
+	if err := validateMCPOAuthBrowserURL(rawURL, allowLoopback); err != nil {
+		return err
 	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
@@ -397,11 +837,17 @@ func openURLInSystemBrowser(rawURL string) error {
 }
 
 func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if addr, ok := parseMCPOAuthAddr(h); ok {
+		return addr.IsLoopback()
+	}
+	return false
 }
 
 func (a *App) oauthRefreshLockFor(id string) *sync.Mutex {
@@ -441,7 +887,8 @@ func (a *App) StartMCPOAuth(ctx context.Context, id string, openBrowser bool) (m
 		return model.MCPOAuthStartResult{}, expandErr
 	}
 
-	httpClient := mcpOAuthHTTPClient()
+	policy := deriveMCPOAuthHTTPPolicy(ctx, resolved.URL)
+	httpClient := mcpOAuthHTTPClientForPolicy(policy)
 	meta, err := discoverMCPOAuthMetadata(ctx, resolved.URL, resolved.Headers, srv.OAuth, httpClient)
 	if err != nil {
 		return model.MCPOAuthStartResult{}, err
@@ -505,6 +952,11 @@ func (a *App) StartMCPOAuth(ctx context.Context, id string, openBrowser bool) (m
 		authOpts = append(authOpts, oauth2.SetAuthURLParam("resource", meta.Resource))
 	}
 	authorizeURL := oauthCfg.AuthCodeURL(state, authOpts...)
+	if err := validateMCPOAuthBrowserURL(authorizeURL, policy.allowLoopback); err != nil {
+		unregisterPort()
+		_ = listener.Close()
+		return model.MCPOAuthStartResult{}, err
+	}
 
 	flowCtx, flowCancel := context.WithTimeout(a.ctx, mcpOAuthFlowTimeout)
 	expiresAt := time.Now().UTC().Add(mcpOAuthFlowTimeout)
@@ -515,6 +967,7 @@ func (a *App) StartMCPOAuth(ctx context.Context, id string, openBrowser bool) (m
 		redirectURI: redirectURI,
 		resource:    meta.Resource,
 		issuer:      meta.Issuer,
+		httpPolicy:  policy,
 		oauthCfg:    oauthCfg,
 		scopes:      meta.Scopes,
 		expiresAt:   expiresAt,
@@ -556,11 +1009,11 @@ func (a *App) StartMCPOAuth(ctx context.Context, id string, openBrowser bool) (m
 
 	opened := false
 	if openBrowser {
-		opener := a.mcpOAuthOpenBrowser
-		if opener == nil {
-			opener = openURLInSystemBrowser
-		}
-		if err := opener(authorizeURL); err == nil {
+		if a.mcpOAuthOpenBrowser != nil {
+			if err := a.mcpOAuthOpenBrowser(authorizeURL); err == nil {
+				opened = true
+			}
+		} else if err := openURLInSystemBrowser(authorizeURL, policy.allowLoopback); err == nil {
 			opened = true
 		}
 	}
@@ -609,7 +1062,7 @@ func (a *App) handleMCPOAuthCallback(w http.ResponseWriter, r *http.Request, flo
 
 	exchangeCtx, cancel := context.WithTimeout(a.ctx, mcpOAuthHTTPTimeout)
 	defer cancel()
-	exchangeCtx = context.WithValue(exchangeCtx, oauth2.HTTPClient, mcpOAuthHTTPClient())
+	exchangeCtx = context.WithValue(exchangeCtx, oauth2.HTTPClient, mcpOAuthHTTPClientForPolicy(flow.httpPolicy))
 	exchangeOpts := []oauth2.AuthCodeOption{oauth2.VerifierOption(flow.verifier)}
 	if flow.resource != "" {
 		exchangeOpts = append(exchangeOpts, oauth2.SetAuthURLParam("resource", flow.resource))
@@ -785,7 +1238,17 @@ func (a *App) ensureValidMCPOAuthToken(ctx context.Context, serverID string, for
 
 	refreshCtx, cancel := context.WithTimeout(ctx, mcpOAuthHTTPTimeout)
 	defer cancel()
-	refreshCtx = context.WithValue(refreshCtx, oauth2.HTTPClient, mcpOAuthHTTPClient())
+	policy := mcpOAuthHTTPPolicy{}
+	if srv, srvErr := store.Get[model.MCPServer](ctx, a.Store.ReadDB(), "SELECT data FROM mcp_servers WHERE id=?", serverID); srvErr == nil {
+		serverURL := srv.URL
+		if resolved, _, expErr := a.resolveMCPServerForRuntime(srv, secrets); expErr == nil && resolved.URL != "" {
+			serverURL = resolved.URL
+		}
+		policy = deriveMCPOAuthHTTPPolicy(ctx, serverURL)
+	} else if tok.Resource != "" {
+		policy = deriveMCPOAuthHTTPPolicy(ctx, tok.Resource)
+	}
+	refreshCtx = context.WithValue(refreshCtx, oauth2.HTTPClient, mcpOAuthHTTPClientForPolicy(policy))
 	cfg := oauth2.Config{
 		ClientID:     tok.ClientID,
 		ClientSecret: tok.ClientSecret,

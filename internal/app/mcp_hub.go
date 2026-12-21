@@ -592,7 +592,7 @@ func (g *mcpGateway) invokeHubTool(
 		}
 		rawArgs = encoded
 	}
-	return g.callTool(ctx, srv, cwd, owner, toolName, rawArgs, toolReadOnly)
+	return g.callTool(ctx, srv, cwd, owner, toolName, rawArgs, sessionReadOnly || requireReadOnly)
 }
 
 func tokenizeMCPQuery(raw string) []string {

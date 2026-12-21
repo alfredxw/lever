@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"slices"
 	"strings"
@@ -44,41 +45,50 @@ type mcpGatewayKey struct {
 type mcpGatewayEntry struct {
 	key mcpGatewayKey
 
-	mu            sync.Mutex
-	configHash    string
-	state         string // idle | connecting | ready | needs_auth | backoff
-	lastErr       string
-	backoffUntil  time.Time
-	failTimes     []time.Time
-	lastUsed      time.Time
-	session       *mcp.ClientSession
-	sessionCancel context.CancelFunc
-	cmd           *exec.Cmd
-	tools         []*mcp.Tool
-	instructions  string
-	transportUsed string
-	activeCalls   map[*execution]int
-	callOrder     []*execution
+	connectMu sync.Mutex
+
+	mu               sync.Mutex
+	closed           bool
+	connectingCancel context.CancelFunc
+	configHash       string
+	state            string // idle | connecting | ready | needs_auth | backoff
+	lastErr          string
+	backoffUntil     time.Time
+	failTimes        []time.Time
+	lastUsed         time.Time
+	session          *mcp.ClientSession
+	sessionCancel    context.CancelFunc
+	cmd              *exec.Cmd
+	tools            []*mcp.Tool
+	instructions     string
+	transportUsed    string
+	activeCalls      map[*execution]int
+	callSessions     map[*execution]string
+	callOrder        []*execution
+	hasElicitation   bool
+	callWaitCh       chan struct{}
 }
 
 // mcpGateway hosts and multiplexes Lever-managed external MCP servers inside
 // the Lever Host process so external secrets never leave the Host and stdio
 // MCP servers are shared instead of duplicated per provider process.
 type mcpGateway struct {
-	app    *App
-	mu     sync.Mutex
-	entries map[mcpGatewayKey]*mcpGatewayEntry
-	closed bool
-	stopCh chan struct{}
-	doneCh chan struct{}
+	app           *App
+	mu            sync.Mutex
+	entries       map[mcpGatewayKey]*mcpGatewayEntry
+	elicitServers map[string]bool
+	closed        bool
+	stopCh        chan struct{}
+	doneCh        chan struct{}
 }
 
 func newMCPGateway(a *App) *mcpGateway {
 	g := &mcpGateway{
-		app:     a,
-		entries: map[mcpGatewayKey]*mcpGatewayEntry{},
-		stopCh:  make(chan struct{}),
-		doneCh:  make(chan struct{}),
+		app:           a,
+		entries:       map[mcpGatewayKey]*mcpGatewayEntry{},
+		elicitServers: map[string]bool{},
+		stopCh:        make(chan struct{}),
+		doneCh:        make(chan struct{}),
 	}
 	go g.reapLoop()
 	return g
@@ -147,7 +157,7 @@ func (g *mcpGateway) Close() {
 	<-g.doneCh
 
 	for _, e := range entries {
-		e.closeLocked()
+		e.invalidate()
 	}
 }
 
@@ -167,7 +177,7 @@ func (g *mcpGateway) InvalidateServer(serverID string) {
 	}
 	g.mu.Unlock()
 	for _, e := range victims {
-		e.closeLocked()
+		e.invalidate()
 	}
 }
 
@@ -232,20 +242,53 @@ func (g *mcpGateway) getOrCreateEntry(key mcpGatewayKey) (*mcpGatewayEntry, erro
 	e := g.entries[key]
 	if e == nil {
 		e = &mcpGatewayEntry{
-			key:         key,
-			state:       "idle",
-			activeCalls: map[*execution]int{},
+			key:            key,
+			state:          "idle",
+			activeCalls:    map[*execution]int{},
+			callSessions:   map[*execution]string{},
+			hasElicitation: g.elicitServers[key.serverID],
 		}
 		g.entries[key] = e
 	}
 	return e, nil
 }
 
-func (e *mcpGatewayEntry) closeLocked() {
+func (e *mcpGatewayEntry) invalidate() {
 	e.mu.Lock()
+	e.closed = true
+	sess, sessCancel, cmd := e.session, e.sessionCancel, e.cmd
+	connCancel := e.connectingCancel
+	waitCh := e.callWaitCh
+	e.session, e.sessionCancel, e.cmd, e.tools = nil, nil, nil, nil
+	e.connectingCancel = nil
+	e.callWaitCh = nil
+	e.state = "idle"
+	e.mu.Unlock()
+	if waitCh != nil {
+		close(waitCh)
+	}
+	if connCancel != nil {
+		connCancel()
+	}
+	if sessCancel != nil {
+		sessCancel()
+	}
+	if sess != nil {
+		closeMCPUpstream(sess, cmd)
+	}
+}
+
+func (e *mcpGatewayEntry) closeSession(target *mcp.ClientSession) {
+	e.mu.Lock()
+	if target != nil && e.session != target {
+		e.mu.Unlock()
+		return
+	}
 	sess, sessCancel, cmd := e.session, e.sessionCancel, e.cmd
 	e.session, e.sessionCancel, e.cmd, e.tools = nil, nil, nil, nil
-	e.state = "idle"
+	if e.state == "ready" {
+		e.state = "idle"
+	}
 	e.mu.Unlock()
 	if sessCancel != nil {
 		sessCancel()
@@ -253,6 +296,10 @@ func (e *mcpGatewayEntry) closeLocked() {
 	if sess != nil {
 		closeMCPUpstream(sess, cmd)
 	}
+}
+
+func (e *mcpGatewayEntry) closeLocked() {
+	e.closeSession(nil)
 }
 
 func closeMCPUpstream(sess *mcp.ClientSession, cmd *exec.Cmd) {
@@ -275,12 +322,87 @@ func closeMCPUpstream(sess *mcp.ClientSession, cmd *exec.Cmd) {
 	}
 }
 
+func executionSessionID(owner *execution) string {
+	if owner == nil {
+		return ""
+	}
+	owner.mu.Lock()
+	sid := owner.session.ID
+	owner.mu.Unlock()
+	return sid
+}
+
+func (e *mcpGatewayEntry) allActiveCallersMatchSessionLocked(sessionID string) bool {
+	if len(e.activeCalls) == 0 {
+		return true
+	}
+	if sessionID == "" {
+		return false
+	}
+	for ex := range e.activeCalls {
+		if e.callSessions[ex] != sessionID {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *mcpGatewayEntry) acquireCallSlot(ctx context.Context, owner *execution) (func(), error) {
+	if owner == nil {
+		return func() {}, nil
+	}
+	sessionID := executionSessionID(owner)
+	for {
+		e.mu.Lock()
+		if e.closed {
+			e.mu.Unlock()
+			return nil, errors.New("MCP server connection invalidated")
+		}
+		if !e.hasElicitation || e.allActiveCallersMatchSessionLocked(sessionID) {
+			if e.activeCalls == nil {
+				e.activeCalls = map[*execution]int{}
+			}
+			if e.callSessions == nil {
+				e.callSessions = map[*execution]string{}
+			}
+			e.activeCalls[owner]++
+			e.callSessions[owner] = sessionID
+			if !slices.Contains(e.callOrder, owner) {
+				e.callOrder = append(e.callOrder, owner)
+			}
+			e.lastUsed = time.Now()
+			e.mu.Unlock()
+			return func() { e.popCaller(owner) }, nil
+		}
+		waitCh := e.callWaitCh
+		if waitCh == nil {
+			waitCh = make(chan struct{})
+			e.callWaitCh = waitCh
+		}
+		e.mu.Unlock()
+
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
 func (e *mcpGatewayEntry) pushCaller(owner *execution) {
 	if owner == nil {
 		return
 	}
+	sessionID := executionSessionID(owner)
 	e.mu.Lock()
+	if e.activeCalls == nil {
+		e.activeCalls = map[*execution]int{}
+	}
+	if e.callSessions == nil {
+		e.callSessions = map[*execution]string{}
+	}
 	e.activeCalls[owner]++
+	e.callSessions[owner] = sessionID
 	if !slices.Contains(e.callOrder, owner) {
 		e.callOrder = append(e.callOrder, owner)
 	}
@@ -293,25 +415,45 @@ func (e *mcpGatewayEntry) popCaller(owner *execution) {
 		return
 	}
 	e.mu.Lock()
+	ownerFinished := false
 	if n := e.activeCalls[owner]; n <= 1 {
 		delete(e.activeCalls, owner)
+		delete(e.callSessions, owner)
 		e.callOrder = slices.DeleteFunc(e.callOrder, func(x *execution) bool { return x == owner })
+		ownerFinished = true
 	} else {
 		e.activeCalls[owner] = n - 1
+	}
+	if ownerFinished && e.callWaitCh != nil {
+		close(e.callWaitCh)
+		e.callWaitCh = nil
 	}
 	e.lastUsed = time.Now()
 	e.mu.Unlock()
 }
 
-func (e *mcpGatewayEntry) currentCaller() *execution {
+func (e *mcpGatewayEntry) resolveElicitationCaller() (owner *execution, ambiguous bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for i := len(e.callOrder) - 1; i >= 0; i-- {
-		if ex := e.callOrder[i]; ex != nil && ex.ctx.Err() == nil {
-			return ex
+	e.hasElicitation = true
+
+	var latest *execution
+	var commonSession string
+	liveCount := 0
+	for _, ex := range e.callOrder {
+		if ex == nil || ex.ctx.Err() != nil {
+			continue
 		}
+		sid := e.callSessions[ex]
+		if liveCount == 0 {
+			commonSession = sid
+		} else if commonSession == "" || sid == "" || sid != commonSession {
+			return nil, true
+		}
+		latest = ex
+		liveCount++
 	}
-	return nil
+	return latest, false
 }
 
 func mcpResolvedConfigHash(resolved provider.ManagedMCPServer, cwd string) string {
@@ -324,21 +466,56 @@ func mcpResolvedConfigHash(resolved provider.ManagedMCPServer, cwd string) strin
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+func urlEffectivePort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func sameParsedURLOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Scheme == "" || b.Scheme == "" || a.Hostname() == "" || b.Hostname() == "" {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		urlEffectivePort(a) == urlEffectivePort(b)
+}
+
 type mcpAuthRoundTripper struct {
-	base            http.RoundTripper
-	app             *App
-	serverID        string
-	headers         map[string]string
-	useOAuth        bool
-	explicitAuthHdr bool
+	base              http.RoundTripper
+	app               *App
+	serverID          string
+	expectedOrigin    *url.URL
+	hasExpectedOrigin bool
+	headers           map[string]string
+	useOAuth          bool
+	explicitAuthHdr   bool
 }
 
 func (t *mcpAuthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	sameOrigin := !t.hasExpectedOrigin || sameParsedURLOrigin(req.URL, t.expectedOrigin)
+	if t.hasExpectedOrigin && !sameOrigin {
+		return nil, fmt.Errorf("MCP HTTP request to cross-origin target %s://%s blocked", req.URL.Scheme, req.URL.Host)
+	}
 	out := req.Clone(req.Context())
+	var usedOAuthToken string
 	for k, v := range t.headers {
 		out.Header.Set(k, v)
 	}
-	var usedOAuthToken string
 	if t.useOAuth && !t.explicitAuthHdr && t.app != nil && t.serverID != "" {
 		tok, err := t.app.ensureValidMCPOAuthToken(req.Context(), t.serverID, false)
 		if err != nil {
@@ -353,7 +530,7 @@ func (t *mcpAuthRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusUnauthorized {
+	if resp.StatusCode == http.StatusUnauthorized && sameOrigin {
 		www := resp.Header.Values("WWW-Authenticate")
 		canReplayBody := req.Body == nil || req.GetBody != nil
 		if t.useOAuth && !t.explicitAuthHdr && t.app != nil && t.serverID != "" && usedOAuthToken != "" && canReplayBody {
@@ -413,18 +590,41 @@ func hasExplicitAuthHeader(headers map[string]string) bool {
 	return false
 }
 
-func buildMCPHTTPClient(app *App, serverID string, headers map[string]string, useOAuth bool, longLived bool) *http.Client {
+func buildMCPHTTPClient(app *App, serverID, expectedServerURL string, headers map[string]string, useOAuth bool, longLived bool) *http.Client {
+	var expectedURL *url.URL
+	trimmed := strings.TrimSpace(expectedServerURL)
+	hasExpected := trimmed != ""
+	if hasExpected {
+		if parsed, err := url.Parse(trimmed); err == nil && parsed.Scheme != "" && parsed.Hostname() != "" {
+			expectedURL = parsed
+		}
+	}
 	transport := &http.Transport{
 		DisableKeepAlives: !longLived,
 	}
 	return &http.Client{
 		Transport: &mcpAuthRoundTripper{
-			base:            transport,
-			app:             app,
-			serverID:        serverID,
-			headers:         maps.Clone(headers),
-			useOAuth:        useOAuth,
-			explicitAuthHdr: hasExplicitAuthHeader(headers),
+			base:              transport,
+			app:               app,
+			serverID:          serverID,
+			expectedOrigin:    expectedURL,
+			hasExpectedOrigin: hasExpected,
+			headers:           maps.Clone(headers),
+			useOAuth:          useOAuth,
+			explicitAuthHdr:   hasExplicitAuthHeader(headers),
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			origin := expectedURL
+			if !hasExpected && len(via) > 0 {
+				origin = via[0].URL
+			}
+			if !sameParsedURLOrigin(req.URL, origin) {
+				return fmt.Errorf("MCP HTTP redirect to cross-origin target %s://%s blocked", req.URL.Scheme, req.URL.Host)
+			}
+			return nil
 		},
 	}
 }
@@ -452,7 +652,7 @@ func connectMCPUpstream(
 			commandPath = p
 		}
 		cmd := device.Command(commandPath, resolved.Args...)
-		cmd.Env = mergeProcessEnv(device.Environment(), resolved.Env)
+		cmd.Env = mergeProcessEnv(device.StripControlPlaneEnv(device.Environment()), resolved.Env)
 		if cwd != "" {
 			cmd.Dir = cwd
 		}
@@ -468,7 +668,7 @@ func connectMCPUpstream(
 		return sess, cmd, "stdio", nil
 
 	case "sse":
-		httpClient := buildMCPHTTPClient(app, srv.ID, resolved.Headers, useOAuth, true)
+		httpClient := buildMCPHTTPClient(app, srv.ID, resolved.URL, resolved.Headers, useOAuth, true)
 		transport := &mcp.SSEClientTransport{
 			Endpoint:   resolved.URL,
 			HTTPClient: httpClient,
@@ -480,7 +680,7 @@ func connectMCPUpstream(
 		return sess, nil, "sse", nil
 
 	default: // "http" (Streamable HTTP with graceful fallback to legacy SSE on 405/404)
-		httpClient := buildMCPHTTPClient(app, srv.ID, resolved.Headers, useOAuth, longLived)
+		httpClient := buildMCPHTTPClient(app, srv.ID, resolved.URL, resolved.Headers, useOAuth, longLived)
 		maxRetries := -1
 		if longLived {
 			maxRetries = 2
@@ -505,7 +705,7 @@ func connectMCPUpstream(
 			sseClient := mcp.NewClient(&mcp.Implementation{Name: "lever", Version: "0.6.0"}, opts)
 			sseTransport := &mcp.SSEClientTransport{
 				Endpoint:   resolved.URL,
-				HTTPClient: buildMCPHTTPClient(app, srv.ID, resolved.Headers, useOAuth, true),
+				HTTPClient: buildMCPHTTPClient(app, srv.ID, resolved.URL, resolved.Headers, useOAuth, true),
 			}
 			if sseSess, sseErr := sseClient.Connect(ctx, sseTransport, nil); sseErr == nil {
 				return sseSess, nil, "sse", nil
@@ -543,32 +743,22 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 	useOAuth := effectiveMCPAuthMode(srv, secrets) == model.MCPAuthModeOAuth || (srv.Transport != "stdio" && !hasExplicitAuthHeader(resolved.Headers))
 	cfgHash := mcpResolvedConfigHash(resolved, scopeCWD)
 
+	// Fast path: already connected with matching config.
 	entry.mu.Lock()
-	if entry.session != nil && entry.configHash == cfgHash {
+	if !entry.closed && entry.session != nil && entry.configHash == cfgHash {
 		entry.lastUsed = time.Now()
 		entry.mu.Unlock()
 		return entry, nil
 	}
-	nowTime := time.Now()
-	if entry.state == "backoff" && nowTime.Before(entry.backoffUntil) && entry.configHash == cfgHash {
-		msg := entry.lastErr
-		entry.mu.Unlock()
-		if msg == "" {
-			msg = fmt.Sprintf("MCP server %q temporarily paused after repeated failures", srv.ID)
-		}
-		return nil, errors.New(msg)
-	}
-	oldSess, oldCancel, oldCmd := entry.session, entry.sessionCancel, entry.cmd
-	entry.session, entry.sessionCancel, entry.cmd, entry.tools = nil, nil, nil, nil
-	entry.state = "connecting"
-	entry.configHash = cfgHash
 	entry.mu.Unlock()
 
-	if oldCancel != nil {
-		oldCancel()
-	}
-	if oldSess != nil {
-		closeMCPUpstream(oldSess, oldCmd)
+	// Serialize upstream connection attempts per entry so concurrent callers
+	// reuse a single live session instead of spawning duplicate subprocesses.
+	entry.connectMu.Lock()
+	defer entry.connectMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	// Bind long-lived upstream sessions (especially SSE) to App lifetime rather
@@ -579,12 +769,52 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 		baseCtx = g.app.ctx
 	}
 	sessionCtx, sessionCancel := context.WithCancel(baseCtx)
+	handshakeDone := false
+
+	entry.mu.Lock()
+	if entry.closed {
+		entry.mu.Unlock()
+		sessionCancel()
+		return nil, errors.New("MCP server connection invalidated")
+	}
+	if entry.session != nil && entry.configHash == cfgHash {
+		entry.lastUsed = time.Now()
+		entry.mu.Unlock()
+		sessionCancel()
+		return entry, nil
+	}
+	nowTime := time.Now()
+	if entry.state == "backoff" && nowTime.Before(entry.backoffUntil) && entry.configHash == cfgHash {
+		msg := entry.lastErr
+		entry.mu.Unlock()
+		sessionCancel()
+		if msg == "" {
+			msg = fmt.Sprintf("MCP server %q temporarily paused after repeated failures", srv.ID)
+		}
+		return nil, errors.New(msg)
+	}
+	oldSess, oldCancel, oldCmd := entry.session, entry.sessionCancel, entry.cmd
+	entry.session, entry.sessionCancel, entry.cmd, entry.tools = nil, nil, nil, nil
+	entry.state = "connecting"
+	entry.configHash = cfgHash
+	entry.connectingCancel = sessionCancel
+	entry.mu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldSess != nil {
+		closeMCPUpstream(oldSess, oldCmd)
+	}
+
 	timeoutTimer := time.AfterFunc(mcpGatewayConnectTimeout, sessionCancel)
 	stopCallerWatch := context.AfterFunc(ctx, sessionCancel)
-	handshakeDone := false
 	defer func() {
 		timeoutTimer.Stop()
 		stopCallerWatch()
+		entry.mu.Lock()
+		entry.connectingCancel = nil
+		entry.mu.Unlock()
 		if !handshakeDone {
 			sessionCancel()
 		}
@@ -603,6 +833,12 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 		true,
 	)
 	if connErr != nil {
+		entry.mu.Lock()
+		wasClosed := entry.closed
+		entry.mu.Unlock()
+		if wasClosed {
+			return nil, errors.New("MCP server connection invalidated")
+		}
 		scrubbed := scrubSecrets(connErr.Error(), secretVals)
 		g.recordFailure(entry, srv.ID, connErr, scrubbed)
 		return nil, errors.New(scrubbed)
@@ -612,6 +848,12 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 	for tool, iterErr := range sess.Tools(sessionCtx, nil) {
 		if iterErr != nil {
 			closeMCPUpstream(sess, cmd)
+			entry.mu.Lock()
+			wasClosed := entry.closed
+			entry.mu.Unlock()
+			if wasClosed {
+				return nil, errors.New("MCP server connection invalidated")
+			}
 			scrubbed := scrubSecrets(iterErr.Error(), secretVals)
 			g.recordFailure(entry, srv.ID, iterErr, scrubbed)
 			return nil, errors.New(scrubbed)
@@ -632,23 +874,44 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 	stopCallerWatch()
 	if sessionCtx.Err() != nil {
 		closeMCPUpstream(sess, cmd)
+		entry.mu.Lock()
+		if !entry.closed && entry.state == "connecting" {
+			entry.state = "idle"
+		}
+		entry.mu.Unlock()
 		return nil, sessionCtx.Err()
 	}
-	handshakeDone = true
 
+	g.mu.Lock()
 	entry.mu.Lock()
-	entry.session = sess
-	entry.sessionCancel = sessionCancel
-	entry.cmd = cmd
-	entry.tools = tools
-	entry.instructions = instructions
-	entry.transportUsed = usedTransport
-	entry.state = "ready"
-	entry.lastErr = ""
-	entry.failTimes = nil
-	entry.backoffUntil = time.Time{}
-	entry.lastUsed = time.Now()
+	entry.connectingCancel = nil
+	gatewayClosed := g.closed
+	stale := gatewayClosed || entry.closed || g.entries[entry.key] != entry
+	if !stale {
+		entry.session = sess
+		entry.sessionCancel = sessionCancel
+		entry.cmd = cmd
+		entry.tools = tools
+		entry.instructions = instructions
+		entry.transportUsed = usedTransport
+		entry.state = "ready"
+		entry.lastErr = ""
+		entry.failTimes = nil
+		entry.backoffUntil = time.Time{}
+		entry.lastUsed = time.Now()
+		handshakeDone = true
+	}
 	entry.mu.Unlock()
+	g.mu.Unlock()
+
+	if stale {
+		sessionCancel()
+		closeMCPUpstream(sess, cmd)
+		if gatewayClosed {
+			return nil, errors.New("MCP gateway closed")
+		}
+		return nil, errors.New("MCP server connection invalidated")
+	}
 
 	if g.app != nil {
 		_ = g.app.writeMCPToolCache(srv, scopeCWD, instructions, tools)
@@ -706,7 +969,19 @@ func (g *mcpGateway) recordFailure(entry *mcpGatewayEntry, serverID string, rawE
 }
 
 func (g *mcpGateway) handleUpstreamElicitation(ctx context.Context, entry *mcpGatewayEntry, serverID string, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-	owner := entry.currentCaller()
+	if serverID != "" {
+		g.mu.Lock()
+		if g.elicitServers == nil {
+			g.elicitServers = map[string]bool{}
+		}
+		g.elicitServers[serverID] = true
+		g.mu.Unlock()
+	}
+	owner, ambiguous := entry.resolveElicitationCaller()
+	if ambiguous {
+		slog.Warn("declined ambiguous MCP elicitation with concurrent callers from multiple sessions", "server", serverID)
+		return &mcp.ElicitResult{Action: "decline"}, nil
+	}
 	if owner == nil || req == nil || req.Params == nil {
 		return &mcp.ElicitResult{Action: "decline"}, nil
 	}
@@ -793,7 +1068,10 @@ func (g *mcpGateway) handleUpstreamElicitation(ctx context.Context, entry *mcpGa
 	return &mcp.ElicitResult{Action: "accept", Content: content}, nil
 }
 
-func (g *mcpGateway) callTool(ctx context.Context, srv model.MCPServer, cwd string, owner *execution, name string, args json.RawMessage, isReadOnlyTool bool) (*mcp.CallToolResult, error) {
+func (g *mcpGateway) callTool(ctx context.Context, srv model.MCPServer, cwd string, owner *execution, name string, args json.RawMessage, sessionReadOnly bool) (*mcp.CallToolResult, error) {
+	if slices.Contains(srv.DisabledTools, name) {
+		return nil, fmt.Errorf("MCP tool %q is disabled on server %q", name, srv.ID)
+	}
 	var parsedArgs any
 	if len(args) > 0 {
 		var m map[string]any
@@ -801,40 +1079,56 @@ func (g *mcpGateway) callTool(ctx context.Context, srv model.MCPServer, cwd stri
 			parsedArgs = m
 		}
 	}
-	maxAttempts := 1
-	if isReadOnlyTool {
-		maxAttempts = 2
-	}
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	didCall := false
+	for attempt := 0; attempt < 2; attempt++ {
 		entry, err := g.ensureConnected(ctx, srv, cwd)
 		if err != nil {
 			return nil, err
 		}
+		releaseCaller, slotErr := entry.acquireCallSlot(ctx, owner)
+		if slotErr != nil {
+			return nil, slotErr
+		}
 		entry.mu.Lock()
 		sess := entry.session
 		liveTools := slices.Clone(entry.tools)
+		entryClosed := entry.closed
 		entry.mu.Unlock()
-		if sess == nil {
-			if attempt+1 < maxAttempts {
+		if entryClosed || sess == nil {
+			releaseCaller()
+			if !didCall && attempt == 0 {
 				continue
 			}
 			return nil, fmt.Errorf("MCP server %q disconnected", srv.ID)
 		}
-		if len(liveTools) > 0 && !slices.ContainsFunc(liveTools, func(t *mcp.Tool) bool { return t != nil && t.Name == name }) {
+		var liveTool *mcp.Tool
+		for _, t := range liveTools {
+			if t != nil && t.Name == name {
+				liveTool = t
+				break
+			}
+		}
+		if liveTool == nil {
+			releaseCaller()
 			available := make([]string, 0, min(8, len(liveTools)))
 			for _, t := range liveTools {
-				if t != nil && t.Name != "" && len(available) < 8 {
+				if t != nil && t.Name != "" && !slices.Contains(srv.DisabledTools, t.Name) && len(available) < 8 {
 					available = append(available, t.Name)
 				}
 			}
 			return nil, fmt.Errorf("MCP tool %q is not available on %q (schema cache refreshed; available tools include: %s)", name, srv.ID, strings.Join(available, ", "))
 		}
-		entry.pushCaller(owner)
+		liveReadOnly := liveTool.Annotations != nil && liveTool.Annotations.ReadOnlyHint
+		if sessionReadOnly && !liveReadOnly {
+			releaseCaller()
+			return nil, fmt.Errorf("MCP tool %q on %q is not marked read-only and cannot run in read-only mode", name, srv.ID)
+		}
+		didCall = true
 		res, callErr := sess.CallTool(ctx, &mcp.CallToolParams{
 			Name:      name,
 			Arguments: parsedArgs,
 		})
-		entry.popCaller(owner)
+		releaseCaller()
 		if callErr == nil {
 			return res, nil
 		}
@@ -846,8 +1140,8 @@ func (g *mcpGateway) callTool(ctx context.Context, srv model.MCPServer, cwd stri
 		}
 		// Reset the cached upstream session if the transport broke, so future
 		// calls reconnect cleanly. Never auto-retry potentially mutating tools.
-		entry.closeLocked()
-		if attempt+1 < maxAttempts {
+		entry.closeSession(sess)
+		if liveReadOnly && attempt == 0 {
 			continue
 		}
 		return nil, callErr
@@ -949,13 +1243,12 @@ func (g *mcpGateway) serveHTTP(w http.ResponseWriter, r *http.Request, owner *ex
 			tCopy.InputSchema = json.RawMessage(`{"type":"object"}`)
 		}
 		toolName := tCopy.Name
-		toolReadOnly := tCopy.Annotations != nil && tCopy.Annotations.ReadOnlyHint
 		proxySrv.AddTool(&tCopy, func(callCtx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			var rawArgs json.RawMessage
 			if req != nil && req.Params != nil {
 				rawArgs = req.Params.Arguments
 			}
-			return g.callTool(callCtx, srv, cwd, owner, toolName, rawArgs, toolReadOnly)
+			return g.callTool(callCtx, srv, cwd, owner, toolName, rawArgs, readOnly)
 		})
 	}
 	mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return proxySrv }, &mcp.StreamableHTTPOptions{Stateless: true}).ServeHTTP(w, r)

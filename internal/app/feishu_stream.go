@@ -23,6 +23,7 @@ const (
 	feishuPatchBackoffMax    = 30 * time.Second
 	feishuCardKitScope       = "cardkit:card:write"
 	feishuStreamSummaryRunes = 60
+	feishuStreamOrphanGrace  = 2 * time.Minute
 )
 
 var (
@@ -122,6 +123,7 @@ type feishuRunStream struct {
 	lastCardJSON   string
 	lastUpdatedAt  time.Time
 	lastCheckedAt  time.Time
+	inactiveSince  time.Time
 	backoff        time.Duration
 	quietUntil     time.Time
 	kitOff         bool
@@ -189,25 +191,85 @@ func (m *feishuStreamManager) trackedRunIDs() map[string]bool {
 }
 
 func (m *feishuStreamManager) pruneExcept(keep map[string]bool) {
+	m.pruneExceptAt(keep, time.Now(), feishuStreamOrphanGrace)
+}
+
+func (m *feishuStreamManager) pruneExceptAt(keep map[string]bool, nowTime time.Time, orphanGrace time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, s := range m.active {
-		if !keep[id] {
+		if keep[id] {
 			if s.mu.TryLock() {
-				if s.settled || s.messageID == "" {
-					delete(m.active, id)
-				}
+				s.inactiveSince = time.Time{}
 				s.mu.Unlock()
 			}
+			continue
+		}
+		if s.mu.TryLock() {
+			if s.settled || s.messageID == "" {
+				delete(m.active, id)
+			} else if s.inactiveSince.IsZero() {
+				s.inactiveSince = nowTime
+			} else if nowTime.Sub(s.inactiveSince) >= orphanGrace {
+				delete(m.active, id)
+			}
+			s.mu.Unlock()
 		}
 	}
 	if len(m.settledIDs) > 0 {
-		cutoff := time.Now().Add(-5 * time.Minute)
+		cutoff := nowTime.Add(-5 * time.Minute)
 		for id, at := range m.settledIDs {
 			if at.Before(cutoff) {
 				delete(m.settledIDs, id)
 			}
 		}
+	}
+}
+
+func (m *feishuStreamManager) cancelRuns(runIDs []string) {
+	if m == nil || len(runIDs) == 0 {
+		return
+	}
+	nowTime := time.Now()
+	m.mu.Lock()
+	var dropped []*feishuRunStream
+	for _, id := range runIDs {
+		if id == "" {
+			continue
+		}
+		m.settledIDs[id] = nowTime
+		if s, ok := m.active[id]; ok {
+			delete(m.active, id)
+			dropped = append(dropped, s)
+		}
+	}
+	m.mu.Unlock()
+	for _, s := range dropped {
+		s.mu.Lock()
+		s.settled = true
+		s.mu.Unlock()
+	}
+}
+
+func (m *feishuStreamManager) cancelRemoteChat(remoteChatID string) {
+	if m == nil || remoteChatID == "" {
+		return
+	}
+	nowTime := time.Now()
+	m.mu.Lock()
+	var dropped []*feishuRunStream
+	for id, s := range m.active {
+		if s != nil && s.meta.RemoteChatID == remoteChatID {
+			m.settledIDs[id] = nowTime
+			delete(m.active, id)
+			dropped = append(dropped, s)
+		}
+	}
+	m.mu.Unlock()
+	for _, s := range dropped {
+		s.mu.Lock()
+		s.settled = true
+		s.mu.Unlock()
 	}
 }
 

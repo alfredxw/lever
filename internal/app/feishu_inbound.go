@@ -323,24 +323,6 @@ func (a *App) receiveChannelMessage(ctx context.Context, r *channelRuntime, m pl
 		return nil
 	}
 
-	// Remember observed users & mention display names for contact search and chips.
-	if m.SenderType == "user" && m.UserID != "" {
-		a.rememberFeishuUserLocked(cfg.ID, model.FeishuContact{
-			OpenID: m.UserID,
-			Source: "recent",
-		})
-		a.scheduleFeishuUserHydrationLocked(r, []string{m.UserID}, false)
-	}
-	for _, mention := range m.Mentions {
-		if mention.OpenID != "" && mention.OpenID != cfg.BotOpenID && mention.Name != "" {
-			a.rememberFeishuUserLocked(cfg.ID, model.FeishuContact{
-				OpenID: mention.OpenID,
-				Name:   strings.TrimSpace(mention.Name),
-				Source: "recent",
-			})
-		}
-	}
-
 	isGroup := m.ChatType == "group"
 	hasText := strings.TrimSpace(m.Text) != ""
 	mentioned := isGroup && isFeishuBotMentioned(cfg, m)
@@ -365,16 +347,26 @@ func (a *App) receiveChannelMessage(ctx context.Context, r *channelRuntime, m pl
 				a.mu.Unlock()
 				return nil
 			}
+			recorded := false
 			if m.SenderType == "user" {
-				a.recordFeishuAccessRequestLocked(cfg.ID, m)
-				a.scheduleFeishuUserHydrationLocked(r, []string{m.UserID}, false)
+				recorded = a.recordFeishuAccessRequestLocked(cfg.ID, m)
+				if recorded {
+					a.rememberFeishuUserLocked(cfg.ID, model.FeishuContact{
+						OpenID: m.UserID,
+						Source: "recent",
+					})
+					a.scheduleFeishuUserHydrationLocked(r, []string{m.UserID})
+				}
 			}
 			noAdminConfigured := cfg.Binding.ID == "" && len(s.Admins) == 0 && (s.DMAccess == "admin" || (s.DMAccess == "whitelist" && len(s.DMWhitelist) == 0))
 			dmAccess := s.DMAccess
 			a.mu.Unlock()
-			slog.Info("rejected Feishu DM: unauthorized sender", "bot", cfg.ID, "dmAccess", dmAccess, "hasAdmins", len(s.Admins) > 0, "paired", cfg.Binding.ID != "")
+			slog.Info("rejected Feishu DM: unauthorized sender", "bot", cfg.ID, "dmAccess", dmAccess, "hasAdmins", len(s.Admins) > 0, "paired", cfg.Binding.ID != "", "recorded", recorded)
 			if m.SenderType == "user" {
-				if noAdminConfigured && dmAccess == "admin" {
+				if !recorded {
+					a.replyFeishuNotice(r, m.ID, "dm-denied",
+						"你暂无使用此机器人的私聊权限，当前待审批申请已满，请直接将你的 Open ID 发送给管理员并在 Lever 中授权（你的 Open ID: "+m.UserID+"）。\nYou don't have permission to DM this bot. Pending access requests are currently full; share your Open ID directly with an admin to add you in Lever (your Open ID: "+m.UserID+").")
+				} else if noAdminConfigured && dmAccess == "admin" {
 					a.replyFeishuNotice(r, m.ID, "dm-denied",
 						"此机器人尚未授权管理员，已向 Lever 提交访问申请，请在 Lever 中批准或使用 /pair 配对（你的 Open ID: "+m.UserID+"）。\nNo admin is authorized for this bot yet. Approve the access request in Lever or pair via /pair (your Open ID: "+m.UserID+").")
 				} else if noAdminConfigured {
@@ -415,7 +407,7 @@ func (a *App) receiveChannelMessage(ctx context.Context, r *channelRuntime, m pl
 				f.bots = bots
 				cfg = updated
 				b = updated.Binding
-				a.scheduleFeishuUserHydrationLocked(r, []string{m.UserID}, true)
+				a.scheduleFeishuUserHydrationLocked(r, []string{m.UserID})
 			}
 		}
 	} else {
@@ -437,6 +429,24 @@ func (a *App) receiveChannelMessage(ctx context.Context, r *channelRuntime, m pl
 					"此群尚未加入机器人的允许列表，请在 Lever 中添加该群规则或开启「允许任意群聊」（群 ID: "+m.ChatID+"）。\nThis group is not in the bot's allowlist. Add a group rule or allow any group in Lever (Chat ID: "+m.ChatID+").")
 			}
 			return nil
+		}
+	}
+
+	// Remember observed users & mention display names only after DM/group authorization succeeds.
+	if m.SenderType == "user" && m.UserID != "" {
+		a.rememberFeishuUserLocked(cfg.ID, model.FeishuContact{
+			OpenID: m.UserID,
+			Source: "recent",
+		})
+		a.scheduleFeishuUserHydrationLocked(r, []string{m.UserID})
+	}
+	for _, mention := range m.Mentions {
+		if mention.OpenID != "" && mention.OpenID != cfg.BotOpenID && mention.Name != "" {
+			a.rememberFeishuUserLocked(cfg.ID, model.FeishuContact{
+				OpenID: mention.OpenID,
+				Name:   strings.TrimSpace(mention.Name),
+				Source: "recent",
+			})
 		}
 	}
 
