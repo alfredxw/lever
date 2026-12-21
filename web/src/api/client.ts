@@ -244,6 +244,20 @@ async function rawApi<T>(
     }
     throw new APIError(message, response.status, code);
   }
+  if (
+    response.headers.get("X-Lever-Dropbox-Queued") === "1" ||
+    response.status === 202
+  ) {
+    const cleanPath = path.split("?")[0] ?? path;
+    const isCursorRoute =
+      cleanPath === "/sessions/read" ||
+      cleanPath === "/sessions/cleared" ||
+      cleanPath.endsWith("/sessions/read") ||
+      cleanPath.endsWith("/sessions/cleared");
+    if (!isCursorRoute) {
+      throw new APIError("Remote host is offline", 503, "host_offline");
+    }
+  }
   return response.json();
 }
 

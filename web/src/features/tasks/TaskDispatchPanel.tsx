@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, ChevronRight, GitBranch } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import type { QueryClient } from "@tanstack/react-query";
 import { useHost } from "@/api/hostContext";
 import { useResolvedApiUrl } from "@/api/mediaUrl";
 import type {
@@ -235,7 +236,7 @@ export function TaskDispatchPanel({
     >
       {task.images.map(({ path, name }, index) => (
         <li key={index} title={name}>
-          <ResolvedDispatchImage path={path} name={name} />
+          <ResolvedDispatchImage path={path} name={name} client={host.client} />
         </li>
       ))}
     </ul>
@@ -774,8 +775,16 @@ export function TaskDispatchPanel({
   );
 }
 
-function ResolvedDispatchImage({ path, name }: { path: string; name: string }) {
-  const src = useResolvedApiUrl(noteAssetURL(path, name));
+function ResolvedDispatchImage({
+  path,
+  name,
+  client,
+}: {
+  path: string;
+  name: string;
+  client: QueryClient;
+}) {
+  const src = useResolvedApiUrl(noteAssetURL(path, name, client));
   if (!src) return null;
   return <img src={src} alt={name} loading="lazy" />;
 }

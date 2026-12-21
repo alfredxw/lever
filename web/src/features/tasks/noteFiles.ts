@@ -3,14 +3,18 @@ import { DOMSerializer } from "@tiptap/pm/model";
 import type { QueryClient } from "@tanstack/react-query";
 import { isDesktopApp } from "@/api/desktop";
 import { Dialogs } from "@/api/desktop";
-import { clientApi, fetchApiBlob, hasNodeBlobFetcher } from "@/api/client";
-import { resolveApiBlobUrl } from "@/api/mediaUrl";
-import type { TaskNote, TaskNotesDirectory } from "@/api/types.gen";
 import {
-  getActiveNoteClient,
-  noteAssetURL,
-  type NoteAsset,
-} from "./noteAsset";
+  clientApi,
+  fetchApiBlob,
+  hasNodeBlobFetcher,
+  localQueryClient,
+} from "@/api/client";
+import {
+  releaseBlobUrl,
+  resolveRetainedApiBlobUrl,
+} from "@/api/mediaUrl";
+import type { TaskNote, TaskNotesDirectory } from "@/api/types.gen";
+import { noteAssetURL, type NoteAsset } from "./noteAsset";
 import {
   noteDocToMarkdown,
   parseNoteFile,
@@ -51,7 +55,7 @@ function noteAssets(doc: Editor["state"]["doc"]) {
 export async function exportNoteMarkdown(
   title: string,
   editor: Editor,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   const doc = editor.state.doc;
   const md = serializeNoteMarkdown(doc.toJSON());
@@ -98,6 +102,17 @@ export async function printNote(title: string, editor: Editor) {
     ),
   );
   document.body.append(article);
+  const retainedBlobUrls: string[] = [];
+  let cleanedUp = false;
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    article.remove();
+    for (const url of retainedBlobUrls) {
+      releaseBlobUrl(url);
+    }
+    retainedBlobUrls.length = 0;
+  };
   try {
     const images = Array.from(article.querySelectorAll("img"));
     if (hasNodeBlobFetcher()) {
@@ -105,7 +120,13 @@ export async function printNote(title: string, editor: Editor) {
         images.map(async (img) => {
           const rawSrc = img.getAttribute("src") ?? "";
           if (rawSrc.startsWith("/api/nodes/")) {
-            img.src = await resolveApiBlobUrl(rawSrc);
+            const blobUrl = await resolveRetainedApiBlobUrl(rawSrc);
+            if (cleanedUp || !article.isConnected) {
+              releaseBlobUrl(blobUrl);
+              return;
+            }
+            retainedBlobUrls.push(blobUrl);
+            img.src = blobUrl;
           }
         }),
       );
@@ -114,7 +135,10 @@ export async function printNote(title: string, editor: Editor) {
       img.loading = "eager";
     });
     await Promise.allSettled(images.map((image) => image.decode()));
-    if (!article.isConnected) return;
+    if (!article.isConnected) {
+      cleanup();
+      return;
+    }
     if (isDesktopApp()) {
       const data = await Dialogs.notePDF();
       const bytes = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
@@ -122,15 +146,15 @@ export async function printNote(title: string, editor: Editor) {
         new Blob([bytes], { type: "application/pdf" }),
         filename(title) + ".pdf",
       );
-      article.remove();
+      cleanup();
     } else {
-      window.addEventListener("afterprint", () => article.remove(), {
+      window.addEventListener("afterprint", cleanup, {
         once: true,
       });
       window.print();
     }
   } catch (error) {
-    article.remove();
+    cleanup();
     throw error;
   }
 }
@@ -178,7 +202,7 @@ async function pdfText(file: File) {
 
 export async function importNoteFile(
   file: File,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<TaskNote> {
   const { path: directory } = await clientApi<TaskNotesDirectory>(
     client,

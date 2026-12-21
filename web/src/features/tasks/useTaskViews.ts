@@ -1,7 +1,6 @@
 import { useQuery, type QueryClient } from "@tanstack/react-query";
-import { clientApi } from "@/api/client";
+import { clientApi, localQueryClient } from "@/api/client";
 import type { TaskView } from "@/api/types.gen";
-import { getActiveNoteClient } from "./noteAsset";
 
 const queryKey = ["task-views"] as const;
 
@@ -16,7 +15,7 @@ export function useTaskViews(visible: boolean) {
 
 export async function saveTaskView(
   view: TaskView,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   const saved = await clientApi<TaskView>(
     client,
@@ -37,7 +36,7 @@ export async function saveTaskView(
 
 export async function removeTaskView(
   { id, revision }: TaskView,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   await clientApi<null>(client, "/tasks/views/" + id, { revision }, "DELETE");
   client.setQueryData<TaskView[]>(queryKey, (views) =>

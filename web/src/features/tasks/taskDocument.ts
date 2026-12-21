@@ -1,3 +1,5 @@
+import type { QueryClient } from "@tanstack/react-query";
+import { localQueryClient } from "@/api/client";
 import { NoteCodeBlock } from "./NoteCodeBlock";
 import { NoteFolding } from "./noteFolding";
 import { NoteFind } from "./noteFind";
@@ -25,12 +27,15 @@ export {
 } from "./noteDocumentCore";
 export { markdownToNoteDoc, noteDocToMarkdown } from "./noteMarkdownCodec";
 
-export const taskNoteExtensions = (noteId = "") => [
-  ...noteBaseExtensions(noteId),
+export const taskNoteExtensions = (
+  noteId = "",
+  client: QueryClient = localQueryClient,
+) => [
+  ...noteBaseExtensions(noteId, client),
   NoteCodeBlock.configure({ noteId }),
   NoteFind,
   NoteFolding,
-  NoteWhiteboard.configure({ noteId }),
+  NoteWhiteboard.configure({ noteId, client }),
 ];
 
 const helpers = createNoteMarkdownHelpers(taskNoteExtensions());

@@ -7,25 +7,20 @@ import {
 import { NodeSelection, type Selection } from "@tiptap/pm/state";
 import type { EditorView, NodeView } from "@tiptap/pm/view";
 import type { QueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import {
   clientApi,
   clientApiUrl,
   hasNodeBlobFetcher,
   localQueryClient,
 } from "@/api/client";
-import { downloadApiFile, resolveApiBlobUrl } from "@/api/mediaUrl";
+import {
+  downloadApiFile,
+  releaseBlobUrl,
+  resolveRetainedApiBlobUrl,
+} from "@/api/mediaUrl";
 import { formatImageAltLayout, type NoteAlignment } from "./noteMarkdownCodec";
 import { isolateNoteEdit } from "./taskEditing";
-
-let activeNoteClient: QueryClient = localQueryClient;
-
-export function setActiveNoteClient(client: QueryClient) {
-  activeNoteClient = client;
-}
-
-export function getActiveNoteClient(): QueryClient {
-  return activeNoteClient;
-}
 
 export type NoteAsset = { path: string; name: string; image: boolean };
 type NoteImageLayout = {
@@ -43,7 +38,7 @@ export function markdownTitle(title?: string) {
 export function noteAssetURL(
   path: string,
   name: string,
-  client: QueryClient = activeNoteClient,
+  client: QueryClient = localQueryClient,
 ) {
   const id = /^\.assets\/([a-f0-9]{64})$/.exec(path)?.[1];
   return id
@@ -93,15 +88,18 @@ export function setNoteImageAttribute<K extends keyof NoteImageLayout>(
   view.dispatch(tr);
 }
 
-function renderAsset({
-  path,
-  name,
-  image,
-  align,
-  width,
-  caption,
-}: NoteAsset & NoteImageLayout): DOMOutputSpec {
-  const url = noteAssetURL(path, name);
+function renderAsset(
+  {
+    path,
+    name,
+    image,
+    align,
+    width,
+    caption,
+  }: NoteAsset & NoteImageLayout,
+  client: QueryClient = localQueryClient,
+): DOMOutputSpec {
+  const url = noteAssetURL(path, name, client);
   return [
     "figure",
     {
@@ -127,15 +125,18 @@ function renderAsset({
   ];
 }
 
-function noteAssetView({
-  node,
-  view,
-  getPos,
-}: NodeViewRendererProps): NodeView {
+function noteAssetView(
+  {
+    node,
+    view,
+    getPos,
+  }: NodeViewRendererProps,
+  client: QueryClient,
+): NodeView {
   const document = view.dom.ownerDocument;
   const { dom } = DOMSerializer.renderSpec(
     document,
-    renderAsset(node.attrs as NoteAsset & NoteImageLayout),
+    renderAsset(node.attrs as NoteAsset & NoteImageLayout, client),
   );
   const figure = dom as HTMLElement;
   const img = figure.querySelector("img");
@@ -147,7 +148,9 @@ function noteAssetView({
       if (rawHref.startsWith("/api/nodes/")) {
         anchor.addEventListener("click", (event) => {
           event.preventDefault();
-          void downloadApiFile(rawHref, downloadName);
+          void downloadApiFile(rawHref, downloadName).catch((err) => {
+            toast.error(err instanceof Error ? err.message : String(err));
+          });
         });
       }
     }
@@ -155,15 +158,19 @@ function noteAssetView({
   }
 
   let e2eeAbort: AbortController | undefined;
+  let retainedBlobUrl: string | undefined;
   const rawImgSrc = img.getAttribute("src") ?? "";
   if (hasNodeBlobFetcher() && rawImgSrc.startsWith("/api/nodes/")) {
     img.removeAttribute("src");
     e2eeAbort = new AbortController();
-    void resolveApiBlobUrl(rawImgSrc, e2eeAbort.signal)
+    void resolveRetainedApiBlobUrl(rawImgSrc, e2eeAbort.signal)
       .then((blobUrl) => {
-        if (!e2eeAbort?.signal.aborted) {
-          img.src = blobUrl;
+        if (e2eeAbort?.signal.aborted) {
+          releaseBlobUrl(blobUrl);
+          return;
         }
+        retainedBlobUrl = blobUrl;
+        img.src = blobUrl;
       })
       .catch(() => {
         /* Ignore abort or offline host errors. */
@@ -305,16 +312,23 @@ function noteAssetView({
     ignoreMutation: (mutation) => mutation.type !== "selection",
     destroy: () => {
       e2eeAbort?.abort();
+      if (retainedBlobUrl) {
+        releaseBlobUrl(retainedBlobUrl);
+        retainedBlobUrl = undefined;
+      }
       finishResize();
     },
   };
 }
 
-export const NoteAssetBlock = Node.create({
+export const NoteAssetBlock = Node.create<{ client: QueryClient }>({
   name: "noteAsset",
   group: "block",
   atom: true,
   draggable: true,
+  addOptions() {
+    return { client: localQueryClient };
+  },
   addAttributes() {
     return {
       path: { default: "", rendered: false },
@@ -333,7 +347,7 @@ export const NoteAssetBlock = Node.create({
           const path = element.dataset.noteAsset ?? "";
           const name = element.dataset.noteAssetName ?? "";
           const image = element.hasAttribute("data-note-image");
-          return noteAssetURL(path, name)
+          return noteAssetURL(path, name, this.options.client)
             ? {
                 path,
                 name,
@@ -353,15 +367,19 @@ export const NoteAssetBlock = Node.create({
     ];
   },
   renderHTML({ node }) {
-    return renderAsset(node.attrs as NoteAsset & NoteImageLayout);
+    return renderAsset(
+      node.attrs as NoteAsset & NoteImageLayout,
+      this.options.client,
+    );
   },
   addNodeView() {
-    return noteAssetView;
+    const client = this.options.client;
+    return (props) => noteAssetView(props, client);
   },
   renderMarkdown(node) {
     const { path, name, image, caption, width, align } = node.attrs as NoteAsset &
       NoteImageLayout;
-    const url = noteAssetURL(path, name);
+    const url = noteAssetURL(path, name, this.options.client);
     if (!url) return name;
     const label = image ? formatImageAltLayout(name, width, align) : name;
     return (
@@ -379,7 +397,7 @@ export const NoteAssetBlock = Node.create({
 export function uploadNoteAsset(
   noteId: string,
   file: File,
-  client: QueryClient = activeNoteClient,
+  client: QueryClient = localQueryClient,
 ) {
   const form = new FormData();
   form.append("file", file);

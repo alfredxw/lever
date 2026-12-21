@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { QueryClient } from "@tanstack/react-query";
 import { Drawnix, boardToImage, base64ToBlob } from "@drawnix/drawnix";
 import {
   ThemeColorMode,
@@ -9,6 +10,7 @@ import {
 } from "@plait/core";
 import { useTranslation } from "react-i18next";
 import { fetchApiBlob, hasNodeBlobFetcher } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { noteAssetURL, uploadNoteAsset } from "./noteAsset";
@@ -31,9 +33,10 @@ async function openScene(
   scenePath: string | undefined,
   mermaid: string | undefined,
   signal: AbortSignal,
+  client: QueryClient,
 ): Promise<Scene> {
   if (scenePath) {
-    const url = noteAssetURL(scenePath, "scene.drawnix");
+    const url = noteAssetURL(scenePath, "scene.drawnix", client);
     if (!url) throw new Error("Invalid Drawnix scene path");
     let scene: Scene;
     if (hasNodeBlobFetcher() && url.startsWith("/api/nodes/")) {
@@ -71,6 +74,7 @@ async function openScene(
 
 export default function NoteBoardCanvas({
   noteId,
+  client,
   title,
   scenePath,
   mermaid,
@@ -78,6 +82,7 @@ export default function NoteBoardCanvas({
   onClose,
 }: {
   noteId: string;
+  client?: QueryClient;
   title: string;
   scenePath?: string;
   mermaid?: string;
@@ -85,6 +90,8 @@ export default function NoteBoardCanvas({
   onClose: () => void;
 }) {
   const { t, i18n } = useTranslation();
+  const host = useHost();
+  const activeClient = client ?? host.client;
   const [name, setName] = useState(title || t("tasks.block.whiteboard"));
   const [scene, setScene] = useState<Scene>();
   const board = useRef<PlaitBoard>(null);
@@ -93,7 +100,7 @@ export default function NoteBoardCanvas({
   const [error, setError] = useState("");
   useEffect(() => {
     const controller = new AbortController();
-    openScene(scenePath, mermaid, controller.signal)
+    openScene(scenePath, mermaid, controller.signal, activeClient)
       .then((value) => {
         if (controller.signal.aborted) return;
         // Drawnix reads its locale from this key when its provider mounts.
@@ -114,7 +121,7 @@ export default function NoteBoardCanvas({
         if (!controller.signal.aborted) setError(String(e));
       });
     return () => controller.abort();
-  }, [scenePath, mermaid, i18n.language]);
+  }, [scenePath, mermaid, i18n.language, activeClient]);
   async function save() {
     const current = board.current;
     if (!current || saving) return;
@@ -147,10 +154,11 @@ export default function NoteBoardCanvas({
           await uploadNoteAsset(
             noteId,
             new File([base64ToBlob(png)], "preview.png", { type: "image/png" }),
+            activeClient,
           )
         ).path;
       }
-      const scene = await uploadNoteAsset(noteId, file);
+      const scene = await uploadNoteAsset(noteId, file, activeClient);
       onSave({
         title: name.trim() || t("tasks.block.whiteboard"),
         scenePath: scene.path,

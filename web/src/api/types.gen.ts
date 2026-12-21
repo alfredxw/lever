@@ -1186,6 +1186,20 @@ export interface TaskNote {
    */
   mutationId?: string;
   /**
+   * PrevMutationID is an optional previous MutationID from the same client
+   * whose response was queued offline (without a live Host version ACK). When
+   * the Host's current version still equals that mutation's saved version,
+   * subsequent offline edits can fast-forward cleanly without self-conflicting.
+   */
+  prevMutationId?: string;
+  /**
+   * PrevMutationIDs is an optional bounded list of prior offline MutationIDs
+   * from the same client (ordered newest-first) so fast-forward still matches
+   * an earlier applied mutation even if an intermediate queued write was
+   * superseded by a Dropbox ReplaceKey before draining.
+   */
+  prevMutationIds?: string[];
+  /**
    * Merged reports whether the saved response differs from the submitted note
    * because concurrent changes on the Host were merged into it.
    */

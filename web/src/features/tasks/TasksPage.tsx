@@ -1,7 +1,6 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -151,7 +150,6 @@ import {
 } from "./taskBoardModel";
 import { defaultReminderSettings } from "./taskDeadlines";
 import type { AiTriageScope } from "./taskAiTriageLogic";
-import { setActiveNoteClient } from "./noteAsset";
 import { clearTaskTriage } from "./useTaskAiTriage";
 import type { TaskWorkflow } from "./taskWorkflow";
 import {
@@ -168,10 +166,12 @@ import {
 } from "./useTaskDispatch";
 import {
   createTaskNote,
+  getTaskDraft,
   renameTaskNote,
   setTaskNoteProject,
   setTaskNoteState,
-  useTaskDrafts,
+  type useTaskDrafts,
+  useTaskDraftsVersion,
   useTaskDraftSummaries,
   useUnsavedTaskWarning,
 } from "./useTaskNote";
@@ -195,6 +195,20 @@ const defaultBoard: BoardView = {
   sort: "deadline",
   filters: {},
 };
+
+const EMPTY_TASK_DRAFTS: ReturnType<typeof useTaskDrafts> = new Map();
+
+function applyHostDraftTitles(
+  host: HostRuntime,
+  notes: readonly TaskNoteSummary[],
+): TaskNoteSummary[] {
+  return notes.map((note) => {
+    const draftTitle = getTaskDraft(host.client, note.id)?.note.title;
+    return draftTitle !== undefined && draftTitle !== note.title
+      ? { ...note, title: draftTitle }
+      : note;
+  });
+}
 
 type PageSection = TaskSection | "board" | "inbox" | "review";
 
@@ -368,16 +382,11 @@ function ActiveNoteHostPane({
   const online = !host.isRemote || host.capabilities.online;
   const readOnly = host.isRemote && Boolean(host.node?.readOnlyFs);
 
-  setActiveNoteClient(host.client);
-  useLayoutEffect(() => {
-    setActiveNoteClient(host.client);
-  }, [host.client]);
-
   const notes = useQuery({
     ...taskNotesQuery,
     enabled: visible && online,
   });
-  const drafts = useTaskDraftSummaries();
+  const drafts = useTaskDraftSummaries(host.client);
   const resolvedId = resolveTaskNoteId(
     notes.data,
     noteId,
@@ -622,7 +631,7 @@ export default function TasksPage({
   const visibleBoardTasksRef = useRef<BoardTask[]>([]);
 
   const dispatch = useTaskDispatch();
-  const drafts = useTaskDrafts();
+  const draftsVersion = useTaskDraftsVersion();
 
   const [viewRef, setViewRef] = useState<ScopedRef>();
   const [activePreset, setActivePreset] = useState(false);
@@ -972,7 +981,28 @@ export default function TasksPage({
   const boardExecutions =
     boardViewHostData?.executions ?? aggregated.executions;
   const boardWorkflows = boardViewHostData?.workflows ?? aggregated.workflows;
-  const boardLiveNotes = boardViewHostData?.liveNotes ?? aggregated.liveNotes;
+  const boardLiveNotes = useMemo(() => {
+    void draftsVersion;
+    if (scopedHostForBoard && boardViewHostData) {
+      return applyHostDraftTitles(
+        scopedHostForBoard,
+        boardViewHostData.liveNotes,
+      );
+    }
+    const merged: TaskNoteSummary[] = [];
+    for (const host of activeHosts) {
+      const data = dataByHost.get(host.id);
+      if (!data) continue;
+      merged.push(...applyHostDraftTitles(host, data.liveNotes));
+    }
+    return merged;
+  }, [
+    scopedHostForBoard,
+    boardViewHostData,
+    activeHosts,
+    dataByHost,
+    draftsVersion,
+  ]);
   const boardSourceLabels =
     boardViewHostData?.sourceLabels ?? aggregated.sourceLabels;
   const boardAgentMetricsList =
@@ -1860,7 +1890,8 @@ export default function TasksPage({
                                   (n.project ?? "").trim().toLowerCase() ===
                                     normName &&
                                   (
-                                    drafts.get(n.id)?.note.title ??
+                                    getTaskDraft(host.client, n.id)?.note
+                                      .title ??
                                     (n.title.trim() || t("tasks.note"))
                                   )
                                     .toLocaleLowerCase()
@@ -1965,7 +1996,8 @@ export default function TasksPage({
                                 note,
                                 host,
                                 title:
-                                  drafts.get(note.id)?.note.title ??
+                                  getTaskDraft(host.client, note.id)?.note
+                                    .title ??
                                   (note.title.trim() || t("tasks.note")),
                               })),
                               ...projectViews.map((view) => ({
@@ -3188,7 +3220,7 @@ export default function TasksPage({
                 }
                 consumingOnly={activePreset}
                 tasks={boardTasks}
-                drafts={drafts}
+                drafts={EMPTY_TASK_DRAFTS}
                 sourceLabels={boardSourceLabels}
                 reminderSettings={boardReminderSettings}
                 loading={boardLoading}

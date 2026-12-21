@@ -51,6 +51,8 @@ import {
   TaskNoteEditing,
 } from "./taskEditing";
 import { CalloutView } from "./NoteLayoutBlocks";
+import { localQueryClient } from "@/api/client";
+import type { QueryClient } from "@tanstack/react-query";
 import { NoteLink, MarkdownImage } from "./noteMarkdown";
 import { NoteAssetBlock, noteImage, type NoteAsset } from "./noteAsset";
 import {
@@ -900,17 +902,20 @@ export class NoteTableView extends TableView {
   }
 }
 
-export function noteBaseExtensions(noteId = ""): Extensions {
+export function noteBaseExtensions(
+  noteId = "",
+  client: QueryClient = localQueryClient,
+): Extensions {
   return [
     noteStarter,
     AgentMention,
     ConversationLink,
     NoteLink,
-    MarkdownImage,
+    MarkdownImage.configure({ client }),
     TaskMarkers.configure({ noteId }),
     TaskNoteEditing,
     Callout,
-    NoteAssetBlock,
+    NoteAssetBlock.configure({ client }),
     NoteTableColumnAlign,
     TableKit.configure({
       table: {

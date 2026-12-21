@@ -3,7 +3,7 @@ import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { Transform } from "@tiptap/pm/transform";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import { active, clientApi } from "@/api/client";
+import { active, clientApi, localQueryClient } from "@/api/client";
 import type { HostId } from "@/api/hostContext";
 import type {
   Agent,
@@ -18,7 +18,6 @@ import type {
   TaskRecord,
   WorkItemPriority,
 } from "@/api/types.gen";
-import { getActiveNoteClient } from "./noteAsset";
 import { taskNoteQuery } from "./noteQueries";
 import {
   taskBlocks,
@@ -285,7 +284,7 @@ export function formatWaitDuration(ms: number, t?: TFunction) {
 export async function patchIssue(
   id: string,
   patch: IssueUpdate,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   const updated = await clientApi<Issue>(
     client,
@@ -309,7 +308,7 @@ export async function promoteNoteTaskToIssue(
     noteTaskId: string;
     assigneeAgentId?: string;
   },
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   await saveTaskNote(input.noteId, client);
   const created = await clientApi<Issue>(
@@ -332,7 +331,7 @@ export async function setTaskDoneState(
   target: TaskTarget,
   done: boolean,
   sourceRemovedMessage: string,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   const { id, record, noteId } = target;
   const cachedIssues = client.getQueryData<Issue[]>(["issues"]);

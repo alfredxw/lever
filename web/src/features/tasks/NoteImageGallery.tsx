@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { ArrowLeft, ArrowRight, Copy, Download } from "lucide-react";
 import { toast } from "sonner";
 import { fetchApiBlob, hasNodeBlobFetcher } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { downloadApiFile, useResolvedApiUrl } from "@/api/mediaUrl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,6 +23,7 @@ export function NoteImageGallery({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const images = useMemo(() => {
     const all: {
       pos: number;
@@ -32,7 +34,7 @@ export function NoteImageGallery({
     }[] = [];
     editor.state.doc.descendants((node, pos) => {
       const asset = noteImage(node);
-      const src = asset && noteAssetURL(asset.path, asset.name);
+      const src = asset && noteAssetURL(asset.path, asset.name, host.client);
       if (asset && src)
         all.push({
           pos,
@@ -43,7 +45,7 @@ export function NoteImageGallery({
         });
     });
     return all;
-  }, [editor, position]);
+  }, [editor, host.client, position]);
   const [index, setIndex] = useState(
     Math.max(
       0,

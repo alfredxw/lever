@@ -1,5 +1,6 @@
 import { Component, lazy, Suspense, useState, type ReactNode } from "react";
 import { Node } from "@tiptap/core";
+import type { QueryClient } from "@tanstack/react-query";
 import {
   NodeViewWrapper,
   ReactNodeViewRenderer,
@@ -7,6 +8,7 @@ import {
 } from "@tiptap/react";
 import { Pencil, Presentation } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { localQueryClient } from "@/api/client";
 import { useResolvedApiUrl } from "@/api/mediaUrl";
 import { Button } from "@/components/ui/button";
 import { ErrorNotice, Loading } from "@/components/common";
@@ -46,6 +48,7 @@ export function NoteBoardDialog({
   scenePath,
   mermaid,
   noteId,
+  client,
   onSave,
   onClose,
 }: {
@@ -53,6 +56,7 @@ export function NoteBoardDialog({
   scenePath?: string;
   mermaid?: string;
   noteId: string;
+  client?: QueryClient;
   onSave: (assets: BoardAssets) => void;
   onClose: () => void;
 }) {
@@ -86,7 +90,7 @@ export function NoteBoardDialog({
             }
           >
             <Canvas
-              {...{ title, scenePath, mermaid, noteId, onSave, onClose }}
+              {...{ title, scenePath, mermaid, noteId, client, onSave, onClose }}
             />
           </Suspense>
         </CanvasBoundary>
@@ -100,7 +104,8 @@ function BoardCard({ node, editor, getPos, extension }: NodeViewProps) {
   const [editing, edit] = useState<BoardAssets>();
   const attrs = node.attrs as BoardAssets;
   const title = attrs.title || t("tasks.block.whiteboard");
-  const rawSrc = noteAssetURL(attrs.previewPath, title + ".png");
+  const client: QueryClient = extension.options.client ?? localQueryClient;
+  const rawSrc = noteAssetURL(attrs.previewPath, title + ".png", client);
   const src = useResolvedApiUrl(rawSrc);
   return (
     <NodeViewWrapper
@@ -124,6 +129,7 @@ function BoardCard({ node, editor, getPos, extension }: NodeViewProps) {
       {editing && (
         <NoteBoardDialog
           noteId={extension.options.noteId}
+          client={client}
           scenePath={editing.scenePath}
           title={editing.title}
           onClose={() => edit(undefined)}
@@ -149,12 +155,15 @@ function BoardCard({ node, editor, getPos, extension }: NodeViewProps) {
   );
 }
 
-export const NoteWhiteboard = Node.create<{ noteId: string }>({
+export const NoteWhiteboard = Node.create<{
+  noteId: string;
+  client: QueryClient;
+}>({
   name: "noteWhiteboard",
   group: "block",
   atom: true,
   draggable: true,
-  addOptions: () => ({ noteId: "" }),
+  addOptions: () => ({ noteId: "", client: localQueryClient }),
   addAttributes: () => ({
     engine: { default: "drawnix", rendered: false },
     scenePath: { default: "", rendered: false },
@@ -173,7 +182,11 @@ export const NoteWhiteboard = Node.create<{ noteId: string }>({
   ],
   renderHTML({ node }) {
     const { scenePath, previewPath, title } = node.attrs as BoardAssets;
-    const src = noteAssetURL(previewPath, title + ".png");
+    const src = noteAssetURL(
+      previewPath,
+      title + ".png",
+      this.options.client,
+    );
     return [
       "figure",
       { "data-note-board": scenePath, "data-preview": previewPath },

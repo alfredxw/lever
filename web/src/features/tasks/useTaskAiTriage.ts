@@ -1,5 +1,5 @@
 import { useQuery, type QueryClient } from "@tanstack/react-query";
-import { active, clientApi } from "@/api/client";
+import { active, clientApi, localQueryClient } from "@/api/client";
 import type {
   IssueBatchDispatchGroup,
   IssueBatchDispatchInput,
@@ -10,7 +10,6 @@ import type {
   TaskTriageInput,
   TaskTriageSnapshot,
 } from "@/api/types.gen";
-import { getActiveNoteClient } from "./noteAsset";
 import type { BoardTask } from "./taskBoardModel";
 import {
   markdownToNoteDoc,
@@ -70,7 +69,7 @@ export function useTaskTriageCapabilities(enabled: boolean) {
 
 export async function startTaskTriage(
   input: TaskTriageInput,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<TaskTriageSnapshot> {
   const snap = await clientApi<TaskTriageSnapshot>(
     client,
@@ -84,7 +83,7 @@ export async function startTaskTriage(
 }
 
 export async function clearTaskTriage(
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<void> {
   await clientApi(client, "/tasks/triage/latest", undefined, "DELETE");
   client.setQueryData(["task-triage-latest"], null);
@@ -92,7 +91,7 @@ export async function clearTaskTriage(
 
 export async function stopTaskTriageRun(
   runId: string,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<void> {
   await clientApi(client, `/runs/${runId}/stop`, undefined, "POST");
   void client.invalidateQueries({ queryKey: ["task-triage-latest"] });
@@ -116,7 +115,7 @@ export type BatchDispatchOutcome = {
 export async function batchDispatchTasks(
   entries: ReadonlyArray<{ task: BoardTask; agentId: string }>,
   messages: { sourceRemoved: string; imagesChanged: string },
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
   options?: { mode?: TaskDispatchMode; readOnly?: boolean; note?: string },
 ): Promise<BatchDispatchOutcome> {
   const dispatchItems: IssueBatchDispatchItem[] = [];

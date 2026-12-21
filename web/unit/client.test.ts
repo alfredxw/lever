@@ -1225,3 +1225,38 @@ test("updating session info for an older topic not in overview immediately subsc
   }
 });
 
+test("api rejects synthetic 202 dropbox-queued responses on stateful routes while allowing cursor routes", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ queued: true, via: "dropbox" }), {
+      status: 202,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Lever-Dropbox-Queued": "1",
+      },
+    })) as typeof fetch;
+  try {
+    await assert.rejects(
+      () =>
+        api(
+          "/nodes/peer-1/tasks/organization",
+          { pinnedProjectIds: ["p1"] },
+          "PUT",
+        ),
+      (err: unknown) => {
+        const e = err as { status?: number; code?: string };
+        return e.status === 503 && e.code === "host_offline";
+      },
+    );
+
+    const cursorRes = await api<{ queued: boolean; via: string }>(
+      "/nodes/peer-1/sessions/read",
+      { items: [{ sessionId: "s1", sequence: 3 }] },
+      "POST",
+    );
+    assert.equal(cursorRes.queued, true);
+    assert.equal(cursorRes.via, "dropbox");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

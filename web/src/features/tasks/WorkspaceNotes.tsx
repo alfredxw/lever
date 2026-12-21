@@ -52,7 +52,7 @@ export default function WorkspaceNotes(
   );
   const [creating, setCreating] = useState(false);
   const notes = useQuery({ ...taskNotesQuery, enabled: props.visible });
-  const drafts = useTaskDraftSummaries();
+  const drafts = useTaskDraftSummaries(host.client);
   const id = resolveTaskNoteId(notes.data, selected, drafts.has(selected));
   const { executions, workflows, runQuery, workflowQuery } = useTaskActivity(
     props.visible,

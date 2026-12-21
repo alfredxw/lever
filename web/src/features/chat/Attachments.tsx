@@ -1,13 +1,10 @@
 import { Download, FileText, Film, Play, RotateCw, X } from "lucide-react";
 import { useContext, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { hasNodeBlobFetcher } from "@/api/client";
 import { useHost } from "@/api/hostContext";
-import {
-  downloadApiFile,
-  resolveApiBlobUrl,
-  useResolvedApiUrl,
-} from "@/api/mediaUrl";
+import { downloadApiFile, useResolvedApiUrl } from "@/api/mediaUrl";
 import type { Attachment as FileAttachment } from "@/api/types.gen";
 import {
   Attachment,
@@ -69,8 +66,6 @@ function VideoAttachment({
   const { t } = useTranslation();
   const preview = useImagePreview();
   const resolvedSrc = useResolvedApiUrl(src);
-  const isUnresolvedE2EE =
-    hasNodeBlobFetcher() && src.startsWith("/api/nodes/") && !resolvedSrc;
   const [thumbFailed, setThumbFailed] = useState(
     () => !isInlineVideoAttachment(file),
   );
@@ -114,20 +109,6 @@ function VideoAttachment({
         title={tooltip}
         aria-expanded={preview.file?.id === file.id}
         onClick={() => {
-          if (isUnresolvedE2EE) {
-            void resolveApiBlobUrl(src)
-              .then((blobUrl) =>
-                preview.open({
-                  id: file.id,
-                  name: file.name,
-                  src: blobUrl,
-                  kind: "video",
-                  downloadUrl,
-                }),
-              )
-              .catch(() => {});
-            return;
-          }
           preview.open({
             id: file.id,
             name: file.name,
@@ -148,7 +129,9 @@ function VideoAttachment({
               onClick={(event) => {
                 if (!hasNodeBlobFetcher()) return;
                 event.preventDefault();
-                void downloadApiFile(downloadUrl, file.name);
+                void downloadApiFile(downloadUrl, file.name).catch((err) => {
+                  toast.error(err instanceof Error ? err.message : String(err));
+                });
               }}
             >
               <Download />
@@ -271,10 +254,6 @@ export function ImageAttachment({
 }) {
   const preview = useImagePreview();
   const resolvedSrc = useResolvedApiUrl(image.src);
-  const isUnresolvedE2EE =
-    hasNodeBlobFetcher() &&
-    image.src.startsWith("/api/nodes/") &&
-    !resolvedSrc;
   return (
     <Attachment size="sm" className="attachment-chip attachment-image max-w-64">
       <AttachmentMedia variant="image">
@@ -287,12 +266,6 @@ export function ImageAttachment({
         aria-label={image.name}
         aria-expanded={preview.file?.id === image.id}
         onClick={() => {
-          if (isUnresolvedE2EE) {
-            void resolveApiBlobUrl(image.src)
-              .then((blobUrl) => preview.open({ ...image, src: blobUrl }))
-              .catch(() => {});
-            return;
-          }
           preview.open({ ...image, src: resolvedSrc ?? image.src });
         }}
       />
@@ -398,7 +371,11 @@ export function Attachments({
                       onClick={(event) => {
                         if (!hasNodeBlobFetcher()) return;
                         event.preventDefault();
-                        void downloadApiFile(url, file.name);
+                        void downloadApiFile(url, file.name).catch((err) => {
+                          toast.error(
+                            err instanceof Error ? err.message : String(err),
+                          );
+                        });
                       }}
                     >
                       <Download />
@@ -421,7 +398,11 @@ export function Attachments({
                   onClick={(event) => {
                     if (!hasNodeBlobFetcher()) return;
                     event.preventDefault();
-                    void downloadApiFile(url, file.name);
+                    void downloadApiFile(url, file.name).catch((err) => {
+                      toast.error(
+                        err instanceof Error ? err.message : String(err),
+                      );
+                    });
                   }}
                 />
               </AttachmentTrigger>

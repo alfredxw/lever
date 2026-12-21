@@ -1,9 +1,9 @@
 import type { JSONContent } from "@tiptap/core";
 import type { Node as ProseMirrorNode, Schema } from "@tiptap/pm/model";
 import { Transform } from "@tiptap/pm/transform";
-import type { QueryClient } from "@tanstack/react-query";
-import { useEffect, useSyncExternalStore } from "react";
-import { APIError, clientApi } from "@/api/client";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { APIError, clientApi, localQueryClient } from "@/api/client";
 import type {
   BookmarkNoteSettings,
   TaskNote,
@@ -11,7 +11,6 @@ import type {
   TaskNoteSummary,
 } from "@/api/types.gen";
 import i18n from "@/i18n";
-import { getActiveNoteClient } from "./noteAsset";
 import {
   bookmarkNotePath,
   bookmarkNoteQuery,
@@ -67,46 +66,155 @@ export class TaskNoteConflict extends Error {
   }
 }
 
-// Drafts outlive the editor so changing notes and opening Chat cannot lose edits.
-const sessions = new Map<string, SaveSession>();
-// Keep the document before IME input so only the committed edit is replayed.
-const compositions = new Map<string, ProseMirrorNode>();
-const listeners = new Set<() => void>();
-let snapshot = new Map<string, NoteDraft>();
-let summaries = new Map<string, Pick<NoteDraft, "note" | "error">>();
+type ClientDraftStore = {
+  // Drafts outlive the editor so changing notes and opening Chat cannot lose edits.
+  sessions: Map<string, SaveSession>;
+  // Keep the document before IME input so only the committed edit is replayed.
+  compositions: Map<string, ProseMirrorNode>;
+  snapshot: Map<string, NoteDraft>;
+  summaries: Map<string, Pick<NoteDraft, "note" | "error">>;
+  listeners: Set<() => void>;
+  summaryListeners: Set<() => void>;
+};
 
-function publish(id: string) {
-  const next = new Map(snapshot);
-  const draft = sessions.get(id)?.draft;
+const clientStores = new WeakMap<QueryClient, ClientDraftStore>();
+const dirtyClients = new Set<QueryClient>();
+const anySummaryListeners = new Set<() => void>();
+let allSummariesVersion = 0;
+
+function subscribeAnySummary(listener: () => void) {
+  anySummaryListeners.add(listener);
+  return () => {
+    anySummaryListeners.delete(listener);
+  };
+}
+
+function getAllSummariesVersion() {
+  return allSummariesVersion;
+}
+
+function getClientStore(client: QueryClient): ClientDraftStore {
+  let store = clientStores.get(client);
+  if (!store) {
+    store = {
+      sessions: new Map(),
+      compositions: new Map(),
+      snapshot: new Map(),
+      summaries: new Map(),
+      listeners: new Set(),
+      summaryListeners: new Set(),
+    };
+    clientStores.set(client, store);
+  }
+  return store;
+}
+
+function syncDirtyClient(client: QueryClient, store: ClientDraftStore) {
+  if (store.sessions.size > 0 || store.compositions.size > 0) {
+    dirtyClients.add(client);
+  } else {
+    dirtyClients.delete(client);
+  }
+}
+
+function publish(client: QueryClient, id: string) {
+  const store = getClientStore(client);
+  const next = new Map(store.snapshot);
+  const draft = store.sessions.get(id)?.draft;
   if (draft) next.set(id, draft);
   else next.delete(id);
-  snapshot = next;
+  store.snapshot = next;
   // Editing the body should not redraw the workspace and its note sidebar.
-  const previous = summaries.get(id);
+  const previous = store.summaries.get(id);
+  let summaryChanged = false;
   if (previous?.note !== draft?.note || previous?.error !== draft?.error) {
-    summaries = new Map(summaries);
-    if (draft) summaries.set(id, { note: draft.note, error: draft.error });
-    else summaries.delete(id);
+    summaryChanged = true;
+    store.summaries = new Map(store.summaries);
+    if (draft) store.summaries.set(id, { note: draft.note, error: draft.error });
+    else store.summaries.delete(id);
   }
-  for (const listener of listeners) listener();
+  syncDirtyClient(client, store);
+  for (const listener of store.listeners) listener();
+  if (summaryChanged) {
+    allSummariesVersion += 1;
+    for (const listener of store.summaryListeners) listener();
+    for (const listener of anySummaryListeners) listener();
+  }
 }
 
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
+export function clearClientNoteDrafts(client: QueryClient): void {
+  const store = clientStores.get(client);
+  dirtyClients.delete(client);
+  if (!store) return;
+  for (const session of store.sessions.values()) {
+    clearTimeout(session.timer);
+  }
+  const hadSnapshot = store.snapshot.size > 0;
+  const hadSummaries = store.summaries.size > 0;
+  store.sessions.clear();
+  store.compositions.clear();
+  if (hadSnapshot) store.snapshot = new Map();
+  if (hadSummaries) store.summaries = new Map();
+  if (hadSnapshot) {
+    for (const listener of store.listeners) listener();
+  }
+  if (hadSummaries) {
+    allSummariesVersion += 1;
+    for (const listener of store.summaryListeners) listener();
+    for (const listener of anySummaryListeners) listener();
+  }
 }
 
-export function useTaskDrafts() {
-  return useSyncExternalStore(subscribe, () => snapshot);
+export function getTaskDraft(
+  client: QueryClient,
+  id: string,
+): NoteDraft | undefined {
+  return clientStores.get(client)?.snapshot.get(id);
 }
 
-export function useTaskDraftSummaries() {
-  return useSyncExternalStore(subscribe, () => summaries);
+export function useTaskDraftsVersion() {
+  return useSyncExternalStore(subscribeAnySummary, getAllSummariesVersion);
+}
+
+export function useTaskDrafts(client?: QueryClient) {
+  const contextClient = useQueryClient();
+  const targetClient = client ?? contextClient;
+  const subscribeClient = useCallback(
+    (listener: () => void) => {
+      const store = getClientStore(targetClient);
+      store.listeners.add(listener);
+      return () => store.listeners.delete(listener);
+    },
+    [targetClient],
+  );
+  const getSnapshot = useCallback(
+    () => getClientStore(targetClient).snapshot,
+    [targetClient],
+  );
+  return useSyncExternalStore(subscribeClient, getSnapshot);
+}
+
+export function useTaskDraftSummaries(client?: QueryClient) {
+  const contextClient = useQueryClient();
+  const targetClient = client ?? contextClient;
+  const subscribeClient = useCallback(
+    (listener: () => void) => {
+      const store = getClientStore(targetClient);
+      store.summaryListeners.add(listener);
+      return () => store.summaryListeners.delete(listener);
+    },
+    [targetClient],
+  );
+  const getSnapshot = useCallback(
+    () => getClientStore(targetClient).summaries,
+    [targetClient],
+  );
+  return useSyncExternalStore(subscribeClient, getSnapshot);
 }
 
 async function cacheTaskNote(
   note: TaskNote,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   const { queryKey } = taskNoteQuery(note.id);
   await client.cancelQueries({ queryKey });
@@ -116,7 +224,7 @@ async function cacheTaskNote(
 export async function createTaskNote(
   input: Pick<TaskNote, "id" | "title"> &
     Pick<Partial<TaskNote>, "project" | "markdown" | "directory">,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   const created = await clientApi<TaskNote>(client, "/tasks/notes", input);
   await cacheTaskNote(created, client);
@@ -141,22 +249,28 @@ export async function createTaskNote(
 
 async function flushNoteEdits(
   id: string,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
-  if (compositions.has(id)) throw new Error(i18n.t("tasks.finishNoteInput"));
-  if (sessions.has(id)) await saveTaskNote(id, client);
+  const store = clientStores.get(client);
+  if (!store) return;
+  if (store.compositions.has(id)) throw new Error(i18n.t("tasks.finishNoteInput"));
+  if (store.sessions.has(id)) await saveTaskNote(id, client);
 }
 
 export async function flushTaskNoteEdits(
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
-  if (compositions.size) throw new Error(i18n.t("tasks.finishNoteInput"));
-  await Promise.all([...sessions.keys()].map((id) => saveTaskNote(id, client)));
+  const store = clientStores.get(client);
+  if (!store) return;
+  if (store.compositions.size) throw new Error(i18n.t("tasks.finishNoteInput"));
+  await Promise.all(
+    [...store.sessions.keys()].map((id) => saveTaskNote(id, client)),
+  );
 }
 
 async function cacheChangedNote(
   note: TaskNote,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   if (note.state !== "deleted") await cacheTaskNote(note, client);
   await client.cancelQueries({ queryKey: taskNotesQuery.queryKey });
@@ -176,7 +290,7 @@ async function cacheChangedNote(
 export async function setTaskNoteProject(
   summary: TaskNoteSummary,
   project: string,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   await flushNoteEdits(summary.id, client);
   const path = taskNotePath(summary.id);
@@ -206,7 +320,7 @@ export async function setTaskNoteProject(
 export async function renameTaskNote(
   summary: TaskNoteSummary,
   title: string,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   await flushNoteEdits(summary.id, client);
   const path = taskNotePath(summary.id);
@@ -235,7 +349,7 @@ export async function renameTaskNote(
 export async function setTaskNoteState(
   note: TaskNoteSummary,
   state: TaskNoteState,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   if (note.state !== "deleted") await flushNoteEdits(note.id, client);
   const saved = await clientApi<TaskNote>(
@@ -252,7 +366,7 @@ async function mutateTaskNoteMarkdown(
   noteId: string,
   transform: (doc: JSONContent) => JSONContent | null,
   linkSessionId?: string,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<TaskNote | null> {
   await flushNoteEdits(noteId, client);
   const path = taskNotePath(noteId);
@@ -312,7 +426,7 @@ async function mutateTaskNoteMarkdown(
 
 export async function setBookmarkNote(
   noteId: string,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<BookmarkNoteSettings> {
   const saved = await clientApi<BookmarkNoteSettings>(
     client,
@@ -328,7 +442,7 @@ export async function appendConversationToNote(
   noteId: string,
   target: ConversationLinkAttrs,
   options: { remark?: string; asTask?: boolean } = {},
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<TaskNote> {
   const taskId = options.asTask ? crypto.randomUUID() : undefined;
   const saved = await mutateTaskNoteMarkdown(
@@ -352,7 +466,7 @@ export async function saveClipToNote(
     asTask?: boolean;
     position?: "prepend" | "append";
   } = {},
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<{ note: TaskNote; insertedBlocks: JSONContent[] }> {
   const taskId = options.asTask ? crypto.randomUUID() : undefined;
   const insertedBlocks = clipEntryBlocks(clip, {
@@ -376,7 +490,7 @@ export async function createNoteWithClip(
   title: string,
   clip: NoteClipPayload,
   options: { remark?: string; asTask?: boolean } = {},
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<{ note: TaskNote; insertedBlocks: JSONContent[] }> {
   const taskId = options.asTask ? crypto.randomUUID() : undefined;
   const insertedBlocks = clipEntryBlocks(clip, {
@@ -411,7 +525,7 @@ export async function createNoteWithClip(
 export async function saveClipToDefaultNote(
   clip: NoteClipPayload,
   defaultTitle: string,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<{ note: TaskNote; insertedBlocks: JSONContent[]; created: boolean }> {
   const [setting, notes] = await Promise.all([
     client.fetchQuery({ ...bookmarkNoteQuery, staleTime: 0 }),
@@ -452,7 +566,7 @@ export async function moveClipBetweenNotes(
   destination: { kind: "note"; id: string } | { kind: "create"; title: string },
   clip: NoteClipPayload,
   options: { remark?: string; asTask?: boolean } = {},
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<{ note: TaskNote; insertedBlocks: JSONContent[]; removed: boolean }> {
   const result =
     destination.kind === "create"
@@ -498,7 +612,7 @@ export async function createNoteWithConversation(
   title: string,
   target: ConversationLinkAttrs,
   options: { remark?: string; asTask?: boolean } = {},
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<TaskNote> {
   const taskId = options.asTask ? crypto.randomUUID() : undefined;
   const created = await createTaskNote(
@@ -576,17 +690,22 @@ function rebaseDisjointDoc(
 
 export function taskNoteSnapshot(
   fallback: TaskNote,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): NoteDraft {
   const saved =
     client.getQueryData<TaskNote>(taskNoteQuery(fallback.id).queryKey) ??
     fallback;
-  return sessions.get(fallback.id)?.draft ?? { base: saved, note: saved };
+  return (
+    clientStores.get(client)?.sessions.get(fallback.id)?.draft ?? {
+      base: saved,
+      note: saved,
+    }
+  );
 }
 
 export function saveTaskNote(
   id: string,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<TaskNote> {
   return persistTaskNote(id, true, client);
 }
@@ -617,10 +736,11 @@ function scheduleTaskNote(id: string, session: SaveSession) {
 function persistTaskNote(
   id: string,
   flush: boolean,
-  fallbackClient: QueryClient = getActiveNoteClient(),
+  fallbackClient: QueryClient = localQueryClient,
 ): Promise<TaskNote> {
-  const session = sessions.get(id);
-  if (!session) return fallbackClient.ensureQueryData(taskNoteQuery(id));
+  const store = clientStores.get(fallbackClient);
+  const session = store?.sessions.get(id);
+  if (!session || !store) return fallbackClient.ensureQueryData(taskNoteQuery(id));
   const client = session.client;
   if (session.draft.error instanceof TaskNoteConflict)
     return Promise.reject(session.draft.error);
@@ -633,7 +753,7 @@ function persistTaskNote(
     try {
       if (session.draft.error) {
         session.draft = { ...session.draft, error: undefined };
-        publish(id);
+        publish(client, id);
       }
       while (true) {
         const current = session.draft;
@@ -663,13 +783,19 @@ function persistTaskNote(
           }
           throw error;
         }
+        if (store.sessions.get(id) !== session) {
+          return saved;
+        }
         const cached = await cacheTaskNote(saved, client);
         if (current.doc && !saved.merged) {
           parsedDocuments.set(cached, current.doc);
         }
+        if (store.sessions.get(id) !== session) {
+          return saved;
+        }
         if (current === session.draft) {
-          sessions.delete(id);
-          publish(id);
+          store.sessions.delete(id);
+          publish(client, id);
           return saved;
         }
         // Advance the baseline while preserving newer edits made during the request.
@@ -724,7 +850,7 @@ function persistTaskNote(
           dirtyDoc: nextDirtyDoc,
           error: nextError,
         };
-        publish(id);
+        publish(client, id);
         if (session.draft.error instanceof TaskNoteConflict)
           throw session.draft.error;
         // An acknowledgement must not turn continuous typing into a write loop.
@@ -732,13 +858,15 @@ function persistTaskNote(
         if (!flush) return saved;
       }
     } catch (error) {
-      session.draft = { ...session.draft, error };
-      session.dirtySince ??= Date.now();
-      publish(id);
+      if (store.sessions.get(id) === session) {
+        session.draft = { ...session.draft, error };
+        session.dirtySince ??= Date.now();
+        publish(client, id);
+      }
       throw error;
     } finally {
       session.pending = undefined;
-      if (sessions.get(id) === session) scheduleTaskNote(id, session);
+      if (store.sessions.get(id) === session) scheduleTaskNote(id, session);
     }
   })();
   return session.pending;
@@ -747,22 +875,23 @@ function persistTaskNote(
 export function changeTaskNote(
   base: TaskNote,
   fields: Partial<Pick<TaskNote, "title" | "project">>,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
-  const draft = sessions.get(base.id)?.draft ?? { base, note: base };
+  const draft = taskNoteSnapshot(base, client);
   queueTaskDraft({ ...draft, note: { ...draft.note, ...fields } }, client);
 }
 
 function queueTaskDraft(
   draft: NoteDraft,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
+  const store = getClientStore(client);
   const { id } = draft.note;
-  let session = sessions.get(id);
+  let session = store.sessions.get(id);
   const now = Date.now();
   if (!session) {
     session = { client, draft, changedAt: now };
-    sessions.set(id, session);
+    store.sessions.set(id, session);
   } else {
     session.client = client;
     session.draft = draft;
@@ -770,14 +899,14 @@ function queueTaskDraft(
   session.dirtySince ??= now;
   session.changedAt = now;
   scheduleTaskNote(id, session);
-  publish(id);
+  publish(client, id);
 }
 
 export function changeTaskNoteDocument(
   note: TaskNote,
   before: ProseMirrorNode,
   after: ProseMirrorNode,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   const draft = taskNoteSnapshot(note, client);
   const current = noteDraftDocument(draft, before.type.schema);
@@ -793,17 +922,28 @@ export function changeTaskNoteDocument(
   );
 }
 
-export function markTaskNoteComposing(id: string, before: ProseMirrorNode) {
-  if (!compositions.has(id)) compositions.set(id, before);
+export function markTaskNoteComposing(
+  id: string,
+  before: ProseMirrorNode,
+  client: QueryClient = localQueryClient,
+) {
+  const store = getClientStore(client);
+  if (!store.compositions.has(id)) {
+    store.compositions.set(id, before);
+    syncDirtyClient(client, store);
+  }
 }
 
 export function finishTaskNoteComposition(
   note: TaskNote,
   after?: ProseMirrorNode,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
-  const before = compositions.get(note.id);
-  compositions.delete(note.id);
+  const store = clientStores.get(client);
+  if (!store) return;
+  const before = store.compositions.get(note.id);
+  store.compositions.delete(note.id);
+  syncDirtyClient(client, store);
   if (before && after && !before.eq(after))
     changeTaskNoteDocument(note, before, after, client);
 }
@@ -811,10 +951,12 @@ export function finishTaskNoteComposition(
 export async function recoverTaskNote(
   id: string,
   title: string,
-  fallbackClient: QueryClient = getActiveNoteClient(),
+  fallbackClient: QueryClient = localQueryClient,
 ) {
-  const session = sessions.get(id);
-  if (!session || !(session.draft.error instanceof TaskNoteConflict)) return;
+  const store = clientStores.get(fallbackClient);
+  const session = store?.sessions.get(id);
+  if (!session || !store || !(session.draft.error instanceof TaskNoteConflict))
+    return;
   const client = session.client ?? fallbackClient;
   const current = session.draft;
   if (session.recovery?.draft !== current) {
@@ -842,9 +984,9 @@ export async function recoverTaskNote(
   const latest = await clientApi<TaskNote>(client, taskNotePath(id));
   await cacheTaskNote(latest, client);
   const copy = await createTaskNote(input, client);
-  if (current === sessions.get(id)?.draft) {
-    sessions.delete(id);
-    publish(id);
+  if (current === store.sessions.get(id)?.draft) {
+    store.sessions.delete(id);
+    publish(client, id);
   }
   return copy;
 }
@@ -852,13 +994,19 @@ export async function recoverTaskNote(
 export function useUnsavedTaskWarning() {
   useEffect(() => {
     const flush = () => {
-      for (const id of sessions.keys()) void saveTaskNote(id).catch(() => {});
+      for (const client of [...dirtyClients]) {
+        const store = clientStores.get(client);
+        if (!store) continue;
+        for (const id of store.sessions.keys()) {
+          void saveTaskNote(id, client).catch(() => {});
+        }
+      }
     };
     const hide = () => {
       if (document.visibilityState === "hidden") flush();
     };
     const warn = (event: BeforeUnloadEvent) => {
-      if (!sessions.size && !compositions.size) return;
+      if (dirtyClients.size === 0) return;
       flush();
       event.preventDefault();
       event.returnValue = "";

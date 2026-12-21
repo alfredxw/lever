@@ -10,6 +10,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import App from "./App";
 import { migrateDeviceDrafts } from "@/features/chat/composerDraft";
+import { clearClientNoteDrafts } from "@/features/tasks/useTaskNote";
 import { preparePeerOverview } from "@/api/peerTransport";
 import { clearPeerCache, localApi } from "@/api/client";
 import {
@@ -155,6 +156,7 @@ export function DesktopApp() {
     const activeIds = new Set(directoryEntries.map((entry) => entry.node.nodeId));
     for (const [nodeId, host] of peerHostsRef.current) {
       if (activeIds.has(nodeId)) continue;
+      clearClientNoteDrafts(host.client);
       clearPeerCache(host.client);
       host.client.clear();
       peerHostsRef.current.delete(nodeId);
@@ -164,6 +166,7 @@ export function DesktopApp() {
   useEffect(
     () => () => {
       for (const host of peerHostsRef.current.values()) {
+        clearClientNoteDrafts(host.client);
         clearPeerCache(host.client);
         host.client.clear();
       }

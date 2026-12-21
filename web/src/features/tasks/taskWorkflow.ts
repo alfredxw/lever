@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useMutation, useQuery, type QueryClient } from "@tanstack/react-query";
-import { clientApi } from "@/api/client";
+import { clientApi, localQueryClient } from "@/api/client";
 import { useHost, useHostRegistry } from "@/api/hostContext";
 import type {
   Issue,
@@ -10,7 +10,6 @@ import type {
   IssueUpdate,
   TaskExecution,
 } from "@/api/types.gen";
-import { getActiveNoteClient } from "./noteAsset";
 import type { TaskTarget } from "./useTaskDispatch";
 
 export type TaskWorkflow = {
@@ -56,7 +55,7 @@ export function issueToTaskWorkflow(issue: Issue): TaskWorkflow {
 async function invalidateIssueWorkflowQueries(
   action: TaskWorkflowAction,
   id?: string,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   await Promise.all(
     [
@@ -76,7 +75,7 @@ export async function changeTaskWorkflow(
   target: TaskTarget,
   action: TaskWorkflowAction,
   optionsInput?: TaskWorkflowActionOptions,
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ) {
   const options: TaskWorkflowActionOptions = optionsInput ?? {};
   if (action === "delete") {
@@ -145,7 +144,7 @@ export async function batchChangeTaskWorkflow(
   targets: TaskTarget[],
   action: TaskWorkflowAction,
   options?: { snoozedUntil?: number },
-  client: QueryClient = getActiveNoteClient(),
+  client: QueryClient = localQueryClient,
 ): Promise<TaskWorkflowBatchResult> {
   const raw = await clientApi<IssueBatchResult>(
     client,

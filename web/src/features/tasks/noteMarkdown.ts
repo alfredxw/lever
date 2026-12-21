@@ -1,12 +1,16 @@
 import { Node } from "@tiptap/core";
+import type { QueryClient } from "@tanstack/react-query";
+import { hasNodeBlobFetcher, localQueryClient } from "@/api/client";
+import { releaseBlobUrl, resolveRetainedApiBlobUrl } from "@/api/mediaUrl";
 import { markdownTitle, noteAssetURL } from "./noteAsset";
 
-export const MarkdownImage = Node.create({
+export const MarkdownImage = Node.create<{ client: QueryClient }>({
   name: "markdownImage",
   inline: true,
   group: "inline",
   atom: true,
   markdownTokenName: "image",
+  addOptions: () => ({ client: localQueryClient }),
   addAttributes: () => ({
     src: { default: "" },
     alt: { default: "" },
@@ -31,7 +35,8 @@ export const MarkdownImage = Node.create({
   renderHTML({ node }) {
     const { src, alt, title } = node.attrs;
     const url =
-      noteAssetURL(src, alt) ?? (/^https?:\/\//i.test(src) ? src : undefined);
+      noteAssetURL(src, alt, this.options.client) ??
+      (/^https?:\/\//i.test(src) ? src : undefined);
     return [
       "img",
       {
@@ -42,6 +47,91 @@ export const MarkdownImage = Node.create({
         loading: "lazy",
       },
     ];
+  },
+  addNodeView() {
+    const client = this.options.client;
+    return ({ node, view }) => {
+      const img = view.dom.ownerDocument.createElement("img");
+      img.loading = "lazy";
+      let abort: AbortController | undefined;
+      let retainedBlobUrl: string | undefined;
+
+      const releaseCurrent = () => {
+        abort?.abort();
+        abort = undefined;
+        if (retainedBlobUrl) {
+          releaseBlobUrl(retainedBlobUrl);
+          retainedBlobUrl = undefined;
+        }
+      };
+
+      const syncAttrs = (attrs: Record<string, unknown>) => {
+        const rawSrc = String(attrs.src ?? "");
+        const alt = String(attrs.alt ?? "");
+        const title = typeof attrs.title === "string" ? attrs.title : null;
+        img.dataset.markdownSrc = rawSrc;
+        img.alt = alt || rawSrc;
+        if (title !== null) img.title = title;
+        else img.removeAttribute("title");
+
+        releaseCurrent();
+        const url =
+          noteAssetURL(rawSrc, alt, client) ??
+          (/^https?:\/\//i.test(rawSrc) ? rawSrc : undefined);
+        if (!url) {
+          img.removeAttribute("src");
+          return;
+        }
+        if (hasNodeBlobFetcher() && url.startsWith("/api/nodes/")) {
+          img.removeAttribute("src");
+          const controller = new AbortController();
+          abort = controller;
+          void resolveRetainedApiBlobUrl(url, controller.signal)
+            .then((blobUrl) => {
+              if (controller.signal.aborted) {
+                releaseBlobUrl(blobUrl);
+                return;
+              }
+              retainedBlobUrl = blobUrl;
+              img.src = blobUrl;
+            })
+            .catch(() => {
+              /* Ignore abort or offline host errors. */
+            });
+        } else {
+          img.src = url;
+        }
+      };
+
+      let currentSrc = String(node.attrs.src ?? "");
+      let currentAlt = String(node.attrs.alt ?? "");
+      let currentTitle = node.attrs.title ?? null;
+      syncAttrs(node.attrs);
+
+      return {
+        dom: img,
+        update(next) {
+          if (next.type !== node.type) return false;
+          const nextSrc = String(next.attrs.src ?? "");
+          const nextAlt = String(next.attrs.alt ?? "");
+          const nextTitle = next.attrs.title ?? null;
+          if (
+            nextSrc !== currentSrc ||
+            nextAlt !== currentAlt ||
+            nextTitle !== currentTitle
+          ) {
+            currentSrc = nextSrc;
+            currentAlt = nextAlt;
+            currentTitle = nextTitle;
+            syncAttrs(next.attrs);
+          }
+          return true;
+        },
+        destroy() {
+          releaseCurrent();
+        },
+      };
+    };
   },
 });
 

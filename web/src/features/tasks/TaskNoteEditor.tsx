@@ -27,6 +27,7 @@ import {
   type Node as ProseMirrorNode,
 } from "@tiptap/pm/model";
 import { fetchLocalOverview } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Overview,
@@ -261,6 +262,7 @@ export function TaskNoteEditor({
 }) {
   const { t, i18n } = useTranslation();
   useLocalDayKey();
+  const host = useHost();
   const id = useId();
   const [suggestion, setSuggestion] = useState<SuggestionQuery>();
   const suggestionRef = useRef<SuggestionQuery>(undefined);
@@ -285,7 +287,7 @@ export function TaskNoteEditor({
   const [tableMenuOpen, setTableMenuOpen] = useState(false);
   const [, updateTableSelection] = useState(0);
   const [initialContent] = useState(() => {
-    const draft = taskNoteSnapshot(note);
+    const draft = taskNoteSnapshot(note, host.client);
     return (
       draft.doc?.toJSON() ?? markdownToNoteDoc(draft.note.markdown ?? "")
     ) as JSONContent;
@@ -294,7 +296,10 @@ export function TaskNoteEditor({
   const compositionTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
-  const extensions = useMemo(() => taskNoteExtensions(note.id), [note.id]);
+  const extensions = useMemo(
+    () => taskNoteExtensions(note.id, host.client),
+    [note.id, host.client],
+  );
   const overview = useQuery({
     queryKey: ["overview"],
     queryFn: fetchLocalOverview,
@@ -789,7 +794,10 @@ export function TaskNoteEditor({
   }
 
   function syncNote(editor: Editor) {
-    const incoming = noteDraftDocument(taskNoteSnapshot(note), editor.schema);
+    const incoming = noteDraftDocument(
+      taskNoteSnapshot(note, host.client),
+      editor.schema,
+    );
     const change = taskDocumentChange(editor.state.doc, incoming);
     if (!change) return;
     const tr = editor.state.tr
@@ -823,7 +831,7 @@ export function TaskNoteEditor({
     try {
       let assets: ProseMirrorNode[] = [];
       for (const file of files) {
-        const asset = await uploadNoteAsset(note.id, file);
+        const asset = await uploadNoteAsset(note.id, file, host.client);
         if (editor.isDestroyed) return;
         assets.push(editor.schema.nodes.noteAsset.create(asset));
       }
@@ -1026,7 +1034,7 @@ export function TaskNoteEditor({
         compositionTimer.current = setTimeout(() => {
           if (!editor || editor.isDestroyed || editor.view.composing) return;
           composing.current = false;
-          finishTaskNoteComposition(note, editor.state.doc);
+          finishTaskNoteComposition(note, editor.state.doc, host.client);
           syncNote(editor);
           onStateChange(noteSelection(editor));
           updateSuggestions(editor);
@@ -1153,8 +1161,14 @@ export function TaskNoteEditor({
     editorProps,
     onUpdate: ({ editor, transaction }) => {
       if (composing.current || editor.view.composing)
-        markTaskNoteComposing(note.id, transaction.before);
-      else changeTaskNoteDocument(note, transaction.before, editor.state.doc);
+        markTaskNoteComposing(note.id, transaction.before, host.client);
+      else
+        changeTaskNoteDocument(
+          note,
+          transaction.before,
+          editor.state.doc,
+          host.client,
+        );
     },
     onTransaction: ({ editor, transaction, appendedTransactions }) => {
       if (composing.current || editor.view.composing) return;
@@ -1199,17 +1213,17 @@ export function TaskNoteEditor({
     return () => {
       clearTimeout(compositionTimer.current);
       if (editor && !editor.isDestroyed && !editor.view.composing)
-        finishTaskNoteComposition(note, editor.state.doc);
-      else finishTaskNoteComposition(note);
-      void saveTaskNote(note.id).catch(() => {});
+        finishTaskNoteComposition(note, editor.state.doc, host.client);
+      else finishTaskNoteComposition(note, undefined, host.client);
+      void saveTaskNote(note.id, host.client).catch(() => {});
       onEditor(null);
     };
-  }, [editor, onEditor, onStateChange]);
+  }, [editor, host.client, onEditor, onStateChange]);
 
   useLayoutEffect(() => {
     if (!editor || composing.current || editor.view.composing) return;
     syncNote(editor);
-  }, [editor, note]);
+  }, [editor, note, host.client]);
 
   useEffect(() => {
     const input = assetInput.current;

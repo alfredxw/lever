@@ -2,6 +2,7 @@ import type { ComponentProps, ReactNode } from "react";
 import { useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { APIError } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { TaskNoteSummary } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
 import { taskNoteQuery } from "./noteQueries";
@@ -23,11 +24,12 @@ export function TaskNotePane({
   empty: ReactNode;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const note = useQuery({
     ...taskNoteQuery(id),
     enabled: props.visible && !!id,
   });
-  const draft = useTaskDraftSummaries().get(id);
+  const draft = useTaskDraftSummaries(host.client).get(id);
   const current = draft?.note ?? note.data;
   const conflict = notes.data?.find((item) => item.id === id)?.conflict;
   const localize = (error: Error) =>
@@ -48,7 +50,7 @@ export function TaskNotePane({
         <ErrorNotice error={conflict} retry={() => void notes.refetch()} />
       ) : current ? (
         <TaskNoteView
-          key={id}
+          key={`${host.id}:${id}`}
           {...props}
           note={current}
           library={notes.data ?? []}

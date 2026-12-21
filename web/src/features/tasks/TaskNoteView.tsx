@@ -344,7 +344,7 @@ export function TaskNoteView({
       );
     setSendingIds((current) => new Set(current).add(id));
     try {
-      finishTaskNoteComposition(note, editor.state.doc);
+      finishTaskNoteComposition(note, editor.state.doc, host.client);
       await dispatch(
         { id, noteId: note.id, record: "note", images: taskImages(block) },
         options,
@@ -449,12 +449,15 @@ export function TaskNoteView({
       const id = block.id ?? setTaskMarker(editor, block, block.done, false);
       setPromotingIds((prev) => new Set(prev).add(key).add(id));
       try {
-        finishTaskNoteComposition(note, editor.state.doc);
-        await promoteNoteTaskToIssue({
-          noteId: note.id,
-          noteTaskId: id,
-          assigneeAgentId,
-        });
+        finishTaskNoteComposition(note, editor.state.doc, host.client);
+        await promoteNoteTaskToIssue(
+          {
+            noteId: note.id,
+            noteTaskId: id,
+            assigneeAgentId,
+          },
+          host.client,
+        );
         toast.success(t("tasks.notePromotedToast"));
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
@@ -467,7 +470,7 @@ export function TaskNoteView({
         });
       }
     },
-    [editor, note, promotingIds, t],
+    [editor, host.client, note, promotingIds, t],
   );
 
   const linesByKey = useMemo(
@@ -606,7 +609,7 @@ export function TaskNoteView({
   const conflict = saveError instanceof TaskNoteConflict;
   async function recover() {
     if (editor?.view.composing) return;
-    if (editor) finishTaskNoteComposition(note, editor.state.doc);
+    if (editor) finishTaskNoteComposition(note, editor.state.doc, host.client);
     setRecovering(true);
     try {
       const title = t("tasks.recoveredNote", {
@@ -614,7 +617,7 @@ export function TaskNoteView({
           .slice(0, 75)
           .join(""),
       });
-      const copy = await recoverTaskNote(note.id, title);
+      const copy = await recoverTaskNote(note.id, title, host.client);
       if (copy) toast.success(t("tasks.recovered", { title: copy.title }));
     } catch (error) {
       toast.error(String(error));
@@ -694,7 +697,7 @@ export function TaskNoteView({
             placeholder={title}
             maxLength={100}
             onChange={(event) =>
-              changeTaskNote(note, { title: event.target.value })
+              changeTaskNote(note, { title: event.target.value }, host.client)
             }
           />
         </div>
@@ -736,7 +739,7 @@ export function TaskNoteView({
               disabled={!editor}
               onSelect={() =>
                 editor &&
-                void exportNoteMarkdown(title, editor).catch((e) =>
+                void exportNoteMarkdown(title, editor, host.client).catch((e) =>
                   toast.error(String(e)),
                 )
               }
@@ -769,13 +772,17 @@ export function TaskNoteView({
                     <DropdownMenuItem
                       onSelect={() => {
                         const prev = note.project;
-                        changeTaskNote(note, { project: "" });
+                        changeTaskNote(note, { project: "" }, host.client);
                         toast(t("tasks.projectTree.movedNoteToFree"), {
                           duration: 8_000,
                           action: {
                             label: t("tasks.undo"),
                             onClick: () =>
-                              changeTaskNote(note, { project: prev }),
+                              changeTaskNote(
+                                note,
+                                { project: prev },
+                                host.client,
+                              ),
                           },
                         });
                       }}
@@ -788,7 +795,7 @@ export function TaskNoteView({
                       key={proj.id}
                       onSelect={() => {
                         const prev = note.project;
-                        changeTaskNote(note, { project: proj.name });
+                        changeTaskNote(note, { project: proj.name }, host.client);
                         toast(
                           t("tasks.projectTree.movedNoteToProject", {
                             project: proj.name,
@@ -798,7 +805,11 @@ export function TaskNoteView({
                             action: {
                               label: t("tasks.undo"),
                               onClick: () =>
-                                changeTaskNote(note, { project: prev }),
+                                changeTaskNote(
+                                  note,
+                                  { project: prev },
+                                  host.client,
+                                ),
                             },
                           },
                         );
@@ -972,7 +983,7 @@ export function TaskNoteView({
                 onClose={() => setEditingProject(false)}
                 onSave={(project) => {
                   if (project !== (note.project ?? ""))
-                    changeTaskNote(note, { project });
+                    changeTaskNote(note, { project }, host.client);
                 }}
               />
             )}
@@ -983,7 +994,8 @@ export function TaskNoteView({
                   retry={
                     conflict
                       ? undefined
-                      : () => void saveTaskNote(note.id).catch(() => {})
+                      : () =>
+                          void saveTaskNote(note.id, host.client).catch(() => {})
                   }
                 />
                 {conflict && (

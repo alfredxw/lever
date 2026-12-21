@@ -2,11 +2,13 @@ import { useRef, useState } from "react";
 import { FileInput } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { useHost } from "@/api/hostContext";
 import { Button } from "@/components/ui/button";
 import { importNoteFile } from "./noteFiles";
 
 export function NoteImport({ onOpen }: { onOpen: (id: string) => void }) {
   const { t } = useTranslation();
+  const host = useHost();
   const input = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   return (
@@ -32,7 +34,7 @@ export function NoteImport({ onOpen }: { onOpen: (id: string) => void }) {
           if (!file) return;
           setBusy(true);
           try {
-            onOpen((await importNoteFile(file)).id);
+            onOpen((await importNoteFile(file, host.client)).id);
           } catch (e) {
             toast.error(String(e));
           } finally {
