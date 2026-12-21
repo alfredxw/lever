@@ -31,20 +31,29 @@ type TrayMonitor struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu          sync.Mutex
-	mode        string
-	summary     TrayStatusSummary
-	hasEmitted  bool
-	refreshTrig chan struct{}
+	mu            sync.Mutex
+	mode          string
+	summary       TrayStatusSummary
+	hasEmitted    bool
+	refreshTrig   chan struct{}
+	summaryTrig   chan struct{}
+	keepAwakeTrig chan struct{}
+
+	metricsInterval time.Duration
+	summaryInterval time.Duration
 
 	agents        map[string]string
 	conversations map[string]model.Conversation
 	runs          map[string]model.Run
 	requests      map[string]model.Request
-	delegationVis string
-	keepAwake     model.KeepAwakeSettings
-	seeded        bool
-	seenNotices   map[string]struct{}
+	delegationVis     string
+	keepAwake         model.KeepAwakeSettings
+	seeded            bool
+	seenNotices       map[string]struct{}
+	hasUnifiedSummary bool
+	unifiedPending    int
+	unifiedRunning    int
+	offlineHostCount  int
 }
 
 func NewTrayMonitor(origin, pairURL, initialMode string, onSummary func(TrayStatusSummary), onNotice func(TrayNotice)) *TrayMonitor {
@@ -57,6 +66,8 @@ func NewTrayMonitor(origin, pairURL, initialMode string, onSummary func(TrayStat
 		mode:          initialMode,
 		summary:       DefaultTraySummary(),
 		refreshTrig:   make(chan struct{}, 1),
+		summaryTrig:   make(chan struct{}, 1),
+		keepAwakeTrig: make(chan struct{}, 1),
 		agents:        make(map[string]string),
 		conversations: make(map[string]model.Conversation),
 		runs:          make(map[string]model.Run),
@@ -144,8 +155,31 @@ func (m *TrayMonitor) applyKeepAwake(cfg model.KeepAwakeSettings) {
 }
 
 func (m *TrayMonitor) triggerMetricsRefresh() {
+	if m.refreshTrig == nil {
+		return
+	}
 	select {
 	case m.refreshTrig <- struct{}{}:
+	default:
+	}
+}
+
+func (m *TrayMonitor) triggerAttentionSummaryRefresh() {
+	if m.summaryTrig == nil {
+		return
+	}
+	select {
+	case m.summaryTrig <- struct{}{}:
+	default:
+	}
+}
+
+func (m *TrayMonitor) triggerKeepAwakeRefresh() {
+	if m.keepAwakeTrig == nil {
+		return
+	}
+	select {
+	case m.keepAwakeTrig <- struct{}{}:
 	default:
 	}
 }
@@ -207,7 +241,25 @@ func (m *TrayMonitor) syncOverview() (int64, error) {
 		return 0, err
 	}
 	m.applyOverview(ov)
+	m.triggerAttentionSummaryRefresh()
 	return ov.Cursor, nil
+}
+
+func (m *TrayMonitor) refreshAttentionSummary() {
+	var summary model.AttentionSummary
+	if err := m.fetchJSON(m.ctx, "/api/attention/summary", &summary); err != nil {
+		return
+	}
+	m.mu.Lock()
+	m.hasUnifiedSummary = true
+	m.unifiedPending = summary.Counts.TotalPending
+	m.unifiedRunning = summary.Counts.RunningCount
+	m.offlineHostCount = summary.Counts.OfflineHostCount
+	next, changed := m.recomputeCountsLocked()
+	m.mu.Unlock()
+	if changed && m.onSummary != nil {
+		m.onSummary(next)
+	}
 }
 
 func (m *TrayMonitor) applyOverview(ov model.Overview) {
@@ -278,16 +330,20 @@ func (m *TrayMonitor) streamEvents(after int64) error {
 	var (
 		debounceMu    sync.Mutex
 		debounceTimer *time.Timer
-		pendingEmit   *TrayStatusSummary
+		pendingEmit   bool
 	)
 	flushDebounced := func() {
 		debounceMu.Lock()
-		s := pendingEmit
-		pendingEmit = nil
+		shouldEmit := pendingEmit
+		pendingEmit = false
 		debounceMu.Unlock()
-		if s != nil && m.onSummary != nil {
-			m.onSummary(*s)
+		if !shouldEmit || m.ctx.Err() != nil || m.onSummary == nil {
+			return
 		}
+		m.mu.Lock()
+		latest := m.summary
+		m.mu.Unlock()
+		m.onSummary(latest)
 	}
 	defer func() {
 		debounceMu.Lock()
@@ -296,10 +352,9 @@ func (m *TrayMonitor) streamEvents(after int64) error {
 		}
 		debounceMu.Unlock()
 	}()
-	scheduleEmit := func(s TrayStatusSummary) {
+	scheduleEmit := func() {
 		debounceMu.Lock()
-		cp := s
-		pendingEmit = &cp
+		pendingEmit = true
 		if debounceTimer == nil {
 			debounceTimer = time.AfterFunc(150*time.Millisecond, flushDebounced)
 		} else {
@@ -330,9 +385,9 @@ func (m *TrayMonitor) streamEvents(after int64) error {
 				}
 				var ev model.Event
 				if json.Unmarshal([]byte(payload), &ev) == nil {
-					if summary, changed, notice := m.applyEvent(ev); changed || notice != nil {
+					if _, changed, notice := m.applyEvent(ev); changed || notice != nil {
 						if changed {
-							scheduleEmit(summary)
+							scheduleEmit()
 						}
 						if notice != nil && m.onNotice != nil {
 							m.onNotice(*notice)
@@ -360,8 +415,12 @@ func (m *TrayMonitor) applyEvent(ev model.Event) (TrayStatusSummary, bool, *Tray
 		return TrayStatusSummary{}, false, nil
 	}
 	if ev.Type == "keep-awake-settings" {
-		go m.refreshKeepAwake()
+		m.triggerKeepAwakeRefresh()
 		return TrayStatusSummary{}, false, nil
+	}
+	switch ev.Type {
+	case "run", "request", "script-decision", "pr-alert", "session-pr", "automation-runs", "automations", "issues", "work-items", "cloud-devices":
+		m.triggerAttentionSummaryRefresh()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -500,8 +559,15 @@ func (m *TrayMonitor) recomputeCountsLocked() (TrayStatusSummary, bool) {
 	}
 
 	next := m.summary
-	next.PendingCount = pending
-	next.RunningCount = len(runningSessions)
+	if m.hasUnifiedSummary {
+		next.PendingCount = m.unifiedPending
+		next.RunningCount = m.unifiedRunning
+		next.OfflineHostCount = m.offlineHostCount
+	} else {
+		next.PendingCount = pending
+		next.RunningCount = len(runningSessions)
+		next.OfflineHostCount = 0
+	}
 	next.UnreadCount = unread
 	next.KeepAwakeMode = string(m.keepAwake.Mode)
 	next.KeepAwakeActive = m.keepAwake.Active
@@ -512,26 +578,47 @@ func (m *TrayMonitor) recomputeCountsLocked() (TrayStatusSummary, bool) {
 	return next, changed
 }
 
+func (m *TrayMonitor) refreshModeMetrics() {
+	m.mu.Lock()
+	mode := m.mode
+	m.mu.Unlock()
+	if mode == TrayStatusTextQuota {
+		m.refreshQuota()
+	} else if mode == TrayStatusTextToday {
+		m.refreshTodayStats()
+	}
+}
+
 func (m *TrayMonitor) runMetricsLoop() {
-	ticker := time.NewTicker(2 * time.Minute)
+	metricsInterval := m.metricsInterval
+	if metricsInterval <= 0 {
+		metricsInterval = 2 * time.Minute
+	}
+	summaryInterval := m.summaryInterval
+	if summaryInterval <= 0 {
+		summaryInterval = 20 * time.Second
+	}
+	ticker := time.NewTicker(metricsInterval)
+	summaryTicker := time.NewTicker(summaryInterval)
 	defer ticker.Stop()
+	defer summaryTicker.Stop()
+
+	m.refreshModeMetrics()
 
 	for {
-		m.mu.Lock()
-		mode := m.mode
-		m.mu.Unlock()
-
-		if mode == TrayStatusTextQuota {
-			m.refreshQuota()
-		} else if mode == TrayStatusTextToday {
-			m.refreshTodayStats()
-		}
-
 		select {
 		case <-m.ctx.Done():
 			return
+		case <-summaryTicker.C:
+			m.refreshAttentionSummary()
+		case <-m.summaryTrig:
+			m.refreshAttentionSummary()
+		case <-m.keepAwakeTrig:
+			m.refreshKeepAwake()
 		case <-ticker.C:
+			m.refreshModeMetrics()
 		case <-m.refreshTrig:
+			m.refreshModeMetrics()
 		}
 	}
 }

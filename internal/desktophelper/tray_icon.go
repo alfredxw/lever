@@ -22,7 +22,7 @@ const (
 
 func TrayVisualForSummary(s TrayStatusSummary) TrayIconVisual {
 	switch {
-	case s.PendingCount > 0:
+	case s.PendingCount > 0 || s.OfflineHostCount > 0:
 		return TrayIconAttention
 	case s.RunningCount > 0:
 		return TrayIconRunning
@@ -231,6 +231,9 @@ func FormatTrayTooltip(s TrayStatusSummary, zh bool) string {
 		if s.UnreadCount > 0 {
 			parts = append(parts, fmt.Sprintf("%d 条未读", s.UnreadCount))
 		}
+		if s.OfflineHostCount > 0 {
+			parts = append(parts, fmt.Sprintf("%d 台主机离线", s.OfflineHostCount))
+		}
 		if len(parts) == 0 {
 			return "Lever"
 		}
@@ -244,6 +247,11 @@ func FormatTrayTooltip(s TrayStatusSummary, zh bool) string {
 	}
 	if s.UnreadCount > 0 {
 		parts = append(parts, fmt.Sprintf("%d unread", s.UnreadCount))
+	}
+	if s.OfflineHostCount == 1 {
+		parts = append(parts, "1 host offline")
+	} else if s.OfflineHostCount > 1 {
+		parts = append(parts, fmt.Sprintf("%d hosts offline", s.OfflineHostCount))
 	}
 	if len(parts) == 0 {
 		return "Lever"

@@ -5,6 +5,7 @@ import (
 	"os"
 	"runtime"
 
+	"lever/internal/app"
 	"lever/internal/model"
 	p "lever/internal/remoteproto"
 )
@@ -37,4 +38,31 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		LocalNodeID string             `json:"localNodeId"`
 		Nodes       []p.NodeDescriptor `json:"nodes"`
 	}{local, id, nodes}, nil)
+}
+
+func (s *Server) attentionSummary(w http.ResponseWriter, r *http.Request) {
+	var remotes []app.RemoteHostSummaryInput
+	if s.Remote != nil {
+		views := s.Remote.Nodes()
+		remotes = make([]app.RemoteHostSummaryInput, 0, len(views))
+		for _, v := range views {
+			remotes = append(remotes, app.RemoteHostSummaryInput{
+				HostID:           v.Node.NodeID,
+				Name:             v.Node.Name,
+				Online:           v.Node.Online,
+				CanControl:       v.Node.CanControl,
+				LastSyncedAt:     v.LastSyncedAt,
+				LastSeenAt:       v.LastSeenAt,
+				DisconnectStage:  v.DisconnectStage,
+				DisconnectReason: v.DisconnectReason,
+				Agents:           v.Agents,
+				Chats:            v.Chats,
+				Conversations:    v.Conversations,
+				Runs:             v.Runs,
+				Requests:         v.Requests,
+			})
+		}
+	}
+	summary, err := s.App.AttentionSummary(r.Context(), remotes)
+	respond(w, summary, err)
 }

@@ -17,12 +17,19 @@ const (
 
 // NotificationTarget identifies a workbench destination opened from a desktop notification or tray item.
 type NotificationTarget struct {
-	Kind    string `json:"kind,omitempty"`
-	ChatID  string `json:"chatId,omitempty"`
-	TopicID string `json:"topicId,omitempty"`
-	RunID   string `json:"runId,omitempty"`
-	TaskID  string `json:"taskId,omitempty"`
-	Section string `json:"section,omitempty"`
+	Kind             string `json:"kind,omitempty"`
+	ChatID           string `json:"chatId,omitempty"`
+	TopicID          string `json:"topicId,omitempty"`
+	RunID            string `json:"runId,omitempty"`
+	RequestID        string `json:"requestId,omitempty"`
+	NodeID           string `json:"nodeId,omitempty"`
+	TaskID           string `json:"taskId,omitempty"`
+	Section          string `json:"section,omitempty"`
+	Domain           string `json:"domain,omitempty"`
+	ItemID           string `json:"itemId,omitempty"`
+	ScriptDecisionID string `json:"scriptDecisionId,omitempty"`
+	AutomationID     string `json:"automationId,omitempty"`
+	PRAlertID        string `json:"prAlertId,omitempty"`
 }
 
 // TrayStatusSummary captures the glanceable background state rendered on the status bar item.
@@ -30,6 +37,7 @@ type TrayStatusSummary struct {
 	PendingCount       int     `json:"pendingCount"`
 	RunningCount       int     `json:"runningCount"`
 	UnreadCount        int     `json:"unreadCount"`
+	OfflineHostCount   int     `json:"offlineHostCount,omitempty"`
 	LowestQuotaPercent int     `json:"lowestQuotaPercent"`
 	TodayCostUSD       float64 `json:"todayCostUsd"`
 	TodayTokens        int64   `json:"todayTokens"`

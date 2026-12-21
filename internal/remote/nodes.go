@@ -34,14 +34,15 @@ var (
 )
 
 type connectedNode struct {
-	router      *multinode.Node
-	cancel      context.CancelFunc
-	view        NodeOverview
-	customName  string
-	sshHost     string
-	lastLANAddr string
-	watchWake   chan struct{}
-	probeDirty  atomic.Bool
+	router       *multinode.Node
+	cancel       context.CancelFunc
+	view         NodeOverview
+	customName   string
+	sshHost      string
+	lastLANAddr  string
+	lastSyncedAt time.Time
+	watchWake    chan struct{}
+	probeDirty   atomic.Bool
 }
 
 func (n *connectedNode) wakeWatch() {
@@ -68,6 +69,8 @@ type NodeView struct {
 	LastRoute        string `json:"lastRoute,omitempty"`
 	DisconnectStage  string `json:"disconnectStage,omitempty"`
 	DisconnectReason string `json:"disconnectReason,omitempty"`
+	LastSeenAt       string `json:"lastSeenAt,omitempty"`
+	LastSyncedAt     string `json:"lastSyncedAt,omitempty"`
 	SSHHost          string `json:"sshHost,omitempty"`
 	CanWakeSSH       bool   `json:"canWakeSsh,omitempty"`
 }
@@ -389,11 +392,13 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 				overviewDirty.Store(true)
 				n.probeDirty.Store(true)
 			} else if notModified {
+				n.lastSyncedAt = time.Now().UTC()
 				previousRoute, previousLevel = status.Route, status.AccessLevel
 				overviewDirty.Store(false)
 			} else if err == nil && view.Node.NodeID == status.NodeID && bytes.Equal(view.Node.PublicKey, status.PublicKey) {
 				view.TagResources()
 				n.view = view
+				n.lastSyncedAt = time.Now().UTC()
 				lastOverviewETag = respETag
 				previousRoute, previousLevel = status.Route, status.AccessLevel
 				overviewDirty.Store(false)
@@ -552,8 +557,9 @@ func (h *Host) Nodes() []NodeView {
 		if n.customName != "" {
 			v.Node.Name = n.customName
 		}
-		if !v.Node.Online {
-			v.Requests = nil
+		lastSynced := ""
+		if !n.lastSyncedAt.IsZero() {
+			lastSynced = n.lastSyncedAt.UTC().Format(time.RFC3339)
 		}
 		out = append(out, NodeView{
 			NodeOverview:     v,
@@ -564,6 +570,8 @@ func (h *Host) Nodes() []NodeView {
 			LastRoute:        status.LastRoute,
 			DisconnectStage:  status.DisconnectStage,
 			DisconnectReason: status.DisconnectReason,
+			LastSeenAt:       status.LastSeenAt,
+			LastSyncedAt:     lastSynced,
 			SSHHost:          n.sshHost,
 			CanWakeSSH:       n.sshHost != "",
 		})

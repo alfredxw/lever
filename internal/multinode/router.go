@@ -57,6 +57,7 @@ type Status struct {
 	LastRoute        string `json:"lastRoute,omitempty"`
 	DisconnectStage  string `json:"disconnectStage,omitempty"`
 	DisconnectReason string `json:"disconnectReason,omitempty"`
+	LastSeenAt       string `json:"lastSeenAt,omitempty"`
 }
 type Node struct {
 	shares               []p.SSHShare
@@ -278,6 +279,7 @@ func (n *Node) recordProbe(t Target, direct p.Device, directErr error, lanTime t
 			AccessMode:     accessMode,
 			CloudManaged:   cloudManaged,
 			LastRoute:      route,
+			LastSeenAt:     now.UTC().Format(time.RFC3339),
 		}
 		n.status.Online = true
 		n.lastProbeFailedAt = time.Time{}
@@ -298,6 +300,10 @@ func (n *Node) recordProbe(t Target, direct p.Device, directErr error, lanTime t
 	}
 	stage, reason := classifyDisconnect(directErr, accessMode)
 	if errors.As(directErr, &response) && (response.Status == 401 || response.Status == 403) {
+		lastSeenAt := ""
+		if !n.lastSeen.IsZero() {
+			lastSeenAt = n.lastSeen.UTC().Format(time.RFC3339)
+		}
 		n.status = Status{
 			Denied:           true,
 			Revoked:          lanRevoked,
@@ -307,6 +313,7 @@ func (n *Node) recordProbe(t Target, direct p.Device, directErr error, lanTime t
 			LastRoute:        n.lastRoute,
 			DisconnectStage:  stage,
 			DisconnectReason: reason,
+			LastSeenAt:       lastSeenAt,
 		}
 		return
 	}
@@ -324,6 +331,9 @@ func (n *Node) recordProbe(t Target, direct p.Device, directErr error, lanTime t
 	n.status.LastRoute = n.lastRoute
 	n.status.DisconnectStage = stage
 	n.status.DisconnectReason = reason
+	if !n.lastSeen.IsZero() {
+		n.status.LastSeenAt = n.lastSeen.UTC().Format(time.RFC3339)
+	}
 	n.status.Online = now.Sub(n.lastSeen) < 12*time.Second
 }
 
