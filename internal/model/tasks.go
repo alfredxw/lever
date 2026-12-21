@@ -25,6 +25,16 @@ type TaskNote struct {
 	// MutationID is an optional client-generated idempotency key for note
 	// creates and saves so retries after a dropped response do not self-conflict.
 	MutationID string `json:"mutationId,omitempty"`
+	// PrevMutationID is an optional previous MutationID from the same client
+	// whose response was queued offline (without a live Host version ACK). When
+	// the Host's current version still equals that mutation's saved version,
+	// subsequent offline edits can fast-forward cleanly without self-conflicting.
+	PrevMutationID string `json:"prevMutationId,omitempty"`
+	// PrevMutationIDs is an optional bounded list of prior offline MutationIDs
+	// from the same client (ordered newest-first) so fast-forward still matches
+	// an earlier applied mutation even if an intermediate queued write was
+	// superseded by a Dropbox ReplaceKey before draining.
+	PrevMutationIDs []string `json:"prevMutationIds,omitempty"`
 	// Merged reports whether the saved response differs from the submitted note
 	// because concurrent changes on the Host were merged into it.
 	Merged bool `json:"merged,omitempty"`

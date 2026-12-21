@@ -31,7 +31,9 @@ type DropboxItem struct {
 	SenderDeviceID string `json:"senderDeviceId"`
 	Size           int64  `json:"size"`
 	CreatedAt      int64  `json:"createdAt"`
+	CreatedAtNs    int64  `json:"createdAtNs,omitempty"`
 	ExpiresAt      int64  `json:"expiresAt"`
+	ReplaceKey     string `json:"replaceKey,omitempty"`
 }
 
 // dropboxStore persists strictly opaque ciphertext blobs on the local filesystem
@@ -86,6 +88,24 @@ func validDropboxKind(kind string) bool {
 	}
 }
 
+func validDropboxReplaceKey(key string) bool {
+	if key == "" {
+		return true
+	}
+	if len(key) > 64 || len(key)%2 != 0 {
+		return false
+	}
+	_, err := hex.DecodeString(key)
+	return err == nil && strings.ToLower(key) == key
+}
+
+func effectiveDropboxCreatedAtNs(item DropboxItem) int64 {
+	if item.CreatedAtNs > 0 {
+		return item.CreatedAtNs
+	}
+	return item.CreatedAt * int64(time.Second)
+}
+
 func (d *dropboxStore) hostDir(accountID, hostID string) string {
 	return filepath.Join(d.root, accountID, hostID)
 }
@@ -98,7 +118,7 @@ func (d *dropboxStore) blobPath(accountID, hostID, id string) string {
 	return filepath.Join(d.hostDir(accountID, hostID), id+".bin")
 }
 
-func (d *dropboxStore) Put(accountID, hostID, senderDeviceID, kind string, ciphertext []byte) (DropboxItem, int, error) {
+func (d *dropboxStore) Put(accountID, hostID, senderDeviceID, kind, replaceKey string, ciphertext []byte) (DropboxItem, int, error) {
 	if !validDeviceID(accountID) || !validDeviceID(hostID) || !validDeviceID(senderDeviceID) {
 		return DropboxItem{}, 0, errors.New("invalid dropbox target or sender id")
 	}
@@ -107,6 +127,10 @@ func (d *dropboxStore) Put(accountID, hostID, senderDeviceID, kind string, ciphe
 	}
 	if !validDropboxKind(kind) {
 		return DropboxItem{}, 0, errors.New("unsupported dropbox item kind")
+	}
+	replaceKey = strings.TrimSpace(replaceKey)
+	if !validDropboxReplaceKey(replaceKey) {
+		return DropboxItem{}, 0, errors.New("invalid dropbox replace key")
 	}
 	if len(ciphertext) == 0 || len(ciphertext) > maxDropboxItemBytes {
 		return DropboxItem{}, 0, errors.New("ciphertext must be 1 byte to 20 MiB")
@@ -117,10 +141,25 @@ func (d *dropboxStore) Put(accountID, hostID, senderDeviceID, kind string, ciphe
 
 	now := time.Now().UTC()
 	items, totalBytes := d.listHostLocked(accountID, hostID, now.Unix())
-	if len(items) >= maxDropboxHostItems {
+
+	var superseded []DropboxItem
+	effectiveCount := len(items)
+	effectiveBytes := totalBytes
+	var maxCreatedNs int64
+	for _, existing := range items {
+		if ts := effectiveDropboxCreatedAtNs(existing); ts > maxCreatedNs {
+			maxCreatedNs = ts
+		}
+		if replaceKey != "" && existing.Kind == kind && existing.SenderDeviceID == senderDeviceID && existing.ReplaceKey == replaceKey {
+			superseded = append(superseded, existing)
+			effectiveCount--
+			effectiveBytes -= existing.Size
+		}
+	}
+	if effectiveCount >= maxDropboxHostItems {
 		return DropboxItem{}, len(items), errDropboxQuota("dropbox item limit reached for target host")
 	}
-	if totalBytes+int64(len(ciphertext)) > maxDropboxHostBytes {
+	if effectiveBytes+int64(len(ciphertext)) > maxDropboxHostBytes {
 		return DropboxItem{}, len(items), errDropboxQuota("dropbox storage limit reached for target host")
 	}
 
@@ -128,13 +167,19 @@ func (d *dropboxStore) Put(accountID, hostID, senderDeviceID, kind string, ciphe
 	if _, err := rand.Read(rawID[:]); err != nil {
 		return DropboxItem{}, len(items), err
 	}
+	createdAtNs := now.UnixNano()
+	if createdAtNs <= maxCreatedNs {
+		createdAtNs = maxCreatedNs + 1
+	}
 	item := DropboxItem{
 		ID:             hex.EncodeToString(rawID[:]),
 		Kind:           kind,
 		SenderDeviceID: senderDeviceID,
 		Size:           int64(len(ciphertext)),
 		CreatedAt:      now.Unix(),
+		CreatedAtNs:    createdAtNs,
 		ExpiresAt:      now.Add(d.ttl).Unix(),
+		ReplaceKey:     replaceKey,
 	}
 
 	dir := d.hostDir(accountID, hostID)
@@ -153,7 +198,11 @@ func (d *dropboxStore) Put(accountID, hostID, senderDeviceID, kind string, ciphe
 		_ = os.Remove(d.blobPath(accountID, hostID, item.ID))
 		return DropboxItem{}, len(items), err
 	}
-	return item, len(items) + 1, nil
+	// Remove superseded blobs only after the replacement item is durably committed on disk.
+	for _, old := range superseded {
+		d.removeItemLocked(accountID, hostID, old.ID)
+	}
+	return item, effectiveCount + 1, nil
 }
 
 func (d *dropboxStore) List(accountID, hostID string) []DropboxItem {
@@ -270,10 +319,12 @@ func (d *dropboxStore) listHostLocked(accountID, hostID string, nowUnix int64) (
 		total += item.Size
 	}
 	sort.Slice(items, func(i, j int) bool {
-		if items[i].CreatedAt == items[j].CreatedAt {
+		ti := effectiveDropboxCreatedAtNs(items[i])
+		tj := effectiveDropboxCreatedAtNs(items[j])
+		if ti == tj {
 			return items[i].ID < items[j].ID
 		}
-		return items[i].CreatedAt < items[j].CreatedAt
+		return ti < tj
 	})
 	return items, total
 }
@@ -326,9 +377,11 @@ func (r *Relay) handleDropboxPut(w http.ResponseWriter, req *http.Request) {
 
 	ct := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
 	var kind string
+	var replaceKey string
 	var ciphertext []byte
 	if strings.HasPrefix(ct, "application/octet-stream") {
 		kind = strings.TrimSpace(req.Header.Get("X-Lever-Dropbox-Kind"))
+		replaceKey = strings.TrimSpace(req.Header.Get("X-Lever-Dropbox-Replace-Key"))
 		req.Body = http.MaxBytesReader(w, req.Body, maxDropboxItemBytes+1)
 		raw, err := io.ReadAll(req.Body)
 		if err != nil {
@@ -339,6 +392,7 @@ func (r *Relay) handleDropboxPut(w http.ResponseWriter, req *http.Request) {
 	} else {
 		var in struct {
 			Kind       string `json:"kind"`
+			ReplaceKey string `json:"replaceKey"`
 			Ciphertext string `json:"ciphertext"`
 		}
 		if err := decodeJSONLimit(req, &in, maxDropboxJSONBodySize); err != nil {
@@ -346,6 +400,10 @@ func (r *Relay) handleDropboxPut(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		kind = strings.TrimSpace(in.Kind)
+		replaceKey = strings.TrimSpace(in.ReplaceKey)
+		if replaceKey == "" {
+			replaceKey = strings.TrimSpace(req.Header.Get("X-Lever-Dropbox-Replace-Key"))
+		}
 		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in.Ciphertext))
 		if err != nil {
 			raw, err = base64.RawURLEncoding.DecodeString(strings.TrimSpace(in.Ciphertext))
@@ -357,7 +415,7 @@ func (r *Relay) handleDropboxPut(w http.ResponseWriter, req *http.Request) {
 		ciphertext = raw
 	}
 
-	item, pending, err := r.dropbox.Put(p.AccountID, targetHostID, p.DeviceID, kind, ciphertext)
+	item, pending, err := r.dropbox.Put(p.AccountID, targetHostID, p.DeviceID, kind, replaceKey, ciphertext)
 	if err != nil {
 		var qe errDropboxQuota
 		if errors.As(err, &qe) {

@@ -189,6 +189,9 @@ func ProxyPeerWithOptions(w http.ResponseWriter, r *http.Request, route string, 
 				// the host origin; browser-executable previews only load from
 				// isolated /p/{token}/ routes via ServeIsolatedPeerPreview.
 				copyPeerHeaders(safe, resp.Header, asset, false)
+				if resp.Header.Get(HeaderDropboxQueued) == "1" {
+					safe.Set(HeaderDropboxQueued, "1")
+				}
 				if strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") &&
 					strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
 					safe.Set("Content-Encoding", "gzip")

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -356,6 +357,73 @@ func (a *App) lookupNoteMutationLocked(mutationID, noteID string) (model.TaskNot
 	return rec.result, true
 }
 
+func escapeSQLLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
+// lookupNoteMutationVersionLocked returns the saved note version produced by a
+// prior unmerged mutationID for noteID, checking the in-memory ring buffer
+// first and falling back to persisted remote_mailbox receipts across Host
+// restarts. If the prior mutation resulted in a merge with third-party Host
+// changes, it returns ("", false) so subsequent edits fall through to 3-way
+// merge instead of overwriting third-party edits.
+func (a *App) lookupNoteMutationVersionLocked(ctx context.Context, mutationID, noteID string) (string, bool) {
+	if mutationID == "" {
+		return "", false
+	}
+	if prev, ok := a.lookupNoteMutationLocked(mutationID, noteID); ok && prev.Version != "" {
+		if prev.Merged {
+			return "", false
+		}
+		return prev.Version, true
+	}
+	if a.Store == nil {
+		return "", false
+	}
+	legacyID := "dropbox:" + mutationID
+	scopedSuffix := ":" + mutationID
+	rows, err := a.Store.ReadDB().QueryContext(
+		ctx,
+		`SELECT id, result FROM remote_mailbox WHERE id=? OR id LIKE ? ESCAPE '\'`,
+		legacyID,
+		"dropbox:%:"+escapeSQLLike(mutationID),
+	)
+	if err != nil {
+		return "", false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rowID, raw string
+		if err := rows.Scan(&rowID, &raw); err != nil || raw == "" {
+			continue
+		}
+		if rowID != legacyID && !(strings.HasPrefix(rowID, "dropbox:") && strings.HasSuffix(rowID, scopedSuffix)) {
+			continue
+		}
+		var outcome struct {
+			Status string `json:"status"`
+			Result struct {
+				Status int            `json:"status"`
+				Body   model.TaskNote `json:"body"`
+			} `json:"result"`
+		}
+		if json.Unmarshal([]byte(raw), &outcome) != nil {
+			continue
+		}
+		if outcome.Status == "applied" && outcome.Result.Status >= 200 && outcome.Result.Status < 300 &&
+			outcome.Result.Body.ID == noteID && outcome.Result.Body.Version != "" {
+			if outcome.Result.Body.Merged {
+				return "", false
+			}
+			return outcome.Result.Body.Version, true
+		}
+	}
+	return "", false
+}
+
 func (a *App) recordNoteMutationLocked(mutationID, noteID string, result model.TaskNote) {
 	if mutationID == "" {
 		return
@@ -378,8 +446,28 @@ func (a *App) recordNoteMutationLocked(mutationID, noteID string, result model.T
 func (a *App) writeTaskNote(ctx context.Context, id string, input model.TaskNote, create bool) (model.TaskNote, error) {
 	var result model.TaskNote
 	mutationID := strings.TrimSpace(input.MutationID)
+	const maxPrevMutationIDs = 32
+	prevMutationIDs := make([]string, 0, min(maxPrevMutationIDs, 1+len(input.PrevMutationIDs)))
+	seenPrev := make(map[string]struct{}, 1+len(input.PrevMutationIDs))
+	addPrevMutationID := func(raw string) {
+		cand := strings.TrimSpace(raw)
+		if cand == "" || len(prevMutationIDs) >= maxPrevMutationIDs {
+			return
+		}
+		if _, dup := seenPrev[cand]; dup {
+			return
+		}
+		seenPrev[cand] = struct{}{}
+		prevMutationIDs = append(prevMutationIDs, cand)
+	}
+	addPrevMutationID(input.PrevMutationID)
+	for _, cand := range input.PrevMutationIDs {
+		addPrevMutationID(cand)
+	}
 	force := input.Force
 	input.MutationID = ""
+	input.PrevMutationID = ""
+	input.PrevMutationIDs = nil
 	input.Merged = false
 	input.Force = false
 	if !create && input.ID == "" {
@@ -434,6 +522,21 @@ func (a *App) writeTaskNote(ctx context.Context, id string, input model.TaskNote
 		current.Merged = false
 		a.recordNoteMutationLocked(mutationID, id, current)
 		return current, nil
+	}
+	if len(prevMutationIDs) > 0 && exists {
+		for _, candID := range prevMutationIDs {
+			if prevVer, ok := a.lookupNoteMutationVersionLocked(ctx, candID, id); ok && prevVer == current.Version {
+				// The Host's note is still at the exact version created/saved by
+				// one of the caller's own prior unmerged offline mutations with
+				// zero third-party edits in between, so fast-forward cleanly
+				// without self-conflicting.
+				if create {
+					create = false
+				}
+				input.Version = current.Version
+				break
+			}
+		}
 	}
 	if !create && exists && input.Version != current.Version && !force {
 		if input.Base == nil {

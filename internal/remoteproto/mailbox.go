@@ -40,7 +40,25 @@ type MailboxAsset struct {
 	Data []byte `json:"data"`
 }
 
-const MaxMailboxAsset = 20 << 20
+const (
+	MaxMailboxAsset = 20 << 20
+
+	// HeaderAllowDropbox explicitly opts a stateful mailbox write into encrypted
+	// offline Relay Dropbox queueing when the target Host is offline. Callers
+	// setting this header must handle HTTP 202 / source="dropbox" queued replies
+	// rather than decoding them as committed domain entities.
+	HeaderAllowDropbox = "X-Lever-Allow-Dropbox"
+	// HeaderDropboxQueued marks an HTTP 202 response produced by offline Relay
+	// Dropbox queueing instead of a live Host commit.
+	HeaderDropboxQueued = "X-Lever-Dropbox-Queued"
+	// HeaderDropboxID supplies a stable client-generated idempotency ID written
+	// into DropboxEnvelope.MessageID for Host-side deduplication.
+	HeaderDropboxID = "X-Lever-Dropbox-Id"
+	// HeaderDropboxReplaceKey supplies an opaque lowercase hex slot key so the
+	// blind Relay can atomically supersede an un-drained blob for the same
+	// sender and resource.
+	HeaderDropboxReplaceKey = "X-Lever-Dropbox-Replace-Key"
+)
 
 var (
 	mailboxID     = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
@@ -77,3 +95,56 @@ func MailboxAllows(method, path string) bool {
 
 // MailboxWritesNotes reports requests that need a writable notes grant.
 func MailboxWritesNotes(path string) bool { return strings.HasPrefix(path, "/tasks/notes") }
+
+// MailboxReplaceSlot returns a canonical logical slot name for overwriteable
+// offline mailbox mutations so repeated offline edits replace earlier un-drained
+// Relay Dropbox blobs instead of stacking stale snapshots. Returns "" for
+// append-only or non-overwriteable operations.
+func MailboxReplaceSlot(method, path string, body []byte) string {
+	clean := path
+	if idx := strings.IndexByte(clean, '?'); idx >= 0 {
+		clean = clean[:idx]
+	}
+	if !strings.HasPrefix(clean, "/") {
+		clean = "/" + clean
+	}
+	switch {
+	case method == "PUT" && clean == "/tasks/organization":
+		return "org"
+	case method == "PUT" && clean == "/tasks/notes/bookmark":
+		return "bookmark"
+	case method == "POST" && clean == "/tasks/notes":
+		// Never coalesce note creation: replacing an earlier create advances its
+		// dropbox timestamp and could reorder creation after a queued PUT edit.
+		return ""
+	case method == "PUT" && strings.HasPrefix(clean, "/tasks/notes/"):
+		rest := strings.TrimPrefix(clean, "/tasks/notes/")
+		if rest != "" && !strings.Contains(rest, "/") {
+			return "note-put:" + rest
+		}
+		if noteID, ok := strings.CutSuffix(rest, "/handover"); ok && noteID != "" && !strings.Contains(noteID, "/") {
+			return "note-handover:" + noteID
+		}
+		return ""
+	case method == "PATCH" && strings.HasPrefix(clean, "/tasks/notes/"):
+		rest := strings.TrimPrefix(clean, "/tasks/notes/")
+		if rest != "" && !strings.Contains(rest, "/") {
+			return "note-state:" + rest
+		}
+		return ""
+	case method == "PUT" && strings.HasPrefix(clean, "/tasks/views/"):
+		rest := strings.TrimPrefix(clean, "/tasks/views/")
+		if rest != "" && !strings.Contains(rest, "/") {
+			return "view:" + rest
+		}
+		return ""
+	case method == "PATCH" && strings.HasPrefix(clean, "/tasks/automation-runs/"):
+		rest := strings.TrimPrefix(clean, "/tasks/automation-runs/")
+		if rest != "" && !strings.Contains(rest, "/") {
+			return "auto-run:" + rest
+		}
+		return ""
+	default:
+		return ""
+	}
+}

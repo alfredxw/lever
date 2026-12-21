@@ -4,10 +4,13 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/hex"
 	"errors"
 	"math/big"
+	"strings"
 
 	"golang.org/x/crypto/curve25519"
 )
@@ -94,6 +97,25 @@ func DeriveDropboxKey(localPriv ed25519.PrivateKey, peerPub ed25519.PublicKey) (
 	h.Write([]byte("lever-dropbox-e2ee-v1\n"))
 	h.Write(shared)
 	return h.Sum(nil), nil
+}
+
+// DeriveDropboxReplaceKey derives an opaque 64-character lowercase hex slot key
+// from the ECDH dropbox key and logical slot name. The relay only sees the
+// blind HMAC tag and can atomically supersede stale un-drained blobs from the
+// same sender for the same resource without learning resource IDs or content.
+func DeriveDropboxReplaceKey(localPriv ed25519.PrivateKey, peerPub ed25519.PublicKey, slot string) (string, error) {
+	slot = strings.TrimSpace(slot)
+	if slot == "" {
+		return "", nil
+	}
+	key, err := DeriveDropboxKey(localPriv, peerPub)
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("lever-dropbox-slot-v1\n"))
+	mac.Write([]byte(slot))
+	return hex.EncodeToString(mac.Sum(nil)), nil
 }
 
 // SealDropboxPayload encrypts plaintext with AES-256-GCM using the ECDH key
