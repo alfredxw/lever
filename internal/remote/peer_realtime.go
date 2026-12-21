@@ -166,22 +166,60 @@ func (h *Host) brokerRetainingHistoryLocked(scope model.SharedScope, broker *rea
 }
 
 // partitionPeerBrokers enforces the single delivery invariant for committed
-// SQLite batches: every scope broker either receives the batch into its
-// Centrifuge history ring (publish) or has its recovery gap marked (gap).
-func (h *Host) partitionPeerBrokers(now time.Time) (publish []activePeerBroker, gap []*realtime.Broker) {
+// SQLite batches: every active or in-grace scope broker receives the batch into
+// its Centrifuge history ring (publish), while zero-client brokers idle past
+// peerRealtimeRecoveryGrace are evicted and closed so their goroutines and
+// history buffers are reclaimed cleanly.
+func (h *Host) partitionPeerBrokers(now time.Time) (publish []activePeerBroker, evicted []*realtime.Broker) {
 	h.rtMu.Lock()
 	defer h.rtMu.Unlock()
 	for scope, broker := range h.rtByScope {
 		if broker == nil {
+			delete(h.rtByScope, scope)
+			delete(h.rtLastActive, scope)
 			continue
 		}
 		if h.brokerRetainingHistoryLocked(scope, broker, now) {
 			publish = append(publish, activePeerBroker{scope: scope, broker: broker})
 		} else {
-			gap = append(gap, broker)
+			delete(h.rtByScope, scope)
+			delete(h.rtLastActive, scope)
+			evicted = append(evicted, broker)
 		}
 	}
-	return publish, gap
+	return publish, evicted
+}
+
+func (h *Host) evictIdlePeerBrokers(now time.Time) []*realtime.Broker {
+	h.rtMu.Lock()
+	var evicted []*realtime.Broker
+	for scope, broker := range h.rtByScope {
+		if broker == nil {
+			delete(h.rtByScope, scope)
+			delete(h.rtLastActive, scope)
+			continue
+		}
+		if !h.brokerRetainingHistoryLocked(scope, broker, now) {
+			delete(h.rtByScope, scope)
+			delete(h.rtLastActive, scope)
+			evicted = append(evicted, broker)
+		}
+	}
+	h.rtMu.Unlock()
+	return evicted
+}
+
+func closeEvictedPeerBrokers(brokers []*realtime.Broker) {
+	for _, b := range brokers {
+		if b == nil {
+			continue
+		}
+		go func(broker *realtime.Broker) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = broker.Close(ctx)
+			cancel()
+		}(b)
+	}
 }
 
 func (h *Host) connectedPeerBrokers() []activePeerBroker {
@@ -228,18 +266,30 @@ func (h *Host) clearPeerRealtimeHistory(nodeID string) {
 	if nodeID == "" {
 		return
 	}
+	now := time.Now()
 	prefix := "node:" + nodeID + ":"
 	h.rtMu.Lock()
 	brokers := make([]*realtime.Broker, 0, len(h.rtByScope))
-	for _, broker := range h.rtByScope {
-		if broker != nil {
-			brokers = append(brokers, broker)
+	var evicted []*realtime.Broker
+	for scope, broker := range h.rtByScope {
+		if broker == nil {
+			delete(h.rtByScope, scope)
+			delete(h.rtLastActive, scope)
+			continue
 		}
+		if !h.brokerRetainingHistoryLocked(scope, broker, now) {
+			delete(h.rtByScope, scope)
+			delete(h.rtLastActive, scope)
+			evicted = append(evicted, broker)
+			continue
+		}
+		brokers = append(brokers, broker)
 	}
 	h.rtMu.Unlock()
 	for _, broker := range brokers {
 		broker.MarkRecoveryGapPrefix(prefix)
 	}
+	closeEvictedPeerBrokers(evicted)
 }
 
 // runPeerRealtimeWatcher runs a single SQLite replay/hydration loop and fans out
@@ -338,6 +388,22 @@ func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
 		<-liveDone
 	}()
 
+	evictDone := make(chan struct{})
+	go func() {
+		defer close(evictDone)
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				closeEvictedPeerBrokers(h.evictIdlePeerBrokers(now))
+			}
+		}
+	}()
+	defer func() { <-evictDone }()
+
 	realtime.WatchStore(
 		ctx,
 		h.App.Store,
@@ -362,12 +428,8 @@ func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
 			}
 		},
 		func(events []model.Event, reset bool, cursor int64) {
-			publishTargets, gapTargets := h.partitionPeerBrokers(time.Now())
-			if reset || len(events) > 0 {
-				for _, broker := range gapTargets {
-					broker.MarkRecoveryGapPrefix(prefix)
-				}
-			}
+			publishTargets, evicted := h.partitionPeerBrokers(time.Now())
+			closeEvictedPeerBrokers(evicted)
 			for _, target := range publishTargets {
 				if reset {
 					resetEv := model.Event{Type: "reset", Sequence: cursor, Epoch: h.App.Store.Epoch(), NodeID: nodeID}
@@ -570,6 +632,10 @@ func (h *Host) invalidateAllPeerRealtime(terminal bool) {
 }
 
 func (h *Host) serveLANRealtime(w http.ResponseWriter, r *http.Request) {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
+		return
+	}
 	scope := model.SharedScope{
 		HubID:   strings.TrimSpace(r.URL.Query().Get("hub")),
 		SpaceID: strings.TrimSpace(r.URL.Query().Get("space")),
@@ -578,6 +644,15 @@ func (h *Host) serveLANRealtime(w http.ResponseWriter, r *http.Request) {
 		scope = model.SharedScope{HubID: h.App.Store.DeviceID, SpaceID: h.App.Store.DeviceID}
 	} else if scope.HubID == "" || scope.SpaceID == "" {
 		http.Error(w, "invalid scope", http.StatusBadRequest)
+		return
+	}
+	var allowed bool
+	if err := h.App.Store.ReadDB().QueryRowContext(
+		r.Context(),
+		"SELECT EXISTS(SELECT 1 FROM remote_memberships WHERE hub=? AND space=? AND lan=1)",
+		scope.HubID, scope.SpaceID,
+	).Scan(&allowed); err != nil || !allowed {
+		http.Error(w, "LAN realtime unavailable for scope", http.StatusForbidden)
 		return
 	}
 	broker := h.ensurePeerRealtime(scope)

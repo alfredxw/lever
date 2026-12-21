@@ -200,6 +200,35 @@ func TestPeerRunPreviewHostGeneratedImages(t *testing.T) {
 		t.Fatal("expected symlink outside workspace to be rejected in peer preview asset")
 	}
 
+	// Secret .env* files in workspace must never be served through HTML preview asset routes,
+	// whereas .env.example remains accessible.
+	if err := os.WriteFile(filepath.Join(mockupDir, ".env"), []byte("API_KEY=secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mockupDir, ".env.local"), []byte("API_KEY=local"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mockupDir, ".env.example"), []byte("API_KEY=example"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, secretName := range []string{".env", ".env.local"} {
+		envReq := httptest.NewRequest(http.MethodGet, "/peer/v1/runs/run-1/preview/fs/w0/docs/mockups/"+secretName, nil)
+		envReq.SetPathValue("id", "run-1")
+		envReq.SetPathValue("rootKey", "w0")
+		envReq.SetPathValue("asset", "docs/mockups/"+secretName)
+		if _, err := q.runPreviewAsset(httptest.NewRecorder(), envReq); err == nil {
+			t.Fatalf("expected peer preview asset to block %s", secretName)
+		}
+	}
+	exReq := httptest.NewRequest(http.MethodGet, "/peer/v1/runs/run-1/preview/fs/w0/docs/mockups/.env.example", nil)
+	exReq.SetPathValue("id", "run-1")
+	exReq.SetPathValue("rootKey", "w0")
+	exReq.SetPathValue("asset", "docs/mockups/.env.example")
+	exW := httptest.NewRecorder()
+	if _, err := q.runPreviewAsset(exW, exReq); err != nil || exW.Code != http.StatusOK || exW.Body.String() != "API_KEY=example" {
+		t.Fatalf("expected .env.example allowed in preview asset: err=%v code=%d body=%q", err, exW.Code, exW.Body.String())
+	}
+
 	dlReq := httptest.NewRequest(http.MethodGet, "/peer/v1/runs/run-1/preview?kind=html&download=true&path="+url.QueryEscape("docs/mockups/option-1.html"), nil)
 	dlReq.SetPathValue("id", "run-1")
 	dlW := httptest.NewRecorder()
@@ -281,6 +310,7 @@ func TestPeerHostFileReadOnlyAndBoundaries(t *testing.T) {
 	managedACP := writeFile(filepath.Join(storeDir, "providers", "antigravity", "p1", "antigravity-acp", "brain", "c1", "design.md"), []byte("# ACP\n"))
 	managedCLI := writeFile(filepath.Join(storeDir, "providers", "antigravity", "p1", "antigravity-cli", "brain", "c2", "design.md"), []byte("# CLI\n"))
 	icloudNote := writeFile(filepath.Join(home, "Library", "Mobile Documents", "com~apple~CloudDocs", "note.md"), []byte("# iCloud Note\n"))
+	envExample := writeFile(filepath.Join(brainDir, ".env.example"), []byte("FOO=bar\n"))
 
 	blocked := []string{
 		writeFile(filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), []byte("tok")),
@@ -298,6 +328,9 @@ func TestPeerHostFileReadOnlyAndBoundaries(t *testing.T) {
 		writeFile(filepath.Join(dbProviderDir, ".credentials.json"), []byte(`{}`)),
 		writeFile(filepath.Join(home, ".ssh", "id_rsa"), []byte("key")),
 		writeFile(filepath.Join(home, "Library", "Mobile Documents", "com~apple~CloudDocs", "secret.p8"), []byte("key")),
+		writeFile(filepath.Join(brainDir, ".env"), []byte("SECRET=1\n")),
+		writeFile(filepath.Join(brainDir, ".env.local"), []byte("SECRET=2\n")),
+		writeFile(filepath.Join(brainDir, ".env.production"), []byte("SECRET=3\n")),
 		filepath.Join(storeDir, "lever.db"),
 		writeFile(filepath.Join(storeDir, "providers", "antigravity", "p1", "antigravity-acp", "settings.json"), []byte(`{}`)),
 	}
@@ -343,6 +376,7 @@ func TestPeerHostFileReadOnlyAndBoundaries(t *testing.T) {
 		{managedACP, "# ACP"},
 		{managedCLI, "# CLI"},
 		{icloudNote, "# iCloud Note"},
+		{envExample, "FOO=bar"},
 	} {
 		w := doReq(http.MethodGet, "/peer/v1/host-file?path="+url.QueryEscape(tc.raw))
 		if w.Code != http.StatusOK {

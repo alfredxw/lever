@@ -41,8 +41,13 @@ func startPeerRealtimeServer(t *testing.T, host *Host, actor peerActor) (*httpte
 	}
 	t.Cleanup(host.closePeerRealtime)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := host.ensurePeerRealtime(actor.scope)
+		if b == nil {
+			http.Error(w, "realtime unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		uid := peerRealtimeUserID(actor.scope.HubID, actor.scope.SpaceID, actor.device)
-		broker.ServeClient(w, r, uid)
+		b.ServeClient(w, r, uid)
 	}))
 	t.Cleanup(srv.Close)
 	return srv, broker
@@ -280,6 +285,14 @@ func TestPeerRealtimeReconnectWithinAndAfterGracePeriod(t *testing.T) {
 	commitRun("run-3")
 	time.Sleep(150 * time.Millisecond)
 
+	// Idle zero-client broker past peerRealtimeRecoveryGrace must be evicted from rtByScope.
+	host.rtMu.Lock()
+	_, stillPresent := host.rtByScope[actor.scope]
+	host.rtMu.Unlock()
+	if stillPresent {
+		t.Fatal("expected idle zero-client broker to be evicted from rtByScope after grace expiry")
+	}
+
 	if err := client.Connect(); err != nil {
 		t.Fatal(err)
 	}
@@ -290,5 +303,66 @@ func TestPeerRealtimeReconnectWithinAndAfterGracePeriod(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for post-grace reconnect subscribe")
+	}
+}
+
+func TestServeLANRealtimeGuardsAgainstUnauthenticatedBrokerLeak(t *testing.T) {
+	host, actor, _ := setupPeerTestHost(t, p.AccessChat)
+	t.Cleanup(host.closePeerRealtime)
+
+	brokerCount := func() int {
+		host.rtMu.Lock()
+		defer host.rtMu.Unlock()
+		return len(host.rtByScope)
+	}
+
+	// 1. Plain HTTP GET without Upgrade: websocket must be rejected without allocating a broker.
+	reqPlain := httptest.NewRequest(http.MethodGet, "/peer/v1/realtime?hub="+actor.scope.HubID+"&space="+actor.scope.SpaceID, nil)
+	recPlain := httptest.NewRecorder()
+	host.serveLANRealtime(recPlain, reqPlain)
+	if recPlain.Code != http.StatusUpgradeRequired || brokerCount() != 0 {
+		t.Fatalf("plain HTTP realtime: code=%d brokers=%d, want 426 and 0", recPlain.Code, brokerCount())
+	}
+
+	// 2. WebSocket upgrade targeting arbitrary forged hub/space must return 403 and allocate 0 brokers.
+	for i := range 5 {
+		reqForged := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/peer/v1/realtime?hub=forged-%d&space=forged-%d", i, i), nil)
+		reqForged.Header.Set("Upgrade", "websocket")
+		reqForged.Header.Set("Connection", "Upgrade")
+		recForged := httptest.NewRecorder()
+		host.serveLANRealtime(recForged, reqForged)
+		if recForged.Code != http.StatusForbidden {
+			t.Fatalf("forged scope %d: code=%d, want 403", i, recForged.Code)
+		}
+	}
+	if brokerCount() != 0 {
+		t.Fatalf("forged LAN realtime requests leaked %d brokers", brokerCount())
+	}
+
+	// 3. Existing scope with lan=0 must also return 403 and allocate 0 brokers.
+	if _, err := host.App.Store.DB.ExecContext(t.Context(), "UPDATE remote_memberships SET lan=0 WHERE hub=? AND space=?", actor.scope.HubID, actor.scope.SpaceID); err != nil {
+		t.Fatal(err)
+	}
+	reqDisabled := httptest.NewRequest(http.MethodGet, "/peer/v1/realtime?hub="+actor.scope.HubID+"&space="+actor.scope.SpaceID, nil)
+	reqDisabled.Header.Set("Upgrade", "websocket")
+	recDisabled := httptest.NewRecorder()
+	host.serveLANRealtime(recDisabled, reqDisabled)
+	if recDisabled.Code != http.StatusForbidden || brokerCount() != 0 {
+		t.Fatalf("lan=0 realtime: code=%d brokers=%d, want 403 and 0", recDisabled.Code, brokerCount())
+	}
+
+	// 4. Re-enabling lan=1 allows legitimate LAN realtime broker creation.
+	if _, err := host.App.Store.DB.ExecContext(t.Context(), "UPDATE remote_memberships SET lan=1 WHERE hub=? AND space=?", actor.scope.HubID, actor.scope.SpaceID); err != nil {
+		t.Fatal(err)
+	}
+	reqValid := httptest.NewRequest(http.MethodGet, "/peer/v1/realtime?hub="+actor.scope.HubID+"&space="+actor.scope.SpaceID, nil)
+	reqValid.Header.Set("Upgrade", "websocket")
+	recValid := httptest.NewRecorder()
+	host.serveLANRealtime(recValid, reqValid)
+	if recValid.Code == http.StatusForbidden || recValid.Code == http.StatusUpgradeRequired {
+		t.Fatalf("valid lan=1 realtime was unexpectedly rejected: %d", recValid.Code)
+	}
+	if brokerCount() != 1 {
+		t.Fatalf("expected 1 broker for valid lan=1 scope, got %d", brokerCount())
 	}
 }

@@ -38,6 +38,7 @@ import (
 const (
 	webE2EEProtocolVersion        = 2
 	webE2EEMaxFrameBytes          = 16 << 20 // 16 MiB encrypted frame ceiling
+	webE2EEMaxHandshakeBytes      = 64 << 10 // 64 KiB pre-auth handshake frame ceiling
 	webE2EEChunkBytes             = 64 << 10 // 64 KiB streaming HTTP body chunks
 	webE2EEWriteBatchBytes        = 128 << 10
 	webE2EEReuseBufMaxCap         = 256 << 10
@@ -89,7 +90,7 @@ type webE2EEClientHello struct {
 	Version            int    `json:"v"`
 	ClientEphemeralPub string `json:"clientEphemeralPub"` // 65-byte uncompressed P-256 point, base64url
 	ClientNonce        string `json:"clientNonce"`        // 32-byte random nonce, base64url
-	AuthMode           string `json:"authMode"`           // "grant" | "cloud_ephemeral" | "pair"
+	AuthMode           string `json:"authMode"`           // "grant" | "cloud_ephemeral" | "pair_e2ee"
 	Grant              string `json:"grant,omitempty"`
 	AccountID          string `json:"accountId,omitempty"`
 	DeviceID           string `json:"deviceId,omitempty"`
@@ -97,7 +98,26 @@ type webE2EEClientHello struct {
 	PublicKey          string `json:"publicKey,omitempty"` // 32-byte Ed25519 pubkey, base64url
 	Code               string `json:"code,omitempty"`
 	Timestamp          int64  `json:"timestamp,omitempty"`
-	Signature          string `json:"signature"` // 64-byte Ed25519 signature over client transcript, base64url
+	Signature          string `json:"signature,omitempty"` // 64-byte Ed25519 signature over client transcript, base64url
+}
+
+// webE2EEClientAuth is sent as the first encrypted c2s AES-256-GCM frame (seq=1)
+// during a 2-phase "pair_e2ee" handshake so one-time pairing codes and browser
+// identity metadata are never exposed in plaintext to the blind relay.
+type webE2EEClientAuth struct {
+	DeviceID  string `json:"deviceId"`
+	Name      string `json:"name,omitempty"`
+	PublicKey string `json:"publicKey"` // 32-byte Ed25519 pubkey, base64url
+	Code      string `json:"code"`
+	Signature string `json:"signature"` // 64-byte Ed25519 signature over client auth transcript, base64url
+}
+
+// webE2EEServerAuth is the encrypted s2c AES-256-GCM response (seq=1) to
+// webE2EEClientAuth during a 2-phase "pair_e2ee" handshake.
+type webE2EEServerAuth struct {
+	OK     bool   `json:"ok"`
+	Status int    `json:"status,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 // webE2EEServerHello carries only cryptographic handshake material in plaintext;
@@ -189,6 +209,16 @@ func buildWebE2EEFullTranscript(clientTranscript []byte, spaceID, hostEphPub, se
 	return buf
 }
 
+func buildWebE2EEClientAuthTranscript(fullTranscript []byte, auth webE2EEClientAuth) []byte {
+	buf := make([]byte, 0, len(fullTranscript)+len(auth.DeviceID)+len(auth.PublicKey)+len(auth.Code)+32)
+	buf = append(buf, fullTranscript...)
+	buf = appendTranscriptField(buf, "client_auth")
+	buf = appendTranscriptField(buf, auth.DeviceID)
+	buf = appendTranscriptField(buf, auth.PublicKey)
+	buf = appendTranscriptField(buf, auth.Code)
+	return buf
+}
+
 func deriveWebE2EEKeys(sharedSecret, fullTranscript []byte) (c2sKey, s2cKey []byte, err error) {
 	salt := sha256.Sum256(fullTranscript)
 	c2sKey, err = hkdf.Key(sha256.New, sharedSecret, salt[:], webE2EEInfoC2S, 32)
@@ -226,6 +256,28 @@ func readWebE2EEFrameInto(r io.Reader, buf []byte) ([]byte, error) {
 	}
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return buf, err
+	}
+	return buf, nil
+}
+
+func readWebE2EEFrameLimit(r io.Reader, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 || maxBytes > webE2EEMaxFrameBytes {
+		maxBytes = webE2EEMaxFrameBytes
+	}
+	var hdr [4]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	n := binary.BigEndian.Uint32(hdr[:])
+	if n == 0 || uint64(n) > uint64(maxBytes) {
+		return nil, fmt.Errorf("invalid web-e2ee frame length %d", n)
+	}
+	buf, err := io.ReadAll(io.LimitReader(r, int64(n)))
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(buf)) != uint64(n) {
+		return nil, io.ErrUnexpectedEOF
 	}
 	return buf, nil
 }
@@ -786,13 +838,17 @@ func (h *Host) handleWebE2EEStream(parentCtx context.Context, inc *relay.Incomin
 
 	_ = conn.SetDeadline(time.Now().Add(webE2EEHandshakeTimeout))
 	br := bufio.NewReaderSize(conn, webE2EEChunkBytes)
-	helloBytes, err := readWebE2EEFrame(br)
+	helloBytes, err := readWebE2EEFrameLimit(br, webE2EEMaxHandshakeBytes)
 	if err != nil {
 		return
 	}
 	var ch webE2EEClientHello
 	if err := json.Unmarshal(helloBytes, &ch); err != nil || ch.Version != webE2EEProtocolVersion {
 		sendHandshakeErr(http.StatusBadRequest, "invalid web-e2ee handshake")
+		return
+	}
+	if ch.Code != "" || ch.AuthMode == "pair" {
+		sendHandshakeErr(http.StatusForbidden, "plaintext pairing is not supported; upgrade client to encrypted pairing")
 		return
 	}
 
@@ -811,11 +867,6 @@ func (h *Host) handleWebE2EEStream(parentCtx context.Context, inc *relay.Incomin
 		sendHandshakeErr(http.StatusBadRequest, "invalid client nonce")
 		return
 	}
-	sigRaw, err := base64.RawURLEncoding.DecodeString(ch.Signature)
-	if err != nil || len(sigRaw) != ed25519.SignatureSize {
-		sendHandshakeErr(http.StatusUnauthorized, "invalid client signature")
-		return
-	}
 
 	var hostKeyBytes []byte
 	if err := h.App.Store.DB.QueryRowContext(parentCtx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&hostKeyBytes); err != nil || len(hostKeyBytes) != ed25519.PrivateKeySize {
@@ -827,10 +878,31 @@ func (h *Host) handleWebE2EEStream(parentCtx context.Context, inc *relay.Incomin
 	hostID := h.App.Store.DeviceID
 	clientTranscript := buildWebE2EEClientTranscript(hostID, ch)
 
-	actor, membership, issuedGrant, persistController, status, authErr := h.authenticateWebE2EE(parentCtx, ch, clientTranscript, sigRaw, hostPriv, hostPub)
-	if authErr != nil {
-		sendHandshakeErr(status, authErr.Error())
-		return
+	var (
+		actor             peerActor
+		membership        p.Membership
+		issuedGrant       string
+		persistController func(context.Context) error
+		expiresAtUnix     int64
+		spaceID           string
+		initialSeq        uint64
+	)
+	if ch.AuthMode == "pair_e2ee" {
+		spaceID = hostID
+	} else {
+		sigRaw, err := base64.RawURLEncoding.DecodeString(ch.Signature)
+		if err != nil || len(sigRaw) != ed25519.SignatureSize {
+			sendHandshakeErr(http.StatusUnauthorized, "invalid client signature")
+			return
+		}
+		var status int
+		var authErr error
+		actor, membership, issuedGrant, persistController, expiresAtUnix, status, authErr = h.authenticateWebE2EE(parentCtx, ch, clientTranscript, sigRaw, hostPriv, hostPub)
+		if authErr != nil {
+			sendHandshakeErr(status, authErr.Error())
+			return
+		}
+		spaceID = actor.scope.SpaceID
 	}
 
 	hostEphPriv, err := ecdh.P256().GenerateKey(rand.Reader)
@@ -845,7 +917,7 @@ func (h *Host) handleWebE2EEStream(parentCtx context.Context, inc *relay.Incomin
 	}
 	hostEphB64 := base64.RawURLEncoding.EncodeToString(hostEphPriv.PublicKey().Bytes())
 	serverNonceB64 := base64.RawURLEncoding.EncodeToString(serverNonceRaw)
-	fullTranscript := buildWebE2EEFullTranscript(clientTranscript, actor.scope.SpaceID, hostEphB64, serverNonceB64)
+	fullTranscript := buildWebE2EEFullTranscript(clientTranscript, spaceID, hostEphB64, serverNonceB64)
 	srvSig := ed25519.Sign(hostPriv, fullTranscript)
 
 	shared, err := hostEphPriv.ECDH(clientEphPub)
@@ -872,7 +944,7 @@ func (h *Host) handleWebE2EEStream(parentCtx context.Context, inc *relay.Incomin
 	shRaw, err := json.Marshal(webE2EEServerHello{
 		OK:               true,
 		HostID:           hostID,
-		SpaceID:          actor.scope.SpaceID,
+		SpaceID:          spaceID,
 		HostEphemeralPub: hostEphB64,
 		ServerNonce:      serverNonceB64,
 		Signature:        base64.RawURLEncoding.EncodeToString(srvSig),
@@ -883,9 +955,45 @@ func (h *Host) handleWebE2EEStream(parentCtx context.Context, inc *relay.Incomin
 	if err := writeWebE2EEFrame(conn, shRaw); err != nil {
 		return
 	}
+
+	// Phase 2 of 2-phase encrypted pairing: receive and authenticate the one-time
+	// pairing code and controller identity strictly inside AES-256-GCM (seq=1).
+	if ch.AuthMode == "pair_e2ee" {
+		sendEncryptedAuthErr := func(status int, msg string) {
+			raw, _ := json.Marshal(webE2EEServerAuth{OK: false, Status: status, Error: msg})
+			_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+			_ = writeWebE2EEFrame(conn, sealWebE2EEPayload(s2cAEAD, 1, raw))
+		}
+		authFrame, err := readWebE2EEFrameLimit(br, webE2EEMaxHandshakeBytes)
+		if err != nil {
+			return
+		}
+		authPlain, err := openWebE2EEPayload(c2sAEAD, 1, authFrame)
+		if err != nil {
+			return
+		}
+		var ca webE2EEClientAuth
+		if err := json.Unmarshal(authPlain, &ca); err != nil {
+			sendEncryptedAuthErr(http.StatusBadRequest, "invalid encrypted pairing auth")
+			return
+		}
+		var status int
+		var authErr error
+		actor, membership, issuedGrant, status, authErr = h.authenticateWebE2EEPair(parentCtx, ca, fullTranscript, hostPriv, hostPub)
+		if authErr != nil {
+			sendEncryptedAuthErr(status, authErr.Error())
+			return
+		}
+		okRaw, _ := json.Marshal(webE2EEServerAuth{OK: true})
+		if err := writeWebE2EEFrame(conn, sealWebE2EEPayload(s2cAEAD, 1, okRaw)); err != nil {
+			return
+		}
+		initialSeq = 1
+	}
 	_ = conn.SetDeadline(time.Time{})
 
 	sess := newWebE2EESession(parentCtx, h, conn, actor, membership, issuedGrant, persistController, s2cAEAD)
+	sess.s2cSeq = initialSeq
 	h.registerWebE2EESession(sess)
 	go sess.writeLoop()
 
@@ -905,12 +1013,75 @@ func (h *Host) handleWebE2EEStream(parentCtx context.Context, inc *relay.Incomin
 		}
 	}()
 
+	// Deterministic expiry enforcement for ephemeral/bounded-TTL controllers so
+	// idle or receive-only virtual WebSocket streams terminate promptly with
+	// GOAWAY(4401) even if the client never sends another inbound frame.
+	if expiresAtUnix > 0 {
+		var expTimerMu sync.Mutex
+		var expTimer *time.Timer
+		var scheduleExpiry func(targetUnix int64)
+		scheduleExpiry = func(targetUnix int64) {
+			delay := time.Until(time.Unix(targetUnix, 0)) + 25*time.Millisecond
+			if delay < 0 {
+				delay = 0
+			}
+			expTimerMu.Lock()
+			if sess.ctx.Err() != nil {
+				expTimerMu.Unlock()
+				return
+			}
+			expTimer = time.AfterFunc(delay, func() {
+				if sess.ctx.Err() != nil {
+					return
+				}
+				if time.Now().Unix() < targetUnix {
+					scheduleExpiry(targetUnix)
+					return
+				}
+				if sess.persistController != nil {
+					// If an ephemeral controller expired before sending its first
+					// frame (not yet persisted), terminate directly.
+					var persisted bool
+					_ = h.App.Store.ReadDB().QueryRowContext(sess.ctx,
+						"SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=?)",
+						sess.actor.scope.HubID, sess.actor.scope.SpaceID, sess.actor.device,
+					).Scan(&persisted)
+					if !persisted {
+						sess.closeWithGoAway(webE2EEGoAwayRevoked, "authorization expired")
+						return
+					}
+				}
+				if !sess.enforcePolicy(sess.ctx) {
+					return
+				}
+				// Controller expiry may have been renewed; re-arm if a new expiry exists.
+				var nextExp int64
+				if err := h.App.Store.ReadDB().QueryRowContext(sess.ctx,
+					"SELECT COALESCE(expires_at,0) FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=?",
+					sess.actor.scope.HubID, sess.actor.scope.SpaceID, sess.actor.device,
+				).Scan(&nextExp); err == nil && nextExp > time.Now().Unix() {
+					scheduleExpiry(nextExp)
+				}
+			})
+			expTimerMu.Unlock()
+		}
+		scheduleExpiry(expiresAtUnix)
+		defer func() {
+			expTimerMu.Lock()
+			if expTimer != nil {
+				expTimer.Stop()
+			}
+			expTimerMu.Unlock()
+		}()
+	}
+
 	reqSem := make(chan struct{}, webE2EEMaxInflightReqs)
 	wsSem := make(chan struct{}, webE2EEMaxOpenWS)
 	var (
-		c2sSeq           uint64
+		c2sSeq           = initialSeq
 		readBuf          []byte
 		lastReadDeadline time.Time
+		lastPolicyCheck  = time.Now()
 	)
 
 	for {
@@ -933,7 +1104,15 @@ func (h *Host) handleWebE2EEStream(parentCtx context.Context, inc *relay.Incomin
 		// AEAD-authenticated frame proves live possession of clientEphPriv.
 		if err := sess.ensurePersisted(sess.ctx); err != nil {
 			sess.closeWithGoAway(webE2EEGoAwayInternal, "failed to persist session trust")
+			<-sess.writeDone
 			return
+		}
+		if now := time.Now(); now.Sub(lastPolicyCheck) >= webE2EEReadDeadlineRefresh {
+			lastPolicyCheck = now
+			if !sess.enforcePolicy(sess.ctx) {
+				<-sess.writeDone
+				return
+			}
 		}
 		frame, err := decodeWebE2EEMuxFrame(plain)
 		if err != nil {
@@ -941,6 +1120,10 @@ func (h *Host) handleWebE2EEStream(parentCtx context.Context, inc *relay.Incomin
 		}
 		switch frame.typ {
 		case webE2EEFramePing:
+			if !sess.enforcePolicy(sess.ctx) {
+				<-sess.writeDone
+				return
+			}
 			_ = sess.enqueueCtrl(webE2EEMuxFrame{
 				typ:     webE2EEFramePong,
 				payload: append([]byte(nil), frame.payload...),
@@ -976,6 +1159,17 @@ func (h *Host) handleWebE2EEStream(parentCtx context.Context, inc *relay.Incomin
 	}
 }
 
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
+}
+
 func (h *Host) authenticateWebE2EE(
 	ctx context.Context,
 	ch webE2EEClientHello,
@@ -983,7 +1177,7 @@ func (h *Host) authenticateWebE2EE(
 	sig []byte,
 	hostPriv ed25519.PrivateKey,
 	hostPub ed25519.PublicKey,
-) (peerActor, p.Membership, string, func(context.Context) error, int, error) {
+) (peerActor, p.Membership, string, func(context.Context) error, int64, int, error) {
 	hostID := h.App.Store.DeviceID
 	now := time.Now()
 
@@ -991,27 +1185,32 @@ func (h *Host) authenticateWebE2EE(
 	case "grant":
 		grant, err := p.ParseGrant(ch.Grant)
 		if err != nil {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusForbidden, errors.New("invalid grant")
+			return peerActor{}, p.Membership{}, "", nil, 0, http.StatusForbidden, errors.New("invalid grant")
 		}
 		g := grant.Grant
 		var policy int64
 		var raw string
 		if err := h.App.Store.DB.QueryRowContext(ctx, "SELECT credential,policy FROM remote_memberships WHERE hub=? AND space=? AND lan=1", g.HubID, g.SpaceID).Scan(&raw, &policy); err != nil {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusForbidden, errors.New("remote direct scope unavailable")
+			return peerActor{}, p.Membership{}, "", nil, 0, http.StatusForbidden, errors.New("remote direct scope unavailable")
 		}
 		var m p.Membership
 		if json.Unmarshal([]byte(raw), &m) != nil || !m.Role.Executes() || policy <= 0 || policy != g.Policy || !grant.Authentic(m.Hub, hostID, m.SpaceID) {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusForbidden, errors.New("invalid grant authorization")
+			return peerActor{}, p.Membership{}, "", nil, 0, http.StatusForbidden, errors.New("invalid grant authorization")
 		}
 		if !ed25519.Verify(g.Controller.PublicKey, clientTranscript, sig) {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusUnauthorized, errors.New("invalid controller signature")
+			return peerActor{}, p.Membership{}, "", nil, 0, http.StatusUnauthorized, errors.New("invalid controller signature")
 		}
+		var controllerExpiresAt int64
 		if g.Expires <= now.Unix() {
 			var trusted bool
 			if err := h.App.Store.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND pub=? AND (expires_at=0 OR expires_at>?))", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey, now.Unix()).Scan(&trusted); err != nil || !trusted || m.UserID != g.UserID {
-				return peerActor{}, p.Membership{}, "", nil, http.StatusForbidden, errors.New("controller trust revoked")
+				return peerActor{}, p.Membership{}, "", nil, 0, http.StatusForbidden, errors.New("controller trust revoked")
 			}
 		}
+		_ = h.App.Store.ReadDB().QueryRowContext(ctx,
+			"SELECT COALESCE(expires_at,0) FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=?",
+			g.HubID, g.SpaceID, g.Controller.ID,
+		).Scan(&controllerExpiresAt)
 		actor := peerActor{
 			scope:    model.SharedScope{HubID: g.HubID, SpaceID: g.SpaceID},
 			user:     g.UserID,
@@ -1020,32 +1219,32 @@ func (h *Host) authenticateWebE2EE(
 			lan:      &g,
 		}
 		if pp, err := h.peerPolicy(ctx, actor); err != nil || !pp.level.Allows(p.AccessChat) {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusForbidden, errors.New("peer access denied")
+			return peerActor{}, p.Membership{}, "", nil, 0, http.StatusForbidden, errors.New("peer access denied")
 		}
-		return actor, m, "", nil, http.StatusOK, nil
+		return actor, m, "", nil, controllerExpiresAt, http.StatusOK, nil
 
 	case "cloud_ephemeral":
 		if h.relayCloud == nil {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusServiceUnavailable, errors.New("cloud relay unavailable")
+			return peerActor{}, p.Membership{}, "", nil, 0, http.StatusServiceUnavailable, errors.New("cloud relay unavailable")
 		}
 		pubRaw, err := base64.RawURLEncoding.DecodeString(ch.PublicKey)
 		if err != nil || len(pubRaw) != ed25519.PublicKeySize || ch.AccountID == "" || ch.DeviceID == "" {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusBadRequest, errors.New("invalid cloud identity")
+			return peerActor{}, p.Membership{}, "", nil, 0, http.StatusBadRequest, errors.New("invalid cloud identity")
 		}
 		if ch.Timestamp < now.Unix()-300 || ch.Timestamp > now.Unix()+300 {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusUnauthorized, errors.New("handshake clock skew too large")
+			return peerActor{}, p.Membership{}, "", nil, 0, http.StatusUnauthorized, errors.New("handshake clock skew too large")
 		}
 		clientPub := ed25519.PublicKey(pubRaw)
 		if !ed25519.Verify(clientPub, clientTranscript, sig) {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusUnauthorized, errors.New("invalid cloud signature")
+			return peerActor{}, p.Membership{}, "", nil, 0, http.StatusUnauthorized, errors.New("invalid cloud signature")
 		}
 		dev, ok := h.relayCloud.isVerifiedCloudDevice(ctx, ch.AccountID, ch.DeviceID, clientPub)
 		if !ok {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusForbidden, errors.New("browser session is not cryptographically endorsed")
+			return peerActor{}, p.Membership{}, "", nil, 0, http.StatusForbidden, errors.New("browser session is not cryptographically endorsed")
 		}
 		scope, _, err := h.ensureDirectScope(ctx, true)
 		if err != nil {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusInternalServerError, errors.New("failed to prepare direct scope")
+			return peerActor{}, p.Membership{}, "", nil, 0, http.StatusInternalServerError, errors.New("failed to prepare direct scope")
 		}
 		name := strings.TrimSpace(ch.Name)
 		if name == "" {
@@ -1054,17 +1253,15 @@ func (h *Host) authenticateWebE2EE(
 		if name == "" {
 			name = "Web Browser"
 		}
-		if len(name) > 80 {
-			name = name[:80]
-		}
+		name = truncateRunes(name, 80)
 		var policy int64
 		var rawCred string
 		if err := h.App.Store.DB.QueryRowContext(ctx, "SELECT credential,policy FROM remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID).Scan(&rawCred, &policy); err != nil {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusInternalServerError, errors.New("failed to load host membership")
+			return peerActor{}, p.Membership{}, "", nil, 0, http.StatusInternalServerError, errors.New("failed to load host membership")
 		}
 		var m p.Membership
 		if err := json.Unmarshal([]byte(rawCred), &m); err != nil {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusInternalServerError, errors.New("invalid host membership")
+			return peerActor{}, p.Membership{}, "", nil, 0, http.StatusInternalServerError, errors.New("invalid host membership")
 		}
 		deviceID := ch.DeviceID
 		accountID := ch.AccountID
@@ -1091,67 +1288,78 @@ func (h *Host) authenticateWebE2EE(
 			device: ch.DeviceID,
 			lan:    &grantObj,
 		}
-		return actor, m, signedGrant, persistFn, http.StatusOK, nil
-
-	case "pair":
-		pubRaw, err := base64.RawURLEncoding.DecodeString(ch.PublicKey)
-		if err != nil || len(pubRaw) != ed25519.PublicKeySize || ch.DeviceID == "" || ch.DeviceID == hostID || ch.Code == "" {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusBadRequest, errors.New("invalid pairing handshake")
-		}
-		clientPub := ed25519.PublicKey(pubRaw)
-		if !ed25519.Verify(clientPub, clientTranscript, sig) {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusUnauthorized, errors.New("invalid pairing signature")
-		}
-		if !h.consumeLANTicket(ch.Code) {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusForbidden, errors.New("配对码无效或已过期，请在电脑端重新生成")
-		}
-		scope, _, err := h.ensureDirectScope(ctx, true)
-		if err != nil {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusInternalServerError, errors.New("failed to prepare direct scope")
-		}
-		name := strings.TrimSpace(ch.Name)
-		if name == "" {
-			name = "Web Browser"
-		}
-		if len(name) > 80 {
-			name = name[:80]
-		}
-		var policy int64
-		var rawCred string
-		if err := h.App.Store.Write(ctx, func(tx *sql.Tx) error {
-			if err := tx.QueryRow("SELECT credential,policy FROM remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID).Scan(&rawCred, &policy); err != nil {
-				return err
-			}
-			return saveLANController(tx, scope, p.Identity{ID: ch.DeviceID, PublicKey: clientPub}, name, false)
-		}); err != nil {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusInternalServerError, errors.New("failed to save paired controller")
-		}
-		var m p.Membership
-		if err := json.Unmarshal([]byte(rawCred), &m); err != nil {
-			return peerActor{}, p.Membership{}, "", nil, http.StatusInternalServerError, errors.New("invalid host membership")
-		}
-		h.reload()
-		grantObj := p.Grant{
-			HubID:      scope.HubID,
-			SpaceID:    scope.SpaceID,
-			UserID:     m.UserID,
-			Controller: p.Identity{ID: ch.DeviceID, PublicKey: clientPub},
-			Host:       p.Identity{ID: hostID, PublicKey: hostPub},
-			Policy:     policy,
-			Expires:    now.Unix() - 1,
-		}
-		signedGrant := p.IssueGrant(grantObj, hostPriv)
-		actor := peerActor{
-			scope:  scope,
-			user:   m.UserID,
-			device: ch.DeviceID,
-			lan:    &grantObj,
-		}
-		return actor, m, signedGrant, nil, http.StatusOK, nil
+		return actor, m, signedGrant, persistFn, expUnix, http.StatusOK, nil
 
 	default:
-		return peerActor{}, p.Membership{}, "", nil, http.StatusBadRequest, errors.New("unsupported web-e2ee authMode")
+		return peerActor{}, p.Membership{}, "", nil, 0, http.StatusBadRequest, errors.New("unsupported web-e2ee authMode")
 	}
+}
+
+func (h *Host) authenticateWebE2EEPair(
+	ctx context.Context,
+	ca webE2EEClientAuth,
+	fullTranscript []byte,
+	hostPriv ed25519.PrivateKey,
+	hostPub ed25519.PublicKey,
+) (peerActor, p.Membership, string, int, error) {
+	hostID := h.App.Store.DeviceID
+	now := time.Now()
+	pubRaw, err := base64.RawURLEncoding.DecodeString(ca.PublicKey)
+	if err != nil || len(pubRaw) != ed25519.PublicKeySize || ca.DeviceID == "" || ca.DeviceID == hostID || ca.Code == "" {
+		return peerActor{}, p.Membership{}, "", http.StatusBadRequest, errors.New("invalid pairing handshake")
+	}
+	sigRaw, err := base64.RawURLEncoding.DecodeString(ca.Signature)
+	if err != nil || len(sigRaw) != ed25519.SignatureSize {
+		return peerActor{}, p.Membership{}, "", http.StatusUnauthorized, errors.New("invalid pairing signature")
+	}
+	clientPub := ed25519.PublicKey(pubRaw)
+	if !ed25519.Verify(clientPub, buildWebE2EEClientAuthTranscript(fullTranscript, ca), sigRaw) {
+		return peerActor{}, p.Membership{}, "", http.StatusUnauthorized, errors.New("invalid pairing signature")
+	}
+	if !h.consumeLANTicket(ca.Code) {
+		return peerActor{}, p.Membership{}, "", http.StatusForbidden, errors.New("配对码无效或已过期，请在电脑端重新生成")
+	}
+	scope, _, err := h.ensureDirectScope(ctx, true)
+	if err != nil {
+		return peerActor{}, p.Membership{}, "", http.StatusInternalServerError, errors.New("failed to prepare direct scope")
+	}
+	name := strings.TrimSpace(ca.Name)
+	if name == "" {
+		name = "Web Browser"
+	}
+	name = truncateRunes(name, 80)
+	var policy int64
+	var rawCred string
+	if err := h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRow("SELECT credential,policy FROM remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID).Scan(&rawCred, &policy); err != nil {
+			return err
+		}
+		return saveLANController(tx, scope, p.Identity{ID: ca.DeviceID, PublicKey: clientPub}, name, false)
+	}); err != nil {
+		return peerActor{}, p.Membership{}, "", http.StatusInternalServerError, errors.New("failed to save paired controller")
+	}
+	var m p.Membership
+	if err := json.Unmarshal([]byte(rawCred), &m); err != nil {
+		return peerActor{}, p.Membership{}, "", http.StatusInternalServerError, errors.New("invalid host membership")
+	}
+	h.reload()
+	grantObj := p.Grant{
+		HubID:      scope.HubID,
+		SpaceID:    scope.SpaceID,
+		UserID:     m.UserID,
+		Controller: p.Identity{ID: ca.DeviceID, PublicKey: clientPub},
+		Host:       p.Identity{ID: hostID, PublicKey: hostPub},
+		Policy:     policy,
+		Expires:    now.Unix() - 1,
+	}
+	signedGrant := p.IssueGrant(grantObj, hostPriv)
+	actor := peerActor{
+		scope:  scope,
+		user:   m.UserID,
+		device: ca.DeviceID,
+		lan:    &grantObj,
+	}
+	return actor, m, signedGrant, http.StatusOK, nil
 }
 
 // --- Streaming HTTP over web-e2ee v2 ---
@@ -1701,7 +1909,23 @@ func (w *webE2EEResponseWriter) finish() {
 	_ = w.flushBuf(true)
 }
 
+func (s *webE2EESession) enforcePolicy(ctx context.Context) bool {
+	pp, err := s.host.peerPolicy(ctx, s.actor)
+	if err != nil {
+		s.closeWithGoAway(webE2EEGoAwayRevoked, "authorization revoked or expired")
+		return false
+	}
+	if !pp.level.Allows(p.AccessChat) {
+		s.closeWithGoAway(webE2EEGoAwayPolicyDenied, "peer access denied")
+		return false
+	}
+	return true
+}
+
 func (s *webE2EESession) serveHTTPStream(ctx context.Context, streamID uint32, head webE2EEReqHead, bodyReader *webE2EEBodyReader) {
+	if !s.enforcePolicy(ctx) {
+		return
+	}
 	reqPath := strings.TrimSpace(head.Path)
 	allowGzip := false
 	if strings.HasPrefix(reqPath, "/peer/v1/") {
@@ -1958,6 +2182,9 @@ func (s *webE2EESession) handleWSOpen(frame webE2EEMuxFrame, wsSem chan struct{}
 }
 
 func (s *webE2EESession) serveWSStream(st *webE2EEWSStream, wsPath string, protocols []string) {
+	if !s.enforcePolicy(st.ctx) {
+		return
+	}
 	clientConn, serverConn := net.Pipe()
 	ln := newSingleConnListener(serverConn)
 

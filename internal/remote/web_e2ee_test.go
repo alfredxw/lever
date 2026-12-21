@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"lever/internal/app"
 	"lever/internal/cloudclient"
@@ -115,6 +116,142 @@ func dialTestWebE2EE(
 		t.Fatal(err)
 	}
 	return &webE2EETestConn{conn: conn, c2s: c2s, s2c: s2c}, sh
+}
+
+func dialTestWebE2EEPair(
+	t *testing.T,
+	endpoint, tlsPin, secret, clientDevID, hostID string,
+	hostPub ed25519.PublicKey,
+	clientPriv ed25519.PrivateKey,
+	name, code string,
+	corruptSig bool,
+) (*webE2EETestConn, webE2EEServerHello, webE2EEServerAuth) {
+	t.Helper()
+	ephPriv, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, 32)
+	_, _ = rand.Read(nonce)
+	hello := webE2EEClientHello{
+		Version:            webE2EEProtocolVersion,
+		ClientEphemeralPub: base64.RawURLEncoding.EncodeToString(ephPriv.PublicKey().Bytes()),
+		ClientNonce:        base64.RawURLEncoding.EncodeToString(nonce),
+		AuthMode:           "pair_e2ee",
+	}
+	helloBytes, _ := json.Marshal(hello)
+	if code != "" && bytes.Contains(helloBytes, []byte(code)) {
+		t.Fatalf("plaintext ClientHello leaked pairing code: %s", string(helloBytes))
+	}
+
+	conn, err := relay.DialConnect(t.Context(), relay.DialOptions{
+		Endpoint:     endpoint,
+		Ticket:       secret,
+		DeviceID:     clientDevID,
+		TargetHostID: hostID,
+		Protocol:     relay.ProtocolWebE2EE,
+		TLSConfig:    p.PinnedTLSConfig(tlsPin),
+	})
+	if err != nil {
+		t.Fatalf("relay.DialConnect(web-e2ee pair_e2ee): %v", err)
+	}
+	if err := writeWebE2EEFrame(conn, helloBytes); err != nil {
+		conn.Close()
+		t.Fatalf("write ClientHello: %v", err)
+	}
+	shBytes, err := readWebE2EEFrame(conn)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("read ServerHello: %v", err)
+	}
+	var sh webE2EEServerHello
+	if err := json.Unmarshal(shBytes, &sh); err != nil {
+		conn.Close()
+		t.Fatalf("unmarshal ServerHello: %v", err)
+	}
+	if !sh.OK {
+		conn.Close()
+		return nil, sh, webE2EEServerAuth{}
+	}
+
+	clientTranscript := buildWebE2EEClientTranscript(hostID, hello)
+	fullTranscript := buildWebE2EEFullTranscript(clientTranscript, sh.SpaceID, sh.HostEphemeralPub, sh.ServerNonce)
+	srvSig, err := base64.RawURLEncoding.DecodeString(sh.Signature)
+	if err != nil || !ed25519.Verify(hostPub, fullTranscript, srvSig) {
+		conn.Close()
+		t.Fatalf("invalid Host Ed25519 full-transcript signature in ServerHello")
+	}
+
+	hostEphRaw, err := base64.RawURLEncoding.DecodeString(sh.HostEphemeralPub)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("decode hostEphemeralPub: %v", err)
+	}
+	hostEphPub, err := ecdh.P256().NewPublicKey(hostEphRaw)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("parse P256 hostEphemeralPub: %v", err)
+	}
+	shared, err := ephPriv.ECDH(hostEphPub)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("ECDH: %v", err)
+	}
+	c2sKey, s2cKey, err := deriveWebE2EEKeys(shared, fullTranscript)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("deriveWebE2EEKeys: %v", err)
+	}
+	c2s, err := makeWebE2EEAEAD(c2sKey)
+	if err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	s2c, err := makeWebE2EEAEAD(s2cKey)
+	if err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+
+	clientPub := clientPriv.Public().(ed25519.PublicKey)
+	ca := webE2EEClientAuth{
+		DeviceID:  clientDevID,
+		Name:      name,
+		PublicKey: base64.RawURLEncoding.EncodeToString(clientPub),
+		Code:      code,
+	}
+	sig := ed25519.Sign(clientPriv, buildWebE2EEClientAuthTranscript(fullTranscript, ca))
+	if corruptSig {
+		sig[0] ^= 0xff
+	}
+	ca.Signature = base64.RawURLEncoding.EncodeToString(sig)
+	caRaw, _ := json.Marshal(ca)
+	if err := writeWebE2EEFrame(conn, sealWebE2EEPayload(c2s, 1, caRaw)); err != nil {
+		conn.Close()
+		t.Fatalf("write encrypted ClientAuth: %v", err)
+	}
+
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	saEnc, err := readWebE2EEFrame(conn)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("read encrypted ServerAuth: %v", err)
+	}
+	saPlain, err := openWebE2EEPayload(s2c, 1, saEnc)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("decrypt ServerAuth: %v", err)
+	}
+	var sa webE2EEServerAuth
+	if err := json.Unmarshal(saPlain, &sa); err != nil {
+		conn.Close()
+		t.Fatalf("unmarshal ServerAuth: %v", err)
+	}
+	if !sa.OK {
+		conn.Close()
+		return nil, sh, sa
+	}
+	return &webE2EETestConn{conn: conn, c2s: c2s, s2c: s2c, c2sSeq: 1, s2cSeq: 1}, sh, sa
 }
 
 func (c *webE2EETestConn) send(t *testing.T, f webE2EEMuxFrame) {
@@ -256,7 +393,7 @@ func TestWebE2EEv2PairGrantCloudStreamingAndCentrifugeWS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// --- Case 1: authMode == "pair" + streaming GET /host + PING/PONG + Centrifuge over Virtual WS ---
+	// --- Case 1: 2-phase encrypted authMode == "pair_e2ee" + streaming GET /host + PING/PONG + Centrifuge over Virtual WS ---
 	rawTicket, err := hostA.Manage(ctx, Management{Action: "lan_ticket"})
 	if err != nil {
 		t.Fatalf("lan_ticket: %v", err)
@@ -265,28 +402,48 @@ func TestWebE2EEv2PairGrantCloudStreamingAndCentrifugeWS(t *testing.T) {
 
 	browserPub, browserPriv, _ := ed25519.GenerateKey(rand.Reader)
 	browserDevID := "browser-device-001"
-	ephPriv1, _ := ecdh.P256().GenerateKey(rand.Reader)
-	ephPub1B64 := base64.RawURLEncoding.EncodeToString(ephPriv1.PublicKey().Bytes())
-	nonce1 := make([]byte, 32)
-	_, _ = rand.Read(nonce1)
-	nonce1B64 := base64.RawURLEncoding.EncodeToString(nonce1)
 
-	pairHello := webE2EEClientHello{
+	// Legacy plaintext authMode == "pair" MUST be rejected without consuming the pairing code.
+	legacyEph, _ := ecdh.P256().GenerateKey(rand.Reader)
+	legacyNonce := make([]byte, 32)
+	_, _ = rand.Read(legacyNonce)
+	legacyHello := webE2EEClientHello{
 		Version:            webE2EEProtocolVersion,
-		ClientEphemeralPub: ephPub1B64,
-		ClientNonce:        nonce1B64,
+		ClientEphemeralPub: base64.RawURLEncoding.EncodeToString(legacyEph.PublicKey().Bytes()),
+		ClientNonce:        base64.RawURLEncoding.EncodeToString(legacyNonce),
 		AuthMode:           "pair",
 		DeviceID:           browserDevID,
-		Name:               "Stranger Chrome",
+		Name:               "Legacy Chrome",
 		PublicKey:          base64.RawURLEncoding.EncodeToString(browserPub),
 		Code:               ticket.Code,
 	}
-	pairSig := ed25519.Sign(browserPriv, buildWebE2EEClientTranscript(hostID, pairHello))
-	pairHello.Signature = base64.RawURLEncoding.EncodeToString(pairSig)
+	legacyHello.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(browserPriv, buildWebE2EEClientTranscript(hostID, legacyHello)))
+	_, shLegacy := dialTestWebE2EE(t, relayEndpoint, relayPin, relaySecret, browserDevID, hostID, hostPub, legacyHello, legacyEph)
+	if shLegacy.OK || shLegacy.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 rejecting plaintext pair handshake, got %+v", shLegacy)
+	}
 
-	tc1, sh1 := dialTestWebE2EE(t, relayEndpoint, relayPin, relaySecret, browserDevID, hostID, hostPub, pairHello, ephPriv1)
-	if !sh1.OK || tc1 == nil {
-		t.Fatalf("expected pair handshake OK, got %+v", sh1)
+	// Encrypted pair_e2ee with wrong signature must fail with encrypted 401 without consuming the ticket.
+	_, shBadSig, saBadSig := dialTestWebE2EEPair(t, relayEndpoint, relayPin, relaySecret, browserDevID, hostID, hostPub, browserPriv, "Stranger Chrome", ticket.Code, true)
+	if !shBadSig.OK || saBadSig.OK || saBadSig.Status != http.StatusUnauthorized {
+		t.Fatalf("expected encrypted 401 on invalid ClientAuth signature, got sh=%+v sa=%+v", shBadSig, saBadSig)
+	}
+
+	// Encrypted pair_e2ee with wrong pairing code must fail with encrypted 403.
+	_, shBadCode, saBadCode := dialTestWebE2EEPair(t, relayEndpoint, relayPin, relaySecret, browserDevID, hostID, hostPub, browserPriv, "Stranger Chrome", "000000", false)
+	if !shBadCode.OK || saBadCode.OK || saBadCode.Status != http.StatusForbidden {
+		t.Fatalf("expected encrypted 403 on wrong pairing code, got sh=%+v sa=%+v", shBadCode, saBadCode)
+	}
+
+	// Re-issue ticket and complete valid 2-phase encrypted pair_e2ee handshake.
+	rawTicket, err = hostA.Manage(ctx, Management{Action: "lan_ticket"})
+	if err != nil {
+		t.Fatalf("lan_ticket 2: %v", err)
+	}
+	ticket = rawTicket.(LANTicketResult)
+	tc1, sh1, sa1 := dialTestWebE2EEPair(t, relayEndpoint, relayPin, relaySecret, browserDevID, hostID, hostPub, browserPriv, "Stranger Chrome", ticket.Code, false)
+	if !sh1.OK || !sa1.OK || tc1 == nil {
+		t.Fatalf("expected pair_e2ee handshake OK, got sh=%+v sa=%+v", sh1, sa1)
 	}
 	defer tc1.conn.Close()
 
@@ -527,6 +684,147 @@ func TestWebE2EEv2PairGrantCloudStreamingAndCentrifugeWS(t *testing.T) {
 	_, shBad := dialTestWebE2EE(t, relayEndpoint, relayPin, relaySecret, ephBrowserID, hostID, hostPub, badHello, ephPriv3)
 	if shBad.OK || shBad.Status != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for bad signature, got %+v", shBad)
+	}
+
+	// --- Case 5: Controller expiration mid-session enforces expires_at in peerPolicy and sends GOAWAY(4401) ---
+	expectGoAwayRevoked := func(label string, tc *webE2EETestConn) {
+		t.Helper()
+		for range 8 {
+			f := tc.recv(t)
+			if f.typ == webE2EEFrameGoAway {
+				var ga webE2EEGoAway
+				if err := json.Unmarshal(f.payload, &ga); err == nil && ga.Code == webE2EEGoAwayRevoked {
+					return
+				}
+			}
+		}
+		t.Fatalf("%s: expected GOAWAY(%d) after controller expiry", label, webE2EEGoAwayRevoked)
+	}
+
+	// Open ephemeral sessions with valid future expiry, then expire and test HTTP, WS_OPEN, and PING enforcement.
+	openEphemeral := func(devID string) *webE2EETestConn {
+		t.Helper()
+		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+		futureExp := time.Now().UTC().Add(time.Hour)
+		hostA.relayCloud.mu.Lock()
+		hostA.relayCloud.verifiedDevices[devID] = cloudclient.Device{
+			ID:             devID,
+			Name:           "Expiring Browser",
+			Platform:       "web_ephemeral",
+			Role:           "controller",
+			PublicKey:      pub,
+			EndorsementExp: &futureExp,
+		}
+		hostA.relayCloud.mu.Unlock()
+		eph, _ := ecdh.P256().GenerateKey(rand.Reader)
+		nc := make([]byte, 32)
+		_, _ = rand.Read(nc)
+		h := webE2EEClientHello{
+			Version:            webE2EEProtocolVersion,
+			ClientEphemeralPub: base64.RawURLEncoding.EncodeToString(eph.PublicKey().Bytes()),
+			ClientNonce:        base64.RawURLEncoding.EncodeToString(nc),
+			AuthMode:           "cloud_ephemeral",
+			AccountID:          accountID,
+			DeviceID:           devID,
+			Name:               "Expiring Browser",
+			PublicKey:          base64.RawURLEncoding.EncodeToString(pub),
+			Timestamp:          time.Now().UTC().Unix(),
+		}
+		h.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, buildWebE2EEClientTranscript(hostID, h)))
+		tc, sh := dialTestWebE2EE(t, relayEndpoint, relayPin, relaySecret, devID, hostID, hostPub, h, eph)
+		if !sh.OK || tc == nil {
+			t.Fatalf("open %s failed: %+v", devID, sh)
+		}
+		// Trigger initial persistence via /peer/v1/health.
+		rh, _, _ := tc.request(t, 1, "GET", "/peer/v1/health", nil, nil)
+		if rh.Status != http.StatusOK {
+			t.Fatalf("initial /peer/v1/health status=%d", rh.Status)
+		}
+		return tc
+	}
+
+	tcHTTP := openEphemeral("cloud-web-exp-http")
+	defer tcHTTP.conn.Close()
+	if _, err := appA.Store.DB.ExecContext(ctx, "UPDATE remote_trusted_controllers SET expires_at=? WHERE controller=?", time.Now().Unix()-10, "cloud-web-exp-http"); err != nil {
+		t.Fatal(err)
+	}
+	headRaw, _ := json.Marshal(webE2EEReqHead{Method: "GET", Path: "/peer/v1/health"})
+	tcHTTP.send(t, webE2EEMuxFrame{typ: webE2EEFrameReqHead, flags: webE2EEFlagFIN, streamID: 99, payload: headRaw})
+	expectGoAwayRevoked("expired HTTP stream", tcHTTP)
+
+	tcWS := openEphemeral("cloud-web-exp-ws")
+	defer tcWS.conn.Close()
+	if _, err := appA.Store.DB.ExecContext(ctx, "UPDATE remote_trusted_controllers SET expires_at=? WHERE controller=?", time.Now().Unix()-5, "cloud-web-exp-ws"); err != nil {
+		t.Fatal(err)
+	}
+	wsOpenExpired, _ := json.Marshal(webE2EEWSOpen{Path: "/peer/v1/realtime"})
+	tcWS.send(t, webE2EEMuxFrame{typ: webE2EEFrameWSOpen, streamID: 2, payload: wsOpenExpired})
+	expectGoAwayRevoked("expired WS_OPEN", tcWS)
+
+	tcPing := openEphemeral("cloud-web-exp-ping")
+	defer tcPing.conn.Close()
+	if _, err := appA.Store.DB.ExecContext(ctx, "UPDATE remote_trusted_controllers SET expires_at=? WHERE controller=?", time.Now().Unix()-5, "cloud-web-exp-ping"); err != nil {
+		t.Fatal(err)
+	}
+	tcPing.send(t, webE2EEMuxFrame{typ: webE2EEFramePing, payload: []byte("check-exp")})
+	expectGoAwayRevoked("expired PING", tcPing)
+
+	// --- Case 6: Idle/receive-only WS stream with short expires_at terminates deterministically via timer ---
+	{
+		devID := "cloud-web-exp-idle-timer"
+		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+		shortExp := time.Now().UTC().Add(1200 * time.Millisecond)
+		longUTF8Name := strings.Repeat("浏览器", 40) // 120 runes, 360 bytes
+		hostA.relayCloud.mu.Lock()
+		hostA.relayCloud.verifiedDevices[devID] = cloudclient.Device{
+			ID:             devID,
+			Name:           longUTF8Name,
+			Platform:       "web_ephemeral",
+			Role:           "controller",
+			PublicKey:      pub,
+			EndorsementExp: &shortExp,
+		}
+		hostA.relayCloud.mu.Unlock()
+		eph, _ := ecdh.P256().GenerateKey(rand.Reader)
+		nc := make([]byte, 32)
+		_, _ = rand.Read(nc)
+		h := webE2EEClientHello{
+			Version:            webE2EEProtocolVersion,
+			ClientEphemeralPub: base64.RawURLEncoding.EncodeToString(eph.PublicKey().Bytes()),
+			ClientNonce:        base64.RawURLEncoding.EncodeToString(nc),
+			AuthMode:           "cloud_ephemeral",
+			AccountID:          accountID,
+			DeviceID:           devID,
+			Name:               longUTF8Name,
+			PublicKey:          base64.RawURLEncoding.EncodeToString(pub),
+			Timestamp:          time.Now().UTC().Unix(),
+		}
+		h.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, buildWebE2EEClientTranscript(hostID, h)))
+		tcIdle, shIdle := dialTestWebE2EE(t, relayEndpoint, relayPin, relaySecret, devID, hostID, hostPub, h, eph)
+		if !shIdle.OK || tcIdle == nil {
+			t.Fatalf("open idle expiring session failed: %+v", shIdle)
+		}
+		defer tcIdle.conn.Close()
+
+		// Open realtime WS stream (persisting controller), then stay completely idle/receive-only.
+		wsOpenRaw, _ := json.Marshal(webE2EEWSOpen{Path: "/peer/v1/realtime"})
+		tcIdle.send(t, webE2EEMuxFrame{typ: webE2EEFrameWSOpen, streamID: 11, payload: wsOpenRaw})
+		openOK := tcIdle.recv(t)
+		if openOK.typ != webE2EEFrameWSOpenOK {
+			t.Fatalf("expected WS_OPEN_OK for idle expiry test, got %+v", openOK)
+		}
+
+		// Verify stored UTF-8 device name was truncated cleanly by runes (80 runes, valid UTF-8).
+		var savedName string
+		if err := appA.Store.DB.QueryRowContext(ctx, "SELECT name FROM remote_trusted_controllers WHERE controller=?", devID).Scan(&savedName); err != nil {
+			t.Fatal(err)
+		}
+		if !utf8.ValidString(savedName) || len([]rune(savedName)) != 80 {
+			t.Fatalf("expected valid 80-rune UTF-8 truncated name, got valid=%v runes=%d bytes=%d", utf8.ValidString(savedName), len([]rune(savedName)), len(savedName))
+		}
+
+		// Without sending any further frames, the expiry timer must fire GOAWAY(4401).
+		expectGoAwayRevoked("idle receive-only WS stream timer", tcIdle)
 	}
 }
 

@@ -35,6 +35,9 @@ const (
 	// control plane or database, replacing self-hosted lever-hub with a pure
 	// zero-knowledge blind relay.
 	ModeStandalone Mode = "standalone"
+
+	quicMaxHandshakeBytes    = 16 << 10 // 16 KiB pre-auth QUICHandshake frame limit
+	quicMaxPendingHandshakes = 256      // bounded concurrency for unauthenticated QUIC handshakes
 )
 
 // Config configures a Relay instance.
@@ -255,6 +258,7 @@ type Relay struct {
 	revokedAt map[string]int64 // "acc:<aid>" or "dev:<aid>:<did>" -> unix revocation timestamp
 
 	presenceNotifyCh chan struct{}
+	quicAuthSem      chan struct{}
 
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup
@@ -338,6 +342,7 @@ func New(cfg Config) (*Relay, error) {
 		hosts:            map[hostKey]*hostTunnel{},
 		revokedAt:        map[string]int64{},
 		presenceNotifyCh: make(chan struct{}, 1),
+		quicAuthSem:      make(chan struct{}, quicMaxPendingHandshakes),
 	}
 	if cfg.AdvertiseQUICPort > 0 {
 		r.quicPort.Store(int32(cfg.AdvertiseQUICPort))
@@ -1015,12 +1020,44 @@ func (r *Relay) ServeQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) 
 			}
 			return err
 		}
-		go r.HandleQUICConn(ctx, conn)
+		if r.quicAuthSem != nil {
+			select {
+			case r.quicAuthSem <- struct{}{}:
+				go r.handleQUICConn(ctx, conn, true)
+			default:
+				r.metrics.rejectedAuth.Add(1)
+				_ = conn.CloseWithError(0x100, "too many pending handshakes")
+			}
+		} else {
+			go r.handleQUICConn(ctx, conn, false)
+		}
 	}
 }
 
 // HandleQUICConn handles a single accepted QUIC connection negotiated with QUICALPN.
 func (r *Relay) HandleQUICConn(parent context.Context, conn *quic.Conn) {
+	held := false
+	if r.quicAuthSem != nil {
+		select {
+		case r.quicAuthSem <- struct{}{}:
+			held = true
+		default:
+			r.metrics.rejectedAuth.Add(1)
+			_ = conn.CloseWithError(0x100, "too many pending handshakes")
+			return
+		}
+	}
+	r.handleQUICConn(parent, conn, held)
+}
+
+func (r *Relay) handleQUICConn(parent context.Context, conn *quic.Conn, heldAuthSlot bool) {
+	releaseAuthSlot := func() {
+		if heldAuthSlot {
+			heldAuthSlot = false
+			<-r.quicAuthSem
+		}
+	}
+	defer releaseAuthSlot()
 	defer func() {
 		if rec := recover(); rec != nil {
 			r.logger.Error("QUIC relay panic", "remote", conn.RemoteAddr().String(), "panic", rec)
@@ -1041,7 +1078,7 @@ func (r *Relay) HandleQUICConn(parent context.Context, conn *quic.Conn) {
 	ctrl := tunnelmux.NewControlConn(st)
 	_ = ctrl.SetReadDeadline(time.Now().Add(10 * time.Second))
 	var hs QUICHandshake
-	if err := ctrl.ReadFrame(&hs); err != nil {
+	if err := ctrl.ReadFrameLimit(&hs, quicMaxHandshakeBytes); err != nil {
 		return
 	}
 	_ = ctrl.SetReadDeadline(time.Time{})
@@ -1052,6 +1089,7 @@ func (r *Relay) HandleQUICConn(parent context.Context, conn *quic.Conn) {
 			r.rejectQUICStream(st, ctrl, status, err.Error())
 			return
 		}
+		releaseAuthSlot()
 		if err := ctrl.WriteFrame(QUICReply{OK: true, RelayID: r.cfg.RelayID}); err != nil {
 			return
 		}
@@ -1064,15 +1102,44 @@ func (r *Relay) HandleQUICConn(parent context.Context, conn *quic.Conn) {
 		return
 	}
 
-	// ActionConnect over QUIC supports multiplexing multiple blind streams over
-	// one QUIC connection. Each stream begins with its own QUICHandshake and
-	// receives QUICReply before raw byte bridging starts.
+	// Authenticate Stream #1 synchronously BEFORE entering the multiplexed
+	// session.Accept() loop so unauthenticated callers can never open additional
+	// streams or hold open a QUIC session; any auth/ticket failure closes session
+	// immediately, whereas a transient 503 (target host offline) rejects only
+	// Stream #1 so the authenticated session remains usable for other hosts.
+	p, status, err := r.authenticate(ctx, hs.Action, hs.Ticket, hs.DeviceID, hs.TargetHostID, hs.Protocol, true)
+	if err != nil {
+		r.rejectQUICStream(st, ctrl, status, err.Error())
+		return
+	}
+	releaseAuthSlot()
+
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		r.handleQUICConnectStream(ctx, st, ctrl, hs)
-	}()
+	host := r.lookupHost(p.AccountID, p.TargetHostID)
+	if host == nil {
+		r.rejectQUICStream(st, ctrl, http.StatusServiceUnavailable, "target host is offline")
+		_ = st.Close()
+	} else {
+		if err := r.consumeConnectTicket(p); err != nil {
+			r.rejectQUICStream(st, ctrl, http.StatusUnauthorized, err.Error())
+			return
+		}
+		if err := ctrl.WriteFrame(QUICReply{OK: true, RelayID: r.cfg.RelayID}); err != nil {
+			_ = st.Close()
+			return
+		}
+		_ = st.SetDeadline(time.Time{})
+
+		// ActionConnect over QUIC supports multiplexing multiple blind streams over
+		// one authenticated QUIC connection. Each subsequent stream carries its own
+		// QUICHandshake and receives QUICReply before raw byte bridging starts.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer st.Close()
+			_ = r.bridgeClientToHost(ctx, p, host, st)
+		}()
+	}
 	for {
 		nextSt, err := session.Accept()
 		if err != nil {
@@ -1084,7 +1151,7 @@ func (r *Relay) HandleQUICConn(parent context.Context, conn *quic.Conn) {
 			c := tunnelmux.NewControlConn(stream)
 			_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
 			var nextHS QUICHandshake
-			if err := c.ReadFrame(&nextHS); err != nil {
+			if err := c.ReadFrameLimit(&nextHS, quicMaxHandshakeBytes); err != nil {
 				_ = stream.Close()
 				return
 			}

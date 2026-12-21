@@ -604,10 +604,13 @@ func (h *Host) RouteNodeWithOptions(w http.ResponseWriter, r *http.Request, opts
 				} else {
 					targetPub = n.router.Status().PublicKey
 				}
-				if h.relayCloud.tryEnqueueOfflineDropbox(out.Context(), nodeID, targetPub, out.Method, path, body) {
+				allowMailbox := r.Header.Get(p.HeaderAllowDropbox) == "1"
+				dropboxID := strings.TrimSpace(r.Header.Get(p.HeaderDropboxID))
+				replaceSlot := strings.TrimSpace(r.Header.Get(p.HeaderDropboxReplaceKey))
+				if h.relayCloud.tryEnqueueOfflineDropbox(out.Context(), nodeID, targetPub, out.Method, path, body, allowMailbox, dropboxID, replaceSlot) {
 					hdr := make(http.Header)
 					hdr.Set("Content-Type", "application/json")
-					hdr.Set("X-Lever-Dropbox-Queued", "1")
+					hdr.Set(p.HeaderDropboxQueued, "1")
 					return &http.Response{
 						StatusCode: http.StatusAccepted,
 						Status:     "202 Accepted",

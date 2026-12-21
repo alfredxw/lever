@@ -91,6 +91,9 @@ func (q *peerRequest) getAgentMemory(_ http.ResponseWriter, r *http.Request) (an
 }
 
 func (q *peerRequest) saveAgentMemory(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	ctx := r.Context()
 	if _, err := q.adminExposedAgent(ctx, r.PathValue("id")); err != nil {
 		return nil, err
@@ -108,6 +111,9 @@ func (q *peerRequest) saveAgentMemory(w http.ResponseWriter, r *http.Request) (a
 }
 
 func (q *peerRequest) resolveAgentMemorySuggestion(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	ctx := r.Context()
 	if _, err := q.adminExposedAgent(ctx, r.PathValue("id")); err != nil {
 		return nil, err
@@ -125,6 +131,9 @@ func (q *peerRequest) resolveAgentMemorySuggestion(w http.ResponseWriter, r *htt
 }
 
 func (q *peerRequest) removeAgentMemoryIgnored(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	ctx := r.Context()
 	if _, err := q.adminExposedAgent(ctx, r.PathValue("id")); err != nil {
 		return nil, err
@@ -142,6 +151,9 @@ func (q *peerRequest) removeAgentMemoryIgnored(w http.ResponseWriter, r *http.Re
 }
 
 func (q *peerRequest) actOnAgentMemoryAutoUpdate(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	ctx := r.Context()
 	if _, err := q.adminExposedAgent(ctx, r.PathValue("id")); err != nil {
 		return nil, err
@@ -174,6 +186,9 @@ func (q *peerRequest) openAvatar(w http.ResponseWriter, r *http.Request) (any, e
 }
 
 func (q *peerRequest) uploadAvatar(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
 		r.Body = http.MaxBytesReader(w, r.Body, app.MaxAvatarBytes+(64<<10))
 		reader, err := r.MultipartReader()
@@ -409,7 +424,7 @@ func (q *peerRequest) createProject(w http.ResponseWriter, r *http.Request) (any
 	ctx := r.Context()
 	a := q.host.App
 	policy, err := q.host.peerPolicy(ctx, q.actor)
-	if err != nil || !policy.level.Allows(p.AccessAdmin) {
+	if err != nil || !policy.level.Allows(p.AccessAdmin) || policy.readOnly {
 		return nil, os.ErrPermission
 	}
 	var in struct {
@@ -492,7 +507,7 @@ func (q *peerRequest) saveAgent(w http.ResponseWriter, r *http.Request) (any, er
 	ctx := r.Context()
 	a := q.host.App
 	policy, err := q.host.peerPolicy(ctx, q.actor)
-	if err != nil || !policy.level.Allows(p.AccessAdmin) {
+	if err != nil || !policy.level.Allows(p.AccessAdmin) || policy.readOnly {
 		return nil, os.ErrPermission
 	}
 	creating := r.Method == http.MethodPost
@@ -690,6 +705,9 @@ func (q *peerRequest) validatePeerAgentSkills(ctx context.Context, saved, next *
 }
 
 func (q *peerRequest) setMCPServerEnabled(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	var in struct {
 		Enabled *bool `json:"enabled"`
 	}
@@ -703,6 +721,9 @@ func (q *peerRequest) setMCPServerEnabled(w http.ResponseWriter, r *http.Request
 }
 
 func (q *peerRequest) setMCPServerScope(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	var in struct {
 		AgentScope string `json:"agentScope"`
 	}
@@ -713,6 +734,9 @@ func (q *peerRequest) setMCPServerScope(w http.ResponseWriter, r *http.Request) 
 }
 
 func (q *peerRequest) setMCPServerToolLoading(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	var in struct {
 		ToolLoading string `json:"toolLoading"`
 	}
@@ -723,6 +747,9 @@ func (q *peerRequest) setMCPServerToolLoading(w http.ResponseWriter, r *http.Req
 }
 
 func (q *peerRequest) setMCPServerDisabledTools(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	var in struct {
 		DisabledTools []string `json:"disabledTools"`
 	}
@@ -737,9 +764,15 @@ func (q *peerRequest) probeMCPServer(_ http.ResponseWriter, r *http.Request) (an
 }
 
 func (q *peerRequest) reconnectMCPServer(_ http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	return q.host.App.ReconnectMCPServer(r.Context(), r.PathValue("id"))
 }
 
 func (q *peerRequest) logoutMCPOAuth(_ http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	return q.host.App.LogoutMCPOAuth(r.Context(), r.PathValue("id"))
 }

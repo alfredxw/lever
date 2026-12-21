@@ -223,7 +223,7 @@ func (q *peerRequest) mkdirInBrowseRoot(w http.ResponseWriter, r *http.Request) 
 // intranet/VPN interface on demand and issues a 10-minute direct pairing ticket
 // so mobile devices on the same office network / VPN can pair without any Hub.
 func (q *peerRequest) issueAdminLANTicket(_ http.ResponseWriter, r *http.Request) (any, error) {
-	if q.actor.lan != nil && q.actor.lan.Via != "" {
+	if q.policy.readOnly || (q.actor.lan != nil && q.actor.lan.Via != "") {
 		return nil, os.ErrPermission
 	}
 	h := q.host
@@ -251,7 +251,7 @@ func (q *peerRequest) issueAdminLANTicket(_ http.ResponseWriter, r *http.Request
 // disableAdminLAN switches a non-loopback peer listener back to 127.0.0.1 so
 // only local / SSH-tunneled connections can reach the node.
 func (q *peerRequest) disableAdminLAN(_ http.ResponseWriter, r *http.Request) (any, error) {
-	if q.actor.lan != nil && q.actor.lan.Via != "" {
+	if q.policy.readOnly || (q.actor.lan != nil && q.actor.lan.Via != "") {
 		return nil, os.ErrPermission
 	}
 	h := q.host

@@ -2,10 +2,13 @@ package remote
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 
@@ -17,7 +20,7 @@ import (
 
 // worksAccess is the access a peer needs for a local Works or Automations
 // route. Settings that change Agents, plugins or external accounts require
-// admin; Notes writes also require a writable file grant.
+// admin; Notes and host-mutating admin writes also require a writable grant.
 func worksAccess(method, path string) (level p.AccessLevel, writesFiles, allowed bool) {
 	read := method == http.MethodGet
 	switch {
@@ -27,14 +30,19 @@ func worksAccess(method, path string) (level p.AccessLevel, writesFiles, allowed
 		if read {
 			return p.AccessWorkspace, false, true
 		}
-		return p.AccessAdmin, false, true
+		return p.AccessAdmin, true, true
+	case strings.HasPrefix(path, "/tasks/automation-runs"):
+		if read || (method == http.MethodPost && strings.HasSuffix(path, "/read")) {
+			return p.AccessWorkspace, false, true
+		}
+		return p.AccessWorkspace, true, true
 	case strings.HasPrefix(path, "/tasks/sources"):
 		if read && path == "/tasks/sources" {
 			return p.AccessWorkspace, false, true
 		}
-		return p.AccessAdmin, false, true
+		return p.AccessAdmin, !read, true
 	case strings.HasPrefix(path, "/agents/"), path == "/settings/task-dispatch" && !read:
-		return p.AccessAdmin, false, true
+		return p.AccessAdmin, !read, true
 	case strings.HasPrefix(path, "/tasks/notes"), strings.HasPrefix(path, "/tasks/note-assets"):
 		return p.AccessWorkspace, !read, true
 	}
@@ -48,12 +56,181 @@ func startsWork(method, path string) bool {
 		strings.HasSuffix(path, "/dispatch") || strings.HasSuffix(path, "/run"))
 }
 
+func automationInputTargetAgentIDs(input model.AutomationInput) []string {
+	seen := make(map[string]bool, len(input.Targets)+1)
+	var ids []string
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	for _, target := range input.Targets {
+		add(target.AgentID)
+	}
+	add(input.Destination.AgentID)
+	return ids
+}
+
+func (q *peerRequest) automationAllowed(ctx context.Context, plan model.Automation) bool {
+	checkedAny := false
+	for _, agentID := range automationInputTargetAgentIDs(plan.AutomationInput) {
+		checkedAny = true
+		if _, err := q.target(ctx, "agent", agentID); err != nil {
+			return false
+		}
+	}
+	for _, target := range plan.Targets {
+		if chatID := strings.TrimSpace(target.ChatID); chatID != "" {
+			checkedAny = true
+			if _, err := q.target(ctx, "chat", chatID); err != nil {
+				return false
+			}
+		}
+	}
+	if chatID := strings.TrimSpace(plan.Destination.ChatID); chatID != "" {
+		checkedAny = true
+		if _, err := q.target(ctx, "chat", chatID); err != nil {
+			return false
+		}
+	}
+	if sessionID := strings.TrimSpace(plan.Destination.SessionID); sessionID != "" {
+		checkedAny = true
+		if _, err := q.target(ctx, "session", sessionID); err != nil {
+			return false
+		}
+	}
+	if chatID := strings.TrimSpace(plan.BoundChatID); chatID != "" {
+		checkedAny = true
+		if _, err := q.target(ctx, "chat", chatID); err != nil {
+			return false
+		}
+	}
+	for _, chatID := range plan.BoundChats {
+		if chatID = strings.TrimSpace(chatID); chatID != "" {
+			checkedAny = true
+			if _, err := q.target(ctx, "chat", chatID); err != nil {
+				return false
+			}
+		}
+	}
+	return checkedAny
+}
+
+func (q *peerRequest) checkAutomationRunAccess(ctx context.Context, runID string) error {
+	runID = strings.TrimSpace(runID)
+	if runID == "" || strings.Contains(runID, "/") {
+		return os.ErrNotExist
+	}
+	var automationID, agentID string
+	err := q.host.App.Store.ReadDB().QueryRowContext(ctx,
+		"SELECT COALESCE(automation_id,''), COALESCE(agent_id,'') FROM automation_runs WHERE id=?",
+		runID,
+	).Scan(&automationID, &agentID)
+	if err != nil {
+		return err
+	}
+	if automationID == "" {
+		return sql.ErrNoRows
+	}
+	if err := q.checkAutomationAccess(ctx, automationID); err != nil {
+		return err
+	}
+	if agentID != "" {
+		if _, err := q.target(ctx, "agent", agentID); err != nil {
+			return sql.ErrNoRows
+		}
+	}
+	return nil
+}
+
+func automationRunPathID(path string) (id string, suffix string, ok bool) {
+	rest, found := strings.CutPrefix(path, "/tasks/automation-runs/")
+	if !found || rest == "" {
+		return "", "", false
+	}
+	id, suffix, hasSlash := strings.Cut(rest, "/")
+	if id == "" || (hasSlash && strings.Contains(suffix, "/")) {
+		return "", "", false
+	}
+	return id, suffix, true
+}
+
+func (q *peerRequest) checkAutomationAccess(ctx context.Context, id string) error {
+	if id == "" || strings.Contains(id, "/") {
+		return os.ErrNotExist
+	}
+	plan, err := q.host.App.Automation(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !q.automationAllowed(ctx, plan) {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (q *peerRequest) filterAutomations(ctx context.Context, plans []model.Automation, redactSecrets bool) ([]model.Automation, map[string]bool) {
+	allowedIDs := make(map[string]bool, len(plans))
+	filtered := make([]model.Automation, 0, len(plans))
+	for _, plan := range plans {
+		if !q.automationAllowed(ctx, plan) {
+			continue
+		}
+		if redactSecrets {
+			plan.EventToken, plan.EventURL = "", ""
+		}
+		allowedIDs[plan.ID] = true
+		filtered = append(filtered, plan)
+	}
+	return filtered, allowedIDs
+}
+
+func (q *peerRequest) filterAutomationRuns(ctx context.Context, runs []model.AutomationRun, allowedIDs map[string]bool) []model.AutomationRun {
+	filtered := make([]model.AutomationRun, 0, len(runs))
+	for _, run := range runs {
+		if !allowedIDs[run.AutomationID] {
+			continue
+		}
+		if run.AgentID != "" {
+			if _, err := q.target(ctx, "agent", run.AgentID); err != nil {
+				continue
+			}
+		}
+		filtered = append(filtered, run)
+	}
+	return filtered
+}
+
+func automationPathID(path string) (id string, suffix string, ok bool) {
+	rest, found := strings.CutPrefix(path, "/tasks/automations/")
+	if !found || rest == "" {
+		return "", "", false
+	}
+	id, suffix, hasSlash := strings.Cut(rest, "/")
+	if id == "" || (hasSlash && strings.Contains(suffix, "/")) {
+		return "", "", false
+	}
+	return id, suffix, true
+}
+
+func (q *peerRequest) recordLocalWorksGET(r *http.Request, path string) *httptest.ResponseRecorder {
+	local := r.Clone(r.Context())
+	local.URL.Path = "/api" + path
+	local.URL.RawPath = ""
+	rec := httptest.NewRecorder()
+	q.host.works.ServeHTTP(rec, local)
+	return rec
+}
+
 // works forwards a paired device's request to the local Works API after
 // applying its access level. Both features share one implementation.
 func (q *peerRequest) works(w http.ResponseWriter, r *http.Request) (any, error) {
 	if q.host.works == nil {
 		return nil, os.ErrNotExist
 	}
+	ctx := r.Context()
 	path := strings.TrimPrefix(r.URL.Path, "/peer/v1")
 	level, writesFiles, allowed := worksAccess(r.Method, path)
 	if !allowed || !q.policy.level.Allows(level) || writesFiles && q.policy.readOnly {
@@ -62,57 +239,84 @@ func (q *peerRequest) works(w http.ResponseWriter, r *http.Request) (any, error)
 	if startsWork(r.Method, path) && q.actor.draining {
 		return nil, &app.Error{Status: 409, Message: "device is draining"}
 	}
+	if q.actor.draining && ((r.Method == http.MethodPatch && strings.HasPrefix(path, "/tasks/automation-runs/")) ||
+		(r.Method == http.MethodPost && path == "/tasks/automation-runs/batch")) {
+		return nil, os.ErrPermission
+	}
+	if runID, suffix, ok := automationRunPathID(path); ok {
+		if (suffix == "" && r.Method == http.MethodPatch) || (suffix == "read" && r.Method == http.MethodPost) {
+			if err := q.checkAutomationRunAccess(ctx, runID); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if r.Method == http.MethodGet && path == "/tasks/triage/capabilities" {
-		caps, err := q.host.App.TaskTriageCapabilities(r.Context())
+		caps, err := q.host.App.TaskTriageCapabilities(ctx)
 		if err != nil {
 			return nil, err
 		}
 		filtered := make([]model.TaskTriageAgentCapability, 0, len(caps))
 		for _, cap := range caps {
-			if _, err := q.target(r.Context(), "agent", cap.AgentID); err == nil {
+			if _, err := q.target(ctx, "agent", cap.AgentID); err == nil {
 				filtered = append(filtered, cap)
 			}
 		}
 		return filtered, nil
 	}
 	if r.Method == http.MethodGet && path == "/tasks/triage/latest" {
-		snap, err := q.host.App.LatestTaskTriage(r.Context())
+		snap, err := q.host.App.LatestTaskTriage(ctx)
 		if err != nil || snap == nil {
 			return snap, err
 		}
-		if _, err := q.target(r.Context(), "agent", snap.AgentID); err != nil {
+		if _, err := q.target(ctx, "agent", snap.AgentID); err != nil {
 			return nil, nil
 		}
 		return snap, nil
 	}
-	if strings.HasPrefix(path, "/tasks/automations/") && strings.HasSuffix(path, "/memory") {
-		id := strings.TrimSuffix(strings.TrimPrefix(path, "/tasks/automations/"), "/memory")
-		if id == "" || strings.Contains(id, "/") {
-			return nil, os.ErrNotExist
-		}
-		switch r.Method {
-		case http.MethodGet:
-			mem, err := q.host.App.AutomationMemory(r.Context(), id)
-			if err != nil {
+	if id, suffix, ok := automationPathID(path); ok {
+		switch {
+		case suffix == "memory" && (r.Method == http.MethodGet || r.Method == http.MethodPut):
+			if err := q.checkAutomationAccess(ctx, id); err != nil {
 				return nil, err
 			}
-			mem.Path = ""
-			return mem, nil
-		case http.MethodPut:
+			if r.Method == http.MethodGet {
+				mem, err := q.host.App.AutomationMemory(ctx, id)
+				if err != nil {
+					return nil, err
+				}
+				mem.Path = ""
+				return mem, nil
+			}
 			var in model.AutomationMemoryUpdate
 			if err := peerBody(w, r, &in); err != nil {
 				return nil, err
 			}
-			mem, err := q.host.App.SaveAutomationMemory(r.Context(), id, in.Content)
+			mem, err := q.host.App.SaveAutomationMemory(ctx, id, in.Content)
 			if err != nil {
 				return nil, err
 			}
 			mem.Path = ""
 			return mem, nil
+
+		case suffix == "history" && r.Method == http.MethodGet:
+			if err := q.checkAutomationAccess(ctx, id); err != nil {
+				return nil, err
+			}
+			runs, err := q.host.App.AutomationRuns(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			return q.filterAutomationRuns(ctx, runs, map[string]bool{id: true}), nil
+
+		case (suffix == "" && (r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete)) ||
+			(suffix == "run" && r.Method == http.MethodPost):
+			if err := q.checkAutomationAccess(ctx, id); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if r.Method == http.MethodGet && path == "/tasks/snapshot" {
-		snap, err := q.host.App.WorksSnapshot(r.Context())
+		snap, err := q.host.App.WorksSnapshot(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -139,20 +343,58 @@ func (q *peerRequest) works(w http.ResponseWriter, r *http.Request) (any, error)
 		}
 		return snap, nil
 	}
-	if r.Method == http.MethodGet && !q.policy.level.Allows(p.AccessAdmin) {
+	if r.Method == http.MethodGet {
+		redact := !q.policy.level.Allows(p.AccessAdmin)
 		switch path {
 		case "/tasks/automation-snapshot":
-			snap, err := q.host.App.AutomationSnapshot(r.Context())
-			for i := range snap.Automations {
-				snap.Automations[i].EventToken, snap.Automations[i].EventURL = "", ""
+			var snap model.AutomationSnapshot
+			if !redact {
+				rec := q.recordLocalWorksGET(r, path)
+				if rec.Code == http.StatusOK && json.Unmarshal(rec.Body.Bytes(), &snap) == nil {
+					filtered, allowedIDs := q.filterAutomations(ctx, snap.Automations, false)
+					snap.Automations = filtered
+					snap.Runs = q.filterAutomationRuns(ctx, snap.Runs, allowedIDs)
+					return snap, nil
+				}
 			}
-			return snap, err
+			var err error
+			snap, err = q.host.App.AutomationSnapshot(ctx)
+			if err != nil {
+				return nil, err
+			}
+			filtered, allowedIDs := q.filterAutomations(ctx, snap.Automations, redact)
+			snap.Automations = filtered
+			snap.Runs = q.filterAutomationRuns(ctx, snap.Runs, allowedIDs)
+			return snap, nil
+
 		case "/tasks/automations":
-			plans, err := q.host.App.Automations(r.Context())
-			for i := range plans {
-				plans[i].EventToken, plans[i].EventURL = "", ""
+			var plans []model.Automation
+			if !redact {
+				rec := q.recordLocalWorksGET(r, path)
+				if rec.Code == http.StatusOK && json.Unmarshal(rec.Body.Bytes(), &plans) == nil {
+					filtered, _ := q.filterAutomations(ctx, plans, false)
+					return filtered, nil
+				}
 			}
-			return plans, err
+			var err error
+			plans, err = q.host.App.Automations(ctx)
+			if err != nil {
+				return nil, err
+			}
+			filtered, _ := q.filterAutomations(ctx, plans, redact)
+			return filtered, nil
+
+		case "/tasks/automation-runs":
+			plans, err := q.host.App.Automations(ctx)
+			if err != nil {
+				return nil, err
+			}
+			_, allowedIDs := q.filterAutomations(ctx, plans, redact)
+			runs, err := q.host.App.AllAutomationRuns(ctx, 120)
+			if err != nil {
+				return nil, err
+			}
+			return q.filterAutomationRuns(ctx, runs, allowedIDs), nil
 		}
 	}
 	if r.Method != http.MethodGet {
@@ -165,7 +407,7 @@ func (q *peerRequest) works(w http.ResponseWriter, r *http.Request) (any, error)
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
-	local := r.Clone(r.Context())
+	local := r.Clone(ctx)
 	local.URL.Path = "/api" + path
 	local.URL.RawPath = ""
 	q.host.works.ServeHTTP(w, local)
@@ -184,8 +426,33 @@ func (q *peerRequest) checkWorkAgents(r *http.Request, path string, body []byte)
 		if json.Unmarshal(body, &input) != nil {
 			return &app.Error{Status: 400, Message: "invalid automation"}
 		}
-		for _, target := range input.EffectiveTargets() {
-			agents = append(agents, target.AgentID)
+		agents = append(agents, automationInputTargetAgentIDs(input)...)
+		for _, target := range input.Targets {
+			if chatID := strings.TrimSpace(target.ChatID); chatID != "" {
+				if _, err := q.target(r.Context(), "chat", chatID); err != nil {
+					return err
+				}
+			}
+		}
+		if chatID := strings.TrimSpace(input.Destination.ChatID); chatID != "" {
+			if _, err := q.target(r.Context(), "chat", chatID); err != nil {
+				return err
+			}
+		}
+		if sessionID := strings.TrimSpace(input.Destination.SessionID); sessionID != "" {
+			if _, err := q.target(r.Context(), "session", sessionID); err != nil {
+				return err
+			}
+		}
+	case path == "/tasks/automation-runs/batch" && r.Method == http.MethodPost:
+		var input model.AutomationRunBatchUpdate
+		if json.Unmarshal(body, &input) != nil {
+			return &app.Error{Status: 400, Message: "invalid automation run batch update"}
+		}
+		for _, runID := range input.IDs {
+			if err := q.checkAutomationRunAccess(r.Context(), runID); err != nil {
+				return err
+			}
 		}
 	case path == "/tasks/issues/batch-dispatch" && r.Method == http.MethodPost:
 		var input struct {

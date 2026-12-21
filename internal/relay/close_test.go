@@ -6,12 +6,15 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -263,5 +266,262 @@ func TestRelayCloseWithUnresponsivePeer(t *testing.T) {
 	t.Logf("stalled websocket close: %v", elapsed)
 	if elapsed > time.Second {
 		t.Fatal("close waited for the dead peer")
+	}
+}
+
+func TestQUICUnauthenticatedStream1ClosesSessionAndEnforcesLimits(t *testing.T) {
+	ResetTransportHints()
+	defer ResetTransportHints()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	getCert, _, err := SelfSignedTLS(filepath.Join(t.TempDir(), "relay-tls.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl, err := New(Config{
+		Mode:   ModeStandalone,
+		Secret: "valid-secret-0123456789",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rl.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer rl.Shutdown(context.Background())
+
+	go func() {
+		_ = rl.ServeQUIC(ctx, "127.0.0.1:0", &tls.Config{
+			MinVersion:     tls.VersionTLS13,
+			GetCertificate: getCert,
+		})
+	}()
+	var quicPort int
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		if quicPort = int(rl.quicPort.Load()); quicPort > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if quicPort == 0 {
+		t.Fatal("QUIC listener did not start")
+	}
+
+	insecureTLS := &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true}
+	endpoint := "https://127.0.0.1:1"
+
+	// 1. Invalid credentials on Stream #1 must close the entire QUIC session immediately
+	// so opening a second stream on the same session fails.
+	qconn, err := dialRelayQUIC(ctx, DialOptions{Endpoint: endpoint, QUICPort: quicPort, TLSConfig: insecureTLS}, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dialRelayQUIC: %v", err)
+	}
+	sess := tunnelmux.NewQUICSession(qconn)
+	defer sess.Close()
+	_, err = openConnectStreamQUIC(ctx, sess, DialOptions{
+		Endpoint:     endpoint,
+		QUICPort:     quicPort,
+		Ticket:       "wrong-secret",
+		DeviceID:     "attacker-dev",
+		TargetHostID: "target-host",
+		Protocol:     ProtocolMTLS,
+	}, false)
+	var authErr AuthError
+	if !errors.As(err, &authErr) || authErr.Status != http.StatusUnauthorized {
+		t.Fatalf("expected 401 AuthError, got %T: %v", err, err)
+	}
+	select {
+	case <-sess.CloseChan():
+	case <-time.After(2 * time.Second):
+		t.Fatal("QUIC session remained open after unauthenticated Stream #1 rejection")
+	}
+
+	// 2. Oversized pre-auth QUICHandshake (>16 KiB) must be rejected and close the session.
+	qconn2, err := dialRelayQUIC(ctx, DialOptions{Endpoint: endpoint, QUICPort: quicPort, TLSConfig: insecureTLS}, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dialRelayQUIC 2: %v", err)
+	}
+	sess2 := tunnelmux.NewQUICSession(qconn2)
+	defer sess2.Close()
+	st2, err := sess2.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream 2: %v", err)
+	}
+	var hugeHdr [4]byte
+	binary.BigEndian.PutUint32(hugeHdr[:], 64<<10)
+	_, _ = st2.Write(hugeHdr[:])
+	_, _ = st2.Write([]byte(strings.Repeat("A", 32)))
+	select {
+	case <-sess2.CloseChan():
+	case <-time.After(2 * time.Second):
+		t.Fatal("QUIC session remained open after oversized pre-auth handshake header")
+	}
+
+	// 3. Saturated quicAuthSem rejects new unauthenticated connections promptly.
+	filled := 0
+	for len(rl.quicAuthSem) < cap(rl.quicAuthSem) {
+		rl.quicAuthSem <- struct{}{}
+		filled++
+	}
+	defer func() {
+		for range filled {
+			<-rl.quicAuthSem
+		}
+	}()
+	qconn3, err := dialRelayQUIC(ctx, DialOptions{Endpoint: endpoint, QUICPort: quicPort, TLSConfig: insecureTLS}, 2*time.Second)
+	if err == nil {
+		sess3 := tunnelmux.NewQUICSession(qconn3)
+		defer sess3.Close()
+		select {
+		case <-sess3.CloseChan():
+		case <-time.After(2 * time.Second):
+			t.Fatal("QUIC connection was not closed when unauthenticated handshake semaphore was saturated")
+		}
+	}
+}
+
+func TestQUICAuthenticatedStream1Offline503KeepsSessionUsableForStream2(t *testing.T) {
+	ResetTransportHints()
+	defer ResetTransportHints()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	getCert, _, err := SelfSignedTLS(filepath.Join(t.TempDir(), "relay-tls.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secret = "valid-secret-503-0123456789"
+	rl, err := New(Config{
+		Mode:   ModeStandalone,
+		Secret: secret,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rl.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer rl.Shutdown(context.Background())
+
+	go func() {
+		_ = rl.ServeQUIC(ctx, "127.0.0.1:0", &tls.Config{
+			MinVersion:     tls.VersionTLS13,
+			GetCertificate: getCert,
+		})
+	}()
+	var quicPort int
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		if quicPort = int(rl.quicPort.Load()); quicPort > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if quicPort == 0 {
+		t.Fatal("QUIC listener did not start")
+	}
+
+	insecureTLS := &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true}
+	endpoint := "https://127.0.0.1:1"
+	onlineHostID := uuid.NewString()
+	offlineHostID := uuid.NewString()
+	clientID := uuid.NewString()
+
+	hc, err := DialHost(ctx, DialOptions{
+		Endpoint:  endpoint,
+		QUICPort:  quicPort,
+		Ticket:    secret,
+		DeviceID:  onlineHostID,
+		TLSConfig: insecureTLS,
+	})
+	if err != nil {
+		t.Fatalf("DialHost online: %v", err)
+	}
+	defer hc.Close()
+	go hc.RunControlLoop(ctx, nil)
+	go func() {
+		for {
+			inc, err := hc.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 32)
+				if n, err := c.Read(buf); err == nil {
+					_, _ = c.Write(buf[:n])
+				}
+			}(inc.Conn)
+		}
+	}()
+
+	// Open a QUIC session whose Stream #1 authenticates cleanly but targets an offline host (503).
+	qconn, err := dialRelayQUIC(ctx, DialOptions{Endpoint: endpoint, QUICPort: quicPort, TLSConfig: insecureTLS}, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dialRelayQUIC: %v", err)
+	}
+	sess := tunnelmux.NewQUICSession(qconn)
+	defer sess.Close()
+
+	_, err = openConnectStreamQUIC(ctx, sess, DialOptions{
+		Endpoint:     endpoint,
+		QUICPort:     quicPort,
+		Ticket:       secret,
+		DeviceID:     clientID,
+		TargetHostID: offlineHostID,
+		Protocol:     ProtocolMTLS,
+	}, false)
+	var connErr ConnectError
+	if !errors.As(err, &connErr) || connErr.Status != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 ConnectError on Stream #1, got %T: %v", err, err)
+	}
+
+	// Stream #2 on the SAME authenticated QUIC session to the online host MUST succeed!
+	st2, err := openConnectStreamQUIC(ctx, sess, DialOptions{
+		Endpoint:     endpoint,
+		QUICPort:     quicPort,
+		Ticket:       secret,
+		DeviceID:     clientID,
+		TargetHostID: onlineHostID,
+		Protocol:     ProtocolMTLS,
+	}, false)
+	if err != nil {
+		t.Fatalf("Stream #2 after Stream #1 503 failed: %v", err)
+	}
+	defer st2.Close()
+	if _, err := st2.Write([]byte("ok-after-503")); err != nil {
+		t.Fatalf("write st2: %v", err)
+	}
+	buf := make([]byte, len("ok-after-503"))
+	if _, err := io.ReadFull(st2, buf); err != nil {
+		t.Fatalf("read st2: %v", err)
+	}
+	if string(buf) != "ok-after-503" {
+		t.Fatalf("st2 got %q, want ok-after-503", string(buf))
+	}
+
+	// 2. Verify dropbox ReplaceKey only supersedes items of matching Kind.
+	dbx, err := newDropboxStore(t.TempDir(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accID := uuid.NewString()
+	slotHex := strings.Repeat("cd", 32)
+	if _, _, err := dbx.Put(accID, onlineHostID, clientID, "mailbox", slotHex, []byte("mail-v1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := dbx.Put(accID, onlineHostID, clientID, "cursor", slotHex, []byte("cursor-v1")); err != nil {
+		t.Fatal(err)
+	}
+	if items := dbx.List(accID, onlineHostID); len(items) != 2 {
+		t.Fatalf("expected cursor put not to supersede mailbox item with same ReplaceKey, got %d items", len(items))
+	}
+	if _, _, err := dbx.Put(accID, onlineHostID, clientID, "mailbox", slotHex, []byte("mail-v2")); err != nil {
+		t.Fatal(err)
+	}
+	if items := dbx.List(accID, onlineHostID); len(items) != 2 {
+		t.Fatalf("expected matching-kind mailbox put to supersede only mailbox item, got %d items", len(items))
 	}
 }

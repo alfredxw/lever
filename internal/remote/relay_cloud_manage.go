@@ -961,9 +961,11 @@ func (m *relayCloudManager) completeQRCloudSignIn(
 	cfg.PolicyVersion = polled.Account.PolicyVersion
 	cfg.Registered = true
 	cfg.IsRoot = polled.Device != nil && polled.Device.IsRoot
-	cfg.Endorsed = true
+	cfg.Endorsed = cfg.IsRoot
 	if len(pinnedRootPub) == ed25519.PublicKeySize {
 		cfg.PinnedRootPub = append([]byte(nil), pinnedRootPub...)
+	} else if polled.Device != nil && polled.Device.IsRoot && len(polled.Device.PublicKey) == ed25519.PublicKeySize {
+		cfg.PinnedRootPub = append([]byte(nil), polled.Device.PublicKey...)
 	} else {
 		cfg.PinnedRootPub = nil
 	}
@@ -1025,7 +1027,23 @@ func (m *relayCloudManager) startCloudInvite(ctx context.Context, deviceName str
 		ExpiresAt: expiresAt,
 	}
 	m.mu.Unlock()
-	qrLink := cloudclient.BuildDeviceInviteLink(cfg.ControlPlaneURL, inviteID, qrSecret, cfg.PinnedRootPub, inviterName)
+	rootPub := cfg.PinnedRootPub
+	if len(rootPub) != ed25519.PublicKeySize {
+		m.mu.RLock()
+		for _, d := range m.verifiedDevices {
+			if d.IsRoot && len(d.PublicKey) == ed25519.PublicKeySize {
+				rootPub = append([]byte(nil), d.PublicKey...)
+				break
+			}
+		}
+		m.mu.RUnlock()
+	}
+	if len(rootPub) != ed25519.PublicKeySize && cfg.IsRoot {
+		if _, _, pub, err := m.hostIdentity(ctx); err == nil && len(pub) == ed25519.PublicKeySize {
+			rootPub = append([]byte(nil), pub...)
+		}
+	}
+	qrLink := cloudclient.BuildDeviceInviteLink(cfg.ControlPlaneURL, inviteID, qrSecret, rootPub, inviterName)
 	return map[string]any{
 		"inviteId":  inviteID,
 		"expiresAt": expiresAt,

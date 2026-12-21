@@ -56,18 +56,19 @@ func (h *Host) peerPolicy(ctx context.Context, a peerActor) (peerPolicy, error) 
 	var epoch int64
 	var trustedKey []byte
 	allowFanout := a.hubFanout && a.lan == nil
+	nowUnix := time.Now().Unix()
 	err := h.App.Store.ReadDB().QueryRowContext(ctx, `SELECT x.level,x.read_only,m.origin='',m.lan,m.policy,t.pub
 		FROM remote_memberships m JOIN remote_access x USING(hub,space)
-		LEFT JOIN remote_trusted_controllers t ON (t.hub,t.space,t.controller)=(m.hub,m.space,?3)
+		LEFT JOIN remote_trusted_controllers t ON (t.hub,t.space,t.controller)=(m.hub,m.space,?3) AND (t.expires_at=0 OR t.expires_at>?6)
 		WHERE m.hub=?1 AND m.space=?2 AND json_extract(m.credential,'$.userId')=?4
 		AND json_extract(m.credential,'$.role') IN ('workstation','executor')
 		AND (m.origin='' OR json_extract(m.credential,'$.spaceKind')='personal')
-		AND (x.confirm=0 OR t.controller IS NOT NULL OR ?5)`, a.scope.HubID, a.scope.SpaceID, a.device, a.user, allowFanout).Scan(&out.level, &out.readOnly, &direct, &lan, &epoch, &trustedKey)
+		AND (x.confirm=0 OR t.controller IS NOT NULL OR ?5)`, a.scope.HubID, a.scope.SpaceID, a.device, a.user, allowFanout, nowUnix).Scan(&out.level, &out.readOnly, &direct, &lan, &epoch, &trustedKey)
 	if err != nil {
 		return out, err
 	}
 	if g := a.lan; g != nil {
-		if !lan || epoch != g.Policy || ((direct || g.Expires <= time.Now().Unix()) && !bytes.Equal(g.Controller.PublicKey, trustedKey)) {
+		if !lan || epoch != g.Policy || ((direct || g.Expires <= nowUnix) && !bytes.Equal(g.Controller.PublicKey, trustedKey)) {
 			return out, sql.ErrNoRows
 		}
 	}

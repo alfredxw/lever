@@ -225,17 +225,30 @@ func (c *ControlConn) WriteFrame(v any) error {
 }
 
 func (c *ControlConn) ReadFrame(dst any) error {
+	return c.ReadFrameLimit(dst, maxControlFrame)
+}
+
+// ReadFrameLimit reads a 4-byte length-prefixed JSON control frame up to
+// maxBytes without eagerly allocating a buffer sized to an untrusted length
+// prefix before bytes arrive.
+func (c *ControlConn) ReadFrameLimit(dst any, maxBytes int) error {
+	if maxBytes <= 0 || maxBytes > maxControlFrame {
+		maxBytes = maxControlFrame
+	}
 	var hdr [4]byte
 	if _, err := io.ReadFull(c.conn, hdr[:]); err != nil {
 		return err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
-	if n == 0 || n > maxControlFrame {
+	if n == 0 || uint64(n) > uint64(maxBytes) {
 		return errors.New("invalid control frame size")
 	}
-	buf := make([]byte, n)
-	if _, err := io.ReadFull(c.conn, buf); err != nil {
+	buf, err := io.ReadAll(io.LimitReader(c.conn, int64(n)))
+	if err != nil {
 		return err
+	}
+	if uint64(len(buf)) != uint64(n) {
+		return io.ErrUnexpectedEOF
 	}
 	return json.Unmarshal(buf, dst)
 }

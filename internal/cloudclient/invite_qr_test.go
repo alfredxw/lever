@@ -60,6 +60,25 @@ func TestParseWebQRAuthLinkNativeAndWeb(t *testing.T) {
 	if !ok || reqNative.IsWebEphemeral() || reqNative.Platform != "darwin" || reqNative.Role != "workstation" || reqNative.DeviceName != "Studio Mac" {
 		t.Fatalf("unexpected native QR parse: ok=%v %+v", ok, reqNative)
 	}
+
+	// Malicious controlPlaneUrl (non-HTTPS non-loopback or path/query injection) must be rejected.
+	qrSecret, _ := GenerateInviteSecret()
+	for _, badCP := range []string{
+		"http://evil.example.com",
+		"https://api.lever.wang/evil/path",
+		"https://api.lever.wang?x=1",
+		"https://api.lever.wang#frag",
+		"https://user:pass@api.example.com",
+	} {
+		badInvite := BuildDeviceInviteLink(badCP, "inv-bad", qrSecret, pub, "Bad")
+		if _, ok := ParseDeviceInviteLink(badInvite); ok {
+			t.Fatalf("ParseDeviceInviteLink unexpectedly accepted bad cp %q", badCP)
+		}
+		badWeb := "leverdevice://web-auth?cp=" + badCP + "&id=c3&dev=d3&pub=" + encodeB64URL(pub)
+		if _, ok := ParseWebQRAuthLink(badWeb); ok {
+			t.Fatalf("ParseWebQRAuthLink unexpectedly accepted bad cp %q", badCP)
+		}
+	}
 }
 
 func encodeB64URL(b []byte) string {

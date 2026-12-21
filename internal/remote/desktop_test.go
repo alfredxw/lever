@@ -297,8 +297,22 @@ func testWebDesktopAccess(t *testing.T, web *webE2EETestConn, host *Host, contro
 	if msg := web.recv(t); msg.typ != webE2EEFrameWSClose || msg.streamID != 58 {
 		t.Fatal("stream not closed")
 	}
-	if head, _, _ := web.request(t, 57, "GET", "/peer/v1/remote-desktop", nil, nil); head.Status != 403 {
-		t.Fatal("expired temporary browser session retained desktop access", head.Status)
+	// Expired temporary browser controller must fail peerPolicy and terminate the E2EE session with GOAWAY(4401).
+	headRaw, _ := json.Marshal(webE2EEReqHead{Method: "GET", Path: "/peer/v1/remote-desktop"})
+	web.send(t, webE2EEMuxFrame{typ: webE2EEFrameReqHead, flags: webE2EEFlagFIN, streamID: 57, payload: headRaw})
+	gotGoAway := false
+	for range 8 {
+		f := web.recv(t)
+		if f.typ == webE2EEFrameGoAway {
+			var ga webE2EEGoAway
+			if json.Unmarshal(f.payload, &ga) == nil && ga.Code == webE2EEGoAwayRevoked {
+				gotGoAway = true
+				break
+			}
+		}
+	}
+	if !gotGoAway {
+		t.Fatal("expired temporary browser session did not terminate with GOAWAY(4401)")
 	}
 }
 

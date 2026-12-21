@@ -640,14 +640,18 @@ func dialConnectHappyEyeballs(ctx context.Context, opts DialOptions, poolKey qui
 			return
 		}
 		wsCancel()
+		st, err := openConnectStreamQUIC(ctx, session, opts, !canPool)
+		if err != nil {
+			if canPool {
+				_ = session.Close()
+			}
+			resCh <- dialRes{err: err, transport: "quic"}
+			return
+		}
 		if canPool {
 			clientQUICPool.put(poolKey, session)
 		}
-		st, err := openConnectStreamQUIC(ctx, session, opts, !canPool)
-		if err != nil && canPool && !isTerminalRelayError(err) {
-			clientQUICPool.evict(poolKey, session)
-		}
-		resCh <- dialRes{conn: st, err: err, transport: "quic"}
+		resCh <- dialRes{conn: st, transport: "quic"}
 	}()
 
 	// Stagger WSS dial behind QUIC so high-RTT UDP still wins without blacklisting QUIC,

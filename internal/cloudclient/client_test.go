@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -318,5 +319,115 @@ func TestAccountProfileEmailChangeReauthAndSessions(t *testing.T) {
 	revoked, err := cli.RevokeOtherSessions(context.Background())
 	if err != nil || revoked != 1 {
 		t.Fatalf("RevokeOtherSessions: revoked=%d err=%v", revoked, err)
+	}
+}
+
+func TestVerifyEndorsementChainEnforcesUniqueRootWhenUnpinned(t *testing.T) {
+	now := time.Now().UTC()
+	rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
+	rogueRootPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	childPub, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	accountID := "acc-unique-root"
+	childSig := ed25519.Sign(rootPriv, EndorsementMessage(accountID, "dev-child", childPub, "workstation", 0))
+
+	singleRootDevices := []Device{
+		{ID: "dev-root", AccountID: accountID, Role: "workstation", PublicKey: rootPub, IsRoot: true},
+		{ID: "dev-child", AccountID: accountID, Role: "workstation", PublicKey: childPub, EndorsedBy: "dev-root", EndorsementSig: childSig},
+	}
+
+	// Single active root without pin -> both devices verified.
+	got := VerifyEndorsementChain(accountID, singleRootDevices, nil, now)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 verified devices with unique unpinned root, got %d", len(got))
+	}
+
+	// Multi-root injection without pin -> MUST return empty map.
+	multiRootDevices := append([]Device(nil), singleRootDevices...)
+	multiRootDevices = append(multiRootDevices, Device{
+		ID: "dev-rogue-root", AccountID: accountID, Role: "workstation", PublicKey: rogueRootPub, IsRoot: true,
+	})
+	if gotMulti := VerifyEndorsementChain(accountID, multiRootDevices, nil, now); len(gotMulti) != 0 {
+		t.Fatalf("expected 0 verified devices on unpinned multi-root injection, got %d", len(gotMulti))
+	}
+
+	// Zero active roots without pin -> MUST return empty map.
+	revokedAt := now.Add(-time.Minute)
+	noRootDevices := []Device{
+		{ID: "dev-root", AccountID: accountID, Role: "workstation", PublicKey: rootPub, IsRoot: true, RevokedAt: &revokedAt},
+		{ID: "dev-child", AccountID: accountID, Role: "workstation", PublicKey: childPub, EndorsedBy: "dev-root", EndorsementSig: childSig},
+	}
+	if gotZero := VerifyEndorsementChain(accountID, noRootDevices, nil, now); len(gotZero) != 0 {
+		t.Fatalf("expected 0 verified devices with zero active roots, got %d", len(gotZero))
+	}
+
+	// Malformed non-empty pin -> MUST fail closed.
+	if gotMalformed := VerifyEndorsementChain(accountID, singleRootDevices, []byte("short-pin"), now); len(gotMalformed) != 0 {
+		t.Fatalf("expected 0 verified devices for malformed pin, got %d", len(gotMalformed))
+	}
+
+	// With valid pin, only devices anchored to pinnedRootPub verify (rogue root excluded).
+	gotPinned := VerifyEndorsementChain(accountID, multiRootDevices, rootPub, now)
+	if len(gotPinned) != 2 || gotPinned["dev-rogue-root"].ID != "" {
+		t.Fatalf("expected only pinned root subtree verified, got %+v", gotPinned)
+	}
+}
+
+func TestValidateControlPlaneURLAndSanitizeAPIError(t *testing.T) {
+	valid := map[string]string{
+		"https://api.lever.wang":         "https://api.lever.wang",
+		"https://api.lever.wang/":        "https://api.lever.wang",
+		"https://api.lever.wang:8443":    "https://api.lever.wang:8443",
+		"http://127.0.0.1:8080":          "http://127.0.0.1:8080",
+		"http://localhost:8080/":         "http://localhost:8080",
+		"http://[::1]:8080":              "http://[::1]:8080",
+	}
+	for in, want := range valid {
+		got, err := ValidateControlPlaneURL(in)
+		if err != nil || got != want {
+			t.Fatalf("ValidateControlPlaneURL(%q) = (%q, %v), want (%q, nil)", in, got, err, want)
+		}
+	}
+	invalid := []string{
+		"",
+		"https://:8443",
+		"http://:8080",
+		"http://api.lever.wang",
+		"http://127.0.0.1.evil.com",
+		"https://api.lever.wang/injected/path",
+		"https://api.lever.wang?foo=bar",
+		"https://api.lever.wang#frag",
+		"https://user:pass@api.example.com",
+		"javascript:alert(1)",
+		"ftp://api.lever.wang",
+	}
+	for _, in := range invalid {
+		if got, err := ValidateControlPlaneURL(in); err == nil {
+			t.Fatalf("ValidateControlPlaneURL(%q) unexpectedly succeeded: %q", in, got)
+		}
+	}
+
+	// Non-JSON huge multiline error body must be truncated <= 256 bytes and single-line sanitized.
+	hugeHTML := "<html>\r\n<body>\t" + strings.Repeat("ERROR-DATA-", 80) + "\x00\x1b[31m</body></html>"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(hugeHTML))
+	}))
+	defer srv.Close()
+
+	cli := &Client{BaseURL: srv.URL}
+	_, err := cli.AuthProviders(context.Background())
+	apiErr, ok := err.(*APIError)
+	if !ok {
+		t.Fatalf("expected *APIError, got %T: %v", err, err)
+	}
+	if len(apiErr.Message) > 256 {
+		t.Fatalf("expected sanitized error message <= 256 bytes, got %d: %q", len(apiErr.Message), apiErr.Message)
+	}
+	if strings.ContainsAny(apiErr.Message, "\r\n\t\x00\x1b") {
+		t.Fatalf("sanitized error message still contains control chars: %q", apiErr.Message)
+	}
+	if !strings.HasSuffix(apiErr.Message, "...") {
+		t.Fatalf("expected truncated error message to end with ..., got %q", apiErr.Message)
 	}
 }

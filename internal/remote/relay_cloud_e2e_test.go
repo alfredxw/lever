@@ -267,6 +267,70 @@ func TestStandaloneRelayPairingFallbackAndEncryptedDropbox(t *testing.T) {
 		v, _ := replayedPath.Load().(string)
 		return v == "POST /api/tasks/issues"
 	})
+
+	// 8. Disconnect Host A and verify RouteNodeWithOptions Dropbox contract:
+	// - Stateful mailbox write WITHOUT X-Lever-Allow-Dropbox: 1 MUST fail (never synthetic 202).
+	// - Stateful mailbox write WITH X-Lever-Allow-Dropbox: 1 returns 202 + X-Lever-Dropbox-Queued: 1,
+	//   and a second PUT /tasks/organization atomically replaces the first blob via ReplaceKey.
+	// - Monotonic cursor POST /sessions/read STILL returns 202 without opt-in header.
+	hostA.Close()
+	time.Sleep(150 * time.Millisecond)
+
+	routeNodeReq := func(method, routePath, body string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/nodes/"+appA.Store.DeviceID+routePath, strings.NewReader(body))
+		req.SetPathValue("node", appA.Store.DeviceID)
+		req.SetPathValue("route", strings.TrimPrefix(routePath, "/"))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		hostB.RouteNodeWithOptions(rec, req, p.PeerProxyOptions{})
+		return rec
+	}
+
+	unopted := routeNodeReq(http.MethodPut, "/tasks/organization", `{"pinnedProjectIds":["proj-1"]}`, nil)
+	if unopted.Code == http.StatusOK || unopted.Code == http.StatusAccepted || unopted.Header().Get(p.HeaderDropboxQueued) == "1" {
+		t.Fatalf("unopted mailbox write must not queue into dropbox: status=%d headers=%v body=%q", unopted.Code, unopted.Header(), unopted.Body.String())
+	}
+
+	opted1 := routeNodeReq(http.MethodPut, "/tasks/organization", `{"pinnedProjectIds":["proj-1"]}`, map[string]string{
+		p.HeaderAllowDropbox: "1",
+		p.HeaderDropboxID:    "org-mut-1",
+	})
+	if opted1.Code != http.StatusAccepted || opted1.Header().Get(p.HeaderDropboxQueued) != "1" {
+		t.Fatalf("expected 202 + X-Lever-Dropbox-Queued on opted-in mailbox write, got %d headers=%v body=%q", opted1.Code, opted1.Header(), opted1.Body.String())
+	}
+	opted2 := routeNodeReq(http.MethodPut, "/tasks/organization", `{"pinnedProjectIds":["proj-1","proj-2"]}`, map[string]string{
+		p.HeaderAllowDropbox: "1",
+		p.HeaderDropboxID:    "org-mut-2",
+	})
+	if opted2.Code != http.StatusAccepted || opted2.Header().Get(p.HeaderDropboxQueued) != "1" {
+		t.Fatalf("expected 202 on 2nd opted-in mailbox write, got %d body=%q", opted2.Code, opted2.Body.String())
+	}
+
+	// Verify only 1 replaced organization blob exists in relay dropbox for Host A.
+	listReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, relayEndpoint+"/relay/v1/dropbox", nil)
+	listReq.Header.Set("Authorization", "Bearer "+relaySecret)
+	listReq.Header.Set("X-Lever-Device-ID", appA.Store.DeviceID)
+	listResp, err := p.PinnedClient(relayPin).Do(listReq)
+	if err != nil {
+		t.Fatalf("list dropbox after replace: %v", err)
+	}
+	var listed struct {
+		Items []relay.DropboxItem `json:"items"`
+	}
+	_ = json.NewDecoder(listResp.Body).Decode(&listed)
+	listResp.Body.Close()
+	if len(listed.Items) != 1 || listed.Items[0].ReplaceKey == "" {
+		t.Fatalf("expected 1 replaced org dropbox item with non-empty ReplaceKey, got %+v", listed.Items)
+	}
+
+	cursorRec := routeNodeReq(http.MethodPost, "/sessions/read", `{"items":[{"sessionId":"sess-offline","sequence":99}]}`, nil)
+	if cursorRec.Code != http.StatusAccepted || cursorRec.Header().Get(p.HeaderDropboxQueued) != "1" {
+		t.Fatalf("expected cursor POST /sessions/read to auto-queue with 202, got %d body=%q", cursorRec.Code, cursorRec.Body.String())
+	}
 }
 
 // --- Mock Lever Cloud Control Plane for Full-Stack Cloud E2EE Integration Test ---

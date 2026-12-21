@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -23,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	p "lever/internal/remoteproto"
 )
@@ -60,6 +62,80 @@ func ResetIdleConnections() {
 	if tr != nil {
 		tr.CloseIdleConnections()
 	}
+}
+
+// ValidateControlPlaneURL validates that raw is an origin-only Lever Cloud
+// control plane URL: https:// for any host, or http:// strictly for loopback
+// (127.0.0.1, localhost, [::1]), with no userinfo, path, query, or fragment.
+func ValidateControlPlaneURL(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("control plane URL is required")
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" || strings.TrimSpace(u.Hostname()) == "" || u.User != nil || u.Opaque != "" {
+		return "", errors.New("invalid control plane URL")
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("control plane URL must not contain path, query, or fragment")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+	case "http":
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if host != "localhost" {
+			ip := net.ParseIP(host)
+			if ip == nil || !ip.IsLoopback() {
+				return "", errors.New("control plane URL must use https")
+			}
+		}
+	default:
+		return "", errors.New("control plane URL must use https")
+	}
+	return scheme + "://" + u.Host, nil
+}
+
+// sanitizeAPIErrorMessage collapses control characters and whitespace into a
+// single-line summary capped at 256 bytes for non-JSON error responses.
+func sanitizeAPIErrorMessage(raw []byte) string {
+	const maxBytes = 256
+	var b strings.Builder
+	b.Grow(min(len(raw), maxBytes))
+	prevSpace := false
+	truncated := false
+	for _, r := range string(raw) {
+		if r == '\r' || r == '\n' || r == '\t' || r == ' ' {
+			if !prevSpace && b.Len() > 0 {
+				if b.Len()+1 > maxBytes {
+					truncated = true
+					break
+				}
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		rl := utf8.RuneLen(r)
+		if b.Len()+rl > maxBytes {
+			truncated = true
+			break
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	out := strings.TrimSpace(b.String())
+	if truncated {
+		for len(out) > maxBytes-3 {
+			_, size := utf8.DecodeLastRuneInString(out)
+			out = out[:len(out)-size]
+		}
+		out = strings.TrimSpace(out) + "..."
+	}
+	return out
 }
 
 // APIError represents a structured HTTP error from lever-cloud.
@@ -419,11 +495,21 @@ func DeviceSafetyCode(deviceID string, pub ed25519.PublicKey) string {
 // Even if the cloud DB were compromised, devices without a valid signature chain
 // rooted in pinnedRootPub are rejected.
 func VerifyEndorsementChain(accountID string, devices []Device, pinnedRootPub ed25519.PublicKey, now time.Time) map[string]Device {
+	if len(pinnedRootPub) != 0 && len(pinnedRootPub) != ed25519.PublicKeySize {
+		return map[string]Device{}
+	}
 	byID := make(map[string]Device, len(devices))
+	rootCount := 0
 	for _, d := range devices {
 		if d.RevokedAt == nil && len(d.PublicKey) == ed25519.PublicKeySize {
 			byID[d.ID] = d
+			if d.IsRoot {
+				rootCount++
+			}
 		}
+	}
+	if len(pinnedRootPub) == 0 && rootCount != 1 {
+		return map[string]Device{}
 	}
 	verified := map[string]Device{}
 	for id, dev := range byID {
@@ -601,7 +687,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, raw []byte, ou
 		_ = json.Unmarshal(respRaw, &errBody)
 		msg := errBody.Error
 		if msg == "" {
-			msg = strings.TrimSpace(string(respRaw))
+			msg = sanitizeAPIErrorMessage(respRaw)
 		}
 		return &APIError{Status: resp.StatusCode, Code: errBody.Code, Message: msg}
 	}
@@ -1114,8 +1200,16 @@ func ParseWebQRAuthLink(raw string) (WebQRAuthRequest, bool) {
 			name = "Lever"
 		}
 	}
+	var cpURL string
+	if cpRaw := strings.TrimSpace(q.Get("cp")); cpRaw != "" {
+		validated, valErr := ValidateControlPlaneURL(cpRaw)
+		if valErr != nil {
+			return WebQRAuthRequest{}, false
+		}
+		cpURL = validated
+	}
 	return WebQRAuthRequest{
-		ControlPlaneURL: strings.TrimRight(strings.TrimSpace(q.Get("cp")), "/"),
+		ControlPlaneURL: cpURL,
 		ChallengeID:     id,
 		DeviceID:        dev,
 		DeviceName:      name,
@@ -1172,7 +1266,7 @@ func (c *Client) PollDeviceQRLogin(ctx context.Context, challengeID, pollSecret 
 		_ = json.Unmarshal(respRaw, &errBody)
 		msg := errBody.Error
 		if msg == "" {
-			msg = strings.TrimSpace(string(respRaw))
+			msg = sanitizeAPIErrorMessage(respRaw)
 		}
 		return out, &APIError{Status: resp.StatusCode, Message: msg}
 	}

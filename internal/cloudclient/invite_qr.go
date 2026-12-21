@@ -135,6 +135,14 @@ func ParseDeviceInviteLink(raw string) (DeviceInviteLink, bool) {
 	if id == "" || err != nil || len(sec) != 32 {
 		return DeviceInviteLink{}, false
 	}
+	var cpURL string
+	if cpRaw := strings.TrimSpace(q.Get("cp")); cpRaw != "" {
+		validated, valErr := ValidateControlPlaneURL(cpRaw)
+		if valErr != nil {
+			return DeviceInviteLink{}, false
+		}
+		cpURL = validated
+	}
 	var rootPub ed25519.PublicKey
 	if rRaw := strings.TrimSpace(q.Get("r")); rRaw != "" {
 		if decoded, decErr := base64.RawURLEncoding.DecodeString(rRaw); decErr == nil && len(decoded) == ed25519.PublicKeySize {
@@ -142,7 +150,7 @@ func ParseDeviceInviteLink(raw string) (DeviceInviteLink, bool) {
 		}
 	}
 	return DeviceInviteLink{
-		ControlPlaneURL: strings.TrimRight(strings.TrimSpace(q.Get("cp")), "/"),
+		ControlPlaneURL: cpURL,
 		InviteID:        id,
 		QRSecret:        sec,
 		RootPub:         rootPub,
@@ -243,7 +251,7 @@ func (c *Client) PollDeviceInvite(ctx context.Context, inviteID, pollSecret stri
 		_ = json.Unmarshal(respRaw, &errBody)
 		msg := errBody.Error
 		if msg == "" {
-			msg = strings.TrimSpace(string(respRaw))
+			msg = sanitizeAPIErrorMessage(respRaw)
 		}
 		return out, &APIError{Status: resp.StatusCode, Message: msg}
 	}

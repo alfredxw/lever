@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	"lever/internal/cloudclient"
 	"lever/internal/model"
@@ -149,6 +153,7 @@ func cloudHandshakeMessage(accountID, hostID, deviceID string, pub ed25519.Publi
 // DropboxEnvelope is the plaintext structure sealed end-to-end with
 // cloudclient.SealDropboxPayload before uploading to /relay/v1/dropbox.
 type DropboxEnvelope struct {
+	MessageID  string          `json:"msgId,omitempty"`
 	Kind       string          `json:"kind"` // "mailbox" | "cursor"
 	Method     string          `json:"method,omitempty"`
 	Path       string          `json:"path,omitempty"`
@@ -156,6 +161,29 @@ type DropboxEnvelope struct {
 	ReadMarks  []p.ReadMark    `json:"readMarks,omitempty"`
 	ClearMarks []p.ClearMark   `json:"clearMarks,omitempty"`
 	Timestamp  int64           `json:"ts"`
+}
+
+const (
+	dropboxMaxPastAge    = 8 * 24 * time.Hour // 7d dropbox TTL + 1d clock skew margin
+	dropboxMaxFutureSkew = 10 * time.Minute
+)
+
+func dropboxDedupID(senderDeviceID string, env DropboxEnvelope, ciphertext []byte) string {
+	sender := strings.TrimSpace(senderDeviceID)
+	prefix := "dropbox"
+	if env.Kind == "cursor" {
+		prefix = "dropbox-cursor"
+	}
+	if id := strings.TrimSpace(env.MessageID); id != "" {
+		boundedID := id
+		if len(boundedID) > 128 {
+			sum := sha256.Sum256([]byte(boundedID))
+			boundedID = hex.EncodeToString(sum[:])
+		}
+		return prefix + ":" + sender + ":" + boundedID
+	}
+	sum := sha256.Sum256(ciphertext)
+	return prefix + "-sha256:" + sender + ":" + hex.EncodeToString(sum[:])
 }
 
 type relayCloudManager struct {
@@ -534,9 +562,13 @@ func (m *relayCloudManager) cloudClientFor(ctx context.Context, cfg CloudConfig)
 	if err != nil {
 		return nil, err
 	}
-	base := strings.TrimRight(strings.TrimSpace(cfg.ControlPlaneURL), "/")
-	if base == "" {
-		base = defaultCloudControlPlaneURL
+	rawBase := strings.TrimSpace(cfg.ControlPlaneURL)
+	if rawBase == "" {
+		rawBase = defaultCloudControlPlaneURL
+	}
+	base, err := cloudclient.ValidateControlPlaneURL(rawBase)
+	if err != nil {
+		return nil, err
 	}
 	m.cloudCliMu.Lock()
 	defer m.cloudCliMu.Unlock()
@@ -1894,14 +1926,22 @@ func (m *relayCloudManager) httpClientForRelay(tlsPin string) *http.Client {
 }
 
 func (m *relayCloudManager) lookupSenderPublicKey(ctx context.Context, senderDeviceID string) (ed25519.PublicKey, bool) {
+	now := time.Now().UTC()
 	m.mu.RLock()
-	if dev, ok := m.verifiedDevices[senderDeviceID]; ok && len(dev.PublicKey) == ed25519.PublicKeySize {
+	if dev, ok := m.verifiedDevices[senderDeviceID]; ok &&
+		len(dev.PublicKey) == ed25519.PublicKeySize &&
+		(dev.EndorsementExp == nil || dev.EndorsementExp.After(now)) {
 		m.mu.RUnlock()
 		return ed25519.PublicKey(dev.PublicKey), true
 	}
 	m.mu.RUnlock()
+	scopeID := m.host.directScopeID()
 	var pub []byte
-	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT pub FROM remote_trusted_controllers WHERE controller=? AND (expires_at=0 OR expires_at>?) LIMIT 1", senderDeviceID, time.Now().UTC().Unix()).Scan(&pub); err == nil && len(pub) == ed25519.PublicKeySize {
+	if err := m.host.App.Store.DB.QueryRowContext(
+		ctx,
+		"SELECT pub FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND (expires_at=0 OR expires_at>?) LIMIT 1",
+		scopeID, scopeID, senderDeviceID, now.Unix(),
+	).Scan(&pub); err == nil && len(pub) == ed25519.PublicKeySize {
 		return ed25519.PublicKey(pub), true
 	}
 	return nil, false
@@ -1964,7 +2004,7 @@ func (m *relayCloudManager) drainDropbox(ctx context.Context, endpoint, tlsPin, 
 		if err := json.Unmarshal(plain, &env); err != nil {
 			continue
 		}
-		if !m.applyDropboxEnvelope(ctx, item.ID, item.SenderDeviceID, env) {
+		if !m.applyDropboxEnvelope(ctx, dropboxDedupID(item.SenderDeviceID, env, ciphertext), item.SenderDeviceID, env) {
 			continue
 		}
 
@@ -1979,29 +2019,42 @@ func (m *relayCloudManager) drainDropbox(ctx context.Context, endpoint, tlsPin, 
 	}
 }
 
-func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, itemID, senderDeviceID string, env DropboxEnvelope) bool {
+func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, dedupID, senderDeviceID string, env DropboxEnvelope) bool {
+	now := time.Now().UTC().Unix()
+	if env.Timestamp <= 0 ||
+		env.Timestamp < now-int64(dropboxMaxPastAge/time.Second) ||
+		env.Timestamp > now+int64(dropboxMaxFutureSkew/time.Second) {
+		return true
+	}
 	scopeID := m.host.directScopeID()
+	if dedupID != "" {
+		var existing string
+		if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT result FROM remote_mailbox WHERE hub=? AND space=? AND id=?", scopeID, scopeID, dedupID).Scan(&existing); err == nil {
+			return true
+		}
+	}
+	scope := model.SharedScope{HubID: scopeID, SpaceID: scopeID}
+	actor := peerActor{scope: scope, user: "local", device: senderDeviceID}
 	switch env.Kind {
 	case "cursor":
+		pp, err := m.host.peerPolicy(ctx, actor)
+		if err != nil || !pp.level.Allows(p.AccessChat) {
+			return true
+		}
 		if len(env.ReadMarks) > 0 && len(env.ReadMarks) <= 500 {
 			_ = m.host.markScopeSessionsRead(ctx, scopeID, scopeID, senderDeviceID, env.ReadMarks)
 		}
 		if len(env.ClearMarks) > 0 && len(env.ClearMarks) <= 500 {
 			_ = m.host.markScopeSessionsCleared(ctx, scopeID, scopeID, senderDeviceID, env.ClearMarks)
 		}
+		if dedupID != "" {
+			_, _ = m.host.App.Store.DB.ExecContext(ctx, "INSERT OR IGNORE INTO remote_mailbox VALUES(?,?,?,?)", scopeID, scopeID, dedupID, `{"status":"applied"}`)
+		}
 		return true
 	case "mailbox":
-		if itemID != "" {
-			var existing string
-			if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT result FROM remote_mailbox WHERE hub=? AND space=? AND id=?", scopeID, scopeID, itemID).Scan(&existing); err == nil {
-				return true
-			}
-		}
 		if !p.MailboxAllows(env.Method, env.Path) {
 			return true
 		}
-		scope := model.SharedScope{HubID: scopeID, SpaceID: scopeID}
-		actor := peerActor{scope: scope, user: "local", device: senderDeviceID}
 		status, body := m.host.servePeerRecorded(ctx, actor, env.Method, env.Path, env.Body)
 		if status >= 500 {
 			// Keep the encrypted item in the relay dropbox so a transient error can retry.
@@ -2018,15 +2071,15 @@ func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, itemID, se
 		case status < 300:
 			outcome.Status = "applied"
 		case status == http.StatusConflict && env.Method == http.MethodPut && bytes.Contains(body, []byte(`"task_note_version"`)):
-			copyID, err := m.host.keepNoteCopy(ctx, itemID, env.Body)
+			copyID, err := m.host.keepNoteCopy(ctx, dedupID, env.Body)
 			if err != nil {
 				return false
 			}
 			outcome.Status = "conflict"
 			outcome.Result.CopyID = copyID
 		}
-		if itemID != "" {
-			_, _ = m.host.App.Store.DB.ExecContext(ctx, "INSERT OR IGNORE INTO remote_mailbox VALUES(?,?,?,?)", scopeID, scopeID, itemID, store.JSON(outcome))
+		if dedupID != "" {
+			_, _ = m.host.App.Store.DB.ExecContext(ctx, "INSERT OR IGNORE INTO remote_mailbox VALUES(?,?,?,?)", scopeID, scopeID, dedupID, store.JSON(outcome))
 		}
 		return true
 	default:
@@ -2037,15 +2090,32 @@ func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, itemID, se
 // EnqueueDropbox encrypts env end-to-end with ECDH (localPriv + targetHostPub)
 // and stores the opaque ciphertext in the target Host's Relay dropbox.
 func (m *relayCloudManager) EnqueueDropbox(ctx context.Context, targetHostID string, targetHostPub ed25519.PublicKey, env DropboxEnvelope) error {
+	return m.enqueueDropboxWithReplaceKey(ctx, targetHostID, targetHostPub, env, "")
+}
+
+func (m *relayCloudManager) enqueueDropboxWithReplaceKey(ctx context.Context, targetHostID string, targetHostPub ed25519.PublicKey, env DropboxEnvelope, replaceSlot string) error {
 	devID, priv, _, err := m.hostIdentity(ctx)
 	if err != nil {
 		return err
+	}
+	if strings.TrimSpace(env.MessageID) == "" {
+		env.MessageID = uuid.NewString()
 	}
 	if env.Kind == "" {
 		env.Kind = "mailbox"
 	}
 	if env.Timestamp == 0 {
 		env.Timestamp = time.Now().UTC().Unix()
+	}
+	slot := strings.TrimSpace(replaceSlot)
+	if slot == "" && env.Kind == "mailbox" {
+		slot = p.MailboxReplaceSlot(env.Method, env.Path, env.Body)
+	}
+	var replaceKey string
+	if slot != "" {
+		if derived, derr := cloudclient.DeriveDropboxReplaceKey(priv, targetHostPub, slot); derr == nil {
+			replaceKey = derived
+		}
 	}
 	plain, err := json.Marshal(env)
 	if err != nil {
@@ -2086,6 +2156,9 @@ func (m *relayCloudManager) EnqueueDropbox(ctx context.Context, targetHostID str
 	req.Header.Set("Authorization", "Bearer "+ticket)
 	req.Header.Set("X-Lever-Device-ID", devID)
 	req.Header.Set("X-Lever-Dropbox-Kind", env.Kind)
+	if replaceKey != "" {
+		req.Header.Set(p.HeaderDropboxReplaceKey, replaceKey)
+	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	resp, err := m.httpClientForRelay(tlsPin).Do(req)
 	if err != nil {
@@ -2099,10 +2172,12 @@ func (m *relayCloudManager) EnqueueDropbox(ctx context.Context, targetHostID str
 	return nil
 }
 
-// tryEnqueueOfflineDropbox automatically seals and uploads offline-safe writes
-// (read/cleared session cursors and MailboxAllows Works/Notes mutations) to the
-// target Host's encrypted Relay dropbox when a direct/relay peer is offline.
-func (m *relayCloudManager) tryEnqueueOfflineDropbox(ctx context.Context, targetHostID string, targetHostPub ed25519.PublicKey, method, routePath string, body []byte) bool {
+// tryEnqueueOfflineDropbox seals and uploads offline-safe writes to the target
+// Host's encrypted Relay dropbox when a direct/relay peer is offline.
+// Monotonic cursor writes (/sessions/read, /sessions/cleared) are always allowed;
+// stateful MailboxAllows writes require explicit caller opt-in (allowMailbox)
+// so unadapted callers never decode synthetic 202 queued replies as entities.
+func (m *relayCloudManager) tryEnqueueOfflineDropbox(ctx context.Context, targetHostID string, targetHostPub ed25519.PublicKey, method, routePath string, body []byte, allowMailbox bool, msgID, replaceSlot string) bool {
 	if targetHostID == "" || len(targetHostPub) != ed25519.PublicKeySize || !m.host.canDialRelayPeer(targetHostID) {
 		return false
 	}
@@ -2122,7 +2197,7 @@ func (m *relayCloudManager) tryEnqueueOfflineDropbox(ctx context.Context, target
 		if err := json.Unmarshal(body, &in); err != nil || len(in.Items) == 0 {
 			return false
 		}
-		env = DropboxEnvelope{Kind: "cursor", ReadMarks: in.Items}
+		env = DropboxEnvelope{MessageID: strings.TrimSpace(msgID), Kind: "cursor", ReadMarks: in.Items}
 	case method == http.MethodPost && cleanPath == "/sessions/cleared":
 		var in struct {
 			Items []p.ClearMark `json:"items"`
@@ -2130,15 +2205,15 @@ func (m *relayCloudManager) tryEnqueueOfflineDropbox(ctx context.Context, target
 		if err := json.Unmarshal(body, &in); err != nil || len(in.Items) == 0 {
 			return false
 		}
-		env = DropboxEnvelope{Kind: "cursor", ClearMarks: in.Items}
-	case p.MailboxAllows(method, cleanPath):
-		env = DropboxEnvelope{Kind: "mailbox", Method: method, Path: routePath, Body: append([]byte(nil), body...)}
+		env = DropboxEnvelope{MessageID: strings.TrimSpace(msgID), Kind: "cursor", ClearMarks: in.Items}
+	case allowMailbox && p.MailboxAllows(method, cleanPath):
+		env = DropboxEnvelope{MessageID: strings.TrimSpace(msgID), Kind: "mailbox", Method: method, Path: routePath, Body: append([]byte(nil), body...)}
 	default:
 		return false
 	}
 	dbCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	return m.EnqueueDropbox(dbCtx, targetHostID, targetHostPub, env) == nil
+	return m.enqueueDropboxWithReplaceKey(dbCtx, targetHostID, targetHostPub, env, replaceSlot) == nil
 }
 
 // --- Status & Management Actions ---
@@ -2202,7 +2277,11 @@ func (m *relayCloudManager) RelayStatus(ctx context.Context) RelayStatus {
 func (m *relayCloudManager) AuthProvidersCached(ctx context.Context, controlPlaneURL string) (cloudclient.AuthProvidersResult, error) {
 	cfg := m.loadCloudConfig(ctx)
 	if strings.TrimSpace(controlPlaneURL) != "" {
-		cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(controlPlaneURL), "/")
+		validated, err := cloudclient.ValidateControlPlaneURL(controlPlaneURL)
+		if err != nil {
+			return cloudclient.AuthProvidersResult{}, err
+		}
+		cfg.ControlPlaneURL = validated
 	}
 	m.mu.RLock()
 	if m.lastProviders != nil && m.lastProvidersURL == cfg.ControlPlaneURL && time.Since(m.lastProvidersAt) < 5*time.Minute {

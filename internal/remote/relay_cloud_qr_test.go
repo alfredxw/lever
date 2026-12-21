@@ -440,3 +440,126 @@ func TestCloudQRLoginInviteAndResetRoot(t *testing.T) {
 		t.Fatalf("qrHost should now be root: %+v", st)
 	}
 }
+
+func TestCloudQRLoginRejectsMultiRootUnpinnedChain(t *testing.T) {
+	ctx := context.Background()
+	accountID := "10000000-0000-4000-8000-000000000099"
+
+	rootPub1, rootPriv1, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootPub2, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu       sync.Mutex
+		devices  = map[string]cloudclient.Device{}
+		approved *cloudclient.Device
+	)
+	devices["root-1"] = cloudclient.Device{
+		ID: "root-1", AccountID: accountID, Name: "Legit Root", Platform: "darwin", Role: "workstation",
+		PublicKey: rootPub1, IsRoot: true, Online: true, CreatedAt: time.Now().UTC(),
+	}
+	// Compromised control plane injects a second active isRoot device.
+	devices["root-rogue"] = cloudclient.Device{
+		ID: "root-rogue", AccountID: accountID, Name: "Rogue Root", Platform: "linux", Role: "workstation",
+		PublicKey: rootPub2, IsRoot: true, Online: true, CreatedAt: time.Now().UTC(),
+	}
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/web-qr/start":
+			var in struct {
+				DeviceID   string `json:"deviceId"`
+				DeviceName string `json:"deviceName"`
+				Platform   string `json:"platform"`
+				Role       string `json:"role"`
+				PublicKey  []byte `json:"publicKey"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			sig := ed25519.Sign(rootPriv1, cloudclient.EndorsementMessage(accountID, in.DeviceID, ed25519.PublicKey(in.PublicKey), in.Role, 0))
+			dev := cloudclient.Device{
+				ID: in.DeviceID, AccountID: accountID, Name: in.DeviceName, Platform: in.Platform, Role: in.Role,
+				PublicKey: append([]byte(nil), in.PublicKey...), EndorsedBy: "root-1", EndorsementSig: sig, CreatedAt: time.Now().UTC(),
+			}
+			devices[dev.ID] = dev
+			approved = &dev
+			q := url.Values{}
+			q.Set("cp", srv.URL)
+			q.Set("id", "chal-multi-root")
+			q.Set("dev", in.DeviceID)
+			q.Set("pub", base64.RawURLEncoding.EncodeToString(in.PublicKey))
+			q.Set("name", in.DeviceName)
+			q.Set("plat", in.Platform)
+			q.Set("role", in.Role)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"challengeId": "chal-multi-root",
+				"pollSecret":  "poll-secret-1",
+				"expiresAt":   time.Now().UTC().Add(5 * time.Minute),
+				"qrLink":      "leverdevice://web-auth?" + q.Encode(),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/auth/web-qr/chal-multi-root":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":  "approved",
+				"account": cloudclient.Account{ID: accountID, Email: "qr@example.com", Status: "active"},
+				"session": cloudclient.SessionTokens{
+					SessionID: "s-qr", AccessToken: "tok-qr", RefreshToken: "ref-qr",
+					AccessExpiresAt: time.Now().Add(24 * time.Hour), RefreshExpiresAt: time.Now().Add(720 * time.Hour),
+				},
+				"entitlements": cloudclient.Entitlements{AccountID: accountID, Plan: "pro", Status: "active"},
+				"device":       approved,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/devices":
+			list := make([]cloudclient.Device, 0, len(devices))
+			for _, d := range devices {
+				list = append(list, d)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"devices": list, "policyVersion": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a, err := app.Open(filepath.Join(t.TempDir(), "qr-multiroot"))
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+	h := Start(a, nil)
+	t.Cleanup(h.Close)
+
+	startRes, err := h.Manage(ctx, Management{
+		Action: "cloud_qr_login_start",
+		Cloud:  &CloudManageInput{ControlPlaneURL: srv.URL, DeviceName: "New Mac"},
+	})
+	if err != nil {
+		t.Fatalf("cloud_qr_login_start: %v", err)
+	}
+	qrMap := startRes.(map[string]any)
+	pollRes, err := h.Manage(ctx, Management{
+		Action: "cloud_qr_login_poll",
+		Cloud: &CloudManageInput{
+			ChallengeID:     qrMap["challengeId"].(string),
+			PollSecret:      qrMap["pollSecret"].(string),
+			ControlPlaneURL: srv.URL,
+		},
+	})
+	if err != nil || pollRes.(map[string]any)["status"] != "approved" {
+		t.Fatalf("cloud_qr_login_poll: res=%#v err=%v", pollRes, err)
+	}
+	cfg := h.relayCloud.loadCloudConfig(ctx)
+	if cfg.Endorsed {
+		t.Fatalf("unpinned QR sign-in must NOT mark device endorsed when /v1/devices has multiple active isRoot anchors: %+v", cfg)
+	}
+	if len(cfg.PinnedRootPub) != 0 {
+		t.Fatalf("unpinned QR sign-in must NOT pin a root key when multiple active isRoot anchors exist")
+	}
+}

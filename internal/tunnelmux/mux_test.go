@@ -6,11 +6,14 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
+	"errors"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -175,5 +178,42 @@ func TestWebSocketNetConnFastCloseOnStalledPeer(t *testing.T) {
 	_ = conn.Close()
 	if elapsed := time.Since(start); elapsed > 1*time.Second {
 		t.Fatalf("WebSocketNetConn.Close() blocked for %v on stalled peer (expected fast abort)", elapsed)
+	}
+}
+
+func TestControlConnReadFrameLimitRejectsOversizedAndAvoidsEagerAlloc(t *testing.T) {
+	// 1. Header declaring length > maxBytes is rejected immediately without reading body.
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	go func() {
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], 32<<10)
+		_, _ = c1.Write(hdr[:])
+	}()
+	var out map[string]any
+	if err := NewControlConn(c2).ReadFrameLimit(&out, 16<<10); err == nil {
+		t.Fatal("expected ReadFrameLimit to reject frame exceeding maxBytes")
+	}
+
+	// 2. Header declaring maxControlFrame (4 MiB) followed by immediate EOF must NOT
+	// eagerly allocate 4 MiB before bytes arrive.
+	a1, a2 := net.Pipe()
+	go func() {
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], maxControlFrame)
+		_, _ = a1.Write(hdr[:])
+		_ = a1.Close()
+	}()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := NewControlConn(a2).ReadFrame(&out)
+	_ = a2.Close()
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF on truncated 4MiB header, got %v", err)
+	}
+	if delta := after.TotalAlloc - before.TotalAlloc; delta >= 1<<20 {
+		t.Fatalf("ReadFrame eagerly allocated %d bytes for an empty 4MiB length prefix", delta)
 	}
 }

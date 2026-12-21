@@ -468,6 +468,9 @@ func (q *peerRequest) delegationSettings(_ http.ResponseWriter, r *http.Request)
 }
 
 func (q *peerRequest) saveDelegationSettings(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	var in model.DelegationSettings
 	if err := peerBody(w, r, &in); err != nil {
 		return nil, err
@@ -480,6 +483,9 @@ func (q *peerRequest) permissionSettings(_ http.ResponseWriter, r *http.Request)
 }
 
 func (q *peerRequest) savePermissionSettings(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	var in model.PermissionSettings
 	if err := peerBody(w, r, &in); err != nil {
 		return nil, err
@@ -492,6 +498,9 @@ func (q *peerRequest) changeActionSettings(_ http.ResponseWriter, r *http.Reques
 }
 
 func (q *peerRequest) saveChangeActionSettings(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	var in model.ChangeActionSettings
 	if err := peerBody(w, r, &in); err != nil {
 		return nil, err
@@ -504,6 +513,9 @@ func (q *peerRequest) textGenerationSettings(_ http.ResponseWriter, r *http.Requ
 }
 
 func (q *peerRequest) saveTextGenerationSettings(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
 	var in model.TextGenerationSettings
 	if err := peerBody(w, r, &in); err != nil {
 		return nil, err
