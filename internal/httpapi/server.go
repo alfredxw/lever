@@ -504,6 +504,20 @@ func (s *Server) routes(mux *http.ServeMux) {
 		v, err := a.UseLocalProvider(r.Context(), r.PathValue("plugin"), r.PathValue("contribution"))
 		respond(w, v, err)
 	})
+	mux.HandleFunc("GET /api/provider-installs", func(w http.ResponseWriter, _ *http.Request) {
+		respond(w, a.ProviderCLIInstalls(), nil)
+	})
+	mux.HandleFunc("POST /api/provider-installs/{plugin}", func(w http.ResponseWriter, r *http.Request) {
+		var input struct {
+			Action string `json:"action"`
+		}
+		if err := read(w, r, &input); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.InstallProviderCLI(r.Context(), r.PathValue("plugin"), input.Action)
+		respond(w, v, err)
+	})
 	mux.HandleFunc("GET /api/provider-types", func(w http.ResponseWriter, r *http.Request) { respond(w, provider.Types(), nil) })
 	mux.HandleFunc("POST /api/providers", func(w http.ResponseWriter, r *http.Request) {
 		var config app.ProviderInput

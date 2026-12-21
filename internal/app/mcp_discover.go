@@ -394,6 +394,7 @@ func (a *App) importDiscoveredMCPServerFromHome(ctx context.Context, home string
 		Description:   strings.TrimSpace(in.Description),
 		Transport:     match.meta.Transport,
 		Enabled:       enabled,
+		AgentScope:    strings.TrimSpace(in.AgentScope),
 		AuthMode:      authMode,
 		DisabledTools: match.disabledTools,
 		Command:       match.meta.Command,

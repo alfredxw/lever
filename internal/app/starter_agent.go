@@ -27,7 +27,8 @@ AND NOT EXISTS(SELECT 1 FROM agents)`, store.StarterAgentPending).Scan(&pending)
 	if err != nil {
 		return err
 	}
-	var providerID string
+	stateCtx := provider.WithStateDir(ctx, a.Store.Dir)
+	var fallbackID, installedID, readyID string
 	for _, config := range configs {
 		config, available, err := runtimeProvider(ctx, a.Store.DB, config)
 		if err != nil {
@@ -36,13 +37,25 @@ AND NOT EXISTS(SELECT 1 FROM agents)`, store.StarterAgentPending).Scan(&pending)
 		if !available {
 			continue
 		}
-		if providerID == "" {
-			providerID = config.ID
+		if fallbackID == "" {
+			fallbackID = config.ID
 		}
-		if _, err := provider.Executable(ctx, config); err == nil {
-			providerID = config.ID
-			break
+		if _, err := provider.Executable(stateCtx, config); err == nil {
+			if installedID == "" {
+				installedID = config.ID
+			}
+			if provider.HasLocalAuthHint(stateCtx, config) {
+				readyID = config.ID
+				break
+			}
 		}
+	}
+	providerID := readyID
+	if providerID == "" {
+		providerID = installedID
+	}
+	if providerID == "" {
+		providerID = fallbackID
 	}
 	if providerID == "" {
 		return nil

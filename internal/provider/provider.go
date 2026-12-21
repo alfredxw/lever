@@ -489,6 +489,9 @@ func LoginStatus(ctx context.Context, config model.Provider, path string) string
 	case "lever.codex":
 		client, err := openDiscovery(ctx, config, "", nil)
 		if err != nil {
+			if HasLocalAuthHint(ctx, config) {
+				return "signedIn"
+			}
 			return ""
 		}
 		defer client.close()
@@ -510,6 +513,13 @@ func LoginStatus(ctx context.Context, config model.Provider, path string) string
 				return "signedIn"
 			}
 			return "signedOut"
+		}
+		if HasLocalAuthHint(ctx, config) {
+			return "signedIn"
+		}
+	case "lever.pi", "lever.dsh", "lever.antigravity":
+		if HasLocalAuthHint(ctx, config) {
+			return "signedIn"
 		}
 	}
 	return ""

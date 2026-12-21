@@ -70,6 +70,7 @@ type App struct {
 	usageVersions            map[string]string
 	localStats               *localstats.Service
 	setups                   map[string]*providerSetup
+	cliInstalls              map[string]*providerCLIInstall
 	cuaSetup                 *cuaDriverSetup
 	cuaInstaller             *cuaInstallerConfig
 	chromePreflight          *chromeDevToolsPreflightConfig
@@ -366,6 +367,9 @@ func (a *App) OverviewLazy(ctx context.Context, lazyToolOutputs bool) (model.Ove
 	defer tx.Rollback()
 	o.Agents, err = store.List[model.Agent](ctx, tx, "SELECT data FROM agents ORDER BY json_extract(data,'$.createdAt')")
 	if err != nil {
+		return o, err
+	}
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM providers WHERE COALESCE(json_extract(data,'$.enabled'),1)=1)").Scan(&o.HasProviders); err != nil {
 		return o, err
 	}
 	o.Projects, err = store.List[model.Project](ctx, tx, "SELECT data FROM projects ORDER BY json_extract(data,'$.createdAt')")

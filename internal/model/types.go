@@ -822,6 +822,7 @@ type ImportDiscoveredMCPInput struct {
 	Name        string `json:"name,omitempty"`
 	Description string `json:"description,omitempty"`
 	Enabled     *bool  `json:"enabled,omitempty"`
+	AgentScope  string `json:"agentScope,omitempty" tstype:"'all' | 'selected' | ''"`
 }
 
 // ChromeReadiness summarizes live, non-intrusive host checks for connecting to
@@ -892,6 +893,17 @@ type ProviderSetup struct {
 	Version string `json:"version,omitempty"`
 	URL     string `json:"url,omitempty"`
 	Error   string `json:"error,omitempty"`
+}
+
+// ProviderCLIInstall is transient host-owned one-click CLI installation state.
+type ProviderCLIInstall struct {
+	PluginID    string `json:"pluginId"`
+	Phase       string `json:"phase" tstype:"'idle' | 'installing' | 'cancelling' | 'installed' | 'cancelled' | 'failed'"`
+	Version     string `json:"version,omitempty"`
+	Log         string `json:"log,omitempty"`
+	Error       string `json:"error,omitempty"`
+	ProviderID  string `json:"providerId,omitempty"`
+	LoginStatus string `json:"loginStatus,omitempty"`
 }
 
 type PermissionInfo struct {
@@ -1801,6 +1813,7 @@ type Overview struct {
 	DeviceID           string             `json:"deviceId"`
 	DeviceName         string             `json:"deviceName"`
 	Platform           string             `json:"platform"`
+	HasProviders       bool               `json:"hasProviders,omitempty"`
 }
 
 type Event struct {
