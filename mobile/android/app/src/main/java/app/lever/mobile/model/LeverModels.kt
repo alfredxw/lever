@@ -2438,6 +2438,7 @@ data class PeerNotificationActionReceipt(
     val editedText: String? = null,
     val note: String? = null,
     val runId: String = "",
+    val commandId: String? = null,
     val actedAt: String = "",
     val muted: Boolean? = null,
 )
@@ -2477,6 +2478,7 @@ data class NotificationActBody(
 data class NotificationActResponse(
     val run: PeerHistory.Run,
     val sourceRun: PeerHistory.Run,
+    val dismissed: Boolean = false,
 )
 
 @Serializable

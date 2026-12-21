@@ -1446,7 +1446,7 @@ fun RunNotificationsListView(
     canInteract: Boolean = false,
     readOnlyHint: String? = null,
     onCopy: (String) -> Unit,
-    onAct: (suspend (List<NotificationActItemBody>, String?) -> Result<Unit>)? = null,
+    onAct: (suspend (List<NotificationActItemBody>, String?) -> Result<Boolean>)? = null,
     onFeedback: ((String) -> Unit)? = null,
 ) {
     val colors = LeverTheme.colors
@@ -1483,11 +1483,22 @@ fun RunNotificationsListView(
     }
     val isSubmitting = submittingKey != null
     val effectiveCanInteract = canInteract && onAct != null
+    val allStagedSilentDismiss = stagedEntries.isNotEmpty() &&
+        globalNote.trim().isEmpty() &&
+        stagedEntries.all { (notice, choice) ->
+            val chosen = notice.actions?.firstOrNull { it.id == choice.actionId }
+            val trimmedNote = cardNotes[notice.id].orEmpty().trim()
+            val editedRaw = editedPayloads[notice.id]
+            val modified = notice.payload != null && editedRaw != null &&
+                editedRaw.trim() != notice.payload.text.trim()
+            chosen?.style == "subtle" && trimmedNote.isEmpty() && !modified
+        }
 
     fun buildActItem(notice: PeerScriptNotification, actionId: String): NotificationActItemBody {
         val trimmedNote = cardNotes[notice.id].orEmpty().trim()
         val editedRaw = editedPayloads[notice.id]
-        val isFirstAction = notice.actions?.firstOrNull()?.id == actionId
+        val chosenAction = notice.actions?.firstOrNull { it.id == actionId }
+        val isFirstAction = notice.actions?.firstOrNull()?.id == actionId && chosenAction?.style != "subtle"
         val modified = notice.payload != null && editedRaw != null &&
             editedRaw.trim() != notice.payload.text.trim()
         val finalEdited = when {
@@ -1510,7 +1521,7 @@ fun RunNotificationsListView(
         submittingKey = key
         scope.launch {
             val res = actFn(actItems, note)
-            res.onSuccess {
+            res.onSuccess { dismissed ->
                 val actedIds = actItems.map { it.noticeId }.toSet()
                 staged = staged.filterKeys { it !in actedIds }
                 if (editingPayloadId in actedIds) editingPayloadId = null
@@ -1520,6 +1531,9 @@ fun RunNotificationsListView(
                 submittingKey = null
                 LeverHaptics.light(view)
                 val msg = when {
+                    dismissed && actItems.size > 1 -> L("已清理 ${actItems.size} 项卡片", "Cleared ${actItems.size} cards")
+                    dismissed && !toastLabel.isNullOrBlank() -> L("$toastLabel · 已清理", "$toastLabel · Cleared")
+                    dismissed -> L("已清理待处理", "Cleared")
                     actItems.size > 1 -> L("已合并发送 ${actItems.size} 项卡片操作", "Sent ${actItems.size} actions together")
                     !toastLabel.isNullOrBlank() -> L("已发送「$toastLabel」", "Sent \"$toastLabel\"")
                     else -> L("已发送卡片回复", "Reply sent")
@@ -1789,17 +1803,22 @@ fun RunNotificationsListView(
                                 )
                             } else {
                                 Icon(
-                                    imageVector = Icons.AutoMirrored.Outlined.Send,
+                                    imageVector = if (allStagedSilentDismiss) Icons.Outlined.Check else Icons.AutoMirrored.Outlined.Send,
                                     contentDescription = null,
                                     tint = colors.canvas,
                                     modifier = Modifier.size(12.dp),
                                 )
                             }
                             Text(
-                                text = if (stagedEntries.size > 1) {
-                                    L("合并发送（${stagedEntries.size} 项）", "Send (${stagedEntries.size})")
-                                } else {
-                                    L("发送已选（1 项）", "Send (1)")
+                                text = when {
+                                    allStagedSilentDismiss && stagedEntries.size > 1 ->
+                                        L("清理已选（${stagedEntries.size} 项）", "Clear (${stagedEntries.size})")
+                                    allStagedSilentDismiss ->
+                                        L("清理已选（1 项）", "Clear (1)")
+                                    stagedEntries.size > 1 ->
+                                        L("合并发送（${stagedEntries.size} 项）", "Send (${stagedEntries.size})")
+                                    else ->
+                                        L("发送已选（1 项）", "Send (1)")
                                 },
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -2316,18 +2335,27 @@ private fun RunNotificationCardView(
 
         if (acted != null) {
             val isMuted = acted.muted == true
+            val isFollow = acted.actionId.startsWith("follow:") && isMuted
+            val isSilentDismiss = isMuted && acted.runId.isBlank() && !isFollow
             val timeStr = formatNotificationReceiptTime(acted.actedAt)
             val hadEdit = !acted.note.isNullOrBlank() ||
                 (!acted.editedText.isNullOrBlank() && acted.editedText.trim() != payload?.text?.trim())
             val receiptText = buildString {
-                if (acted.label.isNotBlank()) {
-                    append(L("已执行「${acted.label}」", "Ran \"${acted.label}\""))
-                } else {
-                    append(L("已回复", "Replied"))
+                when {
+                    isFollow && acted.actionId == "follow:open" ->
+                        append(L("已有更新，原操作已失效", "Replaced by a newer reminder"))
+                    isFollow ->
+                        append(acted.label)
+                    isSilentDismiss ->
+                        append(acted.label.ifBlank { L("已忽略", "Dismissed") })
+                    acted.label.isNotBlank() ->
+                        append(L("已执行「${acted.label}」", "Ran \"${acted.label}\""))
+                    else ->
+                        append(L("已回复", "Replied"))
                 }
                 if (hadEdit) append(L("（含本地修改）", " (edited)"))
                 if (timeStr.isNotEmpty()) append(" · $timeStr")
-                append(L(" · 已防重发", " · Deduplicated"))
+                if (!isFollow && !isSilentDismiss) append(L(" · 已防重发", " · Deduplicated"))
             }
             val fg = if (isMuted) colors.inkSecondary else colors.runningEmerald
             val bg = if (isMuted) colors.surfaceInset else colors.runningEmerald.copy(alpha = 0.10f)

@@ -4187,6 +4187,7 @@ struct PeerNotificationActionReceipt: Codable, Sendable, Equatable {
     let editedText: String?
     let note: String?
     let runId: String
+    let commandId: String?
     let actedAt: String
     let muted: Bool?
 }
@@ -4230,6 +4231,7 @@ struct NotificationActBody: Encodable, Sendable {
 struct NotificationActResponse: Decodable {
     let run: PeerHistory.Run
     let sourceRun: PeerHistory.Run
+    let dismissed: Bool?
 }
 
 struct PeerSignalConversation: Decodable, Sendable {

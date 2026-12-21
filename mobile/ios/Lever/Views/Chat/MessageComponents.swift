@@ -1372,8 +1372,8 @@ struct RunTurnView: View, Equatable {
                         store?.showBanner(L("已复制通知内容", "Notification copied"))
                     },
                     onAct: { actItems, globalNote in
-                        guard let store, !targetDeviceId.isEmpty else { return }
-                        try await store.actOnRunNotifications(
+                        guard let store, !targetDeviceId.isEmpty else { return false }
+                        return try await store.actOnRunNotifications(
                             deviceId: targetDeviceId,
                             chatId: run.chatId ?? "",
                             isPrivate: run.isPrivate,
@@ -1522,7 +1522,7 @@ struct RunNotificationsListView: View {
     var canInteract: Bool = false
     var readOnlyHint: String? = nil
     var onCopy: ((String) -> Void)? = nil
-    var onAct: (([NotificationActItemBody], String?) async throws -> Void)? = nil
+    var onAct: (([NotificationActItemBody], String?) async throws -> Bool)? = nil
     var onFeedback: ((String) -> Void)? = nil
 
     @State private var staged: [String: StagedNoticeChoice] = [:]
@@ -1551,10 +1551,28 @@ struct RunNotificationsListView: View {
 
     private var isSubmitting: Bool { submittingKey != nil }
 
+    private var allStagedSilentDismiss: Bool {
+        let entries = stagedEntries
+        guard !entries.isEmpty else { return false }
+        guard globalNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return entries.allSatisfy { entry in
+            guard let chosen = entry.notice.actions?.first(where: { $0.id == entry.choice.actionId }),
+                  chosen.style == "subtle" else { return false }
+            let trimmedNote = (cardNotes[entry.notice.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedNote.isEmpty { return false }
+            if let payload = entry.notice.payload, let editedRaw = editedPayloads[entry.notice.id],
+               editedRaw.trimmingCharacters(in: .whitespacesAndNewlines) != payload.text.trimmingCharacters(in: .whitespacesAndNewlines) {
+                return false
+            }
+            return true
+        }
+    }
+
     private func buildActItem(notice: PeerScriptNotification, actionId: String) -> NotificationActItemBody {
         let trimmedNote = (cardNotes[notice.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let editedRaw = editedPayloads[notice.id]
-        let isFirstAction = (notice.actions?.first?.id == actionId)
+        let chosenAction = notice.actions?.first(where: { $0.id == actionId })
+        let isFirstAction = (notice.actions?.first?.id == actionId) && chosenAction?.style != "subtle"
         let modified: Bool = {
             guard let payload = notice.payload, let editedRaw else { return false }
             return editedRaw.trimmingCharacters(in: .whitespacesAndNewlines) != payload.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1582,7 +1600,7 @@ struct RunNotificationsListView: View {
         submittingKey = key
         Task {
             do {
-                try await onAct(actItems, note)
+                let dismissed = try await onAct(actItems, note)
                 await MainActor.run {
                     let actedIds = Set(actItems.map(\.noticeId))
                     for id in actedIds { staged.removeValue(forKey: id) }
@@ -1592,7 +1610,15 @@ struct RunNotificationsListView: View {
                     globalNoteOpen = false
                     submittingKey = nil
                     Haptics.light()
-                    if actItems.count > 1 {
+                    if dismissed {
+                        if actItems.count > 1 {
+                            onFeedback?(L("已清理 \(actItems.count) 项卡片", "Cleared \(actItems.count) cards"))
+                        } else if let toastLabel, !toastLabel.isEmpty {
+                            onFeedback?(L("\(toastLabel) · 已清理", "\(toastLabel) · Cleared"))
+                        } else {
+                            onFeedback?(L("已清理待处理", "Cleared"))
+                        }
+                    } else if actItems.count > 1 {
                         onFeedback?(L("已合并发送 \(actItems.count) 项卡片操作", "Sent \(actItems.count) actions together"))
                     } else if let toastLabel, !toastLabel.isEmpty {
                         onFeedback?(L("已发送「\(toastLabel)」", "Sent \"\(toastLabel)\""))
@@ -1780,10 +1806,14 @@ struct RunNotificationsListView: View {
                             Spacer(minLength: 4)
 
                             LiquidGlassProminentButton(
-                                title: stagedEntries.count > 1
-                                    ? L("合并发送（\(stagedEntries.count) 项）", "Send (\(stagedEntries.count))")
-                                    : L("发送已选（1 项）", "Send (1)"),
-                                systemImage: "paperplane.fill",
+                                title: allStagedSilentDismiss
+                                    ? (stagedEntries.count > 1
+                                        ? L("清理已选（\(stagedEntries.count) 项）", "Clear (\(stagedEntries.count))")
+                                        : L("清理已选（1 项）", "Clear (1)"))
+                                    : (stagedEntries.count > 1
+                                        ? L("合并发送（\(stagedEntries.count) 项）", "Send (\(stagedEntries.count))")
+                                        : L("发送已选（1 项）", "Send (1)")),
+                                systemImage: allStagedSilentDismiss ? "checkmark" : "paperplane.fill",
                                 size: .xs,
                                 isLoading: submittingKey == "batch"
                             ) {
@@ -2248,18 +2278,31 @@ private struct RunNotificationCardView: View {
 
             if let acted = notice.acted {
                 let isMuted = acted.muted == true
+                let isFollow = acted.actionId.hasPrefix("follow:") && isMuted
+                let isSilentDismiss = isMuted && acted.runId.isEmpty && !isFollow
                 let timeLabel = formatReceiptTime(acted.actedAt)
                 let hadEdit = (acted.note?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
                     || (acted.editedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                         && acted.editedText?.trimmingCharacters(in: .whitespacesAndNewlines) != notice.payload?.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                let primaryReceiptText: String = {
+                    if isFollow {
+                        return acted.actionId == "follow:open"
+                            ? L("已有更新，原操作已失效", "Replaced by a newer reminder")
+                            : acted.label
+                    }
+                    if isSilentDismiss {
+                        return acted.label.isEmpty ? L("已忽略", "Dismissed") : acted.label
+                    }
+                    return acted.label.isEmpty ? L("已回复", "Replied") : L("已执行「\(acted.label)」", "Ran \"\(acted.label)\"")
+                }()
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark")
                         .font(.system(size: 11, weight: .semibold))
                     Text(
-                        (acted.label.isEmpty ? L("已回复", "Replied") : L("已执行「\(acted.label)」", "Ran \"\(acted.label)\""))
+                        primaryReceiptText
                         + (hadEdit ? L("（含本地修改）", " (edited)") : "")
                         + (timeLabel.isEmpty ? "" : " · \(timeLabel)")
-                        + L(" · 已防重发", " · Deduplicated")
+                        + (!isFollow && !isSilentDismiss ? L(" · 已防重发", " · Deduplicated") : "")
                     )
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(2)

@@ -739,7 +739,7 @@ class LeverStore(context: Context) {
         runId: String,
         items: List<NotificationActItemBody>,
         note: String? = null,
-    ): Result<Unit> = runCatching {
+    ): Result<Boolean> = runCatching {
         val space = _state.value.spacePath ?: error(L("当前未连接空间", "Not connected to a space"))
         require(items.isNotEmpty()) { L("请至少选择一项操作", "Select at least one action") }
         val trimmedNote = note?.trim()?.takeIf { it.isNotEmpty() }
@@ -754,9 +754,12 @@ class LeverStore(context: Context) {
             body,
         )
         upsertRecordInCaches(deviceId, chatId, isPrivate, result.sourceRun.toRecord())
-        upsertRecordInCaches(deviceId, chatId, isPrivate, result.run.toRecord())
+        if (!result.dismissed && result.run.id.isNotEmpty() && result.run.id != result.sourceRun.id) {
+            upsertRecordInCaches(deviceId, chatId, isPrivate, result.run.toRecord())
+        }
         refreshChat(deviceId, chatId, isPrivate)
         worksStore.refreshAll(silent = true)
+        result.dismissed
     }
 
     suspend fun renameConversation(

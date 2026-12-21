@@ -779,6 +779,7 @@ extension LeverStore {
         await refreshChatByKey(key, forceFresh: true)
     }
 
+    @discardableResult
     func actOnRunNotifications(
         deviceId: String,
         chatId: String,
@@ -786,11 +787,11 @@ extension LeverStore {
         runId: String,
         items: [NotificationActItemBody],
         note: String? = nil
-    ) async throws {
+    ) async throws -> Bool {
         guard let sPath = spacePath, hasNativeOwner(deviceId), !runId.isEmpty else {
             throw LeverCoreError.message(L("当前设备离线或不可写", "Device is offline or read-only"))
         }
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty else { return false }
         let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = NotificationActBody(
             commandId: "notif-act:\(UUID().uuidString.lowercased())",
@@ -802,10 +803,14 @@ extension LeverStore {
             path: "\(sPath)/nodes/\(deviceId)/runs/\(urlEncode(runId))/notifications/act",
             body: body
         )
+        let dismissed = result.dismissed == true
         upsertRecordInChatCache(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, record: result.sourceRun.record)
-        upsertRecordInChatCache(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, record: result.run.record)
+        if !dismissed && !result.run.id.isEmpty && result.run.id != result.sourceRun.id {
+            upsertRecordInChatCache(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, record: result.run.record)
+        }
         let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
         await refreshChatByKey(key, forceFresh: true)
+        return dismissed
     }
 
     func renameConversation(

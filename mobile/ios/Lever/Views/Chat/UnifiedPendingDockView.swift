@@ -2627,7 +2627,7 @@ struct UnifiedPendingSheetView: View {
                                 store.showBanner(L("已复制通知内容", "Copied"))
                             },
                             onAct: { actItems, globalNote in
-                                try await store.actOnRunNotifications(
+                                let dismissed = try await store.actOnRunNotifications(
                                     deviceId: deviceId,
                                     chatId: rec.chatId ?? run.execution?.chatId ?? "",
                                     isPrivate: rec.isPrivate,
@@ -2639,6 +2639,7 @@ struct UnifiedPendingSheetView: View {
                                 if let works {
                                     await works.refreshAutomations(deviceId)
                                 }
+                                return dismissed
                             },
                             onFeedback: { msg in
                                 store.showBanner(msg)
