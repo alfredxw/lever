@@ -699,6 +699,23 @@ class LeverStore(context: Context) {
         rec
     }
 
+    suspend fun retryChannelReply(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Boolean,
+        runId: String,
+        confirmUnknown: Boolean = false,
+    ): Result<Unit> = runCatching {
+        val space = _state.value.spacePath ?: error(L("当前未连接空间", "Not connected to a space"))
+        val body = if (confirmUnknown) """{"confirmUnknown":true}""" else "{}"
+        LeverBridge.requestVoid(
+            "POST",
+            "$space/nodes/${enc(deviceId)}/runs/${enc(runId)}/channel-reply/retry",
+            body,
+        )
+        refreshChat(deviceId, chatId, isPrivate)
+    }
+
     suspend fun cancelAutoRetry(
         deviceId: String,
         chatId: String,

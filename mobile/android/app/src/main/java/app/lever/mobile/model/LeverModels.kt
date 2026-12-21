@@ -1195,6 +1195,24 @@ data class ChannelTurnSpec(
 
 @Immutable
 @Serializable
+data class ChannelSummarySpec(
+    val channel: String = "",
+    val pluginId: String = "",
+    val name: String = "",
+    val mode: String = "",
+    val readOnly: Boolean = false,
+    val enabled: Boolean = false,
+    val configured: Boolean = false,
+    val connection: String = "",
+    val builtinIcon: String? = null,
+    val hasIcon: Boolean = false,
+    val botCount: Int = 0,
+    val onlineCount: Int = 0,
+    val error: String? = null,
+)
+
+@Immutable
+@Serializable
 data class ScriptDecisionOption(
     val id: String = "",
     val label: String = "",

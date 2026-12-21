@@ -309,6 +309,120 @@ fun AutoRetryNoticeBar(
 }
 
 @Composable
+fun ChannelReplyStatusBar(
+    status: String,
+    canRetry: Boolean,
+    onRetry: suspend (Boolean) -> Result<Unit>,
+    onFeedback: (String) -> Unit,
+) {
+    val colors = LeverTheme.colors
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var showConfirmUnknown by remember { mutableStateOf(false) }
+
+    val label = when (status) {
+        "pending" -> L("等待回发", "Waiting to send reply")
+        "sending" -> L("正在回发", "Sending reply")
+        "sent" -> L("回复已送达", "Reply delivered")
+        "failed" -> L("回发失败", "Reply failed")
+        "unknown" -> L("送达待确认，请查看原会话", "Delivery unconfirmed. Check the original chat.")
+        "cancelled" -> L("已取消回发", "Reply cancelled")
+        "local" -> L("仅在 Lever 处理（未回发）", "Handled in Lever only")
+        else -> status
+    }
+    val tint = when (status) {
+        "failed" -> colors.unreadRed
+        "unknown" -> colors.approvalAmber
+        else -> colors.inkSecondary
+    }
+
+    fun trigger(confirmUnknown: Boolean) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            val res = onRetry(confirmUnknown)
+            busy = false
+            res.onSuccess {
+                onFeedback(L("已重新加入回发队列", "Reply queued for retry"))
+            }.onFailure { err ->
+                onFeedback(err.message ?: L("重试回发失败", "Failed to retry reply"))
+            }
+        }
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.surfaceInset)
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            color = tint,
+            modifier = Modifier.weight(1f),
+        )
+        if (canRetry && (status == "failed" || status == "unknown")) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.surfacePill)
+                    .iosPressClickable(enabled = !busy) {
+                        LeverHaptics.light(view)
+                        if (status == "unknown") {
+                            showConfirmUnknown = true
+                        } else {
+                            trigger(false)
+                        }
+                    }
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = if (status == "unknown") L("确认重发", "Resend") else L("重试回发", "Retry"),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.inkPrimary,
+                )
+            }
+        }
+    }
+
+    if (showConfirmUnknown) {
+        AlertDialog(
+            onDismissRequest = { showConfirmUnknown = false },
+            title = { Text(L("确认未送达并重发", "Confirm resend")) },
+            text = {
+                Text(
+                    L(
+                        "该回复上次发送结果未确认，请先确认原渠道会话中未收到后再重发。",
+                        "Previous delivery could not be confirmed. Verify it was not received before resending.",
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showConfirmUnknown = false
+                        trigger(true)
+                    },
+                ) {
+                    Text(L("确认重发", "Resend"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmUnknown = false }) {
+                    Text(L("取消", "Cancel"))
+                }
+            },
+        )
+    }
+}
+
+@Composable
 fun SessionWatchBar(
     deviceId: String,
     watches: List<Automation>,

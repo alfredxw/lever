@@ -1233,6 +1233,27 @@ struct ChannelTurnSpec: Codable, Sendable, Equatable {
     let status: String?
 }
 
+struct ChannelRetryBody: Encodable, Sendable {
+    let confirmUnknown: Bool?
+}
+
+struct ChannelSummarySpec: Codable, Sendable, Equatable, Identifiable {
+    var id: String { pluginId.isEmpty ? channel : pluginId }
+    let channel: String
+    let pluginId: String
+    let name: String
+    let mode: String
+    let readOnly: Bool?
+    let enabled: Bool
+    let configured: Bool
+    let connection: String
+    let builtinIcon: String?
+    let hasIcon: Bool?
+    let botCount: Int?
+    let onlineCount: Int?
+    let error: String?
+}
+
 struct ScriptDecisionOption: Codable, Sendable, Equatable, Identifiable {
     let id: String
     let label: String
@@ -1562,6 +1583,12 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
             let label: String
             if lower.contains("feishu") || lower.contains("lark") {
                 label = L("飞书", "Feishu")
+            } else if lower.contains("telegram") {
+                label = "Telegram"
+            } else if lower.contains("slack") {
+                label = "Slack"
+            } else if lower.contains("discord") {
+                label = "Discord"
             } else {
                 label = L("频道", "Channel")
             }

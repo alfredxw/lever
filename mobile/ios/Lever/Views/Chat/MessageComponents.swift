@@ -1055,6 +1055,34 @@ struct RunTurnView: View, Equatable {
                             .transition(.opacity)
                         }
 
+                        if let chStatus = run.channelTurn?.status, !chStatus.isEmpty, (chStatus != "pending" || !isActive) {
+                            let targetDevId = deviceId ?? resolvedDevice?.id ?? ""
+                            let canRetryChannel = store != nil
+                                && resolvedDevice?.online == true
+                                && resolvedDevice?.revoked == false
+                                && resolvedDevice?.draining != true
+                                && resolvedDevice?.node?.draining != true
+                                && resolvedDevice?.node?.readOnlyFs != true
+                                && !targetDevId.isEmpty
+                                && store?.hasNativeOwner(targetDevId) == true
+                            ChannelReplyStatusView(
+                                status: chStatus,
+                                canRetry: canRetryChannel,
+                                onRetry: { confirmUnknown in
+                                    guard let store, !targetDevId.isEmpty else { return }
+                                    try await store.retryChannelReply(
+                                        deviceId: targetDevId,
+                                        chatId: run.chatId ?? "",
+                                        isPrivate: run.isPrivate,
+                                        runId: run.id,
+                                        confirmUnknown: confirmUnknown
+                                    )
+                                },
+                                onFeedback: { msg in store?.showBanner(msg) }
+                            )
+                            .transition(.opacity)
+                        }
+
                         let assistantReplyText = visibleContentItems
                             .filter { $0.kind == "text" }
                             .map(\.displayText)

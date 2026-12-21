@@ -204,6 +204,98 @@ struct AutoRetryNoticeView: View {
     }
 }
 
+struct ChannelReplyStatusView: View {
+    let status: String
+    let canRetry: Bool
+    let onRetry: (Bool) async throws -> Void
+    let onFeedback: (String) -> Void
+
+    @State private var busy = false
+    @State private var confirmUnknown = false
+
+    private var label: String {
+        switch status {
+        case "pending": return L("等待回发", "Waiting to send reply")
+        case "sending": return L("正在回发", "Sending reply")
+        case "sent": return L("回复已送达", "Reply delivered")
+        case "failed": return L("回发失败", "Reply failed")
+        case "unknown": return L("送达待确认，请查看原会话", "Delivery unconfirmed. Check the original chat.")
+        case "cancelled": return L("已取消回发", "Reply cancelled")
+        case "local": return L("仅在 Lever 处理（未回发）", "Handled in Lever only")
+        default: return status
+        }
+    }
+
+    private var statusColor: Color {
+        switch status {
+        case "failed": return LeverTheme.unreadRed
+        case "unknown": return LeverTheme.approvalAmber
+        default: return LeverTheme.inkSecondary
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: status == "failed" ? "exclamationmark.triangle" : "paperplane")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(statusColor)
+            Text(label)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(statusColor)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            if canRetry && (status == "failed" || status == "unknown") {
+                Button {
+                    Haptics.light()
+                    if status == "unknown" {
+                        confirmUnknown = true
+                    } else {
+                        performRetry(confirmUnknown: false)
+                    }
+                } label: {
+                    let pill = Text(status == "unknown" ? L("确认重发", "Resend") : L("重试回发", "Retry"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                    if #available(iOS 26.0, *) {
+                        pill.glassEffect(.regular.interactive(), in: Capsule())
+                    } else {
+                        pill.background(LeverTheme.surfacePill, in: Capsule())
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .alert(L("确认未送达并重发", "Confirm resend"), isPresented: $confirmUnknown) {
+            Button(L("确认重发", "Resend"), role: .destructive) {
+                performRetry(confirmUnknown: true)
+            }
+            Button(L("取消", "Cancel"), role: .cancel) {}
+        } message: {
+            Text(L("该回复上次发送结果未确认，请先确认原渠道会话中未收到后再重发。", "Previous delivery could not be confirmed. Verify it was not received before resending."))
+        }
+    }
+
+    private func performRetry(confirmUnknown: Bool) {
+        guard !busy else { return }
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                try await onRetry(confirmUnknown)
+                onFeedback(L("已重新加入回发队列", "Reply queued for retry"))
+            } catch {
+                onFeedback(error.localizedDescription)
+            }
+        }
+    }
+}
+
 // MARK: - Session Watch Bar (Active Automation Watching This Session)
 
 private struct InspectingSessionWatch: Identifiable, Equatable {

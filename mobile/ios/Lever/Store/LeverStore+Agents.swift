@@ -727,6 +727,39 @@ extension LeverStore {
         return rec
     }
 
+    private struct OKResponse: Decodable {
+        let ok: Bool?
+    }
+
+    func retryChannelReply(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        runId: String,
+        confirmUnknown: Bool = false
+    ) async throws {
+        guard let sPath = spacePath, hasNativeOwner(deviceId), !runId.isEmpty else {
+            throw LeverCoreError.message(L("当前设备离线或不可写", "Device is offline or read-only"))
+        }
+        let _: OKResponse = try await bridge.request(
+            "POST",
+            path: "\(sPath)/nodes/\(deviceId)/runs/\(urlEncode(runId))/channel-reply/retry",
+            body: ChannelRetryBody(confirmUnknown: confirmUnknown ? true : nil)
+        )
+        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        await refreshChatByKey(key, forceFresh: true)
+    }
+
+    func fetchChannelSummaries(deviceId: String) async throws -> [ChannelSummarySpec] {
+        guard let sPath = spacePath, !deviceId.isEmpty else {
+            return []
+        }
+        return try await bridge.request(
+            "GET",
+            path: "\(sPath)/nodes/\(deviceId)/channels/summary"
+        )
+    }
+
     func cancelAutoRetry(
         deviceId: String,
         chatId: String,

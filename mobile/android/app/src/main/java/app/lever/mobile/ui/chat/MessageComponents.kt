@@ -521,6 +521,33 @@ fun RunTurnView(
                 )
             }
 
+            val channelStatus = run.channelTurn?.status?.takeIf { it.isNotBlank() }
+            if (channelStatus != null && (channelStatus != "pending" || !isActive)) {
+                val canRetryChannel = device != null &&
+                    device.online &&
+                    !device.revoked &&
+                    !device.draining &&
+                    device.node?.draining != true &&
+                    device.node?.readOnlyFs != true
+                ChannelReplyStatusBar(
+                    status = channelStatus,
+                    canRetry = canRetryChannel,
+                    onRetry = { confirmUnknown ->
+                        val dev = device ?: return@ChannelReplyStatusBar Result.failure(
+                            IllegalStateException(L("当前设备不可用", "Device unavailable"))
+                        )
+                        store.retryChannelReply(
+                            deviceId = dev.id,
+                            chatId = run.chatId.orEmpty(),
+                            isPrivate = run.isPrivate,
+                            runId = run.id,
+                            confirmUnknown = confirmUnknown,
+                        )
+                    },
+                    onFeedback = { msg -> store.showBanner(msg) },
+                )
+            }
+
             val runNotifications = run.notifications.orEmpty()
             if (runNotifications.isNotEmpty()) {
                 val canActNotices = device != null &&
