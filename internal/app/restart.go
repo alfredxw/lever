@@ -14,6 +14,10 @@ import (
 // restart into a staged update and automatically resume them on startup.
 func (a *App) PrepareDesktopRestart(ctx context.Context) error {
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return conflict("Restart or shutdown already in progress")
+	}
 	for _, e := range a.active {
 		e.mu.Lock()
 		err := e.canSuspendLocked()
@@ -30,12 +34,13 @@ func (a *App) PrepareDesktopRestart(ctx context.Context) error {
 	}
 	var suspendErr error
 	for _, e := range active {
-		if err := e.suspend(ctx); err != nil && suspendErr == nil {
+		if err := e.suspend(ctx); err != nil {
 			suspendErr = err
+			break
 		}
 	}
 	if suspendErr != nil {
-		a.closed = false
+		a.rollbackDesktopRestartLocked(active)
 		a.mu.Unlock()
 		return suspendErr
 	}
@@ -46,16 +51,41 @@ func (a *App) PrepareDesktopRestart(ctx context.Context) error {
 		case <-e.done:
 		case <-ctx.Done():
 			a.mu.Lock()
-			a.closed = false
+			a.rollbackDesktopRestartLocked(active)
 			a.mu.Unlock()
 			return ctx.Err()
 		}
 	}
 
-	return a.Store.Write(ctx, func(tx *sql.Tx) error {
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES(?,'1') ON CONFLICT(key) DO UPDATE SET value='1'`, store.DesktopRestartSuspended)
 		return err
-	})
+	}); err != nil {
+		a.mu.Lock()
+		a.rollbackDesktopRestartLocked(active)
+		a.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// rollbackDesktopRestartLocked restores normal execution admission and resumes
+// any runs already persisted as suspended if PrepareDesktopRestart aborts midway.
+// Caller holds a.mu.
+func (a *App) rollbackDesktopRestartLocked(active []*execution) {
+	for _, e := range active {
+		e.mu.Lock()
+		if !e.finished {
+			e.suspendForRestart = false
+		}
+		e.mu.Unlock()
+	}
+	if a.ctx.Err() != nil {
+		return
+	}
+	a.closed = false
+	a.resumeSuspendedRunsLocked()
+	a.advanceReadyQueuesLocked()
 }
 
 // CancelDesktopRestart reopens admission and resumes runs that were suspended

@@ -90,6 +90,7 @@ func (a *App) continueInterruptedWithCountLocked(ctx context.Context, runID, com
 	var session model.Session
 	var profile model.Profile
 	var config model.Provider
+	var finishedPaused *model.Run
 	fresh := false
 	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -157,9 +158,11 @@ func (a *App) continueInterruptedWithCountLocked(ctx context.Context, runID, com
 			return err
 		}
 		if paused, err := store.Get[model.Run](ctx, tx, "SELECT data FROM runs WHERE session_id=? AND status='paused'", session.ID); err == nil {
-			if err := finishPausedRun(tx, paused); err != nil {
-				return err
+			finished, ferr := finishPausedRunForTermination(tx, paused)
+			if ferr != nil {
+				return ferr
 			}
+			finishedPaused = &finished
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -213,6 +216,9 @@ func (a *App) continueInterruptedWithCountLocked(ctx context.Context, runID, com
 			ResumeFailed:     true,
 			ItemPrefix:       "continue-" + ID() + ":",
 		})
+		if finishedPaused != nil {
+			a.onRunTerminatedLocked(*finishedPaused, runTerminationOptions{skipAdvanceQueue: true})
+		}
 	}
 	return run, nil
 }

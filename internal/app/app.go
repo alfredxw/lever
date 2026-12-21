@@ -248,8 +248,9 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		_ = a.PruneUnusedAvatars(a.ctx, 24*time.Hour)
 		a.cleanupTurnCaptureTemp()
 		a.cleanupLegacyMCPTempFiles()
-		_, _ = a.Store.PruneRunChangeDiffs(a.ctx, store.DefaultTurnChangeDiffBudgetBytes)
+		a.pruneTurnDiffs(a.ctx)
 		_ = a.PruneLegacyTurnRefsOnce(a.ctx)
+		a.runPeriodicTurnDiffPrune()
 	}()
 	return a, nil
 }
@@ -872,7 +873,8 @@ func (a *App) MarkSessionsCleared(ctx context.Context, items []model.ClearMark) 
 	if len(items) > 500 {
 		return invalid("Too many cleared cursors in one request")
 	}
-	return a.Store.Write(ctx, func(tx *sql.Tx) error {
+	var finishedPaused []model.Run
+	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
 		batchTime := time.Now().UnixMilli()
 		for _, item := range items {
 			if item.SessionID == "" {
@@ -957,9 +959,11 @@ RETURNING chat_id, json_extract(activity,'$.clearedSequence'), json_extract(acti
 				return perr
 			}
 			for _, pr := range pausedRuns {
-				if err := finishPausedRun(tx, pr); err != nil {
-					return err
+				finished, ferr := finishPausedRunForTermination(tx, pr)
+				if ferr != nil {
+					return ferr
 				}
+				finishedPaused = append(finishedPaused, finished)
 				sessionChanged = true
 			}
 			// Clear stale queuePaused flag if no queued runs remain on this cleared session.
@@ -996,6 +1000,14 @@ WHERE id=?1 AND json_extract(data,'$.queuePaused')=1
 		}
 		return nil
 	})
+	if err == nil && len(finishedPaused) > 0 {
+		a.mu.Lock()
+		for _, pr := range finishedPaused {
+			a.onRunTerminatedLocked(pr, runTerminationOptions{})
+		}
+		a.mu.Unlock()
+	}
+	return err
 }
 
 // MarkSessionsPinned synchronizes pinned/unpinned session timestamps between
@@ -1096,6 +1108,8 @@ type sendOrigin struct {
 	delegationQuietFailure bool
 	localDelegation        bool
 	topicWork              *topicWork
+	delegationStart        *delegationStartConfig
+	delegationRecord       *delegationRecordHook
 	subagent               bool
 	delegationWake         *delegationReceiptWake
 	task                   *model.TaskDispatch
@@ -1127,6 +1141,7 @@ func (o sendOrigin) isZero() bool {
 		!o.delegationQuiet &&
 		!o.delegationQuietFailure &&
 		!o.localDelegation && !o.subagent && o.topicWork == nil &&
+		o.delegationStart == nil && o.delegationRecord == nil &&
 		o.delegationWake == nil &&
 		o.task == nil &&
 		o.taskRecord == "" &&
@@ -1155,6 +1170,7 @@ func (a *App) sendLocked(ctx context.Context, input model.SendInput, origin send
 	var session model.Session
 	var launchProfile model.Profile
 	var launchProvider model.Provider
+	var finishedPaused *model.Run
 	previousSessionID := ""
 	fresh := false
 	if a.closed {
@@ -1205,6 +1221,11 @@ func (a *App) sendLocked(ctx context.Context, input model.SendInput, origin send
 			Input    model.SendInput
 			AutoWake bool
 		}{input, origin.topicWork.delegation.AutoWake})
+	} else if origin.delegationRecord != nil && origin.delegationRecord.turn > 1 {
+		digest = hash(struct {
+			Input    model.SendInput
+			AutoWake bool
+		}{input, origin.delegationRecord.autoWake})
 	} else if origin.remote != nil {
 		digest = origin.remote.digest
 	} else if origin.channel != nil {
@@ -1352,6 +1373,12 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 			input.Operation = delegationDest.operation
 			origin.delegationSessionTitle = delegationDest.sessionTitle
 			newChat = chat.ID == ""
+		} else if origin.delegationStart != nil && newChat {
+			delegationDest, err = origin.delegationStart.resolveChat(ctx, tx, input.AgentID, input.Text)
+			chat = delegationDest.chat
+			input.Operation = delegationDest.operation
+			origin.delegationSessionTitle = delegationDest.sessionTitle
+			newChat = chat.ID == ""
 		} else if !newChat {
 			chat, err = store.Get[model.Chat](ctx, tx, "SELECT data FROM chats WHERE id=?", input.ChatID)
 			if err == nil && origin.remoteDelegation != nil && input.SessionID != "" {
@@ -1388,11 +1415,14 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 					chat.Source, chat.TaskID = "task", fire.id
 				}
 			}
-			if origin.remoteDelegation != nil {
+			if origin.remoteDelegation != nil || origin.delegationStart != nil {
 				chat.Source = "delegation"
 				chat.Title = delegationDest.chatTitle
 				chat.DelegationGroup = delegationDest.group
 				chat.DelegationSender = delegationDest.sender
+				if origin.delegationStart != nil {
+					chat.SharedScope = origin.delegationStart.sharedScope
+				}
 				if chat.Title == "" {
 					chat.Title = delegationTaskTitle(input.Text)
 				}
@@ -2033,7 +2063,8 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 				session.QueuePaused = !origin.autoRetry
 			}
 			if origin.retry != nil || replaced.ID != "" || startAfterPause {
-				if err = reserveRun(tx, &run, &session, config); err != nil {
+				finishedPaused, err = reserveRun(tx, &run, &session, config)
+				if err != nil {
 					return err
 				}
 				launchProfile, launchProvider = agent.Profile, config
@@ -2048,6 +2079,11 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 			}
 			if origin.topicWork != nil {
 				if err := origin.topicWork.record(ctx, tx, origin.parentRunID, run, digest); err != nil {
+					return err
+				}
+			}
+			if origin.delegationRecord != nil {
+				if err := origin.delegationRecord.record(ctx, tx, run); err != nil {
 					return err
 				}
 			}
@@ -2108,24 +2144,36 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 					return err
 				}
 			}
-			if origin.delegationWake != nil && origin.delegationWake.channel != nil {
-				ch := origin.delegationWake.channel
-				parts := []string{"answer"}
-				if ch.feishuMeta != nil {
-					parts = append(parts, "request")
-				}
-				for _, part := range parts {
-					if _, err = tx.ExecContext(ctx, "INSERT INTO channel_deliveries(run_id,binding_id,message_id,part) VALUES(?,?,?,?)", run.ID, ch.bindingID, ch.messageID, part); err != nil {
+			if origin.delegationWake != nil {
+				for _, id := range origin.delegationWake.localIDs {
+					if _, err = tx.ExecContext(ctx, "UPDATE delegation_runs SET receipt_consumed=1, wake_run_id=? WHERE id=?", run.ID, id); err != nil {
 						return err
 					}
 				}
-				if ch.feishuMeta != nil {
-					if _, err = tx.ExecContext(ctx, "INSERT INTO feishu_delivery_meta(run_id,data) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET data=excluded.data", run.ID, store.JSON(ch.feishuMeta)); err != nil {
+				for _, id := range origin.delegationWake.remoteIDs {
+					if _, err = tx.ExecContext(ctx, "UPDATE remote_delegation_runs SET receipt_consumed=1, wake_run_id=? WHERE id=?", run.ID, id); err != nil {
 						return err
 					}
-				} else if ch.personalTurn != nil {
-					if err = ch.personalTurn.record(ctx, tx, run.ID); err != nil {
-						return err
+				}
+				if origin.delegationWake.channel != nil {
+					ch := origin.delegationWake.channel
+					parts := []string{"answer"}
+					if ch.feishuMeta != nil {
+						parts = append(parts, "request")
+					}
+					for _, part := range parts {
+						if _, err = tx.ExecContext(ctx, "INSERT INTO channel_deliveries(run_id,binding_id,message_id,part) VALUES(?,?,?,?)", run.ID, ch.bindingID, ch.messageID, part); err != nil {
+							return err
+						}
+					}
+					if ch.feishuMeta != nil {
+						if _, err = tx.ExecContext(ctx, "INSERT INTO feishu_delivery_meta(run_id,data) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET data=excluded.data", run.ID, store.JSON(ch.feishuMeta)); err != nil {
+							return err
+						}
+					} else if ch.personalTurn != nil {
+						if err = ch.personalTurn.record(ctx, tx, run.ID); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -2204,7 +2252,13 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 	}
 	if launchProvider.ID != "" {
 		a.launchLocked(run, session, launchProfile, launchProvider, nil)
+		if finishedPaused != nil {
+			a.onRunTerminatedLocked(*finishedPaused, runTerminationOptions{skipAdvanceQueue: true})
+		}
 		return run, nil
+	}
+	if finishedPaused != nil {
+		a.onRunTerminatedLocked(*finishedPaused, runTerminationOptions{skipAdvanceQueue: true})
 	}
 	if run.SteerRunID != "" {
 		if e := a.active[run.SteerRunID]; e != nil {
@@ -2266,8 +2320,52 @@ func (a *App) newExecution(run model.Run, session model.Session, profile model.P
 	return execution
 }
 
+type runTerminationOptions struct {
+	autoRetryScheduled bool
+	skipAdvanceQueue   bool
+}
+
+func finishPausedRunForTermination(tx *sql.Tx, run model.Run) (model.Run, error) {
+	if err := finishPausedRun(tx, run); err != nil {
+		return model.Run{}, err
+	}
+	run.Status = "interrupted"
+	run.ResumeAfterShutdown = false
+	if run.FinishedAt == "" {
+		run.FinishedAt = now()
+	}
+	return run, nil
+}
+
+// onRunTerminatedLocked executes all post-commit lifecycle hooks whenever a run
+// reaches a terminal state (or when a deferred auto-retry on a failed run is
+// cancelled/cleared). Caller holds a.mu.
+func (a *App) onRunTerminatedLocked(run model.Run, opts runTerminationOptions) {
+	if run.ID != "" {
+		a.Store.LiveText.Forget(run.ID)
+	}
+	deferred := opts.autoRetryScheduled || run.AutoRetryAt != ""
+	if !deferred && run.AutomationID != "" {
+		a.onAutomationRunFinishedLocked(run)
+	}
+	if !opts.skipAdvanceQueue && run.SessionID != "" {
+		if err := a.advanceQueueLocked(run.SessionID); err != nil && a.ctx.Err() == nil {
+			slog.Error("advance message queue", "session", run.SessionID, "error", err)
+		}
+	}
+	if run.ID != "" {
+		a.advanceDependentRunsLocked(run.ID)
+	}
+	if !deferred && run.Status != "paused" && !run.ResumeAfterShutdown {
+		a.onDelegatedChildFinishedLocked(run)
+	}
+	if run.Status == "completed" && run.SessionID != "" {
+		a.scheduleDelegationReceiptsLocked(run.SessionID, false)
+	}
+}
+
 func (a *App) completeExecutionLocked(e *execution, completeNote bool) {
-	id, sessionID := e.run.ID, e.session.ID
+	id := e.run.ID
 	if a.active[id] != e {
 		return
 	}
@@ -2276,9 +2374,6 @@ func (a *App) completeExecutionLocked(e *execution, completeNote bool) {
 	e.mu.Unlock()
 	a.Store.LiveText.Forget(id)
 	delete(a.active, id)
-	if run.AutomationID != "" {
-		a.onAutomationRunFinishedLocked(run)
-	}
 	if e.persisted != nil {
 		close(e.persisted)
 	}
@@ -2294,23 +2389,14 @@ func (a *App) completeExecutionLocked(e *execution, completeNote bool) {
 			slog.Warn("advance memory review watermark", "agent", run.AgentID, "run", run.ID, "error", err)
 		}
 	}
-	if err := a.advanceQueueLocked(sessionID); err != nil {
-		slog.Error("advance message queue", "session", sessionID, "error", err)
-	}
-	a.advanceDependentRunsLocked(id)
 	scheduledAutoRetry := false
 	if run.Status == "failed" {
 		scheduledAutoRetry = a.scheduleAutoRetryIfEligibleLocked(e, run)
 	}
-	if (e.session.ParentRunID != "" || run.LocalDelegation) && !scheduledAutoRetry {
-		a.onDelegatedChildFinishedLocked(run)
-	}
+	a.onRunTerminatedLocked(run, runTerminationOptions{autoRetryScheduled: scheduledAutoRetry})
 	if e.deferTitleAfterTurn && run.Status == "completed" && !a.closed {
 		e.deferTitleAfterTurn = false
 		a.wg.Go(func() { a.nameConversation(run, e.session, e.provider, nil) })
-	}
-	if run.Status == "completed" {
-		a.scheduleDelegationReceiptsLocked(sessionID, false)
 	}
 }
 
@@ -2436,12 +2522,22 @@ func (a *App) stopInactiveLocked(ctx context.Context, runID string, pause bool) 
 		return conflict("Execution status is unknown; confirm the external runtime has stopped first")
 	}
 	if !pause && run.Status == "paused" {
-		return a.Store.Write(ctx, func(tx *sql.Tx) error {
+		var finished model.Run
+		err := a.Store.Write(ctx, func(tx *sql.Tx) error {
 			if err := pauseQueue(tx, run.SessionID); err != nil {
 				return err
 			}
-			return finishPausedRun(tx, run)
+			var ferr error
+			finished, ferr = finishPausedRunForTermination(tx, run)
+			if ferr != nil {
+				return ferr
+			}
+			return emitLinkedWorkEventsTx(ctx, tx, finished)
 		})
+		if err == nil {
+			a.onRunTerminatedLocked(finished, runTerminationOptions{})
+		}
+		return err
 	}
 	if pause && run.Status != "paused" {
 		return conflict("This reply is no longer running")
@@ -2465,7 +2561,7 @@ func (a *App) stopInactiveLocked(ctx context.Context, runID string, pause bool) 
 			return store.SaveRun(tx, latest)
 		})
 		if err == nil && cleared && latest.Status == "failed" {
-			a.onDelegatedChildFinishedLocked(latest)
+			a.onRunTerminatedLocked(latest, runTerminationOptions{})
 		}
 		return err
 	}
@@ -2477,7 +2573,6 @@ func (a *App) stopInactiveLocked(ctx context.Context, runID string, pause bool) 
 
 func (a *App) reconcileOrphanedRunLocked(ctx context.Context, runID string) error {
 	var run model.Run
-	var session model.Session
 	reconciled := false
 	err := writeWithRetry(ctx, a.Store, func(tx *sql.Tx) error {
 		var err error
@@ -2500,8 +2595,7 @@ func (a *App) reconcileOrphanedRunLocked(ctx context.Context, runID string) erro
 		if _, err := persistTerminalRun(ctx, tx, &run, true); err != nil {
 			return err
 		}
-		session, err = store.Get[model.Session](ctx, tx, "SELECT data FROM sessions WHERE id=?", run.SessionID)
-		if err != nil {
+		if err := emitLinkedWorkEventsTx(ctx, tx, run); err != nil {
 			return err
 		}
 		reconciled = true
@@ -2510,11 +2604,7 @@ func (a *App) reconcileOrphanedRunLocked(ctx context.Context, runID string) erro
 	if err != nil || !reconciled {
 		return err
 	}
-	a.Store.LiveText.Forget(run.ID)
-	a.advanceDependentRunsLocked(run.ID)
-	if session.ParentRunID != "" || run.LocalDelegation {
-		a.onDelegatedChildFinishedLocked(run)
-	}
+	a.onRunTerminatedLocked(run, runTerminationOptions{})
 	return nil
 }
 
@@ -2524,7 +2614,8 @@ func (a *App) Resolve(ctx context.Context, runID string) error {
 	if a.active[runID] != nil {
 		return conflict("Execution is still owned by this backend")
 	}
-	return a.Store.Write(ctx, func(tx *sql.Tx) error {
+	var resolved model.Run
+	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
 		r, err := store.Get[model.Run](ctx, tx, "SELECT data FROM runs WHERE id=?", runID)
 		if err != nil {
 			return err
@@ -2536,8 +2627,21 @@ func (a *App) Resolve(ctx context.Context, runID string) error {
 		r.ResumeAfterShutdown = false
 		r.FinishedAt = now()
 		r.Error = "User confirmed the previous execution has stopped. Its outcome remains unconfirmed."
-		return store.SaveRun(tx, r)
+		finalizeRunItems(&r)
+		if _, err := persistTerminalRun(ctx, tx, &r, true); err != nil {
+			return err
+		}
+		if err := emitLinkedWorkEventsTx(ctx, tx, r); err != nil {
+			return err
+		}
+		resolved = r
+		return nil
 	})
+	if err != nil {
+		return err
+	}
+	a.onRunTerminatedLocked(resolved, runTerminationOptions{})
+	return nil
 }
 
 func (a *App) Answer(ctx context.Context, id string, answer model.Answer) error {

@@ -17,6 +17,37 @@ import (
 
 const legacyTurnRefsPrunedKey = "legacy_turn_refs_pruned_v1"
 
+var turnDiffPruneInterval = 6 * time.Hour
+
+func (a *App) pruneTurnDiffs(ctx context.Context) {
+	if a == nil || a.Store == nil {
+		return
+	}
+	if _, err := a.Store.PruneRunChangeDiffs(ctx, store.DefaultTurnChangeDiffBudgetBytes); err != nil && ctx.Err() == nil {
+		slog.Warn("prune run change diffs", "error", err)
+	}
+	if _, err := a.Store.PruneRunTurnDiffs(ctx, store.DefaultTurnDiffBudgetBytes); err != nil && ctx.Err() == nil {
+		slog.Warn("prune run turn diffs", "error", err)
+	}
+}
+
+func (a *App) runPeriodicTurnDiffPrune() {
+	interval := turnDiffPruneInterval
+	if interval <= 0 {
+		interval = 6 * time.Hour
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-ticker.C:
+			a.pruneTurnDiffs(a.ctx)
+		}
+	}
+}
+
 // cleanupTurnCaptureTemp removes any leftover isolated quarantine directories
 // left behind if the previous Host process exited unexpectedly mid-turn.
 func (a *App) cleanupTurnCaptureTemp() {

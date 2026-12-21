@@ -136,7 +136,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, autoRetrySettingsKey, stor
 		}
 		for _, r := range clearedRuns {
 			if r.Status == "failed" {
-				a.onDelegatedChildFinishedLocked(r)
+				a.onRunTerminatedLocked(r, runTerminationOptions{})
 			}
 		}
 		a.mu.Unlock()
@@ -499,7 +499,7 @@ func (a *App) CancelAutoRetry(ctx context.Context, runID string) (model.Run, err
 		return nil
 	})
 	if err == nil && cleared && updated.Status == "failed" {
-		a.onDelegatedChildFinishedLocked(updated)
+		a.onRunTerminatedLocked(updated, runTerminationOptions{})
 	}
 	return updated, err
 }
@@ -577,7 +577,7 @@ func (a *App) clearAutoRetryFieldsLocked(runID string) error {
 		return store.SaveRun(tx, run)
 	})
 	if err == nil && cleared && clearedRun.Status == "failed" {
-		a.onDelegatedChildFinishedLocked(clearedRun)
+		a.onRunTerminatedLocked(clearedRun, runTerminationOptions{})
 	}
 	return err
 }

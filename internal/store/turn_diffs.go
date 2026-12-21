@@ -6,7 +6,10 @@ import (
 	"time"
 )
 
-const DefaultTurnChangeDiffBudgetBytes int64 = 256 << 20 // 256 MiB total compressed turn diffs
+const (
+	DefaultTurnChangeDiffBudgetBytes int64 = 256 << 20 // 256 MiB total compressed turn diffs
+	DefaultTurnDiffBudgetBytes       int64 = 128 << 20 // 128 MiB total native turn patches in run_turn_diffs
+)
 
 // SaveRunChangeDiff persists a compressed materialized unified diff patch for
 // one (run, root) pair inside Lever's SQLite store.
@@ -78,6 +81,62 @@ func (s *Store) PruneRunChangeDiffs(ctx context.Context, maxBytes int64) (int, e
 	err = s.Write(ctx, func(tx *sql.Tx) error {
 		for _, v := range victims {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM run_change_diffs WHERE run_id=? AND root_id=?", v.runID, v.rootID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(victims), nil
+}
+
+// PruneRunTurnDiffs removes the oldest stored native turn patches from
+// run_turn_diffs whenever total stored bytes exceed maxBytes. File summaries
+// in runs.data remain intact.
+func (s *Store) PruneRunTurnDiffs(ctx context.Context, maxBytes int64) (int, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultTurnDiffBudgetBytes
+	}
+	var total int64
+	if err := s.ReadDB().QueryRowContext(ctx, "SELECT COALESCE(SUM(LENGTH(CAST(patch AS BLOB))),0) FROM run_turn_diffs").Scan(&total); err != nil {
+		return 0, err
+	}
+	if total <= maxBytes {
+		return 0, nil
+	}
+	type candidate struct {
+		runID string
+		size  int64
+	}
+	rows, err := s.ReadDB().QueryContext(ctx, `SELECT d.run_id, LENGTH(CAST(d.patch AS BLOB))
+FROM run_turn_diffs d
+LEFT JOIN runs r ON r.id = d.run_id
+ORDER BY COALESCE(r.sequence, 0) ASC, d.rowid ASC`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var victims []candidate
+	excess := total - maxBytes
+	for rows.Next() && excess > 0 {
+		var c candidate
+		if err := rows.Scan(&c.runID, &c.size); err != nil {
+			return 0, err
+		}
+		victims = append(victims, c)
+		excess -= c.size
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(victims) == 0 {
+		return 0, nil
+	}
+	err = s.Write(ctx, func(tx *sql.Tx) error {
+		for _, v := range victims {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM run_turn_diffs WHERE run_id=?", v.runID); err != nil {
 				return err
 			}
 		}

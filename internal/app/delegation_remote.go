@@ -122,6 +122,13 @@ func (a *App) remoteDelegationSignal() <-chan struct{} {
 	return ch
 }
 
+func remoteDelegationWriteCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+}
+
 func deterministicRemoteCommandID(parts ...string) string {
 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(strings.Join(parts, ":"))).String()
 }
@@ -206,6 +213,7 @@ func (a *App) delegateRemote(ctx context.Context, parent *execution, in delegate
 		return d, invalid("Target remote Agent is not allowed by this session's delegation policy")
 	}
 	digest := hash(in)
+	var existingRowID string
 	existing, err := store.Get[model.Delegation](ctx, a.Store.DB, "SELECT data FROM delegations WHERE parent_run_id=? AND request_key=?", parent.run.ID, in.RequestKey)
 	if err == nil {
 		var h string
@@ -215,7 +223,30 @@ func (a *App) delegateRemote(ctx context.Context, parent *execution, in delegate
 		if h != digest {
 			return d, conflict("requestKey is already bound to a different delegation")
 		}
-		return existing, nil
+		if existing.RunID != "" {
+			return existing, nil
+		}
+		var rowID, rowStatus, rowChatID, rowSessionID, rowRunID string
+		rowErr := a.Store.DB.QueryRowContext(ctx, `SELECT id, status, chat_id, session_id, run_id
+FROM remote_delegation_runs WHERE parent_run_id=? AND request_key=?`, parent.run.ID, in.RequestKey).Scan(
+			&rowID, &rowStatus, &rowChatID, &rowSessionID, &rowRunID,
+		)
+		if rowErr != nil && !errors.Is(rowErr, sql.ErrNoRows) {
+			return d, rowErr
+		}
+		if rowErr == nil {
+			if rowRunID != "" {
+				existing.ChatID, existing.SessionID, existing.RunID = rowChatID, rowSessionID, rowRunID
+				return existing, nil
+			}
+			if rowStatus != "failed" && rowStatus != "starting" {
+				a.StartRemoteDelegationFollower()
+				a.wakeRemoteDelegations()
+				return existing, nil
+			}
+			existingRowID = rowID
+		}
+		d = existing
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return d, err
 	}
@@ -267,7 +298,7 @@ func (a *App) delegateRemote(ctx context.Context, parent *execution, in delegate
 			}
 		}
 	}
-	if rule.Confirm {
+	if d.ID == "" && rule.Confirm {
 		label := target.Name
 		if target.DeviceName != "" {
 			label = target.DeviceName + " · " + target.Name
@@ -294,8 +325,13 @@ func (a *App) delegateRemote(ctx context.Context, parent *execution, in delegate
 	}
 	title := string(titleRunes)
 
+	retrying := d.ID != ""
+	delegationID := d.ID
+	if delegationID == "" {
+		delegationID = ID()
+	}
 	d = model.Delegation{
-		ID:              ID(),
+		ID:              delegationID,
 		ParentSessionID: parent.session.ID,
 		ParentRunID:     parent.run.ID,
 		HubID:           target.HubID,
@@ -311,7 +347,10 @@ func (a *App) delegateRemote(ctx context.Context, parent *execution, in delegate
 		AutoWake:        autoWake,
 	}
 	cmdID := deterministicRemoteCommandID("lever:delegate", parent.run.ID, in.RequestKey)
-	rowID := ID()
+	rowID := existingRowID
+	if rowID == "" {
+		rowID = ID()
+	}
 	wakeInt := 0
 	if autoWake {
 		wakeInt = 1
@@ -322,18 +361,35 @@ func (a *App) delegateRemote(ctx context.Context, parent *execution, in delegate
 		return d, err
 	}
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.Exec("INSERT INTO delegations(id,parent_run_id,request_key,input_hash,data) VALUES(?,?,?,?,?)", d.ID, parent.run.ID, in.RequestKey, digest, store.JSON(d)); err != nil {
-			return err
+		if retrying {
+			if _, err := tx.Exec("UPDATE delegations SET data=? WHERE id=?", store.JSON(d), d.ID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec("INSERT INTO delegations(id,parent_run_id,request_key,input_hash,data) VALUES(?,?,?,?,?)", d.ID, parent.run.ID, in.RequestKey, digest, store.JSON(d)); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.Exec(`INSERT INTO remote_delegation_runs(
+		if existingRowID != "" {
+			if _, err := tx.Exec(`UPDATE remote_delegation_runs
+SET hub_id=?,space_id=?,device_name=?,agent_name=?,provider=?,model=?,working_copy_id=?,working_copy_name=?,
+status='starting',error='',summary='',auto_wake=?,receipt_consumed=0,pending_cancel=0,updated_at=?
+WHERE id=?`,
+				target.HubID, target.SpaceID, target.DeviceName, target.Name, target.Provider, target.Model,
+				workingCopyID, workingCopyName, wakeInt, ts, rowID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(`INSERT INTO remote_delegation_runs(
 id,delegation_id,parent_session_id,parent_run_id,command_id,request_key,input_hash,turn,
 hub_id,space_id,device_id,device_name,agent_id,agent_name,title,provider,model,working_copy_id,working_copy_name,
 status,auto_wake,receipt_consumed,wake_run_id,pending_cancel,created_at,updated_at)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'starting',?,0,'',0,?,?)`,
-			rowID, d.ID, parent.session.ID, parent.run.ID, cmdID, in.RequestKey, digest, 1,
-			target.HubID, target.SpaceID, target.DeviceID, target.DeviceName, target.AgentID, target.Name,
-			title, target.Provider, target.Model, workingCopyID, workingCopyName, wakeInt, ts, ts); err != nil {
-			return err
+				rowID, d.ID, parent.session.ID, parent.run.ID, cmdID, in.RequestKey, digest, 1,
+				target.HubID, target.SpaceID, target.DeviceID, target.DeviceName, target.AgentID, target.Name,
+				title, target.Provider, target.Model, workingCopyID, workingCopyName, wakeInt, ts, ts); err != nil {
+				return err
+			}
 		}
 		return store.Event(tx, model.Event{Type: "delegations", ChatID: parent.session.ChatID})
 	})
@@ -377,7 +433,8 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'starting',?,0,'',0,?,?)`,
 		d.SessionID = item.Receipt.SessionID
 		d.RunID = item.Receipt.RunID
 		d.RunIDs = []string{item.Receipt.RunID}
-		_ = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		wctx, wcancel := remoteDelegationWriteCtx(ctx)
+		_ = a.Store.Write(wctx, func(tx *sql.Tx) error {
 			if _, err := tx.Exec("UPDATE delegations SET data=? WHERE id=?", store.JSON(d), d.ID); err != nil {
 				return err
 			}
@@ -387,6 +444,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'starting',?,0,'',0,?,?)`,
 			}
 			return store.Event(tx, model.Event{Type: "delegations", ChatID: parent.session.ChatID})
 		})
+		wcancel()
 	case "declined", "failed", "cancelled":
 		msg := item.Receipt.Detail
 		if msg == "" {
@@ -396,12 +454,14 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'starting',?,0,'',0,?,?)`,
 		return d, errors.New(msg)
 	default:
 		// Still pending/reviewing on remote host; follower will track until accepted or declined.
-		_ = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		wctx, wcancel := remoteDelegationWriteCtx(ctx)
+		_ = a.Store.Write(wctx, func(tx *sql.Tx) error {
 			if _, err := tx.Exec("UPDATE remote_delegation_runs SET status='queued',updated_at=? WHERE id=?", now(), rowID); err != nil {
 				return err
 			}
 			return store.Event(tx, model.Event{Type: "delegations", ChatID: parent.session.ChatID})
 		})
+		wcancel()
 	}
 	a.StartRemoteDelegationFollower()
 	a.wakeRemoteDelegations()
@@ -421,18 +481,28 @@ func (a *App) delegateReplyRemote(ctx context.Context, parent *execution, d mode
 		autoWake = *in.AutoWake
 	}
 	digest := hash(in)
-	var existingRunID, existingHash string
+	var existingRowID, existingRunID, existingHash, existingStatus string
 	var existingTurn int
-	err := a.Store.DB.QueryRowContext(ctx, "SELECT run_id, input_hash, turn FROM remote_delegation_runs WHERE parent_run_id=? AND request_key=?", parent.run.ID, in.RequestKey).Scan(&existingRunID, &existingHash, &existingTurn)
+	err := a.Store.DB.QueryRowContext(ctx, `SELECT id, run_id, input_hash, turn, status
+FROM remote_delegation_runs WHERE parent_run_id=? AND request_key=?`, parent.run.ID, in.RequestKey).Scan(
+		&existingRowID, &existingRunID, &existingHash, &existingTurn, &existingStatus,
+	)
 	if err == nil {
 		if existingHash != digest {
 			return d, conflict("requestKey is already bound to a different delegation")
 		}
-		d.RunID = existingRunID
-		d.Turn = existingTurn
-		return d, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+		if existingRunID != "" {
+			d.RunID = existingRunID
+			d.Turn = existingTurn
+			return d, nil
+		}
+		if existingStatus != "failed" && existingStatus != "starting" {
+			d.Turn = existingTurn
+			a.StartRemoteDelegationFollower()
+			a.wakeRemoteDelegations()
+			return d, nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return d, err
 	}
 	if err := a.checkDelegationConcurrency(ctx, parent.session.ID); err != nil {
@@ -446,6 +516,9 @@ func (a *App) delegateReplyRemote(ctx context.Context, parent *execution, d mode
 	if nextTurn < 2 {
 		nextTurn = 2
 	}
+	if existingRowID != "" && existingTurn >= 2 {
+		nextTurn = existingTurn
+	}
 	parentAgentName := ""
 	if ag, err := store.Get[model.Agent](ctx, a.Store.DB, "SELECT data FROM agents WHERE id=?", parent.session.AgentID); err == nil {
 		parentAgentName = ag.Name
@@ -455,7 +528,10 @@ func (a *App) delegateReplyRemote(ctx context.Context, parent *execution, d mode
 		titleRunes = titleRunes[:48]
 	}
 	cmdID := deterministicRemoteCommandID("lever:delegate-reply", d.ID, parent.run.ID, in.RequestKey)
-	rowID := ID()
+	rowID := existingRowID
+	if rowID == "" {
+		rowID = ID()
+	}
 	wakeInt := 0
 	if autoWake {
 		wakeInt = 1
@@ -468,15 +544,23 @@ func (a *App) delegateReplyRemote(ctx context.Context, parent *execution, d mode
 		return d, err
 	}
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`INSERT INTO remote_delegation_runs(
+		if existingRowID != "" {
+			if _, err := tx.Exec(`UPDATE remote_delegation_runs
+SET status='starting',error='',summary='',auto_wake=?,receipt_consumed=0,pending_cancel=0,updated_at=?
+WHERE id=?`, wakeInt, ts, rowID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(`INSERT INTO remote_delegation_runs(
 id,delegation_id,parent_session_id,parent_run_id,command_id,request_key,input_hash,turn,
 hub_id,space_id,device_id,device_name,agent_id,agent_name,title,chat_id,session_id,provider,model,working_copy_id,working_copy_name,
 status,auto_wake,receipt_consumed,wake_run_id,pending_cancel,created_at,updated_at)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'starting',?,0,'',0,?,?)`,
-			rowID, d.ID, parent.session.ID, parent.run.ID, cmdID, in.RequestKey, digest, nextTurn,
-			d.HubID, d.SpaceID, d.DeviceID, d.DeviceName, d.AgentID, d.AgentName, string(titleRunes),
-			d.ChatID, d.SessionID, prevProvider, prevModel, d.WorkingCopyID, d.WorkingCopyName, wakeInt, ts, ts); err != nil {
-			return err
+				rowID, d.ID, parent.session.ID, parent.run.ID, cmdID, in.RequestKey, digest, nextTurn,
+				d.HubID, d.SpaceID, d.DeviceID, d.DeviceName, d.AgentID, d.AgentName, string(titleRunes),
+				d.ChatID, d.SessionID, prevProvider, prevModel, d.WorkingCopyID, d.WorkingCopyName, wakeInt, ts, ts); err != nil {
+				return err
+			}
 		}
 		return store.Event(tx, model.Event{Type: "delegations", ChatID: parent.session.ChatID})
 	})
@@ -522,9 +606,12 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'starting',?,0,'',0,?,?)`,
 			d.SessionID = item.Receipt.SessionID
 		}
 		d.Turn = nextTurn
-		d.RunIDs = append(d.RunIDs, d.RunID)
+		if !slices.Contains(d.RunIDs, d.RunID) {
+			d.RunIDs = append(d.RunIDs, d.RunID)
+		}
 		d.AutoWake = autoWake
-		_ = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		wctx, wcancel := remoteDelegationWriteCtx(ctx)
+		_ = a.Store.Write(wctx, func(tx *sql.Tx) error {
 			if _, err := tx.Exec("UPDATE delegations SET data=? WHERE id=?", store.JSON(d), d.ID); err != nil {
 				return err
 			}
@@ -534,6 +621,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'starting',?,0,'',0,?,?)`,
 			}
 			return store.Event(tx, model.Event{Type: "delegations", ChatID: parent.session.ChatID})
 		})
+		wcancel()
 	case "declined", "failed", "cancelled":
 		msg := item.Receipt.Detail
 		if msg == "" {
@@ -544,7 +632,8 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'starting',?,0,'',0,?,?)`,
 	default:
 		d.Turn = nextTurn
 		d.AutoWake = autoWake
-		_ = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		wctx, wcancel := remoteDelegationWriteCtx(ctx)
+		_ = a.Store.Write(wctx, func(tx *sql.Tx) error {
 			if _, err := tx.Exec("UPDATE delegations SET data=? WHERE id=?", store.JSON(d), d.ID); err != nil {
 				return err
 			}
@@ -553,6 +642,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'starting',?,0,'',0,?,?)`,
 			}
 			return store.Event(tx, model.Event{Type: "delegations", ChatID: parent.session.ChatID})
 		})
+		wcancel()
 	}
 	a.StartRemoteDelegationFollower()
 	a.wakeRemoteDelegations()
@@ -583,7 +673,9 @@ func (a *App) awaitInitialRemoteReceipt(ctx context.Context, rc RemoteCollaborat
 }
 
 func (a *App) markRemoteDelegationFailed(ctx context.Context, parentChatID, rowID, message string) error {
-	return a.Store.Write(ctx, func(tx *sql.Tx) error {
+	wctx, cancel := remoteDelegationWriteCtx(ctx)
+	defer cancel()
+	return a.Store.Write(wctx, func(tx *sql.Tx) error {
 		if _, err := tx.Exec("UPDATE remote_delegation_runs SET status='failed',error=?,summary=?,receipt_consumed=1,updated_at=? WHERE id=?",
 			message, truncateRunes(message, 180), now(), rowID); err != nil {
 			return err
@@ -919,8 +1011,9 @@ func (a *App) syncRemoteDelegationRow(ctx context.Context, rc RemoteCollaborator
 			row.SessionID = item.Receipt.SessionID
 			row.RunID = item.Receipt.RunID
 			row.Status = "running"
-			if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
-				if d, err := store.Get[model.Delegation](ctx, tx, "SELECT data FROM delegations WHERE id=?", row.DelegationID); err == nil {
+			wctx, wcancel := remoteDelegationWriteCtx(ctx)
+			writeErr := a.Store.Write(wctx, func(tx *sql.Tx) error {
+				if d, err := store.Get[model.Delegation](wctx, tx, "SELECT data FROM delegations WHERE id=?", row.DelegationID); err == nil {
 					d.ChatID, d.SessionID, d.RunID = row.ChatID, row.SessionID, row.RunID
 					if !slices.Contains(d.RunIDs, row.RunID) {
 						d.RunIDs = append(d.RunIDs, row.RunID)
@@ -932,7 +1025,9 @@ func (a *App) syncRemoteDelegationRow(ctx context.Context, rc RemoteCollaborator
 					return err
 				}
 				return store.Event(tx, model.Event{Type: "delegations", ChatID: parentChatID})
-			}); err == nil {
+			})
+			wcancel()
+			if writeErr == nil {
 				a.notifyRemoteDelegationWaiters()
 			}
 			if row.PendingCancel {
@@ -968,7 +1063,8 @@ func (a *App) syncRemoteDelegationRow(ctx context.Context, rc RemoteCollaborator
 		return
 	}
 	terminal := isDelegationFinished(nextStatus)
-	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+	wctx, wcancel := remoteDelegationWriteCtx(ctx)
+	writeErr := a.Store.Write(wctx, func(tx *sql.Tx) error {
 		pendingCancel := 0
 		if row.PendingCancel && !terminal {
 			pendingCancel = 1
@@ -982,8 +1078,10 @@ SET status=?,output=?,summary=?,error=?,requests=?,pending_cancel=?,updated_at=?
 			return store.Event(tx, model.Event{Type: "delegations", ChatID: parentChatID})
 		}
 		return nil
-	}); err != nil {
-		slog.Warn("update remote delegation row", "id", row.ID, "error", err)
+	})
+	wcancel()
+	if writeErr != nil {
+		slog.Warn("update remote delegation row", "id", row.ID, "error", writeErr)
 		return
 	}
 	a.notifyRemoteDelegationWaiters()
@@ -1019,7 +1117,8 @@ func remoteProgress(ctx context.Context, rc RemoteCollaborator, scope model.Shar
 }
 
 func (a *App) finalizeRemoteDelegationError(ctx context.Context, parentChatID string, row remoteDelegationRow, msg string) {
-	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+	wctx, wcancel := remoteDelegationWriteCtx(ctx)
+	err := a.Store.Write(wctx, func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`UPDATE remote_delegation_runs
 SET status='failed',error=?,summary=?,requests='[]',pending_cancel=0,updated_at=? WHERE id=?`,
 			msg, truncateRunes(msg, 180), now(), row.ID); err != nil {
@@ -1029,7 +1128,9 @@ SET status='failed',error=?,summary=?,requests='[]',pending_cancel=0,updated_at=
 			return store.Event(tx, model.Event{Type: "delegations", ChatID: parentChatID})
 		}
 		return nil
-	}); err != nil {
+	})
+	wcancel()
+	if err != nil {
 		return
 	}
 	a.notifyRemoteDelegationWaiters()

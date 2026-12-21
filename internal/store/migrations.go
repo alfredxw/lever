@@ -128,7 +128,9 @@ const runChangeDiffsDDL = `CREATE TABLE IF NOT EXISTS run_change_diffs(
 CREATE INDEX IF NOT EXISTS run_change_diffs_created ON run_change_diffs(created_at);`
 
 const perfIndexesDDL = `CREATE INDEX IF NOT EXISTS chats_agent ON chats(agent_id);
-CREATE INDEX IF NOT EXISTS sessions_activity ON sessions(chat_id) WHERE activity IS NOT NULL;`
+CREATE INDEX IF NOT EXISTS sessions_activity ON sessions(chat_id) WHERE activity IS NOT NULL;
+CREATE INDEX IF NOT EXISTS issues_session ON issues(session_id) WHERE session_id IS NOT NULL AND deleted=0;
+CREATE INDEX IF NOT EXISTS issues_origin_run ON issues(origin_run_id) WHERE origin_run_id<>'' AND deleted=0;`
 
 // Only one batch per automation can be in flight. Keep its inbox rows until
 // all recipients have accepted. Changing the source clears both together.

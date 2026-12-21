@@ -59,6 +59,7 @@ func (a *App) advanceQueueLocked(sessionID string) error {
 	var session model.Session
 	var profile model.Profile
 	var config model.Provider
+	var finishedPaused *model.Run
 	start := false
 	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -120,7 +121,8 @@ func (a *App) advanceQueueLocked(sessionID string) error {
 				return conflict("This session stopped before its native identity was confirmed. Retry the stopped message or start a new Chat or topic.")
 			}
 		}
-		if err := reserveRun(tx, &run, &session, config); err != nil {
+		finishedPaused, err = reserveRun(tx, &run, &session, config)
+		if err != nil {
 			return err
 		}
 		profile = agent.Profile
@@ -129,18 +131,24 @@ func (a *App) advanceQueueLocked(sessionID string) error {
 	})
 	if err == nil && start {
 		a.launchLocked(run, session, profile, config, nil)
+		if finishedPaused != nil {
+			a.onRunTerminatedLocked(*finishedPaused, runTerminationOptions{skipAdvanceQueue: true})
+		}
 	}
 	return err
 }
 
-func reserveRun(tx *sql.Tx, run *model.Run, session *model.Session, config model.Provider) error {
+func reserveRun(tx *sql.Tx, run *model.Run, session *model.Session, config model.Provider) (*model.Run, error) {
+	var finishedPaused *model.Run
 	paused, err := store.Get[model.Run](context.Background(), tx, "SELECT data FROM runs WHERE session_id=? AND status='paused'", session.ID)
 	if err == nil {
-		if err := finishPausedRun(tx, paused); err != nil {
-			return err
+		finished, ferr := finishPausedRunForTermination(tx, paused)
+		if ferr != nil {
+			return nil, ferr
 		}
+		finishedPaused = &finished
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return err
+		return nil, err
 	}
 	if session.Selection.Provider != run.Selection.Provider {
 		session.NativeID = ""
@@ -155,7 +163,7 @@ func reserveRun(tx *sql.Tx, run *model.Run, session *model.Session, config model
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM runs
 WHERE session_id=? AND position IS NOT NULL AND position>?
   AND status NOT IN ('queued','cancelled','steering','steered'))`, session.ID, lastReset.AfterSequence).Scan(&hasPostResetRuns); err != nil {
-			return err
+			return nil, err
 		}
 		if hasPostResetRuns {
 			run.Handoff = true
@@ -167,18 +175,18 @@ WHERE session_id=? AND position IS NOT NULL AND position>?
 		if session.NativeID == "" && !run.Handoff {
 			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM runs
 WHERE session_id=? AND position IS NOT NULL AND status NOT IN ('queued','cancelled','steering','steered'))`, session.ID).Scan(&run.Handoff); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
 	run.Status, run.Error, run.SteerRunID = "starting", "", ""
 	if err := initRunSteerState(tx, run, *session, config); err != nil {
-		return err
+		return nil, err
 	}
 	run.StartedAt = now()
 	session.Selection = run.Selection
 	_, err = tx.Exec("UPDATE sessions SET data=? WHERE id=?", store.JSON(session), session.ID)
-	return err
+	return finishedPaused, err
 }
 
 func initRunSteerState(tx *sql.Tx, run *model.Run, session model.Session, config model.Provider) error {
@@ -252,6 +260,7 @@ func (a *App) QueueAction(ctx context.Context, runID, action, target string) err
 		return conflict("Backend is shutting down")
 	}
 	var run model.Run
+	removed := false
 	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
 		var err error
 		run, err = store.Get[model.Run](ctx, tx, "SELECT data FROM runs WHERE id=?", runID)
@@ -273,6 +282,10 @@ func (a *App) QueueAction(ctx context.Context, runID, action, target string) err
 			if err := saveRunDependencies(ctx, tx, run.ID, nil); err != nil {
 				return err
 			}
+			if err := emitLinkedWorkEventsTx(ctx, tx, run); err != nil {
+				return err
+			}
+			removed = true
 		case "run_now":
 			run.AfterRunIDs = nil
 			if err := saveRunDependencies(ctx, tx, run.ID, nil); err != nil {
@@ -336,6 +349,9 @@ func (a *App) QueueAction(ctx context.Context, runID, action, target string) err
 		if e := a.active[run.SteerRunID]; e != nil {
 			e.wakeSteer()
 		}
+	}
+	if err == nil && action == "remove" && removed {
+		a.onRunTerminatedLocked(run, runTerminationOptions{skipAdvanceQueue: true})
 	}
 	if err == nil && (action == "run_now" || action == "remove") {
 		return a.advanceQueueLocked(run.SessionID)

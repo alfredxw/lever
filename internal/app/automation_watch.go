@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -141,7 +142,7 @@ func (a *App) recoverAfterFinishAutomations(ctx context.Context, at time.Time) e
 }
 
 func (a *App) onAutomationRunFinishedLocked(run model.Run) {
-	if run.AutomationID == "" || model.Active(run.Status) || run.Status == "paused" || run.ResumeAfterShutdown {
+	if run.AutomationID == "" || model.Active(run.Status) || run.Status == "paused" || run.ResumeAfterShutdown || run.AutoRetryAt != "" {
 		return
 	}
 	plan, err := getAutomation(a.ctx, a.Store.ReadDB(), run.AutomationID)
@@ -289,12 +290,15 @@ func (a *App) launchAutomationPreRunHookLocked(ctx context.Context, fire automat
 }
 
 type limitedBuffer struct {
+	mu        sync.Mutex
 	buf       bytes.Buffer
 	limit     int
 	truncated bool
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	n := len(p)
 	if l.buf.Len() < l.limit {
 		remain := l.limit - l.buf.Len()
@@ -311,6 +315,8 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func (l *limitedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	s := strings.TrimSpace(l.buf.String())
 	if l.truncated && s != "" {
 		return s + "…"

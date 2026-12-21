@@ -206,20 +206,26 @@ WHERE state='active' AND coalesce(json_extract(data,'$.sessionBound'),0)=1
 
 	// Short post-run grace window so mobile users tapping a completion or
 	// guardrail push notification don't hit an immediately sleeping host.
+	// Split into two index-backed EXISTS checks using runs_status_finished and
+	// paused_runs with fixed-width UTC RFC3339Nano lexicographic comparison.
 	runGrace := a.keepAwakeRunGrace
 	if runGrace <= 0 {
 		runGrace = keepAwakePostRunGrace
 	}
-	cutoff := time.Now().UTC().Add(-runGrace).Format("2006-01-02T15:04:05.000Z")
+	cutoff := time.Now().UTC().Add(-runGrace).Format("2006-01-02T15:04:05.000000000Z")
 	var hasRecentRun bool
 	if err := a.Store.ReadDB().QueryRowContext(ctx, `SELECT EXISTS(
 SELECT 1 FROM runs
-WHERE coalesce(json_extract(data,'$.superseded'),0)=0
+WHERE status IN ('completed','failed','interrupted')
+  AND coalesce(json_extract(data,'$.finishedAt'),'') >= ?
+  AND coalesce(json_extract(data,'$.superseded'),0)=0
   AND coalesce(json_extract(data,'$.quiet'),0)=0
-  AND (
-    (status IN ('completed','failed','interrupted') AND julianday(coalesce(json_extract(data,'$.finishedAt'),'')) >= julianday(?))
-    OR (status='paused' AND julianday(coalesce(json_extract(data,'$.guardrail.triggeredAt'),'')) >= julianday(?))
-  )
+) OR EXISTS(
+SELECT 1 FROM runs
+WHERE status='paused'
+  AND coalesce(json_extract(data,'$.superseded'),0)=0
+  AND coalesce(json_extract(data,'$.quiet'),0)=0
+  AND coalesce(json_extract(data,'$.guardrail.triggeredAt'),'') >= ?
 )`, cutoff, cutoff).Scan(&hasRecentRun); err == nil && hasRecentRun {
 		return keepAwakeDecision{wanted: true, enabled: true, reason: "grace"}
 	}

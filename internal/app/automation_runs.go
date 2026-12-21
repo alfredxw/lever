@@ -12,11 +12,17 @@ import (
 	"lever/internal/store"
 )
 
-const automationGrace = 10 * time.Minute
+const (
+	automationGrace                 = 10 * time.Minute
+	maxAutomationHistoryRuns        = 200
+	maxRetainedSkippedRunsPerTarget = 50
+)
 
-// This is the same set of unfinished runs used when recovering a conversation.
+// This is the same set of unfinished runs used when recovering a conversation,
+// plus failed runs with a pending automatic retry.
 const unfinishedAutomationRun = `SELECT 1 FROM automation_runs ar JOIN runs r ON r.id=ar.run_id
-WHERE ar.automation_id=a.id AND r.status IN ('queued','starting','running','waiting_user','cancelling','unknown')`
+WHERE ar.automation_id=a.id AND (r.status IN ('queued','starting','running','waiting_user','cancelling','unknown')
+  OR (r.status='failed' AND coalesce(json_extract(r.data,'$.autoRetryAt'),'')<>''))`
 
 type automationFire struct {
 	id, trigger         string
@@ -258,7 +264,8 @@ func (a *App) automationTargetBusy(ctx context.Context, id, targetID string) (bo
 	var busy bool
 	err := a.Store.DB.QueryRowContext(ctx, `SELECT EXISTS (
 SELECT 1 FROM automation_runs ar JOIN runs r ON r.id=ar.run_id
-WHERE ar.automation_id=? AND ar.target_id=? AND r.status IN ('queued','starting','running','waiting_user','cancelling','unknown'))`, id, targetID).Scan(&busy)
+WHERE ar.automation_id=? AND ar.target_id=? AND (r.status IN ('queued','starting','running','waiting_user','cancelling','unknown')
+  OR (r.status='failed' AND coalesce(json_extract(r.data,'$.autoRetryAt'),'')<>'')))`, id, targetID).Scan(&busy)
 	return busy, err
 }
 
@@ -497,6 +504,17 @@ func recordAutomationFire(ctx context.Context, tx *sql.Tx, fire automationFire, 
 VALUES(?,?,?,?,NULLIF(?,0),?,?,NULLIF(?,''),?,?,?,?,?,?,?)`,
 		fire.id, fire.plan.ID, fire.plan.Name, fire.trigger, fire.plannedAt, now(), fire.batch.count, run.ID, status, reason, fire.plan.CreatesWorkItem(), fire.markDone, fire.target.ID, agentID, eventPayload); err != nil {
 		return err
+	}
+	if status == "skipped" && run.ID == "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM automation_runs
+WHERE automation_id=? AND target_id=? AND status='skipped' AND run_id IS NULL
+  AND rowid NOT IN (
+    SELECT rowid FROM automation_runs
+    WHERE automation_id=? AND target_id=? AND status='skipped' AND run_id IS NULL
+    ORDER BY rowid DESC LIMIT ?
+  )`, fire.plan.ID, fire.target.ID, fire.plan.ID, fire.target.ID, maxRetainedSkippedRunsPerTarget); err != nil {
+			return err
+		}
 	}
 	if fire.plan.CreatesWorkItem() && run.ID != "" {
 		ts := now()
@@ -814,14 +832,14 @@ LIMIT 1`, sessionID).Scan(&hasIssue)
 }
 
 func (a *App) AutomationRuns(ctx context.Context, id string) ([]model.AutomationRun, error) {
-	return a.queryAutomationRuns(ctx, " WHERE ar.automation_id=? ORDER BY ar.rowid DESC", id)
+	return a.queryAutomationRuns(ctx, " WHERE ar.automation_id=? ORDER BY ar.rowid DESC LIMIT ?", id, maxAutomationHistoryRuns)
 }
 
 func (a *App) AllAutomationRuns(ctx context.Context, limit int) ([]model.AutomationRun, error) {
 	if limit <= 0 || limit > 300 {
 		limit = 120
 	}
-	return a.queryAutomationRuns(ctx, " JOIN automations a ON a.id=ar.automation_id WHERE a.state<>'archived' ORDER BY ar.rowid DESC LIMIT ?", limit)
+	return a.queryAutomationRuns(ctx, " JOIN automations a ON a.id=ar.automation_id WHERE a.state<>'archived' AND ar.status<>'skipped' ORDER BY ar.rowid DESC LIMIT ?", limit)
 }
 
 func (a *App) SetAutomationRunDone(ctx context.Context, id string, done bool) error {

@@ -117,8 +117,116 @@ type delegationWakeChannel struct {
 }
 
 type delegationReceiptWake struct {
-	receipts []model.DelegationReceipt
-	channel  *delegationWakeChannel
+	receipts  []model.DelegationReceipt
+	channel   *delegationWakeChannel
+	localIDs  []string
+	remoteIDs []string
+}
+
+type delegationStartConfig struct {
+	parentChatID  string
+	parentAgentID string
+	chatMode      model.DelegationChatMode
+	isSubagent    bool
+	sharedScope   *model.SharedScope
+	recordHook    *delegationRecordHook
+}
+
+func (c *delegationStartConfig) resolveChat(ctx context.Context, tx *sql.Tx, targetAgentID, taskText string) (delegationDestination, error) {
+	target, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", targetAgentID)
+	if err != nil {
+		return delegationDestination{}, err
+	}
+	if target.Archived {
+		return delegationDestination{}, conflict("Target agent is archived")
+	}
+	if !c.isSubagent && !target.Profile.CanAcceptDelegations() {
+		return delegationDestination{}, invalid("Target agent does not accept delegated tasks")
+	}
+	if c.recordHook != nil {
+		c.recordHook.delegation.AgentName = target.Name
+	}
+	parentChat, err := store.Get[model.Chat](ctx, tx, "SELECT data FROM chats WHERE id=?", c.parentChatID)
+	if err != nil {
+		return delegationDestination{}, err
+	}
+	if parentChat.SharedScope != nil {
+		if err = checkExposed(tx, *parentChat.SharedScope, target.ID); err != nil {
+			return delegationDestination{}, err
+		}
+		cp := *parentChat.SharedScope
+		c.sharedScope = &cp
+	}
+	senderName := ""
+	if parentAgent, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", c.parentAgentID); err == nil {
+		senderName = parentAgent.Name
+	}
+	dest, err := resolveDelegationDestination(ctx, tx, c.chatMode, target.ID, parentChat.SharedScope, &model.DelegationSender{
+		AgentID:   c.parentAgentID,
+		AgentName: senderName,
+	}, taskText)
+	if err != nil {
+		return delegationDestination{}, err
+	}
+	if c.isSubagent {
+		dest.chatTitle = "Subagents"
+	}
+	return dest, nil
+}
+
+type delegationRecordHook struct {
+	delegation      model.Delegation
+	parentSessionID string
+	parentRunID     string
+	parentChatID    string
+	requestKey      string
+	inputHash       string
+	turn            int
+	autoWake        bool
+	insertNew       bool
+	recorded        bool
+}
+
+func (h *delegationRecordHook) record(ctx context.Context, tx *sql.Tx, run model.Run) error {
+	d := h.delegation
+	d.ChatID = run.ChatID
+	d.SessionID = run.SessionID
+	d.RunID = run.ID
+	d.Turn = h.turn
+	if h.turn == 1 {
+		d.RunIDs = []string{run.ID}
+	} else {
+		runIDs := slices.Clone(d.RunIDs)
+		if !slices.Contains(runIDs, run.ID) {
+			runIDs = append(runIDs, run.ID)
+		}
+		d.RunIDs = runIDs
+	}
+	d.AutoWake = h.autoWake
+	if h.insertNew {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO delegations(id,parent_run_id,request_key,input_hash,data) VALUES(?,?,?,?,?)",
+			d.ID, h.parentRunID, h.requestKey, h.inputHash, store.JSON(d)); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, "UPDATE delegations SET data=? WHERE id=?", store.JSON(d), d.ID); err != nil {
+			return err
+		}
+	}
+	wakeInt := 0
+	if h.autoWake {
+		wakeInt = 1
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO delegation_runs(id,delegation_id,parent_session_id,parent_run_id,child_run_id,request_key,input_hash,turn,auto_wake,receipt_consumed,wake_run_id,created_at)
+VALUES(?,?,?,?,?,?,?,?,?,0,'',?)`, ID(), d.ID, h.parentSessionID, h.parentRunID, run.ID, h.requestKey, h.inputHash, h.turn, wakeInt, now()); err != nil {
+		return err
+	}
+	if err := store.Event(tx, model.Event{Type: "delegations", ChatID: h.parentChatID}); err != nil {
+		return err
+	}
+	h.delegation = d
+	h.recorded = true
+	return nil
 }
 
 type delegateTargetInfo struct {
@@ -850,7 +958,14 @@ func (a *App) startDelegation(ctx context.Context, parent *execution, in delegat
 	quietFailure := quiet && autoWake
 	operation := "main"
 	sessionTitle := ""
-	if d.ID == "" {
+	insertNew := d.ID == ""
+	var startCfg *delegationStartConfig
+	sendInput := model.SendInput{
+		Selection: selection,
+		Operation: operation,
+		Text:      in.Task,
+	}
+	if insertNew {
 		d = model.Delegation{
 			ID:              ID(),
 			ParentSessionID: parent.session.ID,
@@ -863,87 +978,45 @@ func (a *App) startDelegation(ctx context.Context, parent *execution, in delegat
 			d.WorkingCopyID = delegationScope.workingCopyID
 			d.WorkingCopyName = delegationScope.workingCopyName
 		}
-		err = a.Store.Write(ctx, func(tx *sql.Tx) error {
-			target, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", in.AgentID)
-			if err != nil {
-				return err
-			}
-			if target.Archived {
-				return conflict("Target agent is archived")
-			}
-			if sub == nil && !target.Profile.CanAcceptDelegations() {
-				return invalid("Target agent does not accept delegated tasks")
-			}
-			d.AgentName = target.Name
-			parentChat, err := store.Get[model.Chat](ctx, tx, "SELECT data FROM chats WHERE id=?", parent.session.ChatID)
-			if err != nil {
-				return err
-			}
-			if parentChat.SharedScope != nil {
-				if err = checkExposed(tx, *parentChat.SharedScope, target.ID); err != nil {
-					return err
-				}
-			}
-			senderName := ""
-			if parentAgent, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", parent.session.AgentID); err == nil {
-				senderName = parentAgent.Name
-			}
-			dest, err := resolveDelegationDestination(ctx, tx, chatMode, target.ID, parentChat.SharedScope, &model.DelegationSender{
-				AgentID:   parent.session.AgentID,
-				AgentName: senderName,
-			}, in.Task)
-			if err != nil {
-				return err
-			}
-			if sub != nil {
-				dest.chatTitle = "Subagents"
-			}
-			operation = dest.operation
-			sessionTitle = dest.sessionTitle
-			if dest.chat.ID != "" {
-				d.ChatID = dest.chat.ID
-			} else {
-				d.ChatID = ID()
-				chat := model.Chat{
-					ID:               d.ChatID,
-					AgentID:          target.ID,
-					Title:            dest.chatTitle,
-					Source:           "delegation",
-					DelegationGroup:  dest.group,
-					DelegationSender: dest.sender,
-					SharedScope:      parentChat.SharedScope,
-					CreatedAt:        now(),
-					UpdatedAt:        now(),
-				}
-				if _, err = tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, chat.AgentID, store.JSON(chat)); err != nil {
-					return err
-				}
-			}
-			_, err = tx.Exec("INSERT INTO delegations(id,parent_run_id,request_key,input_hash,data) VALUES(?,?,?,?,?)", d.ID, parent.run.ID, in.RequestKey, digest, store.JSON(d))
-			return err
-		})
-		if err != nil {
-			return d, err
-		}
+		sendInput.AgentID = in.AgentID
 	} else {
 		if existingChat, chatErr := store.Get[model.Chat](ctx, a.Store.DB, "SELECT data FROM chats WHERE id=?", d.ChatID); chatErr == nil && existingChat.DelegationGroup != "" {
 			operation = "topic"
 			sessionTitle = delegationTaskTitle(in.Task)
 		}
+		sendInput.ChatID = d.ChatID
+		sendInput.Operation = operation
 	}
-	run, err := a.sendLocked(ctx, model.SendInput{
-		CommandID: model.DelegationCommandPrefix + d.ID,
-		Selection: selection,
-		ChatID:    d.ChatID,
-		Operation: operation,
-		Text:      in.Task,
-	}, sendOrigin{
+	sendInput.CommandID = model.DelegationCommandPrefix + d.ID
+	hook := &delegationRecordHook{
+		delegation:      d,
+		parentSessionID: parent.session.ID,
+		parentRunID:     parent.run.ID,
+		parentChatID:    parent.session.ChatID,
+		requestKey:      in.RequestKey,
+		inputHash:       digest,
+		turn:            1,
+		autoWake:        autoWake,
+		insertNew:       insertNew,
+	}
+	if insertNew {
+		startCfg = &delegationStartConfig{
+			parentChatID:  parent.session.ChatID,
+			parentAgentID: parent.session.AgentID,
+			chatMode:      chatMode,
+			isSubagent:    sub != nil,
+			recordHook:    hook,
+		}
+	}
+	run, err := a.sendLocked(ctx, sendInput, sendOrigin{
 		parentRunID:            parent.run.ID,
 		delegationScope:        delegationScope,
 		delegationSessionTitle: sessionTitle,
 		delegationQuiet:        quiet,
 		delegationQuietFailure: quietFailure,
 		localDelegation:        true,
+		delegationStart:        startCfg,
+		delegationRecord:       hook,
 		maxPermissionMode:      maxPerm,
 		delegationDepth:        parent.session.EffectiveDelegationDepth() + 1,
 		delegationMaxDepth:     depthLimit,
@@ -953,25 +1026,16 @@ func (a *App) startDelegation(ctx context.Context, parent *execution, in delegat
 	if err != nil {
 		return d, err
 	}
-	d.RunID = run.ID
-	d.SessionID = run.SessionID
-	d.Turn = 1
-	d.RunIDs = []string{run.ID}
-	wakeInt := 0
-	if autoWake {
-		wakeInt = 1
+	if !hook.recorded {
+		// Legacy idempotent replay where runs already held the command_id before
+		// atomic delegation persistence was introduced.
+		if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+			return hook.record(ctx, tx, run)
+		}); err != nil {
+			return hook.delegation, err
+		}
 	}
-	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.Exec("UPDATE delegations SET data=? WHERE id=?", store.JSON(d), d.ID); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO delegation_runs(id,delegation_id,parent_session_id,parent_run_id,child_run_id,request_key,input_hash,turn,auto_wake,receipt_consumed,wake_run_id,created_at)
-VALUES(?,?,?,?,?,?,?,?,?,0,'',?)`, ID(), d.ID, parent.session.ID, parent.run.ID, run.ID, in.RequestKey, digest, 1, wakeInt, now()); err != nil {
-			return err
-		}
-		return store.Event(tx, model.Event{Type: "delegations", ChatID: parent.session.ChatID})
-	})
-	return d, err
+	return hook.delegation, nil
 }
 
 func (a *App) delegateReply(ctx context.Context, parent *execution, in delegateReplyInput) (model.Delegation, error) {
@@ -1063,7 +1127,18 @@ func (a *App) delegateReply(ctx context.Context, parent *execution, in delegateR
 	if parent.mainAgent {
 		delivery = "queue"
 	}
-	cmdID := fmt.Sprintf("%s%s:%d:%s", model.DelegationCommandPrefix, d.ID, nextTurn, ID())
+	cmdID := fmt.Sprintf("%sreply:%s", model.DelegationCommandPrefix, hash([]string{parent.run.ID, in.RequestKey}))
+	hook := &delegationRecordHook{
+		delegation:      d,
+		parentSessionID: parent.session.ID,
+		parentRunID:     parent.run.ID,
+		parentChatID:    parent.session.ChatID,
+		requestKey:      in.RequestKey,
+		inputHash:       digest,
+		turn:            nextTurn,
+		autoWake:        autoWake,
+		insertNew:       false,
+	}
 	run, err := a.sendLocked(ctx, model.SendInput{
 		CommandID: cmdID,
 		ChatID:    d.ChatID,
@@ -1075,32 +1150,21 @@ func (a *App) delegateReply(ctx context.Context, parent *execution, in delegateR
 		parentRunID:            parent.run.ID,
 		maxPermissionMode:      maxPerm,
 		localDelegation:        true,
+		delegationRecord:       hook,
 		delegationQuiet:        quiet,
 		delegationQuietFailure: quietFailure,
 	})
 	if err != nil {
 		return d, err
 	}
-	d.RunID = run.ID
-	d.SessionID = run.SessionID
-	d.Turn = nextTurn
-	d.RunIDs = append(d.RunIDs, run.ID)
-	d.AutoWake = autoWake
-	wakeInt := 0
-	if autoWake {
-		wakeInt = 1
+	if !hook.recorded {
+		if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+			return hook.record(ctx, tx, run)
+		}); err != nil {
+			return hook.delegation, err
+		}
 	}
-	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.Exec("UPDATE delegations SET data=? WHERE id=?", store.JSON(d), d.ID); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO delegation_runs(id,delegation_id,parent_session_id,parent_run_id,child_run_id,request_key,input_hash,turn,auto_wake,receipt_consumed,wake_run_id,created_at)
-VALUES(?,?,?,?,?,?,?,?,?,0,'',?)`, ID(), d.ID, parent.session.ID, parent.run.ID, run.ID, in.RequestKey, digest, nextTurn, wakeInt, now()); err != nil {
-			return err
-		}
-		return store.Event(tx, model.Event{Type: "delegations", ChatID: parent.session.ChatID})
-	})
-	return d, err
+	return hook.delegation, nil
 }
 
 func (a *App) delegateWait(ctx context.Context, owner *execution, in delegateWaitInput) (*delegationWaitResult, error) {
@@ -1831,31 +1895,21 @@ ORDER BY dr.created_at`, parentSessionID)
 		op = "reply"
 		targetSessionID = parentSession.ID
 	}
-	wakeRun, err := a.sendLocked(a.ctx, model.SendInput{
+	_, err = a.sendLocked(a.ctx, model.SendInput{
 		CommandID: "delegation-receipt:" + ID(),
 		ChatID:    parentSession.ChatID,
 		SessionID: targetSessionID,
 		Operation: op,
 		Text:      prompt.String(),
-	}, sendOrigin{delegationWake: &delegationReceiptWake{receipts: receipts, channel: wakeChannel}})
+	}, sendOrigin{delegationWake: &delegationReceiptWake{
+		receipts:  receipts,
+		channel:   wakeChannel,
+		localIDs:  localIDs,
+		remoteIDs: remoteIDs,
+	}})
 	if err != nil {
 		slog.Warn("deliver delegation receipt", "session", parentSessionID, "error", err)
 		return
-	}
-	if err := a.Store.Write(a.ctx, func(tx *sql.Tx) error {
-		for _, id := range localIDs {
-			if _, err := tx.ExecContext(a.ctx, "UPDATE delegation_runs SET receipt_consumed=1, wake_run_id=? WHERE id=?", wakeRun.ID, id); err != nil {
-				return err
-			}
-		}
-		for _, id := range remoteIDs {
-			if _, err := tx.ExecContext(a.ctx, "UPDATE remote_delegation_runs SET receipt_consumed=1, wake_run_id=? WHERE id=?", wakeRun.ID, id); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		slog.Warn("record delegation receipt delivery", "session", parentSessionID, "error", err)
 	}
 }
 
