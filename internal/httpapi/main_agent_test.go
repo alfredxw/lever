@@ -145,6 +145,24 @@ func TestMainAgentTopicWorkAndReceipts(t *testing.T) {
 	f.wait(follow.RunID, "queued")
 	f.continueMainAgentQuestion(taskA)
 	f.wait(follow.RunID, "completed")
+	loadConv := func(sessionID string) model.Conversation {
+		t.Helper()
+		var ov model.Overview
+		f.request("GET", "/overview", nil, 200, &ov)
+		for _, c := range ov.Conversations {
+			if c.ID == sessionID {
+				return c
+			}
+		}
+		t.Fatalf("missing conversation %s in overview", sessionID)
+		return model.Conversation{}
+	}
+	// Before Master's receipt turn completes, finished background topics remain unread.
+	for _, topicID := range []string{topics[0].SessionID, topics[1].SessionID} {
+		if c := loadConv(topicID); c.UnreadSequence == 0 || c.ReadSequence >= c.UnreadSequence {
+			t.Fatalf("expected background topic %s unread before receipt completes: %+v", topicID, c)
+		}
+	}
 	var page model.ChatView
 	f.request("GET", "/chats/"+chat.ID, nil, 200, &page)
 	for _, r := range page.Runs {
@@ -163,6 +181,27 @@ func TestMainAgentTopicWorkAndReceipts(t *testing.T) {
 				t.Fatalf("unexpected wake: %+v", r)
 			}
 			f.wait(r.ID, "completed")
+			// Once Master's receipt turn completes, receipted background topics clear
+			// their unread dots while Master's own main chat remains unread.
+			for _, topicID := range []string{topics[0].SessionID, topics[1].SessionID} {
+				if c := loadConv(topicID); c.UnreadSequence == 0 || c.ReadSequence != c.UnreadSequence || c.ReadAt <= 0 {
+					t.Fatalf("expected background topic %s acknowledged after receipt completes: %+v", topicID, c)
+				}
+			}
+			if mainConv := loadConv(parent.SessionID); mainConv.UnreadSequence == 0 || mainConv.ReadSequence >= mainConv.UnreadSequence {
+				t.Fatalf("expected Master main chat to stay unread after receipt reply: %+v", mainConv)
+			}
+			f.request("GET", "/chats/"+chat.ID+"/delegations", nil, 200, &links)
+			for _, child := range links.Outgoing[parent.ID] {
+				if child.ReceiptCompletedAt == "" {
+					t.Fatalf("expected receiptCompletedAt after Master receipt completed: %+v", child)
+				}
+			}
+			// A subsequent direct user turn in that topic must become unread again.
+			manual := f.wait(f.send(chat.ID, "reply", topics[1].SessionID, "manual follow-up").ID, "completed")
+			if c := loadConv(topics[1].SessionID); c.UnreadSequence != manual.UnreadSequence || c.ReadSequence >= c.UnreadSequence {
+				t.Fatalf("expected later direct turn in topic to become unread again: %+v (manual=%d)", c, manual.UnreadSequence)
+			}
 			return
 		}
 	}

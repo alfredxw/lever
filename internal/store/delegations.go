@@ -80,7 +80,7 @@ func chatDelegationsForChatsTx(ctx context.Context, tx *sql.Tx, chatIDs []string
 	// Collect delegated runs recorded in delegation_runs (multi-turn aware) and
 	// fall back to legacy delegations rows created before delegation_runs existed.
 	rows, err := tx.QueryContext(ctx, `SELECT parent_run_id, parent_session_id, delegation_id, run_id, session_id, chat_id, agent_id, agent_name, is_topic, title, status,
-  turn, turns, provider, model, workspace, working_copy_name, subagent, run_data
+  turn, turns, provider, model, workspace, working_copy_name, subagent, receipt_completed_at, run_data
 FROM (
   SELECT dr.parent_run_id AS parent_run_id,
     dr.parent_session_id AS parent_session_id,
@@ -100,6 +100,9 @@ FROM (
     COALESCE(json_extract(d.data,'$.workspace'),'') AS workspace,
     COALESCE(json_extract(cs.data,'$.workingCopyName'),'') AS working_copy_name,
     COALESCE(json_extract(cs.data,'$.subagent'),0) AS subagent,
+    CASE WHEN wake.status='completed' AND child.status NOT IN ('running','waiting_user','starting','queued','cancelling','unknown')
+      THEN COALESCE(NULLIF(json_extract(wake.data,'$.finishedAt'),''), COALESCE(json_extract(wake.data,'$.createdAt'),''))
+      ELSE '' END AS receipt_completed_at,
     child.data AS run_data,
     child.position AS sort_pos,
     dr.created_at AS sort_at
@@ -108,6 +111,7 @@ FROM (
   JOIN delegations d ON d.id=dr.delegation_id
   JOIN runs child ON child.id=dr.child_run_id
   JOIN chats chat ON chat.id=child.chat_id
+  LEFT JOIN runs wake ON wake.id=dr.wake_run_id
   LEFT JOIN agents ca ON ca.id=child.agent_id
   LEFT JOIN sessions cs ON cs.id=child.session_id
   WHERE parent.chat_id`+chatPred+`
@@ -130,6 +134,7 @@ FROM (
     COALESCE(json_extract(d.data,'$.workspace'),'') AS workspace,
     COALESCE(json_extract(cs.data,'$.workingCopyName'),'') AS working_copy_name,
     COALESCE(json_extract(cs.data,'$.subagent'),0) AS subagent,
+    '' AS receipt_completed_at,
     child.data AS run_data,
     child.position AS sort_pos,
     COALESCE(json_extract(child.data,'$.createdAt'),'') AS sort_at
@@ -152,7 +157,7 @@ FROM (
 		if err := rows.Scan(
 			&parentID, &child.ParentSessionID, &child.DelegationID, &child.RunID, &child.SessionID, &child.ChatID,
 			&child.AgentID, &child.AgentName, &child.Topic, &child.Title, &child.Status, &child.Turn, &child.Turns,
-			&child.Provider, &child.Model, &child.Workspace, &child.WorkingCopyName, &child.Subagent, &rawRun,
+			&child.Provider, &child.Model, &child.Workspace, &child.WorkingCopyName, &child.Subagent, &child.ReceiptCompletedAt, &rawRun,
 		); err != nil {
 			return view, err
 		}
@@ -169,9 +174,13 @@ FROM (
 	remoteRows, err := tx.QueryContext(ctx, `SELECT dr.parent_run_id, dr.parent_session_id, dr.delegation_id, dr.id, dr.run_id, dr.session_id, dr.chat_id,
   dr.hub_id, dr.space_id, dr.device_id, dr.device_name, dr.agent_id, dr.agent_name, dr.title, dr.status,
   dr.turn, (SELECT COUNT(*) FROM remote_delegation_runs x WHERE x.delegation_id=dr.delegation_id) AS turns,
-  dr.provider, dr.model, dr.working_copy_name, dr.summary, dr.error, dr.requests
+  dr.provider, dr.model, dr.working_copy_name, dr.summary, dr.error, dr.requests,
+  CASE WHEN wake.status='completed' AND dr.status NOT IN ('running','waiting_user','starting','queued','cancelling','unknown')
+    THEN COALESCE(NULLIF(json_extract(wake.data,'$.finishedAt'),''), COALESCE(json_extract(wake.data,'$.createdAt'),''))
+    ELSE '' END
 FROM runs parent
 JOIN remote_delegation_runs dr ON dr.parent_run_id=parent.id
+LEFT JOIN runs wake ON wake.id=dr.wake_run_id
 WHERE parent.chat_id`+chatPred+`
 ORDER BY dr.created_at, dr.turn`, chatArg)
 	if err != nil {
@@ -186,7 +195,7 @@ ORDER BY dr.created_at, dr.turn`, chatArg)
 			&parentID, &child.ParentSessionID, &child.DelegationID, &child.RemoteRowID, &child.RunID, &child.SessionID, &child.ChatID,
 			&child.HubID, &child.SpaceID, &child.DeviceID, &child.DeviceName, &child.AgentID, &child.AgentName,
 			&child.Title, &child.Status, &child.Turn, &child.Turns,
-			&child.Provider, &child.Model, &child.WorkingCopyName, &child.Summary, &errText, &rawReqs,
+			&child.Provider, &child.Model, &child.WorkingCopyName, &child.Summary, &errText, &rawReqs, &child.ReceiptCompletedAt,
 		); err != nil {
 			return view, err
 		}

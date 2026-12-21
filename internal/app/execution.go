@@ -1151,6 +1151,9 @@ func (e *execution) persistOutcome(ctx context.Context) (bool, error) {
 			return err
 		}
 		saved = run
+		if err := acknowledgeDelegationReceiptsTx(ctx, tx, run); err != nil {
+			return err
+		}
 		if err := e.app.enqueueWatchChannelDeliveryTx(ctx, tx, run); err != nil {
 			return err
 		}

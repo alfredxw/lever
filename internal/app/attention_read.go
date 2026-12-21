@@ -38,9 +38,18 @@ FROM settings WHERE key=? AND json_valid(value)),0)`, taskReminderSettingsKey).S
 	return keep, err
 }
 
+type readMarkOptions struct {
+	readAt               int64
+	preserveManualUnread bool
+}
+
 // The preference applies at first read. Replaying a cursor or changing the
 // preference must not put previously dismissed reports back in the inbox.
 func markReadTx(ctx context.Context, tx *sql.Tx, session string, r model.ReadRange, keep bool) error {
+	return markReadWithOptionsTx(ctx, tx, session, r, keep, readMarkOptions{})
+}
+
+func markReadWithOptionsTx(ctx context.Context, tx *sql.Tx, session string, r model.ReadRange, keep bool, opts readMarkOptions) error {
 	if session == "" || r.Through <= 0 {
 		return nil
 	}
@@ -51,10 +60,14 @@ func markReadTx(ctx context.Context, tx *sql.Tx, session string, r model.ReadRan
 	if err != nil {
 		return err
 	}
-	clearManual := r.After == 0 && c.ManualUnreadSequence > 0
+	clearManual := !opts.preserveManualUnread && r.After == 0 && c.ManualUnreadSequence > 0
 	r.Through = min(r.Through, c.UnreadSequence)
 	r.After = max(r.After, c.ReadSequence)
-	readAt := time.Now().UnixMilli()
+	readAt := opts.readAt
+	if readAt <= 0 {
+		readAt = time.Now().UnixMilli()
+	}
+	readAt = max(readAt, c.ReadAt)
 	if r.Through <= r.After {
 		if !clearManual {
 			return nil
@@ -107,7 +120,7 @@ func markReadTx(ctx context.Context, tx *sql.Tx, session string, r model.ReadRan
 		c.ReadSequence = c.ReadAhead[0].Through
 		c.ReadAhead = c.ReadAhead[1:]
 	}
-	dropManual := clearManual || (c.ManualUnreadSequence > 0 && c.ReadSequence >= c.ManualUnreadSequence)
+	dropManual := !opts.preserveManualUnread && (clearManual || (c.ManualUnreadSequence > 0 && c.ReadSequence >= c.ManualUnreadSequence))
 	updateSQL := `UPDATE sessions SET activity=json_set(activity,'$.readSequence',?,
 '$.readAt',?,'$.readAhead',json(?),'$.keptReports',json(?)) WHERE id=?`
 	if dropManual {
@@ -258,6 +271,185 @@ FROM runs WHERE session_id=? AND data->>'$.unreadSequence'<?`, session, seq).Sca
 		}
 	}
 	return markReadTx(ctx, tx, session, model.ReadRange{After: *prev, Through: seq}, keep)
+}
+
+func parseTimestampMs(raw string) int64 {
+	if raw == "" {
+		return 0
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return parsed.UnixMilli()
+	}
+	return 0
+}
+
+// acknowledgeDelegatedChildRunTx clears the unread range of a specific child
+// run once its parent turn has completed reporting the receipt back upstream.
+// Explicit manual unread markers and unrelated turns on the same session stay
+// intact, and unconfirmed ("unknown") child runs remain unread for inspection.
+func acknowledgeDelegatedChildRunTx(ctx context.Context, tx *sql.Tx, childRunID string, readAt int64) error {
+	if childRunID == "" {
+		return nil
+	}
+	var session string
+	var seq int64
+	var prev *int64
+	err := tx.QueryRowContext(ctx, `SELECT session_id,COALESCE(data->>'$.unreadSequence',0),data->>'$.previousUnreadSequence'
+FROM runs WHERE id=? AND status NOT IN ('running','waiting_user','starting','queued','cancelling','unknown')`, childRunID).Scan(&session, &seq, &prev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if seq == 0 {
+		return nil
+	}
+	opts := readMarkOptions{readAt: readAt, preserveManualUnread: true}
+	// Acknowledge any non-pending (e.g. expired) requests owned by this child
+	// run so its unread interval is contiguous without crossing into prior runs.
+	reqs, err := store.List[model.Request](ctx, tx, `SELECT data FROM requests WHERE run_id=? AND status<>'pending'`, childRunID)
+	if err != nil {
+		return err
+	}
+	for _, req := range reqs {
+		if req.PreviousUnreadSequence != nil && req.UnreadSequence > 0 {
+			if err := markReadWithOptionsTx(ctx, tx, req.SessionID, model.ReadRange{After: *req.PreviousUnreadSequence, Through: req.UnreadSequence}, false, opts); err != nil {
+				return err
+			}
+		}
+	}
+	if prev == nil {
+		prev = new(int64)
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(data->>'$.unreadSequence'),0)
+FROM runs WHERE session_id=? AND data->>'$.unreadSequence'<?`, session, seq).Scan(prev); err != nil {
+			return err
+		}
+	}
+	return markReadWithOptionsTx(ctx, tx, session, model.ReadRange{After: *prev, Through: seq}, false, opts)
+}
+
+// acknowledgeDelegationReceiptsTx runs inside the parent run's terminal commit
+// transaction when a receipt turn (or synchronous delegate_wait turn) finishes
+// cleanly. Local child runs have their receipted unread ranges acknowledged and
+// a delegations event refreshes remote receipt completion timestamps.
+func acknowledgeDelegationReceiptsTx(ctx context.Context, tx *sql.Tx, wakeRun model.Run) error {
+	if wakeRun.Status != "completed" || wakeRun.ID == "" {
+		return nil
+	}
+	readAt := parseTimestampMs(wakeRun.FinishedAt)
+	if readAt <= 0 {
+		readAt = time.Now().UnixMilli()
+	}
+	seen := make(map[string]bool, len(wakeRun.DelegationReceipts))
+	localChildRunIDs := make([]string, 0, len(wakeRun.DelegationReceipts))
+	hasDelegation := false
+	for _, rec := range wakeRun.DelegationReceipts {
+		hasDelegation = true
+		if rec.DeviceID == "" && rec.RunID != "" && !seen[rec.RunID] {
+			seen[rec.RunID] = true
+			localChildRunIDs = append(localChildRunIDs, rec.RunID)
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT child_run_id FROM delegation_runs WHERE wake_run_id=? ORDER BY created_at`, wakeRun.ID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var childRunID string
+		if err := rows.Scan(&childRunID); err != nil {
+			rows.Close()
+			return err
+		}
+		hasDelegation = true
+		if childRunID != "" && !seen[childRunID] {
+			seen[childRunID] = true
+			localChildRunIDs = append(localChildRunIDs, childRunID)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasDelegation {
+		var hasRemote bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM remote_delegation_runs WHERE wake_run_id=?)`, wakeRun.ID).Scan(&hasRemote); err != nil {
+			return err
+		}
+		hasDelegation = hasRemote
+	}
+	if !hasDelegation {
+		return nil
+	}
+	for _, childRunID := range localChildRunIDs {
+		if err := acknowledgeDelegatedChildRunTx(ctx, tx, childRunID, readAt); err != nil {
+			return err
+		}
+	}
+	if wakeRun.ChatID != "" {
+		if err := store.Event(tx, model.Event{Type: "delegations", ChatID: wakeRun.ChatID}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// reconcileCompletedDelegationReceipts backfills read cursors for child runs
+// whose parent receipt turn already completed before this rule existed.
+func (a *App) reconcileCompletedDelegationReceipts(ctx context.Context) error {
+	type pendingAck struct {
+		childRunID string
+		finishedAt string
+	}
+	rows, err := a.Store.ReadDB().QueryContext(ctx, `SELECT dr.child_run_id,
+  COALESCE(NULLIF(json_extract(wake.data,'$.finishedAt'),''), COALESCE(json_extract(wake.data,'$.createdAt'),''))
+FROM delegation_runs dr
+JOIN runs wake ON wake.id=dr.wake_run_id
+JOIN runs child ON child.id=dr.child_run_id
+JOIN sessions s ON s.id=child.session_id
+WHERE dr.wake_run_id<>''
+  AND wake.status='completed'
+  AND child.status NOT IN ('running','waiting_user','starting','queued','cancelling','unknown')
+  AND s.activity IS NOT NULL
+  AND COALESCE(json_extract(child.data,'$.unreadSequence'),0) > 0
+  AND COALESCE(json_extract(child.data,'$.unreadSequence'),0) > COALESCE(json_extract(s.activity,'$.readSequence'),0)
+  AND NOT EXISTS (
+    SELECT 1 FROM json_each(CASE WHEN json_type(s.activity,'$.readAhead')='array' THEN json_extract(s.activity,'$.readAhead') ELSE '[]' END) ra
+    WHERE CAST(json_extract(ra.value,'$.after') AS INTEGER) < CAST(json_extract(child.data,'$.unreadSequence') AS INTEGER)
+      AND CAST(json_extract(ra.value,'$.through') AS INTEGER) >= CAST(json_extract(child.data,'$.unreadSequence') AS INTEGER)
+  )
+ORDER BY COALESCE(json_extract(child.data,'$.unreadSequence'),0)`)
+	if err != nil {
+		return err
+	}
+	var pending []pendingAck
+	for rows.Next() {
+		var item pendingAck
+		if err := rows.Scan(&item.childRunID, &item.finishedAt); err != nil {
+			rows.Close()
+			return err
+		}
+		pending = append(pending, item)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	return a.Store.Write(ctx, func(tx *sql.Tx) error {
+		for _, item := range pending {
+			if err := acknowledgeDelegatedChildRunTx(ctx, tx, item.childRunID, parseTimestampMs(item.finishedAt)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // ReadAutomationReport acknowledges exactly the result that was shown.

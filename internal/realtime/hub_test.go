@@ -470,6 +470,22 @@ func TestOverviewSignalModelQueue(t *testing.T) {
 	}
 }
 
+func TestOverviewSignalConversationReadFields(t *testing.T) {
+	ev := model.Event{
+		Type:                 "conversation-read",
+		ChatID:               "chat-1",
+		SessionID:            "sess-1",
+		ReadSequence:         42,
+		ReadAt:               1734700000000,
+		ManualUnreadSequence: 42,
+		ReadAheadChanged:     true,
+	}
+	got := overviewSignal(ev)
+	if got.ReadSequence != 42 || got.ReadAt != 1734700000000 || got.ManualUnreadSequence != 42 || !got.ReadAheadChanged {
+		t.Fatalf("overviewSignal dropped conversation-read metadata: %+v", got)
+	}
+}
+
 func TestDefaultCheckOriginStrictHostMatch(t *testing.T) {
 	broker, err := New(Config{})
 	if err != nil {

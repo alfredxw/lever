@@ -239,6 +239,9 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 	if err = a.migrateNoteIssuesOnce(ctx); err != nil {
 		slog.Warn("migrate historical note issues", "error", err)
 	}
+	if err = a.reconcileCompletedDelegationReceipts(ctx); err != nil {
+		slog.Warn("reconcile completed delegation receipts", "error", err)
+	}
 	a.advanceReadyDependentRuns()
 	a.wg.Add(4)
 	go a.runTaskSourceSync()

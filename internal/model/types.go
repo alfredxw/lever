@@ -1940,8 +1940,9 @@ type DelegatedRun struct {
 	Model            string    `json:"model,omitempty"`
 	Workspace        string    `json:"workspace,omitempty"`
 	WorkingCopyName  string    `json:"workingCopyName,omitempty"`
-	Summary          string    `json:"summary,omitempty"`
-	RemoteRequests   []Request `json:"remoteRequests,omitempty"`
+	Summary            string    `json:"summary,omitempty"`
+	ReceiptCompletedAt string    `json:"receiptCompletedAt,omitempty"`
+	RemoteRequests     []Request `json:"remoteRequests,omitempty"`
 }
 
 type DelegationReceipt struct {

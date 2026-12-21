@@ -201,6 +201,10 @@ func TestCrossDeviceDelegationEndToEnd(t *testing.T) {
 		wakeRun.DelegationReceipts[0].Status != "completed" {
 		t.Fatalf("unexpected remote delegation receipt: %+v", wakeRun.DelegationReceipts[0])
 	}
+	hostA.request("GET", "/chats/"+chatA.ID+"/delegations", nil, 200, &linksA)
+	if len(linksA.Outgoing[parentTurn1.ID]) != 1 || linksA.Outgoing[parentTurn1.ID][0].ReceiptCompletedAt == "" {
+		t.Fatalf("expected remote delegation receiptCompletedAt after wake completed: %+v", linksA.Outgoing[parentTurn1.ID])
+	}
 
 	// 4. Multi-turn delegate_reply continues the same remote chat & session on Host B,
 	//    and verifies cross-device depth = 1 (workerB's delegated session has NO delegation tools even with policy="all").

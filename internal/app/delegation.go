@@ -1320,9 +1320,9 @@ done:
 	for _, item := range items {
 		if item.Finished {
 			if item.Delegation.DeviceID != "" {
-				_, _ = a.Store.DB.ExecContext(ctx, "UPDATE remote_delegation_runs SET receipt_consumed=1 WHERE delegation_id=? AND status IN ('completed','failed','interrupted','unknown')", item.Delegation.ID)
+				_, _ = a.Store.DB.ExecContext(ctx, "UPDATE remote_delegation_runs SET receipt_consumed=1, wake_run_id=CASE WHEN wake_run_id='' THEN ? ELSE wake_run_id END WHERE delegation_id=? AND status IN ('completed','failed','interrupted','unknown')", owner.run.ID, item.Delegation.ID)
 			} else {
-				_, _ = a.Store.DB.ExecContext(ctx, "UPDATE delegation_runs SET receipt_consumed=1 WHERE child_run_id=?", item.Run.ID)
+				_, _ = a.Store.DB.ExecContext(ctx, "UPDATE delegation_runs SET receipt_consumed=1, wake_run_id=CASE WHEN wake_run_id='' THEN ? ELSE wake_run_id END WHERE child_run_id=?", owner.run.ID, item.Run.ID)
 			}
 		}
 	}

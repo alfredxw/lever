@@ -68,7 +68,7 @@ func StreamOptions(query url.Values) Options {
 }
 
 func signal(e model.Event) model.Event {
-	return model.Event{Type: e.Type, Sequence: e.Sequence, Epoch: e.Epoch, ChatID: e.ChatID, SessionID: e.SessionID, RunID: e.RunID, RequestID: e.RequestID, ReadSequence: e.ReadSequence, NodeID: e.NodeID, TaskNoteID: e.TaskNoteID, TaskNoteVersion: e.TaskNoteVersion}
+	return model.Event{Type: e.Type, Sequence: e.Sequence, Epoch: e.Epoch, ChatID: e.ChatID, SessionID: e.SessionID, RunID: e.RunID, RequestID: e.RequestID, ReadSequence: e.ReadSequence, ReadAt: e.ReadAt, ManualUnreadSequence: e.ManualUnreadSequence, ReadAheadChanged: e.ReadAheadChanged, NodeID: e.NodeID, TaskNoteID: e.TaskNoteID, TaskNoteVersion: e.TaskNoteVersion}
 }
 
 func Serve(w http.ResponseWriter, r *http.Request, st *store.Store, authorize func() bool, view View) {
