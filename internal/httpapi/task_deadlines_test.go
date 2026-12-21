@@ -138,20 +138,25 @@ func TestTaskDeadlinesAndReminders(t *testing.T) {
 	}
 
 	// 5. All-day deadline uses AllDayReminderTime (08:30) and day offsets.
+	// Choose a future local date so the background reminder loop at time.Now()
+	// does not pre-mark past offsets as fired before CheckTaskRemindersAt runs.
+	allDayTarget := now.In(time.Local).AddDate(0, 0, 10)
+	allDayDueDate := allDayTarget.Format("2006-01-02")
 	var allDayItem model.Issue
 	f.request("POST", "/tasks/issues", model.IssueCreate{Title: "All day"}, 200, &allDayItem)
 	allDayOffsets := []int{1440, 0}
 	var savedAllDay model.Issue
 	f.request("PATCH", "/tasks/issues/"+allDayItem.ID, model.IssueUpdate{
 		Deadline: &model.TaskDeadlineInput{
-			DueDate:       "2026-12-10",
+			DueDate:       allDayDueDate,
 			RemindOffsets: &allDayOffsets,
 		},
 	}, 200, &savedAllDay)
-	if savedAllDay.DueDate != "2026-12-10" || savedAllDay.DueAt <= 0 {
+	if savedAllDay.DueDate != allDayDueDate || savedAllDay.DueAt <= 0 {
 		t.Fatalf("unexpected all-day deadline: %+v", savedAllDay)
 	}
-	dayBefore0830 := time.Date(2026, 12, 9, 8, 30, 0, 0, time.Local)
+	dayBeforeDate := allDayTarget.AddDate(0, 0, -1)
+	dayBefore0830 := time.Date(dayBeforeDate.Year(), dayBeforeDate.Month(), dayBeforeDate.Day(), 8, 30, 0, 0, time.Local)
 	if _, err := f.a.CheckTaskRemindersAt(ctx, dayBefore0830); err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +179,7 @@ func TestTaskDeadlinesAndReminders(t *testing.T) {
 
 	// 6. Marking task done suppresses future reminders; clearing removes deadline fields.
 	f.request("PATCH", "/tasks/issues/"+allDayItem.ID, map[string]bool{"done": true}, 200, nil)
-	sameDay0830 := time.Date(2026, 12, 10, 8, 30, 0, 0, time.Local)
+	sameDay0830 := time.Date(allDayTarget.Year(), allDayTarget.Month(), allDayTarget.Day(), 8, 30, 0, 0, time.Local)
 	if _, err := f.a.CheckTaskRemindersAt(ctx, sameDay0830); err != nil {
 		t.Fatal(err)
 	}
