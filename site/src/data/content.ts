@@ -123,7 +123,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
     meta: {
       title: "Lever — One Agent workbench to rule them all.",
       description:
-        "One Agent workbench to rule them all, a natively concurrent multi-device architecture built to command legions, and a design philosophy to move the world.",
+        "One Agent workbench to rule them all, a natively concurrent multi-device architecture built to command agents, and a design philosophy to move the world.",
       ogImage: "og-en.png",
     },
     nav: {
@@ -142,7 +142,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
       headlineLine1: "One Agent workbench",
       headlineLine2: "to rule them all.",
       subtitle:
-        "A natively concurrent multi-device architecture built to command legions, and a design philosophy to move the world — orchestrating Codex, Claude Code, Pi, Antigravity, DeepSeek Harness, and ACP across Desktop, Cloud Web, Mobile, and paired computers.",
+        "A natively concurrent multi-device architecture built to command agents, and a design philosophy to move the world — orchestrating Codex, Claude Code, Pi, Antigravity, DeepSeek Harness, and ACP across Desktop, Cloud Web, Mobile, and paired computers.",
       primaryCtaDefault: "Download Lever",
       primaryCtaMac: "Download for macOS",
       primaryCtaWin: "Download for Windows",

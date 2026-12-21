@@ -4,7 +4,7 @@
   <img src="./desktop/build/icon.png" alt="Lever" width="112" height="112" />
 </p>
 
-<p><strong>One Agent workbench to rule them all, a natively concurrent multi-device architecture built to command legions, and a design philosophy to move the world.</strong></p>
+<p><strong>One Agent workbench to rule them all, a natively concurrent multi-device architecture built to command agents, and a design philosophy to move the world.</strong></p>
 
 <p>
   Orchestrate native <strong>Codex</strong>, <strong>Claude Code</strong>, <strong>Pi</strong>, <strong>DeepSeek Harness</strong>, <strong>Antigravity</strong>, and <strong>ACP</strong> CLIs across Desktop, Cloud Web, Mobile, and paired computers.<br />
