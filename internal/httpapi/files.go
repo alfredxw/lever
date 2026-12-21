@@ -242,9 +242,10 @@ func (s *Server) hostFileRoute(mux *http.ServeMux, a *app.App) {
 			defer file.Close()
 			if htmlPreview && !download && mediaType == "text/html" {
 				hostDir := filepath.Dir(canonical)
-				sess := htmlPreviewSession{rootDir: hostDir, hostCheck: true}
-				if isBroadHostPreviewDir(hostDir) {
-					sess.singleFile = filepath.Base(canonical)
+				sess := htmlPreviewSession{
+					rootDir:      hostDir,
+					hostCheck:    true,
+					broadHostDir: isBroadHostPreviewDir(hostDir),
 				}
 				target, ok := s.issueHTMLPreviewURL(r, sess, escapePreviewAssetPath(filepath.Base(canonical)))
 				if !ok {

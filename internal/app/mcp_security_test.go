@@ -42,14 +42,25 @@ func TestMCPHTTPClientBlocksCrossOriginRedirectAndLeaksNoSecrets(t *testing.T) {
 
 	var evilHits atomic.Int32
 	var evilSawSecret atomic.Bool
+	var evilSawSession atomic.Bool
 	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		evilHits.Add(1)
-		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Api-Key") != "" {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Api-Key") != "" || r.Header.Get("Cookie") != "" {
 			evilSawSecret.Store(true)
+		}
+		if r.Header.Get("Mcp-Session-Id") == "sess-1" {
+			evilSawSession.Store(true)
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer evilSrv.Close()
+
+	internalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer internalSrv.Close()
+	unregisterInternal := device.RegisterInternalAddr(internalSrv.Listener.Addr())
+	defer unregisterInternal()
 
 	var sameOriginSawAuth atomic.Bool
 	var sameOriginSawCustom atomic.Bool
@@ -66,7 +77,9 @@ func TestMCPHTTPClientBlocksCrossOriginRedirectAndLeaksNoSecrets(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusOK)
 		case "/cross-origin":
-			http.Redirect(w, r, evilSrv.URL+"/steal", http.StatusTemporaryRedirect)
+			http.Redirect(w, r, evilSrv.URL+"/redirected", http.StatusTemporaryRedirect)
+		case "/cross-origin-internal":
+			http.Redirect(w, r, internalSrv.URL+"/secret", http.StatusTemporaryRedirect)
 		case "/loop":
 			http.Redirect(w, r, "/loop", http.StatusTemporaryRedirect)
 		default:
@@ -90,31 +103,65 @@ func TestMCPHTTPClientBlocksCrossOriginRedirectAndLeaksNoSecrets(t *testing.T) {
 			resp.StatusCode, sameOriginSawAuth.Load(), sameOriginSawCustom.Load())
 	}
 
-	// 2. Cross-origin redirect is blocked before reaching evilSrv.
-	if resp, err := client.Get(originSrv.URL + "/cross-origin"); err == nil {
-		_ = resp.Body.Close()
-		t.Fatal("expected cross-origin redirect to be rejected")
+	// 2. Safe cross-origin redirect succeeds (preserving regional/gateway redirects) while stripping ALL secrets/OAuth/cookies.
+	reqCross, err := http.NewRequestWithContext(ctx, http.MethodGet, originSrv.URL+"/cross-origin", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if evilHits.Load() != 0 {
-		t.Fatalf("expected 0 hits to cross-origin redirect target, got %d", evilHits.Load())
+	reqCross.Header.Set("Cookie", "session=secret")
+	reqCross.Header.Set("Mcp-Session-Id", "sess-1")
+	respCross, err := client.Do(reqCross)
+	if err != nil {
+		t.Fatalf("safe cross-origin redirect unexpectedly failed: %v", err)
+	}
+	_ = respCross.Body.Close()
+	if evilHits.Load() != 1 || evilSawSecret.Load() || !evilSawSession.Load() {
+		t.Fatalf("cross-origin redirect behavior wrong: hits=%d sawSecret=%v sawSession=%v",
+			evilHits.Load(), evilSawSecret.Load(), evilSawSession.Load())
 	}
 
-	// 3. Direct cross-origin RoundTrip (e.g. malicious SSE endpoint event) is rejected outright (blocks blind SSRF & secret leaks).
+	// 3. Cross-origin redirect to Lever internal port is blocked even for loopback MCP servers.
+	if respInt, err := client.Get(originSrv.URL + "/cross-origin-internal"); err == nil {
+		_ = respInt.Body.Close()
+		t.Fatal("expected cross-origin redirect to Lever internal port to be blocked")
+	}
+
+	// 4. Direct cross-origin RoundTrip (e.g. SSE endpoint on sibling host) strips all secrets so zero credentials leak.
 	directReq, err := http.NewRequestWithContext(ctx, http.MethodPost, evilSrv.URL+"/sse-post", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	directReq.Header.Set("Authorization", "Bearer leaked-caller-token")
 	directReq.Header.Set("X-Api-Key", "leaked-caller-key")
-	if directResp, err := client.Transport.RoundTrip(directReq); err == nil {
-		_ = directResp.Body.Close()
-		t.Fatal("expected direct cross-origin SSE endpoint RoundTrip to be rejected")
+	directReq.Header.Set("Cookie", "sid=leaked")
+	directResp, err := client.Transport.RoundTrip(directReq)
+	if err != nil {
+		t.Fatalf("safe direct cross-origin RoundTrip failed: %v", err)
 	}
-	if evilHits.Load() != 0 || evilSawSecret.Load() {
-		t.Fatalf("cross-origin RoundTrip reached evilSrv or leaked secrets: hits=%d secret=%v", evilHits.Load(), evilSawSecret.Load())
+	_ = directResp.Body.Close()
+	if evilSawSecret.Load() {
+		t.Fatal("direct cross-origin RoundTrip leaked secret headers")
 	}
 
-	// 4. Same-origin redirect loop stops at Go's default limit of 10 redirects.
+	// 5. Remote HTTPS MCP client blocks https->http downgrade and loopback/metadata cross-origin targets.
+	remoteClient := buildMCPHTTPClient(a, "redirect-test", "https://mcp.example.com/mcp", map[string]string{
+		"X-Api-Key": "super-secret-header",
+	}, true, false)
+	metaIP := netip.AddrFrom4([4]byte{169, 254, 169, 254}).String()
+	for _, badTarget := range []string{
+		"http://other.example.com/downgrade",
+		"https://127.0.0.1:8443/loopback",
+		"https://" + metaIP + "/latest/meta-data/",
+		internalSrv.URL + "/internal",
+	} {
+		badReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, badTarget, nil)
+		if badResp, err := remoteClient.Transport.RoundTrip(badReq); err == nil {
+			_ = badResp.Body.Close()
+			t.Fatalf("remote MCP client unexpectedly allowed cross-origin target %s", badTarget)
+		}
+	}
+
+	// 6. Same-origin redirect loop stops at Go's default limit of 10 redirects.
 	if resp, err := client.Get(originSrv.URL + "/loop"); err == nil {
 		_ = resp.Body.Close()
 		t.Fatal("expected redirect loop to fail after 10 redirects")

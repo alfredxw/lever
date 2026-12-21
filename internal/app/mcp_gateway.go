@@ -497,6 +497,8 @@ func sameParsedURLOrigin(a, b *url.URL) bool {
 
 type mcpAuthRoundTripper struct {
 	base              http.RoundTripper
+	crossOriginBase   http.RoundTripper
+	crossOriginPolicy mcpOAuthHTTPPolicy
 	app               *App
 	serverID          string
 	expectedOrigin    *url.URL
@@ -506,12 +508,42 @@ type mcpAuthRoundTripper struct {
 	explicitAuthHdr   bool
 }
 
+func stripMCPSecretHeaders(h http.Header, configured map[string]string) {
+	if h == nil {
+		return
+	}
+	h.Del("Authorization")
+	h.Del("Proxy-Authorization")
+	h.Del("Cookie")
+	for k := range configured {
+		h.Del(k)
+	}
+}
+
+func validateMCPCrossOriginURL(target, origin *url.URL, policy mcpOAuthHTTPPolicy) error {
+	if target == nil || target.Hostname() == "" {
+		return errors.New("MCP cross-origin target URL is invalid")
+	}
+	if origin != nil && strings.EqualFold(origin.Scheme, "https") && !strings.EqualFold(target.Scheme, "https") {
+		return fmt.Errorf("MCP cross-origin downgrade from https to %s blocked", target.Scheme)
+	}
+	return validateMCPOAuthURL(target, policy)
+}
+
 func (t *mcpAuthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	sameOrigin := !t.hasExpectedOrigin || sameParsedURLOrigin(req.URL, t.expectedOrigin)
-	if t.hasExpectedOrigin && !sameOrigin {
-		return nil, fmt.Errorf("MCP HTTP request to cross-origin target %s://%s blocked", req.URL.Scheme, req.URL.Host)
-	}
 	out := req.Clone(req.Context())
+	if !sameOrigin {
+		if err := validateMCPCrossOriginURL(out.URL, t.expectedOrigin, t.crossOriginPolicy); err != nil {
+			return nil, err
+		}
+		stripMCPSecretHeaders(out.Header, t.headers)
+		transport := t.crossOriginBase
+		if transport == nil {
+			transport = t.base
+		}
+		return transport.RoundTrip(out)
+	}
 	var usedOAuthToken string
 	for k, v := range t.headers {
 		out.Header.Set(k, v)
@@ -599,19 +631,27 @@ func buildMCPHTTPClient(app *App, serverID, expectedServerURL string, headers ma
 			expectedURL = parsed
 		}
 	}
+	crossOriginPolicy := deriveMCPOAuthHTTPPolicy(context.Background(), trimmed)
+	clonedHeaders := maps.Clone(headers)
 	transport := &http.Transport{
 		DisableKeepAlives: !longLived,
+	}
+	crossOriginTransport := &http.Transport{
+		DisableKeepAlives: !longLived,
+		DialContext:       mcpOAuthDialContext(crossOriginPolicy),
 	}
 	return &http.Client{
 		Transport: &mcpAuthRoundTripper{
 			base:              transport,
+			crossOriginBase:   crossOriginTransport,
+			crossOriginPolicy: crossOriginPolicy,
 			app:               app,
 			serverID:          serverID,
 			expectedOrigin:    expectedURL,
 			hasExpectedOrigin: hasExpected,
-			headers:           maps.Clone(headers),
+			headers:           clonedHeaders,
 			useOAuth:          useOAuth,
-			explicitAuthHdr:   hasExplicitAuthHeader(headers),
+			explicitAuthHdr:   hasExplicitAuthHeader(clonedHeaders),
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
@@ -622,7 +662,10 @@ func buildMCPHTTPClient(app *App, serverID, expectedServerURL string, headers ma
 				origin = via[0].URL
 			}
 			if !sameParsedURLOrigin(req.URL, origin) {
-				return fmt.Errorf("MCP HTTP redirect to cross-origin target %s://%s blocked", req.URL.Scheme, req.URL.Host)
+				if err := validateMCPCrossOriginURL(req.URL, origin, crossOriginPolicy); err != nil {
+					return err
+				}
+				stripMCPSecretHeaders(req.Header, clonedHeaders)
 			}
 			return nil
 		},

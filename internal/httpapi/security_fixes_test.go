@@ -587,13 +587,16 @@ func TestHTMLPreviewBlocksSensitiveFilesAndHomeSiblings(t *testing.T) {
 		}
 	}
 
-	// 3. Opening an HTML file directly inside $HOME restricts the preview session to singleFile (no sibling access).
+	// 3. Opening an HTML file directly inside $HOME still loads sibling web assets
+	// (CSS/JS/HTML) while blocking dotfiles, credentials, and non-web personal documents.
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
 	t.Setenv("USERPROFILE", fakeHome)
 	writeFile(filepath.Join(fakeHome, "report.html"), "<!doctype html><h1>Home Report</h1>")
-	writeFile(filepath.Join(fakeHome, "notes.txt"), "private home note")
+	writeFile(filepath.Join(fakeHome, "style.css"), "body{color:blue}")
 	writeFile(filepath.Join(fakeHome, "other.html"), "<!doctype html><p>other</p>")
+	writeFile(filepath.Join(fakeHome, "notes.txt"), "private home note")
+	writeFile(filepath.Join(fakeHome, ".zshrc"), "export SECRET=1")
 	writeFile(filepath.Join(fakeHome, ".ssh", "id_rsa"), "HOME_SSH_KEY")
 	writeFile(filepath.Join(fakeHome, ".claude", ".credentials.json"), `{"secret":true}`)
 
@@ -601,11 +604,18 @@ func TestHTMLPreviewBlocksSensitiveFilesAndHomeSiblings(t *testing.T) {
 	if homeRes.StatusCode != http.StatusOK || !strings.Contains(homeBody, "<h1>Home Report</h1>") {
 		t.Fatalf("$HOME report.html preview failed: %d %q", homeRes.StatusCode, homeBody)
 	}
-	for _, rel := range []string{"./notes.txt", "./other.html", "./.ssh/id_rsa", "./.claude/.credentials.json"} {
+	for _, rel := range []string{"./style.css", "./other.html"} {
+		target, _ := homeRes.Request.URL.Parse(rel)
+		r, _ := doGet(noRedirect, target.String(), false)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("$HOME preview should allow sibling web asset %s: status=%d, want 200", rel, r.StatusCode)
+		}
+	}
+	for _, rel := range []string{"./notes.txt", "./.zshrc", "./.ssh/id_rsa", "./.claude/.credentials.json"} {
 		target, _ := homeRes.Request.URL.Parse(rel)
 		r, _ := doGet(noRedirect, target.String(), false)
 		if r.StatusCode != http.StatusNotFound {
-			t.Fatalf("$HOME singleFile preview leaked sibling %s: status=%d, want 404", rel, r.StatusCode)
+			t.Fatalf("$HOME preview leaked sensitive/personal sibling %s: status=%d, want 404", rel, r.StatusCode)
 		}
 	}
 }

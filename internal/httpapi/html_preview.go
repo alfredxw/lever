@@ -36,6 +36,7 @@ type htmlPreviewSession struct {
 	rootDir       string
 	singleFile    string
 	hostCheck     bool
+	broadHostDir  bool
 	visualization bool
 	nodeID        string
 	peerPrefix    string
@@ -396,7 +397,7 @@ func (s *Server) serveIsolatedHTMLPreview(w http.ResponseWriter, r *http.Request
 			return
 		}
 		if entry.hostCheck {
-			s.serveIsolatedHostPreviewAsset(w, r, entry.rootDir, entry.singleFile, cfg)
+			s.serveIsolatedHostPreviewAsset(w, r, entry.rootDir, entry.singleFile, false, cfg)
 			return
 		}
 		serveIsolatedLocalPreviewAsset(w, r, entry.rootDir, entry.singleFile, false, cfg)
@@ -404,16 +405,54 @@ func (s *Server) serveIsolatedHTMLPreview(w http.ResponseWriter, r *http.Request
 	}
 
 	if entry.hostCheck {
-		s.serveIsolatedHostPreviewAsset(w, r, entry.rootDir, asset, cfg)
+		s.serveIsolatedHostPreviewAsset(w, r, entry.rootDir, asset, entry.broadHostDir, cfg)
 		return
 	}
 
 	serveIsolatedLocalPreviewAsset(w, r, entry.rootDir, asset, entry.visualization, cfg)
 }
 
-func (s *Server) resolveHostPreviewAsset(ctx context.Context, hostDir, asset string) (string, bool) {
+var broadHostPreviewWebAssetExts = map[string]struct{}{
+	".html": {}, ".htm": {},
+	".css": {}, ".js": {}, ".mjs": {}, ".cjs": {},
+	".json": {}, ".map": {}, ".webmanifest": {}, ".wasm": {},
+	".svg": {}, ".png": {}, ".jpg": {}, ".jpeg": {}, ".gif": {}, ".webp": {}, ".avif": {}, ".bmp": {}, ".ico": {},
+	".woff": {}, ".woff2": {}, ".ttf": {}, ".otf": {}, ".eot": {},
+	".mp3": {}, ".mp4": {}, ".webm": {}, ".wav": {}, ".ogg": {}, ".m4a": {}, ".oga": {}, ".ogv": {}, ".m4v": {}, ".aac": {}, ".flac": {}, ".opus": {},
+	".glsl": {}, ".vert": {}, ".frag": {}, ".obj": {}, ".mtl": {}, ".glb": {}, ".gltf": {},
+}
+
+// isBroadHostPreviewAssetAllowed restricts sibling subresource reads when an
+// HTML file lives directly in $HOME or a filesystem root: dotfiles/dotdirs and
+// non-web personal documents (like .txt/.pdf/.sqlite) stay blocked while normal
+// sibling HTML/CSS/JS/image/font/media/JSON prototype assets still load.
+func isBroadHostPreviewAssetAllowed(rel string, isDir bool) bool {
+	cleaned := path.Clean(strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "/"))
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return false
+	}
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == "" || seg == "." || strings.HasPrefix(seg, ".") {
+			return false
+		}
+	}
+	if isDir {
+		return true
+	}
+	_, ok := broadHostPreviewWebAssetExts[strings.ToLower(path.Ext(cleaned))]
+	return ok
+}
+
+func (s *Server) resolveHostPreviewAsset(ctx context.Context, hostDir, asset string, broadHostDir bool) (string, bool) {
 	if isBlockedPreviewRelPath(asset) {
 		return "", false
+	}
+	if broadHostDir {
+		for _, seg := range strings.Split(strings.TrimPrefix(strings.ReplaceAll(asset, "\\", "/"), "/"), "/") {
+			if strings.HasPrefix(seg, ".") {
+				return "", false
+			}
+		}
 	}
 	candidate := filepath.Join(hostDir, filepath.FromSlash(asset))
 	resolved, err := s.App.ResolveHostFile(candidate)
@@ -433,10 +472,16 @@ func (s *Server) resolveHostPreviewAsset(ctx context.Context, hostDir, asset str
 		isBlockedLocalPreviewAsset(hostDir, relSlash) {
 		return "", false
 	}
+	if broadHostDir {
+		info, statErr := os.Lstat(resolved)
+		if statErr != nil || !isBroadHostPreviewAssetAllowed(relSlash, info.IsDir()) {
+			return "", false
+		}
+	}
 	return resolved, true
 }
 
-func (s *Server) serveIsolatedHostPreviewAsset(w http.ResponseWriter, r *http.Request, hostDir, rawAsset string, cfg remoteproto.IsolatedPreviewConfig) {
+func (s *Server) serveIsolatedHostPreviewAsset(w http.ResponseWriter, r *http.Request, hostDir, rawAsset string, broadHostDir bool, cfg remoteproto.IsolatedPreviewConfig) {
 	if evalDir, err := filepath.EvalSymlinks(hostDir); err == nil {
 		hostDir = evalDir
 	}
@@ -446,7 +491,7 @@ func (s *Server) serveIsolatedHostPreviewAsset(w http.ResponseWriter, r *http.Re
 	} else if strings.HasSuffix(asset, "/") {
 		asset += "index.html"
 	}
-	resolved, ok := s.resolveHostPreviewAsset(r.Context(), hostDir, asset)
+	resolved, ok := s.resolveHostPreviewAsset(r.Context(), hostDir, asset, broadHostDir)
 	if !ok {
 		writePreviewUnavailable(w, r, asset, http.StatusNotFound)
 		return
@@ -462,7 +507,7 @@ func (s *Server) serveIsolatedHostPreviewAsset(w http.ResponseWriter, r *http.Re
 				return
 			}
 			asset = path.Join(asset, "index.html")
-			resolved, ok = s.resolveHostPreviewAsset(r.Context(), hostDir, asset)
+			resolved, ok = s.resolveHostPreviewAsset(r.Context(), hostDir, asset, broadHostDir)
 			if !ok {
 				writePreviewUnavailable(w, r, asset, http.StatusNotFound)
 				return
