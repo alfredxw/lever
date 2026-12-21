@@ -8,6 +8,7 @@ import {
   preferredAgentChat,
   preferredMasterChat,
   masterChatStatus,
+  masterMainThreadStatus,
   type ChatHistoryOverview,
 } from "../src/components/workbench/chatHistoryModel.ts";
 
@@ -605,4 +606,45 @@ test("Master clears its unread indicator on local or synced read and ignores bac
   assert.equal(masterChatStatus(overview, "master", { main: 3 }), undefined);
   main.readSequence = 3;
   assert.equal(masterChatStatus(overview, "master", {}), undefined);
+});
+
+test("masterMainThreadStatus reflects only Master's main thread and ignores background topic runs", () => {
+  const main = { chatId: "master", sessionId: "main" };
+  const topic = { chatId: "master", sessionId: "topic-1" };
+  const base: ChatHistoryOverview = {
+    chats: [makeChat({ id: "master" })],
+    conversations: [
+      makeConversation({ id: "main", chatId: "master" }),
+      makeConversation({
+        id: "topic-1",
+        chatId: "master",
+        kind: "topic",
+        unreadSequence: 5,
+      }),
+    ],
+    runs: [{ ...topic, status: "running" }],
+    requests: [topic],
+  };
+  assert.equal(masterMainThreadStatus(base, "master", {}), undefined);
+  assert.equal(
+    masterMainThreadStatus(
+      { ...base, runs: [{ ...main, status: "running" }] },
+      "master",
+      {},
+    ),
+    "running",
+  );
+  assert.equal(
+    masterMainThreadStatus(
+      {
+        ...base,
+        conversations: [
+          makeConversation({ id: "main", chatId: "master", unreadSequence: 2 }),
+        ],
+      },
+      "master",
+      {},
+    ),
+    "unread",
+  );
 });

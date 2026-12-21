@@ -9,6 +9,7 @@ import {
 import { createPortal } from "react-dom";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
@@ -19,7 +20,7 @@ import {
   Hourglass,
   Layers,
   LoaderCircle,
-  MessageSquare,
+  MessageCircle,
   Monitor,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
@@ -40,8 +41,12 @@ import { cn } from "@/lib/utils";
 import type { SecretaryAgentMatch, AttentionItem } from "./attentionModel";
 import {
   arrangeMasterPad,
+  isMasterPadCardOpen,
   nextPadPhaseChangeAt,
+  reconcileMasterPadOpenOnRowsChange,
   selectMasterPadItems,
+  toggleMasterPadOpen,
+  type MasterPadOpenState,
   type PadClearedRow,
   type PadTaskDetailStatus,
   type PadTaskItem,
@@ -124,6 +129,14 @@ function readStoredExpanded(): boolean {
     return localStorage.getItem(EXPANDED_STORAGE_KEY) !== "0";
   } catch {
     return true;
+  }
+}
+
+function writeStoredExpanded(expanded: boolean) {
+  try {
+    localStorage.setItem(EXPANDED_STORAGE_KEY, expanded ? "1" : "0");
+  } catch {
+    // Ignore storage errors in restricted environments.
   }
 }
 
@@ -213,9 +226,16 @@ function PadStatus({ row }: { row: PadVisibleRow }) {
 
 function PadLead({ item }: { item: PadTaskItem }) {
   if (item.kind === "topic") {
-    return <MessageSquare className="size-3 text-muted-foreground" aria-hidden="true" />;
+    return <MessageCircle className="size-3.5 text-muted-foreground" aria-hidden="true" />;
   }
   if (item.agent) return <AgentAvatar agent={item.agent} size="xs" />;
+  if (item.subagent) {
+    return (
+      <span className="master-pad-device" aria-hidden="true">
+        <Bot className="size-2.5" />
+      </span>
+    );
+  }
   if (item.remoteDeviceName) {
     return (
       <span className="master-pad-device" aria-hidden="true">
@@ -238,7 +258,7 @@ function MasterTasksFloatInner({
   onOpenSideItem,
 }: {
   host: HostRuntime;
-  masterChatId: string;
+  masterChatId?: string;
   activeItems: PadTaskItem[];
   doneItems: PadTaskItem[];
   waitingCount: number;
@@ -249,14 +269,13 @@ function MasterTasksFloatInner({
 }) {
   const { t, i18n } = useTranslation();
   const reducedMotion = usePrefersReducedMotion();
-  const [expanded, setExpanded] = useState(readStoredExpanded);
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [clearedOpen, setClearedOpen] = useState(false);
   const [remoteTarget, setRemoteTarget] =
     useState<RemoteDelegationTarget | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const { touched, touch } = usePadTouches(
-    `lever:master:padTouched:${host.id}:${masterChatId}`,
+    `lever:master:padTouched:${host.id}:${masterChatId ?? "default"}`,
   );
 
   const { visible, cleared } = useMemo(
@@ -270,6 +289,32 @@ function MasterTasksFloatInner({
       }),
     [activeItems, doneItems, nowMs, activeSideSessionId, touched],
   );
+
+  const hasRows = visible.length > 0;
+  const [{ openState, lastHasRows }, setPadOpenState] = useState<{
+    openState: MasterPadOpenState;
+    lastHasRows: boolean;
+  }>(() => ({
+    openState: {
+      storedExpanded: readStoredExpanded(),
+      emptyExpanded: false,
+    },
+    lastHasRows: hasRows,
+  }));
+  if (lastHasRows !== hasRows) {
+    const { next } = reconcileMasterPadOpenOnRowsChange(
+      openState,
+      lastHasRows,
+      hasRows,
+    );
+    setPadOpenState({ openState: next, lastHasRows: hasRows });
+  }
+  const persistedExpandedRef = useRef(openState.storedExpanded);
+  useEffect(() => {
+    if (persistedExpandedRef.current === openState.storedExpanded) return;
+    persistedExpandedRef.current = openState.storedExpanded;
+    writeStoredExpanded(openState.storedExpanded);
+  }, [openState.storedExpanded]);
 
   // Wake up exactly when the next row dims or is tidied away.
   useEffect(() => {
@@ -318,13 +363,11 @@ function MasterTasksFloatInner({
     onError: (err: Error) => toast.error(err.message),
   });
 
-  const setStoredExpanded = (next: boolean) => {
-    setExpanded(next);
-    try {
-      localStorage.setItem(EXPANDED_STORAGE_KEY, next ? "1" : "0");
-    } catch {
-      // Ignore storage errors in restricted environments.
-    }
+  const handleToggleCard = () => {
+    setPadOpenState((prev) => {
+      const { next } = toggleMasterPadOpen(prev.openState, hasRows);
+      return { ...prev, openState: next };
+    });
   };
 
   const handleOpen = (item: PadTaskItem) => {
@@ -479,9 +522,13 @@ function MasterTasksFloatInner({
           {waitingCount > 0 && <span className="master-pad-attention" aria-hidden="true" />}
         </span>
       </div>
-      <ul className="master-pad-list">
-        <AnimatePresence initial={false}>{visible.map(renderRow)}</AnimatePresence>
-      </ul>
+      {visible.length > 0 ? (
+        <ul className="master-pad-list">
+          <AnimatePresence initial={false}>{visible.map(renderRow)}</AnimatePresence>
+        </ul>
+      ) : (
+        <p className="master-pad-empty">{t("masterPad.empty")}</p>
+      )}
       {cleared.length > 0 && (
         <div className="master-pad-foot">
           <button
@@ -533,26 +580,25 @@ function MasterTasksFloatInner({
     </button>
   );
 
-  const hasRows = visible.length > 0;
-  const showCard = hasRows && !compact && expanded;
+  const cardOpen = isMasterPadCardOpen(openState, hasRows);
+  const showCard = !compact && cardOpen;
 
   return (
     <>
-      {hasRows &&
-        (compact ? (
-          <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
-            <PopoverTrigger asChild>{trigger(popoverOpen)}</PopoverTrigger>
-            <PopoverContent
-              align="end"
-              side="bottom"
-              className="master-pad-card is-popover w-[272px] max-w-[calc(100vw-24px)] p-0"
-            >
-              {panel()}
-            </PopoverContent>
-          </Popover>
-        ) : (
-          trigger(expanded, () => setStoredExpanded(!expanded))
-        ))}
+      {compact ? (
+        <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
+          <PopoverTrigger asChild>{trigger(popoverOpen)}</PopoverTrigger>
+          <PopoverContent
+            align="end"
+            side="bottom"
+            className="master-pad-card is-popover w-[272px] max-w-[calc(100vw-24px)] p-0"
+          >
+            {panel()}
+          </PopoverContent>
+        </Popover>
+      ) : (
+        trigger(cardOpen, handleToggleCard)
+      )}
 
       {columnSlot &&
         createPortal(
@@ -613,7 +659,7 @@ export function MasterTasksFloat({
   activeSideSessionId?: string;
   onOpenSideItem?: (target: MasterSideOpenTarget) => void;
 }) {
-  if (!host || !masterChatId) return null;
+  if (!host) return null;
   return (
     <HostProvider host={host}>
       <MasterTasksFloatInner

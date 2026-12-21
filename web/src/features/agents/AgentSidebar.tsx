@@ -57,11 +57,15 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { MouseSensor } from "@/lib/dndSensors";
-import type { Agent, Conversation } from "@/api/types.gen";
+import type { Agent, Chat as ChatRecord, Conversation } from "@/api/types.gen";
 import type { MasterChatStatus } from "@/components/workbench/chatHistoryModel";
-import { MasterStatus } from "@/features/inbox/MasterStatus";
 import { AgentWorkingBars } from "./AgentWorkingBars";
-import type { AttentionDomainCounts } from "@/features/inbox/attentionModel";
+import type {
+  AttentionDomainCounts,
+  AttentionItem,
+} from "@/features/inbox/attentionModel";
+import type { MasterSideOpenTarget } from "@/features/inbox/MasterTasksPad";
+import { MasterSidebarCard } from "./MasterSidebarCard";
 import {
   HostProvider,
   LOCAL_HOST_ID,
@@ -163,6 +167,7 @@ type AgentView = "all" | "recent";
 const clearedPageSize = 5;
 const emptyStringSet: ReadonlySet<string> = new Set();
 const emptyReadCursors: Record<string, number> = {};
+const emptyAttentionItems: AttentionItem[] = [];
 
 // Keyboard sorting moves the active rect onto the adjacent group's edge, where
 // closestCenter can skip an expanded group onto a compact single-row neighbor.
@@ -290,8 +295,12 @@ export function AgentSidebar({
   attentionCount = 0,
   attentionOpen = false,
   secretaryEntry,
-  masterStatus,
+  masterMainStatus,
+  masterChatId,
+  attentionItems,
+  activeSideSessionId,
   onOpenAttention,
+  onOpenMasterSideItem,
   ...navigation
 }: SidebarNavigation & {
   overviewsByHost: ReadonlyMap<HostId, WorkbenchOverview>;
@@ -324,7 +333,10 @@ export function AgentSidebar({
   onPreview: (agentKey: string) => void;
   attentionCount?: number;
   attentionOpen?: boolean;
-  masterStatus?: MasterChatStatus;
+  masterMainStatus?: MasterChatStatus;
+  masterChatId?: string;
+  attentionItems?: AttentionItem[];
+  activeSideSessionId?: string;
   secretaryEntry?: {
     hostId: HostId;
     agent: Agent;
@@ -332,6 +344,7 @@ export function AgentSidebar({
     domainCounts: AttentionDomainCounts;
   };
   onOpenAttention?: (target?: { hostId?: HostId; agentId?: string }) => void;
+  onOpenMasterSideItem?: (target: MasterSideOpenTarget) => void;
 }) {
   const { t, i18n } = useTranslation();
   const registry = useHostRegistry();
@@ -1049,61 +1062,23 @@ export function AgentSidebar({
       {connectionControl}
       {onOpenAttention && secretaryEntry ? (
         <div className="sidebar-attention-wrap">
-          <div className="sidebar-secretary-row">
-            {secretaryHost && (
-              <HostProvider host={secretaryHost}>
-                <AgentProfileAvatar
-                  name={secretaryEntry.agent.name}
-                  onProfile={
-                    secretaryHost.capabilities.profile
-                      ? () => onOpen(toolTab("profile"), secretaryEntry.key)
-                      : undefined
-                  }
-                >
-                  <AgentAvatar agent={secretaryEntry.agent} size="sm" />
-                </AgentProfileAvatar>
-              </HostProvider>
-            )}
-            <button
-              type="button"
-              className="sidebar-secretary-chat"
-              aria-current={selected === secretaryEntry.key ? "page" : undefined}
-              title={`${secretaryEntry.agent.name} · ${t("attentionInbox.sidebarHint")}`}
-              onClick={() => onOpenAttention()}
-            >
-              <span className="sidebar-secretary-body">
-                <span className="sidebar-secretary-title-row">
-                  <span className="sidebar-secretary-name">
-                    {secretaryEntry.agent.name}
-                  </span>
-                  {masterStatus ? (
-                    <MasterStatus status={masterStatus} />
-                  ) : (
-                    <span className="sidebar-secretary-tag">
-                      {t("attentionInbox.sidebarLabel")}
-                    </span>
-                  )}
-                </span>
-                <span className="sidebar-secretary-sub">
-                  {secretaryEntry.domainCounts.total > 0
-                    ? t("attentionInbox.sidebarBreakdown", {
-                        agent: secretaryEntry.domainCounts.agent,
-                        automation: secretaryEntry.domainCounts.automation,
-                        works: secretaryEntry.domainCounts.works,
-                      })
-                    : masterStatus
-                      ? t("attentionInbox.emptyTitle")
-                      : t("attentionInbox.sidebarClearSub")}
-                </span>
-              </span>
-              <span
-                className="sidebar-attention-count"
-                data-zero={attentionCount === 0 ? "true" : undefined}
-              >
-                {attentionCount}
-              </span>
-            </button>
-          </div>
+          <MasterSidebarCard
+            entry={secretaryEntry}
+            selected={selected === secretaryEntry.key}
+            attentionCount={attentionCount}
+            mainStatus={masterMainStatus}
+            masterChatId={masterChatId}
+            pendingItems={attentionItems ?? emptyAttentionItems}
+            readCursors={readCursorsByHost.get(secretaryEntry.hostId)}
+            activeSideSessionId={activeSideSessionId}
+            onOpenAttention={() => onOpenAttention()}
+            onOpenProfile={
+              secretaryHost?.capabilities.profile
+                ? () => onOpen(toolTab("profile"), secretaryEntry.key)
+                : undefined
+            }
+            onOpenSideItem={onOpenMasterSideItem}
+          />
         </div>
       ) : (
         onOpenAttention &&

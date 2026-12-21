@@ -63,6 +63,24 @@ test("Master single-chat + floating tasks pad + native Files/Browser split pane 
   const inboxPage = page.locator(".attention-inbox-page");
   await expect(inboxPage).toBeVisible();
 
+  // The top-bar 在办 trigger is permanently visible even at 0 tasks (with no
+  // count or attention dot), and the floating card stays collapsed until clicked.
+  const padTrigger = inboxPage.locator(".master-pad-trigger");
+  const padCard = inboxPage.locator(".master-pad-float .master-pad-card");
+  await expect(padTrigger).toBeVisible();
+  await expect(padTrigger).not.toContainText("0");
+  await expect(
+    padTrigger.locator(".master-pad-attention, .master-pad-unread"),
+  ).toHaveCount(0);
+  await expect(padCard).toHaveCount(0);
+  await expect(inboxPage.locator(".master-pad-float")).toBeHidden();
+
+  await padTrigger.click();
+  await expect(padCard).toBeVisible();
+  await expect(padCard.locator(".master-pad-empty")).toBeVisible();
+  await padTrigger.click();
+  await expect(padCard).toHaveCount(0);
+
   // Send a main chat message to Master.
   const editor = inboxPage.locator(".prompt-editor").first();
   await expect(editor).toBeVisible();
@@ -97,11 +115,13 @@ test("Master single-chat + floating tasks pad + native Files/Browser split pane 
 
   // 2. Floating 在办 card is expanded by default and lists the created topic;
   // once finished, it settles as a finished result (never stuck in progress).
-  const padCard = inboxPage.locator(".master-pad-float .master-pad-card");
   await expect(padCard).toBeVisible({ timeout: 10_000 });
-  await expect(padCard.locator(".master-pad-row").first()).toBeVisible({
+  const firstPadRow = padCard.locator(".master-pad-row").first();
+  await expect(firstPadRow).toBeVisible({
     timeout: 10_000,
   });
+  await expect(firstPadRow.locator("svg.lucide-message-circle")).toHaveCount(1);
+  await expect(firstPadRow.locator("svg.lucide-message-square")).toHaveCount(0);
   await expect(
     padCard
       .locator(".master-pad-row")
@@ -123,7 +143,6 @@ test("Master single-chat + floating tasks pad + native Files/Browser split pane 
   ).toBeTruthy();
 
   // The top-bar trigger collapses and expands the card; the choice is remembered.
-  const padTrigger = inboxPage.locator(".master-pad-trigger");
   await padTrigger.click();
   await expect(padCard).toHaveCount(0);
   await expect(inboxPage.locator(".master-pad-float")).toBeHidden();

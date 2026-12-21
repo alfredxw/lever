@@ -49,6 +49,7 @@ import {
 } from "@/components/workbench/WorkspaceActions";
 import {
   masterChatStatus,
+  masterMainThreadStatus,
   preferredAgentChat,
   preferredMasterChat,
 } from "@/components/workbench/chatHistoryModel";
@@ -2197,6 +2198,14 @@ export default function App({
   const masterStatus = useMemo(() => {
     if (!masterOverview || !secretaryEntry || !masterChat) return;
     return masterChatStatus(
+      masterOverview,
+      masterChat.id,
+      readState.cursorsByHost.get(secretaryEntry.hostId) ?? emptyReadCursors,
+    );
+  }, [masterOverview, secretaryEntry, masterChat, readState.cursorsByHost]);
+  const masterMainStatus = useMemo(() => {
+    if (!masterOverview || !secretaryEntry || !masterChat) return;
+    return masterMainThreadStatus(
       masterOverview,
       masterChat.id,
       readState.cursorsByHost.get(secretaryEntry.hostId) ?? emptyReadCursors,
@@ -6414,9 +6423,87 @@ export default function App({
     );
   }
 
+  const activeSideSessionId =
+    sideTab?.kind === "topic" ? sideTab.topic.sessionId : undefined;
+
+  const handleOpenMasterSideItem = useEventCallback(
+    (target: {
+      agentId: string;
+      chatId: string;
+      sessionId: string;
+      runId?: string;
+      title: string;
+      topic?: boolean;
+    }) => {
+      if (!secretaryEntry) return;
+      const alreadyOnMaster =
+        page === "agents" && selected === secretaryEntry.key;
+      if (!alreadyOnMaster) {
+        openAttentionInbox();
+        const hostOverview = overviewsByHost.get(secretaryEntry.hostId);
+        const targetSessionId =
+          target.sessionId ||
+          (!target.topic
+            ? findMainSession(secretaryEntry.hostId, target.chatId)?.id
+            : undefined);
+        if (targetSessionId) {
+          const conv = hostOverview?.conversations.find(
+            ({ id }) => id === targetSessionId,
+          );
+          const chat = hostOverview?.chats.find(
+            (item) => item.id === target.chatId,
+          );
+          const id = "topic:" + targetSessionId;
+          openTab(
+            {
+              id,
+              kind: "topic",
+              title:
+                conv?.title ||
+                (chat ? displayChatTitle(chat, t) : target.title) ||
+                t("chat.topic"),
+              topic: { chatId: target.chatId, sessionId: targetSessionId },
+            },
+            secretaryEntry.key,
+            "side",
+          );
+          requestFocusComposer(undefined);
+          if (target.runId) requestReveal({ tabId: id, runId: target.runId });
+        } else {
+          const chat = hostOverview?.chats.find(
+            (item) => item.id === target.chatId,
+          );
+          openTab(
+            {
+              id: target.chatId,
+              kind: "chat",
+              title: chat ? displayChatTitle(chat, t) : target.title,
+            },
+            secretaryEntry.key,
+            "side",
+          );
+          requestFocusComposer(undefined);
+          if (target.runId)
+            requestReveal({ tabId: target.chatId, runId: target.runId });
+        }
+        return;
+      }
+      openRun(
+        secretaryEntry.hostId,
+        {
+          agentId: target.agentId,
+          chatId: target.chatId,
+          sessionId: target.sessionId,
+          runId: target.runId ?? "",
+          topic: target.topic ?? true,
+        },
+        target.title,
+        { sideBySide: true },
+      );
+    },
+  );
+
   function renderAttentionInbox(chat?: ReactNode) {
-    const activeSideSessionId =
-      sideTab?.kind === "topic" ? sideTab.topic.sessionId : undefined;
     return (
       <Suspense fallback={<Loading />}>
         <AttentionInbox
@@ -6467,21 +6554,7 @@ export default function App({
           }}
           renderOrigin={renderInboxOrigin}
           onClose={closeAttentionInbox}
-          onOpenMasterSideItem={(target) => {
-            if (!secretaryEntry) return;
-            openRun(
-              secretaryEntry.hostId,
-              {
-                agentId: target.agentId,
-                chatId: target.chatId,
-                sessionId: target.sessionId,
-                runId: target.runId ?? "",
-                topic: target.topic ?? true,
-              },
-              target.title,
-              { sideBySide: true },
-            );
-          }}
+          onOpenMasterSideItem={handleOpenMasterSideItem}
           onOpenLegacyChat={(legacyChat) => {
             if (!secretaryEntry) return;
             openTab(
@@ -6616,8 +6689,12 @@ export default function App({
                   attentionCount={attentionItems.length}
                   attentionOpen={attentionOpen}
                   secretaryEntry={secretaryEntry}
-                  masterStatus={masterStatus}
+                  masterMainStatus={masterMainStatus}
+                  masterChatId={masterChat?.id}
+                  attentionItems={attentionItems}
+                  activeSideSessionId={activeSideSessionId}
                   onOpenAttention={openAttentionInbox}
+                  onOpenMasterSideItem={handleOpenMasterSideItem}
                   overviewsByHost={overviewsByHost}
                   activitiesByHost={activitiesByHost}
                   ordering={agentOrder}

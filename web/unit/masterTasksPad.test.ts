@@ -13,8 +13,12 @@ import {
   PAD_READ_WARNING_MS,
   PAD_UNREAD_TTL_MS,
   arrangeMasterPad,
+  isMasterPadCardOpen,
   nextPadPhaseChangeAt,
+  reconcileMasterPadOpenOnRowsChange,
   selectMasterPadItems,
+  summarizeMasterSidebar,
+  toggleMasterPadOpen,
   type PadTaskItem,
 } from "../src/features/inbox/masterTasksPadModel.ts";
 
@@ -326,6 +330,125 @@ test("done items carry finish time and unread state from local read cursors", ()
   assert.equal(byId.get("t-local-read")?.unread, false);
 });
 
+test("receipt-acknowledged topics and remote delegations clear unread and keep grace period from readAt", () => {
+  const now = Date.parse("2026-12-20T12:00:00Z");
+  const topicDoneAt = "2026-12-20T11:40:00Z";
+  const recentReadAt = now - 60_000;
+  const oldReadAt = now - 2 * PAD_READ_GRACE_MS;
+
+  const overview = makeOverview({
+    conversations: [
+      makeTopic({
+        id: "t-receipted-recent",
+        unreadSequence: 20,
+        readSequence: 20,
+        readAt: recentReadAt,
+        finishedAt: topicDoneAt,
+      }),
+      makeTopic({
+        id: "t-receipted-old",
+        unreadSequence: 20,
+        readSequence: 20,
+        readAt: oldReadAt,
+        finishedAt: topicDoneAt,
+      }),
+      makeTopic({
+        id: "t-manual-unread",
+        unreadSequence: 20,
+        readSequence: 20,
+        manualUnreadSequence: 20,
+        readAt: recentReadAt,
+        finishedAt: topicDoneAt,
+      }),
+    ],
+  });
+
+  const delegations: ChatDelegations = {
+    outgoing: {
+      "parent-run": [
+        {
+          delegationId: "remote-unreceipted",
+          remoteRowId: "rr-1",
+          deviceId: "dev-2",
+          deviceName: "Mac Studio",
+          runId: "r-rem-1",
+          agentId: "gpu",
+          agentName: "GPU",
+          chatId: "c-rem-1",
+          sessionId: "s-rem-1",
+          title: "Unreceipted remote",
+          status: "completed",
+        },
+        {
+          delegationId: "remote-receipted-recent",
+          remoteRowId: "rr-2",
+          deviceId: "dev-2",
+          deviceName: "Mac Studio",
+          runId: "r-rem-2",
+          agentId: "gpu",
+          agentName: "GPU",
+          chatId: "c-rem-2",
+          sessionId: "s-rem-2",
+          title: "Recent receipted remote",
+          status: "completed",
+          receiptCompletedAt: new Date(recentReadAt).toISOString(),
+        },
+        {
+          delegationId: "remote-receipted-old",
+          remoteRowId: "rr-3",
+          deviceId: "dev-2",
+          deviceName: "Mac Studio",
+          runId: "r-rem-3",
+          agentId: "gpu",
+          agentName: "GPU",
+          chatId: "c-rem-3",
+          sessionId: "s-rem-3",
+          title: "Old receipted remote",
+          status: "completed",
+          receiptCompletedAt: new Date(oldReadAt).toISOString(),
+        },
+      ],
+    },
+  };
+
+  const selected = selectMasterPadItems({
+    masterChatId: "master-chat",
+    overview,
+    delegations,
+    pendingItems: [],
+  });
+
+  const bySession = new Map(selected.doneItems.map((i) => [i.sessionId, i]));
+  assert.equal(bySession.get("t-receipted-recent")?.unread, false);
+  assert.equal(bySession.get("t-receipted-recent")?.readAt, recentReadAt);
+  assert.equal(bySession.get("t-manual-unread")?.unread, true);
+  assert.equal(bySession.get("s-rem-1")?.unread, true);
+  assert.equal(bySession.get("s-rem-2")?.unread, false);
+  assert.equal(bySession.get("s-rem-2")?.readAt, recentReadAt);
+  assert.equal(bySession.get("s-rem-3")?.unread, false);
+
+  const arranged = arrangeMasterPad({
+    activeItems: selected.activeItems,
+    doneItems: selected.doneItems,
+    nowMs: now,
+    touched: {},
+  });
+
+  assert.deepEqual(
+    arranged.visible.map((row) => [row.item.sessionId, row.phase]),
+    [
+      ["s-rem-2", "read"],
+      ["t-receipted-recent", "read"],
+      ["t-manual-unread", "unread"],
+      ["s-rem-1", "unread"],
+    ],
+  );
+  assert.deepEqual(
+    arranged.cleared.map((row) => row.item.sessionId),
+    ["t-receipted-old", "s-rem-3"],
+  );
+});
+
 function padItem(overrides: Partial<PadTaskItem>): PadTaskItem {
   return {
     id: "topic:x",
@@ -398,5 +521,157 @@ test("next pad phase change points at the closest warning or tidy moment", () =>
   assert.ok(
     nextPadPhaseChangeAt(rows.slice(0, 1), now)! ===
       now - 60_000 + PAD_READ_GRACE_MS - PAD_READ_WARNING_MS,
+  );
+});
+
+test("empty pad stays collapsed by default, toggles transiently, and preserves populated preference", () => {
+  const initial = { storedExpanded: true, emptyExpanded: false };
+  // 0 rows: floating card stays collapsed even though populated default is expanded.
+  assert.equal(isMasterPadCardOpen(initial, false), false);
+  assert.equal(isMasterPadCardOpen(initial, true), true);
+
+  // Opening and closing while empty does not overwrite storedExpanded.
+  const openedEmpty = toggleMasterPadOpen(initial, false);
+  assert.equal(openedEmpty.persistExpanded, undefined);
+  assert.equal(isMasterPadCardOpen(openedEmpty.next, false), true);
+
+  const closedEmpty = toggleMasterPadOpen(openedEmpty.next, false);
+  assert.equal(closedEmpty.persistExpanded, undefined);
+  assert.equal(closedEmpty.next.storedExpanded, true);
+  assert.equal(isMasterPadCardOpen(closedEmpty.next, false), false);
+
+  // When tasks later arrive, the card auto-expands as before.
+  const rowsArrived = reconcileMasterPadOpenOnRowsChange(
+    closedEmpty.next,
+    false,
+    true,
+  );
+  assert.equal(isMasterPadCardOpen(rowsArrived.next, true), true);
+
+  // When the last row tidies away, the card folds cleanly without losing storedExpanded.
+  const allTidied = reconcileMasterPadOpenOnRowsChange(
+    rowsArrived.next,
+    true,
+    false,
+  );
+  assert.equal(allTidied.next.storedExpanded, true);
+  assert.equal(isMasterPadCardOpen(allTidied.next, false), false);
+
+  // If the user previously collapsed populated pad, then manually opened empty
+  // pad to check cleared history and a new task arrives, keep the card open seamlessly.
+  const collapsedPopulated = toggleMasterPadOpen(initial, true);
+  assert.equal(collapsedPopulated.persistExpanded, false);
+  assert.equal(isMasterPadCardOpen(collapsedPopulated.next, true), false);
+
+  const peekEmpty = toggleMasterPadOpen(collapsedPopulated.next, false);
+  assert.equal(isMasterPadCardOpen(peekEmpty.next, false), true);
+  const arrivesWhilePeeking = reconcileMasterPadOpenOnRowsChange(
+    peekEmpty.next,
+    false,
+    true,
+  );
+  assert.equal(arrivesWhilePeeking.persistExpanded, true);
+  assert.equal(arrivesWhilePeeking.next.emptyExpanded, false);
+  assert.equal(isMasterPadCardOpen(arrivesWhilePeeking.next, true), true);
+});
+
+test("summarizeMasterSidebar separates active topics, subagents, unread results, and caps unique avatar leads", () => {
+  const overview = makeOverview({
+    agents: [
+      { id: "master-agent", name: "Master" } as Agent,
+      { id: "codex", name: "Codex" } as Agent,
+      { id: "frontend", name: "Frontend" } as Agent,
+    ],
+    conversations: [
+      makeTopic({ id: "t-run", title: "Active topic" }),
+      makeTopic({
+        id: "t-done-unread",
+        title: "Unread done topic",
+        unreadSequence: 12,
+        readSequence: 5,
+        finishedAt: "2026-12-18T12:10:00Z",
+      }),
+      makeTopic({
+        id: "t-done-read",
+        title: "Read done topic",
+        unreadSequence: 5,
+        readSequence: 5,
+        finishedAt: "2026-12-18T12:00:00Z",
+      }),
+    ],
+    runs: [makeRun({ id: "r-topic", sessionId: "t-run", status: "running" })],
+    requests: [
+      makeRequest({
+        id: "req-d1",
+        runId: "r-d1",
+        sessionId: "s-d1",
+        kind: "approval",
+      }),
+    ],
+  });
+
+  const delegations: ChatDelegations = {
+    outgoing: {
+      "parent-1": [
+        {
+          delegationId: "d-1",
+          runId: "r-d1",
+          chatId: "c-codex",
+          sessionId: "s-d1",
+          agentId: "codex",
+          title: "Run migration",
+          status: "waiting_user",
+        },
+        {
+          delegationId: "d-2",
+          runId: "r-d2",
+          chatId: "c-codex-2",
+          sessionId: "s-d2",
+          agentId: "codex",
+          title: "Second Codex run",
+          status: "running",
+        },
+        {
+          delegationId: "d-3",
+          runId: "r-d3",
+          chatId: "c-sub",
+          sessionId: "s-d3",
+          agentId: "master-agent",
+          subagent: true,
+          model: "claude-sonnet",
+          title: "Managed subagent",
+          status: "running",
+        },
+      ],
+    },
+  };
+
+  const { activeItems, doneItems } = selectMasterPadItems({
+    masterChatId: "master-chat",
+    overview,
+    delegations,
+    pendingItems: [],
+  });
+
+  // Managed subagent should not bind Master's own Agent avatar object.
+  const subagentItem = activeItems.find((i) => i.id === "deleg:d-3");
+  assert.equal(subagentItem?.subagent, true);
+  assert.equal(subagentItem?.agent, undefined);
+  assert.equal(subagentItem?.agentName, "claude-sonnet");
+
+  const summary = summarizeMasterSidebar(activeItems, doneItems);
+  assert.equal(summary.activeTopics.length, 1);
+  assert.equal(summary.activeDelegations.length, 3);
+  assert.equal(summary.waitingItems.length, 1);
+  assert.equal(summary.unreadDoneItems.length, 1);
+  assert.equal(summary.visibleItems.length, 5);
+  assert.equal(summary.topicVisibleCount, 2);
+  assert.equal(summary.delegationVisibleCount, 3);
+  assert.equal(summary.hasWaiting, true);
+  assert.equal(summary.hasPopoverItems, true);
+  // Deduplicates two Codex runs into 1 lead, plus 1 managed subagent = 2 leads max.
+  assert.deepEqual(
+    summary.avatarLeads.map((l) => l.id),
+    ["deleg:d-1", "deleg:d-3"],
   );
 });

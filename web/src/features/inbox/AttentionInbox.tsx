@@ -2320,7 +2320,7 @@ export function AttentionInbox({
     pendingItems: items,
     readCursors: masterReadCursors,
   });
-  const hasMasterPad = Boolean(secretary && masterChatId && children && padSummary.host);
+  const hasMasterPad = Boolean(secretary && children && padSummary.host);
   const compactPad = sideSplitOpen || narrowForPad;
   const [padColumn, setPadColumn] = useState<HTMLDivElement | null>(null);
   const [deckMode, setDeckMode] = useState<DeckMode>("focused");

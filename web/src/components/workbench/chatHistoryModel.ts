@@ -255,6 +255,30 @@ function isUnread(
 
 export type MasterChatStatus = ChatHistoryStatus | "queued" | "unread";
 
+export function masterMainThreadStatus(
+  overview: ChatHistoryOverview,
+  chatId: string,
+  readCursors: Record<string, number>,
+): MasterChatStatus | undefined {
+  const main = overview.conversations.find(
+    (item) => item.chatId === chatId && item.kind === "main",
+  );
+  if (!main) return undefined;
+  const mainRuns = overview.runs.filter(
+    (run) => run.chatId === chatId && run.sessionId === main.id,
+  );
+  const mainRequests = overview.requests.filter(
+    (req) => req.chatId === chatId && req.sessionId === main.id,
+  );
+  const status = aggregateStatus(mainRuns, mainRequests.length > 0, false);
+  if (status) return status;
+  if (mainRuns.some((run) => !run.quiet && run.status === "queued")) {
+    return "queued";
+  }
+  if (isUnread(main, readCursors)) return "unread";
+  return undefined;
+}
+
 export function masterChatStatus(
   overview: ChatHistoryOverview,
   chatId: string,

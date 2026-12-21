@@ -92,18 +92,18 @@ export interface AttentionSummaryItem {
   topicId?: string;
   runId?: string;
   requestId?: string;
+  hasQuestions?: boolean;
+  allowOnce?: Answer;
+  options?: RequestOption[];
   scriptDecisionId?: string;
   automationId?: string;
   automationRunId?: string;
   automationRunSequence?: number /* int64 */;
+  hasLinkedIssues?: boolean;
   issueId?: string;
+  workReason?: string;
   prAlertId?: string;
   prAlertKind?: string;
-  workReason?: string;
-  hasLinkedIssues?: boolean;
-  hasQuestions?: boolean;
-  allowOnce?: Answer;
-  options?: RequestOption[];
   url?: string;
   createdAt?: string;
 }
@@ -3827,6 +3827,7 @@ export interface DelegatedRun extends DelegationTarget {
   workspace?: string;
   workingCopyName?: string;
   summary?: string;
+  receiptCompletedAt?: string;
   remoteRequests?: Request[];
 }
 export interface DelegationReceipt {

@@ -5,6 +5,7 @@ import type {
   DelegatedRun,
   Overview,
   Request,
+  Run,
 } from "../../api/types.gen.ts";
 import { isBackgroundTopic } from "../chat/backgroundTopics.ts";
 import type { AttentionItem } from "./attentionModel.ts";
@@ -42,6 +43,8 @@ export interface PadTaskItem {
   sortTime: number;
   /** Epoch ms when the item finished; 0 while live or when unknown. */
   doneAt: number;
+  /** Epoch ms when the finished output was read or receipted; 0 when unread or unknown. */
+  readAt?: number;
   /** Finished output the user has not viewed yet. Always false while live. */
   unread: boolean;
   chatId: string;
@@ -50,6 +53,8 @@ export interface PadTaskItem {
   agentId: string;
   agent?: Agent;
   agentName?: string;
+  subagent?: boolean;
+  subagentModel?: string;
   remoteDeviceName?: string;
   remoteTarget?: PadRemoteTarget;
   autoCreated?: boolean;
@@ -115,7 +120,12 @@ export function selectMasterPadItems({
   readCursors,
 }: {
   masterChatId?: string;
-  overview?: Pick<Overview, "agents" | "conversations" | "runs" | "requests">;
+  overview?: Pick<Overview, "agents" | "conversations" | "requests"> & {
+    runs: readonly Pick<
+      Run,
+      "id" | "sessionId" | "status" | "createdAt" | "startedAt" | "finishedAt"
+    >[];
+  };
   delegations?: ChatDelegations;
   pendingItems: readonly AttentionItem[];
   readCursors?: Readonly<Record<string, number>>;
@@ -134,9 +144,15 @@ export function selectMasterPadItems({
   const conversationsById = new Map<string, Conversation>(
     overview.conversations.map((c) => [c.id, c]),
   );
-  const isUnread = (conversation: Conversation) =>
-    conversation.unreadSequence >
-    Math.max(readCursors?.[conversation.id] ?? 0, conversation.readSequence ?? 0);
+  const isUnread = (conversation: Conversation) => {
+    const effectiveRead = Math.max(
+      readCursors?.[conversation.id] ?? 0,
+      conversation.readSequence ?? 0,
+    );
+    if (conversation.unreadSequence > effectiveRead) return true;
+    const manual = conversation.manualUnreadSequence ?? 0;
+    return manual > 0 && manual >= conversation.unreadSequence;
+  };
   const activeRunBySession = new Map<string, string>();
   const runTimeById = new Map<string, number>();
   const runSessionById = new Map<string, string>();
@@ -207,6 +223,7 @@ export function selectMasterPadItems({
       topic.finishedAt || topic.messageAt || topic.createdAt,
     );
     const done = status === "done";
+    const unread = done && isUnread(topic);
     items.push({
       id: `topic:${topic.id}`,
       kind: "topic",
@@ -215,7 +232,8 @@ export function selectMasterPadItems({
       detailStatus,
       sortTime,
       doneAt: done ? sortTime : 0,
-      unread: done && isUnread(topic),
+      readAt: done && !unread ? (topic.readAt ?? 0) : 0,
+      unread,
       chatId: topic.chatId,
       sessionId: topic.id,
       agentId: topic.agentId,
@@ -248,8 +266,12 @@ export function selectMasterPadItems({
   }
   for (const [key, { run, order }] of delegByKey) {
     const isRemote = Boolean(run.deviceId);
-    const targetAgent = !isRemote ? agentsById.get(run.agentId) : undefined;
-    const agentName = targetAgent?.name ?? run.agentName ?? run.agentId;
+    const isSubagent = Boolean(run.subagent);
+    const targetAgent =
+      !isRemote && !isSubagent ? agentsById.get(run.agentId) : undefined;
+    const agentName = isSubagent
+      ? run.model || run.agentName || undefined
+      : (targetAgent?.name ?? run.agentName ?? run.agentId);
     const liveStatus =
       (!isRemote ? activeRunBySession.get(run.sessionId) : undefined) ??
       run.status;
@@ -262,21 +284,30 @@ export function selectMasterPadItems({
     const { status, detailStatus } = classifyExecutionState(liveStatus, req);
     const done = status === "done";
     const session = !isRemote ? conversationsById.get(run.sessionId) : undefined;
+    const receiptAt = parseSortTime(run.receiptCompletedAt);
     const doneAt = done
-      ? parseSortTime(session?.finishedAt) || runTimeById.get(run.runId) || 0
+      ? parseSortTime(session?.finishedAt) ||
+        runTimeById.get(run.runId) ||
+        receiptAt ||
+        0
       : 0;
-    // Remote results have no local read cursor, so they stay unread until
-    // the user opens them from the pad.
-    const unread = done && (session ? isUnread(session) : isRemote);
+    // Remote results have no local read cursor; once Master's receipt turn
+    // completes they are treated as acknowledged, otherwise they stay unread
+    // until the user opens them from the pad.
+    const unread =
+      done && (session ? isUnread(session) : isRemote && receiptAt === 0);
+    const readAt =
+      done && !unread ? Math.max(session?.readAt ?? 0, receiptAt) : 0;
 
     items.push({
       id: `deleg:${key}`,
       kind: "delegation",
-      title: run.title || agentName,
+      title: run.title || agentName || run.agentId,
       status,
       detailStatus,
       sortTime: runTimeById.get(run.runId) || order,
       doneAt,
+      readAt,
       unread,
       chatId: run.chatId,
       sessionId: run.sessionId,
@@ -284,6 +315,8 @@ export function selectMasterPadItems({
       agentId: run.agentId,
       agent: targetAgent,
       agentName,
+      subagent: isSubagent || undefined,
+      subagentModel: isSubagent ? run.model || undefined : undefined,
       remoteDeviceName: isRemote ? run.deviceName || run.deviceId : undefined,
       remoteTarget: isRemote
         ? {
@@ -292,7 +325,7 @@ export function selectMasterPadItems({
             spaceId: run.spaceId ?? "",
             deviceId: run.deviceId ?? "",
             deviceName: run.deviceName || run.deviceId || "",
-            agentName,
+            agentName: agentName ?? run.agentId,
             chatId: run.chatId,
             sessionId: run.sessionId,
             title: run.title,
@@ -330,6 +363,70 @@ export function selectMasterPadItems({
     activeItems,
     doneItems,
     waitingCount: activeItems.filter((i) => i.status === "waiting").length,
+  };
+}
+
+export interface MasterSidebarSummary {
+  activeTopics: PadTaskItem[];
+  activeDelegations: PadTaskItem[];
+  waitingItems: PadTaskItem[];
+  unreadDoneItems: PadTaskItem[];
+  visibleItems: PadTaskItem[];
+  topicVisibleCount: number;
+  delegationVisibleCount: number;
+  /** Up to 2 distinct active delegation leads for the mini avatar stack. */
+  avatarLeads: PadTaskItem[];
+  hasActive: boolean;
+  hasWaiting: boolean;
+  hasPopoverItems: boolean;
+}
+
+export function summarizeMasterSidebar(
+  activeItems: readonly PadTaskItem[],
+  doneItems: readonly PadTaskItem[],
+): MasterSidebarSummary {
+  const activeTopics = activeItems.filter((item) => item.kind === "topic");
+  const activeDelegations = activeItems.filter(
+    (item) => item.kind === "delegation",
+  );
+  const waitingItems = activeItems.filter((item) => item.status === "waiting");
+  const unreadDoneItems = doneItems.filter((item) => item.unread);
+  const visibleItems = [...activeItems, ...unreadDoneItems];
+  const topicVisibleCount = visibleItems.filter(
+    (item) => item.kind === "topic",
+  ).length;
+  const delegationVisibleCount = visibleItems.filter(
+    (item) => item.kind === "delegation",
+  ).length;
+
+  const avatarLeads: PadTaskItem[] = [];
+  const seen = new Set<string>();
+  for (const item of activeDelegations) {
+    const key = item.agent
+      ? `agent:${item.agent.id}`
+      : item.remoteDeviceName
+        ? `remote:${item.remoteDeviceName}:${item.agentName ?? ""}`
+        : item.subagent
+          ? `subagent:${item.subagentModel ?? "default"}`
+          : `other:${item.agentName ?? item.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    avatarLeads.push(item);
+    if (avatarLeads.length >= 2) break;
+  }
+
+  return {
+    activeTopics,
+    activeDelegations,
+    waitingItems,
+    unreadDoneItems,
+    visibleItems,
+    topicVisibleCount,
+    delegationVisibleCount,
+    avatarLeads,
+    hasActive: activeItems.length > 0,
+    hasWaiting: waitingItems.length > 0,
+    hasPopoverItems: visibleItems.length > 0,
   };
 }
 
@@ -401,7 +498,8 @@ export function arrangeMasterPad({
       }
       continue;
     }
-    const clearAt = Math.max(item.doneAt, touchedAt) + PAD_READ_GRACE_MS;
+    const clearAt =
+      Math.max(item.doneAt, item.readAt ?? 0, touchedAt) + PAD_READ_GRACE_MS;
     const remainingMs = clearAt - nowMs;
     if (remainingMs <= 0) {
       cleared.push({ item, clearedAt: clearAt });
@@ -437,4 +535,68 @@ export function nextPadPhaseChangeAt(
     }
   }
   return next;
+}
+
+export interface MasterPadOpenState {
+  /** Persisted user preference when the pad has visible rows. */
+  storedExpanded: boolean;
+  /** Transient manual open state when the pad has no visible rows. */
+  emptyExpanded: boolean;
+}
+
+/**
+ * Whether the non-compact floating card should be open.
+ * Empty pads stay collapsed until explicitly opened by the user so an empty
+ * floating card never covers the chat column by default.
+ */
+export function isMasterPadCardOpen(
+  state: MasterPadOpenState,
+  hasRows: boolean,
+): boolean {
+  return hasRows ? state.storedExpanded : state.emptyExpanded;
+}
+
+/**
+ * Toggles the non-compact floating card. Toggling while empty never overwrites
+ * the user's persisted preference for populated pads.
+ */
+export function toggleMasterPadOpen(
+  state: MasterPadOpenState,
+  hasRows: boolean,
+): { next: MasterPadOpenState; persistExpanded?: boolean } {
+  if (hasRows) {
+    const storedExpanded = !state.storedExpanded;
+    return {
+      next: { storedExpanded, emptyExpanded: false },
+      persistExpanded: storedExpanded,
+    };
+  }
+  return {
+    next: { ...state, emptyExpanded: !state.emptyExpanded },
+  };
+}
+
+/**
+ * Reconciles open state when `hasRows` flips between empty and populated:
+ * - Empty -> populated while the user explicitly had the empty card open keeps
+ *   the card open seamlessly and clears the transient empty flag.
+ * - Populated -> empty folds the floating card back into the permanent top-bar
+ *   trigger without changing the saved populated preference.
+ */
+export function reconcileMasterPadOpenOnRowsChange(
+  state: MasterPadOpenState,
+  prevHasRows: boolean,
+  nextHasRows: boolean,
+): { next: MasterPadOpenState; persistExpanded?: boolean } {
+  if (prevHasRows === nextHasRows) return { next: state };
+  if (nextHasRows) {
+    if (state.emptyExpanded) {
+      return {
+        next: { storedExpanded: true, emptyExpanded: false },
+        persistExpanded: state.storedExpanded ? undefined : true,
+      };
+    }
+    return { next: state };
+  }
+  return { next: { ...state, emptyExpanded: false } };
 }

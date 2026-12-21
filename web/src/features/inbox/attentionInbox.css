@@ -261,6 +261,14 @@
   flex-direction: column;
   gap: 2px;
 }
+.master-pad-empty {
+  flex: none;
+  margin: 0;
+  padding: 2px 14px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+}
 .master-pad-row-wrap {
   position: relative;
   flex: none;
@@ -379,11 +387,15 @@
 }
 
 .master-pad-foot {
-  flex: none;
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
   padding: 4px 6px 6px;
   border-top: 1px dashed var(--surface-border);
 }
 .master-pad-foot-btn {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -408,6 +420,7 @@
   color: var(--foreground);
 }
 .master-pad-cleared {
+  min-height: 0;
   max-height: 172px;
   margin: 0;
   padding: 2px 0 0;
