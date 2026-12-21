@@ -85,6 +85,10 @@ import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import { useGitRoots } from "@/features/diff/useGitRoots";
 import { findLatestChangeRunId } from "@/features/diff/changeActions";
 import {
+  isReadOnlyBotChannel,
+  useChannelSummaries,
+} from "@/features/plugins/channelQuery";
+import {
   ConversationNoteLinks,
   useLinkedNotes,
 } from "@/features/tasks/ConversationNoteLinks";
@@ -1545,7 +1549,13 @@ function TopicConversationContent({
   });
   const { data: overview } = useChatActivity(session.chatId, enabled);
   const parentChat = overview?.chat;
-  const isFeishuBotChat = parentChat?.channel === "feishu";
+  const { data: channelSummaries } = useChannelSummaries(
+    enabled && Boolean(parentChat?.channel || session.channel),
+  );
+  const isFeishuBotChat = isReadOnlyBotChannel(
+    parentChat?.channel,
+    channelSummaries,
+  );
   const effectiveTaskId =
     session.taskId || (session.kind === "main" ? parentChat?.taskId : undefined);
   const stopFeishuRun = useMutation({
@@ -1841,7 +1851,8 @@ function TopicConversationContent({
       );
   });
   const channelOrigin =
-    session.channel && session.channel.channel !== "feishu"
+    session.channel &&
+    !isReadOnlyBotChannel(session.channel.channel, channelSummaries)
       ? session.channel
       : undefined;
   const channelNotice = channelOrigin

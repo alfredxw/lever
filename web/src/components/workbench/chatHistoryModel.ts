@@ -24,6 +24,9 @@ export type ChatSourceBadge =
   | "user"
   | "larkx"
   | "feishu"
+  | "telegram"
+  | "slack"
+  | "discord"
   | "channel"
   | "automation"
   | "task"
@@ -112,6 +115,15 @@ export function classifyChatSource(chat: Pick<Chat, "source" | "channel">): {
       }
       if (channel === "feishu" || channel === "lever.feishu") {
         return { group: "channel", badge: "feishu" };
+      }
+      if (channel === "telegram" || channel === "lever.telegram") {
+        return { group: "channel", badge: "telegram" };
+      }
+      if (channel === "slack" || channel === "lever.slack") {
+        return { group: "channel", badge: "slack" };
+      }
+      if (channel === "discord" || channel === "lever.discord") {
+        return { group: "channel", badge: "discord" };
       }
       return { group: "channel", badge: "channel" };
     }

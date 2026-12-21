@@ -190,9 +190,15 @@ export function RunMessages({
         }}
       />
     );
-  const retryReply = useMutation({
-    mutationFn: () => host.api(`/runs/${run.id}/channel-reply/retry`, {}),
+  const [confirmUnknownRetry, setConfirmUnknownRetry] = useState(false);
+  const retryReply = useMutation<unknown, Error, boolean>({
+    mutationFn: (confirmUnknown) =>
+      host.api(
+        `/runs/${run.id}/channel-reply/retry`,
+        confirmUnknown ? { confirmUnknown: true } : {},
+      ),
     onSuccess: () => {
+      setConfirmUnknownRetry(false);
       void host.client.invalidateQueries({ queryKey: ["chat", run.chatId] });
       void host.client.invalidateQueries({
         queryKey: ["session", run.sessionId],
@@ -563,11 +569,42 @@ export function RunMessages({
                     variant="ghost"
                     size="sm"
                     disabled={retryReply.isPending}
-                    onClick={() => retryReply.mutate()}
+                    onClick={() => retryReply.mutate(false)}
                   >
                     {t("channels.retryReply")}
                   </Button>
                 )}
+                {run.channel.status === "unknown" &&
+                  (confirmUnknownRetry ? (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span>{t("channels.retryUnknownPrompt")}</span>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={retryReply.isPending}
+                        onClick={() => retryReply.mutate(true)}
+                      >
+                        {t("channels.retryUnknownConfirm")}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        disabled={retryReply.isPending}
+                        onClick={() => setConfirmUnknownRetry(false)}
+                      >
+                        {t("common.cancel")}
+                      </Button>
+                    </span>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={retryReply.isPending}
+                      onClick={() => setConfirmUnknownRetry(true)}
+                    >
+                      {t("channels.retryUnknown")}
+                    </Button>
+                  ))}
               </div>
             )}
           {retryReply.error && <ErrorNotice error={retryReply.error} />}

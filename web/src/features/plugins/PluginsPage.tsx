@@ -59,6 +59,7 @@ import { useTaskSources } from "@/features/tasks/TaskSources";
 import {
   PluginCard,
   PluginIcon,
+  isBotChannelPlugin,
   isFeishuPlugin,
   isPersonalChannelPlugin,
   pluginDescription,
@@ -67,7 +68,12 @@ import {
 } from "./PluginCard";
 import { FeishuChannel } from "./FeishuChannel";
 import { PersonalChannel } from "./PersonalChannel";
-import { useFeishuChannel } from "./channelQuery";
+import { BotChannelPluginView } from "./BotChannelPluginView";
+import {
+  channelSummaryByChannel,
+  useChannelSummaries,
+  useFeishuChannel,
+} from "./channelQuery";
 import { pluginsQuery, pluginUpdateSettingsQuery } from "./pluginsQuery";
 import {
   PluginPackageDialog,
@@ -403,6 +409,11 @@ export default function PluginsPage({
     !!plugins.data?.some(isFeishuPlugin),
     inOverview,
   );
+  const channelSummaries = useChannelSummaries(
+    !!plugins.data?.some((p) => !!p.manifest.contributes.channels?.length),
+  );
+  const summaryFor = (item: Plugin) =>
+    channelSummaryByChannel(item.id, channelSummaries.data);
   const signalFor = (item: Plugin) =>
     pluginSignal(
       item,
@@ -410,6 +421,7 @@ export default function PluginsPage({
       providers.isError,
       isFeishuPlugin(item) ? feishu.data : undefined,
       t,
+      isFeishuPlugin(item) ? undefined : summaryFor(item),
     );
   const detailSignal = plugin && signalFor(plugin);
   const eligible = (plugins.data ?? []).filter((item) => {
@@ -511,9 +523,16 @@ export default function PluginsPage({
   const isBuiltinLarkx =
     !!plugin && plugin.builtin && plugin.manifest.id === "lever.larkx";
   const isChannel =
-    !!plugin && (isFeishuPlugin(plugin) || isPersonalChannelPlugin(plugin));
+    !!plugin &&
+    (isFeishuPlugin(plugin) ||
+      isPersonalChannelPlugin(plugin) ||
+      isBotChannelPlugin(plugin));
   const hasRichConfig =
-    isChannel || hasProviders || hasTaskSources || hasEventSources || hasViews;
+    isChannel ||
+    hasProviders ||
+    hasTaskSources ||
+    hasEventSources ||
+    hasViews;
   const isFeishuDetail = !!plugin && isFeishuPlugin(plugin);
   const feishuWorkspaceActive = isFeishuDetail && detailTab === "config";
 
@@ -943,6 +962,7 @@ export default function PluginsPage({
                         providers={providers.data}
                         signal={signalFor(entry)}
                         channel={channel}
+                        channelSummary={channel ? undefined : summaryFor(entry)}
                         channelAgentName={
                           channel ? feishuAgent?.name : undefined
                         }
@@ -1304,6 +1324,14 @@ export default function PluginsPage({
                         agents={agents}
                         onOpenChat={onOpenChat}
                         onOpenReceipt={onOpenPersonalReceipt}
+                      />
+                    )}
+                    {isBotChannelPlugin(plugin) && (
+                      <BotChannelPluginView
+                        key={plugin.id}
+                        plugin={plugin}
+                        agents={agents}
+                        onOpenChat={onOpenChat}
                       />
                     )}
                     {hasProviders && (

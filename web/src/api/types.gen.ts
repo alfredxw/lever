@@ -490,6 +490,132 @@ export interface ChannelAgentDraft {
 export interface ChannelTurn {
   status: string;
 }
+export interface ChannelRetryInput {
+  confirmUnknown?: boolean;
+}
+export interface ChannelInstanceStatus {
+  bindingId: string;
+  name: string;
+  enabled: boolean;
+  connection: string;
+  error?: string;
+}
+/**
+ * ChannelSummary exposes cross-platform metadata and health for every built-in
+ * or plugin-provided messaging channel.
+ */
+export interface ChannelSummary {
+  channel: string;
+  pluginId: string;
+  name: string;
+  mode: string; // "bot" | "personal"
+  readOnly: boolean;
+  enabled: boolean;
+  configured: boolean;
+  connection: string;
+  builtinIcon?: string; // "feishu" | "larkx" | "telegram" | "slack" | "discord"
+  hasIcon?: boolean;
+  botCount?: number /* int */;
+  onlineCount?: number /* int */;
+  error?: string;
+  instances?: ChannelInstanceStatus[];
+}
+export interface BotChannelView {
+  pluginId: string;
+  channelId: string;
+  name: string;
+  enabled: boolean;
+  configured: boolean;
+  connection: string;
+  fields: EventSourceField[];
+  capabilities: ChannelCapabilities;
+  setupGuide?: string;
+  bots: BotInstanceView[];
+}
+export interface BotInstanceView {
+  id: string;
+  botId?: string;
+  botName?: string;
+  botUsername?: string;
+  enabled: boolean;
+  connection: string;
+  error?: string;
+  ownerName?: string;
+  chatId?: string;
+  paired: boolean;
+  pairCode?: string;
+  pairCandidate?: string;
+  pairLocked?: boolean;
+  lastMessageAt?: string;
+  configuredFields?: { [key: string]: string};
+  pendingRequests?: BotAccessRequest[];
+  settings: BotInstanceSettings;
+}
+export interface BotAccessRequest {
+  userId: string;
+  name?: string;
+  preview?: string;
+  requestedAt: string;
+}
+export interface BotAccessRequestInput {
+  userId: string;
+  action: string; // "allow_dm" | "grant_admin" | "block" | "dismiss"
+  name?: string;
+}
+export interface BotInstanceSettings {
+  displayName?: string;
+  agentId?: string;
+  selection?: Selection;
+  dmMode?: string; // "continuous" | "topic"
+  streaming: boolean;
+  reaction?: string;
+  reactionDone?: string;
+  groupEnabled: boolean;
+  groupSessionMode?: string; // "per_group" | "per_thread"
+  groupIdleResetHours?: number /* int */;
+  groupMention?: string; // "at_only" | "thread_free" | "yield" | "free"
+  groupReplyTarget?: string; // "topic" | "quote" | "main"
+  dmAccess?: string; // "admin" | "whitelist" | "all"
+  dmWhitelist?: string[];
+  groupAccess?: string; // "whitelist" | "any"
+  admins?: string[];
+  blockedUsers?: string[];
+  hideLocalAddresses: boolean;
+  defaultPrompt?: string;
+  chatOverrides?: BotChatOverride[];
+}
+export interface BotChatOverride {
+  id: string;
+  chatId: string;
+  chatName?: string;
+  enabled: boolean;
+  sessionMode?: string; // "" | "per_group" | "per_thread" | "pinned"
+  targetChatId?: string;
+  targetSessionId?: string;
+  targetTitle?: string;
+  idleResetHours?: number /* int */;
+  promptMode?: string; // "append" | "replace"
+  prompt?: string;
+  selection?: Selection;
+  groupMention?: string;
+  groupReplyTarget?: string;
+}
+export interface BotKnownChat {
+  chatId: string;
+  name: string;
+  members?: number /* int */;
+}
+export interface BotCreateInput {
+  displayName?: string;
+  agentId?: string;
+  preset?: string; // "personal" | "dev" | "oncall"
+  credentials: { [key: string]: string};
+  settings?: BotInstanceSettings;
+}
+export interface BotCredentialsInput {
+  displayName?: string;
+  credentials: { [key: string]: string};
+}
 export interface ChannelOrigin {
   channel: string;
   chatId?: string;
@@ -2338,6 +2464,7 @@ export interface Conversation {
   pinnedAt?: number /* int64 */;
   evidences?: SessionEvidence[];
   prBinding?: SessionPRBinding;
+  channel?: ChannelOrigin;
 }
 /**
  * ReadRange covers (After, Through] in one session's event sequence.
@@ -3484,11 +3611,29 @@ export interface EventSourceField {
   default?: string;
   placeholder?: string;
 }
+export interface ChannelCapabilities {
+  dm?: boolean;
+  group?: boolean;
+  threads?: boolean;
+  editMessage?: boolean;
+  reactions?: boolean;
+  history?: boolean;
+  listChats?: boolean;
+  contacts?: boolean;
+  mediaInbound?: boolean;
+  mediaOutbound?: boolean;
+  proactiveSend?: boolean;
+  maxMessageChars?: number /* int */;
+}
 export interface ChannelContribution {
   id: string;
   name: string;
   driver?: string;
   command?: string;
+  icon?: string;
+  fields?: EventSourceField[];
+  capabilities?: ChannelCapabilities;
+  setupGuide?: string;
 }
 export interface TaskSourceContribution {
   id: string;

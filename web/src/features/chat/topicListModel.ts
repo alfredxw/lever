@@ -432,6 +432,25 @@ export function summarizeTopicDiff(
   return { files: byKey.size, additions, deletions, paths };
 }
 
+const KNOWN_READONLY_BOT_CHANNELS = new Set([
+  "feishu",
+  "lever.feishu",
+  "lever.telegram",
+  "lever.slack",
+  "lever.discord",
+]);
+
+function isReadOnlyBotChannelId(
+  channel: string | undefined,
+  readOnlyChannels?: ReadonlySet<string>,
+): boolean {
+  if (!channel) return false;
+  return (
+    KNOWN_READONLY_BOT_CHANNELS.has(channel) ||
+    Boolean(readOnlyChannels?.has(channel))
+  );
+}
+
 /**
  * All-Sessions hub defaults to the cross-chat unified sessions list whenever
  * the Agent has sessions to display (including single-chat Agents).
@@ -449,7 +468,7 @@ export function shouldDefaultAggregateTopics({
   if (hasDelegationSource && activeChatCount < 2) return false;
   if (!chat) return true;
   if (activeChatCount >= 2) return true;
-  return !chat.channel || chat.channel !== "feishu";
+  return !isReadOnlyBotChannelId(chat.channel);
 }
 
 export function extractRelatedReferences(
@@ -627,13 +646,13 @@ export function resolveDefaultSendChatId(
     !c.channel && !c.taskId && (!c.source || c.source === "user");
   let bestNormal: { id: string; ms: number } | undefined;
   let fallback: string | undefined;
-  let fallbackChatIsFeishu = false;
+  let fallbackChatIsReadOnlyBot = false;
   for (const chat of chats) {
     if (chat.agentId !== agentId) continue;
-    if (chat.id === fallbackChatId && chat.channel === "feishu") {
-      fallbackChatIsFeishu = true;
+    if (chat.id === fallbackChatId && isReadOnlyBotChannelId(chat.channel)) {
+      fallbackChatIsReadOnlyBot = true;
     }
-    if (chat.channel === "feishu") continue;
+    if (isReadOnlyBotChannelId(chat.channel)) continue;
     fallback ??= chat.id;
     if (!isNormalUser(chat)) continue;
     const ms = Date.parse(chat.updatedAt || chat.createdAt || "") || 0;
@@ -642,7 +661,7 @@ export function resolveDefaultSendChatId(
     }
   }
   if (bestNormal) return bestNormal.id;
-  if (fallbackChatId && !fallbackChatIsFeishu) return fallbackChatId;
+  if (fallbackChatId && !fallbackChatIsReadOnlyBot) return fallbackChatId;
   return fallback ?? "";
 }
 

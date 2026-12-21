@@ -66,7 +66,12 @@ import {
 import { ErrorNotice, Loading } from "@/components/common";
 import { useEventCallback } from "@/hooks/useEventCallback";
 import { useProviders } from "@/features/runtime/queries";
-import { useFeishuChannel } from "@/features/plugins/channelQuery";
+import {
+  channelSummaryByChannel,
+  isReadOnlyBotChannel,
+  useChannelSummaries,
+  useFeishuChannel,
+} from "@/features/plugins/channelQuery";
 import { usePreferences } from "@/features/settings/Preferences";
 import { Composer, type TopicLauncherToggle } from "./Composer";
 import {
@@ -551,7 +556,10 @@ function ChatContent(props: ChatProps) {
     overviewChat ??
     (lastChatRef.current?.id === chatId ? lastChatRef.current : undefined);
   const channel = chatMeta?.channel;
-  const botChat = channel === "feishu";
+  const { data: channelSummaries } = useChannelSummaries(visible && Boolean(channel));
+  const botChat = isReadOnlyBotChannel(channel, channelSummaries);
+  const isFeishuBot = channel === "feishu";
+  const channelSummary = channelSummaryByChannel(channel, channelSummaries);
   const chatHistoryOverview = agentOverview;
   const stripCurrentChatId =
     !standalone && (effectiveMode === "all" || draftActive) ? "" : chatId;
@@ -815,19 +823,23 @@ function ChatContent(props: ChatProps) {
     }
   }, [activeChats, chatId, onHubChange]);
   const { data: feishu } = useFeishuChannel(
-    visible && botChat && !draftActive && !aggregateAll,
+    visible && isFeishuBot && !draftActive && !aggregateAll,
   );
   const activeFeishuBot = feishu?.bots?.find((b) => b.chatId === chatId);
-  const feishuActiveHere = feishu
-    ? activeFeishuBot
-      ? feishu.enabled && activeFeishuBot.enabled
-      : feishu.chatId === chatId && feishu.enabled && !feishu.paused
-    : false;
-  const feishuHistoryChat = feishu
-    ? feishu.bots?.length
-      ? !activeFeishuBot && feishu.bots.every((b) => !b.enabled)
-      : feishu.chatId !== chatId
-    : false;
+  const feishuActiveHere = isFeishuBot
+    ? feishu
+      ? activeFeishuBot
+        ? feishu.enabled && activeFeishuBot.enabled
+        : feishu.chatId === chatId && feishu.enabled && !feishu.paused
+      : false
+    : botChat && (channelSummary?.enabled ?? true);
+  const feishuHistoryChat = isFeishuBot
+    ? feishu
+      ? feishu.bots?.length
+        ? !activeFeishuBot && feishu.bots.every((b) => !b.enabled)
+        : feishu.chatId !== chatId
+      : false
+    : botChat && channelSummary !== undefined && !channelSummary.enabled;
   const stop = useMutation({
     mutationFn: (runId: string) => host.api(`/runs/${runId}/stop`, {}),
     onError: (error) => toast.error(error.message),
@@ -1954,9 +1966,13 @@ function ChatContent(props: ChatProps) {
         chatsById.get(sendChatId) ??
         effectiveChatMeta)
       : effectiveChatMeta;
-  const composerReadOnlyBot = !aggregateAll && sendChatMeta.channel === "feishu";
+  const sendChatReadOnlyBot = isReadOnlyBotChannel(
+    sendChatMeta.channel,
+    channelSummaries,
+  );
+  const composerReadOnlyBot = !aggregateAll && sendChatReadOnlyBot;
   const aggregateDraftAgentId =
-    aggregateAll && (!sendChatId || sendChatMeta.channel === "feishu")
+    aggregateAll && (!sendChatId || sendChatReadOnlyBot)
       ? agent.id
       : undefined;
   const launchingNewTopic = Boolean(

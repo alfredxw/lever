@@ -1,7 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
+  BotChannelView,
+  BotKnownChat,
   ChannelRegistration,
+  ChannelSummary,
   ChannelView,
   FeishuBotView,
   FeishuKnownChat,
@@ -141,4 +145,142 @@ export function useFeishuBotTargets(
     },
     staleTime: 15_000,
   });
+}
+
+export const channelSummariesQueryKey = ["channels", "summary"] as const;
+
+export function useChannelSummaries(enabled = true) {
+  const host = useHost();
+  return useQuery({
+    queryKey: [...channelSummariesQueryKey, host.id],
+    enabled,
+    queryFn: ({ signal }) =>
+      host.api<ChannelSummary[]>("/channels/summary", undefined, "GET", signal),
+    staleTime: 15_000,
+  });
+}
+
+export function channelSummaryByChannel(
+  channel: string | undefined,
+  summaries: readonly ChannelSummary[] | undefined,
+): ChannelSummary | undefined {
+  if (!channel || !summaries?.length) return undefined;
+  return summaries.find(
+    (s) =>
+      s.channel === channel ||
+      s.pluginId === channel ||
+      (channel === "feishu" && s.pluginId === "lever.feishu"),
+  );
+}
+
+const KNOWN_READONLY_BOT_CHANNELS = new Set([
+  "feishu",
+  "lever.feishu",
+  "lever.telegram",
+  "lever.slack",
+  "lever.discord",
+]);
+
+export function isReadOnlyBotChannel(
+  channel: string | undefined,
+  summaries?: readonly ChannelSummary[],
+): boolean {
+  if (!channel) return false;
+  if (KNOWN_READONLY_BOT_CHANNELS.has(channel)) return true;
+  const found = channelSummaryByChannel(channel, summaries);
+  return Boolean(found?.readOnly);
+}
+
+export function botChannelPath(pluginId: string) {
+  return `/plugins/${encodeURIComponent(pluginId)}/bot-channel`;
+}
+
+export function botChannelQueryKey(pluginId: string) {
+  return ["channel", "bot", pluginId] as const;
+}
+
+export function useBotChannel(
+  pluginId: string,
+  enabled: boolean,
+  poll = false,
+) {
+  return useQuery({
+    queryKey: botChannelQueryKey(pluginId),
+    enabled: !!pluginId && enabled,
+    queryFn: ({ signal }) =>
+      api<BotChannelView>(botChannelPath(pluginId), undefined, "GET", signal),
+    refetchInterval: (query) => {
+      const view = query.state.data;
+      if (!poll || !view?.enabled) return false;
+      const bots = view.bots ?? [];
+      if (bots.length === 0) return false;
+      const pairing = bots.some((b) => !!b.pairCode || !!b.pairCandidate);
+      return pairing ? 1500 : 5000;
+    },
+  });
+}
+
+export function useBotChannelChats(
+  pluginId: string,
+  botId: string | undefined,
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey: ["channel", "bot", pluginId, "chats", botId],
+    enabled: !!pluginId && !!botId && enabled,
+    queryFn: ({ signal }) =>
+      api<BotKnownChat[]>(
+        `${botChannelPath(pluginId)}/bots/${encodeURIComponent(botId!)}/chats`,
+        undefined,
+        "GET",
+        signal,
+      ),
+    staleTime: 30_000,
+  });
+}
+
+export function useBotChannelTargets(
+  pluginId: string,
+  botId: string | undefined,
+  agentId: string | undefined,
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey: ["channel", "bot", pluginId, "targets", botId, agentId ?? ""],
+    enabled: !!pluginId && !!botId && !!agentId && enabled,
+    queryFn: ({ signal }) => {
+      const qs = agentId ? `?agentId=${encodeURIComponent(agentId)}` : "";
+      return api<FeishuLeverTarget[]>(
+        `${botChannelPath(pluginId)}/bots/${encodeURIComponent(botId!)}/targets${qs}`,
+        undefined,
+        "GET",
+        signal,
+      );
+    },
+    staleTime: 15_000,
+  });
+}
+
+export function channelSummarySignalState(
+  summary: ChannelSummary,
+):
+  | "online"
+  | "connecting"
+  | "error"
+  | "notConfigured"
+  | "offline"
+  | undefined {
+  if (!summary.enabled) return undefined;
+  if (!summary.configured) return "notConfigured";
+  if (summary.connection === "online") return "online";
+  if (summary.connection === "connecting") return "connecting";
+  if (
+    summary.connection === "error" ||
+    summary.connection === "auth_failed" ||
+    summary.connection === "conflict" ||
+    summary.connection === "expired"
+  ) {
+    return "error";
+  }
+  return "offline";
 }

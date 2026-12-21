@@ -21,6 +21,9 @@ export function ChatSourceIcon({
   switch (badge) {
     case "larkx":
     case "feishu":
+    case "telegram":
+    case "slack":
+    case "discord":
     case "channel":
       return <Send size={size} className={className} aria-hidden="true" />;
     case "automation":

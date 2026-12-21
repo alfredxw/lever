@@ -9,12 +9,20 @@ import {
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import type { ReactNode } from "react";
-import type { ChannelView, Plugin, ProviderInfo } from "@/api/types.gen";
+import type {
+  ChannelSummary,
+  ChannelView,
+  Plugin,
+  ProviderInfo,
+} from "@/api/types.gen";
 import { RuntimeIcon } from "@/components/RuntimeIcon";
 import { Button } from "@/components/ui/button";
-import { feishuStatus } from "./channelQuery";
+import { channelSummarySignalState, feishuStatus } from "./channelQuery";
 import { PluginViewIcon } from "./views/PluginViewIcon";
+import discordMark from "./icons/discord.svg";
 import larkMark from "./icons/lark.svg";
+import slackMark from "./icons/slack.svg";
+import telegramMark from "./icons/telegram.svg";
 
 function pluginRuntimeStatus(
   plugin: Plugin,
@@ -50,6 +58,7 @@ export function pluginSignal(
   detectionFailed: boolean,
   channel: ChannelView | undefined,
   t: TFunction,
+  channelSummary?: ChannelSummary,
 ): PluginSignal {
   if (!plugin.enabled) return { label: t("plugins.off"), tone: "muted" };
   const status = pluginRuntimeStatus(plugin, providers, detectionFailed);
@@ -66,6 +75,21 @@ export function pluginSignal(
   }
   if (channel) {
     const state = feishuStatus(channel);
+    if (!state) return { label: t("plugins.channelOff"), tone: "muted" };
+    return {
+      label: t(`channels.status.${state}`),
+      tone:
+        state === "online"
+          ? "positive"
+          : state === "connecting"
+            ? "running"
+            : state === "error"
+              ? "error"
+              : "attention",
+    };
+  }
+  if (channelSummary) {
+    const state = channelSummarySignalState(channelSummary);
     if (!state) return { label: t("plugins.channelOff"), tone: "muted" };
     return {
       label: t(`channels.status.${state}`),
@@ -103,6 +127,10 @@ export const isPersonalChannelPlugin = (plugin: Plugin) =>
   !!plugin.manifest.contributes.channels?.some(
     (channel) => channel.driver === "personal-stdio-v1",
   );
+export const isBotChannelPlugin = (plugin: Plugin) =>
+  !!plugin.manifest.contributes.channels?.some(
+    (channel) => channel.driver === "bot-stdio-v1",
+  );
 
 export function pluginName(plugin: Plugin, t: TFunction) {
   if (isFeishuPlugin(plugin)) return t("channels.feishu");
@@ -121,14 +149,41 @@ export function PluginIcon({ plugin, size }: { plugin: Plugin; size: number }) {
       />
     );
   }
+  if (plugin.id === "lever.telegram") {
+    return (
+      <img src={telegramMark} alt="" width={size} height={size} className="shrink-0" />
+    );
+  }
+  if (plugin.id === "lever.slack") {
+    return (
+      <img src={slackMark} alt="" width={size} height={size} className="shrink-0" />
+    );
+  }
+  if (plugin.id === "lever.discord") {
+    return (
+      <img src={discordMark} alt="" width={size} height={size} className="shrink-0" />
+    );
+  }
   if (
     plugin.id === "lever.feishu" ||
     plugin.id === "lever.lark-todos" ||
-    isPersonalChannelPlugin(plugin)
+    (plugin.builtin && plugin.manifest.id === "lever.larkx")
   ) {
     return (
       <img
         src={larkMark}
+        alt=""
+        width={size}
+        height={size}
+        className="shrink-0"
+      />
+    );
+  }
+  const customChannelIcon = plugin.manifest.contributes.channels?.[0]?.icon;
+  if (customChannelIcon && customChannelIcon.toLowerCase().endsWith(".svg")) {
+    return (
+      <img
+        src={`/api/plugins/${encodeURIComponent(plugin.id)}/channel-icon?rev=${encodeURIComponent(plugin.revision ?? "")}`}
         alt=""
         width={size}
         height={size}
@@ -171,6 +226,7 @@ export function PluginCard({
   updateAvailable,
   checkFailed,
   channel,
+  channelSummary,
   channelAgentName,
   taskSourceCount,
   eventConsumerCount,
@@ -183,6 +239,7 @@ export function PluginCard({
   updateAvailable?: boolean;
   checkFailed?: boolean;
   channel?: ChannelView;
+  channelSummary?: ChannelSummary;
   channelAgentName?: string;
   taskSourceCount?: number;
   eventConsumerCount?: number;
@@ -192,20 +249,23 @@ export function PluginCard({
   const { t } = useTranslation();
   const description = pluginDescription(plugin, t);
   const name = pluginName(plugin, t);
-  const botCount = channel?.bots?.length ?? 0;
+  const botCount = channel?.bots?.length ?? channelSummary?.botCount ?? 0;
   const route =
     botCount > 1
       ? t("channels.bot.count", { count: botCount })
       : channel?.ownerName
         ? [channel.ownerName, channelAgentName].filter(Boolean).join(" → ")
         : botCount === 1
-          ? [
-              channel?.bots?.[0]?.settings.displayName ||
-                channel?.bots?.[0]?.botName,
-              channelAgentName,
-            ]
-              .filter(Boolean)
-              .join(" → ")
+          ? channel
+            ? [
+                channel?.bots?.[0]?.settings.displayName ||
+                  channel?.bots?.[0]?.botName,
+                channelAgentName,
+              ]
+                .filter(Boolean)
+                .join(" → ")
+            : channelSummary?.instances?.[0]?.name ||
+              t("channels.bot.count", { count: 1 })
           : undefined;
   const connections = providers?.filter((p) => p.pluginId === plugin.id);
   const signedOut = connections?.filter(
