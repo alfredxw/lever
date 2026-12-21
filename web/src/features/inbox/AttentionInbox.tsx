@@ -73,6 +73,10 @@ import type {
   ScriptDecisionOption,
   SendInput,
 } from "@/api/types.gen";
+import {
+  formatForgeBadge,
+  resolveForgeKind,
+} from "@/features/diff/prWatchModel";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownMenu,
@@ -499,10 +503,14 @@ function PRWatchAlertDetailCard({
   });
 
   const busy = disabled || sendFix.isPending || dismiss.isPending;
-  const isGitLab = alert.provider === "gitlab";
-  const refBadge = isGitLab
-    ? `GitLab MR !${alert.prNumber}`
-    : `GitHub PR #${alert.prNumber}`;
+  const isGitLab =
+    resolveForgeKind(alert.provider, alert.providerKind) === "gitlab";
+  const refBadge = formatForgeBadge(
+    alert.provider,
+    alert.providerKind,
+    alert.providerName,
+    alert.prNumber,
+  );
   const shortSha = alert.headSha ? alert.headSha.slice(0, 7) : "";
 
   return (

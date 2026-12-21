@@ -1,6 +1,7 @@
 import {
   Bot,
   Database,
+  GitPullRequest,
   LayoutGrid,
   MessagesSquare,
   Puzzle,
@@ -24,6 +25,7 @@ const kinds = {
   taskSources: { label: "plugins.kind.taskSources", icon: Rss },
   eventSources: { label: "plugins.kind.eventSources", icon: Zap },
   resourceSources: { label: "plugins.kind.resourceSources", icon: Database },
+  gitForges: { label: "plugins.kind.gitForges", icon: GitPullRequest },
   providers: { label: "plugins.kind.providers", icon: Bot },
 } as const satisfies Record<
   keyof PluginContributions,

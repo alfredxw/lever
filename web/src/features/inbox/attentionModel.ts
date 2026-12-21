@@ -18,6 +18,7 @@ import type { NodeOverview } from "../nodes/nodes.ts";
 import type { WorkbenchOverview } from "../../components/workbench/workbenchOverview.ts";
 
 import { notifyPolicyOf } from "../automations/automationAttention.ts";
+import { formatForgeSourceLabel } from "../diff/prWatchModel.ts";
 
 export type AttentionDomain = "agent" | "automation" | "works";
 
@@ -699,6 +700,11 @@ export function selectUnifiedAttentionItems(params: {
           text: alert.logExcerpt.trim(),
         });
       }
+      const forgeSourceLabel = formatForgeSourceLabel(
+        alert.provider,
+        alert.providerKind,
+        alert.providerName,
+      );
       agentItems.push({
         id: `${host.hostId}:pr:${alert.id}`,
         hostId: host.hostId,
@@ -706,10 +712,10 @@ export function selectUnifiedAttentionItems(params: {
         kind: "pr_watch",
         title: alert.title,
         subtitle: alert.summary || `${alert.repo} · ${alert.headSha?.slice(0, 7) ?? ""}`,
-        sourceLabel: alert.provider === "gitlab" ? "GitLab MR" : "GitHub PR",
+        sourceLabel: forgeSourceLabel,
         agent,
         agentId: alert.agentId || undefined,
-        agentName: agent?.name || (alert.provider === "gitlab" ? "GitLab MR" : "GitHub PR"),
+        agentName: agent?.name || forgeSourceLabel,
         topicTitle,
         nodeId: host.isRemote ? host.node?.nodeId : undefined,
         nodeName: host.node?.name,

@@ -16,6 +16,7 @@ import {
 import { toast } from "sonner";
 import type { QueryClient } from "@tanstack/react-query";
 import { clientApi, localQueryClient } from "@/api/client";
+import { formatForgeBadge } from "@/features/diff/prWatchModel";
 import { useHost } from "@/api/hostContext";
 import type { SessionEvidence, SessionEvidenceInput } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
@@ -288,15 +289,12 @@ function EvidenceDetailBody({
   const shortSuperseded = item.supersededBySha
     ? item.supersededBySha.slice(0, 7)
     : "";
-  const forgeBadge = item.provider
-    ? item.provider === "gitlab"
-      ? item.prNumber
-        ? `GitLab MR !${item.prNumber}`
-        : "GitLab"
-      : item.prNumber
-        ? `GitHub PR #${item.prNumber}`
-        : "GitHub"
-    : "";
+  const forgeBadge = formatForgeBadge(
+    item.provider,
+    item.providerKind,
+    item.providerName,
+    item.prNumber,
+  );
 
   const handleStatusChange = async (next: string) => {
     if (!next || next === status || updatingStatus) return;

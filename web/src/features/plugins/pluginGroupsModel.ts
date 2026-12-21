@@ -18,6 +18,7 @@ export const PLUGIN_KIND_ORDER = [
   "taskSources",
   "eventSources",
   "resourceSources",
+  "gitForges",
   "providers",
 ] as const satisfies readonly (keyof PluginContributions)[];
 

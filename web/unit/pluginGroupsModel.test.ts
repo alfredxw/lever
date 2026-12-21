@@ -42,17 +42,33 @@ test("PLUGIN_KIND_ORDER places channels first and providers last", () => {
     "taskSources",
     "eventSources",
     "resourceSources",
+    "gitForges",
     "providers",
   ]);
 });
 
 test("pluginPrimaryKind follows display priority for multi-contribution plugins", () => {
   const hybrid = makePlugin("hybrid", "Hybrid", {
-    providers: [{ id: "p", name: "P", driver: "acp" }],
+    providers: [{ id: "p", name: "P", driver: "acp", command: "", args: [] }],
     channels: [{ id: "c", name: "C" }],
     taskSources: [{ id: "t", name: "T" }],
   });
   assert.equal(pluginPrimaryKind(hybrid), "channels");
+
+  const forgeOnly = makePlugin("codebase", "Codebase", {
+    providers: [],
+    gitForges: [
+      {
+        id: "codebase",
+        name: "Codebase",
+        driver: "forge-stdio-v1",
+        command: "bin/forge",
+        hosts: ["code.example.org"],
+        kind: "gitlab",
+      },
+    ],
+  });
+  assert.equal(pluginPrimaryKind(forgeOnly), "gitForges");
 
   const empty = makePlugin("empty", "Empty", { providers: [] });
   assert.equal(pluginPrimaryKind(empty), "other");

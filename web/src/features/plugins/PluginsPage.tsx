@@ -87,6 +87,7 @@ import {
   PluginEventSourcesSchemaDisclosure,
 } from "./PluginEventSourcesPanel";
 import { PluginViewsPanel } from "./PluginViewsPanel";
+import { PluginGitForgesPanel } from "./PluginGitForgesPanel";
 import { PluginSubscriptionsView } from "./PluginSubscriptionsView";
 import { McpServersView } from "./McpServersView";
 import {
@@ -519,6 +520,7 @@ export default function PluginsPage({
   const hasProviders = !!plugin?.manifest.contributes.providers?.length;
   const hasTaskSources = !!plugin?.manifest.contributes.taskSources?.length;
   const hasEventSources = !!plugin?.manifest.contributes.eventSources?.length;
+  const hasGitForges = !!plugin?.manifest.contributes.gitForges?.length;
   const hasViews = !!plugin?.manifest.contributes.views?.length;
   const isBuiltinLarkx =
     !!plugin && plugin.builtin && plugin.manifest.id === "lever.larkx";
@@ -532,6 +534,7 @@ export default function PluginsPage({
     hasProviders ||
     hasTaskSources ||
     hasEventSources ||
+    hasGitForges ||
     hasViews;
   const isFeishuDetail = !!plugin && isFeishuPlugin(plugin);
   const feishuWorkspaceActive = isFeishuDetail && detailTab === "config";
@@ -1378,6 +1381,7 @@ export default function PluginsPage({
                         onOpenAutomations={onOpenAutomations}
                       />
                     )}
+                    {hasGitForges && <PluginGitForgesPanel plugin={plugin} />}
                     {hasViews && (
                       <PluginViewsPanel
                         plugin={plugin}

@@ -81,6 +81,20 @@ function entries(t: TFunction, manifest?: PluginManifest) {
       [item.name, item.driver, item.command].filter(Boolean).join(" · "),
     );
   }
+  for (const item of manifest?.contributes.gitForges ?? []) {
+    items.set(
+      t("plugins.kind.gitForges") + " / " + item.id,
+      [
+        item.name,
+        item.kind || "gitlab",
+        item.driver,
+        item.command,
+        item.hosts?.length ? `hosts(${item.hosts.join(", ")})` : "",
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    );
+  }
   for (const item of manifest?.contributes.views ?? []) {
     items.set(
       t("plugins.kind.views") + " / " + item.id,
@@ -112,6 +126,7 @@ function hasLocalExecutable(manifest?: PluginManifest) {
       c.eventSources?.length ||
       c.taskSources?.length ||
       c.resourceSources?.length ||
+      c.gitForges?.length ||
       c.views?.some((item) => Boolean(item.backend?.command)),
   );
 }

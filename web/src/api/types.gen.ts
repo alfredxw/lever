@@ -1033,8 +1033,17 @@ export interface PluginStorageEntry {
 // source: pr_watch.go
 
 /**
+ * PRCheckOperation describes a plugin-provided interactive action on a check run
+ * (for example retrying a failed job or triggering an optional check).
+ */
+export interface PRCheckOperation {
+  id: string;
+  label: string;
+  description?: string;
+}
+/**
  * PRCheckItem represents a single CI check run / commit status / pipeline job
- * on a GitHub PR or GitLab MR.
+ * on a GitHub PR, GitLab MR, or plugin Git forge change request.
  */
 export interface PRCheckItem {
   name: string;
@@ -1042,6 +1051,7 @@ export interface PRCheckItem {
   url?: string;
   jobId?: string;
   summary?: string;
+  operations?: PRCheckOperation[];
 }
 /**
  * PRReviewComment represents an unresolved review comment or discussion thread
@@ -1059,11 +1069,13 @@ export interface PRReviewComment {
   resolved?: boolean;
 }
 /**
- * SessionPRBinding links a Lever Session to a GitHub Pull Request or GitLab
- * Merge Request at a concrete head commit SHA.
+ * SessionPRBinding links a Lever Session to a GitHub Pull Request, GitLab
+ * Merge Request, or plugin Git forge change request at a concrete head commit SHA.
  */
 export interface SessionPRBinding {
-  provider: 'github' | 'gitlab';
+  provider: string;
+  providerKind?: 'github' | 'gitlab' | '';
+  providerName?: string;
   host: string;
   repo: string;
   number: number /* int */;
@@ -1095,7 +1107,9 @@ export interface PRWatchAlert {
   sessionId: string;
   chatId: string;
   agentId: string;
-  provider: 'github' | 'gitlab';
+  provider: string;
+  providerKind?: 'github' | 'gitlab' | '';
+  providerName?: string;
   host: string;
   repo: string;
   prNumber: number /* int */;
@@ -1116,7 +1130,9 @@ export interface PRWatchAlert {
  * and open alerts for a Session (used by GitStatusControl and Topic views).
  */
 export interface SessionPRStatusResponse {
-  detectedProvider?: 'github' | 'gitlab' | '';
+  detectedProvider?: string;
+  detectedProviderKind?: 'github' | 'gitlab' | '';
+  detectedProviderName?: string;
   detectedHost?: string;
   detectedRepo?: string;
   detectedBranch?: string;
@@ -1135,6 +1151,21 @@ export interface BindPRWatchInput {
   repo?: string;
   number?: number /* int */;
   enabled?: boolean;
+}
+/**
+ * OperatePRCheckInput invokes a plugin-declared operation on a PR/MR check run.
+ */
+export interface OperatePRCheckInput {
+  checkRunId: string;
+  operationId: string;
+}
+/**
+ * OperatePRCheckResponse reports the operation result together with refreshed PR status.
+ */
+export interface OperatePRCheckResponse {
+  ok: boolean;
+  message?: string;
+  status: SessionPRStatusResponse;
 }
 
 //////////
@@ -3000,7 +3031,9 @@ export interface SessionEvidence {
   summary?: string;
   url?: string;
   source?: string;
-  provider?: 'github' | 'gitlab' | '';
+  provider?: string;
+  providerKind?: 'github' | 'gitlab' | '';
+  providerName?: string;
   host?: string;
   repo?: string;
   prNumber?: number /* int */;
@@ -3594,7 +3627,16 @@ export interface PluginContributions {
   channels?: ChannelContribution[];
   eventSources?: EventSourceContribution[];
   resourceSources?: ResourceSourceContribution[];
+  gitForges?: GitForgeContribution[];
   views?: ViewContribution[];
+}
+export interface GitForgeContribution {
+  id: string;
+  name: string;
+  driver?: string;
+  command?: string;
+  hosts: string[];
+  kind?: 'gitlab' | 'github' | '';
 }
 export interface EventSourceContribution {
   id: string;

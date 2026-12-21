@@ -1,5 +1,6 @@
 import {
   ChevronRight,
+  GitPullRequest,
   LayoutGrid,
   Mail,
   MessagesSquare,
@@ -111,7 +112,8 @@ export function pluginDescription(plugin: Plugin, t: TFunction) {
     plugin.manifest.contributes.providers?.[0]?.id ??
     plugin.manifest.contributes.taskSources?.[0]?.id ??
     plugin.manifest.contributes.channels?.[0]?.id ??
-    plugin.manifest.contributes.eventSources?.[0]?.id;
+    plugin.manifest.contributes.eventSources?.[0]?.id ??
+    plugin.manifest.contributes.gitForges?.[0]?.id;
   return (
     plugin.manifest.description ||
     t(
@@ -206,6 +208,8 @@ export function PluginIcon({ plugin, size }: { plugin: Plugin; size: number }) {
     <EventIcon width={size} height={size} aria-hidden="true" />
   ) : plugin.manifest.contributes.taskSources?.length ? (
     <Rss width={size} height={size} aria-hidden="true" />
+  ) : plugin.manifest.contributes.gitForges?.length ? (
+    <GitPullRequest width={size} height={size} aria-hidden="true" />
   ) : firstView ? (
     <PluginViewIcon
       pluginId={plugin.id}
@@ -281,6 +285,7 @@ export function PluginCard({
       : "plugins.local";
   const hasTaskSources = !!plugin.manifest.contributes.taskSources?.length;
   const hasEventSources = !!plugin.manifest.contributes.eventSources?.length;
+  const gitForgeCount = plugin.manifest.contributes.gitForges?.length ?? 0;
   const viewCount = plugin.manifest.contributes.views?.length ?? 0;
 
   const metric = [
@@ -298,6 +303,9 @@ export function PluginCard({
       : undefined,
     hasEventSources && eventConsumerCount !== undefined
       ? t("plugins.eventSource.count", { count: eventConsumerCount })
+      : undefined,
+    gitForgeCount > 0
+      ? t("plugins.gitForges.count", { count: gitForgeCount })
       : undefined,
     viewCount > 0 ? t("plugins.views.count", { count: viewCount }) : undefined,
     route,

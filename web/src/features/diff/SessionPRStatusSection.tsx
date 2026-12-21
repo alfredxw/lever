@@ -19,6 +19,8 @@ import { toast } from "sonner";
 import { useHost } from "@/api/hostContext";
 import type {
   BindPRWatchInput,
+  OperatePRCheckInput,
+  OperatePRCheckResponse,
   PRCheckItem,
   SessionPRBinding,
   SessionPRStatusResponse,
@@ -27,6 +29,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
+import {
+  formatChangeRequestRef,
+  resolveForgeKind,
+  resolveForgePlatformName,
+} from "./prWatchModel";
 
 function safeExternalHttpUrl(raw?: string): string | null {
   const trimmed = raw?.trim();
@@ -272,6 +279,31 @@ export function SessionPRStatusSection({
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const operateCheckMutation = useMutation({
+    mutationFn: async (input: OperatePRCheckInput) => {
+      const targetSessionId = sessionId!;
+      const res = await host.api<OperatePRCheckResponse>(
+        `/sessions/${encodeURIComponent(targetSessionId)}/pr/checks/operate`,
+        input,
+        "POST",
+      );
+      return { targetSessionId, res };
+    },
+    onSuccess: ({ targetSessionId, res }) => {
+      if (res.status) {
+        queryClient.setQueryData(["session-pr", targetSessionId], res.status);
+      }
+      invalidateAll(targetSessionId);
+      toast.success(
+        res.message ||
+          t("prWatch.checkOperatedToast", {
+            defaultValue: "已触发检查操作并刷新状态",
+          }),
+      );
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
   if (!sessionId) return null;
 
   const data = prQuery.data;
@@ -280,7 +312,8 @@ export function SessionPRStatusSection({
     refreshMutation.isPending ||
     bindMutation.isPending ||
     unbindMutation.isPending ||
-    sendFixMutation.isPending;
+    sendFixMutation.isPending ||
+    operateCheckMutation.isPending;
 
   const handleManualBind = (e: FormEvent) => {
     e.preventDefault();
@@ -337,9 +370,16 @@ export function SessionPRStatusSection({
   }
 
   if (binding) {
-    const isGitLab = binding.provider === "gitlab";
-    const refLabel = isGitLab ? `MR !${binding.number}` : `PR #${binding.number}`;
-    const platformLabel = isGitLab ? "GitLab" : "GitHub";
+    const refLabel = formatChangeRequestRef(
+      binding.number,
+      binding.provider,
+      binding.providerKind,
+    );
+    const platformLabel = resolveForgePlatformName(
+      binding.provider,
+      binding.providerKind,
+      binding.providerName,
+    );
     const badge = resolveBindingStateBadge(binding, t);
     const shortSha = binding.headSha ? binding.headSha.slice(0, 7) : "";
     const localSha = data?.detectedHeadSha ? data.detectedHeadSha.slice(0, 7) : "";
@@ -468,34 +508,79 @@ export function SessionPRStatusSection({
           <div className="space-y-1">
             {visibleChecks.map((check) => {
               const safeCheckUrl = safeExternalHttpUrl(check.url);
+              const operations =
+                canControl && !isTerminal && check.jobId
+                  ? (check.operations ?? [])
+                  : [];
               return (
                 <div
                   key={`${check.name}:${check.jobId ?? ""}`}
-                  className="flex items-center justify-between gap-2 text-[11.5px]"
+                  className="space-y-1"
                 >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <CheckIcon status={check.status} />
-                    {safeCheckUrl ? (
-                      <a
-                        href={safeCheckUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="truncate text-foreground/90 hover:underline focus-visible:underline focus-visible:outline-none"
-                        title={check.name}
-                      >
-                        {check.name}
-                      </a>
-                    ) : (
-                      <span className="truncate text-foreground/90" title={check.name}>
-                        {check.name}
-                      </span>
-                    )}
-                  </span>
-                  <span className="shrink-0 text-[10.5px] text-muted-foreground">
-                    {t(`chat.evidence.status.${check.status}`, {
-                      defaultValue: check.status,
-                    })}
-                  </span>
+                  <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <CheckIcon status={check.status} />
+                      {safeCheckUrl ? (
+                        <a
+                          href={safeCheckUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="truncate text-foreground/90 hover:underline focus-visible:underline focus-visible:outline-none"
+                          title={check.name}
+                        >
+                          {check.name}
+                        </a>
+                      ) : (
+                        <span
+                          className="truncate text-foreground/90"
+                          title={check.name}
+                        >
+                          {check.name}
+                        </span>
+                      )}
+                    </span>
+                    <span className="shrink-0 text-[10.5px] text-muted-foreground">
+                      {t(`chat.evidence.status.${check.status}`, {
+                        defaultValue: check.status,
+                      })}
+                    </span>
+                  </div>
+                  {operations.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1 ps-4.5">
+                      {operations.map((op) => {
+                        const isOperatingThis =
+                          operateCheckMutation.isPending &&
+                          operateCheckMutation.variables?.checkRunId ===
+                            check.jobId &&
+                          operateCheckMutation.variables?.operationId === op.id;
+                        return (
+                          <Button
+                            key={op.id}
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            className="h-5 px-1.5 text-[10.5px]"
+                            title={op.description || op.label}
+                            disabled={busy}
+                            onClick={() =>
+                              operateCheckMutation.mutate({
+                                checkRunId: check.jobId!,
+                                operationId: op.id,
+                              })
+                            }
+                          >
+                            {isOperatingThis && (
+                              <LoaderCircle
+                                className="size-2.5 animate-spin motion-reduce:animate-none"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span>{op.label}</span>
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -610,9 +695,15 @@ export function SessionPRStatusSection({
     );
   }
 
-  // Unbound state: show detected GitHub/GitLab remote + auto-discover or paste URL.
-  const detectedIsGitLab = data?.detectedProvider === "gitlab";
-  const detectedPlatform = detectedIsGitLab ? "GitLab" : "GitHub";
+  // Unbound state: show detected remote forge + auto-discover or paste URL.
+  const detectedIsGitLab =
+    resolveForgeKind(data?.detectedProvider, data?.detectedProviderKind) ===
+    "gitlab";
+  const detectedPlatform = resolveForgePlatformName(
+    data?.detectedProvider,
+    data?.detectedProviderKind,
+    data?.detectedProviderName,
+  );
 
   return (
     <div className="border-t border-border px-3 py-2.5 space-y-2 text-xs">
