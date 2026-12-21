@@ -882,20 +882,20 @@ private struct PendingSwipePanHost: UIViewRepresentable {
     }
 }
 
-/// Applies GPU-composited translation + subtle natural tilt without invalidating card contents.
+/// Applies GPU-composited pure translation without invalidating card contents.
+/// Avoid `.rotationEffect` on cards hosting iOS 26+ Liquid Glass buttons (`GlassEffectContainer` /
+/// `.buttonStyle(.glass)` / `.buttonStyle(.glassProminent)`): Liquid Glass evaluates platters from
+/// screen-aligned rotated bounding boxes, causing buttons to inflate and merge during swipe tilt.
 private struct PendingSwipeTransformModifier: ViewModifier {
     let animator: PendingSwipeCardAnimator
     let itemId: String
-    let reduceMotion: Bool
 
     func body(content: Content) -> some View {
         let active = animator.draggedItemId == itemId
         let x = active ? animator.offsetX : 0
         let y = active ? animator.offsetY : 0
-        let tilt = reduceMotion ? 0 : Double(max(-11, min(11, x * 0.022)))
         content
             .offset(x: x, y: y)
-            .rotationEffect(.degrees(tilt), anchor: .bottom)
     }
 }
 
@@ -1000,12 +1000,15 @@ private struct PendingSwipeActionVeil: View {
                     Text(hintText)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(armed ? accent : LeverTheme.inkSecondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 4)
                         .background(
                             (armed ? softBg : LeverTheme.surfaceInset),
                             in: Capsule()
                         )
+                        .transaction { $0.animation = nil }
                 }
                 .padding(.horizontal, 20)
                 .scaleEffect(0.90 + 0.10 * eased)
@@ -1209,6 +1212,14 @@ private struct PendingReport: Identifiable {
     let citations: [Citation]?
 }
 
+private enum UnifiedPendingChildSheet: Hashable {
+    case snooze
+    case report
+    case dispatch
+    case cancel
+    case duplicate
+}
+
 struct UnifiedPendingSheetView: View {
     @Bindable var store: LeverStore
     var works: WorksStore?
@@ -1240,6 +1251,10 @@ struct UnifiedPendingSheetView: View {
     @State private var cancelWorkTarget: (item: MasterAttentionItem, task: BoardTask)? = nil
     @State private var duplicateWorkTarget: (item: MasterAttentionItem, task: BoardTask)? = nil
     @State private var readingReport: PendingReport?
+    @State private var hasSeenPendingItems: Bool
+    @State private var activeChildSheets: Set<UnifiedPendingChildSheet> = []
+    @State private var pendingAutoDismissAfterChildSheet: Bool = false
+    @State private var didTriggerAutoDismiss: Bool = false
 
     init(
         store: LeverStore,
@@ -1273,6 +1288,47 @@ struct UnifiedPendingSheetView: View {
             : .domain(.all)
         _activeFilter = State(initialValue: resolvedFilter)
         _viewMode = State(initialValue: snap.totalCount >= 8 ? .list : .swipe)
+        _hasSeenPendingItems = State(initialValue: !snap.pending.isEmpty)
+    }
+
+    private var hasPresentedChildSheet: Bool {
+        snoozeRequest != nil
+            || readingReport != nil
+            || dispatchWorkTask != nil
+            || cancelWorkTarget != nil
+            || duplicateWorkTarget != nil
+    }
+
+    private var isAnyChildSheetActive: Bool {
+        hasPresentedChildSheet || !activeChildSheets.isEmpty
+    }
+
+    private func triggerAutoDismiss() {
+        guard !didTriggerAutoDismiss else { return }
+        didTriggerAutoDismiss = true
+        pendingAutoDismissAfterChildSheet = false
+        swipeAnimator.resetImmediate()
+        dismiss()
+    }
+
+    private func handlePendingBecameEmpty() {
+        guard hasSeenPendingItems, activeFilter != .snoozed else { return }
+        if isAnyChildSheetActive {
+            pendingAutoDismissAfterChildSheet = true
+        } else {
+            triggerAutoDismiss()
+        }
+    }
+
+    private func handleChildSheetDismissed(_ sheet: UnifiedPendingChildSheet) {
+        activeChildSheets.remove(sheet)
+        guard pendingAutoDismissAfterChildSheet,
+              !isAnyChildSheetActive,
+              activeFilter != .snoozed,
+              computeSnapshot().pending.isEmpty else {
+            return
+        }
+        triggerAutoDismiss()
     }
 
     private var showDeviceBadge: Bool {
@@ -1387,7 +1443,11 @@ struct UnifiedPendingSheetView: View {
             if newIds.isEmpty {
                 swipeIndex = 0
                 swipeAnimator.resetImmediate()
+                handlePendingBecameEmpty()
             } else {
+                hasSeenPendingItems = true
+                pendingAutoDismissAfterChildSheet = false
+                didTriggerAutoDismiss = false
                 if case .domain(let f) = activeFilter, f != .all, snap.filtered(by: f).isEmpty {
                     activeFilter = .domain(.all)
                 }
@@ -1397,7 +1457,9 @@ struct UnifiedPendingSheetView: View {
                 }
             }
         }
-        .sheet(item: $snoozeRequest) { req in
+        .sheet(item: $snoozeRequest, onDismiss: {
+            handleChildSheetDismissed(.snooze)
+        }) { req in
             TaskSnoozeSheet(
                 title: req.title,
                 currentSnoozedUntil: req.currentSnoozedUntil,
@@ -1416,8 +1478,11 @@ struct UnifiedPendingSheetView: View {
                     req.onApplied?()
                 } : nil
             )
+            .onAppear { activeChildSheets.insert(.snooze) }
         }
-        .sheet(item: $readingReport) { report in
+        .sheet(item: $readingReport, onDismiss: {
+            handleChildSheetDismissed(.report)
+        }) { report in
             NavigationStack {
                 ScrollView {
                     MarkdownContentView(text: report.text, foreground: LeverTheme.inkPrimary,
@@ -1433,16 +1498,22 @@ struct UnifiedPendingSheetView: View {
                     }
                 }
             }
+            .onAppear { activeChildSheets.insert(.report) }
         }
-        .sheet(item: $dispatchWorkTask) { task in
+        .sheet(item: $dispatchWorkTask, onDismiss: {
+            handleChildSheetDismissed(.dispatch)
+        }) { task in
             if let works {
                 DispatchSheet(works: works, task: task)
+                    .onAppear { activeChildSheets.insert(.dispatch) }
             }
         }
         .sheet(isPresented: Binding(
             get: { cancelWorkTarget != nil },
             set: { if !$0 { cancelWorkTarget = nil } }
-        )) {
+        ), onDismiss: {
+            handleChildSheetDismissed(.cancel)
+        }) {
             if let target = cancelWorkTarget, let works {
                 TaskCancelSheet(taskTitle: target.task.title) { reason in
                     works.cancelTask(target.task, reason: reason)
@@ -1454,12 +1525,15 @@ struct UnifiedPendingSheetView: View {
                         summary: L("已取消留痕", "Cancelled")
                     )
                 }
+                .onAppear { activeChildSheets.insert(.cancel) }
             }
         }
         .sheet(isPresented: Binding(
             get: { duplicateWorkTarget != nil },
             set: { if !$0 { duplicateWorkTarget = nil } }
-        )) {
+        ), onDismiss: {
+            handleChildSheetDismissed(.duplicate)
+        }) {
             if let target = duplicateWorkTarget, let works {
                 TaskDuplicateSheet(works: works, task: target.task) { dupOfId in
                     works.markTaskDuplicate(target.task, of: dupOfId)
@@ -1471,6 +1545,7 @@ struct UnifiedPendingSheetView: View {
                         summary: L("已标重复", "Marked duplicate")
                     )
                 }
+                .onAppear { activeChildSheets.insert(.duplicate) }
             }
         }
     }
@@ -1739,7 +1814,7 @@ struct UnifiedPendingSheetView: View {
                                         : L("当前离线只读", "Offline read-only")
                                 )
                             }
-                            .modifier(PendingSwipeTransformModifier(animator: swipeAnimator, itemId: active.id, reduceMotion: reduceMotion))
+                            .modifier(PendingSwipeTransformModifier(animator: swipeAnimator, itemId: active.id))
                             .background {
                                 if visibleItems.count >= 3 {
                                     RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -2258,32 +2333,34 @@ struct UnifiedPendingSheetView: View {
                 .font(.system(size: 18, weight: .bold))
                 .foregroundStyle(LeverTheme.inkPrimary)
 
-            Text(L("审批、自动化与工作待处理均已同步清空，底部悬浮胶囊也会自动收起。", "Approvals, automations, and work items are all clear across Desktop and Mobile."))
-                .font(.system(size: 13.5))
-                .foregroundStyle(LeverTheme.inkSecondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 28)
+            if !didTriggerAutoDismiss {
+                Text(L("审批、自动化与工作待处理均已同步清空，底部悬浮胶囊也会自动收起。", "Approvals, automations, and work items are all clear across Desktop and Mobile."))
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
 
-            LiquidGlassGroup(spacing: 10) {
-                HStack(spacing: 10) {
-                    LiquidGlassProminentButton(title: L("完成", "Done"), size: .sm) {
-                        dismiss()
-                    }
-                    if let master = MasterAgentIdentity.findMasterRow(in: store.cachedFeedRows) {
-                        LiquidGlassCapsuleButton(title: L("和 Lever 对话", "Chat with Lever"), systemImage: "message", size: .sm) {
+                LiquidGlassGroup(spacing: 10) {
+                    HStack(spacing: 10) {
+                        LiquidGlassProminentButton(title: L("完成", "Done"), size: .sm) {
                             dismiss()
-                            onOpenChat(ChatRoute(
-                                deviceId: master.device.id,
-                                agentId: master.agentId,
-                                chatId: master.latestChat?.id,
-                                isPrivate: master.isPrivate,
-                                initialTopicId: nil
-                            ))
+                        }
+                        if let master = MasterAgentIdentity.findMasterRow(in: store.cachedFeedRows) {
+                            LiquidGlassCapsuleButton(title: L("和 Lever 对话", "Chat with Lever"), systemImage: "message", size: .sm) {
+                                dismiss()
+                                onOpenChat(ChatRoute(
+                                    deviceId: master.device.id,
+                                    agentId: master.agentId,
+                                    chatId: master.latestChat?.id,
+                                    isPrivate: master.isPrivate,
+                                    initialTopicId: nil
+                                ))
+                            }
                         }
                     }
                 }
+                .padding(.top, 4)
             }
-            .padding(.top, 4)
             Spacer(minLength: 48)
         }
         .frame(maxWidth: .infinity)
@@ -3153,7 +3230,8 @@ struct UnifiedPendingSheetView: View {
             ? L("已派发 \(agentName) 先出方案", "Planning started with \(agentName)")
             : L("已派发 \(agentName) 开始执行", "Dispatched to \(agentName)")
 
-        withAnimation(motionAnimation) {
+        let anim = motionAnimation
+        withAnimation(anim) {
             store.markMasterOptimisticDismissed(item.id)
         }
 
@@ -3172,10 +3250,11 @@ struct UnifiedPendingSheetView: View {
                 try? await Task.sleep(for: .seconds(4))
                 store.clearMasterOptimisticDismissed(item.id)
             } catch {
-                withAnimation(motionAnimation) {
+                withAnimation(anim) {
                     store.clearMasterOptimisticDismissed(item.id)
                 }
                 errorById[item.id] = error.localizedDescription
+                store.showBanner(error.localizedDescription, actionLabel: nil, duration: 4.0, tone: .error, action: nil)
             }
         }
     }
@@ -3499,6 +3578,7 @@ struct UnifiedPendingSheetView: View {
             ? L("已批准本次运行", "Approved for this run")
             : (answer?.allow == false ? L("已拒绝", "Denied") : L("已确认", "Confirmed"))
 
+        let anim = motionAnimation
         store.markMasterOptimisticDismissed(item.id)
 
         Task {
@@ -3523,10 +3603,11 @@ struct UnifiedPendingSheetView: View {
                 try? await Task.sleep(for: .seconds(4))
                 store.clearMasterOptimisticDismissed(item.id)
             } catch {
-                withAnimation(motionAnimation) {
+                withAnimation(anim) {
                     store.clearMasterOptimisticDismissed(item.id)
                 }
                 errorById[item.id] = error.localizedDescription
+                store.showBanner(error.localizedDescription, actionLabel: nil, duration: 4.0, tone: .error, action: nil)
                 store.scheduleTargetedIndexSync(deviceId: reqItem.deviceId, delayNs: 0)
             }
         }
@@ -3542,6 +3623,7 @@ struct UnifiedPendingSheetView: View {
         guard submittingIds.insert(item.id).inserted else { return }
         errorById[item.id] = nil
         Haptics.light()
+        let anim = motionAnimation
         store.markMasterOptimisticDismissed(item.id)
         Task {
             defer { submittingIds.remove(item.id) }
@@ -3563,10 +3645,11 @@ struct UnifiedPendingSheetView: View {
                 try? await Task.sleep(for: .seconds(4))
                 store.clearMasterOptimisticDismissed(item.id)
             } catch {
-                withAnimation(motionAnimation) {
+                withAnimation(anim) {
                     store.clearMasterOptimisticDismissed(item.id)
                 }
                 errorById[item.id] = error.localizedDescription
+                store.showBanner(error.localizedDescription, actionLabel: nil, duration: 4.0, tone: .error, action: nil)
             }
         }
     }
@@ -3576,6 +3659,7 @@ struct UnifiedPendingSheetView: View {
         guard submittingIds.insert(item.id).inserted else { return }
         errorById[item.id] = nil
         Haptics.light()
+        let anim = motionAnimation
         store.markMasterOptimisticDismissed(item.id)
         Task {
             defer { submittingIds.remove(item.id) }
@@ -3593,10 +3677,11 @@ struct UnifiedPendingSheetView: View {
                 try? await Task.sleep(for: .seconds(4))
                 store.clearMasterOptimisticDismissed(item.id)
             } catch {
-                withAnimation(motionAnimation) {
+                withAnimation(anim) {
                     store.clearMasterOptimisticDismissed(item.id)
                 }
                 errorById[item.id] = error.localizedDescription
+                store.showBanner(error.localizedDescription, actionLabel: nil, duration: 4.0, tone: .error, action: nil)
             }
         }
     }
@@ -3651,8 +3736,9 @@ struct UnifiedPendingSheetView: View {
             title: item.title,
             summary: label
         )
+        let anim = motionAnimation
         store.showBanner(label, actionLabel: L("撤销", "Undo"), duration: 7) {
-            withAnimation(motionAnimation) {
+            withAnimation(anim) {
                 works.setAutomationRunsDone(entries, done: false)
             }
             store.showBanner(L("已撤销", "Undone"))
@@ -3684,8 +3770,9 @@ struct UnifiedPendingSheetView: View {
             title: item.title,
             summary: label
         )
+        let anim = motionAnimation
         store.showBanner(label, actionLabel: L("撤销", "Undo"), duration: 7) {
-            withAnimation(motionAnimation) {
+            withAnimation(anim) {
                 works.setDone(task, false)
             }
             store.showBanner(L("已撤销完成", "Reopened"))
@@ -3728,8 +3815,9 @@ struct UnifiedPendingSheetView: View {
         let msg = itemCount == 1
             ? L("已延后至 \(whenText)", "Snoozed until \(whenText)")
             : L("已将 \(itemCount) 项延后至 \(whenText)", "Snoozed \(itemCount) items until \(whenText)")
+        let anim = motionAnimation
         store.showBanner(msg, actionLabel: L("撤销", "Undo"), duration: 7) {
-            withAnimation(motionAnimation) {
+            withAnimation(anim) {
                 if !autoEntries.isEmpty {
                     let byDev = Dictionary(grouping: autoEntries, by: \.device)
                     for (dev, list) in byDev {
@@ -3847,8 +3935,9 @@ struct UnifiedPendingSheetView: View {
         let msg = acceptTriage
             ? L("已批量采纳 \(count) 项", "Accepted \(count) items")
             : L("已清理 \(count) 项非阻塞待处理", "Cleared \(count) items")
+        let anim = motionAnimation
         store.showBanner(msg, actionLabel: L("撤销", "Undo"), duration: 8) {
-            withAnimation(motionAnimation) {
+            withAnimation(anim) {
                 if !autoEntries.isEmpty {
                     works.setAutomationRunsDone(autoEntries, done: false)
                 }
