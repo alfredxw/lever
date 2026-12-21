@@ -173,7 +173,13 @@ export function ActiveDelegationsBar({
     onError: (error) => toast.error(error.message),
   });
 
-  if (items.length === 0 || (activeCount === 0 && !expanded)) {
+  const allSubagentsOnly = items.length > 0 && items.every(({ run }) => run.subagent);
+
+  if (
+    items.length === 0 ||
+    (activeCount === 0 && !expanded) ||
+    (allSubagentsOnly && !parentStoppedWithActive && !expanded)
+  ) {
     return null;
   }
 

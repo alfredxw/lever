@@ -124,13 +124,7 @@ export function useRunResponse({
   const needsLazySteps =
     baseCollapseWork && baseWorkParts.length === 0 && (run.stepCount ?? 0) > 0;
 
-  const defaultWorkOpen = baseBreakdown.subagents.some(
-    (item) =>
-      item.status === "running" ||
-      item.status === "waiting_user" ||
-      pendingRequests.some(({ subagentId }) => subagentId === item.id),
-  );
-  const shouldRenderWork = workOpen || defaultWorkOpen;
+  const shouldRenderWork = workOpen;
 
   const runPath = `/runs/${encodeURIComponent(run.id)}`;
   const finishWaiting = useMutation({
@@ -164,12 +158,18 @@ export function useRunResponse({
       ),
     [resolvedQuestions, anchoredQuestionIds],
   );
+  const nativeSubagentIds = useMemo(
+    () => new Set(subagents.map((item) => item.id)),
+    [subagents],
+  );
   const unanchoredPendingRequests = useMemo(
     () =>
       (inlinePendingRequests ?? []).filter(
-        (request) => !anchoredQuestionIds.has(request.id),
+        (request) =>
+          !anchoredQuestionIds.has(request.id) &&
+          !(request.subagentId && nativeSubagentIds.has(request.subagentId)),
       ),
-    [inlinePendingRequests, anchoredQuestionIds],
+    [inlinePendingRequests, anchoredQuestionIds, nativeSubagentIds],
   );
 
   const requestSource = (request: Request) => {
@@ -316,10 +316,6 @@ export function useRunResponse({
   const work = (
     <RunWork
       run={run}
-      subagents={subagents}
-      requests={pendingRequests}
-      runtime={runtimeName}
-      previewEndpoint={previewEndpoint}
       hasWork={hasWorkParts}
       onOpenChange={setWorkOpen}
     >

@@ -153,6 +153,7 @@ import {
   isDelegatedRunActive,
   selectSessionDelegations,
 } from "./ActiveDelegationsBar";
+import { SubagentInspectorShell } from "./SubagentInspector";
 import {
   ImagePreview,
   ImagePreviewProvider,
@@ -1986,6 +1987,15 @@ function ChatContent(props: ChatProps) {
       }
     : undefined;
   return (
+    <SubagentInspectorShell
+      scopeKey={`${chatId}:${inlineTopic ?? "main"}`}
+      runs={inlineTopic ? emptyRuns : mainRuns}
+      delegations={delegations}
+      requests={activeRequestsList}
+      chatId={chatId}
+      sessionId={main?.id}
+      onOpenRun={onOpenRun}
+    >
     <div
       className={inlineTopic ? "chat-panel chat-topic-view" : "chat-panel"}
       ref={panel}
@@ -2452,6 +2462,7 @@ function ChatContent(props: ChatProps) {
                     onOpenRun={onOpenRun}
                     onOpenAgent={onOpenAgent}
                     requests={requestsByRun.get(run.id) ?? emptyRequests}
+                    allRequests={activeRequestsList}
                     resolvedQuestions={resolvedQuestionsByRun.get(run.id)}
                     resolvedApprovals={resolvedApprovalsByRun?.get(run.id)}
                     dockedRequestIds={dockedMainQuestionIds}
@@ -2611,5 +2622,6 @@ function ChatContent(props: ChatProps) {
         </div>
       ) : null}
     </div>
+    </SubagentInspectorShell>
   );
 }

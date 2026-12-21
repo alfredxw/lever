@@ -47,6 +47,8 @@ import { canRecoverRun, RunRecoveryButton } from "./RunRecoveryButton";
 import { isWorking, RunStatus } from "./RunStatus";
 import { MessageActions, type MessageActionHandlers } from "./MessageActions";
 import { subagentTitle } from "./RunWork";
+import { SubagentList } from "./SubagentList";
+import { splitDelegatedRuns } from "./subagentModel";
 import { formatChannelOrigin } from "./conversationTitle";
 import {
   DelegatedTasks,
@@ -82,6 +84,7 @@ export type RunContentProps = {
   session: Session;
   onOpenFile: OpenChatFile;
   requests: Request[];
+  allRequests?: Request[];
   resolvedQuestions?: Request[];
   resolvedApprovals?: Request[];
   dockedRequestIds?: ReadonlySet<string>;
@@ -131,6 +134,7 @@ export function RunMessages({
   session,
   onOpenFile,
   requests,
+  allRequests,
   resolvedQuestions,
   resolvedApprovals,
   dockedRequestIds,
@@ -245,14 +249,25 @@ export function RunMessages({
     onForward,
     userLeadingAction: createTopicAction,
   });
+  const { managedSubagents, peerDelegations } = splitDelegatedRuns(delegatedRuns);
   const createdTopics = run.createdTopics?.filter(
     (topic) =>
       !delegatedRuns?.some((child) => child.sessionId === topic.sessionId),
   );
-  const hasCollaboration = !!(
-    delegatedRuns?.length ||
-    delegateApprovals.length ||
-    subagents.length
+  const hasSubagents = subagents.length > 0 || managedSubagents.length > 0;
+  const subagentSection = hasSubagents ? (
+    <SubagentList
+      run={run}
+      nativeItems={subagents}
+      managedRuns={managedSubagents}
+      requests={inlinePendingRequests}
+      allRequests={allRequests ?? requests}
+    />
+  ) : null;
+  const subagentsBeforeBody =
+    hasSubagents && !isWorking(run.status) && run.status !== "waiting_user";
+  const hasPeerCollaboration = !!(
+    peerDelegations.length || delegateApprovals.length
   );
   return (
     <>
@@ -319,7 +334,8 @@ export function RunMessages({
               <span className="truncate">{agent.name}</span>
             </MessageHeader>
           )}
-          {!hasCollaboration && work}
+          {!hasPeerCollaboration && work}
+          {subagentsBeforeBody && subagentSection}
           {unanchoredResolvedQuestions.map((request) => {
             const title =
               request.subagentId &&
@@ -341,6 +357,7 @@ export function RunMessages({
             );
           })}
           {wrapBody ? wrapBody(body) : body}
+          {!subagentsBeforeBody && subagentSection}
           <RunNotifications
             notifications={run.notifications}
             runId={run.id}
@@ -413,15 +430,15 @@ export function RunMessages({
             </Button>
           ))}
           <DelegatedTasks
-            runs={delegatedRuns}
+            runs={peerDelegations}
             renderTopic={renderDelegatedTopic}
             approvals={delegateApprovals}
-            requests={requests}
+            requests={allRequests ?? requests}
             agents={agents}
             sourceSessionId={session.kind === "topic" ? session.id : undefined}
             onOpenRun={onOpenRun}
           />
-          {hasCollaboration && work}
+          {hasPeerCollaboration && work}
           {resolvedApprovals?.map((request) => (
             <div
               key={request.id}

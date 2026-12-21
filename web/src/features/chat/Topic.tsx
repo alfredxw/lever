@@ -127,6 +127,7 @@ import {
   isDelegatedRunActive,
   selectSessionDelegations,
 } from "./ActiveDelegationsBar";
+import { SubagentInspectorShell } from "./SubagentInspector";
 import { useEventCallback } from "@/hooks/useEventCallback";
 import { useFocusComposer } from "./useFocusComposer";
 import { TopicOpeningContent, TopicSourceContent } from "./TopicSourceContent";
@@ -1954,6 +1955,16 @@ function TopicConversationContent({
     ? Boolean(props.composerOverride.archived)
     : Boolean(agent.archived);
   return (
+    <SubagentInspectorShell
+      scopeKey={session.id}
+      runs={runs}
+      delegations={delegations}
+      requests={overview.requests}
+      chatId={session.chatId}
+      sessionId={session.id}
+      sourceSessionId={session.id}
+      onOpenRun={onOpenRun}
+    >
     <section
       ref={panel}
       className="topic-conversation"
@@ -2300,6 +2311,7 @@ function TopicConversationContent({
                   onOpenRun={onOpenRun}
                   onOpenAgent={onOpenAgent}
                   requests={requestsByRun.get(run.id) ?? emptyRequests}
+                  allRequests={overview.requests}
                   resolvedQuestions={resolvedQuestionsByRun.get(run.id)}
                   resolvedApprovals={resolvedApprovalsByRun?.get(run.id)}
                   dockedRequestIds={dockedTopicQuestionIds}
@@ -2401,5 +2413,6 @@ function TopicConversationContent({
         )}
       </footer>
     </section>
+    </SubagentInspectorShell>
   );
 }
