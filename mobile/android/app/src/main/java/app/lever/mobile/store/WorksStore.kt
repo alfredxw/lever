@@ -2,11 +2,13 @@ package app.lever.mobile.store
 
 import android.content.Context
 import androidx.compose.runtime.Immutable
+import app.lever.mobile.core.CoreWriteResult
 import app.lever.mobile.core.LeverBridge
 import app.lever.mobile.core.LeverCoreException
 import app.lever.mobile.core.push.DeadlineReminderScheduler
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.*
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -15,10 +17,19 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.File
 import java.security.MessageDigest
@@ -48,6 +59,12 @@ data class NoteConflictState(
     val serverNote: TaskNote,
 )
 
+@Immutable
+data class NoteSaveResult(
+    val note: TaskNote,
+    val committed: Boolean,
+)
+
 /**
  * Cross-device Works, Notes (offline TipTap + Markdown + 3-way merge),
  * Automations, and Offline WorkChange Outbox store
@@ -64,6 +81,10 @@ class WorksStore(private val parent: LeverStore) {
     val state: StateFlow<WorksUiState> = _state.asStateFlow()
 
     private val outboxChanges = mutableListOf<WorkChange>()
+    private val outboxMutex = Mutex()
+    private var isDrainingOutbox = false
+    private var redrainRequested = false
+    private val serverWorksByDevice = mutableMapOf<String, WorksSnapshot>()
     private val localOrgFallback = mutableMapOf<String, WorksOrganizationSettings>()
     private val lastAutomationRefreshMs = mutableMapOf<String, Long>()
     private val inFlightAutomationRefresh = mutableSetOf<String>()
@@ -72,8 +93,11 @@ class WorksStore(private val parent: LeverStore) {
     fun bootstrap() {
         parent.scope.launch {
             val savedChanges = parent.db.loadKV<List<WorkChange>>("works-outbox").orEmpty()
-            outboxChanges.clear()
-            outboxChanges.addAll(savedChanges)
+            val pendingCount = outboxMutex.withLock {
+                outboxChanges.clear()
+                outboxChanges.addAll(savedChanges)
+                outboxChanges.size
+            }
             val savedOrg = parent.db.loadKV<Map<String, WorksOrganizationSettings>>("works-org-fallback").orEmpty()
             localOrgFallback.clear()
             localOrgFallback.putAll(savedOrg)
@@ -95,7 +119,7 @@ class WorksStore(private val parent: LeverStore) {
                     worksByDevice = cachedWorks,
                     automationsByDevice = cachedAutos,
                     noteDrafts = savedDrafts,
-                    pendingChangesCount = outboxChanges.size,
+                    pendingChangesCount = pendingCount,
                 )
             }
             rebuildUnifiedTasks()
@@ -131,16 +155,25 @@ class WorksStore(private val parent: LeverStore) {
             val nextWorks = _state.value.worksByDevice.toMutableMap()
             val nextAutos = _state.value.automationsByDevice.toMutableMap()
 
+            val liveRefreshedDevices = mutableMapOf<String, Pair<Long, WorksSnapshot>>()
+
             coroutineScope {
                 hosts.map { host ->
                     async {
                         if (host.node?.supportsWorks != false) {
+                            val startedMs = System.currentTimeMillis()
                             runCatching {
                                 LeverBridge.requestWithSource<WorksSnapshot>(
                                     "GET",
                                     "/api/nodes/${LeverStore.enc(host.id)}/tasks/snapshot",
                                 )
                             }.getOrNull()?.let { res ->
+                                if (!res.fromCache) {
+                                    synchronized(liveRefreshedDevices) {
+                                        liveRefreshedDevices[host.id] = startedMs to res.value
+                                        serverWorksByDevice[host.id] = res.value
+                                    }
+                                }
                                 val snap = if (res.value.organization.isEmpty && localOrgFallback[host.id]?.isEmpty == false) {
                                     res.value.copy(organization = localOrgFallback[host.id]!!)
                                 } else res.value
@@ -166,10 +199,50 @@ class WorksStore(private val parent: LeverStore) {
                 }.awaitAll()
             }
 
+            val (pendingCount, remainingOutboxSnapshot) = outboxMutex.withLock {
+                if (liveRefreshedDevices.isNotEmpty()) {
+                    val pruned = outboxChanges.removeAll { ch ->
+                        val (startedMs, snap) = liveRefreshedDevices[ch.deviceId] ?: return@removeAll false
+                        shouldPruneDropboxQueuedChange(ch, snap, startedMs)
+                    }
+                    if (pruned) {
+                        parent.db.saveKV("works-outbox", outboxChanges.toList())
+                    }
+                }
+                outboxChanges.size to outboxChanges.toList()
+            }
+
+            // Preserve optimistic offline-created note summaries until Host snapshot includes them.
+            val currentDrafts = _state.value.noteDrafts
+            for (ch in remainingOutboxSnapshot) {
+                if (ch.method == "POST" && ch.path == "/tasks/notes") {
+                    val noteId = ch.noteId ?: ch.body?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull ?: continue
+                    val snap = nextWorks[ch.deviceId] ?: continue
+                    if (snap.notes.none { it.id == noteId }) {
+                        val draft = currentDrafts["${ch.deviceId}|$noteId"]
+                        val title = draft?.title?.trim()?.ifEmpty { null }
+                            ?: ch.body?.jsonObject?.get("title")?.jsonPrimitive?.contentOrNull
+                            ?: L("未命名笔记", "Untitled Note")
+                        val project = draft?.project?.trim()?.ifEmpty { null }
+                            ?: ch.body?.jsonObject?.get("project")?.jsonPrimitive?.contentOrNull
+                        val updatedAt = draft?.updatedAt ?: ch.queuedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                        val summary = TaskNoteSummary(
+                            id = noteId,
+                            title = title,
+                            project = project,
+                            updatedAt = updatedAt,
+                            state = "active",
+                        )
+                        nextWorks[ch.deviceId] = snap.copy(notes = listOf(summary) + snap.notes)
+                    }
+                }
+            }
+
             _state.update {
                 it.copy(
                     worksByDevice = nextWorks,
                     automationsByDevice = nextAutos,
+                    pendingChangesCount = pendingCount,
                     isSyncing = false,
                 )
             }
@@ -484,15 +557,72 @@ class WorksStore(private val parent: LeverStore) {
         }
     }
 
-    suspend fun saveTaskView(deviceId: String, view: TaskView): Result<TaskView> = runCatching {
-        val saved = LeverBridge.request<TaskView>(
-            "PUT",
-            "/api/nodes/${LeverStore.enc(deviceId)}/tasks/views/${LeverStore.enc(view.id)}",
-            LeverJson.encodeToString(view),
-        )
-        parent.showBanner(L("已保存任务视图", "View saved"))
-        refreshAll(silent = true)
-        saved
+    suspend fun saveTaskView(deviceId: String, view: TaskView): Result<TaskView> {
+        val raw = LeverJson.encodeToString(view)
+        val payload = LeverJson.encodeToJsonElement(view)
+        val changeId = UUID.randomUUID().toString().lowercase()
+        val relativePath = "/tasks/views/${LeverStore.enc(view.id)}"
+        fun applyOptimisticView() {
+            _state.update { s ->
+                val snap = s.worksByDevice[deviceId] ?: return@update s
+                val idx = snap.views.indexOfFirst { it.id == view.id }
+                val nextViews = if (idx >= 0) {
+                    snap.views.mapIndexed { i, v -> if (i == idx) view else v }
+                } else {
+                    snap.views + view
+                }
+                s.copy(worksByDevice = s.worksByDevice + (deviceId to snap.copy(views = nextViews)))
+            }
+        }
+        return try {
+            when (
+                val res = LeverBridge.requestWrite<TaskView>(
+                    "PUT",
+                    "/api/nodes/${LeverStore.enc(deviceId)}$relativePath",
+                    raw,
+                    allowDropbox = true,
+                    dropboxId = changeId,
+                )
+            ) {
+                is CoreWriteResult.Committed -> {
+                    parent.showBanner(L("已保存任务视图", "View saved"))
+                    refreshAll(silent = true)
+                    Result.success(res.value)
+                }
+                CoreWriteResult.QueuedInDropbox -> {
+                    applyOptimisticView()
+                    recordDropboxQueuedChange(
+                        WorkChange(
+                            id = changeId,
+                            deviceId = deviceId,
+                            method = "PUT",
+                            path = relativePath,
+                            body = payload,
+                            queuedInDropbox = true,
+                            queuedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                    parent.showBanner(L("离线已暂存，电脑唤醒后自动同步", "Saved offline; will sync once desktop wakes"))
+                    Result.success(view)
+                }
+            }
+        } catch (err: Throwable) {
+            if (err is LeverCoreException.Http && WorksIssueApi.isPermanentClientError(err.status)) {
+                return Result.failure(err)
+            }
+            applyOptimisticView()
+            enqueueWorkChange(
+                WorkChange(
+                    id = changeId,
+                    deviceId = deviceId,
+                    method = "PUT",
+                    path = relativePath,
+                    body = payload,
+                ),
+            )
+            parent.showBanner(L("离线已暂存，恢复连接后自动同步", "Saved offline; will sync when reconnected"))
+            Result.success(view)
+        }
     }
 
     suspend fun deleteTaskView(deviceId: String, viewId: String, revision: Long): Result<Unit> = runCatching {
@@ -586,6 +716,28 @@ class WorksStore(private val parent: LeverStore) {
 
     // MARK: - Notes Load, Save (3-Way Merge + Offline Outbox), Conflict Resolution & Assets
 
+    private fun noteMatchesDraft(note: TaskNote, draft: NoteDraft): Boolean {
+        val rawTitle = draft.title.trim()
+        val titleMatches = if (rawTitle.isEmpty()) {
+            note.title == L("未命名笔记", "Untitled Note") ||
+                note.title.equals("Untitled Note", ignoreCase = true) ||
+                note.title == "未命名笔记"
+        } else {
+            note.title == rawTitle || note.title == rawTitle.take(100)
+        }
+        return titleMatches &&
+            (note.project ?: "") == (draft.project?.trim() ?: "") &&
+            note.markdown == draft.markdown
+    }
+
+    private fun snapshotHasNote(deviceId: String, noteId: String): Boolean {
+        val liveSnap = synchronized(serverWorksByDevice) { serverWorksByDevice[deviceId] }
+        if (liveSnap != null) {
+            return liveSnap.notes.any { it.id == noteId }
+        }
+        return _state.value.worksByDevice[deviceId]?.notes?.any { it.id == noteId && !it.version.isNullOrBlank() } == true
+    }
+
     suspend fun loadNote(deviceId: String, noteId: String): TaskNote? {
         val draftKey = "$deviceId|$noteId"
         val draft = _state.value.noteDrafts[draftKey]
@@ -595,31 +747,146 @@ class WorksStore(private val parent: LeverStore) {
         if (fresh != null) {
             parent.db.saveNoteDoc(deviceId, fresh, fresh.plainText)
             if (draft != null) {
-                return fresh.copy(title = draft.title, project = draft.project, markdown = draft.markdown)
+                if (noteMatchesDraft(fresh, draft)) {
+                    removeNoteDraft(draftKey)
+                    return fresh
+                }
+                // NEVER stamp fresh.version onto an unmerged stale draft; preserve draft.base.version
+                // so the next save runs through Host 3-way merge (base = draft.base) and protects Desktop edits.
+                return draft.base.copy(title = draft.title, project = draft.project, markdown = draft.markdown)
             }
             return fresh
         }
         val cached = parent.db.loadNoteDoc(deviceId, noteId)
         if (draft != null) {
-            return (cached ?: draft.base).copy(title = draft.title, project = draft.project, markdown = draft.markdown)
+            return draft.base.copy(title = draft.title, project = draft.project, markdown = draft.markdown)
         }
         return cached
     }
 
-    suspend fun createNote(deviceId: String, title: String, project: String?, markdown: String = ""): Result<TaskNote> = runCatching {
+    suspend fun createNote(deviceId: String, title: String, project: String?, markdown: String = ""): Result<TaskNote> {
         val id = UUID.randomUUID().toString().lowercase()
-        val body = LeverJson.encodeToString(
-            buildJsonObject {
-                put("id", id)
-                put("title", title.trim().ifEmpty { L("未命名笔记", "Untitled note") })
-                project?.takeIf { it.isNotBlank() }?.let { put("project", it) }
-                put("markdown", markdown)
-            },
-        )
-        val created = LeverBridge.request<TaskNote>("POST", "/api/nodes/${LeverStore.enc(deviceId)}/tasks/notes", body)
-        parent.db.saveNoteDoc(deviceId, created, created.plainText)
-        refreshAll(silent = true)
-        created
+        val safeTitle = title.trim().ifEmpty { L("未命名笔记", "Untitled Note") }
+        val cleanProject = project?.trim()?.takeIf { it.isNotEmpty() }
+        val mutationId = UUID.randomUUID().toString().lowercase()
+        val payload = buildJsonObject {
+            put("id", id)
+            put("title", safeTitle)
+            cleanProject?.let { put("project", it) }
+            put("markdown", markdown)
+            put("mutationId", mutationId)
+        }
+        val body = LeverJson.encodeToString(payload)
+        fun insertOptimisticSummary(nowMs: Long) {
+            _state.update { s ->
+                val snap = s.worksByDevice[deviceId] ?: return@update s
+                if (snap.notes.any { it.id == id }) return@update s
+                val summary = TaskNoteSummary(
+                    id = id,
+                    title = safeTitle,
+                    project = cleanProject,
+                    updatedAt = nowMs,
+                    state = "active",
+                )
+                val updatedSnap = snap.copy(notes = listOf(summary) + snap.notes)
+                s.copy(worksByDevice = s.worksByDevice + (deviceId to updatedSnap))
+            }
+        }
+        return try {
+            when (
+                val res = LeverBridge.requestWrite<TaskNote>(
+                    "POST",
+                    "/api/nodes/${LeverStore.enc(deviceId)}/tasks/notes",
+                    body,
+                    allowDropbox = true,
+                    dropboxId = mutationId,
+                )
+            ) {
+                is CoreWriteResult.Committed -> {
+                    parent.db.saveNoteDoc(deviceId, res.value, res.value.plainText)
+                    refreshAll(silent = true)
+                    Result.success(res.value)
+                }
+                CoreWriteResult.QueuedInDropbox -> {
+                    val nowMs = System.currentTimeMillis()
+                    val localNote = TaskNote(
+                        id = id,
+                        title = safeTitle,
+                        project = cleanProject,
+                        state = "active",
+                        version = "",
+                        path = "",
+                        markdown = markdown,
+                    )
+                    persistNoteDraft(
+                        "$deviceId|$id",
+                        NoteDraft(
+                            base = localNote,
+                            title = safeTitle,
+                            project = cleanProject,
+                            markdown = markdown,
+                            updatedAt = nowMs,
+                            queuedInDropbox = true,
+                            lastQueuedMutationId = mutationId,
+                            queuedMutationIds = listOf(mutationId),
+                        ),
+                    )
+                    recordDropboxQueuedChange(
+                        WorkChange(
+                            id = mutationId,
+                            deviceId = deviceId,
+                            method = "POST",
+                            path = "/tasks/notes",
+                            body = payload,
+                            noteId = id,
+                            queuedInDropbox = true,
+                            queuedAtMs = nowMs,
+                        ),
+                    )
+                    insertOptimisticSummary(nowMs)
+                    parent.showBanner(L("离线已暂存，电脑唤醒后自动同步", "Saved offline; will sync once desktop wakes"))
+                    Result.success(localNote)
+                }
+            }
+        } catch (err: Throwable) {
+            if (err is LeverCoreException.Http && WorksIssueApi.isPermanentClientError(err.status)) {
+                return Result.failure(err)
+            }
+            val nowMs = System.currentTimeMillis()
+            val localNote = TaskNote(
+                id = id,
+                title = safeTitle,
+                project = cleanProject,
+                state = "active",
+                version = "",
+                path = "",
+                markdown = markdown,
+            )
+            persistNoteDraft(
+                "$deviceId|$id",
+                NoteDraft(
+                    base = localNote,
+                    title = safeTitle,
+                    project = cleanProject,
+                    markdown = markdown,
+                    updatedAt = nowMs,
+                    queuedInDropbox = false,
+                ),
+            )
+            enqueueWorkChange(
+                WorkChange(
+                    id = mutationId,
+                    deviceId = deviceId,
+                    method = "POST",
+                    path = "/tasks/notes",
+                    body = payload,
+                    noteId = id,
+                ),
+            )
+            insertOptimisticSummary(nowMs)
+            parent.showBanner(L("离线已暂存，联网或电脑唤醒后自动同步", "Saved offline; will sync once connected or desktop wakes"))
+            Result.success(localNote)
+        }
     }
 
     suspend fun saveNote(
@@ -630,46 +897,110 @@ class WorksStore(private val parent: LeverStore) {
         markdown: String,
         assets: List<String> = emptyList(),
         forceOverwrite: Boolean = false,
-    ): Result<TaskNote> {
+    ): Result<NoteSaveResult> {
         val draftKey = "$deviceId|${baseNote.id}"
+        val existingDraft = _state.value.noteDrafts[draftKey]
+        val trueBase = if (forceOverwrite) baseNote else (existingDraft?.base ?: baseNote)
+        val mergedAssets = (existingDraft?.assets.orEmpty() + assets).distinct()
+        val mutationId = UUID.randomUUID().toString().lowercase()
+        val (prevMutationId, prevMutationIds) = effectivePrevMutationIds(existingDraft, excluding = mutationId)
+        val isOfflineCreatedNote = trueBase.version.isBlank() && !snapshotHasNote(deviceId, baseNote.id)
         val draft = NoteDraft(
-            base = baseNote,
+            base = trueBase,
             title = title,
             project = project,
             markdown = markdown,
-            assets = assets,
+            assets = mergedAssets,
+            queuedInDropbox = false,
+            lastQueuedMutationId = existingDraft?.lastQueuedMutationId,
+            queuedMutationIds = existingDraft?.queuedMutationIds.orEmpty(),
         )
         persistNoteDraft(draftKey, draft)
 
-        val mutationId = UUID.randomUUID().toString().lowercase()
+        val method = if (isOfflineCreatedNote) "POST" else "PUT"
+        val relativePath = if (isOfflineCreatedNote) "/tasks/notes" else "/tasks/notes/${LeverStore.enc(baseNote.id)}"
         val body = buildJsonObject {
             put("id", baseNote.id)
             put("title", title)
             project?.let { put("project", it) }
             put("markdown", markdown)
-            put("version", baseNote.version)
             put("mutationId", mutationId)
-            if (!forceOverwrite) {
-                put("base", LeverJson.encodeToJsonElement(TaskNoteBase(baseNote.title, baseNote.project, baseNote.markdown)))
-            } else {
-                put("force", true)
+            if (prevMutationId != null && prevMutationId != mutationId) {
+                put("prevMutationId", prevMutationId)
+            }
+            if (prevMutationIds.isNotEmpty()) {
+                put("prevMutationIds", JsonArray(prevMutationIds.map { JsonPrimitive(it) }))
+            }
+            if (!isOfflineCreatedNote) {
+                put("version", trueBase.version)
+                if (!forceOverwrite) {
+                    put("base", LeverJson.encodeToJsonElement(TaskNoteBase(trueBase.title, trueBase.project, trueBase.markdown)))
+                } else {
+                    put("force", true)
+                }
             }
         }
 
         return try {
-            for (hash in assets) {
+            for (hash in mergedAssets) {
                 uploadCachedNoteAsset(deviceId, hash)
             }
-            val saved = LeverBridge.request<TaskNote>(
-                "PUT",
-                "/api/nodes/${LeverStore.enc(deviceId)}/tasks/notes/${LeverStore.enc(baseNote.id)}",
-                LeverJson.encodeToString(body),
-            )
-            parent.db.saveNoteDoc(deviceId, saved, saved.plainText)
-            removeNoteDraft(draftKey)
-            _state.update { it.copy(noteConflict = null) }
-            refreshAll(silent = true)
-            Result.success(saved)
+            when (
+                val res = LeverBridge.requestWrite<TaskNote>(
+                    method,
+                    "/api/nodes/${LeverStore.enc(deviceId)}$relativePath",
+                    LeverJson.encodeToString(body),
+                    allowDropbox = mergedAssets.isEmpty(),
+                    dropboxId = mutationId,
+                )
+            ) {
+                is CoreWriteResult.Committed -> {
+                    val saved = res.value
+                    parent.db.saveNoteDoc(deviceId, saved, saved.plainText)
+                    removeNoteDraft(draftKey)
+                    val remainingCount = outboxMutex.withLock {
+                        outboxChanges.removeAll { it.deviceId == deviceId && it.noteId == baseNote.id }
+                        parent.db.saveKV("works-outbox", outboxChanges.toList())
+                        outboxChanges.size
+                    }
+                    _state.update { it.copy(noteConflict = null, pendingChangesCount = remainingCount) }
+                    refreshAll(silent = true)
+                    Result.success(NoteSaveResult(note = saved, committed = true))
+                }
+                CoreWriteResult.QueuedInDropbox -> {
+                    val nowMs = System.currentTimeMillis()
+                    val nextQueuedIds = appendQueuedMutationId(
+                        existing = existingDraft?.queuedMutationIds.orEmpty(),
+                        lastQueued = existingDraft?.lastQueuedMutationId,
+                        mutationId = mutationId,
+                    )
+                    persistNoteDraft(
+                        draftKey,
+                        draft.copy(
+                            base = trueBase,
+                            updatedAt = nowMs,
+                            queuedInDropbox = true,
+                            lastQueuedMutationId = mutationId,
+                            queuedMutationIds = nextQueuedIds,
+                        ),
+                    )
+                    recordDropboxQueuedChange(
+                        WorkChange(
+                            id = mutationId,
+                            deviceId = deviceId,
+                            method = method,
+                            path = relativePath,
+                            body = body,
+                            assets = mergedAssets,
+                            noteId = baseNote.id,
+                            queuedInDropbox = true,
+                            queuedAtMs = nowMs,
+                        ),
+                    )
+                    parent.showBanner(L("离线已暂存，电脑唤醒后自动同步", "Saved offline; will sync once desktop wakes"))
+                    Result.success(NoteSaveResult(note = trueBase, committed = false))
+                }
+            }
         } catch (err: Throwable) {
             if (err is LeverCoreException.Http && err.status == 409) {
                 val latest = runCatching {
@@ -690,17 +1021,15 @@ class WorksStore(private val parent: LeverStore) {
             val change = WorkChange(
                 id = mutationId,
                 deviceId = deviceId,
-                method = "PUT",
-                path = "/tasks/notes/${LeverStore.enc(baseNote.id)}",
+                method = method,
+                path = relativePath,
                 body = body,
-                assets = assets,
+                assets = mergedAssets,
                 noteId = baseNote.id,
             )
             enqueueWorkChange(change)
-            val localPreview = baseNote.copy(title = title, project = project, markdown = markdown)
-            parent.db.saveNoteDoc(deviceId, localPreview, localPreview.plainText)
             parent.showBanner(L("离线已暂存，联网或电脑唤醒后自动同步", "Saved offline; will sync once connected or desktop wakes"))
-            Result.success(localPreview)
+            Result.success(NoteSaveResult(note = trueBase, committed = false))
         }
     }
 
@@ -1105,10 +1434,32 @@ class WorksStore(private val parent: LeverStore) {
             parent.db.saveKV("works-org-fallback", localOrgFallback.toMap())
             _state.value.worksByDevice[deviceId]?.let { parent.db.saveKV("works:$deviceId", it) }
             val raw = LeverJson.encodeToString(JsonElement.serializer(), payload)
+            val changeId = UUID.randomUUID().toString().lowercase()
             runCatching {
-                LeverBridge.requestVoid("PUT", "/api/nodes/${LeverStore.enc(deviceId)}/tasks/organization", raw)
-                banner?.let { parent.showBanner(it) }
-                refreshAll(silent = true)
+                val queued = LeverBridge.requestWriteVoid(
+                    "PUT",
+                    "/api/nodes/${LeverStore.enc(deviceId)}/tasks/organization",
+                    raw,
+                    allowDropbox = true,
+                    dropboxId = changeId,
+                )
+                if (queued) {
+                    recordDropboxQueuedChange(
+                        WorkChange(
+                            id = changeId,
+                            deviceId = deviceId,
+                            method = "PUT",
+                            path = "/tasks/organization",
+                            body = payload,
+                            queuedInDropbox = true,
+                            queuedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                    banner?.let { parent.showBanner(it) }
+                } else {
+                    banner?.let { parent.showBanner(it) }
+                    refreshAll(silent = true)
+                }
             }.onFailure { err ->
                 if (err is LeverCoreException.Http && (err.status == 404 || err.status == 405 || err.status == 501)) {
                     banner?.let { parent.showBanner(it) }
@@ -1117,7 +1468,7 @@ class WorksStore(private val parent: LeverStore) {
                 } else {
                     enqueueWorkChange(
                         WorkChange(
-                            id = UUID.randomUUID().toString().lowercase(),
+                            id = changeId,
                             deviceId = deviceId,
                             method = "PUT",
                             path = "/tasks/organization",
@@ -1263,9 +1614,20 @@ class WorksStore(private val parent: LeverStore) {
         parent.scope.launch {
             runCatching {
                 val raw = body?.let { LeverJson.encodeToString(JsonElement.serializer(), it) }.orEmpty()
-                LeverBridge.requestVoid(method, "/api/nodes/${LeverStore.enc(deviceId)}$path", raw)
-                successBanner?.let { parent.showBanner(it) }
-                refreshAll(silent = true)
+                val queued = LeverBridge.requestWriteVoid(
+                    method,
+                    "/api/nodes/${LeverStore.enc(deviceId)}$path",
+                    raw,
+                    allowDropbox = true,
+                    dropboxId = change.id,
+                )
+                if (queued) {
+                    recordDropboxQueuedChange(change.copy(queuedInDropbox = true, queuedAtMs = System.currentTimeMillis()))
+                    parent.showBanner(L("离线已暂存，电脑唤醒后自动同步", "Saved offline; will sync once desktop wakes"))
+                } else {
+                    successBanner?.let { parent.showBanner(it) }
+                    refreshAll(silent = true)
+                }
             }.onFailure { err ->
                 if (err is LeverCoreException.Http && err.status in 400..499) {
                     parent.showBanner(err.message ?: L("操作被拒绝", "Action rejected"))
@@ -1277,44 +1639,270 @@ class WorksStore(private val parent: LeverStore) {
         }
     }
 
-    private suspend fun enqueueWorkChange(change: WorkChange) {
-        if (change.method == "PUT" && (change.path == "/tasks/organization" || change.path == "/tasks/notes/bookmark")) {
-            outboxChanges.removeAll { it.deviceId == change.deviceId && it.method == change.method && it.path == change.path }
+    private fun appendQueuedMutationId(
+        existing: List<String>,
+        lastQueued: String?,
+        mutationId: String,
+    ): List<String> {
+        val out = mutableListOf<String>()
+        fun addUnique(raw: String?) {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return
+            out.removeAll { it == clean }
+            out.add(clean)
         }
-        outboxChanges.add(change)
-        parent.db.saveKV("works-outbox", outboxChanges.toList())
-        _state.update { it.copy(pendingChangesCount = outboxChanges.size) }
+        existing.forEach { addUnique(it) }
+        addUnique(lastQueued)
+        addUnique(mutationId)
+        return if (out.size > MAX_QUEUED_MUTATION_IDS) out.takeLast(MAX_QUEUED_MUTATION_IDS) else out
+    }
+
+    private fun effectivePrevMutationIds(
+        draft: NoteDraft?,
+        excluding: String,
+    ): Pair<String?, List<String>> {
+        if (draft == null) return null to emptyList()
+        val excluded = excluding.trim()
+        val out = mutableListOf<String>()
+        fun addUnique(raw: String?) {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty() || clean == excluded) return
+            out.removeAll { it == clean }
+            out.add(clean)
+        }
+        draft.queuedMutationIds.forEach { addUnique(it) }
+        addUnique(draft.lastQueuedMutationId)
+        val bounded = if (out.size > MAX_QUEUED_MUTATION_IDS) out.takeLast(MAX_QUEUED_MUTATION_IDS) else out
+        return bounded.lastOrNull() to bounded
+    }
+
+    private fun shouldPruneDropboxQueuedChange(
+        change: WorkChange,
+        snapshot: WorksSnapshot,
+        refreshStartedMs: Long,
+    ): Boolean {
+        if (!change.queuedInDropbox) return false
+        // Offline-created notes MUST stay protected until the live Host snapshot actually contains the note,
+        // preventing optimistic vanish or premature conversion of POST into 404 PUT while drainDropbox runs.
+        if (change.method == "POST" && change.path == "/tasks/notes") {
+            val noteId = change.noteId ?: change.body?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
+            if (!noteId.isNullOrBlank()) {
+                return snapshot.notes.any { it.id == noteId }
+            }
+        }
+        if (snapshotReflectsDropboxChange(change, snapshot)) {
+            return true
+        }
+        return change.queuedAtMs <= refreshStartedMs - DROPBOX_PRUNE_GRACE_MS
+    }
+
+    private fun snapshotReflectsDropboxChange(change: WorkChange, snapshot: WorksSnapshot): Boolean {
+        if (change.method == "POST" && change.path == "/tasks/issues") {
+            val id = change.body?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
+            if (!id.isNullOrBlank()) {
+                return snapshot.issues.any { it.id == id }
+            }
+        }
+        if (change.method == "DELETE" && change.path.startsWith("/tasks/issues/")) {
+            val issueId = change.path.removePrefix("/tasks/issues/")
+            if (issueId.isNotBlank() && !issueId.contains('/')) {
+                return snapshot.issues.none { it.id == issueId }
+            }
+        }
+        if (change.method == "PATCH" && change.path.startsWith("/tasks/notes/")) {
+            val noteId = change.path.removePrefix("/tasks/notes/")
+            val targetState = change.body?.jsonObject?.get("state")?.jsonPrimitive?.contentOrNull
+            if (noteId.isNotBlank() && !noteId.contains('/') && !targetState.isNullOrBlank()) {
+                return snapshot.notes.firstOrNull { it.id == noteId }?.state == targetState
+            }
+        }
+        if (change.method == "PUT" && change.path.startsWith("/tasks/notes/") && !change.noteId.isNullOrBlank()) {
+            val noteId = change.noteId
+            val draft = _state.value.noteDrafts["${change.deviceId}|$noteId"] ?: return true
+            val summaryVer = snapshot.notes.firstOrNull { it.id == noteId }?.version.orEmpty()
+            return summaryVer.isNotEmpty() && summaryVer != draft.base.version
+        }
+        if (change.method == "PUT" && change.path == "/tasks/notes/bookmark") {
+            val target = change.body?.jsonObject?.get("noteId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            return (snapshot.bookmarkNoteId ?: "") == target
+        }
+        if (change.method == "PUT" && change.path == "/tasks/organization" && change.body != null) {
+            val submitted = runCatching {
+                LeverJson.decodeFromJsonElement(WorksOrganizationSettings.serializer(), change.body)
+            }.getOrNull()
+            if (submitted != null) {
+                return snapshot.organization == submitted
+            }
+        }
+        if (change.method == "PUT" && change.path.startsWith("/tasks/views/")) {
+            val viewId = change.path.removePrefix("/tasks/views/")
+            val submittedRev = change.body?.jsonObject?.get("revision")?.jsonPrimitive?.longOrNull
+            if (viewId.isNotBlank() && !viewId.contains('/') && submittedRev != null) {
+                val liveView = snapshot.views.firstOrNull { it.id == viewId }
+                return liveView != null && liveView.revision > submittedRev
+            }
+        }
+        return false
+    }
+
+    private suspend fun recordDropboxQueuedChange(change: WorkChange) {
+        val count = outboxMutex.withLock {
+            if (change.noteId != null) {
+                outboxChanges.removeAll { it.deviceId == change.deviceId && it.noteId == change.noteId }
+            } else if (change.method == "PUT" && (change.path == "/tasks/organization" || change.path == "/tasks/notes/bookmark" || change.path.startsWith("/tasks/views/"))) {
+                outboxChanges.removeAll { it.deviceId == change.deviceId && it.method == change.method && it.path == change.path }
+            }
+            outboxChanges.add(change)
+            parent.db.saveKV("works-outbox", outboxChanges.toList())
+            outboxChanges.size
+        }
+        _state.update { it.copy(pendingChangesCount = count) }
+    }
+
+    private suspend fun enqueueWorkChange(change: WorkChange) {
+        val count = outboxMutex.withLock {
+            if (change.noteId != null) {
+                outboxChanges.removeAll { it.deviceId == change.deviceId && it.noteId == change.noteId }
+            } else if (change.method == "PUT" && (change.path == "/tasks/organization" || change.path == "/tasks/notes/bookmark" || change.path.startsWith("/tasks/views/"))) {
+                outboxChanges.removeAll { it.deviceId == change.deviceId && it.method == change.method && it.path == change.path }
+            }
+            outboxChanges.add(change)
+            parent.db.saveKV("works-outbox", outboxChanges.toList())
+            outboxChanges.size
+        }
+        _state.update { it.copy(pendingChangesCount = count) }
         drainWorkChanges()
     }
 
     private suspend fun drainWorkChanges() {
-        if (outboxChanges.isEmpty()) return
-        val remaining = mutableListOf<WorkChange>()
+        val shouldStart = outboxMutex.withLock {
+            if (isDrainingOutbox) {
+                redrainRequested = true
+                false
+            } else {
+                isDrainingOutbox = true
+                redrainRequested = false
+                true
+            }
+        }
+        if (!shouldStart) return
 
-        for (change in outboxChanges) {
-            val device = parent.deviceById(change.deviceId)
-            val rawBody = change.body?.let { LeverJson.encodeToString(JsonElement.serializer(), it) }.orEmpty()
-            if (device?.online == true || change.assets.isEmpty()) {
-                val result = runCatching {
-                    for (h in change.assets) uploadCachedNoteAsset(change.deviceId, h)
-                    LeverBridge.requestVoid(change.method, "/api/nodes/${LeverStore.enc(change.deviceId)}${change.path}", rawBody)
-                }
-                if (result.isSuccess) {
-                    change.noteId?.let { removeNoteDraft("${change.deviceId}|$it") }
+        try {
+            while (true) {
+                val snapshot = outboxMutex.withLock { outboxChanges.toList() }
+                if (snapshot.isEmpty()) {
+                    val loopAgain = outboxMutex.withLock {
+                        if (redrainRequested) {
+                            redrainRequested = false
+                            true
+                        } else {
+                            isDrainingOutbox = false
+                            false
+                        }
+                    }
+                    if (!loopAgain) break
                     continue
                 }
-                val err = result.exceptionOrNull()
-                if (err is LeverCoreException.Http && WorksIssueApi.isPermanentClientError(err.status)) {
-                    parent.showBanner(err.message ?: L("离线变更已被拒绝（HTTP ${err.status}）", "Offline change rejected (HTTP ${err.status})"))
-                    continue
+
+                for (change in snapshot) {
+                    if (change.queuedInDropbox) continue
+                    val live = outboxMutex.withLock {
+                        outboxChanges.firstOrNull { it.id == change.id }
+                    } ?: continue
+                    if (live.queuedInDropbox) continue
+
+                    val device = parent.deviceById(live.deviceId)
+                    val rawBody = live.body?.let { LeverJson.encodeToString(JsonElement.serializer(), it) }.orEmpty()
+                    if (device?.online == true || live.assets.isEmpty()) {
+                        val result = runCatching {
+                            for (h in live.assets) uploadCachedNoteAsset(live.deviceId, h)
+                            LeverBridge.requestWriteVoid(
+                                live.method,
+                                "/api/nodes/${LeverStore.enc(live.deviceId)}${live.path}",
+                                rawBody,
+                                allowDropbox = live.assets.isEmpty(),
+                                dropboxId = live.id,
+                            )
+                        }
+                        if (result.isSuccess) {
+                            val queued = result.getOrDefault(false)
+                            if (queued) {
+                                val nowMs = System.currentTimeMillis()
+                                val count = outboxMutex.withLock {
+                                    val idx = outboxChanges.indexOfFirst { it.id == live.id }
+                                    if (idx >= 0) {
+                                        outboxChanges[idx] = outboxChanges[idx].copy(
+                                            queuedInDropbox = true,
+                                            queuedAtMs = nowMs,
+                                        )
+                                        parent.db.saveKV("works-outbox", outboxChanges.toList())
+                                    }
+                                    outboxChanges.size
+                                }
+                                _state.update { it.copy(pendingChangesCount = count) }
+                                live.noteId?.let { noteId ->
+                                    val draftKey = "${live.deviceId}|$noteId"
+                                    _state.value.noteDrafts[draftKey]?.let { existing ->
+                                        persistNoteDraft(
+                                            draftKey,
+                                            existing.copy(
+                                                updatedAt = nowMs,
+                                                queuedInDropbox = true,
+                                                lastQueuedMutationId = live.id,
+                                                queuedMutationIds = appendQueuedMutationId(
+                                                    existing = existing.queuedMutationIds,
+                                                    lastQueued = existing.lastQueuedMutationId,
+                                                    mutationId = live.id,
+                                                ),
+                                            ),
+                                        )
+                                    }
+                                }
+                            } else {
+                                val count = outboxMutex.withLock {
+                                    outboxChanges.removeAll { it.id == live.id }
+                                    parent.db.saveKV("works-outbox", outboxChanges.toList())
+                                    outboxChanges.size
+                                }
+                                _state.update { it.copy(pendingChangesCount = count) }
+                                live.noteId?.let { removeNoteDraft("${live.deviceId}|$it") }
+                            }
+                            continue
+                        }
+                        val err = result.exceptionOrNull()
+                        if (err is LeverCoreException.Http && WorksIssueApi.isPermanentClientError(err.status)) {
+                            val count = outboxMutex.withLock {
+                                outboxChanges.removeAll { it.id == live.id }
+                                parent.db.saveKV("works-outbox", outboxChanges.toList())
+                                outboxChanges.size
+                            }
+                            _state.update { it.copy(pendingChangesCount = count) }
+                            parent.showBanner(err.message ?: L("离线变更已被拒绝（HTTP ${err.status}）", "Offline change rejected (HTTP ${err.status})"))
+                            continue
+                        }
+                    }
+                }
+
+                val loopAgain = outboxMutex.withLock {
+                    if (redrainRequested) {
+                        redrainRequested = false
+                        true
+                    } else {
+                        isDrainingOutbox = false
+                        false
+                    }
+                }
+                if (!loopAgain) break
+            }
+        } catch (t: Throwable) {
+            withContext(NonCancellable) {
+                outboxMutex.withLock {
+                    isDrainingOutbox = false
+                    redrainRequested = false
                 }
             }
-            remaining.add(change)
+            throw t
         }
-        outboxChanges.clear()
-        outboxChanges.addAll(remaining)
-        parent.db.saveKV("works-outbox", outboxChanges.toList())
-        _state.update { it.copy(pendingChangesCount = outboxChanges.size) }
     }
 
     private suspend fun persistNoteDraft(key: String, draft: NoteDraft) {
@@ -1347,5 +1935,7 @@ class WorksStore(private val parent: LeverStore) {
 
     companion object {
         private val NOTE_ASSET_HASH_REGEX = Regex("^[a-f0-9]{64}$")
+        private const val MAX_QUEUED_MUTATION_IDS = 16
+        private const val DROPBOX_PRUNE_GRACE_MS = 30_000L
     }
 }

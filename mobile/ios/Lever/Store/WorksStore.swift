@@ -15,6 +15,9 @@ struct NoteDraft: Codable, Sendable {
     var clientEditGen: Int = 0
     var clientSessionId: String = ""
     var updatedAt: Int64 = 0
+    var queuedInDropbox: Bool = false
+    var lastQueuedMutationId: String? = nil
+    var queuedMutationIds: [String] = []
 
     init(
         base: TaskNote,
@@ -26,7 +29,10 @@ struct NoteDraft: Codable, Sendable {
         editGeneration: Int = 0,
         clientEditGen: Int = 0,
         clientSessionId: String = "",
-        updatedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        updatedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        queuedInDropbox: Bool = false,
+        lastQueuedMutationId: String? = nil,
+        queuedMutationIds: [String] = []
     ) {
         self.base = base
         self.title = title
@@ -38,10 +44,13 @@ struct NoteDraft: Codable, Sendable {
         self.clientEditGen = clientEditGen
         self.clientSessionId = clientSessionId
         self.updatedAt = updatedAt
+        self.queuedInDropbox = queuedInDropbox
+        self.lastQueuedMutationId = lastQueuedMutationId
+        self.queuedMutationIds = queuedMutationIds
     }
 
     enum CodingKeys: String, CodingKey {
-        case base, title, project, markdown, assets, conflict, editGeneration, clientEditGen, clientSessionId, updatedAt
+        case base, title, project, markdown, assets, conflict, editGeneration, clientEditGen, clientSessionId, updatedAt, queuedInDropbox, lastQueuedMutationId, queuedMutationIds
     }
 
     init(from decoder: Decoder) throws {
@@ -56,6 +65,14 @@ struct NoteDraft: Codable, Sendable {
         clientEditGen = try c.decodeIfPresent(Int.self, forKey: .clientEditGen) ?? 0
         clientSessionId = try c.decodeIfPresent(String.self, forKey: .clientSessionId) ?? ""
         updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+        queuedInDropbox = try c.decodeIfPresent(Bool.self, forKey: .queuedInDropbox) ?? false
+        lastQueuedMutationId = try c.decodeIfPresent(String.self, forKey: .lastQueuedMutationId)
+        let decodedIds = try c.decodeIfPresent([String].self, forKey: .queuedMutationIds) ?? []
+        if decodedIds.isEmpty, let last = lastQueuedMutationId, !last.isEmpty {
+            queuedMutationIds = [last]
+        } else {
+            queuedMutationIds = decodedIds
+        }
     }
 }
 
@@ -1299,6 +1316,7 @@ final class WorksStore {
         await flush()
         var sawUnknownDevice = false
         for device in devices where canEditWorks(device.id) || level(device.id) == "chat" {
+            let refreshStartedMs = Int64(Date().timeIntervalSince1970 * 1000)
             do {
                 let (snapshot, fromCache) = try await bridge.requestWithSource(
                     "GET",
@@ -1308,6 +1326,7 @@ final class WorksStore {
                 if !fromCache || !hasLiveWorks.contains(device.id) {
                     if !fromCache {
                         hasLiveWorks.insert(device.id)
+                        reconcileDropboxQueuedChanges(for: device.id, snapshot: snapshot, refreshStartedMs: refreshStartedMs)
                     }
                     commitWorks(snapshot, for: device.id, persist: true)
                 }
@@ -1614,40 +1633,102 @@ final class WorksStore {
     ) {
         if let noteId,
            let index = changes.lastIndex(where: {
-               $0.deviceId == device && $0.noteId == noteId && !$0.attempted && $0.id != inFlightChangeID
+               $0.deviceId == device && $0.noteId == noteId && (!$0.attempted || $0.queuedInDropbox) && $0.id != inFlightChangeID
            }) {
-            // Coalesce queued (not yet attempted or in-flight) edits of the same note; keep original method/path/id.
-            let targetId = changes[index].id
-            if changes[index].method == "POST", let draft = drafts[Self.key(device, noteId)] {
-                changes[index].body = encodeCreateBody(id: noteId, title: draft.title, project: draft.project ?? "", markdown: draft.markdown, mutationId: targetId)
+            // Coalesce pending or Dropbox-queued edits of the same note; keep original method/path
+            // (so offline-created notes stay POST with latest content and replace the previous Dropbox blob).
+            let existing = changes[index]
+            let wasQueuedInDropbox = existing.queuedInDropbox
+            let targetId = wasQueuedInDropbox ? (changeId ?? UUID().uuidString.lowercased()) : existing.id
+            let noteKey = Self.key(device, noteId)
+            let (prevMutId, prevMutIds) = Self.effectivePrevMutationIds(
+                draft: drafts[noteKey],
+                extraPrevId: wasQueuedInDropbox ? existing.id : nil,
+                excluding: targetId
+            )
+            let nextBody: JSONValue?
+            if existing.method == "POST", let draft = drafts[noteKey] {
+                nextBody = encodeCreateBody(
+                    id: noteId,
+                    title: draft.title,
+                    project: draft.project ?? "",
+                    markdown: draft.markdown,
+                    mutationId: targetId,
+                    prevMutationId: prevMutId,
+                    prevMutationIds: prevMutIds
+                )
             } else {
-                changes[index].body = withMutationId(body, mutationId: targetId)
+                nextBody = withMutationId(body, mutationId: targetId, prevMutationId: prevMutId, prevMutationIds: prevMutIds)
             }
-            changes[index].assets = Array(Set(changes[index].assets + assets))
-            if let sentGeneration {
-                changes[index].sentGeneration = sentGeneration
-            }
-            if let clientEditGen {
-                changes[index].clientEditGen = clientEditGen
-            }
-            if let clientSessionId {
-                changes[index].clientSessionId = clientSessionId
+            changes[index] = WorkChange(
+                id: targetId,
+                deviceId: existing.deviceId,
+                method: existing.method,
+                path: existing.path,
+                body: nextBody,
+                assets: Array(Set(existing.assets + assets)),
+                noteId: existing.noteId,
+                sentGeneration: sentGeneration ?? existing.sentGeneration,
+                clientEditGen: clientEditGen ?? existing.clientEditGen,
+                clientSessionId: clientSessionId ?? existing.clientSessionId,
+                attempted: false,
+                versionRetries: existing.versionRetries,
+                queuedInDropbox: false,
+                queuedAtMs: 0
+            )
+            if var draft = drafts[noteKey] {
+                draft.queuedInDropbox = false
+                if let prevMutId, !prevMutId.isEmpty {
+                    draft.lastQueuedMutationId = prevMutId
+                }
+                if !prevMutIds.isEmpty {
+                    draft.queuedMutationIds = prevMutIds
+                }
+                drafts[noteKey] = draft
+                db.saveKV(drafts, forKey: "note-drafts")
             }
         } else if method == "PATCH", path.hasPrefix("/tasks/automation-runs/"),
                   let index = changes.lastIndex(where: {
-                      $0.deviceId == device && $0.method == method && $0.path == path && !$0.attempted && $0.id != inFlightChangeID
+                      $0.deviceId == device && $0.method == method && $0.path == path && (!$0.attempted || $0.queuedInDropbox) && $0.id != inFlightChangeID
                   }) {
             // Coalesce rapid mark-handled / undo toggles for the same automation run before dispatch.
-            changes[index].body = body
+            let existing = changes[index]
+            let targetId = existing.queuedInDropbox ? (changeId ?? UUID().uuidString.lowercased()) : existing.id
+            changes[index] = WorkChange(
+                id: targetId,
+                deviceId: existing.deviceId,
+                method: existing.method,
+                path: existing.path,
+                body: body,
+                attempted: false,
+                queuedInDropbox: false,
+                queuedAtMs: 0
+            )
         } else if method == "PUT", (path == "/tasks/organization" || path == "/tasks/notes/bookmark"),
                   let index = changes.lastIndex(where: {
-                      $0.deviceId == device && $0.method == method && $0.path == path && !$0.attempted && $0.id != inFlightChangeID
+                      $0.deviceId == device && $0.method == method && $0.path == path && (!$0.attempted || $0.queuedInDropbox) && $0.id != inFlightChangeID
                   }) {
             // Coalesce rapid pin / reorder / bookmark toggles into a single latest state write.
-            changes[index].body = body
+            let existing = changes[index]
+            let targetId = existing.queuedInDropbox ? (changeId ?? UUID().uuidString.lowercased()) : existing.id
+            changes[index] = WorkChange(
+                id: targetId,
+                deviceId: existing.deviceId,
+                method: existing.method,
+                path: existing.path,
+                body: body,
+                attempted: false,
+                queuedInDropbox: false,
+                queuedAtMs: 0
+            )
         } else {
             let id = changeId ?? UUID().uuidString.lowercased()
-            let stampedBody = noteId != nil ? withMutationId(body, mutationId: id) : body
+            let (prevMutId, prevMutIds): (String?, [String]) = noteId.map {
+                Self.effectivePrevMutationIds(draft: drafts[Self.key(device, $0)], excluding: id)
+            } ?? (nil, [])
+            let stampedBody = noteId != nil
+                ? withMutationId(body, mutationId: id, prevMutationId: prevMutId, prevMutationIds: prevMutIds)
+                : body
             changes.append(WorkChange(
                 id: id,
                 deviceId: device,
@@ -1660,20 +1741,92 @@ final class WorksStore {
                 clientEditGen: clientEditGen,
                 clientSessionId: clientSessionId,
                 attempted: false,
-                versionRetries: versionRetries
+                versionRetries: versionRetries,
+                queuedInDropbox: false,
+                queuedAtMs: 0
             ))
         }
         db.saveKV(changes, forKey: "works-outbox")
         Task { await flush() }
     }
 
-    private func withMutationId(_ body: JSONValue?, mutationId: String) -> JSONValue? {
+    private static let maxQueuedMutationIds = 16
+
+    private static func appendQueuedMutationId(_ id: String, to existing: [String]) -> [String] {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return existing }
+        var out = existing.filter { !$0.isEmpty && $0 != trimmed }
+        out.append(trimmed)
+        if out.count > maxQueuedMutationIds {
+            out.removeFirst(out.count - maxQueuedMutationIds)
+        }
+        return out
+    }
+
+    private static func effectivePrevMutationIds(
+        draft: NoteDraft?,
+        extraPrevId: String? = nil,
+        excluding mutationId: String
+    ) -> (prev: String?, prevIds: [String]) {
+        var ids: [String] = []
+        if let draft {
+            for raw in draft.queuedMutationIds {
+                ids = appendQueuedMutationId(raw, to: ids)
+            }
+            if let last = draft.lastQueuedMutationId {
+                ids = appendQueuedMutationId(last, to: ids)
+            }
+        }
+        if let extraPrevId {
+            ids = appendQueuedMutationId(extraPrevId, to: ids)
+        }
+        let excluded = mutationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !excluded.isEmpty {
+            ids.removeAll { $0 == excluded }
+        }
+        if ids.count > maxQueuedMutationIds {
+            ids.removeFirst(ids.count - maxQueuedMutationIds)
+        }
+        return (ids.last, ids)
+    }
+
+    private func snapshotHasNote(_ device: String, noteId: String) -> Bool {
+        serverWorks[device]?.notes.contains(where: { $0.id == noteId }) == true
+    }
+
+    private func withMutationId(
+        _ body: JSONValue?,
+        mutationId: String,
+        prevMutationId: String? = nil,
+        prevMutationIds: [String] = []
+    ) -> JSONValue? {
         guard case .object(var obj)? = body else { return body }
         obj["mutationId"] = .string(mutationId)
+        let filteredPrevIds = prevMutationIds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0 != mutationId }
+        let resolvedPrev = prevMutationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePrev = (resolvedPrev?.isEmpty == false && resolvedPrev != mutationId)
+            ? resolvedPrev
+            : filteredPrevIds.last
+        if let effectivePrev {
+            obj["prevMutationId"] = .string(effectivePrev)
+        }
+        if !filteredPrevIds.isEmpty {
+            obj["prevMutationIds"] = .array(filteredPrevIds.map { .string($0) })
+        }
         return .object(obj)
     }
 
-    private func encodeCreateBody(id: String, title: String, project: String, markdown: String, mutationId: String) -> JSONValue {
+    private func encodeCreateBody(
+        id: String,
+        title: String,
+        project: String,
+        markdown: String,
+        mutationId: String,
+        prevMutationId: String? = nil,
+        prevMutationIds: [String] = []
+    ) -> JSONValue {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeTitle = trimmedTitle.isEmpty ? L("未命名笔记", "Untitled Note") : String(trimmedTitle.prefix(100))
         let safeProject = project.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1683,6 +1836,19 @@ final class WorksStore {
             "markdown": .string(markdown),
             "mutationId": .string(mutationId),
         ]
+        let filteredPrevIds = prevMutationIds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0 != mutationId }
+        let resolvedPrev = prevMutationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePrev = (resolvedPrev?.isEmpty == false && resolvedPrev != mutationId)
+            ? resolvedPrev
+            : filteredPrevIds.last
+        if let effectivePrev {
+            payload["prevMutationId"] = .string(effectivePrev)
+        }
+        if !filteredPrevIds.isEmpty {
+            payload["prevMutationIds"] = .array(filteredPrevIds.map { .string($0) })
+        }
         if !safeProject.isEmpty { payload["project"] = .string(safeProject) }
         return .object(payload)
     }
@@ -1718,7 +1884,16 @@ final class WorksStore {
             guard let body = encodeDraftBody(draft, mutationId: change.id) else { return change }
             updated.body = body
         } else if change.method == "POST" {
-            updated.body = encodeCreateBody(id: noteId, title: draft.title, project: draft.project ?? "", markdown: draft.markdown, mutationId: change.id)
+            let (prevMutId, prevMutIds) = Self.effectivePrevMutationIds(draft: draft, excluding: change.id)
+            updated.body = encodeCreateBody(
+                id: noteId,
+                title: draft.title,
+                project: draft.project ?? "",
+                markdown: draft.markdown,
+                mutationId: change.id,
+                prevMutationId: prevMutId,
+                prevMutationIds: prevMutIds
+            )
         } else {
             return change
         }
@@ -1872,6 +2047,7 @@ final class WorksStore {
             flushing = false
             // If new changes arrived while flushing for unblocked devices/notes, drain them immediately.
             let hasMore = changes.contains { change in
+                guard !change.queuedInDropbox else { return false }
                 guard !blocked.contains(change.deviceId) else { return false }
                 if let noteId = change.noteId {
                     let noteKey = Self.key(change.deviceId, noteId)
@@ -1885,10 +2061,11 @@ final class WorksStore {
             }
         }
         let snapshot = changes
-        for rawChange in snapshot where !blocked.contains(rawChange.deviceId) {
+        for rawChange in snapshot where !rawChange.queuedInDropbox && !blocked.contains(rawChange.deviceId) {
             // Re-read latest queued copy in case it was coalesced before we started sending it.
             guard let liveIdx = changes.firstIndex(where: { $0.id == rawChange.id }) else { continue }
             let live = changes[liveIdx]
+            guard !live.queuedInDropbox else { continue }
             let noteKey = live.noteId.map { Self.key(live.deviceId, $0) }
             if let noteKey {
                 if blockedNotes.contains(noteKey) { continue }
@@ -1906,15 +2083,27 @@ final class WorksStore {
             inFlightNoteKey = noteKey
             do {
                 try await uploadAssets(change)
-                let result: JSONValue = try await bridge.request(change.method, path: "/api/nodes/\(change.deviceId)\(change.path)", body: change.body)
+                let writeResult: CoreWriteResult<JSONValue> = try await bridge.requestWrite(
+                    change.method,
+                    path: "/api/nodes/\(change.deviceId)\(change.path)",
+                    body: change.body,
+                    allowDropbox: change.assets.isEmpty,
+                    dropboxId: change.id,
+                    as: JSONValue.self
+                )
                 inFlightChangeID = nil
                 inFlightNoteKey = nil
-                consecutiveRefreshFailures[change.deviceId] = 0
-                if unreachable.contains(change.deviceId) {
-                    unreachable.remove(change.deviceId)
+                switch writeResult {
+                case .committed(let result):
+                    consecutiveRefreshFailures[change.deviceId] = 0
+                    if unreachable.contains(change.deviceId) {
+                        unreachable.remove(change.deviceId)
+                    }
+                    finish(change, result: result)
+                    triggerDeferredRemoteCheckIfNeeded(for: change)
+                case .queuedInDropbox:
+                    markQueuedInDropbox(change)
                 }
-                finish(change, result: result)
-                triggerDeferredRemoteCheckIfNeeded(for: change)
             } catch {
                 inFlightChangeID = nil
                 inFlightNoteKey = nil
@@ -2046,6 +2235,173 @@ final class WorksStore {
         db.saveKV(changes, forKey: "works-outbox")
     }
 
+    /// Marks a change as accepted into Relay Encrypted Dropbox while keeping it in
+    /// `changes` (skipped by `flush`) so optimistic overlays for new notes, issues,
+    /// pins/order, and drafts remain intact until the Host comes online and serves
+    /// a live snapshot.
+    private func markQueuedInDropbox(_ change: WorkChange) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if let idx = changes.firstIndex(where: { $0.id == change.id }) {
+            changes[idx].queuedInDropbox = true
+            changes[idx].queuedAtMs = nowMs
+            db.saveKV(changes, forKey: "works-outbox")
+        }
+        if change.method == "PUT", change.path == "/tasks/organization", let body = change.body {
+            saveLocalOrganizationFallback(Self.decodeOrganization(from: body), for: change.deviceId)
+        }
+        if let noteId = change.noteId {
+            let key = Self.key(change.deviceId, noteId)
+            if var draft = drafts[key] {
+                draft.queuedInDropbox = true
+                draft.lastQueuedMutationId = change.id
+                draft.queuedMutationIds = Self.appendQueuedMutationId(change.id, to: draft.queuedMutationIds)
+                drafts[key] = draft
+                db.saveKV(drafts, forKey: "note-drafts")
+            }
+            if change.method == "POST", let body = change.body {
+                let title = body["title"]?.string ?? notes[key]?.title ?? L("未命名笔记", "Untitled Note")
+                let project = body["project"]?.string
+                let markdown = body["markdown"]?.string ?? notes[key]?.markdown ?? ""
+                let optimistic = TaskNote(
+                    id: noteId,
+                    title: title,
+                    project: project?.isEmpty == true ? nil : project,
+                    state: "active",
+                    version: notes[key]?.version ?? "",
+                    path: notes[key]?.path ?? "",
+                    markdown: markdown
+                )
+                cacheNote(change.deviceId, optimistic, updatedAt: nowMs)
+            }
+        }
+        reprojectWorks(for: change.deviceId)
+    }
+
+    private static let dropboxPruneGraceMs: Int64 = 30_000
+
+    private func shouldPruneDropboxQueuedChange(
+        _ change: WorkChange,
+        snapshot: WorksSnapshot,
+        refreshStartedMs: Int64
+    ) -> Bool {
+        guard change.queuedInDropbox else { return false }
+        // Offline-created notes MUST stay protected until the live Host snapshot actually contains the note,
+        // preventing optimistic vanish or premature conversion of POST into 404 PUT while drainDropbox runs.
+        if change.method == "POST", change.path == "/tasks/notes" {
+            if let noteId = change.noteId ?? change.body?["id"]?.string, !noteId.isEmpty {
+                return snapshot.notes.contains(where: { $0.id == noteId })
+            }
+        }
+        if snapshotReflectsDropboxChange(change, snapshot: snapshot) {
+            return true
+        }
+        return change.queuedAtMs <= refreshStartedMs - Self.dropboxPruneGraceMs
+    }
+
+    private func snapshotReflectsDropboxChange(_ change: WorkChange, snapshot: WorksSnapshot) -> Bool {
+        if change.method == "POST", change.path == "/tasks/issues",
+           let id = change.body?["id"]?.string, !id.isEmpty {
+            return snapshot.issues.contains(where: { $0.id == id })
+        }
+        if change.method == "DELETE", change.path.hasPrefix("/tasks/issues/") {
+            let issueId = String(change.path.dropFirst("/tasks/issues/".count))
+            if !issueId.isEmpty, !issueId.contains("/") {
+                return !snapshot.issues.contains(where: { $0.id == issueId })
+            }
+        }
+        if change.method == "PATCH", change.path.hasPrefix("/tasks/notes/"),
+           let state = change.body?["state"]?.string {
+            let noteId = String(change.path.dropFirst("/tasks/notes/".count))
+            if !noteId.isEmpty, !noteId.contains("/") {
+                return snapshot.notes.first(where: { $0.id == noteId })?.state == state
+            }
+        }
+        if change.method == "PUT", change.path.hasPrefix("/tasks/notes/"),
+           let noteId = change.noteId, !noteId.isEmpty {
+            let key = Self.key(change.deviceId, noteId)
+            guard let draft = drafts[key] else { return true }
+            if let summaryVer = snapshot.notes.first(where: { $0.id == noteId })?.version,
+               !summaryVer.isEmpty, summaryVer != draft.base.version {
+                return true
+            }
+            return false
+        }
+        if change.method == "PUT", change.path == "/tasks/notes/bookmark" {
+            let target = change.body?["noteId"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (snapshot.bookmarkNoteId ?? "") == target
+        }
+        if change.method == "PUT", change.path == "/tasks/organization", let body = change.body {
+            return snapshot.organization == Self.decodeOrganization(from: body)
+        }
+        if change.method == "PUT", change.path.hasPrefix("/tasks/views/") {
+            let viewId = String(change.path.dropFirst("/tasks/views/".count))
+            if !viewId.isEmpty, !viewId.contains("/") {
+                if let submittedRev = change.body?["revision"]?.int64,
+                   let liveView = snapshot.views.first(where: { $0.id == viewId }) {
+                    return liveView.revision > submittedRev
+                }
+            }
+        }
+        return false
+    }
+
+    private func reconcileDropboxQueuedChanges(for device: String, snapshot: WorksSnapshot, refreshStartedMs: Int64) {
+        let beforeCount = changes.count
+        changes.removeAll { change in
+            guard change.deviceId == device, change.queuedInDropbox else { return false }
+            return shouldPruneDropboxQueuedChange(change, snapshot: snapshot, refreshStartedMs: refreshStartedMs)
+        }
+        if changes.count != beforeCount {
+            db.saveKV(changes, forKey: "works-outbox")
+        }
+        let queuedDraftIds: [String] = drafts.compactMap { key, draft in
+            guard key.hasPrefix("\(device)|"), draft.queuedInDropbox, !draft.conflict else { return nil }
+            let noteId = String(key.dropFirst(device.count + 1))
+            guard !hasPendingUnqueuedChange(for: device, noteId: noteId) else { return nil }
+            if let summary = snapshot.notes.first(where: { $0.id == noteId }),
+               let summaryVer = summary.version, !summaryVer.isEmpty,
+               summaryVer != draft.base.version {
+                return noteId
+            }
+            return nil
+        }
+        for noteId in queuedDraftIds {
+            Task { [weak self] in
+                await self?.reconcileQueuedDraftFromLiveHost(device: device, noteId: noteId)
+            }
+        }
+    }
+
+    private func hasPendingUnqueuedChange(for device: String, noteId: String) -> Bool {
+        changes.contains { $0.deviceId == device && $0.noteId == noteId && !$0.queuedInDropbox }
+    }
+
+    private func reconcileQueuedDraftFromLiveHost(device: String, noteId: String) async {
+        let key = Self.key(device, noteId)
+        guard let beforeDraft = drafts[key], beforeDraft.queuedInDropbox, !beforeDraft.conflict else { return }
+        guard !hasPendingUnqueuedChange(for: device, noteId: noteId) else { return }
+        guard let fresh: TaskNote = try? await bridge.request("GET", path: "/api/nodes/\(device)/tasks/notes/\(noteId)") else { return }
+        guard let latestDraft = drafts[key], latestDraft.queuedInDropbox, !latestDraft.conflict else { return }
+        if latestDraft.editGeneration == beforeDraft.editGeneration && noteMatchesDraft(fresh, latestDraft) {
+            noteSaved(
+                device,
+                noteId,
+                fresh,
+                sent: nil,
+                sentGen: latestDraft.editGeneration,
+                clientEditGen: latestDraft.clientEditGen,
+                clientSessionId: latestDraft.clientSessionId,
+                forcedMerged: false
+            )
+        } else if fresh.version != latestDraft.base.version {
+            // Host moved to a newer version (e.g. merged or updated); refresh local cached copy
+            // and keep any newer local draft edits cleanly for normal save/merge.
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            cacheNote(device, fresh, updatedAt: nowMs)
+            updateSummaryFromNote(device, fresh, updatedAt: nowMs)
+        }
+    }
+
     private func finish(_ change: WorkChange, result: JSONValue?) {
         remove(change)
         if let noteId = change.noteId, let result, let saved = try? JSONDecoder().decode(TaskNote.self, from: JSONEncoder().encode(result)) {
@@ -2095,7 +2451,11 @@ final class WorksStore {
             return
         }
         if change.method == "PUT", change.path == "/tasks/organization" {
-            let saved = (result.map(Self.decodeOrganization(from:)) ?? change.body.map(Self.decodeOrganization(from:)))
+            let decodedResult = result.flatMap { val -> WorksOrganizationSettings? in
+                guard case .object(let dict) = val, dict["queued"] == nil else { return nil }
+                return Self.decodeOrganization(from: val)
+            }
+            let saved = (decodedResult ?? change.body.map(Self.decodeOrganization(from:)))
                 ?? WorksOrganizationSettings()
             saveLocalOrganizationFallback(saved, for: change.deviceId)
             if var raw = serverWorks[change.deviceId] ?? works[change.deviceId] {
@@ -2173,6 +2533,20 @@ final class WorksStore {
             return current
         }
         cacheNote(device, fresh)
+        if let draft = drafts[key], draft.queuedInDropbox, !draft.conflict,
+           !hasPendingUnqueuedChange(for: device, noteId: id),
+           noteMatchesDraft(fresh, draft) {
+            noteSaved(
+                device,
+                id,
+                fresh,
+                sent: nil,
+                sentGen: draft.editGeneration,
+                clientEditGen: draft.clientEditGen,
+                clientSessionId: draft.clientSessionId,
+                forcedMerged: false
+            )
+        }
         return fresh
     }
 
@@ -2196,6 +2570,9 @@ final class WorksStore {
         note.markdown = draft.markdown
         note.base = TaskNoteBase(title: draft.base.title, project: draft.base.project, markdown: draft.base.markdown)
         note.mutationId = mutationId.isEmpty ? nil : mutationId
+        let (prevMutId, prevMutIds) = Self.effectivePrevMutationIds(draft: draft, excluding: mutationId)
+        note.prevMutationId = prevMutId
+        note.prevMutationIds = prevMutIds.isEmpty ? nil : prevMutIds
         note.merged = nil
         return try? JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(note))
     }
@@ -2254,6 +2631,7 @@ final class WorksStore {
         if let clientEditGen { draft.clientEditGen = clientEditGen }
         if let clientSessionId, !clientSessionId.isEmpty { draft.clientSessionId = clientSessionId }
         draft.updatedAt = nowMs
+        draft.queuedInDropbox = false
         drafts[key] = draft
         db.saveKV(drafts, forKey: "note-drafts")
         reprojectWorks(for: device)
@@ -2322,6 +2700,32 @@ final class WorksStore {
         draftDirtySince.removeValue(forKey: key)
         guard let draft = drafts[key], !draft.conflict else { return }
         let changeId = UUID().uuidString.lowercased()
+        let isOfflineCreated = draft.base.version.isEmpty && !snapshotHasNote(device, noteId: id)
+        if isOfflineCreated {
+            let (prevMutId, prevMutIds) = Self.effectivePrevMutationIds(draft: draft, excluding: changeId)
+            let body = encodeCreateBody(
+                id: id,
+                title: draft.title,
+                project: draft.project ?? "",
+                markdown: draft.markdown,
+                mutationId: changeId,
+                prevMutationId: prevMutId,
+                prevMutationIds: prevMutIds
+            )
+            queue(
+                device,
+                "POST",
+                "/tasks/notes",
+                body: body,
+                assets: draft.assets,
+                noteId: id,
+                sentGeneration: draft.editGeneration,
+                clientEditGen: draft.clientEditGen,
+                clientSessionId: draft.clientSessionId,
+                changeId: changeId
+            )
+            return
+        }
         guard let body = encodeDraftBody(draft, mutationId: changeId) else { return }
         queue(
             device,
@@ -2385,6 +2789,9 @@ final class WorksStore {
             } else {
                 // Edits made while saving continue cleanly from the newly saved version.
                 draft.base = saved
+                draft.queuedInDropbox = false
+                draft.lastQueuedMutationId = nil
+                draft.queuedMutationIds = []
                 drafts[key] = draft
             }
             db.saveKV(drafts, forKey: "note-drafts")

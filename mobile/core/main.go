@@ -925,6 +925,11 @@ func (c *core) unpair(id string) error {
 }
 
 func (c *core) requestDirect(ctx context.Context, st p.ClientState, method, path, body string) (json.RawMessage, error) {
+	raw, _, err := c.requestDirectWithSource(ctx, st, method, path, body)
+	return raw, err
+}
+
+func (c *core) requestDirectWithSource(ctx context.Context, st p.ClientState, method, path, body string) (json.RawMessage, string, error) {
 	mb := st.Membership
 	spacePath := st.SpacePath()
 	if method == http.MethodPost && (path == spacePath+"/read" || path == spacePath+"/cleared") {
@@ -933,10 +938,10 @@ func (c *core) requestDirect(ctx context.Context, st p.ClientState, method, path
 			Items    json.RawMessage `json:"items"`
 		}
 		if err := json.Unmarshal([]byte(body), &envelope); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if envelope.DeviceID == "" {
-			return nil, errors.New("missing deviceId")
+			return nil, "", errors.New("missing deviceId")
 		}
 		peerPath := "/peer/v1/sessions/read"
 		if path == spacePath+"/cleared" {
@@ -944,38 +949,38 @@ func (c *core) requestDirect(ctx context.Context, st p.ClientState, method, path
 		}
 		payload, err := json.Marshal(map[string]json.RawMessage{"items": envelope.Items})
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		resp, err := c.lan.OpenPeer(ctx, st, envelope.DeviceID, http.MethodPost, peerPath, payload, nil)
 		if err != nil {
 			var he *p.HTTPError
 			if errors.As(err, &he) && he.Revoked {
 				c.handleDirectRevoked(st)
-				return nil, err
+				return nil, "", err
 			}
 			if isOfflineTransportError(err) {
 				cursorRoute := "/sessions/read"
 				if path == spacePath+"/cleared" {
 					cursorRoute = "/sessions/cleared"
 				}
-				if c.tryEnqueueMobileDropboxForRequest(ctx, envelope.DeviceID, st.Membership.Hub.PublicKey, http.MethodPost, cursorRoute, payload) {
-					return json.RawMessage(`{"queued":true,"via":"dropbox"}`), nil
+				if c.tryEnqueueMobileDropboxForRequest(ctx, envelope.DeviceID, st.Membership.Hub.PublicKey, http.MethodPost, cursorRoute, payload, false, "", "") {
+					return json.RawMessage(`{"queued":true,"via":"dropbox"}`), "dropbox", nil
 				}
 			}
-			return nil, err
+			return nil, "", err
 		}
 		defer resp.Body.Close()
 		raw, err := io.ReadAll(resp.Body)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if resp.StatusCode >= 400 {
 			if resp.Header.Get(p.HeaderRevoked) == "1" {
 				c.handleDirectRevoked(st)
 			}
-			return nil, &p.HTTPError{Status: resp.StatusCode, Message: strings.TrimSpace(string(raw)), Revoked: resp.Header.Get(p.HeaderRevoked) == "1"}
+			return nil, "", &p.HTTPError{Status: resp.StatusCode, Message: strings.TrimSpace(string(raw)), Revoked: resp.Header.Get(p.HeaderRevoked) == "1"}
 		}
-		return json.RawMessage(raw), nil
+		return json.RawMessage(raw), "", nil
 	}
 	if method == "GET" && path == "/api/me" {
 		name := st.HostName
@@ -989,7 +994,7 @@ func (c *core) requestDirect(ctx context.Context, st p.ClientState, method, path
 			"deviceId": mb.DeviceID,
 			"origin":   "",
 		})
-		return raw, nil
+		return raw, "", nil
 	}
 	if method == "GET" && path == spacePath+"/devices" {
 		hostName := st.HostName
@@ -1027,21 +1032,21 @@ func (c *core) requestDirect(ctx context.Context, st p.ClientState, method, path
 			Online:   true,
 		}
 		raw, _ := json.Marshal([]p.Device{hostDev, selfDev})
-		return raw, nil
+		return raw, "", nil
 	}
 	if method == "GET" && path == spacePath+"/read" {
-		return json.RawMessage("{}"), nil
+		return json.RawMessage("{}"), "", nil
 	}
 	if method == "GET" && path == spacePath+"/cleared" {
-		return json.RawMessage("{}"), nil
+		return json.RawMessage("{}"), "", nil
 	}
 	if method == "GET" && path == spacePath+"/push" {
-		return json.RawMessage(`{"available":false,"enabled":false,"silenceWhenDesktopActive":true,"notifyRequests":true,"notifyAlerts":true,"notifyResults":true,"notifyFailures":true,"liveActivityMode":"always","liveActivitySilence":false}`), nil
+		return json.RawMessage(`{"available":false,"enabled":false,"silenceWhenDesktopActive":true,"notifyRequests":true,"notifyAlerts":true,"notifyResults":true,"notifyFailures":true,"liveActivityMode":"always","liveActivitySilence":false}`), "", nil
 	}
 	if strings.HasPrefix(path, spacePath+"/nodes/") {
-		return nil, errors.New(c.tr("暂时无法连接目标电脑，请检查网络或中继状态", "Unable to reach the computer; check network or relay status"))
+		return nil, "", errors.New(c.tr("暂时无法连接目标电脑，请检查网络或中继状态", "Unable to reach the computer; check network or relay status"))
 	}
-	return nil, errors.New(c.tr("该操作不受支持", "This operation is not supported"))
+	return nil, "", errors.New(c.tr("该操作不受支持", "This operation is not supported"))
 }
 
 func requestTimeout(method, path string) time.Duration {
@@ -1107,6 +1112,49 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 	}
 	if raw, ok, rerr := c.handleRelayCloudRequest(reqID, method, path, body); ok {
 		return raw, "", rerr
+	}
+	if method == http.MethodPost && path == "/native/offline-request" {
+		var in struct {
+			Method       string `json:"method"`
+			Path         string `json:"path"`
+			Body         string `json:"body"`
+			AllowDropbox bool   `json:"allowDropbox"`
+			DropboxID    string `json:"dropboxId,omitempty"`
+			ReplaceSlot  string `json:"replaceSlot,omitempty"`
+		}
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			return nil, "", err
+		}
+		in.Method = strings.ToUpper(strings.TrimSpace(in.Method))
+		if in.Method == "" || in.Path == "" {
+			return nil, "", errors.New("missing method or path")
+		}
+		if c.isDemoMode() {
+			return c.demoRequest(in.Method, in.Path, in.Body)
+		}
+		accounts, accErr := c.accounts()
+		if accErr != nil {
+			return nil, "", accErr
+		}
+		ctx, finish := c.beginRequestContext(reqID, requestTimeout(in.Method, in.Path))
+		defer finish()
+		if nodeID, _ := extractNodeRouteFromPath(accounts.SpacePath(), in.Path); nodeID != "" {
+			c.directory.EnsureRegistered(accounts, &c.lan, nodeID)
+		}
+		if raw, source, ok, e := c.directory.Request(ctx, accounts.SpacePath(), in.Method, in.Path, in.Body); ok {
+			if e != nil && isOfflineTransportError(e) {
+				if nodeID, route := extractNodeRouteFromPath(accounts.SpacePath(), in.Path); nodeID != "" && route != "" {
+					if peer, okPeer := accounts.DirectPeer(nodeID); okPeer {
+						if c.tryEnqueueMobileDropboxForRequest(ctx, nodeID, peer.Membership.Hub.PublicKey, in.Method, route, []byte(in.Body), in.AllowDropbox, in.DropboxID, in.ReplaceSlot) {
+							return json.RawMessage(`{"queued":true,"via":"dropbox"}`), "dropbox", nil
+						}
+					}
+				}
+			}
+			return raw, source, e
+		}
+		st, resolvedPath, _ := accounts.Resolve(in.Method, in.Path, in.Body)
+		return c.requestDirectWithSource(ctx, st, in.Method, resolvedPath, in.Body)
 	}
 	if c.isDemoMode() {
 		return c.demoRequest(method, path, body)
@@ -1340,7 +1388,9 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 		if e != nil && isOfflineTransportError(e) {
 			if nodeID, route := extractNodeRouteFromPath(accounts.SpacePath(), path); nodeID != "" && route != "" {
 				if peer, okPeer := accounts.DirectPeer(nodeID); okPeer {
-					if c.tryEnqueueMobileDropboxForRequest(ctx, nodeID, peer.Membership.Hub.PublicKey, method, route, []byte(body)) {
+					// Only monotonic cursor routes auto-enqueue without explicit opt-in;
+					// stateful mailbox writes must use /native/offline-request with allowDropbox=true.
+					if c.tryEnqueueMobileDropboxForRequest(ctx, nodeID, peer.Membership.Hub.PublicKey, method, route, []byte(body), false, "", "") {
 						return json.RawMessage(`{"queued":true,"via":"dropbox"}`), "dropbox", nil
 					}
 				}
@@ -1363,8 +1413,7 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 		c.reconcileRealtimeRoutes()
 		return raw, "", err
 	}
-	raw, err := c.requestDirect(ctx, st, method, path, body)
-	return raw, "", err
+	return c.requestDirectWithSource(ctx, st, method, path, body)
 }
 
 func (c *core) watch(active bool, gen uint64) error {
@@ -2349,6 +2398,9 @@ func okRawJSON(raw json.RawMessage, source string) *C.char {
 	env := map[string]any{"ok": true, "data": raw}
 	if source != "" {
 		env["source"] = source
+		if source == "dropbox" {
+			env["status"] = http.StatusAccepted
+		}
 	}
 	b, err := json.Marshal(env)
 	if err != nil {

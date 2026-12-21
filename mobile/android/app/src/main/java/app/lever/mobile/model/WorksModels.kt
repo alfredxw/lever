@@ -75,6 +75,8 @@ data class TaskNote(
     val markdown: String,
     val base: TaskNoteBase? = null,
     val mutationId: String? = null,
+    val prevMutationId: String? = null,
+    val prevMutationIds: List<String>? = null,
     val merged: Boolean? = null,
 ) {
     val plainText: String
@@ -566,6 +568,8 @@ data class WorkChange(
     val assets: List<String> = emptyList(),
     val noteId: String? = null,
     val attempted: Boolean = false,
+    val queuedInDropbox: Boolean = false,
+    val queuedAtMs: Long = 0L,
 )
 
 @Serializable
@@ -577,6 +581,9 @@ data class NoteDraft(
     val assets: List<String> = emptyList(),
     val conflict: Boolean = false,
     val updatedAt: Long = System.currentTimeMillis(),
+    val queuedInDropbox: Boolean = false,
+    val lastQueuedMutationId: String? = null,
+    val queuedMutationIds: List<String> = emptyList(),
 )
 
 @Immutable

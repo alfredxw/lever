@@ -45,6 +45,21 @@ data class RequestResult<T>(
     val fromCache: Boolean,
 )
 
+sealed class CoreWriteResult<out T> {
+    data class Committed<T>(val value: T) : CoreWriteResult<T>()
+    data object QueuedInDropbox : CoreWriteResult<Nothing>()
+}
+
+@Serializable
+data class NativeOfflineRequestPayload(
+    val method: String,
+    val path: String,
+    val body: String = "",
+    val allowDropbox: Boolean = false,
+    val dropboxId: String? = null,
+    val replaceSlot: String? = null,
+)
+
 data class BinaryPayload(
     val data: ByteArray,
     val contentType: String,
@@ -68,6 +83,9 @@ object LeverBridge {
     private val started = AtomicBoolean(false)
     private val nextRequestId = AtomicLong(1L)
     private val watchGen = AtomicLong(0L)
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val watchDispatcher = Dispatchers.IO.limitedParallelism(1)
 
     @Volatile
     private var secretStore: KeystoreSecretStore? = null
@@ -168,6 +186,64 @@ object LeverBridge {
         if (!env.ok) throw envelopeError(env)
     }
 
+    suspend inline fun <reified T> requestWrite(
+        method: String,
+        path: String,
+        bodyJson: String = "",
+        allowDropbox: Boolean = false,
+        dropboxId: String? = null,
+        replaceSlot: String? = null,
+    ): CoreWriteResult<T> {
+        val raw = if (allowDropbox) {
+            val payload = LeverJson.encodeToString(
+                NativeOfflineRequestPayload(
+                    method = method,
+                    path = path,
+                    body = bodyJson,
+                    allowDropbox = true,
+                    dropboxId = dropboxId,
+                    replaceSlot = replaceSlot,
+                ),
+            )
+            executeRawRequest("POST", "/native/offline-request", payload)
+        } else {
+            executeRawRequest(method, path, bodyJson)
+        }
+        return decodeWriteEnvelope(raw)
+    }
+
+    /**
+     * Executes a void write that may opt into offline Relay Encrypted Dropbox.
+     * Returns `true` if accepted into Relay Dropbox, or `false` if committed live by the Host.
+     */
+    suspend fun requestWriteVoid(
+        method: String,
+        path: String,
+        bodyJson: String = "",
+        allowDropbox: Boolean = false,
+        dropboxId: String? = null,
+        replaceSlot: String? = null,
+    ): Boolean {
+        val raw = if (allowDropbox) {
+            val payload = LeverJson.encodeToString(
+                NativeOfflineRequestPayload(
+                    method = method,
+                    path = path,
+                    body = bodyJson,
+                    allowDropbox = true,
+                    dropboxId = dropboxId,
+                    replaceSlot = replaceSlot,
+                ),
+            )
+            executeRawRequest("POST", "/native/offline-request", payload)
+        } else {
+            executeRawRequest(method, path, bodyJson)
+        }
+        val env = parseEnvelope(raw)
+        if (!env.ok) throw envelopeError(env)
+        return env.source == "dropbox"
+    }
+
     suspend inline fun <reified Req> requestVoidTyped(method: String, path: String, body: Req) {
         requestVoid(method, path, LeverJson.encodeToString(body))
     }
@@ -252,11 +328,13 @@ object LeverBridge {
         ),
     )
 
-    suspend fun setWatch(active: Boolean) = withContext(Dispatchers.IO) {
+    suspend fun setWatch(active: Boolean) {
         val gen = watchGen.incrementAndGet()
-        val raw = LeverCoreNative.nativeWatch(active, gen)
-        val env = parseEnvelope(raw)
-        if (!env.ok) throw envelopeError(env)
+        withContext(watchDispatcher) {
+            val raw = LeverCoreNative.nativeWatch(active, gen)
+            val env = parseEnvelope(raw)
+            if (!env.ok) throw envelopeError(env)
+        }
     }
 
     fun watchChat(nodeId: String, chatId: String, after: String = "") {
@@ -310,8 +388,22 @@ object LeverBridge {
     inline fun <reified T> decodeEnvelope(raw: String?): RequestResult<T> {
         val env = parseEnvelope(raw)
         if (!env.ok) throw envelopeError(env)
+        if (env.source == "dropbox") {
+            throw LeverCoreException.Http(503, L("远端主机离线", "Remote host is offline"))
+        }
         val data = env.data ?: throw LeverCoreException.InvalidResponse()
         val decoded = LeverJson.decodeFromJsonElement<T>(data)
         return RequestResult(decoded, fromCache = env.source == "cache")
+    }
+
+    inline fun <reified T> decodeWriteEnvelope(raw: String?): CoreWriteResult<T> {
+        val env = parseEnvelope(raw)
+        if (!env.ok) throw envelopeError(env)
+        if (env.source == "dropbox") {
+            return CoreWriteResult.QueuedInDropbox
+        }
+        val data = env.data ?: throw LeverCoreException.InvalidResponse()
+        val decoded = LeverJson.decodeFromJsonElement<T>(data)
+        return CoreWriteResult.Committed(decoded)
     }
 }

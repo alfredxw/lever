@@ -138,6 +138,8 @@ struct TaskNote: Codable, Sendable, Hashable {
     var markdown: String
     var base: TaskNoteBase? = nil
     var mutationId: String? = nil
+    var prevMutationId: String? = nil
+    var prevMutationIds: [String]? = nil
     var merged: Bool? = nil
 
     var plainText: String { markdownPlainText(markdown) }
@@ -833,6 +835,12 @@ struct WorkChange: Codable, Sendable, Identifiable {
     var attempted = false
     /// Bounded retry count for stale-base 409 self-recovery.
     var versionRetries = 0
+    /// True once accepted by Relay Encrypted Dropbox while the target Host was offline.
+    /// Kept in outbox so optimistic projections remain intact without re-uploading until
+    /// the Host returns online and a live snapshot reconciles it.
+    var queuedInDropbox = false
+    /// Epoch milliseconds when this change was accepted into Relay Dropbox.
+    var queuedAtMs: Int64 = 0
 
     init(
         id: String,
@@ -846,7 +854,9 @@ struct WorkChange: Codable, Sendable, Identifiable {
         clientEditGen: Int? = nil,
         clientSessionId: String? = nil,
         attempted: Bool = false,
-        versionRetries: Int = 0
+        versionRetries: Int = 0,
+        queuedInDropbox: Bool = false,
+        queuedAtMs: Int64 = 0
     ) {
         self.id = id
         self.deviceId = deviceId
@@ -860,10 +870,12 @@ struct WorkChange: Codable, Sendable, Identifiable {
         self.clientSessionId = clientSessionId
         self.attempted = attempted
         self.versionRetries = versionRetries
+        self.queuedInDropbox = queuedInDropbox
+        self.queuedAtMs = queuedAtMs
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, deviceId, method, path, body, assets, noteId, sentGeneration, clientEditGen, clientSessionId, attempted, versionRetries
+        case id, deviceId, method, path, body, assets, noteId, sentGeneration, clientEditGen, clientSessionId, attempted, versionRetries, queuedInDropbox, queuedAtMs
     }
 
     init(from decoder: Decoder) throws {
@@ -880,5 +892,7 @@ struct WorkChange: Codable, Sendable, Identifiable {
         clientSessionId = try c.decodeIfPresent(String.self, forKey: .clientSessionId)
         attempted = try c.decodeIfPresent(Bool.self, forKey: .attempted) ?? false
         versionRetries = try c.decodeIfPresent(Int.self, forKey: .versionRetries) ?? 0
+        queuedInDropbox = try c.decodeIfPresent(Bool.self, forKey: .queuedInDropbox) ?? false
+        queuedAtMs = try c.decodeIfPresent(Int64.self, forKey: .queuedAtMs) ?? 0
     }
 }

@@ -265,12 +265,163 @@ func TestMobileCoreStandaloneRelayFallbackAndDropbox(t *testing.T) {
 		"deviceId": hostID,
 		"items":    []p.ReadMark{{SessionID: "s-offline-auto", Sequence: 19}},
 	})
-	autoRes, _, err := c.request(0, http.MethodPost, acc.SpacePath()+"/read", string(readBody))
+	autoRes, autoSrc, err := c.request(0, http.MethodPost, acc.SpacePath()+"/read", string(readBody))
 	if err != nil {
 		t.Fatalf("expected automatic offline dropbox fallback on POST /read, got err=%v", err)
 	}
-	if !strings.Contains(string(autoRes), `"via":"dropbox"`) {
-		t.Fatalf("expected dropbox queued response, got: %s", string(autoRes))
+	if autoSrc != "dropbox" || !strings.Contains(string(autoRes), `"via":"dropbox"`) {
+		t.Fatalf("expected dropbox source and queued response, got src=%q raw=%s", autoSrc, string(autoRes))
+	}
+
+	// 7. Plain stateful mailbox writes MUST NOT silently return synthetic 200 {"queued":true,"via":"dropbox"}.
+	if raw, src, err := c.request(0, http.MethodPut, "/api/nodes/"+hostID+"/tasks/organization", `{"pinnedProjectIds":["p1"]}`); err == nil || src == "dropbox" {
+		t.Fatalf("expected unopted PUT /tasks/organization to fail when host offline, got raw=%s src=%q err=%v", string(raw), src, err)
+	}
+
+	// 8. Explicit /native/offline-request with allowDropbox=true returns source="dropbox",
+	// populates msgId, and replaces earlier un-drained blobs for the same note via ReplaceKey.
+	noteID := "44444444-4444-4444-8444-444444444444"
+	sendOfflineNote := func(dropboxID, markdown string) {
+		t.Helper()
+		noteBody, _ := json.Marshal(map[string]any{
+			"id":         noteID,
+			"title":      "Subway Note",
+			"version":    "v0",
+			"markdown":   markdown,
+			"mutationId": dropboxID,
+		})
+		reqPayload, _ := json.Marshal(map[string]any{
+			"method":       http.MethodPut,
+			"path":         "/api/nodes/" + hostID + "/tasks/notes/" + noteID,
+			"body":         string(noteBody),
+			"allowDropbox": true,
+			"dropboxId":    dropboxID,
+		})
+		raw, src, err := c.request(0, http.MethodPost, "/native/offline-request", string(reqPayload))
+		if err != nil {
+			t.Fatalf("offline-request %s failed: %v", dropboxID, err)
+		}
+		if src != "dropbox" || !strings.Contains(string(raw), `"via":"dropbox"`) {
+			t.Fatalf("expected dropbox source and payload for %s, got src=%q raw=%s", dropboxID, src, string(raw))
+		}
+	}
+	sendOfflineNote("mob-mut-1", "first offline draft")
+	sendOfflineNote("mob-mut-2", "final offline draft")
+
+	listReq2, _ := http.NewRequestWithContext(ctx, http.MethodGet, relayEndpoint+"/relay/v1/dropbox", nil)
+	listReq2.Header.Set("Authorization", "Bearer "+secret)
+	listReq2.Header.Set("X-Lever-Device-ID", hostID)
+	listResp2, err := httpCli.Do(listReq2)
+	if err != nil {
+		t.Fatalf("list dropbox after mobile offline-request: %v", err)
+	}
+	var listed2 struct {
+		Items []relay.DropboxItem `json:"items"`
+	}
+	_ = json.NewDecoder(listResp2.Body).Decode(&listed2)
+	listResp2.Body.Close()
+
+	var mailboxItems []relay.DropboxItem
+	for _, it := range listed2.Items {
+		if it.Kind == "mailbox" {
+			mailboxItems = append(mailboxItems, it)
+		}
+	}
+	if len(mailboxItems) != 1 || mailboxItems[0].ReplaceKey == "" {
+		t.Fatalf("expected 1 replaced mailbox item with ReplaceKey, got %+v", mailboxItems)
+	}
+	getReq2, _ := http.NewRequestWithContext(ctx, http.MethodGet, relayEndpoint+"/relay/v1/dropbox/"+mailboxItems[0].ID, nil)
+	getReq2.Header.Set("Authorization", "Bearer "+secret)
+	getReq2.Header.Set("X-Lever-Device-ID", hostID)
+	getResp2, err := httpCli.Do(getReq2)
+	if err != nil {
+		t.Fatalf("get replaced mailbox blob: %v", err)
+	}
+	ct2, _ := io.ReadAll(getResp2.Body)
+	getResp2.Body.Close()
+	plain2, err := cloudclient.OpenDropboxPayload(hostPriv, ctrlPub, []byte(ctrlID+"->"+hostID+":mailbox"), ct2)
+	if err != nil {
+		t.Fatalf("decrypt replaced mailbox blob: %v", err)
+	}
+	var env2 struct {
+		MessageID string          `json:"msgId"`
+		Method    string          `json:"method"`
+		Path      string          `json:"path"`
+		Body      json.RawMessage `json:"body"`
+	}
+	if err := json.Unmarshal(plain2, &env2); err != nil {
+		t.Fatalf("unmarshal mailbox envelope: %v", err)
+	}
+	if env2.MessageID != "mob-mut-2" || !strings.Contains(string(env2.Body), "final offline draft") {
+		t.Fatalf("expected latest replaced draft with msgId=mob-mut-2, got %+v body=%s", env2, string(env2.Body))
+	}
+
+	// 9. Offline DELETE /tasks/issues/{id} with empty body ("") must marshal and enqueue cleanly.
+	issueID := "55555555-5555-4555-8555-555555555555"
+	deleteReqPayload, _ := json.Marshal(map[string]any{
+		"method":       http.MethodDelete,
+		"path":         "/api/nodes/" + hostID + "/tasks/issues/" + issueID,
+		"body":         "",
+		"allowDropbox": true,
+		"dropboxId":    "mob-del-issue-1",
+	})
+	delRaw, delSrc, err := c.request(0, http.MethodPost, "/native/offline-request", string(deleteReqPayload))
+	if err != nil {
+		t.Fatalf("offline DELETE /tasks/issues/{id} failed: %v", err)
+	}
+	if delSrc != "dropbox" || !strings.Contains(string(delRaw), `"via":"dropbox"`) {
+		t.Fatalf("expected dropbox source for empty-body DELETE, got src=%q raw=%s", delSrc, string(delRaw))
+	}
+
+	listReq3, _ := http.NewRequestWithContext(ctx, http.MethodGet, relayEndpoint+"/relay/v1/dropbox", nil)
+	listReq3.Header.Set("Authorization", "Bearer "+secret)
+	listReq3.Header.Set("X-Lever-Device-ID", hostID)
+	listResp3, err := httpCli.Do(listReq3)
+	if err != nil {
+		t.Fatalf("list dropbox after empty-body DELETE: %v", err)
+	}
+	var listed3 struct {
+		Items []relay.DropboxItem `json:"items"`
+	}
+	_ = json.NewDecoder(listResp3.Body).Decode(&listed3)
+	listResp3.Body.Close()
+
+	var foundDelete bool
+	for _, it := range listed3.Items {
+		if it.Kind != "mailbox" {
+			continue
+		}
+		getReq3, _ := http.NewRequestWithContext(ctx, http.MethodGet, relayEndpoint+"/relay/v1/dropbox/"+it.ID, nil)
+		getReq3.Header.Set("Authorization", "Bearer "+secret)
+		getReq3.Header.Set("X-Lever-Device-ID", hostID)
+		getResp3, err := httpCli.Do(getReq3)
+		if err != nil {
+			t.Fatalf("get mailbox blob %s: %v", it.ID, err)
+		}
+		ct3, _ := io.ReadAll(getResp3.Body)
+		getResp3.Body.Close()
+		plain3, err := cloudclient.OpenDropboxPayload(hostPriv, ctrlPub, []byte(ctrlID+"->"+hostID+":mailbox"), ct3)
+		if err != nil {
+			t.Fatalf("decrypt mailbox blob %s: %v", it.ID, err)
+		}
+		var env3 struct {
+			MessageID string          `json:"msgId"`
+			Method    string          `json:"method"`
+			Path      string          `json:"path"`
+			Body      json.RawMessage `json:"body"`
+		}
+		if err := json.Unmarshal(plain3, &env3); err != nil {
+			t.Fatalf("unmarshal mailbox blob %s: %v", it.ID, err)
+		}
+		if env3.MessageID == "mob-del-issue-1" {
+			if env3.Method != http.MethodDelete || env3.Path != "/tasks/issues/"+issueID || len(env3.Body) != 0 {
+				t.Fatalf("unexpected decrypted DELETE envelope: %+v body=%q", env3, string(env3.Body))
+			}
+			foundDelete = true
+		}
+	}
+	if !foundDelete {
+		t.Fatalf("expected encrypted DELETE /tasks/issues/%s envelope in dropbox", issueID)
 	}
 }
 

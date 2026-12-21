@@ -642,12 +642,13 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		var in struct {
 			TargetHostPub []byte          `json:"targetHostPub"`
 			Kind          string          `json:"kind"`
+			ReplaceSlot   string          `json:"replaceSlot,omitempty"`
 			Payload       json.RawMessage `json:"payload"`
 		}
 		if err := json.Unmarshal([]byte(body), &in); err != nil {
 			return nil, true, err
 		}
-		if err := c.enqueueMobileDropbox(ctx, targetHostID, ed25519.PublicKey(in.TargetHostPub), in.Kind, in.Payload); err != nil {
+		if err := c.enqueueMobileDropbox(ctx, targetHostID, ed25519.PublicKey(in.TargetHostPub), in.Kind, in.ReplaceSlot, in.Payload); err != nil {
 			return nil, true, err
 		}
 		return json.RawMessage(`{"ok":true}`), true, nil
@@ -2555,7 +2556,7 @@ func (c *core) mobileCloudHandshake(ctx context.Context, accountID string, id mo
 	return receipt, err
 }
 
-func (c *core) enqueueMobileDropbox(ctx context.Context, targetHostID string, targetHostPub ed25519.PublicKey, kind string, payload []byte) error {
+func (c *core) enqueueMobileDropbox(ctx context.Context, targetHostID string, targetHostPub ed25519.PublicKey, kind, replaceSlot string, payload []byte) error {
 	id, err := c.loadOrCreateMobileIdentity()
 	if err != nil {
 		return err
@@ -2567,6 +2568,12 @@ func (c *core) enqueueMobileDropbox(ctx context.Context, targetHostID string, ta
 	ciphertext, err := cloudclient.SealDropboxPayload(ed25519.PrivateKey(id.PrivateKey), targetHostPub, aad, payload)
 	if err != nil {
 		return err
+	}
+	var replaceKey string
+	if strings.TrimSpace(replaceSlot) != "" {
+		if derived, derr := cloudclient.DeriveDropboxReplaceKey(ed25519.PrivateKey(id.PrivateKey), targetHostPub, replaceSlot); derr == nil {
+			replaceKey = derived
+		}
 	}
 
 	var endpoint, tlsPin, ticket string
@@ -2595,6 +2602,9 @@ func (c *core) enqueueMobileDropbox(ctx context.Context, targetHostID string, ta
 	req.Header.Set("Authorization", "Bearer "+ticket)
 	req.Header.Set("X-Lever-Device-ID", id.ID)
 	req.Header.Set("X-Lever-Dropbox-Kind", kind)
+	if replaceKey != "" {
+		req.Header.Set(p.HeaderDropboxReplaceKey, replaceKey)
+	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	httpCli := cloudclient.DefaultHTTPClient()
 	if tlsPin != "" {
@@ -2612,10 +2622,11 @@ func (c *core) enqueueMobileDropbox(ctx context.Context, targetHostID string, ta
 	return nil
 }
 
-// tryEnqueueMobileDropboxForRequest automatically seals and uploads offline-safe
-// writes (read/cleared session cursors and MailboxAllows Works/Notes mutations)
-// to the target Host's encrypted Relay dropbox when the Host is currently offline.
-func (c *core) tryEnqueueMobileDropboxForRequest(ctx context.Context, targetHostID string, targetHostPub ed25519.PublicKey, method, routePath string, body []byte) bool {
+// tryEnqueueMobileDropboxForRequest seals and uploads offline-safe writes to the
+// target Host's encrypted Relay dropbox when the Host is currently offline.
+// Monotonic cursor writes (/sessions/read, /sessions/cleared) are always allowed;
+// stateful MailboxAllows writes require explicit allowMailbox opt-in.
+func (c *core) tryEnqueueMobileDropboxForRequest(ctx context.Context, targetHostID string, targetHostPub ed25519.PublicKey, method, routePath string, body []byte, allowMailbox bool, msgID, replaceSlot string) bool {
 	if targetHostID == "" || len(targetHostPub) != ed25519.PublicKeySize || !c.canDialRelayPeer(targetHostID) {
 		return false
 	}
@@ -2627,8 +2638,13 @@ func (c *core) tryEnqueueMobileDropboxForRequest(ctx context.Context, targetHost
 		cleanPath = "/" + cleanPath
 	}
 
+	msgID = strings.TrimSpace(msgID)
+	if msgID == "" {
+		msgID = uuid.NewString()
+	}
 	var kind string
 	var envelope map[string]any
+	slot := strings.TrimSpace(replaceSlot)
 	switch {
 	case method == http.MethodPost && cleanPath == "/sessions/read":
 		var in struct {
@@ -2639,6 +2655,7 @@ func (c *core) tryEnqueueMobileDropboxForRequest(ctx context.Context, targetHost
 		}
 		kind = "cursor"
 		envelope = map[string]any{
+			"msgId":     msgID,
 			"kind":      "cursor",
 			"readMarks": in.Items,
 			"ts":        time.Now().UTC().Unix(),
@@ -2652,18 +2669,25 @@ func (c *core) tryEnqueueMobileDropboxForRequest(ctx context.Context, targetHost
 		}
 		kind = "cursor"
 		envelope = map[string]any{
+			"msgId":      msgID,
 			"kind":       "cursor",
 			"clearMarks": in.Items,
 			"ts":         time.Now().UTC().Unix(),
 		}
-	case p.MailboxAllows(method, cleanPath):
+	case allowMailbox && p.MailboxAllows(method, cleanPath):
 		kind = "mailbox"
+		if slot == "" {
+			slot = p.MailboxReplaceSlot(method, cleanPath, body)
+		}
 		envelope = map[string]any{
+			"msgId":  msgID,
 			"kind":   "mailbox",
 			"method": method,
 			"path":   routePath,
-			"body":   json.RawMessage(body),
 			"ts":     time.Now().UTC().Unix(),
+		}
+		if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
+			envelope["body"] = json.RawMessage(trimmed)
 		}
 	default:
 		return false
@@ -2675,7 +2699,7 @@ func (c *core) tryEnqueueMobileDropboxForRequest(ctx context.Context, targetHost
 	}
 	dbCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	return c.enqueueMobileDropbox(dbCtx, targetHostID, targetHostPub, kind, raw) == nil
+	return c.enqueueMobileDropbox(dbCtx, targetHostID, targetHostPub, kind, slot, raw) == nil
 }
 
 func isOfflineTransportError(err error) bool {

@@ -54,8 +54,23 @@ private struct Envelope<T: Decodable>: Decodable {
     }
 }
 
+enum CoreWriteResult<T> {
+    case committed(T)
+    case queuedInDropbox
+}
+
+private struct NativeOfflineRequestPayload: Encodable {
+    let method: String
+    let path: String
+    let body: String
+    let allowDropbox: Bool
+    let dropboxId: String?
+    let replaceSlot: String?
+}
+
 private struct RawEnvelope: Decodable {
     let ok: Bool
+    let source: String?
     let error: String?
     let status: Int?
 }
@@ -227,6 +242,56 @@ final class LeverBridge: @unchecked Sendable {
                 }
             }
             return try self.decodeEnvelope(ptr, as: T.self)
+        }
+    }
+
+    func requestWrite<T: Decodable>(
+        _ method: String,
+        path: String,
+        body: Encodable? = nil,
+        allowDropbox: Bool = false,
+        dropboxId: String? = nil,
+        replaceSlot: String? = nil,
+        as type: T.Type = T.self
+    ) async throws -> CoreWriteResult<T> {
+        let bodyString: String
+        if let body {
+            let data = try JSONEncoder().encode(AnyEncodable(body))
+            bodyString = String(data: data, encoding: .utf8) ?? ""
+        } else {
+            bodyString = ""
+        }
+        if allowDropbox {
+            let payload = NativeOfflineRequestPayload(
+                method: method,
+                path: path,
+                body: bodyString,
+                allowDropbox: true,
+                dropboxId: dropboxId,
+                replaceSlot: replaceSlot
+            )
+            let payloadData = try JSONEncoder().encode(payload)
+            let payloadString = String(data: payloadData, encoding: .utf8) ?? ""
+            return try await runBlocking(cancellable: true) { reqID in
+                let ptr = self.withMutableCString("POST") { cMethod in
+                    self.withMutableCString("/native/offline-request") { cPath in
+                        self.withMutableCString(payloadString) { cBody in
+                            LeverCore_Request(reqID, cMethod, cPath, cBody)
+                        }
+                    }
+                }
+                return try self.decodeWriteEnvelope(ptr, as: T.self)
+            }
+        }
+        return try await runBlocking(cancellable: true) { reqID in
+            let ptr = self.withMutableCString(method) { cMethod in
+                self.withMutableCString(path) { cPath in
+                    self.withMutableCString(bodyString) { cBody in
+                        LeverCore_Request(reqID, cMethod, cPath, cBody)
+                    }
+                }
+            }
+            return try self.decodeWriteEnvelope(ptr, as: T.self)
         }
     }
 
@@ -431,15 +496,40 @@ final class LeverBridge: @unchecked Sendable {
         defer { LeverCore_Free(ptr) }
         let len = strlen(ptr)
         let data = Data(bytesNoCopy: ptr, count: len, deallocator: .none)
-        let env = try JSONDecoder().decode(Envelope<T>.self, from: data)
-        if !env.ok {
-            if let status = env.status { throw LeverCoreError.http(status, env.error ?? L("操作失败", "Operation failed")) }
-            throw LeverCoreError.message(env.error ?? L("操作失败", "Operation failed"))
+        let raw = try JSONDecoder().decode(RawEnvelope.self, from: data)
+        if !raw.ok {
+            if let status = raw.status { throw LeverCoreError.http(status, raw.error ?? L("操作失败", "Operation failed")) }
+            throw LeverCoreError.message(raw.error ?? L("操作失败", "Operation failed"))
         }
+        if raw.source == "dropbox" {
+            // Never decode synthetic {"queued":true,"via":"dropbox"} into an expected domain entity.
+            throw LeverCoreError.http(503, L("远端主机离线", "Remote host is offline"))
+        }
+        let env = try JSONDecoder().decode(Envelope<T>.self, from: data)
         guard let value = env.data else {
             throw LeverCoreError.invalidResponse
         }
         return (value, env.source == "cache")
+    }
+
+    private func decodeWriteEnvelope<T: Decodable>(_ ptr: UnsafeMutablePointer<CChar>?, as type: T.Type) throws -> CoreWriteResult<T> {
+        guard let ptr else { throw LeverCoreError.invalidResponse }
+        defer { LeverCore_Free(ptr) }
+        let len = strlen(ptr)
+        let data = Data(bytesNoCopy: ptr, count: len, deallocator: .none)
+        let raw = try JSONDecoder().decode(RawEnvelope.self, from: data)
+        if !raw.ok {
+            if let status = raw.status { throw LeverCoreError.http(status, raw.error ?? L("操作失败", "Operation failed")) }
+            throw LeverCoreError.message(raw.error ?? L("操作失败", "Operation failed"))
+        }
+        if raw.source == "dropbox" {
+            return .queuedInDropbox
+        }
+        let env = try JSONDecoder().decode(Envelope<T>.self, from: data)
+        guard let value = env.data else {
+            throw LeverCoreError.invalidResponse
+        }
+        return .committed(value)
     }
 
     private func validateEnvelope(_ ptr: UnsafeMutablePointer<CChar>?) throws {
