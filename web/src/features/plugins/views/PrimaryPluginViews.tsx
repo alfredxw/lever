@@ -3,7 +3,10 @@ import {
   PluginViewHost,
   type PluginBridgeHostActions,
 } from "./PluginViewHost";
-import type { PluginViewDescriptor } from "./pluginViewsModel";
+import type {
+  PluginViewBadge,
+  PluginViewDescriptor,
+} from "./pluginViewsModel";
 
 const MAX_KEEP_ALIVE_PRIMARY_VIEWS = 3;
 
@@ -13,12 +16,14 @@ export function PrimaryPluginViews({
   reloadKeys,
   dark,
   host,
+  onBadgeChange,
 }: {
   activeKey: string | null;
   views: ReadonlyMap<string, PluginViewDescriptor>;
   reloadKeys: ReadonlyMap<string, number>;
   dark: boolean;
   host: PluginBridgeHostActions;
+  onBadgeChange?: (key: string, badge: PluginViewBadge | null) => void;
 }) {
   const [mountedKeys, setMountedKeys] = useState<string[]>([]);
 
@@ -52,7 +57,13 @@ export function PrimaryPluginViews({
               dark={dark}
               context={{ surface: "primary" }}
               reloadKey={reloadKeys.get(key) ?? 0}
+              visible={visible}
               host={host}
+              onBadgeChange={
+                onBadgeChange
+                  ? (badge) => onBadgeChange(key, badge)
+                  : undefined
+              }
             />
           </main>
         );

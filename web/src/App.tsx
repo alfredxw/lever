@@ -190,11 +190,14 @@ const PrimaryPluginViews = lazy(() =>
   })),
 );
 import {
+  applyPluginViewBadgeUpdate,
   collectEnabledPluginViews,
   orderPrimaryPluginViews,
   parsePluginPrimaryPage,
   pluginPrimaryPage,
   pluginViewKey,
+  prunePluginViewBadges,
+  type PluginViewBadge,
 } from "@/features/plugins/views/pluginViewsModel";
 import {
   hasQuestionDraft,
@@ -1289,11 +1292,34 @@ export default function App({
   const [pluginViewReloadKeys, setPluginViewReloadKeys] = useState<
     Map<string, number>
   >(() => new Map());
+  const [pluginViewBadges, setPluginViewBadges] = useState<
+    Map<string, PluginViewBadge>
+  >(() => new Map());
   const [pluginTabTitles, setPluginTabTitles] = useState<Map<string, string>>(
     () => new Map(),
   );
+  const primaryPluginViewKeySet = useMemo(
+    () => new Set(pluginViews.primary.map((item) => item.key)),
+    [pluginViews.primary],
+  );
+  useEffect(() => {
+    setPluginViewBadges((previous) =>
+      prunePluginViewBadges(previous, primaryPluginViewKeySet),
+    );
+  }, [primaryPluginViewKeySet]);
+  const updatePluginViewBadge = useCallback(
+    (key: string, badge: PluginViewBadge | null) => {
+      setPluginViewBadges((previous) =>
+        applyPluginViewBadgeUpdate(previous, key, badge),
+      );
+    },
+    [],
+  );
   const reloadPluginView = useCallback((pluginId: string, viewId: string) => {
     const key = pluginViewKey(pluginId, viewId);
+    setPluginViewBadges((previous) =>
+      applyPluginViewBadgeUpdate(previous, key, null),
+    );
     setPluginViewReloadKeys((previous) => {
       const next = new Map(previous);
       next.set(key, (next.get(key) ?? 0) + 1);
@@ -6521,6 +6547,7 @@ export default function App({
           providers={providers.data ?? noProviders}
           activeHostId={selectedHostId}
           pluginViews={pinnedPrimaryPluginViews}
+          pluginViewBadges={pluginViewBadges}
           taskAlert={taskAlert && page !== "tasks"}
           settingsAlert={desktopUpdates.hasActionableUpdate && page !== "settings"}
           pendingEndorseDevices={
@@ -8334,6 +8361,7 @@ export default function App({
                     reloadKeys={pluginViewReloadKeys}
                     dark={dark}
                     host={pluginBridgeHost}
+                    onBadgeChange={updatePluginViewBadge}
                   />
                 </Suspense>
               )}

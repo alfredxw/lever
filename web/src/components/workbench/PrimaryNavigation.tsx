@@ -42,8 +42,10 @@ import {
 } from "@/components/ui/action-context-menu";
 import { PluginViewIcon } from "@/features/plugins/views/PluginViewIcon";
 import {
+  formatPluginViewBadgeCount,
   pluginPrimaryPage,
   type PluginPrimaryPage,
+  type PluginViewBadge,
   type PluginViewDescriptor,
 } from "@/features/plugins/views/pluginViewsModel";
 import { SubscriptionUsage } from "@/features/runtime/SubscriptionUsage";
@@ -267,6 +269,7 @@ type NavigationProps = {
   providers: ProviderInfo[];
   activeHostId?: HostId;
   pluginViews?: readonly PluginViewDescriptor[];
+  pluginViewBadges?: ReadonlyMap<string, PluginViewBadge>;
   taskAlert?: boolean;
   settingsAlert?: boolean;
   pendingEndorseDevices?: readonly CloudDeviceView[];
@@ -479,6 +482,7 @@ export function NavIcon({
 function SortablePluginNavItem({
   item,
   active,
+  badge,
   onSelect,
   onReload,
   onUnpin,
@@ -486,6 +490,7 @@ function SortablePluginNavItem({
 }: {
   item: PluginViewDescriptor;
   active: boolean;
+  badge?: PluginViewBadge;
   onSelect: () => void;
   onReload?: () => void;
   onUnpin?: () => void;
@@ -534,6 +539,11 @@ function SortablePluginNavItem({
     }
   }
 
+  const badgeText = badge ? formatPluginViewBadgeCount(badge.count) : "";
+  const accessibleTitle = badgeText
+    ? `${item.view.title} (${badgeText})`
+    : item.view.title;
+
   return (
     <>
       <button
@@ -551,8 +561,8 @@ function SortablePluginNavItem({
           transform: CSS.Translate.toString(transform),
           transition,
         }}
-        aria-label={item.view.title}
-        title={item.view.title}
+        aria-label={accessibleTitle}
+        title={accessibleTitle}
         onClick={onSelect}
         aria-current={active ? "page" : undefined}
       >
@@ -563,7 +573,19 @@ function SortablePluginNavItem({
           icon={item.view.icon}
           size={19}
         />
-        <span>{item.view.title}</span>
+        <span className="navigation-item-label">{item.view.title}</span>
+        {badge && (
+          <span
+            className={cn(
+              "navigation-item-badge",
+              !badgeText && "navigation-item-badge-dot",
+            )}
+            data-tone={badge.tone}
+            aria-hidden="true"
+          >
+            {badgeText}
+          </span>
+        )}
       </button>
       {menu && actions.length > 0 && (
         <ActionContextMenu
@@ -587,6 +609,7 @@ const PrimaryNavigation = memo(function PrimaryNavigation({
   providers,
   activeHostId,
   pluginViews = [],
+  pluginViewBadges,
   taskAlert = false,
   settingsAlert = false,
   pendingEndorseDevices = [],
@@ -725,6 +748,7 @@ const PrimaryNavigation = memo(function PrimaryNavigation({
                     key={item.key}
                     item={item}
                     active={page === pluginPrimaryPage(item.pluginId, item.view.id)}
+                    badge={pluginViewBadges?.get(item.key)}
                     onSelect={() => onSelectPluginView?.(item)}
                     onReload={
                       onReloadPluginView

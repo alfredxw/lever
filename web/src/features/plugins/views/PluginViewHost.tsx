@@ -18,7 +18,11 @@ import {
   assertPluginExternalUrl,
   createPluginExternalOpenLimiter,
 } from "./pluginExternalGuard";
-import type { PluginViewDescriptor } from "./pluginViewsModel";
+import {
+  parsePluginViewSetBadgeParams,
+  type PluginViewBadge,
+  type PluginViewDescriptor,
+} from "./pluginViewsModel";
 
 export type PluginChatComposeInput = {
   agentId: string;
@@ -124,6 +128,7 @@ export function PluginViewHost({
   visible = true,
   host,
   onTitleChange,
+  onBadgeChange,
 }: {
   descriptor: PluginViewDescriptor;
   dark: boolean;
@@ -132,6 +137,7 @@ export function PluginViewHost({
   visible?: boolean;
   host: PluginBridgeHostActions;
   onTitleChange?: (title: string) => void;
+  onBadgeChange?: (badge: PluginViewBadge | null) => void;
 }) {
   const { i18n } = useTranslation();
   const iframeRef = useRef<HTMLIFrameElement>(null);
@@ -183,6 +189,20 @@ export function PluginViewHost({
   visibleRef.current = visible;
   const onTitleChangeRef = useRef(onTitleChange);
   onTitleChangeRef.current = onTitleChange;
+  const onBadgeChangeRef = useRef(onBadgeChange);
+  onBadgeChangeRef.current = onBadgeChange;
+
+  useEffect(() => {
+    return () => {
+      onBadgeChangeRef.current?.(null);
+    };
+  }, [
+    descriptor.pluginId,
+    descriptor.view.id,
+    descriptor.pluginRevision,
+    reloadKey,
+    localReload,
+  ]);
 
   const requirePermission = useCallback(
     (perm: string) => {
@@ -374,6 +394,10 @@ export function PluginViewHost({
         case "ui.setTitle": {
           const title = String(params.title ?? "").trim().slice(0, 60);
           if (title) onTitleChangeRef.current?.(title);
+          return { ok: true };
+        }
+        case "ui.setBadge": {
+          onBadgeChangeRef.current?.(parsePluginViewSetBadgeParams(params));
           return { ok: true };
         }
         case "ui.navigate": {

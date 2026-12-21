@@ -97,3 +97,106 @@ export function orderPrimaryPluginViews(
   }
   return { pinned, unpinnedViews };
 }
+
+export type PluginViewBadgeTone =
+  | "neutral"
+  | "attention"
+  | "danger"
+  | "positive";
+
+export type PluginViewBadge = {
+  count?: number;
+  tone: PluginViewBadgeTone;
+};
+
+const VALID_BADGE_TONES = new Set<PluginViewBadgeTone>([
+  "neutral",
+  "attention",
+  "danger",
+  "positive",
+]);
+
+export function normalizePluginViewBadge(raw: unknown): PluginViewBadge | null {
+  if (raw === null || raw === undefined || typeof raw !== "object") {
+    return null;
+  }
+  const input = raw as { count?: unknown; tone?: unknown };
+  const hasValidTone =
+    typeof input.tone === "string" &&
+    VALID_BADGE_TONES.has(input.tone as PluginViewBadgeTone);
+  const tone: PluginViewBadgeTone = hasValidTone
+    ? (input.tone as PluginViewBadgeTone)
+    : "neutral";
+
+  if (input.count !== undefined && input.count !== null) {
+    const numeric =
+      typeof input.count === "number" ? input.count : Number(input.count);
+    if (!Number.isFinite(numeric)) return null;
+    const count = Math.floor(numeric);
+    if (count <= 0) return null;
+    return { count, tone };
+  }
+  if (hasValidTone) {
+    return { tone };
+  }
+  return null;
+}
+
+export function parsePluginViewSetBadgeParams(
+  params: Record<string, unknown> | undefined,
+): PluginViewBadge | null {
+  if (!params || typeof params !== "object") return null;
+  const raw = "badge" in params ? params.badge : params;
+  return normalizePluginViewBadge(raw);
+}
+
+export function formatPluginViewBadgeCount(count?: number): string {
+  if (count === undefined || !Number.isFinite(count) || count <= 0) return "";
+  const normalized = Math.floor(count);
+  return normalized > 99 ? "99+" : String(normalized);
+}
+
+export function applyPluginViewBadgeUpdate(
+  previous: ReadonlyMap<string, PluginViewBadge>,
+  key: string,
+  badge: PluginViewBadge | null,
+): Map<string, PluginViewBadge> {
+  const existing = previous.get(key);
+  if (badge === null) {
+    if (!existing) return previous as Map<string, PluginViewBadge>;
+    const next = new Map(previous);
+    next.delete(key);
+    return next;
+  }
+  if (
+    existing &&
+    existing.count === badge.count &&
+    existing.tone === badge.tone
+  ) {
+    return previous as Map<string, PluginViewBadge>;
+  }
+  const next = new Map(previous);
+  next.set(key, badge);
+  return next;
+}
+
+export function prunePluginViewBadges(
+  previous: ReadonlyMap<string, PluginViewBadge>,
+  validKeys: ReadonlySet<string>,
+): Map<string, PluginViewBadge> {
+  let changed = false;
+  for (const key of previous.keys()) {
+    if (!validKeys.has(key)) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return previous as Map<string, PluginViewBadge>;
+  const next = new Map<string, PluginViewBadge>();
+  for (const [key, badge] of previous) {
+    if (validKeys.has(key)) {
+      next.set(key, badge);
+    }
+  }
+  return next;
+}
