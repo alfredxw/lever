@@ -2612,6 +2612,7 @@ export interface ImportDiscoveredMCPInput {
   name?: string;
   description?: string;
   enabled?: boolean;
+  agentScope?: 'all' | 'selected' | '';
 }
 /**
  * ChromeReadiness summarizes live, non-intrusive host checks for connecting to
@@ -2687,6 +2688,18 @@ export interface ProviderSetup {
   version?: string;
   url?: string;
   error?: string;
+}
+/**
+ * ProviderCLIInstall is transient host-owned one-click CLI installation state.
+ */
+export interface ProviderCLIInstall {
+  pluginId: string;
+  phase: 'idle' | 'installing' | 'cancelling' | 'installed' | 'cancelled' | 'failed';
+  version?: string;
+  log?: string;
+  error?: string;
+  providerId?: string;
+  loginStatus?: string;
 }
 export interface PermissionInfo {
   id: string;
@@ -3500,6 +3513,7 @@ export interface Overview {
   deviceId: string;
   deviceName: string;
   platform: string;
+  hasProviders?: boolean;
 }
 export interface Event {
   readAheadChanged?: boolean;

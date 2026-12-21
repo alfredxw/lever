@@ -7,6 +7,7 @@ import type {
   Overview,
   Provider,
   ProviderCandidate,
+  ProviderCLIInstall,
   ProviderInfo,
   Selection,
 } from "@/api/types.gen";
@@ -55,6 +56,29 @@ export const providerCandidatesQuery = queryOptions({
     discoveryRequest<ProviderCandidate[]>(client, "/provider-candidates", signal),
   refetchOnWindowFocus: "always" as const,
 });
+
+export const providerInstallsQuery = queryOptions({
+  queryKey: ["providers", "installs"],
+  queryFn: ({ client, signal }) =>
+    discoveryRequest<Record<string, ProviderCLIInstall>>(
+      client,
+      "/provider-installs",
+      signal,
+    ),
+});
+
+export function installProviderCLI(
+  pluginId: string,
+  action: "install" | "cancel",
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<ProviderCLIInstall>(
+    client,
+    `/provider-installs/${encodeURIComponent(pluginId)}`,
+    { action },
+    "POST",
+  );
+}
 
 // A desktop can reconnect to an older backend while that backend owns live runs.
 // Only discovery's missing routes mean "unavailable on this backend".

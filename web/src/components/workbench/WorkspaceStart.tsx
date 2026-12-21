@@ -1,27 +1,54 @@
 import { displayChatTitle } from "@/features/chat/conversationTitle";
 import type { TFunction } from "i18next";
 import { useMemo, useRef, useState } from "react";
-import { ArrowRight, ChevronDown, History, MessageCircle } from "lucide-react";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import {
+  ArrowRight,
+  ChevronDown,
+  History,
+  LogIn,
+  MessageCircle,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
-import type { Agent, Chat, Conversation } from "@/api/types.gen";
+import { toast } from "sonner";
+import { localQueryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
+import type {
+  Agent,
+  Chat,
+  Conversation,
+  SharedConversation,
+  SharedConversations,
+} from "@/api/types.gen";
+import { RuntimeIcon } from "@/components/RuntimeIcon";
 import { Button } from "@/components/ui/button";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import {
   ImagePreview,
   ImagePreviewProvider,
 } from "@/features/chat/ImagePreview";
+import { formatCompactTime } from "@/features/chat/messageTime";
 import { NewChatComposer } from "@/features/chat/NewChat";
+import { sharedConversationsPath } from "@/features/chat/sharedConversations";
+import {
+  connectionsQuery,
+  useRuntimeProbesEnabled,
+} from "@/features/runtime/queries";
+import type { WorkspaceTool } from "@/features/settings/Preferences";
+import { useProviderLogin } from "@/features/settings/ProviderLogin";
+import { directoryName } from "@/lib/paths";
 import {
   ChatSourceIcon,
   chatSourceBadgeLabel,
 } from "./ChatSourceIcon";
 import { classifyChatSource, type ChatSourceBadge } from "./chatHistoryModel";
-import type { WorkspaceTool } from "@/features/settings/Preferences";
+import { ExternalMcpImportStrip } from "./ExternalMcpImportStrip";
 import { toolTab } from "./WorkspaceActions";
 import { tabIcons } from "./WorkspaceTabs";
 import type { WorkspaceTab } from "./useWorkspaces";
 
 const recentPageSize = 5;
+const sharedSessionPreviewLimit = 5;
 const tools = ["files", "profile", "terminal"] as const;
 
 type RecentConversation = {
@@ -88,6 +115,7 @@ export function WorkspaceStart({
   onFocus,
   onOpenDraft,
   onConversation,
+  onShared,
   onOpen,
   onSent,
 }: {
@@ -102,10 +130,13 @@ export function WorkspaceStart({
   onFocus: () => void;
   onOpenDraft: () => void;
   onConversation: (chatId: string, topicId?: string) => void;
+  onShared?: (conversation: SharedConversation) => void;
   onOpen: (tab: WorkspaceTab) => void;
   onSent: (chatId: string) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const host = useHost();
+  const isLocal = !host.isRemote;
   const visibleTools = allowedTools
     ? tools.filter((kind) => allowedTools.includes(kind))
     : tools;
@@ -116,6 +147,91 @@ export function WorkspaceStart({
     () => recentConversations(agent.id, chats, conversations, t),
     [agent.id, chats, conversations, t],
   );
+
+  // Non-blocking login status check for local host runtimes (respects initial setup probe gate).
+  const probesEnabled = useRuntimeProbesEnabled();
+  const connections = useQuery({
+    ...connectionsQuery,
+    enabled: visible && isLocal && !agent.archived && probesEnabled,
+  });
+  const login = useProviderLogin(visible && isLocal);
+
+  const currentProvider = useMemo(
+    () => connections.data?.find((p) => p.id === agent.profile.provider),
+    [connections.data, agent.profile.provider],
+  );
+  const showSignedOutBanner = Boolean(
+    isLocal &&
+      !agent.archived &&
+      currentProvider?.available &&
+      currentProvider.installed &&
+      currentProvider.loginStatus === "signedOut",
+  );
+  const readyAlternative = useMemo(
+    () =>
+      showSignedOutBanner
+        ? connections.data?.find(
+            (p) =>
+              p.id !== currentProvider?.id &&
+              p.available &&
+              p.installed &&
+              p.loginStatus === "signedIn",
+          )
+        : undefined,
+    [connections.data, currentProvider?.id, showSignedOutBanner],
+  );
+
+  const switchProvider = useMutation({
+    mutationFn: (providerId: string) =>
+      host.api(
+        `/agents/${encodeURIComponent(agent.id)}/selection`,
+        { provider: providerId },
+        "PUT",
+      ),
+    onSuccess: (_, providerId) => {
+      const target = connections.data?.find((p) => p.id === providerId);
+      void localQueryClient.invalidateQueries({ queryKey: ["overview"] });
+      if (target) {
+        toast.success(
+          t("onboarding.auth.switchedToast", { name: target.name }),
+        );
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("common.error"));
+    },
+  });
+
+  // Surface recent native CLI sessions only before Lever has its own chats.
+  const sharedQuery = useQuery({
+    queryKey: ["shared-conversations"],
+    queryFn: ({ signal }) =>
+      host.api<SharedConversations>(
+        sharedConversationsPath,
+        undefined,
+        "GET",
+        signal,
+      ),
+    enabled:
+      visible &&
+      isLocal &&
+      probesEnabled &&
+      recent.length === 0 &&
+      Boolean(onShared),
+    staleTime: 10_000,
+    retry: false,
+  });
+  const sharedSessions = useMemo(
+    () =>
+      recent.length === 0 && isLocal && onShared
+        ? (sharedQuery.data?.conversations ?? []).slice(
+            0,
+            sharedSessionPreviewLimit,
+          )
+        : [],
+    [isLocal, onShared, recent.length, sharedQuery.data?.conversations],
+  );
+
   function loadMore() {
     setLimit(limit + recentPageSize);
     requestAnimationFrame(() =>
@@ -149,6 +265,49 @@ export function WorkspaceStart({
                 </p>
               </div>
             </header>
+            {showSignedOutBanner && currentProvider && (
+              <div
+                role="status"
+                className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--status-attention)/30 bg-(--status-attention)/[0.07] px-3 py-2"
+              >
+                <div className="flex min-w-0 items-center gap-2 text-[12.5px] text-foreground">
+                  <span
+                    className="size-[7px] shrink-0 rounded-full bg-(--status-attention)"
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">
+                    {t("onboarding.auth.signedOutBanner", {
+                      name: currentProvider.name,
+                    })}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {currentProvider.canLogin && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      onClick={() => login.open(currentProvider)}
+                    >
+                      <LogIn className="size-3" aria-hidden="true" />
+                      {t("onboarding.auth.signInNow")}
+                    </Button>
+                  )}
+                  {readyAlternative && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={switchProvider.isPending}
+                      onClick={() => switchProvider.mutate(readyAlternative.id)}
+                    >
+                      {t("onboarding.auth.switchTo", {
+                        name: readyAlternative.name,
+                      })}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
             {!agent.archived && !hasDraft && (
               <NewChatComposer
                 defaultToMain={defaultToMain}
@@ -183,6 +342,9 @@ export function WorkspaceStart({
                 );
               })}
             </div>
+            {isLocal && !agent.archived && (
+              <ExternalMcpImportStrip visible={visible && probesEnabled} />
+            )}
             {recent.length > 0 && (
               <section className="mt-6" aria-labelledby="workspace-recent">
                 <h3
@@ -251,10 +413,80 @@ export function WorkspaceStart({
                 )}
               </section>
             )}
+            {sharedSessions.length > 0 && onShared && (
+              <section
+                className="mt-6"
+                aria-labelledby="workspace-shared-recent"
+              >
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <h3
+                    id="workspace-shared-recent"
+                    className="flex items-center gap-2 text-xs font-medium text-muted-foreground"
+                  >
+                    <History className="size-3.5" aria-hidden="true" />
+                    {t("onboarding.sharedSessions.title")}
+                  </h3>
+                  <span className="text-[11.5px] text-muted-foreground">
+                    {t("onboarding.sharedSessions.hint")}
+                  </span>
+                </div>
+                <ul className="divide-y divide-(--surface-border) rounded-xl border border-(--surface-border) bg-(--panel-background)">
+                  {sharedSessions.map((session) => {
+                    const label = session.title || t("shared.untitled");
+                    const repo = session.cwd ? directoryName(session.cwd) : "";
+                    const when = formatCompactTime(
+                      session.updatedAt,
+                      i18n.language,
+                    );
+                    return (
+                      <li
+                        key={`${session.provider}:${session.id}`}
+                        className="p-0.5"
+                      >
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          className="min-h-10 w-full justify-start gap-2.5 px-3 text-left"
+                          title={session.cwd ? `${label} (${session.cwd})` : label}
+                          onClick={() => onShared(session)}
+                        >
+                          <RuntimeIcon
+                            provider={{
+                              pluginId: `lever.${session.runtime}`,
+                              type: session.runtime,
+                            }}
+                            size={15}
+                          />
+                          <span className="min-w-0 flex-1 truncate">
+                            {label}
+                          </span>
+                          {(repo || when) && (
+                            <span className="flex shrink-0 items-center gap-1.5 text-xs font-normal text-muted-foreground">
+                              {repo && (
+                                <span className="max-w-32 truncate font-mono text-[11px]">
+                                  {repo}
+                                </span>
+                              )}
+                              {repo && when && <span aria-hidden="true">·</span>}
+                              {when && <span>{when}</span>}
+                            </span>
+                          )}
+                          <ArrowRight
+                            className="size-3.5 shrink-0 text-muted-foreground"
+                            aria-hidden="true"
+                          />
+                        </Button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            )}
           </div>
         </div>
         <ImagePreview />
       </ImagePreviewProvider>
+      {login.dialog}
     </div>
   );
 }

@@ -3,14 +3,6 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import {
   SettingsGroup,
@@ -63,49 +55,49 @@ export function AnalyticsNoticeDialog({ blocked }: { blocked: boolean }) {
   }
 
   const open = !blocked && Boolean(prefs?.available && !prefs.noticeSeen);
+  if (!open) return null;
 
   return (
-    <Dialog open={open}>
-      <DialogContent
-        className="sm:max-w-lg"
-        showCloseButton={false}
-        aria-labelledby={titleId}
-        aria-describedby={descriptionId}
-        onEscapeKeyDown={(event) => event.preventDefault()}
-        onPointerDownOutside={(event) => event.preventDefault()}
-      >
-        <DialogHeader>
-          <DialogTitle id={titleId}>{t("analyticsNotice.title")}</DialogTitle>
-          <DialogDescription id={descriptionId}>
-            {t("analyticsNotice.description")}
-          </DialogDescription>
-        </DialogHeader>
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          {t("settings.analyticsPrivacyNote")}
+    <aside
+      role="region"
+      aria-labelledby={titleId}
+      aria-describedby={descriptionId}
+      className="floating-surface fixed inset-x-4 bottom-4 z-40 mx-auto flex max-w-[42rem] flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+    >
+      <div className="min-w-0 space-y-0.5">
+        <p id={titleId} className="text-[13px] font-medium text-foreground">
+          {t("analyticsNotice.title")}
+        </p>
+        <p
+          id={descriptionId}
+          className="text-xs leading-relaxed text-muted-foreground"
+        >
+          {t("analyticsNotice.description")} {t("settings.analyticsPrivacyNote")}
         </p>
         {save.error && (
           <ErrorNotice error={t("settings.analyticsSaveFailed")} />
         )}
-        <DialogFooter>
-          <Button
-            type="button"
-            variant="outline"
-            disabled={save.isPending}
-            onClick={() => commit(false)}
-          >
-            {t("analyticsNotice.disable")}
-          </Button>
-          <Button
-            type="button"
-            autoFocus
-            disabled={save.isPending}
-            onClick={() => commit(true)}
-          >
-            {t("analyticsNotice.acknowledge")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+      </div>
+      <div className="flex shrink-0 items-center justify-end gap-2">
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          disabled={save.isPending}
+          onClick={() => commit(false)}
+        >
+          {t("analyticsNotice.disable")}
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          disabled={save.isPending}
+          onClick={() => commit(true)}
+        >
+          {t("analyticsNotice.acknowledge")}
+        </Button>
+      </div>
+    </aside>
   );
 }
 

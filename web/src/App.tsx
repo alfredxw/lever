@@ -60,6 +60,7 @@ import {
   type WorkbenchOverview,
 } from "@/components/workbench/workbenchOverview";
 import { WorkspaceLayout } from "@/components/workbench/WorkspaceLayout";
+import { QuickConnectCard } from "@/components/workbench/QuickConnectCard";
 import { WorkspaceStart } from "@/components/workbench/WorkspaceStart";
 import {
   WorkspaceSearch,
@@ -1251,10 +1252,14 @@ export default function App({
 
   const shellOverviewData =
     overviewsByHost.get(shellHost.id) ?? shellOverviewQuery.data;
+  const hasLocalConnection =
+    shellOverviewData?.hasProviders ??
+    (shellOverviewData?.agents?.length ?? 0) > 0;
+  const showPermissionSetup = Boolean(
+    shellOverviewData?.permissionSettings?.needsSetup && hasLocalConnection,
+  );
   const awaitingInitialSetup =
-    !isHub &&
-    (shellOverviewQuery.isPending ||
-      Boolean(shellOverviewData?.permissionSettings?.needsSetup));
+    !isHub && (shellOverviewQuery.isPending || showPermissionSetup);
   useEffect(() => {
     if (!isHub && shellOverviewQuery.isSuccess && !awaitingInitialSetup)
       return schedulePrimaryPagePrefetch();
@@ -6848,6 +6853,16 @@ export default function App({
                         ) : selectedHost.isRemote &&
                           selectedOverviewEntry?.isPending ? (
                           <Loading />
+                        ) : !selectedHost.isRemote &&
+                          (needsConnection ||
+                            (shellOverviewQuery.isSuccess &&
+                              !hasLocalConnection)) ? (
+                          <QuickConnectCard
+                            providers={providers.data ?? noProviders}
+                            onOpenSettings={(pluginId) =>
+                              showProviderSettings(undefined, pluginId)
+                            }
+                          />
                         ) : (
                           <div className="welcome">
                             <img
@@ -6930,6 +6945,11 @@ export default function App({
                                   if (!topicId && targetTabId)
                                     focusWorkspaceTab(targetTabId);
                                 }}
+                                onShared={
+                                  selectedHost.isRemote || isHub
+                                    ? undefined
+                                    : openSharedConversation
+                                }
                                 onOpen={(tab) => {
                                   openTab(tab, selected, "main");
                                   focusWorkspaceTab(tab.id);
@@ -8226,14 +8246,14 @@ export default function App({
             </>
           ) : (
             <>
-              {shellOverviewData?.permissionSettings?.needsSetup && (
+              {showPermissionSetup && (
                 <Suspense fallback={null}>
                   <PermissionSetupDialog open />
                 </Suspense>
               )}
               <AnalyticsNoticeDialog
                 blocked={Boolean(
-                  shellOverviewData?.permissionSettings?.needsSetup,
+                  awaitingInitialSetup || !hasLocalConnection,
                 )}
               />
               {page === "skills" && (
