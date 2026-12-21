@@ -27,7 +27,6 @@ export function TaskAgentDock({
       data-dragging={draggingTask || undefined}
     >
       <div className="task-agent-dock-list" role="list">
-        <span className="task-agent-dock-label">{t("tasks.agentDockLabel")}</span>
         {metrics.map((item) => (
           <AgentDockCapsule
             key={`${item.hostId ?? ""}:${item.agent.id}`}
@@ -68,8 +67,8 @@ function AgentDockCapsule({
     data: { type: "agent-dock", agentId: agent.id, hostId: metrics.hostId },
   });
 
-  const statusState =
-    attention > 0 ? "attention" : running > 0 ? "filled" : "empty";
+  const hasLiveStatus = running > 0 || attention > 0;
+  const statusTone = attention > 0 ? "attention" : "running";
 
   return (
     <div
@@ -77,6 +76,7 @@ function AgentDockCapsule({
       role="listitem"
       className="task-agent-capsule"
       data-selected={selected || undefined}
+      data-active={hasLiveStatus || undefined}
       data-attention={attention > 0 || undefined}
       data-drop-ready={draggingTask || undefined}
       data-drop-over={isOver || undefined}
@@ -92,42 +92,41 @@ function AgentDockCapsule({
         <HostProvider host={itemHost}>
           <AgentAvatar agent={agent} size="sm" />
         </HostProvider>
-        <span className="task-agent-capsule-meta">
-          <span className="flex min-w-0 items-center gap-1.5">
-            <span className="task-agent-capsule-name truncate">{agent.name}</span>
-            {showHostBadge && metrics.hostName && (
-              <span className="shrink-0 text-[10px] text-muted-foreground">
-                {metrics.hostName}
-              </span>
-            )}
+        <span className="task-agent-capsule-name truncate">{agent.name}</span>
+        {showHostBadge && metrics.hostName && !isOver && (
+          <span className="task-agent-capsule-host shrink-0">
+            {metrics.hostName}
           </span>
-          {isOver ? (
-            <span className="task-agent-drop-hint">
-              {t("tasks.agentDockDropHint", { name: agent.name })}
-            </span>
-          ) : (
+        )}
+        {isOver ? (
+          <span className="task-agent-drop-hint">
+            {t("tasks.agentDockDropHint", { name: agent.name })}
+          </span>
+        ) : (
+          hasLiveStatus && (
             <span className="task-agent-capsule-telemetry tabular-nums">
-              <span className="task-agent-slots">
-                <span className="task-agent-pips" aria-hidden="true">
-                  <span className="task-agent-pip" data-state={statusState} />
-                </span>
+              <span
+                className="task-dot"
+                data-status={statusTone}
+                aria-hidden="true"
+              />
+              {running > 0 && (
                 <span>
-                  {running > 0
-                    ? t("tasks.agentDockRunningCount", {
-                        count: running,
-                        defaultValue: `${running} 运行中`,
-                      })
-                    : t("tasks.agentDockIdle", { defaultValue: "空闲" })}
+                  {t("tasks.agentDockRunningCount", {
+                    count: running,
+                    defaultValue: `${running} 运行中`,
+                  })}
                 </span>
-              </span>
+              )}
               {attention > 0 && (
                 <span className="task-agent-attention-text">
-                  · {t("tasks.agentDockApproval")}
+                  {running > 0 ? "· " : ""}
+                  {t("tasks.agentDockApproval")}
                 </span>
               )}
             </span>
-          )}
-        </span>
+          )
+        )}
       </Button>
     </div>
   );

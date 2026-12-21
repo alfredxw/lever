@@ -932,6 +932,25 @@ function TaskListRow({
     task.status !== "done" &&
     task.status !== "closed";
 
+  const snoozed = isTaskSnoozed(task, nowMs) && !!task.snoozedUntil;
+  const snoozeText =
+    snoozed && task.snoozedUntil
+      ? formatSnoozeUntilLabel(
+          task.snoozedUntil,
+          nowMs,
+          {
+            today: t("tasks.deadline.today"),
+            tomorrow: t("tasks.deadline.tomorrow"),
+          },
+          i18n.language,
+        )
+      : "";
+  const hasMainMeta =
+    Boolean(task.reference) ||
+    Boolean(contextTag) ||
+    Boolean(showHostBadge && task.hostName) ||
+    snoozed;
+
   return (
     <li
       ref={setNodeRef}
@@ -986,69 +1005,60 @@ function TaskListRow({
             <TaskPriorityIcon priority={task.priority} />
           </span>
           <span className="task-list-row-main">
-            <span
-              className="task-dot"
-              data-status={chipStatus}
-              aria-hidden="true"
-            />
-            <TaskSourceIcon
-              pluginId={task.pluginId}
-              contributionId={task.contributionId}
-              source={task.source}
-              size={13}
-              className="shrink-0 opacity-75"
-            />
-            <span
-              className="task-list-row-title truncate"
-              title={task.title}
-            >
-              {task.title}
+            <span className="task-list-row-title-line">
+              <span
+                className="task-dot"
+                data-status={chipStatus}
+                aria-hidden="true"
+              />
+              <TaskSourceIcon
+                pluginId={task.pluginId}
+                contributionId={task.contributionId}
+                source={task.source}
+                size={13}
+                className="shrink-0 opacity-75"
+              />
+              <span
+                className="task-list-row-title truncate"
+                title={task.title}
+              >
+                {task.title}
+              </span>
             </span>
-            {showHostBadge && task.hostName && (
-              <span
-                className="task-list-tag task-host-tag shrink-0"
-                title={task.hostName}
-              >
-                {task.hostName}
-              </span>
-            )}
-            {contextTag && (
-              <span className="task-list-tag truncate" title={contextTag}>
-                {contextTag}
-              </span>
-            )}
-            {task.reference && (
-              <span className="task-list-tag task-list-ref shrink-0">
-                {task.reference}
-              </span>
-            )}
-            {isTaskSnoozed(task, nowMs) && task.snoozedUntil && (
-              <span
-                className="task-list-tag task-list-snoozed-tag shrink-0 tabular-nums"
-                title={t("tasks.snooze.untilLabel", {
-                  time: formatSnoozeUntilLabel(
-                    task.snoozedUntil,
-                    nowMs,
-                    {
-                      today: t("tasks.deadline.today"),
-                      tomorrow: t("tasks.deadline.tomorrow"),
-                    },
-                    i18n.language,
-                  ),
-                })}
-              >
-                <AlarmClock className="size-3 shrink-0" aria-hidden="true" />
-                <span>
-                  {formatSnoozeUntilLabel(
-                    task.snoozedUntil,
-                    nowMs,
-                    {
-                      today: t("tasks.deadline.today"),
-                      tomorrow: t("tasks.deadline.tomorrow"),
-                    },
-                    i18n.language,
-                  )}
-                </span>
+            {hasMainMeta && (
+              <span className="task-list-row-submeta">
+                {task.reference && (
+                  <span className="task-list-submeta-ref">
+                    {task.reference}
+                  </span>
+                )}
+                {contextTag && (
+                  <span
+                    className="task-list-submeta-item truncate"
+                    title={contextTag}
+                  >
+                    {contextTag}
+                  </span>
+                )}
+                {showHostBadge && task.hostName && (
+                  <span
+                    className="task-list-submeta-host"
+                    title={task.hostName}
+                  >
+                    {task.hostName}
+                  </span>
+                )}
+                {snoozed && (
+                  <span
+                    className="task-list-submeta-snoozed tabular-nums"
+                    title={t("tasks.snooze.untilLabel", {
+                      time: snoozeText,
+                    })}
+                  >
+                    <AlarmClock className="size-3 shrink-0" aria-hidden="true" />
+                    <span>{snoozeText}</span>
+                  </span>
+                )}
               </span>
             )}
           </span>
@@ -1056,11 +1066,18 @@ function TaskListRow({
             className="task-list-row-detail"
             title={details.tooltip || undefined}
           >
-            {details.chips.map((chip, index) => (
-              <span key={`${chip}-${index}`} className="task-list-detail-chip">
-                {chip}
+            {details.chips.length > 0 && (
+              <span className="task-list-detail-chips">
+                {details.chips.map((chip, index) => (
+                  <span
+                    key={`${chip}-${index}`}
+                    className="task-list-detail-chip"
+                  >
+                    {chip}
+                  </span>
+                ))}
               </span>
-            ))}
+            )}
             {details.summary && (
               <span className="task-list-detail-text">{details.summary}</span>
             )}

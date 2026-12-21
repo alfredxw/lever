@@ -136,7 +136,11 @@ import {
 import { TaskAiTriageBanner, TaskAiTriageSheet } from "./TaskAiTriageSheet";
 import { TaskInbox } from "./TaskInbox";
 import { TaskLabelDialog } from "./TaskLabelDialog";
-import { TaskNoteList } from "./TaskNoteList";
+import {
+  MultiHostActiveNotes,
+  MultiHostNoteArchiveFooter,
+  type MultiHostNoteEntry,
+} from "./TaskNoteList";
 import type { TaskReveal } from "./TaskNoteView";
 import type { ConversationLinkAttrs } from "./ConversationLinkView";
 import { TaskNotePane } from "./TaskNotePane";
@@ -668,9 +672,6 @@ export default function TasksPage({
     note: true,
     sources: true,
   });
-  const [collapsedNoteHosts, setCollapsedNoteHosts] = useState<
-    Record<string, boolean>
-  >({});
   const setGroupOpen = useCallback((group: TaskSection, open: boolean) => {
     setExpanded((old) =>
       old[group] === open ? old : { ...old, [group]: open },
@@ -844,6 +845,65 @@ export default function TasksPage({
       activityError: firstActivityError,
     };
   }, [activeHosts, dataByHost, primaryActiveHost.id]);
+
+  // Unified active free notes and archived/deleted notes across all active hosts.
+  const { activeFreeNotes, archivedDeletedNotes } = useMemo(() => {
+    const active: MultiHostNoteEntry[] = [];
+    const inactive: MultiHostNoteEntry[] = [];
+    for (const host of activeHosts) {
+      const hostData = dataByHost.get(host.id);
+      if (!hostData) continue;
+      const hostLabel = hostDisplayName(host, t);
+      const hostProjects = hostData.projects ?? [];
+      const hostOrg = hostData.organization ?? emptyWorksOrganization;
+      const readOnly = !canWriteNotesOnHost(host);
+      const projectNamesLower = new Set(
+        hostProjects.map((p) => p.name.trim().toLowerCase()),
+      );
+      const hostActiveNotes = sortByPinnedAndOrder(
+        (hostData.notes ?? []).filter(
+          (n) =>
+            n.state === "active" &&
+            (!n.project ||
+              !projectNamesLower.has(n.project.trim().toLowerCase())),
+        ),
+        (n) => n.id,
+        hostOrg.pinnedNoteIds,
+        hostOrg.noteOrder,
+      );
+      for (const note of hostActiveNotes) {
+        active.push({
+          id: `${host.id}::${note.id}`,
+          host,
+          hostName: hostLabel,
+          note,
+          projects: hostProjects,
+          readOnly,
+          organization: hostOrg,
+        });
+      }
+      for (const note of hostData.notes ?? []) {
+        if (note.state === "archived" || note.state === "deleted") {
+          inactive.push({
+            id: `${host.id}::${note.id}`,
+            host,
+            hostName: hostLabel,
+            note,
+            projects: hostProjects,
+            readOnly,
+            organization: hostOrg,
+          });
+        }
+      }
+    }
+    active.sort((a, b) => {
+      const aPinned = (a.organization.pinnedNoteIds ?? []).includes(a.note.id);
+      const bPinned = (b.organization.pinnedNoteIds ?? []).includes(b.note.id);
+      if (aPinned !== bPinned) return aPinned ? -1 : 1;
+      return 0;
+    });
+    return { activeFreeNotes: active, archivedDeletedNotes: inactive };
+  }, [activeHosts, dataByHost, t]);
 
   // Selected project entry (when navigating a project's Requirements / Kanban / custom view).
   const selectedProjectEntry = useMemo(
@@ -2119,7 +2179,7 @@ export default function TasksPage({
                                             />
                                           )}
                                           {showHostBadge && (
-                                            <span className="shrink-0 text-[10px] text-muted-foreground">
+                                            <span className="shrink-0 font-normal text-[10.5px] text-muted-foreground">
                                               {hostName}
                                             </span>
                                           )}
@@ -2797,160 +2857,81 @@ export default function TasksPage({
                     })}
                   </div>
                 ),
-                note:
-                  activeHosts.length > 1 ? (
-                    <div className="task-note-device-groups">
-                      {activeHosts.map((host) => {
-                        const hostData = dataByHost.get(host.id);
-                        const hostLabel = hostDisplayName(host, t);
-                        const collapsed = Boolean(collapsedNoteHosts[host.id]);
-                        const online =
-                          !host.isRemote || host.capabilities.online;
-                        const readOnly =
-                          host.isRemote && Boolean(host.node?.readOnlyFs);
-                        const canCreateHere = online && !readOnly;
-                        const hostProjects = hostData?.projects ?? [];
-                        const projectNamesLower = new Set(
-                          hostProjects.map((p) => p.name.trim().toLowerCase()),
-                        );
-                        const freeNoteList = (hostData?.notes ?? []).filter(
-                          (n) =>
-                            n.state !== "active" ||
-                            !n.project ||
-                            !projectNamesLower.has(
-                              n.project.trim().toLowerCase(),
-                            ),
-                        );
-                        return (
-                          <div
-                            key={host.id}
-                            className="task-note-device-group"
-                          >
-                            <div className="task-note-device-header">
-                              <button
-                                type="button"
-                                className="task-note-device-toggle"
-                                aria-expanded={!collapsed}
-                                onClick={() =>
-                                  setCollapsedNoteHosts((prev) => ({
-                                    ...prev,
-                                    [host.id]: !prev[host.id],
-                                  }))
-                                }
-                              >
-                                {collapsed ? (
-                                  <ChevronRight className="size-3 shrink-0" />
-                                ) : (
-                                  <ChevronDown className="size-3 shrink-0" />
-                                )}
-                                <HostIcon
-                                  host={host}
-                                  className="size-3 shrink-0"
-                                />
-                                <span className="truncate">{hostLabel}</span>
-                                {!online && (
-                                  <span className="shrink-0 text-[10px] opacity-75">
-                                    · {t("hub.device.status.offline")}
-                                  </span>
-                                )}
-                                {online && readOnly && (
-                                  <span className="shrink-0 text-[10px] opacity-75">
-                                    · {t("hub.devices.readOnly")}
-                                  </span>
-                                )}
-                              </button>
-                              {canCreateHere && (
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  className="task-nav-add"
-                                  aria-label={`${t("tasks.newNote")} (${hostLabel})`}
-                                  title={`${t("tasks.newNote")} (${hostLabel})`}
-                                  onClick={(event) => {
-                                    createTrigger.current = event.currentTarget;
-                                    setCreating({
-                                      kind: "note",
-                                      hostId: host.id,
-                                    });
-                                  }}
-                                >
-                                  <Plus className="size-3" />
-                                </Button>
-                              )}
-                            </div>
-                            {!collapsed && (
-                              <HostProvider host={host}>
-                                <TaskNoteList
-                                  scopeKey={host.id}
-                                  notes={freeNoteList}
-                                  projects={hostProjects}
-                                  readOnly={!canCreateHere}
-                                  currentId={
-                                    section === "note" &&
-                                    activeNoteHost.id === host.id
-                                      ? activeNoteId
-                                      : undefined
-                                  }
-                                  onOpen={(noteId) => openNote(host.id, noteId)}
-                                  onAssignedToProject={(proj, noteId) => {
-                                    setGroupOpen("projects", true);
-                                    setExpandedProjects((prev) => ({
-                                      ...prev,
-                                      [`${host.id}::${proj.id}`]: true,
-                                    }));
-                                    if (
-                                      section === "note" &&
-                                      activeNoteId === noteId
-                                    ) {
-                                      setSelectedNote({
-                                        hostId: host.id,
-                                        noteId,
-                                      });
-                                    }
-                                  }}
-                                />
-                              </HostProvider>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : activeHosts.length === 1 ? (() => {
-                    const onlyHost = activeHosts[0];
-                    const hostData = dataByHost.get(onlyHost.id);
-                    const hostProjects = hostData?.projects ?? [];
-                    const projectNamesLower = new Set(
-                      hostProjects.map((p) => p.name.trim().toLowerCase()),
-                    );
-                    const freeNotes = (hostData?.notes ?? []).filter(
-                      (n) =>
-                        n.state !== "active" ||
-                        !n.project ||
-                        !projectNamesLower.has(n.project.trim().toLowerCase()),
-                    );
-                    return (
-                      <HostProvider host={onlyHost}>
-                        <TaskNoteList
-                          scopeKey={onlyHost.id}
-                          notes={freeNotes}
-                          projects={hostProjects}
-                          readOnly={!canWriteNotesOnHost(onlyHost)}
-                          currentId={
-                            section === "note" ? activeNoteId : undefined
-                          }
-                          onOpen={(noteId) => openNote(onlyHost.id, noteId)}
-                          onAssignedToProject={(proj) => {
-                            setGroupOpen("projects", true);
-                            setExpandedProjects((prev) => ({
-                              ...prev,
-                              [`${onlyHost.id}::${proj.id}`]: true,
-                            }));
-                          }}
-                        />
-                      </HostProvider>
-                    );
-                  })() : null,
+                note: (
+                  <MultiHostActiveNotes
+                    entries={activeFreeNotes}
+                    currentHostId={
+                      section === "note" ? activeNoteHost.id : undefined
+                    }
+                    currentNoteId={section === "note" ? activeNoteId : undefined}
+                    showHostBadge={showHostBadge}
+                    onOpen={(hostId, noteId) => openNote(hostId, noteId)}
+                    onAssignedToProject={(hostId, proj, noteId) => {
+                      setGroupOpen("projects", true);
+                      setExpandedProjects((prev) => ({
+                        ...prev,
+                        [`${hostId}::${proj.id}`]: true,
+                      }));
+                      if (
+                        section === "note" &&
+                        activeNoteHost.id === hostId &&
+                        activeNoteId === noteId
+                      ) {
+                        setSelectedNote({ hostId, noteId });
+                      }
+                    }}
+                    onReorder={(activeKey, overKey, visibleKeys) => {
+                      const activeSep = activeKey.indexOf("::");
+                      if (activeSep <= 0) return;
+                      const hostId = activeKey.slice(0, activeSep);
+                      const activeId = activeKey.slice(activeSep + 2);
+                      const overSep = overKey.indexOf("::");
+                      const overHostId =
+                        overSep > 0 ? overKey.slice(0, overSep) : "";
+                      const overId =
+                        overSep > 0 ? overKey.slice(overSep + 2) : "";
+                      const hostData = dataByHost.get(hostId);
+                      if (!hostData || !canWriteNotesOnHost(hostData.host))
+                        return;
+                      const hostVisibleIds = visibleKeys
+                        .filter((k) => k.startsWith(`${hostId}::`))
+                        .map((k) => k.slice(hostId.length + 2));
+                      if (hostVisibleIds.length < 2) return;
+                      const targetOverId =
+                        overHostId === hostId &&
+                        hostVisibleIds.includes(overId)
+                          ? overId
+                          : visibleKeys.indexOf(overKey) <
+                              visibleKeys.indexOf(activeKey)
+                            ? hostVisibleIds[0]
+                            : hostVisibleIds[hostVisibleIds.length - 1];
+                      const org =
+                        hostData.organization ?? emptyWorksOrganization;
+                      const next = reorderTieredItems({
+                        visibleIds: hostVisibleIds,
+                        activeId,
+                        overId: targetOverId,
+                        pinnedIds: org.pinnedNoteIds,
+                        customOrder: org.noteOrder,
+                      });
+                      if (!next.changed) return;
+                      void saveWorksOrganization(
+                        {
+                          ...org,
+                          pinnedNoteIds: next.pinnedIds,
+                          noteOrder: next.customOrder,
+                        },
+                        hostData.host.client,
+                      ).catch((error) =>
+                        toast.error(
+                          error instanceof Error
+                            ? error.message
+                            : String(error),
+                        ),
+                      );
+                    }}
+                  />
+                ),
                 sources: (
                   <>
                     {!!aggregated.sources.length && (
@@ -3024,6 +3005,13 @@ export default function TasksPage({
                 ),
               }}
             </TaskSidebarGroups>
+            <MultiHostNoteArchiveFooter
+              entries={archivedDeletedNotes}
+              currentHostId={section === "note" ? activeNoteHost.id : undefined}
+              currentNoteId={section === "note" ? activeNoteId : undefined}
+              showHostBadge={showHostBadge}
+              onOpen={(hostId, noteId) => openNote(hostId, noteId)}
+            />
           </nav>
         </SecondarySidebar>
 

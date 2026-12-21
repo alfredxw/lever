@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type RefObject,
+} from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -17,8 +23,18 @@ import {
 import { ContextMenu, Slot } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { useHost } from "@/api/hostContext";
-import type { Project, TaskNoteState, TaskNoteSummary } from "@/api/types.gen";
+import {
+  HostProvider,
+  useHost,
+  type HostId,
+  type HostRuntime,
+} from "@/api/hostContext";
+import type {
+  Project,
+  TaskNoteState,
+  TaskNoteSummary,
+  WorksOrganizationSettings,
+} from "@/api/types.gen";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import {
@@ -392,11 +408,413 @@ export function TaskNoteList({
   );
 }
 
+export type MultiHostNoteEntry = {
+  id: string;
+  host: HostRuntime;
+  hostName: string;
+  note: TaskNoteSummary;
+  projects: readonly Project[];
+  readOnly: boolean;
+  organization: WorksOrganizationSettings;
+};
+
+type PendingNoteDelete = {
+  host: HostRuntime;
+  note: TaskNoteSummary;
+  title: string;
+  trigger: HTMLButtonElement | null;
+};
+
+function NoteDeleteDialog({
+  deleting,
+  fallbackContainer,
+  onCancel,
+  onDone,
+}: {
+  deleting?: PendingNoteDelete;
+  fallbackContainer: RefObject<HTMLElement | null>;
+  onCancel: () => void;
+  onDone: () => void;
+}) {
+  const { t } = useTranslation();
+  const remove = useMutation({
+    mutationFn: (target: PendingNoteDelete) =>
+      setTaskNoteState(target.note, "deleted", target.host.client),
+    onSuccess: () => onDone(),
+  });
+
+  useEffect(() => {
+    if (deleting) remove.reset();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deleting?.host.id, deleting?.note.id]);
+
+  if (!deleting) return null;
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => !open && !remove.isPending && onCancel()}
+    >
+      <DialogContent
+        showCloseButton={false}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          const target = deleting.trigger?.isConnected
+            ? deleting.trigger
+            : fallbackContainer.current?.querySelector<HTMLButtonElement>(
+                '[aria-current="page"], .task-nav-parent, .task-sidebar-utility-trigger',
+              );
+          target?.focus({ preventScroll: true });
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>{t("tasks.deleteNote")}</DialogTitle>
+          <DialogDescription>
+            {t("tasks.deleteNoteConfirm", { name: deleting.title })}
+          </DialogDescription>
+        </DialogHeader>
+        {!!remove.error && <ErrorNotice error={remove.error} />}
+        <DialogFooter>
+          <Button
+            variant="ghost"
+            disabled={remove.isPending}
+            onClick={onCancel}
+          >
+            {t("common.cancel")}
+          </Button>
+          <Button
+            variant="destructive"
+            disabled={remove.isPending}
+            onClick={() => remove.mutate(deleting)}
+          >
+            {t("tasks.deleteNote")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function MultiHostNoteEntryRow({
+  entry,
+  drag,
+  current,
+  showHostBadge,
+  onOpen,
+  onAssignedToProject,
+  onRequestDelete,
+}: {
+  entry: MultiHostNoteEntry;
+  drag?: TaskDragTrigger;
+  current: boolean;
+  showHostBadge: boolean;
+  onOpen: () => void;
+  onAssignedToProject?: (project: Project, noteId: string) => void;
+  onRequestDelete: (target: PendingNoteDelete) => void;
+}) {
+  const { t } = useTranslation();
+  const host = useHost();
+  const drafts = useTaskDraftSummaries();
+  const bookmarkNote = useQuery({ ...bookmarkNoteQuery, retry: false });
+  const bookmarkNoteId = bookmarkNote.data?.noteId ?? "";
+  const orgQuery = useQuery({ ...worksOrganizationQuery, retry: false });
+  const organization = orgQuery.data ?? entry.organization ?? emptyWorksOrganization;
+  const pinnedNoteIds = organization.pinnedNoteIds ?? [];
+  const noteOrder = organization.noteOrder ?? [];
+  const isPinned =
+    entry.note.state === "active" && pinnedNoteIds.includes(entry.note.id);
+
+  const toggleBookmarkNote = useMutation({
+    mutationFn: (noteId: string) => setBookmarkNote(noteId, host.client),
+    onSuccess: (saved, requested) => {
+      toast.success(
+        saved.noteId
+          ? t("tasks.defaultBookmarkNoteSet")
+          : requested
+            ? t("tasks.defaultBookmarkNoteSet")
+            : t("tasks.defaultBookmarkNoteCleared"),
+      );
+    },
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const saveOrganization = useMutation({
+    mutationFn: (next: WorksOrganizationSettings) =>
+      saveWorksOrganization(next, host.client),
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const move = useMutation({
+    mutationFn: (state: TaskNoteState) =>
+      setTaskNoteState(entry.note, state, host.client),
+    onError: (error) => toast.error(error.message),
+  });
+
+  const moveProject = useMutation({
+    mutationFn: ({
+      projectName,
+    }: {
+      projectName: string;
+      project?: Project;
+    }) => setTaskNoteProject(entry.note, projectName, host.client),
+    onSuccess: (saved, { project, projectName }) => {
+      const prevProject = entry.note.project ?? "";
+      if (project) {
+        onAssignedToProject?.(project, saved.id);
+      }
+      toast(
+        projectName
+          ? t("tasks.projectTree.movedNoteToProject", { project: projectName })
+          : t("tasks.projectTree.movedNoteToFree"),
+        {
+          duration: 8_000,
+          action: {
+            label: t("tasks.undo"),
+            onClick: () => {
+              void setTaskNoteProject(
+                { ...entry.note, project: projectName },
+                prevProject,
+                host.client,
+              ).catch((err: Error) => toast.error(err.message));
+            },
+          },
+        },
+      );
+    },
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const draft = drafts.get(entry.note.id);
+  const title = draft?.note.title ?? entry.note.title;
+
+  return (
+    <TaskNoteRow
+      note={entry.note}
+      projects={entry.projects}
+      drag={drag}
+      title={title}
+      hostLabel={showHostBadge ? entry.hostName : undefined}
+      current={current}
+      isPinned={isPinned}
+      isDefaultBookmark={
+        entry.note.state === "active" && bookmarkNoteId === entry.note.id
+      }
+      hasCustomOrder={noteOrder.length > 0}
+      pending={move.isPending || moveProject.isPending || entry.readOnly}
+      unsaved={!!draft?.error}
+      onOpen={onOpen}
+      onRename={(nextTitle) => renameTaskNote(entry.note, nextTitle, host.client)}
+      onAssignProject={(project) =>
+        moveProject.mutate({ projectName: project.name, project })
+      }
+      onTogglePin={() => {
+        const nextPinned = togglePinnedId(pinnedNoteIds, entry.note.id);
+        saveOrganization.mutate(
+          { ...organization, pinnedNoteIds: nextPinned },
+          {
+            onSuccess: () => {
+              toast.success(
+                isPinned ? t("tasks.noteUnpinned") : t("tasks.notePinned"),
+              );
+            },
+          },
+        );
+      }}
+      onResetOrder={() => {
+        saveOrganization.mutate(
+          { ...organization, noteOrder: [] },
+          {
+            onSuccess: () => {
+              toast.success(t("tasks.noteOrderReset"));
+            },
+          },
+        );
+      }}
+      onToggleDefaultBookmark={() =>
+        toggleBookmarkNote.mutate(
+          bookmarkNoteId === entry.note.id ? "" : entry.note.id,
+        )
+      }
+      onMove={(state) => move.mutate(state)}
+      onDelete={(trigger) =>
+        onRequestDelete({
+          host: entry.host,
+          note: entry.note,
+          title: title.trim() || t("tasks.note"),
+          trigger,
+        })
+      }
+    />
+  );
+}
+
+export function MultiHostActiveNotes({
+  entries,
+  currentHostId,
+  currentNoteId,
+  showHostBadge = false,
+  onOpen,
+  onAssignedToProject,
+  onReorder,
+}: {
+  entries: readonly MultiHostNoteEntry[];
+  currentHostId?: HostId;
+  currentNoteId?: string;
+  showHostBadge?: boolean;
+  onOpen: (hostId: HostId, noteId: string) => void;
+  onAssignedToProject?: (hostId: HostId, project: Project, noteId: string) => void;
+  onReorder?: (activeKey: string, overKey: string, visibleKeys: string[]) => void;
+}) {
+  const listRef = useRef<HTMLUListElement>(null);
+  const [deleting, setDeleting] = useState<PendingNoteDelete>();
+
+  if (!entries.length && !deleting) return null;
+
+  return (
+    <>
+      {entries.length > 0 && (
+        <ul className="task-nav-children" ref={listRef}>
+          <TaskSidebarItems
+            scope="notes:unified"
+            items={entries}
+            preserveInputOrder
+            onReorder={onReorder}
+          >
+            {(entry, drag) => (
+              <HostProvider host={entry.host}>
+                <MultiHostNoteEntryRow
+                  entry={entry}
+                  drag={entry.readOnly ? undefined : drag}
+                  current={
+                    currentHostId === entry.host.id &&
+                    currentNoteId === entry.note.id
+                  }
+                  showHostBadge={showHostBadge}
+                  onOpen={() => onOpen(entry.host.id, entry.note.id)}
+                  onAssignedToProject={(project, noteId) =>
+                    onAssignedToProject?.(entry.host.id, project, noteId)
+                  }
+                  onRequestDelete={setDeleting}
+                />
+              </HostProvider>
+            )}
+          </TaskSidebarItems>
+        </ul>
+      )}
+      <NoteDeleteDialog
+        deleting={deleting}
+        fallbackContainer={listRef}
+        onCancel={() => setDeleting(undefined)}
+        onDone={() => setDeleting(undefined)}
+      />
+    </>
+  );
+}
+
+export function MultiHostNoteArchiveFooter({
+  entries,
+  currentHostId,
+  currentNoteId,
+  showHostBadge = false,
+  onOpen,
+}: {
+  entries: readonly MultiHostNoteEntry[];
+  currentHostId?: HostId;
+  currentNoteId?: string;
+  showHostBadge?: boolean;
+  onOpen: (hostId: HostId, noteId: string) => void;
+}) {
+  const { t } = useTranslation();
+  const footerRef = useRef<HTMLDivElement>(null);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [deletedOpen, setDeletedOpen] = useState(false);
+  const [deleting, setDeleting] = useState<PendingNoteDelete>();
+
+  const archived = entries.filter((entry) => entry.note.state === "archived");
+  const deleted = entries.filter((entry) => entry.note.state === "deleted");
+
+  const activeArchivedKey = archived.find(
+    (entry) =>
+      entry.host.id === currentHostId && entry.note.id === currentNoteId,
+  )?.id;
+  useEffect(() => {
+    if (activeArchivedKey) setArchiveOpen(true);
+  }, [activeArchivedKey]);
+
+  if (!archived.length && !deleted.length && !deleting) return null;
+
+  return (
+    <div className="task-sidebar-utility-footer" ref={footerRef}>
+      {noteGroups.map(({ state, label, icon: Icon }) => {
+        const items = state === "archived" ? archived : deleted;
+        if (!items.length) return null;
+        const open = state === "archived" ? archiveOpen : deletedOpen;
+        const setOpen = state === "archived" ? setArchiveOpen : setDeletedOpen;
+        return (
+          <Collapsible key={state} open={open} onOpenChange={setOpen}>
+            <CollapsibleTrigger asChild>
+              <Button
+                variant="ghost"
+                className="sidebar-nav-item task-sidebar-utility-trigger"
+              >
+                <Icon className="task-nav-child-icon" aria-hidden="true" />
+                <span className="truncate">{t(label)}</span>
+                <span
+                  className="task-sidebar-utility-count tabular-nums"
+                  aria-hidden="true"
+                >
+                  {items.length}
+                </span>
+                <ChevronRight
+                  className="task-sidebar-utility-chevron"
+                  aria-hidden="true"
+                />
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent>
+              <ul className="task-nav-children task-sidebar-utility-list">
+                {items.map((entry) => (
+                  <li key={entry.id}>
+                    <HostProvider host={entry.host}>
+                      <MultiHostNoteEntryRow
+                        entry={entry}
+                        current={
+                          currentHostId === entry.host.id &&
+                          currentNoteId === entry.note.id
+                        }
+                        showHostBadge={showHostBadge}
+                        onOpen={() => onOpen(entry.host.id, entry.note.id)}
+                        onRequestDelete={setDeleting}
+                      />
+                    </HostProvider>
+                  </li>
+                ))}
+              </ul>
+            </CollapsibleContent>
+          </Collapsible>
+        );
+      })}
+      <NoteDeleteDialog
+        deleting={deleting}
+        fallbackContainer={footerRef}
+        onCancel={() => setDeleting(undefined)}
+        onDone={() => setDeleting(undefined)}
+      />
+    </div>
+  );
+}
+
 function TaskNoteRow({
   note,
   projects,
   drag,
   title,
+  hostLabel,
   current,
   isPinned,
   isDefaultBookmark,
@@ -416,6 +834,7 @@ function TaskNoteRow({
   projects: readonly Project[];
   drag?: TaskDragTrigger;
   title: string;
+  hostLabel?: string;
   current: boolean;
   isPinned: boolean;
   isDefaultBookmark: boolean;
@@ -508,8 +927,16 @@ function TaskNoteRow({
         />
       ) : deleted ? (
         <ContextMenu.Trigger asChild disabled={pending}>
-          <div className="task-note-deleted-row" title={displayTitle}>
+          <div
+            className="task-note-deleted-row"
+            title={hostLabel ? `${displayTitle} · ${hostLabel}` : displayTitle}
+          >
             {label}
+            {hostLabel && (
+              <span className="task-note-host-badge shrink-0" aria-hidden="true">
+                {hostLabel}
+              </span>
+            )}
             <Button
               variant="ghost"
               size="icon-xs"
@@ -525,7 +952,10 @@ function TaskNoteRow({
           </div>
         </ContextMenu.Trigger>
       ) : (
-        <div className="task-saved-view-row">
+        <div
+          className="task-saved-view-row"
+          data-has-actions={!pending || undefined}
+        >
           <ContextMenu.Trigger asChild disabled={pending}>
             <Slot.Root {...drag}>
               <Button
@@ -541,15 +971,16 @@ function TaskNoteRow({
                 }
                 onClick={onOpen}
                 onKeyDown={pending ? undefined : openNoteMenu}
-                title={
-                  isPinned && isDefaultBookmark
-                    ? `${displayTitle} · ${t("tasks.pinnedNoteBadge")} · ${t("tasks.defaultBookmarkNoteBadge")}`
-                    : isPinned
-                      ? `${displayTitle} · ${t("tasks.pinnedNoteBadge")}`
-                      : isDefaultBookmark
-                        ? `${displayTitle} · ${t("tasks.defaultBookmarkNoteBadge")}`
-                        : displayTitle
-                }
+                title={[
+                  displayTitle,
+                  hostLabel,
+                  isPinned ? t("tasks.pinnedNoteBadge") : undefined,
+                  isDefaultBookmark
+                    ? t("tasks.defaultBookmarkNoteBadge")
+                    : undefined,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
               >
                 {isPinned ? (
                   <Pin
@@ -570,6 +1001,11 @@ function TaskNoteRow({
                 {label}
                 {unsaved && (
                   <span className="task-unsaved-dot" title={t("tasks.unsaved")} />
+                )}
+                {hostLabel && (
+                  <span className="task-note-host-badge" aria-hidden="true">
+                    {hostLabel}
+                  </span>
                 )}
               </Button>
             </Slot.Root>
