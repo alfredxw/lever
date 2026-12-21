@@ -147,10 +147,10 @@ test("createWindowOpenGuard blocks hidden windows, unknown dispositions, and bur
   assert.equal(allow({ disposition: "foreground-tab", windowVisible: true }), true);
 });
 
-test("createWindowOpenGuard defaults to 10 opens per 5s so rapid multi-link clicks work smoothly", () => {
+test("createWindowOpenGuard defaults to 15 opens per 5s so rapid multi-link clicks work smoothly", () => {
   let now = 10_000;
   const allow = createWindowOpenGuard({ now: () => now });
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 15; i++) {
     assert.equal(
       allow({ disposition: "foreground-tab", windowVisible: true }),
       true,
@@ -160,7 +160,7 @@ test("createWindowOpenGuard defaults to 10 opens per 5s so rapid multi-link clic
   assert.equal(
     allow({ disposition: "foreground-tab", windowVisible: true }),
     false,
-    "expected 11th click in 5s window to be rate-limited",
+    "expected 16th click in 5s window to be rate-limited",
   );
   // Undefined disposition (used by will-navigate / will-redirect) is gated on visibility & rate limit.
   now += 5_001;

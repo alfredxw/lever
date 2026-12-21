@@ -16,7 +16,7 @@ export interface WindowOpenGuardOptions {
  * script-driven tab spam while preserving normal user clicks and OAuth flows.
  */
 export function createWindowOpenGuard(opts: WindowOpenGuardOptions = {}) {
-  const maxOpens = opts.maxOpens ?? 10;
+  const maxOpens = opts.maxOpens ?? 15;
   const windowMs = opts.windowMs ?? 5_000;
   const now = opts.now ?? (() => Date.now());
   const timestamps: number[] = [];

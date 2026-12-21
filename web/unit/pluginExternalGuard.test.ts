@@ -42,3 +42,12 @@ test("createPluginExternalOpenLimiter enforces sliding window rate limit", () =>
   now += 5_000;
   assert.equal(allow(), true);
 });
+
+test("createPluginExternalOpenLimiter defaults to 12 opens per 5s for fast clicking", () => {
+  let now = 20_000;
+  const allow = createPluginExternalOpenLimiter({ now: () => now });
+  for (let i = 0; i < 12; i++) {
+    assert.equal(allow(), true, `expected click ${i + 1} allowed`);
+  }
+  assert.equal(allow(), false);
+});

@@ -34,7 +34,7 @@ export interface PluginExternalOpenLimiterOptions {
 export function createPluginExternalOpenLimiter(
   opts: PluginExternalOpenLimiterOptions = {},
 ): () => boolean {
-  const maxOpens = opts.maxOpens ?? 3;
+  const maxOpens = opts.maxOpens ?? 12;
   const windowMs = opts.windowMs ?? 5_000;
   const now = opts.now ?? (() => Date.now());
   const timestamps: number[] = [];
