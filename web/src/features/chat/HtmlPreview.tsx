@@ -15,6 +15,7 @@ import {
 } from "@tanstack/react-query";
 import { cn } from "cn";
 import {
+  AppWindow,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
@@ -45,6 +46,7 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { ToolbarButton } from "@/components/ui/toolbar-button";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { HtmlFrame } from "@/features/files/preview/HtmlFrame";
+import { canOpenPopoutForSrc, openHtmlPopout } from "@/features/popout/openPopout";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import type { HtmlPreviewNavigation } from "@/features/files/preview/htmlPreviewNavigation";
 import { useEventCallback } from "@/hooks/useEventCallback";
@@ -207,10 +209,14 @@ export function HtmlPreviewHeader({
 export function HtmlPreviewActions({
   preview,
   expanded = false,
+  group,
+  onPopOutComplete,
   menu,
 }: {
   preview: HtmlPreview;
   expanded?: boolean;
+  group?: readonly HtmlPreview[];
+  onPopOutComplete?: () => void;
   menu?: PreviewMenu & { close: (restoreFocus: boolean) => void };
 }) {
   const host = useContext(HtmlPreviewContext);
@@ -235,6 +241,33 @@ export function HtmlPreviewActions({
       icon: Maximize2,
       restoreFocus: false,
       run: (trigger) => host.quick(preview, trigger),
+    });
+  if (canOpenPopoutForSrc(src))
+    items.push({
+      id: "popout",
+      label: t("popout.openInNewWindow"),
+      icon: AppWindow,
+      restoreFocus: false,
+      run: async (trigger) => {
+        const list = group?.length
+          ? group
+          : disambiguateHtmlPreviews(collectSiblingHtmlPreviews(trigger, preview));
+        const activeIndex = Math.max(
+          0,
+          list.findIndex((item) => item.src === preview.src),
+        );
+        const opened = await openHtmlPopout({
+          items: list.map((item) => ({
+            src: item.src,
+            title: item.title,
+            ...(item.src === preview.src && file.data?.path
+              ? { filePath: file.data.path }
+              : {}),
+          })),
+          index: activeIndex,
+        });
+        if (opened) onPopOutComplete?.();
+      },
     });
   if (host.openTab)
     items.push({
@@ -400,6 +433,15 @@ export function HtmlPreviewHost({
     <HtmlPreviewActions
       preview={menu.preview}
       expanded={!!quick}
+      group={quick?.items}
+      onPopOutComplete={
+        quick
+          ? () => {
+              returnFocus.current = null;
+              setQuick(undefined);
+            }
+          : undefined
+      }
       menu={{
         ...menu,
         close: (restore) => {
@@ -501,7 +543,15 @@ export function HtmlPreviewHost({
               >
                 <RotateCw />
               </ToolbarButton>
-              <HtmlPreviewActions preview={quick.preview} expanded />
+              <HtmlPreviewActions
+                preview={quick.preview}
+                expanded
+                group={quick.items}
+                onPopOutComplete={() => {
+                  returnFocus.current = null;
+                  setQuick(undefined);
+                }}
+              />
             </HtmlPreviewHeader>
             <PreviewFrame
               key={quickRevision}

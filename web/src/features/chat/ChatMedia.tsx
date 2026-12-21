@@ -73,7 +73,9 @@ export function ChatImageLink({
         if (isUnresolvedE2EE) {
           event.preventDefault();
           void resolveApiBlobUrl(src)
-            .then((blobUrl) => preview.open({ id: src, name, src: blobUrl }))
+            .then((blobUrl) =>
+              preview.open({ id: src, name, src: blobUrl, originSrc: src }),
+            )
             .catch(() => {});
           return;
         }
@@ -83,7 +85,7 @@ export function ChatImageLink({
             event.currentTarget.querySelector("img")?.currentSrc) ||
           resolvedSrc;
         if (!url) return;
-        preview.open({ id: url, name, src: url });
+        preview.open({ id: url, name, src: url, originSrc: src });
       }}
     >
       <InsideChatLink.Provider value>{children}</InsideChatLink.Provider>

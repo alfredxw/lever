@@ -114,6 +114,18 @@ export interface DesktopFrame {
   right: number;
 }
 
+export type AuxiliaryWindowKind = "html" | "media" | "note";
+
+export interface AuxiliaryWindowRequest {
+  kind: AuxiliaryWindowKind;
+  key: string;
+  title?: string;
+  path: string;
+  width?: number;
+  height?: number;
+  alwaysOnTop?: boolean;
+}
+
 export interface NotificationTarget {
   kind?: string;
   chatId?: string;
@@ -122,6 +134,7 @@ export interface NotificationTarget {
   requestId?: string;
   nodeId?: string;
   taskId?: string;
+  noteId?: string;
   section?: string;
   domain?: string;
   itemId?: string;
@@ -380,7 +393,15 @@ function eventChannel<T>(channel: string) {
 }
 
 export const currentWindow = {
+  listAuxiliaryKeys: (): Promise<string[]> =>
+    invoke<string[]>("Window.ListAuxiliaryKeys"),
+  openAuxiliary: (request: AuxiliaryWindowRequest): Promise<void> =>
+    invoke<void>("Window.OpenAuxiliary", request),
+  setAlwaysOnTop: (pinned: boolean): Promise<boolean> =>
+    invoke<boolean>("Window.SetAlwaysOnTop", pinned),
   toggleFullScreen: (): Promise<void> => invoke<void>("Window.ToggleFullScreen"),
+  updateAuxiliaryKey: (key: string, path?: string): Promise<void> =>
+    invoke<void>("Window.UpdateAuxiliaryKey", key, path ?? ""),
 } as const;
 
 // ---- Services ----
@@ -522,6 +543,7 @@ export const Tray = {
 // ---- Events ----
 
 export const events = {
+  leverAuxWindowsChanged: eventChannel<string[]>("lever:aux-windows-changed"),
   leverBrowserChanged: eventChannel<BrowserState>("lever:browser-changed"),
   leverBrowserPressed: eventChannel<string>("lever:browser-pressed"),
   leverDesktopFrame: eventChannel<DesktopFrame>("lever:desktop-frame"),

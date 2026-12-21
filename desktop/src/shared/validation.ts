@@ -1,6 +1,8 @@
 import {
   BROWSER_IMPORT_SOURCE_IDS,
   DEFAULT_BROWSER_PROFILE_ID,
+  type AuxiliaryWindowKind,
+  type AuxiliaryWindowRequest,
   type BrowserClearScope,
   type BrowserImportSourceId,
   type TrayPreferences,
@@ -192,6 +194,152 @@ export function trayPanelURL(origin: string, pairUrl: string): string {
   const base = `${origin.replace(/\/+$/, "")}/tray`;
   const token = trayPairToken(pairUrl);
   return token ? `${base}#token=${token}` : base;
+}
+
+export const AUXILIARY_WINDOW_KINDS = new Set<AuxiliaryWindowKind>([
+  "html",
+  "media",
+  "note",
+]);
+
+export const AUXILIARY_WINDOW_DEFAULTS: Record<
+  AuxiliaryWindowKind,
+  { width: number; height: number; minWidth: number; minHeight: number }
+> = {
+  html: { width: 1120, height: 780, minWidth: 440, minHeight: 360 },
+  media: { width: 960, height: 720, minWidth: 400, minHeight: 320 },
+  note: { width: 820, height: 760, minWidth: 440, minHeight: 420 },
+};
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u001f\u007f]+/g;
+
+export interface NormalizedAuxiliaryWindowRequest {
+  kind: AuxiliaryWindowKind;
+  key: string;
+  title: string;
+  path: string;
+  width?: number;
+  height?: number;
+  alwaysOnTop: boolean;
+}
+
+export function validateAuxiliaryWindowRequest(
+  raw: unknown,
+): NormalizedAuxiliaryWindowRequest {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("expected auxiliary window request");
+  }
+  const input = raw as Partial<AuxiliaryWindowRequest>;
+  if (
+    typeof input.kind !== "string" ||
+    !AUXILIARY_WINDOW_KINDS.has(input.kind as AuxiliaryWindowKind)
+  ) {
+    throw new Error(`unsupported auxiliary window kind: ${String(input.kind)}`);
+  }
+  const kind = input.kind as AuxiliaryWindowKind;
+  const key = typeof input.key === "string" ? input.key.trim() : "";
+  if (!key || key.length > 512 || CONTROL_CHAR_RE.test(key)) {
+    throw new Error("invalid auxiliary window key");
+  }
+  const path = typeof input.path === "string" ? input.path.trim() : "";
+  if (
+    !path ||
+    path.length > 8192 ||
+    !path.startsWith("/popout/") ||
+    path.startsWith("//") ||
+    path.includes("\\") ||
+    CONTROL_CHAR_RE.test(path)
+  ) {
+    throw new Error("invalid auxiliary window path");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(path, "http://lever.invalid");
+  } catch {
+    throw new Error("invalid auxiliary window path");
+  }
+  if (
+    parsed.origin !== "http://lever.invalid" ||
+    !parsed.pathname.startsWith("/popout/")
+  ) {
+    throw new Error("invalid auxiliary window path");
+  }
+  const normalizedPath = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  const defaults = AUXILIARY_WINDOW_DEFAULTS[kind];
+  const clampDim = (
+    value: unknown,
+    min: number,
+    max: number,
+  ): number | undefined => {
+    if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+    return Math.min(max, Math.max(min, Math.round(value)));
+  };
+  const rawTitle =
+    typeof input.title === "string"
+      ? input.title.replace(CONTROL_CHAR_GLOBAL_RE, " ").trim()
+      : "";
+  const title = clippedText(rawTitle || "Lever", 160);
+  return {
+    kind,
+    key,
+    title,
+    path: normalizedPath,
+    width: clampDim(input.width, defaults.minWidth, 4096),
+    height: clampDim(input.height, defaults.minHeight, 4096),
+    alwaysOnTop: input.alwaysOnTop === true,
+  };
+}
+
+export function auxiliaryWindowURL(
+  origin: string,
+  path: string,
+  pairUrl: string,
+): string {
+  const base = origin.replace(/\/+$/, "");
+  const resolved = new URL(path, `${base}/`);
+  if (!isTrustedOriginURL(resolved.toString(), origin)) {
+    throw new Error("auxiliary window URL escaped trusted origin");
+  }
+  const token = trayPairToken(pairUrl);
+  if (token) {
+    const existingHash = resolved.hash.replace(/^#/, "");
+    const params = new URLSearchParams(existingHash);
+    if (!params.has("token")) {
+      params.set("token", token);
+      resolved.hash = params.toString();
+    }
+  }
+  return resolved.toString();
+}
+
+export function computeAuxiliaryWindowBounds(opts: {
+  width: number;
+  height: number;
+  minWidth: number;
+  minHeight: number;
+  workArea: Rect2D;
+  cascadeIndex: number;
+}): Rect2D {
+  const { workArea: wa } = opts;
+  const width = Math.min(
+    Math.max(opts.minWidth, Math.round(opts.width)),
+    Math.max(opts.minWidth, wa.width),
+  );
+  const height = Math.min(
+    Math.max(opts.minHeight, Math.round(opts.height)),
+    Math.max(opts.minHeight, wa.height),
+  );
+  const step = 28;
+  const slots = Math.max(1, Math.min(8, Math.floor(Math.min(wa.width - width, wa.height - height) / step) + 1));
+  const offset = (Math.max(0, Math.floor(opts.cascadeIndex)) % slots) * step;
+  const centeredX = wa.x + Math.round((wa.width - width) / 2);
+  const centeredY = wa.y + Math.round((wa.height - height) / 2);
+  const maxX = Math.max(wa.x, wa.x + wa.width - width);
+  const maxY = Math.max(wa.y, wa.y + wa.height - height);
+  const x = Math.min(Math.max(centeredX + offset, wa.x), maxX);
+  const y = Math.min(Math.max(centeredY + offset, wa.y), maxY);
+  return { x, y, width, height };
 }
 
 export function formatTrayStatusLine(

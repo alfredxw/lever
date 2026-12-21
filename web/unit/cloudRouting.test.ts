@@ -101,6 +101,23 @@ test("parseCloudLocation parses push deep-link query and structured device paths
       hasDeepLinkQuery: false,
     },
   );
+
+  assert.deepEqual(
+    parseCloudLocation({
+      pathname: "/cloud.html",
+      search: "",
+      hash: "#/works?note=note-42&host=host-9",
+    }),
+    {
+      section: "works",
+      page: "tasks",
+      target: {
+        hostId: "host-9",
+        noteId: "note-42",
+      },
+      hasDeepLinkQuery: true,
+    },
+  );
 });
 
 test("buildCloudSectionUrl preserves pathname and search query", () => {

@@ -14,6 +14,7 @@ import {
   type UpdatePreferences,
 } from "../shared/contract";
 import { isTrustedOriginURL, macAppBundlePath } from "../shared/validation";
+import type { AuxiliaryWindowManager } from "./auxWindows";
 import type { BrowserService } from "./browser";
 import type { DialogsService } from "./dialogs";
 import type { NotificationsService } from "./notifications";
@@ -30,6 +31,7 @@ export interface IpcHandlersDeps {
   browser: BrowserService;
   updates: UpdatesService;
   tray: TrayService;
+  auxWindows: AuxiliaryWindowManager;
 }
 
 export function registerDesktopIpc(deps: IpcHandlersDeps): void {
@@ -56,6 +58,13 @@ export function registerDesktopIpc(deps: IpcHandlersDeps): void {
       const args = Array.isArray(rawArgs) ? rawArgs : [];
 
       switch (method) {
+        case "Window.ListAuxiliaryKeys":
+          return deps.auxWindows.listKeys();
+        case "Window.OpenAuxiliary":
+          deps.auxWindows.open(args[0]);
+          return undefined;
+        case "Window.SetAlwaysOnTop":
+          return deps.auxWindows.setAlwaysOnTop(event.sender, Boolean(args[0]));
         case "Window.ToggleFullScreen": {
           const win = BrowserWindow.fromWebContents(event.sender);
           if (win && !win.isDestroyed()) {
@@ -63,6 +72,13 @@ export function registerDesktopIpc(deps: IpcHandlersDeps): void {
           }
           return undefined;
         }
+        case "Window.UpdateAuxiliaryKey":
+          deps.auxWindows.updateKey(
+            event.sender,
+            args[0],
+            typeof args[1] === "string" ? args[1] : undefined,
+          );
+          return undefined;
         case "Appearance.SetLanguage":
           deps.setLanguage(String(args[0] ?? ""));
           return undefined;

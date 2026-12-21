@@ -220,6 +220,7 @@ export class TrayService {
   private mainWindow: BrowserWindow | null = null;
   private mainWindowReady = false;
   private ensureMainWindow: (() => BrowserWindow) | null = null;
+  private hasVisibleAuxiliaryWindows: (() => boolean) | null = null;
   private getAdditionalArguments: () => string[] = () => [];
   private updateTrayConfigFn:
     | ((patch: {
@@ -262,6 +263,7 @@ export class TrayService {
     getAdditionalArguments: () => string[];
     initialTray: TrayVisualPayload;
     ensureMainWindow: () => BrowserWindow;
+    hasVisibleAuxiliaryWindows?: () => boolean;
     updateTrayConfig: (patch: {
       mode?: string;
       dark?: boolean;
@@ -275,6 +277,7 @@ export class TrayService {
     this.preloadPath = opts.preloadPath;
     this.getAdditionalArguments = opts.getAdditionalArguments;
     this.ensureMainWindow = opts.ensureMainWindow;
+    this.hasVisibleAuxiliaryWindows = opts.hasVisibleAuxiliaryWindows ?? null;
     this.updateTrayConfigFn = opts.updateTrayConfig;
     this.onCheckForUpdates = opts.onCheckForUpdates;
     if (!this.receivedLiveTray) {
@@ -630,7 +633,9 @@ export class TrayService {
     if (process.platform !== "darwin" || !app.dock) return;
     const hideDock =
       this.prefs.enabled && this.prefs.closeToTray && this.prefs.hideDockClosed;
-    if (windowVisible || !hideDock) {
+    const anyVisible =
+      windowVisible || Boolean(this.hasVisibleAuxiliaryWindows?.());
+    if (anyVisible || !hideDock) {
       void app.dock.show().then(
         () => this.applyDevDockIcon(),
         () => {},

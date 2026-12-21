@@ -9,6 +9,14 @@
   background: #0006;
   animation: image-preview-enter 140ms ease-out;
 }
+.attachment-preview[data-standalone] {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  background: var(--background);
+  animation: none;
+}
 .attachment-preview-toolbar {
   display: flex;
   flex-shrink: 0;

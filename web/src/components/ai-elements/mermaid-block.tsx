@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Maximize2 } from "lucide-react";
+import { AppWindow, Maximize2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useIsCodeFenceIncomplete } from "streamdown";
 import { ImageViewer } from "@/components/ImageViewer";
+import { canOpenPopoutForSrc, openMediaPopout } from "@/features/popout/openPopout";
 import { Button } from "@/components/ui/button";
 import {
   CodeBlock,
@@ -98,12 +99,38 @@ export function MermaidBlock({ code }: { code: string }) {
     returnFocus.current = trigger;
     setExpandedCode(code);
   };
+  const popOutDiagram = canOpenPopoutForSrc(src)
+    ? () => {
+        void openMediaPopout({
+          items: [{ src, name: diagramLabel, maxZoom: 8 }],
+          index: 0,
+        })
+          .then((opened) => {
+            if (opened) setExpandedCode(undefined);
+          })
+          .catch((error) => {
+            toast.error(error instanceof Error ? error.message : String(error));
+          });
+      }
+    : undefined;
   return (
     <>
       <CodeBlock size="sm">
         <CodeBlockHeader className="pb-2">
           <CodeBlockTitle>mermaid</CodeBlockTitle>
           <CodeBlockActions>
+            {popOutDiagram && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={t("popout.openInNewWindow")}
+                title={t("popout.openInNewWindow")}
+                onClick={popOutDiagram}
+              >
+                <AppWindow />
+              </Button>
+            )}
             <Button
               type="button"
               variant="ghost"
@@ -160,6 +187,7 @@ export function MermaidBlock({ code }: { code: string }) {
             name={diagramLabel}
             label={diagramLabel}
             maxZoom={8}
+            onPopOut={popOutDiagram}
             onClose={() => setExpandedCode(undefined)}
           />
         </DialogContent>

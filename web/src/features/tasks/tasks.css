@@ -5912,6 +5912,29 @@ button.task-ai-triage-item-title:focus-visible {
   color: var(--muted-foreground);
   font-size: 12px;
 }
+.task-note-popout-banner {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--canvas-background);
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.task-note-popout-banner-info {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+.task-note-popout-banner-info svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
 
 /* ==========================================================================
    Project Tree, Global Review & Decision Audit (Monochrome Craft Elevation)

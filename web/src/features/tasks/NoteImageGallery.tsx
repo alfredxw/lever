@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { ImageViewer } from "@/components/ImageViewer";
+import { canOpenPopoutForSrc, openMediaPopout } from "@/features/popout/openPopout";
 import { noteImage, noteAssetURL } from "./noteAsset";
 import { isolateNoteEdit } from "./taskEditing";
 
@@ -84,6 +85,27 @@ export function NoteImageGallery({
           key={current.src}
           src={resolvedSrc ?? ""}
           name={current.name}
+          onPopOut={
+            canOpenPopoutForSrc(current.src)
+              ? () => {
+                  void openMediaPopout({
+                    items: images.map((img) => ({
+                      src: img.src,
+                      name: img.name,
+                    })),
+                    index,
+                  })
+                    .then((opened) => {
+                      if (opened) onClose();
+                    })
+                    .catch((error) => {
+                      toast.error(
+                        error instanceof Error ? error.message : String(error),
+                      );
+                    });
+                }
+              : undefined
+          }
           onClose={onClose}
         />
         <div className="flex items-center gap-2">

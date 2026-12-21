@@ -6,7 +6,7 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
-import { Download, Loader2, X, ZoomIn, ZoomOut } from "lucide-react";
+import { AppWindow, Download, Loader2, X, ZoomIn, ZoomOut } from "lucide-react";
 import { useReducedMotion } from "motion/react";
 import { useTranslation } from "react-i18next";
 import {
@@ -24,12 +24,16 @@ export function ImageViewer({
   src,
   name,
   onClose,
+  onPopOut,
+  standalone = false,
   label,
   maxZoom = MAX_ZOOM,
 }: {
   src: string;
   name: string;
   onClose?: () => void;
+  onPopOut?: () => void;
+  standalone?: boolean;
   label?: string;
   maxZoom?: number;
 }) {
@@ -172,6 +176,7 @@ export function ImageViewer({
   return (
     <section
       className="attachment-preview"
+      data-standalone={standalone || undefined}
       aria-label={label || t("attachments.preview")}
       onKeyDown={onKeyDown}
     >
@@ -227,6 +232,18 @@ export function ImageViewer({
               >
                 <ZoomIn />
               </Button>
+              {onPopOut && !standalone && (
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  disabled={unavailable}
+                  aria-label={t("popout.openInNewWindow")}
+                  title={t("popout.openInNewWindow")}
+                  onClick={onPopOut}
+                >
+                  <AppWindow />
+                </Button>
+              )}
               {onClose && (
                 <Button
                   variant="ghost"
@@ -294,11 +311,15 @@ export function VideoViewer({
   name,
   downloadUrl,
   onClose,
+  onPopOut,
+  standalone = false,
 }: {
   src: string;
   name: string;
   downloadUrl?: string;
   onClose?: () => void;
+  onPopOut?: () => void;
+  standalone?: boolean;
 }) {
   const { t } = useTranslation();
   const rootRef = useRef<HTMLElement>(null);
@@ -327,35 +348,50 @@ export function VideoViewer({
       ref={rootRef}
       tabIndex={-1}
       className="attachment-preview outline-none"
+      data-standalone={standalone || undefined}
       aria-label={t("attachments.videoPreview")}
     >
-      <div className="attachment-preview-toolbar">
-        <span className="attachment-preview-title" title={name}>
-          {name}
-        </span>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          asChild
-          aria-label={t("files.download")}
-          title={t("files.download")}
-        >
-          <a href={href} download={name} onClick={handleDownloadClick}>
-            <Download />
-          </a>
-        </Button>
-        {onClose && (
+      {!standalone && (
+        <div className="attachment-preview-toolbar">
+          <span className="attachment-preview-title" title={name}>
+            {name}
+          </span>
           <Button
             variant="ghost"
             size="icon-sm"
-            aria-label={t("common.close")}
-            title={t("common.close")}
-            onClick={onClose}
+            asChild
+            aria-label={t("files.download")}
+            title={t("files.download")}
           >
-            <X />
+            <a href={href} download={name} onClick={handleDownloadClick}>
+              <Download />
+            </a>
           </Button>
-        )}
-      </div>
+          {onPopOut && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              disabled={unavailable}
+              aria-label={t("popout.openInNewWindow")}
+              title={t("popout.openInNewWindow")}
+              onClick={onPopOut}
+            >
+              <AppWindow />
+            </Button>
+          )}
+          {onClose && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label={t("common.close")}
+              title={t("common.close")}
+              onClick={onClose}
+            >
+              <X />
+            </Button>
+          )}
+        </div>
+      )}
       <div
         className="attachment-preview-video-viewport"
         onClick={(event) => {

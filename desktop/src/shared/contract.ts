@@ -119,6 +119,18 @@ export interface DesktopFrame {
   right: number;
 }
 
+export type AuxiliaryWindowKind = "html" | "media" | "note";
+
+export interface AuxiliaryWindowRequest {
+  kind: AuxiliaryWindowKind;
+  key: string;
+  title?: string;
+  path: string;
+  width?: number;
+  height?: number;
+  alwaysOnTop?: boolean;
+}
+
 export interface NotificationTarget {
   kind?: string;
   chatId?: string;
@@ -127,6 +139,7 @@ export interface NotificationTarget {
   requestId?: string;
   nodeId?: string;
   taskId?: string;
+  noteId?: string;
   section?: string;
   domain?: string;
   itemId?: string;
@@ -310,7 +323,11 @@ export interface UpdateState {
 export const IPC_INVOKE_CHANNEL = "lever:invoke";
 
 export const ALLOWED_METHODS = new Set<string>([
+  "Window.ListAuxiliaryKeys",
+  "Window.OpenAuxiliary",
+  "Window.SetAlwaysOnTop",
   "Window.ToggleFullScreen",
+  "Window.UpdateAuxiliaryKey",
   "Appearance.SetLanguage",
   "Appearance.SetWindowButtonsTheme",
   "Dialogs.NotePDF",
@@ -363,6 +380,7 @@ export const ALLOWED_METHODS = new Set<string>([
 ]);
 
 export const ALLOWED_EVENTS = new Set<string>([
+  "lever:aux-windows-changed",
   "lever:browser-changed",
   "lever:browser-pressed",
   "lever:desktop-frame",

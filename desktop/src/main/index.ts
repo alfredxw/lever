@@ -20,6 +20,7 @@ import {
 import { join, resolve } from "node:path";
 import { isSameDocumentURL, trayPlatformSupported } from "../shared/validation";
 import { desktopHost } from "./desktop/host";
+import { AuxiliaryWindowManager } from "./auxWindows";
 import { BrowserService } from "./browser";
 import { DialogsService } from "./dialogs";
 import { registerDesktopIpc } from "./ipc";
@@ -163,6 +164,7 @@ let logStream: WriteStream | null = null;
 let backend: AttachedBackend | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let trayService: TrayService | null = null;
+let auxWindowsService: AuxiliaryWindowManager | null = null;
 let updatesService: UpdatesService | null = null;
 let pendingSecondInstance = false;
 let appQuitting = false;
@@ -330,6 +332,8 @@ app.on("will-quit", () => {
   unregisterPowerListeners?.();
   unregisterPowerListeners = null;
   browserService.reset();
+  auxWindowsService?.closeAll();
+  auxWindowsService = null;
   updatesService?.stop();
   trayService?.stop();
   backend?.close();
@@ -507,6 +511,7 @@ async function boot(): Promise<void> {
                 });
             }
             tray.reloadFlyoutForReconnect();
+            auxWindowsService?.reloadForReconnect();
           }
           writeLog(`sidecar reattached url=${reattached.url}`);
         },
@@ -570,6 +575,40 @@ async function boot(): Promise<void> {
   ];
 
   let mainWindow: BrowserWindow | null = null;
+  const auxWindows = new AuxiliaryWindowManager({
+    dataDir: attached.dataDir || dataDir,
+    getTrustedOrigin,
+    getPairUrl,
+    preloadPath,
+    iconPath,
+    getAdditionalArguments,
+    isDev,
+    getLocale: () => activeLocale,
+    viewShortcuts,
+    getAnchorWindow: () => tray.getMainWindow(),
+    onVisibilityChange: () => {
+      const main = tray.getMainWindow();
+      tray.syncDockPolicy(Boolean(main && !main.isDestroyed() && main.isVisible()));
+    },
+    onKeysChange: (keys) => {
+      const main = tray.getMainWindow();
+      if (main && !main.isDestroyed() && !main.webContents.isDestroyed()) {
+        main.webContents.send("lever:aux-windows-changed", keys);
+      }
+      for (const win of auxWindows.getWindows()) {
+        if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+          win.webContents.send("lever:aux-windows-changed", keys);
+        }
+      }
+    },
+    onQuitCancelled: () => {
+      appQuitting = false;
+      tray.clearQuitting();
+    },
+    onLog: writeLog,
+  });
+  auxWindowsService = auxWindows;
+
   const ensureMainWindow = (): BrowserWindow => {
     if (mainWindow && !mainWindow.isDestroyed()) return mainWindow;
     const win = createMainWindow({
@@ -596,6 +635,9 @@ async function boot(): Promise<void> {
       if (mainWindow === win) {
         mainWindow = null;
         browserService.attachWindow(null);
+      }
+      if (!appQuitting && !tray.shouldCloseToTray()) {
+        auxWindows.closeAll();
       }
     });
     return win;
@@ -666,6 +708,7 @@ async function boot(): Promise<void> {
     getAdditionalArguments,
     initialTray: attached.initialTray,
     ensureMainWindow,
+    hasVisibleAuxiliaryWindows: () => auxWindows.hasVisibleWindows(),
     updateTrayConfig: (patch) => backend?.updateTrayConfig(patch),
     onCheckForUpdates: () => updates.requestCheckFromMenu(),
   });
@@ -686,7 +729,8 @@ async function boot(): Promise<void> {
       const flyout = tray.getFlyoutWindow();
       return (
         (main !== null && sender === main.webContents) ||
-        (flyout !== null && sender === flyout.webContents)
+        (flyout !== null && sender === flyout.webContents) ||
+        auxWindows.isAuxiliaryWebContents(sender)
       );
     },
     setLanguage: (language) => {
@@ -709,6 +753,7 @@ async function boot(): Promise<void> {
     browser: browserService,
     updates,
     tray,
+    auxWindows,
   });
 
   if (flags.reloadOnSighup && process.platform !== "win32") {
@@ -726,6 +771,7 @@ async function boot(): Promise<void> {
       ) {
         flyout.webContents.reloadIgnoringCache();
       }
+      auxWindows.reloadAllIgnoringCache();
     });
   }
 

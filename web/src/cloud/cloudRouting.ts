@@ -22,6 +22,7 @@ export interface CloudDeepLinkTarget {
   topicId?: string;
   runId?: string;
   requestId?: string;
+  noteId?: string;
   openInbox?: boolean;
 }
 
@@ -106,7 +107,8 @@ function parseDeepLinkFromParams(
   const topicId = cleanParam(params.get("topic") ?? params.get("session"));
   const runId = cleanParam(params.get("run"));
   const requestId = cleanParam(params.get("request"));
-  if (!hostId && !agentId && !chatId && !topicId && !runId && !requestId) {
+  const noteId = cleanParam(params.get("note"));
+  if (!hostId && !agentId && !chatId && !topicId && !runId && !requestId && !noteId) {
     return undefined;
   }
   return {
@@ -116,6 +118,7 @@ function parseDeepLinkFromParams(
     ...(topicId ? { topicId } : {}),
     ...(runId ? { runId } : {}),
     ...(requestId ? { requestId } : {}),
+    ...(noteId ? { noteId } : {}),
   };
 }
 
@@ -240,6 +243,15 @@ export function parseCloudLocation(loc: LocationLike): ParsedCloudRoute {
       page,
       target: { ...(queryTarget ?? {}), openInbox: true },
       hasDeepLinkQuery: Boolean(queryTarget),
+    };
+  }
+
+  if (section === "works" && queryTarget?.noteId) {
+    return {
+      section: "works",
+      page: "tasks",
+      target: queryTarget,
+      hasDeepLinkQuery: true,
     };
   }
 

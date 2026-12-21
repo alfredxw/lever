@@ -6,12 +6,15 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { toast } from "sonner";
 import { ImageViewer, VideoViewer } from "@/components/ImageViewer";
+import { canOpenPopoutForSrc, openMediaPopout } from "@/features/popout/openPopout";
 
 export type PreviewImage = {
   id: string;
   name: string;
   src: string;
+  originSrc?: string;
   kind?: "image" | "video";
   downloadUrl?: string;
 };
@@ -83,6 +86,29 @@ export function useImagePreview() {
 export function ImagePreview() {
   const { file, close } = useImagePreview();
   if (!file) return null;
+  const popoutSrc = file.originSrc ?? file.src;
+  const popOut = canOpenPopoutForSrc(popoutSrc)
+    ? () => {
+        void openMediaPopout({
+          items: [
+            {
+              id: file.id,
+              src: popoutSrc,
+              name: file.name,
+              kind: file.kind,
+              downloadUrl: file.downloadUrl,
+            },
+          ],
+          index: 0,
+        })
+          .then((opened) => {
+            if (opened) close({ restoreFocus: false });
+          })
+          .catch((error) => {
+            toast.error(error instanceof Error ? error.message : String(error));
+          });
+      }
+    : undefined;
   if (file.kind === "video") {
     return (
       <VideoViewer
@@ -90,6 +116,7 @@ export function ImagePreview() {
         src={file.src}
         name={file.name}
         downloadUrl={file.downloadUrl}
+        onPopOut={popOut}
         onClose={close}
       />
     );
@@ -99,6 +126,7 @@ export function ImagePreview() {
       key={file.id}
       src={file.src}
       name={file.name}
+      onPopOut={popOut}
       onClose={close}
     />
   );

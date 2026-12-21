@@ -11,10 +11,12 @@ const BinaryPreview = lazy(() => import("./BinaryPreview"));
 export default function AssetPreview({
   kind,
   src,
+  popoutSrc,
   name,
 }: {
   kind: FileKind;
   src: string;
+  popoutSrc?: string;
   name: string;
 }) {
   const [error, setError] = useState(false);
@@ -22,7 +24,7 @@ export default function AssetPreview({
   return (
     <Suspense fallback={<Loading />}>
       {kind === "image" ? (
-        <ImagePreview src={src} name={name} />
+        <ImagePreview src={src} popoutSrc={popoutSrc} name={name} />
       ) : kind === "pdf" ? (
         <PdfPreview src={src} name={name} />
       ) : kind === "font" ? (

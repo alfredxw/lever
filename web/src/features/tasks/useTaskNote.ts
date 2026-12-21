@@ -247,7 +247,7 @@ export async function createTaskNote(
   return created;
 }
 
-async function flushNoteEdits(
+export async function flushNoteEdits(
   id: string,
   client: QueryClient = localQueryClient,
 ) {

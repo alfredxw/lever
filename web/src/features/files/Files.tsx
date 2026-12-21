@@ -11,6 +11,7 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
+  AppWindow,
   Copy,
   Download,
   ExternalLink,
@@ -92,6 +93,12 @@ import {
 import { relocateEntry, useEntryChanges } from "./fileOperations";
 import { fileKind, isTextKind } from "./preview/fileKind";
 import { HtmlFrame } from "./preview/HtmlFrame";
+import { htmlPreviewTitle } from "./preview/htmlPreviewNavigation";
+import {
+  canOpenPopoutForSrc,
+  openHtmlPopout,
+  openMediaPopout,
+} from "@/features/popout/openPopout";
 import {
   PreviewDownload,
   PreviewUnavailable,
@@ -500,6 +507,48 @@ function FilePreview({
             : t("files.unsaved")}
     </span>
   );
+  const htmlPopoutSrc =
+    !isDirectory && kind === "html"
+      ? `${resource}&preview=html${activePreviewHash}`
+      : undefined;
+  const canPopOutHtml = Boolean(htmlPopoutSrc && canOpenPopoutForSrc(htmlPopoutSrc));
+  const canPopOutVideo = Boolean(
+    !isDirectory && kind === "video" && rawAssetUrl && canOpenPopoutForSrc(rawAssetUrl),
+  );
+  const popOutFile = () => {
+    if (canPopOutHtml && htmlPopoutSrc) {
+      void openHtmlPopout({
+        items: [
+          {
+            src: htmlPopoutSrc,
+            title: htmlPreviewTitle(path) || path,
+            ...(!hostRuntime.isRemote && !fullPath.startsWith("~")
+              ? { filePath: fullPath }
+              : {}),
+          },
+        ],
+        index: 0,
+      }).catch((error) => {
+        toast.error(error instanceof Error ? error.message : String(error));
+      });
+      return;
+    }
+    if (canPopOutVideo && rawAssetUrl) {
+      void openMediaPopout({
+        items: [
+          {
+            src: rawAssetUrl,
+            name: path.split("/").at(-1) || path,
+            kind: "video",
+            downloadUrl: `${resource}&download=true`,
+          },
+        ],
+        index: 0,
+      }).catch((error) => {
+        toast.error(error instanceof Error ? error.message : String(error));
+      });
+    }
+  };
   function renderHeader() {
     if (documentHeader)
       return documentHeader({
@@ -520,6 +569,15 @@ function FilePreview({
         onFile={onFile}
       >
         {status}
+        {(canPopOutHtml || canPopOutVideo) && (
+          <ToolbarButton
+            label={t("popout.openInNewWindow")}
+            disabled={canPopOutHtml && !data}
+            onClick={popOutFile}
+          >
+            <AppWindow />
+          </ToolbarButton>
+        )}
         {richText && !isDirectory && (
           <ToolbarButton
             label={t(showPreview ? "files.showSource" : "files.preview")}
@@ -586,6 +644,12 @@ function FilePreview({
                     {t("files.openDefault")}
                   </DropdownMenuItem>
                 </>
+              )}
+              {(canPopOutHtml || canPopOutVideo) && (
+                <DropdownMenuItem onSelect={popOutFile}>
+                  <AppWindow />
+                  {t("popout.openInNewWindow")}
+                </DropdownMenuItem>
               )}
               {!isDirectory && !native && kind === "html" && !hasNodeBlobFetcher() && (
                 <DropdownMenuItem asChild>
@@ -694,6 +758,7 @@ function FilePreview({
                   key={revision}
                   kind={kind}
                   src={resolvedAssetUrl}
+                  popoutSrc={rawAssetUrl}
                   name={path}
                 />
               </Suspense>

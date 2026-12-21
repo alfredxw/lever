@@ -8,6 +8,7 @@ import {
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
+  AppWindow,
   Archive,
   Bookmark,
   ChevronRight,
@@ -61,6 +62,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { canOpenNotePopout, openNotePopout } from "@/features/popout/openPopout";
 import { TaskSidebarItems, type TaskDragTrigger } from "./TaskSidebar";
 import { bookmarkNoteQuery } from "./noteQueries";
 import {
@@ -262,6 +264,22 @@ export function TaskNoteList({
         pending={move.isPending || moveProject.isPending || readOnly}
         unsaved={!!draft?.error}
         onOpen={() => onOpen(note.id)}
+        onPopOut={
+          note.state !== "deleted" && canOpenNotePopout(note.id)
+            ? () => {
+                void openNotePopout({
+                  noteId: note.id,
+                  hostId: host.isRemote ? host.id : undefined,
+                  title,
+                  client: host.client,
+                }).catch((error) => {
+                  toast.error(
+                    error instanceof Error ? error.message : String(error),
+                  );
+                });
+              }
+            : undefined
+        }
         onRename={(nextTitle) => renameTaskNote(note, nextTitle, host.client)}
         onAssignProject={(project) =>
           moveProject.mutate({
@@ -608,6 +626,22 @@ function MultiHostNoteEntryRow({
       pending={move.isPending || moveProject.isPending || entry.readOnly}
       unsaved={!!draft?.error}
       onOpen={onOpen}
+      onPopOut={
+        entry.note.state !== "deleted" && canOpenNotePopout(entry.note.id)
+          ? () => {
+              void openNotePopout({
+                noteId: entry.note.id,
+                hostId: host.isRemote ? host.id : undefined,
+                title,
+                client: host.client,
+              }).catch((error) => {
+                toast.error(
+                  error instanceof Error ? error.message : String(error),
+                );
+              });
+            }
+          : undefined
+      }
       onRename={(nextTitle) => renameTaskNote(entry.note, nextTitle, host.client)}
       onAssignProject={(project) =>
         moveProject.mutate({ projectName: project.name, project })
@@ -822,6 +856,7 @@ function TaskNoteRow({
   pending,
   unsaved,
   onOpen,
+  onPopOut,
   onRename,
   onAssignProject,
   onTogglePin,
@@ -842,6 +877,7 @@ function TaskNoteRow({
   pending: boolean;
   unsaved: boolean;
   onOpen: () => void;
+  onPopOut?: () => void;
   onRename: (value: string) => Promise<unknown>;
   onAssignProject: (project: Project) => void;
   onTogglePin: () => void;
@@ -1024,6 +1060,12 @@ function TaskNoteRow({
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-44">
+                {onPopOut && (
+                  <DropdownMenuItem onSelect={onPopOut}>
+                    <AppWindow className="size-3.5" aria-hidden="true" />
+                    <span>{t("popout.openInNewWindow")}</span>
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem
                   onSelect={() => {
                     actionOwnsFocus.current = true;
@@ -1109,6 +1151,11 @@ function TaskNoteRow({
             }
           }}
         >
+          {!deleted && onPopOut && (
+            <ContextMenu.Item onSelect={onPopOut}>
+              {t("popout.openInNewWindow")}
+            </ContextMenu.Item>
+          )}
           {!deleted && (
             <ContextMenu.Item
               onSelect={() => {

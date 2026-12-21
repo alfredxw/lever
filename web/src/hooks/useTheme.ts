@@ -21,10 +21,22 @@ export function useTheme() {
   }, []);
 
   useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== "lever:theme") return;
+      const next = event.newValue;
+      setTheme(next === "light" || next === "dark" ? next : "system");
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle("dark", dark);
     root.style.colorScheme = dark ? "dark" : "light";
-    localStorage.setItem("lever:theme", theme);
+    if (localStorage.getItem("lever:theme") !== theme) {
+      localStorage.setItem("lever:theme", theme);
+    }
   }, [theme, dark]);
 
   return { theme, setTheme, dark };

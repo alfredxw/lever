@@ -352,6 +352,7 @@ import {
 import { buildTrayAttentionSnapshot } from "@/features/tray/trayModel";
 import { useAllPendingScriptDecisions } from "@/features/inbox/usePendingScriptDecisions";
 import { HtmlPreviewHost, HtmlPreviewPanel } from "@/features/chat/HtmlPreview";
+import { subscribePopoutMainTargets } from "@/features/popout/popoutSync";
 import type { HtmlPreview } from "@/features/chat/chatFileLinks";
 const SettingsPage = lazy(() =>
   import("@/features/settings/SettingsPage").then((m) => ({
@@ -1189,6 +1190,7 @@ export type HubNavigateTarget = {
   topicId?: string;
   runId?: string;
   requestId?: string;
+  noteId?: string;
   openInbox?: boolean;
   closeInbox?: boolean;
   newChat?: boolean;
@@ -4313,6 +4315,7 @@ export default function App({
     async ({
       kind,
       taskId,
+      noteId,
       chatId,
       topicId,
       runId,
@@ -4358,6 +4361,10 @@ export default function App({
       }
       if (kind === "task" && taskId) {
         showTasks(taskId, "card", nodeId || LOCAL_HOST_ID);
+        return;
+      }
+      if (kind === "note" && noteId) {
+        showTasks(noteId, "note", nodeId || LOCAL_HOST_ID);
         return;
       }
       if (!chatId) return;
@@ -4408,6 +4415,9 @@ export default function App({
           target.runId,
         );
         if (innerWidth < 760) setSidebar(false);
+      } else if (target.noteId) {
+        closeAttentionInbox();
+        showTasks(target.noteId, "note", targetHostId);
       } else if (target.agentId) {
         closeAttentionInbox();
         switchAgent(agentAddressKey(targetHostId, target.agentId));
@@ -4456,6 +4466,12 @@ export default function App({
       desktopEvents.leverAgentNotificationClicked.on(openClick);
     openClick();
     return unsubscribe;
+  }, [anyOverviewReady]);
+  useEffect(() => {
+    if (!anyOverviewReady) return;
+    return subscribePopoutMainTargets((target) => {
+      void openNotifiedConversation(target);
+    });
   }, [anyOverviewReady]);
   function locateTopic(hostId: HostId, chatId: string, sessionId: string) {
     const hostOverview = overviewsByHost.get(hostId);

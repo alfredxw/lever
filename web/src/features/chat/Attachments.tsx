@@ -113,6 +113,7 @@ function VideoAttachment({
             id: file.id,
             name: file.name,
             src: resolvedSrc ?? src,
+            originSrc: src,
             kind: "video",
             downloadUrl,
           });
@@ -266,7 +267,11 @@ export function ImageAttachment({
         aria-label={image.name}
         aria-expanded={preview.file?.id === image.id}
         onClick={() => {
-          preview.open({ ...image, src: resolvedSrc ?? image.src });
+          preview.open({
+            ...image,
+            src: resolvedSrc ?? image.src,
+            originSrc: image.originSrc ?? image.src,
+          });
         }}
       />
       {children}

@@ -18,6 +18,7 @@ import { exportNoteMarkdown, printNote } from "./noteFiles";
 import { useTranslation } from "react-i18next";
 import type { Editor } from "@tiptap/react";
 import {
+  AppWindow,
   Bookmark,
   ChevronRight,
   Ellipsis,
@@ -57,6 +58,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { directoryName } from "@/lib/paths";
+import { canOpenNotePopout, openNotePopout } from "@/features/popout/openPopout";
+import { notePopoutKey } from "@/features/popout/popoutModel";
+import { useOpenAuxiliaryKeys } from "@/features/popout/popoutSync";
 import { TaskDetail } from "./TaskDetail";
 import type { OpenRun } from "@/features/chat/DelegatedTasks";
 import { TaskDispatchPanel } from "./TaskDispatchPanel";
@@ -116,6 +120,7 @@ export type TaskReveal = { id: string; detail: boolean };
 export function TaskNoteView({
   note,
   visible,
+  inPopout = false,
   saveError,
   agents,
   chats,
@@ -138,6 +143,7 @@ export function TaskNoteView({
 }: {
   note: TaskNote;
   visible: boolean;
+  inPopout?: boolean;
   saveError?: unknown;
   agents: Agent[];
   chats: Chat[];
@@ -213,6 +219,10 @@ export function TaskNoteView({
   const [insertOpen, setInsertOpen] = useState(false);
   const dispatch = useTaskDispatch();
   const [selection, setSelection] = useState<NoteSelection>();
+  const canPopOut = !inPopout && canOpenNotePopout(note.id);
+  const openAuxKeys = useOpenAuxiliaryKeys(canPopOut && visible);
+  const isOpenInPopout =
+    canPopOut && openAuxKeys.has(notePopoutKey(host.id, note.id));
 
   useEffect(() => {
     if (visible) return;
@@ -671,6 +681,17 @@ export function TaskNoteView({
       .setNoteBlock(type, false, undefined, size)
       .run();
   }
+  const handlePopOutNote = () => {
+    void openNotePopout({
+      noteId: note.id,
+      hostId: host.isRemote ? host.id : undefined,
+      title: note.title || title,
+      client: host.client,
+    }).catch((error) => {
+      toast.error(error instanceof Error ? error.message : String(error));
+    });
+  };
+
   return (
     <div ref={layout} className="task-note-workspace">
       <header className="task-document-toolbar">
@@ -703,6 +724,15 @@ export function TaskNoteView({
         </div>
         {toolbarExtra}
         <TooltipProvider delayDuration={350}>
+          {canPopOut && (
+            <ToolbarButton
+              label={t("popout.openInNewWindow")}
+              active={isOpenInPopout}
+              onClick={handlePopOutNote}
+            >
+              <AppWindow />
+            </ToolbarButton>
+          )}
           <ToolbarButton
             ref={settingsTrigger}
             label={t("tasks.handoverSettings")}
@@ -735,6 +765,12 @@ export function TaskNoteView({
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
+            {canPopOut && (
+              <DropdownMenuItem onSelect={handlePopOutNote}>
+                <AppWindow />
+                {t("popout.openInNewWindow")}
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem
               disabled={!editor}
               onSelect={() =>
@@ -955,6 +991,22 @@ export function TaskNoteView({
           </DropdownMenu>
         )}
       </header>
+      {isOpenInPopout && (
+        <div className="task-note-popout-banner" role="status">
+          <span className="task-note-popout-banner-info">
+            <AppWindow aria-hidden="true" />
+            <span className="truncate">{t("popout.noteOpenInWindow")}</span>
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={handlePopOutNote}
+          >
+            {t("popout.focusWindow")}
+          </Button>
+        </div>
+      )}
       <div className="task-note-layout">
         {outlineOpen && editor && (
           <NoteOutline
