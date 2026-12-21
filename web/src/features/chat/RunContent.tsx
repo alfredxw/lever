@@ -55,6 +55,10 @@ import {
   DelegationReceiptsBanner,
   type OpenRun,
 } from "./DelegatedTasks";
+import type {
+  ClearableDelegatedTopic,
+  DelegatedTopicMeta,
+} from "./delegatedTasksModel";
 import { WaitingDependencies } from "./WaitingDependencies";
 import { TurnChanges } from "@/features/diff/TurnChanges";
 import { inlineNotificationText } from "./runNotificationsModel";
@@ -79,6 +83,9 @@ export type RunContentProps = {
   agents: Agent[];
   delegatedRuns?: DelegatedRun[];
   renderDelegatedTopic?: (run: DelegatedRun) => ReactNode;
+  getDelegatedTopicMeta?: (run: DelegatedRun) => DelegatedTopicMeta | undefined;
+  onClearDelegatedTopics?: (items: ClearableDelegatedTopic[]) => void;
+  openTopicIds?: readonly string[];
   onOpenRun: OpenRun;
   onOpenAgent: (id: string) => void;
   session: Session;
@@ -129,6 +136,9 @@ export function RunMessages({
   agents,
   delegatedRuns,
   renderDelegatedTopic,
+  getDelegatedTopicMeta,
+  onClearDelegatedTopics,
+  openTopicIds,
   onOpenRun,
   onOpenAgent,
   session,
@@ -438,6 +448,9 @@ export function RunMessages({
           <DelegatedTasks
             runs={peerDelegations}
             renderTopic={renderDelegatedTopic}
+            getTopicMeta={getDelegatedTopicMeta}
+            onClearTopics={onClearDelegatedTopics}
+            selectedSessionIds={openTopicIds}
             approvals={delegateApprovals}
             requests={allRequests ?? requests}
             agents={agents}

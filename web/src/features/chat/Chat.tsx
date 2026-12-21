@@ -77,7 +77,6 @@ import { Composer, type TopicLauncherToggle } from "./Composer";
 import {
   ComposerDockBackdrop,
   ComposerDockSlot,
-  ComposerDockSlotProvider,
 } from "./ComposerDockSlot";
 import { isSettledHistoryStatus } from "./composerActions";
 import type { OpenChatFile } from "./ChatResponse";
@@ -112,8 +111,12 @@ import {
   type TopicSourceFacetOption,
 } from "./ChatActiveStrip";
 import { NewChat } from "./NewChat";
-import { Topic, TopicConversation, topicTitle, type TopicConversationProps } from "./Topic";
+import { Topic, topicTitle, type TopicConversationProps } from "./Topic";
 import { embeddedTopics, isBackgroundTopic } from "./backgroundTopics";
+import type {
+  ClearableDelegatedTopic,
+  DelegatedTopicMeta,
+} from "./delegatedTasksModel";
 import {
   EMPTY_TOPIC_FACETS,
   buildActiveChatSummaries,
@@ -1812,30 +1815,6 @@ function ChatContent(props: ChatProps) {
                       liveRuns?.get(req.runId)?.sessionId === session.id),
                 ),
                 summary: background.summary,
-                conversation: (focus) => (
-                  <ComposerDockSlotProvider content={null}>
-                    <TopicConversation
-                      positions={props.positions}
-                      chatId={session.chatId}
-                      sessionId={session.id}
-                      agent={agent}
-                      onOpenFile={onOpenFile}
-                      onOpenTool={openInlineTopicTool}
-                      onOpenRun={onOpenRun}
-                      onOpenAgent={onOpenAgent}
-                      onForward={onForward}
-                      onRead={onRead}
-                      lastReadCursor={readCursors[session.id]}
-                      unreadSequence={
-                        topicSummaries.get(session.id)?.unreadSequence
-                      }
-                      enabled={enabled}
-                      visible={visible}
-                      focus={focus}
-                      focusedPane={false}
-                    />
-                  </ComposerDockSlotProvider>
-                ),
               }
             : undefined
         }
@@ -2002,6 +1981,53 @@ function ChatContent(props: ChatProps) {
         onOpenHandoffTopic: handleOpenHandoffTopic,
       }
     : undefined;
+  const handleRenderDelegatedTopic = useEventCallback(
+    (child: DelegatedRun) => {
+      const link = embedded.get(child.sessionId);
+      if (!link || !isBackgroundTopic(child, chatId)) return null;
+      if (find.open || child !== link.child) return false;
+      return renderTopic(link.entry, child);
+    },
+  );
+  const handleGetDelegatedTopicMeta = useEventCallback(
+    (child: DelegatedRun): DelegatedTopicMeta | undefined => {
+      const link = embedded.get(child.sessionId);
+      if (!link || !isBackgroundTopic(child, chatId)) return undefined;
+      const topicSession = sessions.get(link.entry.sessionId);
+      if (!topicSession) return undefined;
+      const topicRun =
+        liveRuns?.get(link.entry.runId) ?? runs.get(link.entry.runId);
+      const topicSummary = topicSummaries.get(topicSession.id);
+      const hasPendingRequest = activeRequestsList.some(
+        (req) =>
+          req.status === "pending" &&
+          (req.sessionId === topicSession.id ||
+            req.runId === child.runId ||
+            liveRuns?.get(req.runId)?.sessionId === topicSession.id),
+      );
+      return {
+        sessionId: topicSession.id,
+        title:
+          topicTitle(topicSession, topicRun) || child.title || t("chat.topic"),
+        lifecycle: topicSummary?.lifecycle,
+        cleared: Boolean(topicSummary?.cleared),
+        canClear: Boolean(topicSummary?.canClear && !agent.archived),
+        unreadSequence: topicSummary?.unreadSequence ?? 0,
+        hasPendingRequest,
+      };
+    },
+  );
+  const handleClearDelegatedTopics = useCallback(
+    (items: ClearableDelegatedTopic[]) => {
+      if (!onClearTopic) return;
+      for (const item of items) {
+        onClearTopic(item.sessionId, item.unreadSequence, item.title);
+      }
+    },
+    [onClearTopic],
+  );
+  const clearDelegatedTopicsProp =
+    onClearTopic && !agent.archived ? handleClearDelegatedTopics : undefined;
   return (
     <SubagentInspectorShell
       scopeKey={`${chatId}:${inlineTopic ?? "main"}`}
@@ -2469,12 +2495,20 @@ function ChatContent(props: ChatProps) {
                     onOpenFile={onOpenFile}
                     agents={agents}
                     delegatedRuns={children}
-                    renderDelegatedTopic={children && embedded.size ? (child) => {
-                      const link = embedded.get(child.sessionId);
-                      if (!link || !isBackgroundTopic(child, chatId)) return null;
-                      if (find.open || child !== link.child) return false;
-                      return renderTopic(link.entry, child);
-                    } : undefined}
+                    renderDelegatedTopic={
+                      children && embedded.size
+                        ? handleRenderDelegatedTopic
+                        : undefined
+                    }
+                    getDelegatedTopicMeta={
+                      children && embedded.size
+                        ? handleGetDelegatedTopicMeta
+                        : undefined
+                    }
+                    onClearDelegatedTopics={
+                      children?.length ? clearDelegatedTopicsProp : undefined
+                    }
+                    openTopicIds={children?.length ? openTopics : undefined}
                     onOpenRun={onOpenRun}
                     onOpenAgent={onOpenAgent}
                     requests={requestsByRun.get(run.id) ?? emptyRequests}

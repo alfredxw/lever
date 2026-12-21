@@ -22,11 +22,10 @@ import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
   ArrowRight,
-  ArrowUpRight,
   BookmarkPlus,
   Check,
-  ChevronDown,
   ChevronRight,
+  CircleCheck,
   CirclePause,
   CircleX,
   Clock,
@@ -65,7 +64,6 @@ import type {
   MessageQuote,
 } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { RequestCard } from "./RequestCard";
 import { Button } from "@/components/ui/button";
 import {
@@ -126,6 +124,10 @@ import { useRevealEntry } from "./useRevealEntry";
 import type { ClipHighlight } from "./conversationFindDom";
 import { useUnreadStart } from "./useUnreadStart";
 import type { OpenRun } from "./DelegatedTasks";
+import { classifyDelegatedRowState } from "./delegatedTasksModel";
+import { formatCompactTime } from "./messageTime";
+import { formatDuration } from "./RunWork";
+import "./delegatedTasks.css";
 import {
   ActiveDelegationsBar,
   isDelegatedRunActive,
@@ -233,8 +235,345 @@ const emptyRequests: Request[] = [];
 type EmbeddedTopic = {
   requests: Request[];
   summary?: string;
-  conversation: (focus: boolean) => ReactNode;
 };
+
+function useDelegatedElapsed(working: boolean, startedAt?: string) {
+  const { t } = useTranslation();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!working || !startedAt) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [working, startedAt]);
+  if (!working || !startedAt) return undefined;
+  const startMs = Date.parse(startedAt);
+  if (!Number.isFinite(startMs)) return undefined;
+  return formatDuration(Math.max(0, now - startMs), t);
+}
+
+function EmbeddedDelegatedRow({
+  session,
+  agent,
+  title,
+  status,
+  lifecycle,
+  selected,
+  pinned,
+  revealed,
+  cleared,
+  unread,
+  canClear,
+  unreadSequence,
+  diff,
+  replyCount,
+  topicModel,
+  message,
+  error,
+  startedAt,
+  settledAt,
+  requests,
+  intent,
+  onOpen,
+  onOpenDiff,
+  onPinnedChange,
+  onClear,
+  onRestore,
+}: {
+  session: Session;
+  agent: Agent;
+  title: string;
+  status: string;
+  lifecycle?: TopicListItemSummary["lifecycle"];
+  selected: boolean;
+  pinned: boolean;
+  revealed?: boolean;
+  cleared: boolean;
+  unread: boolean;
+  canClear: boolean;
+  unreadSequence: number;
+  diff?: TopicListItemSummary["diff"];
+  replyCount: number;
+  topicModel: string;
+  message?: string;
+  error?: string;
+  startedAt?: string;
+  settledAt?: string;
+  requests: Request[];
+  intent: ReturnType<typeof conversationIntent>;
+  onOpen: () => void;
+  onOpenDiff?: (sessionId: string) => void;
+  onPinnedChange: (sessionId: string, pinned: boolean) => void;
+  onClear?: (sessionId: string, unreadSequence: number, title: string) => void;
+  onRestore?: (sessionId: string, title: string) => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const rowState = classifyDelegatedRowState({
+    status,
+    lifecycle,
+    hasPendingRequest: requests.length > 0,
+    unread,
+    cleared,
+  });
+  const elapsed = useDelegatedElapsed(rowState === "running", startedAt);
+  const compactTime =
+    rowState !== "running" && rowState !== "waiting" && rowState !== "queued"
+      ? formatCompactTime(settledAt, i18n.language)
+      : "";
+
+  const diffControl =
+    diff && onOpenDiff ? (
+      <button
+        type="button"
+        className="delegated-row-diff"
+        title={t("chat.topicOpenDiff")}
+        onClick={() => onOpenDiff(session.id)}
+      >
+        <span className="text-(--diff-added)">+{diff.additions}</span>
+        <span className="text-(--diff-removed)">-{diff.deletions}</span>
+      </button>
+    ) : null;
+
+  if (rowState === "cleared") {
+    return (
+      <div
+        className="delegated-row"
+        data-session-id={session.id}
+        data-status={status}
+        data-state="cleared"
+        data-selected={selected || undefined}
+        data-revealed={revealed || undefined}
+        data-cleared="true"
+      >
+        <div className="delegated-row-cleared-line">
+          <span className="delegated-row-cleared-icon" aria-hidden="true">
+            <CircleCheck className="size-3.5" />
+          </span>
+          <button
+            type="button"
+            className="delegated-row-trigger delegated-row-cleared-title"
+            aria-label={t("chat.openTopic", { title })}
+            aria-current={selected ? "true" : undefined}
+            onClick={onOpen}
+            {...intent}
+          >
+            {title}
+          </button>
+          <div className="delegated-row-aside">
+            {diffControl}
+            {onRestore && !agent.archived && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => onRestore(session.id, title)}
+              >
+                <RotateCcw className="size-3" />
+                {t("chat.topicAction.restore")}
+              </Button>
+            )}
+            <span className="delegated-row-chevron" aria-hidden="true">
+              <ChevronRight className="size-3.5" />
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const stateCue = (() => {
+    switch (rowState) {
+      case "running":
+        return (
+          <span className="delegated-row-cue tabular-nums" data-cue="running">
+            <LoaderCircle
+              className="size-3 animate-spin motion-reduce:animate-none"
+              aria-hidden="true"
+            />
+            <span>{elapsed || t("chat.topicStatus.running")}</span>
+          </span>
+        );
+      case "waiting":
+        return (
+          <span className="delegated-row-cue" data-cue="waiting">
+            <span className="delegated-row-dot" data-dot="waiting" aria-hidden="true" />
+            <span>{t("chat.topicStatus.waiting")}</span>
+          </span>
+        );
+      case "failed":
+        return (
+          <span className="delegated-row-cue" data-cue="failed">
+            <CircleX className="size-3" aria-hidden="true" />
+            <span>{t("chat.topicStatus.failed")}</span>
+          </span>
+        );
+      case "unread":
+        return (
+          <span
+            className="delegated-row-dot"
+            data-dot="unread"
+            title={t("chat.topicStatus.unread")}
+            aria-label={t("chat.topicStatus.unread")}
+          />
+        );
+      case "queued":
+        return (
+          <span className="delegated-row-cue">
+            <span>{t("chat.topicStatus.queued")}</span>
+          </span>
+        );
+      case "paused":
+        return (
+          <span className="delegated-row-cue">
+            <span>{t("status.paused")}</span>
+          </span>
+        );
+      case "interrupted":
+        return (
+          <span className="delegated-row-cue">
+            <span>{t("status.interrupted")}</span>
+          </span>
+        );
+      default:
+        return null;
+    }
+  })();
+
+  const contextParts: ReactNode[] = [];
+  if (session.workingCopyName) {
+    contextParts.push(
+      <span key="branch" className="delegated-row-context-item">
+        <GitBranch className="size-3 shrink-0" aria-hidden="true" />
+        <span className="max-w-40 truncate">{session.workingCopyName}</span>
+      </span>,
+    );
+  }
+  if (topicModel) {
+    contextParts.push(
+      <span key="model" className="max-w-36 truncate">
+        {topicModel}
+      </span>,
+    );
+  }
+  if (replyCount > 0) {
+    contextParts.push(
+      <span key="replies" className="delegated-row-context-item tabular-nums">
+        <MessageCircle className="size-3 shrink-0" aria-hidden="true" />
+        <span>{replyCount}</span>
+      </span>,
+    );
+  }
+  if (compactTime) {
+    contextParts.push(
+      <span key="time" className="tabular-nums">
+        {compactTime}
+      </span>,
+    );
+  }
+
+  return (
+    <div
+      className="delegated-row"
+      data-session-id={session.id}
+      data-status={status}
+      data-state={rowState}
+      data-selected={selected || undefined}
+      data-revealed={revealed || undefined}
+    >
+      <div className="delegated-row-top">
+        <span className="delegated-row-avatar">
+          <AgentAvatar agent={agent} size="sm" />
+        </span>
+        <div className="delegated-row-title-wrap">
+          <button
+            type="button"
+            className="delegated-row-trigger"
+            aria-label={t("chat.openTopic", { title })}
+            aria-current={selected ? "true" : undefined}
+            onClick={onOpen}
+            {...intent}
+          >
+            {title}
+          </button>
+          {stateCue}
+        </div>
+        <div className="delegated-row-aside">
+          {diffControl}
+          {!agent.archived && (
+            <div
+              className="delegated-row-hover-tools"
+              data-pinned={pinned || undefined}
+            >
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-pressed={pinned}
+                aria-label={t("chat.pinTopic")}
+                title={t(pinned ? "agents.unpinConversation" : "chat.pinTopic")}
+                onClick={() => onPinnedChange(session.id, !pinned)}
+              >
+                <Pin className={cn(pinned && "fill-current")} />
+              </Button>
+              {canClear && onClear && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={t("chat.topicAction.clear")}
+                  title={t("chat.topicAction.clear")}
+                  onClick={() => onClear(session.id, unreadSequence, title)}
+                >
+                  <Check />
+                </Button>
+              )}
+            </div>
+          )}
+          <span className="delegated-row-chevron" aria-hidden="true">
+            <ChevronRight className="size-3.5" />
+          </span>
+        </div>
+      </div>
+
+      {(error || message || contextParts.length > 0) && (
+        <div className="delegated-row-body">
+          {(error || message) && (
+            <p
+              className={cn(
+                "delegated-row-summary line-clamp-2",
+                error && "is-error",
+              )}
+            >
+              {error || message}
+            </p>
+          )}
+          {contextParts.length > 0 && (
+            <div className="delegated-row-context">
+              {contextParts.map((part, idx) => (
+                <span key={idx} className="inline-flex min-w-0 items-center gap-1.5">
+                  {idx > 0 && (
+                    <span className="delegated-row-sep" aria-hidden="true">
+                      ·
+                    </span>
+                  )}
+                  {part}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {requests.length > 0 && (
+        <div className="delegated-row-requests">
+          {requests.map((request) => (
+            <RequestCard key={request.id} request={request} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export const Topic = memo(function Topic({
   embedded,
@@ -410,9 +749,7 @@ export const Topic = memo(function Topic({
     [agent.archived, onPinnedChange, pinned, session.id, t],
   );
 
-  const [detail, setDetail] = useState<"preview" | "reply" | null>(null);
   if (embedded) {
-    const expanded = detail !== null && !selected;
     const message =
       preview.items.filter((item) => !item.user).at(-1)?.text || embedded.summary;
     const status = embedded.requests.length
@@ -423,125 +760,34 @@ export const Topic = memo(function Topic({
         ? lifecycle
         : latest.status;
     return (
-      <Collapsible
-        className={cn(
-          "min-w-0 rounded-lg border bg-(--panel-background)",
-          (selected || revealed) && "border-foreground/50",
-        )}
-        data-session-id={session.id}
-        data-status={status}
-        open={expanded}
-        onOpenChange={(open) => setDetail(open ? "preview" : null)}
-      >
-        <div className="flex items-start gap-3 px-3 pt-3">
-          <AgentAvatar agent={agent} />
-          <div className="grid min-w-0 flex-1 gap-1">
-            <span className="text-sm font-semibold wrap-break-word">{title}</span>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              <RunStatus status={status} />
-              {session.workingCopyName && <span>{session.workingCopyName}</span>}
-              {latest.selection.model && (
-                <span className="truncate">{latest.selection.model}</span>
-              )}
-              {diff && onOpenDiff && (
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  type="button"
-                  title={t("chat.topicOpenDiff")}
-                  onClick={() => onOpenDiff(session.id)}
-                >
-                  <span className="text-(--diff-added)">+{diff.additions}</span>
-                  <span className="text-(--diff-removed)">-{diff.deletions}</span>
-                </Button>
-              )}
-              {summary?.unread && <span>{t("chat.topicStatus.unread")}</span>}
-            </div>
-            {!expanded && (latest.error || message) && (
-              <p
-                className={cn(
-                  "line-clamp-2 text-xs wrap-break-word text-muted-foreground",
-                  latest.error && "text-destructive",
-                )}
-              >
-                {latest.error || message}
-              </p>
-            )}
-          </div>
-          {pinFooterAction}
-        </div>
-        <div className="flex flex-wrap items-center gap-1 px-2 py-1.5 text-muted-foreground">
-          {!expanded && !agent.archived && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => (selected ? handleOpen() : setDetail("reply"))}
-            >
-              <MessageCircle />
-              {t("chat.replyAction")}
-              {props.replyCount > 0 && (
-                <span className="text-xs tabular-nums">{props.replyCount}</span>
-              )}
-            </Button>
-          )}
-          {!selected && (
-            <CollapsibleTrigger asChild>
-              <Button type="button" variant="ghost" size="sm">
-                <ChevronDown className={cn(expanded && "rotate-180")} />
-                {t(
-                  expanded
-                    ? "chat.collapseCurrentTopic"
-                    : "chat.expandTaskDetails",
-                )}
-              </Button>
-            </CollapsibleTrigger>
-          )}
-          {summary?.canClear && onClear && !agent.archived && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => onClear(session.id, summary.unreadSequence, title)}
-            >
-              <Check />
-              {t("chat.topicAction.clear")}
-            </Button>
-          )}
-          {cleared && onRestore && !agent.archived && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => onRestore(session.id, title)}
-            >
-              <RotateCcw />
-              {t("chat.topicAction.restore")}
-            </Button>
-          )}
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="ms-auto"
-            onClick={() => {
-              setDetail(null);
-              handleOpen();
-            }}
-            {...intent}
-          >
-            {t("chat.openDelegation")}
-            <ArrowUpRight />
-          </Button>
-        </div>
-        {!expanded &&
-          embedded.requests.map((request) => (
-            <RequestCard key={request.id} request={request} />
-          ))}
-        <CollapsibleContent className="relative h-[clamp(20rem,55vh,36rem)] overflow-hidden rounded-b-lg border-t bg-background">
-          {expanded && embedded.conversation(detail === "reply")}
-        </CollapsibleContent>
-      </Collapsible>
+      <EmbeddedDelegatedRow
+        session={session}
+        agent={agent}
+        title={title}
+        status={status}
+        lifecycle={lifecycle}
+        selected={selected}
+        pinned={pinned}
+        revealed={revealed}
+        cleared={cleared}
+        unread={Boolean(summary?.unread)}
+        canClear={Boolean(summary?.canClear)}
+        unreadSequence={summary?.unreadSequence ?? 0}
+        diff={diff}
+        replyCount={props.replyCount}
+        topicModel={topicModel}
+        message={message}
+        error={latest.error}
+        startedAt={latest.startedAt ?? latest.createdAt}
+        settledAt={latest.finishedAt ?? latest.createdAt}
+        requests={embedded.requests}
+        intent={intent}
+        onOpen={handleOpen}
+        onOpenDiff={onOpenDiff}
+        onPinnedChange={onPinnedChange}
+        onClear={onClear}
+        onRestore={onRestore}
+      />
     );
   }
 
