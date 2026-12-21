@@ -96,14 +96,19 @@ export function SubagentInspectorShell({
   }, [scopeKey]);
 
   useEffect(() => {
+    if (!active) return;
     const el = containerRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    const update = () => setWide(el.clientWidth >= 840);
-    update();
-    const ro = new ResizeObserver(update);
+    const applyWidth = (width: number) => {
+      if (width > 0) setWide(width >= 840);
+    };
+    const ro = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width;
+      if (width !== undefined) applyWidth(width);
+    });
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [active]);
 
   const openSubagent = useCallback((runId: string, subagentId: string) => {
     setActive({ runId, selectedId: subagentId });

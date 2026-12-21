@@ -94,11 +94,12 @@ export function useRecentState(registry: HostRegistry) {
     },
   );
   const stateRef = useRef(stateByHost);
-  stateRef.current = stateByHost;
   const registryRef = useRef(registry);
   registryRef.current = registry;
 
   const unsavedRef = useRef<Map<HostId, RecentState>>(new Map());
+  const dirtyPersistHostsRef = useRef<Set<HostId>>(new Set());
+  const persistTimerRef = useRef<number | null>(null);
   const serverClearedRef = useRef<Map<HostId, Record<string, number>>>(
     new Map(),
   );
@@ -120,7 +121,13 @@ export function useRecentState(registry: HostRegistry) {
       for (const host of registry.hosts) {
         if (!next.has(host.id)) {
           if (next === current) next = new Map(current);
-          next.set(host.id, readRecentState(host.id));
+          const loaded = readRecentState(host.id);
+          next.set(host.id, loaded);
+          if (!stateRef.current.has(host.id)) {
+            const copy = new Map(stateRef.current);
+            copy.set(host.id, loaded);
+            stateRef.current = copy;
+          }
         }
       }
       return next;
@@ -160,14 +167,18 @@ export function useRecentState(registry: HostRegistry) {
     return next;
   }, []);
 
-  const updateHostState = useCallback(
-    (hostId: HostId, change: (current: RecentState) => RecentState) => {
-      const current =
-        unsavedRef.current.get(hostId) ??
-        stateRef.current.get(hostId) ??
-        readRecentState(hostId);
-      const next = change(current);
-      if (next === current) return;
+  const flushPersistedHosts = useCallback(() => {
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    if (dirtyPersistHostsRef.current.size === 0) return;
+    const hostIds = Array.from(dirtyPersistHostsRef.current);
+    dirtyPersistHostsRef.current.clear();
+    for (const hostId of hostIds) {
+      const next =
+        unsavedRef.current.get(hostId) ?? stateRef.current.get(hostId);
+      if (!next) continue;
       const storageKey = recentStorageKey(hostId);
       try {
         localStorage.setItem(storageKey, JSON.stringify(next));
@@ -176,6 +187,58 @@ export function useRecentState(registry: HostRegistry) {
       } catch {
         unsavedRef.current.set(hostId, next);
       }
+    }
+  }, []);
+
+  const schedulePersistHost = useCallback(
+    (hostId: HostId, next: RecentState) => {
+      unsavedRef.current.set(hostId, next);
+      dirtyPersistHostsRef.current.add(hostId);
+      if (persistTimerRef.current !== null) {
+        window.clearTimeout(persistTimerRef.current);
+      }
+      persistTimerRef.current = window.setTimeout(flushPersistedHosts, 150);
+    },
+    [flushPersistedHosts],
+  );
+
+  useEffect(() => {
+    const onHide = () => flushPersistedHosts();
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flushPersistedHosts();
+    };
+    window.addEventListener("pagehide", onHide);
+    window.addEventListener("beforeunload", onHide);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("beforeunload", onHide);
+      document.removeEventListener("visibilitychange", onVisibility);
+      flushPersistedHosts();
+    };
+  }, [flushPersistedHosts]);
+
+  const updateHostState = useCallback(
+    (
+      hostId: HostId,
+      change: (current: RecentState) => RecentState,
+      options?: { silent?: boolean },
+    ) => {
+      const current =
+        unsavedRef.current.get(hostId) ??
+        stateRef.current.get(hostId) ??
+        readRecentState(hostId);
+      const next = change(current);
+      if (next === current) return;
+      schedulePersistHost(hostId, next);
+      if (options?.silent) {
+        // Update mutable stateRef entry without triggering full App/Sidebar
+        // re-renders for background-only touch timestamp updates.
+        const copy = new Map(stateRef.current);
+        copy.set(hostId, next);
+        stateRef.current = copy;
+        return;
+      }
       setStateByHost((prev) => {
         const copy = new Map(prev);
         copy.set(hostId, next);
@@ -183,7 +246,7 @@ export function useRecentState(registry: HostRegistry) {
         return copy;
       });
     },
-    [],
+    [schedulePersistHost],
   );
 
   const pushClearedMarks = useCallback(
@@ -591,17 +654,21 @@ export function useRecentState(registry: HostRegistry) {
       }: { at?: number; minIntervalMs?: number } = {},
     ) => {
       if (!ids.length || !Number.isFinite(at) || at <= 0) return;
-      updateHostState(hostId, (current) => {
-        let touched = current.touched;
-        for (const id of ids) {
-          if (!id) continue;
-          const prev = touched[id] ?? 0;
-          if (at <= prev || at - prev <= minIntervalMs) continue;
-          if (touched === current.touched) touched = { ...current.touched };
-          touched[id] = at;
-        }
-        return touched === current.touched ? current : { ...current, touched };
-      });
+      updateHostState(
+        hostId,
+        (current) => {
+          let touched = current.touched;
+          for (const id of ids) {
+            if (!id) continue;
+            const prev = touched[id] ?? 0;
+            if (at <= prev || at - prev <= minIntervalMs) continue;
+            if (touched === current.touched) touched = { ...current.touched };
+            touched[id] = at;
+          }
+          return touched === current.touched ? current : { ...current, touched };
+        },
+        { silent: true },
+      );
     },
     [updateHostState],
   );
@@ -678,10 +745,19 @@ export function useRecentState(registry: HostRegistry) {
     [byHost],
   );
 
+  const getTouched = useCallback(
+    (hostId: HostId, conversationId: string): number | undefined =>
+      (unsavedRef.current.get(hostId) ?? stateRef.current.get(hostId))?.touched[
+        conversationId
+      ],
+    [],
+  );
+
   return useMemo(
     () => ({
       byHost,
       forHost,
+      getTouched,
       setPinned,
       touchConversations,
       clearConversations,
@@ -691,6 +767,7 @@ export function useRecentState(registry: HostRegistry) {
     [
       byHost,
       forHost,
+      getTouched,
       setPinned,
       touchConversations,
       clearConversations,

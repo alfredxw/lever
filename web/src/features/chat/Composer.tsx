@@ -1015,7 +1015,7 @@ export const Composer = memo(function Composer({
         !openHandoffTopic &&
         !draftAgentId &&
         root &&
-        !root.closest("[inert], [hidden]") &&
+        !root.closest('[inert], [hidden], [data-visible="false"]') &&
         (document.activeElement === document.body ||
           root.contains(document.activeElement))
       )

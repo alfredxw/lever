@@ -3766,9 +3766,35 @@ button.pending-mark:focus-visible {
   display: flex;
   flex-direction: column;
 }
+/* Keep workspace grid custom properties non-inherited so switching between
+   single-pane (e.g. Master) and split-pane agents never cascades style
+   invalidation into retained conversation subtrees. */
+@property --workspace-main {
+  syntax: "*";
+  inherits: false;
+}
+@property --workspace-side {
+  syntax: "*";
+  inherits: false;
+}
+@property --workspace-divider {
+  syntax: "*";
+  inherits: false;
+}
+@property --workspace-main-header {
+  syntax: "*";
+  inherits: false;
+}
+@property --workspace-side-header {
+  syntax: "*";
+  inherits: false;
+}
+@property --workspace-controls-width {
+  syntax: "*";
+  inherits: false;
+}
 .workspace-layout {
   position: relative;
-  --workspace-duration: 0s;
   flex: 1;
   min-height: 0;
   contain: strict;
@@ -3778,19 +3804,21 @@ button.pending-mark:focus-visible {
   grid-template-rows: 36px minmax(0, 1fr);
 }
 .workspace-layout[data-animated="true"] {
-  --workspace-duration: var(--panel-duration);
   transition:
     grid-template-columns var(--panel-motion),
     grid-template-rows var(--panel-motion);
 }
-.workspace-layout [data-pane] {
+.workspace-layout :is(.tab-strip, .tab-panel:not([data-conversation]))[data-pane] {
   transition: visibility 0s;
 }
-.workspace-layout[data-view="main"] [data-pane="side"],
-.workspace-layout[data-view="side"] [data-pane="main"] {
+.workspace-layout[data-view="main"] :is(.tab-strip, .tab-panel:not([data-conversation]))[data-pane="side"],
+.workspace-layout[data-view="side"] :is(.tab-strip, .tab-panel:not([data-conversation]))[data-pane="main"] {
   visibility: hidden;
   pointer-events: none;
-  transition-delay: var(--workspace-duration);
+}
+.workspace-layout[data-animated="true"][data-view="main"] :is(.tab-strip, .tab-panel:not([data-conversation]))[data-pane="side"],
+.workspace-layout[data-animated="true"][data-view="side"] :is(.tab-strip, .tab-panel:not([data-conversation]))[data-pane="main"] {
+  transition-delay: var(--panel-duration);
 }
 .workspace-layout [data-pane="main"] {
   grid-column: 1;
@@ -4011,14 +4039,27 @@ button.pending-mark:focus-visible {
   contain: strict;
 }
 /* Portals also set aria-hidden. Workspace state controls panel visibility. */
-.tab-panel[data-visible="false"] {
+.tab-panel[data-visible="true"] {
+  z-index: 1;
+}
+.tab-panel:not([data-conversation])[data-visible="false"] {
   visibility: hidden;
   opacity: 0;
   pointer-events: none;
 }
-/* Preserve a hidden conversation's scroll container while skipping transcript layout. */
+/* Preserve a hidden conversation's scroll container while skipping transcript layout
+   and avoiding inherited property changes (visibility/pointer-events/inert) so Blink
+   can reuse cached styles and layout on warm revisits. */
 .tab-panel[data-conversation][data-visible="false"]:not([hidden]) {
   content-visibility: hidden;
+  z-index: -1;
+}
+@supports not (content-visibility: hidden) {
+  .tab-panel[data-conversation][data-visible="false"] {
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 .terminal-panel {
   display: flex;
@@ -4191,6 +4232,7 @@ button.pending-mark:focus-visible {
 .welcome,
 .workspace-empty {
   height: 100%;
+  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4231,6 +4273,7 @@ button.pending-mark:focus-visible {
 }
 .workspace-start {
   position: relative;
+  z-index: 1;
   grid-row: 1;
   min-width: 0;
   min-height: 0;

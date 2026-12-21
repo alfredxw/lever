@@ -247,7 +247,7 @@ const sidebarKeyboardSensorOptions = {
   coordinateGetter: sortableKeyboardCoordinates,
 };
 
-export function AgentSidebar({
+export const AgentSidebar = memo(function AgentSidebar({
   overviewsByHost,
   activitiesByHost,
   hostScope,
@@ -300,6 +300,7 @@ export function AgentSidebar({
   attentionItems,
   activeSideSessionId,
   onOpenAttention,
+  onPreviewAttention,
   onOpenMasterSideItem,
   ...navigation
 }: SidebarNavigation & {
@@ -344,6 +345,7 @@ export function AgentSidebar({
     domainCounts: AttentionDomainCounts;
   };
   onOpenAttention?: (target?: { hostId?: HostId; agentId?: string }) => void;
+  onPreviewAttention?: () => void;
   onOpenMasterSideItem?: (target: MasterSideOpenTarget) => void;
 }) {
   const { t, i18n } = useTranslation();
@@ -351,6 +353,46 @@ export function AgentSidebar({
   const { onShared, onOpen, onOpenChat, onNewChat } = navigation;
   const secretaryHost = secretaryEntry && registry.getHost(secretaryEntry.hostId);
   const onConversation = useEventCallback(navigation.onConversation);
+  const stableOnOpen = useEventCallback(onOpen);
+  const stableOnOpenChat = useEventCallback(onOpenChat);
+  const stableOnNewChat = useEventCallback(onNewChat);
+  const stableOnChoose = useEventCallback(onChoose);
+  const stableOnPreview = useEventCallback(onPreview);
+  const stableOnOpenAttention = useEventCallback(
+    (target?: { hostId?: HostId; agentId?: string }) =>
+      onOpenAttention?.(target),
+  );
+  const handleOpenMasterAttention = useCallback(
+    () => stableOnOpenAttention(),
+    [stableOnOpenAttention],
+  );
+  const secretaryKey = secretaryEntry?.key;
+  const secretaryCanProfile = Boolean(secretaryHost?.capabilities.profile);
+  const handleOpenMasterProfile = useMemo(
+    () =>
+      secretaryCanProfile && secretaryKey
+        ? () => stableOnOpen(toolTab("profile"), secretaryKey)
+        : undefined,
+    [secretaryCanProfile, secretaryKey, stableOnOpen],
+  );
+  const handleLensOpenChange = useCallback(
+    (agentKey: string, expanded: boolean) => {
+      setLensCollapsed((current) =>
+        current[agentKey] === !expanded
+          ? current
+          : { ...current, [agentKey]: !expanded },
+      );
+    },
+    [],
+  );
+  const handleMuteCleared = useCallback((agentKey: string, muted: boolean) => {
+    setMutedCleared((current) =>
+      current[agentKey] === muted ? current : { ...current, [agentKey]: muted },
+    );
+  }, []);
+  const handleShowMoreCleared = useCallback((agentKey: string, nextLimit: number) => {
+    setClearedLimits((current) => ({ ...current, [agentKey]: nextLimit }));
+  }, []);
   const [menu, setMenu] = useState<{
     anchor: MenuAnchor;
     target: MenuTarget;
@@ -1071,12 +1113,9 @@ export function AgentSidebar({
             pendingItems={attentionItems ?? emptyAttentionItems}
             readCursors={readCursorsByHost.get(secretaryEntry.hostId)}
             activeSideSessionId={activeSideSessionId}
-            onOpenAttention={() => onOpenAttention()}
-            onOpenProfile={
-              secretaryHost?.capabilities.profile
-                ? () => onOpen(toolTab("profile"), secretaryEntry.key)
-                : undefined
-            }
+            onOpenAttention={handleOpenMasterAttention}
+            onPreviewAttention={onPreviewAttention}
+            onOpenProfile={handleOpenMasterProfile}
             onOpenSideItem={onOpenMasterSideItem}
           />
         </div>
@@ -1324,286 +1363,68 @@ export function AgentSidebar({
   function renderAgentRowItem(row: DirectoryRow, hideDeviceBadge = false) {
     const item = sidebarItems.byKey.get(row.key);
     if (!item) return null;
-    const { hostId, host, agent, key: agentKey } = row;
-    const caps = host.capabilities;
-    const hostWarnings = autoClearWarningsByHost?.get(hostId);
-    const {
-      chats,
-      unread,
-      waiting,
-      working,
-      conversations,
-      entries,
-      draftCount,
-      watchCount,
-      cleared,
-      clearable: agentClearable,
-    } = item;
-    const lensActive = showingCleared && cleared.length > 0;
-    const muted = !!mutedCleared[agentKey];
-    const limit = clearedLimits[agentKey] ?? clearedPageSize;
-    const visibleCleared =
-      lensActive && !muted ? cleared.slice(0, limit) : [];
-    const remainingCleared = Math.max(
-      0,
-      cleared.length - visibleCleared.length,
-    );
-    const hasActive = entries.length > 0;
-    const hasChildren = hasActive || lensActive;
+    const { hostId, key: agentKey } = row;
     const isRowHostSelected = hostId === selectedHostId;
-    const isPinned = pinnedSet.has(agentKey);
+    const activeSessionId =
+      isRowHostSelected &&
+      selectedSessionId &&
+      (item.entries.some(
+        (entry) =>
+          entry.kind === "conversation" &&
+          entry.item.conversation.id === selectedSessionId,
+      ) ||
+        (showingCleared &&
+          item.cleared.some(
+            (entry) => entry.conversation.id === selectedSessionId,
+          )))
+        ? selectedSessionId
+        : undefined;
+    const activeDraftKey =
+      isRowHostSelected &&
+      selectedDraftKey &&
+      item.entries.some(
+        (entry) =>
+          entry.kind === "draft" && entry.draftKey === selectedDraftKey,
+      )
+        ? selectedDraftKey
+        : undefined;
+    const lensActive = showingCleared && item.cleared.length > 0;
     return (
-      <AgentRow
+      <AgentDirectoryGroup
         key={agentKey}
+        t={t}
+        locale={i18n.language}
         row={row}
+        item={item}
         hasDevices={hasDevices}
         hideDeviceBadge={hideDeviceBadge}
-        pinned={isPinned}
+        pinned={pinnedSet.has(agentKey)}
         layout={preferences.agentSidebarLayout}
         defaultExpanded={preferences.expandAgentActivity}
         selected={!attentionOpen && selected === agentKey}
-        onPendingClick={
-          onOpenAttention
-            ? () => onOpenAttention({ hostId, agentId: agent.id })
-            : undefined
-        }
-        open={lensActive ? !lensCollapsed[agentKey] : undefined}
-        onOpenChange={
-          lensActive
-            ? (expanded) =>
-                setLensCollapsed((current) => ({
-                  ...current,
-                  [agentKey]: !expanded,
-                }))
-            : undefined
-        }
-        clearedOnly={!hasActive && lensActive}
-        onMenu={(anchor) =>
-          openMenu(anchor, {
-            kind: "agent",
-            hostId,
-            agent,
-            hasChats: chats.length > 0,
-            unread: conversations
-              .filter((entry) => entry.unread)
-              .map((entry) => entry.conversation),
-            clearable: agentClearable,
-            clearedCount: cleared.length,
-            pinned: isPinned,
-          })
-        }
-        onChoose={() => onChoose(agentKey)}
-        onPreview={() => onPreview(agentKey)}
-        onProfile={
-          caps.profile
-            ? () => onOpen(toolTab("profile"), agentKey)
-            : undefined
-        }
-        onChat={() => onNewChat(hostId, agent.id)}
-        onTerminal={
-          caps.terminal && caps.online && !caps.draining
-            ? () => onOpen(toolTab("terminal"), agentKey)
-            : undefined
-        }
-        onClear={
-          agentClearable.length > 0
-            ? () => recent.clearConversations(hostId, agentClearable)
-            : undefined
-        }
-        unread={unread}
-        waiting={waiting}
-        working={working}
-        draftCount={draftCount}
-        watchCount={watchCount}
-      >
-        {hasChildren && (
-          <>
-            {entries.map((entry) =>
-              entry.kind === "draft" ? (
-                <AgentDraftRow
-                  key={entry.draftKey}
-                  t={t}
-                  hostId={hostId}
-                  host={host}
-                  draftKey={entry.draftKey}
-                  agentId={entry.agentId}
-                  chatId={entry.chatId}
-                  title={entry.title}
-                  selected={
-                    isRowHostSelected && selectedDraftKey === entry.draftKey
-                  }
-                  onOpenChat={onOpenChat}
-                  onNewChat={onNewChat}
-                  openMenu={openMenu}
-                />
-              ) : (
-                <AgentActivityRow
-                  key={entry.item.conversation.id}
-                  t={t}
-                  hostId={hostId}
-                  host={host}
-                  conversation={entry.item.conversation}
-                  chatTitle={entry.item.chat.title}
-                  title={entry.item.title}
-                  unread={entry.item.unread}
-                  draftKey={entry.item.draftKey}
-                  hasDraft={entry.item.hasDraft}
-                  watchSummary={entry.item.watchSummary}
-                  runStatus={
-                    entry.item.run?.waiting
-                      ? entry.item.run.waitingBlocked
-                        ? "waiting_blocked"
-                        : "waiting"
-                      : entry.item.run?.status
-                  }
-                  pending={entry.item.pending}
-                  pinned={entry.item.pinIndex !== undefined}
-                  canClear={entry.item.canClear}
-                  canClearAfterRead={entry.item.canClearAfterRead}
-                  autoClearNotice={formatAutoClearWarning(
-                    hostWarnings?.get(entry.item.conversation.id),
-                    t,
-                  )}
-                  selected={
-                    isRowHostSelected &&
-                    selectedSessionId === entry.item.conversation.id
-                  }
-                  onConversation={onConversation}
-                  openMenu={openMenu}
-                  onAction={handleActivityAction}
-                />
-              ),
-            )}
-            {lensActive &&
-              (muted ? (
-                <li>
-                  <button
-                    type="button"
-                    className="agent-cleared-muted-bar"
-                    onClick={() =>
-                      setMutedCleared((current) => ({
-                        ...current,
-                        [agentKey]: false,
-                      }))
-                    }
-                  >
-                    <span className="truncate tabular-nums">
-                      {t("agents.clearedHiddenCount", {
-                        count: cleared.length,
-                      })}
-                    </span>
-                    <span className="shrink-0">{t("settings.expanded")}</span>
-                  </button>
-                </li>
-              ) : (
-                <li
-                  className={cn(
-                    "agent-cleared-block",
-                    !hasActive && "no-active-above",
-                  )}
-                >
-                  <div className="agent-cleared-header">
-                    <span className="truncate tabular-nums">
-                      {t("agents.clearedGroupCount", {
-                        shown: visibleCleared.length,
-                        total: cleared.length,
-                      })}
-                    </span>
-                    <button
-                      type="button"
-                      className="agent-cleared-mute"
-                      aria-label={t("agents.hideAgentCleared", {
-                        name: agent.name,
-                      })}
-                      title={t("agents.hideAgentCleared", {
-                        name: agent.name,
-                      })}
-                      onClick={() =>
-                        setMutedCleared((current) => ({
-                          ...current,
-                          [agentKey]: true,
-                        }))
-                      }
-                    >
-                      <EyeOff aria-hidden="true" />
-                      <span>{t("agents.hideCleared")}</span>
-                    </button>
-                  </div>
-                  <ul className="agent-cleared-list">
-                    {visibleCleared.map(
-                      ({
-                        conversation,
-                        chat,
-                        title,
-                        watchSummary,
-                        lastActivity,
-                      }) => (
-                        <AgentClearedRow
-                          key={conversation.id}
-                          t={t}
-                          locale={i18n.language}
-                          hostId={hostId}
-                          host={host}
-                          agentKey={agentKey}
-                          conversation={conversation}
-                          chatTitle={displayChatTitle(chat, t)}
-                          title={title}
-                          watchSummary={watchSummary}
-                          lastActivity={lastActivity}
-                          selected={
-                            isRowHostSelected &&
-                            selectedSessionId === conversation.id
-                          }
-                          onConversation={onConversation}
-                          openMenu={openMenu}
-                          onRestore={restoreConversation}
-                        />
-                      ),
-                    )}
-                  </ul>
-                  {remainingCleared > 0 && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      className="agent-cleared-more"
-                      aria-label={t("agents.showMoreClearedConversations")}
-                      onClick={(event) => {
-                        const list = event.currentTarget
-                          .closest(".agent-cleared-block")
-                          ?.querySelector(".agent-cleared-list");
-                        setClearedLimits((current) => ({
-                          ...current,
-                          [agentKey]: limit + clearedPageSize,
-                        }));
-                        requestAnimationFrame(() =>
-                          list?.children
-                            .item(limit)
-                            ?.querySelector<HTMLButtonElement>("button")
-                            ?.focus({ preventScroll: true }),
-                        );
-                      }}
-                    >
-                      <Plus
-                        className="size-3 shrink-0"
-                        aria-hidden="true"
-                      />
-                      <span>{t("agents.showMoreClearedConversations")}</span>
-                      <span
-                        aria-hidden="true"
-                        className="ms-auto tabular-nums text-[11px] opacity-75"
-                      >
-                        {t("agents.clearedRemaining", {
-                          count: remainingCleared,
-                        })}
-                      </span>
-                    </Button>
-                  )}
-                </li>
-              ))}
-          </>
-        )}
-      </AgentRow>
+        activeSessionId={activeSessionId}
+        activeDraftKey={activeDraftKey}
+        lensActive={lensActive}
+        lensOpen={lensActive ? !lensCollapsed[agentKey] : undefined}
+        muted={Boolean(mutedCleared[agentKey])}
+        limit={clearedLimits[agentKey] ?? clearedPageSize}
+        hostWarnings={autoClearWarningsByHost?.get(hostId)}
+        hasOpenAttention={Boolean(onOpenAttention)}
+        onChoose={stableOnChoose}
+        onPreview={stableOnPreview}
+        onOpen={stableOnOpen}
+        onNewChat={stableOnNewChat}
+        onOpenChat={stableOnOpenChat}
+        onConversation={onConversation}
+        onOpenAttention={stableOnOpenAttention}
+        onClearConversations={recent.clearConversations}
+        onRestore={restoreConversation}
+        openMenu={openMenu}
+        onActivityAction={handleActivityAction}
+        onLensOpenChange={handleLensOpenChange}
+        onMuteCleared={handleMuteCleared}
+        onShowMoreCleared={handleShowMoreCleared}
+      />
     );
   }
 
@@ -1874,7 +1695,418 @@ export function AgentSidebar({
       </PressStableList>
     );
   }
-}
+});
+
+const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
+  t,
+  locale,
+  row,
+  item,
+  hasDevices,
+  hideDeviceBadge,
+  pinned,
+  layout,
+  defaultExpanded,
+  selected,
+  activeSessionId,
+  activeDraftKey,
+  lensActive,
+  lensOpen,
+  muted,
+  limit,
+  hostWarnings,
+  hasOpenAttention,
+  onChoose,
+  onPreview,
+  onOpen,
+  onNewChat,
+  onOpenChat,
+  onConversation,
+  onOpenAttention,
+  onClearConversations,
+  onRestore,
+  openMenu,
+  onActivityAction,
+  onLensOpenChange,
+  onMuteCleared,
+  onShowMoreCleared,
+}: {
+  t: TFunction;
+  locale: string;
+  row: DirectoryRow;
+  item: {
+    row: DirectoryRow;
+    chats: ChatRecord[];
+    conversations: Array<{
+      conversation: Conversation;
+      chat: ChatRecord;
+      title: string;
+      unread: boolean;
+      draftKey: string;
+      hasDraft: boolean;
+      watchSummary?: SessionWatchSummary;
+      run?: WorkbenchOverview["runs"][number];
+      pending: boolean;
+      pinIndex?: number;
+      canClear: boolean;
+      canClearAfterRead: boolean;
+    }>;
+    entries: Array<
+      | {
+          kind: "draft";
+          draftKey: string;
+          agentId: string;
+          chatId?: string;
+          title: string;
+        }
+      | {
+          kind: "conversation";
+          item: {
+            conversation: Conversation;
+            chat: ChatRecord;
+            title: string;
+            unread: boolean;
+            draftKey: string;
+            hasDraft: boolean;
+            watchSummary?: SessionWatchSummary;
+            run?: WorkbenchOverview["runs"][number];
+            pending: boolean;
+            pinIndex?: number;
+            canClear: boolean;
+            canClearAfterRead: boolean;
+          };
+        }
+    >;
+    draftCount: number;
+    watchCount: number;
+    cleared: Array<{
+      conversation: Conversation;
+      chat: ChatRecord;
+      title: string;
+      watchSummary?: SessionWatchSummary;
+      lastActivity: number;
+    }>;
+    clearable: Conversation[];
+    unread: boolean;
+    waiting: number;
+    working: number;
+  };
+  hasDevices: boolean;
+  hideDeviceBadge: boolean;
+  pinned: boolean;
+  layout: AgentSidebarLayout;
+  defaultExpanded: boolean;
+  selected: boolean;
+  activeSessionId?: string;
+  activeDraftKey?: string;
+  lensActive: boolean;
+  lensOpen?: boolean;
+  muted: boolean;
+  limit: number;
+  hostWarnings?: ReadonlyMap<string, AutoClearEvaluation>;
+  hasOpenAttention: boolean;
+  onChoose: (agentKey: string) => void;
+  onPreview: (agentKey: string) => void;
+  onOpen: SidebarNavigation["onOpen"];
+  onNewChat: SidebarNavigation["onNewChat"];
+  onOpenChat: SidebarNavigation["onOpenChat"];
+  onConversation: SidebarNavigation["onConversation"];
+  onOpenAttention: (target?: { hostId?: HostId; agentId?: string }) => void;
+  onClearConversations: MultiHostRecentState["clearConversations"];
+  onRestore: (hostId: HostId, id: string, agentKey: string) => void;
+  openMenu: (anchor: MenuAnchor, target: MenuTarget) => void;
+  onActivityAction: (
+    hostId: HostId,
+    conversation: Conversation,
+    pinned: boolean,
+    trigger: HTMLButtonElement,
+  ) => void;
+  onLensOpenChange: (agentKey: string, expanded: boolean) => void;
+  onMuteCleared: (agentKey: string, muted: boolean) => void;
+  onShowMoreCleared: (agentKey: string, nextLimit: number) => void;
+}) {
+  const { hostId, host, agent, key: agentKey } = row;
+  const caps = host.capabilities;
+  const {
+    chats,
+    unread,
+    waiting,
+    working,
+    conversations,
+    entries,
+    draftCount,
+    watchCount,
+    cleared,
+    clearable: agentClearable,
+  } = item;
+  const visibleCleared = lensActive && !muted ? cleared.slice(0, limit) : [];
+  const remainingCleared = Math.max(0, cleared.length - visibleCleared.length);
+  const hasActive = entries.length > 0;
+  const hasChildren = hasActive || lensActive;
+
+  const handleChoose = useCallback(
+    () => onChoose(agentKey),
+    [onChoose, agentKey],
+  );
+  const handlePreview = useCallback(
+    () => onPreview(agentKey),
+    [onPreview, agentKey],
+  );
+  const handleProfile = useMemo(
+    () =>
+      caps.profile ? () => onOpen(toolTab("profile"), agentKey) : undefined,
+    [caps.profile, onOpen, agentKey],
+  );
+  const handleChat = useCallback(
+    () => onNewChat(hostId, agent.id),
+    [onNewChat, hostId, agent.id],
+  );
+  const handleTerminal = useMemo(
+    () =>
+      caps.terminal && caps.online && !caps.draining
+        ? () => onOpen(toolTab("terminal"), agentKey)
+        : undefined,
+    [caps.terminal, caps.online, caps.draining, onOpen, agentKey],
+  );
+  const handleClear = useMemo(
+    () =>
+      agentClearable.length > 0
+        ? () => onClearConversations(hostId, agentClearable)
+        : undefined,
+    [agentClearable, onClearConversations, hostId],
+  );
+  const handlePendingClick = useMemo(
+    () =>
+      hasOpenAttention
+        ? () => onOpenAttention({ hostId, agentId: agent.id })
+        : undefined,
+    [hasOpenAttention, onOpenAttention, hostId, agent.id],
+  );
+  const handleOpenChange = useMemo(
+    () =>
+      lensActive
+        ? (expanded: boolean) => onLensOpenChange(agentKey, expanded)
+        : undefined,
+    [lensActive, onLensOpenChange, agentKey],
+  );
+  const handleMenu = useCallback(
+    (anchor: MenuAnchor) =>
+      openMenu(anchor, {
+        kind: "agent",
+        hostId,
+        agent,
+        hasChats: chats.length > 0,
+        unread: conversations
+          .filter((entry) => entry.unread)
+          .map((entry) => entry.conversation),
+        clearable: agentClearable,
+        clearedCount: cleared.length,
+        pinned,
+      }),
+    [
+      openMenu,
+      hostId,
+      agent,
+      chats.length,
+      conversations,
+      agentClearable,
+      cleared.length,
+      pinned,
+    ],
+  );
+
+  return (
+    <AgentRow
+      row={row}
+      hasDevices={hasDevices}
+      hideDeviceBadge={hideDeviceBadge}
+      pinned={pinned}
+      layout={layout}
+      defaultExpanded={defaultExpanded}
+      selected={selected}
+      onPendingClick={handlePendingClick}
+      open={lensOpen}
+      onOpenChange={handleOpenChange}
+      clearedOnly={!hasActive && lensActive}
+      onMenu={handleMenu}
+      onChoose={handleChoose}
+      onPreview={handlePreview}
+      onProfile={handleProfile}
+      onChat={handleChat}
+      onTerminal={handleTerminal}
+      onClear={handleClear}
+      unread={unread}
+      waiting={waiting}
+      working={working}
+      draftCount={draftCount}
+      watchCount={watchCount}
+    >
+      {hasChildren && (
+        <>
+          {entries.map((entry) =>
+            entry.kind === "draft" ? (
+              <AgentDraftRow
+                key={entry.draftKey}
+                t={t}
+                hostId={hostId}
+                host={host}
+                draftKey={entry.draftKey}
+                agentId={entry.agentId}
+                chatId={entry.chatId}
+                title={entry.title}
+                selected={activeDraftKey === entry.draftKey}
+                onOpenChat={onOpenChat}
+                onNewChat={onNewChat}
+                openMenu={openMenu}
+              />
+            ) : (
+              <AgentActivityRow
+                key={entry.item.conversation.id}
+                t={t}
+                hostId={hostId}
+                host={host}
+                conversation={entry.item.conversation}
+                chatTitle={entry.item.chat.title}
+                title={entry.item.title}
+                unread={entry.item.unread}
+                draftKey={entry.item.draftKey}
+                hasDraft={entry.item.hasDraft}
+                watchSummary={entry.item.watchSummary}
+                runStatus={
+                  entry.item.run?.waiting
+                    ? entry.item.run.waitingBlocked
+                      ? "waiting_blocked"
+                      : "waiting"
+                    : entry.item.run?.status
+                }
+                pending={entry.item.pending}
+                pinned={entry.item.pinIndex !== undefined}
+                canClear={entry.item.canClear}
+                canClearAfterRead={entry.item.canClearAfterRead}
+                autoClearNotice={formatAutoClearWarning(
+                  hostWarnings?.get(entry.item.conversation.id),
+                  t,
+                )}
+                selected={activeSessionId === entry.item.conversation.id}
+                onConversation={onConversation}
+                openMenu={openMenu}
+                onAction={onActivityAction}
+              />
+            ),
+          )}
+          {lensActive &&
+            (muted ? (
+              <li>
+                <button
+                  type="button"
+                  className="agent-cleared-muted-bar"
+                  onClick={() => onMuteCleared(agentKey, false)}
+                >
+                  <span className="truncate tabular-nums">
+                    {t("agents.clearedHiddenCount", {
+                      count: cleared.length,
+                    })}
+                  </span>
+                  <span className="shrink-0">{t("settings.expanded")}</span>
+                </button>
+              </li>
+            ) : (
+              <li
+                className={cn(
+                  "agent-cleared-block",
+                  !hasActive && "no-active-above",
+                )}
+              >
+                <div className="agent-cleared-header">
+                  <span className="truncate tabular-nums">
+                    {t("agents.clearedGroupCount", {
+                      shown: visibleCleared.length,
+                      total: cleared.length,
+                    })}
+                  </span>
+                  <button
+                    type="button"
+                    className="agent-cleared-mute"
+                    aria-label={t("agents.hideAgentCleared", {
+                      name: agent.name,
+                    })}
+                    title={t("agents.hideAgentCleared", {
+                      name: agent.name,
+                    })}
+                    onClick={() => onMuteCleared(agentKey, true)}
+                  >
+                    <EyeOff aria-hidden="true" />
+                    <span>{t("agents.hideCleared")}</span>
+                  </button>
+                </div>
+                <ul className="agent-cleared-list">
+                  {visibleCleared.map(
+                    ({
+                      conversation,
+                      chat,
+                      title,
+                      watchSummary,
+                      lastActivity,
+                    }) => (
+                      <AgentClearedRow
+                        key={conversation.id}
+                        t={t}
+                        locale={locale}
+                        hostId={hostId}
+                        host={host}
+                        agentKey={agentKey}
+                        conversation={conversation}
+                        chatTitle={displayChatTitle(chat, t)}
+                        title={title}
+                        watchSummary={watchSummary}
+                        lastActivity={lastActivity}
+                        selected={activeSessionId === conversation.id}
+                        onConversation={onConversation}
+                        openMenu={openMenu}
+                        onRestore={onRestore}
+                      />
+                    ),
+                  )}
+                </ul>
+                {remainingCleared > 0 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="agent-cleared-more"
+                    aria-label={t("agents.showMoreClearedConversations")}
+                    onClick={(event) => {
+                      const list = event.currentTarget
+                        .closest(".agent-cleared-block")
+                        ?.querySelector(".agent-cleared-list");
+                      onShowMoreCleared(agentKey, limit + clearedPageSize);
+                      requestAnimationFrame(() =>
+                        list?.children
+                          .item(limit)
+                          ?.querySelector<HTMLButtonElement>("button")
+                          ?.focus({ preventScroll: true }),
+                      );
+                    }}
+                  >
+                    <Plus className="size-3 shrink-0" aria-hidden="true" />
+                    <span>{t("agents.showMoreClearedConversations")}</span>
+                    <span
+                      aria-hidden="true"
+                      className="ms-auto tabular-nums text-[11px] opacity-75"
+                    >
+                      {t("agents.clearedRemaining", {
+                        count: remainingCleared,
+                      })}
+                    </span>
+                  </Button>
+                )}
+              </li>
+            ))}
+        </>
+      )}
+    </AgentRow>
+  );
+});
 
 const AgentClearedRow = memo(function AgentClearedRow({
   t,

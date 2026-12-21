@@ -33,6 +33,8 @@ export type ScrollToMessageOptions = {
 
 type ScrollControls = {
   scrollToEnd: () => void;
+  prepareReveal?: (id: string) => void;
+  clearPreparedReveal?: (id: string) => void;
   scrollToMessage: (
     id: string,
     align?: ScrollAlign,
@@ -58,6 +60,15 @@ const scrollKeys = new Set([
 
 let lastMeasuredViewportRect: { width: number; height: number } | undefined;
 let lastFloatingDockHeight = 0;
+let lastManualScrollAt = 0;
+
+export function getLastManualScrollAt() {
+  return lastManualScrollAt;
+}
+
+function noteManualScroll() {
+  lastManualScrollAt = performance.now();
+}
 
 const observeVisibleElementRect = (
   instance: Virtualizer<HTMLDivElement, HTMLDivElement>,
@@ -170,6 +181,10 @@ const emptyControls: React.RefObject<ScrollControls | null> = { current: null };
 
 export function useMessageScroller() {
   return React.useContext(HistoryContext)?.controls ?? emptyControls;
+}
+
+export function useMessageScrollerStore() {
+  return React.useContext(HistoryContext);
 }
 
 const RowContext = React.createContext<{
@@ -375,9 +390,11 @@ export function MessageTimeline<Item>({
     align: ScrollAlign;
     until: number;
   } | null>(null);
+  const preparedRevealRef = React.useRef<string | null>(null);
   const realignFrame = React.useRef<number | null>(null);
   const lastTotalSize = React.useRef(0);
   const lastWrittenScrollTop = React.useRef<number | null>(null);
+  const lastObservedScrollTopRef = React.useRef<number | null>(null);
   const retainedRows = React.useRef<VirtualItem[]>([]);
   const initializedRef = React.useRef(false);
   const wasActiveRef = React.useRef(false);
@@ -522,6 +539,7 @@ export function MessageTimeline<Item>({
     }
   }, []);
   const markManualInteraction = React.useCallback(() => {
+    noteManualScroll();
     programmaticPositionRef.current = false;
     rememberProgrammaticRef.current = false;
     stickingToEndRef.current = false;
@@ -605,6 +623,55 @@ export function MessageTimeline<Item>({
     const timer = window.setTimeout(() => setOverscan(2), 120);
     return () => window.clearTimeout(timer);
   }, [active, overscan, items.length]);
+  const observeViewportOffset = React.useCallback(
+    (
+      instance: Virtualizer<HTMLDivElement, HTMLDivElement>,
+      cb: (offset: number, isScrolling: boolean) => void,
+    ) => {
+      const element = instance.scrollElement;
+      const targetWindow = instance.targetWindow;
+      if (!element || !targetWindow) return;
+      const useScrollend =
+        instance.options.useScrollendEvent !== false &&
+        "onscrollend" in targetWindow;
+      let timer: number | null = null;
+      let lastTop = 0;
+      const onScroll = () => {
+        if (!activeRef.current) return;
+        const top = element.scrollTop;
+        lastTop = top;
+        lastObservedScrollTopRef.current = top;
+        cb(top, true);
+        if (!useScrollend) {
+          if (timer !== null) targetWindow.clearTimeout(timer);
+          timer = targetWindow.setTimeout(() => {
+            timer = null;
+            if (!activeRef.current) return;
+            cb(lastTop, false);
+          }, instance.options.isScrollingResetDelay);
+        }
+      };
+      const onScrollEnd = () => {
+        if (!activeRef.current) return;
+        const top = element.scrollTop;
+        lastTop = top;
+        lastObservedScrollTopRef.current = top;
+        cb(top, false);
+      };
+      element.addEventListener("scroll", onScroll, { passive: true });
+      if (useScrollend) {
+        element.addEventListener("scrollend", onScrollEnd, { passive: true });
+      }
+      return () => {
+        element.removeEventListener("scroll", onScroll);
+        if (useScrollend) {
+          element.removeEventListener("scrollend", onScrollEnd);
+        }
+        if (timer !== null) targetWindow.clearTimeout(timer);
+      };
+    },
+    [],
+  );
   const getScrollElement = React.useCallback(() => viewport.current, []);
   const paddingEnd = onLoadNewer ? 12 : (bottomInset > 0 ? 20 : 24) + bottomInset;
   const list = useVirtualizer<HTMLDivElement, HTMLDivElement>({
@@ -612,6 +679,7 @@ export function MessageTimeline<Item>({
     getItemKey,
     getScrollElement,
     observeElementRect: observeViewportRect,
+    observeElementOffset: observeViewportOffset,
     measureElement: measureVisibleRowElement,
     estimateSize,
     initialRect: lastMeasuredViewportRect,
@@ -621,10 +689,10 @@ export function MessageTimeline<Item>({
     scrollPaddingEnd: rowGap + bottomInset,
     gap: rowGap,
     overscan,
-    // Commit incoming rows before this frame's ResizeObserver pass. A tall
-    // stack mounted a frame late can overlap the rows already on screen.
-    // directDomUpdates keeps ordinary scrolling out of React.
-    useFlushSync: Boolean(active),
+    // directDomUpdates positions rows synchronously without blocking scroll
+    // events with React flushSync commits, eliminating >50ms scroll long tasks
+    // while overscan keeps upcoming rows mounted ahead of the viewport.
+    useFlushSync: false,
     anchorTo: active ? "end" : "start",
     followOnAppend: Boolean(active),
     scrollEndThreshold: 2,
@@ -689,10 +757,18 @@ export function MessageTimeline<Item>({
   listRef.current = list;
   React.useImperativeHandle(controls, () => ({
     scrollToEnd: () => {
+      preparedRevealRef.current = null;
       clearPendingReveal();
       scrollToEndNow("auto");
     },
+    prepareReveal: (id) => {
+      preparedRevealRef.current = id;
+    },
+    clearPreparedReveal: (id) => {
+      if (preparedRevealRef.current === id) preparedRevealRef.current = null;
+    },
     scrollToMessage: (id, align = "center", options) => {
+      preparedRevealRef.current = null;
       const index = itemIndex(id);
       if (index < 0) return false;
       const remember = Boolean(options?.rememberPosition);
@@ -802,6 +878,8 @@ export function MessageTimeline<Item>({
         }
       }
       wasActiveRef.current = false;
+      preparedRevealRef.current = null;
+      list.cancelScroll();
       clearPendingReveal();
       return;
     }
@@ -842,11 +920,6 @@ export function MessageTimeline<Item>({
       reactivating &&
       programmaticPositionRef.current &&
       !rememberProgrammaticRef.current;
-    if (leftOnProgrammaticJump) {
-      programmaticPositionRef.current = false;
-      rememberProgrammaticRef.current = false;
-      lastWrittenScrollTop.current = null;
-    }
     const initialMountAtEnd =
       !initializedRef.current &&
       !saved &&
@@ -862,8 +935,7 @@ export function MessageTimeline<Item>({
       (!initializedRef.current && !initialMountAtEnd) ||
       historyChanged ||
       changedWhileHidden ||
-      staleSavedCleared ||
-      leftOnProgrammaticJump;
+      staleSavedCleared;
     initializedRef.current = true;
     wasActiveRef.current = true;
     lastHistoryIdRef.current = historyId;
@@ -887,19 +959,25 @@ export function MessageTimeline<Item>({
       if (
         (initialMountAtEnd || reactivating) &&
         !saved &&
-        atEndRef.current &&
+        (atEndRef.current || leftOnProgrammaticJump) &&
         !windowRef.current.hasNewer
       ) {
         const frameId = requestAnimationFrame(() => {
           const el = viewport.current;
           if (
             !activeRef.current ||
-            !atEndRef.current ||
+            (!atEndRef.current && !leftOnProgrammaticJump) ||
             pendingReveal.current ||
+            preparedRevealRef.current ||
             !el ||
             el.clientHeight <= 0
           ) {
             return;
+          }
+          if (leftOnProgrammaticJump) {
+            programmaticPositionRef.current = false;
+            rememberProgrammaticRef.current = false;
+            lastWrittenScrollTop.current = null;
           }
           if (el.scrollHeight - el.clientHeight - el.scrollTop > 2) {
             scrollToEndNowRef.current("instant");
@@ -1030,16 +1108,16 @@ export function MessageTimeline<Item>({
   );
 
   const totalSize = list.getTotalSize();
-  const liveRows = list.getVirtualItems();
-  if (liveRows.length > 0) {
+  const liveRows = active ? list.getVirtualItems() : [];
+  if (active && liveRows.length > 0) {
     retainedRows.current = liveRows;
   } else if (items.length === 0) {
     retainedRows.current = [];
   }
-  // Keep the visible window mounted while a retained panel is hidden so
-  // switching back does not unmount and rebuild Markdown or code blocks.
+  // Keep the visible window frozen while a retained panel is hidden so
+  // switching away and back never unmounts and rebuilds Markdown or code blocks.
   const rows =
-    liveRows.length > 0 || items.length === 0
+    active && (liveRows.length > 0 || items.length === 0)
       ? liveRows
       : retainedRows.current.filter(
           (row) =>
@@ -1055,17 +1133,25 @@ export function MessageTimeline<Item>({
     }
     if (!onLoadEarlier) return;
     const node = viewport.current;
-    if (!node?.clientHeight) return;
+    if (!node) return;
+    const cachedHeight = list.scrollRect?.height ?? 0;
+    const clientHeight = cachedHeight > 0 ? cachedHeight : node.clientHeight;
+    if (!clientHeight) return;
     if (
-      totalSize <= node.clientHeight ||
+      totalSize <= clientHeight ||
       (!atEnd &&
-        node.scrollHeight - node.clientHeight - node.scrollTop > 2 &&
+        !atEndRef.current &&
+        !stickingToEndRef.current &&
+        (cachedHeight > 0 ? totalSize : node.scrollHeight) -
+          clientHeight -
+          node.scrollTop >
+          2 &&
         !requestedAtStart.current)
     ) {
       requestedAtStart.current = true;
       onLoadEarlier();
     }
-  }, [active, inert, nearStart, atEnd, totalSize, items.length, onLoadEarlier]);
+  }, [active, inert, nearStart, atEnd, totalSize, items.length, onLoadEarlier, list]);
 
   React.useLayoutEffect(() => {
     const prev = prevBottomInsetRef.current;
@@ -1075,24 +1161,36 @@ export function MessageTimeline<Item>({
     if (pendingReveal.current) return;
     const node = viewport.current;
     const delta = bottomInset - prev;
+    const cachedHeight = list.scrollRect?.height ?? 0;
     const wasAtEnd =
       atEndRef.current &&
       (stickingToEndRef.current ||
         node === null ||
-        node.clientHeight <= 0 ||
-        node.scrollHeight -
-          Math.max(0, delta) -
-          node.clientHeight -
-          node.scrollTop <=
-          6);
+        (cachedHeight > 0
+          ? list.getTotalSize() -
+              Math.max(0, delta) -
+              cachedHeight -
+              (list.scrollOffset ?? 0) <=
+            6
+          : node.clientHeight <= 0 ||
+            node.scrollHeight -
+              Math.max(0, delta) -
+              node.clientHeight -
+              node.scrollTop <=
+              6));
     if (wasAtEnd) {
       scrollToEndNow("instant");
-    } else if (node && node.clientHeight > 0) {
-      const end = node.scrollHeight - node.clientHeight - node.scrollTop <= 2;
-      atEndRef.current = end;
-      setAtEnd(end);
+    } else if (node) {
+      const clientHeight = cachedHeight > 0 ? cachedHeight : node.clientHeight;
+      if (clientHeight > 0) {
+        const scrollHeight =
+          cachedHeight > 0 ? list.getTotalSize() : node.scrollHeight;
+        const end = scrollHeight - clientHeight - node.scrollTop <= 2;
+        atEndRef.current = end;
+        setAtEnd(end);
+      }
     }
-  }, [active, bottomInset, scrollToEndNow]);
+  }, [active, bottomInset, scrollToEndNow, list]);
 
   return (
     <div
@@ -1117,12 +1215,16 @@ export function MessageTimeline<Item>({
           if (scrollKeys.has(event.key)) markManualInteraction();
         }}
         onScroll={({ currentTarget }) => {
+          if (!activeRef.current) return;
           const rectHeight = list.scrollRect?.height ?? 0;
-          const top = currentTarget.scrollTop;
+          const observedTop = lastObservedScrollTopRef.current;
+          lastObservedScrollTopRef.current = null;
+          const top = observedTop ?? currentTarget.scrollTop;
           const height =
             rectHeight > 0 ? list.getTotalSize() : currentTarget.scrollHeight;
           const clientHeight =
             rectHeight > 0 ? rectHeight : currentTarget.clientHeight;
+          if (clientHeight <= 0) return;
           const prevMetrics = lastScrollMetricsRef.current;
           lastScrollMetricsRef.current = { top, height };
           const end = height - clientHeight - top <= 2;

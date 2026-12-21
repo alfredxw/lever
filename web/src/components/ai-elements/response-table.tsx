@@ -17,11 +17,12 @@ import {
   Dialog,
   DialogContent,
   DialogTitle,
-  DialogTrigger,
 } from "@/components/ui/dialog";
 import { analyzeHastTable, type HastLikeNode } from "./table-layout";
 
-// Keep Streamdown's cell rendering; use our dialog for focus trapping/restoration.
+// Keep Streamdown's cell rendering; mount the expand dialog on demand so
+// scrolling through messages with tables never pays Radix Dialog or re-render
+// costs for closed tables.
 export function ResponseTable({
   children,
   className,
@@ -30,11 +31,13 @@ export function ResponseTable({
   ...props
 }: ComponentProps<"table"> & ExtraProps) {
   const { t } = useTranslation();
+  const frameRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inlineTableRef = useRef<HTMLTableElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const widthsRef = useRef({ scroller: 0, table: 0 });
+  const scrollLeftRef = useRef(0);
   const [open, setOpen] = useState(false);
-  const [scrollEdges, setScrollEdges] = useState({ left: false, right: false });
 
   const layout = useMemo(
     () => analyzeHastTable(node as HastLikeNode | undefined),
@@ -42,14 +45,13 @@ export function ResponseTable({
   );
 
   const applyScrollEdges = useCallback((scrollLeft: number) => {
+    const frame = frameRef.current;
+    if (!frame) return;
     const { scroller, table } = widthsRef.current;
     const left = scrollLeft > 1;
     const right = table > 0 && scroller > 0 && scrollLeft + scroller < table - 1;
-    setScrollEdges((current) =>
-      current.left === left && current.right === right
-        ? current
-        : { left, right },
-    );
+    frame.toggleAttribute("data-scroll-left", left);
+    frame.toggleAttribute("data-scroll-right", right);
   }, []);
 
   const handleScroll = useCallback(() => {
@@ -59,7 +61,9 @@ export function ResponseTable({
       widthsRef.current.scroller = scroller.clientWidth;
       widthsRef.current.table = scroller.scrollWidth;
     }
-    applyScrollEdges(scroller.scrollLeft);
+    const left = scroller.scrollLeft;
+    scrollLeftRef.current = left;
+    applyScrollEdges(left);
   }, [applyScrollEdges]);
 
   useEffect(() => {
@@ -71,7 +75,8 @@ export function ResponseTable({
         scroller: scroller.clientWidth,
         table: scroller.scrollWidth,
       };
-      applyScrollEdges(scroller.scrollLeft);
+      scrollLeftRef.current = scroller.scrollLeft;
+      applyScrollEdges(scrollLeftRef.current);
       return;
     }
     const observer = new ResizeObserver((entries) => {
@@ -84,7 +89,9 @@ export function ResponseTable({
           widthsRef.current.table = width;
         }
       }
-      applyScrollEdges(scroller.scrollLeft);
+      // Use the tracked horizontal offset instead of reading `scroller.scrollLeft`
+      // inside ResizeObserver (which forces a second layout pass during scroll).
+      applyScrollEdges(scrollLeftRef.current);
     });
     observer.observe(scroller);
     if (table) observer.observe(table);
@@ -136,28 +143,29 @@ export function ResponseTable({
   );
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <>
       <div
         className="response-table-block group/response-table relative flex min-w-0 flex-col"
         style={blockStyle}
       >
         <div className="response-table-actions">
-          <DialogTrigger asChild>
-            <Button
-              variant="outline"
-              size="icon-xs"
-              aria-label={t("chat.expandTable")}
-              title={t("chat.expandTable")}
-              className="bg-background text-muted-foreground hover:text-foreground focus-visible:text-foreground"
-            >
-              <Maximize2 />
-            </Button>
-          </DialogTrigger>
+          <Button
+            ref={triggerRef}
+            variant="outline"
+            size="icon-xs"
+            aria-label={t("chat.expandTable")}
+            title={t("chat.expandTable")}
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            className="bg-background text-muted-foreground hover:text-foreground focus-visible:text-foreground"
+            onClick={() => setOpen(true)}
+          >
+            <Maximize2 />
+          </Button>
         </div>
         <div
+          ref={frameRef}
           className="response-table-frame relative min-w-0 overflow-hidden rounded-md border border-border"
-          data-scroll-left={scrollEdges.left ? "" : undefined}
-          data-scroll-right={scrollEdges.right ? "" : undefined}
         >
           <div
             ref={scrollRef}
@@ -172,21 +180,27 @@ export function ResponseTable({
         </div>
       </div>
       {open && (
-        <DialogContent
-          className="flex h-[calc(100dvh-2rem)] flex-col pt-12 sm:max-w-[calc(100%-2rem)]"
-          aria-describedby={undefined}
-        >
-          <DialogTitle className="sr-only">{t("chat.expandTable")}</DialogTitle>
-          <div
-            className="response-table-preview min-h-0 flex-1 overflow-auto rounded-md border border-border outline-none focus-visible:border-foreground/30"
-            role="region"
-            aria-label={t("chat.tableContent")}
-            tabIndex={0}
+        <Dialog open onOpenChange={setOpen}>
+          <DialogContent
+            className="flex h-[calc(100dvh-2rem)] flex-col pt-12 sm:max-w-[calc(100%-2rem)]"
+            aria-describedby={undefined}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              triggerRef.current?.focus();
+            }}
           >
-            {renderTable()}
-          </div>
-        </DialogContent>
+            <DialogTitle className="sr-only">{t("chat.expandTable")}</DialogTitle>
+            <div
+              className="response-table-preview min-h-0 flex-1 overflow-auto rounded-md border border-border outline-none focus-visible:border-foreground/30"
+              role="region"
+              aria-label={t("chat.tableContent")}
+              tabIndex={0}
+            >
+              {renderTable()}
+            </div>
+          </DialogContent>
+        </Dialog>
       )}
-    </Dialog>
+    </>
   );
 }

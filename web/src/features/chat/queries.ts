@@ -606,6 +606,35 @@ export function prefetchChat(
     void client.prefetchQuery(delegations);
 }
 
+function seedSessionInfoFromPages(
+  client: QueryClient,
+  infoKey: readonly unknown[],
+  sessionId: string,
+  pages: readonly {
+    sessions: readonly Session[];
+    runs: readonly Run[];
+    entries: readonly { sessionId?: string; runId?: string }[];
+  }[],
+  updatedAt: number,
+): boolean {
+  for (const page of pages) {
+    const session = page.sessions.find((s) => s.id === sessionId);
+    if (!session || session.sourceRunId) continue;
+    const rootEntry = page.entries.find((e) => e.sessionId === sessionId);
+    const root = rootEntry?.runId
+      ? page.runs.find((r) => r.id === rootEntry.runId)
+      : page.runs.find((r) => r.sessionId === sessionId);
+    if (!root) continue;
+    client.setQueryData<SessionView>(
+      infoKey,
+      { session, root },
+      updatedAt > 0 ? { updatedAt } : undefined,
+    );
+    return true;
+  }
+  return false;
+}
+
 export function seedSessionInfoFromCache(
   client: QueryClient,
   agentId: string,
@@ -614,44 +643,74 @@ export function seedSessionInfoFromCache(
 ) {
   const infoKey = sessionQuery(sessionId).queryKey;
   if (client.getQueryData<SessionView>(infoKey)) return;
-  const seedFromPages = (
-    pages: readonly {
-      sessions: readonly Session[];
-      runs: readonly Run[];
-      entries: readonly { sessionId?: string; runId?: string }[];
-    }[],
-    updatedAt: number,
-  ): boolean => {
-    for (const page of pages) {
-      const session = page.sessions.find((s) => s.id === sessionId);
-      if (!session || session.sourceRunId) continue;
-      const rootEntry = page.entries.find((e) => e.sessionId === sessionId);
-      const root = rootEntry?.runId
-        ? page.runs.find((r) => r.id === rootEntry.runId)
-        : page.runs.find((r) => r.sessionId === sessionId);
-      if (!root) continue;
-      client.setQueryData<SessionView>(
-        infoKey,
-        { session, root },
-        updatedAt > 0 ? { updatedAt } : undefined,
-      );
-      return true;
-    }
-    return false;
-  };
   const agentTopics = client.getQueryState<InfiniteData<AgentTopicsView>>([
     "agent-topics",
     agentId,
   ]);
   if (
     agentTopics?.data?.pages &&
-    seedFromPages(agentTopics.data.pages, agentTopics.dataUpdatedAt)
+    seedSessionInfoFromPages(
+      client,
+      infoKey,
+      sessionId,
+      agentTopics.data.pages,
+      agentTopics.dataUpdatedAt,
+    )
   ) {
     return;
   }
   const chat = client.getQueryState<InfiniteData<ChatView>>(["chat", chatId]);
   if (chat?.data?.pages) {
-    seedFromPages(chat.data.pages, chat.dataUpdatedAt);
+    seedSessionInfoFromPages(
+      client,
+      infoKey,
+      sessionId,
+      chat.data.pages,
+      chat.dataUpdatedAt,
+    );
+  }
+}
+
+function seedSessionInfoFromAnyCache(
+  client: QueryClient,
+  sessionId: string,
+  chatId?: string,
+) {
+  const infoKey = sessionQuery(sessionId).queryKey;
+  if (client.getQueryData<SessionView>(infoKey)) return;
+  if (chatId) {
+    const chat = client.getQueryState<InfiniteData<ChatView>>(["chat", chatId]);
+    if (
+      chat?.data?.pages &&
+      seedSessionInfoFromPages(
+        client,
+        infoKey,
+        sessionId,
+        chat.data.pages,
+        chat.dataUpdatedAt,
+      )
+    ) {
+      return;
+    }
+  }
+  const overview = client.getQueryData<Overview>(["overview"]);
+  const agentId = overview?.conversations.find(
+    (c) => c.id === sessionId,
+  )?.agentId;
+  if (agentId) {
+    const agentTopics = client.getQueryState<InfiniteData<AgentTopicsView>>([
+      "agent-topics",
+      agentId,
+    ]);
+    if (agentTopics?.data?.pages) {
+      seedSessionInfoFromPages(
+        client,
+        infoKey,
+        sessionId,
+        agentTopics.data.pages,
+        agentTopics.dataUpdatedAt,
+      );
+    }
   }
 }
 
@@ -660,6 +719,9 @@ export function prefetchTopic(
   chatId?: string,
   client: QueryClient = localQueryClient,
 ) {
+  // Seed session info from already-loaded chat/agent-topics pages before
+  // deciding whether /sessions/{id} needs a network round-trip.
+  seedSessionInfoFromAnyCache(client, sessionId, chatId);
   // Prefetch history BEFORE sessionInfo so peerTransport coalesces into 1 /runs RTT.
   const query = topicHistoryQuery(sessionId);
   if (shouldPrefetch(query.queryKey, client))

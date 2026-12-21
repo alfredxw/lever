@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -45,6 +45,9 @@ export interface LiveSessionTurnState {
 }
 
 const emptyRuns: Run[] = [];
+const DecisionContextActiveContext = createContext(true);
+export const DecisionContextActiveProvider =
+  DecisionContextActiveContext.Provider;
 
 /**
  * Live-projected session context for any Pending card backed by a session.
@@ -56,6 +59,7 @@ export function useLiveSessionTurnContext(
   pendingInlineText?: string,
 ): LiveSessionTurnState {
   const host = useHost();
+  const contextActive = useContext(DecisionContextActiveContext);
   const sessionId = item.sessionId;
   const baseRunId =
     item.kind === "automation_run"
@@ -69,7 +73,7 @@ export function useLiveSessionTurnContext(
       ? preferredRunId
       : undefined;
   const nextFireSequence = item.automationRun?.nextFireSequence;
-  const enabled = Boolean(sessionId && item.online);
+  const enabled = Boolean(contextActive && sessionId && item.online);
 
   const runsQuery = useQuery({
     queryKey: [
@@ -98,7 +102,7 @@ export function useLiveSessionTurnContext(
       return page.runs;
     },
     enabled,
-    staleTime: 10_000,
+    staleTime: 30_000,
     retry: false,
   });
 
@@ -107,7 +111,7 @@ export function useLiveSessionTurnContext(
     queryFn: fetchLocalOverview,
     staleTime: Infinity,
     enabled: enabled && !exactRunId,
-    subscribed: !exactRunId,
+    subscribed: enabled && !exactRunId,
     select: useCallback(
       (overview: Overview) =>
         sessionId
@@ -165,7 +169,9 @@ export function useLiveSessionTurnContext(
 
   return {
     live,
-    isPending: Boolean(enabled && runsQuery.isPending && !hasLiveContent),
+    isPending: Boolean(
+      sessionId && item.online && runsQuery.isPending && !hasLiveContent,
+    ),
     hasError: Boolean(runsQuery.error),
     hasLiveContent,
   };

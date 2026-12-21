@@ -67,7 +67,7 @@ export function createPersistentMessagePositions<
     // Corrupted or unavailable storage falls back to in-memory positions.
   }
 
-  const persist = () => {
+  const persistNow = () => {
     if (!backing) return;
     try {
       const entries = Array.from(map.entries());
@@ -83,6 +83,44 @@ export function createPersistentMessagePositions<
     } catch {
       // Quota errors still retain in-memory scroll restoration for this window.
     }
+  };
+
+  // Coalesce browser localStorage writes off the scroll/switch frame and flush
+  // synchronously on pagehide/beforeunload. Explicit storage arguments (tests)
+  // persist synchronously.
+  const canDefer =
+    storage === undefined &&
+    typeof window !== "undefined" &&
+    typeof window.setTimeout === "function";
+  let persistTimer: number | null = null;
+  let dirty = false;
+  const flush = () => {
+    if (persistTimer !== null) {
+      window.clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    if (!dirty) return;
+    dirty = false;
+    persistNow();
+  };
+  if (canDefer) {
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("beforeunload", flush);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") flush();
+      });
+    }
+  }
+  const persist = () => {
+    if (!backing) return;
+    if (!canDefer) {
+      persistNow();
+      return;
+    }
+    dirty = true;
+    if (persistTimer !== null) window.clearTimeout(persistTimer);
+    persistTimer = window.setTimeout(flush, 150);
   };
 
   const baseSet = map.set.bind(map);

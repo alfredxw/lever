@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -125,6 +126,7 @@ import { AgentMemoryModal } from "./AgentMemoryModal";
 import {
   AutomationDecisionContext,
   BlockerDecisionContext,
+  DecisionContextActiveProvider,
   useLiveSessionTurnContext,
   WorkItemDecisionContext,
 } from "./CardDecisionContext";
@@ -220,14 +222,18 @@ function SmoothStackHeight({
       setHeight(undefined);
       return;
     }
-    const update = () => {
-      const next = Math.ceil(el.getBoundingClientRect().height);
+    const applyHeight = (raw: number) => {
+      const next = Math.ceil(raw);
       if (next > 0) {
         setHeight((prev) => (prev === next ? prev : next));
       }
     };
-    update();
-    const observer = new ResizeObserver(update);
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const blockSize = entry.borderBoxSize?.[0]?.blockSize;
+      applyHeight(blockSize ?? entry.contentRect.height);
+    });
     observer.observe(el);
     return () => observer.disconnect();
   }, [reducedMotion]);
@@ -2221,7 +2227,7 @@ function DecisionStreamCard({
   );
 }
 
-export function AttentionInbox({
+export const AttentionInbox = memo(function AttentionInbox({
   items,
   snoozedItems = [],
   offlineHosts = [],
@@ -2235,6 +2241,7 @@ export function AttentionInbox({
   sideSplitOpen = false,
   activeSideSessionId,
   masterReadCursors,
+  active = true,
   keyboardActive,
   resolved: receipts,
   readReports,
@@ -2274,6 +2281,7 @@ export function AttentionInbox({
   sideSplitOpen?: boolean;
   activeSideSessionId?: string;
   masterReadCursors?: Readonly<Record<string, number>>;
+  active?: boolean;
   keyboardActive: boolean;
   resolved: ResolvedAttentionEntry[];
   focusHostId?: HostId;
@@ -2319,6 +2327,7 @@ export function AttentionInbox({
     masterChatId,
     pendingItems: items,
     readCursors: masterReadCursors,
+    enabled: active,
   });
   const hasMasterPad = Boolean(secretary && children && padSummary.host);
   const compactPad = sideSplitOpen || narrowForPad;
@@ -2398,11 +2407,17 @@ export function AttentionInbox({
     Record<string, number>
   >({});
   const [nowMs, setNowMs] = useState(Date.now);
+  const nowMsRef = useRef(nowMs);
+  nowMsRef.current = nowMs;
 
   useEffect(() => {
+    if (!active) return;
+    if (Date.now() - nowMsRef.current >= 30_000) {
+      setNowMs(Date.now());
+    }
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [active]);
 
   const markOptimisticallyDismissed = useCallback((id: string) => {
     const now = Date.now();
@@ -4219,6 +4234,7 @@ export function AttentionInbox({
   );
 
   return (
+    <DecisionContextActiveProvider value={active}>
     <section
       ref={inboxRef}
       className="attention-inbox-page"
@@ -4300,6 +4316,7 @@ export function AttentionInbox({
               doneItems={padSummary.doneItems}
               waitingCount={padSummary.waitingCount}
               compact={compactPad}
+              active={active}
               columnSlot={padColumn}
               activeSideSessionId={activeSideSessionId}
               onOpenSideItem={onOpenMasterSideItem}
@@ -4747,5 +4764,6 @@ export function AttentionInbox({
         </HostProvider>
       )}
     </section>
+    </DecisionContextActiveProvider>
   );
-}
+});

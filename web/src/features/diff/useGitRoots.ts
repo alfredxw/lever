@@ -10,13 +10,17 @@ export function useGitRoots(
   nodeId?: string,
   queryClient?: QueryClient,
 ) {
+  const rootsKey =
+    !sessionId && roots?.length
+      ? roots.map((r) => `${r.id}:${r.path}`).join("\0")
+      : undefined;
   return useQuery(
     {
       queryKey: [
         "git-roots",
         nodeId ? [nodeId, agentId] : agentId,
         sessionId,
-        sessionId ? undefined : roots,
+        rootsKey,
       ],
       queryFn: ({ client, signal }) =>
         clientApi<Root[]>(

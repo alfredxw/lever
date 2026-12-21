@@ -67,31 +67,63 @@ const TOUCH_RETENTION_MS = 2 * 24 * 60 * 60 * 1000;
 const MAX_CLEARED_ROWS = 8;
 const MAX_TIMER_MS = 60 * 60 * 1000;
 
+export type MasterPadOverviewRun = Pick<
+  import("@/api/types.gen").Run,
+  "id" | "sessionId" | "status" | "createdAt" | "startedAt" | "finishedAt"
+>;
+
+export type MasterPadOverviewSlice = {
+  agents: Overview["agents"];
+  conversations: Overview["conversations"];
+  runs: MasterPadOverviewRun[];
+  requests: Overview["requests"];
+};
+
+const selectMasterPadOverview = (data: Overview): MasterPadOverviewSlice => ({
+  agents: data.agents,
+  conversations: data.conversations,
+  runs: data.runs.map((run) => ({
+    id: run.id,
+    sessionId: run.sessionId,
+    status: run.status,
+    createdAt: run.createdAt,
+    startedAt: run.startedAt,
+    finishedAt: run.finishedAt,
+  })),
+  requests: data.requests,
+});
+
 export function useMasterPadSummary({
   secretary,
   masterChatId,
   pendingItems,
   readCursors,
+  enabled = true,
 }: {
   secretary?: SecretaryAgentMatch;
   masterChatId?: string;
   pendingItems: AttentionItem[];
   readCursors?: Readonly<Record<string, number>>;
+  enabled?: boolean;
 }) {
   const registry = useHostRegistry();
   const host = secretary ? registry.getHost(secretary.hostId) : undefined;
-  const overview = useQuery<Overview>(
+  const queryEnabled = enabled && Boolean(host && masterChatId);
+  const overview = useQuery<Overview, Error, MasterPadOverviewSlice>(
     {
       queryKey: ["overview"],
       queryFn: () => host!.api<Overview>("/overview"),
-      enabled: Boolean(host && masterChatId),
+      enabled: queryEnabled,
+      subscribed: queryEnabled,
+      select: selectMasterPadOverview,
     },
     host?.client,
   );
   const delegations = useQuery(
     {
       ...chatDelegationsQuery(masterChatId ?? ""),
-      enabled: Boolean(host && masterChatId),
+      enabled: queryEnabled,
+      subscribed: queryEnabled,
     },
     host?.client,
   );
@@ -253,6 +285,7 @@ function MasterTasksFloatInner({
   doneItems,
   waitingCount,
   compact,
+  active = true,
   columnSlot,
   activeSideSessionId,
   onOpenSideItem,
@@ -263,6 +296,7 @@ function MasterTasksFloatInner({
   doneItems: PadTaskItem[];
   waitingCount: number;
   compact: boolean;
+  active?: boolean;
   columnSlot: HTMLElement | null;
   activeSideSessionId?: string;
   onOpenSideItem?: (target: MasterSideOpenTarget) => void;
@@ -318,12 +352,13 @@ function MasterTasksFloatInner({
 
   // Wake up exactly when the next row dims or is tidied away.
   useEffect(() => {
+    if (!active) return;
     const next = nextPadPhaseChangeAt(visible, nowMs);
     if (next === undefined) return;
     const delay = Math.min(Math.max(0, next - Date.now()) + 50, MAX_TIMER_MS);
     const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
     return () => window.clearTimeout(timer);
-  }, [visible, nowMs]);
+  }, [active, visible, nowMs]);
 
   // Leaving a result in the side pane restarts its grace period.
   const itemsRef = useRef<PadTaskItem[]>([]);
@@ -645,6 +680,7 @@ export function MasterTasksFloat({
   doneItems,
   waitingCount,
   compact,
+  active = true,
   columnSlot,
   activeSideSessionId,
   onOpenSideItem,
@@ -655,6 +691,7 @@ export function MasterTasksFloat({
   doneItems: PadTaskItem[];
   waitingCount: number;
   compact: boolean;
+  active?: boolean;
   columnSlot: HTMLElement | null;
   activeSideSessionId?: string;
   onOpenSideItem?: (target: MasterSideOpenTarget) => void;
@@ -669,6 +706,7 @@ export function MasterTasksFloat({
         doneItems={doneItems}
         waitingCount={waitingCount}
         compact={compact}
+        active={active}
         columnSlot={columnSlot}
         activeSideSessionId={activeSideSessionId}
         onOpenSideItem={onOpenSideItem}

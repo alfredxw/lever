@@ -22,6 +22,7 @@ export type CodeHighlighter = {
     lines: React.ReactNode[];
     state?: GrammarState;
   };
+  getCached: (code: string) => React.ReactNode[] | undefined;
   highlightCached: (code: string) => React.ReactNode[];
 };
 
@@ -87,6 +88,12 @@ function buildCodeHighlighter(
         ),
         state: shiki.getLastGrammarState(tokens),
       };
+    },
+    getCached(code: string) {
+      if (code.length <= MAX_CACHED_CODE_LENGTH) {
+        return getCachedTokenLines(`${lang}\0${code}`);
+      }
+      return undefined;
     },
     highlightCached(code: string) {
       if (code.length <= MAX_CACHED_CODE_LENGTH) {

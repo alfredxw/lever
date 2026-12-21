@@ -15,12 +15,16 @@ export function useGitSummary(
   sessionId: string | undefined,
   enabled: boolean,
 ) {
+  const rootsKey =
+    !sessionId && roots?.length
+      ? roots.map((r) => `${r.id}:${r.path}`).join("\0")
+      : undefined;
   return useQuery({
     queryKey: [
       "git-summary",
       agentId,
       sessionId ?? "",
-      sessionId ? undefined : roots,
+      rootsKey,
     ],
     queryFn: ({ client, signal }) =>
       clientApi<GitRootSummary[]>(

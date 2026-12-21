@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { FileSelection } from "@/features/files/filePaths";
 import type {
   HostFileSource,
@@ -139,9 +139,22 @@ function selectPaneTab(
   pane: Pane,
   activatePane = true,
 ): Workspace {
+  const selKey = selectionKey(pane);
+  const nextSideVisible = pane === "side" ? true : workspace.sideVisible;
+  const nextActivePane = activatePane ? pane : workspace.activePane;
+  const nextSideMaximized =
+    activatePane && pane === "main" ? false : workspace.sideMaximized;
+  if (
+    workspace[selKey] === id &&
+    workspace.sideVisible === nextSideVisible &&
+    workspace.activePane === nextActivePane &&
+    workspace.sideMaximized === nextSideMaximized
+  ) {
+    return workspace;
+  }
   return {
     ...workspace,
-    [selectionKey(pane)]: id,
+    [selKey]: id,
     ...(pane === "side" && { sideVisible: true }),
     ...(activatePane && {
       activePane: pane,
@@ -295,9 +308,59 @@ export function useWorkspaces(
 ) {
   const [{ workspaces }, setState] = useState(() => readWorkspaces(storageKey));
   const workspace = workspaces[agentId] ?? fallback;
+  const latestWorkspacesRef = useRef(workspaces);
+  const latestStorageKeyRef = useRef(storageKey);
+  const persistedWorkspacesRef = useRef(workspaces);
+  const persistTimerRef = useRef<number | null>(null);
+  latestWorkspacesRef.current = workspaces;
+  latestStorageKeyRef.current = storageKey;
+
+  const flushPersist = () => {
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    if (persistedWorkspacesRef.current === latestWorkspacesRef.current) return;
+    try {
+      localStorage.setItem(
+        latestStorageKeyRef.current,
+        JSON.stringify(latestWorkspacesRef.current),
+      );
+      persistedWorkspacesRef.current = latestWorkspacesRef.current;
+    } catch {
+      // Ignore quota/storage errors.
+    }
+  };
+
   useEffect(() => {
-    localStorage.setItem(storageKey, JSON.stringify(workspaces));
+    if (persistedWorkspacesRef.current === workspaces) return;
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+    }
+    persistTimerRef.current = window.setTimeout(flushPersist, 150);
+    return () => {
+      if (persistTimerRef.current !== null) {
+        window.clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+    };
   }, [storageKey, workspaces]);
+
+  useEffect(() => {
+    const onHide = () => flushPersist();
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flushPersist();
+    };
+    window.addEventListener("pagehide", onHide);
+    window.addEventListener("beforeunload", onHide);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("beforeunload", onHide);
+      document.removeEventListener("visibilitychange", onVisibility);
+      flushPersist();
+    };
+  }, []);
 
   function update(
     change: (current: Workspace) => Workspace,
@@ -390,6 +453,9 @@ export function useWorkspaces(
   return {
     workspaces,
     workspace,
+    visitAgent(targetAgentId: string) {
+      if (targetAgentId) update((current) => current, targetAgentId, true);
+    },
     openTab(
       tab: WorkspaceTab,
       id = agentId,
@@ -416,12 +482,48 @@ export function useWorkspaces(
               target !== paneOf(existing) || !canPreview?.(tab)
                 ? keepTabOpen(current, tab.id)
                 : current;
+            let tabChanged = false;
+            const nextDiff = tab.diff ?? existing.diff;
+            const nextDiffTarget = tab.diffTarget ?? existing.diffTarget;
+            if (
+              existing.diff !== nextDiff ||
+              existing.diffTarget !== nextDiffTarget ||
+              existing.pane !== target
+            ) {
+              tabChanged = true;
+            } else if (existing.kind === "files" && tab.file && existing.file !== tab.file) {
+              tabChanged = true;
+            } else if (existing.kind === "shared" && existing.title !== tab.title) {
+              tabChanged = true;
+            } else if (existing.kind === "chats" && tab.kind === "chats") {
+              if (
+                ("chatMode" in tab && existing.chatMode !== tab.chatMode) ||
+                (tab.chatId !== undefined && existing.chatId !== tab.chatId) ||
+                (tab.sendChatId !== undefined &&
+                  existing.sendChatId !== tab.sendChatId) ||
+                ("expandedTopicId" in tab &&
+                  existing.expandedTopicId !== tab.expandedTopicId)
+              ) {
+                tabChanged = true;
+              }
+            } else if (
+              existing.kind === "browser" &&
+              tab.kind === "browser" &&
+              tab.htmlPreview &&
+              (existing.htmlPreview !== tab.htmlPreview ||
+                existing.title !== tab.title)
+            ) {
+              tabChanged = true;
+            }
+            if (!tabChanged) {
+              return selectPaneTab(workspace, tab.id, target, activatePane);
+            }
             const tabs = current.tabs.map((item) => {
               if (item.id !== tab.id) return item;
               const next = {
                 ...item,
-                diff: tab.diff ?? item.diff,
-                diffTarget: tab.diffTarget ?? item.diffTarget,
+                diff: nextDiff,
+                diffTarget: nextDiffTarget,
                 pane: target,
               };
               if (next.kind === "files" && tab.file) next.file = tab.file;

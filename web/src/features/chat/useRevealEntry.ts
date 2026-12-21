@@ -56,6 +56,23 @@ export function useRevealEntry(
         });
       };
       const element = panel.current;
+      if (element && messageId && focusEntry === false && !highlight) {
+        const selector = `[data-message-id="${CSS.escape(messageId)}"]`;
+        const existing = element.querySelector<HTMLElement>(selector);
+        const viewport = scroller.current?.getViewport();
+        if (existing && viewport) {
+          const entryRect = existing.getBoundingClientRect();
+          const viewportRect = viewport.getBoundingClientRect();
+          if (
+            entryRect.height > 0 &&
+            entryRect.top >= viewportRect.top - 4 &&
+            entryRect.bottom <= viewportRect.bottom + 4
+          ) {
+            complete();
+            return;
+          }
+        }
+      }
       if (
         element &&
         messageId &&
@@ -123,14 +140,23 @@ export function useRevealEntry(
     };
     // Background companion reveals (focusEntry === false) defer past Frame 1
     // paint so scrolling the companion Chat never delays painting the Topic.
+    // Signal the scroller synchronously so reactivation does not jump to end
+    // right before this reveal checks or scrolls to the target item.
     if (focusEntry === false) {
+      if (messageId) scroller.current.prepareReveal?.(messageId);
       frame = requestAnimationFrame(() => {
-        timer = window.setTimeout(run, 0);
+        timer = window.setTimeout(() => {
+          if (messageId) scroller.current?.clearPreparedReveal?.(messageId);
+          run();
+        }, 0);
       });
     } else {
       run();
     }
     return () => {
+      if (focusEntry === false && messageId) {
+        scroller.current?.clearPreparedReveal?.(messageId);
+      }
       cancelAnimationFrame(frame);
       cancelAnimationFrame(highlightFrame);
       clearTimeout(timer);

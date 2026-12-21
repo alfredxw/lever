@@ -2028,6 +2028,16 @@ function ChatContent(props: ChatProps) {
   );
   const clearDelegatedTopicsProp =
     onClearTopic && !agent.archived ? handleClearDelegatedTopics : undefined;
+  const [stripMounted, setStripMounted] = useState(enabled);
+  if (enabled && !stripMounted) setStripMounted(true);
+  const prevInlineTopicRef = useRef(inlineTopic);
+  const topicZoomAnimateRef = useRef(false);
+  if (prevInlineTopicRef.current !== inlineTopic) {
+    prevInlineTopicRef.current = inlineTopic;
+    topicZoomAnimateRef.current = enabled;
+  } else if (!enabled) {
+    topicZoomAnimateRef.current = false;
+  }
   return (
     <SubagentInspectorShell
       scopeKey={`${chatId}:${inlineTopic ?? "main"}`}
@@ -2042,6 +2052,9 @@ function ChatContent(props: ChatProps) {
       className={inlineTopic ? "chat-panel chat-topic-view" : "chat-panel"}
       ref={panel}
       data-topic-view={aggregateAll ? (inlineTopic ? "detail" : "list") : undefined}
+      data-topic-view-animate={
+        aggregateAll && topicZoomAnimateRef.current ? "true" : undefined
+      }
       data-clip-host={host.id}
       data-clip-composer={
         !inlineTopic && !composerReadOnlyBot && !agent.archived
@@ -2132,7 +2145,7 @@ function ChatContent(props: ChatProps) {
           />
         ) : (
           <>
-            {masterSingleChat ? null : enabled ? (
+            {masterSingleChat ? null : stripMounted ? (
               <ChatActiveStrip
                 agentName={agent.name}
                 currentChatId={chatId}

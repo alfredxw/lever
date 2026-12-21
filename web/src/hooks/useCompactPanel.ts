@@ -9,12 +9,24 @@ export function useCompactPanel(
   useLayoutEffect(() => {
     const element = panel.current;
     if (!element) return;
-    const measure = () => {
-      const size = element.getBoundingClientRect()[dimension];
+    const apply = (size: number) => {
       if (size > 0) setCompact(size <= maxSize);
     };
-    measure();
-    const observer = new ResizeObserver(measure);
+    if (typeof ResizeObserver === "undefined") {
+      apply(element.getBoundingClientRect()[dimension]);
+      return;
+    }
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const box = entry.borderBoxSize?.[0];
+      const size = box
+        ? dimension === "width"
+          ? box.inlineSize
+          : box.blockSize
+        : entry.contentRect[dimension];
+      apply(size);
+    });
     observer.observe(element);
     return () => observer.disconnect();
   }, [panel, maxSize, dimension]);

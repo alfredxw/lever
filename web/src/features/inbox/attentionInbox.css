@@ -26,12 +26,10 @@
   min-height: 46px;
   padding: 6px 16px;
   border-block-end: 1px solid var(--surface-border);
-  background: color-mix(in srgb, var(--background) 88%, transparent);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  background: var(--background);
 }
 .dark .agents-frame .attention-inbox-topbar {
-  background: color-mix(in srgb, #0e0e0e 88%, transparent);
+  background: #0e0e0e;
 }
 .agents-frame:has(> .sidebar-toggle[aria-expanded="false"])
   .workbench > .attention-inbox-page .attention-inbox-topbar-left {

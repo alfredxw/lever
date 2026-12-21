@@ -31,6 +31,7 @@ export const workingCopiesQuery = (
 ) =>
   queryOptions({
     queryKey: copyKey(id, owner),
+    staleTime: 60_000,
     queryFn: ({ client, signal }) =>
       clientApi<WorkingCopy[]>(client, copyPath(id, owner), undefined, undefined, signal),
   });

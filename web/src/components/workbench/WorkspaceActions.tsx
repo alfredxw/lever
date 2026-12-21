@@ -6,7 +6,7 @@ import {
   PanelRight,
   Plus,
 } from "lucide-react";
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import {
@@ -422,36 +422,65 @@ export function WorkspacePanelControls({
     ? configuredTools.slice(0, splitToolCapacity)
     : [];
 
-  useLayoutEffect(() => {
+  useEffect(() => {
+    const element = controls.current;
+    const layout = element?.parentElement;
+    if (!element || !layout) return;
+    return () => {
+      for (const strip of layout.querySelectorAll<HTMLElement>(
+        ":scope > .tab-strip",
+      )) {
+        strip.style.removeProperty("--workspace-controls-width");
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     const element = controls.current;
     const layout = element?.parentElement;
     if (!element || !layout) return;
     let lastWidth = "";
-    const sync = () => {
+    const applyControlsWidth = (rawWidth: number) => {
+      if (rawWidth <= 0) return;
+      const nextWidth = `${Math.ceil(rawWidth)}px`;
+      if (nextWidth !== lastWidth) {
+        lastWidth = nextWidth;
+        for (const strip of layout.querySelectorAll<HTMLElement>(
+          ":scope > .tab-strip",
+        )) {
+          strip.style.setProperty("--workspace-controls-width", nextWidth);
+        }
+      }
+    };
+    const sync = (entries?: ResizeObserverEntry[]) => {
       if (splitToolsEnabled) {
         const next = measureSplitToolCapacity(element, layout);
         setSplitToolCapacity((prev) => (prev === next ? prev : next));
       }
-      const nextWidth = `${Math.ceil(element.getBoundingClientRect().width)}px`;
-      if (nextWidth !== lastWidth) {
-        lastWidth = nextWidth;
-        layout.style.setProperty("--workspace-controls-width", nextWidth);
-      }
+      const controlsEntry = entries?.find((entry) => entry.target === element);
+      const observedWidth =
+        controlsEntry?.borderBoxSize?.[0]?.inlineSize ??
+        controlsEntry?.contentRect.width;
+      applyControlsWidth(
+        observedWidth ?? element.getBoundingClientRect().width,
+      );
     };
-    const resizeObserver = new ResizeObserver(sync);
+    const resizeObserver = new ResizeObserver((entries) => sync(entries));
     const observeStrips = () => {
       resizeObserver.disconnect();
       resizeObserver.observe(element);
-      resizeObserver.observe(layout);
-      for (const strip of layout.querySelectorAll<HTMLElement>(
-        ":scope > .tab-strip",
-      )) {
-        resizeObserver.observe(strip);
+      if (splitToolsEnabled) {
+        resizeObserver.observe(layout);
+        for (const strip of layout.querySelectorAll<HTMLElement>(
+          ":scope > .tab-strip",
+        )) {
+          resizeObserver.observe(strip);
+        }
       }
     };
     const isTabStripNode = (node: Node) =>
       node instanceof HTMLElement && node.classList.contains("tab-strip");
-    // Re-attach only when Agent switches replace keyed .tab-strip elements,
+    // Re-attach when .tab-strip elements mount/unmount (e.g. split toggle),
     // ignoring conversation .tab-panel mounts so switches avoid forced layout.
     const mutationObserver = new MutationObserver((records) => {
       const stripChanged = records.some(
@@ -460,7 +489,14 @@ export function WorkspacePanelControls({
           Array.from(record.removedNodes).some(isTabStripNode),
       );
       if (stripChanged) {
-        observeStrips();
+        if (lastWidth) {
+          for (const strip of layout.querySelectorAll<HTMLElement>(
+            ":scope > .tab-strip",
+          )) {
+            strip.style.setProperty("--workspace-controls-width", lastWidth);
+          }
+        }
+        if (splitToolsEnabled) observeStrips();
       }
     });
     observeStrips();
@@ -468,19 +504,8 @@ export function WorkspacePanelControls({
     return () => {
       mutationObserver.disconnect();
       resizeObserver.disconnect();
-      layout.style.removeProperty("--workspace-controls-width");
     };
   }, [splitToolsEnabled, maximized, hasTabs]);
-
-  useLayoutEffect(() => {
-    const element = controls.current;
-    const layout = element?.parentElement;
-    if (!element || !layout) return;
-    layout.style.setProperty(
-      "--workspace-controls-width",
-      `${Math.ceil(element.getBoundingClientRect().width)}px`,
-    );
-  }, [shownSplitTools.length]);
 
   const sideLabel = t(
     visible ? "workspace.hideSidePane" : "workspace.showSidePane",

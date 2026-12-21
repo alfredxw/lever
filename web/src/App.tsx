@@ -95,6 +95,7 @@ import {
   useRef,
   useState,
   type ComponentProps,
+  type ComponentType,
   type ContextType,
   type ReactNode,
 } from "react";
@@ -208,6 +209,7 @@ import { TopicConversation } from "@/features/chat/Topic";
 import { useSessionWatchesBySession } from "@/features/chat/SessionWatchBar";
 import {
   prefetchAgentTopics,
+  prefetchChat,
   prefetchConversation,
   prefetchTopic,
   seedSessionInfoFromCache,
@@ -306,11 +308,35 @@ import { Browser as NativeBrowser } from "@/api/desktop";
 import type { BrowserContext } from "@/features/browser/BrowserPanel";
 import { ScriptDecisionsBanner } from "@/features/chat/ScriptDecisionsBanner";
 import type { InboxOriginTarget } from "@/features/inbox/AttentionInbox";
-const AttentionInbox = lazy(() =>
-  import("@/features/inbox/AttentionInbox").then((m) => ({
-    default: m.AttentionInbox,
-  })),
-);
+type AttentionInboxComponent =
+  typeof import("@/features/inbox/AttentionInbox")["AttentionInbox"];
+let loadedAttentionInbox: AttentionInboxComponent | null = null;
+let attentionInboxPromise: Promise<{ default: AttentionInboxComponent }> | null =
+  null;
+const loadAttentionInbox = () => {
+  if (!attentionInboxPromise) {
+    attentionInboxPromise = import("@/features/inbox/AttentionInbox").then(
+      (m) => {
+        loadedAttentionInbox = m.AttentionInbox;
+        return { default: m.AttentionInbox };
+      },
+    );
+  }
+  return attentionInboxPromise;
+};
+const LazyAttentionInbox = lazy(loadAttentionInbox);
+// Render preloaded AttentionInbox synchronously so React 19's 300ms Suspense
+// fallback throttle never stalls the first visit to the Master Agent.
+function AttentionInbox(props: ComponentProps<AttentionInboxComponent>) {
+  const startedSync = useRef(Boolean(loadedAttentionInbox));
+  if (startedSync.current && loadedAttentionInbox) {
+    const SyncInbox = loadedAttentionInbox as ComponentType<
+      ComponentProps<AttentionInboxComponent>
+    >;
+    return <SyncInbox {...props} />;
+  }
+  return <LazyAttentionInbox {...props} />;
+}
 import {
   buildCardQuoteForSecretary,
   findSecretaryAgent,
@@ -1113,6 +1139,41 @@ function MountOnVisit({
   ) : null;
 }
 
+type RetainedPanelSlotProps = {
+  active: boolean;
+  conversation: boolean;
+  panelKey: string;
+  owner: string;
+  pane: Pane;
+  retained: boolean;
+  inTabStrip: boolean;
+  tab: WorkspaceTab;
+  hidden: boolean;
+  keepMasterInbox: boolean;
+  render: () => ReactNode;
+};
+
+// Skip reconciling already-inactive retained conversation panels on unrelated
+// switches so switching among up to 24 retained panels stays O(1) instead of O(N).
+const RetainedPanelSlot = memo(
+  function RetainedPanelSlot({ render }: RetainedPanelSlotProps) {
+    return render();
+  },
+  (prev, next) =>
+    prev.conversation &&
+    next.conversation &&
+    !prev.active &&
+    !next.active &&
+    prev.panelKey === next.panelKey &&
+    prev.owner === next.owner &&
+    prev.pane === next.pane &&
+    prev.retained === next.retained &&
+    prev.inTabStrip === next.inTabStrip &&
+    prev.tab === next.tab &&
+    prev.hidden === next.hidden &&
+    prev.keepMasterInbox === next.keepMasterInbox,
+);
+
 export type HubPrimaryPage =
   | "agents"
   | "tasks"
@@ -1357,7 +1418,18 @@ export default function App({
   // An inbox opened before the host overview arrives has no workspace yet.
   const [inbox, setInbox] = useState<{ owner?: string }>();
   const standaloneInbox = !!inbox && !inbox.owner;
+  // Retain the Master Agent's AttentionInbox wrapper across switches to other
+  // agents so Master's inbox chrome and continuous HubChatPanel never unmount
+  // and cold-remount on every visit. Cleared only on explicit dismiss.
+  const retainedInboxOwnerRef = useRef<string | undefined>(undefined);
+  if (inbox?.owner) {
+    retainedInboxOwnerRef.current = inbox.owner;
+  }
   const closeAttentionInbox = useCallback(() => setInbox(undefined), []);
+  const dismissAttentionInbox = useCallback(() => {
+    retainedInboxOwnerRef.current = undefined;
+    setInbox(undefined);
+  }, []);
   const [attentionFocus, setAttentionFocus] = useState<{
     hostId?: HostId;
     itemId?: string;
@@ -2166,7 +2238,11 @@ export default function App({
   ) {
     const preferred =
       agentOrder.rows.find((row) => !row.agent.archived) ?? agentOrder.rows[0];
-    if (preferred) choose(preferred.key);
+    if (preferred) {
+      if (inbox && inbox.owner !== preferred.key) closeAttentionInbox();
+      setSelected(preferred.key);
+      if (innerWidth < 760) setSidebar(false);
+    }
   }
   const chats = useMemo(
     () =>
@@ -2251,6 +2327,7 @@ export default function App({
   const {
     workspaces,
     workspace,
+    visitAgent,
     openTab: openWorkspaceTab,
     keepTab,
     closeTabs,
@@ -2428,11 +2505,45 @@ export default function App({
   }, [standaloneInbox, page, secretaryEntry, openAttentionInbox]);
   const toggleAttentionInbox = useCallback(() => {
     if (page === "agents" && attentionOpen) {
-      closeAttentionInbox();
+      dismissAttentionInbox();
     } else {
       openAttentionInbox();
     }
-  }, [page, attentionOpen, openAttentionInbox, closeAttentionInbox]);
+  }, [page, attentionOpen, openAttentionInbox, dismissAttentionInbox]);
+
+  const prefetchMasterAttention = useEventCallback(() => {
+    void loadAttentionInbox();
+    if (!secretaryEntry) return;
+    const host = registry.getHost(secretaryEntry.hostId);
+    if (!host || !host.capabilities.online) return;
+    if (masterChat) {
+      prefetchChat(masterChat.id, host.client);
+    }
+  });
+
+  // Preload AttentionInbox and Master's chat data once idle when a Master Agent
+  // exists so the first visit renders synchronously without a Suspense stall.
+  const hasSecretary = Boolean(secretaryEntry);
+  const masterChatId = masterChat?.id;
+  useEffect(() => {
+    if (!hasSecretary) return;
+    const preload = () => prefetchMasterAttention();
+    const win = window as Window & {
+      requestIdleCallback?: (
+        cb: () => void,
+        opts?: { timeout: number },
+      ) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      const id = win.requestIdleCallback(preload, {
+        timeout: 600,
+      });
+      return () => win.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(preload, 400);
+    return () => window.clearTimeout(timer);
+  }, [hasSecretary, masterChatId, prefetchMasterAttention]);
 
   const isNoticeConversationVisible = (target: NotificationTarget) => {
     if (standaloneInbox || page !== "agents" || target.kind !== "chat" || !target.chatId) {
@@ -2807,7 +2918,8 @@ export default function App({
         const baseMs = conversationAutoClearBaseMs(
           conversation,
           chat,
-          hostRecent.touched[conversation.id],
+          recentState.getTouched(host.id, conversation.id) ??
+            hostRecent.touched[conversation.id],
         );
         const evaluation = evaluateAutoClear(
           {
@@ -3331,6 +3443,7 @@ export default function App({
   }
   function choose(agentKey: string) {
     if (inbox && inbox.owner !== agentKey) closeAttentionInbox();
+    visitAgent(agentKey);
     setSelected(agentKey);
     if (innerWidth < 760) setSidebar(false);
   }
@@ -6503,7 +6616,20 @@ export default function App({
     },
   );
 
-  function renderAttentionInbox(chat?: ReactNode) {
+  const masterWorkspaceView = secretaryEntry
+    ? workspaceView(
+        workspaces[secretaryEntry.key] ?? fallback,
+        compactWorkbench,
+      )
+    : undefined;
+  const masterSplit = masterWorkspaceView?.split ?? false;
+  const masterActiveSideSessionId =
+    masterWorkspaceView?.sideTab?.kind === "topic"
+      ? masterWorkspaceView.sideTab.topic.sessionId
+      : undefined;
+
+  function renderAttentionInbox(chat?: ReactNode, inboxActive = true) {
+    const activeInbox = Boolean(inboxActive);
     return (
       <Suspense fallback={<Loading />}>
         <AttentionInbox
@@ -6517,15 +6643,18 @@ export default function App({
           masterChatId={masterChat?.id}
           masterStatus={masterStatus}
           legacyMasterChats={legacyMasterChats}
-          sideSplitOpen={split}
-          activeSideSessionId={activeSideSessionId}
+          sideSplitOpen={masterSplit}
+          activeSideSessionId={masterActiveSideSessionId}
           masterReadCursors={
             secretaryEntry
               ? readState.cursorsByHost.get(secretaryEntry.hostId)
               : undefined
           }
+          active={activeInbox}
           keyboardActive={
-            page === "agents" && (standaloneInbox || activeTab?.id === inboxTabId)
+            activeInbox &&
+            page === "agents" &&
+            (standaloneInbox || activeTab?.id === inboxTabId)
           }
           resolved={resolvedAttention}
           focusHostId={attentionFocus.hostId}
@@ -6553,7 +6682,7 @@ export default function App({
             requestFocusComposer(inboxTabId);
           }}
           renderOrigin={renderInboxOrigin}
-          onClose={closeAttentionInbox}
+          onClose={dismissAttentionInbox}
           onOpenMasterSideItem={handleOpenMasterSideItem}
           onOpenLegacyChat={(legacyChat) => {
             if (!secretaryEntry) return;
@@ -6596,6 +6725,68 @@ export default function App({
       </Suspense>
     );
   }
+
+  const handleSidebarNewChat = useEventCallback(
+    (hostId: HostId, agentId: string) => {
+      closeAttentionInbox();
+      newChat(hostId, agentId, "main");
+    },
+  );
+  const handleSidebarOpenChat = useEventCallback(
+    (hostId: HostId, chatId: string, mode?: OpenConversationMode) => {
+      closeAttentionInbox();
+      openConversation(hostId, chatId, undefined, undefined, {
+        mode,
+        fromSidebar: true,
+      });
+    },
+  );
+  const handleSidebarLocate = useEventCallback(
+    (hostId: HostId, item: Conversation) => {
+      closeAttentionInbox();
+      if (item.comparison) locateComparison(hostId, item.comparison, item.id);
+      else locateTopic(hostId, item.chatId, item.id);
+    },
+  );
+  const handleSidebarSearch = useEventCallback(
+    (event: React.MouseEvent<HTMLButtonElement>) =>
+      showWorkspaceSearch({ trigger: event.currentTarget }),
+  );
+  const handleSidebarConversation = useEventCallback(
+    (
+      hostId: HostId,
+      conversation: Conversation,
+      mode?: OpenConversationMode,
+    ) => {
+      closeAttentionInbox();
+      openConversation(
+        hostId,
+        conversation.chatId,
+        conversation.kind === "topic" ? conversation.id : undefined,
+        undefined,
+        { mode, fromSidebar: true },
+      );
+    },
+  );
+  const handleSidebarDuplicate = useEventCallback(
+    (hostId: HostId, source: Agent) =>
+      setCreate({
+        defaultAgent: !selectedHost.isRemote ? agent : undefined,
+        source,
+        sourceHostId: hostId,
+      }),
+  );
+  const handleSidebarChoose = useEventCallback(switchAgent);
+  const handleSidebarPreview = useEventCallback(prefetchAgent);
+  const handleSidebarChat = useEventCallback(openAgentChat);
+  const handleSidebarOpen = useEventCallback(
+    (tab: WorkspaceTab, agentKey: string) => {
+      openTab(tab, agentKey);
+      choose(agentKey);
+    },
+  );
+  const handleSidebarShared = useEventCallback(openSharedConversation);
+  const stableOpenAutomation = useEventCallback(showAutomations);
 
   const workbenchContent = (
     <RuntimeProbesEnabledProvider value={!awaitingInitialSetup}>
@@ -6694,6 +6885,7 @@ export default function App({
                   attentionItems={attentionItems}
                   activeSideSessionId={activeSideSessionId}
                   onOpenAttention={openAttentionInbox}
+                  onPreviewAttention={prefetchMasterAttention}
                   onOpenMasterSideItem={handleOpenMasterSideItem}
                   overviewsByHost={overviewsByHost}
                   activitiesByHost={activitiesByHost}
@@ -6709,62 +6901,26 @@ export default function App({
                   markUnread={markConversationsUnread}
                   canSplit={!compactWorkbench}
                   tabState={conversationTabState}
-                  onNewChat={(hostId, agentId) => {
-                    closeAttentionInbox();
-                    newChat(hostId, agentId, "main");
-                  }}
-                  onOpenChat={(hostId, chatId, mode) => {
-                    closeAttentionInbox();
-                    openConversation(hostId, chatId, undefined, undefined, {
-                      mode,
-                      fromSidebar: true,
-                    });
-                  }}
-                  onLocate={(hostId, item) => {
-                    closeAttentionInbox();
-                    if (item.comparison)
-                      locateComparison(hostId, item.comparison, item.id);
-                    else locateTopic(hostId, item.chatId, item.id);
-                  }}
+                  onNewChat={handleSidebarNewChat}
+                  onOpenChat={handleSidebarOpenChat}
+                  onLocate={handleSidebarLocate}
                   selectedSessionId={selectedSessionId}
                   selectedDraftKey={selectedDraftKey}
                   visible={page === "agents" && sidebar}
                   autoClearWarningsByHost={autoClearPlan.warningsByHost}
                   sessionWatchesBySession={sessionWatchesBySession}
-                  onOpenAutomation={openAutomation}
+                  onOpenAutomation={stableOpenAutomation}
                   revealClearedNonce={revealClearedNonce}
                   onInteractingChange={setSidebarInteracting}
-                  onShared={openSharedConversation}
-                  onSearch={(event) =>
-                    showWorkspaceSearch({ trigger: event.currentTarget })
-                  }
-                  onConversation={(hostId, conversation, mode) => {
-                    closeAttentionInbox();
-                    openConversation(
-                      hostId,
-                      conversation.chatId,
-                      conversation.kind === "topic"
-                        ? conversation.id
-                        : undefined,
-                      undefined,
-                      { mode, fromSidebar: true },
-                    );
-                  }}
+                  onShared={handleSidebarShared}
+                  onSearch={handleSidebarSearch}
+                  onConversation={handleSidebarConversation}
                   onCreate={handleCreateAgent}
-                  onDuplicate={(hostId, source) =>
-                    setCreate({
-                      defaultAgent: !selectedHost.isRemote ? agent : undefined,
-                      source,
-                      sourceHostId: hostId,
-                    })
-                  }
-                  onChoose={switchAgent}
-                  onPreview={prefetchAgent}
-                  onChat={openAgentChat}
-                  onOpen={(tab, agentKey) => {
-                    openTab(tab, agentKey);
-                    choose(agentKey);
-                  }}
+                  onDuplicate={handleSidebarDuplicate}
+                  onChoose={handleSidebarChoose}
+                  onPreview={handleSidebarPreview}
+                  onChat={handleSidebarChat}
+                  onOpen={handleSidebarOpen}
                 />
               </SecondarySidebar>
               <main className="workbench" ref={workbench}>
@@ -6822,10 +6978,7 @@ export default function App({
                       (pane) => {
                         const currentTab = pane === "main" ? mainTab : sideTab;
                         return (
-                          <HostProvider
-                            key={`${selected}:${pane}`}
-                            host={selectedHost}
-                          >
+                          <HostProvider key={pane} host={selectedHost}>
                             <WorkspaceTabs
                               pane={pane}
                               tabs={tabStrips[pane]}
@@ -7085,6 +7238,35 @@ export default function App({
                           const shown = inTabStrip && current && isVisible(t.id);
                           const active =
                             shown && page === "agents" && !standaloneInbox;
+                          const conversation = isConversationTab(t);
+                          const retained = recent.some(
+                            (entry) =>
+                              entry.agentId === owner &&
+                              conversationRetentionKey(entry.tab) === panelKey,
+                          );
+                          const hidden = !conversation && !isSelected(t.id);
+                          const pane = paneOf(t);
+                          const keepMasterInbox =
+                            t.kind === "chats" &&
+                            owner === secretaryEntry?.key &&
+                            t.id === chatHubTabId(owner) &&
+                            (current
+                              ? inTabStrip && t.id === inboxTabId
+                              : retainedInboxOwnerRef.current === owner);
+                          return (
+                            <RetainedPanelSlot
+                              key={`${owner}:${panelKey}`}
+                              active={active}
+                              conversation={conversation}
+                              panelKey={panelKey}
+                              owner={owner}
+                              pane={pane}
+                              retained={retained}
+                              inTabStrip={inTabStrip}
+                              tab={t}
+                              hidden={hidden}
+                              keepMasterInbox={keepMasterInbox}
+                              render={() => {
                           const reveal =
                             inTabStrip &&
                             revealEntry &&
@@ -7092,12 +7274,6 @@ export default function App({
                             revealEntry.key !== handledRevealKey.current
                               ? revealEntry
                               : undefined;
-                          const conversation = isConversationTab(t);
-                          const retained = recent.some(
-                            (entry) =>
-                              entry.agentId === owner &&
-                              conversationRetentionKey(entry.tab) === panelKey,
-                          );
                           const panelOverview = overviewsByHost.get(panelHostId);
                           const panelActivity = activitiesByHost.get(panelHostId);
                           const panelAgents = panelOverview?.agents ?? noAgents;
@@ -7123,19 +7299,18 @@ export default function App({
                             !shellOverviewData?.permissionSettings?.needsSetup;
                           const panel = (
                             <div
-                              key={`${owner}:${panelKey}`}
                               className="tab-panel"
                               data-clip-host={panelHostId}
                               data-visible={active}
                               data-conversation={conversation || undefined}
-                              data-pane={paneOf(t)}
+                              data-pane={pane}
                               onPointerDownCapture={() => {
                                 rememberConversation(t.id);
-                                focusPane(paneOf(t));
+                                focusPane(pane);
                               }}
                               onFocusCapture={() => {
                                 rememberConversation(t.id);
-                                focusPane(paneOf(t));
+                                focusPane(pane);
                               }}
                               role="tabpanel"
                               id={
@@ -7148,8 +7323,8 @@ export default function App({
                                   ? `tab-${encodeURIComponent(t.id)}`
                                   : undefined
                               }
-                              hidden={!conversation && !isSelected(t.id)}
-                              inert={!active}
+                              hidden={hidden}
+                              inert={!active && !conversation}
                               aria-hidden={!active}
                             >
                               <HostProvider host={panelHost}>
@@ -7601,10 +7776,23 @@ export default function App({
                                                 onRevealed={onRevealed}
                                               />
                                             );
-                                            return inTabStrip &&
-                                              current &&
-                                              t.id === inboxTabId
-                                              ? renderAttentionInbox(chatPanel)
+                                            const isMasterInboxPanel =
+                                              isChatHub &&
+                                              owner === secretaryEntry?.key &&
+                                              t.id === chatHubTabId(owner) &&
+                                              (current
+                                                ? inTabStrip &&
+                                                  t.id === inboxTabId
+                                                : retainedInboxOwnerRef.current ===
+                                                  owner);
+                                            return isMasterInboxPanel
+                                              ? renderAttentionInbox(
+                                                  chatPanel,
+                                                  active &&
+                                                    inTabStrip &&
+                                                    current &&
+                                                    t.id === inboxTabId,
+                                                )
                                               : chatPanel;
                                           })()
                                         ) : t.kind === "topic" && t.topic ? (
@@ -7871,7 +8059,6 @@ export default function App({
                             return panel;
                           return (
                             <HtmlPreviewHost
-                              key={`${owner}:${panelKey}`}
                               onOpenTab={
                                 source
                                   ? (preview, file) =>
@@ -7881,6 +8068,9 @@ export default function App({
                             >
                               {panel}
                             </HtmlPreviewHost>
+                          );
+                              }}
+                            />
                           );
                         },
                       )}

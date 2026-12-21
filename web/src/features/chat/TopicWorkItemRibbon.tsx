@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   ArrowUpRight,
@@ -83,23 +83,22 @@ export function TopicWorkItemRibbon({
   });
   const projects = overviewQuery.data?.projects ?? [];
 
+  const selectBoundIssue = useCallback(
+    (issues: Issue[]) =>
+      findBoundExecutionIssue(issues, session.id, effectiveTaskId),
+    [effectiveTaskId, session.id],
+  );
   const issuesQuery = useQuery({
     queryKey: ["issues"],
     queryFn: ({ client, signal }) =>
       clientApi<Issue[]>(client, "/tasks/issues", undefined, "GET", signal),
     enabled: enabled && Boolean(host.capabilities.works),
-    staleTime: 15_000,
+    subscribed: enabled && Boolean(host.capabilities.works),
+    staleTime: 60_000,
+    select: selectBoundIssue,
   });
 
-  const issue = useMemo(
-    () =>
-      findBoundExecutionIssue(
-        issuesQuery.data ?? [],
-        session.id,
-        effectiveTaskId,
-      ),
-    [issuesQuery.data, effectiveTaskId, session.id],
-  );
+  const issue = issuesQuery.data;
 
   const defaultProjectName = useMemo(() => {
     if (agent.profile.projectId) {

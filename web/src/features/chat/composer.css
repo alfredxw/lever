@@ -1055,18 +1055,18 @@ button.inline-reference > span {
   color: var(--foreground);
 }
 @media (prefers-reduced-motion: no-preference) {
-  .tab-panel[data-visible="true"] .chat-panel[data-topic-view="detail"] {
+  .tab-panel[data-visible="true"] .chat-panel[data-topic-view="detail"][data-topic-view-animate="true"] {
     --topic-view-scale: 0.986;
     --topic-arrow-scale: 1.32;
   }
-  .tab-panel[data-visible="true"] .chat-panel[data-topic-view="list"] {
+  .tab-panel[data-visible="true"] .chat-panel[data-topic-view="list"][data-topic-view-animate="true"] {
     --topic-view-scale: 1.01;
     --topic-arrow-scale: 0.58;
   }
-  .tab-panel[data-visible="true"] .chat-panel[data-topic-view] .composer-topic-zoom svg {
+  .tab-panel[data-visible="true"] .chat-panel[data-topic-view][data-topic-view-animate="true"] .composer-topic-zoom svg {
     animation: topic-zoom-arrow 180ms cubic-bezier(0.2, 0.75, 0.3, 1);
   }
-  .tab-panel[data-visible="true"] .chat-panel[data-topic-view] .chat-scroll {
+  .tab-panel[data-visible="true"] .chat-panel[data-topic-view][data-topic-view-animate="true"] .chat-scroll {
     animation: topic-zoom-content 170ms cubic-bezier(0.2, 0.7, 0.2, 1);
   }
   @keyframes topic-zoom-arrow {
