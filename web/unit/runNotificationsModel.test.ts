@@ -7,8 +7,10 @@ import {
   countPendingWithActions,
   inlineNotificationText,
   isMultiCardBatchMode,
+  isNotificationBatchSilentDismiss,
   isNotificationPayloadEditable,
   isNotificationPayloadModified,
+  isSilentDismissNotificationChoice,
 } from "../src/features/chat/runNotificationsModel.ts";
 
 function makeNotice(
@@ -156,5 +158,74 @@ test("assistant text includes only inline reports and the submitted draft", () =
       },
     ]),
     "问题\n\n**结论**\n\n草稿\n\n修改稿\n\n确认",
+  );
+});
+
+test("subtle actions without notes or payload edits are classified as silent dismiss", () => {
+  const notice = makeNotice({
+    id: "n1",
+    payload: { label: "建议回复草稿", text: "原稿", editable: true },
+    actions: [
+      { id: "ignore", label: "暂不回复", style: "subtle" },
+      { id: "send", label: "确认代发", style: "primary" },
+    ],
+  });
+
+  // Even when a subtle action is first, unmodified payload is not force-attached.
+  assert.deepEqual(
+    buildNotificationActItem({ notice, actionId: "ignore" }),
+    { noticeId: "n1", actionId: "ignore" },
+  );
+
+  assert.equal(
+    isSilentDismissNotificationChoice({ notice, actionId: "ignore" }),
+    true,
+  );
+  assert.equal(
+    isSilentDismissNotificationChoice({
+      notice,
+      actionId: "ignore",
+      editedPayload: "原稿",
+    }),
+    true,
+  );
+  assert.equal(
+    isSilentDismissNotificationChoice({
+      notice,
+      actionId: "ignore",
+      note: "帮我记下",
+    }),
+    false,
+  );
+  assert.equal(
+    isSilentDismissNotificationChoice({
+      notice,
+      actionId: "ignore",
+      editedPayload: "修改后草稿",
+    }),
+    false,
+  );
+  assert.equal(
+    isSilentDismissNotificationChoice({ notice, actionId: "send" }),
+    false,
+  );
+
+  assert.equal(
+    isNotificationBatchSilentDismiss({
+      entries: [{ notice, choice: { actionId: "ignore", label: "暂不回复" } }],
+      editedPayloads: {},
+      cardNotes: {},
+      globalNote: "",
+    }),
+    true,
+  );
+  assert.equal(
+    isNotificationBatchSilentDismiss({
+      entries: [{ notice, choice: { actionId: "ignore", label: "暂不回复" } }],
+      editedPayloads: {},
+      cardNotes: {},
+      globalNote: "补充说明",
+    }),
+    false,
   );
 });

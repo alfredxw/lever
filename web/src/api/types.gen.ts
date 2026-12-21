@@ -3768,6 +3768,7 @@ export interface NotificationActionReceipt {
   editedText?: string;
   note?: string;
   runId: string;
+  commandId?: string;
   actedAt: string;
   muted?: boolean;
 }
@@ -3799,6 +3800,7 @@ export interface NotificationActInput {
 export interface NotificationActResult {
   run: Run;
   sourceRun: Run;
+  dismissed?: boolean;
 }
 export interface FileTransferRequest {
   sourceNode?: string;

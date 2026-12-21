@@ -37,6 +37,7 @@ import {
   formatReceiptTime,
   isLongNotificationBody,
   isMultiCardBatchMode,
+  isNotificationBatchSilentDismiss,
   isNotificationPayloadEditable,
   isNotificationPayloadModified,
   type StagedNotificationChoice,
@@ -189,6 +190,12 @@ function RunNotificationCard({
   };
 
   const receiptTime = formatReceiptTime(acted?.actedAt);
+  const isFollowReceipt = Boolean(
+    acted && acted.actionId.startsWith("follow:") && acted.muted,
+  );
+  const isSilentDismissReceipt = Boolean(
+    acted && acted.muted && !acted.runId && !isFollowReceipt,
+  );
   const receiptHadLocalEdit = Boolean(
     acted &&
       ((acted.note && acted.note.trim() !== "") ||
@@ -663,15 +670,17 @@ function RunNotificationCard({
               <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-medium">
                 <Check className="size-3.5 shrink-0" aria-hidden />
                 <span>
-                  {acted.actionId.startsWith("follow:") && acted.muted
+                  {isFollowReceipt
                     ? acted.actionId === "follow:open"
                       ? t("chat.notification.newer")
                       : acted.label
-                    : acted.label
-                      ? t("chat.notification.receiptActed", {
-                          label: acted.label,
-                        })
-                      : t("chat.notification.receiptReplied")}
+                    : isSilentDismissReceipt
+                      ? acted.label || t("chat.notification.receiptDismissed")
+                      : acted.label
+                        ? t("chat.notification.receiptActed", {
+                            label: acted.label,
+                          })
+                        : t("chat.notification.receiptReplied")}
                   {receiptHadLocalEdit
                     ? t("chat.notification.receiptEditedSuffix")
                     : ""}
@@ -681,7 +690,7 @@ function RunNotificationCard({
                     · {receiptTime}
                   </span>
                 )}
-                {!acted.actionId.startsWith("follow:") && (
+                {!isFollowReceipt && !isSilentDismissReceipt && (
                   <span className="font-normal text-muted-foreground">
                     · {t("chat.notification.receiptDeduped")}
                   </span>
@@ -854,7 +863,7 @@ export function RunNotifications({
         "POST",
       );
     },
-    onSuccess: (_data, vars) => {
+    onSuccess: (data, vars) => {
       const actedIds = new Set(vars.payload.items.map((it) => it.noticeId));
       for (const id of actedIds) host.client.removeQueries({queryKey:["notification-edit",id]});
       setStaged((prev) => {
@@ -868,19 +877,25 @@ export function RunNotifications({
       setGlobalNoteOpen(false);
       setSubmittingKey(null);
 
-      if (vars.payload.items.length > 1) {
-        toast.success(
-          t("chat.notification.sentBatchToast", {
-            count: vars.payload.items.length,
-          }),
-        );
-      } else if (vars.toastLabel) {
-        toast.success(
-          t("chat.notification.sentSingleToast", { label: vars.toastLabel }),
-        );
-      } else {
-        toast.success(t("chat.notification.sentReplyToast"));
-      }
+      const dismissed = Boolean(data?.dismissed);
+      const summary = dismissed
+        ? vars.payload.items.length > 1
+          ? t("chat.notification.dismissedBatchToast", {
+              count: vars.payload.items.length,
+            })
+          : vars.toastLabel
+            ? t("chat.notification.dismissedSingleToast", {
+                label: vars.toastLabel,
+              })
+            : t("chat.notification.dismissedToast")
+        : vars.payload.items.length > 1
+          ? t("chat.notification.sentBatchToast", {
+              count: vars.payload.items.length,
+            })
+          : vars.toastLabel
+            ? t("chat.notification.sentSingleToast", { label: vars.toastLabel })
+            : t("chat.notification.sentReplyToast");
+      toast.success(summary);
 
       if (sessionId) {
         void host.client.invalidateQueries({
@@ -905,12 +920,6 @@ export function RunNotifications({
             ((n.actions?.length ?? 0) > 0 || n.severity === "error"),
         );
         if (!remainingPending) {
-          const summary =
-            vars.payload.items.length > 1
-              ? t("chat.notification.sentBatchToast", {
-                  count: vars.payload.items.length,
-                })
-              : vars.toastLabel || t("chat.notification.sentReplyToast");
           onActedAll(summary);
         }
       }
@@ -926,6 +935,13 @@ export function RunNotifications({
   const stagedEntries = items
     .filter((n) => !n.acted && Boolean(staged[n.id]))
     .map((n) => ({ notice: n, choice: staged[n.id] }));
+
+  const allStagedSilentDismiss = isNotificationBatchSilentDismiss({
+    entries: stagedEntries,
+    editedPayloads,
+    cardNotes,
+    globalNote,
+  });
 
   const submitItems = (
     actItems: NotificationActItem[],
@@ -1169,17 +1185,27 @@ export function RunNotifications({
                       className="size-3 animate-spin motion-reduce:animate-none"
                       aria-hidden
                     />
+                  ) : allStagedSilentDismiss ? (
+                    <Check className="size-3" aria-hidden />
                   ) : (
                     <SendHorizontal className="size-3" aria-hidden />
                   )}
                   <span>
                     {actMutation.isPending && submittingKey === "batch"
-                      ? t("chat.notification.sending")
-                      : stagedEntries.length > 1
-                        ? t("chat.notification.commitBatch", {
-                            count: stagedEntries.length,
-                          })
-                        : t("chat.notification.commitSingle")}
+                      ? allStagedSilentDismiss
+                        ? t("chat.notification.clearing")
+                        : t("chat.notification.sending")
+                      : allStagedSilentDismiss
+                        ? stagedEntries.length > 1
+                          ? t("chat.notification.commitDismissBatch", {
+                              count: stagedEntries.length,
+                            })
+                          : t("chat.notification.commitDismissSingle")
+                        : stagedEntries.length > 1
+                          ? t("chat.notification.commitBatch", {
+                              count: stagedEntries.length,
+                            })
+                          : t("chat.notification.commitSingle")}
                   </span>
                 </Button>
               </div>

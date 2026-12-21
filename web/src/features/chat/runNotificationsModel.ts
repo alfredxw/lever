@@ -74,6 +74,42 @@ export function countPendingWithActions(
   return count;
 }
 
+export function isSilentDismissNotificationChoice(params: {
+  notice: ScriptNotification;
+  actionId: string;
+  editedPayload?: string;
+  note?: string;
+}): boolean {
+  const { notice, actionId, editedPayload, note } = params;
+  const chosen = notice.actions?.find((a) => a.id === actionId);
+  if (!chosen || chosen.style !== "subtle") return false;
+  if ((note?.trim() ?? "") !== "") return false;
+  if (isNotificationPayloadModified(notice, editedPayload)) return false;
+  return true;
+}
+
+export function isNotificationBatchSilentDismiss(params: {
+  entries: ReadonlyArray<{
+    notice: ScriptNotification;
+    choice: StagedNotificationChoice;
+  }>;
+  editedPayloads: Readonly<Record<string, string | undefined>>;
+  cardNotes: Readonly<Record<string, string | undefined>>;
+  globalNote?: string;
+}): boolean {
+  const { entries, editedPayloads, cardNotes, globalNote } = params;
+  if (entries.length === 0) return false;
+  if ((globalNote?.trim() ?? "") !== "") return false;
+  return entries.every(({ notice, choice }) =>
+    isSilentDismissNotificationChoice({
+      notice,
+      actionId: choice.actionId,
+      editedPayload: editedPayloads[notice.id],
+      note: cardNotes[notice.id],
+    }),
+  );
+}
+
 export function buildNotificationActItem(params: {
   notice: ScriptNotification;
   actionId: string;
@@ -82,8 +118,11 @@ export function buildNotificationActItem(params: {
 }): NotificationActItem {
   const { notice, actionId, editedPayload, note } = params;
   const trimmedNote = note?.trim() ?? "";
+  const chosenAction = notice.actions?.find((a) => a.id === actionId);
   const isFirstAction = Boolean(
-    notice.actions?.length && notice.actions[0].id === actionId,
+    notice.actions?.length &&
+      notice.actions[0].id === actionId &&
+      chosenAction?.style !== "subtle",
   );
   const modified = isNotificationPayloadModified(notice, editedPayload);
 
