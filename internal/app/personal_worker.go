@@ -14,12 +14,15 @@ import (
 	"sync"
 	"time"
 
+	"lever/internal/channelcore"
 	"lever/internal/device"
 	"lever/internal/model"
 	"lever/internal/plugin"
 	"lever/internal/plugin/builtin/larkx"
 	"lever/internal/store"
 )
+
+const personalReconnectGraceSeconds = 300
 
 type personalWorker struct {
 	ctx           context.Context
@@ -30,7 +33,25 @@ type personalWorker struct {
 	state, qr     string
 	started       int64
 	requests      chan personalCall
+	cancelReq     chan string
+	supervisor    *channelcore.Supervisor
+	procMu        sync.Mutex
 	process       *device.Process
+}
+
+func (worker *personalWorker) setProcess(proc *device.Process) {
+	worker.procMu.Lock()
+	worker.process = proc
+	worker.procMu.Unlock()
+}
+
+func (worker *personalWorker) terminateProcess() {
+	worker.procMu.Lock()
+	proc := worker.process
+	worker.procMu.Unlock()
+	if proc != nil {
+		proc.Terminate()
+	}
 }
 
 type personalCall struct {
@@ -78,43 +99,110 @@ type personalEvent struct {
 
 func (a *App) startPersonalLocked(p model.Plugin, config personalConfig, login bool) {
 	ctx, cancel := context.WithCancel(a.ctx)
-	worker := &personalWorker{ctx: ctx, cancel: cancel, install: p.ID, name: p.Manifest.Name, builtinLarkx: isBuiltinLarkx(p),
-		session: config.Session, state: "connecting", started: time.Now().Unix(), requests: make(chan personalCall)}
+	worker := &personalWorker{
+		ctx:          ctx,
+		cancel:       cancel,
+		install:      p.ID,
+		name:         p.Manifest.Name,
+		builtinLarkx: isBuiltinLarkx(p),
+		session:      config.Session,
+		state:        "connecting",
+		started:      time.Now().Unix(),
+		requests:     make(chan personalCall),
+		cancelReq:    make(chan string, 64),
+	}
 	a.personal[p.ID] = worker
-	action := "listen"
-	if login {
-		action = "login"
-	}
-	var err error
-	directory := p.Directory
-	cleanup := func() {}
-	if worker.builtinLarkx {
-		directory, err = a.newPackageDir()
-		if err == nil {
-			cleanup = func() { os.RemoveAll(directory) }
-			err = larkx.Unpack(directory)
+
+	runOnce := func(runCtx context.Context, isLogin bool, markHealthy func()) error {
+		action := "listen"
+		if isLogin {
+			action = "login"
 		}
-	}
-	if err == nil {
-		worker.process, err = a.launchPersonal(p, config, directory, action)
-	}
-	if err != nil {
-		cleanup()
-		worker.state = "error"
-		cancel()
-		slog.Warn("personal channel adapter could not start", "plugin", p.ID, "error", err)
-		return
-	}
-	a.wg.Go(func() {
+		var err error
+		directory := p.Directory
+		cleanup := func() {}
+		if worker.builtinLarkx {
+			directory, err = a.newPackageDir()
+			if err == nil {
+				cleanup = func() { os.RemoveAll(directory) }
+				err = larkx.Unpack(directory)
+			}
+		}
 		defer cleanup()
-		err := a.personalProcess(worker, login)
+		if err != nil {
+			return err
+		}
+		// Reload latest config so archive/region changes apply across supervised restarts.
+		a.mu.Lock()
+		latestP, latestCfg, cfgErr := a.personalConfig(runCtx, p.ID)
+		if cfgErr == nil {
+			p, config = latestP, latestCfg
+		}
+		a.mu.Unlock()
+		proc, err := a.launchPersonal(p, config, directory, action)
+		if err != nil {
+			return err
+		}
+		worker.setProcess(proc)
+		defer func() {
+			proc.Terminate()
+			worker.setProcess(nil)
+		}()
+		return a.personalProcess(runCtx, worker, proc, isLogin, markHealthy)
+	}
+
+	worker.supervisor = channelcore.NewSupervisor(func(state string, err error) {
+		a.mu.Lock()
+		if a.personal[p.ID] == worker && ctx.Err() == nil {
+			worker.qr = ""
+			if state != "" {
+				worker.state = state
+			}
+		}
+		a.mu.Unlock()
+		if err != nil && ctx.Err() == nil {
+			slog.Warn("personal channel adapter restarting", "plugin", p.ID, "state", state, "error", err)
+		}
+	})
+	a.wg.Go(func() {
+		channelcore.WatchSleepJump(ctx, 5*time.Second, 20*time.Second, worker.supervisor.Wake)
+	})
+	a.wg.Go(func() {
+		defer cancel()
+		isLoginAttempt := login
+		err := worker.supervisor.Run(ctx, func(genCtx context.Context, markHealthy func()) error {
+			curLogin := isLoginAttempt
+			runErr := runOnce(genCtx, curLogin, markHealthy)
+			a.mu.Lock()
+			st := worker.state
+			stillOwned := a.personal[p.ID] == worker
+			a.mu.Unlock()
+			if !stillOwned || ctx.Err() != nil {
+				return ctx.Err()
+			}
+			switch st {
+			case "expired", "dependency", "unsupported", "signedOut":
+				return channelcore.MarkTerminal(st, runErr)
+			}
+			if curLogin {
+				// If QR login succeeded and persisted an account, future reconnects run in listen mode;
+				// if QR login failed before signing in, do not loop QR logins automatically.
+				cfg, cerr := store.Get[personalConfig](ctx, a.Store.ReadDB(), "SELECT data FROM channel_connections WHERE kind=?", p.ID)
+				if cerr == nil && cfg.Account != "" {
+					isLoginAttempt = false
+					return runErr
+				}
+				return channelcore.MarkTerminal("error", runErr)
+			}
+			return runErr
+		})
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if a.personal[p.ID] != worker {
 			return
 		}
 		worker.qr = ""
-		if worker.state != "expired" && worker.state != "dependency" && worker.state != "unsupported" && worker.state != "signedOut" {
+		if worker.state != "expired" && worker.state != "dependency" && worker.state != "unsupported" && worker.state != "signedOut" && ctx.Err() == nil {
 			worker.state = "error"
 			if err != nil {
 				slog.Warn("personal channel adapter stopped", "plugin", p.ID, "error", err)
@@ -164,21 +252,29 @@ func (worker *personalWorker) call(request personalRequest) personalResponse {
 	}
 	select {
 	case <-ctx.Done():
+		// Notify personalProcess to remove the timed-out entry from pending so
+		// long-running workers never leak slots and hit the 64-entry cap.
+		if worker.cancelReq != nil {
+			select {
+			case worker.cancelReq <- request.ID:
+			default:
+			}
+		}
 		return personalResponse{Status: "unknown"}
 	case reply := <-call.reply:
 		return reply
 	}
 }
 
-func (a *App) personalProcess(worker *personalWorker, login bool) error {
-	ctx := worker.ctx
-	stop := context.AfterFunc(ctx, worker.process.Terminate)
-	messages := make(chan personalMessage, 32)
+func (a *App) personalProcess(ctx context.Context, worker *personalWorker, proc *device.Process, login bool, markHealthy func()) error {
+	stop := context.AfterFunc(ctx, proc.Terminate)
+	messages := make(chan personalMessage, 256)
+	genCtx, genCancel := context.WithCancel(ctx)
 	var group sync.WaitGroup
 	defer func() {
 		stop()
-		worker.cancel()
-		worker.process.Terminate()
+		genCancel()
+		proc.Terminate()
 		group.Wait()
 	}()
 	group.Add(2)
@@ -186,7 +282,7 @@ func (a *App) personalProcess(worker *personalWorker, login bool) error {
 		defer group.Done()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-genCtx.Done():
 				return
 			case message := <-messages:
 				a.receivePersonal(worker, message)
@@ -195,22 +291,24 @@ func (a *App) personalProcess(worker *personalWorker, login bool) error {
 	}()
 	go func() {
 		defer group.Done()
-		a.personalDeliveries(worker)
+		a.personalDeliveries(genCtx, worker)
 	}()
 	pending := map[string]chan personalResponse{}
 	for {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-genCtx.Done():
+			return genCtx.Err()
+		case id := <-worker.cancelReq:
+			delete(pending, id)
 		case call := <-worker.requests:
 			if len(pending) >= 64 {
 				return errors.New("channel stopped answering")
 			}
-			if err := worker.process.Send(call.request); err != nil {
+			if err := proc.Send(call.request); err != nil {
 				return err
 			}
 			pending[call.request.ID] = call.reply
-		case frame, ok := <-worker.process.Frames:
+		case frame, ok := <-proc.Frames:
 			if !ok {
 				return io.EOF
 			}
@@ -225,16 +323,16 @@ func (a *App) personalProcess(worker *personalWorker, login bool) error {
 				select {
 				case messages <- event.Message:
 				default:
-					return errors.New("channel inbox is full")
+					slog.Warn("personal channel inbox saturated; dropping message", "plugin", worker.install, "message", event.Message.ID)
 				}
-			} else if !a.personalState(worker, event, login) {
+			} else if !a.personalState(worker, event, login, markHealthy) {
 				return errors.New("channel identity or state rejected")
 			}
 		}
 	}
 }
 
-func (a *App) personalState(worker *personalWorker, event personalEvent, login bool) bool {
+func (a *App) personalState(worker *personalWorker, event personalEvent, login bool, markHealthy func()) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.personal[worker.install] != worker {
@@ -248,7 +346,7 @@ func (a *App) personalState(worker *personalWorker, event personalEvent, login b
 		worker.state, worker.qr = "pairing", event.QR
 	case "online":
 		_, config, err := a.personalConfig(worker.ctx, worker.install)
-		if err != nil || !personalID.MatchString(event.Account) || event.Region != config.Region || config.Session != worker.session ||
+		if err != nil || !isValidPersonalID(worker.builtinLarkx, event.Account) || event.Region != config.Region || config.Session != worker.session ||
 			(config.Account == "" && !login) || (config.Account != "" && config.Account != event.Account) {
 			return false
 		}
@@ -259,6 +357,9 @@ func (a *App) personalState(worker *personalWorker, event personalEvent, login b
 			}
 		}
 		worker.state, worker.qr = "online", ""
+		if markHealthy != nil {
+			markHealthy()
+		}
 	case "connecting", "expired", "dependency", "signedOut", "error":
 		worker.state, worker.qr = event.Event, ""
 		if event.Event == "connecting" && event.Phase == "preparing" {
@@ -274,7 +375,7 @@ func (a *App) personalState(worker *personalWorker, event personalEvent, login b
 }
 
 func (a *App) receivePersonal(worker *personalWorker, message personalMessage) {
-	if message.Created < worker.started || message.Created > time.Now().Add(time.Minute).Unix() {
+	if message.Created < worker.started-personalReconnectGraceSeconds || message.Created > time.Now().Add(time.Minute).Unix() {
 		return
 	}
 	a.mu.Lock()
@@ -283,7 +384,7 @@ func (a *App) receivePersonal(worker *personalWorker, message personalMessage) {
 		return
 	}
 	_, config, err := a.personalConfig(worker.ctx, worker.install)
-	route, command, body, matched := config.match(message)
+	route, command, body, matched := config.matchFor(worker.builtinLarkx, message)
 	if err != nil || !matched {
 		return
 	}
@@ -292,6 +393,9 @@ func (a *App) receivePersonal(worker *personalWorker, message personalMessage) {
 	var seen bool
 	err = a.Store.DB.QueryRowContext(worker.ctx, "SELECT EXISTS(SELECT 1 FROM runs WHERE command_id=?)", commandID).Scan(&seen)
 	if err != nil || seen {
+		return
+	}
+	if claimed, derr := channelcore.ClaimInbound(worker.ctx, a.Store, worker.install, binding, message.Chat+":"+message.ID, channelcore.DefaultInboundDedupTTL); derr == nil && !claimed {
 		return
 	}
 	agent, err := store.Get[model.Agent](worker.ctx, a.Store.DB, "SELECT data FROM agents WHERE id=?", route.AgentID)
@@ -538,31 +642,48 @@ func (a *App) finishPersonalContext(run model.Run, extra, mediaDir string, stage
 	}
 }
 
-func (a *App) personalDeliveries(worker *personalWorker) {
+func (a *App) personalDeliveries(ctx context.Context, worker *personalWorker) {
 	changed, unsubscribe := a.Store.Subscribe()
 	defer unsubscribe()
-	tick := time.NewTicker(time.Second)
+	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
-	for worker.ctx.Err() == nil {
+	for ctx.Err() == nil {
 		a.mu.Lock()
 		var delivery channelDelivery
 		var err error
+		retryWait := time.Duration(0)
 		if a.personal[worker.install] == worker && worker.state == "online" {
-			_, config, lookup := a.personalConfig(worker.ctx, worker.install)
+			_, config, lookup := a.personalConfig(ctx, worker.install)
 			if lookup == nil {
-				delivery, err = a.claimChannelDeliveryLocked(worker.ctx, personalBinding(worker.install, config))
+				binding := personalBinding(worker.install, config)
+				delivery, err = a.claimChannelDeliveryLocked(ctx, binding)
+				if err == nil && delivery.run.ID == "" && binding != "" {
+					retryWait = a.nextChannelDeliveryDelay(ctx, binding)
+				}
 			}
 		}
 		a.mu.Unlock()
-		if err != nil && worker.ctx.Err() == nil {
+		if err != nil && ctx.Err() == nil {
 			slog.Error("claim personal channel delivery", "error", err)
 		}
 		if delivery.run.ID != "" {
 			a.deliverPersonal(worker, delivery)
 			continue
 		}
+		if retryWait > 0 && retryWait < 5*time.Second {
+			timer := time.NewTimer(retryWait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-changed:
+				timer.Stop()
+			case <-timer.C:
+			}
+			continue
+		}
 		select {
-		case <-worker.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-changed:
 		case <-tick.C:
@@ -575,6 +696,8 @@ func (a *App) deliverPersonal(worker *personalWorker, delivery channelDelivery) 
 	var signature, replyMode string
 	err := a.Store.DB.QueryRowContext(worker.ctx, "SELECT chat,thread,signature,reply_mode FROM personal_channel_turns WHERE run_id=?", delivery.run.ID).Scan(&request.Chat, &request.Thread, &signature, &replyMode)
 	status, answer := "failed", ""
+	nextAttempts := delivery.attempts
+	nextRetryAt := int64(0)
 	if err == nil {
 		if replyMode == string(model.PersonalChannelReplyPlain) && request.Thread == "" {
 			request.NoQuote = true
@@ -586,9 +709,17 @@ func (a *App) deliverPersonal(worker *personalWorker, delivery channelDelivery) 
 		}
 		result := worker.call(request)
 		switch {
-		case result.Status == "ok" && personalID.MatchString(result.RemoteID):
+		case result.Status == "ok" && isValidPersonalID(worker.builtinLarkx, result.RemoteID):
 			status, answer = "sent", result.RemoteID
-		case result.Status != "failed":
+		case result.Status == "failed":
+			if delay, ok := channelRetryDelay(delivery.attempts); ok {
+				status = "pending"
+				nextAttempts = delivery.attempts + 1
+				nextRetryAt = time.Now().Add(delay).UnixMilli()
+			} else {
+				status = "failed"
+			}
+		default:
 			status = "unknown"
 		}
 	}
@@ -600,7 +731,7 @@ func (a *App) deliverPersonal(worker *personalWorker, delivery channelDelivery) 
 				return err
 			}
 		}
-		return setChannelDelivery(ctx, tx, delivery.run, delivery.part, status)
+		return setChannelDeliveryRetry(ctx, tx, delivery.run, delivery.part, status, nextAttempts, nextRetryAt)
 	})
 	if err != nil {
 		slog.Error("save personal channel receipt", "run", delivery.run.ID, "error", err)

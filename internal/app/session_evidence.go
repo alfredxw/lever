@@ -428,7 +428,7 @@ func (a *App) UpsertSessionEvidence(ctx context.Context, sessionID string, input
 		if err != nil {
 			return err
 		}
-		if err := checkDesktopChat(chat); err != nil {
+		if err := a.checkDesktopChat(ctx, tx, chat); err != nil {
 			return err
 		}
 		agent, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", chat.AgentID)
@@ -484,7 +484,7 @@ func (a *App) RemoveSessionEvidence(ctx context.Context, sessionID, rawKey strin
 		if err != nil {
 			return err
 		}
-		if err := checkDesktopChat(chat); err != nil {
+		if err := a.checkDesktopChat(ctx, tx, chat); err != nil {
 			return err
 		}
 		agent, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", chat.AgentID)

@@ -9,8 +9,8 @@ import (
 )
 
 func TestPerfIndexesPresentWithoutSchemaBump(t *testing.T) {
-	if CurrentSchemaVersion != 17 {
-		t.Fatalf("CurrentSchemaVersion = %d, want 17", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 18 {
+		t.Fatalf("CurrentSchemaVersion = %d, want 18", CurrentSchemaVersion)
 	}
 	dir := t.TempDir()
 	s, err := Open(dir)

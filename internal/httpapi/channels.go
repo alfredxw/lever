@@ -153,7 +153,117 @@ func (s *Server) channelRoutes(mux *http.ServeMux) {
 		v, err := a.CheckFeishuBotScopes(r.Context(), r.PathValue("id"))
 		respond(w, v, err)
 	})
+	mux.HandleFunc("GET /api/channels/summary", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, a.ChannelSummaries(r.Context()), nil)
+	})
+	mux.HandleFunc("POST /api/channels/{bindingId}/reconnect", func(w http.ResponseWriter, r *http.Request) {
+		err := a.ReconnectChannelBinding(r.Context(), r.PathValue("bindingId"))
+		respond(w, map[string]bool{"reconnecting": err == nil}, err)
+	})
+	mux.HandleFunc("GET /api/plugins/{id}/channel-icon", func(w http.ResponseWriter, r *http.Request) {
+		svg, err := a.ChannelPluginIconSVG(r.Context(), r.PathValue("id"))
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_, _ = w.Write([]byte(svg))
+	})
+	mux.HandleFunc("GET /api/plugins/{id}/bot-channel", func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.BotChannelView(r.Context(), r.PathValue("id"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/plugins/{id}/bot-channel/bots", func(w http.ResponseWriter, r *http.Request) {
+		var in model.BotCreateInput
+		if err := read(w, r, &in); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.CreateBotChannelBot(r.Context(), r.PathValue("id"), in)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /api/plugins/{id}/bot-channel/bots/{botId}/credentials", func(w http.ResponseWriter, r *http.Request) {
+		var in model.BotCredentialsInput
+		if err := read(w, r, &in); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.UpdateBotChannelCredentials(r.Context(), r.PathValue("id"), r.PathValue("botId"), in)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /api/plugins/{id}/bot-channel/bots/{botId}/settings", func(w http.ResponseWriter, r *http.Request) {
+		var in model.BotInstanceSettings
+		if err := read(w, r, &in); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.UpdateBotChannelSettings(r.Context(), r.PathValue("id"), r.PathValue("botId"), in)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /api/plugins/{id}/bot-channel/bots/{botId}/enabled", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := read(w, r, &in); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.SetBotChannelBotEnabled(r.Context(), r.PathValue("id"), r.PathValue("botId"), in.Enabled)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("DELETE /api/plugins/{id}/bot-channel/bots/{botId}", func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.DeleteBotChannelBot(r.Context(), r.PathValue("id"), r.PathValue("botId"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/plugins/{id}/bot-channel/bots/{botId}/reconnect", func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.ReconnectBotChannelBot(r.Context(), r.PathValue("id"), r.PathValue("botId"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/plugins/{id}/bot-channel/bots/{botId}/test", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, map[string]bool{"sent": true}, a.TestBotChannelBot(r.Context(), r.PathValue("id"), r.PathValue("botId")))
+	})
+	mux.HandleFunc("POST /api/plugins/{id}/bot-channel/bots/{botId}/pair", func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.PairBotChannelBot(r.Context(), r.PathValue("id"), r.PathValue("botId"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/plugins/{id}/bot-channel/bots/{botId}/binding", func(w http.ResponseWriter, r *http.Request) {
+		var in model.ChannelPairInput
+		if err := read(w, r, &in); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.ConfirmBotChannelPair(r.Context(), r.PathValue("id"), r.PathValue("botId"), in)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("DELETE /api/plugins/{id}/bot-channel/bots/{botId}/binding", func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.UnbindBotChannelDM(r.Context(), r.PathValue("id"), r.PathValue("botId"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/plugins/{id}/bot-channel/bots/{botId}/access-requests", func(w http.ResponseWriter, r *http.Request) {
+		var in model.BotAccessRequestInput
+		if err := read(w, r, &in); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.ResolveBotAccessRequest(r.Context(), r.PathValue("id"), r.PathValue("botId"), in)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /api/plugins/{id}/bot-channel/bots/{botId}/chats", func(w http.ResponseWriter, r *http.Request) {
+		chats, err := a.ListBotChannelChats(r.Context(), r.PathValue("id"), r.PathValue("botId"))
+		respond(w, chats, err)
+	})
+	mux.HandleFunc("GET /api/plugins/{id}/bot-channel/bots/{botId}/targets", func(w http.ResponseWriter, r *http.Request) {
+		targets, err := a.ListBotChannelTargets(r.Context(), r.PathValue("id"), r.PathValue("botId"), r.URL.Query().Get("agentId"))
+		respond(w, targets, err)
+	})
 	mux.HandleFunc("POST /api/runs/{id}/channel-reply/retry", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, map[string]bool{"queued": true}, a.RetryChannelReply(r.Context(), r.PathValue("id")))
+		var in model.ChannelRetryInput
+		if err := readOptionalLimit(w, r, &in, 1<<16); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		respond(w, map[string]bool{"queued": true}, a.RetryChannelReply(r.Context(), r.PathValue("id"), in.ConfirmUnknown))
 	})
 }

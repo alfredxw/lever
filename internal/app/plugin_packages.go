@@ -357,6 +357,7 @@ func (a *App) switchPluginLocked(ctx context.Context, id string, revision int64,
 		}
 	}
 	a.stopPersonalLocked(id)
+	a.stopBotChannelPlugin(id)
 	if a.eventPoll != nil && a.eventPoll.pluginID == id {
 		a.eventPoll.cancel()
 	}
@@ -367,8 +368,11 @@ func (a *App) switchPluginLocked(ctx context.Context, id string, revision int64,
 	if p.Enabled && len(m.Contributes.TaskSources) != 0 {
 		a.wakeTaskSources()
 	}
-	if p.Enabled && len(m.Contributes.Channels) != 0 {
+	if p.Enabled && isPersonalChannel(p) {
 		a.resumePersonalLocked(id)
+	}
+	if p.Enabled && isBotChannelPlugin(p) {
+		go a.syncBotChannelPlugin(id)
 	}
 	if obsolete != nil && (release == nil || obsolete.Package != release.Package) {
 		a.removePackage(obsolete)
@@ -448,7 +452,18 @@ func (a *App) pluginIdleLocked(ctx context.Context, q store.Queryer, p model.Plu
 			return conflict("Wait for the channel to connect, or cancel pairing first")
 		}
 	}
-	if len(p.Manifest.Contributes.Channels) == 0 {
+	if isBotChannelPlugin(p) {
+		var busy bool
+		err := q.QueryRowContext(ctx, `SELECT EXISTS(
+SELECT 1 FROM channel_deliveries d
+JOIN bot_channel_delivery_meta m ON m.run_id=d.run_id
+WHERE m.plugin_id=? AND d.status='sending')`, p.ID).Scan(&busy)
+		if err == nil && busy {
+			return conflict("Wait for active channel replies to finish sending first")
+		}
+		return err
+	}
+	if !isPersonalChannel(p) {
 		return nil
 	}
 	config, err := store.Get[personalConfig](ctx, q, "SELECT data FROM channel_connections WHERE kind=?", p.ID)

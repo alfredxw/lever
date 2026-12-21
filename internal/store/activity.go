@@ -40,7 +40,8 @@ const ConversationQuery = `SELECT COALESCE(CASE
     '$.usesAgentScope', json(CASE WHEN s.data->>'$.primaryRootId'=a.data->>'$.profile.primaryRootId'
       AND s.data->'$.roots'=a.data->'$.profile.roots' THEN 'true' ELSE 'false' END),
     '$.evidences', CASE WHEN json_type(s.data,'$.evidences')='array' AND json_array_length(s.data,'$.evidences')>0 THEN s.data->'$.evidences' END,
-    '$.prBinding', CASE WHEN json_type(s.data,'$.prBinding')='object' THEN json_remove(s.data->'$.prBinding','$.checks','$.unresolvedComments') END
+    '$.prBinding', CASE WHEN json_type(s.data,'$.prBinding')='object' THEN json_remove(s.data->'$.prBinding','$.checks','$.unresolvedComments') END,
+    '$.channel', CASE WHEN json_type(s.data,'$.channel')='object' THEN s.data->'$.channel' END
   )
 END,'null') FROM sessions s JOIN chats c ON c.id=s.chat_id LEFT JOIN agents a ON a.id=c.agent_id`
 

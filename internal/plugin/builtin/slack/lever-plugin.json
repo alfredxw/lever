@@ -1,0 +1,43 @@
+{
+  "manifestVersion": 1,
+  "id": "lever.slack",
+  "name": "Slack Bot",
+  "version": "1.0.0",
+  "contributes": {
+    "providers": [],
+    "channels": [
+      {
+        "id": "slack",
+        "name": "Slack Bot",
+        "driver": "bot-stdio-v1",
+        "icon": "icon.svg",
+        "setupGuide": "setup-manifest.json",
+        "fields": [
+          {
+            "id": "appToken",
+            "label": "App-Level Token (xapp-)",
+            "kind": "secret",
+            "required": true,
+            "placeholder": "xapp-1-..."
+          },
+          {
+            "id": "botToken",
+            "label": "Bot User OAuth Token (xoxb-)",
+            "kind": "secret",
+            "required": true,
+            "placeholder": "xoxb-..."
+          }
+        ],
+        "capabilities": {
+          "dm": true,
+          "group": true,
+          "threads": true,
+          "editMessage": true,
+          "reactions": true,
+          "listChats": true,
+          "maxMessageChars": 3500
+        }
+      }
+    ]
+  }
+}

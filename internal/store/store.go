@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gofrs/flock"
 	"github.com/google/uuid"
@@ -129,6 +130,7 @@ func addStoreColumns(tx *sql.Tx) error {
 		{"personal_channel_turns", "reply_mode", "TEXT NOT NULL DEFAULT ''"},
 		{"channel_deliveries", "attempts", "INTEGER NOT NULL DEFAULT 0"},
 		{"channel_deliveries", "next_retry_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"channel_deliveries", "context_ready", "INTEGER NOT NULL DEFAULT 1"},
 		{"provider_catalogs", "updated_at", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var hasTable bool
@@ -757,10 +759,19 @@ func (s *Store) Recover(ctx context.Context) ([]RestartRun, error) {
 		if _, err := tx.Exec("UPDATE channel_deliveries SET status='unknown' WHERE status='sending'"); err != nil {
 			return err
 		}
+		if _, err := tx.Exec("UPDATE channel_deliveries SET context_ready=1 WHERE context_ready=0"); err != nil {
+			return err
+		}
 		if _, err := tx.Exec("UPDATE personal_channel_turns SET context_ready=1 WHERE context_ready=0"); err != nil {
 			return err
 		}
 		if _, err := tx.Exec("UPDATE feishu_delivery_meta SET data=json_set(data,'$.contextPending',json('false')) WHERE coalesce(json_extract(data,'$.contextPending'),0)=1"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("UPDATE bot_channel_delivery_meta SET data=json_set(data,'$.contextPending',json('false')) WHERE coalesce(json_extract(data,'$.contextPending'),0)=1"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM channel_inbound_dedup WHERE expires_at<=?", time.Now().UnixMilli()); err != nil {
 			return err
 		}
 		if _, err := tx.Exec("UPDATE personal_channel_turns SET reaction_status='unknown' WHERE reaction_status='pending'"); err != nil {

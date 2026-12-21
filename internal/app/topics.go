@@ -336,7 +336,7 @@ func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, 
 		if err != nil {
 			return err
 		}
-		if err := checkDesktopChat(chat); err != nil {
+		if err := a.checkDesktopChat(ctx, tx, chat); err != nil {
 			return err
 		}
 		if err := checkAutoTopicCapacity(ctx, tx, chat.ID, "", newAutoCount); err != nil {
@@ -497,7 +497,7 @@ func (a *App) createTopicsAsOperator(ctx context.Context, items []TopicCreateIte
 			if err != nil {
 				return err
 			}
-			if err := checkDesktopChat(chat); err != nil {
+			if err := a.checkDesktopChat(ctx, tx, chat); err != nil {
 				return err
 			}
 			agent, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", chat.AgentID)
@@ -623,7 +623,7 @@ WHERE r.id=? AND r.chat_id=? AND s.kind='main'`, sourceRunID, chatID)
 		if err != nil {
 			return err
 		}
-		if err := checkDesktopChat(chat); err != nil {
+		if err := a.checkDesktopChat(ctx, tx, chat); err != nil {
 			return err
 		}
 		agent, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", chat.AgentID)

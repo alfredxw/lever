@@ -233,7 +233,10 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("POST /peer/v1/runs/{id}/queue", p.AccessChat, "run", (*peerRequest).queueAction)
 	handle("POST /peer/v1/runs/{id}/cancel-retry", p.AccessChat, "run", (*peerRequest).cancelAutoRetry)
 	handle("POST /peer/v1/runs/{id}/notifications/act", p.AccessChat, "run", (*peerRequest).actOnRunNotifications)
+	handle("POST /peer/v1/runs/{id}/channel-reply/retry", p.AccessChat, "run", (*peerRequest).retryChannelReply)
 	handle("POST /peer/v1/runs/{id}/{action}", p.AccessChat, "run", (*peerRequest).runAction)
+	handle("GET /peer/v1/channels/summary", p.AccessChat, "", (*peerRequest).channelsSummary)
+	handle("POST /peer/v1/channels/{bindingId}/reconnect", p.AccessAdmin, "", (*peerRequest).reconnectChannel)
 	handle("POST /peer/v1/requests/{id}/answer", p.AccessChat, "request", (*peerRequest).answer)
 	handle("POST /peer/v1/requests/{id}/cancel-timeout", p.AccessChat, "request", (*peerRequest).cancelRequestTimeout)
 	handle("POST /peer/v1/requests/{id}/clarify", p.AccessChat, "request", (*peerRequest).clarifyRequest)
@@ -736,7 +739,6 @@ func peerRun(r *model.Run, includeWorkspace bool) {
 	}
 	r.ChannelPrompt = ""
 	r.ChannelContext = ""
-	r.Channel = nil
 	r.TurnDiff = nil
 	r.Changes = nil
 	r.NativeTurnID = nil
@@ -1405,6 +1407,38 @@ func (q *peerRequest) runAction(w http.ResponseWriter, r *http.Request) (any, er
 		return nil, sql.ErrNoRows
 	}
 	return q.command(w, r, "run", kind)
+}
+func (q *peerRequest) retryChannelReply(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.actor.draining || q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
+	var in model.ChannelRetryInput
+	if err := peerOptionalBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	if err := q.host.App.RetryChannelReply(r.Context(), r.PathValue("id"), in.ConfirmUnknown); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"queued": true}, nil
+}
+func (q *peerRequest) channelsSummary(_ http.ResponseWriter, r *http.Request) (any, error) {
+	items := q.host.App.ChannelSummaries(r.Context())
+	if !q.policy.level.Allows(p.AccessAdmin) {
+		for i := range items {
+			items[i].Error = ""
+			items[i].Instances = nil
+		}
+	}
+	return items, nil
+}
+func (q *peerRequest) reconnectChannel(_ http.ResponseWriter, r *http.Request) (any, error) {
+	if q.actor.draining || q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
+	if err := q.host.App.ReconnectChannelBinding(r.Context(), r.PathValue("bindingId")); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"reconnecting": true}, nil
 }
 func (q *peerRequest) answer(w http.ResponseWriter, r *http.Request) (any, error) {
 	return q.command(w, r, "request", "answer")

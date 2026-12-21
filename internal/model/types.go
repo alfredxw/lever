@@ -533,6 +533,7 @@ type Conversation struct {
 	PinnedAt             int64             `json:"pinnedAt,omitempty"`
 	Evidences            []SessionEvidence `json:"evidences,omitempty"`
 	PRBinding            *SessionPRBinding `json:"prBinding,omitempty"`
+	Channel              *ChannelOrigin    `json:"channel,omitempty"`
 }
 
 // ReadRange covers (After, Through] in one session's event sequence.
@@ -1767,11 +1768,30 @@ type EventSourceField struct {
 	Placeholder string `json:"placeholder,omitempty"`
 }
 
+type ChannelCapabilities struct {
+	DM              bool `json:"dm,omitempty"`
+	Group           bool `json:"group,omitempty"`
+	Threads         bool `json:"threads,omitempty"`
+	EditMessage     bool `json:"editMessage,omitempty"`
+	Reactions       bool `json:"reactions,omitempty"`
+	History         bool `json:"history,omitempty"`
+	ListChats       bool `json:"listChats,omitempty"`
+	Contacts        bool `json:"contacts,omitempty"`
+	MediaInbound    bool `json:"mediaInbound,omitempty"`
+	MediaOutbound   bool `json:"mediaOutbound,omitempty"`
+	ProactiveSend   bool `json:"proactiveSend,omitempty"`
+	MaxMessageChars int  `json:"maxMessageChars,omitempty"`
+}
+
 type ChannelContribution struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Driver  string `json:"driver,omitempty"`
-	Command string `json:"command,omitempty"`
+	ID           string               `json:"id"`
+	Name         string               `json:"name"`
+	Driver       string               `json:"driver,omitempty"`
+	Command      string               `json:"command,omitempty"`
+	Icon         string               `json:"icon,omitempty"`
+	Fields       []EventSourceField   `json:"fields,omitempty"`
+	Capabilities *ChannelCapabilities `json:"capabilities,omitempty"`
+	SetupGuide   string               `json:"setupGuide,omitempty"`
 }
 
 type TaskSourceContribution struct {

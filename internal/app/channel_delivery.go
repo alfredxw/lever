@@ -98,6 +98,14 @@ ORDER BY r.sequence DESC LIMIT 1`, sessionID).Scan(&runID, &bindingID, &messageI
 		}
 		return out
 	}
+	if meta, err := store.Get[botDeliveryMeta](ctx, q, "SELECT data FROM bot_channel_delivery_meta WHERE run_id=?", runID); err == nil && meta.PluginID != "" {
+		meta.Reaction = ""
+		meta.ReactionDone = ""
+		meta.ContextPending = false
+		meta.StreamMessageID = ""
+		out.botMeta = &meta
+		return out
+	}
 	var turn personalTurn
 	var replyMode string
 	if err := q.QueryRowContext(ctx, `SELECT binding, chat, conversation, thread, command, signature, chat_name, reply_mode
@@ -579,7 +587,7 @@ func setChannelDeliveryRetry(ctx context.Context, tx *sql.Tx, run model.Run, par
 	return store.Event(tx, model.Event{Type: "channel-delivery", ChatID: run.ChatID, SessionID: run.SessionID})
 }
 
-func (a *App) RetryChannelReply(ctx context.Context, runID string) error {
+func (a *App) RetryChannelReply(ctx context.Context, runID string, confirmUnknown bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
@@ -589,14 +597,20 @@ func (a *App) RetryChannelReply(ctx context.Context, runID string) error {
 	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT COALESCE(json_extract(c.data,'$.channel'),'') FROM chats c JOIN runs r ON r.chat_id=c.id WHERE r.id=?", runID).Scan(&channel); err != nil {
 		return err
 	}
-	var binding string
-	if channel != "feishu" {
-		p, config, err := a.personalConfig(ctx, channel)
-		if err != nil || !p.Enabled || !config.Listening || config.Account == "" {
-			return conflict("The channel is no longer active")
+	if channel == "" {
+		// Pinned overrides route channel turns into regular Desktop chats (chats.channel == "").
+		var hasFeishu bool
+		if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM feishu_delivery_meta WHERE run_id=?)", runID).Scan(&hasFeishu); err == nil && hasFeishu {
+			channel = larkbot.ChannelID
+		} else {
+			var botPlugin string
+			if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT plugin_id FROM bot_channel_delivery_meta WHERE run_id=?", runID).Scan(&botPlugin); err == nil && botPlugin != "" {
+				channel = botPlugin
+			}
 		}
-		binding = personalBinding(channel, config)
-	} else {
+	}
+	var binding string
+	if channel == larkbot.ChannelID {
 		if !a.feishu.enabled {
 			return conflict("The channel is no longer active")
 		}
@@ -615,13 +629,31 @@ func (a *App) RetryChannelReply(ctx context.Context, runID string) error {
 			return conflict("The channel is no longer active")
 		}
 		binding = deliveryBinding
+	} else if p, config, err := a.personalConfig(ctx, channel); err == nil {
+		if !p.Enabled || !config.Listening || config.Account == "" {
+			return conflict("The channel is no longer active")
+		}
+		binding = personalBinding(channel, config)
+	} else {
+		var deliveryBinding string
+		if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT binding_id FROM channel_deliveries WHERE run_id=? AND part='answer'", runID).Scan(&deliveryBinding); err != nil {
+			return conflict("This channel reply is no longer retryable")
+		}
+		if !a.hasActiveBotChannelBinding(ctx, channel, deliveryBinding) {
+			return conflict("The channel is no longer active")
+		}
+		binding = deliveryBinding
 	}
 	return a.Store.Write(ctx, func(tx *sql.Tx) error {
 		run, err := store.Get[model.Run](ctx, tx, "SELECT data FROM runs WHERE id=?", runID)
 		if err != nil {
 			return err
 		}
-		result, err := tx.ExecContext(ctx, "UPDATE channel_deliveries SET status='pending', attempts=0, next_retry_at=0 WHERE run_id=? AND binding_id=? AND part='answer' AND status='failed'", runID, binding)
+		query := "UPDATE channel_deliveries SET status='pending', attempts=0, next_retry_at=0 WHERE run_id=? AND binding_id=? AND part='answer' AND status='failed'"
+		if confirmUnknown {
+			query = "UPDATE channel_deliveries SET status='pending', attempts=0, next_retry_at=0 WHERE run_id=? AND binding_id=? AND part='answer' AND status IN ('failed','unknown')"
+		}
+		result, err := tx.ExecContext(ctx, query, runID, binding)
 		if err != nil {
 			return err
 		}

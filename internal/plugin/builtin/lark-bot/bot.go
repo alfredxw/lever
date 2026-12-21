@@ -22,6 +22,7 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
+	"lever/internal/channelcore"
 	"lever/internal/model"
 	"lever/internal/plugin"
 )
@@ -64,6 +65,7 @@ type Bot struct {
 	appID, secret string
 	base          string
 	client        *http.Client
+	gate          *channelcore.RateGate
 	mu            sync.Mutex
 	token         string
 	expires       time.Time
@@ -79,6 +81,13 @@ func New(appID, secret, brand string) *Bot {
 		client: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
+		gate: channelcore.NewRateGate(channelcore.RateGateConfig{
+			QPS:              15,
+			Burst:            15,
+			FailureThreshold: 5,
+			FailureWindow:    30 * time.Second,
+			ProbeInterval:    30 * time.Second,
+		}),
 	}
 }
 
@@ -148,20 +157,36 @@ func (b *Bot) Listen(ctx context.Context, state func(string), receive func(conte
 	})
 	handler.Config.Logger = quietFeishuLogger{}
 	client := larkws.NewClient(b.appID, b.secret, larkws.WithDomain(b.base), larkws.WithHttpClient(b.client),
+		larkws.WithAutoReconnect(false),
 		larkws.WithLogger(quietFeishuLogger{}), larkws.WithEventHandler(handler),
 		larkws.WithOnReady(func() { state("online") }),
 		larkws.WithOnReconnected(func() { state("online") }),
 		larkws.WithOnDisconnected(func() { state("connecting") }),
 		larkws.WithOnError(func(err error) {
 			slog.Warn("Feishu WebSocket error", "appId", b.appID, "error", sanitizeWSError(err))
-			state("error")
 		}),
 	)
 	err := client.Start(ctx)
 	if err != nil && ctx.Err() == nil {
 		slog.Warn("Feishu WebSocket stopped", "appId", b.appID, "error", sanitizeWSError(err))
+		if isTerminalFeishuWSError(err) {
+			return channelcore.MarkTerminal("error", err)
+		}
 	}
 	return err
+}
+
+func isTerminalFeishuWSError(err error) bool {
+	var ce *larkws.ClientError
+	if !errors.As(err, &ce) {
+		return false
+	}
+	switch ce.Code {
+	case 10003, 10014, 20001, 1000040343, 1000040344:
+		return true
+	}
+	msg := strings.ToLower(ce.Msg)
+	return strings.Contains(msg, "invalid app") || strings.Contains(msg, "app_secret")
 }
 
 type feishuPostElement struct {
@@ -1454,6 +1479,29 @@ func (b *Bot) accessToken(ctx context.Context) (string, error) {
 }
 
 func (b *Bot) request(ctx context.Context, method, path, token string, body any, out any) error {
+	gated := b.gate != nil && method != http.MethodGet && !strings.HasPrefix(path, "/open-apis/auth/")
+	if gated {
+		if err := b.gate.Acquire(ctx, b.appID); err != nil {
+			if errors.Is(err, channelcore.ErrCircuitOpen) {
+				return fmt.Errorf("%w: %v", errRetryable, err)
+			}
+			return err
+		}
+	}
+	err := b.requestOnce(ctx, method, path, token, body, out)
+	if gated {
+		if err == nil {
+			b.gate.RecordSuccess(b.appID)
+		} else if IsRetryableError(err) || err.Error() == "cannot reach Feishu API" {
+			b.gate.RecordFailure(b.appID)
+		} else {
+			b.gate.ReleaseProbe(b.appID)
+		}
+	}
+	return err
+}
+
+func (b *Bot) requestOnce(ctx context.Context, method, path, token string, body any, out any) error {
 	var raw []byte
 	var reader io.Reader
 	if body != nil {

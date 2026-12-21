@@ -102,6 +102,7 @@ type App struct {
 	automationStarted        bool
 	feishu                   feishuChannel
 	personal                 map[string]*personalWorker
+	botChannels              *botChannelManager
 	pluginPreviews           map[string]*packagePreview
 	viewActionSem            map[string]chan struct{}
 	remoteCollab             RemoteCollaborator
@@ -186,7 +187,7 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		localStats:   localstats.NewService(s.ReadDB(), dir),
 		taskAdapters: builtin.TaskSourceAdapters(), taskSyncWake: make(chan struct{}, 1), taskReminderWake: make(chan struct{}, 1),
 		keepAwakeWake: make(chan struct{}, 1), preRunActive: map[string]bool{}, sessionNotifyKeys: map[string]map[string]time.Time{},
-		eventAdapters: builtin.EventSourceAdapters(), resourceAdapters: map[[2]string]plugin.ResourceSourceAdapter{}, personal: make(map[string]*personalWorker), pluginPreviews: make(map[string]*packagePreview), viewActionSem: make(map[string]chan struct{}),
+		eventAdapters: builtin.EventSourceAdapters(), resourceAdapters: map[[2]string]plugin.ResourceSourceAdapter{}, personal: make(map[string]*personalWorker), botChannels: newBotChannelManager(), pluginPreviews: make(map[string]*packagePreview), viewActionSem: make(map[string]chan struct{}),
 		remoteDelegationWake:     make(chan struct{}, 1),
 		typingUntil:              make(map[string]time.Time),
 		typingDeferSince:         make(map[string]time.Time),
@@ -292,6 +293,7 @@ func (a *App) Shutdown() {
 		delete(a.autoRetryTimers, id)
 	}
 	a.mu.Unlock()
+	a.stopAllBotChannels()
 	a.closeMCPOAuthFlows()
 	a.mcpGateway.Close()
 	a.revokeSessionMCPToken("")
@@ -1128,6 +1130,7 @@ type sendOrigin struct {
 	channel                *channelInput
 	feishu                 *feishuTurn
 	personal               *personalTurn
+	botChannel             *botChannelTurn
 	automation             *automationFire
 	triage                 *triageOrigin
 	notificationAct        *notificationActHook
@@ -1157,6 +1160,7 @@ func (o sendOrigin) isZero() bool {
 		o.channel == nil &&
 		o.feishu == nil &&
 		o.personal == nil &&
+		o.botChannel == nil &&
 		o.automation == nil &&
 		o.triage == nil &&
 		o.notificationAct == nil &&
@@ -1331,6 +1335,7 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 		var destination taskDestination
 		var personalDest personalDestination
 		var feishuDest feishuDestination
+		var botChannelDest botChannelDestination
 		var delegationDest delegationDestination
 		newChat := input.AgentID != ""
 		remoteNewDelegation := origin.remoteDelegation != nil && newChat
@@ -1345,6 +1350,12 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 			chat = feishuDest.chat
 			input.Operation = feishuDest.operation
 			input.SessionID = feishuDest.sessionID
+			newChat = chat.ID == ""
+		} else if origin.botChannel != nil {
+			botChannelDest, err = origin.botChannel.resolve(ctx, tx)
+			chat = botChannelDest.chat
+			input.Operation = botChannelDest.operation
+			input.SessionID = botChannelDest.sessionID
 			newChat = chat.ID == ""
 		} else if origin.triage != nil {
 			chat, err = resolveTriageChat(ctx, tx, input.AgentID)
@@ -1408,6 +1419,12 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 					title = "Feishu"
 				}
 				chat.Source, chat.Channel, chat.Title = "channel", larkbot.ChannelID, title
+			} else if turn := origin.botChannel; turn != nil {
+				title := botChannelDest.chatTitle
+				if title == "" {
+					title = turn.channelName
+				}
+				chat.Source, chat.Channel, chat.Title = "channel", turn.pluginID, title
 			}
 			if task != nil || origin.batchTasks != nil {
 				chat.Title, chat.Source = destination.title, destination.source
@@ -1459,7 +1476,7 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 		}
 		sessionWatchSend := origin.automation != nil && origin.automation.plan.Destination.Mode == "session"
 		if origin.channel == nil && origin.delegationWake == nil && !sessionWatchSend {
-			if err := checkDesktopChat(chat); err != nil {
+			if err := a.checkDesktopChat(ctx, tx, chat); err != nil {
 				return err
 			}
 		}
@@ -1599,7 +1616,7 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 			}
 		case input.Operation == "reply":
 			session, err = store.Get[model.Session](ctx, tx, "SELECT data FROM sessions WHERE id=?", input.SessionID)
-			if errors.Is(err, sql.ErrNoRows) && origin.feishu != nil {
+			if errors.Is(err, sql.ErrNoRows) && (origin.feishu != nil || origin.botChannel != nil) {
 				err = nil
 				input.Operation = "topic"
 				input.SessionID = ""
@@ -1661,6 +1678,11 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 				session.Channel = origin.feishu.origin
 				if kind == "topic" && feishuDest.sessionTitle != "" {
 					session.Title = feishuDest.sessionTitle
+				}
+			} else if origin.botChannel != nil {
+				session.Channel = origin.botChannel.origin
+				if kind == "topic" && botChannelDest.sessionTitle != "" {
+					session.Title = botChannelDest.sessionTitle
 				}
 			} else if task != nil && kind == "topic" {
 				session.Title, session.TaskID = task.Title, task.TaskID
@@ -1959,6 +1981,8 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 					err = origin.personal.record(ctx, tx, run.ID)
 				} else if origin.feishu != nil {
 					err = origin.feishu.record(ctx, tx, run)
+				} else if origin.botChannel != nil {
+					err = origin.botChannel.record(ctx, tx, run)
 				}
 				if err != nil {
 					return err
@@ -1991,6 +2015,9 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 		if turn := origin.personal; turn != nil {
 			run.ChannelPrompt = turn.prompt
 		} else if turn := origin.feishu; turn != nil {
+			run.ChannelPrompt = turn.prompt
+			run.ChannelContext = turn.context
+		} else if turn := origin.botChannel; turn != nil {
 			run.ChannelPrompt = turn.prompt
 			run.ChannelContext = turn.context
 		}
@@ -2146,6 +2173,8 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 					err = origin.personal.record(ctx, tx, run.ID)
 				} else if origin.feishu != nil {
 					err = origin.feishu.record(ctx, tx, run)
+				} else if origin.botChannel != nil {
+					err = origin.botChannel.record(ctx, tx, run)
 				}
 				if err != nil {
 					return err
@@ -2165,7 +2194,7 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 				if origin.delegationWake.channel != nil {
 					ch := origin.delegationWake.channel
 					parts := []string{"answer"}
-					if ch.feishuMeta != nil {
+					if ch.feishuMeta != nil || ch.botMeta != nil {
 						parts = append(parts, "request")
 					}
 					for _, part := range parts {
@@ -2175,6 +2204,10 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 					}
 					if ch.feishuMeta != nil {
 						if _, err = tx.ExecContext(ctx, "INSERT INTO feishu_delivery_meta(run_id,data) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET data=excluded.data", run.ID, store.JSON(ch.feishuMeta)); err != nil {
+							return err
+						}
+					} else if ch.botMeta != nil {
+						if _, err = tx.ExecContext(ctx, "INSERT INTO bot_channel_delivery_meta(run_id,plugin_id,data) VALUES(?,?,?) ON CONFLICT(run_id) DO UPDATE SET data=excluded.data", run.ID, ch.botMeta.PluginID, store.JSON(ch.botMeta)); err != nil {
 							return err
 						}
 					} else if ch.personalTurn != nil {

@@ -69,7 +69,7 @@ func (a *App) SendComparison(ctx context.Context, input model.ComparisonInput) (
 				return err
 			}
 		}
-		if err := checkDesktopChat(chat); err != nil {
+		if err := a.checkDesktopChat(ctx, tx, chat); err != nil {
 			return err
 		}
 		owner, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", chat.AgentID)

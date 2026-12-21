@@ -192,6 +192,142 @@ type ChannelTurn struct {
 	Status string `json:"status"`
 }
 
+type ChannelRetryInput struct {
+	ConfirmUnknown bool `json:"confirmUnknown,omitempty"`
+}
+
+type ChannelInstanceStatus struct {
+	BindingID  string `json:"bindingId"`
+	Name       string `json:"name"`
+	Enabled    bool   `json:"enabled"`
+	Connection string `json:"connection"`
+	Error      string `json:"error,omitempty"`
+}
+
+// ChannelSummary exposes cross-platform metadata and health for every built-in
+// or plugin-provided messaging channel.
+type ChannelSummary struct {
+	Channel     string                  `json:"channel"`
+	PluginID    string                  `json:"pluginId"`
+	Name        string                  `json:"name"`
+	Mode        string                  `json:"mode"` // "bot" | "personal"
+	ReadOnly    bool                    `json:"readOnly"`
+	Enabled     bool                    `json:"enabled"`
+	Configured  bool                    `json:"configured"`
+	Connection  string                  `json:"connection"`
+	BuiltinIcon string                  `json:"builtinIcon,omitempty"` // "feishu" | "larkx" | "telegram" | "slack" | "discord"
+	HasIcon     bool                    `json:"hasIcon,omitempty"`
+	BotCount    int                     `json:"botCount,omitempty"`
+	OnlineCount int                     `json:"onlineCount,omitempty"`
+	Error       string                  `json:"error,omitempty"`
+	Instances   []ChannelInstanceStatus `json:"instances,omitempty"`
+}
+
+type BotChannelView struct {
+	PluginID     string               `json:"pluginId"`
+	ChannelID    string               `json:"channelId"`
+	Name         string               `json:"name"`
+	Enabled      bool                 `json:"enabled"`
+	Configured   bool                 `json:"configured"`
+	Connection   string               `json:"connection"`
+	Fields       []EventSourceField   `json:"fields"`
+	Capabilities ChannelCapabilities  `json:"capabilities"`
+	SetupGuide   string               `json:"setupGuide,omitempty"`
+	Bots         []BotInstanceView    `json:"bots"`
+}
+
+type BotInstanceView struct {
+	ID              string              `json:"id"`
+	BotID           string              `json:"botId,omitempty"`
+	BotName         string              `json:"botName,omitempty"`
+	BotUsername     string              `json:"botUsername,omitempty"`
+	Enabled         bool                `json:"enabled"`
+	Connection      string              `json:"connection"`
+	Error           string              `json:"error,omitempty"`
+	OwnerName       string              `json:"ownerName,omitempty"`
+	ChatID          string              `json:"chatId,omitempty"`
+	Paired          bool                `json:"paired"`
+	PairCode        string              `json:"pairCode,omitempty"`
+	PairCandidate   string              `json:"pairCandidate,omitempty"`
+	PairLocked      bool                `json:"pairLocked,omitempty"`
+	LastMessageAt   string              `json:"lastMessageAt,omitempty"`
+	ConfiguredFields map[string]string  `json:"configuredFields,omitempty"`
+	PendingRequests []BotAccessRequest  `json:"pendingRequests,omitempty"`
+	Settings        BotInstanceSettings `json:"settings"`
+}
+
+type BotAccessRequest struct {
+	UserID      string `json:"userId"`
+	Name        string `json:"name,omitempty"`
+	Preview     string `json:"preview,omitempty"`
+	RequestedAt string `json:"requestedAt"`
+}
+
+type BotAccessRequestInput struct {
+	UserID string `json:"userId"`
+	Action string `json:"action"` // "allow_dm" | "grant_admin" | "block" | "dismiss"
+	Name   string `json:"name,omitempty"`
+}
+
+type BotInstanceSettings struct {
+	DisplayName         string            `json:"displayName,omitempty"`
+	AgentID             string            `json:"agentId,omitempty"`
+	Selection           *Selection        `json:"selection,omitempty"`
+	DMMode              string            `json:"dmMode,omitempty"` // "continuous" | "topic"
+	Streaming           bool              `json:"streaming"`
+	Reaction            string            `json:"reaction,omitempty"`
+	ReactionDone        string            `json:"reactionDone,omitempty"`
+	GroupEnabled        bool              `json:"groupEnabled"`
+	GroupSessionMode    string            `json:"groupSessionMode,omitempty"` // "per_group" | "per_thread"
+	GroupIdleResetHours int               `json:"groupIdleResetHours,omitempty"`
+	GroupMention        string            `json:"groupMention,omitempty"`     // "at_only" | "thread_free" | "yield" | "free"
+	GroupReplyTarget    string            `json:"groupReplyTarget,omitempty"` // "topic" | "quote" | "main"
+	DMAccess            string            `json:"dmAccess,omitempty"`         // "admin" | "whitelist" | "all"
+	DMWhitelist         []string          `json:"dmWhitelist,omitempty"`
+	GroupAccess         string            `json:"groupAccess,omitempty"` // "whitelist" | "any"
+	Admins              []string          `json:"admins,omitempty"`
+	BlockedUsers        []string          `json:"blockedUsers,omitempty"`
+	HideLocalAddresses  bool              `json:"hideLocalAddresses"`
+	DefaultPrompt       string            `json:"defaultPrompt,omitempty"`
+	ChatOverrides       []BotChatOverride `json:"chatOverrides,omitempty"`
+}
+
+type BotChatOverride struct {
+	ID               string     `json:"id"`
+	ChatID           string     `json:"chatId"`
+	ChatName         string     `json:"chatName,omitempty"`
+	Enabled          bool       `json:"enabled"`
+	SessionMode      string     `json:"sessionMode,omitempty"` // "" | "per_group" | "per_thread" | "pinned"
+	TargetChatID     string     `json:"targetChatId,omitempty"`
+	TargetSessionID  string     `json:"targetSessionId,omitempty"`
+	TargetTitle      string     `json:"targetTitle,omitempty"`
+	IdleResetHours   *int       `json:"idleResetHours,omitempty"`
+	PromptMode       string     `json:"promptMode,omitempty"` // "append" | "replace"
+	Prompt           string     `json:"prompt,omitempty"`
+	Selection        *Selection `json:"selection,omitempty"`
+	GroupMention     string     `json:"groupMention,omitempty"`
+	GroupReplyTarget string     `json:"groupReplyTarget,omitempty"`
+}
+
+type BotKnownChat struct {
+	ChatID  string `json:"chatId"`
+	Name    string `json:"name"`
+	Members int    `json:"members,omitempty"`
+}
+
+type BotCreateInput struct {
+	DisplayName string               `json:"displayName,omitempty"`
+	AgentID     string               `json:"agentId,omitempty"`
+	Preset      string               `json:"preset,omitempty"` // "personal" | "dev" | "oncall"
+	Credentials map[string]string    `json:"credentials"`
+	Settings    *BotInstanceSettings `json:"settings,omitempty"`
+}
+
+type BotCredentialsInput struct {
+	DisplayName string            `json:"displayName,omitempty"`
+	Credentials map[string]string `json:"credentials"`
+}
+
 type ChannelOrigin struct {
 	Channel  string `json:"channel"`
 	ChatID   string `json:"chatId,omitempty"`

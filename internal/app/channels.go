@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"lever/internal/channelcore"
 	"lever/internal/model"
 	"lever/internal/plugin"
 	larkbot "lever/internal/plugin/builtin/lark-bot"
@@ -46,6 +47,7 @@ type channelRuntime struct {
 	brand        string
 	bot          *larkbot.Bot
 	streams      *feishuStreamManager
+	supervisor   *channelcore.Supervisor
 	ctx          context.Context
 	cancel       context.CancelFunc
 	state        string
@@ -662,8 +664,8 @@ func (a *App) findFeishuBotLocked(id string) (int, *feishuBotConfig) {
 
 func (a *App) StartChannels() {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.closed || a.feishu.started {
+		a.mu.Unlock()
 		return
 	}
 	a.feishu.started = true
@@ -671,10 +673,14 @@ func (a *App) StartChannels() {
 	p, err := store.Get[model.Plugin](a.ctx, a.Store.DB, "SELECT data FROM plugins WHERE id=?", larkbot.PluginID)
 	if err != nil {
 		slog.Error("load Feishu plugin state", "error", err)
+		a.mu.Unlock()
+		a.startBotChannels()
 		return
 	}
 	a.feishu.enabled = p.Installed && p.Enabled
 	a.syncFeishuRuntimesLocked()
+	a.mu.Unlock()
+	a.startBotChannels()
 }
 
 func (a *App) syncFeishuRuntimesLocked() {
@@ -741,22 +747,39 @@ func (a *App) startFeishuBotRuntimeLocked(cfg feishuBotConfig) {
 	r.bot = bot
 	r.streams = newFeishuStreamManager()
 	r.lastInfoSync = time.Now()
+	setState := func(state string) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if f.runtimes[r.botID] == r && ctx.Err() == nil {
+			r.state = state
+		}
+	}
+	r.supervisor = channelcore.NewSupervisor(func(state string, err error) {
+		setState(state)
+	})
 	a.scheduleFeishuUserHydrationLocked(r, collectBotUserIDs(cfg))
-	a.wg.Add(3)
+	a.wg.Add(4)
+	go func() {
+		defer a.wg.Done()
+		channelcore.WatchSleepJump(ctx, 5*time.Second, 20*time.Second, r.supervisor.Wake)
+	}()
 	go func() {
 		defer a.wg.Done()
 		a.refreshFeishuBotInfo(r, bot)
-		setState := func(state string) {
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			if f.runtimes[r.botID] == r && ctx.Err() == nil {
-				r.state = state
-			}
-		}
-		_ = r.bot.Listen(ctx, setState, func(ctx context.Context, message plugin.ChannelMessage) error {
-			return a.receiveChannelMessage(ctx, r, message)
+		err := r.supervisor.Run(ctx, func(genCtx context.Context, markHealthy func()) error {
+			return r.bot.Listen(genCtx, func(state string) {
+				if state == "online" {
+					markHealthy()
+				}
+				setState(state)
+			}, func(msgCtx context.Context, message plugin.ChannelMessage) error {
+				return a.receiveChannelMessage(msgCtx, r, message)
+			})
 		})
-		setState("error")
+		if err != nil && ctx.Err() == nil {
+			setState("error")
+			cancel()
+		}
 	}()
 	go func() {
 		defer a.wg.Done()
@@ -1863,6 +1886,13 @@ func (a *App) ensureActiveAgent(ctx context.Context, agentID string) error {
 
 func checkDesktopChat(chat model.Chat) error {
 	if chat.Channel == larkbot.ChannelID {
+		return conflict("Continue this conversation in its messaging channel")
+	}
+	return nil
+}
+
+func (a *App) checkDesktopChat(ctx context.Context, q store.Queryer, chat model.Chat) error {
+	if a.isReadOnlyBotChannel(ctx, q, chat.Channel) {
 		return conflict("Continue this conversation in its messaging channel")
 	}
 	return nil

@@ -13,6 +13,7 @@ import (
 
 	"lever/internal/model"
 	"lever/internal/plugin"
+	"lever/internal/plugin/builtin"
 	"lever/internal/plugin/builtin/larkx"
 	"lever/internal/store"
 )
@@ -27,6 +28,17 @@ func (a *App) registerBuiltinChannelAdapters() {
 	resolve := a.resolveLarkxArchive
 	a.eventAdapters[[2]string{larkx.PluginID, larkx.EventSourceContributionID}] = larkx.EventSource{Resolve: resolve}
 	a.resourceAdapters[[2]string{larkx.PluginID, larkx.ResourceSourceContributionID}] = larkx.ResourceSource{Resolve: resolve}
+	a.botChannels.mu.Lock()
+	for id, drv := range builtin.BotChannelDrivers() {
+		a.botChannels.drivers[id] = drv
+	}
+	for id, guide := range builtin.BotChannelSetupGuides() {
+		a.botChannels.setupGuides[id] = guide
+	}
+	for id, svg := range builtin.BotChannelIcons() {
+		a.botChannels.icons[id] = svg
+	}
+	a.botChannels.mu.Unlock()
 }
 
 func (a *App) resolveLarkxArchive(ctx context.Context) (larkx.ArchiveTarget, error) {

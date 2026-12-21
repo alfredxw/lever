@@ -19,7 +19,6 @@ import (
 
 	"lever/internal/device"
 	"lever/internal/model"
-	larkbot "lever/internal/plugin/builtin/lark-bot"
 	"lever/internal/store"
 )
 
@@ -219,6 +218,11 @@ func (a *App) enqueueWatchChannelDeliveryTx(ctx context.Context, tx *sql.Tx, run
 	if target.feishuMeta != nil {
 		if _, err := tx.ExecContext(ctx, "INSERT INTO feishu_delivery_meta(run_id,data) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET data=excluded.data",
 			run.ID, store.JSON(target.feishuMeta)); err != nil {
+			return err
+		}
+	} else if target.botMeta != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO bot_channel_delivery_meta(run_id,plugin_id,data) VALUES(?,?,?) ON CONFLICT(run_id) DO UPDATE SET data=excluded.data",
+			run.ID, target.botMeta.PluginID, store.JSON(target.botMeta)); err != nil {
 			return err
 		}
 	} else if target.personalTurn != nil {
@@ -896,31 +900,43 @@ type WatchUpdateInput struct {
 	Enabled              *bool   `json:"enabled,omitempty"`
 }
 
-func (a *App) requireChannelWatchPermission(ctx context.Context, chatID, runID string) error {
-	var channel string
-	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT COALESCE(json_extract(data,'$.channel'),'') FROM chats WHERE id=?", chatID).Scan(&channel); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		return err
-	}
-	if channel != larkbot.ChannelID {
+func (a *App) requireChannelWatchPermission(ctx context.Context, _ string, runID string) error {
+	if runID == "" {
 		return nil
 	}
-	meta, err := store.Get[feishuDeliveryMeta](ctx, a.Store.ReadDB(), "SELECT data FROM feishu_delivery_meta WHERE run_id=?", runID)
+	if meta, err := store.Get[feishuDeliveryMeta](ctx, a.Store.ReadDB(), "SELECT data FROM feishu_delivery_meta WHERE run_id=?", runID); err == nil {
+		a.mu.Lock()
+		_, cfg := a.findFeishuBotLocked(meta.BotID)
+		allowed := cfg != nil && meta.RemoteUserID != "" && isFeishuAdmin(*cfg, cfg.Settings, meta.RemoteUserID)
+		a.mu.Unlock()
+		if !allowed {
+			return &Error{Status: http.StatusForbidden, Message: "Only bot admins can manage session watches in Feishu chats"}
+		}
+		return nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	meta, err := store.Get[botDeliveryMeta](ctx, a.Store.ReadDB(), "SELECT data FROM bot_channel_delivery_meta WHERE run_id=?", runID)
 	if errors.Is(err, sql.ErrNoRows) {
-		// Local or watch-triggered turn inside a Feishu session (already authorized when created).
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	a.mu.Lock()
-	_, cfg := a.findFeishuBotLocked(meta.BotID)
-	allowed := cfg != nil && meta.RemoteUserID != "" && isFeishuAdmin(*cfg, cfg.Settings, meta.RemoteUserID)
-	a.mu.Unlock()
+	bots, err := a.loadBotChannelBots(ctx, a.Store.ReadDB(), meta.PluginID)
+	if err != nil {
+		return err
+	}
+	var allowed bool
+	for _, cfg := range bots {
+		if cfg.ID == meta.BotID {
+			allowed = meta.RemoteUserID != "" && isBotAdmin(cfg, cfg.Settings, meta.RemoteUserID)
+			break
+		}
+	}
 	if !allowed {
-		return &Error{Status: http.StatusForbidden, Message: "Only bot admins can manage session watches in Feishu chats"}
+		return &Error{Status: http.StatusForbidden, Message: "Only bot admins can manage session watches in messaging channel chats"}
 	}
 	return nil
 }

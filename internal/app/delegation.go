@@ -14,7 +14,6 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"lever/internal/model"
-	larkbot "lever/internal/plugin/builtin/lark-bot"
 	"lever/internal/provider"
 	"lever/internal/store"
 	"lever/internal/workspace"
@@ -113,6 +112,7 @@ type delegationWakeChannel struct {
 	messageID    string
 	prompt       string
 	feishuMeta   *feishuDeliveryMeta
+	botMeta      *botDeliveryMeta
 	personalTurn *personalTurn
 }
 
@@ -1665,7 +1665,7 @@ WHERE child_run_id=? AND auto_wake=1 AND receipt_consumed=0 AND wake_run_id=''`,
 }
 
 func (a *App) lookupDelegationWakeChannel(parentChat model.Chat, parentSessionID string, parentRunIDs []string) *delegationWakeChannel {
-	return lookupSessionChannelTarget(a.ctx, a.Store.DB, parentChat, parentSessionID, parentRunIDs, parentChat.Channel == larkbot.ChannelID)
+	return lookupSessionChannelTarget(a.ctx, a.Store.DB, parentChat, parentSessionID, parentRunIDs, a.isReadOnlyBotChannel(a.ctx, a.Store.DB, parentChat.Channel))
 }
 
 func (a *App) deliverPendingDelegationReceiptsLocked(parentSessionID string) {

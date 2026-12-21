@@ -224,6 +224,9 @@ func (a *App) UpdatePlugin(ctx context.Context, id string, enabled, uninstall bo
 	a.mu.Lock()
 	var configurations []model.Provider
 	removePersonal := false
+	removeBotChannel := false
+	var botChannelSecrets []string
+	isBotPlugin := false
 	removeEventSources := false
 	removeTaskSources := false
 	removeViews := false
@@ -240,6 +243,7 @@ func (a *App) UpdatePlugin(ctx context.Context, id string, enabled, uninstall bo
 		if uninstall && p.Builtin {
 			return conflict("Built-in plugins can be disabled")
 		}
+		isBotPlugin = isBotChannelPlugin(p)
 		if !enabled || uninstall {
 			var err error
 			configurations, err = store.List[model.Provider](ctx, tx, "SELECT data FROM providers WHERE json_extract(data,'$.pluginId')=?", id)
@@ -256,7 +260,8 @@ func (a *App) UpdatePlugin(ctx context.Context, id string, enabled, uninstall bo
 			removed = p
 			p.Installed = false
 			p.Enabled = false
-			removePersonal = len(p.Manifest.Contributes.Channels) != 0
+			removePersonal = isPersonalChannel(p)
+			removeBotChannel = isBotPlugin
 			removeEventSources = len(p.Manifest.Contributes.EventSources) != 0
 			removeTaskSources = len(p.Manifest.Contributes.TaskSources) != 0
 			removeViews = len(p.Manifest.Contributes.Views) != 0
@@ -272,6 +277,25 @@ func (a *App) UpdatePlugin(ctx context.Context, id string, enabled, uninstall bo
 					if err := cancelChannelDeliveries(ctx, tx, personalBinding(id, config)); err != nil {
 						return err
 					}
+				}
+				if _, err := tx.ExecContext(ctx, "DELETE FROM channel_connections WHERE kind=?", id); err != nil {
+					return err
+				}
+			}
+			if removeBotChannel {
+				bots, berr := a.loadBotChannelBots(ctx, tx, id)
+				if berr == nil {
+					for _, b := range bots {
+						if err := cancelChannelDeliveries(ctx, tx, b.ID); err != nil {
+							return err
+						}
+						if b.SecretID != "" {
+							botChannelSecrets = append(botChannelSecrets, b.SecretID)
+						}
+					}
+				}
+				if _, err := tx.ExecContext(ctx, "DELETE FROM channel_routes WHERE channel=?", id); err != nil {
+					return err
 				}
 				if _, err := tx.ExecContext(ctx, "DELETE FROM channel_connections WHERE kind=?", id); err != nil {
 					return err
@@ -315,6 +339,13 @@ func (a *App) UpdatePlugin(ctx context.Context, id string, enabled, uninstall bo
 	if err != nil {
 		return err
 	}
+	if isBotPlugin {
+		if !enabled || uninstall {
+			a.stopBotChannelPlugin(id)
+		} else {
+			a.syncBotChannelPlugin(id)
+		}
+	}
 	if waitPoll != nil {
 		<-waitPoll
 	}
@@ -323,6 +354,12 @@ func (a *App) UpdatePlugin(ctx context.Context, id string, enabled, uninstall bo
 			os.RemoveAll(filepath.Join(a.Store.Dir, "personal-channels", id)),
 			os.RemoveAll(filepath.Join(a.Store.Dir, "channel-archives", id)),
 		)
+	}
+	if removeBotChannel {
+		for _, sid := range botChannelSecrets {
+			_ = os.Remove(a.botSecretPath(sid))
+		}
+		err = errors.Join(err, os.RemoveAll(filepath.Join(a.Store.Dir, "bot-channels", id)))
 	}
 	if len(removed.Manifest.Contributes.ResourceSources) != 0 {
 		err = errors.Join(err, os.RemoveAll(a.resourceSourceCacheDir(id)))

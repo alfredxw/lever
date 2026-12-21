@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"lever/internal/channelcore"
 	"lever/internal/model"
 	"lever/internal/plugin"
 	larkbot "lever/internal/plugin/builtin/lark-bot"
@@ -266,7 +267,24 @@ func (turn *feishuTurn) record(ctx context.Context, tx *sql.Tx, run model.Run) e
 	return err
 }
 
-func (a *App) receiveChannelMessage(ctx context.Context, r *channelRuntime, m plugin.ChannelMessage) error {
+func (a *App) receiveChannelMessage(ctx context.Context, r *channelRuntime, m plugin.ChannelMessage) (retErr error) {
+	// Persistent pre-side-effect deduplication before acquiring App.mu so
+	// at-least-once WebSocket redeliveries never duplicate notices, /reset,
+	// access requests, or queued turns—even across daemon restarts.
+	if m.ID != "" && r != nil && r.botID != "" {
+		claimed, err := channelcore.ClaimInbound(ctx, a.Store, larkbot.ChannelID, r.botID, m.ID, channelcore.DefaultInboundDedupTTL)
+		if err != nil {
+			slog.Warn("Feishu inbound dedup check failed", "bot", r.botID, "message", m.ID, "error", err)
+		} else if !claimed {
+			return nil
+		} else {
+			defer func() {
+				if retErr != nil {
+					_ = channelcore.ReleaseInbound(context.Background(), a.Store, larkbot.ChannelID, r.botID, m.ID)
+				}
+			}()
+		}
+	}
 	a.mu.Lock()
 	f := &a.feishu
 	if a.closed || f.runtimes[r.botID] != r || ctx.Err() != nil {

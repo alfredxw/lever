@@ -76,7 +76,7 @@ func (a *App) ForkSession(ctx context.Context, sourceSessionID string, input mod
 		if err != nil {
 			return err
 		}
-		if err := checkDesktopChat(chat); err != nil {
+		if err := a.checkDesktopChat(ctx, readTx, chat); err != nil {
 			return err
 		}
 		agent, err = store.Get[model.Agent](ctx, readTx, "SELECT data FROM agents WHERE id=?", chat.AgentID)
@@ -226,7 +226,7 @@ ORDER BY position DESC LIMIT 1`, sourceSession.ID)
 		if err != nil {
 			return err
 		}
-		if err := checkDesktopChat(curChat); err != nil {
+		if err := a.checkDesktopChat(ctx, tx, curChat); err != nil {
 			return err
 		}
 		curAgent, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", curChat.AgentID)

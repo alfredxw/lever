@@ -28,6 +28,15 @@ type personalConfig struct {
 var personalCommand = regexp.MustCompile(`^/[\p{L}\p{N}_-]{1,48}$`)
 var personalReaction = regexp.MustCompile(`^[A-Za-z0-9_+-]{1,64}$`)
 var personalID = regexp.MustCompile(`^[1-9][0-9]{0,30}$`)
+var personalOpaqueID = regexp.MustCompile(`^[A-Za-z0-9._:@+-]{1,128}$`)
+var personalRegionRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
+
+func isValidPersonalID(builtinLarkx bool, id string) bool {
+	if builtinLarkx {
+		return personalID.MatchString(id)
+	}
+	return id != "" && id != "." && id != ".." && personalOpaqueID.MatchString(id)
+}
 
 const personalDefaultSignature = "AI · {agent}"
 
@@ -321,8 +330,11 @@ func (a *App) ConfigurePersonal(ctx context.Context, id string, settings model.P
 		return invalid("Invalid channel settings, reaction or context limit (0–50)")
 	}
 	for _, chat := range settings.ChatIDs {
-		if !personalID.MatchString(chat) {
-			return invalid("Use numeric conversation IDs")
+		if !isValidPersonalID(isBuiltinLarkx(p), chat) {
+			if isBuiltinLarkx(p) {
+				return invalid("Use numeric conversation IDs")
+			}
+			return invalid("Invalid conversation ID")
 		}
 	}
 	commands := map[string]bool{}
@@ -477,8 +489,21 @@ func (a *App) PersonalAction(ctx context.Context, id, action, region string) err
 	cancelBinding := ""
 	switch action {
 	case "login":
-		if config.Account != "" || region != "feishu" && region != "lark" {
-			return invalid("Sign out before pairing an account and choose Feishu or Lark")
+		if config.Account != "" {
+			return invalid("Sign out before pairing an account")
+		}
+		if isBuiltinLarkx(p) {
+			if region != "feishu" && region != "lark" {
+				return invalid("Sign out before pairing an account and choose Feishu or Lark")
+			}
+		} else {
+			region = strings.TrimSpace(region)
+			if region == "" {
+				region = "default"
+			}
+			if !personalRegionRe.MatchString(region) {
+				return invalid("Choose a valid channel region")
+			}
 		}
 		login = true
 		config.Region, config.Session, config.Listening = region, ID(), false
@@ -541,9 +566,7 @@ func (a *App) resumePersonalLocked(id string) {
 func (a *App) stopPersonalLocked(id string) {
 	if worker := a.personal[id]; worker != nil {
 		worker.cancel()
-		if worker.process != nil {
-			worker.process.Terminate()
-		}
+		worker.terminateProcess()
 		delete(a.personal, id)
 	}
 }
@@ -612,10 +635,14 @@ func composePersonalPrompt(builtinLarkx bool, channelName, region, kind string, 
 }
 
 func (config personalConfig) match(message personalMessage) (model.PersonalChannelRoute, string, string, bool) {
+	return config.matchFor(true, message)
+}
+
+func (config personalConfig) matchFor(builtinLarkx bool, message personalMessage) (model.PersonalChannelRoute, string, string, bool) {
 	if !config.Listening || config.Account == "" || message.Sender != config.Account || len(message.Text) > 128<<10 ||
-		!personalID.MatchString(message.ID) || !personalID.MatchString(message.Chat) ||
-		message.Kind != "dm" && message.Kind != "group" || message.Thread != "" && !personalID.MatchString(message.Thread) ||
-		message.Parent != "" && !personalID.MatchString(message.Parent) ||
+		!isValidPersonalID(builtinLarkx, message.ID) || !isValidPersonalID(builtinLarkx, message.Chat) ||
+		message.Kind != "dm" && message.Kind != "group" || message.Thread != "" && !isValidPersonalID(builtinLarkx, message.Thread) ||
+		message.Parent != "" && !isValidPersonalID(builtinLarkx, message.Parent) ||
 		len(config.ChatIDs) != 0 && !slices.Contains(config.ChatIDs, message.Chat) {
 		return model.PersonalChannelRoute{}, "", "", false
 	}

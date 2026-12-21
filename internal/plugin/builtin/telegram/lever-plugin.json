@@ -1,0 +1,34 @@
+{
+  "manifestVersion": 1,
+  "id": "lever.telegram",
+  "name": "Telegram Bot",
+  "version": "1.0.0",
+  "contributes": {
+    "providers": [],
+    "channels": [
+      {
+        "id": "telegram",
+        "name": "Telegram Bot",
+        "driver": "bot-stdio-v1",
+        "icon": "icon.svg",
+        "fields": [
+          {
+            "id": "botToken",
+            "label": "Bot Token",
+            "kind": "secret",
+            "required": true,
+            "placeholder": "123456789:AAH..."
+          }
+        ],
+        "capabilities": {
+          "dm": true,
+          "group": true,
+          "threads": true,
+          "editMessage": true,
+          "reactions": true,
+          "maxMessageChars": 4096
+        }
+      }
+    ]
+  }
+}

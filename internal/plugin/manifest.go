@@ -20,6 +20,7 @@ import (
 
 const ManifestFile = "lever-plugin.json"
 const PersonalChannelDriver = "personal-stdio-v1"
+const BotChannelStdioDriver = "bot-stdio-v1"
 const EventSourcePollDriver = "poll-stdio-v1"
 const TaskSourceStdioDriver = "task-stdio-v1"
 
@@ -66,6 +67,20 @@ func readDirectory(directory string, managed bool) (model.PluginManifest, string
 	for _, channel := range manifest.Contributes.Channels {
 		if _, err := PackageExecutable(directory, channel.Command); err != nil {
 			return manifest, "", err
+		}
+		if channel.Icon != "" {
+			if isFile, err := ValidateViewIcon(channel.Icon); err != nil {
+				return manifest, "", err
+			} else if isFile {
+				if _, err := ReadViewIconSVG(directory, channel.Icon); err != nil {
+					return manifest, "", err
+				}
+			}
+		}
+		if channel.SetupGuide != "" {
+			if _, err := ReadChannelSetupGuide(directory, channel.SetupGuide); err != nil {
+				return manifest, "", err
+			}
 		}
 	}
 	for _, source := range manifest.Contributes.EventSources {
@@ -193,13 +208,47 @@ func Validate(manifest model.PluginManifest) error {
 	taskSources := manifest.Contributes.TaskSources
 	views := manifest.Contributes.Views
 	if len(channels) > 1 {
-		return errors.New("Declare at most one local personal channel")
+		return errors.New("Declare at most one channel contribution")
 	}
 	if len(channels) == 1 {
-		if channels[0].Driver != PersonalChannelDriver ||
-			!identifier.MatchString(channels[0].ID) || strings.TrimSpace(channels[0].Name) == "" || len(channels[0].Name) > 100 ||
-			strings.TrimSpace(channels[0].Command) == "" || !filepath.IsLocal(channels[0].Command) {
-			return errors.New("Personal channels require driver personal-stdio-v1, valid ID, name, and package-relative command")
+		ch := channels[0]
+		if (ch.Driver != PersonalChannelDriver && ch.Driver != BotChannelStdioDriver) ||
+			!identifier.MatchString(ch.ID) || strings.TrimSpace(ch.Name) == "" || len(ch.Name) > 100 ||
+			strings.TrimSpace(ch.Command) == "" || !filepath.IsLocal(ch.Command) {
+			return errors.New("Channels require driver personal-stdio-v1 or bot-stdio-v1, valid ID, name, and package-relative command")
+		}
+		if ch.Icon != "" {
+			if _, err := ValidateViewIcon(ch.Icon); err != nil {
+				return err
+			}
+		}
+		if ch.SetupGuide != "" && !filepath.IsLocal(ch.SetupGuide) {
+			return errors.New("Channel setupGuide must stay inside the plugin package")
+		}
+		if ch.Capabilities != nil && (ch.Capabilities.MaxMessageChars < 0 || ch.Capabilities.MaxMessageChars > 65536) {
+			return errors.New("Channel maxMessageChars must be between 0 and 65536")
+		}
+		if len(ch.Fields) > 16 {
+			return errors.New("Channels can declare up to 16 credential fields")
+		}
+		seenFields := map[string]bool{}
+		for _, field := range ch.Fields {
+			if !identifier.MatchString(field.ID) || seenFields[field.ID] || strings.TrimSpace(field.Label) == "" || len(field.Label) > 100 {
+				return errors.New("Channel fields require unique IDs and labels")
+			}
+			seenFields[field.ID] = true
+			if field.Kind != "text" && field.Kind != "secret" {
+				return fmt.Errorf("Unsupported channel field kind: %s", field.Kind)
+			}
+			if field.Kind == "secret" && field.Default != "" {
+				return errors.New("Secret channel fields cannot define a default value")
+			}
+			if len(field.Default) > 512 || strings.ContainsAny(field.Default, "\x00\r\n") {
+				return fmt.Errorf("Invalid default value for channel field %s", field.ID)
+			}
+			if len(field.Placeholder) > 200 || strings.ContainsAny(field.Placeholder, "\x00\r\n") {
+				return fmt.Errorf("Invalid placeholder for channel field %s", field.ID)
+			}
 		}
 	}
 	if (len(channels) == 0 && len(providers) == 0 && len(eventSources) == 0 && len(resourceSources) == 0 && len(taskSources) == 0 && len(views) == 0) ||

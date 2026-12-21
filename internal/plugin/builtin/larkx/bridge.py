@@ -1501,11 +1501,63 @@ class Channel:
             return self.fetch_origin(chat, message)
         return raw, origin
 
+    async def catch_up_recent(self):
+        """After a WebSocket reconnect, scan recently updated feed chats for owner
+        slash commands that may have arrived during the brief disconnect window."""
+        feed_fn = getattr(self.client, "feed_chats", None)
+        if not callable(feed_fn) or not hasattr(self.client, "api"):
+            return
+        since = max(self.started, getattr(self, "last_seen_ts", self.started) - 60)
+        try:
+            chat_ids = await asyncio.to_thread(lambda: list(feed_fn(since, max_pages=1) or ())[:10])
+        except Exception:
+            return
+        if not chat_ids:
+            return
+        try:
+            chats_resp = await asyncio.to_thread(
+                self.client.api, "chats.PullChatsByIdsRequest", {"chatIds": chat_ids}
+            ) or {}
+        except Exception:
+            return
+        for cid, info in (chats_resp.get("chats") or {}).items():
+            if not isinstance(info, dict):
+                continue
+            latest = int(info.get("lastMessagePosition") or 0)
+            if latest <= 0:
+                continue
+            positions = list(range(max(1, latest - 9), latest + 1))
+            try:
+                msgs_resp = await asyncio.to_thread(
+                    self.client.api,
+                    "messages.PullMessagesByPositionsRequest",
+                    {"chatId": str(cid), "positions": positions},
+                ) or {}
+            except Exception:
+                continue
+            items = sorted(
+                (msgs_resp.get("messages") or {}).values(),
+                key=lambda item: int(item.get("createTime") or 0),
+            )
+            for raw in items:
+                created = int(raw.get("createTime") or 0)
+                if created < since:
+                    continue
+                origin = await asyncio.to_thread(self.origin, raw, str(cid))
+                if not origin:
+                    continue
+                if created > getattr(self, "last_seen_ts", self.started):
+                    self.last_seen_ts = created
+                emit(event="message", message=origin)
+
     async def incoming(self, pushed):
         if self.archive is not None:
             self.archive.enqueue_push(pushed)
+        ts = int(pushed.get("create_time") or 0)
+        if ts > getattr(self, "last_seen_ts", self.started):
+            self.last_seen_ts = ts
         if (str(pushed.get("from_id")) != self.owner or pushed.get("msg_type") not in (2, 4)
-                or int(pushed.get("create_time") or 0) < self.started
+                or ts < self.started
                 or not self.command_text(pushed).startswith("/")):
             return
         chat, message = identifier(pushed.get("chat_id")), identifier(pushed.get("msg_id"))
@@ -2045,10 +2097,20 @@ def _load_archive_module():
 
 
 async def listen(channel, region, expired):
+    ever_opened = False
+
     def on_open():
+        nonlocal ever_opened
         emit(event="online", account=channel.owner, region=region)
         if channel.archive is not None:
             channel.archive.schedule_backfill()
+        if ever_opened:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(channel.catch_up_recent())
+            except RuntimeError:
+                pass
+        ever_opened = True
 
     while True:
         try:

@@ -1,0 +1,41 @@
+{
+  "manifestVersion": 1,
+  "id": "lever.discord",
+  "name": "Discord Bot",
+  "version": "1.0.0",
+  "contributes": {
+    "providers": [],
+    "channels": [
+      {
+        "id": "discord",
+        "name": "Discord Bot",
+        "driver": "bot-stdio-v1",
+        "icon": "icon.svg",
+        "fields": [
+          {
+            "id": "botToken",
+            "label": "Bot Token",
+            "kind": "secret",
+            "required": true,
+            "placeholder": "MT..."
+          },
+          {
+            "id": "allowedGuildIds",
+            "label": "Allowed Server IDs (optional)",
+            "kind": "text",
+            "required": false,
+            "placeholder": "Comma-separated Guild IDs"
+          }
+        ],
+        "capabilities": {
+          "dm": true,
+          "group": true,
+          "threads": true,
+          "editMessage": true,
+          "reactions": true,
+          "maxMessageChars": 2000
+        }
+      }
+    ]
+  }
+}

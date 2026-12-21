@@ -21,7 +21,9 @@ import (
 // Version 15 adds decision audit columns to issues and project binding to task_sources.
 // Version 16 reconciles any previously queued issues back to todo and drops issue_queue.
 // Version 17 adds session_pr_watches and pr_watch_alerts for GitHub/GitLab PR/MR Watch tracking.
-const CurrentSchemaVersion = 17
+// Version 18 adds persistent channel inbound deduplication, catch-up cursors,
+// generic bot channel delivery metadata, and channel_deliveries.context_ready.
+const CurrentSchemaVersion = 18
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -33,7 +35,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v17",
+		FreshName:    "init_v18",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -102,6 +104,11 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 					_, err := tx.ExecContext(ctx, sessionPRWatchesDDL)
 					return err
 				},
+			},
+			{
+				Version: 18,
+				Name:    "channel_reliability_and_bot_channels",
+				Up:      migrateChannelReliability,
 			},
 		},
 		OnProgress: onProgress,
@@ -196,8 +203,45 @@ CREATE TABLE IF NOT EXISTS pr_watch_alerts(
 CREATE INDEX IF NOT EXISTS pr_watch_alerts_status ON pr_watch_alerts(status, updated_at);
 CREATE INDEX IF NOT EXISTS pr_watch_alerts_session ON pr_watch_alerts(session_id, status);`
 
+const channelReliabilityDDL = `CREATE TABLE IF NOT EXISTS channel_inbound_dedup(
+  channel TEXT NOT NULL,
+  binding_id TEXT NOT NULL,
+  remote_msg_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  PRIMARY KEY(channel, binding_id, remote_msg_id)
+);
+CREATE INDEX IF NOT EXISTS channel_inbound_dedup_expires ON channel_inbound_dedup(expires_at);
+CREATE TABLE IF NOT EXISTS channel_cursors(
+  binding_id TEXT NOT NULL,
+  remote_chat_id TEXT NOT NULL,
+  last_position INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(binding_id, remote_chat_id)
+);
+CREATE TABLE IF NOT EXISTS bot_channel_delivery_meta(
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  plugin_id TEXT NOT NULL,
+  data TEXT NOT NULL
+);`
+
+func migrateChannelReliability(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, channelReliabilityDDL); err != nil {
+		return err
+	}
+	var hasContextReady bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('channel_deliveries') WHERE name='context_ready')").Scan(&hasContextReady); err != nil {
+		return err
+	}
+	if !hasContextReady {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE channel_deliveries ADD COLUMN context_ready INTEGER NOT NULL DEFAULT 1"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func initFreshStore(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, freshStoreDDL+lateCoreTablesDDL+automationEventDeliveriesDDL+automationFollowDDL+sessionPRWatchesDDL); err != nil {
+	if _, err := tx.ExecContext(ctx, freshStoreDDL+lateCoreTablesDDL+automationEventDeliveriesDDL+automationFollowDDL+sessionPRWatchesDDL+channelReliabilityDDL); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, runChangeDiffsDDL); err != nil {
@@ -651,6 +695,7 @@ CREATE TABLE channel_deliveries(
   status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sending','sent','failed','unknown','cancelled')),
   attempts INTEGER NOT NULL DEFAULT 0,
   next_retry_at INTEGER NOT NULL DEFAULT 0,
+  context_ready INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY(run_id, part)
 );
 CREATE INDEX pending_channel_deliveries ON channel_deliveries(binding_id, part) WHERE status='pending';
@@ -823,6 +868,7 @@ CREATE TABLE IF NOT EXISTS channel_deliveries(
   status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sending','sent','failed','unknown','cancelled')),
   attempts INTEGER NOT NULL DEFAULT 0,
   next_retry_at INTEGER NOT NULL DEFAULT 0,
+  context_ready INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY(run_id, part)
 );
 CREATE INDEX IF NOT EXISTS pending_channel_deliveries ON channel_deliveries(binding_id, part) WHERE status='pending';
