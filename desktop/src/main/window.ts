@@ -20,6 +20,7 @@ import {
   readJsonFile,
   writeJsonFileAtomic,
 } from "./util";
+import { createWindowOpenGuard } from "./windowOpenGuard";
 
 const WINDOW_STATE_FILE = "desktop-window-state.json";
 const DEFAULT_WIDTH = 1320;
@@ -145,8 +146,8 @@ export function applyWindowsCaptionTheme(
 
 export function createMainWindow(opts: {
   dataDir: string;
-  origin: string;
-  pairUrl: string;
+  getTrustedOrigin: () => string;
+  getPairUrl: () => string;
   preloadPath: string;
   iconPath?: string;
   additionalArguments: string[];
@@ -195,7 +196,8 @@ export function createMainWindow(opts: {
 
   const win = new BrowserWindow(windowOpts);
   const wc = win.webContents;
-  installTrustedSessionGuards(wc.session, opts.origin);
+  installTrustedSessionGuards(wc.session, opts.getTrustedOrigin);
+  const allowExternalWindowOpen = createWindowOpenGuard();
   let remoteKeyboard = false;
   function setRemoteKeyboard(active: boolean) {
     if (remoteKeyboard === active || wc.isDestroyed()) return;
@@ -252,14 +254,35 @@ export function createMainWindow(opts: {
     saveWindowState(opts.dataDir, win);
   });
 
-  wc.setWindowOpenHandler(({ url }) => {
-    openExternalSafe(url);
+  const openExternalGuarded = (url: string, disposition?: string) => {
+    let parsed: URL;
+    try {
+      parsed = parseBrowserURL(url);
+    } catch {
+      return;
+    }
+    const visible = !win.isDestroyed() && win.isVisible();
+    if (
+      allowExternalWindowOpen({
+        disposition,
+        windowVisible: visible,
+      })
+    ) {
+      openExternalSafe(parsed.toString());
+    } else {
+      opts.onLog?.(
+        `blocked external window open disposition=${disposition ?? "navigate"} visible=${visible}`,
+      );
+    }
+  };
+  wc.setWindowOpenHandler((details) => {
+    openExternalGuarded(details.url, details.disposition);
     return { action: "deny" };
   });
   const guardTrustedUrl = (event: Electron.Event, url: string) => {
-    if (!isTrustedOriginURL(url, opts.origin)) {
+    if (!isTrustedOriginURL(url, opts.getTrustedOrigin())) {
       event.preventDefault();
-      openExternalSafe(url);
+      openExternalGuarded(url);
     }
   };
   wc.on("will-navigate", guardTrustedUrl);
@@ -291,7 +314,10 @@ export function createMainWindow(opts: {
   wc.on("context-menu", (_event, params) => {
     if (win.isDestroyed() || wc.isDestroyed()) return;
     let externalLink: string | undefined;
-    if (params.linkURL && !isTrustedOriginURL(params.linkURL, opts.origin)) {
+    if (
+      params.linkURL &&
+      !isTrustedOriginURL(params.linkURL, opts.getTrustedOrigin())
+    ) {
       try {
         parseBrowserURL(params.linkURL);
         externalLink = params.linkURL;
@@ -371,7 +397,10 @@ export function createMainWindow(opts: {
       !wc.isDestroyed()
     ) {
       crashRecoveries += 1;
-      void win.loadURL(opts.pairUrl).catch(() => {});
+      const pairUrl = opts.getPairUrl();
+      if (pairUrl) {
+        void win.loadURL(pairUrl).catch(() => {});
+      }
     }
   });
 
@@ -380,7 +409,7 @@ export function createMainWindow(opts: {
     opts.onResetBrowsers();
   });
 
-  void win.loadURL(opts.pairUrl).catch((err: unknown) => {
+  void win.loadURL(opts.getPairUrl()).catch((err: unknown) => {
     opts.onLog?.(`load workbench failed: ${String(err)}`);
     revealInitial();
   });

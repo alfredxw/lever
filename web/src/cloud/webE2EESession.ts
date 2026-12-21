@@ -1,9 +1,10 @@
-import { APIError } from "@/api/client";
-import type { Device } from "@/api/hub.gen";
-import { nudgeRealtimeReconnect } from "@/api/realtime";
+import { APIError } from "../api/client.ts";
+import type { Device } from "../api/hub.gen.ts";
+import { nudgeRealtimeReconnect } from "../api/realtime.ts";
 import {
   b64urlDecode,
   b64urlEncode,
+  buildWebE2EEClientAuthTranscript,
   buildWebE2EEClientTranscript,
   buildWebE2EEFullTranscript,
   concatBytes,
@@ -40,7 +41,7 @@ import {
   WEB_E2EE_PROTOCOL_VERSION,
   WireFrameDecoder,
   type BrowserEd25519Identity,
-} from "./crypto";
+} from "./crypto.ts";
 
 export type WebE2EEStatus = "connecting" | "connected" | "reconnecting" | "error";
 
@@ -165,6 +166,10 @@ export class TerminalE2EEError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+function isTerminalHandshakeStatus(status: number): boolean {
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
 
 function toRelayConnectWSUrl(endpoint: string, clientDeviceId: string, targetHostId: string): string {
@@ -900,6 +905,7 @@ export class WebE2EEHostSession {
 
     let hello: Record<string, unknown>;
     let clientTranscript: Uint8Array<ArrayBuffer>;
+    let pendingPairAuth: { code: string; deviceName: string } | null = null;
     if (this.cachedGrant) {
       clientTranscript = buildWebE2EEClientTranscript({
         authMode: "grant",
@@ -949,27 +955,21 @@ export class WebE2EEHostSession {
         this.markTerminalError(err.message, 403);
         throw err;
       }
+      // 2-phase encrypted pairing: never send the pairing code or client identity
+      // in plaintext before ECDH key agreement and host signature verification.
       clientTranscript = buildWebE2EEClientTranscript({
-        authMode: "pair",
+        authMode: "pair_e2ee",
         hostId: this.hostId,
         clientEphemeralPub: eph.publicKeyB64Url,
         clientNonce: clientNonceB64,
-        deviceId: this.identity.deviceId,
-        publicKey: this.identity.publicKeyB64Url,
-        code,
       });
-      const sig = await signEd25519(this.identity.privateKey, clientTranscript);
       hello = {
         v: WEB_E2EE_PROTOCOL_VERSION,
         clientEphemeralPub: eph.publicKeyB64Url,
         clientNonce: clientNonceB64,
-        authMode: "pair",
-        deviceId: this.identity.deviceId,
-        name: this.auth.deviceName,
-        publicKey: this.identity.publicKeyB64Url,
-        code,
-        signature: b64urlEncode(sig),
+        authMode: "pair_e2ee",
       };
+      pendingPairAuth = { code, deviceName: this.auth.deviceName };
     }
 
     if (this.disposed) {
@@ -981,7 +981,8 @@ export class WebE2EEHostSession {
     this.connectingWs = ws;
 
     const decoder = new WireFrameDecoder();
-    let handshakeDone = false;
+    let handshakeState: "server_hello" | "server_auth" | "done" = "server_hello";
+    let pendingKeys: { c2sKey: CryptoKey; s2cKey: CryptoKey } | null = null;
     let inboundChain: Promise<void> = Promise.resolve();
 
     await new Promise<void>((resolve, reject) => {
@@ -1072,7 +1073,7 @@ export class WebE2EEHostSession {
           .then(async () => {
             const frames = decoder.push(chunk);
             for (const frame of frames) {
-              if (!handshakeDone) {
+              if (handshakeState === "server_hello") {
                 const sh = JSON.parse(textDecoder.decode(frame)) as {
                   ok?: boolean;
                   status?: number;
@@ -1086,7 +1087,7 @@ export class WebE2EEHostSession {
                 if (!sh.ok) {
                   const status = sh.status ?? 403;
                   const msg = sh.error || `握手被拒绝 (${status})`;
-                  if (status === 401 || status === 403) {
+                  if (isTerminalHandshakeStatus(status)) {
                     throw new TerminalE2EEError(msg, status);
                   }
                   throw new Error(msg);
@@ -1116,6 +1117,33 @@ export class WebE2EEHostSession {
                 if (this.disposed) {
                   throw new Error("session closed");
                 }
+                if (pendingPairAuth) {
+                  const authTranscript = buildWebE2EEClientAuthTranscript(fullTranscript, {
+                    deviceId: this.identity.deviceId,
+                    publicKey: this.identity.publicKeyB64Url,
+                    code: pendingPairAuth.code,
+                  });
+                  const authSig = await signEd25519(this.identity.privateKey, authTranscript);
+                  const clientAuth = {
+                    deviceId: this.identity.deviceId,
+                    name: pendingPairAuth.deviceName,
+                    publicKey: this.identity.publicKeyB64Url,
+                    code: pendingPairAuth.code,
+                    signature: b64urlEncode(authSig),
+                  };
+                  const authWire = await sealWebE2EEWireFrame(
+                    keys.c2sKey,
+                    1,
+                    utf8Bytes(JSON.stringify(clientAuth)),
+                  );
+                  if (this.disposed || ws.readyState !== WebSocket.OPEN) {
+                    throw new Error("session closed");
+                  }
+                  pendingKeys = keys;
+                  handshakeState = "server_auth";
+                  ws.send(authWire);
+                  continue;
+                }
                 if (this.connectingWs === ws) this.connectingWs = null;
                 this.ws = ws;
                 this.c2sKey = keys.c2sKey;
@@ -1123,7 +1151,42 @@ export class WebE2EEHostSession {
                 this.c2sSeq = 0;
                 this.s2cSeq = 0;
                 this.lastInboundAt = Date.now();
-                handshakeDone = true;
+                handshakeState = "done";
+                if (!settled) {
+                  settled = true;
+                  clearTimeout(timer);
+                  resolve();
+                }
+              } else if (handshakeState === "server_auth") {
+                if (!pendingKeys) {
+                  throw new Error("missing handshake session keys");
+                }
+                const plain = await openWebE2EEPayload(pendingKeys.s2cKey, 1, frame);
+                const sa = JSON.parse(textDecoder.decode(plain)) as {
+                  ok?: boolean;
+                  status?: number;
+                  error?: string;
+                };
+                if (!sa.ok) {
+                  const status = sa.status ?? 403;
+                  const msg = sa.error || `配对被拒绝 (${status})`;
+                  if (isTerminalHandshakeStatus(status)) {
+                    throw new TerminalE2EEError(msg, status);
+                  }
+                  throw new Error(msg);
+                }
+                if (this.disposed) {
+                  throw new Error("session closed");
+                }
+                if (this.connectingWs === ws) this.connectingWs = null;
+                this.ws = ws;
+                this.c2sKey = pendingKeys.c2sKey;
+                this.s2cKey = pendingKeys.s2cKey;
+                this.c2sSeq = 1;
+                this.s2cSeq = 1;
+                this.lastInboundAt = Date.now();
+                pendingKeys = null;
+                handshakeState = "done";
                 if (!settled) {
                   settled = true;
                   clearTimeout(timer);
@@ -1423,13 +1486,15 @@ export class WebE2EEHostSession {
           continue;
         }
         try {
-          this.c2sSeq++;
-          const wireFrame = await sealWebE2EEWireFrame(this.c2sKey, this.c2sSeq, task.plain);
-          if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+          const ws = this.ws;
+          const key = this.c2sKey;
+          const seq = ++this.c2sSeq;
+          const wireFrame = await sealWebE2EEWireFrame(key, seq, task.plain);
+          if (this.ws !== ws || this.c2sKey !== key || ws.readyState !== WebSocket.OPEN) {
             task.reject(new Error("E2EE tunnel not connected"));
             continue;
           }
-          this.ws.send(wireFrame);
+          ws.send(wireFrame);
           task.resolve();
         } catch (err) {
           task.reject(err instanceof Error ? err : new Error(String(err)));

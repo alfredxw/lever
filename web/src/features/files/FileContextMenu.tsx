@@ -19,6 +19,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { isDesktopApp, desktopRuntime } from "@/api/desktop";
+import { useHost } from "@/api/hostContext";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Dialogs } from "@/api/desktop";
@@ -78,9 +79,11 @@ export function FileContextMenu({
   onRefresh: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const chat = useContext(ComposerContext);
   const source = useFileSource();
   const native = isDesktopApp();
+  const canOpenNative = native && !host.isRemote;
   const absolute = absoluteFilePath(target);
   const reference = fileReference(target);
   const copy = async (text: string, markup = "") => {
@@ -109,7 +112,7 @@ export function FileContextMenu({
       restoreFocus: directory,
       run: onOpen,
     },
-    ...(native && !absolute.startsWith("~")
+    ...(canOpenNative && !absolute.startsWith("~")
       ? [
           {
             id: "reveal",

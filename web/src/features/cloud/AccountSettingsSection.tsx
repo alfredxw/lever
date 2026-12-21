@@ -45,6 +45,7 @@ import {
 } from "@/features/settings/SettingsControls";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { AccountAvatar } from "./AccountAvatar";
+import { assertSafeHttpUrl, openSafeExternalUrl } from "./safeHttpUrl";
 import {
   ChangeEmailDialog,
   DeleteAccountDialog,
@@ -295,17 +296,18 @@ export function AccountSettingsSection({
               : undefined,
         },
       });
+      const safeAuthUrl = assertSafeHttpUrl(res.authUrl);
       setPendingOAuth({
         provider: res.provider || provider,
         intent,
         loginId: res.loginId,
         pollSecret: res.pollSecret,
         codeVerifier: res.codeVerifier,
-        authUrl: res.authUrl,
+        authUrl: safeAuthUrl,
         controlPlaneUrl: res.controlPlaneUrl || cloud?.controlPlaneUrl || "",
         expiresAt: res.expiresAt,
       });
-      window.open(res.authUrl, "_blank", "noopener,noreferrer");
+      openSafeExternalUrl(safeAuthUrl);
     } catch (err) {
       if (isReauthRequiredError(err)) {
         triggerStepUpReauth(async () => {
@@ -374,7 +376,13 @@ export function AccountSettingsSection({
         toast.success(t("cloudNav.signedOutToast"));
       } else if (action === "cloud_checkout" || action === "cloud_portal") {
         const url = typeof res?.url === "string" ? res.url : "";
-        if (url) window.open(url, "_blank", "noopener,noreferrer");
+        if (url) {
+          try {
+            openSafeExternalUrl(url);
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : String(err));
+          }
+        }
       }
       invalidateAll();
     },
@@ -646,13 +654,15 @@ export function AccountSettingsSection({
                   type="button"
                   size="sm"
                   variant="outline"
-                  onClick={() =>
-                    window.open(
-                      pendingOAuth.authUrl,
-                      "_blank",
-                      "noopener,noreferrer",
-                    )
-                  }
+                  onClick={() => {
+                    try {
+                      openSafeExternalUrl(pendingOAuth.authUrl);
+                    } catch (err) {
+                      toast.error(
+                        err instanceof Error ? err.message : String(err),
+                      );
+                    }
+                  }}
                 >
                   {t("cloudNav.oauthOpenBrowser")}
                 </Button>
@@ -1357,13 +1367,17 @@ export function AccountSettingsSection({
                             type="button"
                             size="sm"
                             variant="outline"
-                            onClick={() =>
-                              window.open(
-                                pendingOAuth.authUrl,
-                                "_blank",
-                                "noopener,noreferrer",
-                              )
-                            }
+                            onClick={() => {
+                              try {
+                                openSafeExternalUrl(pendingOAuth.authUrl);
+                              } catch (err) {
+                                toast.error(
+                                  err instanceof Error
+                                    ? err.message
+                                    : String(err),
+                                );
+                              }
+                            }}
                           >
                             {t("cloudNav.oauthOpenBrowser")}
                           </Button>

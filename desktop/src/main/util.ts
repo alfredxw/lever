@@ -23,8 +23,13 @@ const configuredTrustedSessions = new WeakSet<Session>();
 export function openExternalSafe(rawUrl: string): void {
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      void shell.openExternal(rawUrl).catch(() => {});
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.hostname &&
+      parsed.username === "" &&
+      parsed.password === ""
+    ) {
+      void shell.openExternal(parsed.toString()).catch(() => {});
     }
   } catch {
     // Ignore invalid URLs.
@@ -85,16 +90,19 @@ export function uniqueDownloadPath(dir: string, suggestedName: string): string {
 
 export function installTrustedSessionGuards(
   sess: Session,
-  trustedOrigin: string,
+  trustedOrigin: string | (() => string),
 ): void {
   if (configuredTrustedSessions.has(sess)) return;
   configuredTrustedSessions.add(sess);
+
+  const resolveOrigin =
+    typeof trustedOrigin === "function" ? trustedOrigin : () => trustedOrigin;
 
   sess.setPermissionRequestHandler((wc, permission, callback, details) => {
     const originUrl = details?.requestingUrl || wc.getURL();
     callback(
       TRUSTED_PERMISSIONS.has(permission) &&
-        isTrustedOriginURL(originUrl, trustedOrigin),
+        isTrustedOriginURL(originUrl, resolveOrigin()),
     );
   });
 
@@ -102,13 +110,13 @@ export function installTrustedSessionGuards(
     const originUrl = requestingOrigin || wc?.getURL() || "";
     return (
       TRUSTED_PERMISSIONS.has(permission) &&
-      isTrustedOriginURL(originUrl, trustedOrigin)
+      isTrustedOriginURL(originUrl, resolveOrigin())
     );
   });
 
   sess.on("will-download", (_event, item, wc) => {
     const sourceUrl = wc?.getURL() || item.getURL();
-    if (!isTrustedOriginURL(sourceUrl, trustedOrigin)) {
+    if (!isTrustedOriginURL(sourceUrl, resolveOrigin())) {
       item.cancel();
       return;
     }

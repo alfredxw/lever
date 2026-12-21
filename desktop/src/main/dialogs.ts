@@ -8,13 +8,15 @@ import {
   type MenuItemConstructorOptions,
   type WebContents,
 } from "electron";
-import { statSync } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { ContextMenuItem } from "../shared/contract";
 import { nativeText } from "./locale";
+import {
+  resolveExistingLocalPath,
+  resolveExistingLocalPathSync,
+  validateLocalFilesystemPath,
+} from "./pathSafety";
 import { openPreviewInSystemBrowser } from "./sidecar";
-import { expandHomePath } from "./util";
 
 function escapeMenuLabel(label: string): string {
   if (process.platform === "darwin") return label;
@@ -22,17 +24,13 @@ function escapeMenuLabel(label: string): string {
 }
 
 function resolveExistingDirectory(rawPath: string): string | undefined {
-  const expanded = expandHomePath(rawPath);
-  if (!expanded) return undefined;
+  if (!rawPath) return undefined;
   try {
-    const absolute = resolve(expanded);
-    if (statSync(absolute).isDirectory()) {
-      return absolute;
-    }
+    return resolveExistingLocalPathSync(rawPath, { requireDirectory: true });
   } catch {
-    // Non-existent or inaccessible defaultPath; let OS dialog pick default.
+    // Non-existent, unsafe (e.g. UNC), or inaccessible defaultPath; let OS dialog pick default.
+    return undefined;
   }
-  return undefined;
 }
 
 export class DialogsService {
@@ -109,7 +107,8 @@ export class DialogsService {
   }
 
   async openPath(targetPath: string): Promise<void> {
-    const err = await shell.openPath(expandHomePath(targetPath));
+    const canonical = await resolveExistingLocalPath(targetPath);
+    const err = await shell.openPath(canonical);
     if (err) throw new Error(err);
   }
 
@@ -126,20 +125,17 @@ export class DialogsService {
   }
 
   async openDirectory(targetPath: string): Promise<void> {
-    const expanded = expandHomePath(targetPath);
-    const canonical = await realpath(expanded);
-    const info = await stat(canonical);
-    if (!info.isDirectory()) {
-      throw new Error(`Not a directory: ${targetPath}`);
-    }
+    const canonical = await resolveExistingLocalPath(targetPath, {
+      requireDirectory: true,
+    });
     const err = await shell.openPath(canonical);
     if (err) throw new Error(err);
   }
 
   showItemInFolder(targetPath: string): void {
-    const absolute = resolve(expandHomePath(targetPath));
-    statSync(absolute);
-    shell.showItemInFolder(absolute);
+    const expanded = validateLocalFilesystemPath(targetPath);
+    resolveExistingLocalPathSync(targetPath);
+    shell.showItemInFolder(resolve(expanded));
   }
 
   async pickDirectories(

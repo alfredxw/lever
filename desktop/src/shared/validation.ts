@@ -98,6 +98,23 @@ export function isTrustedOriginURL(
   }
 }
 
+export function isSameDocumentURL(
+  currentUrl: string,
+  targetUrl: string,
+): boolean {
+  try {
+    const cur = new URL(currentUrl);
+    const next = new URL(targetUrl);
+    return (
+      cur.origin === next.origin &&
+      cur.pathname === next.pathname &&
+      cur.search === next.search
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function clippedText(value: string, limit: number): string {
   const chars = Array.from(value);
   if (chars.length <= limit) return value;

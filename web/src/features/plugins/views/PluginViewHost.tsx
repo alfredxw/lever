@@ -14,6 +14,10 @@ import type {
   PluginViewSession,
 } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
+import {
+  assertPluginExternalUrl,
+  createPluginExternalOpenLimiter,
+} from "./pluginExternalGuard";
 import type { PluginViewDescriptor } from "./pluginViewsModel";
 
 export type PluginChatComposeInput = {
@@ -95,11 +99,29 @@ type BridgeRequest = {
   params?: Record<string, unknown>;
 };
 
+function isPluginFrameVisible(
+  iframe: HTMLIFrameElement | null,
+  visibleProp: boolean,
+): boolean {
+  if (!visibleProp) return false;
+  if (
+    typeof document !== "undefined" &&
+    document.visibilityState !== "visible"
+  ) {
+    return false;
+  }
+  if (!iframe || !iframe.isConnected) return false;
+  if (iframe.closest("[hidden], [inert]") !== null) return false;
+  if (iframe.getClientRects().length === 0) return false;
+  return true;
+}
+
 export function PluginViewHost({
   descriptor,
   dark,
   context,
   reloadKey = 0,
+  visible = true,
   host,
   onTitleChange,
 }: {
@@ -107,12 +129,16 @@ export function PluginViewHost({
   dark: boolean;
   context: PluginViewContext;
   reloadKey?: number;
+  visible?: boolean;
   host: PluginBridgeHostActions;
   onTitleChange?: (title: string) => void;
 }) {
   const { i18n } = useTranslation();
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const portRef = useRef<MessagePort | null>(null);
+  const externalOpenLimiterRef = useRef<() => boolean>(
+    createPluginExternalOpenLimiter(),
+  );
   const hostRuntime = useHost();
   const [localReload, setLocalReload] = useState(0);
 
@@ -153,6 +179,8 @@ export function PluginViewHost({
   darkRef.current = dark;
   const localeRef = useRef(i18n.language);
   localeRef.current = i18n.language;
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
   const onTitleChangeRef = useRef(onTitleChange);
   onTitleChangeRef.current = onTitleChange;
 
@@ -354,12 +382,20 @@ export function PluginViewHost({
           return { ok: true };
         }
         case "ui.openExternal": {
-          const raw = String(params.url ?? "").trim();
-          const parsed = new URL(raw);
-          if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-            throw new Error("Only http and https URLs are allowed");
+          if (!isPluginFrameVisible(iframeRef.current, visibleRef.current)) {
+            const err = new Error(
+              "External links can only be opened while the plugin view is visible",
+            );
+            (err as Error & { code?: string }).code = "view_not_visible";
+            throw err;
           }
-          window.open(parsed.href, "_blank", "noopener,noreferrer");
+          const safeUrl = assertPluginExternalUrl(String(params.url ?? ""));
+          if (!externalOpenLimiterRef.current()) {
+            const err = new Error("Too many external links opened too quickly");
+            (err as Error & { code?: string }).code = "rate_limited";
+            throw err;
+          }
+          window.open(safeUrl, "_blank", "noopener,noreferrer");
           return { ok: true };
         }
         default: {

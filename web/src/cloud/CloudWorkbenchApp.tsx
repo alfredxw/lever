@@ -42,6 +42,7 @@ import {
   clearPeerCache,
   setApiWebSocketFactory,
 } from "@/api/client";
+import { clearClientNoteDrafts } from "@/features/tasks/useTaskNote";
 import {
   createHostRuntime,
   HostProvider,
@@ -205,10 +206,17 @@ import {
   WebE2EEHostSession,
   type WebE2EEStatus,
 } from "./webE2EESession";
+import {
+  assertSafeControlPlaneUrl,
+  assertSafeHttpUrl,
+  openSafeExternalUrl,
+  resolveControlPlaneBootState,
+} from "@/features/cloud/safeHttpUrl";
 import { WebE2EERouter } from "./webE2EERouter";
 
 const DEFAULT_CONTROL_PLANE = "https://api.lever.wang";
 const STORAGE_KEY = "lever.cloud.web.session.v1";
+const SAVED_CONTROL_PLANE_KEY = "lever.cloud.controlPlane.v1";
 const OAUTH_PENDING_KEY = "lever.cloud.oauth.pending.v1";
 const MAX_EAGER_CLOUD_TUNNELS = 8;
 
@@ -276,11 +284,35 @@ function detectBrowserName(): string {
   return os ? `${browser} on ${os}` : browser;
 }
 
-function initialControlPlaneUrl(): string {
-  if (typeof window === "undefined") return DEFAULT_CONTROL_PLANE;
-  const fromQuery = new URLSearchParams(window.location.search).get("cp")?.trim();
-  if (fromQuery) return normalizeOrigin(fromQuery);
-  return DEFAULT_CONTROL_PLANE;
+function loadSavedControlPlane(): string | null {
+  try {
+    return localStorage.getItem(SAVED_CONTROL_PLANE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveCustomControlPlane(url: string) {
+  try {
+    const safe = assertSafeControlPlaneUrl(url);
+    if (safe === DEFAULT_CONTROL_PLANE) {
+      localStorage.removeItem(SAVED_CONTROL_PLANE_KEY);
+    } else {
+      localStorage.setItem(SAVED_CONTROL_PLANE_KEY, safe);
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function stripControlPlaneQueryParam() {
+  if (typeof window === "undefined") return;
+  const params = new URLSearchParams(window.location.search);
+  if (!params.has("cp")) return;
+  params.delete("cp");
+  const nextSearch = params.toString();
+  const cleaned = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+  window.history.replaceState(null, "", cleaned);
 }
 
 function loadPersistedSession(): PersistedWebSession | null {
@@ -463,49 +495,142 @@ function CloudLoginView({
     identity: BrowserEd25519Identity,
   ) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n: i18nInst } = useTranslation();
+  const isZh = i18nInst.language.toLowerCase().startsWith("zh");
+  const initialCp = useMemo(
+    () =>
+      resolveControlPlaneBootState({
+        search: typeof window !== "undefined" ? window.location.search : "",
+        savedControlPlane: loadSavedControlPlane(),
+        defaultControlPlane: DEFAULT_CONTROL_PLANE,
+      }),
+    [],
+  );
   const [tab, setTab] = useState<LoginTab>("qr");
   const [ephemeral, setEphemeral] = useState(true);
-  const [controlPlaneUrl, setControlPlaneUrl] = useState(initialControlPlaneUrl);
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [error, setError] = useState("");
+  const [controlPlaneUrl, setControlPlaneUrl] = useState(initialCp.activeUrl);
+  const [pendingControlPlaneUrl, setPendingControlPlaneUrl] = useState<string | null>(
+    initialCp.pendingUrl,
+  );
+  const [draftControlPlaneUrl, setDraftControlPlaneUrl] = useState(
+    initialCp.draftUrl,
+  );
+  const [showAdvanced, setShowAdvanced] = useState(initialCp.expandAdvanced);
+  const [error, setError] = useState(() =>
+    initialCp.invalidQueryCp
+      ? isZh
+        ? "已忽略链接中无效的自定义服务器地址，当前使用默认服务器。"
+        : "Ignored an invalid custom server URL from the link; using the default server."
+      : "",
+  );
   const deviceName = useMemo(() => detectBrowserName(), []);
 
   // --- Tab 1: QR Temporary Login ---
   const qrIdentityRef = useRef<BrowserEd25519Identity | null>(null);
+  const lastAutoQrKeyRef = useRef<string | null>(null);
   const [qrChallenge, setQrChallenge] = useState<WebQRStartResponse | null>(null);
   const [qrLoading, setQrLoading] = useState(false);
   const [qrRemainingSec, setQrRemainingSec] = useState(0);
   const [copiedLink, setCopiedLink] = useState(false);
 
-  const startFreshQR = useCallback(async () => {
-    setError("");
-    setQrLoading(true);
-    try {
-      const id = await generateBrowserIdentity();
-      qrIdentityRef.current = id;
-      const res = await startWebQRLogin(controlPlaneUrl, id, deviceName);
-      setQrChallenge(res);
-      const sec = Math.max(0, Math.floor((Date.parse(res.expiresAt) - Date.now()) / 1000));
-      setQrRemainingSec(sec);
-    } catch (e) {
-      setQrChallenge(null);
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setQrLoading(false);
-    }
-  }, [controlPlaneUrl, deviceName]);
+  // --- Tab 2: Account Login (OAuth + Email OTP) ---
+  const [email, setEmail] = useState("");
+  const [otpCode, setOtpCode] = useState("");
+  const [otpSent, setOtpSent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [oauthProviders, setOauthProviders] = useState<CloudAuthProviderInfo[]>([]);
+  const [oauthBusyProvider, setOauthBusyProvider] = useState<string | null>(null);
 
   useEffect(() => {
-    if (tab !== "qr") return;
-    if (!qrChallenge && !qrLoading) {
-      void startFreshQR();
+    if (initialCp.invalidQueryCp) {
+      stripControlPlaneQueryParam();
     }
-  }, [tab, qrChallenge, qrLoading, startFreshQR]);
+  }, [initialCp.invalidQueryCp]);
+
+  const applyControlPlane = useCallback((rawUrl: string) => {
+    try {
+      const safe = assertSafeControlPlaneUrl(rawUrl);
+      saveCustomControlPlane(safe);
+      stripControlPlaneQueryParam();
+      setControlPlaneUrl(safe);
+      setDraftControlPlaneUrl(safe);
+      setPendingControlPlaneUrl(null);
+      setError("");
+      setQrChallenge(null);
+      setOtpSent(false);
+      setOtpCode("");
+      lastAutoQrKeyRef.current = null;
+      return safe;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  }, []);
+
+  const useDefaultControlPlane = useCallback(() => {
+    saveCustomControlPlane(DEFAULT_CONTROL_PLANE);
+    stripControlPlaneQueryParam();
+    setControlPlaneUrl(DEFAULT_CONTROL_PLANE);
+    setDraftControlPlaneUrl(DEFAULT_CONTROL_PLANE);
+    setPendingControlPlaneUrl(null);
+    setError("");
+    setQrChallenge(null);
+    setOtpSent(false);
+    setOtpCode("");
+    lastAutoQrKeyRef.current = null;
+  }, []);
+
+  const startFreshQR = useCallback(
+    async (overrideUrl?: string, opts?: { preserveError?: boolean }) => {
+      if (!opts?.preserveError) {
+        setError("");
+      }
+      setQrLoading(true);
+      try {
+        const cp = assertSafeControlPlaneUrl(overrideUrl ?? controlPlaneUrl);
+        lastAutoQrKeyRef.current = `qr:${cp}`;
+        const id = await generateBrowserIdentity();
+        qrIdentityRef.current = id;
+        const res = await startWebQRLogin(cp, id, deviceName);
+        setQrChallenge(res);
+        const sec = Math.max(0, Math.floor((Date.parse(res.expiresAt) - Date.now()) / 1000));
+        setQrRemainingSec(sec);
+      } catch (e) {
+        setQrChallenge(null);
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setQrLoading(false);
+      }
+    },
+    [controlPlaneUrl, deviceName],
+  );
+
+  useEffect(() => {
+    if (tab !== "qr" || pendingControlPlaneUrl) {
+      lastAutoQrKeyRef.current = null;
+      return;
+    }
+    const attemptKey = `${tab}:${controlPlaneUrl}`;
+    if (!qrChallenge && !qrLoading && lastAutoQrKeyRef.current !== attemptKey) {
+      lastAutoQrKeyRef.current = attemptKey;
+      void startFreshQR(undefined, {
+        preserveError: initialCp.invalidQueryCp && Boolean(error),
+      });
+    }
+  }, [
+    tab,
+    pendingControlPlaneUrl,
+    controlPlaneUrl,
+    qrChallenge,
+    qrLoading,
+    startFreshQR,
+    initialCp.invalidQueryCp,
+    error,
+  ]);
 
   // Countdown + 2s polling while QR challenge is active
   useEffect(() => {
-    if (tab !== "qr" || !qrChallenge) return;
+    if (tab !== "qr" || pendingControlPlaneUrl || !qrChallenge) return;
     const ctrl = new AbortController();
     const tick = setInterval(() => {
       const sec = Math.max(0, Math.floor((Date.parse(qrChallenge.expiresAt) - Date.now()) / 1000));
@@ -527,11 +652,13 @@ function CloudLoginView({
         if (res.status === "approved" && res.account && res.session && qrIdentityRef.current) {
           clearInterval(poll);
           const id = qrIdentityRef.current;
+          const safeCp = assertSafeControlPlaneUrl(controlPlaneUrl);
+          saveCustomControlPlane(safeCp);
           onAuthenticated(
             {
               mode: "cloud",
               ephemeral,
-              controlPlaneUrl: normalizeOrigin(controlPlaneUrl),
+              controlPlaneUrl: safeCp,
               identity: serializeBrowserIdentity(id),
               account: res.account,
               session: res.session,
@@ -550,17 +677,13 @@ function CloudLoginView({
       clearInterval(tick);
       clearInterval(poll);
     };
-  }, [tab, qrChallenge, controlPlaneUrl, ephemeral, deviceName, onAuthenticated]);
-
-  // --- Tab 2: Account Login (OAuth + Email OTP) ---
-  const [email, setEmail] = useState("");
-  const [otpCode, setOtpCode] = useState("");
-  const [otpSent, setOtpSent] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [oauthProviders, setOauthProviders] = useState<CloudAuthProviderInfo[]>([]);
-  const [oauthBusyProvider, setOauthBusyProvider] = useState<string | null>(null);
+  }, [tab, pendingControlPlaneUrl, qrChallenge, controlPlaneUrl, ephemeral, deviceName, onAuthenticated]);
 
   useEffect(() => {
+    if (pendingControlPlaneUrl) {
+      setOauthProviders([]);
+      return;
+    }
     const ctrl = new AbortController();
     getAuthProviders(controlPlaneUrl, ctrl.signal)
       .then((res) => {
@@ -574,7 +697,7 @@ function CloudLoginView({
         }
       });
     return () => ctrl.abort();
-  }, [controlPlaneUrl]);
+  }, [controlPlaneUrl, pendingControlPlaneUrl]);
 
   // Complete browser redirect OAuth callback (?oauth_code=... or ?oauth_error=...).
   useEffect(() => {
@@ -619,7 +742,9 @@ function CloudLoginView({
     setOauthBusyProvider(pending.provider || returnedProvider || "oauth");
     (async () => {
       try {
-        const cp = normalizeOrigin(pending.controlPlaneUrl || controlPlaneUrl);
+        const cp = assertSafeControlPlaneUrl(
+          pending.controlPlaneUrl || controlPlaneUrl,
+        );
         const res = await exchangeOAuthCode(cp, oauthCode, pending.verifier);
         if (cancelled) return;
         if (!res.account || !res.session) {
@@ -634,6 +759,7 @@ function CloudLoginView({
           deviceName,
         );
         if (cancelled) return;
+        saveCustomControlPlane(cp);
         onAuthenticated(
           {
             mode: "cloud",
@@ -664,12 +790,33 @@ function CloudLoginView({
     };
   }, [controlPlaneUrl, deviceName, onAuthenticated, t]);
 
+  const resolveActiveControlPlaneForSubmit = () => {
+    if (pendingControlPlaneUrl) {
+      throw new Error(
+        isZh
+          ? "请先确认或恢复控制面服务器地址后再登录"
+          : "Confirm or reset the custom control plane server before signing in",
+      );
+    }
+    const candidate = showAdvanced ? draftControlPlaneUrl : controlPlaneUrl;
+    const safe = assertSafeControlPlaneUrl(candidate);
+    if (safe !== controlPlaneUrl) {
+      saveCustomControlPlane(safe);
+      stripControlPlaneQueryParam();
+      setControlPlaneUrl(safe);
+      setDraftControlPlaneUrl(safe);
+      setOtpSent(false);
+      setOtpCode("");
+    }
+    return safe;
+  };
+
   const handleStartOAuth = async (provider: string) => {
     setError("");
     setBusy(true);
     setOauthBusyProvider(provider);
     try {
-      const cp = normalizeOrigin(controlPlaneUrl);
+      const cp = resolveActiveControlPlaneForSubmit();
       const { verifier, challenge } = await generatePKCE();
       const returnUrl = `${window.location.origin}${window.location.pathname}`;
       const started = await startOAuthLogin(cp, provider, {
@@ -679,6 +826,7 @@ function CloudLoginView({
         codeChallenge: challenge,
         intent: "login",
       });
+      const safeAuthUrl = assertSafeHttpUrl(started.authUrl);
       const pending: PendingWebOAuth = {
         controlPlaneUrl: cp,
         verifier,
@@ -686,7 +834,7 @@ function CloudLoginView({
         provider,
       };
       sessionStorage.setItem(OAUTH_PENDING_KEY, JSON.stringify(pending));
-      window.location.assign(started.authUrl);
+      window.location.assign(safeAuthUrl);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);
@@ -698,7 +846,8 @@ function CloudLoginView({
     setError("");
     setBusy(true);
     try {
-      await startEmailOTP(controlPlaneUrl, email.trim());
+      const cp = resolveActiveControlPlaneForSubmit();
+      await startEmailOTP(cp, email.trim());
       setOtpSent(true);
       toast.success(t("cloudNav.otpSentToast"));
     } catch (e) {
@@ -712,20 +861,22 @@ function CloudLoginView({
     setError("");
     setBusy(true);
     try {
-      const auth = await verifyEmailOTP(controlPlaneUrl, email.trim(), otpCode.trim());
+      const cp = resolveActiveControlPlaneForSubmit();
+      const auth = await verifyEmailOTP(cp, email.trim(), otpCode.trim());
       const id = await generateBrowserIdentity();
       await registerWebEphemeralDevice(
-        controlPlaneUrl,
+        cp,
         auth.session.accessToken,
         id,
         auth.account.id,
         deviceName,
       );
+      saveCustomControlPlane(cp);
       onAuthenticated(
         {
           mode: "cloud",
           ephemeral,
-          controlPlaneUrl: normalizeOrigin(controlPlaneUrl),
+          controlPlaneUrl: cp,
           identity: serializeBrowserIdentity(id),
           account: auth.account,
           session: auth.session,
@@ -832,87 +983,128 @@ function CloudLoginView({
         )}
 
         {tab === "qr" && (
-          <div className="flex flex-col items-center gap-4">
-            <div className="relative flex size-[216px] items-center justify-center rounded-xl border border-(--surface-border) bg-white p-3">
-              {qrLoading ? (
-                <span className="text-xs text-neutral-500">
-                  {t("cloudWeb.qrGenerating")}
-                </span>
-              ) : qrChallenge && qrRemainingSec > 0 ? (
-                <QRCodeSVG
-                  value={qrChallenge.qrLink}
-                  size={190}
-                  bgColor="#ffffff"
-                  fgColor="#111111"
-                  level="M"
-                />
-              ) : (
-                <div className="flex flex-col items-center gap-2 text-center">
-                  <span className="text-xs text-neutral-600">
-                    {t("cloudWeb.qrExpired")}
-                  </span>
-                  <Button size="sm" variant="outline" onClick={() => void startFreshQR()}>
-                    <RefreshCw data-icon="inline-start" />
-                    {t("cloudWeb.qrRefresh")}
-                  </Button>
-                </div>
-              )}
-            </div>
-
-            <div className="text-center text-xs leading-relaxed text-muted-foreground">
-              <p>{t("cloudWeb.qrInstructions")}</p>
-              <p className="mt-0.5 tabular-nums">
-                {qrChallenge && qrRemainingSec > 0
-                  ? t("cloudWeb.qrCountdown", { mm, ss })
-                  : t("cloudWeb.qrNoPasswordHint")}
+          pendingControlPlaneUrl ? (
+            <div className="flex flex-col items-center gap-3 rounded-xl border border-(--surface-border) bg-muted/40 p-4 text-center">
+              <p className="text-xs leading-relaxed text-foreground">
+                {isZh
+                  ? "此链接请求连接到自定义控制面服务器，确认后再生成登录二维码："
+                  : "This link specifies a custom control plane server. Confirm before generating a sign-in QR code:"}
               </p>
+              <code className="max-w-full truncate rounded-md border border-(--surface-border) bg-background px-2.5 py-1 font-mono text-xs text-foreground">
+                {pendingControlPlaneUrl}
+              </code>
+              <div className="flex w-full items-center gap-2 pt-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  className="flex-1"
+                  onClick={() => {
+                    const safe = applyControlPlane(pendingControlPlaneUrl);
+                    if (safe) void startFreshQR(safe);
+                  }}
+                >
+                  {isZh ? "使用此服务器" : "Use this server"}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={useDefaultControlPlane}
+                >
+                  {isZh ? "使用默认服务器" : "Use default"}
+                </Button>
+              </div>
             </div>
-
-            <div className="flex w-full items-center gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="flex-1"
-                disabled={!qrChallenge || qrRemainingSec <= 0}
-                onClick={async () => {
-                  if (!qrChallenge) return;
-                  await copyTextToClipboard(qrChallenge.qrLink);
-                  setCopiedLink(true);
-                  toast.success(t("cloudWeb.qrLinkCopiedToast"));
-                  setTimeout(() => setCopiedLink(false), 2000);
-                }}
-              >
-                {copiedLink ? (
-                  <Check data-icon="inline-start" />
+          ) : (
+            <div className="flex flex-col items-center gap-4">
+              <div className="relative flex size-[216px] items-center justify-center rounded-xl border border-(--surface-border) bg-white p-3">
+                {qrLoading ? (
+                  <span className="text-xs text-neutral-500">
+                    {t("cloudWeb.qrGenerating")}
+                  </span>
+                ) : qrChallenge && qrRemainingSec > 0 ? (
+                  <QRCodeSVG
+                    value={qrChallenge.qrLink}
+                    size={190}
+                    bgColor="#ffffff"
+                    fgColor="#111111"
+                    level="M"
+                  />
                 ) : (
-                  <Copy data-icon="inline-start" />
+                  <div className="flex flex-col items-center gap-2 text-center">
+                    <span className="text-xs text-neutral-600">
+                      {t("cloudWeb.qrExpired")}
+                    </span>
+                    <Button size="sm" variant="outline" onClick={() => void startFreshQR()}>
+                      <RefreshCw data-icon="inline-start" />
+                      {t("cloudWeb.qrRefresh")}
+                    </Button>
+                  </div>
                 )}
-                {t("cloudWeb.qrCopyLink")}
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                disabled={qrLoading}
-                onClick={() => void startFreshQR()}
-              >
-                <RefreshCw data-icon="inline-start" />
-                {t("cloudWeb.refresh")}
-              </Button>
+              </div>
+
+              <div className="text-center text-xs leading-relaxed text-muted-foreground">
+                <p>{t("cloudWeb.qrInstructions")}</p>
+                <p className="mt-0.5 tabular-nums">
+                  {qrChallenge && qrRemainingSec > 0
+                    ? t("cloudWeb.qrCountdown", { mm, ss })
+                    : t("cloudWeb.qrNoPasswordHint")}
+                </p>
+              </div>
+
+              <div className="flex w-full items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="flex-1"
+                  disabled={!qrChallenge || qrRemainingSec <= 0}
+                  onClick={async () => {
+                    if (!qrChallenge) return;
+                    await copyTextToClipboard(qrChallenge.qrLink);
+                    setCopiedLink(true);
+                    toast.success(t("cloudWeb.qrLinkCopiedToast"));
+                    setTimeout(() => setCopiedLink(false), 2000);
+                  }}
+                >
+                  {copiedLink ? (
+                    <Check data-icon="inline-start" />
+                  ) : (
+                    <Copy data-icon="inline-start" />
+                  )}
+                  {t("cloudWeb.qrCopyLink")}
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={qrLoading}
+                  onClick={() => void startFreshQR()}
+                >
+                  <RefreshCw data-icon="inline-start" />
+                  {t("cloudWeb.refresh")}
+                </Button>
+              </div>
             </div>
-          </div>
+          )
         )}
 
         {tab === "email" && (
           <div className="flex flex-col gap-3">
+            {pendingControlPlaneUrl && (
+              <div className="rounded-lg border border-(--surface-border) bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                {isZh
+                  ? "请先在下方确认自定义服务器地址，或恢复默认服务器。"
+                  : "Confirm the custom server URL below or switch back to the default server before signing in."}
+              </div>
+            )}
             {oauthProviders.length > 0 && (
               <>
                 <OAuthProviderButtons
                   providers={oauthProviders}
                   layout="stack"
                   activeProvider={oauthBusyProvider}
-                  disabled={busy}
+                  disabled={busy || Boolean(pendingControlPlaneUrl)}
                   onSelect={(provider) => void handleStartOAuth(provider)}
                 />
                 {oauthBusyProvider && (
@@ -934,12 +1126,12 @@ function CloudLoginView({
               placeholder={t("cloudWeb.emailPlaceholder")}
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              disabled={busy}
+              disabled={busy || Boolean(pendingControlPlaneUrl)}
             />
             {!otpSent ? (
               <Button
                 type="button"
-                disabled={!email.trim() || busy}
+                disabled={!email.trim() || busy || Boolean(pendingControlPlaneUrl)}
                 onClick={() => void handleSendOtp()}
               >
                 {busy ? t("cloudNav.sendingCode") : t("cloudWeb.sendOtpButton")}
@@ -951,14 +1143,18 @@ function CloudLoginView({
                   placeholder={t("cloudWeb.otpInputPlaceholder")}
                   value={otpCode}
                   onChange={(e) => setOtpCode(e.target.value)}
-                  disabled={busy}
+                  disabled={busy || Boolean(pendingControlPlaneUrl)}
                   className="font-mono tracking-widest"
                 />
                 <div className="flex items-center gap-2">
                   <Button
                     type="button"
                     className="flex-1"
-                    disabled={otpCode.trim().length < 6 || busy}
+                    disabled={
+                      otpCode.trim().length < 6 ||
+                      busy ||
+                      Boolean(pendingControlPlaneUrl)
+                    }
                     onClick={() => void handleVerifyOtp()}
                   >
                     {busy ? t("cloudNav.verifying") : t("cloudWeb.verifyAndSignIn")}
@@ -966,7 +1162,7 @@ function CloudLoginView({
                   <Button
                     type="button"
                     variant="ghost"
-                    disabled={busy}
+                    disabled={busy || Boolean(pendingControlPlaneUrl)}
                     onClick={() => void handleSendOtp()}
                   >
                     {t("cloudNav.resend")}
@@ -1072,17 +1268,40 @@ function CloudLoginView({
                 : t("cloudWeb.customControlPlane")}
             </button>
             {showAdvanced && (
-              <div className="flex items-center gap-2">
-                <Input
-                  value={controlPlaneUrl}
-                  onChange={(e) => setControlPlaneUrl(e.target.value)}
-                  placeholder={DEFAULT_CONTROL_PLANE}
-                  className="font-mono text-xs"
-                />
-                {tab === "qr" && (
-                  <Button size="sm" variant="outline" onClick={() => void startFreshQR()}>
-                    {t("cloudWeb.apply")}
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center gap-2">
+                  <Input
+                    value={draftControlPlaneUrl}
+                    onChange={(e) => setDraftControlPlaneUrl(e.target.value)}
+                    placeholder={DEFAULT_CONTROL_PLANE}
+                    className="font-mono text-xs"
+                  />
+                  <Button
+                    size="sm"
+                    variant={pendingControlPlaneUrl ? "default" : "outline"}
+                    onClick={() => {
+                      const safe = applyControlPlane(draftControlPlaneUrl);
+                      if (safe && tab === "qr") void startFreshQR(safe);
+                    }}
+                  >
+                    {pendingControlPlaneUrl
+                      ? isZh
+                        ? "使用此服务器"
+                        : "Use this server"
+                      : t("cloudWeb.apply")}
                   </Button>
+                </div>
+                {(pendingControlPlaneUrl ||
+                  controlPlaneUrl !== DEFAULT_CONTROL_PLANE) && (
+                  <button
+                    type="button"
+                    className="self-start text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+                    onClick={useDefaultControlPlane}
+                  >
+                    {isZh
+                      ? `恢复默认 (${DEFAULT_CONTROL_PLANE})`
+                      : `Reset to default (${DEFAULT_CONTROL_PLANE})`}
+                  </button>
                 )}
               </div>
             )}
@@ -1329,6 +1548,11 @@ function AuthenticatedCloudWorkbench({
     }
     routerRef.current?.clear();
     sessionsRef.current.clear();
+    for (const rt of hostRuntimesRef.current.values()) {
+      clearClientNoteDrafts(rt.client);
+      clearPeerCache(rt.client);
+      rt.client.clear();
+    }
     hostRuntimesRef.current.clear();
     void onBurnLogout({ reason: "expired" });
   }, [onBurnLogout]);
@@ -1811,6 +2035,7 @@ function AuthenticatedCloudWorkbench({
       setApiWebSocketFactory(undefined);
       setRealtimeWebSocketFactory(null);
       for (const rt of hostRuntimesRef.current.values()) {
+        clearClientNoteDrafts(rt.client);
         clearPeerCache(rt.client);
         rt.client.clear();
       }
@@ -1832,6 +2057,7 @@ function AuthenticatedCloudWorkbench({
       if (options.removeRuntime) {
         const rt = hostRuntimesRef.current.get(hostId);
         if (rt) {
+          clearClientNoteDrafts(rt.client);
           clearPeerCache(rt.client);
           rt.client.clear();
           hostRuntimesRef.current.delete(hostId);
@@ -2211,6 +2437,7 @@ function AuthenticatedCloudWorkbench({
     syncedPushHostsRef.current.clear();
     routerRef.current?.clear();
     for (const rt of hostRuntimesRef.current.values()) {
+      clearClientNoteDrafts(rt.client);
       clearPeerCache(rt.client);
       rt.client.clear();
     }
@@ -3585,12 +3812,7 @@ function AuthenticatedCloudWorkbench({
                                     tok,
                                     "pro",
                                   );
-                                  if (url)
-                                    window.open(
-                                      url,
-                                      "_blank",
-                                      "noopener,noreferrer",
-                                    );
+                                  if (url) openSafeExternalUrl(url);
                                 } catch (err) {
                                   toast.error(
                                     err instanceof Error
@@ -3616,12 +3838,7 @@ function AuthenticatedCloudWorkbench({
                                       persisted.controlPlaneUrl,
                                       tok,
                                     );
-                                  if (url)
-                                    window.open(
-                                      url,
-                                      "_blank",
-                                      "noopener,noreferrer",
-                                    );
+                                  if (url) openSafeExternalUrl(url);
                                 } catch (err) {
                                   toast.error(
                                     err instanceof Error
@@ -3733,11 +3950,72 @@ function AuthenticatedCloudWorkbench({
     }> = [];
     const list: HostRuntime[] = [];
 
+    const hasAnyHandshakenHost = orderedIds.some((hostId) =>
+      Boolean(tunnels[hostId]?.device?.node),
+    );
+
     for (const hostId of orderedIds) {
       const tunnel = tunnels[hostId];
       const dev = tunnel?.device;
-      if (!dev?.node) continue;
       const cloudHost = cloudById.get(hostId);
+      if (!dev?.node) {
+        // When the workbench is already open on at least one connected host,
+        // keep offline verified cloud hosts visible in HostRegistry so unified
+        // Attention reports them explicitly in offlineHosts[] instead of folding
+        // their count into 0.
+        if (!hasAnyHandshakenHost || sessionMode !== "cloud" || !cloudHost) {
+          continue;
+        }
+        const reconnecting = false;
+        let disconnectStage: string | undefined;
+        if (!cloudHost.online) {
+          disconnectStage = "host_offline";
+        } else if (tunnel && tunnel.status !== "connecting") {
+          const lowerErr = (tunnel.error ?? "").toLowerCase();
+          if (lowerErr.includes("控制面") || lowerErr.includes("cloud")) {
+            disconnectStage = "cloud_unreachable";
+          } else {
+            disconnectStage = "relay_unreachable";
+          }
+        }
+        const diagnostics: NodeDiagnostics = {
+          accessMode: "cloud",
+          cloudManaged: true,
+          lastRoute: "relay",
+          disconnectStage,
+          disconnectReason: tunnel?.error,
+          lastSeenAt: cloudHost.lastSeenAt,
+        };
+        const node: NodeDescriptor = {
+          nodeId: hostId,
+          name: cloudHost.name,
+          platform: cloudHost.platform ?? "",
+          publicKey: cloudHost.publicKey,
+          online: false,
+          draining: Boolean(cloudHost.draining),
+          accessLevel: "admin",
+          canControl: false,
+          readOnlyFs: true,
+          features: [],
+          protocolVersion: 0,
+          minCompatibleProtocol: 0,
+        };
+        let runtime = hostRuntimesRef.current.get(hostId);
+        if (!runtime) {
+          runtime = createHostRuntime({
+            id: hostId,
+            node,
+            route: "relay",
+            spaceId: hostId,
+            reconnecting,
+            diagnostics,
+          });
+          hostRuntimesRef.current.set(hostId, runtime);
+        }
+        entries.push({ hostId, node, reconnecting, diagnostics });
+        list.push(runtime);
+        continue;
+      }
       const reconnecting =
         tunnel.status === "reconnecting" || tunnel.status === "connecting";
       const online = tunnel.status === "connected";
@@ -3763,6 +4041,7 @@ function AuthenticatedCloudWorkbench({
         lastRoute: "relay",
         disconnectStage,
         disconnectReason: online ? undefined : tunnel.error,
+        lastSeenAt: cloudHost?.lastSeenAt,
       };
       const node: NodeDescriptor = {
         ...dev.node,

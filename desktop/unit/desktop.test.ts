@@ -8,6 +8,7 @@ import {
   computeFlyoutBounds,
   formatReleaseNotes,
   formatTrayStatusLine,
+  isSameDocumentURL,
   isTrustedOriginURL,
   isValidBrowserTab,
   macAppBundlePath,
@@ -82,6 +83,29 @@ test("isTrustedOriginURL matches exact scheme and host:port", () => {
   );
   assert.equal(isTrustedOriginURL("https://evil.test/", "http://127.0.0.1:4789"), false);
   assert.equal(isTrustedOriginURL("not-a-url", "http://127.0.0.1:4789"), false);
+});
+
+test("isSameDocumentURL detects hash-only token rotations on the same origin/path/search", () => {
+  assert.equal(
+    isSameDocumentURL("http://127.0.0.1:4778/", "http://127.0.0.1:4778/#token=new"),
+    true,
+  );
+  assert.equal(
+    isSameDocumentURL("http://127.0.0.1:4778/tray#token=old", "http://127.0.0.1:4778/tray#token=new"),
+    true,
+  );
+  assert.equal(
+    isSameDocumentURL("http://127.0.0.1:4778/tray", "http://127.0.0.1:4779/tray#token=new"),
+    false,
+  );
+  assert.equal(
+    isSameDocumentURL("http://127.0.0.1:4778/other", "http://127.0.0.1:4778/#token=new"),
+    false,
+  );
+  assert.equal(
+    isSameDocumentURL("", "http://127.0.0.1:4778/tray#token=new"),
+    false,
+  );
 });
 
 test("clippedText preserves Unicode code points", () => {

@@ -47,6 +47,7 @@ import {
   type PendingDesktopOAuth,
 } from "@/features/cloud/cloudStatusModel";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { assertSafeHttpUrl, openSafeExternalUrl } from "./safeHttpUrl";
 
 const MAX_CHIP_DEVICES = 4;
 
@@ -210,17 +211,18 @@ export function CloudAccountFooter({
           clientType: "desktop",
         },
       });
+      const safeAuthUrl = assertSafeHttpUrl(res.authUrl);
       setPendingOAuth({
         provider: res.provider || provider,
         intent: "login",
         loginId: res.loginId,
         pollSecret: res.pollSecret,
         codeVerifier: res.codeVerifier,
-        authUrl: res.authUrl,
+        authUrl: safeAuthUrl,
         controlPlaneUrl: res.controlPlaneUrl || cloud?.controlPlaneUrl || "",
         expiresAt: res.expiresAt,
       });
-      window.open(res.authUrl, "_blank", "noopener,noreferrer");
+      openSafeExternalUrl(safeAuthUrl);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -279,7 +281,13 @@ export function CloudAccountFooter({
         toast.success(t("cloudNav.signedOutToast"));
       } else if (action === "cloud_checkout" || action === "cloud_portal") {
         const url = typeof res?.url === "string" ? res.url : "";
-        if (url) window.open(url, "_blank", "noopener,noreferrer");
+        if (url) {
+          try {
+            openSafeExternalUrl(url);
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : String(err));
+          }
+        }
       }
       invalidateAll();
     },
@@ -431,13 +439,15 @@ export function CloudAccountFooter({
               <button
                 type="button"
                 className="cloud-pop-alert-cta"
-                onClick={() =>
-                  window.open(
-                    pendingOAuth.authUrl,
-                    "_blank",
-                    "noopener,noreferrer",
-                  )
-                }
+                onClick={() => {
+                  try {
+                    openSafeExternalUrl(pendingOAuth.authUrl);
+                  } catch (err) {
+                    toast.error(
+                      err instanceof Error ? err.message : String(err),
+                    );
+                  }
+                }}
               >
                 {t("cloudNav.oauthOpenBrowser")}
               </button>

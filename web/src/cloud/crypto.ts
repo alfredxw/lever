@@ -275,17 +275,26 @@ export async function verifyEndorsementChain<T extends EndorsableCloudDevice>(
   pinnedRootPub: Uint8Array<ArrayBuffer> | null,
   nowMs = Date.now(),
 ): Promise<Map<string, T>> {
+  if (pinnedRootPub && pinnedRootPub.byteLength > 0 && pinnedRootPub.byteLength !== 32) {
+    return new Map<string, T>();
+  }
+  const hasPinnedRoot = Boolean(pinnedRootPub && pinnedRootPub.byteLength === 32);
   const byId = new Map<string, { dev: T; pub: Uint8Array<ArrayBuffer> }>();
+  let rootCount = 0;
   for (const dev of devices) {
     if (dev.revokedAt) continue;
     try {
       const pub = b64Decode(dev.publicKey);
       if (pub.byteLength === 32) {
         byId.set(dev.id, { dev, pub });
+        if (dev.isRoot) rootCount++;
       }
     } catch {
       /* skip malformed key */
     }
+  }
+  if (!hasPinnedRoot && rootCount !== 1) {
+    return new Map<string, T>();
   }
 
   // Verify every device's single parent endorsement edge at most once, in parallel,
@@ -440,6 +449,25 @@ export function buildWebE2EEFullTranscript(
     encodeTranscriptField(spaceId),
     encodeTranscriptField(hostEphemeralPub),
     encodeTranscriptField(serverNonce),
+  );
+}
+
+export interface WebE2EEClientAuthTranscriptInput {
+  deviceId: string;
+  publicKey: string;
+  code: string;
+}
+
+export function buildWebE2EEClientAuthTranscript(
+  fullTranscript: Uint8Array,
+  input: WebE2EEClientAuthTranscriptInput,
+): Uint8Array<ArrayBuffer> {
+  return concatBytes(
+    fullTranscript,
+    encodeTranscriptField("client_auth"),
+    encodeTranscriptField(input.deviceId),
+    encodeTranscriptField(input.publicKey),
+    encodeTranscriptField(input.code),
   );
 }
 

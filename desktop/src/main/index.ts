@@ -4,6 +4,7 @@ import {
   dialog,
   nativeImage,
   powerMonitor,
+  session,
   type WebContents,
 } from "electron";
 import {
@@ -17,7 +18,7 @@ import {
   type WriteStream,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { trayPlatformSupported } from "../shared/validation";
+import { isSameDocumentURL, trayPlatformSupported } from "../shared/validation";
 import { desktopHost } from "./desktop/host";
 import { BrowserService } from "./browser";
 import { DialogsService } from "./dialogs";
@@ -41,7 +42,11 @@ import {
 } from "./sidecar";
 import { systemTrayUsesDarkColors, TrayService } from "./tray";
 import { UpdatesService } from "./updater";
-import { readJsonFile, writeJsonFileAtomic } from "./util";
+import {
+  installTrustedSessionGuards,
+  readJsonFile,
+  writeJsonFileAtomic,
+} from "./util";
 import { applyWindowsCaptionTheme, createMainWindow } from "./window";
 
 interface CliFlags {
@@ -407,6 +412,21 @@ async function boot(): Promise<void> {
     `desktop starting pid=${process.pid} version=${appVersion} packaged=${packaged} devOrigin=${flags.devOrigin || "-"}`,
   );
 
+  const getTrustedOrigin = (): string => {
+    const url = backend?.url;
+    if (!url) return "";
+    try {
+      return new URL(url).origin;
+    } catch {
+      return "";
+    }
+  };
+  const getPairUrl = (): string => backend?.pairUrl ?? "";
+
+  // Install session guards unconditionally before starting the tray or creating
+  // any window so background-tray boots are protected from startup.
+  installTrustedSessionGuards(session.defaultSession, getTrustedOrigin);
+
   const notifications = new NotificationsService();
   const tray = new TrayService(
     dataDir,
@@ -452,6 +472,8 @@ async function boot(): Promise<void> {
             reattached.close();
             return;
           }
+          const prevUrl = backend?.url ?? "";
+          const prevPairUrl = backend?.pairUrl ?? "";
           backend = reattached;
           sharing.attach(reattached.url, backendAuthHeaders(reattached));
           reconnectDelayMs = 1_000;
@@ -459,6 +481,33 @@ async function boot(): Promise<void> {
             reattached.updateTrayConfig(patch),
           );
           tray.onTrayVisual(reattached.initialTray);
+          if (
+            (prevUrl && reattached.url !== prevUrl) ||
+            (prevPairUrl && reattached.pairUrl !== prevPairUrl)
+          ) {
+            writeLog(
+              `sidecar endpoint changed (${prevUrl} -> ${reattached.url}); reloading active windows`,
+            );
+            const win = tray.getMainWindow();
+            if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+              browserService.reset();
+              const wc = win.webContents;
+              const sameDoc = isSameDocumentURL(wc.getURL(), reattached.pairUrl);
+              void win
+                .loadURL(reattached.pairUrl)
+                .then(() => {
+                  if (sameDoc && !win.isDestroyed() && !wc.isDestroyed()) {
+                    wc.reloadIgnoringCache();
+                  }
+                })
+                .catch((err: unknown) => {
+                  writeLog(
+                    `reload main window after sidecar reconnect failed: ${String(err)}`,
+                  );
+                });
+            }
+            tray.reloadFlyoutForReconnect();
+          }
           writeLog(`sidecar reattached url=${reattached.url}`);
         },
         (err: unknown) => {
@@ -512,7 +561,6 @@ async function boot(): Promise<void> {
     () => activeLocale,
     () => effectiveVersion,
   );
-  const trustedOrigin = new URL(attached.url).origin;
   const preloadPath = join(__dirname, "../preload/index.cjs");
   const getAdditionalArguments = () => [
     `--lever-locale=${activeLocale}`,
@@ -526,8 +574,8 @@ async function boot(): Promise<void> {
     if (mainWindow && !mainWindow.isDestroyed()) return mainWindow;
     const win = createMainWindow({
       dataDir: attached.dataDir || dataDir,
-      origin: trustedOrigin,
-      pairUrl: attached.pairUrl,
+      getTrustedOrigin,
+      getPairUrl,
       preloadPath,
       iconPath,
       additionalArguments: getAdditionalArguments(),
@@ -612,8 +660,8 @@ async function boot(): Promise<void> {
   updatesService = updates;
 
   tray.bindRuntime({
-    origin: trustedOrigin,
-    pairUrl: attached.pairUrl,
+    getTrustedOrigin,
+    getPairUrl,
     preloadPath,
     getAdditionalArguments,
     initialTray: attached.initialTray,
@@ -632,7 +680,7 @@ async function boot(): Promise<void> {
   refreshMenu();
 
   registerDesktopIpc({
-    trustedOrigin,
+    getTrustedOrigin,
     isTrustedSender: (sender) => {
       const main = tray.getMainWindow();
       const flyout = tray.getFlyoutWindow();

@@ -20,7 +20,7 @@ import type { TrayService } from "./tray";
 import type { UpdatesService } from "./updater";
 
 export interface IpcHandlersDeps {
-  trustedOrigin: string;
+  getTrustedOrigin: () => string;
   isTrustedSender: (sender: WebContents) => boolean;
   setLanguage: (language: string) => void;
   setWindowButtonsTheme: (sender: WebContents, dark: boolean) => void;
@@ -46,7 +46,7 @@ export function registerDesktopIpc(deps: IpcHandlersDeps): void {
       if (
         !frame ||
         frame !== event.sender.mainFrame ||
-        !isTrustedOriginURL(frame.url, deps.trustedOrigin)
+        !isTrustedOriginURL(frame.url, deps.getTrustedOrigin())
       ) {
         throw new Error(
           `Untrusted desktop IPC origin: ${frame?.url ?? "<missing>"}`,

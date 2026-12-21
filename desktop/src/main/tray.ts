@@ -26,8 +26,10 @@ import {
   computeFlyoutBounds,
   defaultTrayPreferences,
   formatTrayStatusLine,
+  isSameDocumentURL,
   isTrustedOriginURL,
   normalizeTrayPreferences,
+  parseBrowserURL,
   TRAY_PANEL_HEIGHT,
   TRAY_PANEL_WIDTH,
   trayPanelURL,
@@ -42,7 +44,13 @@ import {
 } from "./locale";
 import type { NotificationsService } from "./notifications";
 import type { TrayVisualPayload } from "./sidecar";
-import { openExternalSafe, readJsonFile, writeJsonFileAtomic } from "./util";
+import {
+  installTrustedSessionGuards,
+  openExternalSafe,
+  readJsonFile,
+  writeJsonFileAtomic,
+} from "./util";
+import { createWindowOpenGuard } from "./windowOpenGuard";
 
 const TRAY_PREFS_FILE = "desktop-tray.json";
 const TRAY_GUID = "c8e1d9b4-5c34-4c6e-9d1c-9e4d2e7b4a10";
@@ -221,8 +229,8 @@ export class TrayService {
     | null = null;
   private onCheckForUpdates: (() => void) | null = null;
 
-  private origin = "";
-  private pairUrl = "";
+  private getTrustedOrigin: () => string = () => "";
+  private getPairUrl: () => string = () => "";
   private preloadPath = "";
 
   private lastBadge = -1;
@@ -246,8 +254,8 @@ export class TrayService {
   }
 
   bindRuntime(opts: {
-    origin: string;
-    pairUrl: string;
+    getTrustedOrigin: () => string;
+    getPairUrl: () => string;
     preloadPath: string;
     getAdditionalArguments: () => string[];
     initialTray: TrayVisualPayload;
@@ -260,8 +268,8 @@ export class TrayService {
     }) => void;
     onCheckForUpdates: () => void;
   }): void {
-    this.origin = opts.origin;
-    this.pairUrl = opts.pairUrl;
+    this.getTrustedOrigin = opts.getTrustedOrigin;
+    this.getPairUrl = opts.getPairUrl;
     this.preloadPath = opts.preloadPath;
     this.getAdditionalArguments = opts.getAdditionalArguments;
     this.ensureMainWindow = opts.ensureMainWindow;
@@ -691,9 +699,37 @@ export class TrayService {
     }
   }
 
+  reloadFlyoutForReconnect(): void {
+    if (
+      !this.flyout ||
+      this.flyout.isDestroyed() ||
+      this.flyout.webContents.isDestroyed()
+    ) {
+      return;
+    }
+    const origin = this.getTrustedOrigin();
+    if (!origin) return;
+    const targetUrl = trayPanelURL(origin, this.getPairUrl());
+    const win = this.flyout;
+    const wc = win.webContents;
+    this.flyoutLoaded = false;
+    const sameDoc = isSameDocumentURL(wc.getURL(), targetUrl);
+    void win
+      .loadURL(targetUrl)
+      .then(() => {
+        if (sameDoc && !win.isDestroyed() && !wc.isDestroyed()) {
+          wc.reloadIgnoringCache();
+        }
+      })
+      .catch((err) => {
+        this.onLog?.(`reload tray panel after reconnect failed: ${String(err)}`);
+      });
+  }
+
   private ensureFlyout(): BrowserWindow | null {
     if (this.flyout && !this.flyout.isDestroyed()) return this.flyout;
-    if (!this.tray || !this.origin) return null;
+    const origin = this.getTrustedOrigin();
+    if (!this.tray || !origin) return null;
 
     const isMac = process.platform === "darwin";
     const win = new BrowserWindow({
@@ -741,14 +777,37 @@ export class TrayService {
     }
 
     const wc = win.webContents;
-    wc.setWindowOpenHandler(({ url }) => {
-      openExternalSafe(url);
+    installTrustedSessionGuards(wc.session, this.getTrustedOrigin);
+    const allowExternalWindowOpen = createWindowOpenGuard();
+    const openExternalGuarded = (url: string, disposition?: string) => {
+      let parsed: URL;
+      try {
+        parsed = parseBrowserURL(url);
+      } catch {
+        return;
+      }
+      const visible = !win.isDestroyed() && win.isVisible();
+      if (
+        allowExternalWindowOpen({
+          disposition,
+          windowVisible: visible,
+        })
+      ) {
+        openExternalSafe(parsed.toString());
+      } else {
+        this.onLog?.(
+          `blocked tray external window open disposition=${disposition ?? "navigate"} visible=${visible}`,
+        );
+      }
+    };
+    wc.setWindowOpenHandler((details) => {
+      openExternalGuarded(details.url, details.disposition);
       return { action: "deny" };
     });
     const guardOrigin = (event: Electron.Event, url: string) => {
-      if (!isTrustedOriginURL(url, this.origin)) {
+      if (!isTrustedOriginURL(url, this.getTrustedOrigin())) {
         event.preventDefault();
-        openExternalSafe(url);
+        openExternalGuarded(url);
       }
     };
     wc.on("will-navigate", guardOrigin);
@@ -832,7 +891,7 @@ export class TrayService {
     });
 
     this.flyoutLoaded = false;
-    void win.loadURL(trayPanelURL(this.origin, this.pairUrl)).catch((err) => {
+    void win.loadURL(trayPanelURL(origin, this.getPairUrl())).catch((err) => {
       this.onLog?.(`load tray panel failed: ${String(err)}`);
     });
     this.flyout = win;
