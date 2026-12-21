@@ -299,15 +299,24 @@ fun RunTurnView(
         }
 
         // 2. Assistant Turn Output
-        val subagents = run.subagentRuns.orEmpty()
+        val managedSubagents = run.subagentRuns.orEmpty()
         val deferredSteps = run.status == "completed" && (run.stepCount ?: 0) > 0
         val allItems = (if (deferredSteps && loadedSteps != null) loadedSteps else run.items.orEmpty()).filterNot {
-            subagents.isNotEmpty() && it.kind == "tool" && it.title?.contains("subagent_start") == true
+            managedSubagents.isNotEmpty() && it.kind == "tool" && it.title?.contains("subagent_start") == true
         }
+        val nativeSubagents = allItems.filter { it.kind == "subagent" }
+        val unifiedSubagents = UnifiedSubagentEntry.buildAll(
+            run = run,
+            nativeItems = nativeSubagents,
+            managedRuns = managedSubagents,
+            requests = requests,
+        )
+        val anchoredSubagentIds = nativeSubagents.mapTo(mutableSetOf()) { it.id }
+        val subagentsBeforeBody = unifiedSubagents.isNotEmpty() && !isActive && run.status != "waiting_user"
         val hasInteractive = allItems.any { it.kind == "user" || it.kind == "question" }
         val nonEmptyOrdinary = allItems.filter { item ->
             when (item.kind) {
-                "subagent" -> !item.subagent?.model.isNullOrBlank()
+                "subagent" -> false
                 "text", "reasoning" -> !item.text.isNullOrBlank()
                 else -> true
             }
@@ -328,7 +337,7 @@ fun RunTurnView(
                 }
             }
         } else {
-            allItems.filter { it.kind != "text" && it.kind != "user" }
+            allItems.filter { it.kind != "text" && it.kind != "user" && it.kind != "subagent" }
         }
         val textItems = if (shouldFoldCommentary) {
             nonEmptyOrdinary.filterIndexed { idx, item ->
@@ -457,6 +466,18 @@ fun RunTurnView(
                 }
             }
 
+            if (subagentsBeforeBody) {
+                CalmSubagentSection(
+                    run = run,
+                    items = unifiedSubagents,
+                    device = device,
+                    spaceId = spaceId,
+                    store = store,
+                    onOpenManagedTopic = onOpenCreatedTopic,
+                    onClarifyRequest = onClarifyRequest,
+                )
+            }
+
             // Streaming / Completed Markdown Answer Body
             val parentMedia = LocalChatMediaContext.current
             val runMedia = remember(parentMedia, run.id) {
@@ -544,11 +565,15 @@ fun RunTurnView(
                 )
             }
 
-            subagents.forEach { child ->
-                CreatedTopicsListView(
-                    items = listOf(CreatedTopicRef(child.sessionId, child.chatId, child.title)),
-                    onOpenTopic = onOpenCreatedTopic,
-                    subtitle = listOfNotNull(L("子 Agent", "Subagent"), child.model, runStatusLabel(child.status)).joinToString(" · "),
+            if (unifiedSubagents.isNotEmpty() && !subagentsBeforeBody) {
+                CalmSubagentSection(
+                    run = run,
+                    items = unifiedSubagents,
+                    device = device,
+                    spaceId = spaceId,
+                    store = store,
+                    onOpenManagedTopic = onOpenCreatedTopic,
+                    onClarifyRequest = onClarifyRequest,
                 )
             }
 
@@ -568,7 +593,9 @@ fun RunTurnView(
             }
 
             // Interactive Pending / Answered Approval & Question Cards
-            requests.forEach { req ->
+            requests
+                .filterNot { it.status == "pending" && !it.subagentId.isNullOrBlank() && anchoredSubagentIds.contains(it.subagentId) }
+                .forEach { req ->
                 InteractiveRequestCard(
                     uploadStore = store, uploadDevice = device?.id,
                     request = req,

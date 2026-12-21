@@ -840,8 +840,11 @@ data class DelegationSenderSpec(
 @Serializable
 data class DelegationTargetSpec(
     val subagent: Boolean = false,
+    val delegationId: String? = null,
+    val provider: String? = null,
     val model: String? = null,
     val status: String? = null,
+    val summary: String? = null,
     val chatId: String = "",
     val sessionId: String = "",
     val runId: String = "",
@@ -2265,7 +2268,7 @@ data class PeerHistory(
     ) {
         fun toRecord(delegations: ChatDelegationsSpec? = null): ArchiveRecord = ArchiveRecord(
             kind = "run",
-            subagentRuns = delegations?.outgoing?.get(id)?.filter { it.subagent && it.topic == true && it.sessionId.isNotBlank() },
+            subagentRuns = delegations?.outgoing?.get(id)?.filter { it.subagent && it.sessionId.isNotBlank() },
             id = id,
             agentId = agentId,
             chatId = chatId,

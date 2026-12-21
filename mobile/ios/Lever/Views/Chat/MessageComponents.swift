@@ -71,6 +71,7 @@ struct RunTurnView: View, Equatable {
     var delegatedRuns: [DelegatedRunSpec] = []
     var localChildRequestsByRun: [String: [ArchiveRecord]] = [:]
     var onPeekDelegation: ((DelegationPeekItem) -> Void)? = nil
+    var onInspectSubagent: ((SubagentInspectSheetItem) -> Void)? = nil
     var onStopDelegation: ((DelegatedRunSpec) -> Void)? = nil
     var onAnswerRemoteDelegation: ((DelegatedRunSpec, ArchiveRecord, RequestAnswer?, Bool) -> Void)? = nil
     var onOpenCreatedAgent: ((CreatedAgentRef) -> Void)? = nil
@@ -87,6 +88,7 @@ struct RunTurnView: View, Equatable {
     @State private var failedOutputs: Set<String> = []
     @State private var expandQuietWatchTurn = false
     @State private var showWatchPrompt = false
+    @State private var localSubagentSheet: SubagentInspectSheetItem? = nil
 
     static func == (lhs: RunTurnView, rhs: RunTurnView) -> Bool {
         lhs.run == rhs.run
@@ -138,8 +140,14 @@ struct RunTurnView: View, Equatable {
         requests.filter { !anchored.contains($0.id) && Self.isResolvedQuestion($0) }
     }
 
-    private func unanchoredTrailingRequests(anchored: Set<String>) -> [ArchiveRecord] {
-        requests.filter { !anchored.contains($0.id) && !Self.isResolvedQuestion($0) }
+    private func unanchoredTrailingRequests(anchored: Set<String>, subagentIds: Set<String>) -> [ArchiveRecord] {
+        requests.filter { req in
+            guard !anchored.contains(req.id) && !Self.isResolvedQuestion(req) else { return false }
+            if let subId = req.subagentId, !subId.isEmpty, req.status == "pending", subagentIds.contains(subId) {
+                return false
+            }
+            return true
+        }
     }
 
     private static func workSummaryLabel(toolCount: Int, textCount: Int) -> String {
@@ -160,6 +168,12 @@ struct RunTurnView: View, Equatable {
             return L("委派协作确认", "Delegation confirmation")
         }
         if let sub = req.subagentId, !sub.isEmpty {
+            if let matched = breakdown.subagentItems.first(where: { $0.id == sub }) {
+                let rawTitle = matched.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !rawTitle.isEmpty {
+                    return L("来自子 Agent · \(rawTitle)", "From subagent · \(rawTitle)")
+                }
+            }
             return L("来自子 Agent", "From subagent")
         }
         return nil
@@ -634,8 +648,22 @@ struct RunTurnView: View, Equatable {
         let visibleContentItems = breakdown.visibleContentItems
         let lastTextItemId = visibleContentItems.last(where: { $0.kind == "text" })?.id
         let textItemCount = visibleContentItems.reduce(0) { $0 + ($1.kind == "text" ? 1 : 0) }
+        let managedSubagents = delegatedRuns.filter { $0.subagent == true }
+        let peerDelegatedRuns = delegatedRuns.filter { $0.subagent != true }
+        let unifiedSubagents = UnifiedSubagentItem.buildAll(
+            run: run,
+            nativeItems: breakdown.subagentItems,
+            managedRuns: managedSubagents,
+            runRequests: requests,
+            localChildRequestsByRun: localChildRequestsByRun
+        )
+        let nativeSubagentIdSet = Set(breakdown.subagentItems.map(\.id))
+        let subagentsBeforeBody = !unifiedSubagents.isEmpty && !isActive && effectiveStatus != "waiting_user"
         let resolvedUnanchored = unanchoredResolvedQuestions(anchored: breakdown.anchoredQuestionIds)
-        let trailingUnanchored = unanchoredTrailingRequests(anchored: breakdown.anchoredQuestionIds)
+        let trailingUnanchored = unanchoredTrailingRequests(
+            anchored: breakdown.anchoredQuestionIds,
+            subagentIds: nativeSubagentIdSet
+        )
         VStack(alignment: .leading, spacing: 11) {
             if isCollapsibleQuietWatchRun && !expandQuietWatchTurn {
                 collapsedQuietWatchRow
@@ -770,7 +798,7 @@ struct RunTurnView: View, Equatable {
                 )
             }
 
-            if !visibleContentItems.isEmpty || !resolvedUnanchored.isEmpty || breakdown.hasCollapsibleWork || runTiming != nil || isActive || isSendingPending || isPaused || isUnverifiable || diffSummary != nil || !(run.error ?? "").isEmpty {
+            if !visibleContentItems.isEmpty || !unifiedSubagents.isEmpty || !resolvedUnanchored.isEmpty || breakdown.hasCollapsibleWork || runTiming != nil || isActive || isSendingPending || isPaused || isUnverifiable || diffSummary != nil || !(run.error ?? "").isEmpty {
                 HStack(alignment: .top, spacing: 9) {
                     AgentAvatarView(
                         name: agentName,
@@ -870,6 +898,38 @@ struct RunTurnView: View, Equatable {
                                 .padding(.top, 3)
                         }
 
+                        if subagentsBeforeBody {
+                            CalmSubagentListView(
+                                runId: run.id,
+                                items: unifiedSubagents,
+                                deviceId: deviceId,
+                                store: store,
+                                isBusy: isBusy,
+                                onInspect: { picked in
+                                    let sheetItem = SubagentInspectSheetItem(
+                                        runId: run.id,
+                                        items: unifiedSubagents,
+                                        selectedId: picked.id,
+                                        deviceId: deviceId,
+                                        parentChatId: run.chatId ?? "",
+                                        parentIsPrivate: run.isPrivate,
+                                        agentId: agentId,
+                                        agentRoots: agentRoots,
+                                        primaryRootId: primaryRootId
+                                    )
+                                    if let onInspectSubagent {
+                                        onInspectSubagent(sheetItem)
+                                    } else {
+                                        localSubagentSheet = sheetItem
+                                    }
+                                },
+                                onAnswerLocal: onAnswer,
+                                onCancelTimeout: onCancelTimeout,
+                                onClarifyRequest: onClarifyRequest,
+                                onAnswerRemote: onAnswerRemoteDelegation
+                            )
+                        }
+
                         ForEach(resolvedUnanchored) { req in
                             requestCardView(for: req)
                         }
@@ -941,6 +1001,38 @@ struct RunTurnView: View, Equatable {
                                 }
                             }
                             .transition(.opacity.combined(with: .offset(y: 6)))
+                        }
+
+                        if !unifiedSubagents.isEmpty && !subagentsBeforeBody {
+                            CalmSubagentListView(
+                                runId: run.id,
+                                items: unifiedSubagents,
+                                deviceId: deviceId,
+                                store: store,
+                                isBusy: isBusy,
+                                onInspect: { picked in
+                                    let sheetItem = SubagentInspectSheetItem(
+                                        runId: run.id,
+                                        items: unifiedSubagents,
+                                        selectedId: picked.id,
+                                        deviceId: deviceId,
+                                        parentChatId: run.chatId ?? "",
+                                        parentIsPrivate: run.isPrivate,
+                                        agentId: agentId,
+                                        agentRoots: agentRoots,
+                                        primaryRootId: primaryRootId
+                                    )
+                                    if let onInspectSubagent {
+                                        onInspectSubagent(sheetItem)
+                                    } else {
+                                        localSubagentSheet = sheetItem
+                                    }
+                                },
+                                onAnswerLocal: onAnswer,
+                                onCancelTimeout: onCancelTimeout,
+                                onClarifyRequest: onClarifyRequest,
+                                onAnswerRemote: onAnswerRemoteDelegation
+                            )
                         }
 
                         if let err = run.error, !err.isEmpty {
@@ -1290,9 +1382,9 @@ struct RunTurnView: View, Equatable {
                 )
             }
 
-            if !delegatedRuns.isEmpty {
+            if !peerDelegatedRuns.isEmpty {
                 InlineDelegatedTasksView(
-                    runs: delegatedRuns,
+                    runs: peerDelegatedRuns,
                     localChildRequestsByRun: localChildRequestsByRun,
                     parentDeviceId: deviceId,
                     store: store,
@@ -1318,6 +1410,15 @@ struct RunTurnView: View, Equatable {
             }
         }
         .animation(showTools ? nil : .easeOut(duration: 0.22), value: structuralMotionKey(for: breakdown))
+        .sheet(item: $localSubagentSheet) { sheet in
+            SubagentDetailSheetView(
+                store: store,
+                sheet: sheet,
+                onAnswerLocal: onAnswer,
+                onAnswerRemote: onAnswerRemoteDelegation,
+                onStopManaged: onStopDelegation
+            )
+        }
         .environment(
             \.leverMarkdownMedia,
             MarkdownMediaLoader(
@@ -2270,7 +2371,7 @@ private enum RunItemImageCache {
     }
 }
 
-private struct RunItemImagesStrip: View {
+struct RunItemImagesStrip: View {
     let deviceId: String
     let runId: String
     let files: [RunItemImageFile]

@@ -815,11 +815,16 @@ struct ActiveDelegationsBarView: View {
     let parentDeviceId: String
     let sessionDelegations: [DelegatedRunSpec]
     let localChildRequestsByRun: [String: [ArchiveRecord]]
+    var parentRunActive: Bool = false
     let onPeek: (DelegatedRunSpec) -> Void
     let onStopOne: (DelegatedRunSpec) -> Void
     let onStopAll: () -> Void
 
     @State private var expanded = false
+
+    private var allSubagentsOnly: Bool {
+        !sessionDelegations.isEmpty && sessionDelegations.allSatisfy { $0.subagent == true }
+    }
 
     private var activeCount: Int {
         sessionDelegations.filter { isActiveRunStatus($0.status) }.count
@@ -835,8 +840,8 @@ struct ActiveDelegationsBarView: View {
     }
 
     var body: some View {
-        if activeCount > 0 || pendingCount > 0 {
-            VStack(spacing: 0) {
+        if (activeCount > 0 || pendingCount > 0) && !(allSubagentsOnly && parentRunActive && !expanded) {
+            let panel = VStack(spacing: 0) {
                 Button {
                     Haptics.light()
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -952,14 +957,34 @@ struct ActiveDelegationsBarView: View {
                     .frame(maxHeight: 196)
                 }
             }
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(LeverTheme.surface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.5)
-                    )
-            )
+            Group {
+                if #available(iOS 26.0, *) {
+                    panel
+                        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .strokeBorder(
+                                    pendingCount > 0 ? LeverTheme.approvalAmber.opacity(0.32) : Color.clear,
+                                    lineWidth: 0.75
+                                )
+                        )
+                        .shadow(color: Color.black.opacity(0.10), radius: 12, x: 0, y: 5)
+                } else {
+                    panel
+                        .background(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(LeverTheme.surfaceElevated.opacity(0.96))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .strokeBorder(
+                                            pendingCount > 0 ? LeverTheme.approvalAmber.opacity(0.35) : LeverTheme.hairlineStrong,
+                                            lineWidth: 0.5
+                                        )
+                                )
+                        )
+                        .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
+                }
+            }
             .padding(.horizontal, 12)
             .padding(.bottom, 6)
         }

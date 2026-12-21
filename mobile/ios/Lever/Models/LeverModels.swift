@@ -2934,6 +2934,7 @@ struct RunResponseBreakdown: Equatable, Sendable {
     let embeddedToolItems: [RunItem]
     let effectiveToolItems: [RunItem]
     let expandedWorkItems: [RunItem]
+    let subagentItems: [RunItem]
     let hasChronologicalInterleaving: Bool
     let displayedToolStepCount: Int
     let isWorkCollapsed: Bool
@@ -2971,7 +2972,7 @@ struct RunResponseBreakdown: Equatable, Sendable {
     }
 
     static func isActivityItem(_ item: RunItem) -> Bool {
-        item.kind != "text" && item.kind != "user" && item.kind != "question"
+        item.kind != "text" && item.kind != "user" && item.kind != "question" && item.kind != "subagent"
     }
 
     static let shortNarrationMaxRunes = 160
@@ -3212,10 +3213,13 @@ struct RunResponseBreakdown: Equatable, Sendable {
             }
         }
 
+        let subagentItems: [RunItem] = {
+            let rawSubs = rawItems.filter { $0.kind == "subagent" }
+            return rawSubs.isEmpty ? lazyItems.filter { $0.kind == "subagent" } : rawSubs
+        }()
         let rawEmbeddedActivity = rawItems.filter(isActivityItem)
         let embeddedTools = filterActivity(rawItems)
-        let hasNonSubagentEmbedded = rawEmbeddedActivity.contains { $0.kind != "subagent" }
-        let hasEmbeddedTools = hasNonSubagentEmbedded || (!rawEmbeddedActivity.isEmpty && expectedSteps == 0)
+        let hasEmbeddedTools = !rawEmbeddedActivity.isEmpty
 
         let lazyRawActivity = lazyItems.filter(isActivityItem)
         let lazyHasText = lazyItems.contains { $0.kind == "text" && hasVisibleContent($0) }
@@ -3329,6 +3333,7 @@ struct RunResponseBreakdown: Equatable, Sendable {
                 embeddedToolItems: embeddedTools,
                 effectiveToolItems: effectiveTools,
                 expandedWorkItems: expandedWork,
+                subagentItems: subagentItems,
                 hasChronologicalInterleaving: true,
                 displayedToolStepCount: toolCount,
                 isWorkCollapsed: shouldCollapse,
@@ -3404,6 +3409,7 @@ struct RunResponseBreakdown: Equatable, Sendable {
             embeddedToolItems: embeddedTools,
             effectiveToolItems: effectiveTools,
             expandedWorkItems: collapsedTexts + effectiveTools,
+            subagentItems: subagentItems,
             hasChronologicalInterleaving: collapsedTexts.isEmpty,
             displayedToolStepCount: displayedTools,
             isWorkCollapsed: shouldCollapse,

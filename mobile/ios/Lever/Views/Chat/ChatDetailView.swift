@@ -204,6 +204,7 @@ struct ChatDetailView: View {
     @State private var isModelPickerTransitioning = false
     @State private var showExpandedComposer = false
     @State private var activePeekItem: DelegationPeekItem? = nil
+    @State private var activeSubagentSheet: SubagentInspectSheetItem? = nil
     @State private var inspectingAgentRef: CreatedAgentRef? = nil
     @State private var showPhotoPicker = false
     @State private var pickedPhotos: [PhotosPickerItem] = []
@@ -1047,6 +1048,7 @@ struct ChatDetailView: View {
                             parentDeviceId: route.deviceId,
                             sessionDelegations: mainSessionDelegations,
                             localChildRequestsByRun: localChildRequestsByRun,
+                            parentRunActive: snapshot.mainActiveRun != nil,
                             onPeek: { dRun in
                                 activePeekItem = .fromRun(dRun)
                             },
@@ -1773,6 +1775,9 @@ struct ChatDetailView: View {
                 }
             )
         }
+        .sheet(item: $activeSubagentSheet) { sheet in
+            subagentDetailSheetContent(sheet)
+        }
         .sheet(item: $inspectingAgentRef) { ref in
             AgentProfileSheetView(
                 store: store,
@@ -1794,6 +1799,72 @@ struct ChatDetailView: View {
     }
 
     // MARK: - Navigation Header
+
+    @ViewBuilder
+    private func subagentDetailSheetContent(_ sheet: SubagentInspectSheetItem) -> some View {
+        let liveEntry: (ArchiveRecord, [ArchiveRecord])? = snapshot.entries.compactMap { entry in
+            if case .mainRun(let run, let reqs) = entry, run.id == sheet.runId {
+                return (run, reqs)
+            }
+            return nil
+        }.first
+        let liveItems: [UnifiedSubagentItem]? = liveEntry.map { run, runReqs in
+            let rawSubs = (run.items ?? []).filter { $0.kind == "subagent" }
+            let managed = (snapshot.delegations?.outgoing?[run.id] ?? []).filter { $0.subagent == true }
+            return UnifiedSubagentItem.buildAll(
+                run: run,
+                nativeItems: rawSubs,
+                managedRuns: managed,
+                runRequests: runReqs,
+                localChildRequestsByRun: localChildRequestsByRun
+            )
+        }
+        SubagentDetailSheetView(
+            store: store,
+            sheet: sheet,
+            liveItems: liveItems,
+            onAnswerLocal: { req, ans, allowRun in
+                let cid = req.chatId ?? currentChatId ?? sheet.parentChatId
+                guard !cid.isEmpty else { return }
+                handleAnswer(chatId: cid, request: req, answer: ans, allowRun: allowRun)
+            },
+            onAnswerRemote: { dRun, req, ans, allowRun in
+                guard let cid = currentChatId, let rowId = dRun.remoteRowId else { return }
+                let finalAns = ans ?? RequestAnswer(allow: true, optionId: nil, answers: nil)
+                Task {
+                    await store.answerRemoteDelegationRequest(
+                        parentDeviceId: route.deviceId,
+                        chatId: cid,
+                        isPrivate: currentIsPrivate,
+                        remoteRowId: rowId,
+                        requestId: req.id,
+                        answer: finalAns,
+                        allowRun: allowRun
+                    )
+                }
+            },
+            onStopManaged: { dRun in
+                guard let cid = currentChatId else { return }
+                Task {
+                    await store.stopDelegationRun(
+                        deviceId: route.deviceId,
+                        chatId: cid,
+                        isPrivate: currentIsPrivate,
+                        run: dRun
+                    )
+                }
+            },
+            onEnterFullConversation: { targetDev, target, isTopic in
+                store.pendingNavigationRoute = ChatRoute(
+                    deviceId: targetDev,
+                    agentId: target.agentId,
+                    chatId: target.chatId,
+                    isPrivate: false,
+                    initialTopicId: isTopic ? target.sessionId : nil
+                )
+            }
+        )
+    }
 
     private var chatNavigationBar: some View {
         let showFilterStrip = isAllTopicsMode
@@ -2340,6 +2411,9 @@ struct ChatDetailView: View {
                 onPeekDelegation: { peek in
                     activePeekItem = peek
                 },
+                onInspectSubagent: { sheet in
+                    activeSubagentSheet = sheet
+                },
                 onStopDelegation: { dRun in
                     guard let cid = currentChatId else { return }
                     Task {
@@ -2625,7 +2699,7 @@ struct ChatDetailView: View {
     private var desktopAlignedComposer: some View {
         VStack(spacing: 0) {
             if let trigger = activeTrigger {
-                let mentionGroups: [(label: String, items: [MessageReference])] = {
+                let mentionGroups: [(label: String, items: [MentionCandidate])] = {
                     if case .mention(_, let q) = trigger {
                         return store.mentionCandidates(
                             deviceId: route.deviceId,
