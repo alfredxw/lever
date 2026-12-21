@@ -318,6 +318,7 @@ import {
   UnifiedPendingBridges,
   useUnifiedPendingStore,
 } from "@/features/inbox/useUnifiedPendingStore";
+import { buildTrayAttentionSnapshot } from "@/features/tray/trayModel";
 import { useAllPendingScriptDecisions } from "@/features/inbox/usePendingScriptDecisions";
 import { HtmlPreviewHost, HtmlPreviewPanel } from "@/features/chat/HtmlPreview";
 import type { HtmlPreview } from "@/features/chat/chatFileLinks";
@@ -1327,7 +1328,12 @@ export default function App({
   const closeAttentionInbox = useCallback(() => setInbox(undefined), []);
   const [attentionFocus, setAttentionFocus] = useState<{
     hostId?: HostId;
+    itemId?: string;
     requestId?: string;
+    scriptDecisionId?: string;
+    automationId?: string;
+    taskId?: string;
+    prAlertId?: string;
     agentId?: string;
     domain?: AttentionDomain;
     nonce: number;
@@ -1687,8 +1693,10 @@ export default function App({
             hostId: host.id,
             overview: overviewsByHost.get(host.id),
             node: host.isRemote ? host.node : undefined,
+            nodeDiagnostics: host.isRemote ? host.diagnostics : undefined,
             isRemote: host.isRemote,
             scriptDecisions: pendingScriptDecisionsByHost.get(host.id),
+            prAlerts: domainData?.prAlerts,
             automations: domainData?.automations,
             automationRuns: domainData?.automationRuns,
             issues: domainData?.issues,
@@ -1704,6 +1712,7 @@ export default function App({
       }),
     [
       registry.hosts,
+      registry.nodeDirectory,
       overviewsByHost,
       pendingScriptDecisionsByHost,
       unifiedPendingStore.dataByHost,
@@ -1714,6 +1723,34 @@ export default function App({
       t,
     ],
   );
+  useEffect(() => {
+    if (!isDesktop || isHub || !anyOverviewReady) return;
+    const timer = window.setTimeout(() => {
+      const snapshot = buildTrayAttentionSnapshot({
+        unified: unifiedPending,
+        hosts: registry.hosts.map((host) => ({
+          hostId: host.id,
+          hostName: host.isRemote
+            ? host.node?.name || host.id
+            : t("tray.thisMachine", { defaultValue: "本机" }),
+          isRemote: host.isRemote,
+          online: !host.isRemote || Boolean(host.node?.online),
+          overview: overviewsByHost.get(host.id),
+        })),
+        fallbackTitle: t("chat.topic"),
+      });
+      void Tray.publishSnapshot(snapshot).catch(() => {});
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [
+    isHub,
+    anyOverviewReady,
+    unifiedPending,
+    registry.hosts,
+    registry.nodeDirectory,
+    overviewsByHost,
+    t,
+  ]);
   const attentionItems = unifiedPending.pending;
   const protectedAttentionSessionsByHost = useMemo(() => {
     const map = new Map<HostId, Set<string>>();
@@ -1979,6 +2016,30 @@ export default function App({
               queryKey: ["script-decisions", host.id],
             });
           }
+        }
+        if (event.type === "pr-alert") {
+          void host.client.invalidateQueries({
+            queryKey: ["pr-alerts"],
+          });
+          if (event.sessionId) {
+            void host.client.invalidateQueries({
+              queryKey: ["session-pr", event.sessionId],
+            });
+          }
+        }
+        if (event.type === "session-pr") {
+          if (event.sessionId) {
+            void host.client.invalidateQueries({
+              queryKey: ["session-pr", event.sessionId],
+            });
+          } else {
+            void host.client.invalidateQueries({
+              queryKey: ["session-pr"],
+            });
+          }
+          void host.client.invalidateQueries({
+            queryKey: ["pr-alerts"],
+          });
         }
         if (
           event.type === "task-reminder" &&
@@ -2283,7 +2344,12 @@ export default function App({
   const openAttentionInbox = useEventCallback(
     (target?: {
       hostId?: HostId;
+      itemId?: string;
       requestId?: string;
+      scriptDecisionId?: string;
+      automationId?: string;
+      taskId?: string;
+      prAlertId?: string;
       agentId?: string;
       domain?: AttentionDomain;
     }) => {
@@ -2291,10 +2357,24 @@ export default function App({
       if (secretaryEntry)
         openAgentChat(secretaryEntry.hostId, secretaryEntry.agent);
       setInbox({ owner: secretaryEntry?.key });
-      if (target?.requestId || target?.agentId || target?.domain) {
+      if (
+        target?.itemId ||
+        target?.requestId ||
+        target?.scriptDecisionId ||
+        target?.automationId ||
+        target?.taskId ||
+        target?.prAlertId ||
+        target?.agentId ||
+        target?.domain
+      ) {
         setAttentionFocus((prev) => ({
           hostId: target.hostId,
+          itemId: target.itemId,
           requestId: target.requestId,
+          scriptDecisionId: target.scriptDecisionId,
+          automationId: target.automationId,
+          taskId: target.taskId,
+          prAlertId: target.prAlertId,
           agentId: target.agentId,
           domain: target.domain,
           nonce: prev.nonce + 1,
@@ -4086,15 +4166,30 @@ export default function App({
       requestId,
       nodeId,
       section,
+      domain,
+      itemId,
+      scriptDecisionId,
+      automationId,
+      prAlertId,
     }: NotificationTarget) => {
       if (kind === "device-endorse") {
         deviceEndorsement.openDialog(requestId);
         return;
       }
       if (kind === "inbox") {
+        const parsedDomain: AttentionDomain | undefined =
+          domain === "agent" || domain === "automation" || domain === "works"
+            ? domain
+            : undefined;
         openAttentionInbox({
           hostId: nodeId || LOCAL_HOST_ID,
+          itemId,
           requestId,
+          scriptDecisionId,
+          automationId,
+          taskId,
+          prAlertId,
+          domain: parsedDomain,
         });
         return;
       }
@@ -6296,6 +6391,8 @@ export default function App({
         <AttentionInbox
           items={attentionItems}
           snoozedItems={unifiedPending.snoozed}
+          offlineHosts={unifiedPending.offlineHosts}
+          onReconnectHost={registry.reconnectPeer}
           activeSessionKeys={unifiedPending.activeSessionKeys}
           domainCounts={unifiedPending.domainCounts}
           secretary={secretaryMatch}
@@ -6314,7 +6411,12 @@ export default function App({
           }
           resolved={resolvedAttention}
           focusHostId={attentionFocus.hostId}
+          focusItemId={attentionFocus.itemId}
           focusRequestId={attentionFocus.requestId}
+          focusScriptDecisionId={attentionFocus.scriptDecisionId}
+          focusAutomationId={attentionFocus.automationId}
+          focusTaskId={attentionFocus.taskId}
+          focusPrAlertId={attentionFocus.prAlertId}
           focusAgentId={attentionFocus.agentId}
           focusDomain={attentionFocus.domain}
           focusNonce={attentionFocus.nonce}

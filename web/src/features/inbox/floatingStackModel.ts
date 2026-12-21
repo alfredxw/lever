@@ -11,7 +11,8 @@ export function isRunningBlockerItem(item: AttentionItem): boolean {
   return (
     item.kind === "approval" ||
     item.kind === "question" ||
-    item.kind === "script"
+    item.kind === "script" ||
+    item.kind === "pr_watch"
   );
 }
 

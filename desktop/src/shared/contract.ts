@@ -128,6 +128,11 @@ export interface NotificationTarget {
   nodeId?: string;
   taskId?: string;
   section?: string;
+  domain?: string;
+  itemId?: string;
+  scriptDecisionId?: string;
+  automationId?: string;
+  prAlertId?: string;
 }
 
 export interface NotificationInlineApproval {
@@ -152,6 +157,7 @@ export interface TrayStatusSummary {
   pendingCount: number;
   runningCount: number;
   unreadCount: number;
+  offlineHostCount?: number;
   lowestQuotaPercent: number;
   todayCostUsd: number;
   todayTokens: number;
@@ -160,6 +166,97 @@ export interface TrayStatusSummary {
   keepAwakeMode?: string;
   keepAwakeActive?: boolean;
   keepAwakeReason?: string;
+}
+
+export interface TrayAttentionOption {
+  id: string;
+  name: string;
+  allow: boolean;
+}
+
+export interface TrayAttentionItem {
+  id: string;
+  hostId: string;
+  hostName: string;
+  isRemote: boolean;
+  online: boolean;
+  canControl: boolean;
+  domain: "agent" | "automation" | "works";
+  kind:
+    | "approval"
+    | "question"
+    | "script"
+    | "automation_run"
+    | "work_item"
+    | "pr_watch";
+  blocking: boolean;
+  cleanable: boolean;
+  title: string;
+  subtitle?: string;
+  detail?: string;
+  agentId?: string;
+  agentName?: string;
+  chatId?: string;
+  sessionId?: string;
+  topicId?: string;
+  runId?: string;
+  requestId?: string;
+  scriptDecisionId?: string;
+  automationId?: string;
+  automationRunId?: string;
+  automationRunSequence?: number;
+  issueId?: string;
+  prAlertId?: string;
+  prAlertKind?: string;
+  workReason?: string;
+  hasLinkedIssues?: boolean;
+  url?: string;
+  allowOnce?: boolean;
+  hasQuestions?: boolean;
+  options?: TrayAttentionOption[];
+  createdAtMs: number;
+  target: NotificationTarget;
+}
+
+export interface TrayOfflineHost {
+  hostId: string;
+  name: string;
+  lastSyncedAt?: string;
+  lastSeenAt?: string;
+  disconnectStage?: string;
+  disconnectReason?: string;
+  cachedPendingCount: number;
+}
+
+export interface TrayRunningSnapshotItem {
+  id: string;
+  hostId: string;
+  hostName: string;
+  isRemote: boolean;
+  sessionId: string;
+  title: string;
+  subtitle?: string;
+  agentId?: string;
+  agentName?: string;
+  status: string;
+  startedAtMs: number;
+  target: NotificationTarget;
+}
+
+export interface TrayAttentionSnapshot {
+  updatedAtMs: number;
+  counts: {
+    totalPending: number;
+    onlinePending: number;
+    offlineCachedPending: number;
+    blockerCount: number;
+    cleanableCount: number;
+    runningCount: number;
+    offlineHostCount: number;
+  };
+  offlineHosts: TrayOfflineHost[];
+  pending: TrayAttentionItem[];
+  running: TrayRunningSnapshotItem[];
 }
 
 export interface TrayState {
@@ -251,8 +348,10 @@ export const ALLOWED_METHODS = new Set<string>([
   "Updates.SkipVersion",
   "Updates.State",
   "Updates.TakeOpenRequest",
+  "Tray.GetSnapshot",
   "Tray.HidePanel",
   "Tray.OpenTarget",
+  "Tray.PublishSnapshot",
   "Tray.Quit",
   "Tray.SetDesktopNotifications",
   "Tray.SetKeepAwake",
@@ -268,6 +367,7 @@ export const ALLOWED_EVENTS = new Set<string>([
   "lever:browser-pressed",
   "lever:desktop-frame",
   "lever:agent-notification-clicked",
+  "lever:tray-snapshot",
   "lever:tray-state",
   "lever:tray-visibility",
   "lever:update-state",

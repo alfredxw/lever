@@ -206,13 +206,24 @@ function sameNodeScope(a?: NodeDescriptor, b?: NodeDescriptor): boolean {
   );
 }
 
-function sameDiagnostics(a?: NodeDiagnostics, b?: NodeDiagnostics): boolean {
+function sameDiagnostics(
+  a?: NodeDiagnostics,
+  b?: NodeDiagnostics,
+  includeTimestamps = false,
+): boolean {
+  if (
+    (a?.accessMode ?? "") !== (b?.accessMode ?? "") ||
+    Boolean(a?.cloudManaged) !== Boolean(b?.cloudManaged) ||
+    (a?.lastRoute ?? "") !== (b?.lastRoute ?? "") ||
+    (a?.disconnectStage ?? "") !== (b?.disconnectStage ?? "") ||
+    (a?.disconnectReason ?? "") !== (b?.disconnectReason ?? "")
+  ) {
+    return false;
+  }
+  if (!includeTimestamps) return true;
   return (
-    (a?.accessMode ?? "") === (b?.accessMode ?? "") &&
-    Boolean(a?.cloudManaged) === Boolean(b?.cloudManaged) &&
-    (a?.lastRoute ?? "") === (b?.lastRoute ?? "") &&
-    (a?.disconnectStage ?? "") === (b?.disconnectStage ?? "") &&
-    (a?.disconnectReason ?? "") === (b?.disconnectReason ?? "")
+    (a?.lastSeenAt ?? "") === (b?.lastSeenAt ?? "") &&
+    (a?.lastSyncedAt ?? "") === (b?.lastSyncedAt ?? "")
   );
 }
 
@@ -229,7 +240,7 @@ function sameNodeDisplay(
   if (
     aRoute !== bRoute ||
     aReconnecting !== bReconnecting ||
-    !sameDiagnostics(aDiag, bDiag)
+    !sameDiagnostics(aDiag, bDiag, !bNode?.online)
   ) {
     return false;
   }
@@ -359,9 +370,17 @@ export function createHostRuntime(options: {
         nextReconnecting !== undefined ? nextReconnecting : currentReconnecting;
       const resolvedDiagnostics =
         nextDiagnostics !== undefined ? nextDiagnostics : currentDiagnostics;
-      // Update latency telemetry silently: UI components read rttMs from
-      // NodeDirectory directly, so 1ms jitter must not re-render every useHost().
+      // Update latency & sync timestamp telemetry silently while online so
+      // 1ms jitter or periodic overview polls do not re-render every useHost().
       currentRttMs = nextRttMs;
+      if (resolvedDiagnostics && currentDiagnostics && nextNode?.online) {
+        currentDiagnostics = {
+          ...currentDiagnostics,
+          lastSeenAt: resolvedDiagnostics.lastSeenAt ?? currentDiagnostics.lastSeenAt,
+          lastSyncedAt:
+            resolvedDiagnostics.lastSyncedAt ?? currentDiagnostics.lastSyncedAt,
+        };
+      }
       const publicKeyChanged =
         Boolean(currentNode?.publicKey) &&
         Boolean(nextNode?.publicKey) &&

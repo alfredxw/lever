@@ -9,6 +9,7 @@ import type {
   Issue,
   MessageQuote,
   Overview,
+  PRWatchAlert,
   Request,
   ScriptDecision,
 } from "../../api/types.gen.ts";
@@ -31,7 +32,8 @@ export type AttentionItemKind =
   | "question"
   | "script"
   | "automation_run"
-  | "work_item";
+  | "work_item"
+  | "pr_watch";
 
 export function bindingModeOfAttentionItem(
   item: Pick<
@@ -42,7 +44,8 @@ export function bindingModeOfAttentionItem(
   if (
     item.kind === "approval" ||
     item.kind === "question" ||
-    item.kind === "script"
+    item.kind === "script" ||
+    item.kind === "pr_watch"
   ) {
     return "decision";
   }
@@ -111,6 +114,7 @@ export interface AttentionItem {
   createdAtMs: number;
   request?: Request;
   scriptDecision?: ScriptDecision;
+  prAlert?: PRWatchAlert;
   automationRun?: AutomationRun;
   automationPlan?: Automation;
   linkedIssues?: Issue[];
@@ -154,12 +158,29 @@ export interface ResolvedAttentionEntry {
   topicId?: string;
 }
 
+export interface OfflineHostAttentionInfo {
+  hostId: string;
+  name: string;
+  lastSyncedAt?: string;
+  lastSeenAt?: string;
+  disconnectStage?: string;
+  disconnectReason?: string;
+  cachedPendingCount: number;
+}
+
 export interface AttentionHostSource {
   hostId: string;
   overview?: WorkbenchOverview | Overview;
   node?: NodeDescriptor;
+  nodeDiagnostics?: {
+    lastSyncedAt?: string;
+    lastSeenAt?: string;
+    disconnectStage?: string;
+    disconnectReason?: string;
+  };
   isRemote: boolean;
   scriptDecisions?: readonly ScriptDecision[];
+  prAlerts?: readonly PRWatchAlert[];
   automations?: readonly Automation[];
   automationRuns?: readonly AutomationRun[];
   issues?: readonly Issue[];
@@ -185,6 +206,7 @@ export interface UnifiedPendingResult {
   pending: AttentionItem[];
   readReports: AttentionItem[];
   snoozed: AttentionItem[];
+  offlineHosts: OfflineHostAttentionInfo[];
   domainCounts: AttentionDomainCounts;
   activeSessionKeys: ReadonlySet<string>;
 }
@@ -269,6 +291,7 @@ export function selectAttentionItems(params: {
   activeRemoteNode?: NodeDescriptor;
   fallbackTopicTitle?: string;
   cliSourceFallback?: string;
+  includeOfflineCached?: boolean;
 }): AttentionItem[] {
   const {
     hosts,
@@ -280,6 +303,7 @@ export function selectAttentionItems(params: {
     activeRemoteNode,
     fallbackTopicTitle = "Topic",
     cliSourceFallback = "CLI",
+    includeOfflineCached = false,
   } = params;
 
   const items: AttentionItem[] = [];
@@ -343,7 +367,7 @@ export function selectAttentionItems(params: {
         parseMs(chat?.updatedAt);
 
       const online = node ? Boolean(node.online) : true;
-      const canControl = canControlNode(node);
+      const canControl = online && canControlNode(node);
 
       items.push({
         id: `req:${dedupeKey}`,
@@ -401,7 +425,7 @@ export function selectAttentionItems(params: {
         node,
         isRemote,
         online: node ? Boolean(node.online) : true,
-        canControl: canControlNode(node),
+        canControl: (node ? Boolean(node.online) : true) && canControlNode(node),
         createdAtMs: parseMs(decision.createdAt),
         scriptDecision: decision,
       });
@@ -410,7 +434,9 @@ export function selectAttentionItems(params: {
 
   if (hosts) {
     for (const host of hosts) {
-      if (host.isRemote && host.node && !host.node.online) continue;
+      if (!includeOfflineCached && host.isRemote && host.node && !host.node.online) {
+        continue;
+      }
       collectFromSource(host.hostId, host.overview, host.node, host.isRemote);
       collectScriptDecisions(
         host.hostId,
@@ -614,6 +640,7 @@ export function selectUnifiedAttentionItems(params: {
     hosts,
     fallbackTopicTitle,
     cliSourceFallback,
+    includeOfflineCached: true,
   });
 
   const pendingRequestRunKeys = new Set<string>();
@@ -625,13 +652,13 @@ export function selectUnifiedAttentionItems(params: {
   const readReports: AttentionItem[] = [];
   const worksItems: AttentionItem[] = [];
   const snoozed: AttentionItem[] = [];
+  const offlineHosts: OfflineHostAttentionInfo[] = [];
   const coveredIssueKeys = new Set<string>();
   const activeSessionKeys = new Set<string>();
 
   for (const host of hosts) {
-    if (host.isRemote && host.node && !host.node.online) continue;
     const online = host.node ? Boolean(host.node.online) : true;
-    const canControl = canControlNode(host.node);
+    const canControl = online && canControlNode(host.node);
 
     const agentsById = new Map<string, Agent>();
     for (const a of host.overview?.agents ?? []) agentsById.set(a.id, a);
@@ -642,16 +669,62 @@ export function selectUnifiedAttentionItems(params: {
       convsById.set(conv.id, conv);
     }
     const activeSessionIds = new Set<string>();
-    for (const r of host.overview?.runs ?? []) {
-      if (isRunStatusActive(r.status) && r.sessionId) {
-        activeSessionIds.add(r.sessionId);
-        activeSessionKeys.add(`${host.hostId}:${r.sessionId}`);
+    if (online) {
+      for (const r of host.overview?.runs ?? []) {
+        if (isRunStatusActive(r.status) && r.sessionId) {
+          activeSessionIds.add(r.sessionId);
+          activeSessionKeys.add(`${host.hostId}:${r.sessionId}`);
+        }
       }
     }
     const plansById = new Map<string, Automation>();
     for (const p of host.automations ?? []) plansById.set(p.id, p);
     const issuesById = new Map<string, Issue>();
     for (const issue of host.issues ?? []) issuesById.set(issue.id, issue);
+
+    // 0. Collect open PR/MR Watch alerts (GitHub PR / GitLab MR CI failures, review comments, conflicts)
+    for (const alert of host.prAlerts ?? []) {
+      if (alert.status !== "open") continue;
+      const agent = agentsById.get(alert.agentId);
+      const conv = convsById.get(alert.sessionId);
+      const chat = chatsById.get(alert.chatId);
+      const topicTitle =
+        conv?.title?.trim() ||
+        chat?.title?.trim() ||
+        `${alert.repo}#${alert.prNumber}`;
+      const evidence: AttentionEvidence[] = [];
+      if (alert.logExcerpt?.trim()) {
+        evidence.push({
+          source: alert.kind === "review_comments" ? "Review" : "CI",
+          text: alert.logExcerpt.trim(),
+        });
+      }
+      agentItems.push({
+        id: `${host.hostId}:pr:${alert.id}`,
+        hostId: host.hostId,
+        domain: "agent",
+        kind: "pr_watch",
+        title: alert.title,
+        subtitle: alert.summary || `${alert.repo} · ${alert.headSha?.slice(0, 7) ?? ""}`,
+        sourceLabel: alert.provider === "gitlab" ? "GitLab MR" : "GitHub PR",
+        agent,
+        agentId: alert.agentId || undefined,
+        agentName: agent?.name || (alert.provider === "gitlab" ? "GitLab MR" : "GitHub PR"),
+        topicTitle,
+        nodeId: host.isRemote ? host.node?.nodeId : undefined,
+        nodeName: host.node?.name,
+        node: host.node,
+        isRemote: host.isRemote,
+        online,
+        canControl,
+        createdAtMs: parseMs(alert.updatedAt) || parseMs(alert.createdAt),
+        prAlert: alert,
+        evidence: evidence.length ? evidence : undefined,
+        chatId: alert.chatId || undefined,
+        sessionId: alert.sessionId || undefined,
+        topicId: conv?.kind === "topic" ? conv.id : undefined,
+      });
+    }
 
     // 1. Collect Automation pending items (synced to each Topic's latest round)
     const seenAutoPlan = new Set<string>();
@@ -1073,10 +1146,31 @@ export function selectUnifiedAttentionItems(params: {
   snoozed.sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0));
 
   const pending = [...agentItems, ...automationItems, ...worksItems];
+  const cachedByHost = new Map<string, number>();
+  for (const item of pending) {
+    if (!item.online) {
+      cachedByHost.set(item.hostId, (cachedByHost.get(item.hostId) ?? 0) + 1);
+    }
+  }
+  for (const host of hosts) {
+    if (host.isRemote && host.node && !host.node.online) {
+      offlineHosts.push({
+        hostId: host.hostId,
+        name: host.node.name || host.hostId,
+        lastSyncedAt: host.nodeDiagnostics?.lastSyncedAt,
+        lastSeenAt: host.nodeDiagnostics?.lastSeenAt,
+        disconnectStage: host.nodeDiagnostics?.disconnectStage,
+        disconnectReason: host.nodeDiagnostics?.disconnectReason,
+        cachedPendingCount: cachedByHost.get(host.hostId) ?? 0,
+      });
+    }
+  }
+
   return {
     pending,
     readReports,
     snoozed,
+    offlineHosts,
     domainCounts: {
       agent: agentItems.length,
       automation: automationItems.length,

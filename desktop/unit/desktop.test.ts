@@ -199,6 +199,18 @@ test("formatTrayStatusLine and locale helpers produce localized copy", () => {
   assert.equal(formatTrayStatusLine(idle, false), "Lever · Idle");
   assert.equal(formatTrayStatusLine(idle, true), "Lever · 空闲");
   assert.equal(
+    formatTrayStatusLine({ ...idle, offlineHostCount: 1 }, false),
+    "1 host offline",
+  );
+  assert.equal(
+    formatTrayStatusLine({ ...idle, offlineHostCount: 2 }, false),
+    "2 hosts offline",
+  );
+  assert.equal(
+    formatTrayStatusLine({ ...idle, offlineHostCount: 2 }, true),
+    "2 台主机离线",
+  );
+  assert.equal(
     formatTrayStatusLine({ ...idle, pendingCount: 2, runningCount: 1 }, true),
     "2 项待处理 · 1 个运行中",
   );

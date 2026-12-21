@@ -1,13 +1,30 @@
 import type {
   Agent,
+  AttentionSummary,
   Chat,
   Conversation,
   Overview,
   Request,
   Run,
 } from "../../api/types.gen.ts";
-import type { NotificationTarget } from "../../api/desktop.ts";
+import type {
+  NotificationTarget,
+  TrayAttentionItem,
+  TrayAttentionSnapshot,
+  TrayOfflineHost,
+  TrayRunningSnapshotItem,
+} from "../../api/desktop.ts";
+import type { WorkbenchOverview } from "../../components/workbench/workbenchOverview.ts";
 import { effectiveDelegationVisibility } from "../agents/delegationPolicyModel.ts";
+import {
+  bindingModeOfAttentionItem,
+  type AttentionItem,
+  type UnifiedPendingResult,
+} from "../inbox/attentionModel.ts";
+import {
+  isBatchCleanableItem,
+  isRunningBlockerItem,
+} from "../inbox/floatingStackModel.ts";
 
 export type TrayTab = "pending" | "running" | "recent";
 
@@ -85,12 +102,357 @@ function targetForConversation(
   chatId: string,
   conv: Conversation | undefined,
   runId?: string,
+  nodeId?: string,
 ): NotificationTarget {
   return {
     kind: "chat",
     chatId,
     topicId: conv?.kind === "topic" ? conv.id : undefined,
     runId,
+    nodeId,
+  };
+}
+
+function targetForAttentionItem(item: AttentionItem): NotificationTarget {
+  const nodeId = item.isRemote ? item.hostId : undefined;
+  if (item.kind === "pr_watch" && item.chatId) {
+    return {
+      kind: "chat",
+      chatId: item.chatId,
+      topicId: item.topicId,
+      nodeId,
+      prAlertId: item.prAlert?.id,
+    };
+  }
+  return {
+    kind: "inbox",
+    nodeId,
+    domain: item.domain,
+    itemId: item.id,
+    requestId: item.request?.id,
+    scriptDecisionId: item.scriptDecision?.id,
+    automationId: item.automationRun?.automationId || item.automationPlan?.id,
+    taskId: item.issue?.id,
+    prAlertId: item.prAlert?.id,
+    chatId: item.chatId,
+    topicId: item.topicId,
+    runId: item.runId,
+  };
+}
+
+export interface TrayHostOverviewSource {
+  hostId: string;
+  hostName: string;
+  isRemote: boolean;
+  online: boolean;
+  overview?: WorkbenchOverview | Overview;
+}
+
+/**
+ * Builds a lightweight cross-host TrayAttentionSnapshot directly from the Main
+ * Window's already-computed UnifiedPendingResult & host overviews (zero extra
+ * network polling).
+ */
+export function buildTrayAttentionSnapshot(params: {
+  unified: UnifiedPendingResult;
+  hosts: readonly TrayHostOverviewSource[];
+  fallbackTitle?: string;
+  nowMs?: number;
+}): TrayAttentionSnapshot {
+  const { unified, hosts, fallbackTitle = "Topic", nowMs = Date.now() } = params;
+  const hostNameById = new Map<string, string>();
+  for (const h of hosts) {
+    hostNameById.set(h.hostId, h.hostName);
+  }
+
+  const pending: TrayAttentionItem[] = [];
+  let onlinePending = 0;
+  let offlineCachedPending = 0;
+  let blockerCount = 0;
+  let cleanableCount = 0;
+
+  for (const item of unified.pending) {
+    const mode = bindingModeOfAttentionItem(item);
+    const blocking =
+      isRunningBlockerItem(item) || mode === "decision" || mode === "recovery";
+    const cleanable = isBatchCleanableItem(item);
+
+    if (item.online) {
+      onlinePending += 1;
+      if (blocking) blockerCount += 1;
+      if (cleanable) cleanableCount += 1;
+    } else {
+      offlineCachedPending += 1;
+    }
+
+    if (pending.length < 50) {
+      const detail =
+        item.request?.detail?.trim() ||
+        item.scriptDecision?.body?.trim() ||
+        item.prAlert?.logExcerpt?.trim() ||
+        item.evidence?.[0]?.text?.trim() ||
+        undefined;
+      pending.push({
+        id: item.id,
+        hostId: item.hostId,
+        hostName:
+          item.nodeName || hostNameById.get(item.hostId) || (item.isRemote ? item.hostId : "Local"),
+        isRemote: item.isRemote,
+        online: item.online,
+        canControl: item.canControl,
+        domain: item.domain,
+        kind: item.kind,
+        blocking,
+        cleanable,
+        title: item.title,
+        subtitle: item.subtitle || undefined,
+        detail: detail ? detail.slice(0, 480) : undefined,
+        agentId: item.agentId,
+        agentName: item.agentName,
+        chatId: item.chatId,
+        sessionId: item.sessionId,
+        topicId: item.topicId,
+        runId: item.runId,
+        requestId: item.request?.id,
+        scriptDecisionId: item.scriptDecision?.id,
+        automationId: item.automationRun?.automationId || item.automationPlan?.id,
+        automationRunId: item.automationRun?.id,
+        automationRunSequence:
+          item.report?.sequence ?? item.automationRun?.execution?.resultSequence,
+        issueId: item.issue?.id,
+        prAlertId: item.prAlert?.id,
+        prAlertKind: item.prAlert?.kind,
+        workReason: item.workReason,
+        hasLinkedIssues: (item.linkedIssues?.length ?? 0) > 0,
+        url: item.prAlert?.url || item.issue?.externalUrl,
+        allowOnce: Boolean(item.request?.allowOnce),
+        hasQuestions:
+          item.kind === "question"
+            ? item.request
+              ? (item.request.questions?.length ?? 0) > 0
+              : undefined
+            : (item.request?.questions?.length ?? 0) > 0,
+        options: item.request?.options?.map((o) => ({
+          id: o.id,
+          name: o.name,
+          allow: o.allow,
+        })),
+        createdAtMs: item.createdAtMs,
+        target: targetForAttentionItem(item),
+      });
+    }
+  }
+
+  const running: TrayRunningSnapshotItem[] = [];
+  for (const host of hosts) {
+    if (host.isRemote && !host.online) continue;
+    const ov = host.overview;
+    if (!ov) continue;
+    const agentsById = new Map<string, Agent>();
+    for (const a of ov.agents) agentsById.set(a.id, a);
+    const chatsById = new Map<string, Chat>();
+    for (const c of ov.chats) chatsById.set(c.id, c);
+    const convsById = new Map<string, Conversation>();
+    for (const cv of ov.conversations) convsById.set(cv.id, cv);
+    const showDelegations =
+      effectiveDelegationVisibility(
+        "delegationSettings" in ov ? ov.delegationSettings : undefined,
+      ) === "running";
+
+    const activeBySession = new Map<string, TrayRunningSnapshotItem>();
+    for (const run of ov.runs) {
+      if (!ACTIVE_RUN_STATUSES.has(run.status)) continue;
+      if (run.quiet && run.status !== "waiting_user" && run.status !== "unknown") {
+        if (!(showDelegations && run.localDelegation)) continue;
+      }
+      const sessionKey = run.sessionId || run.id;
+      const conv = convsById.get(run.sessionId);
+      const chat = chatsById.get(run.chatId);
+      const agent = agentsById.get(run.agentId || conv?.agentId || chat?.agentId || "");
+      const startedAtMs =
+        ("startedAt" in run ? parseMs(run.startedAt) : 0) ||
+        parseMs(run.createdAt);
+      const existing = activeBySession.get(sessionKey);
+      if (existing && existing.startedAtMs >= startedAtMs) continue;
+      const rawInput = (
+        ("input" in run ? run.input : "title" in run ? run.title : "") ?? ""
+      )
+        .trim()
+        .replace(/\s+/g, " ");
+      const title = conversationTitle(conv, chat, rawInput || fallbackTitle);
+      const subtitle = rawInput && rawInput !== title ? rawInput : undefined;
+      activeBySession.set(sessionKey, {
+        id: `${host.hostId}:${run.id}`,
+        hostId: host.hostId,
+        hostName: host.hostName,
+        isRemote: host.isRemote,
+        sessionId: sessionKey,
+        title,
+        subtitle,
+        agentId: agent?.id,
+        agentName: agent?.name,
+        status: run.status,
+        startedAtMs,
+        target: targetForConversation(
+          run.chatId,
+          conv,
+          run.id,
+          host.isRemote ? host.hostId : undefined,
+        ),
+      });
+    }
+    for (const item of activeBySession.values()) {
+      running.push(item);
+    }
+  }
+  running.sort((a, b) => b.startedAtMs - a.startedAtMs || a.id.localeCompare(b.id));
+
+  const offlineHosts: TrayOfflineHost[] = unified.offlineHosts.map((h) => ({
+    hostId: h.hostId,
+    name: h.name,
+    lastSyncedAt: h.lastSyncedAt,
+    lastSeenAt: h.lastSeenAt,
+    disconnectStage: h.disconnectStage,
+    disconnectReason: h.disconnectReason,
+    cachedPendingCount: h.cachedPendingCount,
+  }));
+
+  return {
+    updatedAtMs: nowMs,
+    counts: {
+      totalPending: unified.pending.length,
+      onlinePending,
+      offlineCachedPending,
+      blockerCount,
+      cleanableCount,
+      runningCount: running.length,
+      offlineHostCount: offlineHosts.length,
+    },
+    offlineHosts,
+    pending,
+    running: running.slice(0, 24),
+  };
+}
+
+/**
+ * Converts backend GET /api/attention/summary into the unified TrayAttentionSnapshot
+ * (used when the Main Window has not published a live snapshot yet).
+ */
+export function traySnapshotFromBackendSummary(
+  summary: AttentionSummary,
+): TrayAttentionSnapshot {
+  const pending: TrayAttentionItem[] = (summary.pending ?? []).map((it) => {
+    const nodeId = it.isRemote ? it.hostId : undefined;
+    const target: NotificationTarget =
+      it.kind === "pr_watch" && it.chatId
+        ? {
+            kind: "chat",
+            chatId: it.chatId,
+            topicId: it.topicId,
+            nodeId,
+            prAlertId: it.prAlertId,
+          }
+        : {
+            kind: "inbox",
+            nodeId,
+            domain: it.domain,
+            itemId: it.id,
+            requestId: it.requestId,
+            scriptDecisionId: it.scriptDecisionId,
+            automationId: it.automationId,
+            taskId: it.issueId,
+            prAlertId: it.prAlertId,
+            chatId: it.chatId,
+            topicId: it.topicId,
+            runId: it.runId,
+          };
+    return {
+      id: it.id,
+      hostId: it.hostId,
+      hostName: it.hostName,
+      isRemote: it.isRemote,
+      online: it.online,
+      canControl: it.canControl,
+      domain: it.domain,
+      kind: it.kind,
+      blocking: it.blocking,
+      cleanable: it.cleanable,
+      title: it.title,
+      subtitle: it.subtitle,
+      detail: it.detail,
+      agentId: it.agentId,
+      agentName: it.agentName,
+      chatId: it.chatId,
+      sessionId: it.sessionId,
+      topicId: it.topicId,
+      runId: it.runId,
+      requestId: it.requestId,
+      scriptDecisionId: it.scriptDecisionId,
+      automationId: it.automationId,
+      automationRunId: it.automationRunId,
+      automationRunSequence: it.automationRunSequence,
+      issueId: it.issueId,
+      prAlertId: it.prAlertId,
+      prAlertKind: it.prAlertKind,
+      workReason: it.workReason,
+      hasLinkedIssues: it.hasLinkedIssues,
+      url: it.url,
+      allowOnce: Boolean(it.allowOnce),
+      hasQuestions: it.hasQuestions,
+      options: it.options?.map((o) => ({
+        id: o.id,
+        name: o.name,
+        allow: o.allow,
+      })),
+      createdAtMs: parseMs(it.createdAt),
+      target,
+    };
+  });
+
+  const running: TrayRunningSnapshotItem[] = (summary.running ?? []).map((r) => ({
+    id: r.id,
+    hostId: r.hostId,
+    hostName: r.hostName,
+    isRemote: r.isRemote,
+    sessionId: r.sessionId,
+    title: r.title,
+    subtitle: r.subtitle,
+    agentId: r.agentId,
+    agentName: r.agentName,
+    status: r.status,
+    startedAtMs: parseMs(r.startedAt),
+    target: {
+      kind: "chat",
+      chatId: r.chatId,
+      topicId: r.topicId,
+      nodeId: r.isRemote ? r.hostId : undefined,
+    },
+  }));
+
+  const offlineHosts: TrayOfflineHost[] = (summary.offlineHosts ?? []).map((h) => ({
+    hostId: h.hostId,
+    name: h.name,
+    lastSyncedAt: h.lastSyncedAt,
+    lastSeenAt: h.lastSeenAt,
+    disconnectStage: h.disconnectStage,
+    disconnectReason: h.disconnectReason,
+    cachedPendingCount: h.cachedPendingCount,
+  }));
+
+  return {
+    updatedAtMs: parseMs(summary.updatedAt) || Date.now(),
+    counts: {
+      totalPending: summary.counts.totalPending,
+      onlinePending: summary.counts.onlinePending,
+      offlineCachedPending: summary.counts.offlineCachedPending,
+      blockerCount: summary.counts.blockerCount,
+      cleanableCount: summary.counts.cleanableCount,
+      runningCount: summary.counts.runningCount,
+      offlineHostCount: summary.counts.offlineHostCount,
+    },
+    offlineHosts,
+    pending,
+    running,
   };
 }
 
@@ -246,6 +608,20 @@ export function pickDefaultTrayTab(activity: TrayActivity): TrayTab {
   if (activity.pending.length > 0) return "pending";
   if (activity.running.length > 0) return "running";
   return "recent";
+}
+
+export function pickDefaultTrayTabForSnapshot(
+  snapshot: TrayAttentionSnapshot | null,
+  fallbackActivity: TrayActivity,
+): TrayTab {
+  if (snapshot) {
+    if (snapshot.counts.totalPending > 0 || snapshot.counts.offlineHostCount > 0) {
+      return "pending";
+    }
+    if (snapshot.counts.runningCount > 0) return "running";
+    return "recent";
+  }
+  return pickDefaultTrayTab(fallbackActivity);
 }
 
 export function pickDefaultDispatchAgent(

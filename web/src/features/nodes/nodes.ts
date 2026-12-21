@@ -11,6 +11,8 @@ export interface NodeDiagnostics {
   lastRoute?: string;
   disconnectStage?: string;
   disconnectReason?: string;
+  lastSeenAt?: string;
+  lastSyncedAt?: string;
   sshHost?: string;
   canWakeSsh?: boolean;
 }

@@ -8,11 +8,16 @@ import type {
   Conversation,
   Issue,
   Overview,
+  PRWatchAlert,
   Request,
   Run,
   ScriptDecision,
 } from "../src/api/types.gen.ts";
 import type { NodeDescriptor } from "../src/api/hub.gen.ts";
+import {
+  isBatchCleanableItem,
+  isRunningBlockerItem,
+} from "../src/features/inbox/floatingStackModel.ts";
 import {
   bindingModeOfAttentionItem,
   buildCardQuoteForSecretary,
@@ -922,4 +927,120 @@ test("binding modes protect recovery & decision cards and decouple board_state f
     autoOff.pending.map((i) => i.id),
     ["auto:local:arun-recovered", "auto:local:arun-fail", "work:local:iss-review-board"],
   );
+});
+
+test("selectUnifiedAttentionItems retains offline remote cached items as read-only and surfaces PR/MR watch alerts as protected blockers", () => {
+  const now = Date.parse("2026-12-21T10:00:00Z");
+  const localAgent = makeAgent("ag-local", "Builder");
+  const remoteAgent = makeAgent("ag-remote", "GPU Worker");
+
+  const localOverview = {
+    agents: [localAgent],
+    chats: [makeChat("chat-1", "ag-local", "PR Delivery")],
+    conversations: [makeConv("sess-pr", "chat-1", "ag-local", "Auth refactor")],
+    runs: [],
+    requests: [],
+  } as unknown as Overview;
+
+  const remoteOfflineOverview = {
+    agents: [remoteAgent],
+    chats: [makeChat("chat-r", "ag-remote", "Remote Build")],
+    conversations: [makeConv("sess-r", "chat-r", "ag-remote", "Deploy")],
+    runs: [],
+    requests: [makeReq({ id: "req-remote-cached", chatId: "chat-r", sessionId: "sess-r", agentId: "ag-remote" })],
+  } as unknown as Overview;
+
+  const prAlerts: PRWatchAlert[] = [
+    {
+      id: "alert-gh",
+      sessionId: "sess-pr",
+      chatId: "chat-1",
+      agentId: "ag-local",
+      provider: "github",
+      host: "github.com",
+      repo: "acme/lever",
+      prNumber: 42,
+      headSha: "abc1234deadbeef",
+      kind: "ci_failure",
+      dedupeKey: "ci_fail:github:acme/lever#42:abc1234deadbeef",
+      title: "CI 失败：unit-tests (+1)",
+      summary: "2 个检查失败",
+      logExcerpt: "FAIL TestAuth",
+      url: "https://github.com/acme/lever/pull/42",
+      status: "open",
+      createdAt: "2026-12-21T09:50:00Z",
+      updatedAt: "2026-12-21T09:50:00Z",
+    },
+    {
+      id: "alert-gl",
+      sessionId: "sess-pr",
+      chatId: "chat-1",
+      agentId: "ag-local",
+      provider: "gitlab",
+      host: "gitlab.example.com",
+      repo: "platform/core/service",
+      prNumber: 18,
+      headSha: "def5678cafebabe",
+      kind: "review_comments",
+      dedupeKey: "review:gitlab:platform/core/service!18:def5678cafebabe",
+      title: "收到 2 条未解决 Review 评论",
+      url: "https://gitlab.example.com/platform/core/service/-/merge_requests/18",
+      status: "open",
+      createdAt: "2026-12-21T09:55:00Z",
+      updatedAt: "2026-12-21T09:55:00Z",
+    },
+  ];
+
+  const res = selectUnifiedAttentionItems({
+    hosts: [
+      {
+        hostId: "local",
+        isRemote: false,
+        overview: localOverview,
+        prAlerts,
+      },
+      {
+        hostId: "node-gpu",
+        isRemote: true,
+        node: {
+          nodeId: "node-gpu",
+          name: "Mac Studio GPU",
+          online: false,
+          canControl: true,
+          accessLevel: "admin",
+        } as unknown as NodeDescriptor,
+        nodeDiagnostics: {
+          lastSyncedAt: "2026-12-21T09:30:00Z",
+          disconnectStage: "host_offline",
+        },
+        overview: remoteOfflineOverview,
+      },
+    ],
+    nowMs: now,
+  });
+
+  // Offline host is explicitly reported and never folded to 0.
+  assert.equal(res.offlineHosts.length, 1);
+  assert.equal(res.offlineHosts[0].hostId, "node-gpu");
+  assert.equal(res.offlineHosts[0].name, "Mac Studio GPU");
+  assert.equal(res.offlineHosts[0].lastSyncedAt, "2026-12-21T09:30:00Z");
+  assert.equal(res.offlineHosts[0].cachedPendingCount, 1);
+
+  // Cached remote approval is retained as read-only (online=false, canControl=false) and NOT batch-cleanable.
+  const offlineItem = res.pending.find((i) => i.hostId === "node-gpu");
+  assert.ok(offlineItem, "offline cached item should be retained");
+  assert.equal(offlineItem.online, false);
+  assert.equal(offlineItem.canControl, false);
+  assert.equal(isBatchCleanableItem(offlineItem), false);
+
+  // Both GitHub PR and GitLab MR alerts surface as protected decision blockers immune to batch clear.
+  const prItems = res.pending.filter((i) => i.kind === "pr_watch");
+  assert.equal(prItems.length, 2);
+  for (const prItem of prItems) {
+    assert.equal(prItem.domain, "agent");
+    assert.equal(bindingModeOfAttentionItem(prItem), "decision");
+    assert.equal(isRunningBlockerItem(prItem), true);
+    assert.equal(isBatchCleanableItem(prItem), false);
+    assert.equal(isProtectedAttentionSessionItem(prItem), true);
+  }
 });

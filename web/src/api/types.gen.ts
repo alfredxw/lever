@@ -39,6 +39,91 @@ export interface AnalyticsPreferences {
 }
 
 //////////
+// source: attention.go
+
+/**
+ * AttentionSummary is a lightweight cross-host pending & running summary served
+ * by GET /api/attention/summary using local SQLite plus already-maintained peer
+ * caches (never triggering extra multi-host polling).
+ */
+export interface AttentionSummary {
+  updatedAt: string;
+  counts: AttentionSummaryCounts;
+  offlineHosts: AttentionOfflineHost[];
+  pending: AttentionSummaryItem[];
+  running: AttentionRunningItem[];
+}
+export interface AttentionSummaryCounts {
+  totalPending: number /* int */;
+  onlinePending: number /* int */;
+  offlineCachedPending: number /* int */;
+  blockerCount: number /* int */;
+  cleanableCount: number /* int */;
+  runningCount: number /* int */;
+  offlineHostCount: number /* int */;
+}
+export interface AttentionOfflineHost {
+  hostId: string;
+  name: string;
+  lastSyncedAt?: string;
+  lastSeenAt?: string;
+  disconnectStage?: string;
+  disconnectReason?: string;
+  cachedPendingCount: number /* int */;
+}
+export interface AttentionSummaryItem {
+  id: string;
+  hostId: string;
+  hostName: string;
+  isRemote: boolean;
+  online: boolean;
+  canControl: boolean;
+  domain: 'agent' | 'automation' | 'works';
+  kind: 'approval' | 'question' | 'script' | 'automation_run' | 'work_item' | 'pr_watch';
+  blocking: boolean;
+  cleanable: boolean;
+  title: string;
+  subtitle?: string;
+  detail?: string;
+  agentId?: string;
+  agentName?: string;
+  chatId?: string;
+  sessionId?: string;
+  topicId?: string;
+  runId?: string;
+  requestId?: string;
+  scriptDecisionId?: string;
+  automationId?: string;
+  automationRunId?: string;
+  automationRunSequence?: number /* int64 */;
+  issueId?: string;
+  prAlertId?: string;
+  prAlertKind?: string;
+  workReason?: string;
+  hasLinkedIssues?: boolean;
+  hasQuestions?: boolean;
+  allowOnce?: Answer;
+  options?: RequestOption[];
+  url?: string;
+  createdAt?: string;
+}
+export interface AttentionRunningItem {
+  id: string;
+  hostId: string;
+  hostName: string;
+  isRemote: boolean;
+  sessionId: string;
+  chatId: string;
+  topicId?: string;
+  agentId?: string;
+  agentName?: string;
+  title: string;
+  subtitle?: string;
+  status: string;
+  startedAt?: string;
+}
+
+//////////
 // source: automations.go
 
 export interface AutomationSchedule {

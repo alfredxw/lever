@@ -199,6 +199,7 @@ export function formatTrayStatusLine(
   zh: boolean,
 ): string {
   const parts: string[] = [];
+  const offlineHosts = summary.offlineHostCount ?? 0;
   if (zh) {
     if (summary.pendingCount > 0) {
       parts.push(`${summary.pendingCount} 项待处理`);
@@ -208,6 +209,9 @@ export function formatTrayStatusLine(
     }
     if (summary.unreadCount > 0) {
       parts.push(`${summary.unreadCount} 条未读`);
+    }
+    if (summary.pendingCount === 0 && offlineHosts > 0) {
+      parts.push(`${offlineHosts} 台主机离线`);
     }
     return parts.length === 0 ? "Lever · 空闲" : parts.join(" · ");
   }
@@ -219,6 +223,11 @@ export function formatTrayStatusLine(
   }
   if (summary.unreadCount > 0) {
     parts.push(`${summary.unreadCount} unread`);
+  }
+  if (summary.pendingCount === 0 && offlineHosts > 0) {
+    parts.push(
+      offlineHosts === 1 ? "1 host offline" : `${offlineHosts} hosts offline`,
+    );
   }
   return parts.length === 0 ? "Lever · Idle" : parts.join(" · ");
 }

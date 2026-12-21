@@ -319,6 +319,62 @@ html:not([data-desktop-platform="darwin"]) .tray-shell {
   background: color-mix(in srgb, var(--foreground) 2.5%, var(--background));
 }
 
+.tray-request-card.is-offline {
+  border-style: dashed;
+  opacity: 0.78;
+}
+
+.tray-offline-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--status-attention) 20%, transparent);
+  background: color-mix(in srgb, var(--status-attention) 8%, var(--background));
+  font-size: 11.5px;
+  color: var(--foreground);
+  flex-shrink: 0;
+}
+
+.tray-clean-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--surface-border);
+  background: color-mix(in srgb, var(--foreground) 2%, transparent);
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+  flex-shrink: 0;
+}
+
+.tray-kind-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--surface-border);
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  background: color-mix(in srgb, var(--foreground) 3%, transparent);
+}
+
+.tray-kind-tag[data-tone="attention"] {
+  color: var(--status-attention);
+  border-color: color-mix(in srgb, var(--status-attention) 24%, transparent);
+  background: color-mix(in srgb, var(--status-attention) 10%, transparent);
+}
+
+.tray-kind-tag[data-tone="danger"] {
+  color: var(--destructive);
+  border-color: color-mix(in srgb, var(--destructive) 24%, transparent);
+  background: color-mix(in srgb, var(--destructive) 9%, transparent);
+}
+
 .tray-request-head {
   display: flex;
   align-items: flex-start;

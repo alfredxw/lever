@@ -7,7 +7,10 @@ import {
   Check,
   ChevronDown,
   CircleAlert,
+  Clock,
   Coffee,
+  GitPullRequest,
+  Inbox,
   LoaderCircle,
   MessageCircleQuestion,
   RefreshCw,
@@ -15,11 +18,13 @@ import {
   Settings2,
   ShieldCheck,
   Sparkles,
+  Terminal,
+  WifiOff,
+  Wrench,
   X,
 } from "lucide-react";
 import {
   api,
-  connectEvents,
   fetchLocalOverview,
   queryClient,
 } from "@/api/client";
@@ -28,9 +33,19 @@ import {
   Updates,
   events as desktopEvents,
   type NotificationTarget,
+  type TrayAttentionItem,
+  type TrayAttentionSnapshot,
   type UpdateState,
 } from "@/api/desktop";
-import type { Answer, Overview, Run } from "@/api/types.gen";
+import type {
+  Agent,
+  Answer,
+  AttentionSummary,
+  AutomationRunBatchResult,
+  IssueBatchResult,
+  Overview,
+  Run,
+} from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -62,13 +77,13 @@ import {
   useSubscriptionUsage,
 } from "@/features/usage/queries";
 import { useTheme } from "@/hooks/useTheme";
-import i18n, { syncLanguageFromStorage } from "@/i18n";
+import { syncLanguageFromStorage } from "@/i18n";
 import {
   buildTrayActivity,
   formatRelativeElapsed,
   pickDefaultDispatchAgent,
-  pickDefaultTrayTab,
-  type TrayPendingItem,
+  pickDefaultTrayTabForSnapshot,
+  traySnapshotFromBackendSummary,
   type TrayTab,
 } from "./trayModel";
 import "./tray.css";
@@ -76,15 +91,50 @@ import "./tray.css";
 const AGENT_STORAGE_KEY = "lever:tray-agent";
 const READ_STORAGE_KEY = "lever:read-sessions";
 
+function hostPrefix(hostId: string, isRemote: boolean): string {
+  return isRemote && hostId && hostId !== "local"
+    ? `/nodes/${encodeURIComponent(hostId)}`
+    : "";
+}
+
+function isActionablyCleanable(it: TrayAttentionItem): boolean {
+  if (!it.cleanable || it.blocking || !it.online || !it.canControl) {
+    return false;
+  }
+  if (it.kind === "automation_run") return Boolean(it.automationRunId);
+  if (it.kind === "work_item") return Boolean(it.issueId);
+  return false;
+}
+
 function formatShortStatus(
   pending: number,
   running: number,
   unread: number,
+  offlineHosts: number,
   t: ReturnType<typeof useTranslation>["t"],
+  zh: boolean,
 ): { text: string; tone: "attention" | "running" | "unread" | "idle" } {
+  if (pending > 0 && offlineHosts > 0) {
+    return {
+      text: zh
+        ? `${pending} 待处理 · ${offlineHosts} 离线`
+        : `${pending} pending · ${offlineHosts} offline`,
+      tone: "attention",
+    };
+  }
   if (pending > 0) {
     return {
       text: t("tray.statusPending", { count: pending }),
+      tone: "attention",
+    };
+  }
+  if (offlineHosts > 0) {
+    return {
+      text: zh
+        ? `${offlineHosts} 台主机离线`
+        : offlineHosts === 1
+          ? "1 host offline"
+          : `${offlineHosts} hosts offline`,
       tone: "attention",
     };
   }
@@ -103,52 +153,167 @@ function formatShortStatus(
   return { text: t("tray.statusIdle"), tone: "idle" };
 }
 
-function PendingRequestCard({
+function UnifiedPendingCard({
   item,
+  agent,
   now,
   zh,
   onOpen,
+  onMutated,
 }: {
-  item: TrayPendingItem;
+  item: TrayAttentionItem;
+  agent?: Agent;
   now: number;
   zh: boolean;
   onOpen: (target: NotificationTarget) => void;
+  onMutated: (itemId: string) => void;
 }) {
   const { t } = useTranslation();
-  const { request } = item;
-  const isApproval = request.kind === "approval";
-  const isQuestion =
-    request.kind === "question" && (request.questions?.length ?? 0) > 0;
+  const prefix = hostPrefix(item.hostId, item.isRemote);
+  const isOffline = item.isRemote && !item.online;
 
-  const answer = useMutation({
-    mutationFn: (value: Answer | "allow-run") =>
-      value === "allow-run"
-        ? api(`/runs/${request.runId}/approvals`, { allow: true })
-        : api(`/requests/${request.id}/answer`, value),
+  const action = useMutation({
+    mutationFn: async (
+      op:
+        | { type: "answer"; value: Answer }
+        | { type: "allow-run" }
+        | { type: "script"; allow: boolean }
+        | { type: "pr-fix" }
+        | { type: "pr-dismiss" }
+        | { type: "clean-auto" }
+        | { type: "clean-issue" },
+    ) => {
+      switch (op.type) {
+        case "answer":
+          return api(`${prefix}/requests/${encodeURIComponent(item.requestId!)}/answer`, op.value);
+        case "allow-run":
+          return api(`${prefix}/runs/${encodeURIComponent(item.runId!)}/approvals`, { allow: true });
+        case "script":
+          return api(
+            `${prefix}/script/decisions/${encodeURIComponent(item.scriptDecisionId!)}/answer`,
+            { allow: op.allow },
+          );
+        case "pr-fix":
+          return api(
+            `${prefix}/sessions/${encodeURIComponent(item.sessionId!)}/pr/send-fix`,
+            { alertId: item.prAlertId },
+          );
+        case "pr-dismiss":
+          return api(
+            `${prefix}/pr/alerts/${encodeURIComponent(item.prAlertId!)}/dismiss`,
+            {},
+          );
+        case "clean-auto": {
+          const result = await api<AutomationRunBatchResult>(
+            `${prefix}/tasks/automation-runs/batch`,
+            {
+              ids: [item.automationRunId!],
+              done: true,
+              ...(item.hasLinkedIssues ? { dismissLinkedIssues: true } : {}),
+              ...(item.automationRunSequence
+                ? {
+                    resultSequences: {
+                      [item.automationRunId!]: item.automationRunSequence,
+                    },
+                  }
+                : {}),
+            },
+          );
+          if (result?.skipped) {
+            throw new Error(
+              t("attentionInbox.partialUpdate", {
+                defaultValue: zh
+                  ? "状态已变更，请刷新后重试"
+                  : "Item changed; please refresh",
+              }),
+            );
+          }
+          return result;
+        }
+        case "clean-issue": {
+          const result = await api<IssueBatchResult>(
+            `${prefix}/tasks/issues/batch`,
+            {
+              ids: [item.issueId!],
+              action: item.workReason === "triage" ? "archive" : "done",
+            },
+          );
+          if (result?.skipped) {
+            throw new Error(
+              t("attentionInbox.partialUpdate", {
+                defaultValue: zh
+                  ? "状态已变更，请刷新后重试"
+                  : "Item changed; please refresh",
+              }),
+            );
+          }
+          return result;
+        }
+      }
+    },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      onMutated(item.id);
+      void queryClient.invalidateQueries({ queryKey: ["attention-summary"] });
     },
   });
 
   const elapsed = formatRelativeElapsed(item.createdAtMs, now, zh);
 
+  const kindTag = (() => {
+    switch (item.kind) {
+      case "approval":
+        return {
+          label: zh ? "审批" : "Approval",
+          tone: "attention" as const,
+          icon: <ShieldCheck className="size-3.5 text-(--status-attention)" />,
+        };
+      case "question":
+        return {
+          label: zh ? "提问" : "Question",
+          tone: "attention" as const,
+          icon: <MessageCircleQuestion className="size-3.5 text-(--status-attention)" />,
+        };
+      case "script":
+        return {
+          label: zh ? "脚本确认" : "Script",
+          tone: "attention" as const,
+          icon: <Terminal className="size-3.5 text-(--status-attention)" />,
+        };
+      case "pr_watch":
+        return {
+          label: "PR/MR",
+          tone: "danger" as const,
+          icon: <GitPullRequest className="size-3.5 text-destructive" />,
+        };
+      case "automation_run":
+        return {
+          label: zh ? "自动化" : "Automation",
+          tone: "neutral" as const,
+          icon: <Clock className="size-3.5 text-muted-foreground" />,
+        };
+      case "work_item":
+        return {
+          label: zh ? "工作项" : "Works",
+          tone: "neutral" as const,
+          icon: <Inbox className="size-3.5 text-muted-foreground" />,
+        };
+    }
+  })();
+
   return (
-    <div className="tray-request-card" data-kind={request.kind}>
+    <div
+      className={isOffline ? "tray-request-card is-offline" : "tray-request-card"}
+      data-kind={item.kind}
+    >
       <button
         type="button"
         className="tray-request-head"
         onClick={() => onOpen(item.target)}
       >
-        {item.agent ? (
-          <AgentAvatar agent={item.agent} size="xs" />
+        {agent ? (
+          <AgentAvatar agent={agent} size="xs" />
         ) : (
-          <span className="mt-0.5 text-(--status-attention)">
-            {isApproval ? (
-              <ShieldCheck className="size-4" />
-            ) : (
-              <MessageCircleQuestion className="size-4" />
-            )}
-          </span>
+          <span className="mt-0.5 shrink-0">{kindTag.icon}</span>
         )}
         <div className="tray-row-body">
           <div className="tray-row-top">
@@ -157,30 +322,48 @@ function PendingRequestCard({
               <span className="tray-row-time tabular-nums">{elapsed}</span>
             )}
           </div>
-          <span className="tray-row-sub">
-            {item.agent?.name ? `${item.agent.name} · ` : ""}
-            {item.subtitle ||
-              t(
-                isApproval
-                  ? "tray.approvalNeeded"
-                  : "tray.inputNeeded",
-              )}
-          </span>
+          <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+            <span className="tray-kind-tag" data-tone={kindTag.tone}>
+              {kindTag.label}
+            </span>
+            {item.agentName && (
+              <span className="max-w-28 truncate">{item.agentName}</span>
+            )}
+            {item.isRemote && (
+              <span className="max-w-28 truncate">
+                · {item.hostName}
+                {isOffline ? (zh ? "（离线缓存）" : " (offline)") : ""}
+              </span>
+            )}
+          </div>
+          {item.subtitle && item.subtitle !== item.title && (
+            <span className="tray-row-sub mt-0.5">{item.subtitle}</span>
+          )}
         </div>
       </button>
 
       {item.detail && <pre className="tray-request-detail">{item.detail}</pre>}
 
-      {answer.error && (
+      {action.error && (
         <div className="text-xs text-destructive">
-          {answer.error instanceof Error
-            ? answer.error.message
-            : String(answer.error)}
+          {action.error instanceof Error
+            ? action.error.message
+            : String(action.error)}
         </div>
       )}
 
       <div className="tray-request-actions">
-        {isQuestion ? (
+        {isOffline || !item.canControl ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => onOpen(item.target)}
+          >
+            {zh ? "在主窗口查看" : "View in Lever"}
+            <ArrowUpRight className="size-3" />
+          </Button>
+        ) : item.kind === "question" && item.hasQuestions !== false ? (
           <Button
             type="button"
             size="xs"
@@ -189,65 +372,189 @@ function PendingRequestCard({
             {t("tray.openToAnswer")}
             <ArrowUpRight className="size-3" />
           </Button>
-        ) : (
+        ) : (item.kind === "approval" || item.kind === "question") && item.requestId ? (
           <>
-            {request.options?.map((option) => (
+            {item.options?.map((option) => (
               <Button
                 key={option.id}
                 type="button"
                 size="xs"
                 variant={option.allow ? "default" : "outline"}
-                disabled={answer.isPending}
+                disabled={action.isPending}
                 onClick={() =>
-                  answer.mutate({
-                    allow: option.allow,
-                    optionId: option.id,
-                    answers: {},
+                  action.mutate({
+                    type: "answer",
+                    value: {
+                      allow: option.allow,
+                      optionId: option.id,
+                      answers: {},
+                    },
                   })
                 }
               >
                 {option.name}
               </Button>
             ))}
-            {!request.options?.some((option) => !option.allow) && (
+            {!item.options?.some((o) => !o.allow) && (
               <Button
                 type="button"
                 size="xs"
                 variant="outline"
-                disabled={answer.isPending}
-                onClick={() => answer.mutate({ allow: false, answers: {} })}
+                disabled={action.isPending}
+                onClick={() =>
+                  action.mutate({
+                    type: "answer",
+                    value: { allow: false, answers: {} },
+                  })
+                }
               >
                 <X className="size-3" />
                 {t("chat.deny")}
               </Button>
             )}
-            {isApproval && request.allowOnce && (
+            {item.kind === "approval" && item.allowOnce && item.runId && (
               <Button
                 type="button"
                 size="xs"
                 variant="outline"
-                disabled={answer.isPending}
-                onClick={() => answer.mutate("allow-run")}
+                disabled={action.isPending}
+                onClick={() => action.mutate({ type: "allow-run" })}
               >
                 {t("permissions.allowRun")}
               </Button>
             )}
-            {!request.options?.length && (
+            {!item.options?.length && (
               <Button
                 type="button"
                 size="xs"
-                disabled={answer.isPending}
-                onClick={() => answer.mutate({ allow: true, answers: {} })}
+                disabled={action.isPending}
+                onClick={() =>
+                  action.mutate({
+                    type: "answer",
+                    value: { allow: true, answers: {} },
+                  })
+                }
               >
-                {answer.isPending ? (
+                {action.isPending ? (
                   <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
                 ) : (
                   <Check className="size-3" />
                 )}
-                {t(isApproval ? "chat.allow" : "chat.answer")}
+                {t(item.kind === "approval" ? "chat.allow" : "chat.answer")}
               </Button>
             )}
           </>
+        ) : item.kind === "script" && item.scriptDecisionId ? (
+          <>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={action.isPending}
+              onClick={() => action.mutate({ type: "script", allow: false })}
+            >
+              <X className="size-3" />
+              {t("chat.deny")}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              disabled={action.isPending}
+              onClick={() => action.mutate({ type: "script", allow: true })}
+            >
+              {action.isPending ? (
+                <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+              ) : (
+                <Check className="size-3" />
+              )}
+              {t("chat.allow")}
+            </Button>
+          </>
+        ) : item.kind === "pr_watch" && item.prAlertId ? (
+          <>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={action.isPending}
+              onClick={() => action.mutate({ type: "pr-dismiss" })}
+            >
+              {zh ? "忽略" : "Dismiss"}
+            </Button>
+            {item.sessionId && item.prAlertKind !== "watch_paused" && (
+              <Button
+                type="button"
+                size="xs"
+                disabled={action.isPending}
+                onClick={() => action.mutate({ type: "pr-fix" })}
+              >
+                {action.isPending ? (
+                  <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                ) : (
+                  <Wrench className="size-3" />
+                )}
+                {zh ? "带日志回会话修" : "Fix in session"}
+              </Button>
+            )}
+          </>
+        ) : item.cleanable && item.kind === "automation_run" && item.automationRunId ? (
+          <>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={action.isPending}
+              onClick={() => action.mutate({ type: "clean-auto" })}
+            >
+              {zh ? "清理" : "Clear"}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => onOpen(item.target)}
+            >
+              {zh ? "打开" : "Open"}
+              <ArrowUpRight className="size-3" />
+            </Button>
+          </>
+        ) : item.cleanable && item.kind === "work_item" && item.issueId ? (
+          <>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={action.isPending}
+              onClick={() => action.mutate({ type: "clean-issue" })}
+            >
+              {item.workReason === "triage"
+                ? zh
+                  ? "归档"
+                  : "Archive"
+                : zh
+                  ? "标完成"
+                  : "Done"}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => onOpen(item.target)}
+            >
+              {zh ? "打开" : "Open"}
+              <ArrowUpRight className="size-3" />
+            </Button>
+          </>
+        ) : (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => onOpen(item.target)}
+          >
+            {zh ? "去处理" : "Review"}
+            <ArrowUpRight className="size-3" />
+          </Button>
         )}
       </div>
     </div>
@@ -262,6 +569,30 @@ export function TrayPopoverApp() {
 
   const [visible, setVisible] = useState(true);
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
+  const [mainSnapshot, setMainSnapshot] =
+    useState<TrayAttentionSnapshot | null>(null);
+  const [initialSnapshotChecked, setInitialSnapshotChecked] = useState(
+    () => !desktop,
+  );
+  const [optimisticDoneIds, setOptimisticDoneIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const lastSnapshotVersionRef = useRef<{
+    source: "main" | "backend" | null;
+    version: number;
+  }>({ source: null, version: 0 });
+  const applyMainSnapshot = useCallback((snap: TrayAttentionSnapshot) => {
+    const prev = lastSnapshotVersionRef.current;
+    const advanced = prev.source !== "main" || snap.updatedAtMs > prev.version;
+    if (advanced) {
+      lastSnapshotVersionRef.current = {
+        source: "main",
+        version: snap.updatedAtMs,
+      };
+      setOptimisticDoneIds(new Set());
+    }
+    setMainSnapshot(snap);
+  }, []);
   const [readCursors, setReadCursors] = useState<Record<string, number>>(() =>
     loadSessionCursors(READ_STORAGE_KEY),
   );
@@ -281,13 +612,11 @@ export function TrayPopoverApp() {
 
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // Mark document root for transparent vibrancy surface.
   useEffect(() => {
     document.documentElement.classList.add("tray-surface");
     return () => document.documentElement.classList.remove("tray-surface");
   }, []);
 
-  // Sync theme, language, and read cursors written by the main window.
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key === "lever:theme" && event.newValue) {
@@ -308,10 +637,30 @@ export function TrayPopoverApp() {
     return () => window.removeEventListener("storage", onStorage);
   }, [setTheme]);
 
-  // Subscribe to native tray state, visibility, and desktop update state.
+  // Subscribe to Main Process cached unified attention snapshot (0ms, zero multi-host polling).
   useEffect(() => {
     if (!desktop) return;
     let active = true;
+    const loadCachedSnapshot = () => {
+      void Tray.getSnapshot()
+        .then((snap) => {
+          if (!active) return;
+          setInitialSnapshotChecked(true);
+          if (snap) {
+            applyMainSnapshot(snap);
+          }
+        })
+        .catch(() => {
+          if (active) setInitialSnapshotChecked(true);
+        });
+    };
+    loadCachedSnapshot();
+
+    const offSnap = desktopEvents.leverTraySnapshot.on((snap) => {
+      if (!active) return;
+      setInitialSnapshotChecked(true);
+      applyMainSnapshot(snap);
+    });
     const offTray = desktopEvents.leverTrayState.on(() => {
       if (active) {
         void queryClient.invalidateQueries({ queryKey: ["keep-awake-settings"] });
@@ -324,7 +673,7 @@ export function TrayPopoverApp() {
         setManualTab(false);
         setReadCursors(loadSessionCursors(READ_STORAGE_KEY));
         setNow(Date.now());
-        void queryClient.invalidateQueries({ queryKey: ["overview"] });
+        loadCachedSnapshot();
         void queryClient.invalidateQueries({ queryKey: ["keep-awake-settings"] });
         if (ev.focusComposer) {
           requestAnimationFrame(() => inputRef.current?.focus());
@@ -343,13 +692,13 @@ export function TrayPopoverApp() {
       .catch(() => undefined);
     return () => {
       active = false;
+      offSnap();
       offTray();
       offVis();
       offUpdates();
     };
-  }, [desktop]);
+  }, [desktop, applyMainSnapshot]);
 
-  // Tick elapsed clocks only while panel is open.
   useEffect(() => {
     if (!visible) return;
     setNow(Date.now());
@@ -357,21 +706,42 @@ export function TrayPopoverApp() {
     return () => window.clearInterval(timer);
   }, [visible]);
 
+  // Cold-start fallback ONLY when Main Window has not published a snapshot yet
+  // (e.g. --background launch before opening Main Window, or plain web preview).
+  const needBackendFallback = visible && mainSnapshot === null;
+  const backendSummaryQuery = useQuery<AttentionSummary>({
+    queryKey: ["attention-summary"],
+    queryFn: ({ signal }) =>
+      api<AttentionSummary>("/attention/summary", undefined, "GET", signal),
+    enabled: needBackendFallback,
+    staleTime: 10_000,
+    refetchOnWindowFocus: false,
+  });
+
+  useEffect(() => {
+    if (mainSnapshot !== null || !backendSummaryQuery.dataUpdatedAt) return;
+    const prev = lastSnapshotVersionRef.current;
+    if (
+      prev.source !== "backend" ||
+      backendSummaryQuery.dataUpdatedAt > prev.version
+    ) {
+      lastSnapshotVersionRef.current = {
+        source: "backend",
+        version: backendSummaryQuery.dataUpdatedAt,
+      };
+      setOptimisticDoneIds(new Set());
+    }
+  }, [mainSnapshot, backendSummaryQuery.dataUpdatedAt]);
+
+  // Local overview is kept only for Quick Topic agent selection & local recent chats
+  // with long staleTime (no continuous SSE/multi-host polling from tray!).
   const overviewQuery = useQuery<Overview>({
     queryKey: ["overview"],
     queryFn: fetchLocalOverview,
     enabled: visible,
-    subscribed: visible,
-    staleTime: 10_000,
-    refetchOnWindowFocus: true,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
-
-  // Only keep the local realtime stream open while the tray flyout is visible
-  // so a hidden popover does not duplicate main-window overview traffic.
-  useEffect(() => {
-    if (!visible || !overviewQuery.isSuccess) return;
-    return connectEvents(0);
-  }, [visible, overviewQuery.isSuccess]);
 
   const providersQuery = useProviders(visible);
   const timeZone = useMemo(browserTimeZone, []);
@@ -381,22 +751,86 @@ export function TrayPopoverApp() {
   );
   const localSummary = useLocalStatsSummary(timeZone, visible);
 
-  const activity = useMemo(
-    () =>
-      buildTrayActivity(
-        overviewQuery.data,
-        readCursors,
-        t("chat.topic"),
-      ),
+  const localActivity = useMemo(
+    () => buildTrayActivity(overviewQuery.data, readCursors, t("chat.topic")),
     [overviewQuery.data, readCursors, t],
   );
 
-  // Choose smart default tab when opening panel, without overriding manual user selection.
+  const effectiveSnapshot = useMemo<TrayAttentionSnapshot | null>(() => {
+    const base =
+      mainSnapshot ??
+      (backendSummaryQuery.data
+        ? traySnapshotFromBackendSummary(backendSummaryQuery.data)
+        : null);
+    if (!base) return null;
+    if (optimisticDoneIds.size === 0) return base;
+    const remaining = base.pending.filter((it) => !optimisticDoneIds.has(it.id));
+    let onlinePending = 0;
+    let offlineCachedPending = 0;
+    let blockerCount = 0;
+    let cleanableCount = 0;
+    for (const it of remaining) {
+      if (it.online) {
+        onlinePending += 1;
+        if (it.blocking) blockerCount += 1;
+        if (it.cleanable) cleanableCount += 1;
+      } else {
+        offlineCachedPending += 1;
+      }
+    }
+    return {
+      ...base,
+      pending: remaining,
+      counts: {
+        ...base.counts,
+        totalPending: remaining.length,
+        onlinePending,
+        offlineCachedPending,
+        blockerCount,
+        cleanableCount,
+      },
+    };
+  }, [mainSnapshot, backendSummaryQuery.data, optimisticDoneIds]);
+
+  const localAgentById = useMemo(() => {
+    const map = new Map<string, Agent>();
+    for (const a of overviewQuery.data?.agents ?? []) {
+      map.set(a.id, a);
+    }
+    return map;
+  }, [overviewQuery.data?.agents]);
+
+  const pendingItems = effectiveSnapshot?.pending ?? [];
+  const runningItems = effectiveSnapshot?.running ?? [];
+  const offlineHosts = effectiveSnapshot?.offlineHosts ?? [];
+  const snapshotLoading =
+    effectiveSnapshot === null &&
+    (!initialSnapshotChecked ||
+      (needBackendFallback && backendSummaryQuery.isPending));
+  const totalPendingCount = effectiveSnapshot
+    ? effectiveSnapshot.counts.totalPending
+    : 0;
+  const totalRunningCount = effectiveSnapshot
+    ? effectiveSnapshot.counts.runningCount
+    : 0;
+  const cleanableItems = useMemo(
+    () => pendingItems.filter(isActionablyCleanable),
+    [pendingItems],
+  );
+
   useEffect(() => {
     if (!manualTab && visible) {
-      setTab(pickDefaultTrayTab(activity));
+      setTab(pickDefaultTrayTabForSnapshot(effectiveSnapshot, localActivity));
     }
-  }, [activity.pending.length, activity.running.length, manualTab, visible]);
+  }, [
+    effectiveSnapshot?.counts.totalPending,
+    effectiveSnapshot?.counts.runningCount,
+    effectiveSnapshot?.counts.offlineHostCount,
+    localActivity.pending.length,
+    localActivity.running.length,
+    manualTab,
+    visible,
+  ]);
 
   const agents = useMemo(
     () => (overviewQuery.data?.agents ?? []).filter((a) => !a.archived),
@@ -432,6 +866,137 @@ export function TrayPopoverApp() {
       window.open("/", "_blank");
     }
   }, [desktop]);
+
+  const markOptimisticDone = useCallback((id: string) => {
+    setOptimisticDoneIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
+
+  // Batch clean ONLY cleanable non-blocking online items with valid target IDs
+  // (blockers & offline items 100% immune).
+  const bulkClean = useMutation({
+    mutationFn: async (items: TrayAttentionItem[]) => {
+      const safe = items.filter(isActionablyCleanable);
+      const autoGroups = new Map<
+        string,
+        {
+          hostId: string;
+          isRemote: boolean;
+          dismissLinkedIssues: boolean;
+          items: TrayAttentionItem[];
+          ids: string[];
+          seqs: Record<string, number>;
+        }
+      >();
+      const issueGroups = new Map<
+        string,
+        {
+          hostId: string;
+          isRemote: boolean;
+          action: "archive" | "done";
+          items: TrayAttentionItem[];
+          ids: string[];
+        }
+      >();
+      for (const it of safe) {
+        if (it.kind === "automation_run" && it.automationRunId) {
+          const dismissLinkedIssues = Boolean(it.hasLinkedIssues);
+          const key = `${it.hostId}:${dismissLinkedIssues ? 1 : 0}`;
+          const entry = autoGroups.get(key) ?? {
+            hostId: it.hostId,
+            isRemote: it.isRemote,
+            dismissLinkedIssues,
+            items: [],
+            ids: [],
+            seqs: {},
+          };
+          entry.items.push(it);
+          entry.ids.push(it.automationRunId);
+          if (it.automationRunSequence) {
+            entry.seqs[it.automationRunId] = it.automationRunSequence;
+          }
+          autoGroups.set(key, entry);
+        } else if (it.kind === "work_item" && it.issueId) {
+          const action: "archive" | "done" =
+            it.workReason === "triage" ? "archive" : "done";
+          const key = `${it.hostId}:${action}`;
+          const entry = issueGroups.get(key) ?? {
+            hostId: it.hostId,
+            isRemote: it.isRemote,
+            action,
+            items: [],
+            ids: [],
+          };
+          entry.items.push(it);
+          entry.ids.push(it.issueId);
+          issueGroups.set(key, entry);
+        }
+      }
+      const clearedIds: string[] = [];
+      const ops: Promise<void>[] = [];
+      for (const group of autoGroups.values()) {
+        const prefix = hostPrefix(group.hostId, group.isRemote);
+        ops.push(
+          api<AutomationRunBatchResult>(
+            `${prefix}/tasks/automation-runs/batch`,
+            {
+              ids: group.ids,
+              done: true,
+              ...(group.dismissLinkedIssues
+                ? { dismissLinkedIssues: true }
+                : {}),
+              ...(Object.keys(group.seqs).length > 0
+                ? { resultSequences: group.seqs }
+                : {}),
+            },
+          ).then((res) => {
+            if (!res?.skipped) {
+              for (const it of group.items) clearedIds.push(it.id);
+            }
+          }),
+        );
+      }
+      for (const group of issueGroups.values()) {
+        const prefix = hostPrefix(group.hostId, group.isRemote);
+        ops.push(
+          api<IssueBatchResult>(`${prefix}/tasks/issues/batch`, {
+            ids: group.ids,
+            action: group.action,
+          }).then((res) => {
+            if (res?.results?.length) {
+              const skippedIds = new Set(
+                res.results
+                  .filter((r) => r.outcome === "skipped")
+                  .map((r) => r.id),
+              );
+              for (const it of group.items) {
+                if (it.issueId && !skippedIds.has(it.issueId)) {
+                  clearedIds.push(it.id);
+                }
+              }
+            } else if (!res?.skipped) {
+              for (const it of group.items) clearedIds.push(it.id);
+            }
+          }),
+        );
+      }
+      await Promise.all(ops);
+      return clearedIds;
+    },
+    onSuccess: (clearedIds) => {
+      if (clearedIds.length > 0) {
+        setOptimisticDoneIds((prev) => {
+          const next = new Set(prev);
+          for (const id of clearedIds) next.add(id);
+          return next;
+        });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["attention-summary"] });
+    },
+  });
 
   const dispatchTopic = useMutation({
     mutationFn: async (text: string) => {
@@ -470,21 +1035,45 @@ export function TrayPopoverApp() {
       setTab("running");
       setManualTab(true);
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["attention-summary"] });
     },
   });
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      await Promise.all([
+      const jobs: Promise<unknown>[] = [
         overviewQuery.refetch(),
         refreshLimits(),
         localSummary.refetch(),
-      ]);
+      ];
+      if (desktop) {
+        jobs.push(
+          Tray.getSnapshot()
+            .then((snap) => {
+              if (snap) {
+                applyMainSnapshot(snap);
+              }
+            })
+            .catch(() => undefined),
+        );
+      }
+      if (needBackendFallback) {
+        jobs.push(backendSummaryQuery.refetch());
+      }
+      await Promise.all(jobs);
     } finally {
       setRefreshing(false);
     }
-  }, [overviewQuery, refreshLimits, localSummary]);
+  }, [
+    overviewQuery,
+    refreshLimits,
+    localSummary,
+    desktop,
+    applyMainSnapshot,
+    needBackendFallback,
+    backendSummaryQuery,
+  ]);
 
   const keepAwakeQuery = useKeepAwakeSettings(visible);
   const saveKeepAwake = useSaveKeepAwakeSettings();
@@ -495,14 +1084,11 @@ export function TrayPopoverApp() {
   const keepAwakeMode = resolveKeepAwakeMode(keepAwake);
   const keepAwakeActive = Boolean(keepAwake.active);
   const keepAwakeTitle = (() => {
-    if (keepAwakeMode === "always") {
-      return t("tray.keepAwakeAlways");
-    }
+    if (keepAwakeMode === "always") return t("tray.keepAwakeAlways");
     if (keepAwakeActive) {
-      if (keepAwake.reason === "remote_ac") {
-        return t("tray.keepAwakeRemoteAC");
-      }
-      return t("tray.keepAwakeOn");
+      return keepAwake.reason === "remote_ac"
+        ? t("tray.keepAwakeRemoteAC")
+        : t("tray.keepAwakeOn");
     }
     if (keepAwakeMode === "remote_ac" && keepAwake.reason === "on_battery") {
       return t("tray.keepAwakeBattery");
@@ -516,10 +1102,12 @@ export function TrayPopoverApp() {
   }, [keepAwake, saveKeepAwake]);
 
   const statusInfo = formatShortStatus(
-    activity.pending.length,
-    activity.running.length,
-    activity.unreadCount,
+    totalPendingCount,
+    totalRunningCount,
+    localActivity.unreadCount,
+    offlineHosts.length,
     t,
+    zh,
   );
 
   const today = localSummary.data?.today;
@@ -555,7 +1143,10 @@ export function TrayPopoverApp() {
           <span className="tray-mark" aria-hidden="true">
             L
           </span>
-          <span className="tray-status-pill tabular-nums" data-tone={statusInfo.tone}>
+          <span
+            className="tray-status-pill tabular-nums"
+            data-tone={statusInfo.tone}
+          >
             <span className="tray-dot" data-tone={statusInfo.tone} />
             <span>{statusInfo.text}</span>
           </span>
@@ -622,6 +1213,61 @@ export function TrayPopoverApp() {
         </div>
       </header>
 
+      {/* Explicit Offline Hosts Strip (NEVER collapse offline hosts to 0) */}
+      {offlineHosts.length > 0 && (
+        <div className="tray-offline-strip" role="status">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <WifiOff className="size-3.5 shrink-0 text-(--status-attention)" />
+            <span className="truncate">
+              {offlineHosts.length === 1 ? (
+                <>
+                  <strong>{offlineHosts[0].name}</strong>{" "}
+                  {zh ? "已离线" : "offline"}
+                  {(() => {
+                    const ts = Date.parse(
+                      offlineHosts[0].lastSyncedAt ||
+                        offlineHosts[0].lastSeenAt ||
+                        "",
+                    );
+                    const rel = Number.isFinite(ts)
+                      ? formatRelativeElapsed(ts, now, zh)
+                      : "";
+                    return rel
+                      ? zh
+                        ? ` · 最后同步 ${rel}前`
+                        : ` · synced ${rel} ago`
+                      : "";
+                  })()}
+                  {offlineHosts[0].cachedPendingCount > 0
+                    ? zh
+                      ? `（${offlineHosts[0].cachedPendingCount} 条缓存）`
+                      : ` (${offlineHosts[0].cachedPendingCount} cached)`
+                    : ""}
+                </>
+              ) : zh ? (
+                `${offlineHosts.length} 台远端主机已离线（未折算为 0）`
+              ) : (
+                `${offlineHosts.length} remote hosts offline`
+              )}
+            </span>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="h-5 shrink-0 px-1.5 text-[11px]"
+            onClick={() =>
+              openTarget({
+                kind: "inbox",
+                nodeId: offlineHosts[0].hostId,
+              })
+            }
+          >
+            {zh ? "查看" : "View"}
+          </Button>
+        </div>
+      )}
+
       {/* Quick Topic Composer */}
       <form
         className="tray-composer"
@@ -687,11 +1333,7 @@ export function TrayPopoverApp() {
                 <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
               </button>
             </PopoverTrigger>
-            <PopoverContent
-              align="start"
-              sideOffset={4}
-              className="w-52 p-1"
-            >
+            <PopoverContent align="start" sideOffset={4} className="w-52 p-1">
               <div className="max-h-48 overflow-y-auto">
                 {agents.map((agent) => (
                   <button
@@ -746,7 +1388,11 @@ export function TrayPopoverApp() {
       </form>
 
       {/* Activity Tabs */}
-      <div className="tray-tabs" role="tablist" aria-label={t("tray.activityTabs")}>
+      <div
+        className="tray-tabs"
+        role="tablist"
+        aria-label={t("tray.activityTabs")}
+      >
         <button
           type="button"
           role="tab"
@@ -758,12 +1404,12 @@ export function TrayPopoverApp() {
           }}
         >
           <span>{t("tray.tabPending")}</span>
-          {activity.pending.length > 0 && (
+          {totalPendingCount > 0 && (
             <span
               className="tray-tab-count tabular-nums"
               data-tone="attention"
             >
-              {activity.pending.length}
+              {totalPendingCount}
             </span>
           )}
         </button>
@@ -779,9 +1425,9 @@ export function TrayPopoverApp() {
           }}
         >
           <span>{t("tray.tabRunning")}</span>
-          {activity.running.length > 0 && (
+          {totalRunningCount > 0 && (
             <span className="tray-tab-count tabular-nums" data-tone="running">
-              {activity.running.length}
+              {totalRunningCount}
             </span>
           )}
         </button>
@@ -797,9 +1443,9 @@ export function TrayPopoverApp() {
           }}
         >
           <span>{t("tray.tabRecent")}</span>
-          {activity.unreadCount > 0 && (
+          {localActivity.unreadCount > 0 && (
             <span className="tray-tab-count tabular-nums">
-              {activity.unreadCount}
+              {localActivity.unreadCount}
             </span>
           )}
         </button>
@@ -808,26 +1454,52 @@ export function TrayPopoverApp() {
       {/* Tab Content */}
       <div className="tray-list" role="tabpanel">
         {tab === "pending" &&
-          (activity.pending.length > 0 ? (
-            activity.pending.map((item) => (
-              <PendingRequestCard
+          (snapshotLoading ? (
+            <div className="tray-empty">
+              <LoaderCircle className="size-4 animate-spin text-muted-foreground motion-reduce:animate-none" />
+            </div>
+          ) : pendingItems.length > 0 ? (
+            pendingItems.map((item) => (
+              <UnifiedPendingCard
                 key={item.id}
                 item={item}
+                agent={
+                  !item.isRemote && item.agentId
+                    ? localAgentById.get(item.agentId)
+                    : undefined
+                }
                 now={now}
                 zh={zh}
                 onOpen={openTarget}
+                onMutated={markOptimisticDone}
               />
             ))
           ) : (
             <div className="tray-empty">
-              <span>{t("tray.emptyPending")}</span>
+              <span>
+                {offlineHosts.length > 0
+                  ? zh
+                    ? `在线主机已清空，但有 ${offlineHosts.length} 台主机离线（未折算为 0）`
+                    : offlineHosts.length === 1
+                      ? "Online hosts clear; 1 host offline"
+                      : `Online hosts clear; ${offlineHosts.length} hosts offline`
+                  : t("tray.emptyPending")}
+              </span>
             </div>
           ))}
 
         {tab === "running" &&
-          (activity.running.length > 0 ? (
-            activity.running.map((item) => {
+          (snapshotLoading ? (
+            <div className="tray-empty">
+              <LoaderCircle className="size-4 animate-spin text-muted-foreground motion-reduce:animate-none" />
+            </div>
+          ) : runningItems.length > 0 ? (
+            runningItems.map((item) => {
               const elapsed = formatRelativeElapsed(item.startedAtMs, now, zh);
+              const agent =
+                !item.isRemote && item.agentId
+                  ? localAgentById.get(item.agentId)
+                  : undefined;
               return (
                 <button
                   key={item.id}
@@ -835,8 +1507,8 @@ export function TrayPopoverApp() {
                   className="tray-row"
                   onClick={() => openTarget(item.target)}
                 >
-                  {item.agent ? (
-                    <AgentAvatar agent={item.agent} size="xs" />
+                  {agent ? (
+                    <AgentAvatar agent={agent} size="xs" />
                   ) : (
                     <LoaderCircle className="mt-0.5 size-4 animate-spin text-(--status-positive) motion-reduce:animate-none" />
                   )}
@@ -850,7 +1522,8 @@ export function TrayPopoverApp() {
                       )}
                     </div>
                     <span className="tray-row-sub">
-                      {item.agent?.name ? `${item.agent.name} · ` : ""}
+                      {item.agentName ? `${item.agentName} · ` : ""}
+                      {item.isRemote ? `${item.hostName} · ` : ""}
                       <span className="text-(--status-positive)">
                         {runStatusLabel(item.status)}
                       </span>
@@ -867,9 +1540,13 @@ export function TrayPopoverApp() {
           ))}
 
         {tab === "recent" &&
-          (activity.recent.length > 0 ? (
-            activity.recent.map((item) => {
-              const elapsed = formatRelativeElapsed(item.lastActivityMs, now, zh);
+          (localActivity.recent.length > 0 ? (
+            localActivity.recent.map((item) => {
+              const elapsed = formatRelativeElapsed(
+                item.lastActivityMs,
+                now,
+                zh,
+              );
               return (
                 <button
                   key={item.id}
@@ -926,6 +1603,42 @@ export function TrayPopoverApp() {
             </div>
           ))}
       </div>
+
+      {/* Batch clean bar (only cleanable non-blocking online items; blockers immune) */}
+      {tab === "pending" && (cleanableItems.length > 0 || Boolean(bulkClean.error)) && (
+        <div className="tray-clean-bar flex-col items-stretch gap-1">
+          {cleanableItems.length > 0 && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="tabular-nums">
+                {zh
+                  ? `阻塞项 ${effectiveSnapshot?.counts.blockerCount ?? 0} 受保护`
+                  : `${effectiveSnapshot?.counts.blockerCount ?? 0} blockers protected`}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={bulkClean.isPending}
+                onClick={() => bulkClean.mutate(cleanableItems)}
+              >
+                {bulkClean.isPending && (
+                  <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                )}
+                {zh
+                  ? `清理 ${cleanableItems.length} 条可清理项`
+                  : `Clear ${cleanableItems.length} cleanable`}
+              </Button>
+            </div>
+          )}
+          {bulkClean.error && (
+            <div className="text-[11px] text-destructive">
+              {bulkClean.error instanceof Error
+                ? bulkClean.error.message
+                : String(bulkClean.error)}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Subscription Quota & Today's Usage Strip */}
       {showUsageStrip && (

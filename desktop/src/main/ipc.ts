@@ -9,6 +9,7 @@ import {
   type ContextMenuItem,
   type NotificationInlineApproval,
   type NotificationTarget,
+  type TrayAttentionSnapshot,
   type TrayPreferences,
   type UpdatePreferences,
 } from "../shared/contract";
@@ -219,6 +220,11 @@ export function registerDesktopIpc(deps: IpcHandlersDeps): void {
 
         case "Tray.State":
           return deps.tray.state();
+        case "Tray.GetSnapshot":
+          return deps.tray.getSnapshot();
+        case "Tray.PublishSnapshot":
+          deps.tray.publishSnapshot(args[0] as TrayAttentionSnapshot);
+          return undefined;
         case "Tray.SetPreferences":
           return deps.tray.setPreferences(args[0] as TrayPreferences);
         case "Tray.SetOpenAtLogin":

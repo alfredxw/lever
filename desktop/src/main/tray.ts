@@ -16,6 +16,7 @@ import { createRequire } from "node:module";
 import { join, sep } from "node:path";
 import type {
   NotificationTarget,
+  TrayAttentionSnapshot,
   TrayNotice,
   TrayPreferences,
   TrayState,
@@ -194,6 +195,7 @@ export class TrayService {
     tooltip: "Lever",
   };
   private receivedLiveTray = false;
+  private attentionSnapshot: TrayAttentionSnapshot | null = null;
 
   private desktopNotifications = false;
   private openAtLogin = false;
@@ -358,10 +360,16 @@ export class TrayService {
       win.hide();
       this.syncDockPolicy(false);
     });
+    win.webContents.on("render-process-gone", () => {
+      if (this.mainWindow === win) {
+        this.attentionSnapshot = null;
+      }
+    });
     win.on("closed", () => {
       if (this.mainWindow === win) {
         this.mainWindow = null;
         this.mainWindowReady = false;
+        this.attentionSnapshot = null;
       }
       if (
         !this.quitting &&
@@ -435,8 +443,21 @@ export class TrayService {
   }
 
   private applyVisualPayload(payload: TrayVisualPayload, emit: boolean): void {
+    const mainAlive = Boolean(
+      this.mainWindow &&
+        !this.mainWindow.isDestroyed() &&
+        !this.mainWindow.webContents.isDestroyed(),
+    );
+    const useSnapshotCounts = this.attentionSnapshot !== null && mainAlive;
     const nextSummary: TrayStatusSummary = {
       ...payload.summary,
+      ...(useSnapshotCounts && this.attentionSnapshot
+        ? {
+            pendingCount: this.attentionSnapshot.counts.totalPending,
+            runningCount: this.attentionSnapshot.counts.runningCount,
+            offlineHostCount: this.attentionSnapshot.counts.offlineHostCount,
+          }
+        : {}),
       updateStatus: this.summary.updateStatus,
       updateVersion: this.summary.updateVersion,
     };
@@ -1025,6 +1046,39 @@ export class TrayService {
       !this.flyout.webContents.isDestroyed()
     ) {
       this.flyout.webContents.send("lever:tray-state", snapshot);
+    }
+  }
+
+  getSnapshot(): TrayAttentionSnapshot | null {
+    return this.attentionSnapshot;
+  }
+
+  publishSnapshot(snapshot: TrayAttentionSnapshot): void {
+    if (!snapshot || typeof snapshot !== "object" || !snapshot.counts) return;
+    this.attentionSnapshot = snapshot;
+    const prevPending = this.summary.pendingCount;
+    const prevRunning = this.summary.runningCount;
+    const prevOffline = this.summary.offlineHostCount ?? 0;
+    this.summary = {
+      ...this.summary,
+      pendingCount: Math.max(0, Number(snapshot.counts.totalPending) || 0),
+      runningCount: Math.max(0, Number(snapshot.counts.runningCount) || 0),
+      offlineHostCount: Math.max(0, Number(snapshot.counts.offlineHostCount) || 0),
+    };
+    if (
+      this.summary.pendingCount !== prevPending ||
+      this.summary.runningCount !== prevRunning ||
+      (this.summary.offlineHostCount ?? 0) !== prevOffline
+    ) {
+      this.syncNativeTray();
+      this.emitState();
+    }
+    if (
+      this.flyout &&
+      !this.flyout.isDestroyed() &&
+      !this.flyout.webContents.isDestroyed()
+    ) {
+      this.flyout.webContents.send("lever:tray-snapshot", snapshot);
     }
   }
 

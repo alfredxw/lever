@@ -20,6 +20,8 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  ExternalLink,
+  GitPullRequest,
   History,
   Inbox,
   Laptop,
@@ -29,11 +31,13 @@ import {
   Lock,
   MessageSquare,
   Play,
+  RefreshCw,
   RotateCcw,
   SendHorizontal,
   Sparkles,
   SquareKanban,
   Terminal,
+  WifiOff,
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -62,6 +66,7 @@ import type {
   IssueDispatchResult,
   IssueUpdate,
   Overview,
+  PRWatchAlert,
   Run,
   ScriptDecision,
   ScriptDecisionAnswer,
@@ -139,6 +144,7 @@ import {
   type AttentionDomain,
   type AttentionDomainCounts,
   type AttentionItem,
+  type OfflineHostAttentionInfo,
   type ResolvedAttentionEntry,
   type SecretaryAgentMatch,
 } from "./attentionModel";
@@ -436,6 +442,171 @@ function ScriptDecisionDetailCard({
   );
 }
 
+function PRWatchAlertDetailCard({
+  alert,
+  disabled,
+  onResolved,
+}: {
+  alert: PRWatchAlert;
+  disabled: boolean;
+  onResolved: (summary: string) => void;
+}) {
+  const { t } = useTranslation();
+  const host = useHost();
+
+  const invalidatePRQueries = () => {
+    void host.client.invalidateQueries({ queryKey: ["pr-alerts"] });
+    if (alert.sessionId) {
+      void host.client.invalidateQueries({
+        queryKey: ["session-pr", alert.sessionId],
+      });
+    }
+    void host.client.invalidateQueries({ queryKey: ["overview"] });
+  };
+
+  const sendFix = useMutation({
+    mutationFn: () =>
+      host.api(
+        `/sessions/${encodeURIComponent(alert.sessionId)}/pr/send-fix`,
+        { alertId: alert.id },
+        "POST",
+      ),
+    onSuccess: () => {
+      invalidatePRQueries();
+      const label = t("prWatch.sentFixToast", {
+        defaultValue: "已携带日志与评论送回原会话修复（不自动 push / merge）",
+      });
+      toast.success(label);
+      onResolved(
+        t("prWatch.receiptSentFix", { defaultValue: "已送回原会话修复" }),
+      );
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const dismiss = useMutation({
+    mutationFn: () =>
+      host.api(
+        `/pr/alerts/${encodeURIComponent(alert.id)}/dismiss`,
+        {},
+        "POST",
+      ),
+    onSuccess: () => {
+      invalidatePRQueries();
+      onResolved(t("attentionInbox.receiptDismissed"));
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const busy = disabled || sendFix.isPending || dismiss.isPending;
+  const isGitLab = alert.provider === "gitlab";
+  const refBadge = isGitLab
+    ? `GitLab MR !${alert.prNumber}`
+    : `GitHub PR #${alert.prNumber}`;
+  const shortSha = alert.headSha ? alert.headSha.slice(0, 7) : "";
+
+  return (
+    <Item
+      variant="outline"
+      className="request-card bg-background"
+      data-kind="pr_watch"
+      role="group"
+      aria-label={alert.title}
+    >
+      <ItemHeader>
+        <ItemMedia variant="icon">
+          <GitPullRequest />
+        </ItemMedia>
+        <ItemContent className="min-w-0">
+          <ItemTitle>{alert.title}</ItemTitle>
+          <ItemDescription className="flex flex-wrap items-center gap-1.5">
+            <span className="font-medium text-foreground">{refBadge}</span>
+            <span>·</span>
+            <span className="truncate">{alert.repo}</span>
+            {shortSha && (
+              <>
+                <span>·</span>
+                <span className="font-mono text-[11px] tabular-nums">
+                  {shortSha}
+                </span>
+              </>
+            )}
+          </ItemDescription>
+        </ItemContent>
+      </ItemHeader>
+      <ItemContent className="min-w-0 basis-full space-y-2">
+        {alert.summary && (
+          <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
+            {alert.summary}
+          </div>
+        )}
+        {alert.logExcerpt && (
+          <pre className="attention-pr-log">{alert.logExcerpt}</pre>
+        )}
+      </ItemContent>
+      <ItemFooter>
+        <ItemActions className="flex flex-wrap items-center gap-1.5">
+          {alert.sessionId && alert.kind !== "watch_paused" && (
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy}
+              onClick={() => sendFix.mutate()}
+            >
+              {sendFix.isPending ? (
+                <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />
+              ) : (
+                <SendHorizontal data-icon="inline-start" />
+              )}
+              {t("prWatch.sendFixToSession", {
+                defaultValue: "携带日志/评论送回原会话修复",
+              })}
+            </Button>
+          )}
+          {(() => {
+            const rawUrl = alert.url?.trim();
+            if (!rawUrl) return null;
+            let safeUrl: string | null = null;
+            try {
+              const parsed = new URL(rawUrl);
+              if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+                safeUrl = parsed.toString();
+              }
+            } catch {
+              safeUrl = null;
+            }
+            if (!safeUrl) return null;
+            return (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  window.open(safeUrl, "_blank", "noopener,noreferrer")
+                }
+              >
+                <ExternalLink data-icon="inline-start" />
+                {isGitLab
+                  ? t("prWatch.openMR", { defaultValue: "打开 MR" })
+                  : t("prWatch.openPR", { defaultValue: "打开 PR" })}
+              </Button>
+            );
+          })()}
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => dismiss.mutate()}
+          >
+            {t("attentionInbox.actionDismiss", { defaultValue: "忽略" })}
+          </Button>
+        </ItemActions>
+      </ItemFooter>
+    </Item>
+  );
+}
+
 function pillInfoForItem(
   item: AttentionItem,
   t: (key: string) => string,
@@ -464,6 +635,34 @@ function pillInfoForItem(
       label: t("attentionInbox.kind.script"),
       tone: "attention",
       pulsing: true,
+    };
+  }
+  if (item.kind === "pr_watch") {
+    const kind = item.prAlert?.kind;
+    if (kind === "ci_failure") {
+      return {
+        label: t("attentionInbox.kind.prCiFailure"),
+        tone: "danger",
+        pulsing: true,
+      };
+    }
+    if (kind === "merge_conflict") {
+      return {
+        label: t("attentionInbox.kind.prConflict"),
+        tone: "danger",
+        pulsing: true,
+      };
+    }
+    if (kind === "review_comments") {
+      return {
+        label: t("attentionInbox.kind.prReview"),
+        tone: "attention",
+        pulsing: true,
+      };
+    }
+    return {
+      label: t("attentionInbox.kind.prWatchPaused"),
+      tone: "attention",
     };
   }
   if (livePhase === "executing" || livePhase === "executing_followup") {
@@ -1195,6 +1394,7 @@ function DecisionStreamCard({
       className="decision-card"
       data-surface={surface}
       data-blocker={isRunningBlocker || undefined}
+      data-offline={!item.online || undefined}
       data-active-ref={isReferenced || undefined}
       data-domain={item.domain}
       data-live-phase={livePhase}
@@ -1288,6 +1488,14 @@ function DecisionStreamCard({
         ) : item.scriptDecision ? (
           <ScriptDecisionDetailCard
             decision={item.scriptDecision}
+            disabled={!canAct}
+            onResolved={(summary) => {
+              onResolved(item, summary);
+            }}
+          />
+        ) : item.prAlert ? (
+          <PRWatchAlertDetailCard
+            alert={item.prAlert}
             disabled={!canAct}
             onResolved={(summary) => {
               onResolved(item, summary);
@@ -2008,6 +2216,8 @@ function DecisionStreamCard({
 export function AttentionInbox({
   items,
   snoozedItems = [],
+  offlineHosts = [],
+  onReconnectHost,
   activeSessionKeys,
   domainCounts,
   secretary,
@@ -2021,7 +2231,12 @@ export function AttentionInbox({
   resolved: receipts,
   readReports,
   focusHostId,
+  focusItemId,
   focusRequestId,
+  focusScriptDecisionId,
+  focusAutomationId,
+  focusTaskId,
+  focusPrAlertId,
   focusAgentId,
   focusDomain,
   focusNonce = 0,
@@ -2040,6 +2255,8 @@ export function AttentionInbox({
 }: {
   items: AttentionItem[];
   snoozedItems?: AttentionItem[];
+  offlineHosts?: readonly OfflineHostAttentionInfo[];
+  onReconnectHost?: (nodeId: string) => void | Promise<void>;
   activeSessionKeys?: ReadonlySet<string>;
   domainCounts?: AttentionDomainCounts;
   secretary?: SecretaryAgentMatch;
@@ -2052,7 +2269,12 @@ export function AttentionInbox({
   keyboardActive: boolean;
   resolved: ResolvedAttentionEntry[];
   focusHostId?: HostId;
+  focusItemId?: string;
   focusRequestId?: string;
+  focusScriptDecisionId?: string;
+  focusAutomationId?: string;
+  focusTaskId?: string;
+  focusPrAlertId?: string;
   focusAgentId?: string;
   focusDomain?: AttentionDomain;
   focusNonce?: number;
@@ -2356,25 +2578,44 @@ export function AttentionInbox({
     [registry],
   );
 
-  // Deep-link focus handling (from sidebar, notifications, Works, Automations)
+  // Deep-link focus handling (from sidebar, notifications, tray, Works, Automations)
+  const lastHandledFocusNonceRef = useRef(0);
   useEffect(() => {
-    if (!focusNonce) return;
+    if (!focusNonce || focusNonce === lastHandledFocusNonceRef.current) return;
+    lastHandledFocusNonceRef.current = focusNonce;
     setOriginTarget(undefined);
     setHistoryOpen(false);
-    if (focusDomain) {
-      const domainItems = effectivePendingItems.filter(
-        (it) => it.domain === focusDomain,
-      );
-      setDomainFilter(focusDomain);
-      setDockIndex(0);
-      setDeckMode(domainItems.length > 1 ? "expanded" : "focused");
+    const matchesHost = (it: AttentionItem) =>
+      !focusHostId || it.hostId === focusHostId;
+    const matchedIdx = effectivePendingItems.findIndex((it) => {
+      if (focusItemId && it.id === focusItemId) return true;
+      if (!matchesHost(it)) return false;
+      if (focusRequestId && it.request?.id === focusRequestId) return true;
+      if (
+        focusScriptDecisionId &&
+        it.scriptDecision?.id === focusScriptDecisionId
+      )
+        return true;
+      if (focusPrAlertId && it.prAlert?.id === focusPrAlertId) return true;
+      if (focusTaskId && it.issue?.id === focusTaskId) return true;
+      if (
+        focusAutomationId &&
+        (it.automationRun?.automationId === focusAutomationId ||
+          it.automationPlan?.id === focusAutomationId)
+      )
+        return true;
+      return false;
+    });
+    if (matchedIdx >= 0) {
+      setDomainFilter("all");
+      setDockIndex(matchedIdx);
+      setActiveRefId(effectivePendingItems[matchedIdx].id);
+      setDeckMode("focused");
       return;
     }
-    if (focusRequestId) {
+    if (focusAgentId) {
       const idx = effectivePendingItems.findIndex(
-        (it) =>
-          (!focusHostId || it.hostId === focusHostId) &&
-          it.request?.id === focusRequestId,
+        (it) => matchesHost(it) && it.agentId === focusAgentId,
       );
       if (idx >= 0) {
         setDomainFilter("all");
@@ -2384,23 +2625,23 @@ export function AttentionInbox({
         return;
       }
     }
-    if (focusAgentId) {
-      const idx = effectivePendingItems.findIndex(
-        (it) =>
-          (!focusHostId || it.hostId === focusHostId) &&
-          it.agentId === focusAgentId,
+    if (focusDomain) {
+      const domainItems = effectivePendingItems.filter(
+        (it) => it.domain === focusDomain,
       );
-      if (idx >= 0) {
-        setDomainFilter("all");
-        setDockIndex(idx);
-        setActiveRefId(effectivePendingItems[idx].id);
-        setDeckMode("focused");
-      }
+      setDomainFilter(focusDomain);
+      setDockIndex(0);
+      setDeckMode(domainItems.length > 1 ? "expanded" : "focused");
     }
   }, [
     focusNonce,
     focusHostId,
+    focusItemId,
     focusRequestId,
+    focusScriptDecisionId,
+    focusAutomationId,
+    focusTaskId,
+    focusPrAlertId,
     focusAgentId,
     focusDomain,
     effectivePendingItems,
@@ -3203,7 +3444,12 @@ export function AttentionInbox({
     : { duration: 0.16, ease: SMOOTH_EASE };
 
   const headerStatusText = !hasPending
-    ? t("attentionInbox.headerStatusClear")
+    ? offlineHosts.length > 0
+      ? t("attentionInbox.headerStatusOffline", {
+          count: offlineHosts.length,
+          defaultValue: "已连接主机已清空 · {{count}} 台远端离线",
+        })
+      : t("attentionInbox.headerStatusClear")
     : counts.agent > 0
       ? t("attentionInbox.headerStatusBlockers", {
           blockers: counts.agent,
@@ -4053,6 +4299,63 @@ export function AttentionInbox({
           )}
         </div>
       </header>
+      {offlineHosts.length > 0 && (
+        <div
+          className="attention-offline-strip"
+          role="status"
+          aria-live="polite"
+        >
+          <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+            <WifiOff className="size-3.5 shrink-0 text-muted-foreground" />
+            <span className="tabular-nums">
+              {t("attentionInbox.offlineHostsBanner", {
+                count: offlineHosts.length,
+                defaultValue: "{{count}} 台远端主机离线（状态未计入清零）",
+              })}
+            </span>
+          </span>
+          {offlineHosts.map((oh) => {
+            const syncIso = oh.lastSyncedAt || oh.lastSeenAt;
+            const syncMs = syncIso ? Date.parse(syncIso) : 0;
+            const syncAge =
+              syncMs > 0 ? formatWaitDuration(syncMs, nowMs, zh) : "";
+            return (
+              <span key={oh.hostId} className="attention-offline-chip">
+                <span className="font-medium">{oh.name}</span>
+                {syncAge && (
+                  <span className="text-muted-foreground tabular-nums">
+                    {t("attentionInbox.lastSyncedAge", {
+                      age: syncAge,
+                      defaultValue: "最后同步 {{age}}",
+                    })}
+                  </span>
+                )}
+                {oh.cachedPendingCount > 0 && (
+                  <span className="text-muted-foreground tabular-nums">
+                    ·{" "}
+                    {t("attentionInbox.offlineCachedCount", {
+                      count: oh.cachedPendingCount,
+                      defaultValue: "{{count}} 条离线缓存",
+                    })}
+                  </span>
+                )}
+                {onReconnectHost && (
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-0.5 rounded px-1 text-[11px] font-medium text-foreground underline-offset-2 hover:underline focus-visible:bg-control-focus focus-visible:underline focus-visible:outline-none"
+                    onClick={() => void onReconnectHost(oh.hostId)}
+                  >
+                    <RefreshCw className="size-2.5" />
+                    <span>
+                      {t("common.reconnect", { defaultValue: "重连" })}
+                    </span>
+                  </button>
+                )}
+              </span>
+            );
+          })}
+        </div>
+      )}
       {orphanDrafts.length > 0 && (
         <div className="max-h-36 overflow-auto border-b px-4 py-2">
           <p className="text-xs text-muted-foreground">{t("attentionInbox.savedDraft")}</p>
