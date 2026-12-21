@@ -963,9 +963,10 @@ private struct SandboxedSVGPreview: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.websiteDataStore = .nonPersistent()
         let web = WKWebView(frame: .zero, configuration: config)
+        web.navigationDelegate = context.coordinator
         web.isOpaque = false
         web.overrideUserInterfaceStyle = isDark ? .dark : .light
         let bg = isDark ? UIColor(red: 0.078, green: 0.078, blue: 0.090, alpha: 1) : .white
@@ -989,35 +990,48 @@ private struct SandboxedSVGPreview: UIViewRepresentable {
         uiView.loadHTMLString(Self.wrapSVG(svg, isDark: isDark), baseURL: nil)
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, WKNavigationDelegate {
         var lastKey = ""
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.navigationType == .other,
+               navigationAction.request.url?.absoluteString == "about:blank" {
+                decisionHandler(.allow)
+                return
+            }
+            decisionHandler(.cancel)
+        }
     }
 
     private static func wrapSVG(_ svg: String, isDark: Bool) -> String {
         let bg = isDark ? "#141417" : "#ffffff"
-        let b64 = Data(svg.utf8).base64EncodedString()
         return """
         <!doctype html>
         <html>
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=0.5, maximum-scale=8, user-scalable=yes, viewport-fit=cover">
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
         <style>
           html, body {
-            margin: 0; padding: 0; width: 100%; height: 100%;
+            margin: 0; padding: 16px; width: 100%; min-height: 100%;
+            box-sizing: border-box;
             background: \(bg);
             display: flex; align-items: center; justify-content: center;
           }
-          img {
+          svg {
             max-width: calc(100vw - 32px);
             max-height: calc(100vh - 32px);
             width: auto; height: auto;
-            object-fit: contain;
+            display: block;
           }
         </style>
         </head>
-        <body><img src="data:image/svg+xml;base64,\(b64)" alt="SVG Preview" /></body>
+        <body>\(svg)</body>
         </html>
         """
     }

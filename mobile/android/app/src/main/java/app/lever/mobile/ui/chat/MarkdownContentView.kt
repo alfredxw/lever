@@ -885,40 +885,30 @@ internal fun InlineHtmlArtifactPreview(
     isDark: Boolean,
     modifier: Modifier = Modifier.fillMaxWidth().height(260.dp),
     filePath: String? = null,
-    allowJavaScript: Boolean = true,
     assetBinaryPath: ((String) -> String?)? = null,
 ) {
     val baseUrl = remember(filePath) { htmlPreviewBaseUrl(filePath) }
-    val effectiveAllowJs = allowJavaScript
     val currentBaseUrl = rememberUpdatedState(baseUrl)
-    val currentAllowJs = rememberUpdatedState(effectiveAllowJs)
     val currentAssetPath = rememberUpdatedState(assetBinaryPath)
-    val wrapped = remember(htmlSource, isDark, effectiveAllowJs) {
+    val wrapped = remember(htmlSource, isDark) {
         val bg = if (isDark) "#141417" else "#FFFFFF"
         val fg = if (isDark) "#F4F4F6" else "#111114"
-        if (!effectiveAllowJs) {
-            val b64 = android.util.Base64.encodeToString(
-                htmlSource.toByteArray(Charsets.UTF_8),
-                android.util.Base64.NO_WRAP,
-            )
-            """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:12px;background:$bg;min-height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;}</style></head><body><img src="data:image/svg+xml;base64,$b64" style="max-width:100%;height:auto;display:block;margin:0 auto;" /></body></html>"""
-        } else if (htmlSource.contains("<html", ignoreCase = true)) {
+        if (htmlSource.contains("<html", ignoreCase = true)) {
             htmlSource
         } else {
             """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;padding:12px;background:$bg;color:$fg;font-family:system-ui,-apple-system,sans-serif;}</style></head><body>$htmlSource</body></html>"""
         }
     }
-    val effectiveBaseUrl = if (effectiveAllowJs) baseUrl else null
     val loadedKey = remember { mutableStateOf("") }
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
             WebView(ctx).apply {
-                settings.javaScriptEnabled = effectiveAllowJs
-                settings.domStorageEnabled = effectiveAllowJs
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
                 settings.allowFileAccess = false
                 settings.allowContentAccess = false
-                settings.blockNetworkLoads = !effectiveAllowJs
+                settings.blockNetworkLoads = false
                 webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(
                         view: WebView,
@@ -926,9 +916,6 @@ internal fun InlineHtmlArtifactPreview(
                     ): WebResourceResponse? {
                         if (!request.url.host.equals(HTML_PREVIEW_HOST, ignoreCase = true)) {
                             return null
-                        }
-                        if (!currentAllowJs.value) {
-                            return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
                         }
                         val rel = resolveAndroidPreviewAssetPath(request.url, currentBaseUrl.value)
                             ?: return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
@@ -952,7 +939,6 @@ internal fun InlineHtmlArtifactPreview(
 
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                         if (request.url.host.equals(HTML_PREVIEW_HOST, ignoreCase = true)) {
-                            if (!currentAllowJs.value) return true
                             val rel = resolveAndroidPreviewAssetPath(request.url, currentBaseUrl.value) ?: return true
                             val ext = rel.substringAfterLast('/', rel).substringAfterLast('.', "").lowercase()
                             return ext != "html" && ext != "htm"
@@ -964,18 +950,15 @@ internal fun InlineHtmlArtifactPreview(
                         return true
                     }
                 }
-                loadedKey.value = "$effectiveBaseUrl|$effectiveAllowJs|$wrapped"
-                loadDataWithBaseURL(effectiveBaseUrl, wrapped, "text/html", "UTF-8", null)
+                loadedKey.value = "$baseUrl|$wrapped"
+                loadDataWithBaseURL(baseUrl, wrapped, "text/html", "UTF-8", null)
             }
         },
         update = { wv ->
-            wv.settings.javaScriptEnabled = effectiveAllowJs
-            wv.settings.domStorageEnabled = effectiveAllowJs
-            wv.settings.blockNetworkLoads = !effectiveAllowJs
-            val key = "$effectiveBaseUrl|$effectiveAllowJs|$wrapped"
+            val key = "$baseUrl|$wrapped"
             if (loadedKey.value != key) {
                 loadedKey.value = key
-                wv.loadDataWithBaseURL(effectiveBaseUrl, wrapped, "text/html", "UTF-8", null)
+                wv.loadDataWithBaseURL(baseUrl, wrapped, "text/html", "UTF-8", null)
             }
         },
         onRelease = { wv ->
