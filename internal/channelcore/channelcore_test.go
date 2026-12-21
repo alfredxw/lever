@@ -119,14 +119,32 @@ func TestRateGateHalfOpenProbeReleaseAndSafetyExpiry(t *testing.T) {
 	if err := gate.Acquire(ctx, "b"); err != nil {
 		t.Fatalf("expected half-open probe, got %v", err)
 	}
-	// Non-retryable error releases probe without bricking future probes.
-	gate.ReleaseProbe("b")
-	now = now.Add(11 * time.Second)
-	if err := gate.Acquire(ctx, "b"); err != nil {
-		t.Fatalf("expected next probe after ReleaseProbe, got %v", err)
+	// While a half-open probe is in flight, concurrent callers are rejected.
+	now = now.Add(1 * time.Second)
+	if !errors.Is(gate.Acquire(ctx, "b"), ErrCircuitOpen) {
+		t.Fatal("expected concurrent caller to be rejected while probe is in flight")
 	}
-	// Even without explicit release, safety expiry allows next probe after ProbeInterval.
-	now = now.Add(11 * time.Second)
+	// Non-retryable error releases probe immediately without waiting another ProbeInterval.
+	gate.ReleaseProbe("b")
+	if err := gate.Acquire(ctx, "b"); err != nil {
+		t.Fatalf("expected immediate next probe after ReleaseProbe, got %v", err)
+	}
+	// A failed half-open probe re-arms the full ProbeInterval cooldown.
+	gate.RecordFailure("b")
+	now = now.Add(5 * time.Second)
+	if !errors.Is(gate.Acquire(ctx, "b"), ErrCircuitOpen) {
+		t.Fatal("expected cooldown after failed half-open probe")
+	}
+	now = now.Add(6 * time.Second)
+	if err := gate.Acquire(ctx, "b"); err != nil {
+		t.Fatalf("expected probe after failure cooldown, got %v", err)
+	}
+	// Even without explicit release, concurrent probes are blocked until safety expiry (ProbeInterval).
+	now = now.Add(5 * time.Second)
+	if !errors.Is(gate.Acquire(ctx, "b"), ErrCircuitOpen) {
+		t.Fatal("expected hung probe to block concurrent callers before safety expiry")
+	}
+	now = now.Add(6 * time.Second)
 	if err := gate.Acquire(ctx, "b"); err != nil {
 		t.Fatalf("expected safety-expired probe to recover, got %v", err)
 	}

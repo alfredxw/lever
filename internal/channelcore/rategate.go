@@ -23,11 +23,12 @@ type RateGateConfig struct {
 }
 
 type gateEntry struct {
-	limiter      *rate.Limiter
-	failures     []time.Time
-	open         bool
-	lastProbeAt  time.Time
-	probeInLight bool
+	limiter        *rate.Limiter
+	failures       []time.Time
+	open           bool
+	nextProbeAt    time.Time
+	probeStartedAt time.Time
+	probeInFlight  bool
 }
 
 // RateGate enforces per-binding outbound QPS budgets and short-window circuit
@@ -82,24 +83,33 @@ func (g *RateGate) Acquire(ctx context.Context, key string) error {
 	g.mu.Lock()
 	e := g.entryLocked(key)
 	now := g.cfg.Now()
+	claimedProbe := false
 	if e.open {
-		if (e.probeInLight && now.Sub(e.lastProbeAt) < g.cfg.ProbeInterval) ||
-			(!e.probeInLight && now.Sub(e.lastProbeAt) < g.cfg.ProbeInterval) {
+		if e.probeInFlight {
+			if now.Sub(e.probeStartedAt) < g.cfg.ProbeInterval {
+				g.mu.Unlock()
+				return ErrCircuitOpen
+			}
+		} else if now.Before(e.nextProbeAt) {
 			g.mu.Unlock()
 			return ErrCircuitOpen
 		}
-		e.lastProbeAt = now
-		e.probeInLight = true
+		e.probeInFlight = true
+		e.probeStartedAt = now
+		claimedProbe = true
 	}
 	limiter := e.limiter
 	g.mu.Unlock()
 
 	if err := limiter.Wait(ctx); err != nil {
-		g.mu.Lock()
-		if cur := g.entries[key]; cur != nil && cur.probeInLight {
-			cur.probeInLight = false
+		if claimedProbe {
+			g.mu.Lock()
+			if cur := g.entries[key]; cur != nil && cur.probeInFlight && cur.probeStartedAt.Equal(now) {
+				cur.probeInFlight = false
+				cur.probeStartedAt = time.Time{}
+			}
+			g.mu.Unlock()
 		}
-		g.mu.Unlock()
 		return err
 	}
 	return nil
@@ -115,7 +125,9 @@ func (g *RateGate) RecordSuccess(key string) {
 	if e := g.entries[key]; e != nil {
 		e.failures = e.failures[:0]
 		e.open = false
-		e.probeInLight = false
+		e.probeInFlight = false
+		e.nextProbeAt = time.Time{}
+		e.probeStartedAt = time.Time{}
 	}
 }
 
@@ -130,8 +142,9 @@ func (g *RateGate) RecordFailure(key string) bool {
 	e := g.entryLocked(key)
 	now := g.cfg.Now()
 	if e.open {
-		e.probeInLight = false
-		e.lastProbeAt = now
+		e.probeInFlight = false
+		e.probeStartedAt = time.Time{}
+		e.nextProbeAt = now.Add(g.cfg.ProbeInterval)
 		return true
 	}
 	cutoff := now.Add(-g.cfg.FailureWindow)
@@ -145,8 +158,9 @@ func (g *RateGate) RecordFailure(key string) bool {
 	e.failures = kept
 	if len(e.failures) >= g.cfg.FailureThreshold {
 		e.open = true
-		e.lastProbeAt = now
-		e.probeInLight = false
+		e.nextProbeAt = now.Add(g.cfg.ProbeInterval)
+		e.probeStartedAt = time.Time{}
+		e.probeInFlight = false
 		return true
 	}
 	return false
@@ -161,8 +175,9 @@ func (g *RateGate) ReleaseProbe(key string) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if e := g.entries[key]; e != nil && e.probeInLight {
-		e.probeInLight = false
+	if e := g.entries[key]; e != nil && e.probeInFlight {
+		e.probeInFlight = false
+		e.probeStartedAt = time.Time{}
 	}
 }
 
