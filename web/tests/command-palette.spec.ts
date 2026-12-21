@@ -216,3 +216,112 @@ test("shortcut settings support search, filter, unassign persistence, and disjoi
     page.getByText("没有匹配的快捷键命令", { exact: true }),
   ).toBeVisible();
 });
+
+test("Cmd+K search orders results newest-first across topics, chats, messages, and agents", async ({
+  page,
+}) => {
+  await mockMacDesktop(page);
+  await page.goto(context().url);
+
+  const createViaApi = async (name: string) => {
+    const res = await page.request.post("/api/agents", {
+      data: { name, profile: { roots: [{ path: context().scope }] } },
+    });
+    expect(res.ok(), await res.text()).toBeTruthy();
+    return (await res.json()) as {
+      id: string;
+      name: string;
+      profile: unknown;
+      updatedAt: string;
+    };
+  };
+  const createChatViaApi = async (agentId: string, title: string) => {
+    const res = await page.request.post("/api/chats", {
+      data: { agentId, title },
+    });
+    expect(res.ok(), await res.text()).toBeTruthy();
+    return (await res.json()) as { id: string };
+  };
+  const sendViaApi = async (
+    chatId: string,
+    operation: "main" | "topic",
+    text: string,
+  ) => {
+    const res = await page.request.post("/api/messages", {
+      data: {
+        commandId: `cmd-${Date.now()}-${Math.random()}`,
+        chatId,
+        operation,
+        text,
+      },
+    });
+    expect(res.ok(), await res.text()).toBeTruthy();
+    const run = (await res.json()) as { id: string; sessionId: string };
+    await expect
+      .poll(async () => {
+        const overviewRes = await page.request.get("/api/overview");
+        const overview = (await overviewRes.json()) as {
+          runs: { id: string; status: string }[];
+        };
+        return overview.runs.some((r) => r.id === run.id);
+      })
+      .toBe(false);
+    return run;
+  };
+
+  const agentA = await createViaApi("时序排序 Agent A");
+  const agentB = await createViaApi("时序排序 Agent B");
+  const chatA = await createChatViaApi(agentA.id, "旧对话");
+  const chatB = await createChatViaApi(agentB.id, "普通主对话");
+
+  // 1. Older Topic whose title contains the search keyword.
+  await sendViaApi(chatA.id, "topic", "chrono_order_kw 旧话题标题");
+  // 2. Newer Chat created later whose title matches the keyword.
+  const newerChat = await createChatViaApi(
+    agentB.id,
+    "chrono_order_kw 新对话标题",
+  );
+  // 3. Newest Message inside an unrelatedly titled Chat mentioning the keyword.
+  const newestRun = await sendViaApi(
+    chatB.id,
+    "main",
+    "这里是最新消息正文 chrono_order_kw 命中",
+  );
+  // 4. Editing Agent A's settings without chatting must NOT push Agent A above Agent B.
+  const saveRes = await page.request.put(`/api/agents/${agentA.id}`, {
+    data: agentA,
+  });
+  expect(saveRes.ok(), await saveRes.text()).toBeTruthy();
+
+  await page.reload();
+  await expect(page.locator("#agent-sidebar")).toBeVisible();
+
+  await page.keyboard.press("Meta+k");
+  const palette = page.getByRole("dialog", { name: "搜索 Lever" });
+  const input = palette.getByRole("combobox", { name: "搜索 Lever" });
+  await expect(palette).toBeVisible();
+
+  // Search in `全部` tab: newest message must appear ABOVE the older chat and oldest topic.
+  await input.fill("chrono_order_kw");
+  const options = palette.getByRole("option");
+  await expect(
+    palette.locator(`[role="option"][data-value$=":${newestRun.id}"]`),
+  ).toBeVisible();
+  const values = await options.evaluateAll((els) =>
+    els.map((el) => el.getAttribute("data-value") ?? ""),
+  );
+  const msgIdx = values.findIndex((v) => v.endsWith(`:${newestRun.id}`));
+  const newerChatIdx = values.findIndex((v) => v.endsWith(`:${newerChat.id}`));
+  const oldTopicIdx = values.findIndex((v) => v.startsWith("topic:"));
+  expect(msgIdx).toBe(0);
+  expect(newerChatIdx).toBeGreaterThan(msgIdx);
+  expect(oldTopicIdx).toBeGreaterThan(newerChatIdx);
+  await expect(options.first().locator("time")).toBeVisible();
+
+  // Switching to Agent tab: Agent B (latest conversation activity) must precede Agent A (edited settings only).
+  await palette.getByRole("radio", { name: "Agent", exact: true }).click();
+  await input.fill("时序排序 Agent");
+  await expect(options).toHaveCount(2);
+  await expect(options.nth(0)).toContainText("时序排序 Agent B");
+  await expect(options.nth(1)).toContainText("时序排序 Agent A");
+});

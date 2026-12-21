@@ -1,6 +1,15 @@
 import { displayChatTitle } from "@/features/chat/conversationTitle";
 import type { WorkbenchOverview } from "@/components/workbench/workbenchOverview";
 import {
+  buildHostActivityIndex,
+  compareNewestTimestamp,
+  conversationTimestamp,
+  mergeTimedSearchEntries,
+  sortByNewestTimestamp,
+  sortMessageMatchesNewestFirst,
+  type HostActivityIndex,
+} from "@/components/workbench/workspaceSearchModel";
+import {
   Fragment,
   useEffect,
   useRef,
@@ -623,7 +632,7 @@ function WorkspaceSearchInner({
       for (const result of settled) {
         if (result.status === "fulfilled") merged.push(...result.value);
       }
-      return merged;
+      return sortMessageMatchesNewestFirst(merged);
     },
     enabled: searchMessages && term === debounced,
     staleTime: 0,
@@ -686,6 +695,7 @@ function WorkspaceSearchInner({
     hostId: HostId;
     deviceName?: string;
     overview: WorkbenchOverview;
+    activity: HostActivityIndex;
     agents: Map<string, WorkbenchOverview["agents"][number]>;
     chats: Map<string, WorkbenchOverview["chats"][number]>;
     main: Map<string, Conversation>;
@@ -699,6 +709,7 @@ function WorkspaceSearchInner({
   for (const host of registry.hosts) {
     const overview = overviewsByHost.get(host.id);
     if (!overview) continue;
+    const activity = buildHostActivityIndex(overview);
     const agents = new Map(overview.agents.map((agent) => [agent.id, agent]));
     const chats = new Map(overview.chats.map((chat) => [chat.id, chat]));
     const main = new Map<string, Conversation>();
@@ -736,6 +747,7 @@ function WorkspaceSearchInner({
       hostId: host.id,
       deviceName: host.isRemote ? host.node?.name : undefined,
       overview,
+      activity,
       agents,
       chats,
       main,
@@ -781,8 +793,12 @@ function WorkspaceSearchInner({
     return parsedScope.hostId === hostId && parsedScope.chatId === chatId;
   };
 
-  const agentEntries = hostSlices
-    .flatMap((slice) =>
+  const showUnifiedSearch =
+    !activeSubView && effectiveType === "all" && Boolean(term);
+  const showKindBadge = showUnifiedSearch || effectiveType === "unread";
+
+  const agentEntries = sortByNewestTimestamp(
+    hostSlices.flatMap((slice) =>
       slice.overview.agents
         .filter(
           (agent) =>
@@ -793,24 +809,31 @@ function WorkspaceSearchInner({
             (matchesTitle(agent.name) ||
               (slice.deviceName ? matchesTitle(slice.deviceName) : false)),
         )
-        .map((agent) => ({ slice, agent })),
-    )
-    .sort((a, b) => b.agent.updatedAt.localeCompare(a.agent.updatedAt))
-    .map(
-      ({ slice, agent }): SearchEntry => ({
-        id: `agent:${agentAddressKey(slice.hostId, agent.id)}`,
-        hostId: slice.hostId,
-        title: agent.name,
-        path:
-          [slice.deviceName, agent.archived ? t("common.archived") : undefined]
-            .filter(Boolean)
-            .join(" · ") || undefined,
-        open: () => onAgent(slice.hostId, agent.id),
-      }),
-    );
+        .map(
+          (agent): SearchEntry => ({
+            id: `agent:${agentAddressKey(slice.hostId, agent.id)}`,
+            hostId: slice.hostId,
+            title: agent.name,
+            icon: "agent",
+            badge: showUnifiedSearch
+              ? t("conversationSearch.kind.agent")
+              : undefined,
+            path:
+              [
+                slice.deviceName,
+                agent.archived ? t("common.archived") : undefined,
+              ]
+                .filter(Boolean)
+                .join(" · ") || undefined,
+            timestamp: slice.activity.agentActivity.get(agent.id) || undefined,
+            open: () => onAgent(slice.hostId, agent.id),
+          }),
+        ),
+    ),
+  );
 
-  const chatEntries = hostSlices
-    .flatMap((slice) =>
+  const chatEntries = sortByNewestTimestamp(
+    hostSlices.flatMap((slice) =>
       slice.overview.chats
         .filter(
           (chat) =>
@@ -822,39 +845,45 @@ function WorkspaceSearchInner({
               slice.main.get(chat.id),
             ),
         )
-        .map((chat) => ({ slice, chat })),
-    )
-    .sort(
-      (a, b) =>
-        Math.max(
-          Date.parse(b.chat.updatedAt),
-          Date.parse(b.slice.main.get(b.chat.id)?.messageAt ?? "") || 0,
-        ) -
-        Math.max(
-          Date.parse(a.chat.updatedAt),
-          Date.parse(a.slice.main.get(a.chat.id)?.messageAt ?? "") || 0,
-        ),
-    )
-    .map(({ slice, chat }): SearchEntry => {
-      const agentName = slice.agents.get(chat.agentId)?.name;
-      return {
-        id: `chat:${slice.hostId}:${chat.id}`,
-        hostId: slice.hostId,
-        title: displayChatTitle(chat, t),
-        path:
-          [agentName, slice.deviceName].filter(Boolean).join(" · ") ||
-          undefined,
-        preview:
-          effectiveType === "unread"
-            ? slice.main.get(chat.id)?.preview
-            : undefined,
-        activity: slice.main.get(chat.id),
-        open: () => onSelect(slice.hostId, chat.id),
-      };
-    });
+        .map((chat): SearchEntry => {
+          const mainConversation = slice.main.get(chat.id);
+          const agentName = slice.agents.get(chat.agentId)?.name;
+          const timestamp =
+            effectiveType === "unread" && mainConversation
+              ? conversationTimestamp(
+                  mainConversation,
+                  slice.activity.sessionActivity,
+                  chat,
+                )
+              : slice.activity.chatActivity.get(chat.id) ||
+                chat.updatedAt ||
+                chat.createdAt ||
+                undefined;
+          return {
+            id: `chat:${slice.hostId}:${chat.id}`,
+            hostId: slice.hostId,
+            title: displayChatTitle(chat, t),
+            icon: "chat",
+            badge: showKindBadge
+              ? t("conversationSearch.kind.chat")
+              : undefined,
+            path:
+              [agentName, slice.deviceName].filter(Boolean).join(" · ") ||
+              undefined,
+            timestamp: timestamp || undefined,
+            preview:
+              effectiveType === "unread"
+                ? mainConversation?.preview
+                : undefined,
+            activity: mainConversation,
+            open: () => onSelect(slice.hostId, chat.id),
+          };
+        }),
+    ),
+  );
 
-  const topicEntries = hostSlices
-    .flatMap((slice) =>
+  const topicEntries = sortByNewestTimestamp(
+    hostSlices.flatMap((slice) =>
       Array.from(slice.topics.values())
         .filter(
           (topic) =>
@@ -866,41 +895,53 @@ function WorkspaceSearchInner({
               topic,
             ),
         )
-        .map((topic) => ({ slice, topic })),
-    )
-    .sort(
-      (a, b) =>
-        (Date.parse(b.topic.messageAt) || 0) -
-        (Date.parse(a.topic.messageAt) || 0),
-    )
-    .flatMap(({ slice, topic }): SearchEntry[] => {
-      const chat = slice.chats.get(topic.chatId);
-      if (!chat) return [];
-      const isChatScoped =
-        parsedScope.kind === "chat" &&
-        parsedScope.hostId === slice.hostId &&
-        parsedScope.chatId === chat.id;
-      const agentLabel = [slice.agents.get(chat.agentId)?.name, slice.deviceName]
-        .filter(Boolean)
-        .join(" · ");
-      return [
-        {
-          id: `topic:${slice.hostId}:${topic.id}`,
-          hostId: slice.hostId,
-          title: topic.title || t("chat.topic"),
-          path: isChatScoped
-            ? undefined
-            : `${agentLabel} › ${displayChatTitle(chat, t)}`,
-          preview:
-            (isChatScoped || effectiveType === "unread") &&
-            topic.preview !== topic.title
-              ? topic.preview
-              : undefined,
-          activity: topic,
-          open: () => onSelect(slice.hostId, chat.id, topic.id),
-        },
-      ];
-    });
+        .flatMap((topic): SearchEntry[] => {
+          const chat = slice.chats.get(topic.chatId);
+          if (!chat) return [];
+          const isChatScoped =
+            parsedScope.kind === "chat" &&
+            parsedScope.hostId === slice.hostId &&
+            parsedScope.chatId === chat.id;
+          const agentLabel = [
+            slice.agents.get(chat.agentId)?.name,
+            slice.deviceName,
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          const timestamp = conversationTimestamp(
+            topic,
+            slice.activity.sessionActivity,
+            chat,
+          );
+          return [
+            {
+              id: `topic:${slice.hostId}:${topic.id}`,
+              hostId: slice.hostId,
+              title: topic.title || t("chat.topic"),
+              icon: topic.comparison ? "comparison" : "topic",
+              badge: showKindBadge
+                ? t(
+                    topic.comparison
+                      ? "conversationSearch.kind.comparison"
+                      : "conversationSearch.kind.topic",
+                  )
+                : undefined,
+              path: isChatScoped
+                ? undefined
+                : `${agentLabel} › ${displayChatTitle(chat, t)}`,
+              timestamp: timestamp || undefined,
+              preview:
+                (isChatScoped || effectiveType === "unread") &&
+                topic.preview !== topic.title
+                  ? topic.preview
+                  : undefined,
+              activity: topic,
+              open: () => onSelect(slice.hostId, chat.id, topic.id),
+            },
+          ];
+        }),
+    ),
+  );
 
   const inMessageScope = (hostId: HostId, conversation: Conversation) => {
     if (parsedScope.kind === "all") return true;
@@ -929,15 +970,19 @@ function WorkspaceSearchInner({
                   (messageKind === "all" ||
                     conversationMessageKind(conversation) === messageKind),
               )
-              .map((conversation) => ({ slice, conversation })),
+              .map((conversation) => ({
+                slice,
+                conversation,
+                timestamp: conversationTimestamp(
+                  conversation,
+                  slice.activity.sessionActivity,
+                  slice.chats.get(conversation.chatId),
+                ),
+              })),
           )
-          .sort(
-            (a, b) =>
-              (Date.parse(b.conversation.messageAt) || 0) -
-              (Date.parse(a.conversation.messageAt) || 0),
-          )
+          .sort((a, b) => compareNewestTimestamp(a.timestamp, b.timestamp))
           .slice(0, 15)
-          .flatMap(({ slice, conversation }): SearchEntry[] => {
+          .flatMap(({ slice, conversation, timestamp }): SearchEntry[] => {
             const chat = slice.chats.get(conversation.chatId);
             if (!chat) return [];
             const lane = conversationMessageKind(conversation);
@@ -976,7 +1021,7 @@ function WorkspaceSearchInner({
                     ? t(`conversationSearch.messageKind.${lane}`)
                     : undefined,
                 path,
-                timestamp: conversation.messageAt,
+                timestamp: timestamp || conversation.messageAt,
                 preview:
                   conversation.preview && conversation.preview !== title
                     ? conversation.preview
@@ -991,7 +1036,27 @@ function WorkspaceSearchInner({
           })
       : [];
 
-  const messageEntries = (matches ?? []).flatMap((match): SearchEntry[] => {
+  const sortedMatches = sortMessageMatchesNewestFirst(
+    matches ?? [],
+    (match) => {
+      const matchHostId = match.hostId || match.nodeId || LOCAL_HOST_ID;
+      const slice = sliceByHost.get(matchHostId);
+      if (!slice) return undefined;
+      if (match.topicId) {
+        const topic = slice.topics.get(match.topicId);
+        if (topic) {
+          return conversationTimestamp(
+            topic,
+            slice.activity.sessionActivity,
+            slice.chats.get(match.chatId),
+          );
+        }
+      }
+      return slice.activity.chatActivity.get(match.chatId);
+    },
+  );
+
+  const messageEntries = sortedMatches.flatMap((match): SearchEntry[] => {
     const matchHostId = match.hostId || match.nodeId || LOCAL_HOST_ID;
     const slice = sliceByHost.get(matchHostId);
     const chat = slice?.chats.get(match.chatId);
@@ -1000,6 +1065,12 @@ function WorkspaceSearchInner({
     const deviceLabel =
       slice?.deviceName ||
       (match.nodeId ? match.nodeName || match.nodeId : undefined);
+    const timestamp =
+      match.createdAt ||
+      (topic && slice
+        ? conversationTimestamp(topic, slice.activity.sessionActivity, chat)
+        : slice?.activity.chatActivity.get(match.chatId)) ||
+      undefined;
     if (!chat) {
       if (!match.nodeId) return [];
       const agentName = match.agentId
@@ -1015,8 +1086,12 @@ function WorkspaceSearchInner({
               ? t("chat.topic")
               : t("conversationSearch.remoteMatch")),
           icon: match.topicId ? "topic" : "chat",
+          badge: showUnifiedSearch
+            ? t("conversationSearch.kind.message")
+            : undefined,
           path:
             [agentName, deviceLabel].filter(Boolean).join(" · ") || undefined,
+          timestamp,
           preview: match.preview ?? match.text,
           open: () =>
             onSelect(matchHostId, match.chatId, match.topicId, match.runId),
@@ -1050,11 +1125,13 @@ function WorkspaceSearchInner({
         hostId: matchHostId,
         title: match.topicId ? topic?.title || t("chat.topic") : chatTitle,
         icon: lane === "main" ? "chat" : lane,
-        badge:
-          effectiveType === "message" && messageKind === "all"
+        badge: showUnifiedSearch
+          ? t("conversationSearch.kind.message")
+          : effectiveType === "message" && messageKind === "all"
             ? t(`conversationSearch.messageKind.${lane}`)
             : undefined,
         path,
+        timestamp,
         preview: match.preview ?? match.text,
         open: () => onSelect(matchHostId, chat.id, match.topicId, match.runId),
       },
@@ -1301,11 +1378,79 @@ function WorkspaceSearchInner({
           ]
         : [];
     }
+    if (effectiveType === "unread") {
+      const unreadRows = mergeTimedSearchEntries([
+        { kind: "topic", entries: topicEntries },
+        { kind: "chat", entries: chatEntries },
+      ]);
+      return unreadRows.length
+        ? [
+            {
+              key: "unread",
+              defaultIcon: "chat",
+              heading: (
+                <span className="flex items-center gap-1.5">
+                  <span>{t("conversationSearch.group.unread")}</span>
+                  <span className="tabular-nums opacity-70">
+                    {unreadRows.length}
+                  </span>
+                </span>
+              ),
+              rows: unreadRows,
+            },
+          ]
+        : [];
+    }
+    if (showUnifiedSearch) {
+      const out: VisibleGroup[] = [];
+      const timedRows = mergeTimedSearchEntries([
+        { kind: "message", entries: messageEntries },
+        { kind: "topic", entries: topicEntries },
+        { kind: "chat", entries: chatEntries },
+        { kind: "agent", entries: agentEntries },
+      ]);
+      if (timedRows.length) {
+        out.push({
+          key: "results:timed",
+          defaultIcon: "message",
+          heading: (
+            <>
+              <span className="flex items-center gap-1.5">
+                <span>{t("conversationSearch.group.results")}</span>
+                <span className="tabular-nums opacity-70">
+                  {timedRows.length}
+                </span>
+              </span>
+              {searchMessages && (term !== debounced || messages.isFetching) && (
+                <span className="truncate font-normal opacity-80">
+                  {t("common.loading")}
+                </span>
+              )}
+            </>
+          ),
+          rows: timedRows,
+        });
+      }
+      if (hasCommands && matchedCommands.length) {
+        out.push({
+          key: "command:search",
+          defaultIcon: "command",
+          heading: t("conversationSearch.group.command"),
+          rows: matchedCommands.slice(0, 6).map((item) => commandEntry(item)),
+        });
+      }
+      if (fileEntries.length) {
+        out.push({
+          key: "file",
+          defaultIcon: "file",
+          heading: t("conversationSearch.group.file"),
+          rows: fileEntries,
+        });
+      }
+      return out;
+    }
     const baseGroups = groups.flatMap(({ kind, entries }): VisibleGroup[] => {
-      const visible =
-        effectiveType === "all" ||
-        effectiveType === kind ||
-        (effectiveType === "unread" && (kind === "chat" || kind === "topic"));
+      const visible = effectiveType === "all" || effectiveType === kind;
       if (!visible || !entries.length) return [];
       return [
         {
@@ -1331,13 +1476,6 @@ function WorkspaceSearchInner({
           ),
           rows: quickCommands.map((item) => commandEntry(item, "quick-cmd")),
         });
-      } else if (term && matchedCommands.length) {
-        baseGroups.unshift({
-          key: "command:search",
-          defaultIcon: "command",
-          heading: t("conversationSearch.group.command"),
-          rows: matchedCommands.slice(0, 6).map((item) => commandEntry(item)),
-        });
       }
     }
     return baseGroups;
@@ -1362,26 +1500,36 @@ function WorkspaceSearchInner({
             topic: t("conversationSearch.searchTopics"),
           }[effectiveType] ??
           (hasCommands ? t("conversationSearch.placeholderWithCommands") : searchLabel));
-  const scopeAgentOptions = hostSlices.flatMap((slice) =>
-    slice.overview.agents.map((agent) => ({
-      value: `agent:${agentAddressKey(slice.hostId, agent.id)}`,
-      label: slice.deviceName ? `${agent.name} · ${slice.deviceName}` : agent.name,
-    })),
-  );
-  const scopeChatOptions = hostSlices.flatMap((slice) =>
-    slice.overview.chats.map((chat) => {
-      const agentLabel = [
-        slice.agents.get(chat.agentId)?.name,
-        slice.deviceName,
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      return {
-        value: chatScopeValue(slice.hostId, chat.id),
-        label: `${agentLabel} › ${displayChatTitle(chat, t)}`,
-      };
-    }),
-  );
+  const scopeAgentOptions = hostSlices
+    .flatMap((slice) =>
+      slice.overview.agents.map((agent) => ({
+        value: `agent:${agentAddressKey(slice.hostId, agent.id)}`,
+        label: slice.deviceName
+          ? `${agent.name} · ${slice.deviceName}`
+          : agent.name,
+        timestamp: slice.activity.agentActivity.get(agent.id),
+      })),
+    )
+    .sort((a, b) => compareNewestTimestamp(a.timestamp, b.timestamp))
+    .map(({ value, label }): ScopeOption => ({ value, label }));
+  const scopeChatOptions = hostSlices
+    .flatMap((slice) =>
+      slice.overview.chats.map((chat) => {
+        const agentLabel = [
+          slice.agents.get(chat.agentId)?.name,
+          slice.deviceName,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return {
+          value: chatScopeValue(slice.hostId, chat.id),
+          label: `${agentLabel} › ${displayChatTitle(chat, t)}`,
+          timestamp: slice.activity.chatActivity.get(chat.id),
+        };
+      }),
+    )
+    .sort((a, b) => compareNewestTimestamp(a.timestamp, b.timestamp))
+    .map(({ value, label }): ScopeOption => ({ value, label }));
   const currentScopeLabel =
     [...scopeAgentOptions, ...scopeChatOptions].find(
       (option) => option.value === scope,
