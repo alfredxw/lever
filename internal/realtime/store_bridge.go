@@ -338,12 +338,12 @@ func RouteRemoteEventTo(nodeID string, e model.Event, emit func(channel string, 
 	if e.ChatID != "" {
 		emit(NodeChatChannel(nodeID, e.ChatID), e, true)
 		emit(NodeOverviewChannel(nodeID), overviewSignal(e), true)
-		if worksEventSet[e.Type] {
+		if worksEventSet[e.Type] || e.Type == "pr-alert" || e.Type == "session-pr" {
 			emit(NodeWorksChannel(nodeID), e, true)
 		}
 		return
 	}
-	if worksEventSet[e.Type] {
+	if worksEventSet[e.Type] || e.Type == "script-decision" || e.Type == "pr-alert" {
 		emit(NodeWorksChannel(nodeID), e, true)
 	}
 }

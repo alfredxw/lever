@@ -626,7 +626,7 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.id=?
 			e.Request = requests[e.RequestID]
 			sessionID = e.Request.SessionID
 		}
-		if sessionID == "" && e.SessionID != "" && (e.Type == "session-evidences" || e.Type == "script-notification") {
+		if sessionID == "" && e.SessionID != "" && (e.Type == "session-evidences" || e.Type == "session-pr" || e.Type == "script-notification") {
 			sessionID = e.SessionID
 		}
 		if e.SessionID == "" && sessionID != "" {

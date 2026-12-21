@@ -228,6 +228,7 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 func (s *Server) Serve() error {
 	s.App.StartRestartRecovery()
 	s.App.StartAutomations()
+	s.App.StartPRWatches()
 	s.App.StartRemoteDelegationFollower()
 	if s.pluginViews != nil {
 		go func() {
@@ -296,6 +297,25 @@ func readLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) error
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
 	if err := d.Decode(v); err != nil {
+		return &app.Error{Status: 400, Message: err.Error()}
+	}
+	if err := d.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return &app.Error{Status: 400, Message: "Expected one JSON object"}
+	}
+	return nil
+}
+
+func readOptionalLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		return &app.Error{Status: 400, Message: err.Error()}
 	}
 	if err := d.Decode(new(any)); !errors.Is(err, io.EOF) {
@@ -1291,6 +1311,40 @@ func (s *Server) routes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("DELETE /api/sessions/{id}/evidences", func(w http.ResponseWriter, r *http.Request) {
 		out, err := a.RemoveSessionEvidence(r.Context(), r.PathValue("id"), r.URL.Query().Get("key"))
+		respond(w, out, err)
+	})
+	mux.HandleFunc("GET /api/pr/alerts", func(w http.ResponseWriter, r *http.Request) {
+		out, err := a.ListOpenPRAlerts(r.Context())
+		respond(w, out, err)
+	})
+	mux.HandleFunc("POST /api/pr/alerts/{id}/dismiss", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, map[string]bool{"ok": true}, a.DismissPRWatchAlert(r.Context(), r.PathValue("id")))
+	})
+	mux.HandleFunc("GET /api/sessions/{id}/pr", func(w http.ResponseWriter, r *http.Request) {
+		out, err := a.InspectSessionPR(r.Context(), r.PathValue("id"), r.URL.Query().Get("refresh") == "1")
+		respond(w, out, err)
+	})
+	mux.HandleFunc("POST /api/sessions/{id}/pr/watch", func(w http.ResponseWriter, r *http.Request) {
+		var in model.BindPRWatchInput
+		if err := readOptionalLimit(w, r, &in, 32<<10); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		out, err := a.BindSessionPRWatch(r.Context(), r.PathValue("id"), in)
+		respond(w, out, err)
+	})
+	mux.HandleFunc("DELETE /api/sessions/{id}/pr/watch", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, map[string]bool{"ok": true}, a.UnbindSessionPRWatch(r.Context(), r.PathValue("id")))
+	})
+	mux.HandleFunc("POST /api/sessions/{id}/pr/send-fix", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			AlertID string `json:"alertId,omitempty"`
+		}
+		if err := readOptionalLimit(w, r, &in, 16<<10); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		out, err := a.SendPRFixToSession(r.Context(), r.PathValue("id"), in.AlertID)
 		respond(w, out, err)
 	})
 	mux.HandleFunc("POST /api/sessions/{id}/delegations/stop", func(w http.ResponseWriter, r *http.Request) {

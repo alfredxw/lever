@@ -239,6 +239,12 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("POST /peer/v1/sessions/{id}/queue/resume", p.AccessChat, "session", (*peerRequest).resumeQueue)
 	handle("PUT /peer/v1/sessions/{id}/evidences", p.AccessChat, "session", (*peerRequest).upsertSessionEvidence)
 	handle("DELETE /peer/v1/sessions/{id}/evidences", p.AccessChat, "session", (*peerRequest).removeSessionEvidence)
+	handle("GET /peer/v1/pr/alerts", p.AccessWorkspace, "", (*peerRequest).listPRAlerts)
+	handle("POST /peer/v1/pr/alerts/{id}/dismiss", p.AccessWorkspace, "", (*peerRequest).dismissPRAlert)
+	handle("GET /peer/v1/sessions/{id}/pr", p.AccessWorkspace, "session", (*peerRequest).inspectSessionPR)
+	handle("POST /peer/v1/sessions/{id}/pr/watch", p.AccessWorkspace, "session", (*peerRequest).bindSessionPRWatch)
+	handle("DELETE /peer/v1/sessions/{id}/pr/watch", p.AccessWorkspace, "session", (*peerRequest).unbindSessionPRWatch)
+	handle("POST /peer/v1/sessions/{id}/pr/send-fix", p.AccessWorkspace, "session", (*peerRequest).sendSessionPRFix)
 	handle("POST /peer/v1/sessions/read", p.AccessChat, "", (*peerRequest).read)
 	handle("POST /peer/v1/sessions/cleared", p.AccessChat, "", (*peerRequest).cleared)
 	handle("POST /peer/v1/sessions/pinned", p.AccessChat, "", (*peerRequest).pinned)
@@ -1013,6 +1019,28 @@ func peerBody(w http.ResponseWriter, r *http.Request, v any) error {
 	}
 	return nil
 }
+
+func peerOptionalBody(w http.ResponseWriter, r *http.Request, v any) error {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(p.MaxFrame)))
+	if err != nil {
+		return &app.Error{Status: 400, Message: err.Error()}
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		return &app.Error{Status: 400, Message: err.Error()}
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return &app.Error{Status: 400, Message: "unexpected trailing JSON"}
+	}
+	return nil
+}
 func (q *peerRequest) apply(r *http.Request, i p.Intent) (p.Receipt, error) {
 	if _, err := uuid.Parse(i.ID); err != nil {
 		return p.Receipt{}, &app.Error{Status: 400, Message: "commandId must be a UUID"}
@@ -1413,6 +1441,68 @@ func (q *peerRequest) removeSessionEvidence(w http.ResponseWriter, r *http.Reque
 		return nil, os.ErrPermission
 	}
 	return q.host.App.RemoveSessionEvidence(r.Context(), r.PathValue("id"), r.URL.Query().Get("key"))
+}
+func (q *peerRequest) listPRAlerts(_ http.ResponseWriter, r *http.Request) (any, error) {
+	alerts, err := q.host.App.ListOpenPRAlerts(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	visible := make([]model.PRWatchAlert, 0, len(alerts))
+	for _, al := range alerts {
+		if _, err := q.target(r.Context(), "session", al.SessionID); err == nil {
+			visible = append(visible, al)
+		}
+	}
+	return visible, nil
+}
+func (q *peerRequest) dismissPRAlert(_ http.ResponseWriter, r *http.Request) (any, error) {
+	if q.actor.draining || q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
+	alertID := r.PathValue("id")
+	al, err := q.host.App.GetPRWatchAlert(r.Context(), alertID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := q.target(r.Context(), "session", al.SessionID); err != nil {
+		return nil, sql.ErrNoRows
+	}
+	return map[string]bool{"ok": true}, q.host.App.DismissPRWatchAlert(r.Context(), alertID)
+}
+func (q *peerRequest) inspectSessionPR(_ http.ResponseWriter, r *http.Request) (any, error) {
+	refresh := r.URL.Query().Get("refresh") == "1"
+	if refresh && (q.policy.readOnly || q.actor.draining) {
+		return nil, os.ErrPermission
+	}
+	return q.host.App.InspectSessionPR(r.Context(), r.PathValue("id"), refresh)
+}
+func (q *peerRequest) bindSessionPRWatch(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.actor.draining || q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
+	var in model.BindPRWatchInput
+	if err := peerOptionalBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	return q.host.App.BindSessionPRWatch(r.Context(), r.PathValue("id"), in)
+}
+func (q *peerRequest) unbindSessionPRWatch(_ http.ResponseWriter, r *http.Request) (any, error) {
+	if q.actor.draining || q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
+	return map[string]bool{"ok": true}, q.host.App.UnbindSessionPRWatch(r.Context(), r.PathValue("id"))
+}
+func (q *peerRequest) sendSessionPRFix(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.actor.draining || q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
+	var in struct {
+		AlertID string `json:"alertId,omitempty"`
+	}
+	if err := peerOptionalBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	return q.host.App.SendPRFixToSession(r.Context(), r.PathValue("id"), in.AlertID)
 }
 func (q *peerRequest) renameChat(w http.ResponseWriter, r *http.Request) (any, error) {
 	if q.policy.readOnly {

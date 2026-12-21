@@ -532,6 +532,7 @@ type Conversation struct {
 	ClearedAt            int64             `json:"clearedAt,omitempty"`
 	PinnedAt             int64             `json:"pinnedAt,omitempty"`
 	Evidences            []SessionEvidence `json:"evidences,omitempty"`
+	PRBinding            *SessionPRBinding `json:"prBinding,omitempty"`
 }
 
 // ReadRange covers (After, Through] in one session's event sequence.
@@ -1072,14 +1073,23 @@ type ContextResetResult struct {
 
 // SessionEvidence stores a lightweight pinned verification status, preview link, or artifact on a Session.
 type SessionEvidence struct {
-	Key       string `json:"key"`
-	Kind      string `json:"kind,omitempty" tstype:"'check' | 'preview' | 'link' | 'artifact'"`
-	Label     string `json:"label"`
-	Status    string `json:"status,omitempty" tstype:"'pending' | 'running' | 'passed' | 'failed' | 'info'"`
-	Summary   string `json:"summary,omitempty"`
-	URL       string `json:"url,omitempty"`
-	Source    string `json:"source,omitempty"`
-	UpdatedAt string `json:"updatedAt,omitempty"`
+	Key             string `json:"key"`
+	Kind            string `json:"kind,omitempty" tstype:"'check' | 'preview' | 'link' | 'artifact'"`
+	Label           string `json:"label"`
+	Status          string `json:"status,omitempty" tstype:"'pending' | 'running' | 'passed' | 'failed' | 'info'"`
+	Summary         string `json:"summary,omitempty"`
+	URL             string `json:"url,omitempty"`
+	Source          string `json:"source,omitempty"`
+	Provider        string `json:"provider,omitempty" tstype:"'github' | 'gitlab' | ''"`
+	Host            string `json:"host,omitempty"`
+	Repo            string `json:"repo,omitempty"`
+	PRNumber        int    `json:"prNumber,omitempty"`
+	HeadSHA         string `json:"headSha,omitempty"`
+	Stale           bool   `json:"stale,omitempty"`
+	StaleReason     string `json:"staleReason,omitempty"`
+	SupersededBySHA string `json:"supersededBySha,omitempty"`
+	CheckedAt       string `json:"checkedAt,omitempty"`
+	UpdatedAt       string `json:"updatedAt,omitempty"`
 }
 
 // SessionEvidenceInput upserts a pinned status or link on a Session.
@@ -1092,6 +1102,11 @@ type SessionEvidenceInput struct {
 	Summary   string `json:"summary,omitempty"`
 	URL       string `json:"url,omitempty"`
 	Source    string `json:"source,omitempty"`
+	Provider  string `json:"provider,omitempty"`
+	Host      string `json:"host,omitempty"`
+	Repo      string `json:"repo,omitempty"`
+	PRNumber  int    `json:"prNumber,omitempty"`
+	HeadSHA   string `json:"headSha,omitempty"`
 }
 
 type Session struct {
@@ -1120,6 +1135,7 @@ type Session struct {
 	HandoffFrom        *SessionHandoff         `json:"handoffFrom,omitempty"`
 	Comparison         *ComparisonOrigin       `json:"comparison,omitempty"`
 	Evidences          []SessionEvidence       `json:"evidences,omitempty"`
+	PRBinding          *SessionPRBinding       `json:"prBinding,omitempty"`
 	ContextResets      []ContextReset          `json:"contextResets,omitempty"`
 	QueuePaused        bool                    `json:"queuePaused,omitempty"`
 	CreatedAt          string                  `json:"createdAt"`

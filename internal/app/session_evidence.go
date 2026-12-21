@@ -13,8 +13,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"lever/internal/gitforge"
 	"lever/internal/model"
 	"lever/internal/store"
+	"lever/internal/workspace"
 )
 
 const (
@@ -82,7 +84,8 @@ func normalizeEvidenceURL(raw string) (string, error) {
 }
 
 var (
-	evidencePRPattern    = regexp.MustCompile(`(?i)/(?:pull|pulls|merge_requests)/(\d+)(?:/|$)`)
+	evidencePRPattern    = regexp.MustCompile(`(?i)/(?:pull|pulls)/(\d+)(?:/|$)`)
+	evidenceMRPattern    = regexp.MustCompile(`(?i)/merge_requests/(\d+)(?:/|$)`)
 	evidenceIssuePattern = regexp.MustCompile(`(?i)/issues/(\d+)(?:/|$)`)
 	evidenceRunPattern   = regexp.MustCompile(`(?i)/actions/runs/(\d+)(?:/|$)`)
 )
@@ -97,6 +100,9 @@ func deriveEvidenceLabel(rawURL string) string {
 		parsed, err := url.Parse(v)
 		if err != nil {
 			return truncateRunes(v, 36)
+		}
+		if m := evidenceMRPattern.FindStringSubmatch(parsed.Path); len(m) == 2 {
+			return "MR !" + m[1]
 		}
 		if m := evidencePRPattern.FindStringSubmatch(parsed.Path); len(m) == 2 {
 			return "PR #" + m[1]
@@ -201,6 +207,49 @@ func normalizeEvidenceInput(in model.SessionEvidenceInput, defaultSource string,
 	if utf8.RuneCountInString(source) > maxEvidenceSourceRunes || strings.ContainsAny(source, "\r\n\x00") {
 		return model.SessionEvidence{}, invalid(fmt.Sprintf("Evidence source must be at most %d characters", maxEvidenceSourceRunes))
 	}
+	provider := strings.ToLower(strings.TrimSpace(in.Provider))
+	host := strings.ToLower(strings.TrimSpace(in.Host))
+	repo := strings.TrimSpace(in.Repo)
+	prNumber := in.PRNumber
+	headSHA := strings.TrimSpace(in.HeadSHA)
+	if rawURL != "" && (provider == "" || repo == "" || prNumber == 0) {
+		if p, h, r, num, ok := workspace.ParseChangeRequestURL(rawURL); ok {
+			if provider == "" {
+				provider = p
+			}
+			if host == "" {
+				host = h
+			}
+			if repo == "" {
+				repo = r
+			}
+			if prNumber == 0 {
+				prNumber = num
+			}
+		}
+	}
+	if provider != "" && provider != gitforge.ProviderGitHub && provider != gitforge.ProviderGitLab {
+		return model.SessionEvidence{}, invalid("Evidence provider must be github or gitlab")
+	}
+	if host != "" {
+		if err := gitforge.ValidateHost(host); err != nil {
+			return model.SessionEvidence{}, invalid(err.Error())
+		}
+	}
+	if repo != "" {
+		if err := gitforge.ValidateRepo(provider, repo); err != nil {
+			return model.SessionEvidence{}, invalid(err.Error())
+		}
+	}
+	if prNumber < 0 {
+		return model.SessionEvidence{}, invalid("Evidence PR/MR number must be non-negative")
+	}
+	if headSHA != "" {
+		if len(headSHA) < 4 || len(headSHA) > 64 || !isHexString(headSHA) {
+			return model.SessionEvidence{}, invalid("Evidence head SHA must be a valid hex commit hash")
+		}
+	}
+	ts := now()
 	return model.SessionEvidence{
 		Key:       key,
 		Kind:      kind,
@@ -209,8 +258,110 @@ func normalizeEvidenceInput(in model.SessionEvidenceInput, defaultSource string,
 		Summary:   summary,
 		URL:       rawURL,
 		Source:    source,
-		UpdatedAt: now(),
+		Provider:  provider,
+		Host:      host,
+		Repo:      repo,
+		PRNumber:  prNumber,
+		HeadSHA:   headSHA,
+		CheckedAt: ts,
+		UpdatedAt: ts,
 	}, nil
+}
+
+func isHexString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameCommitSHA compares two commit SHAs case-insensitively and allows
+// hex-prefix matching (at least 7 hex chars) so a short SHA is never falsely
+// marked stale by the same full 40-char commit.
+func sameCommitSHA(a, b string) bool {
+	a = strings.ToLower(strings.TrimSpace(a))
+	b = strings.ToLower(strings.TrimSpace(b))
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	short, long := a, b
+	if len(short) > len(long) {
+		short, long = long, short
+	}
+	if len(short) < 7 || !isHexString(short) || !isHexString(long) {
+		return false
+	}
+	return strings.HasPrefix(long, short)
+}
+
+// markPriorSHAEvidencesStale marks any SHA-bound evidence whose HeadSHA differs
+// from newHeadSHA as stale ("superseded_by_commit"), while preserving unbound
+// manual links untouched. When includePRWatch is false, remote pr_watch
+// evidences are preserved so unpushed local commits or branch checkouts do not
+// flap remote PR badges stale/fresh.
+func markPriorSHAEvidencesStale(evidences []model.SessionEvidence, repo string, prNumber int, newHeadSHA string, includePRWatch bool) ([]model.SessionEvidence, bool) {
+	newHeadSHA = strings.TrimSpace(newHeadSHA)
+	if newHeadSHA == "" || len(evidences) == 0 {
+		return evidences, false
+	}
+	next := append([]model.SessionEvidence(nil), evidences...)
+	changed := false
+	for i := range next {
+		ev := &next[i]
+		if ev.HeadSHA == "" || sameCommitSHA(ev.HeadSHA, newHeadSHA) {
+			continue
+		}
+		if !includePRWatch && ev.Source == "pr_watch" {
+			continue
+		}
+		if repo != "" && ev.Repo != "" && !strings.EqualFold(ev.Repo, repo) {
+			continue
+		}
+		if prNumber > 0 && ev.PRNumber > 0 && ev.PRNumber != prNumber {
+			continue
+		}
+		if !ev.Stale || ev.SupersededBySHA != newHeadSHA || ev.StaleReason != "superseded_by_commit" {
+			ev.Stale = true
+			ev.StaleReason = "superseded_by_commit"
+			ev.SupersededBySHA = newHeadSHA
+			changed = true
+		}
+	}
+	return next, changed
+}
+
+// MarkSessionRepoEvidencesStale marks local SHA-bound evidences on sessionID as
+// stale when the session's Git HEAD advances to a newer commit (leaving remote
+// pr_watch evidences anchored to the remote PR head SHA).
+func (a *App) MarkSessionRepoEvidencesStale(ctx context.Context, sessionID, repo, newHeadSHA string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	newHeadSHA = strings.TrimSpace(newHeadSHA)
+	if sessionID == "" || newHeadSHA == "" {
+		return nil
+	}
+	return a.Store.Write(ctx, func(tx *sql.Tx) error {
+		session, err := store.Get[model.Session](ctx, tx, "SELECT data FROM sessions WHERE id=?", sessionID)
+		if err != nil {
+			return err
+		}
+		next, changed := markPriorSHAEvidencesStale(session.Evidences, repo, 0, newHeadSHA, false)
+		if !changed {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE sessions SET data=json_set(data,'$.evidences',json(?)) WHERE id=?", store.JSON(next), session.ID); err != nil {
+			return err
+		}
+		return store.Event(tx, model.Event{Type: "session-evidences", ChatID: session.ChatID, SessionID: session.ID})
+	})
 }
 
 func (a *App) resolveEvidenceSessionCLI(ctx context.Context, authHeader, explicitSessionID string, write bool, action CLIAccessAction) (string, string, error) {

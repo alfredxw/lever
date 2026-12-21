@@ -83,3 +83,55 @@ func TestCaptureChangesHonorsPreTurnCancelAndPreservesPostTurnOnCancel(t *testin
 		t.Fatalf("expected repoB change captured after cancel, got %+v", execRun.run.Changes[1])
 	}
 }
+
+func TestCaptureChangesTracksEvidenceGoroutineOnShutdown(t *testing.T) {
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := initCaptureTestRepo(t, "v0\n")
+
+	execRun := &execution{
+		app: a,
+		ctx: a.ctx,
+		run: model.Run{ID: "run-ev-shutdown"},
+		session: model.Session{
+			ID: "sess-ev-shutdown",
+			Scope: model.Scope{
+				PrimaryRootID: "r1",
+				Roots:         []model.Root{{ID: "r1", Path: repo}},
+			},
+		},
+	}
+	execRun.captureChanges(false)
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte("v1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Run captureChanges(true) and immediately Close() concurrently; a.wg must track
+	// the background stale-evidence goroutine so Close waits cleanly with no race.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		execRun.captureChanges(true)
+	}()
+	<-done
+	if err := a.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Calling captureChanges(true) after Close must not spawn or panic.
+	execClosed := &execution{
+		app: a,
+		ctx: context.Background(),
+		run: model.Run{ID: "run-after-close"},
+		session: model.Session{
+			ID: "sess-after-close",
+			Scope: model.Scope{
+				PrimaryRootID: "r1",
+				Roots:         []model.Root{{ID: "r1", Path: repo}},
+			},
+		},
+	}
+	execClosed.captureChanges(false)
+	execClosed.captureChanges(true)
+}

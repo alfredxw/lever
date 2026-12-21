@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 
 	"lever/internal/analytics"
+	"lever/internal/gitforge"
 	"lever/internal/localstats"
 	"lever/internal/model"
 	"lever/internal/plugin"
@@ -140,6 +141,11 @@ type App struct {
 	mcpElicitationGrants     map[string]map[string]bool
 	visibilityHookMu         sync.RWMutex
 	onVisibilityChanged      func()
+	prWatchMu                sync.Mutex
+	prWatchesStarted         bool
+	prWatchWake              chan struct{}
+	prPollActive             map[string]struct{}
+	forgeClient              gitforge.Client
 }
 
 // SetVisibilityChangeHook registers a callback notified when an Agent's remote

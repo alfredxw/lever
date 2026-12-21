@@ -20,7 +20,8 @@ import (
 // Version 14 indexes current notification revisions across automation runs.
 // Version 15 adds decision audit columns to issues and project binding to task_sources.
 // Version 16 reconciles any previously queued issues back to todo and drops issue_queue.
-const CurrentSchemaVersion = 16
+// Version 17 adds session_pr_watches and pr_watch_alerts for GitHub/GitLab PR/MR Watch tracking.
+const CurrentSchemaVersion = 17
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -32,7 +33,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v16",
+		FreshName:    "init_v17",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -94,6 +95,14 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 				Name:    "remove_issue_queue",
 				Up:      reconcileRemovedIssueQueueTx,
 			},
+			{
+				Version: 17,
+				Name:    "session_pr_watches",
+				Up: func(ctx context.Context, tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, sessionPRWatchesDDL)
+					return err
+				},
+			},
 		},
 		OnProgress: onProgress,
 	}
@@ -150,8 +159,43 @@ WHERE a.state='active' AND json_extract(a.data,'$.trigger.kind')='event'
 	return err
 }
 
+const sessionPRWatchesDDL = `CREATE TABLE IF NOT EXISTS session_pr_watches(
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  host TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  pr_number INTEGER NOT NULL,
+  head_sha TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'open',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  next_poll_at INTEGER NOT NULL DEFAULT 0,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  paused_reason TEXT NOT NULL DEFAULT '',
+  data TEXT NOT NULL DEFAULT '{}',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS session_pr_watches_due ON session_pr_watches(next_poll_at) WHERE enabled=1;
+CREATE TABLE IF NOT EXISTS pr_watch_alerts(
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  dedupe_key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  head_sha TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','sent','resolved')),
+  data TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(session_id, dedupe_key)
+);
+CREATE INDEX IF NOT EXISTS pr_watch_alerts_status ON pr_watch_alerts(status, updated_at);
+CREATE INDEX IF NOT EXISTS pr_watch_alerts_session ON pr_watch_alerts(session_id, status);`
+
 func initFreshStore(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, freshStoreDDL+lateCoreTablesDDL+automationEventDeliveriesDDL+automationFollowDDL); err != nil {
+	if _, err := tx.ExecContext(ctx, freshStoreDDL+lateCoreTablesDDL+automationEventDeliveriesDDL+automationFollowDDL+sessionPRWatchesDDL); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, runChangeDiffsDDL); err != nil {

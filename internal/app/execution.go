@@ -1373,6 +1373,34 @@ func (e *execution) captureChanges(after bool) {
 	e.run.Changes = changes
 	e.dirty = true
 	e.mu.Unlock()
+
+	// If HEAD advanced during this turn, immediately mark prior-SHA evidences stale
+	// so old commit "passed" badges never display as valid for newer commits.
+	if e.app != nil && e.session.ID != "" {
+		if root, ok := sessionPrimaryRoot(e.session); ok {
+			e.app.mu.Lock()
+			if !e.app.closed && e.app.ctx != nil && e.app.ctx.Err() == nil {
+				parentCtx := e.app.ctx
+				e.app.wg.Add(1)
+				e.app.mu.Unlock()
+				go func(sessionID string, r model.Root) {
+					defer e.app.wg.Done()
+					sctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
+					defer cancel()
+					gs, gerr := workspace.GitSummary(sctx, r)
+					if gerr == nil && gs.Error == "" && gs.Head != "" {
+						repo := ""
+						if info, err := workspace.GitRemoteRepo(sctx, r.Path); err == nil {
+							repo = info.Repo
+						}
+						_ = e.app.MarkSessionRepoEvidencesStale(sctx, sessionID, repo, gs.Head)
+					}
+				}(e.session.ID, root)
+			} else {
+				e.app.mu.Unlock()
+			}
+		}
+	}
 }
 
 func runBounded(count, limit int, fn func(int)) {
