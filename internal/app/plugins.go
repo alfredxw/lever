@@ -141,6 +141,9 @@ func (a *App) InstallPlugin(ctx context.Context, manifest model.PluginManifest, 
 	if len(manifest.Contributes.TaskSources) != 0 && directory == "" {
 		return model.Plugin{}, invalid("Install a task source plugin from its package directory")
 	}
+	if len(manifest.Contributes.GitForges) != 0 && directory == "" {
+		return model.Plugin{}, invalid("Install a git forge plugin from its package directory")
+	}
 	if len(manifest.Contributes.Views) != 0 && directory == "" {
 		return model.Plugin{}, invalid("Install a view plugin from its package directory")
 	}
@@ -229,6 +232,7 @@ func (a *App) UpdatePlugin(ctx context.Context, id string, enabled, uninstall bo
 	isBotPlugin := false
 	removeEventSources := false
 	removeTaskSources := false
+	removeGitForges := false
 	removeViews := false
 	var removed model.Plugin
 	var waitPoll <-chan struct{}
@@ -264,6 +268,7 @@ func (a *App) UpdatePlugin(ctx context.Context, id string, enabled, uninstall bo
 			removeBotChannel = isBotPlugin
 			removeEventSources = len(p.Manifest.Contributes.EventSources) != 0
 			removeTaskSources = len(p.Manifest.Contributes.TaskSources) != 0
+			removeGitForges = len(p.Manifest.Contributes.GitForges) != 0
 			removeViews = len(p.Manifest.Contributes.Views) != 0
 			if _, err := tx.ExecContext(ctx, "DELETE FROM plugin_kv WHERE plugin_id=?", id); err != nil {
 				return err
@@ -370,8 +375,14 @@ func (a *App) UpdatePlugin(ctx context.Context, id string, enabled, uninstall bo
 	if removeTaskSources {
 		err = errors.Join(err, os.RemoveAll(a.taskSourceCacheDir(id)))
 	}
+	if removeGitForges {
+		err = errors.Join(err, os.RemoveAll(a.gitForgeCacheDir(id)))
+	}
 	if removeViews {
-		err = errors.Join(err, os.RemoveAll(a.pluginDataDir(id)), os.RemoveAll(a.pluginViewCacheDir(id)))
+		err = errors.Join(err, os.RemoveAll(a.pluginViewCacheDir(id)))
+	}
+	if removeViews || len(removed.Manifest.Contributes.ResourceSources) != 0 || removeEventSources || removeTaskSources || removeGitForges {
+		err = errors.Join(err, os.RemoveAll(a.pluginDataDir(id)))
 	}
 	a.removePackage(removed.Current)
 	a.removePackage(removed.Previous)

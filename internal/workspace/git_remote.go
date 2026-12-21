@@ -101,7 +101,7 @@ func ParseRemoteURL(raw string) RemoteRepoInfo {
 }
 
 var (
-	githubPRURLPattern = regexp.MustCompile(`^/([^/]+/[^/]+)/pull(?:s)?/(\d+)(?:/.*)?$`)
+	githubPRURLPattern = regexp.MustCompile(`^/(.+?)/pull(?:s)?/(\d+)(?:/.*)?$`)
 	gitlabMRURLPattern = regexp.MustCompile(`^/(.+?)/(?:-/)?merge_requests/(\d+)(?:/.*)?$`)
 )
 

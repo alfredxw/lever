@@ -49,6 +49,8 @@ func TestParseChangeRequestURL(t *testing.T) {
 		{"https://gitlab.example.com:8443/platform/core/lever/-/merge_requests/418/diffs", true, "gitlab", "gitlab.example.com:8443", "platform/core/lever", 418},
 		{"https://gitlab.example.com/platform/core/lever/-/merge_requests/418/diffs", true, "gitlab", "gitlab.example.com", "platform/core/lever", 418},
 		{"https://gitlab.example.com/team/repo/merge_requests/12", true, "gitlab", "gitlab.example.com", "team/repo", 12},
+		{"https://code.example.org/ee/sub/lever/merge_requests/108", true, "gitlab", "code.example.org", "ee/sub/lever", 108},
+		{"https://code.example.org/ee/sub/lever/pull/77", true, "github", "code.example.org", "ee/sub/lever", 77},
 		{"https://github.com/acme/lever/issues/10", false, "", "", "", 0},
 	}
 	for _, tc := range cases {

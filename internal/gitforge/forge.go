@@ -203,6 +203,16 @@ func normalizeEnvHost(raw string) string {
 	return strings.ToLower(strings.TrimRight(v, "/"))
 }
 
+// SanitizeWebURL allows only single-line http(s) URLs with a non-empty host.
+func SanitizeWebURL(raw string) string {
+	return sanitizeWebURL(raw)
+}
+
+// TailLogExcerpt strips ANSI sequences and returns the trailing 4 KiB of log text.
+func TailLogExcerpt(raw string) string {
+	return tailLogExcerpt(raw, maxFailedLogExcerptBytes)
+}
+
 func sanitizeWebURL(raw string) string {
 	v := strings.TrimSpace(raw)
 	if v == "" || strings.ContainsAny(v, "\r\n\x00") {

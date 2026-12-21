@@ -1,6 +1,6 @@
 # 插件清单
 
-插件清单声明插件的能力。内置插件、本地目录和 Git 仓库安装共用安装记录和启停机制。外部插件可声明 Provider、`poll-stdio-v1` 事件源、`task-stdio-v1` 任务来源、`views` 自定义视图（左侧一级菜单或 Agent 工作区标签页），或声明一个个人消息渠道。内置插件还可以声明 Works 的任务来源和内置事件源。
+插件清单声明插件的能力。内置插件、本地目录和 Git 仓库安装共用安装记录和启停机制。外部插件可声明 Provider、`poll-stdio-v1` 事件源、`task-stdio-v1` 任务来源、`resource-stdio-v1` 资源来源、`forge-stdio-v1` Git 托管平台、`views` 自定义视图（左侧一级菜单或 Agent 工作区标签页），或声明一个个人消息渠道。内置插件还可以声明 Works 的任务来源和内置事件源。
 
 ## 包结构
 
@@ -50,9 +50,10 @@ example-agent/
 | `version` | 显示版本，最多 100 字符 |
 | `description` | 可选说明，最多 1000 字符 |
 | `contributes.providers` | 最多 32 个 Provider 贡献，贡献 ID 在同一插件内唯一 |
-| `contributes.taskSources` | 任务来源。内置来源包含 `id` 和 `name`；外部任务来源（最多 32 个）须从包目录安装，指定 `driver: "task-stdio-v1"`、包内相对可执行文件 `command`，可选声明 `multiInstance`（允许同一插件添加多个实例）与 `customName`（允许自定义名称） |
-| `contributes.channels` | 渠道使用 `id` 和 `name`。个人渠道还须指定 `driver: "personal-stdio-v1"` 和包内相对可执行文件 `command`（每个插件最多声明 1 个个人渠道，可与视图、事件源、资源源、任务源或 Provider 同包共存） |
-| `contributes.eventSources` | 内置事件源使用 `id`、`name`、`fields`；外部事件源（最多 32 个）须从包目录安装，指定 `driver: "poll-stdio-v1"`、包内相对可执行文件 `command` 与最多 32 个字段（`kind` 为 `text` 或 `secret`，`secret` 不能设 `default`） |
+| `contributes.taskSources` | 任务来源。内置来源包含 `id` 和 `name`；外部任务来源（最多 32 个）须从包目录安装，指定 `driver: "task-stdio-v1"`、包内相对可执行文件 `command`，可选声明 `multiInstance`（允许同一插件添加多个实例）与 `customName`（允许自定义名称）。运行时除 `LEVER_PLUGIN_DIR`、`LEVER_TASK_SOURCE_CACHE` 外，同时注入同插件共享持久化数据目录 `LEVER_PLUGIN_DATA_DIR` |
+| `contributes.channels` | 渠道使用 `id` 和 `name`。个人渠道还须指定 `driver: "personal-stdio-v1"` 和包内相对可执行文件 `command`（每个插件最多声明 1 个个人渠道，可与视图、事件源、资源源、任务源、Git 托管平台或 Provider 同包共存） |
+| `contributes.eventSources` | 内置事件源使用 `id`、`name`、`fields`；外部事件源（最多 32 个）须从包目录安装，指定 `driver: "poll-stdio-v1"`、包内相对可执行文件 `command` 与最多 32 个字段（`kind` 为 `text` 或 `secret`，`secret` 不能设 `default`）。运行时除 `LEVER_PLUGIN_DIR`、`LEVER_EVENT_SOURCE_CACHE` 外，同时注入同插件共享持久化数据目录 `LEVER_PLUGIN_DATA_DIR` |
+| `contributes.gitForges` | 自建 Git 托管平台（最多 16 个），须从包目录安装。指定 `id`、`name`、`driver: "forge-stdio-v1"`、包内相对可执行文件 `command` 与 `hosts`（1–32 个域名或前导子域通配符如 `*.example.com`，禁 scheme/路径/凭据），可选 `kind`（`gitlab` 或 `github`，默认 `gitlab`，决定 `MR !n` 或 `PR #n` 标签） |
 | `contributes.views` | 自定义视图（最多 16 个），须从包目录安装。指定 `id`、`title`、`surface`（`primary` 一级菜单或 `workspaceTab` 工作区标签页）、包内相对 HTML `entry`，可选 `icon`（Lucide 图标名或包内单色 `.svg`）、`backend`（`driver: "action-stdio-v1"`、包内相对可执行 `command` 及可选 `timeoutSeconds` 1–600 秒）、`permissions`（最多 16 项）与 `connectOrigins`（最多 32 个 `http(s)` origin，支持前缀子域通配符如 `https://*.example.com`，不含路径或凭据） |
 | Provider 的 `driver` | `codex`、`claude`、`pi`、`antigravity` 或 `acp` |
 | Provider 的 `command` | 可执行程序。ACP 必填；其他适配器留空时查找托管安装或本机对应 CLI |
@@ -113,7 +114,7 @@ example-agent/
 }
 ```
 
-宿主按轮询周期（默认每分钟，受待处理队列上限背压）在插件目录启动 `command`，并通过标准输入传入单条 JSON 请求（配置与密钥均走 stdin，不放入命令行参数），同时设置 `LEVER_PLUGIN_DIR` 与插件私有缓存目录 `LEVER_EVENT_SOURCE_CACHE`（卸载时清除）：
+宿主按轮询周期（默认每分钟，受待处理队列上限背压）在插件目录启动 `command`，并通过标准输入传入单条 JSON 请求（配置与密钥均走 stdin，不放入命令行参数），同时设置 `LEVER_PLUGIN_DIR`、同插件共享持久化数据目录 `LEVER_PLUGIN_DATA_DIR` 与插件私有缓存目录 `LEVER_EVENT_SOURCE_CACHE`（卸载时清除）：
 
 ```json
 {
@@ -248,7 +249,41 @@ Lever 使用 ACP v1 和 `github.com/coder/acp-go-sdk`。支持 `session/resume` 
 - **独立本地端口隔离**：Go 后端在 loopback 随机端口托管插件静态资源，与 Lever 主服务异源；主窗口 Cookie、存储与桌面原生桥不会暴露给插件。静态资源根限定在 `entry` 所在目录，拒绝访问隐藏文件与 `lever-plugin.json`，停用、卸载或重载时立即吊销会话 Token。
 - **CSP 与直连域名**：默认 `connect-src 'self'`；如需前端直连特定接口，可在 `connectOrigins` 列出标准 `http(s)://[*.]host[:port]` origin（支持前缀子域通配符如 `https://*.example.com`，禁止路径、凭据和裸通配符），并在安装与更新预览页展示。iframe 默认支持文件下载与外链打开。
 - **内置样式与桥接 SDK**：页面引入 `/__lever/theme.css` 和 `/__lever/bridge.js` 后，宿主通过 `MessageChannel` 自动同步深浅主题 CSS 变量、语言与上下文，并按 `permissions` 白名单提供 `window.lever` API（`storage`、`agents`、`chat.compose` / `chat.send`、`tasks`、`notes`、`ui`、`backend.invoke`）。
-- **本机后端（`action-stdio-v1`）**：前端调用 `window.lever.backend.invoke(action, params)` 时，宿主在插件目录启动 `command`，剥离 Lever 自身控制面环境变量后通过 stdin 传入单条 JSON 请求并设置 `LEVER_PLUGIN_DIR`、`LEVER_PLUGIN_DATA_DIR` 和 `LEVER_PLUGIN_CACHE_DIR`；程序默认在 60 秒内（可在清单 `backend.timeoutSeconds` 放宽至最高 600 秒）向 stdout 返回 `{ "data": ... }` 或 `{ "error": { "code", "message", "status" } }`（上限 4 MiB，单插件最大并发 4 路）。本机后端及其他本地可执行插件命令以当前操作系统用户权限运行（不套自研 OS 沙箱），仅安装你信任的插件包；详见根目录 [SECURITY.md](../SECURITY.md)。
+  - `window.lever.ui.setBadge(badge)`（与 `ui.setTitle` 同级，无需额外权限）：为左侧一级导航中的 Primary View 菜单项设置或清除角标。`badge` 为 `{ count?: number, tone?: "neutral" | "attention" | "danger" | "positive" } | null`；传入 `null` 或 `count <= 0` 清除角标，超过 `99` 显示 `99+`，在视图重载、切换、停用或卸载插件时自动清理。
+- **本机后端（`action-stdio-v1`）**：前端调用 `window.lever.backend.invoke(action, params)` 时，宿主在插件目录启动 `command`，剥离 Lever 自身控制面环境变量后通过 stdin 传入单条 JSON 请求并设置 `LEVER_PLUGIN_DIR`、`LEVER_PLUGIN_DATA_DIR` 和 `LEVER_PLUGIN_CACHE_DIR`；程序默认在 60 秒内（可在清单 `backend.timeoutSeconds` 放宽至最高 600 秒）向 stdout 返回 `{ "data": ... }` 或 `{ "error": { "code", "message", "status" } }`（上限 4 MiB，单插件最大并发 4 路）。同一插件内的 `views`、`resourceSources`、`taskSources`、`eventSources` 与 `gitForges` 共享同一个 `LEVER_PLUGIN_DATA_DIR`，卸载插件时统一清理。本机后端及其他本地可执行插件命令以当前操作系统用户权限运行（不套自研 OS 沙箱），仅安装你信任的插件包；详见根目录 [SECURITY.md](../SECURITY.md)。
+
+## 自建 Git 托管平台（`contributes.gitForges` / `forge-stdio-v1`）
+
+插件可在 `contributes.gitForges` 中声明最多 16 个自建 Git 托管平台适配器，将内部代码托管平台接入 Lever 原生 PR/MR Watch、Session Evidence、Attention Inbox、Tray 与 Diff 面板 `SessionPRStatusSection`：
+
+```json
+{
+  "manifestVersion": 1,
+  "id": "example.codebase",
+  "name": "Example Codebase",
+  "version": "1.0.0",
+  "contributes": {
+    "gitForges": [
+      {
+        "id": "codebase",
+        "name": "Codebase",
+        "driver": "forge-stdio-v1",
+        "command": "bin/forge",
+        "hosts": ["code.example.org", "*.code.example.org"],
+        "kind": "gitlab"
+      }
+    ]
+  }
+}
+```
+
+- **域名匹配与路由**：当工作区 Git remote 的主机名匹配某已启用插件的 `hosts`（支持精确主机名或前导子域通配符 `*.example.org`，可选 `:port`；精确匹配优先于通配符）时，宿主自动路由到 `<pluginId>/<contributionId>`（例如 `example.codebase/codebase`）；手动粘贴含 `/merge_requests/<n>` 或 `/pull/<n>` 的链接时同样按 host 匹配路由。`kind` 默认为 `gitlab`（显示 `MR !n`），设为 `github` 时显示 `PR #n`。
+- **Stdio 协议（`protocolVersion: 1`）**：宿主剥离控制面环境变量后注入 `LEVER_PLUGIN_DIR`、`LEVER_PLUGIN_DATA_DIR` 与 `LEVER_PLUGIN_CACHE_DIR`，经 stdin 传入单条 JSON，stdout 返回单条 JSON（上限 4 MiB）：
+  - `find_open_by_branch`：入参 `{ "protocolVersion": 1, "forge": "<id>", "action": "find_open_by_branch", "host": "...", "repo": "...", "branch": "..." }` → 返回 `{ "status": <ForgeStatus | null> }`。
+  - `get_status`：入参 `{ "protocolVersion": 1, "forge": "<id>", "action": "get_status", "host": "...", "repo": "...", "number": 42 }` → 返回 `{ "status": <ForgeStatus> }`。
+  - `operate_check`（可选写动作，对应 `POST /api/sessions/{id}/pr/checks/operate`）：入参 `{ "protocolVersion": 1, "forge": "<id>", "action": "operate_check", "host": "...", "repo": "...", "number": 42, "checkRunId": "...", "operationId": "..." }` → 返回 `{ "ok": true, "message": "..." }`，执行后宿主自动刷新一次状态。
+- **`<ForgeStatus>` 字段**：`number`、`url`、`title`、`branch`、`baseBranch`、`headSha`、`state`（`open | draft | merged | closed`）、`mergeable`、`hasConflicts`、`mergeStatus`、`approved`、`updatedAt`、`failedLogExcerpt`、`checks`（含 `name`、`status`、`url`、`summary`、`jobId` 及可选 `operations: [{ id, label, description }]`）与 `unresolvedComments`（`id`、`author`、`path`、`line`、`body`、`url`、`commitSha`、`createdAt`）。
+- **错误映射**：退出码非零时，stderr（或 stdout）返回 `{ "error": { "code", "message", "status", "retryAt", "permanent" } }` 会映射为结构化 `gitforge.APIError`（支持限流退避与永久错误自动暂停巡检）。更新插件时若移除正在被 PR Watch 使用的贡献或更改其 `driver` 会阻止升级，变更 `hosts`/`command`/`kind` 时不自动静默更新而需人工预览确认。
 
 完整参考插件见 [examples/plugins/workbench-desk/](../examples/plugins/workbench-desk/)，Agent 生成模板见 [.agents/skills/lever-plugin-view/SKILL.md](../.agents/skills/lever-plugin-view/SKILL.md)。
 

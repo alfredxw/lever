@@ -1378,6 +1378,15 @@ func (s *Server) routes(mux *http.ServeMux) {
 		out, err := a.SendPRFixToSession(r.Context(), r.PathValue("id"), in.AlertID)
 		respond(w, out, err)
 	})
+	mux.HandleFunc("POST /api/sessions/{id}/pr/checks/operate", func(w http.ResponseWriter, r *http.Request) {
+		var in model.OperatePRCheckInput
+		if err := readLimit(w, r, &in, 16<<10); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		out, err := a.OperateSessionPRCheck(r.Context(), r.PathValue("id"), in)
+		respond(w, out, err)
+	})
 	mux.HandleFunc("POST /api/sessions/{id}/delegations/stop", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, map[string]bool{"accepted": true}, a.StopSessionDelegations(r.Context(), r.PathValue("id")))
 	})

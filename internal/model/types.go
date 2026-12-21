@@ -1093,7 +1093,9 @@ type SessionEvidence struct {
 	Summary         string `json:"summary,omitempty"`
 	URL             string `json:"url,omitempty"`
 	Source          string `json:"source,omitempty"`
-	Provider        string `json:"provider,omitempty" tstype:"'github' | 'gitlab' | ''"`
+	Provider        string `json:"provider,omitempty"`
+	ProviderKind    string `json:"providerKind,omitempty" tstype:"'github' | 'gitlab' | ''"`
+	ProviderName    string `json:"providerName,omitempty"`
 	Host            string `json:"host,omitempty"`
 	Repo            string `json:"repo,omitempty"`
 	PRNumber        int    `json:"prNumber,omitempty"`
@@ -1748,7 +1750,17 @@ type PluginContributions struct {
 	Channels        []ChannelContribution        `json:"channels,omitempty"`
 	EventSources    []EventSourceContribution    `json:"eventSources,omitempty"`
 	ResourceSources []ResourceSourceContribution `json:"resourceSources,omitempty"`
+	GitForges       []GitForgeContribution       `json:"gitForges,omitempty"`
 	Views           []ViewContribution           `json:"views,omitempty"`
+}
+
+type GitForgeContribution struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Driver  string   `json:"driver,omitempty"`
+	Command string   `json:"command,omitempty"`
+	Hosts   []string `json:"hosts"`
+	Kind    string   `json:"kind,omitempty" tstype:"'gitlab' | 'github' | ''"`
 }
 
 type EventSourceContribution struct {

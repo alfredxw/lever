@@ -439,6 +439,30 @@ func pluginBlockers(ctx context.Context, q store.Queryer, p model.Plugin, m mode
 			blockers = append(blockers, fmt.Sprintf("%s (%s)", item.Name, item.ContributionID))
 		}
 	}
+	if len(p.Manifest.Contributes.GitForges) != 0 {
+		watches, werr := store.List[struct {
+			Provider string `json:"provider"`
+			Repo     string `json:"repo"`
+		}](ctx, q, "SELECT json_object('provider',provider,'repo',repo) FROM session_pr_watches WHERE provider LIKE ? OR provider LIKE ? ORDER BY rowid", p.Manifest.ID+"/%", p.ID+"/%")
+		if werr != nil && !strings.Contains(werr.Error(), "no such table") {
+			return nil, werr
+		}
+		for _, item := range watches {
+			_, contribID, ok := plugin.ParseGitForgeProvider(item.Provider)
+			if !ok {
+				continue
+			}
+			oldIdx := slices.IndexFunc(p.Manifest.Contributes.GitForges, func(v model.GitForgeContribution) bool {
+				return v.ID == contribID
+			})
+			newIdx := slices.IndexFunc(m.Contributes.GitForges, func(v model.GitForgeContribution) bool {
+				return v.ID == contribID
+			})
+			if newIdx < 0 || (oldIdx >= 0 && m.Contributes.GitForges[newIdx].Driver != p.Manifest.Contributes.GitForges[oldIdx].Driver) {
+				blockers = append(blockers, fmt.Sprintf("%s (%s)", item.Repo, contribID))
+			}
+		}
+	}
 	return blockers, nil
 }
 

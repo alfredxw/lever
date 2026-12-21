@@ -249,6 +249,7 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("POST /peer/v1/sessions/{id}/pr/watch", p.AccessWorkspace, "session", (*peerRequest).bindSessionPRWatch)
 	handle("DELETE /peer/v1/sessions/{id}/pr/watch", p.AccessWorkspace, "session", (*peerRequest).unbindSessionPRWatch)
 	handle("POST /peer/v1/sessions/{id}/pr/send-fix", p.AccessWorkspace, "session", (*peerRequest).sendSessionPRFix)
+	handle("POST /peer/v1/sessions/{id}/pr/checks/operate", p.AccessWorkspace, "session", (*peerRequest).operateSessionPRCheck)
 	handle("POST /peer/v1/sessions/read", p.AccessChat, "", (*peerRequest).read)
 	handle("POST /peer/v1/sessions/cleared", p.AccessChat, "", (*peerRequest).cleared)
 	handle("POST /peer/v1/sessions/pinned", p.AccessChat, "", (*peerRequest).pinned)
@@ -1538,6 +1539,16 @@ func (q *peerRequest) sendSessionPRFix(w http.ResponseWriter, r *http.Request) (
 		return nil, err
 	}
 	return q.host.App.SendPRFixToSession(r.Context(), r.PathValue("id"), in.AlertID)
+}
+func (q *peerRequest) operateSessionPRCheck(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.actor.draining || q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
+	var in model.OperatePRCheckInput
+	if err := peerBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	return q.host.App.OperateSessionPRCheck(r.Context(), r.PathValue("id"), in)
 }
 func (q *peerRequest) renameChat(w http.ResponseWriter, r *http.Request) (any, error) {
 	if q.policy.readOnly {

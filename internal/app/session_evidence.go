@@ -15,6 +15,7 @@ import (
 
 	"lever/internal/gitforge"
 	"lever/internal/model"
+	"lever/internal/plugin"
 	"lever/internal/store"
 	"lever/internal/workspace"
 )
@@ -229,7 +230,9 @@ func normalizeEvidenceInput(in model.SessionEvidenceInput, defaultSource string,
 		}
 	}
 	if provider != "" && provider != gitforge.ProviderGitHub && provider != gitforge.ProviderGitLab {
-		return model.SessionEvidence{}, invalid("Evidence provider must be github or gitlab")
+		if _, _, ok := plugin.ParseGitForgeProvider(provider); !ok {
+			return model.SessionEvidence{}, invalid("Evidence provider must be github, gitlab, or a git forge plugin ID")
+		}
 	}
 	if host != "" {
 		if err := gitforge.ValidateHost(host); err != nil {
@@ -417,6 +420,18 @@ func (a *App) UpsertSessionEvidence(ctx context.Context, sessionID string, input
 	item, err := normalizeEvidenceInput(input, defaultSource, allowAutoKey)
 	if err != nil {
 		return nil, err
+	}
+	if item.Provider != "" {
+		if strings.TrimSpace(input.Provider) == "" && item.Host != "" {
+			if resolved, ok := a.resolveGitForgeForHost(ctx, item.Host, item.Provider); ok {
+				item.Provider = resolved.Provider
+				item.ProviderKind = resolved.Kind
+				item.ProviderName = resolved.Name
+			}
+		}
+		if item.ProviderKind == "" || item.ProviderName == "" {
+			item.ProviderKind, item.ProviderName = a.gitForgeMeta(ctx, item.Provider, item.ProviderKind, item.ProviderName)
+		}
 	}
 	var updated []model.SessionEvidence
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {

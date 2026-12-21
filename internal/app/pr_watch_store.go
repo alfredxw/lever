@@ -71,6 +71,9 @@ func (a *App) ListOpenPRAlerts(ctx context.Context) ([]model.PRWatchAlert, error
 		if err := json.Unmarshal([]byte(raw), &alert); err != nil {
 			continue
 		}
+		if alert.ProviderKind == "" || alert.ProviderName == "" {
+			alert.ProviderKind, alert.ProviderName = a.gitForgeMeta(ctx, alert.Provider, alert.ProviderKind, alert.ProviderName)
+		}
 		out = append(out, alert)
 	}
 	return out, rows.Err()
@@ -101,6 +104,9 @@ func (a *App) ListSessionPRAlerts(ctx context.Context, sessionID string) ([]mode
 		var alert model.PRWatchAlert
 		if err := json.Unmarshal([]byte(raw), &alert); err != nil {
 			continue
+		}
+		if alert.ProviderKind == "" || alert.ProviderName == "" {
+			alert.ProviderKind, alert.ProviderName = a.gitForgeMeta(ctx, alert.Provider, alert.ProviderKind, alert.ProviderName)
 		}
 		out = append(out, alert)
 	}

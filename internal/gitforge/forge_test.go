@@ -188,6 +188,9 @@ func TestValidateHostAndRepo(t *testing.T) {
 	if err := ValidateRepo(ProviderGitLab, "platform/core/lever"); err != nil {
 		t.Errorf("ValidateRepo gitlab subgroup valid failed: %v", err)
 	}
+	if err := ValidateRepo("inhouse.codebase/codebase", "ee/platform/core/lever"); err != nil {
+		t.Errorf("ValidateRepo plugin forge multi-level path valid failed: %v", err)
+	}
 	invalidRepos := []struct{ prov, repo string }{
 		{ProviderGitHub, ""},
 		{ProviderGitHub, "onlyowner"},

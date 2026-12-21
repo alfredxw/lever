@@ -159,6 +159,7 @@ func manifestsSafeForAutoUpdate(before, after model.PluginManifest) bool {
 		len(before.Contributes.EventSources) != len(after.Contributes.EventSources) ||
 		len(before.Contributes.ResourceSources) != len(after.Contributes.ResourceSources) ||
 		len(before.Contributes.TaskSources) != len(after.Contributes.TaskSources) ||
+		len(before.Contributes.GitForges) != len(after.Contributes.GitForges) ||
 		len(before.Contributes.Views) != len(after.Contributes.Views) {
 		return false
 	}
@@ -189,6 +190,12 @@ func manifestsSafeForAutoUpdate(before, after model.PluginManifest) bool {
 	for i := range before.Contributes.TaskSources {
 		b, a := before.Contributes.TaskSources[i], after.Contributes.TaskSources[i]
 		if b.ID != a.ID || b.Driver != a.Driver || b.Command != a.Command || b.MultiInstance != a.MultiInstance || b.CustomName != a.CustomName {
+			return false
+		}
+	}
+	for i := range before.Contributes.GitForges {
+		b, a := before.Contributes.GitForges[i], after.Contributes.GitForges[i]
+		if b.ID != a.ID || b.Driver != a.Driver || b.Command != a.Command || b.Kind != a.Kind || !slices.Equal(b.Hosts, a.Hosts) {
 			return false
 		}
 	}

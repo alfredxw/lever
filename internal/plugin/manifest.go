@@ -103,6 +103,11 @@ func readDirectory(directory string, managed bool) (model.PluginManifest, string
 			return manifest, "", err
 		}
 	}
+	for _, forge := range manifest.Contributes.GitForges {
+		if _, err := PackageExecutable(directory, forge.Command); err != nil {
+			return manifest, "", err
+		}
+	}
 	for _, view := range manifest.Contributes.Views {
 		if _, _, err := ViewStaticRoot(directory, view.Entry); err != nil {
 			return manifest, "", err
@@ -206,6 +211,7 @@ func Validate(manifest model.PluginManifest) error {
 	eventSources := manifest.Contributes.EventSources
 	resourceSources := manifest.Contributes.ResourceSources
 	taskSources := manifest.Contributes.TaskSources
+	gitForges := manifest.Contributes.GitForges
 	views := manifest.Contributes.Views
 	if len(channels) > 1 {
 		return errors.New("Declare at most one channel contribution")
@@ -251,9 +257,9 @@ func Validate(manifest model.PluginManifest) error {
 			}
 		}
 	}
-	if (len(channels) == 0 && len(providers) == 0 && len(eventSources) == 0 && len(resourceSources) == 0 && len(taskSources) == 0 && len(views) == 0) ||
-		len(providers) > 32 || len(eventSources) > 32 || len(resourceSources) > 32 || len(taskSources) > 32 || len(views) > 16 {
-		return errors.New("Declare 1–32 providers, event sources, resource sources, or task sources, 1–16 views, or one local personal channel")
+	if (len(channels) == 0 && len(providers) == 0 && len(eventSources) == 0 && len(resourceSources) == 0 && len(taskSources) == 0 && len(gitForges) == 0 && len(views) == 0) ||
+		len(providers) > 32 || len(eventSources) > 32 || len(resourceSources) > 32 || len(taskSources) > 32 || len(gitForges) > MaxGitForgeContributions || len(views) > 16 {
+		return errors.New("Declare 1–32 providers, event sources, resource sources, or task sources, 1–16 views or git forges, or one local personal channel")
 	}
 	seenProviders := map[string]bool{}
 	for _, item := range providers {
@@ -340,6 +346,36 @@ func Validate(manifest model.PluginManifest) error {
 		}
 		if strings.TrimSpace(item.Command) == "" || !filepath.IsLocal(item.Command) {
 			return errors.New("Task source contributions require a package-relative command")
+		}
+	}
+	seenGitForges := map[string]bool{}
+	for _, item := range gitForges {
+		if !identifier.MatchString(item.ID) || seenGitForges[item.ID] || strings.TrimSpace(item.Name) == "" || len(item.Name) > 100 || strings.ContainsAny(item.Name, "\x00\r\n") {
+			return errors.New("Git forge contributions require unique IDs and names")
+		}
+		seenGitForges[item.ID] = true
+		if item.Driver != GitForgeStdioDriver {
+			return fmt.Errorf("Unsupported git forge driver: %s", item.Driver)
+		}
+		if strings.TrimSpace(item.Command) == "" || !filepath.IsLocal(item.Command) {
+			return errors.New("Git forge contributions require a package-relative command")
+		}
+		if item.Kind != "" && item.Kind != GitForgeKindGitLab && item.Kind != GitForgeKindGitHub {
+			return fmt.Errorf("Unsupported git forge kind: %s", item.Kind)
+		}
+		if len(item.Hosts) == 0 || len(item.Hosts) > MaxGitForgeHosts {
+			return fmt.Errorf("Git forges must declare 1–%d hosts", MaxGitForgeHosts)
+		}
+		seenHosts := map[string]bool{}
+		for _, hostPattern := range item.Hosts {
+			if err := ValidateGitForgeHostPattern(hostPattern); err != nil {
+				return err
+			}
+			key := strings.ToLower(hostPattern)
+			if seenHosts[key] {
+				return fmt.Errorf("Duplicate git forge host: %s", hostPattern)
+			}
+			seenHosts[key] = true
 		}
 	}
 	seenViews := map[string]bool{}
