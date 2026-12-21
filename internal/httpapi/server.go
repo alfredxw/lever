@@ -50,7 +50,8 @@ type Server struct {
 	localCLI         *http.Server
 	cliOperatorToken string
 	cliAPI           *http.ServeMux
-	pluginViews      *pluginViewServer
+	pluginViews      *pluginViewManager
+	htmlPreviews     *htmlPreviewServer
 }
 
 type devRenderer struct {
@@ -100,7 +101,14 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 		return nil, err
 	}
 	s.unregisterPort = device.RegisterInternalAddr(l.Addr())
-	if err := s.initPluginViews(host); err != nil {
+	loopbackHost := ip.String()
+	if err := s.initPluginViews(loopbackHost); err != nil {
+		s.unregisterPort()
+		_ = l.Close()
+		return nil, err
+	}
+	if err := s.initHTMLPreviews(loopbackHost); err != nil {
+		_ = s.closePluginViews(context.Background())
 		s.unregisterPort()
 		_ = l.Close()
 		return nil, err
@@ -191,7 +199,7 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		frameSrc := "'self'"
-		if origin := s.pluginViewsOrigin(); origin != "" {
+		if origin := s.isolatedFrameSrc(); origin != "" {
 			frameSrc += " " + origin
 		}
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-src "+frameSrc+"; frame-ancestors 'none'")
@@ -231,11 +239,16 @@ func (s *Server) Serve() error {
 	s.App.StartPRWatches()
 	s.App.StartRemoteDelegationFollower()
 	if s.pluginViews != nil {
-		go func() {
-			_ = s.pluginViews.http.Serve(s.pluginViews.listener)
-		}()
 		defer func() {
 			_ = s.closePluginViews(context.Background())
+		}()
+	}
+	if s.htmlPreviews != nil {
+		go func() {
+			_ = s.htmlPreviews.http.Serve(s.htmlPreviews.listener)
+		}()
+		defer func() {
+			_ = s.closeHTMLPreviews(context.Background())
 		}()
 	}
 	return s.HTTP.Serve(s.listener)
@@ -260,6 +273,9 @@ func (s *Server) Close(ctx context.Context) error {
 	}
 	if pvErr := s.closePluginViews(ctx); pvErr != nil {
 		err = errors.Join(err, pvErr)
+	}
+	if hpErr := s.closeHTMLPreviews(ctx); hpErr != nil {
+		err = errors.Join(err, hpErr)
 	}
 	return err
 }

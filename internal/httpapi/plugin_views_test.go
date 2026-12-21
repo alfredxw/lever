@@ -110,14 +110,14 @@ func TestPluginViewsIsolationActionsStorageAndLifecycle(t *testing.T) {
 		t.Fatalf("session did not isolate origin: %+v (main=%s)", sess, f.s.URL)
 	}
 
-	// Main page CSP includes frame-src for plugin views origin
+	// Main page CSP includes frame-src for isolated loopback plugin views & previews
 	mainRes, err := http.Get(f.s.URL + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	mainRes.Body.Close()
-	if csp := mainRes.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "frame-src 'self' "+sess.Origin) {
-		t.Fatalf("main page CSP missing plugin frame-src: %s", csp)
+	if csp := mainRes.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "frame-src 'self' http://127.0.0.1:*") {
+		t.Fatalf("main page CSP missing isolated loopback frame-src: %s", csp)
 	}
 
 	// Fetch entry HTML as iframe and verify CSP with connectOrigins & frame-ancestors
@@ -137,16 +137,33 @@ func TestPluginViewsIsolationActionsStorageAndLifecycle(t *testing.T) {
 		t.Fatalf("unexpected view CSP: %s", csp)
 	}
 
-	// Opening the HTML directly as top-level document gets sandboxed with no scripts
-	docReq, _ := http.NewRequest("GET", sess.URL, nil)
-	docReq.Header.Set("Sec-Fetch-Dest", "document")
-	docRes, err := http.DefaultClient.Do(docReq)
+	// Opening the HTML or active SVG directly as top-level document gets sandboxed with no scripts
+	for _, target := range []string{
+		sess.URL,
+		sess.Origin + "/v/" + sess.Token + "/icon.svg",
+	} {
+		docReq, _ := http.NewRequest("GET", target, nil)
+		docReq.Header.Set("Sec-Fetch-Dest", "document")
+		docRes, err := http.DefaultClient.Do(docReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		docRes.Body.Close()
+		if docCSP := docRes.Header.Get("Content-Security-Policy"); !strings.HasPrefix(docCSP, "sandbox; default-src 'none'") {
+			t.Fatalf("top-level document %s was not strictly sandboxed: %s", target, docCSP)
+		}
+	}
+
+	// SVG fetched as an <img> remains sandboxed while keeping inline style support
+	imgReq, _ := http.NewRequest("GET", sess.Origin+"/v/"+sess.Token+"/icon.svg", nil)
+	imgReq.Header.Set("Sec-Fetch-Dest", "image")
+	imgRes, err := http.DefaultClient.Do(imgReq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	docRes.Body.Close()
-	if docCSP := docRes.Header.Get("Content-Security-Policy"); !strings.HasPrefix(docCSP, "sandbox; default-src 'none'") {
-		t.Fatalf("top-level document was not strictly sandboxed: %s", docCSP)
+	imgRes.Body.Close()
+	if imgRes.StatusCode != 200 || !strings.HasPrefix(imgRes.Header.Get("Content-Security-Policy"), "sandbox; default-src 'none'") {
+		t.Fatalf("svg image response unexpected: status=%d csp=%s", imgRes.StatusCode, imgRes.Header.Get("Content-Security-Policy"))
 	}
 
 	// Sibling JS and built-in bridge/theme are served on the isolated origin

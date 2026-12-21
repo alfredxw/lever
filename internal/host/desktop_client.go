@@ -99,7 +99,7 @@ func ConnectDesktopWithProgress(dir, address, devOrigin string, fresh bool, onMi
 	}
 	query := url.Values{"address": {address}, "devOrigin": {devOrigin}}
 	for !fresh {
-		desktop, err := attachDesktop(client, query)
+		desktop, err := attachDesktop(client, dir, query)
 		if err == nil {
 			if DesktopVersion == "" || desktop.resident || desktop.Version == DesktopVersion {
 				return desktop, nil
@@ -107,13 +107,13 @@ func ConnectDesktopWithProgress(dir, address, devOrigin string, fresh bool, onMi
 			// Attached to a non-resident desktop backend from an older/different version.
 			desktop.Close()
 			releaseCtx, releaseCancel := context.WithTimeout(ctx, versionHandoffTimeout)
-			releaseErr := releaseDesktopBackend(releaseCtx, client)
+			releaseErr := releaseDesktopBackend(releaseCtx, client, dir)
 			releaseCancel()
 			if releaseErr == nil {
 				break
 			}
 			slog.Warn("keep previous desktop backend until idle", "running", desktop.Version, "current", DesktopVersion, "error", releaseErr)
-			return attachDesktop(client, query)
+			return attachDesktop(client, dir, query)
 		}
 		if !errors.Is(err, errDesktopStopping) && !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
 			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) {
@@ -132,15 +132,18 @@ func ConnectDesktopWithProgress(dir, address, devOrigin string, fresh bool, onMi
 	if err := launchDesktopBackend(ctx, dir, address, devOrigin, previous); err != nil {
 		return nil, err
 	}
-	return attachDesktop(client, query)
+	return attachDesktop(client, dir, query)
 }
 
 // Older backends release their lock after the last idle window closes.
-func releaseDesktopBackend(ctx context.Context, client *http.Client) error {
+func releaseDesktopBackend(ctx context.Context, client *http.Client, dir string) error {
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://lever/desktop/restart", nil)
 		if err != nil {
 			return err
+		}
+		if token := localipc.ReadOperatorToken(dir); token != "" {
+			req.Header.Set(localipc.OperatorHeader, token)
 		}
 		res, err := client.Do(req)
 		if err != nil {
@@ -163,8 +166,15 @@ func releaseDesktopBackend(ctx context.Context, client *http.Client) error {
 	}
 }
 
-func attachDesktop(client *http.Client, query url.Values) (*Desktop, error) {
-	res, err := client.Post("http://lever/desktop/attach?"+query.Encode(), "", nil)
+func attachDesktop(client *http.Client, dir string, query url.Values) (*Desktop, error) {
+	req, err := http.NewRequest(http.MethodPost, "http://lever/desktop/attach?"+query.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if token := localipc.ReadOperatorToken(dir); token != "" {
+		req.Header.Set(localipc.OperatorHeader, token)
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +250,7 @@ func launchDesktopServer(ctx context.Context, dir, address, devOrigin string, pr
 	cmd.Stdout, cmd.Stderr = write, logFile
 	device.Detach(cmd)
 	if previous != nil {
-		if err := releaseDesktopBackend(ctx, previous); err != nil {
+		if err := releaseDesktopBackend(ctx, previous, dir); err != nil {
 			return err
 		}
 	}

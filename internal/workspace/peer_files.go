@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -70,7 +71,56 @@ var shortNameAlias = regexp.MustCompile(`~[0-9]+(?:\.|$)`)
 // PeerHostPathAllowed applies the peer sensitive-path blocklist to a host path
 // outside the workspace (such as provider artifacts, plans, or generated images).
 func PeerHostPathAllowed(path string) bool {
-	return peerPathAllowed(path, "", false)
+	cleaned := filepath.Clean(path)
+	if IsSensitiveEnvFile(filepath.Base(cleaned)) {
+		return false
+	}
+	return peerPathAllowed(cleaned, "", false)
+}
+
+// IsSensitiveRelPath reports whether any segment or filename in a root-relative
+// path refers to a sensitive VCS, credential, secret, or OS persistence path.
+// Unlike PeerHostPathAllowed, it inspects only the relative path beneath an
+// already-authorized root and does not reject ancestor directory names.
+func IsSensitiveRelPath(rel string) bool {
+	if strings.ContainsRune(rel, 0) {
+		return true
+	}
+	norm := strings.ReplaceAll(rel, "\\", "/")
+	cleaned := path.Clean(strings.TrimPrefix(norm, "/"))
+	if cleaned == "" || cleaned == "." {
+		return false
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return true
+	}
+	parts := strings.Split(strings.ToLower(cleaned), "/")
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if IsSensitiveCredentialDir(part) || IsSensitiveCredentialFile(part) || IsSensitiveEnvFile(part) {
+			return true
+		}
+		switch part {
+		case ".git", ".docker", ".lever", ".configstore", ".password-store", ".terraform.d",
+			"keychains", "launchagents", "launchdaemons":
+			return true
+		case "gcloud", "gh", "op":
+			if i > 0 && parts[i-1] == ".config" {
+				return true
+			}
+		case "keyrings":
+			if i >= 2 && parts[i-2] == ".local" && parts[i-1] == "share" {
+				return true
+			}
+		case "credentials":
+			if i > 0 && (parts[i-1] == ".aws" || parts[i-1] == ".config" || parts[i-1] == ".cargo") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // PeerHostImageAllowed applies the peer sensitive-path blocklist to an already
@@ -184,7 +234,7 @@ func PeerListHost(ctx context.Context, canonical string, allow func(string) bool
 	out := rows[:0]
 	for _, row := range rows {
 		full := filepath.Join(dir.Name(), row.Name)
-		if !peerPathAllowed(full, "", false) || (allow != nil && !allow(full)) {
+		if !PeerHostPathAllowed(full) || (allow != nil && !allow(full)) {
 			continue
 		}
 		if !row.Directory && !peerListFileAllowed(dir, row.Name) {
@@ -200,6 +250,9 @@ func PeerListHost(ctx context.Context, canonical string, allow func(string) bool
 func PeerReadHost(canonical string) (model.FileContent, error) {
 	if !filepath.IsAbs(canonical) {
 		return model.FileContent{}, fmt.Errorf("%w: expected an absolute file path", ErrInvalidFile)
+	}
+	if !PeerHostPathAllowed(canonical) {
+		return model.FileContent{}, os.ErrPermission
 	}
 	if info, err := os.Lstat(canonical); err == nil {
 		if isCloudOnlyInfo(info) {
@@ -218,6 +271,9 @@ func PeerReadHost(canonical string) (model.FileContent, error) {
 }
 
 func OpenPeerAsset(root, path, dataDir string) (*os.File, string, error) {
+	if IsSensitiveEnvFile(filepath.Base(filepath.Clean(path))) {
+		return nil, "", os.ErrPermission
+	}
 	parent, err := guardedParent(root, path, dataDir, false)
 	if err != nil {
 		return nil, "", err

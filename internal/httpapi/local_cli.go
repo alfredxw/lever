@@ -64,6 +64,14 @@ func (s *Server) requireOperatorAuth(w http.ResponseWriter, r *http.Request, req
 	return true
 }
 
+func (s *Server) requireStrictOperatorAuth(w http.ResponseWriter, r *http.Request, message string) bool {
+	if s.cliOperatorToken == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get(localipc.OperatorHeader)), []byte(s.cliOperatorToken)) != 1 {
+		respond(w, nil, &app.Error{Status: http.StatusForbidden, Message: message})
+		return false
+	}
+	return true
+}
+
 func (s *Server) requireOperatorWriteApproval(w http.ResponseWriter, r *http.Request, action app.CLIAccessAction) bool {
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if auth == "" {
@@ -80,12 +88,33 @@ func (s *Server) requireOperatorWriteApproval(w http.ResponseWriter, r *http.Req
 func isReadOnlyRemoteAction(action string) bool {
 	switch strings.TrimSpace(action) {
 	case "status", "diagnostics", "local_info", "devices", "peers", "discover_peers",
-		"browse_roots", "ssh_list", "ssh_test", "inbox", "trusted", "pending_controllers", "login_status",
+		"browse_roots", "ssh_list", "inbox", "trusted", "pending_controllers", "login_status",
 		"relay_status", "cloud_status", "cloud_providers", "cloud_identities", "cloud_devices":
 		return true
 	default:
 		return false
 	}
+}
+
+func parsePortTunnelRoute(route string) (string, bool) {
+	rest, ok := strings.CutPrefix(route, "ports/")
+	if !ok {
+		return "", false
+	}
+	portStr, ok := strings.CutSuffix(rest, "/connect")
+	if !ok || portStr == "" {
+		return "", false
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return "", false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != portStr {
+		return "", false
+	}
+	return portStr, true
 }
 
 func decodeTopicCreatePayload(w http.ResponseWriter, r *http.Request) ([]app.TopicCreateItem, bool, error) {
@@ -283,12 +312,20 @@ func (s *Server) mountSharedCLIRoutes(mux *http.ServeMux, requireExec bool) {
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		var peek struct {
 			Action string `json:"action"`
+			Cloud  *struct {
+				ControlPlaneURL string `json:"controlPlaneUrl"`
+			} `json:"cloud"`
 		}
-		_ = json.Unmarshal(raw, &peek)
-		if !isReadOnlyRemoteAction(peek.Action) {
+		peekErr := json.Unmarshal(raw, &peek)
+		act := strings.TrimSpace(peek.Action)
+		customControlPlane := peek.Cloud != nil && strings.TrimSpace(peek.Cloud.ControlPlaneURL) != ""
+		if peekErr != nil || !isReadOnlyRemoteAction(act) || (act == "cloud_providers" && customControlPlane) {
 			detail := "Run Lever remote management action"
-			if act := strings.TrimSpace(peek.Action); act != "" {
+			if act != "" {
 				detail = fmt.Sprintf("Run lever remote action %q", act)
+			}
+			if act == "cloud_providers" && customControlPlane {
+				detail = fmt.Sprintf("Query cloud providers from custom control plane %q", strings.TrimSpace(peek.Cloud.ControlPlaneURL))
 			}
 			if !s.requireOperatorWriteApproval(w, r, app.CLIAccessAction{
 				Title:  "Remote device management",
@@ -319,6 +356,11 @@ func (s *Server) mountSharedCLIRoutes(mux *http.ServeMux, requireExec bool) {
 		}
 		nodeID := r.PathValue("node")
 		route := r.PathValue("route")
+		portStr, ok := parsePortTunnelRoute(route)
+		if !ok || !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+			respond(w, nil, &app.Error{Status: http.StatusForbidden, Message: "Only WebSocket port tunnel routes are allowed"})
+			return
+		}
 		if !s.requireOperatorWriteApproval(w, r, app.CLIAccessAction{
 			Title:  "Open remote port tunnel",
 			Detail: fmt.Sprintf("Connect tunnel to %s/%s", nodeID, route),
@@ -327,12 +369,9 @@ func (s *Server) mountSharedCLIRoutes(mux *http.ServeMux, requireExec bool) {
 		}
 		clearSocketDeadlines(w)
 		if nodeID == s.App.Store.DeviceID || nodeID == "local" {
-			if strings.HasPrefix(route, "ports/") && strings.HasSuffix(route, "/connect") {
-				portStr := strings.TrimSuffix(strings.TrimPrefix(route, "ports/"), "/connect")
-				r.SetPathValue("port", portStr)
-				s.connectPort(w, r)
-				return
-			}
+			r.SetPathValue("port", portStr)
+			s.connectPort(w, r)
+			return
 		}
 		s.Remote.RouteNode(w, r)
 	})
@@ -2019,8 +2058,14 @@ func (s *Server) StartLocalCLI(desktop http.Handler) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mcp", s.App.MCP)
 	if desktop != nil {
-		mux.Handle("POST /desktop/attach", desktop)
-		mux.Handle("POST /desktop/restart", desktop)
+		guardDesktop := func(w http.ResponseWriter, r *http.Request) {
+			if !s.requireStrictOperatorAuth(w, r, "Desktop control requires a local operator token") {
+				return
+			}
+			desktop.ServeHTTP(w, r)
+		}
+		mux.HandleFunc("POST /desktop/attach", guardDesktop)
+		mux.HandleFunc("POST /desktop/restart", guardDesktop)
 	}
 	s.mountSharedCLIRoutes(mux, false)
 	local := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, MaxHeaderBytes: 32 << 10}

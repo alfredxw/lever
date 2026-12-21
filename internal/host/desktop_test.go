@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"lever/internal/localipc"
 	"lever/internal/sqlitedb"
 )
 
@@ -356,5 +358,48 @@ func TestWaitDesktopStartupExtendsTimeoutDuringMigrations(t *testing.T) {
 	}
 	if len(seen) != 3 || seen[0].Step != 1 || seen[2].Step != 3 || seen[2].Total != 3 {
 		t.Fatalf("unexpected migration progress callbacks: %+v", seen)
+	}
+}
+
+func TestDesktopIPCRejectsUnauthenticatedRequests(t *testing.T) {
+	dir := t.TempDir()
+	server, err := Start(dir, "127.0.0.1:0", "")
+	if err != nil {
+		t.Fatalf("start resident server: %v", err)
+	}
+	t.Cleanup(func() { _ = Stop(server) })
+
+	ipcClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return localipc.Dial(ctx, dir)
+			},
+		},
+	}
+	defer ipcClient.CloseIdleConnections()
+
+	for _, path := range []string{"/desktop/attach?address=127.0.0.1:0", "/desktop/restart"} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://lever"+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := ipcClient.Do(req)
+		if err != nil {
+			t.Fatalf("IPC %s request failed: %v", path, err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusForbidden {
+			t.Fatalf("unauthenticated IPC %s status = %d, want 403", path, res.StatusCode)
+		}
+	}
+
+	// ConnectDesktop attaches with the operator token from dir.
+	desktop, err := ConnectDesktop(dir, "127.0.0.1:0", "", false)
+	if err != nil {
+		t.Fatalf("ConnectDesktop failed: %v", err)
+	}
+	defer desktop.Close()
+	if desktop.PairURL == "" {
+		t.Fatal("expected non-empty PairURL")
 	}
 }

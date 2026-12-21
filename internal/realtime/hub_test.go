@@ -469,3 +469,67 @@ func TestOverviewSignalModelQueue(t *testing.T) {
 		t.Fatal("ready run still in queue")
 	}
 }
+
+func TestDefaultCheckOriginStrictHostMatch(t *testing.T) {
+	broker, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close(context.Background())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		broker.ServeClient(w, r, "user-1")
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	host := strings.TrimPrefix(srv.URL, "http://")
+
+	// Valid exact-host origin must be accepted.
+	okClient := cgo.NewJsonClient(wsURL, cgo.Config{
+		Header: http.Header{"Origin": {"http://" + host}},
+	})
+	connected := make(chan struct{}, 1)
+	okClient.OnConnected(func(cgo.ConnectedEvent) {
+		select {
+		case connected <- struct{}{}:
+		default:
+		}
+	})
+	if err := okClient.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-connected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected exact-host origin to connect")
+	}
+	okClient.Close()
+
+	// Spoofed origins containing host as a substring must be rejected (HTTP 403).
+	badOrigins := []string{
+		"http://" + host + ".evil.com",
+		"https://evil.com/?" + host,
+		"https://" + host + "@evil.com",
+		"javascript://" + host,
+	}
+	for _, origin := range badOrigins {
+		req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		req.Header.Set("Sec-WebSocket-Version", "13")
+		req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("request with origin %q failed: %v", origin, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for spoofed origin %q, got %d", origin, resp.StatusCode)
+		}
+	}
+}

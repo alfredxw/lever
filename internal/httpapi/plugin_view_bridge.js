@@ -143,12 +143,12 @@
   }
 
   function onWindowMessage(event) {
-    if (!parentOrigin || event.origin !== parentOrigin) return;
+    if (!parentOrigin || event.origin !== parentOrigin || event.source !== window.parent) return;
     const msg = event.data;
     if (!msg || msg.type !== "lever:init" || !event.ports || !event.ports[0]) {
       return;
     }
-    if (nonce && msg.nonce && msg.nonce !== nonce) return;
+    if (!nonce || msg.nonce !== nonce) return;
     window.removeEventListener("message", onWindowMessage);
     port = event.ports[0];
     port.onmessage = onPortMessage;

@@ -1,29 +1,273 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"lever/internal/app"
+	"lever/internal/device"
+	"lever/internal/model"
 	"lever/internal/remoteproto"
+	"lever/internal/store"
 	"lever/internal/workspace"
 )
 
-const maxLocalPreviewInjectBytes = 16 << 20
+const (
+	maxHTMLPreviewSessions    = 512
+	htmlPreviewSessionTTL     = 4 * time.Hour
+	maxLocalPreviewInjectBytes = 16 << 20
+)
+
+type htmlPreviewSession struct {
+	rootDir       string
+	singleFile    string
+	hostCheck     bool
+	visualization bool
+	nodeID        string
+	peerPrefix    string
+	parentOrigin  string
+	lastUsed      time.Time
+}
+
+type htmlPreviewServer struct {
+	listener       net.Listener
+	unregisterPort func()
+	http           *http.Server
+	origin         string
+	host           string
+	mu             sync.Mutex
+	previews       map[string]*htmlPreviewSession
+	closeOnce      sync.Once
+}
+
+func (s *Server) initHTMLPreviews(loopbackHost string) error {
+	l, err := net.Listen("tcp", net.JoinHostPort(loopbackHost, "0"))
+	if err != nil {
+		return err
+	}
+	hp := &htmlPreviewServer{
+		listener:       l,
+		unregisterPort: device.RegisterInternalAddr(l.Addr()),
+		origin:         "http://" + l.Addr().String(),
+		host:           l.Addr().String(),
+		previews:       make(map[string]*htmlPreviewSession),
+	}
+	hp.http = &http.Server{
+		Handler:           s.htmlPreviewHandler(hp),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    32 << 10,
+	}
+	s.htmlPreviews = hp
+	return nil
+}
+
+func (s *Server) closeHTMLPreviews(ctx context.Context) error {
+	hp := s.htmlPreviews
+	if hp == nil {
+		return nil
+	}
+	var err error
+	hp.closeOnce.Do(func() {
+		err = hp.http.Shutdown(ctx)
+		if closeErr := hp.listener.Close(); closeErr != nil && !isNetClosed(closeErr) {
+			if err == nil {
+				err = closeErr
+			}
+		}
+		if hp.unregisterPort != nil {
+			hp.unregisterPort()
+		}
+	})
+	return err
+}
+
+func (s *Server) htmlPreviewHandler(hp *htmlPreviewServer) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /p/{token}/{asset...}", func(w http.ResponseWriter, r *http.Request) {
+		s.serveIsolatedHTMLPreview(w, r, hp)
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != hp.host {
+			http.Error(w, "Unexpected host", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
 
 func isHTMLAssetPath(name string) bool {
 	ext := filepath.Ext(name)
 	return strings.EqualFold(ext, ".html") || strings.EqualFold(ext, ".htm")
+}
+
+func isBlockedPreviewRelPath(rel string) bool {
+	if strings.ContainsRune(rel, 0) {
+		return true
+	}
+	normalized := strings.ReplaceAll(rel, "\\", "/")
+	trimmed := strings.TrimPrefix(normalized, "/")
+	if trimmed == "" || trimmed == "." {
+		return false
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "" || cleaned == "." {
+		return false
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") || !filepath.IsLocal(filepath.FromSlash(cleaned)) {
+		return true
+	}
+	return workspace.IsSensitiveRelPath(cleaned)
+}
+
+func isBlockedLocalPreviewAsset(root, rel string) bool {
+	if isBlockedPreviewRelPath(rel) {
+		return true
+	}
+	absPath := filepath.Join(root, filepath.FromSlash(rel))
+	if canonical, err := filepath.EvalSymlinks(absPath); err == nil {
+		if workspace.IsSensitiveEnvFile(filepath.Base(canonical)) || workspace.IsSensitiveCredentialFile(filepath.Base(canonical)) {
+			return true
+		}
+		rootCanonical, rErr := filepath.EvalSymlinks(root)
+		if rErr != nil {
+			return true
+		}
+		canonRel, relErr := filepath.Rel(rootCanonical, canonical)
+		if relErr != nil || !filepath.IsLocal(canonRel) {
+			return true
+		}
+		if canonRel != "." && isBlockedPreviewRelPath(filepath.ToSlash(canonRel)) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	previewHomeClaudeSecretFiles = []string{".claude.json", ".claude-custom-oauth.json"}
+	previewClaudeSecretFiles     = []string{".credentials.json", "settings.json", "settings.local.json"}
+	previewCodexSecretFiles      = []string{"auth.json"}
+	previewAntigravitySecretFile = []string{"antigravity-oauth-token", "settings.json"}
+)
+
+func (s *Server) isBlockedHostAgentCredential(ctx context.Context, canonical string) bool {
+	base := strings.ToLower(filepath.Base(canonical))
+	isHomeClaude := slices.Contains(previewHomeClaudeSecretFiles, base)
+	isClaude := slices.Contains(previewClaudeSecretFiles, base)
+	isCodex := slices.Contains(previewCodexSecretFiles, base)
+	isAntigravity := slices.Contains(previewAntigravitySecretFile, base)
+	if !isHomeClaude && !isClaude && !isCodex && !isAntigravity {
+		return false
+	}
+	foldDir := func(dir string) string {
+		return strings.ToLower(filepath.ToSlash(filepath.Clean(dir)))
+	}
+	matchesDir := func(targetFolded string, candidates []string) bool {
+		for _, candidate := range candidates {
+			if foldDir(candidate) == targetFolded {
+				return true
+			}
+			if resolved, err := filepath.EvalSymlinks(candidate); err == nil && foldDir(resolved) == targetFolded {
+				return true
+			}
+		}
+		return false
+	}
+	dir := foldDir(filepath.Dir(canonical))
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		home = ""
+	}
+	if isHomeClaude && home != "" && matchesDir(dir, []string{home}) {
+		return true
+	}
+	var claudeDirs, codexDirs, agyDirs []string
+	add := func(list *[]string, raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if raw == "~" || strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) {
+			if home == "" {
+				return
+			}
+			if raw == "~" {
+				raw = home
+			} else {
+				raw = filepath.Join(home, filepath.FromSlash(strings.ReplaceAll(raw[2:], "\\", "/")))
+			}
+		} else {
+			raw = filepath.FromSlash(raw)
+		}
+		if !filepath.IsAbs(raw) {
+			return
+		}
+		cleaned := filepath.Clean(raw)
+		if !slices.Contains(*list, cleaned) {
+			*list = append(*list, cleaned)
+		}
+	}
+	addGemini := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		add(&agyDirs, filepath.Join(raw, "antigravity-cli"))
+		add(&agyDirs, filepath.Join(raw, "antigravity-acp"))
+	}
+	if home != "" {
+		add(&claudeDirs, filepath.Join(home, ".claude"))
+		add(&codexDirs, filepath.Join(home, ".codex"))
+		addGemini(filepath.Join(home, ".gemini"))
+	}
+	add(&claudeDirs, os.Getenv("CLAUDE_CONFIG_DIR"))
+	add(&codexDirs, os.Getenv("CODEX_HOME"))
+	add(&agyDirs, os.Getenv("ANTIGRAVITY_CLI_CONFIG_DIR"))
+	addGemini(os.Getenv("GEMINI_HOME"))
+	if s.App != nil && s.App.Store != nil && s.App.Store.ReadDB() != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if providers, perr := store.List[model.Provider](ctx, s.App.Store.ReadDB(), "SELECT data FROM providers"); perr == nil {
+			for _, cfg := range providers {
+				switch cfg.Type {
+				case "claude":
+					add(&claudeDirs, cfg.ConfigDir)
+					add(&claudeDirs, cfg.Env["CLAUDE_CONFIG_DIR"])
+				case "codex":
+					add(&codexDirs, cfg.ConfigDir)
+					add(&codexDirs, cfg.Env["CODEX_HOME"])
+				case "antigravity":
+					add(&agyDirs, cfg.ConfigDir)
+					addGemini(cfg.ConfigDir)
+					add(&agyDirs, cfg.Env["ANTIGRAVITY_CLI_CONFIG_DIR"])
+					addGemini(cfg.Env["GEMINI_HOME"])
+				}
+			}
+		}
+	}
+	return (isClaude && matchesDir(dir, claudeDirs)) ||
+		(isCodex && matchesDir(dir, codexDirs)) ||
+		(isAntigravity && matchesDir(dir, agyDirs))
 }
 
 func escapePreviewAssetPath(rel string) string {
@@ -70,8 +314,8 @@ func newPreviewToken() string {
 }
 
 func (s *Server) issueHTMLPreviewURL(r *http.Request, entry htmlPreviewSession, escapedAsset string) (string, bool) {
-	pv := s.pluginViews
-	if pv == nil {
+	hp := s.htmlPreviews
+	if hp == nil {
 		return "", false
 	}
 	parentOrigin := s.URL
@@ -83,49 +327,49 @@ func (s *Server) issueHTMLPreviewURL(r *http.Request, entry htmlPreviewSession, 
 	entry.lastUsed = now
 
 	token := newPreviewToken()
-	pv.mu.Lock()
-	for k, existing := range pv.previews {
+	hp.mu.Lock()
+	for k, existing := range hp.previews {
 		if now.Sub(existing.lastUsed) > htmlPreviewSessionTTL {
-			delete(pv.previews, k)
+			delete(hp.previews, k)
 		}
 	}
-	if len(pv.previews) >= maxHTMLPreviewSessions {
+	if len(hp.previews) >= maxHTMLPreviewSessions {
 		var oldestKey string
 		var oldestTime time.Time
-		for k, existing := range pv.previews {
+		for k, existing := range hp.previews {
 			if oldestKey == "" || existing.lastUsed.Before(oldestTime) {
 				oldestKey, oldestTime = k, existing.lastUsed
 			}
 		}
 		if oldestKey != "" {
-			delete(pv.previews, oldestKey)
+			delete(hp.previews, oldestKey)
 		}
 	}
 	stored := entry
-	pv.previews[token] = &stored
-	pv.mu.Unlock()
+	hp.previews[token] = &stored
+	hp.mu.Unlock()
 
-	return pv.origin + "/p/" + token + "/" + escapedAsset, true
+	return hp.origin + "/p/" + token + "/" + escapedAsset, true
 }
 
-func (s *Server) serveIsolatedHTMLPreview(w http.ResponseWriter, r *http.Request, pv *pluginViewServer) {
+func (s *Server) serveIsolatedHTMLPreview(w http.ResponseWriter, r *http.Request, hp *htmlPreviewServer) {
 	token := r.PathValue("token")
 	asset := r.PathValue("asset")
 	now := time.Now()
 
-	pv.mu.Lock()
-	sess, ok := pv.previews[token]
+	hp.mu.Lock()
+	sess, ok := hp.previews[token]
 	var entry htmlPreviewSession
 	if ok {
 		if now.Sub(sess.lastUsed) > htmlPreviewSessionTTL {
-			delete(pv.previews, token)
+			delete(hp.previews, token)
 			ok = false
 		} else {
 			sess.lastUsed = now
 			entry = *sess
 		}
 	}
-	pv.mu.Unlock()
+	hp.mu.Unlock()
 	if !ok {
 		writePreviewUnavailable(w, r, asset, http.StatusNotFound)
 		return
@@ -151,6 +395,10 @@ func (s *Server) serveIsolatedHTMLPreview(w http.ResponseWriter, r *http.Request
 			writePreviewUnavailable(w, r, asset, http.StatusNotFound)
 			return
 		}
+		if entry.hostCheck {
+			s.serveIsolatedHostPreviewAsset(w, r, entry.rootDir, entry.singleFile, cfg)
+			return
+		}
 		serveIsolatedLocalPreviewAsset(w, r, entry.rootDir, entry.singleFile, false, cfg)
 		return
 	}
@@ -163,15 +411,43 @@ func (s *Server) serveIsolatedHTMLPreview(w http.ResponseWriter, r *http.Request
 	serveIsolatedLocalPreviewAsset(w, r, entry.rootDir, asset, entry.visualization, cfg)
 }
 
+func (s *Server) resolveHostPreviewAsset(ctx context.Context, hostDir, asset string) (string, bool) {
+	if isBlockedPreviewRelPath(asset) {
+		return "", false
+	}
+	candidate := filepath.Join(hostDir, filepath.FromSlash(asset))
+	resolved, err := s.App.ResolveHostFile(candidate)
+	if err != nil {
+		return "", false
+	}
+	// Verify containment within hostDir immediately before any Lstat/redirect so
+	// outside paths cannot produce 302/409 existence oracles.
+	rel, err := filepath.Rel(hostDir, resolved)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return "", false
+	}
+	relSlash := filepath.ToSlash(rel)
+	if s.App.IsBlockedHostPath(resolved) ||
+		s.isBlockedHostAgentCredential(ctx, resolved) ||
+		workspace.IsSensitiveEnvFile(filepath.Base(resolved)) ||
+		isBlockedLocalPreviewAsset(hostDir, relSlash) {
+		return "", false
+	}
+	return resolved, true
+}
+
 func (s *Server) serveIsolatedHostPreviewAsset(w http.ResponseWriter, r *http.Request, hostDir, rawAsset string, cfg remoteproto.IsolatedPreviewConfig) {
+	if evalDir, err := filepath.EvalSymlinks(hostDir); err == nil {
+		hostDir = evalDir
+	}
 	asset := strings.TrimPrefix(strings.ReplaceAll(rawAsset, "\\", "/"), "/")
 	if asset == "" {
 		asset = "index.html"
 	} else if strings.HasSuffix(asset, "/") {
 		asset += "index.html"
 	}
-	resolved, err := s.App.ResolveHostFile(filepath.Join(hostDir, filepath.FromSlash(asset)))
-	if err != nil {
+	resolved, ok := s.resolveHostPreviewAsset(r.Context(), hostDir, asset)
+	if !ok {
 		writePreviewUnavailable(w, r, asset, http.StatusNotFound)
 		return
 	}
@@ -186,8 +462,8 @@ func (s *Server) serveIsolatedHostPreviewAsset(w http.ResponseWriter, r *http.Re
 				return
 			}
 			asset = path.Join(asset, "index.html")
-			resolved, err = s.App.ResolveHostFile(filepath.Join(hostDir, filepath.FromSlash(asset)))
-			if err != nil {
+			resolved, ok = s.resolveHostPreviewAsset(r.Context(), hostDir, asset)
+			if !ok {
 				writePreviewUnavailable(w, r, asset, http.StatusNotFound)
 				return
 			}
@@ -196,11 +472,6 @@ func (s *Server) serveIsolatedHostPreviewAsset(w http.ResponseWriter, r *http.Re
 				return
 			}
 		}
-	}
-	rel, err := filepath.Rel(hostDir, resolved)
-	if err != nil || rel == "." || !filepath.IsLocal(rel) {
-		writePreviewUnavailable(w, r, asset, http.StatusNotFound)
-		return
 	}
 	serveIsolatedLocalPreviewAsset(w, r, hostDir, asset, false, cfg)
 }
@@ -212,6 +483,10 @@ func serveIsolatedLocalPreviewAsset(w http.ResponseWriter, r *http.Request, root
 	} else if strings.HasSuffix(asset, "/") {
 		asset += "index.html"
 	}
+	if isBlockedLocalPreviewAsset(root, asset) {
+		writePreviewUnavailable(w, r, asset, http.StatusNotFound)
+		return
+	}
 	file, mediaType, err := workspace.OpenAsset(root, asset)
 	if errors.Is(err, workspace.ErrDirectory) {
 		if !strings.HasSuffix(r.URL.Path, "/") {
@@ -219,6 +494,10 @@ func serveIsolatedLocalPreviewAsset(w http.ResponseWriter, r *http.Request, root
 			return
 		}
 		asset = path.Join(asset, "index.html")
+		if isBlockedLocalPreviewAsset(root, asset) {
+			writePreviewUnavailable(w, r, asset, http.StatusNotFound)
+			return
+		}
 		file, mediaType, err = workspace.OpenAsset(root, asset)
 	}
 	if err != nil {

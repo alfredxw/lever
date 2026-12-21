@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -168,12 +169,15 @@ func New(cfg Config) (*Broker, error) {
 	checkOrigin := cfg.CheckOrigin
 	if checkOrigin == nil {
 		checkOrigin = func(r *http.Request) bool {
-			origin := r.Header.Get("Origin")
+			origin := strings.TrimSpace(r.Header.Get("Origin"))
 			if origin == "" {
 				return true
 			}
-			// Match Host or loopback origins by default; callers can tighten.
-			return strings.Contains(origin, r.Host)
+			u, err := url.Parse(origin)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+				return false
+			}
+			return strings.EqualFold(u.Host, r.Host)
 		}
 	}
 	b.wsHandler = centrifuge.NewWebsocketHandler(node, centrifuge.WebsocketConfig{

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -241,7 +242,11 @@ func (s *Server) hostFileRoute(mux *http.ServeMux, a *app.App) {
 			defer file.Close()
 			if htmlPreview && !download && mediaType == "text/html" {
 				hostDir := filepath.Dir(canonical)
-				target, ok := s.issueHTMLPreviewURL(r, htmlPreviewSession{rootDir: hostDir, hostCheck: true}, escapePreviewAssetPath(filepath.Base(canonical)))
+				sess := htmlPreviewSession{rootDir: hostDir, hostCheck: true}
+				if isBroadHostPreviewDir(hostDir) {
+					sess.singleFile = filepath.Base(canonical)
+				}
+				target, ok := s.issueHTMLPreviewURL(r, sess, escapePreviewAssetPath(filepath.Base(canonical)))
 				if !ok {
 					writePreviewUnavailable(w, r, canonical, http.StatusServiceUnavailable)
 					return
@@ -272,6 +277,31 @@ func (s *Server) hostFileRoute(mux *http.ServeMux, a *app.App) {
 		}
 		respond(w, v, err)
 	})
+}
+
+func isBroadHostPreviewDir(dir string) bool {
+	clean := filepath.Clean(dir)
+	if clean == "" || filepath.Dir(clean) == clean {
+		return true
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return false
+	}
+	candidates := []string{filepath.Clean(home)}
+	if resolved, err := filepath.EvalSymlinks(home); err == nil {
+		candidates = append(candidates, filepath.Clean(resolved))
+	}
+	for _, candidate := range candidates {
+		if runtime.GOOS == "windows" {
+			if strings.EqualFold(clean, candidate) {
+				return true
+			}
+		} else if clean == candidate {
+			return true
+		}
+	}
+	return false
 }
 
 func serveImageAsset(w http.ResponseWriter, r *http.Request, root, path string) {

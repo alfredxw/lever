@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -52,7 +53,7 @@ func IsLoopbackPreviewURL(raw string, blockedPorts ...int) bool {
 
 func parseLoopbackPreviewURL(raw string) (port int, host string, isBlank bool, ok bool) {
 	raw = strings.TrimSpace(raw)
-	if raw == "" || raw == "about:blank" {
+	if raw == "" || raw == "about:blank" || raw == "about:srcdoc" {
 		return 0, "", true, true
 	}
 	u, err := url.Parse(raw)
@@ -290,9 +291,20 @@ func ServeRemotePreviewWithOptions(ctx context.Context, clientWS *websocket.Conn
 	_ = os.Chmod(profileDir, 0o700)
 	defer os.RemoveAll(profileDir)
 
-	// Socket-level loopback confinement: resolve only localhost/*.localhost to
-	// 127.0.0.1, fail all external DNS, route any non-loopback IP literal to a
-	// dead loopback port (127.0.0.1:1), and disable WebRTC UDP leaks.
+	proxy, err := startPreviewLoopbackProxy(opts)
+	if err != nil {
+		_ = writePreviewJSON(ctx, clientWS, previewServerMsg{
+			Type:  "error",
+			Error: "Failed to initialize preview proxy: " + err.Error(),
+		})
+		return err
+	}
+	defer proxy.Close()
+
+	// Socket-level loopback confinement: route ALL browser traffic (including
+	// loopback HTTP, HTTPS CONNECT, WebSockets, Service Workers, Shared Workers,
+	// and popups via <-loopback) through our per-session authorizing loopback
+	// proxy, fail all external DNS, and disable WebRTC UDP leaks.
 	args := []string{
 		"--headless=new",
 		"--remote-debugging-port=0",
@@ -307,8 +319,8 @@ func ServeRemotePreviewWithOptions(ctx context.Context, clientWS *websocket.Conn
 		"--mute-audio",
 		"--hide-scrollbars",
 		"--host-resolver-rules=MAP localhost 127.0.0.1, MAP *.localhost 127.0.0.1, MAP * ~NOTFOUND",
-		"--proxy-server=http://127.0.0.1:1",
-		"--proxy-bypass-list=127.0.0.0/8;[::1];localhost;*.localhost",
+		"--proxy-server=http://" + proxy.Addr(),
+		"--proxy-bypass-list=<-loopback>",
 		"--webrtc-ip-handling-policy=disable_non_proxied_udp",
 		fmt.Sprintf("--window-size=%d,%d", width, height),
 		"about:blank",
@@ -330,10 +342,19 @@ func ServeRemotePreviewWithOptions(ctx context.Context, clientWS *websocket.Conn
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	killBrowser, releaseBrowser, ownErr := device.OwnProcess(cmd)
+	if ownErr != nil {
+		killBrowser = func() error {
+			device.TerminateCommand(cmd)
+			return nil
+		}
+		releaseBrowser = func() {}
+	}
 	defer func() {
 		procCancel()
-		device.TerminateCommand(cmd)
+		_ = killBrowser()
 		_ = cmd.Wait()
+		releaseBrowser()
 	}()
 
 	wsBaseURL, devtoolsPort, err := waitForDevToolsURLAndDrain(procCtx, stderr)
@@ -345,12 +366,13 @@ func ServeRemotePreviewWithOptions(ctx context.Context, clientWS *websocket.Conn
 		return err
 	}
 	// Register this Chromium instance's DevTools port globally so no peer port
-	// discovery, port tunnel, or concurrent preview session can reach it.
+	// discovery, port tunnel, proxy, or concurrent preview session can reach it.
+	proxy.SetDebugPort(devtoolsPort)
 	unregisterDevTools := device.RegisterInternalPort(devtoolsPort)
 	defer unregisterDevTools()
 
-	allBlockedPorts := append(append([]int{}, opts.BlockedPorts...), devtoolsPort)
-	if resolved, authErr := authorizeURL(procCtx, initialURL, devtoolsPort); authErr != nil {
+	allBlockedPorts := append(append([]int{}, opts.BlockedPorts...), devtoolsPort, proxy.Port())
+	if resolved, authErr := authorizeURL(procCtx, initialURL, devtoolsPort, proxy.Port()); authErr != nil {
 		_ = writePreviewJSON(ctx, clientWS, previewServerMsg{
 			Type:  "error",
 			Error: authErr.Error(),
@@ -386,7 +408,7 @@ func ServeRemotePreviewWithOptions(ctx context.Context, clientWS *websocket.Conn
 		curURL:       initialURL,
 		blockedPorts: allBlockedPorts,
 		authorizeURL: func(checkCtx context.Context, raw string) (string, error) {
-			return authorizeURL(checkCtx, raw, devtoolsPort)
+			return authorizeURL(checkCtx, raw, devtoolsPort, proxy.Port())
 		},
 	}
 
@@ -507,6 +529,333 @@ type cdpReply struct {
 	errMsg string
 }
 
+const fetchPortAuthCacheTTL = 2 * time.Second
+
+type proxyPortAuthEntry struct {
+	done        chan struct{}
+	connectHost string
+	allowed     bool
+	reason      string
+	expiresAt   time.Time
+}
+
+// previewLoopbackProxy enforces loopback-only host/port authorization for every
+// Chromium network request (HTTP, HTTPS CONNECT, WebSocket, Service Worker,
+// Shared Worker, and popups) when Chromium runs with --proxy-bypass-list=<-loopback>.
+type previewLoopbackProxy struct {
+	listener       net.Listener
+	unregisterPort func()
+	server         *http.Server
+	transport      *http.Transport
+	dialer         *net.Dialer
+	proxyPort      int
+	debugPort      atomic.Int32
+	blockedPorts   []int
+	authorizePort  func(ctx context.Context, port int) (connectHost string, allowed bool, reason string)
+	authCacheMu    sync.Mutex
+	authCache      map[int]*proxyPortAuthEntry
+	closeOnce      sync.Once
+}
+
+func startPreviewLoopbackProxy(opts PreviewOptions) (*previewLoopbackProxy, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	tcpAddr, ok := l.Addr().(*net.TCPAddr)
+	if !ok || tcpAddr.Port <= 0 {
+		_ = l.Close()
+		return nil, errors.New("preview proxy listener missing TCP port")
+	}
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	p := &previewLoopbackProxy{
+		listener:       l,
+		unregisterPort: device.RegisterInternalAddr(l.Addr()),
+		dialer:         dialer,
+		transport: &http.Transport{
+			Proxy:              nil,
+			DialContext:        dialer.DialContext,
+			DisableCompression: true,
+			ForceAttemptHTTP2:  false,
+			IdleConnTimeout:    30 * time.Second,
+		},
+		proxyPort:     tcpAddr.Port,
+		blockedPorts:  append([]int(nil), opts.BlockedPorts...),
+		authorizePort: opts.AuthorizePort,
+		authCache:     map[int]*proxyPortAuthEntry{},
+	}
+	p.server = &http.Server{
+		Handler:           p,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+	go func() {
+		_ = p.server.Serve(l)
+	}()
+	return p, nil
+}
+
+func (p *previewLoopbackProxy) Addr() string {
+	return p.listener.Addr().String()
+}
+
+func (p *previewLoopbackProxy) Port() int {
+	return p.proxyPort
+}
+
+func (p *previewLoopbackProxy) SetDebugPort(port int) {
+	p.debugPort.Store(int32(port))
+}
+
+func (p *previewLoopbackProxy) Close() error {
+	var err error
+	p.closeOnce.Do(func() {
+		if p.unregisterPort != nil {
+			p.unregisterPort()
+		}
+		if p.server != nil {
+			err = p.server.Close()
+		}
+		if p.listener != nil {
+			_ = p.listener.Close()
+		}
+		if p.transport != nil {
+			p.transport.CloseIdleConnections()
+		}
+	})
+	return err
+}
+
+func isPreviewLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (p *previewLoopbackProxy) authorizePortCached(ctx context.Context, port int) (string, bool, string) {
+	now := time.Now()
+	p.authCacheMu.Lock()
+	if p.authCache == nil {
+		p.authCache = map[int]*proxyPortAuthEntry{}
+	}
+	if entry, exists := p.authCache[port]; exists {
+		select {
+		case <-entry.done:
+			if now.Before(entry.expiresAt) {
+				ch, al, rs := entry.connectHost, entry.allowed, entry.reason
+				p.authCacheMu.Unlock()
+				return ch, al, rs
+			}
+		default:
+			p.authCacheMu.Unlock()
+			select {
+			case <-entry.done:
+				return entry.connectHost, entry.allowed, entry.reason
+			case <-ctx.Done():
+				return "", false, ctx.Err().Error()
+			}
+		}
+	}
+	entry := &proxyPortAuthEntry{done: make(chan struct{})}
+	p.authCache[port] = entry
+	p.authCacheMu.Unlock()
+
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if p.authorizePort != nil {
+		entry.connectHost, entry.allowed, entry.reason = p.authorizePort(checkCtx, port)
+		if !entry.allowed && entry.reason == "" {
+			entry.reason = "Navigation to this loopback port is forbidden"
+		}
+	} else {
+		if host, ok := device.ResolveListeningLoopbackHost(checkCtx, port, ""); ok {
+			entry.connectHost = host
+		}
+		entry.allowed = true
+	}
+	cancel()
+
+	if ctx.Err() == nil {
+		entry.expiresAt = time.Now().Add(fetchPortAuthCacheTTL)
+	}
+	close(entry.done)
+	return entry.connectHost, entry.allowed, entry.reason
+}
+
+func (p *previewLoopbackProxy) authorizeTarget(ctx context.Context, rawHost string, port int) (string, bool, string) {
+	if port < 1 || port > 65535 || !isPreviewLoopbackHost(rawHost) {
+		return "", false, "Remote preview only allows localhost / 127.0.0.1 / [::1] dev server URLs"
+	}
+	if port == p.proxyPort || device.IsInternalPort(port) {
+		return "", false, "Remote preview blocks internal host ports"
+	}
+	if dbg := int(p.debugPort.Load()); dbg > 0 && port == dbg {
+		return "", false, "Remote preview blocks internal host ports"
+	}
+	for _, bp := range p.blockedPorts {
+		if bp > 0 && port == bp {
+			return "", false, "Remote preview blocks internal host ports"
+		}
+	}
+	connectHost, allowed, reason := p.authorizePortCached(ctx, port)
+	if !allowed {
+		return "", false, reason
+	}
+	dialHost := strings.TrimSpace(connectHost)
+	if dialHost == "" {
+		cleanHost := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(rawHost), "["), "]")
+		if ip := net.ParseIP(cleanHost); ip != nil && ip.IsLoopback() {
+			dialHost = ip.String()
+		} else {
+			dialHost = device.LoopbackHostIPv4
+		}
+	}
+	return dialHost, true, ""
+}
+
+func (p *previewLoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect {
+		p.handleConnect(w, r)
+		return
+	}
+	scheme := strings.ToLower(strings.TrimSpace(r.URL.Scheme))
+	if scheme == "" {
+		scheme = "http"
+	}
+	if scheme != "http" && scheme != "https" {
+		http.Error(w, "Remote preview only allows http/https loopback requests", http.StatusForbidden)
+		return
+	}
+	host := r.URL.Hostname()
+	portStr := r.URL.Port()
+	if host == "" {
+		if h, ps, err := net.SplitHostPort(r.Host); err == nil {
+			host, portStr = h, ps
+		} else {
+			host = r.Host
+		}
+	}
+	port := 80
+	if scheme == "https" {
+		port = 443
+	}
+	if portStr != "" {
+		parsed, err := strconv.Atoi(portStr)
+		if err != nil || parsed < 1 || parsed > 65535 {
+			http.Error(w, "Invalid target port", http.StatusForbidden)
+			return
+		}
+		port = parsed
+	}
+	dialHost, allowed, reason := p.authorizeTarget(r.Context(), host, port)
+	if !allowed {
+		http.Error(w, reason, http.StatusForbidden)
+		return
+	}
+	targetHostPort := net.JoinHostPort(dialHost, strconv.Itoa(port))
+	origHost := r.Host
+	if origHost == "" {
+		origHost = r.URL.Host
+	}
+	rp := &httputil.ReverseProxy{
+		Transport:     p.transport,
+		FlushInterval: -1,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme = scheme
+			pr.Out.URL.Host = targetHostPort
+			if origHost != "" {
+				pr.Out.Host = origHost
+			}
+			pr.Out.Header.Del("Proxy-Connection")
+			pr.Out.Header.Del("Proxy-Authorization")
+			pr.Out.Header.Del("Proxy-Authenticate")
+		},
+		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
+			http.Error(rw, "Bad Gateway", http.StatusBadGateway)
+		},
+	}
+	rp.ServeHTTP(w, r)
+}
+
+func (p *previewLoopbackProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
+	target := strings.TrimSpace(r.Host)
+	if target == "" {
+		target = strings.TrimSpace(r.URL.Host)
+	}
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		http.Error(w, "Invalid CONNECT target", http.StatusBadRequest)
+		return
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		http.Error(w, "Invalid CONNECT port", http.StatusForbidden)
+		return
+	}
+	dialHost, allowed, reason := p.authorizeTarget(r.Context(), host, port)
+	if !allowed {
+		http.Error(w, reason, http.StatusForbidden)
+		return
+	}
+	upConn, err := p.dialer.DialContext(r.Context(), "tcp", net.JoinHostPort(dialHost, strconv.Itoa(port)))
+	if err != nil {
+		http.Error(w, "Failed to reach local target", http.StatusBadGateway)
+		return
+	}
+	clientConn, clientBuf, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		_ = upConn.Close()
+		http.Error(w, "Proxy hijack unavailable", http.StatusInternalServerError)
+		return
+	}
+	defer clientConn.Close()
+	defer upConn.Close()
+
+	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		return
+	}
+
+	var srcReader io.Reader = clientConn
+	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
+		srcReader = io.MultiReader(clientBuf.Reader, clientConn)
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(upConn, srcReader)
+		if tc, ok := upConn.(interface{ CloseWrite() error }); ok {
+			_ = tc.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(clientConn, upConn)
+		if tc, ok := clientConn.(interface{ CloseWrite() error }); ok {
+			_ = tc.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
+}
+
+type portAuthCacheEntry struct {
+	done      chan struct{}
+	allowed   bool
+	reason    string
+	expiresAt time.Time
+}
+
 type cdpPreviewSession struct {
 	cdp          *websocket.Conn
 	client       *websocket.Conn
@@ -524,6 +873,8 @@ type cdpPreviewSession struct {
 	picking      bool
 	blockedPorts []int
 	authorizeURL func(ctx context.Context, raw string) (string, error)
+	authCacheMu  sync.Mutex
+	authCache    map[int]*portAuthCacheEntry
 	moveBusy     atomic.Bool
 }
 
@@ -593,9 +944,203 @@ func (s *cdpPreviewSession) call(ctx context.Context, method string, params any)
 	}
 }
 
+func (s *cdpPreviewSession) writeCDP(ctx context.Context, method string, params any) error {
+	id := s.seq.Add(1)
+	payload := map[string]any{"id": id, "method": method}
+	if params != nil {
+		payload["params"] = params
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	wCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	s.cdpMu.Lock()
+	err = s.cdp.Write(wCtx, websocket.MessageText, raw)
+	s.cdpMu.Unlock()
+	return err
+}
+
+func (s *cdpPreviewSession) authorizeFetchRequest(ctx context.Context, rawURL string) (bool, string) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return false, "Blocked empty request URL"
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false, "Blocked malformed request URL"
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "about":
+		lower := strings.ToLower(trimmed)
+		if lower == "about:blank" || lower == "about:srcdoc" {
+			return true, ""
+		}
+		return false, "Remote preview only allows localhost / 127.0.0.1 / [::1] dev server URLs"
+	case "data", "javascript":
+		return true, ""
+	case "blob":
+		return s.authorizeBlobURL(ctx, trimmed)
+	case "http", "https", "ws", "wss":
+		checkURL := trimmed
+		if strings.EqualFold(u.Scheme, "ws") {
+			uCopy := *u
+			uCopy.Scheme = "http"
+			checkURL = uCopy.String()
+		} else if strings.EqualFold(u.Scheme, "wss") {
+			uCopy := *u
+			uCopy.Scheme = "https"
+			checkURL = uCopy.String()
+		}
+		if !IsLoopbackPreviewURL(checkURL, s.blockedPorts...) {
+			return false, "Remote preview only allows localhost / 127.0.0.1 / [::1] dev server URLs"
+		}
+		port, _, isBlank, ok := parseLoopbackPreviewURL(checkURL)
+		if !ok {
+			return false, "Remote preview only allows localhost / 127.0.0.1 / [::1] dev server URLs"
+		}
+		if isBlank || s.authorizeURL == nil {
+			return true, ""
+		}
+		return s.authorizeFetchPortCached(ctx, port, checkURL)
+	default:
+		return false, "Remote preview only allows localhost / 127.0.0.1 / [::1] dev server URLs"
+	}
+}
+
+func (s *cdpPreviewSession) authorizeBlobURL(ctx context.Context, raw string) (bool, string) {
+	inner := strings.TrimSpace(raw[len("blob:"):])
+	if inner == "" {
+		return false, "Blocked malformed blob URL"
+	}
+	lowerInner := strings.ToLower(inner)
+	if lowerInner == "null" || strings.HasPrefix(lowerInner, "null/") {
+		return true, ""
+	}
+	u, err := url.Parse(inner)
+	if err != nil {
+		return false, "Blocked malformed blob URL"
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false, "Remote preview only allows localhost / 127.0.0.1 / [::1] dev server URLs"
+	}
+	if !IsLoopbackPreviewURL(inner, s.blockedPorts...) {
+		return false, "Remote preview only allows localhost / 127.0.0.1 / [::1] dev server URLs"
+	}
+	port, _, isBlank, ok := parseLoopbackPreviewURL(inner)
+	if !ok {
+		return false, "Remote preview only allows localhost / 127.0.0.1 / [::1] dev server URLs"
+	}
+	if isBlank || s.authorizeURL == nil {
+		return true, ""
+	}
+	return s.authorizeFetchPortCached(ctx, port, inner)
+}
+
+func (s *cdpPreviewSession) authorizeNavigatedFrame(ctx context.Context, rawURL string, isSubframe bool) error {
+	trimmed := strings.TrimSpace(rawURL)
+	lower := strings.ToLower(trimmed)
+	if isSubframe {
+		if lower == "" ||
+			lower == "about:blank" ||
+			lower == "about:srcdoc" ||
+			lower == "chrome-error://chromewebdata/" ||
+			strings.HasPrefix(lower, "chrome-error://chromewebdata") ||
+			strings.HasPrefix(lower, "data:") {
+			return nil
+		}
+		if strings.HasPrefix(lower, "blob:") {
+			if allowed, reason := s.authorizeBlobURL(ctx, trimmed); !allowed {
+				if reason == "" {
+					reason = "Blocked unauthorized blob subframe"
+				}
+				return errors.New(reason)
+			}
+			return nil
+		}
+	}
+	if s.authorizeURL != nil {
+		_, err := s.authorizeURL(ctx, trimmed)
+		return err
+	}
+	if !IsLoopbackPreviewURL(trimmed, s.blockedPorts...) {
+		return errors.New("Blocked navigation outside localhost")
+	}
+	return nil
+}
+
+func (s *cdpPreviewSession) authorizeFetchPortCached(ctx context.Context, port int, checkURL string) (bool, string) {
+	now := time.Now()
+	s.authCacheMu.Lock()
+	if s.authCache == nil {
+		s.authCache = map[int]*portAuthCacheEntry{}
+	}
+	if entry, exists := s.authCache[port]; exists {
+		select {
+		case <-entry.done:
+			if now.Before(entry.expiresAt) {
+				allowed, reason := entry.allowed, entry.reason
+				s.authCacheMu.Unlock()
+				return allowed, reason
+			}
+		default:
+			s.authCacheMu.Unlock()
+			select {
+			case <-entry.done:
+				return entry.allowed, entry.reason
+			case <-ctx.Done():
+				return false, ctx.Err().Error()
+			}
+		}
+	}
+	entry := &portAuthCacheEntry{done: make(chan struct{})}
+	s.authCache[port] = entry
+	s.authCacheMu.Unlock()
+
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	_, err := s.authorizeURL(checkCtx, checkURL)
+	cancel()
+
+	if err == nil {
+		entry.allowed = true
+	} else {
+		entry.allowed = false
+		entry.reason = err.Error()
+	}
+	if ctx.Err() == nil {
+		entry.expiresAt = time.Now().Add(fetchPortAuthCacheTTL)
+	}
+	close(entry.done)
+	return entry.allowed, entry.reason
+}
+
+func (s *cdpPreviewSession) handleFetchRequestPaused(ctx context.Context, requestID, reqURL, resourceType string) {
+	allowed, reason := s.authorizeFetchRequest(ctx, reqURL)
+	if allowed {
+		_ = s.writeCDP(ctx, "Fetch.continueRequest", map[string]any{"requestId": requestID})
+		return
+	}
+	_ = s.writeCDP(ctx, "Fetch.failRequest", map[string]any{
+		"requestId":   requestID,
+		"errorReason": "BlockedByClient",
+	})
+	if resourceType == "Document" && reason != "" && s.client != nil {
+		s.sendJSON(ctx, previewServerMsg{Type: "error", Error: reason})
+	}
+}
+
 func (s *cdpPreviewSession) bootstrap(ctx context.Context, initialURL string, width, height int) error {
 	_, _ = s.call(ctx, "Page.enable", nil)
 	_, _ = s.call(ctx, "Runtime.enable", nil)
+	if _, err := s.call(ctx, "Fetch.enable", map[string]any{
+		"patterns": []map[string]any{
+			{"urlPattern": "*", "requestStage": "Request"},
+		},
+	}); err != nil {
+		return fmt.Errorf("failed to enable request authorization filter: %w", err)
+	}
 	_, _ = s.call(ctx, "Runtime.addBinding", map[string]any{"name": "__leverPickElement"})
 	_, _ = s.call(ctx, "Emulation.setDeviceMetricsOverride", map[string]any{
 		"width":             width,
@@ -673,6 +1218,17 @@ func (s *cdpPreviewSession) readCDPLoop(ctx context.Context) error {
 			go func() {
 				_, _ = s.call(ctx, "Page.handleJavaScriptDialog", map[string]any{"accept": false})
 			}()
+		case "Fetch.requestPaused":
+			var paused struct {
+				RequestID    string `json:"requestId"`
+				ResourceType string `json:"resourceType"`
+				Request      struct {
+					URL string `json:"url"`
+				} `json:"request"`
+			}
+			if json.Unmarshal(env.Params, &paused) == nil && paused.RequestID != "" {
+				go s.handleFetchRequestPaused(ctx, paused.RequestID, paused.Request.URL, paused.ResourceType)
+			}
 		case "Page.frameNavigated":
 			var nav struct {
 				Frame struct {
@@ -682,23 +1238,30 @@ func (s *cdpPreviewSession) readCDPLoop(ctx context.Context) error {
 				} `json:"frame"`
 			}
 			if json.Unmarshal(env.Params, &nav) == nil && nav.Frame.URL != "" {
-				var navErr error
-				if s.authorizeURL != nil {
-					_, navErr = s.authorizeURL(ctx, nav.Frame.URL)
-				} else if !IsLoopbackPreviewURL(nav.Frame.URL, s.blockedPorts...) {
-					navErr = errors.New("Blocked navigation outside localhost")
-				}
+				isSubframe := nav.Frame.ParentID != ""
+				navErr := s.authorizeNavigatedFrame(ctx, nav.Frame.URL, isSubframe)
 				if navErr != nil {
-					go func(isTop bool, msg string) {
-						_, _ = s.call(ctx, "Page.stopLoading", nil)
-						if isTop {
+					if isSubframe {
+						go func(frameID string) {
+							if frameID != "" {
+								_, _ = s.call(ctx, "Page.navigate", map[string]any{
+									"frameId": frameID,
+									"url":     "about:blank",
+								})
+							}
+						}(nav.Frame.ID)
+					} else {
+						go func(msg string) {
+							_, _ = s.call(ctx, "Page.stopLoading", nil)
 							_, _ = s.call(ctx, "Page.navigate", map[string]any{"url": "about:blank"})
-						}
-						s.sendJSON(ctx, previewServerMsg{Type: "error", Error: msg})
-					}(nav.Frame.ParentID == "", navErr.Error())
+							if s.client != nil {
+								s.sendJSON(ctx, previewServerMsg{Type: "error", Error: msg})
+							}
+						}(navErr.Error())
+					}
 					continue
 				}
-				if nav.Frame.ParentID == "" {
+				if !isSubframe {
 					s.stateMu.Lock()
 					s.curURL = nav.Frame.URL
 					s.stateMu.Unlock()

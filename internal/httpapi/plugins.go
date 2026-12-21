@@ -76,7 +76,7 @@ func (s *Server) pluginRoutes(mux *http.ServeMux) {
 		id := r.PathValue("id")
 		err := a.UpdatePlugin(r.Context(), id, false, true)
 		if err == nil {
-			s.revokePluginViews(id)
+			s.closePluginViewOrigin(id)
 		}
 		respond(w, map[string]bool{"uninstalled": true}, err)
 	})

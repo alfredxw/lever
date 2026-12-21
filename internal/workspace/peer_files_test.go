@@ -69,6 +69,10 @@ func TestPeerHostImageAllowed(t *testing.T) {
 		"/opt/project/pkg/sys/diagram.png",
 		"/opt/project/internal/proc/flow.png",
 		"/opt/project/auth/credentials/schema.png",
+		"/opt/project/.env.example",
+		"/opt/project/.env.sample",
+		"/opt/project/.env.template",
+		"/opt/project/.env.dist",
 		"/opt/example/Library/Mobile Documents/com~apple~CloudDocs/note.md",
 		"/opt/example/Library/Mobile Documents/iCloud~md~obsidian/Documents/Notes/daily.md",
 	}
@@ -89,6 +93,9 @@ func TestPeerHostImageAllowed(t *testing.T) {
 		"/opt/example/profile/.pypirc",
 		"/opt/example/profile/.pgpass",
 		"/opt/example/profile/.local/share/keyrings/login.keyring",
+		"/opt/example/app/.env",
+		"/opt/example/app/.env.local",
+		"/opt/example/app/.env.production",
 		"/opt/example/Library/Mobile Documents/iCloud~md~obsidian/Documents/Notes/auth.p8",
 		"/opt/example/Library/Mobile Documents/com~apple~CloudDocs/.ssh/id_rsa",
 		"/proc/self/environ",
@@ -152,6 +159,55 @@ func TestPeerReadAndListHost(t *testing.T) {
 	}
 	if _, err := PeerListHost(t.Context(), okFile, nil); err == nil {
 		t.Fatal("expected PeerListHost on regular file to fail")
+	}
+
+	// Secret .env* files are blocked by PeerReadHost, PeerListHost, and OpenPeerAsset,
+	// while .env.example stays allowed and workspace-scoped PeerFile editing still works.
+	for name, body := range map[string]string{
+		".env":            "SECRET=1\n",
+		".env.local":      "SECRET=2\n",
+		".env.production": "SECRET=3\n",
+		".env.example":    "EXAMPLE=ok\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, secretName := range []string{".env", ".env.local", ".env.production"} {
+		if _, err := PeerReadHost(filepath.Join(dir, secretName)); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("PeerReadHost(%s) err = %v, want os.ErrPermission", secretName, err)
+		}
+		if _, _, err := OpenPeerAsset(dir, secretName, ""); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("OpenPeerAsset(%s) err = %v, want os.ErrPermission", secretName, err)
+		}
+	}
+	if gotEx, err := PeerReadHost(filepath.Join(dir, ".env.example")); err != nil || gotEx.Content != "EXAMPLE=ok\n" {
+		t.Fatalf("PeerReadHost(.env.example) = %+v, %v", gotEx, err)
+	}
+	if f, _, err := OpenPeerAsset(dir, ".env.example", ""); err != nil {
+		t.Fatalf("OpenPeerAsset(.env.example) failed: %v", err)
+	} else {
+		f.Close()
+	}
+	hostEntries, err := PeerListHost(t.Context(), dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secretName := range []string{".env", ".env.local", ".env.production"} {
+		if slices.ContainsFunc(hostEntries, func(e model.FileEntry) bool { return e.Name == secretName }) {
+			t.Fatalf("PeerListHost leaked %s", secretName)
+		}
+	}
+	if !slices.ContainsFunc(hostEntries, func(e model.FileEntry) bool { return e.Name == ".env.example" }) {
+		t.Fatalf("PeerListHost hid allowed .env.example: %+v", hostEntries)
+	}
+	// Exposed workspace PeerFile API still allows reading and editing .env.
+	wsEnv, err := PeerFile(dir, ".env", "", nil)
+	if err != nil || wsEnv.Content != "SECRET=1\n" {
+		t.Fatalf("workspace PeerFile(.env) read = %+v, %v", wsEnv, err)
+	}
+	if _, err := PeerFile(dir, ".env", "", &model.FileWrite{Content: "SECRET=updated\n", Version: wsEnv.Version, RootPath: dir}); err != nil {
+		t.Fatalf("workspace PeerFile(.env) write failed: %v", err)
 	}
 }
 

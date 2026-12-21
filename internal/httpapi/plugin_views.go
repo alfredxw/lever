@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,22 +25,7 @@ var pluginViewBridgeJS []byte
 //go:embed plugin_view_theme.css
 var pluginViewThemeCSS []byte
 
-const (
-	maxPluginViewSessions = 512
-	maxHTMLPreviewSessions = 512
-	htmlPreviewSessionTTL  = 4 * time.Hour
-)
-
-type htmlPreviewSession struct {
-	rootDir       string
-	singleFile    string
-	hostCheck     bool
-	visualization bool
-	nodeID        string
-	peerPrefix    string
-	parentOrigin  string
-	lastUsed      time.Time
-}
+const maxPluginViewSessions = 512
 
 type pluginViewSessionEntry struct {
 	installID    string
@@ -50,15 +36,39 @@ type pluginViewSessionEntry struct {
 	createdAt    time.Time
 }
 
-type pluginViewServer struct {
+type pluginOriginServer struct {
+	installID      string
 	listener       net.Listener
 	unregisterPort func()
 	http           *http.Server
-	origin   string
-	host     string
-	mu       sync.Mutex
-	sessions map[string]pluginViewSessionEntry
-	previews map[string]*htmlPreviewSession
+	origin         string
+	host           string
+	mu             sync.Mutex
+	sessions       map[string]pluginViewSessionEntry
+	closeOnce      sync.Once
+}
+
+func (srv *pluginOriginServer) close(ctx context.Context) error {
+	var err error
+	srv.closeOnce.Do(func() {
+		err = srv.http.Shutdown(ctx)
+		if closeErr := srv.listener.Close(); closeErr != nil && !isNetClosed(closeErr) {
+			if err == nil {
+				err = closeErr
+			}
+		}
+		if srv.unregisterPort != nil {
+			srv.unregisterPort()
+		}
+	})
+	return err
+}
+
+type pluginViewManager struct {
+	loopbackHost string
+	mu           sync.Mutex
+	closed       bool
+	origins      map[string]*pluginOriginServer
 }
 
 var pluginViewAssetTypes = map[string]string{
@@ -75,33 +85,59 @@ var pluginViewAssetTypes = map[string]string{
 }
 
 func (s *Server) initPluginViews(loopbackHost string) error {
-	l, err := net.Listen("tcp", net.JoinHostPort(loopbackHost, "0"))
-	if err != nil {
-		return err
+	s.pluginViews = &pluginViewManager{
+		loopbackHost: loopbackHost,
+		origins:      make(map[string]*pluginOriginServer),
 	}
-	pv := &pluginViewServer{
+	return nil
+}
+
+func (s *Server) isolatedFrameSrc() string {
+	if s.pluginViews != nil && s.pluginViews.loopbackHost != "" {
+		return "http://" + net.JoinHostPort(s.pluginViews.loopbackHost, "*")
+	}
+	if s.htmlPreviews != nil && s.htmlPreviews.origin != "" {
+		return s.htmlPreviews.origin
+	}
+	return ""
+}
+
+func (s *Server) pluginOriginFor(installID string) (*pluginOriginServer, error) {
+	mgr := s.pluginViews
+	if mgr == nil {
+		return nil, errors.New("plugin views server is not available")
+	}
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+	if mgr.closed {
+		return nil, errors.New("plugin views server is closed")
+	}
+	if srv, ok := mgr.origins[installID]; ok {
+		return srv, nil
+	}
+	l, err := net.Listen("tcp", net.JoinHostPort(mgr.loopbackHost, "0"))
+	if err != nil {
+		return nil, err
+	}
+	srv := &pluginOriginServer{
+		installID:      installID,
 		listener:       l,
 		unregisterPort: device.RegisterInternalAddr(l.Addr()),
 		origin:         "http://" + l.Addr().String(),
-		host:     l.Addr().String(),
-		sessions: make(map[string]pluginViewSessionEntry),
-		previews: make(map[string]*htmlPreviewSession),
+		host:           l.Addr().String(),
+		sessions:       make(map[string]pluginViewSessionEntry),
 	}
-	pv.http = &http.Server{
-		Handler:           s.pluginViewHandler(pv),
+	srv.http = &http.Server{
+		Handler:           s.pluginViewHandler(srv),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    32 << 10,
 	}
-	s.pluginViews = pv
-	return nil
-}
-
-func (s *Server) pluginViewsOrigin() string {
-	if s.pluginViews == nil {
-		return ""
-	}
-	return s.pluginViews.origin
+	mgr.origins[installID] = srv
+	go func() {
+		_ = srv.http.Serve(l)
+	}()
+	return srv, nil
 }
 
 func (s *Server) revokePluginViews(installID string) {
@@ -109,26 +145,54 @@ func (s *Server) revokePluginViews(installID string) {
 		return
 	}
 	s.pluginViews.mu.Lock()
-	defer s.pluginViews.mu.Unlock()
-	for token, entry := range s.pluginViews.sessions {
-		if entry.installID == installID {
-			delete(s.pluginViews.sessions, token)
-		}
+	srv := s.pluginViews.origins[installID]
+	s.pluginViews.mu.Unlock()
+	if srv == nil {
+		return
 	}
+	srv.mu.Lock()
+	clear(srv.sessions)
+	srv.mu.Unlock()
+}
+
+func (s *Server) closePluginViewOrigin(installID string) {
+	mgr := s.pluginViews
+	if mgr == nil || installID == "" {
+		return
+	}
+	mgr.mu.Lock()
+	srv := mgr.origins[installID]
+	delete(mgr.origins, installID)
+	mgr.mu.Unlock()
+	if srv == nil {
+		return
+	}
+	srv.mu.Lock()
+	clear(srv.sessions)
+	srv.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = srv.close(ctx)
 }
 
 func (s *Server) closePluginViews(ctx context.Context) error {
 	if s.pluginViews == nil {
 		return nil
 	}
-	err := s.pluginViews.http.Shutdown(ctx)
-	if closeErr := s.pluginViews.listener.Close(); closeErr != nil && !isNetClosed(closeErr) {
-		if err == nil {
-			err = closeErr
-		}
+	s.pluginViews.mu.Lock()
+	s.pluginViews.closed = true
+	servers := make([]*pluginOriginServer, 0, len(s.pluginViews.origins))
+	for id, srv := range s.pluginViews.origins {
+		servers = append(servers, srv)
+		delete(s.pluginViews.origins, id)
 	}
-	if s.pluginViews.unregisterPort != nil {
-		s.pluginViews.unregisterPort()
+	s.pluginViews.mu.Unlock()
+
+	var err error
+	for _, srv := range servers {
+		if closeErr := srv.close(ctx); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
 	}
 	return err
 }
@@ -154,6 +218,11 @@ func (s *Server) createPluginViewSession(w http.ResponseWriter, r *http.Request)
 		respond(w, nil, &app.Error{Status: http.StatusBadGateway, Message: err.Error()})
 		return
 	}
+	srv, err := s.pluginOriginFor(p.ID)
+	if err != nil {
+		respond(w, nil, &app.Error{Status: http.StatusServiceUnavailable, Message: "Plugin views server is not available"})
+		return
+	}
 	parentOrigin := s.URL
 	if reqOrigin := r.Header.Get("Origin"); reqOrigin != "" && s.allowsOrigin(reqOrigin) {
 		parentOrigin = reqOrigin
@@ -161,20 +230,20 @@ func (s *Server) createPluginViewSession(w http.ResponseWriter, r *http.Request)
 	token := strings.ReplaceAll(app.ID()+app.ID(), "-", "")
 	nonce := strings.ReplaceAll(app.ID(), "-", "")
 
-	s.pluginViews.mu.Lock()
-	if len(s.pluginViews.sessions) >= maxPluginViewSessions {
+	srv.mu.Lock()
+	if len(srv.sessions) >= maxPluginViewSessions {
 		var oldestKey string
 		var oldestTime time.Time
-		for k, v := range s.pluginViews.sessions {
+		for k, v := range srv.sessions {
 			if oldestKey == "" || v.createdAt.Before(oldestTime) {
 				oldestKey, oldestTime = k, v.createdAt
 			}
 		}
 		if oldestKey != "" {
-			delete(s.pluginViews.sessions, oldestKey)
+			delete(srv.sessions, oldestKey)
 		}
 	}
-	s.pluginViews.sessions[token] = pluginViewSessionEntry{
+	srv.sessions[token] = pluginViewSessionEntry{
 		installID:    p.ID,
 		viewID:       view.ID,
 		revision:     p.Revision,
@@ -182,22 +251,22 @@ func (s *Server) createPluginViewSession(w http.ResponseWriter, r *http.Request)
 		parentOrigin: parentOrigin,
 		createdAt:    time.Now(),
 	}
-	s.pluginViews.mu.Unlock()
+	srv.mu.Unlock()
 
-	viewURL := s.pluginViews.origin + "/v/" + token + "/" + url.PathEscape(entryFile) +
+	viewURL := srv.origin + "/v/" + token + "/" + url.PathEscape(entryFile) +
 		"?__lever_nonce=" + url.QueryEscape(nonce) +
 		"&__lever_parent=" + url.QueryEscape(parentOrigin)
 
 	respond(w, model.PluginViewSession{
 		URL:          viewURL,
-		Origin:       s.pluginViews.origin,
+		Origin:       srv.origin,
 		Token:        token,
 		Nonce:        nonce,
 		ParentOrigin: parentOrigin,
 	}, nil)
 }
 
-func (s *Server) pluginViewHandler(pv *pluginViewServer) http.Handler {
+func (s *Server) pluginViewHandler(srv *pluginOriginServer) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /__lever/bridge.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
@@ -212,13 +281,10 @@ func (s *Server) pluginViewHandler(pv *pluginViewServer) http.Handler {
 		_, _ = w.Write(pluginViewThemeCSS)
 	})
 	mux.HandleFunc("GET /v/{token}/{asset...}", func(w http.ResponseWriter, r *http.Request) {
-		s.servePluginViewAsset(w, r, pv)
-	})
-	mux.HandleFunc("GET /p/{token}/{asset...}", func(w http.ResponseWriter, r *http.Request) {
-		s.serveIsolatedHTMLPreview(w, r, pv)
+		s.servePluginViewAsset(w, r, srv)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != pv.host {
+		if r.Host != srv.host {
 			http.Error(w, "Unexpected host", http.StatusForbidden)
 			return
 		}
@@ -230,20 +296,20 @@ func (s *Server) pluginViewHandler(pv *pluginViewServer) http.Handler {
 	})
 }
 
-func (s *Server) servePluginViewAsset(w http.ResponseWriter, r *http.Request, pv *pluginViewServer) {
+func (s *Server) servePluginViewAsset(w http.ResponseWriter, r *http.Request, srv *pluginOriginServer) {
 	token := r.PathValue("token")
-	pv.mu.Lock()
-	sess, ok := pv.sessions[token]
-	pv.mu.Unlock()
-	if !ok {
+	srv.mu.Lock()
+	sess, ok := srv.sessions[token]
+	srv.mu.Unlock()
+	if !ok || sess.installID != srv.installID {
 		http.NotFound(w, r)
 		return
 	}
 	p, view, err := s.App.PluginView(r.Context(), sess.installID, sess.viewID)
 	if err != nil || p.Revision != sess.revision {
-		pv.mu.Lock()
-		delete(pv.sessions, token)
-		pv.mu.Unlock()
+		srv.mu.Lock()
+		delete(srv.sessions, token)
+		srv.mu.Unlock()
 		http.NotFound(w, r)
 		return
 	}
@@ -272,8 +338,7 @@ func (s *Server) servePluginViewAsset(w http.ResponseWriter, r *http.Request, pv
 		mediaType = explicit
 	}
 
-	isHTML := ext == ".html" || ext == ".htm"
-	setPluginViewHeaders(w, r, mediaType, isHTML, s.frameAncestors(sess.parentOrigin), view.ConnectOrigins)
+	setPluginViewHeaders(w, r, mediaType, s.frameAncestors(sess.parentOrigin), view.ConnectOrigins)
 	http.ServeContent(w, r, "", time.Time{}, file)
 }
 
@@ -297,13 +362,27 @@ func (s *Server) frameAncestors(parentOrigin string) string {
 	return strings.Join(ancestors, " ")
 }
 
-func setPluginViewHeaders(w http.ResponseWriter, r *http.Request, mediaType string, isHTML bool, frameAncestors string, connectOrigins []string) {
+func isActivePluginViewDocument(mediaType string) bool {
+	mt := strings.ToLower(strings.TrimSpace(strings.Split(mediaType, ";")[0]))
+	switch mt {
+	case "text/html", "image/svg+xml", "application/xhtml+xml", "application/xml", "text/xml":
+		return true
+	default:
+		return false
+	}
+}
+
+func setPluginViewHeaders(w http.ResponseWriter, r *http.Request, mediaType string, frameAncestors string, connectOrigins []string) {
 	w.Header().Set("Content-Type", mediaType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "no-store")
-	if isHTML {
+	if isActivePluginViewDocument(mediaType) {
 		if dest := r.Header.Get("Sec-Fetch-Dest"); dest != "" && dest != "iframe" {
+			if dest == "image" && strings.HasPrefix(strings.ToLower(mediaType), "image/svg+xml") {
+				w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors "+frameAncestors)
+				return
+			}
 			w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors "+frameAncestors)
 			return
 		}
