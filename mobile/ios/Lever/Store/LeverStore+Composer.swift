@@ -740,13 +740,34 @@ extension LeverStore {
         )
     }
 
+    private func matchesMentionQuery(name: String, description: String, query q: String) -> Bool {
+        guard !q.isEmpty else { return true }
+        let lowerName = name.lowercased()
+        let lowerDesc = description.lowercased()
+        if lowerName.contains(q) || lowerDesc.contains(q) {
+            return true
+        }
+        let compactQ = q.components(separatedBy: .whitespacesAndNewlines).joined()
+        if !compactQ.isEmpty {
+            let compactName = lowerName.components(separatedBy: .whitespacesAndNewlines).joined()
+            let compactDesc = lowerDesc.components(separatedBy: .whitespacesAndNewlines).joined()
+            if compactName.contains(compactQ) || compactDesc.contains(compactQ) {
+                return true
+            }
+        }
+        let tokens = q.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        return tokens.count > 1 && tokens.allSatisfy { token in
+            lowerName.contains(token) || lowerDesc.contains(token)
+        }
+    }
+
     /// Returns grouped `@` mention candidates (Topics, Chats, Agents) for live Composer suggestions.
     func mentionCandidates(
         deviceId: String,
         currentAgentId: String,
         currentSessionId: String?,
         query rawQuery: String
-    ) -> [(label: String, items: [MessageReference])] {
+    ) -> [(label: String, items: [MentionCandidate])] {
         let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let records = mergedIndex(for: deviceId)
 
@@ -757,28 +778,35 @@ extension LeverStore {
             if r.kind == "chat" { chatsById[r.id] = r }
         }
 
-        var topicRefs: [(TimeInterval, MessageReference)] = []
-        var chatRefs: [(TimeInterval, MessageReference)] = []
+        var topicRefs: [(TimeInterval, MentionCandidate)] = []
+        var chatRefs: [(TimeInterval, MentionCandidate)] = []
         for sess in records where sess.kind == "session" && sess.id != currentSessionId {
             guard let cid = sess.chatId, let chat = chatsById[cid] else { continue }
             let agentName = sess.agentId.flatMap { agentsById[$0] } ?? chat.agentId.flatMap { agentsById[$0] } ?? ""
             let chatTitle = (chat.title?.isEmpty == false) ? chat.title! : L("主对话", "Main Chat")
-            let t = sess.latestSessionActivity.timestamp
+            let activity = sess.latestSessionActivity
+            let t = activity.timestamp
             if sess.type == "topic" {
                 let title = (sess.title?.isEmpty == false) ? sess.title! : L("独立话题", "Topic")
                 let desc = [agentName, chatTitle].filter { !$0.isEmpty }.joined(separator: " · ")
-                if q.isEmpty || title.lowercased().contains(q) || desc.lowercased().contains(q) {
-                    topicRefs.append((t, MessageReference(
-                        kind: "topic", name: title, refId: sess.id, path: nil,
-                        provider: nil, description: desc, argumentHint: nil, start: nil, end: nil
+                if matchesMentionQuery(name: title, description: desc, query: q) {
+                    topicRefs.append((t, MentionCandidate(
+                        reference: MessageReference(
+                            kind: "topic", name: title, refId: sess.id, path: nil,
+                            provider: nil, description: desc, argumentHint: nil, start: nil, end: nil
+                        ),
+                        activityAt: activity.raw
                     )))
                 }
             } else if sess.type == "main" {
                 let desc = [agentName, L("主对话", "Main Chat")].filter { !$0.isEmpty }.joined(separator: " · ")
-                if q.isEmpty || chatTitle.lowercased().contains(q) || desc.lowercased().contains(q) {
-                    chatRefs.append((t, MessageReference(
-                        kind: "chat", name: chatTitle, refId: sess.id, path: nil,
-                        provider: nil, description: desc, argumentHint: nil, start: nil, end: nil
+                if matchesMentionQuery(name: chatTitle, description: desc, query: q) {
+                    chatRefs.append((t, MentionCandidate(
+                        reference: MessageReference(
+                            kind: "chat", name: chatTitle, refId: sess.id, path: nil,
+                            provider: nil, description: desc, argumentHint: nil, start: nil, end: nil
+                        ),
+                        activityAt: activity.raw
                     )))
                 }
             }
@@ -790,7 +818,7 @@ extension LeverStore {
         let allowedRules = currentAgent?.delegations ?? []
         let allowsRemote = currentAgent?.allowsRemoteDelegation ?? true
 
-        var agentRefs: [MessageReference] = []
+        var agentRefs: [MentionCandidate] = []
         if policy != "none" {
             for r in records where r.kind == "agent" && r.id != currentAgentId && r.canAcceptDelegations {
                 if policy == "selected" {
@@ -799,10 +827,13 @@ extension LeverStore {
                 }
                 let name = (r.title?.isEmpty == false) ? r.title! : r.id
                 let desc = r.description ?? r.model ?? ""
-                if q.isEmpty || name.lowercased().contains(q) || desc.lowercased().contains(q) {
-                    agentRefs.append(MessageReference(
-                        kind: "agent", name: name, refId: r.id, path: nil,
-                        provider: nil, description: desc, argumentHint: nil, start: nil, end: nil
+                if matchesMentionQuery(name: name, description: desc, query: q) {
+                    agentRefs.append(MentionCandidate(
+                        reference: MessageReference(
+                            kind: "agent", name: name, refId: r.id, path: nil,
+                            provider: nil, description: desc, argumentHint: nil, start: nil, end: nil
+                        ),
+                        activityAt: nil
                     ))
                 }
             }
@@ -819,22 +850,22 @@ extension LeverStore {
                     guard seenRemote.insert(remoteKey).inserted else { continue }
                     let descParts = [target.deviceName, target.description ?? target.model ?? ""].filter { !$0.isEmpty }
                     let desc = descParts.joined(separator: " · ")
-                    if q.isEmpty
-                        || target.name.lowercased().contains(q)
-                        || target.deviceName.lowercased().contains(q)
-                        || desc.lowercased().contains(q) {
-                        agentRefs.append(MessageReference(
-                            kind: "agent",
-                            name: target.name,
-                            refId: target.agentId,
-                            path: nil,
-                            provider: target.provider,
-                            description: desc,
-                            argumentHint: nil,
-                            start: nil,
-                            end: nil,
-                            deviceId: target.deviceId,
-                            deviceName: target.deviceName
+                    if matchesMentionQuery(name: target.name, description: desc, query: q) {
+                        agentRefs.append(MentionCandidate(
+                            reference: MessageReference(
+                                kind: "agent",
+                                name: target.name,
+                                refId: target.agentId,
+                                path: nil,
+                                provider: target.provider,
+                                description: desc,
+                                argumentHint: nil,
+                                start: nil,
+                                end: nil,
+                                deviceId: target.deviceId,
+                                deviceName: target.deviceName
+                            ),
+                            activityAt: nil
                         ))
                     }
                 }
@@ -850,22 +881,22 @@ extension LeverStore {
                         guard seenRemote.insert(remoteKey).inserted else { continue }
                         let name = (r.title?.isEmpty == false) ? r.title! : r.id
                         let desc = [otherHost.name, r.description ?? r.model ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
-                        if q.isEmpty
-                            || name.lowercased().contains(q)
-                            || otherHost.name.lowercased().contains(q)
-                            || desc.lowercased().contains(q) {
-                            agentRefs.append(MessageReference(
-                                kind: "agent",
-                                name: name,
-                                refId: r.id,
-                                path: nil,
-                                provider: r.provider,
-                                description: desc,
-                                argumentHint: nil,
-                                start: nil,
-                                end: nil,
-                                deviceId: otherHost.id,
-                                deviceName: otherHost.name
+                        if matchesMentionQuery(name: name, description: desc, query: q) {
+                            agentRefs.append(MentionCandidate(
+                                reference: MessageReference(
+                                    kind: "agent",
+                                    name: name,
+                                    refId: r.id,
+                                    path: nil,
+                                    provider: r.provider,
+                                    description: desc,
+                                    argumentHint: nil,
+                                    start: nil,
+                                    end: nil,
+                                    deviceId: otherHost.id,
+                                    deviceName: otherHost.name
+                                ),
+                                activityAt: nil
                             ))
                         }
                     }
@@ -873,10 +904,16 @@ extension LeverStore {
             }
         }
 
-        var groups: [(String, [MessageReference])] = []
-        let sortedTopics = topicRefs.sorted { $0.0 > $1.0 }.prefix(24).map(\.1)
+        var groups: [(String, [MentionCandidate])] = []
+        let sortedTopics = topicRefs
+            .sorted { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1.id < $1.1.id }
+            .prefix(24)
+            .map(\.1)
         if !sortedTopics.isEmpty { groups.append((L("话题", "Topics"), Array(sortedTopics))) }
-        let sortedChats = chatRefs.sorted { $0.0 > $1.0 }.prefix(12).map(\.1)
+        let sortedChats = chatRefs
+            .sorted { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1.id < $1.1.id }
+            .prefix(12)
+            .map(\.1)
         if !sortedChats.isEmpty { groups.append((L("对话", "Chats"), Array(sortedChats))) }
         if !agentRefs.isEmpty { groups.append((L("协作 Agent", "Collaborators"), agentRefs)) }
         return groups

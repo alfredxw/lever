@@ -40,12 +40,15 @@ import {
   PopoverContent,
 } from "@/components/ui/popover";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
+import { conversationActivityAt } from "@/features/agents/topicOrder";
 import {
   rankMentionGroups,
   searchComposerOptions,
 } from "@/features/chat/composerSearch";
 import { displayChatTitle } from "@/features/chat/conversationTitle";
+import { formatMessageTime } from "@/features/chat/messageTime";
 import { textPrompt } from "@/features/chat/prompt";
+import { useLocalDayKey } from "@/hooks/useLocalDayKey";
 import { NoteAgentsContext } from "./AgentMentionView";
 import {
   NoteConversationsContext,
@@ -256,7 +259,8 @@ export function TaskNoteEditor({
   onFindText: (text: string, replace?: boolean) => void;
   assetInput: React.RefObject<HTMLInputElement | null>;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  useLocalDayKey();
   const id = useId();
   const [suggestion, setSuggestion] = useState<SuggestionQuery>();
   const suggestionRef = useRef<SuggestionQuery>(undefined);
@@ -468,12 +472,17 @@ export function TaskNoteEditor({
         ]
           .filter(Boolean)
           .join(" · ");
+        const activityAt = conversationActivityAt(
+          session,
+          isTopic ? undefined : chat,
+        );
         return {
           id: "conv:" + session.id,
           name: label,
           description,
           label,
           subtitle: description,
+          timestamp: activityAt || undefined,
           icon: MessageCircle,
           conversation: {
             id: session.id,
@@ -499,7 +508,9 @@ export function TaskNoteEditor({
       .sort(compareMentionConversations);
 
     const conversationOptions = query
-      ? searchComposerOptions(sortedConversations, query).slice(0, 30)
+      ? searchComposerOptions(sortedConversations, query, {
+          preserveOrder: true,
+        }).slice(0, 30)
       : [
           ...sortedConversations
             .filter(
@@ -1439,6 +1450,16 @@ export function TaskNoteEditor({
               {group.items.map((item) => {
                 const subtitle =
                   "subtitle" in item ? item.subtitle : undefined;
+                const timestamp =
+                  "timestamp" in item ? item.timestamp : undefined;
+                const formattedTime = formatMessageTime(
+                  timestamp,
+                  i18n.language,
+                  {
+                    formatYesterday: (time) =>
+                      t("chat.yesterdayTime", { time }),
+                  },
+                );
                 return (
                   <Button
                     key={item.id}
@@ -1454,7 +1475,7 @@ export function TaskNoteEditor({
                     }
                     title={
                       subtitle
-                        ? `${item.label}\n${subtitle}`
+                        ? `${item.label}\n${[subtitle, formattedTime?.full].filter(Boolean).join(" · ")}`
                         : item.label +
                           ("hint" in item && item.hint
                             ? " · " + item.hint
@@ -1476,8 +1497,19 @@ export function TaskNoteEditor({
                     {!group.grid &&
                       (subtitle ? (
                         <span className="task-mention-option-text">
-                          <span className="task-mention-option-title">
-                            {item.label}
+                          <span className="task-mention-option-head">
+                            <span className="task-mention-option-title">
+                              {item.label}
+                            </span>
+                            {formattedTime && (
+                              <time
+                                className="task-mention-option-time"
+                                dateTime={timestamp}
+                                title={formattedTime.full}
+                              >
+                                {formattedTime.displayed}
+                              </time>
+                            )}
                           </span>
                           <span className="task-mention-option-meta">
                             {subtitle}

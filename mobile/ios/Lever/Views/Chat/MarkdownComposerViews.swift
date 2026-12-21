@@ -1443,7 +1443,7 @@ struct ExpandedComposerSheetView: View {
     private var bottomDock: some View {
         VStack(spacing: 0) {
             if let trigger = activeTrigger {
-                let mentionGroups: [(label: String, items: [MessageReference])] = {
+                let mentionGroups: [(label: String, items: [MentionCandidate])] = {
                     if case .mention(_, let q) = trigger {
                         return store.mentionCandidates(
                             deviceId: deviceId,

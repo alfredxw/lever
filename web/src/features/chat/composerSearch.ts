@@ -52,16 +52,59 @@ export function rankMentionGroups<
   return [...groups].sort((a, b) => score(a) - score(b));
 }
 
+export type SearchComposerOptionsConfig = {
+  preserveOrder?: boolean;
+};
+
+function matchesDirectQuery(
+  name: string,
+  description: string,
+  search: string,
+): boolean {
+  if (name.includes(search) || description.includes(search)) return true;
+  const compactSearch = search.replace(/\s+/g, "");
+  if (
+    compactSearch &&
+    (name.replace(/\s+/g, "").includes(compactSearch) ||
+      description.replace(/\s+/g, "").includes(compactSearch))
+  ) {
+    return true;
+  }
+  const tokens = search.split(/\s+/).filter(Boolean);
+  return (
+    tokens.length > 1 &&
+    tokens.every(
+      (token) => name.includes(token) || description.includes(token),
+    )
+  );
+}
+
 // Names support abbreviations; descriptions only match contiguous text.
 export function searchComposerOptions<T extends SearchOption>(
   options: readonly T[],
   query: string,
+  config?: SearchComposerOptionsConfig,
 ): T[] {
   const search = query
     .trim()
     .replace(/^[/、]+/, "")
     .toLowerCase();
   if (!search) return [...options];
+
+  if (config?.preserveOrder) {
+    const direct: T[] = [];
+    const fuzzy: T[] = [];
+    for (const option of options) {
+      const name = option.name.replace(/^\/+/, "").toLowerCase();
+      const description = option.description.toLowerCase();
+      if (matchesDirectQuery(name, description, search)) {
+        direct.push(option);
+      } else if (Number.isFinite(scoreMatch(name, search, "name"))) {
+        fuzzy.push(option);
+      }
+    }
+    return [...direct, ...fuzzy];
+  }
 
   return options
     .map((option) => ({

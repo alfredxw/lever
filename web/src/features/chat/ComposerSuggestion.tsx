@@ -16,8 +16,11 @@ import {
   Target,
   Terminal,
 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
+import { useLocalDayKey } from "@/hooks/useLocalDayKey";
 import type { ComposerOption } from "./composerActions";
+import { formatMessageTime } from "./messageTime";
 import { ReferenceIcon } from "./References";
 
 const icons = {
@@ -51,7 +54,10 @@ export function ComposerSuggestion({
   onHighlight: () => void;
   onChoose: () => void;
 }) {
-  const { name, description, action, command, native, reference } = option;
+  const { t, i18n } = useTranslation();
+  useLocalDayKey();
+  const { name, description, timestamp, action, command, native, reference } =
+    option;
   const goal = native && (name === "/goal" || name.startsWith("/goal "));
   const icon = command ?? action;
   const Icon = icon
@@ -68,6 +74,9 @@ export function ComposerSuggestion({
       ? description
       : undefined;
   const detail = shortcut ? undefined : description;
+  const formattedTime = formatMessageTime(timestamp, i18n.language, {
+    formatYesterday: (time) => t("chat.yesterdayTime", { time }),
+  });
   return (
     <Button
       type="button"
@@ -78,7 +87,10 @@ export function ComposerSuggestion({
       aria-selected={selected}
       aria-label={reference?.kind === "file" ? reference.name : undefined}
       className="composer-suggestion"
-      title={reference?.path || [name, description].filter(Boolean).join(" · ")}
+      title={
+        reference?.path ||
+        [name, description, formattedTime?.full].filter(Boolean).join(" · ")
+      }
       onPointerMove={onHighlight}
       onMouseDown={(event) => event.preventDefault()}
       onClick={onChoose}
@@ -93,6 +105,15 @@ export function ComposerSuggestion({
         {detail && <span className="suggestion-description">{detail}</span>}
         {shortcut && <kbd className="suggestion-shortcut">{shortcut}</kbd>}
       </span>
+      {formattedTime && (
+        <time
+          className="suggestion-time"
+          dateTime={timestamp}
+          title={formattedTime.full}
+        >
+          {formattedTime.displayed}
+        </time>
+      )}
       {action === "command" || action === "mention" || action === "goal" ? (
         <ChevronRight className="size-3.5" aria-hidden="true" />
       ) : (

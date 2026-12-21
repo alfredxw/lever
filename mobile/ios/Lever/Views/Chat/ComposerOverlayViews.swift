@@ -1904,7 +1904,7 @@ struct ComposerSuggestionTray: View {
     let trigger: ComposerTrigger
     let skills: [MessageReference]
     let slashCommands: [SlashCommandOption]
-    let mentionGroups: [(label: String, items: [MessageReference])]
+    let mentionGroups: [(label: String, items: [MentionCandidate])]
     let allowModeCommands: Bool
     let onSelectSkill: (MessageReference) -> Void
     let onSelectSlashCommand: (String) -> Void
@@ -2112,7 +2112,9 @@ struct ComposerSuggestionTray: View {
                         case .mention:
                             ForEach(mentionGroups, id: \.label) { group in
                                 sectionTitle(group.label)
-                                ForEach(group.items) { ref in
+                                ForEach(group.items) { item in
+                                    let ref = item.reference
+                                    let timeText = LeverDate.mentionTime(item.activityAt)
                                     Button {
                                         Haptics.light()
                                         onSelectMention(ref)
@@ -2142,6 +2144,14 @@ struct ComposerSuggestionTray: View {
                                                             .padding(.vertical, 1)
                                                             .background(Capsule().fill(LeverTheme.surfaceInset))
                                                     }
+                                                    Spacer(minLength: 6)
+                                                    if !timeText.isEmpty {
+                                                        Text(timeText)
+                                                            .font(.system(size: 11).monospacedDigit())
+                                                            .foregroundStyle(LeverTheme.inkTertiary)
+                                                            .lineLimit(1)
+                                                            .layoutPriority(1)
+                                                    }
                                                 }
                                                 if let desc = ref.description, !desc.isEmpty {
                                                     Text(desc)
@@ -2150,7 +2160,6 @@ struct ComposerSuggestionTray: View {
                                                         .lineLimit(1)
                                                 }
                                             }
-                                            Spacer()
                                         }
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 8.5)
@@ -2207,7 +2216,7 @@ struct MentionPickerSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
 
-    private var groups: [(label: String, items: [MessageReference])] {
+    private var groups: [(label: String, items: [MentionCandidate])] {
         store.mentionCandidates(
             deviceId: deviceId,
             currentAgentId: currentAgentId,
@@ -2226,7 +2235,9 @@ struct MentionPickerSheetView: View {
                 } else {
                     ForEach(groups, id: \.label) { group in
                         Section(group.label) {
-                            ForEach(group.items) { ref in
+                            ForEach(group.items) { item in
+                                let ref = item.reference
+                                let timeText = LeverDate.mentionTime(item.activityAt)
                                 let targetDev = (ref.deviceId?.isEmpty == false) ? ref.deviceId! : deviceId
                                 let agentRec = (ref.kind == "agent" && ref.refId != nil)
                                     ? store.agentRecord(deviceId: targetDev, agentId: ref.refId!)
@@ -2266,6 +2277,14 @@ struct MentionPickerSheetView: View {
                                                         .padding(.vertical, 1.5)
                                                         .background(Capsule().fill(LeverTheme.surfaceInset))
                                                 }
+                                                Spacer(minLength: 6)
+                                                if !timeText.isEmpty {
+                                                    Text(timeText)
+                                                        .font(.system(size: 11.5).monospacedDigit())
+                                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                                        .lineLimit(1)
+                                                        .layoutPriority(1)
+                                                }
                                             }
                                             if let desc = ref.description, !desc.isEmpty {
                                                 Text(desc)
@@ -2274,7 +2293,6 @@ struct MentionPickerSheetView: View {
                                                     .lineLimit(1)
                                             }
                                         }
-                                        Spacer()
                                     }
                                     .contentShape(Rectangle())
                                 }

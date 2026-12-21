@@ -8,6 +8,10 @@ import type {
   RemoteAgentTarget,
   ResourceReferenceGroup,
 } from "@/api/types.gen";
+import {
+  compareIsoTimestamps,
+  conversationActivityAt,
+} from "@/features/agents/topicOrder";
 import { cwdBasename } from "@/features/terminal/terminalReference";
 import { listTerminals } from "@/features/terminal/terminalSession";
 import type { ComposerOption } from "./composerActions";
@@ -113,31 +117,53 @@ export function useMentionSources(
     if (!enabled) return [];
     const data = overview.data;
     const agents = new Map(data?.agents.map((agent) => [agent.id, agent.name]));
-    const chats = new Map(
-      data?.chats.map((chat) => [chat.id, displayChatTitle(chat, t)]),
-    );
-    const conversations = [...(data?.conversations ?? [])]
+    const chats = new Map(data?.chats.map((chat) => [chat.id, chat]));
+    const conversationOptions: ComposerOption[] = [
+      ...(data?.conversations ?? []),
+    ]
       .filter((session) => session.id !== sessionId)
-      .sort((a, b) => b.messageAt.localeCompare(a.messageAt))
-      .map((session): Reference => {
+      .map((session) => {
         const topic = session.kind === "topic";
         const chat = chats.get(session.chatId);
-        return {
+        const chatTitle = chat ? displayChatTitle(chat, t) : undefined;
+        const activityAt = conversationActivityAt(
+          session,
+          topic ? undefined : chat,
+        );
+        const name =
+          (topic ? session.title : chatTitle) ||
+          t(topic ? "chat.topic" : "workspace.newChat");
+        const description = [
+          t(topic ? "chat.topic" : "workspace.chat"),
+          topic && chatTitle,
+          agents.get(session.agentId),
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        const reference: Reference = {
           id: session.id,
           path: "",
           kind: topic ? "topic" : "chat",
-          name:
-            (topic ? session.title : chat) ||
-            t(topic ? "chat.topic" : "workspace.newChat"),
-          description: [
-            t(topic ? "chat.topic" : "workspace.chat"),
-            topic && chat,
-            agents.get(session.agentId),
-          ]
-            .filter(Boolean)
-            .join(" · "),
+          name,
+          description,
         };
-      });
+        return {
+          activityAt,
+          option: {
+            id: `${reference.kind}:${reference.id}`,
+            name,
+            description,
+            timestamp: activityAt || undefined,
+            reference,
+          } satisfies ComposerOption,
+        };
+      })
+      .sort(
+        (a, b) =>
+          compareIsoTimestamps(b.activityAt, a.activityAt) ||
+          a.option.id.localeCompare(b.option.id),
+      )
+      .map(({ option }) => option);
     const collaborators: Reference[] = [
       ...(data?.agents ?? [])
         .filter((agent) => !agent.archived && collaboratorIds?.includes(agent.id))
@@ -232,9 +258,16 @@ export function useMentionSources(
     return [
       {
         label: t("composer.terminalsGroup"),
-        options: searchComposerOptions(terminalOptions, query),
+        options: searchComposerOptions(terminalOptions, query, {
+          preserveOrder: true,
+        }),
       },
-      group(t("composer.conversationsGroup"), conversations),
+      {
+        label: t("composer.conversationsGroup"),
+        options: searchComposerOptions(conversationOptions, query, {
+          preserveOrder: true,
+        }),
+      },
       group(t("composer.workItemsGroup"), [
         ...(board.data ?? []),
         ...noteRefs.filter((ref) => ref.kind === "noteTask"),

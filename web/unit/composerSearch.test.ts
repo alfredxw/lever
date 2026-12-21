@@ -159,3 +159,90 @@ test("mention and command triggers still match multi-word titles, paths, and sla
     },
   );
 });
+
+test("preserveOrder keeps recency order for same-title and varied-length conversations", () => {
+  // Ordered most-recent-first, with IDs deliberately opposite alphabetical order.
+  const conversations = [
+    {
+      id: "topic:zzz-newest",
+      name: "Lever 通用机制横向对标审视 - 第1步落地",
+      description: "话题 · Lever 通用机制横向对标审视 · lever",
+    },
+    {
+      id: "topic:mmm-second",
+      name: "Lever 通用机制横向对标审视",
+      description: "话题 · Lever 通用机制横向对标审视 · lever",
+    },
+    {
+      id: "topic:aaa-oldest",
+      name: "Lever 通用机制横向对标审视",
+      description: "话题 · Lever 通用机制横向对标审视 · lever",
+    },
+  ];
+
+  // Whitespace-omitted query ("lever通用") still matches directly and preserves recency.
+  assert.deepEqual(
+    searchComposerOptions(conversations, "lever通用", {
+      preserveOrder: true,
+    }).map(({ id }) => id),
+    ["topic:zzz-newest", "topic:mmm-second", "topic:aaa-oldest"],
+  );
+
+  // Empty query returns the exact pre-sorted recency order.
+  assert.deepEqual(
+    searchComposerOptions(conversations, "", { preserveOrder: true }).map(
+      ({ id }) => id,
+    ),
+    ["topic:zzz-newest", "topic:mmm-second", "topic:aaa-oldest"],
+  );
+});
+
+test("preserveOrder ranks direct and multi-token matches before fuzzy fallbacks while preserving recency", () => {
+  const conversations = [
+    {
+      id: "topic:fuzzy-newest",
+      name: "Live event viewer error",
+      description: "话题 · 主对话 · ops",
+    },
+    {
+      id: "topic:desc-recent",
+      name: "修复同步报错",
+      description: "话题 · 主对话 · lever",
+    },
+    {
+      id: "topic:title-older",
+      name: "Lever 架构",
+      description: "话题 · 主对话 · lever",
+    },
+    {
+      id: "topic:abbrev-recent",
+      name: "gh-fix-ci",
+      description: "话题 · 主对话 · ci",
+    },
+  ];
+
+  // Direct matches (whether in description or title) stay strictly in recency order
+  // ahead of accidental fuzzy subsequence matches ("Live event viewer error").
+  assert.deepEqual(
+    searchComposerOptions(conversations, "lever", { preserveOrder: true }).map(
+      ({ id }) => id,
+    ),
+    ["topic:desc-recent", "topic:title-older", "topic:fuzzy-newest"],
+  );
+
+  // Multi-word queries can span name and description.
+  assert.deepEqual(
+    searchComposerOptions(conversations, "lever 报错", {
+      preserveOrder: true,
+    }).map(({ id }) => id),
+    ["topic:desc-recent"],
+  );
+
+  // Fuzzy abbreviations still match as fallback.
+  assert.deepEqual(
+    searchComposerOptions(conversations, "gfc", { preserveOrder: true }).map(
+      ({ id }) => id,
+    ),
+    ["topic:abbrev-recent"],
+  );
+});

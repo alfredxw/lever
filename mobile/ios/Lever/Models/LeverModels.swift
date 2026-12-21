@@ -523,6 +523,13 @@ struct MessageReference: Codable, Sendable, Equatable, Hashable, Identifiable {
     }
 }
 
+struct MentionCandidate: Identifiable, Equatable, Sendable {
+    let reference: MessageReference
+    let activityAt: String?
+
+    var id: String { reference.id }
+}
+
 struct SlashCommandOption: Codable, Sendable, Equatable, Hashable, Identifiable {
     let name: String
     let description: String?
@@ -2748,6 +2755,35 @@ enum LeverDate {
         f.dateFormat = "M/d"
         return f
     }()
+    private static let zhSameYearDateTime: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 HH:mm"
+        return f
+    }()
+    private static let zhOtherYearDateTime: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "yyyy年M月d日 HH:mm"
+        return f
+    }()
+    private static let enSameYearDateTime: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US")
+        f.dateFormat = "MMM d, HH:mm"
+        return f
+    }()
+    private static let enOtherYearDateTime: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US")
+        f.dateFormat = "MMM d, yyyy, HH:mm"
+        return f
+    }()
+    private static let mentionTimeCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 2048
+        return c
+    }()
 
     static func isoString(from date: Date = Date()) -> String {
         lock.lock()
@@ -2795,6 +2831,42 @@ enum LeverDate {
             lock.unlock()
         }
         compactCache.setObject(result as NSString, forKey: key)
+        return result
+    }
+
+    static func mentionTime(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty else { return "" }
+        let resolvedLang = AppLocalization.shared.resolved
+        let cal = Calendar.current
+        let now = Date()
+        let dayComps = cal.dateComponents([.year, .month, .day], from: now)
+        let dayKey = "\(dayComps.year ?? 0)-\(dayComps.month ?? 0)-\(dayComps.day ?? 0)"
+        let key = "\(dayKey)|\(resolvedLang.languageTag)|\(raw)" as NSString
+        if let hit = mentionTimeCache.object(forKey: key) {
+            return hit as String
+        }
+        guard let date = parse(raw) else { return "" }
+        let isToday = cal.isDateInToday(date)
+        let isYesterday = !isToday && cal.isDateInYesterday(date)
+        let sameYear = cal.component(.year, from: date) == cal.component(.year, from: now)
+        lock.lock()
+        let result: String
+        if isToday {
+            result = timeOnly.string(from: date)
+        } else if isYesterday {
+            let t = timeOnly.string(from: date)
+            result = resolvedLang.isChinese ? "昨天 \(t)" : "Yesterday \(t)"
+        } else if sameYear {
+            result = resolvedLang.isChinese
+                ? zhSameYearDateTime.string(from: date)
+                : enSameYearDateTime.string(from: date)
+        } else {
+            result = resolvedLang.isChinese
+                ? zhOtherYearDateTime.string(from: date)
+                : enOtherYearDateTime.string(from: date)
+        }
+        lock.unlock()
+        mentionTimeCache.setObject(result as NSString, forKey: key)
         return result
     }
 }

@@ -23,6 +23,7 @@ export type ComposerOption = {
   id: string;
   name: string;
   description: string;
+  timestamp?: string;
   reference?: Reference;
   terminalTarget?: ComposerTerminalTarget;
   command?: ComposerCommand;

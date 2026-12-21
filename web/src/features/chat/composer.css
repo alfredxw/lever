@@ -457,6 +457,12 @@ button.inline-reference > span {
   flex: 1;
   color: var(--muted-foreground);
 }
+.suggestion-time {
+  flex-shrink: 0;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
 .composer-suggestion > .suggestion-enter {
   opacity: 0;
   width: 13px;
