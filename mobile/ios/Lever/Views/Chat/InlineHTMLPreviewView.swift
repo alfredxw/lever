@@ -366,12 +366,23 @@ enum InlineHTMLLinkExtractor {
 
 // MARK: - Bounded In-Memory HTML Preview Cache
 
+enum HTMLPreviewSourceKind: Equatable, Hashable, Sendable {
+    case run
+    case workspace(rootId: String)
+    case host
+}
+
+struct InlineHTMLPreviewDocument: Equatable, Sendable {
+    let html: String
+    let sourceKind: HTMLPreviewSourceKind
+}
+
 final class InlineHTMLPreviewCache: @unchecked Sendable {
     static let shared = InlineHTMLPreviewCache()
     private static let maxPreviewBytes = 2 * 1024 * 1024
 
     private struct Entry {
-        let html: String
+        let document: InlineHTMLPreviewDocument
         let cost: Int
         var order: Int
     }
@@ -404,24 +415,28 @@ final class InlineHTMLPreviewCache: @unchecked Sendable {
         }
     }
 
-    func cached(for key: String) -> String? {
+    func cachedDocument(for key: String) -> InlineHTMLPreviewDocument? {
         state.withLock { st in
             guard var entry = st.entries[key] else { return nil }
             st.counter += 1
             entry.order = st.counter
             st.entries[key] = entry
-            return entry.html
+            return entry.document
         }
     }
 
-    private func store(_ html: String, for key: String) {
-        let cost = max(64, html.utf8.count)
+    func cached(for key: String) -> String? {
+        cachedDocument(for: key)?.html
+    }
+
+    private func store(_ document: InlineHTMLPreviewDocument, for key: String) {
+        let cost = max(64, document.html.utf8.count)
         state.withLock { st in
             if let existing = st.entries[key] {
                 st.totalCost -= existing.cost
             }
             st.counter += 1
-            st.entries[key] = Entry(html: html, cost: cost, order: st.counter)
+            st.entries[key] = Entry(document: document, cost: cost, order: st.counter)
             st.totalCost += cost
             while st.entries.count > countLimit || (st.totalCost > costLimit && st.entries.count > 1) {
                 guard let victim = st.entries.min(by: { $0.value.order < $1.value.order })?.key,
@@ -442,6 +457,14 @@ final class InlineHTMLPreviewCache: @unchecked Sendable {
         target: ChatFileLinkTarget,
         forceReload: Bool
     ) async throws -> String {
+        try await fetchDocument(media: media, target: target, forceReload: forceReload).html
+    }
+
+    func fetchDocument(
+        media: MarkdownMediaLoader,
+        target: ChatFileLinkTarget,
+        forceReload: Bool
+    ) async throws -> InlineHTMLPreviewDocument {
         guard media.canAccessWorkspace, let device = media.device, !device.isEmpty else {
             throw NSError(
                 domain: "LeverHTMLPreview",
@@ -450,7 +473,7 @@ final class InlineHTMLPreviewCache: @unchecked Sendable {
             )
         }
         let key = cacheKey(device: device, runId: media.runId, path: target.path)
-        if !forceReload, let hit = cached(for: key) {
+        if !forceReload, let hit = cachedDocument(for: key) {
             return hit
         }
 
@@ -467,9 +490,9 @@ final class InlineHTMLPreviewCache: @unchecked Sendable {
             if !previewPath.isEmpty {
                 do {
                     let (data, _) = try await LeverBridge.shared.fetchBinaryWithContentType(previewPath)
-                    let html = try decodeHTML(data)
-                    store(html, for: key)
-                    return html
+                    let doc = InlineHTMLPreviewDocument(html: try decodeHTML(data), sourceKind: .run)
+                    store(doc, for: key)
+                    return doc
                 } catch {
                     lastError = error
                 }
@@ -499,9 +522,12 @@ final class InlineHTMLPreviewCache: @unchecked Sendable {
                     path: resolved.path
                 )
                 let (data, _) = try await LeverBridge.shared.fetchBinaryWithContentType(rawPath)
-                let html = try decodeHTML(data)
-                store(html, for: key)
-                return html
+                let doc = InlineHTMLPreviewDocument(
+                    html: try decodeHTML(data),
+                    sourceKind: .workspace(rootId: resolved.root.id)
+                )
+                store(doc, for: key)
+                return doc
             }
         }
 
@@ -511,9 +537,9 @@ final class InlineHTMLPreviewCache: @unchecked Sendable {
             if !rawPath.isEmpty {
                 do {
                     let (data, _) = try await LeverBridge.shared.fetchBinaryWithContentType(rawPath)
-                    let html = try decodeHTML(data)
-                    store(html, for: key)
-                    return html
+                    let doc = InlineHTMLPreviewDocument(html: try decodeHTML(data), sourceKind: .host)
+                    store(doc, for: key)
+                    return doc
                 } catch {
                     lastError = error
                 }
@@ -1110,15 +1136,28 @@ struct HTMLPreviewAssetContext: Equatable, Sendable {
     var explicitRootId: String? = nil
     var isHost: Bool = false
 
-    init?(media: MarkdownMediaLoader) {
+    init?(media: MarkdownMediaLoader, sourceKind: HTMLPreviewSourceKind? = nil) {
         guard media.canAccessWorkspace, let device = media.device, !device.isEmpty else {
             return nil
         }
         self.device = device
-        self.runId = media.runId
         self.agentId = media.agentId
         self.roots = media.roots
         self.primaryRootId = media.primaryRootId
+        switch sourceKind {
+        case .host:
+            self.runId = nil
+            self.explicitRootId = nil
+            self.isHost = true
+        case .workspace(let rootId):
+            self.runId = nil
+            self.explicitRootId = rootId
+            self.isHost = false
+        case .run, nil:
+            self.runId = media.runId
+            self.explicitRootId = nil
+            self.isHost = false
+        }
     }
 
     init(device: String, agentId: String, root: WorkspaceRoot) {
@@ -1128,7 +1167,84 @@ struct HTMLPreviewAssetContext: Equatable, Sendable {
         self.isHost = root.isHost
     }
 
+    private static let allowedWebAssetExtensions: Set<String> = [
+        "html", "htm",
+        "css", "js", "mjs", "cjs",
+        "json", "map", "webmanifest", "wasm",
+        "txt", "md", "csv", "tsv", "xml", "yaml", "yml",
+        "glsl", "vert", "frag", "obj", "mtl", "glb", "gltf", "bin",
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "avif", "bmp",
+        "woff", "woff2", "ttf", "otf", "eot",
+        "mp3", "mp4", "webm", "wav", "ogg", "m4a", "oga", "ogv", "m4v", "aac", "flac", "opus",
+    ]
+
+    private static let sensitiveDirectorySegments: Set<String> = [
+        ".git", ".ssh", ".gnupg", ".aws", ".kube", ".azure", ".gcloud",
+        ".docker", ".lever", "keychains", "launchagents", "launchdaemons",
+    ]
+
+    private static let sensitiveFilenames: Set<String> = [
+        "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk",
+        "authorized_keys", ".netrc", ".npmrc", ".pypirc", ".pgpass",
+        ".git-credentials", ".vault-token", "credentials", "credentials.json",
+        "application_default_credentials.json", "shadow", "sudoers",
+        ".htaccess", ".htpasswd",
+    ]
+
+    static func isSensitivePath(_ path: String) -> Bool {
+        let normalized = path.replacingOccurrences(of: "\\", with: "/")
+        let segments = normalized.split(separator: "/", omittingEmptySubsequences: true)
+            .map { $0.lowercased() }
+        guard let last = segments.last else { return true }
+        for seg in segments {
+            if seg == "." || seg == ".." || sensitiveDirectorySegments.contains(seg) {
+                return true
+            }
+            if seg == ".env" || seg.hasPrefix(".env.") {
+                return true
+            }
+        }
+        if sensitiveFilenames.contains(last) {
+            return true
+        }
+        return false
+    }
+
+    private static func isSensitiveFilename(_ path: String) -> Bool {
+        let normalized = path.replacingOccurrences(of: "\\", with: "/")
+        guard let last = normalized.split(separator: "/", omittingEmptySubsequences: true).last?.lowercased() else {
+            return true
+        }
+        if last == "." || last == ".." || last == ".env" || last.hasPrefix(".env.") {
+            return true
+        }
+        return sensitiveFilenames.contains(last)
+    }
+
+    static func isAllowedWebAssetPath(_ path: String) -> Bool {
+        guard !path.isEmpty,
+              path.count <= 4096,
+              !path.hasPrefix("//"),
+              !path.hasSuffix("/"),
+              !path.contains("\\"),
+              !path.contains("\0") else {
+            return false
+        }
+        let segments = path.split(separator: "/", omittingEmptySubsequences: true)
+        if segments.isEmpty || segments.contains(".") || segments.contains("..") {
+            return false
+        }
+        guard !isSensitiveFilename(path) else {
+            return false
+        }
+        let ext = (path as NSString).pathExtension.lowercased()
+        return allowedWebAssetExtensions.contains(ext)
+    }
+
     func fetchAsset(path: String) async throws -> (Data, String) {
+        guard Self.isAllowedWebAssetPath(path) else {
+            throw NSError(domain: "LeverHTMLPreview", code: 403, userInfo: nil)
+        }
         if let runId, !runId.isEmpty {
             let apiPath = WorkspaceAPI.runPreviewBinaryPath(
                 device: device,
@@ -1136,10 +1252,11 @@ struct HTMLPreviewAssetContext: Equatable, Sendable {
                 kind: "asset",
                 path: path
             )
-            if !apiPath.isEmpty,
-               let (data, ct) = try? await LeverBridge.shared.fetchBinaryWithContentType(apiPath) {
-                return (data, Self.mimeType(for: path, fallback: ct))
+            guard !apiPath.isEmpty else {
+                throw NSError(domain: "LeverHTMLPreview", code: 404, userInfo: nil)
             }
+            let (data, ct) = try await LeverBridge.shared.fetchBinaryWithContentType(apiPath)
+            return (data, Self.mimeType(for: path, fallback: ct))
         }
         if !isHost, let agentId, !agentId.isEmpty {
             if let rootId = explicitRootId, !rootId.isEmpty {
@@ -1149,10 +1266,11 @@ struct HTMLPreviewAssetContext: Equatable, Sendable {
                     rootId: rootId,
                     path: path
                 )
-                if !rawPath.isEmpty,
-                   let (data, ct) = try? await LeverBridge.shared.fetchBinaryWithContentType(rawPath) {
-                    return (data, Self.mimeType(for: path, fallback: ct))
+                guard !rawPath.isEmpty else {
+                    throw NSError(domain: "LeverHTMLPreview", code: 404, userInfo: nil)
                 }
+                let (data, ct) = try await LeverBridge.shared.fetchBinaryWithContentType(rawPath)
+                return (data, Self.mimeType(for: path, fallback: ct))
             } else {
                 let target = ChatFileLinkTarget(
                     path: path,
@@ -1173,14 +1291,15 @@ struct HTMLPreviewAssetContext: Equatable, Sendable {
                         rootId: resolved.root.id,
                         path: resolved.path
                     )
-                    if !rawPath.isEmpty,
-                       let (data, ct) = try? await LeverBridge.shared.fetchBinaryWithContentType(rawPath) {
-                        return (data, Self.mimeType(for: path, fallback: ct))
+                    guard !rawPath.isEmpty else {
+                        throw NSError(domain: "LeverHTMLPreview", code: 404, userInfo: nil)
                     }
+                    let (data, ct) = try await LeverBridge.shared.fetchBinaryWithContentType(rawPath)
+                    return (data, Self.mimeType(for: path, fallback: ct))
                 }
             }
         }
-        if isHost || path.hasPrefix("/") || path.hasPrefix("~/") {
+        if isHost {
             let rawPath = WorkspaceAPI.rawHostFileBinaryPath(device: device, path: path)
             if !rawPath.isEmpty {
                 let (data, ct) = try await LeverBridge.shared.fetchBinaryWithContentType(rawPath)
@@ -1196,18 +1315,40 @@ struct HTMLPreviewAssetContext: Equatable, Sendable {
         case "css": return "text/css; charset=utf-8"
         case "js", "mjs", "cjs": return "text/javascript; charset=utf-8"
         case "json", "map": return "application/json; charset=utf-8"
+        case "webmanifest": return "application/manifest+json; charset=utf-8"
+        case "txt": return "text/plain; charset=utf-8"
+        case "md": return "text/markdown; charset=utf-8"
+        case "csv": return "text/csv; charset=utf-8"
+        case "tsv": return "text/tab-separated-values; charset=utf-8"
+        case "xml": return "application/xml; charset=utf-8"
+        case "yaml", "yml": return "text/yaml; charset=utf-8"
+        case "glsl", "vert", "frag", "obj", "mtl": return "text/plain; charset=utf-8"
+        case "gltf": return "model/gltf+json; charset=utf-8"
+        case "glb": return "model/gltf-binary"
+        case "bin": return "application/octet-stream"
         case "svg": return "image/svg+xml"
         case "png": return "image/png"
         case "jpg", "jpeg": return "image/jpeg"
         case "gif": return "image/gif"
         case "webp": return "image/webp"
+        case "avif": return "image/avif"
+        case "bmp": return "image/bmp"
         case "ico": return "image/x-icon"
         case "woff2": return "font/woff2"
         case "woff": return "font/woff"
         case "ttf": return "font/ttf"
         case "otf": return "font/otf"
+        case "eot": return "application/vnd.ms-fontobject"
         case "wasm": return "application/wasm"
-        case "txt", "md", "csv": return "text/plain; charset=utf-8"
+        case "mp3": return "audio/mpeg"
+        case "wav": return "audio/wav"
+        case "ogg", "oga", "opus": return "audio/ogg"
+        case "m4a": return "audio/mp4"
+        case "aac": return "audio/aac"
+        case "flac": return "audio/flac"
+        case "mp4", "m4v": return "video/mp4"
+        case "webm": return "video/webm"
+        case "ogv": return "video/ogg"
         default:
             return fallback.isEmpty ? "application/octet-stream" : fallback
         }
@@ -1348,32 +1489,91 @@ struct SandboxedInteractiveHTMLWebView: UIViewRepresentable {
         return comps.url
     }
 
-    static func resolvePreviewLink(_ url: URL, baseURL: URL?) -> (path: String, fragment: String)? {
+    private static func resolveConfinedPreviewPath(_ url: URL, baseURL: URL?) -> (mapped: String, sensitivityPath: String)? {
         guard url.scheme?.lowercased() == previewScheme,
-              url.host?.lowercased() == previewHost else {
+              url.host?.lowercased() == previewHost,
+              let basePath = baseURL?.path else {
+            return nil
+        }
+        let rawAbsolute = url.absoluteString.lowercased()
+        if rawAbsolute.contains("%00") || rawAbsolute.contains("\0") || rawAbsolute.contains("%5c") || rawAbsolute.contains("\\") {
+            return nil
+        }
+        let prefix: String
+        if basePath.hasPrefix("/__rel__/") {
+            prefix = "/__rel__/"
+        } else if basePath.hasPrefix("/__abs__/") {
+            prefix = "/__abs__/"
+        } else if basePath.hasPrefix("/__home__/") {
+            prefix = "/__home__/"
+        } else {
+            return nil
+        }
+        guard let lastSlash = basePath.lastIndex(of: "/") else {
+            return nil
+        }
+        let baseDir = String(basePath[...lastSlash])
+        guard baseDir.hasPrefix(prefix) else {
+            return nil
+        }
+
+        let confinedRoot: String
+        if prefix == "/__rel__/" {
+            // Workspace files are already confined to the workspace root on the backend;
+            // allow multi-directory relative assets/links like `../assets/app.js` or `../other.html`.
+            confinedRoot = "/__rel__/"
+        } else {
+            // Host files stay confined to the HTML file's own directory, and broad roots `/` & `~/`
+            // are never allowed to read or navigate to arbitrary sibling entries.
+            guard baseDir.count > prefix.count else {
+                return nil
+            }
+            confinedRoot = baseDir
+        }
+
+        let resolvedPath = url.standardized.path
+        guard !resolvedPath.hasSuffix("/"),
+              resolvedPath.count > confinedRoot.count,
+              resolvedPath.hasPrefix(confinedRoot) else {
+            return nil
+        }
+        let allSegments = resolvedPath.split(separator: "/", omittingEmptySubsequences: true)
+        if allSegments.contains(".") || allSegments.contains("..") {
+            return nil
+        }
+
+        // Enforce sensitivity strictly on the relative subpath inside the confined root/baseDir,
+        // never on ancestor directories above `baseDir` (so `~/.lever/...` or `.../.docker/...` work).
+        let sensitivityPath: String
+        if resolvedPath.hasPrefix(baseDir) {
+            sensitivityPath = String(resolvedPath.dropFirst(baseDir.count))
+        } else {
+            sensitivityPath = String(resolvedPath.dropFirst(confinedRoot.count))
+        }
+        guard !sensitivityPath.isEmpty,
+              !HTMLPreviewAssetContext.isSensitivePath(sensitivityPath) else {
+            return nil
+        }
+
+        let mapped: String
+        if prefix == "/__rel__/" {
+            mapped = String(resolvedPath.dropFirst("/__rel__/".count))
+        } else if prefix == "/__abs__/" {
+            mapped = "/" + String(resolvedPath.dropFirst("/__abs__/".count))
+        } else {
+            mapped = "~/" + String(resolvedPath.dropFirst("/__home__/".count))
+        }
+        return (mapped, sensitivityPath)
+    }
+
+    static func resolvePreviewLink(_ url: URL, baseURL: URL?) -> (path: String, fragment: String)? {
+        guard let resolved = resolveConfinedPreviewPath(url, baseURL: baseURL),
+              isValidHTMLPreviewPath(resolved.mapped) else {
             return nil
         }
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let fragment = comps?.percentEncodedFragment.map { $0.isEmpty ? "" : "#\($0)" } ?? ""
-        if let queryPath = comps?.queryItems?.first(where: { $0.name == "path" })?.value {
-            return isValidHTMLPreviewPath(queryPath) ? (queryPath, fragment) : nil
-        }
-        guard let basePath = baseURL?.path else { return nil }
-        let resolvedPath = url.standardized.path
-        let mapped: String
-        if basePath.hasPrefix("/__rel__/") {
-            guard resolvedPath.hasPrefix("/__rel__/") else { return nil }
-            mapped = String(resolvedPath.dropFirst("/__rel__/".count))
-        } else if basePath.hasPrefix("/__abs__/") {
-            guard resolvedPath.hasPrefix("/__abs__/") else { return nil }
-            mapped = "/" + String(resolvedPath.dropFirst("/__abs__/".count))
-        } else if basePath.hasPrefix("/__home__/") {
-            guard resolvedPath.hasPrefix("/__home__/") else { return nil }
-            mapped = "~/" + String(resolvedPath.dropFirst("/__home__/".count))
-        } else {
-            return nil
-        }
-        return isValidHTMLPreviewPath(mapped) ? (mapped, fragment) : nil
+        return (resolved.mapped, fragment)
     }
 
     private static func isValidHTMLPreviewPath(_ value: String) -> Bool {
@@ -1393,34 +1593,11 @@ struct SandboxedInteractiveHTMLWebView: UIViewRepresentable {
     }
 
     static func resolveAssetPath(_ url: URL, baseURL: URL?) -> String? {
-        guard url.scheme?.lowercased() == previewScheme,
-              url.host?.lowercased() == previewHost,
-              let basePath = baseURL?.path else {
+        guard let resolved = resolveConfinedPreviewPath(url, baseURL: baseURL),
+              HTMLPreviewAssetContext.isAllowedWebAssetPath(resolved.mapped) else {
             return nil
         }
-        let resolvedPath = url.standardized.path
-        let mapped: String
-        if basePath.hasPrefix("/__rel__/") {
-            guard resolvedPath.hasPrefix("/__rel__/") else { return nil }
-            mapped = String(resolvedPath.dropFirst("/__rel__/".count))
-        } else if basePath.hasPrefix("/__abs__/") {
-            guard resolvedPath.hasPrefix("/__abs__/") else { return nil }
-            mapped = "/" + String(resolvedPath.dropFirst("/__abs__/".count))
-        } else if basePath.hasPrefix("/__home__/") {
-            guard resolvedPath.hasPrefix("/__home__/") else { return nil }
-            mapped = "~/" + String(resolvedPath.dropFirst("/__home__/".count))
-        } else {
-            return nil
-        }
-        guard !mapped.isEmpty,
-              mapped.count <= 4096,
-              !mapped.hasPrefix("//"),
-              !mapped.contains("\\"),
-              !mapped.contains("\0"),
-              !mapped.split(separator: "/").contains("..") else {
-            return nil
-        }
-        return mapped
+        return resolved.mapped
     }
 
     func makeCoordinator() -> Coordinator {
@@ -1618,7 +1795,7 @@ struct SandboxedInteractiveHTMLWebView: UIViewRepresentable {
                         headerFields: [
                             "Content-Type": mime,
                             "Content-Length": String(data.count),
-                            "Access-Control-Allow-Origin": "*",
+                            "X-Content-Type-Options": "nosniff",
                         ]
                     ) ?? URLResponse(url: url, mimeType: mime, expectedContentLength: data.count, textEncodingName: nil)
                     urlSchemeTask.didReceive(response)
@@ -2048,6 +2225,7 @@ struct InlineHTMLPreviewCard: View {
     @Environment(\.openURL) private var openURL
     @State private var navigatedLink: InlineHTMLPreviewLink?
     @State private var html: String?
+    @State private var sourceKind: HTMLPreviewSourceKind?
     @State private var errorMessage: String?
     @State private var reloadToken = 0
     @State private var forceReloadNext = false
@@ -2093,6 +2271,7 @@ struct InlineHTMLPreviewCard: View {
         )
         .onChange(of: link) { _, _ in
             navigatedLink = nil
+            sourceKind = nil
             viewport.resetForNewDocument()
         }
         .task(id: loadTaskID) {
@@ -2102,6 +2281,7 @@ struct InlineHTMLPreviewCard: View {
             FullScreenHTMLPreviewSheet(
                 link: activeLink,
                 initialHTML: html,
+                initialSourceKind: sourceKind,
                 initialViewport: viewport,
                 onOpenInFiles: openActiveInFiles
             )
@@ -2204,7 +2384,7 @@ struct InlineHTMLPreviewCard: View {
                 html: html,
                 isDark: colorScheme == .dark,
                 currentPath: activeLink.target.path,
-                assetContext: HTMLPreviewAssetContext(media: media),
+                assetContext: HTMLPreviewAssetContext(media: media, sourceKind: sourceKind),
                 reloadToken: reloadToken,
                 isFullScreen: false,
                 viewportMode: mode,
@@ -2228,6 +2408,7 @@ struct InlineHTMLPreviewCard: View {
                         reloadToken += 1
                     } else {
                         self.html = nil
+                        self.sourceKind = nil
                         errorMessage = nil
                         viewport.resetForNewDocument()
                         navigatedLink = makeInlineHTMLPreviewLink(path: nextPath, fragment: fragment)
@@ -2306,22 +2487,24 @@ struct InlineHTMLPreviewCard: View {
         forceReloadNext = false
         if !shouldForce,
            let device = media.device,
-           let cached = InlineHTMLPreviewCache.shared.cached(
+           let cached = InlineHTMLPreviewCache.shared.cachedDocument(
                for: InlineHTMLPreviewCache.shared.cacheKey(device: device, runId: media.runId, path: currentTarget.path)
            ) {
-            html = cached
+            html = cached.html
+            sourceKind = cached.sourceKind
             errorMessage = nil
             return
         }
         errorMessage = nil
         do {
-            let fetched = try await InlineHTMLPreviewCache.shared.fetch(
+            let fetched = try await InlineHTMLPreviewCache.shared.fetchDocument(
                 media: media,
                 target: currentTarget,
                 forceReload: shouldForce
             )
             guard !Task.isCancelled else { return }
-            html = fetched
+            html = fetched.html
+            sourceKind = fetched.sourceKind
             errorMessage = nil
         } catch {
             guard !Task.isCancelled else { return }
@@ -2358,6 +2541,7 @@ struct FullScreenHTMLPreviewSheet: View {
     private let staticCurrentPath: String?
     private let staticAssetContext: HTMLPreviewAssetContext?
     private let initialHTML: String?
+    private let initialSourceKind: HTMLPreviewSourceKind?
     private let onOpenInFiles: (() -> Void)?
     private let onReloadStatic: (() async throws -> String)?
     private let onNavigateStaticHTML: ((String, String) -> Void)?
@@ -2368,6 +2552,7 @@ struct FullScreenHTMLPreviewSheet: View {
     @Environment(\.openURL) private var openURL
     @State private var navigatedLink: InlineHTMLPreviewLink?
     @State private var html: String?
+    @State private var sourceKind: HTMLPreviewSourceKind?
     @State private var errorMessage: String?
     @State private var reloadToken = 0
     @State private var forceReloadNext = false
@@ -2381,6 +2566,7 @@ struct FullScreenHTMLPreviewSheet: View {
     init(
         link: InlineHTMLPreviewLink,
         initialHTML: String?,
+        initialSourceKind: HTMLPreviewSourceKind? = nil,
         initialViewport: HTMLPreviewViewportState = HTMLPreviewViewportState(),
         onOpenInFiles: (() -> Void)? = nil
     ) {
@@ -2390,6 +2576,7 @@ struct FullScreenHTMLPreviewSheet: View {
         self.staticCurrentPath = link.target.path
         self.staticAssetContext = nil
         self.initialHTML = initialHTML
+        self.initialSourceKind = initialSourceKind
         self.onOpenInFiles = onOpenInFiles
         self.onReloadStatic = nil
         self.onNavigateStaticHTML = nil
@@ -2412,6 +2599,7 @@ struct FullScreenHTMLPreviewSheet: View {
         self.staticCurrentPath = currentPath
         self.staticAssetContext = assetContext
         self.initialHTML = html
+        self.initialSourceKind = nil
         self.onOpenInFiles = nil
         self.onReloadStatic = onReload
         self.onNavigateStaticHTML = onNavigateHTML
@@ -2456,7 +2644,7 @@ struct FullScreenHTMLPreviewSheet: View {
                         html: html,
                         isDark: colorScheme == .dark,
                         currentPath: activeCurrentPath,
-                        assetContext: staticAssetContext ?? HTMLPreviewAssetContext(media: media),
+                        assetContext: staticAssetContext ?? HTMLPreviewAssetContext(media: media, sourceKind: sourceKind),
                         reloadToken: reloadToken,
                         isFullScreen: true,
                         viewportMode: mode,
@@ -2481,6 +2669,7 @@ struct FullScreenHTMLPreviewSheet: View {
                                     reloadToken += 1
                                 } else {
                                     self.html = nil
+                                    self.sourceKind = nil
                                     errorMessage = nil
                                     viewport.resetForNewDocument()
                                     navigatedLink = makeInlineHTMLPreviewLink(path: nextPath, fragment: fragment)
@@ -2642,6 +2831,7 @@ struct FullScreenHTMLPreviewSheet: View {
             }
             if html == nil, navigatedLink == nil, let initialHTML {
                 html = initialHTML
+                sourceKind = initialSourceKind
             }
         }
         .onDisappear {
@@ -2673,13 +2863,14 @@ struct FullScreenHTMLPreviewSheet: View {
             errorMessage = nil
             do {
                 if let activeLink {
-                    let fetched = try await InlineHTMLPreviewCache.shared.fetch(
+                    let fetched = try await InlineHTMLPreviewCache.shared.fetchDocument(
                         media: media,
                         target: activeLink.target,
                         forceReload: shouldForce
                     )
                     guard !Task.isCancelled else { return }
-                    html = fetched
+                    html = fetched.html
+                    sourceKind = fetched.sourceKind
                 } else if let onReloadStatic {
                     let fetched = try await onReloadStatic()
                     guard !Task.isCancelled else { return }

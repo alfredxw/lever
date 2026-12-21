@@ -80,10 +80,20 @@ fun PairingScreen(
     var pendingWebQrName by remember { mutableStateOf("") }
     var pendingWebQrIsWeb by remember { mutableStateOf(true) }
     val pendingOAuth by store.pendingOAuthCallback.collectAsState()
+    val uiState by store.state.collectAsState()
 
     LaunchedEffect(pendingOAuth) {
         if (pendingOAuth != null) {
             showCloudRelay = true
+        }
+    }
+
+    LaunchedEffect(uiState.pendingPairLink) {
+        val pending = store.consumePendingPairLink()
+        if (!pending.isNullOrBlank()) {
+            linkInput = pending
+            errorText = null
+            successText = null
         }
     }
 

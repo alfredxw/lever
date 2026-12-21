@@ -191,6 +191,7 @@ struct DismissLeverLiveActivityIntent: LiveActivityIntent {
 struct AnswerLeverApprovalIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "Approve Pending Request"
     static var description = IntentDescription("Allow or deny a pending Lever approval directly from the Lock Screen or Dynamic Island")
+    static var isDiscoverable: Bool = false
 
     @Parameter(title: "Device") var deviceId: String
     @Parameter(title: "Chat") var chatId: String

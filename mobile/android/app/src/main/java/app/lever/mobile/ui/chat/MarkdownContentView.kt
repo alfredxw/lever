@@ -599,7 +599,11 @@ private fun CodeBlockCard(
         if (isMermaid && showPreview) {
             MermaidInlinePreview(source = code, isDark = colors.isDark)
         } else if (isHtml && showPreview) {
-            InlineHtmlArtifactPreview(htmlSource = code, isDark = colors.isDark)
+            InlineHtmlArtifactPreview(
+                htmlSource = code,
+                isDark = colors.isDark,
+                allowJavaScript = language != "svg",
+            )
         } else {
             val isDiff = language == "diff" || language == "patch"
             val highlighted = remember(code, language, colors.isDark) {
@@ -673,24 +677,105 @@ private fun highlightCodeMonochrome(code: String, isDiff: Boolean, colors: Lever
 
 private const val HTML_PREVIEW_HOST = "lever-preview.invalid"
 
+private val ALLOWED_PREVIEW_WEB_ASSET_EXTENSIONS = setOf(
+    "html", "htm",
+    "css", "js", "mjs", "cjs",
+    "json", "map", "webmanifest", "wasm",
+    "txt", "md", "csv", "tsv", "xml", "yaml", "yml",
+    "glsl", "vert", "frag", "obj", "mtl", "glb", "gltf", "bin",
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "avif", "bmp",
+    "woff", "woff2", "ttf", "otf", "eot",
+    "mp3", "mp4", "webm", "wav", "ogg", "m4a", "oga", "ogv", "m4v", "aac", "flac", "opus",
+)
+
+private val SENSITIVE_PREVIEW_DIR_SEGMENTS = setOf(
+    ".git", ".ssh", ".gnupg", ".aws", ".kube", ".azure", ".gcloud",
+    ".docker", ".lever", "keychains", "launchagents", "launchdaemons",
+)
+
+private val SENSITIVE_PREVIEW_FILENAMES = setOf(
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk",
+    "authorized_keys", ".netrc", ".npmrc", ".pypirc", ".pgpass",
+    ".git-credentials", ".vault-token", "credentials", "credentials.json",
+    "application_default_credentials.json", "shadow", "sudoers",
+    ".htaccess", ".htpasswd",
+)
+
+internal fun isSensitivePreviewPath(path: String): Boolean {
+    val segments = path.replace('\\', '/').split('/').filter { it.isNotEmpty() }.map { it.lowercase() }
+    val last = segments.lastOrNull() ?: return true
+    for (seg in segments) {
+        if (seg == "." || seg == ".." || seg in SENSITIVE_PREVIEW_DIR_SEGMENTS) return true
+        if (seg == ".env" || seg.startsWith(".env.")) return true
+    }
+    return last in SENSITIVE_PREVIEW_FILENAMES
+}
+
+private fun isSensitivePreviewFilename(path: String): Boolean {
+    val last = path.replace('\\', '/').split('/').lastOrNull { it.isNotEmpty() }?.lowercase() ?: return true
+    if (last == "." || last == ".." || last == ".env" || last.startsWith(".env.")) return true
+    return last in SENSITIVE_PREVIEW_FILENAMES
+}
+
+internal fun isAllowedPreviewAssetPath(path: String): Boolean {
+    if (path.isEmpty() ||
+        path.length > 4096 ||
+        path.startsWith("//") ||
+        path.endsWith("/") ||
+        path.contains('\\') ||
+        path.contains('\u0000')
+    ) {
+        return false
+    }
+    val segments = path.split('/').filter { it.isNotEmpty() }
+    if (segments.isEmpty() || segments.any { it == "." || it == ".." }) {
+        return false
+    }
+    if (isSensitivePreviewFilename(path)) return false
+    val ext = path.substringAfterLast('/', path).substringAfterLast('.', "").lowercase()
+    return ext in ALLOWED_PREVIEW_WEB_ASSET_EXTENSIONS
+}
+
 private fun htmlPreviewMimeType(path: String, fallback: String): Pair<String, String?> {
     return when (path.substringAfterLast('.', "").lowercase()) {
         "html", "htm" -> "text/html" to "UTF-8"
         "css" -> "text/css" to "UTF-8"
         "js", "mjs", "cjs" -> "text/javascript" to "UTF-8"
         "json", "map" -> "application/json" to "UTF-8"
+        "webmanifest" -> "application/manifest+json" to "UTF-8"
+        "txt" -> "text/plain" to "UTF-8"
+        "md" -> "text/markdown" to "UTF-8"
+        "csv" -> "text/csv" to "UTF-8"
+        "tsv" -> "text/tab-separated-values" to "UTF-8"
+        "xml" -> "application/xml" to "UTF-8"
+        "yaml", "yml" -> "text/yaml" to "UTF-8"
+        "glsl", "vert", "frag", "obj", "mtl" -> "text/plain" to "UTF-8"
+        "gltf" -> "model/gltf+json" to "UTF-8"
+        "glb" -> "model/gltf-binary" to null
+        "bin" -> "application/octet-stream" to null
         "svg" -> "image/svg+xml" to "UTF-8"
         "png" -> "image/png" to null
         "jpg", "jpeg" -> "image/jpeg" to null
         "gif" -> "image/gif" to null
         "webp" -> "image/webp" to null
+        "avif" -> "image/avif" to null
+        "bmp" -> "image/bmp" to null
         "ico" -> "image/x-icon" to null
         "woff2" -> "font/woff2" to null
         "woff" -> "font/woff" to null
         "ttf" -> "font/ttf" to null
         "otf" -> "font/otf" to null
+        "eot" -> "application/vnd.ms-fontobject" to null
         "wasm" -> "application/wasm" to null
-        "txt", "md", "csv" -> "text/plain" to "UTF-8"
+        "mp3" -> "audio/mpeg" to null
+        "wav" -> "audio/wav" to null
+        "ogg", "oga", "opus" -> "audio/ogg" to null
+        "m4a" -> "audio/mp4" to null
+        "aac" -> "audio/aac" to null
+        "flac" -> "audio/flac" to null
+        "mp4", "m4v" -> "video/mp4" to null
+        "webm" -> "video/webm" to null
+        "ogv" -> "video/ogg" to null
         else -> fallback.substringBefore(';').ifBlank { "application/octet-stream" } to null
     }
 }
@@ -708,17 +793,71 @@ private fun htmlPreviewBaseUrl(filePath: String?): String {
     return "https://$HTML_PREVIEW_HOST$prefix${segments.joinToString("/") { Uri.encode(it) }}"
 }
 
-private fun resolveAndroidPreviewAssetPath(url: Uri, baseUrl: String): String? {
-    if (!url.host.equals(HTML_PREVIEW_HOST, ignoreCase = true)) return null
+internal fun resolveAndroidPreviewAssetPath(url: Uri, baseUrl: String): String? {
+    if (!url.scheme.equals("https", ignoreCase = true) || !url.host.equals(HTML_PREVIEW_HOST, ignoreCase = true)) {
+        return null
+    }
+    val rawLower = url.toString().lowercase()
+    if (rawLower.contains("%00") || rawLower.contains('\u0000') || rawLower.contains("%5c") || rawLower.contains('\\')) {
+        return null
+    }
     val basePath = Uri.parse(baseUrl).path ?: return null
     val rawPath = url.path ?: return null
-    val resolved = when {
-        basePath.startsWith("/__rel__/") && rawPath.startsWith("/__rel__/") -> rawPath.removePrefix("/__rel__/")
-        basePath.startsWith("/__abs__/") && rawPath.startsWith("/__abs__/") -> "/" + rawPath.removePrefix("/__abs__/")
-        basePath.startsWith("/__home__/") && rawPath.startsWith("/__home__/") -> "~/" + rawPath.removePrefix("/__home__/")
+    return resolveAndroidPreviewAssetPathStrings(rawPath, basePath)
+}
+
+internal fun resolveAndroidPreviewAssetPathStrings(rawPath: String, basePath: String): String? {
+    if (rawPath.contains('\\') || rawPath.contains('\u0000')) {
+        return null
+    }
+    val prefix = when {
+        basePath.startsWith("/__rel__/") -> "/__rel__/"
+        basePath.startsWith("/__abs__/") -> "/__abs__/"
+        basePath.startsWith("/__home__/") -> "/__home__/"
         else -> return null
     }
-    if (resolved.isEmpty() || resolved.length > 4096 || resolved.contains('\\') || resolved.split('/').contains("..")) {
+    val lastSlash = basePath.lastIndexOf('/')
+    if (lastSlash < 0) return null
+    val baseDir = basePath.substring(0, lastSlash + 1)
+    if (!baseDir.startsWith(prefix)) return null
+
+    val confinedRoot = if (prefix == "/__rel__/") {
+        // Workspace files are already confined to the workspace root on the backend;
+        // allow multi-directory relative assets/links like `../assets/app.js` or `../other.html`.
+        "/__rel__/"
+    } else {
+        // Host files stay confined to the HTML file's own directory, and broad roots `/` & `~/`
+        // are never allowed to read sibling entries.
+        if (baseDir.length <= prefix.length) return null
+        baseDir
+    }
+
+    if (rawPath.endsWith("/") || rawPath.length <= confinedRoot.length || !rawPath.startsWith(confinedRoot)) {
+        return null
+    }
+    val allSegments = rawPath.split('/').filter { it.isNotEmpty() }
+    if (allSegments.any { it == "." || it == ".." }) {
+        return null
+    }
+
+    // Enforce sensitivity strictly on the relative subpath inside the confined root/baseDir,
+    // never on ancestor directories above `baseDir` (so `~/.lever/...` or `.../.docker/...` work).
+    val sensitivityPath = if (rawPath.startsWith(baseDir)) {
+        rawPath.removePrefix(baseDir)
+    } else {
+        rawPath.removePrefix(confinedRoot)
+    }
+    if (sensitivityPath.isEmpty() || isSensitivePreviewPath(sensitivityPath)) {
+        return null
+    }
+
+    val resolved = when (prefix) {
+        "/__rel__/" -> rawPath.removePrefix("/__rel__/")
+        "/__abs__/" -> "/" + rawPath.removePrefix("/__abs__/")
+        "/__home__/" -> "~/" + rawPath.removePrefix("/__home__/")
+        else -> return null
+    }
+    if (!isAllowedPreviewAssetPath(resolved)) {
         return null
     }
     return resolved
@@ -730,34 +869,57 @@ internal fun InlineHtmlArtifactPreview(
     isDark: Boolean,
     modifier: Modifier = Modifier.fillMaxWidth().height(260.dp),
     filePath: String? = null,
+    allowJavaScript: Boolean = true,
     assetBinaryPath: ((String) -> String?)? = null,
 ) {
     val baseUrl = remember(filePath) { htmlPreviewBaseUrl(filePath) }
+    val effectiveAllowJs = remember(allowJavaScript, filePath) {
+        allowJavaScript && !filePath.orEmpty().trim().lowercase().endsWith(".svg")
+    }
     val currentBaseUrl = rememberUpdatedState(baseUrl)
+    val currentAllowJs = rememberUpdatedState(effectiveAllowJs)
     val currentAssetPath = rememberUpdatedState(assetBinaryPath)
-    val wrapped = remember(htmlSource, isDark) {
+    val wrapped = remember(htmlSource, isDark, effectiveAllowJs) {
         val bg = if (isDark) "#141417" else "#FFFFFF"
         val fg = if (isDark) "#F4F4F6" else "#111114"
-        if (htmlSource.contains("<html", ignoreCase = true)) htmlSource
-        else """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;padding:12px;background:$bg;color:$fg;font-family:system-ui,-apple-system,sans-serif;}</style></head><body>$htmlSource</body></html>"""
+        if (!effectiveAllowJs) {
+            val b64 = android.util.Base64.encodeToString(
+                htmlSource.toByteArray(Charsets.UTF_8),
+                android.util.Base64.NO_WRAP,
+            )
+            """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:12px;background:$bg;min-height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;}</style></head><body><img src="data:image/svg+xml;base64,$b64" style="max-width:100%;height:auto;display:block;margin:0 auto;" /></body></html>"""
+        } else if (htmlSource.contains("<html", ignoreCase = true)) {
+            htmlSource
+        } else {
+            """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;padding:12px;background:$bg;color:$fg;font-family:system-ui,-apple-system,sans-serif;}</style></head><body>$htmlSource</body></html>"""
+        }
     }
+    val effectiveBaseUrl = if (effectiveAllowJs) baseUrl else null
     val loadedKey = remember { mutableStateOf("") }
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
             WebView(ctx).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
+                settings.javaScriptEnabled = effectiveAllowJs
+                settings.domStorageEnabled = effectiveAllowJs
                 settings.allowFileAccess = false
                 settings.allowContentAccess = false
-                settings.blockNetworkLoads = false
+                settings.blockNetworkLoads = !effectiveAllowJs
                 webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(
                         view: WebView,
                         request: WebResourceRequest,
                     ): WebResourceResponse? {
-                        val rel = resolveAndroidPreviewAssetPath(request.url, currentBaseUrl.value) ?: return null
-                        val apiPath = currentAssetPath.value?.invoke(rel) ?: return null
+                        if (!request.url.host.equals(HTML_PREVIEW_HOST, ignoreCase = true)) {
+                            return null
+                        }
+                        if (!currentAllowJs.value) {
+                            return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                        }
+                        val rel = resolveAndroidPreviewAssetPath(request.url, currentBaseUrl.value)
+                            ?: return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                        val apiPath = currentAssetPath.value?.invoke(rel)
+                            ?: return WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
                         return try {
                             val payload = runBlocking { LeverBridge.fetchBinary(apiPath) }
                             val (mime, encoding) = htmlPreviewMimeType(rel, payload.contentType)
@@ -766,7 +928,7 @@ internal fun InlineHtmlArtifactPreview(
                                 encoding,
                                 200,
                                 "OK",
-                                mapOf("Access-Control-Allow-Origin" to "*"),
+                                mapOf("X-Content-Type-Options" to "nosniff"),
                                 ByteArrayInputStream(payload.data),
                             )
                         } catch (_: Throwable) {
@@ -775,8 +937,12 @@ internal fun InlineHtmlArtifactPreview(
                     }
 
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                        val rel = resolveAndroidPreviewAssetPath(request.url, currentBaseUrl.value)
-                        if (rel != null) return false
+                        if (request.url.host.equals(HTML_PREVIEW_HOST, ignoreCase = true)) {
+                            if (!currentAllowJs.value) return true
+                            val rel = resolveAndroidPreviewAssetPath(request.url, currentBaseUrl.value) ?: return true
+                            val ext = rel.substringAfterLast('/', rel).substringAfterLast('.', "").lowercase()
+                            return ext != "html" && ext != "htm"
+                        }
                         val scheme = request.url.scheme?.lowercase()
                         if (scheme == "http" || scheme == "https") {
                             openExternalWebUrl(ctx, request.url.toString())
@@ -784,16 +950,24 @@ internal fun InlineHtmlArtifactPreview(
                         return true
                     }
                 }
-                loadedKey.value = "$baseUrl|$wrapped"
-                loadDataWithBaseURL(baseUrl, wrapped, "text/html", "UTF-8", null)
+                loadedKey.value = "$effectiveBaseUrl|$effectiveAllowJs|$wrapped"
+                loadDataWithBaseURL(effectiveBaseUrl, wrapped, "text/html", "UTF-8", null)
             }
         },
         update = { wv ->
-            val key = "$baseUrl|$wrapped"
+            wv.settings.javaScriptEnabled = effectiveAllowJs
+            wv.settings.domStorageEnabled = effectiveAllowJs
+            wv.settings.blockNetworkLoads = !effectiveAllowJs
+            val key = "$effectiveBaseUrl|$effectiveAllowJs|$wrapped"
             if (loadedKey.value != key) {
                 loadedKey.value = key
-                wv.loadDataWithBaseURL(baseUrl, wrapped, "text/html", "UTF-8", null)
+                wv.loadDataWithBaseURL(effectiveBaseUrl, wrapped, "text/html", "UTF-8", null)
             }
+        },
+        onRelease = { wv ->
+            wv.stopLoading()
+            wv.webViewClient = WebViewClient()
+            wv.destroy()
         },
     )
 }
@@ -840,6 +1014,11 @@ private fun MermaidInlinePreview(source: String, isDark: Boolean) {
         },
         update = { wv ->
             wv.loadDataWithBaseURL("https://appassets.androidplatform.net/", html, "text/html", "UTF-8", null)
+        },
+        onRelease = { wv ->
+            wv.stopLoading()
+            wv.webViewClient = WebViewClient()
+            wv.destroy()
         },
     )
 }

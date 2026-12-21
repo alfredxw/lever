@@ -51,6 +51,7 @@ import app.lever.mobile.ui.chat.LocalChatLinkHandler
 import app.lever.mobile.ui.chat.LocalChatMediaContext
 import app.lever.mobile.ui.chat.MarkdownContentView
 import app.lever.mobile.ui.chat.UnifiedDiffLinesView
+import app.lever.mobile.ui.chat.isAllowedPreviewAssetPath
 import app.lever.mobile.ui.chat.openExternalWebUrl
 import app.lever.mobile.ui.chat.openSystemUrl
 import coil3.compose.AsyncImage
@@ -1414,12 +1415,16 @@ private fun WorkspaceFileReaderPane(
                         }
                     }
                     (kind == WorkspaceFileKind.HTML || kind == WorkspaceFileKind.SVG) && previewMode -> {
+                        val isSvg = kind == WorkspaceFileKind.SVG
                         InlineHtmlArtifactPreview(
                             htmlSource = loaded.content,
                             isDark = colors.isDark,
                             filePath = entry.path,
-                            assetBinaryPath = { assetRel ->
-                                if (isHost) {
+                            allowJavaScript = !isSvg,
+                            assetBinaryPath = if (isSvg) null else { assetRel ->
+                                if (!isAllowedPreviewAssetPath(assetRel)) {
+                                    null
+                                } else if (isHost) {
                                     WorkspaceAPI.rawHostFileBinaryPath(device.id, assetRel)
                                 } else {
                                     WorkspaceAPI.rawFileBinaryPath(device.id, agentId, root.id, assetRel)

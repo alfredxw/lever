@@ -734,6 +734,17 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 						authErrMu.Unlock()
 					}
 				}
+				if !cfg.Registered && cfg.AccountID != "" {
+					nextCfg, regErr := c.ensureMobileCloudDeviceRegistered(ctx, cfg, cli)
+					if regErr == nil {
+						cfg = nextCfg
+						out["registered"] = cfg.Registered
+						out["isRoot"] = cfg.IsRoot
+						out["endorsed"] = cfg.Endorsed
+					} else {
+						noteAuthErr(regErr)
+					}
+				}
 				wg.Add(2)
 				go func() {
 					defer wg.Done()
@@ -843,13 +854,15 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 					verified := cloudclient.VerifyEndorsementChain(cfg.AccountID, devRes.Devices, ed25519.PublicKey(cfg.PinnedRootPub), time.Now().UTC())
 					if me, ok := verified[id.ID]; ok {
 						_, _ = c.patchMobileCloudConfig(func(cur *mobileCloudConfig) bool {
-							if cur.Endorsed && cur.IsRoot == me.IsRoot {
+							if cur.Registered && cur.Endorsed && cur.IsRoot == me.IsRoot {
 								return false
 							}
+							cur.Registered = true
 							cur.Endorsed = true
 							cur.IsRoot = me.IsRoot
 							return true
 						})
+						out["registered"] = true
 						out["endorsed"] = true
 						out["isRoot"] = me.IsRoot
 					} else if cfg.Registered && len(verified) > 0 {
@@ -1930,6 +1943,55 @@ func (c *core) takeMobilePendingOAuth(loginID string) (mobilePendingOAuth, bool)
 	return found, true
 }
 
+func (c *core) ensureMobileCloudDeviceRegistered(
+	ctx context.Context,
+	cfg mobileCloudConfig,
+	cli *cloudclient.Client,
+) (mobileCloudConfig, error) {
+	if !cfg.Enabled || cfg.AccessToken == "" || cfg.Registered || cfg.AccountID == "" {
+		return cfg, nil
+	}
+	plat := c.clientPlatform()
+	if plat != "ios" && plat != "android" {
+		plat = "ios"
+	}
+	name := c.clientDefaultName()
+	if name == "" {
+		name = "Lever Mobile"
+	}
+	reg, regErr := cli.RegisterDevice(ctx, cfg.AccountID, name, plat, "controller", "")
+	if regErr == nil {
+		updated, err := c.patchMobileCloudConfig(func(cur *mobileCloudConfig) bool {
+			if cur.AccessToken == "" || cur.AccountID != cfg.AccountID {
+				return false
+			}
+			cur.Registered = true
+			cur.IsRoot = reg.Device.IsRoot
+			cur.Endorsed = reg.Endorsed
+			if reg.Device.IsRoot && len(reg.Device.PublicKey) == ed25519.PublicKeySize {
+				cur.PinnedRootPub = append([]byte(nil), reg.Device.PublicKey...)
+			}
+			return true
+		})
+		return updated, err
+	}
+	var apiErr *cloudclient.APIError
+	if errors.As(regErr, &apiErr) && apiErr.Status == http.StatusConflict {
+		updated, err := c.patchMobileCloudConfig(func(cur *mobileCloudConfig) bool {
+			if cur.AccessToken == "" || cur.AccountID != cfg.AccountID || cur.Registered {
+				return false
+			}
+			cur.Registered = true
+			return true
+		})
+		return updated, err
+	}
+	if cloudclient.IsDefinitiveAuthError(regErr) {
+		cli.OnAuthExpired(regErr)
+	}
+	return cfg, regErr
+}
+
 func (c *core) completeMobileCloudSignIn(
 	ctx context.Context,
 	cfg mobileCloudConfig,
@@ -1937,6 +1999,13 @@ func (c *core) completeMobileCloudSignIn(
 	deviceName string,
 	authRes cloudclient.AuthResult,
 ) (json.RawMessage, bool, error) {
+	prevAccountID := cfg.AccountID
+	if prevAccountID != authRes.Account.ID {
+		cfg.Registered = false
+		cfg.IsRoot = false
+		cfg.Endorsed = false
+		cfg.PinnedRootPub = nil
+	}
 	cfg.Enabled = true
 	cfg.Email = authRes.Account.Email
 	cfg.DisplayName = authRes.Account.DisplayName
@@ -1948,7 +2017,7 @@ func (c *core) completeMobileCloudSignIn(
 	cfg.AccessExpiresAt = authRes.Session.AccessExpiresAt
 	cfg.RefreshExpiresAt = authRes.Session.RefreshExpiresAt
 
-	cli.SetTokens(cfg.AccessToken, cfg.RefreshToken)
+	cli.SetTokensWithExpiry(cfg.AccessToken, cfg.RefreshToken, cfg.AccessExpiresAt)
 
 	c.cbMu.RLock()
 	plat, defName := c.platformName, c.defaultName
@@ -1980,7 +2049,11 @@ func (c *core) completeMobileCloudSignIn(
 	if err := c.saveMobileCloudConfig(cfg); err != nil {
 		return nil, true, err
 	}
+	if prevAccountID != "" && prevAccountID != authRes.Account.ID {
+		c.purgeCloudAccountPeers(prevAccountID, nil, false)
+	}
 	synced, _ := c.syncMobileCloudHosts(ctx)
+	cfg = c.loadMobileCloudConfig()
 	out := map[string]any{
 		"account":      authRes.Account,
 		"entitlements": authRes.Entitlements,
@@ -2005,6 +2078,12 @@ func (c *core) joinMobileCloudInvite(ctx context.Context, qrLink, deviceName str
 		return nil, errors.New(c.tr("无效的设备邀请二维码链接", "Invalid device invite QR code link"))
 	}
 	cfg := c.loadMobileCloudConfig()
+	if strings.TrimSpace(cfg.AccessToken) != "" {
+		return nil, errors.New(c.tr(
+			"当前已登录 Lever Cloud 账号，请先退出当前账号后再使用邀请二维码加入",
+			"Already signed in to a Lever Cloud account. Sign out first before joining with an invite QR code.",
+		))
+	}
 	if inv.ControlPlaneURL != "" {
 		cfg.ControlPlaneURL = inv.ControlPlaneURL
 	}
@@ -2109,6 +2188,14 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 	cli, err := c.mobileCloudClient(cfg)
 	if err != nil {
 		return 0, err
+	}
+	if !cfg.Registered && cfg.AccountID != "" {
+		nextCfg, regErr := c.ensureMobileCloudDeviceRegistered(ctx, cfg, cli)
+		if regErr == nil {
+			cfg = nextCfg
+		} else if cloudclient.IsDefinitiveAuthError(regErr) {
+			return 0, regErr
+		}
 	}
 	res, err := cli.ListDevices(ctx)
 	if err != nil {

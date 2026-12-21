@@ -106,6 +106,12 @@ fun RootContainer(store: LeverStore) {
         showUnifiedPendingSheet = true
     }
 
+    LaunchedEffect(state.pendingPairLink) {
+        if (!state.pendingPairLink.isNullOrBlank()) {
+            showAddPairing = true
+        }
+    }
+
     LaunchedEffect(state.isPaired, state.devices.size) {
         if (!state.isPaired) return@LaunchedEffect
         while (true) {

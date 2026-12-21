@@ -1,9 +1,12 @@
 package app.lever.mobile.ui.works
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.util.Base64
 import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -14,6 +17,7 @@ import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -44,11 +48,14 @@ import app.lever.mobile.store.LeverStore
 import app.lever.mobile.store.WorksStore
 import app.lever.mobile.theme.LeverTheme
 import app.lever.mobile.theme.iosPressClickable
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.io.File
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
@@ -132,15 +139,16 @@ fun NotesEditorScreen(
     }
 
     fun buildLoadJson(target: TaskNote, isDark: Boolean, force: Boolean = false): String {
+        val base = worksStore.state.value.noteDrafts["$deviceId|${target.id}"]?.base ?: target
         val payload = buildJsonObject {
             put("id", target.id)
             put("version", target.version)
             put("title", target.title)
             put("project", target.project.orEmpty())
             put("markdown", target.markdown)
-            put("baseMarkdown", target.markdown)
-            put("baseTitle", target.title)
-            put("baseProject", target.project.orEmpty())
+            put("baseMarkdown", base.markdown)
+            put("baseTitle", base.title)
+            put("baseProject", base.project.orEmpty())
             put("agents", agentsPayload)
             put("editable", true)
             put("dark", isDark)
@@ -174,28 +182,31 @@ fun NotesEditorScreen(
                 forceOverwrite = forceOverwrite,
             )
             saving = false
-            res.onSuccess { updated ->
-                note = updated
-                pendingAssets = emptyList()
-                val ack = LeverJson.encodeToString(
-                    buildJsonObject {
-                        put("version", updated.version)
-                        put("clientEditGen", editGen)
-                        put("clientSessionId", sessionId)
-                        put("merged", updated.merged == true)
-                        put("savedMarkdown", updated.markdown)
-                        put("sentMarkdown", submitMarkdown)
-                        put("title", updated.title)
-                        updated.project?.let { put("project", it) }
-                        put("sentTitle", submitTitle)
-                        submitProject?.let { put("sentProject", it) }
-                    },
-                )
-                webViewRef?.post {
-                    webViewRef?.evaluateJavascript("window.leverNote && window.leverNote.ackSave($ack);", null)
-                }
-                if (showToast) {
-                    store.showBanner(L("笔记已保存", "Note saved"))
+            res.onSuccess { saveResult ->
+                if (saveResult.committed) {
+                    val updated = saveResult.note
+                    note = updated
+                    pendingAssets = emptyList()
+                    val ack = LeverJson.encodeToString(
+                        buildJsonObject {
+                            put("version", updated.version)
+                            put("clientEditGen", editGen)
+                            put("clientSessionId", sessionId)
+                            put("merged", updated.merged == true)
+                            put("savedMarkdown", updated.markdown)
+                            put("sentMarkdown", submitMarkdown)
+                            put("title", updated.title)
+                            updated.project?.let { put("project", it) }
+                            put("sentTitle", submitTitle)
+                            submitProject?.let { put("sentProject", it) }
+                        },
+                    )
+                    webViewRef?.post {
+                        webViewRef?.evaluateJavascript("window.leverNote && window.leverNote.ackSave($ack);", null)
+                    }
+                    if (showToast) {
+                        store.showBanner(L("笔记已保存", "Note saved"))
+                    }
                 }
             }
         }
@@ -438,7 +449,7 @@ fun NotesEditorScreen(
                                         null,
                                         200,
                                         "OK",
-                                        mapOf("Cache-Control" to "private, max-age=31536000, immutable"),
+                                        NOTE_ASSET_RESPONSE_HEADERS,
                                         ByteArrayInputStream(cached),
                                     )
                                 }
@@ -456,7 +467,7 @@ fun NotesEditorScreen(
                                             null,
                                             200,
                                             "OK",
-                                            mapOf("Cache-Control" to "private, max-age=31536000, immutable"),
+                                            NOTE_ASSET_RESPONSE_HEADERS,
                                             ByteArrayInputStream(fetched.data),
                                         )
                                     }
@@ -478,7 +489,7 @@ fun NotesEditorScreen(
                                             null,
                                             200,
                                             "OK",
-                                            mapOf("Cache-Control" to "private, max-age=31536000, immutable"),
+                                            NOTE_ASSET_RESPONSE_HEADERS,
                                             ByteArrayInputStream(fetched.data),
                                         )
                                     }
@@ -488,8 +499,34 @@ fun NotesEditorScreen(
                             return assetLoader.shouldInterceptRequest(url)
                         }
 
-                        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                            request.url.host != "appassets.androidplatform.net"
+                        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                            val url = request.url
+                            val path = url.path.orEmpty()
+                            if (url.scheme.equals("https", ignoreCase = true) &&
+                                url.host == "appassets.androidplatform.net" &&
+                                path == "/assets/NoteEditor/mobile-note.html"
+                            ) {
+                                return false
+                            }
+                            if (url.host == "appassets.androidplatform.net" && path.startsWith("/api/tasks/note-assets/")) {
+                                val hash = path.removePrefix("/api/tasks/note-assets/").substringBefore("/")
+                                val preferredName = url.getQueryParameter("name").orEmpty()
+                                if (hash.matches(NOTE_ASSET_HASH_PATTERN)) {
+                                    scope.launch {
+                                        openNoteAssetExternally(
+                                            context = ctx,
+                                            deviceId = deviceId,
+                                            hash = hash,
+                                            preferredName = preferredName,
+                                            worksStore = worksStore,
+                                            onError = { msg -> store.showBanner(msg) },
+                                        )
+                                    }
+                                }
+                                return true
+                            }
+                            return true
+                        }
                     }
 
                     webChromeClient = object : WebChromeClient() {
@@ -527,6 +564,16 @@ fun NotesEditorScreen(
             },
             update = { wv ->
                 wv.evaluateJavascript("window.leverNote && window.leverNote.setDark($isDark);", null)
+            },
+            onRelease = { wv ->
+                wv.removeJavascriptInterface("leverNoteAndroid")
+                wv.stopLoading()
+                wv.webChromeClient = null
+                wv.webViewClient = WebViewClient()
+                if (webViewRef === wv) {
+                    webViewRef = null
+                }
+                wv.destroy()
             },
         )
 
@@ -576,9 +623,11 @@ fun NotesEditorScreen(
                                 project = conflict.localProject,
                                 markdown = conflict.localMarkdown,
                                 forceOverwrite = true,
-                            ).onSuccess {
-                                note = it
-                                store.showBanner(L("已以本机版本覆盖保存", "Overwritten with local version"))
+                            ).onSuccess { saveResult ->
+                                if (saveResult.committed) {
+                                    note = saveResult.note
+                                    store.showBanner(L("已以本机版本覆盖保存", "Overwritten with local version"))
+                                }
                             }
                         }
                     },
@@ -657,7 +706,184 @@ private fun NoteToolPill(label: String, onClick: () -> Unit) {
 
 private val NOTE_ASSET_HASH_PATTERN = Regex("^[a-f0-9]{64}$")
 
-private fun sniffNoteAssetMime(bytes: ByteArray, rawContentType: String?, fileName: String): String {
+private val NOTE_ASSET_RESPONSE_HEADERS = mapOf(
+    "Cache-Control" to "private, max-age=31536000, immutable",
+    "Content-Security-Policy" to "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+    "X-Content-Type-Options" to "nosniff",
+)
+
+private val SAFE_NOTE_ASSET_MIMES = setOf(
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "image/bmp",
+    "image/svg+xml",
+    "application/pdf",
+    "application/octet-stream",
+)
+
+private val DENIED_EXTERNAL_ATTACHMENT_EXTENSIONS = setOf(
+    "apk", "apks", "xapk", "aab",
+    "html", "htm", "xhtml", "mhtml", "mht",
+    "js", "mjs", "cjs", "jsx",
+    "sh", "bash", "zsh", "bat", "cmd", "ps1",
+    "exe", "msi", "dll", "scr", "com", "vbs", "jar", "dex",
+)
+
+private val DENIED_EXTERNAL_ATTACHMENT_MIMES = setOf(
+    "application/vnd.android.package-archive",
+    "text/html",
+    "application/xhtml+xml",
+    "text/javascript",
+    "application/javascript",
+    "application/x-javascript",
+    "application/x-msdownload",
+    "application/x-dosexec",
+    "application/x-sh",
+    "application/x-shellscript",
+    "application/java-archive",
+)
+
+internal fun resolveExternalAttachmentMime(fileName: String, contentType: String?): String? {
+    val ext = fileName.substringAfterLast('/', fileName)
+        .substringAfterLast('\\')
+        .substringAfterLast('.', "")
+        .trim()
+        .lowercase()
+    if (ext in DENIED_EXTERNAL_ATTACHMENT_EXTENSIONS) {
+        return null
+    }
+    val cleanedCt = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+    if (cleanedCt in DENIED_EXTERNAL_ATTACHMENT_MIMES) {
+        return null
+    }
+    val fromExt = when (ext) {
+        "txt", "log", "ini", "conf", "cfg" -> "text/plain"
+        "md", "markdown" -> "text/markdown"
+        "csv" -> "text/csv"
+        "tsv" -> "text/tab-separated-values"
+        "json" -> "application/json"
+        "xml" -> "application/xml"
+        "yaml", "yml" -> "text/yaml"
+        "pdf" -> "application/pdf"
+        "doc" -> "application/msword"
+        "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "xls" -> "application/vnd.ms-excel"
+        "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "ppt" -> "application/vnd.ms-powerpoint"
+        "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        "rtf" -> "application/rtf"
+        "epub" -> "application/epub+zip"
+        "png" -> "image/png"
+        "jpg", "jpeg" -> "image/jpeg"
+        "gif" -> "image/gif"
+        "webp" -> "image/webp"
+        "avif" -> "image/avif"
+        "bmp" -> "image/bmp"
+        "svg" -> "image/svg+xml"
+        "heic" -> "image/heic"
+        "heif" -> "image/heif"
+        "mp3" -> "audio/mpeg"
+        "wav" -> "audio/wav"
+        "m4a" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "ogg", "oga", "opus" -> "audio/ogg"
+        "flac" -> "audio/flac"
+        "mp4", "m4v" -> "video/mp4"
+        "mov" -> "video/quicktime"
+        "webm" -> "video/webm"
+        "mkv" -> "video/x-matroska"
+        "avi" -> "video/x-msvideo"
+        "zip" -> "application/zip"
+        "gz", "gzip" -> "application/gzip"
+        "tar" -> "application/x-tar"
+        "7z" -> "application/x-7z-compressed"
+        "rar" -> "application/vnd.rar"
+        else -> if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+        } else {
+            null
+        }
+    }
+    if (!fromExt.isNullOrBlank()) {
+        return if (fromExt.lowercase() in DENIED_EXTERNAL_ATTACHMENT_MIMES) null else fromExt
+    }
+    if (cleanedCt.isNotEmpty() && cleanedCt != "application/octet-stream") {
+        return cleanedCt
+    }
+    return "application/octet-stream"
+}
+
+private suspend fun openNoteAssetExternally(
+    context: Context,
+    deviceId: String,
+    hash: String,
+    preferredName: String,
+    worksStore: WorksStore,
+    onError: (String) -> Unit,
+) {
+    var blockedForSecurity = false
+    val prepared = withContext(Dispatchers.IO) {
+        var contentType: String? = null
+        val bytes = worksStore.readCachedNoteAsset(hash) ?: run {
+            if (deviceId.isBlank()) return@withContext null
+            val fetched = runCatching {
+                LeverBridge.fetchBinary("/api/nodes/${LeverStore.enc(deviceId)}/tasks/note-assets/$hash")
+            }.getOrNull() ?: return@withContext null
+            if (fetched.data.isEmpty()) return@withContext null
+            worksStore.cacheNoteAssetBytes(hash, fetched.data)
+            contentType = fetched.contentType
+            fetched.data
+        }
+        val externalMime = resolveExternalAttachmentMime(preferredName, contentType)
+        if (externalMime == null) {
+            blockedForSecurity = true
+            return@withContext null
+        }
+        val mime = if (externalMime != "application/octet-stream") {
+            externalMime
+        } else {
+            val sniffed = sniffNoteAssetMime(bytes, contentType, preferredName)
+            if (sniffed in DENIED_EXTERNAL_ATTACHMENT_MIMES) "application/octet-stream" else sniffed
+        }
+        val cleanBase = preferredName
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trim('.')
+            .take(80)
+            .ifBlank { "note-asset-${hash.take(12)}" }
+        val dir = File(context.cacheDir, "attachments").apply { mkdirs() }
+        val target = File(dir, "note_${hash.take(12)}_$cleanBase")
+        if (!target.exists() || target.length() != bytes.size.toLong()) {
+            target.writeBytes(bytes)
+        }
+        Triple(target, cleanBase, mime)
+    }
+    if (blockedForSecurity) {
+        onError(L("出于安全原因，不支持直接打开可执行或网页类型附件", "Opening executable or HTML attachments directly is blocked for security"))
+        return
+    }
+    if (prepared == null) {
+        onError(L("无法加载该附件（设备可能离线）", "Unable to load attachment (device may be offline)"))
+        return
+    }
+    val (file, displayName, mime) = prepared
+    runCatching {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, displayName))
+    }.onFailure {
+        onError(L("暂无可用应用打开该附件", "No app available to open this attachment"))
+    }
+}
+
+internal fun sniffNoteAssetMime(bytes: ByteArray, rawContentType: String?, fileName: String): String {
     if (bytes.size >= 8 &&
         bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
         bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()
@@ -679,8 +905,19 @@ private fun sniffNoteAssetMime(bytes: ByteArray, rawContentType: String?, fileNa
     ) {
         return "image/webp"
     }
+    if (bytes.size >= 5 && String(bytes, 0, 5, Charsets.US_ASCII) == "%PDF-") {
+        return "application/pdf"
+    }
+    if (bytes.isNotEmpty()) {
+        val head = String(bytes, 0, minOf(bytes.size, 512), Charsets.UTF_8).trimStart()
+        if (head.startsWith("<svg", ignoreCase = true) ||
+            (head.startsWith("<?xml", ignoreCase = true) && head.contains("<svg", ignoreCase = true))
+        ) {
+            return "image/svg+xml"
+        }
+    }
     val cleaned = rawContentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
-    if (cleaned.isNotEmpty() && cleaned != "application/octet-stream") {
+    if (cleaned in SAFE_NOTE_ASSET_MIMES && cleaned != "application/octet-stream") {
         return cleaned
     }
     return when (fileName.substringAfterLast('.', "").lowercase()) {
@@ -688,6 +925,8 @@ private fun sniffNoteAssetMime(bytes: ByteArray, rawContentType: String?, fileNa
         "jpg", "jpeg" -> "image/jpeg"
         "gif" -> "image/gif"
         "webp" -> "image/webp"
+        "avif" -> "image/avif"
+        "bmp" -> "image/bmp"
         "svg" -> "image/svg+xml"
         "pdf" -> "application/pdf"
         else -> "application/octet-stream"

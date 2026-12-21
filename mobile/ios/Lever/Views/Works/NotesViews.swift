@@ -1734,6 +1734,7 @@ struct NoteEditorView: View {
     }
 
     private func loadNoteAssetData(hash: String) async -> Data? {
+        guard NoteSchemeHandler.isValidNoteAssetHash(hash) else { return nil }
         let local = WorksStore.assetDirectory.appendingPathComponent(hash)
         if let localData = try? Data(contentsOf: local), !localData.isEmpty {
             return localData
@@ -1747,11 +1748,16 @@ struct NoteEditorView: View {
     }
 
     private func openNoteAssetAttachment(hash: String, preferredName: String) async {
-        guard let data = await loadNoteAssetData(hash: hash) else {
+        guard NoteSchemeHandler.isValidNoteAssetHash(hash),
+              let data = await loadNoteAssetData(hash: hash) else {
             works.store.showBanner(L("附件暂不可用", "Attachment unavailable"))
             return
         }
-        let safeName = (preferredName.isEmpty ? hash : preferredName).replacingOccurrences(of: "/", with: "_")
+        let cleaned = (preferredName.isEmpty ? hash : preferredName)
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        let safeName = cleaned.isEmpty ? hash : cleaned
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("NoteShare", isDirectory: true)
         try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         let dst = tmpDir.appendingPathComponent(safeName)
@@ -2800,11 +2806,23 @@ final class NoteSchemeHandler: NSObject, WKURLSchemeHandler {
         self._store = store
     }
 
+    static func isValidNoteAssetHash(_ hash: String) -> Bool {
+        guard hash.count == 64 else { return false }
+        return hash.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)
+        }
+    }
+
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
         guard let url = task.request.url else { return task.didFailWithError(URLError(.badURL)) }
         let path = url.path
 
-        if let hash = path.split(separator: "/").last.map(String.init), path.hasPrefix("/api/tasks/note-assets/") {
+        if path.hasPrefix("/api/tasks/note-assets/") {
+            let remainder = String(path.dropFirst("/api/tasks/note-assets/".count))
+            let hash = remainder.split(separator: "/", maxSplits: 1).first.map(String.init) ?? ""
+            guard Self.isValidNoteAssetHash(hash) else {
+                return task.didFailWithError(URLError(.badURL))
+            }
             let id = ObjectIdentifier(task)
             let device = currentContext.deviceId
             let preferredName = URLComponents(url: url, resolvingAgainstBaseURL: false)?
@@ -2825,7 +2843,7 @@ final class NoteSchemeHandler: NSObject, WKURLSchemeHandler {
                 await MainActor.run {
                     guard !self.consume(id) else { return }
                     guard let (data, type) = result else { return task.didFailWithError(URLError(.fileDoesNotExist)) }
-                    self.respond(task, url: url, data: data, type: type)
+                    self.respond(task, url: url, data: data, type: type, isNoteAsset: true)
                 }
             }
             return
@@ -2895,13 +2913,16 @@ final class NoteSchemeHandler: NSObject, WKURLSchemeHandler {
 
     private func consume(_ id: ObjectIdentifier) -> Bool { lock.withLock { stopped.remove(id) != nil } }
 
-    private func respond(_ task: any WKURLSchemeTask, url: URL, data: Data, type: String) {
-        let headers = [
+    private func respond(_ task: any WKURLSchemeTask, url: URL, data: Data, type: String, isNoteAsset: Bool = false) {
+        var headers = [
             "Content-Type": type,
             "Content-Length": "\(data.count)",
-            "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "max-age=300",
+            "Cache-Control": isNoteAsset ? "private, max-age=31536000, immutable" : "max-age=300",
+            "X-Content-Type-Options": "nosniff",
         ]
+        if isNoteAsset {
+            headers["Content-Security-Policy"] = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+        }
         task.didReceive(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!)
         task.didReceive(data)
         task.didFinish()

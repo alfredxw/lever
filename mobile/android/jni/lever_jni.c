@@ -47,6 +47,155 @@ static void detach_env(int did_attach) {
     }
 }
 
+/*
+ * Standard RFC 3629 UTF-8 <-> Java UTF-16 JNI string helpers.
+ * JNI's NewStringUTF / GetStringUTFChars use Modified UTF-8 (6-byte CESU-8
+ * surrogate pairs for U+10000..U+10FFFF), which corrupts 4-byte emojis / CJK
+ * Ext B and triggers ART CheckJNI SIGABRT when passed standard UTF-8 from Go.
+ */
+static jstring jni_new_string_utf8(JNIEnv* env, const char* utf8) {
+    if (!env || !utf8) return NULL;
+    size_t byte_len = strlen(utf8);
+    if (byte_len == 0) {
+        jchar empty = 0;
+        return (*env)->NewString(env, &empty, 0);
+    }
+    if (byte_len > (size_t)INT32_MAX || byte_len > SIZE_MAX / sizeof(jchar)) {
+        return NULL;
+    }
+
+    jchar stack_buf[256];
+    jchar* buf = stack_buf;
+    if (byte_len > sizeof(stack_buf) / sizeof(stack_buf[0])) {
+        buf = (jchar*)malloc(byte_len * sizeof(jchar));
+        if (!buf) return NULL;
+    }
+
+    const unsigned char* s = (const unsigned char*)utf8;
+    size_t i = 0;
+    size_t out_len = 0;
+    while (i < byte_len) {
+        unsigned char b0 = s[i];
+        if (b0 < 0x80) {
+            buf[out_len++] = (jchar)b0;
+            i += 1;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 < byte_len && (s[i + 1] & 0xC0) == 0x80) {
+                uint32_t cp = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(s[i + 1] & 0x3F);
+                buf[out_len++] = (jchar)cp;
+                i += 2;
+            } else {
+                buf[out_len++] = (jchar)0xFFFD;
+                i += 1;
+            }
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 < byte_len &&
+                (s[i + 1] & 0xC0) == 0x80 &&
+                (s[i + 2] & 0xC0) == 0x80 &&
+                !(b0 == 0xE0 && s[i + 1] < 0xA0) &&
+                !(b0 == 0xED && s[i + 1] >= 0xA0)) {
+                uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) |
+                              ((uint32_t)(s[i + 1] & 0x3F) << 6) |
+                              (uint32_t)(s[i + 2] & 0x3F);
+                buf[out_len++] = (jchar)cp;
+                i += 3;
+            } else {
+                buf[out_len++] = (jchar)0xFFFD;
+                i += 1;
+            }
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 < byte_len &&
+                (s[i + 1] & 0xC0) == 0x80 &&
+                (s[i + 2] & 0xC0) == 0x80 &&
+                (s[i + 3] & 0xC0) == 0x80 &&
+                !(b0 == 0xF0 && s[i + 1] < 0x90) &&
+                !(b0 == 0xF4 && s[i + 1] > 0x8F)) {
+                uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) |
+                              ((uint32_t)(s[i + 1] & 0x3F) << 12) |
+                              ((uint32_t)(s[i + 2] & 0x3F) << 6) |
+                              (uint32_t)(s[i + 3] & 0x3F);
+                uint32_t v = cp - 0x10000;
+                buf[out_len++] = (jchar)(0xD800 | (v >> 10));
+                buf[out_len++] = (jchar)(0xDC00 | (v & 0x3FF));
+                i += 4;
+            } else {
+                buf[out_len++] = (jchar)0xFFFD;
+                i += 1;
+            }
+        } else {
+            buf[out_len++] = (jchar)0xFFFD;
+            i += 1;
+        }
+    }
+
+    jstring res = (*env)->NewString(env, buf, (jsize)out_len);
+    if (buf != stack_buf) {
+        free(buf);
+    }
+    return res;
+}
+
+static char* jni_get_string_utf8(JNIEnv* env, jstring jstr) {
+    if (!env || !jstr) return NULL;
+    jsize utf16_len = (*env)->GetStringLength(env, jstr);
+    if (utf16_len < 0) return NULL;
+    if (utf16_len == 0) {
+        char* empty = (char*)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    if ((size_t)utf16_len > (SIZE_MAX - 1) / 3) {
+        return NULL;
+    }
+
+    const jchar* chars = (*env)->GetStringChars(env, jstr, NULL);
+    if (!chars) return NULL;
+
+    char* out = (char*)malloc((size_t)utf16_len * 3 + 1);
+    if (!out) {
+        (*env)->ReleaseStringChars(env, jstr, chars);
+        return NULL;
+    }
+
+    size_t pos = 0;
+    for (jsize i = 0; i < utf16_len; i++) {
+        uint32_t u = (uint32_t)chars[i];
+        if (u < 0x80) {
+            out[pos++] = (char)u;
+        } else if (u < 0x800) {
+            out[pos++] = (char)(0xC0 | (u >> 6));
+            out[pos++] = (char)(0x80 | (u & 0x3F));
+        } else if (u >= 0xD800 && u <= 0xDBFF) {
+            if (i + 1 < utf16_len) {
+                uint32_t low = (uint32_t)chars[i + 1];
+                if (low >= 0xDC00 && low <= 0xDFFF) {
+                    i++;
+                    uint32_t cp = 0x10000 + (((u - 0xD800) << 10) | (low - 0xDC00));
+                    out[pos++] = (char)(0xF0 | (cp >> 18));
+                    out[pos++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+                    out[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    out[pos++] = (char)(0x80 | (cp & 0x3F));
+                    continue;
+                }
+            }
+            out[pos++] = (char)0xEF;
+            out[pos++] = (char)0xBF;
+            out[pos++] = (char)0xBD;
+        } else if (u >= 0xDC00 && u <= 0xDFFF) {
+            out[pos++] = (char)0xEF;
+            out[pos++] = (char)0xBF;
+            out[pos++] = (char)0xBD;
+        } else {
+            out[pos++] = (char)(0xE0 | (u >> 12));
+            out[pos++] = (char)(0x80 | ((u >> 6) & 0x3F));
+            out[pos++] = (char)(0x80 | (u & 0x3F));
+        }
+    }
+    out[pos] = '\0';
+    (*env)->ReleaseStringChars(env, jstr, chars);
+    return out;
+}
+
 static char* jni_secret_get(const char* key) {
     if (!key) return NULL;
     pthread_mutex_lock(&g_cb_lock);
@@ -60,21 +209,22 @@ static char* jni_secret_get(const char* key) {
     if (!env) return NULL;
 
     char* result = NULL;
-    jstring jkey = (*env)->NewStringUTF(env, key);
-    if (jkey) {
+    jstring jkey = jni_new_string_utf8(env, key);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    } else if (jkey) {
         jstring jval = (jstring)(*env)->CallObjectMethod(env, cb, mid, jkey);
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
         } else if (jval) {
-            const char* utf = (*env)->GetStringUTFChars(env, jval, NULL);
-            if (utf) {
-                result = strdup(utf);
-                (*env)->ReleaseStringUTFChars(env, jval, utf);
+            result = jni_get_string_utf8(env, jval);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
             }
             (*env)->DeleteLocalRef(env, jval);
         }
-        (*env)->DeleteLocalRef(env, jkey);
     }
+    if (jkey) (*env)->DeleteLocalRef(env, jkey);
     detach_env(attached);
     return result;
 }
@@ -92,9 +242,11 @@ static int jni_secret_set(const char* key, const char* val) {
     if (!env) return -1;
 
     int rc = -1;
-    jstring jkey = (*env)->NewStringUTF(env, key);
-    jstring jval = (*env)->NewStringUTF(env, val);
-    if (jkey && jval) {
+    jstring jkey = jni_new_string_utf8(env, key);
+    jstring jval = (jkey && !(*env)->ExceptionCheck(env)) ? jni_new_string_utf8(env, val) : NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    } else if (jkey && jval) {
         jboolean ok = (*env)->CallBooleanMethod(env, cb, mid, jkey, jval);
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
@@ -122,8 +274,10 @@ static int jni_secret_del(const char* key) {
     if (!env) return -1;
 
     int rc = -1;
-    jstring jkey = (*env)->NewStringUTF(env, key);
-    if (jkey) {
+    jstring jkey = jni_new_string_utf8(env, key);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    } else if (jkey) {
         jboolean ok = (*env)->CallBooleanMethod(env, cb, mid, jkey);
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
@@ -131,8 +285,8 @@ static int jni_secret_del(const char* key) {
         } else {
             rc = ok ? 0 : -1;
         }
-        (*env)->DeleteLocalRef(env, jkey);
     }
+    if (jkey) (*env)->DeleteLocalRef(env, jkey);
     detach_env(attached);
     return rc;
 }
@@ -148,9 +302,11 @@ static void jni_event_emit(const char* kind, const char* payload) {
     JNIEnv* env = attach_env(&attached);
     if (!env) return;
 
-    jstring jkind = (*env)->NewStringUTF(env, kind ? kind : "");
-    jstring jpayload = (*env)->NewStringUTF(env, payload ? payload : "");
-    if (jkind && jpayload) {
+    jstring jkind = jni_new_string_utf8(env, kind ? kind : "");
+    jstring jpayload = (jkind && !(*env)->ExceptionCheck(env)) ? jni_new_string_utf8(env, payload ? payload : "") : NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    } else if (jkind && jpayload) {
         (*env)->CallVoidMethod(env, cb, mid, jkind, jpayload);
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
@@ -185,7 +341,7 @@ static void jni_discover_hook(void) {
 
 static jstring take_cstr(JNIEnv* env, char* ptr) {
     if (!ptr) return NULL;
-    jstring out = (*env)->NewStringUTF(env, ptr);
+    jstring out = jni_new_string_utf8(env, ptr);
     LeverCore_Free(ptr);
     return out;
 }
@@ -260,11 +416,13 @@ JNIEXPORT void JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativeSetPlatf
     jstring defaultName
 ) {
     (void)thiz;
-    const char* p = platform ? (*env)->GetStringUTFChars(env, platform, NULL) : NULL;
-    const char* n = defaultName ? (*env)->GetStringUTFChars(env, defaultName, NULL) : NULL;
-    LeverCore_SetPlatform((char*)p, (char*)n);
-    if (p) (*env)->ReleaseStringUTFChars(env, platform, p);
-    if (n) (*env)->ReleaseStringUTFChars(env, defaultName, n);
+    char* p = platform ? jni_get_string_utf8(env, platform) : NULL;
+    char* n = (defaultName && !(*env)->ExceptionCheck(env)) ? jni_get_string_utf8(env, defaultName) : NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        LeverCore_SetPlatform(p, n);
+    }
+    free(p);
+    free(n);
 }
 
 JNIEXPORT jstring JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativeStatus(
@@ -282,9 +440,10 @@ JNIEXPORT jboolean JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativeVali
 ) {
     (void)thiz;
     if (!link) return JNI_FALSE;
-    const char* c = (*env)->GetStringUTFChars(env, link, NULL);
-    int ok = LeverCore_ValidPairLink((char*)c);
-    (*env)->ReleaseStringUTFChars(env, link, c);
+    char* c = jni_get_string_utf8(env, link);
+    if (!c) return JNI_FALSE;
+    int ok = LeverCore_ValidPairLink(c);
+    free(c);
     return ok == 1 ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -295,11 +454,16 @@ JNIEXPORT jstring JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativePair(
     jstring deviceName
 ) {
     (void)thiz;
-    const char* cl = link ? (*env)->GetStringUTFChars(env, link, NULL) : "";
-    const char* cn = deviceName ? (*env)->GetStringUTFChars(env, deviceName, NULL) : "";
-    char* res = LeverCore_Pair((char*)cl, (char*)cn);
-    if (link) (*env)->ReleaseStringUTFChars(env, link, cl);
-    if (deviceName) (*env)->ReleaseStringUTFChars(env, deviceName, cn);
+    char* cl = link ? jni_get_string_utf8(env, link) : NULL;
+    char* cn = (deviceName && !(*env)->ExceptionCheck(env)) ? jni_get_string_utf8(env, deviceName) : NULL;
+    if ((*env)->ExceptionCheck(env) || (link && !cl) || (deviceName && !cn)) {
+        free(cl);
+        free(cn);
+        return NULL;
+    }
+    char* res = LeverCore_Pair(cl ? cl : "", cn ? cn : "");
+    free(cl);
+    free(cn);
     return take_cstr(env, res);
 }
 
@@ -320,13 +484,19 @@ JNIEXPORT jstring JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativeReque
     jstring body
 ) {
     (void)thiz;
-    const char* cm = method ? (*env)->GetStringUTFChars(env, method, NULL) : "GET";
-    const char* cp = path ? (*env)->GetStringUTFChars(env, path, NULL) : "";
-    const char* cb = body ? (*env)->GetStringUTFChars(env, body, NULL) : "";
-    char* res = LeverCore_Request((uint64_t)reqId, (char*)cm, (char*)cp, (char*)cb);
-    if (method) (*env)->ReleaseStringUTFChars(env, method, cm);
-    if (path) (*env)->ReleaseStringUTFChars(env, path, cp);
-    if (body) (*env)->ReleaseStringUTFChars(env, body, cb);
+    char* cm = method ? jni_get_string_utf8(env, method) : NULL;
+    char* cp = (path && !(*env)->ExceptionCheck(env)) ? jni_get_string_utf8(env, path) : NULL;
+    char* cb = (body && !(*env)->ExceptionCheck(env)) ? jni_get_string_utf8(env, body) : NULL;
+    if ((*env)->ExceptionCheck(env) || (method && !cm) || (path && !cp) || (body && !cb)) {
+        free(cm);
+        free(cp);
+        free(cb);
+        return NULL;
+    }
+    char* res = LeverCore_Request((uint64_t)reqId, cm ? cm : "GET", cp ? cp : "", cb ? cb : "");
+    free(cm);
+    free(cp);
+    free(cb);
     return take_cstr(env, res);
 }
 
@@ -348,21 +518,25 @@ JNIEXPORT jobject JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativeFetch
 ) {
     (void)thiz;
     if (!g_binary_cls || !g_mid_binary_ctor || !path) return NULL;
-    const char* cp = (*env)->GetStringUTFChars(env, path, NULL);
-    lever_binary_result* res = LeverCore_FetchBinary((uint64_t)reqId, (char*)cp);
-    (*env)->ReleaseStringUTFChars(env, path, cp);
+    char* cp = jni_get_string_utf8(env, path);
+    if (!cp) return NULL;
+    lever_binary_result* res = LeverCore_FetchBinary((uint64_t)reqId, cp);
+    free(cp);
     if (!res) return NULL;
 
-    jstring jct = res->content_type ? (*env)->NewStringUTF(env, res->content_type) : NULL;
-    jstring jerr = res->error ? (*env)->NewStringUTF(env, res->error) : NULL;
+    jstring jct = res->content_type ? jni_new_string_utf8(env, res->content_type) : NULL;
+    jstring jerr = (res->error && !(*env)->ExceptionCheck(env)) ? jni_new_string_utf8(env, res->error) : NULL;
     jbyteArray jbytes = NULL;
-    if (res->data && res->length > 0 && res->length <= INT32_MAX) {
+    if (!(*env)->ExceptionCheck(env) && res->data && res->length > 0 && res->length <= INT32_MAX) {
         jbytes = (*env)->NewByteArray(env, (jsize)res->length);
-        if (jbytes) {
+        if (jbytes && !(*env)->ExceptionCheck(env)) {
             (*env)->SetByteArrayRegion(env, jbytes, 0, (jsize)res->length, (const jbyte*)res->data);
         }
     }
-    jobject obj = (*env)->NewObject(env, g_binary_cls, g_mid_binary_ctor, (jint)res->status, jct, jerr, jbytes);
+    jobject obj = NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        obj = (*env)->NewObject(env, g_binary_cls, g_mid_binary_ctor, (jint)res->status, jct, jerr, jbytes);
+    }
     if (jct) (*env)->DeleteLocalRef(env, jct);
     if (jerr) (*env)->DeleteLocalRef(env, jerr);
     if (jbytes) (*env)->DeleteLocalRef(env, jbytes);
@@ -388,13 +562,15 @@ JNIEXPORT void JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativeWatchCha
     jstring after
 ) {
     (void)thiz;
-    const char* cn = nodeId ? (*env)->GetStringUTFChars(env, nodeId, NULL) : "";
-    const char* cc = chatId ? (*env)->GetStringUTFChars(env, chatId, NULL) : "";
-    const char* ca = after ? (*env)->GetStringUTFChars(env, after, NULL) : "";
-    LeverCore_WatchChat((char*)cn, (char*)cc, (char*)ca);
-    if (nodeId) (*env)->ReleaseStringUTFChars(env, nodeId, cn);
-    if (chatId) (*env)->ReleaseStringUTFChars(env, chatId, cc);
-    if (after) (*env)->ReleaseStringUTFChars(env, after, ca);
+    char* cn = nodeId ? jni_get_string_utf8(env, nodeId) : NULL;
+    char* cc = (chatId && !(*env)->ExceptionCheck(env)) ? jni_get_string_utf8(env, chatId) : NULL;
+    char* ca = (after && !(*env)->ExceptionCheck(env)) ? jni_get_string_utf8(env, after) : NULL;
+    if (!(*env)->ExceptionCheck(env) && (!nodeId || cn) && (!chatId || cc) && (!after || ca)) {
+        LeverCore_WatchChat(cn ? cn : "", cc ? cc : "", ca ? ca : "");
+    }
+    free(cn);
+    free(cc);
+    free(ca);
 }
 
 JNIEXPORT void JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativeSetLANAvailable(
@@ -432,9 +608,13 @@ JNIEXPORT jstring JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativeRegis
     jstring token
 ) {
     (void)thiz;
-    const char* ct = token ? (*env)->GetStringUTFChars(env, token, NULL) : "";
-    char* res = LeverCore_RegisterPushToken((char*)ct);
-    if (token) (*env)->ReleaseStringUTFChars(env, token, ct);
+    char* ct = token ? jni_get_string_utf8(env, token) : NULL;
+    if ((*env)->ExceptionCheck(env) || (token && !ct)) {
+        free(ct);
+        return NULL;
+    }
+    char* res = LeverCore_RegisterPushToken(ct ? ct : "");
+    free(ct);
     return take_cstr(env, res);
 }
 
@@ -452,8 +632,12 @@ JNIEXPORT jstring JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativeOpenP
     jstring payload
 ) {
     (void)thiz;
-    const char* cp = payload ? (*env)->GetStringUTFChars(env, payload, NULL) : "";
-    char* res = LeverCore_OpenPush((char*)cp);
-    if (payload) (*env)->ReleaseStringUTFChars(env, payload, cp);
+    char* cp = payload ? jni_get_string_utf8(env, payload) : NULL;
+    if ((*env)->ExceptionCheck(env) || (payload && !cp)) {
+        free(cp);
+        return NULL;
+    }
+    char* res = LeverCore_OpenPush(cp ? cp : "");
+    free(cp);
     return take_cstr(env, res);
 }

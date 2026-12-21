@@ -110,8 +110,9 @@ type core struct {
 	reconcileMu  sync.Mutex
 	demo         *demoState
 
-	secretCacheMu sync.RWMutex
-	secretCache   map[string][]byte
+	secretCacheMu  sync.RWMutex
+	secretCache    map[string][]byte
+	secretCacheGen uint64
 
 	cloudCfgMu          sync.Mutex
 	cloudCliMu          sync.Mutex
@@ -129,12 +130,15 @@ type core struct {
 	pendingOAuth        map[string]mobilePendingOAuth
 	activeCloudInvites  map[string]mobileActiveCloudInvite
 
-	cbMu         sync.RWMutex
-	getFn        C.lever_secret_get_fn
-	setFn        C.lever_secret_set_fn
-	delFn        C.lever_secret_del_fn
-	eventFn      C.lever_event_fn
-	eventHook    func(kind, payload string)
+	cbMu          sync.RWMutex
+	getFn         C.lever_secret_get_fn
+	setFn         C.lever_secret_set_fn
+	delFn         C.lever_secret_del_fn
+	secretGetHook func(key string) ([]byte, error)
+	secretSetHook func(key string, val []byte) error
+	secretDelHook func(key string) error
+	eventFn       C.lever_event_fn
+	eventHook     func(kind, payload string)
 	freeFn       C.lever_free_fn
 	discoverFn   C.lever_discover_hook_fn
 	platformName string
@@ -290,8 +294,9 @@ func (c *core) cancelRequest(reqID uint64) {
 func (c *core) secretGet(key string) ([]byte, error) {
 	c.cbMu.RLock()
 	fn, freeFn := c.getFn, c.freeFn
+	hook := c.secretGetHook
 	c.cbMu.RUnlock()
-	if fn == nil {
+	if fn == nil && hook == nil {
 		c.mu.Lock()
 		v, ok := c.memStore[key]
 		c.mu.Unlock()
@@ -306,25 +311,39 @@ func (c *core) secretGet(key string) ([]byte, error) {
 		c.secretCacheMu.RUnlock()
 		return out, nil
 	}
+	gen := c.secretCacheGen
 	c.secretCacheMu.RUnlock()
-	ck := C.CString(key)
-	defer C.free(unsafe.Pointer(ck))
-	out := C.lever_call_secret_get(fn, ck)
-	if out == nil {
-		return nil, errSecretNotFound
-	}
-	val := C.GoString(out)
-	if freeFn != nil {
-		C.lever_call_free(freeFn, out)
+
+	var raw []byte
+	if hook != nil {
+		var err error
+		raw, err = hook(key)
+		if err != nil {
+			return nil, err
+		}
 	} else {
-		C.free(unsafe.Pointer(out))
+		ck := C.CString(key)
+		defer C.free(unsafe.Pointer(ck))
+		out := C.lever_call_secret_get(fn, ck)
+		if out == nil {
+			return nil, errSecretNotFound
+		}
+		val := C.GoString(out)
+		if freeFn != nil {
+			C.lever_call_free(freeFn, out)
+		} else {
+			C.free(unsafe.Pointer(out))
+		}
+		raw = []byte(val)
 	}
-	raw := []byte(val)
+
 	c.secretCacheMu.Lock()
-	if c.secretCache == nil {
-		c.secretCache = map[string][]byte{}
+	if c.secretCacheGen == gen {
+		if c.secretCache == nil {
+			c.secretCache = map[string][]byte{}
+		}
+		c.secretCache[key] = append([]byte(nil), raw...)
 	}
-	c.secretCache[key] = append([]byte(nil), raw...)
 	c.secretCacheMu.Unlock()
 	return raw, nil
 }
@@ -332,21 +351,29 @@ func (c *core) secretGet(key string) ([]byte, error) {
 func (c *core) secretSet(key string, val []byte) error {
 	c.cbMu.RLock()
 	fn := c.setFn
+	hook := c.secretSetHook
 	c.cbMu.RUnlock()
-	if fn == nil {
+	if fn == nil && hook == nil {
 		c.mu.Lock()
 		c.memStore[key] = string(val)
 		c.mu.Unlock()
 		return nil
 	}
-	ck := C.CString(key)
-	cv := C.CString(string(val))
-	defer C.free(unsafe.Pointer(ck))
-	defer C.free(unsafe.Pointer(cv))
-	if C.lever_call_secret_set(fn, ck, cv) != 0 {
-		return errors.New(c.tr("无法保存凭证到系统钥匙串", "Unable to save credentials to system keychain"))
+	if hook != nil {
+		if err := hook(key, val); err != nil {
+			return err
+		}
+	} else {
+		ck := C.CString(key)
+		cv := C.CString(string(val))
+		defer C.free(unsafe.Pointer(ck))
+		defer C.free(unsafe.Pointer(cv))
+		if C.lever_call_secret_set(fn, ck, cv) != 0 {
+			return errors.New(c.tr("无法保存凭证到系统钥匙串", "Unable to save credentials to system keychain"))
+		}
 	}
 	c.secretCacheMu.Lock()
+	c.secretCacheGen++
 	if c.secretCache == nil {
 		c.secretCache = map[string][]byte{}
 	}
@@ -358,19 +385,27 @@ func (c *core) secretSet(key string, val []byte) error {
 func (c *core) secretDelete(key string) error {
 	c.cbMu.RLock()
 	fn := c.delFn
+	hook := c.secretDelHook
 	c.cbMu.RUnlock()
-	if fn == nil {
+	if fn == nil && hook == nil {
 		c.mu.Lock()
 		delete(c.memStore, key)
 		c.mu.Unlock()
 		return nil
 	}
-	ck := C.CString(key)
-	defer C.free(unsafe.Pointer(ck))
-	if C.lever_call_secret_del(fn, ck) != 0 {
-		return errors.New(c.tr("无法从系统钥匙串移除凭证", "Unable to remove credentials from system keychain"))
+	if hook != nil {
+		if err := hook(key); err != nil {
+			return err
+		}
+	} else {
+		ck := C.CString(key)
+		defer C.free(unsafe.Pointer(ck))
+		if C.lever_call_secret_del(fn, ck) != 0 {
+			return errors.New(c.tr("无法从系统钥匙串移除凭证", "Unable to remove credentials from system keychain"))
+		}
 	}
 	c.secretCacheMu.Lock()
+	c.secretCacheGen++
 	delete(c.secretCache, key)
 	c.secretCacheMu.Unlock()
 	return nil
@@ -1470,9 +1505,12 @@ func (c *core) reconcileRealtimeRoutes() {
 		}
 		dr.SetOverviewActive(true)
 		// If a direct peer upgraded from Blind Relay back to direct LAN,
-		// cycle its Centrifuge WebSocket off Relay onto direct LAN.
+		// cycle its Centrifuge WebSocket off Relay onto direct LAN only when
+		// lanclient has actually cached a non-relay address for this peer.
 		if dr.IsConnected() && dr.IsViaRelay() && c.directory.Route(id) == "lan" {
-			dr.Reconnect()
+			if addr := c.lan.ActiveRouteAddress(dr.st, id); addr != "" && !p.IsRelayAddr(addr) {
+				dr.Reconnect()
+			}
 		}
 	}
 
@@ -2349,6 +2387,7 @@ func LeverCore_Init(
 	instance.freeFn = freeFn
 	instance.cbMu.Unlock()
 	instance.secretCacheMu.Lock()
+	instance.secretCacheGen++
 	clear(instance.secretCache)
 	instance.secretCacheMu.Unlock()
 }

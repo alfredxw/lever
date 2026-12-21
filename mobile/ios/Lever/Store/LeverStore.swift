@@ -1487,9 +1487,26 @@ final class LeverStore {
             return
         }
         guard bridge.isValidPairLink(raw) else { return }
-        if !isPaired {
+        let cloudSignedIn = cloudStatus?.signedIn == true
+        if !isPaired && !cloudSignedIn {
             pendingPairLink = raw
-            Task { await pair(link: raw) }
+            Task {
+                bridge.start()
+                let liveStatus: CoreStatus? = isBootstrapping ? (try? await bridge.status()) : nil
+                let effectivePaired = isPaired || (liveStatus?.paired == true)
+                var effectiveCloudSignedIn = cloudStatus?.signedIn == true
+                if !effectiveCloudSignedIn {
+                    if let cached: MobileCloudStatus = try? await bridge.request("GET", path: "/native/cloud/status?cached=1&scope=summary") {
+                        if cloudStatus == nil {
+                            cloudStatus = cached
+                        }
+                        effectiveCloudSignedIn = cached.signedIn
+                    }
+                }
+                if !effectivePaired && !effectiveCloudSignedIn {
+                    await pair(link: raw)
+                }
+            }
         } else {
             pendingPairLink = raw
         }

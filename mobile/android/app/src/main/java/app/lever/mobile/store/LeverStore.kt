@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -137,6 +138,7 @@ data class LeverUiState(
     val masterResolvedReceipts: List<MasterResolvedReceipt> = emptyList(),
     val masterSnoozedAutomationsMs: Map<String, Long> = emptyMap(),
     val masterOptimisticDismissedIds: Set<String> = emptySet(),
+    val pendingPairLink: String? = null,
 ) {
     val isPaired: Boolean get() = coreStatus.paired
     val isDemoMode: Boolean get() = coreStatus.demo == true
@@ -231,6 +233,20 @@ class LeverStore(context: Context) {
         _pendingOAuthCallback.value = null
         return current
     }
+
+    fun consumePendingPairLink(): String? {
+        val current = _state.value.pendingPairLink
+        if (current != null) {
+            _state.update { it.copy(pendingPairLink = null) }
+        }
+        return current
+    }
+
+    fun clearPendingPairLink() {
+        if (_state.value.pendingPairLink != null) {
+            _state.update { it.copy(pendingPairLink = null) }
+        }
+    }
     val state: StateFlow<LeverUiState> = _state.asStateFlow()
 
     val worksStore: WorksStore by lazy { WorksStore(this) }
@@ -253,6 +269,7 @@ class LeverStore(context: Context) {
     private var refreshJob: Job? = null
     private var pendingRefreshAfter: Job? = null
     private var pollJob: Job? = null
+    private var lifecycleJob: Job? = null
     private var bannerJob: Job? = null
     private var isAppForeground = true
     private var pendingNetworkChangeOnForeground = false
@@ -289,8 +306,10 @@ class LeverStore(context: Context) {
             _state.update { it.copy(bootstrapped = true, coreStatus = status) }
             observeCoreEvents()
             if (status.paired) {
-                runCatching { LeverBridge.setWatch(true) }
-                startPollingLoop()
+                if (isAppForeground) {
+                    runCatching { LeverBridge.setWatch(true) }
+                    startPollingLoop()
+                }
                 refreshAll(silent = false)
                 loadPushSettings()
                 worksStore.bootstrap()
@@ -1139,18 +1158,22 @@ class LeverStore(context: Context) {
 
     fun onAppForeground() {
         isAppForeground = true
+        lifecycleJob?.cancel()
+        lifecycleJob = null
         if (!_state.value.isPaired) return
         val bgDuration = if (backgroundedAtMs > 0L) System.currentTimeMillis() - backgroundedAtMs else 0L
         backgroundedAtMs = 0L
         val hadPendingNetChange = pendingNetworkChangeOnForeground
         pendingNetworkChangeOnForeground = false
-        scope.launch {
+        lifecycleJob = scope.launch {
             if (hadPendingNetChange) {
                 withContext(Dispatchers.IO) { runCatching { LeverBridge.networkChanged() } }
             } else {
                 runCatching { LeverBridge.prepareReconnect(bgDuration >= 30_000L) }
             }
+            if (!isActive || !isAppForeground) return@launch
             runCatching { LeverBridge.setWatch(true) }
+            if (!isActive || !isAppForeground) return@launch
             refreshAll(silent = true, forceReconnect = false)
             worksStore.refreshAll(silent = true)
             startPollingLoop()
@@ -1195,10 +1218,12 @@ class LeverStore(context: Context) {
     fun onAppBackground() {
         isAppForeground = false
         backgroundedAtMs = System.currentTimeMillis()
+        lifecycleJob?.cancel()
+        lifecycleJob = null
         pollJob?.cancel()
         pollJob = null
         if (!_state.value.isPaired) return
-        scope.launch {
+        lifecycleJob = scope.launch {
             runCatching { LeverBridge.setWatch(false) }
         }
     }
@@ -3207,7 +3232,30 @@ class LeverStore(context: Context) {
             return
         }
         if (LeverBridge.isValidPairLink(raw)) {
-            scope.launch { pair(raw) }
+            scope.launch {
+                LeverBridge.start(appContext)
+                val status = if (_state.value.bootstrapped) {
+                    _state.value.coreStatus
+                } else {
+                    runCatching { LeverBridge.status() }.getOrDefault(_state.value.coreStatus)
+                }
+                val cloudSignedIn = _state.value.cloudStatus?.signedIn == true || runCatching {
+                    LeverBridge.request<CloudStatusResponse>("GET", "/native/cloud/status?cached=1&scope=summary").signedIn
+                }.getOrDefault(false)
+                if (status.paired || cloudSignedIn) {
+                    // Match iOS LeverStore.swift: never silently auto-pair or overwrite
+                    // an already-paired / Cloud-signed-in device from an incoming URI.
+                    _state.update { it.copy(pendingPairLink = raw) }
+                    showBanner(
+                        L(
+                            "检测到外部配对链接，请在下方确认",
+                            "External pairing link detected — review and confirm below",
+                        ),
+                    )
+                } else {
+                    pair(raw)
+                }
+            }
             return
         }
         when (uri.host) {
