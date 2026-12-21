@@ -558,7 +558,7 @@ final class AppDatabase: Sendable {
             let rows = try Row.fetchAll(db, sql: """
                 SELECT r.scope,r.payload FROM record_search JOIN records r ON r.rowid=record_search.rowid
                 WHERE record_search MATCH ? AND (r.kind != 'run' OR r.scope LIKE 'chat:%')
-                ORDER BY rank LIMIT 100
+                ORDER BY CASE WHEN r.kind = 'run' THEN 1 ELSE 0 END, r.sequence DESC, r.updated_at DESC LIMIT 300
                 """, arguments: [pattern])
             let decoder = JSONDecoder()
             return try rows.map { Match(scope: $0["scope"], record: try decoder.decode(ArchiveRecord.self, from: $0["payload"] as Data)) }

@@ -301,7 +301,8 @@ class AppDatabase(context: Context) {
                 FROM record_search
                 JOIN records r ON r.rowid = record_search.docid
                 WHERE record_search MATCH ? AND (r.kind != 'run' OR r.scope LIKE 'chat:%')
-                LIMIT 100
+                ORDER BY CASE WHEN r.kind = 'run' THEN 1 ELSE 0 END, r.sequence DESC, r.updated_at DESC
+                LIMIT 300
                 """.trimIndent(),
                 arrayOf(pattern),
             ).use { c ->

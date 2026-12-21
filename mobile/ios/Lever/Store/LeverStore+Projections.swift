@@ -1045,9 +1045,10 @@ extension LeverStore {
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
         let matches = await db.search(query)
         guard !Task.isCancelled else { return [] }
-        var results: [GlobalSearchHit] = []
+        var ranked: [(timestamp: TimeInterval, kindRank: Int, hit: GlobalSearchHit)] = []
         var seen = Set<String>()
         var indexes: [String: [String: ArchiveRecord]] = [:]
+        var chatLatestActivity: [String: (raw: String?, timestamp: TimeInterval)] = [:]
         let feedRowByKey = Dictionary(
             cachedFeedRows.map { ("\($0.device.id):\($0.agentId)", $0) },
             uniquingKeysWith: { first, _ in first }
@@ -1061,13 +1062,39 @@ extension LeverStore {
             }
             return nil
         }
+        func kindPriority(_ kind: GlobalSearchHit.Kind) -> Int {
+            switch kind {
+            case .message: return 0
+            case .topic: return 1
+            case .chat: return 2
+            case .agent: return 3
+            }
+        }
         for match in matches {
             let record = match.record
             guard let colon = match.scope.firstIndex(of: ":") else { continue }
             let owner = String(match.scope[match.scope.index(after: colon)...].prefix { $0 != "|" })
             guard hostDevices.contains(where: { $0.id == owner && !$0.revoked }) else { continue }
             if indexes[owner] == nil {
-                indexes[owner] = Dictionary(mergedIndex(for: owner).map { ("\($0.kind):\($0.id)", $0) }, uniquingKeysWith: { _, new in new })
+                let ownerRecords = mergedIndex(for: owner)
+                indexes[owner] = Dictionary(ownerRecords.map { ("\($0.kind):\($0.id)", $0) }, uniquingKeysWith: { _, new in new })
+                for rec in ownerRecords {
+                    if rec.kind == "chat" {
+                        let key = "\(owner):\(rec.id)"
+                        let uTs = LeverDate.timestamp(rec.updatedAt)
+                        let cTs = LeverDate.timestamp(rec.createdAt)
+                        let best = uTs >= cTs ? (rec.updatedAt, uTs) : (rec.createdAt, cTs)
+                        if best.1 > (chatLatestActivity[key]?.timestamp ?? 0) {
+                            chatLatestActivity[key] = best
+                        }
+                    } else if rec.kind == "session", let cid = rec.chatId {
+                        let key = "\(owner):\(cid)"
+                        let act = rec.latestSessionActivity
+                        if act.timestamp > (chatLatestActivity[key]?.timestamp ?? 0) {
+                            chatLatestActivity[key] = act
+                        }
+                    }
+                }
             }
             let chatID = record.kind == "chat" ? record.id : record.chatId
             let chat = chatID.flatMap { indexes[owner]?["chat:\($0)"] }
@@ -1127,24 +1154,57 @@ extension LeverStore {
             let subtitle = rawSubtitle
                 .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            results.append(GlobalSearchHit(
-                id: id,
-                kind: kind,
-                deviceId: owner,
-                deviceName: row.device.name,
-                agentId: agentID,
-                agentName: row.name,
-                avatar: row.avatar,
-                avatarSpec: row.avatarSpec,
-                chatId: chatID ?? row.latestChat?.id,
-                topicId: topic,
-                isPrivate: chat?.isPrivate ?? row.isPrivate,
-                title: title,
-                subtitle: subtitle,
-                timeText: LeverDate.compact(record.kind == "session" ? record.latestSessionActivity.raw : (record.messageAt ?? record.updatedAt ?? record.createdAt))
+            let hitTimestamp: TimeInterval
+            let hitTimeText: String
+            switch kind {
+            case .agent:
+                hitTimestamp = row.sortTimestamp
+                hitTimeText = row.timeText
+            case .chat:
+                if let cid = chatID, let act = chatLatestActivity["\(owner):\(cid)"], act.timestamp > 0 {
+                    hitTimestamp = act.timestamp
+                    hitTimeText = LeverDate.compact(act.raw)
+                } else {
+                    let raw = record.kind == "session" ? record.latestSessionActivity.raw : (record.messageAt ?? record.updatedAt ?? record.createdAt)
+                    hitTimestamp = LeverDate.timestamp(raw)
+                    hitTimeText = LeverDate.compact(raw)
+                }
+            case .topic:
+                let act = record.latestSessionActivity
+                hitTimestamp = act.timestamp
+                hitTimeText = LeverDate.compact(act.raw)
+            case .message:
+                let raw = firstNonEmpty(record.createdAt, record.updatedAt, record.messageAt)
+                hitTimestamp = LeverDate.timestamp(raw)
+                hitTimeText = LeverDate.compact(raw)
+            }
+            ranked.append((
+                timestamp: hitTimestamp,
+                kindRank: kindPriority(kind),
+                hit: GlobalSearchHit(
+                    id: id,
+                    kind: kind,
+                    deviceId: owner,
+                    deviceName: row.device.name,
+                    agentId: agentID,
+                    agentName: row.name,
+                    avatar: row.avatar,
+                    avatarSpec: row.avatarSpec,
+                    chatId: chatID ?? row.latestChat?.id,
+                    topicId: topic,
+                    isPrivate: chat?.isPrivate ?? row.isPrivate,
+                    title: title,
+                    subtitle: subtitle,
+                    timeText: hitTimeText
+                )
             ))
         }
-        return results
+        ranked.sort { lhs, rhs in
+            if lhs.timestamp != rhs.timestamp { return lhs.timestamp > rhs.timestamp }
+            if lhs.kindRank != rhs.kindRank { return lhs.kindRank < rhs.kindRank }
+            return lhs.hit.id < rhs.hit.id
+        }
+        return ranked.prefix(100).map(\.hit)
     }
 
     /// Memoized O(1) drawer projection for right-edge swipe drawer (zero stutter while dragging!).

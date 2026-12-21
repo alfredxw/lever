@@ -3247,28 +3247,78 @@ class LeverStore(context: Context) {
     suspend fun searchGlobal(query: String): List<GlobalSearchHit> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
-        val hits = mutableListOf<GlobalSearchHit>()
+        data class RankedHit(val timestamp: Double, val kindRank: Int, val hit: GlobalSearchHit)
+        val ranked = mutableListOf<RankedHit>()
         val seen = mutableSetOf<String>()
         val lower = q.lowercase()
+        val feedRowByKey = _state.value.feedRows.associateBy { "${it.device.id}:${it.agentId}" }
+        val chatLatestActivity = mutableMapOf<String, Pair<String?, Double>>()
+
+        fun bestRawTime(vararg raws: String?): Pair<String?, Double> {
+            var bestRaw: String? = null
+            var bestTs = 0.0
+            for (raw in raws) {
+                if (raw.isNullOrBlank()) continue
+                val ts = LeverDate.timestamp(raw)
+                if (ts > bestTs) {
+                    bestTs = ts
+                    bestRaw = raw
+                }
+            }
+            return bestRaw to bestTs
+        }
+
+        fun kindPriority(kind: GlobalSearchHit.Kind): Int = when (kind) {
+            GlobalSearchHit.Kind.MESSAGE -> 0
+            GlobalSearchHit.Kind.TOPIC -> 1
+            GlobalSearchHit.Kind.CHAT -> 2
+            GlobalSearchHit.Kind.AGENT -> 3
+        }
+
+        for ((devId, records) in indexByDevice) {
+            for (rec in records) {
+                when (rec.kind) {
+                    "chat" -> {
+                        val key = "$devId:${rec.id}"
+                        val candidate = bestRawTime(rec.updatedAt, rec.createdAt)
+                        if (candidate.second > (chatLatestActivity[key]?.second ?: 0.0)) {
+                            chatLatestActivity[key] = candidate
+                        }
+                    }
+                    "session" -> {
+                        val cid = rec.chatId ?: continue
+                        val key = "$devId:$cid"
+                        val candidate = bestRawTime(rec.finishedAt, rec.messageAt, rec.updatedAt, rec.createdAt)
+                        if (candidate.second > (chatLatestActivity[key]?.second ?: 0.0)) {
+                            chatLatestActivity[key] = candidate
+                        }
+                    }
+                }
+            }
+        }
 
         for (row in _state.value.feedRows) {
             if (row.name.lowercase().contains(lower) || row.cleanPreview.lowercase().contains(lower)) {
-                val id = "agent:${row.id}"
+                val id = "agent:${row.device.id}:${row.agentId}"
                 if (seen.add(id)) {
-                    hits.add(
-                        GlobalSearchHit(
-                            id = id,
-                            kind = GlobalSearchHit.Kind.AGENT,
-                            deviceId = row.device.id,
-                            deviceName = row.device.name,
-                            agentId = row.agentId,
-                            agentName = row.name,
-                            avatar = row.avatar,
-                            avatarSpec = row.avatarSpec,
-                            chatId = row.latestChat?.id,
-                            title = row.name,
-                            subtitle = row.cleanPreview.ifEmpty { row.device.name },
-                            timeText = row.timeText,
+                    ranked.add(
+                        RankedHit(
+                            timestamp = row.sortTimestamp,
+                            kindRank = kindPriority(GlobalSearchHit.Kind.AGENT),
+                            hit = GlobalSearchHit(
+                                id = id,
+                                kind = GlobalSearchHit.Kind.AGENT,
+                                deviceId = row.device.id,
+                                deviceName = row.device.name,
+                                agentId = row.agentId,
+                                agentName = row.name,
+                                avatar = row.avatar,
+                                avatarSpec = row.avatarSpec,
+                                chatId = row.latestChat?.id,
+                                title = row.name,
+                                subtitle = row.cleanPreview.ifEmpty { row.device.name },
+                                timeText = row.timeText,
+                            ),
                         ),
                     )
                 }
@@ -3286,7 +3336,8 @@ class LeverStore(context: Context) {
             val dev = deviceById(devId)
             val aid = rec.agentId ?: if (rec.kind == "agent") rec.id else continue
             val agent = agentRecord(devId, aid)
-            val agentName = agent?.title ?: aid
+            val feedRow = feedRowByKey["$devId:$aid"]
+            val agentName = agent?.title ?: feedRow?.name ?: aid
             val hitId = "${rec.kind}:$devId:${rec.id}"
             if (!seen.add(hitId)) continue
 
@@ -3296,30 +3347,59 @@ class LeverStore(context: Context) {
                 "session" -> if (rec.type == "topic") GlobalSearchHit.Kind.TOPIC else GlobalSearchHit.Kind.CHAT
                 else -> GlobalSearchHit.Kind.MESSAGE
             }
+            val chatId = if (rec.kind == "chat") rec.id else rec.chatId
+            val (hitRaw, hitTs) = when (kind) {
+                GlobalSearchHit.Kind.AGENT ->
+                    if (feedRow != null) null to feedRow.sortTimestamp
+                    else bestRawTime(rec.updatedAt, rec.createdAt)
+                GlobalSearchHit.Kind.CHAT -> {
+                    val chatAct = chatId?.let { chatLatestActivity["$devId:$it"] }
+                    if (chatAct != null && chatAct.second > 0.0) chatAct
+                    else bestRawTime(rec.finishedAt, rec.messageAt, rec.updatedAt, rec.createdAt)
+                }
+                GlobalSearchHit.Kind.TOPIC -> bestRawTime(rec.finishedAt, rec.messageAt, rec.updatedAt, rec.createdAt)
+                GlobalSearchHit.Kind.MESSAGE -> bestRawTime(rec.createdAt, rec.updatedAt, rec.messageAt)
+            }
+            val timeText = if (kind == GlobalSearchHit.Kind.AGENT && !feedRow?.timeText.isNullOrEmpty()) {
+                feedRow!!.timeText
+            } else {
+                LeverDate.compact(hitRaw)
+            }
             val rawSnippet = rec.text?.takeIf { it.isNotBlank() }
                 ?: rec.items.orEmpty().firstOrNull { !it.text.isNullOrBlank() }?.text
                 ?: rec.preview
                 ?: rec.title.orEmpty()
-            hits.add(
-                GlobalSearchHit(
-                    id = hitId,
-                    kind = kind,
-                    deviceId = devId,
-                    deviceName = dev?.name.orEmpty(),
-                    agentId = aid,
-                    agentName = agentName,
-                    avatar = agent?.avatar,
-                    avatarSpec = agent?.avatarSpec,
-                    chatId = if (rec.kind == "chat") rec.id else rec.chatId,
-                    topicId = if (rec.kind == "session" && rec.type == "topic") rec.id else null,
-                    isPrivate = rec.isPrivate,
-                    title = rec.title?.takeIf { it.isNotBlank() } ?: agentName,
-                    subtitle = stripMarkdownPreview(rawSnippet).take(140),
-                    timeText = LeverDate.compact(rec.updatedAt ?: rec.createdAt),
+            ranked.add(
+                RankedHit(
+                    timestamp = hitTs,
+                    kindRank = kindPriority(kind),
+                    hit = GlobalSearchHit(
+                        id = hitId,
+                        kind = kind,
+                        deviceId = devId,
+                        deviceName = dev?.name.orEmpty(),
+                        agentId = aid,
+                        agentName = agentName,
+                        avatar = agent?.avatar,
+                        avatarSpec = agent?.avatarSpec,
+                        chatId = chatId,
+                        topicId = if (rec.kind == "session" && rec.type == "topic") rec.id else null,
+                        isPrivate = rec.isPrivate,
+                        title = rec.title?.takeIf { it.isNotBlank() } ?: agentName,
+                        subtitle = stripMarkdownPreview(rawSnippet).take(140),
+                        timeText = timeText,
+                    ),
                 ),
             )
         }
-        return hits
+        return ranked
+            .sortedWith(
+                compareByDescending<RankedHit> { it.timestamp }
+                    .thenBy { it.kindRank }
+                    .thenBy { it.hit.id },
+            )
+            .take(100)
+            .map { it.hit }
     }
 
     // MARK: - Deep Link & Push Navigation
