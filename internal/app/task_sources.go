@@ -88,6 +88,7 @@ func (a *App) resolveExternalTaskSource(ctx context.Context, q store.Queryer, pl
 		Directory:      p.Directory,
 		ContributionID: item.ID,
 		Command:        item.Command,
+		DataDir:        a.pluginDataDir(p.ID),
 		CacheDir:       a.taskSourceCacheDir(p.ID),
 		SourceID:       sourceID,
 	}, item, p.Enabled && p.Installed, nil

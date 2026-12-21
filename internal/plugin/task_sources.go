@@ -77,6 +77,7 @@ type StdioTaskSource struct {
 	Directory      string
 	ContributionID string
 	Command        string
+	DataDir        string
 	CacheDir       string
 	SourceID       string
 }
@@ -125,6 +126,12 @@ func (s StdioTaskSource) run(ctx context.Context, req taskStdioRequest, into any
 	cmd.Dir = s.Directory
 	cmd.Stdin = bytes.NewReader(input)
 	cmd.Env = append(SanitizeEnv(cmd.Env), "LEVER_PLUGIN_DIR="+s.Directory)
+	if s.DataDir != "" {
+		if err := os.MkdirAll(s.DataDir, 0700); err != nil {
+			return err
+		}
+		cmd.Env = append(cmd.Env, "LEVER_PLUGIN_DATA_DIR="+s.DataDir)
+	}
 	if s.CacheDir != "" {
 		if err := os.MkdirAll(s.CacheDir, 0700); err != nil {
 			return err

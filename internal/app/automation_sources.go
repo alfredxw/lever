@@ -59,6 +59,7 @@ func (a *App) eventSourceAdapter(p model.Plugin, contributionID, automationID st
 		Directory:      p.Directory,
 		ContributionID: item.ID,
 		Command:        item.Command,
+		DataDir:        a.pluginDataDir(p.ID),
 		CacheDir:       a.eventSourceCacheDir(p.ID),
 		AutomationID:   automationID,
 	}

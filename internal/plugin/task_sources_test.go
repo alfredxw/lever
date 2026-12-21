@@ -111,6 +111,7 @@ func TestStdioTaskSourceInspectPreviewPullAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dataDir := filepath.Join(t.TempDir(), "plugin-data")
 	cacheDir := filepath.Join(t.TempDir(), "cache")
 	writeScript := func(name, body string) string {
 		t.Helper()
@@ -125,6 +126,8 @@ func TestStdioTaskSourceInspectPreviewPullAndErrors(t *testing.T) {
 input="$(cat)"
 test -n "$LEVER_PLUGIN_DIR" || exit 2
 test -n "$LEVER_TASK_SOURCE_CACHE" || exit 3
+test -n "$LEVER_PLUGIN_DATA_DIR" || exit 4
+test -d "$LEVER_PLUGIN_DATA_DIR" || exit 5
 case "$input" in
   *'"action":"inspect"'*)
     printf '{"ready":true,"canSave":true,"suggestedName":"My Tracker","summary":"My Todo","config":{"mode":"todo"},"fields":[{"key":"mode","label":"Mode","kind":"toggle"}]}'
@@ -146,6 +149,7 @@ esac
 		Directory:      dir,
 		ContributionID: "tracker",
 		Command:        okCmd,
+		DataDir:        dataDir,
 		CacheDir:       cacheDir,
 		SourceID:       "src-1",
 	}

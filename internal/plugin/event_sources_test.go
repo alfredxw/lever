@@ -121,6 +121,7 @@ func TestStdioPollEventSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dataDir := filepath.Join(t.TempDir(), "plugin-data")
 	cacheDir := filepath.Join(t.TempDir(), "cache")
 	writeScript := func(name, body string) string {
 		t.Helper()
@@ -139,7 +140,7 @@ func TestStdioPollEventSource(t *testing.T) {
 	cmd := writeScript("bin/ok", `
 set -eu
 cat > "$TEST_STDIN_FILE"
-printf '%s\n%s\n%s\n' "$(pwd)" "$LEVER_PLUGIN_DIR" "$LEVER_EVENT_SOURCE_CACHE" > "$TEST_ENV_FILE"
+printf '%s\n%s\n%s\n%s\n' "$(pwd)" "$LEVER_PLUGIN_DIR" "$LEVER_EVENT_SOURCE_CACHE" "$LEVER_PLUGIN_DATA_DIR" > "$TEST_ENV_FILE"
 printf '{"cursor":"c2","more":true,"events":[{"key":"e1","payload":{"hello":"world"}}]}\n'
 `)
 	t.Setenv("TEST_STDIN_FILE", stdinFile)
@@ -149,6 +150,7 @@ printf '{"cursor":"c2","more":true,"events":[{"key":"e1","payload":{"hello":"wor
 		Directory:      dir,
 		ContributionID: "feed",
 		Command:        cmd,
+		DataDir:        dataDir,
 		CacheDir:       cacheDir,
 		AutomationID:   "auto-1",
 	}
@@ -176,7 +178,7 @@ printf '{"cursor":"c2","more":true,"events":[{"key":"e1","payload":{"hello":"wor
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(gotEnv)), "\n")
-	if len(lines) != 3 || lines[1] != dir || lines[2] != cacheDir {
+	if len(lines) != 4 || lines[1] != dir || lines[2] != cacheDir || lines[3] != dataDir {
 		t.Fatalf("unexpected plugin env: %q", string(gotEnv))
 	}
 	if info, err := os.Stat(cacheDir); err != nil || info.Mode().Perm() != 0700 {

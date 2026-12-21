@@ -39,6 +39,7 @@ type StdioPollEventSource struct {
 	Directory      string
 	ContributionID string
 	Command        string
+	DataDir        string
 	CacheDir       string
 	AutomationID   string
 }
@@ -75,6 +76,12 @@ func (s StdioPollEventSource) Poll(ctx context.Context, config map[string]string
 	cmd.Dir = s.Directory
 	cmd.Stdin = bytes.NewReader(input)
 	cmd.Env = append(SanitizeEnv(cmd.Env), "LEVER_PLUGIN_DIR="+s.Directory)
+	if s.DataDir != "" {
+		if err := os.MkdirAll(s.DataDir, 0700); err != nil {
+			return EventBatch{}, err
+		}
+		cmd.Env = append(cmd.Env, "LEVER_PLUGIN_DATA_DIR="+s.DataDir)
+	}
 	if s.CacheDir != "" {
 		if err := os.MkdirAll(s.CacheDir, 0700); err != nil {
 			return EventBatch{}, err

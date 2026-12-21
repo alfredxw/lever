@@ -236,6 +236,7 @@
       toast: (message, level) =>
         call("ui.toast", { message, level: level || "info" }),
       setTitle: (title) => call("ui.setTitle", { title }),
+      setBadge: (badge) => call("ui.setBadge", { badge: badge ?? null }),
       navigate: (target) => call("ui.navigate", target),
       openExternal: (url) => call("ui.openExternal", { url }),
     }),
