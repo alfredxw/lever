@@ -316,8 +316,31 @@ extension LeverStore {
         ) {
             if chatDelegationsByKey[key] != d {
                 chatDelegationsByKey[key] = d
+                attentionStateVersion &+= 1
                 invalidateChatCache(forKey: key)
             }
+        }
+    }
+
+    func refreshMasterChatDelegationsIfNeeded() {
+        guard isPaired, spacePath != nil else { return }
+        guard let masterRow = MasterAgentIdentity.findMasterRow(in: cachedFeedRows) else { return }
+        guard masterRow.device.online, !masterRow.device.draining, masterRow.device.node?.supportsDelegation == true else { return }
+        guard let target = MasterPadProjector.resolveCanonicalMasterChat(
+            store: self,
+            deviceId: masterRow.device.id,
+            agentId: masterRow.agentId,
+            fallbackChatId: masterRow.latestChat?.id,
+            fallbackIsPrivate: masterRow.isPrivate
+        ) else { return }
+        let revision = workspaceRevision
+        Task(priority: .utility) { @MainActor [weak self] in
+            guard let self, revision == self.workspaceRevision else { return }
+            await self.refreshChatDelegations(
+                deviceId: masterRow.device.id,
+                chatId: target.chatId,
+                isPrivate: target.isPrivate
+            )
         }
     }
 

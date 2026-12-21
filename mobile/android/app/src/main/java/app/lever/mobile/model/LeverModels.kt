@@ -841,10 +841,14 @@ data class DelegationSenderSpec(
 data class DelegationTargetSpec(
     val subagent: Boolean = false,
     val delegationId: String? = null,
+    val remoteRowId: String? = null,
+    val turn: Int? = null,
     val provider: String? = null,
     val model: String? = null,
     val status: String? = null,
     val summary: String? = null,
+    val receiptCompletedAt: String? = null,
+    val remoteRequests: List<PeerHistory.Request>? = null,
     val chatId: String = "",
     val sessionId: String = "",
     val runId: String = "",
@@ -856,7 +860,13 @@ data class DelegationTargetSpec(
     val agentId: String = "",
     val agentName: String? = null,
     val title: String = "",
-)
+) {
+    val isRemote: Boolean
+        get() = !deviceId.isNullOrEmpty() || !remoteRowId.isNullOrEmpty()
+
+    val isBackgroundTopic: Boolean
+        get() = !isRemote && !subagent && topic == true && sessionId.isNotEmpty() && delegationId == sessionId
+}
 
 @Immutable
 @Serializable

@@ -136,6 +136,7 @@ data class LeverUiState(
     val busyScriptDecisionIds: Set<String> = emptySet(),
     val pendingAttentionRequests: List<PendingAttentionRequestItem> = emptyList(),
     val masterResolvedReceipts: List<MasterResolvedReceipt> = emptyList(),
+    val masterPadSummary: MasterPadSummary? = null,
     val masterSnoozedAutomationsMs: Map<String, Long> = emptyMap(),
     val masterOptimisticDismissedIds: Set<String> = emptySet(),
     val pendingPairLink: String? = null,
@@ -255,6 +256,7 @@ class LeverStore(context: Context) {
     private val indexByDevice = mutableMapOf<String, List<ArchiveRecord>>()
     private val overviewRequestsByDevice = mutableMapOf<String, List<ArchiveRecord>>()
     private val chatRecordsByKey = mutableMapOf<String, List<ArchiveRecord>>()
+    private val chatDelegationsByKey = mutableMapOf<String, ChatDelegationsSpec>()
     private val queuedRunsByKey = mutableMapOf<String, List<ArchiveRecord>>()
     private val comparisonsByKey = mutableMapOf<String, List<ComparisonRecord>>()
     private val nextBeforeMain = mutableMapOf<String, Long>()
@@ -1065,6 +1067,7 @@ class LeverStore(context: Context) {
             indexByDevice.keys.retainAll(keepPeers)
             overviewRequestsByDevice.keys.retainAll(keepPeers)
             chatRecordsByKey.keys.retainAll { it.substringBefore("|") in keepPeers }
+            chatDelegationsByKey.keys.retainAll { it.substringBefore("|") in keepPeers }
             queuedRunsByKey.keys.retainAll { it.substringBefore("|") in keepPeers }
             comparisonsByKey.keys.retainAll { it.substringBefore("|") in keepPeers }
             LeverFirebaseManager.clear(appContext)
@@ -1086,6 +1089,7 @@ class LeverStore(context: Context) {
         indexByDevice.clear()
         overviewRequestsByDevice.clear()
         chatRecordsByKey.clear()
+        chatDelegationsByKey.clear()
         queuedRunsByKey.clear()
         comparisonsByKey.clear()
         localReadCursors.clear()
@@ -1357,6 +1361,7 @@ class LeverStore(context: Context) {
 
                 if (rev != workspaceRevision) return@launch
                 rebuildProjections()
+                refreshMasterChatDelegationsIfNeeded()
                 updateLiveProgressNotification()
 
                 _state.update {
@@ -1675,6 +1680,12 @@ class LeverStore(context: Context) {
                 val incoming = resp.value.toRecords()
                 val merged = mergeChatRecords(existing, incoming)
                 chatRecordsByKey[key] = merged
+                resp.value.delegations?.let { incomingDel ->
+                    if (chatDelegationsByKey[key] != incomingDel) {
+                        chatDelegationsByKey[key] = incomingDel
+                        rebuildProjections()
+                    }
+                }
                 queuedRunsByKey[key] = resp.value.toQueuedRecords()
                 comparisonsByKey[key] = resp.value.comparisons.orEmpty()
                 resp.value.nextBefore?.let { nextBeforeMain[key] = it }
@@ -2196,6 +2207,79 @@ class LeverStore(context: Context) {
                 rebuildActiveTimeline()
                 onError?.invoke()
                 showBanner(err.message ?: L("发送失败", "Failed to send"))
+            }
+        }
+    }
+
+    fun refreshChatDelegations(deviceId: String, chatId: String, isPrivate: Boolean) {
+        val space = _state.value.spacePath ?: return
+        if (deviceId.isBlank() || chatId.isBlank()) return
+        val rev = workspaceRevision
+        val key = chatKey(deviceId, chatId, isPrivate)
+        scope.launch {
+            runCatching {
+                val del = LeverBridge.request<ChatDelegationsSpec>(
+                    "GET",
+                    "$space/nodes/$deviceId/chats/${enc(chatId)}/delegations",
+                )
+                if (rev != workspaceRevision) return@runCatching
+                if (chatDelegationsByKey[key] != del) {
+                    chatDelegationsByKey[key] = del
+                    rebuildProjections()
+                }
+            }
+        }
+    }
+
+    fun refreshMasterChatDelegationsIfNeeded() {
+        val st = _state.value
+        if (!st.isPaired || st.spacePath == null) return
+        val masterRow = MasterAgentIdentity.findMasterRow(st.feedRows) ?: return
+        if (!masterRow.device.online || masterRow.device.draining || masterRow.device.node?.supportsDelegation != true) return
+        val (resolvedChatId, resolvedPrivate) = resolveNewTopicDestination(
+            deviceId = masterRow.device.id,
+            agentId = masterRow.agentId,
+            currentChatId = masterRow.latestChat?.id.orEmpty(),
+            currentIsPrivate = masterRow.isPrivate,
+        )
+        val cid = resolvedChatId?.takeIf { it.isNotEmpty() } ?: masterRow.latestChat?.id ?: return
+        refreshChatDelegations(masterRow.device.id, cid, resolvedPrivate)
+    }
+
+    fun answerRemoteDelegationRequest(
+        parentDeviceId: String,
+        chatId: String,
+        isPrivate: Boolean,
+        remoteRowId: String,
+        requestId: String,
+        answer: RequestAnswer,
+        allowRun: Boolean = false,
+        onResult: ((String?) -> Unit)? = null,
+    ) {
+        val space = _state.value.spacePath ?: run {
+            onResult?.invoke(L("尚未连接工作区", "Workspace not connected"))
+            return
+        }
+        scope.launch {
+            val result = runCatching {
+                val body = LeverJson.encodeToString(
+                    buildJsonObject {
+                        put("requestId", requestId)
+                        put("answer", LeverJson.encodeToJsonElement(answer))
+                        if (allowRun) put("allowRun", true)
+                    },
+                )
+                LeverBridge.request<kotlinx.serialization.json.JsonObject>(
+                    "POST",
+                    "$space/nodes/$parentDeviceId/delegations/remote/${enc(remoteRowId)}/answer",
+                    body,
+                )
+            }
+            if (result.isSuccess) {
+                refreshChatDelegations(parentDeviceId, chatId, isPrivate)
+                onResult?.invoke(null)
+            } else {
+                onResult?.invoke(result.exceptionOrNull()?.message ?: L("操作失败", "Action failed"))
             }
         }
     }
@@ -3428,6 +3512,27 @@ class LeverStore(context: Context) {
             manualOrder = st.manualAgentOrder,
         )
         val attentionRequests = buildPendingAttentionRequests(st.devices)
+        val masterRow = MasterAgentIdentity.findMasterRow(rows)
+        val masterPad = masterRow?.let { mRow ->
+            val (resolvedChatId, resolvedPrivate) = resolveNewTopicDestination(
+                deviceId = mRow.device.id,
+                agentId = mRow.agentId,
+                currentChatId = mRow.latestChat?.id.orEmpty(),
+                currentIsPrivate = mRow.isPrivate,
+            )
+            val mChatId = resolvedChatId?.takeIf { it.isNotEmpty() } ?: mRow.latestChat?.id
+            val mKey = mChatId?.let { chatKey(mRow.device.id, it, resolvedPrivate) }
+            MasterPadProjector.project(
+                deviceId = mRow.device.id,
+                agentId = mRow.agentId,
+                masterChatId = mChatId,
+                masterIsPrivate = resolvedPrivate,
+                indexRecords = indexByDevice[mRow.device.id].orEmpty(),
+                overviewRequests = overviewRequestsByDevice[mRow.device.id].orEmpty(),
+                delegations = mKey?.let { chatDelegationsByKey[it] },
+                localReadCursors = localReadCursors,
+            )
+        }
         _state.update {
             it.copy(
                 feedRows = rows,
@@ -3435,6 +3540,7 @@ class LeverStore(context: Context) {
                 totalPending = maxOf(rows.sumOf { r -> r.pendingApprovalCount }, attentionRequests.size),
                 totalRunning = rows.count { r -> r.isRunning },
                 pendingAttentionRequests = attentionRequests,
+                masterPadSummary = masterPad,
             )
         }
         rebuildActiveDrawer()

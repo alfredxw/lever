@@ -118,6 +118,20 @@ fun ChatDetailScreen(
     }
     var masterDeckMode by remember(route.deviceId, route.agentId) { mutableStateOf(MasterFloatingDeckMode.FOCUSED) }
     var showMasterHistory by remember { mutableStateOf(false) }
+    var showMasterPad by remember { mutableStateOf(false) }
+    val masterPadSummary = remember(isMasterChat, state.masterPadSummary, route.deviceId, route.agentId, route.chatId, route.isPrivate) {
+        if (!isMasterChat) {
+            null
+        } else {
+            state.masterPadSummary?.takeIf { it.deviceId == route.deviceId && it.agentId == route.agentId }
+                ?: MasterPadSummary(
+                    deviceId = route.deviceId,
+                    agentId = route.agentId,
+                    masterChatId = route.chatId,
+                    masterIsPrivate = route.isPrivate,
+                )
+        }
+    }
     val isImeVisible = WindowInsets.isImeVisible
     val showMasterExpandedScrim = isMasterChat &&
         masterDeckMode == MasterFloatingDeckMode.EXPANDED &&
@@ -179,16 +193,32 @@ fun ChatDetailScreen(
             .fillMaxSize()
             .background(colors.canvas),
     ) {
-        val chatDisplayTitle = if (isAllSessions) {
-            "$agentName · ${L("全部会话", "All sessions")}"
-        } else {
-            timeline.mainSession?.title?.takeIf { it.isNotBlank() } ?: agentName
+        val chatDisplayTitle = when {
+            isMasterChat -> agentName
+            isAllSessions -> "$agentName · ${L("全部会话", "All sessions")}"
+            else -> timeline.mainSession?.title?.takeIf { it.isNotBlank() } ?: agentName
         }
         ConversationTopBar(
             title = chatDisplayTitle,
             isSyncing = isLoading || state.isSyncing,
             device = device,
             showDrawerUnreadDot = state.activeDrawer.activeTopics.any { it.isUnread },
+            isMasterMode = isMasterChat,
+            masterPadCount = masterPadSummary?.visibleCount ?: 0,
+            masterPadHasWaiting = masterPadSummary?.hasWaiting == true,
+            masterPadHasUnread = masterPadSummary?.hasUnreadDone == true,
+            onOpenMasterPad = if (isMasterChat) {
+                {
+                    LeverHaptics.light(view)
+                    showMasterPad = true
+                }
+            } else null,
+            onOpenMasterProfile = if (isMasterChat && device != null && agent != null) {
+                {
+                    LeverHaptics.light(view)
+                    onOpenAgentProfile(device, agent)
+                }
+            } else null,
             masterHistoryCount = if (isMasterChat) {
                 masterSnapshot.snoozed.size + state.masterResolvedReceipts.size
             } else null,
@@ -198,7 +228,7 @@ fun ChatDetailScreen(
                     showMasterHistory = true
                 }
             } else null,
-            onRename = if (!isAllSessions && canMutatePeer && !route.chatId.isNullOrEmpty()) {
+            onRename = if (!isMasterChat && !isAllSessions && canMutatePeer && !route.chatId.isNullOrEmpty()) {
                 { showRenameDialog = true }
             } else {
                 null
@@ -716,6 +746,31 @@ fun ChatDetailScreen(
             onDismiss = { showMasterHistory = false },
         )
     }
+
+    if (isMasterChat && showMasterPad && masterPadSummary != null) {
+        MasterPadBottomSheet(
+            summary = masterPadSummary,
+            masterName = agentName,
+            masterAvatar = agent?.avatar,
+            masterAvatarSpec = agent?.avatarSpec,
+            spaceId = state.spaceId,
+            store = store,
+            showOpenMasterChatAction = false,
+            onOpenMasterChat = null,
+            onOpenProfile = if (device != null && agent != null) {
+                { onOpenAgentProfile(device, agent) }
+            } else null,
+            onOpenTopic = { topicRoute -> store.openTopic(topicRoute) },
+            onOpenAgentChat = { devId, aid, cid, isPriv, tid ->
+                if (!tid.isNullOrEmpty()) {
+                    store.openTopic(TopicRoute(devId, aid, cid, isPriv, tid))
+                } else {
+                    store.openChat(ChatRoute(deviceId = devId, agentId = aid, chatId = cid, isPrivate = isPriv, scope = ChatViewScope.SINGLE_CHAT))
+                }
+            },
+            onDismiss = { showMasterPad = false },
+        )
+    }
     }
 }
 
@@ -725,6 +780,12 @@ fun ConversationTopBar(
     isSyncing: Boolean,
     device: DeviceInfo?,
     showDrawerUnreadDot: Boolean,
+    isMasterMode: Boolean = false,
+    masterPadCount: Int = 0,
+    masterPadHasWaiting: Boolean = false,
+    masterPadHasUnread: Boolean = false,
+    onOpenMasterPad: (() -> Unit)? = null,
+    onOpenMasterProfile: (() -> Unit)? = null,
     masterHistoryCount: Int? = null,
     onOpenMasterHistory: (() -> Unit)? = null,
     onRename: (() -> Unit)? = null,
@@ -768,6 +829,8 @@ fun ConversationTopBar(
                     .iosPressClickable {
                         if (showTitleMenu) {
                             titleMenuExpanded = true
+                        } else if (isMasterMode) {
+                            onOpenMasterProfile?.invoke()
                         } else {
                             (onRename ?: onOpenDrawer)()
                         }
@@ -830,6 +893,43 @@ fun ConversationTopBar(
                             onInspectWorkItem?.invoke()
                         },
                     )
+                }
+            }
+        }
+
+        if (isMasterMode && onOpenMasterPad != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (masterPadHasWaiting) colors.approvalAmberSoft else colors.surface)
+                    .border(
+                        width = if (masterPadHasWaiting) 0.75.dp else 0.5.dp,
+                        color = if (masterPadHasWaiting) colors.approvalAmber.copy(alpha = 0.35f) else colors.hairline,
+                        shape = RoundedCornerShape(999.dp),
+                    )
+                    .iosPressClickable { onOpenMasterPad() }
+                    .padding(horizontal = 11.dp),
+            ) {
+                Icon(
+                    Icons.Outlined.Layers,
+                    contentDescription = L("在办任务", "Live tasks"),
+                    tint = if (masterPadHasWaiting) colors.approvalAmber else colors.inkPrimary,
+                    modifier = Modifier.size(15.dp),
+                )
+                Text(
+                    text = if (masterPadCount > 0) L("在办 $masterPadCount", "Live $masterPadCount") else L("在办", "Live"),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (masterPadHasWaiting) colors.approvalAmber else colors.inkPrimary,
+                    style = TabularNumberStyle,
+                )
+                if (masterPadHasWaiting) {
+                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(colors.approvalAmber))
+                } else if (masterPadHasUnread) {
+                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(colors.unreadRed))
                 }
             }
         }
@@ -910,25 +1010,27 @@ fun ConversationTopBar(
             }
         }
 
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(colors.surface)
-                .border(0.5.dp, colors.hairline, CircleShape)
-                .iosPressClickable { onOpenDrawer() },
-        ) {
-            Icon(Icons.AutoMirrored.Outlined.ViewSidebar, contentDescription = L("话题侧栏", "Topics drawer"), tint = colors.inkPrimary, modifier = Modifier.size(18.dp))
-            if (showDrawerUnreadDot) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 6.dp, end = 6.dp)
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(colors.unreadRed),
-                )
+        if (!isMasterMode) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(colors.surface)
+                    .border(0.5.dp, colors.hairline, CircleShape)
+                    .iosPressClickable { onOpenDrawer() },
+            ) {
+                Icon(Icons.AutoMirrored.Outlined.ViewSidebar, contentDescription = L("话题侧栏", "Topics drawer"), tint = colors.inkPrimary, modifier = Modifier.size(18.dp))
+                if (showDrawerUnreadDot) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 6.dp, end = 6.dp)
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(colors.unreadRed),
+                    )
+                }
             }
         }
     }

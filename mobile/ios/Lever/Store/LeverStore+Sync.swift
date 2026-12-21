@@ -497,6 +497,7 @@ extension LeverStore {
         } else {
             scheduleFeedPreload(spacePath: sPath)
         }
+        refreshMasterChatDelegationsIfNeeded()
     }
 
     func hasNativeOwner(_ deviceId: String) -> Bool {
@@ -2118,6 +2119,7 @@ extension LeverStore {
                 }
                 if let incomingDel = page.delegations, chatDelegationsByKey[key] != incomingDel {
                     chatDelegationsByKey[key] = incomingDel
+                    attentionStateVersion &+= 1
                     chatChanged = true
                 }
             }
@@ -2736,6 +2738,7 @@ extension LeverStore {
                 }
                 if let incomingDel = page.delegations, chatDelegationsByKey[key] != incomingDel {
                     chatDelegationsByKey[key] = incomingDel
+                    attentionStateVersion &+= 1
                     topicChanged = true
                 }
             }

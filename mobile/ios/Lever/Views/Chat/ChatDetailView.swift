@@ -232,9 +232,22 @@ struct ChatDetailView: View {
     @State private var showMasterPendingSheet = false
     @State private var masterPendingInitialFilter: MasterAttentionFilter = .all
     @State private var showMasterHistorySheet = false
+    @State private var showMasterPadSheet = false
+    @State private var showMasterProfileSheet = false
 
     private var isMasterChat: Bool {
         MasterAgentIdentity.isMasterAgent(store: store, deviceId: route.deviceId, agentId: route.agentId)
+    }
+
+    private var masterPadSummary: MasterPadSummary {
+        guard isMasterChat else { return .empty() }
+        return MasterPadProjector.project(
+            store: store,
+            deviceId: route.deviceId,
+            agentId: route.agentId,
+            masterChatId: effectiveSendChatId ?? currentChatId,
+            masterIsPrivate: currentIsPrivate
+        )
     }
 
     private var masterAttentionSnapshot: MasterAttentionSnapshot {
@@ -1159,106 +1172,108 @@ struct ChatDetailView: View {
                 .animation(.easeOut(duration: 0.2), value: currentChatLoadError != nil)
             }
 
-            // Isolated Right-Edge Interactive Drawer (owns dragOffset so timeline performs 0 re-evals at 120fps)
-            RightEdgeDrawerOverlay(
-                controller: drawerController,
-                store: store,
-                works: works,
-                deviceId: route.deviceId,
-                agentId: route.agentId,
-                agentName: agentName,
-                agentAvatar: agentRecord?.avatar,
-                agentAvatarSpec: agentRecord?.avatarSpec,
-                currentChatId: isAllTopicsMode ? nil : currentChatId,
-                isAllTopicsSelected: isAllTopicsMode,
-                onDismissKeyboard: {
-                    dismissKeyboardOnNavigation()
-                },
-                onSelectAllTopics: {
-                    guard !isAllTopicsMode else {
-                        drawerController.close(fast: true)
-                        return
-                    }
-                    persistCurrentDraft(immediate: false)
-                    pendingSwitchTask?.cancel()
-                    drawerController.close(fast: true)
-                    pendingSwitchTask = Task { @MainActor in
-                        await Task.yield()
-                        guard !Task.isCancelled else { return }
-                        applyInPlaceAllTopicsSwitch()
-                    }
-                },
-                onOpenAutomationPlan: onOpenAutomationPlan,
-                onSelectTopic: { item in
-                    persistCurrentDraft(immediate: false)
-                    store.prepareTopicForOpen(
-                        deviceId: route.deviceId,
-                        chatId: item.chatId,
-                        isPrivate: item.isPrivate,
-                        topicId: item.id
-                    )
-                    let targetTopic = TopicRoute(
-                        deviceId: route.deviceId,
-                        agentId: route.agentId,
-                        chatId: item.chatId,
-                        isPrivate: item.isPrivate,
-                        topicId: item.id
-                    )
-                    pendingSwitchTask?.cancel()
-                    drawerController.close(fast: true)
-                    DispatchQueue.main.async {
-                        if !isAllTopicsMode {
-                            store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: item.chatId)
+            // Isolated Right-Edge Interactive Drawer (regular Agents only; Master uses the unified Live Tasks half-sheet)
+            if !isMasterChat {
+                RightEdgeDrawerOverlay(
+                    controller: drawerController,
+                    store: store,
+                    works: works,
+                    deviceId: route.deviceId,
+                    agentId: route.agentId,
+                    agentName: agentName,
+                    agentAvatar: agentRecord?.avatar,
+                    agentAvatarSpec: agentRecord?.avatarSpec,
+                    currentChatId: isAllTopicsMode ? nil : currentChatId,
+                    isAllTopicsSelected: isAllTopicsMode,
+                    onDismissKeyboard: {
+                        dismissKeyboardOnNavigation()
+                    },
+                    onSelectAllTopics: {
+                        guard !isAllTopicsMode else {
+                            drawerController.close(fast: true)
+                            return
                         }
-                        onOpenTopic(targetTopic)
-                    }
-                },
-                onSelectChat: { item in
-                    guard currentScope != .chat || currentChatId != item.id || currentIsPrivate != item.isPrivate else {
+                        persistCurrentDraft(immediate: false)
+                        pendingSwitchTask?.cancel()
                         drawerController.close(fast: true)
-                        return
-                    }
-                    persistCurrentDraft(immediate: false)
-                    store.prepareChatForOpen(
-                        deviceId: route.deviceId,
-                        chatId: item.id,
-                        isPrivate: item.isPrivate
-                    )
-                    let targetChatId = item.id
-                    let targetIsPrivate = item.isPrivate
-                    pendingSwitchTask?.cancel()
-                    drawerController.close(fast: true) {
-                        guard currentChatId == targetChatId && currentIsPrivate == targetIsPrivate else { return }
-                        markMainSessionRead()
-                    }
-                    pendingSwitchTask = Task { @MainActor in
-                        // Yield one runloop turn so the GPU drawer-close spring commits immediately on Frame 0.
-                        await Task.yield()
-                        await store.awaitChatReadyForSwitch(
+                        pendingSwitchTask = Task { @MainActor in
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            applyInPlaceAllTopicsSwitch()
+                        }
+                    },
+                    onOpenAutomationPlan: onOpenAutomationPlan,
+                    onSelectTopic: { item in
+                        persistCurrentDraft(immediate: false)
+                        store.prepareTopicForOpen(
                             deviceId: route.deviceId,
-                            chatId: targetChatId,
-                            isPrivate: targetIsPrivate,
-                            timeout: .milliseconds(55)
+                            chatId: item.chatId,
+                            isPrivate: item.isPrivate,
+                            topicId: item.id
                         )
-                        guard !Task.isCancelled else { return }
-                        applyInPlaceChatSwitch(chatId: targetChatId, isPrivate: targetIsPrivate)
-                    }
-                },
-                onStartNewChat: {
-                    guard currentScope != .newChat else {
+                        let targetTopic = TopicRoute(
+                            deviceId: route.deviceId,
+                            agentId: route.agentId,
+                            chatId: item.chatId,
+                            isPrivate: item.isPrivate,
+                            topicId: item.id
+                        )
+                        pendingSwitchTask?.cancel()
                         drawerController.close(fast: true)
-                        return
+                        DispatchQueue.main.async {
+                            if !isAllTopicsMode {
+                                store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: item.chatId)
+                            }
+                            onOpenTopic(targetTopic)
+                        }
+                    },
+                    onSelectChat: { item in
+                        guard currentScope != .chat || currentChatId != item.id || currentIsPrivate != item.isPrivate else {
+                            drawerController.close(fast: true)
+                            return
+                        }
+                        persistCurrentDraft(immediate: false)
+                        store.prepareChatForOpen(
+                            deviceId: route.deviceId,
+                            chatId: item.id,
+                            isPrivate: item.isPrivate
+                        )
+                        let targetChatId = item.id
+                        let targetIsPrivate = item.isPrivate
+                        pendingSwitchTask?.cancel()
+                        drawerController.close(fast: true) {
+                            guard currentChatId == targetChatId && currentIsPrivate == targetIsPrivate else { return }
+                            markMainSessionRead()
+                        }
+                        pendingSwitchTask = Task { @MainActor in
+                            // Yield one runloop turn so the GPU drawer-close spring commits immediately on Frame 0.
+                            await Task.yield()
+                            await store.awaitChatReadyForSwitch(
+                                deviceId: route.deviceId,
+                                chatId: targetChatId,
+                                isPrivate: targetIsPrivate,
+                                timeout: .milliseconds(55)
+                            )
+                            guard !Task.isCancelled else { return }
+                            applyInPlaceChatSwitch(chatId: targetChatId, isPrivate: targetIsPrivate)
+                        }
+                    },
+                    onStartNewChat: {
+                        guard currentScope != .newChat else {
+                            drawerController.close(fast: true)
+                            return
+                        }
+                        persistCurrentDraft(immediate: false)
+                        pendingSwitchTask?.cancel()
+                        drawerController.close(fast: true)
+                        pendingSwitchTask = Task { @MainActor in
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            applyInPlaceNewChatSwitch()
+                        }
                     }
-                    persistCurrentDraft(immediate: false)
-                    pendingSwitchTask?.cancel()
-                    drawerController.close(fast: true)
-                    pendingSwitchTask = Task { @MainActor in
-                        await Task.yield()
-                        guard !Task.isCancelled else { return }
-                        applyInPlaceNewChatSwitch()
-                    }
-                }
-            )
+                )
+            }
         }
         .background(DrawerInteractivePopGuard(controller: drawerController))
         .chatLinkHandling(ChatLinkContext(
@@ -1796,6 +1811,46 @@ struct ChatDetailView: View {
         .sheet(item: $renameTarget) { target in
             RenameConversationSheetView(store: store, target: target)
         }
+        .sheet(isPresented: $showMasterPadSheet) {
+            MasterPadSheetView(
+                store: store,
+                deviceId: route.deviceId,
+                agentId: route.agentId,
+                masterChatId: effectiveSendChatId ?? currentChatId,
+                masterIsPrivate: currentIsPrivate,
+                showOpenMasterChatAction: false,
+                onOpenTopic: { topicRoute in
+                    onOpenTopic(topicRoute)
+                },
+                onOpenProfile: {
+                    showMasterProfileSheet = true
+                },
+                onOpenFullConversation: { nextChat in
+                    if let tid = nextChat.initialTopicId, let cid = nextChat.chatId, !tid.isEmpty {
+                        onOpenTopic(TopicRoute(
+                            deviceId: nextChat.deviceId,
+                            agentId: nextChat.agentId,
+                            chatId: cid,
+                            isPrivate: nextChat.isPrivate,
+                            topicId: tid
+                        ))
+                    } else if let onOpenChat {
+                        onOpenChat(nextChat)
+                    } else {
+                        store.pendingNavigationRoute = nextChat
+                    }
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showMasterProfileSheet) {
+            AgentProfileSheetView(
+                store: store,
+                deviceId: route.deviceId,
+                agentId: route.agentId
+            )
+        }
     }
 
     // MARK: - Navigation Header
@@ -1877,7 +1932,7 @@ struct ChatDetailView: View {
 
         return VStack(spacing: 4) {
             ConversationTopBar(
-                title: navigationBarTitle,
+                title: isMasterChat ? agentName : navigationBarTitle,
                 isSyncing: (isAllTopicsMode && (isLoadingCurrentChat || store.showForegroundSyncIndicator))
                     || (!isAllTopicsMode && currentChatId != nil && (isSyncingCurrentChat || store.showForegroundSyncIndicator || (!initialLoadFinished && !hasMainTailInMemory))),
                 device: store.devices.first { $0.id == route.deviceId },
@@ -1888,7 +1943,19 @@ struct ChatDetailView: View {
                 chatId: effectiveSendChatId,
                 sessionId: isAllTopicsMode ? nil : snapshot.mainSession?.id,
                 showDrawerUnreadDot: hasDrawerUnreadDot,
-                showTitleChevron: true,
+                showTitleChevron: !isMasterChat,
+                isMasterMode: isMasterChat,
+                masterPadCount: isMasterChat ? masterPadSummary.visibleCount : 0,
+                masterPadHasWaiting: isMasterChat && masterPadSummary.hasWaiting,
+                masterPadHasUnread: isMasterChat && masterPadSummary.hasUnreadDone,
+                onOpenMasterPad: isMasterChat ? {
+                    dismissComposerKeyboard()
+                    showMasterPadSheet = true
+                } : nil,
+                onOpenMasterProfile: isMasterChat ? {
+                    dismissComposerKeyboard()
+                    showMasterProfileSheet = true
+                } : nil,
                 masterHistoryCount: isMasterChat
                     ? (masterAttentionSnapshot.snoozed.count + store.masterResolvedReceipts.count)
                     : nil,

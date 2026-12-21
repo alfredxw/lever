@@ -3737,6 +3737,7 @@ struct DelegatedRunSpec: Codable, Sendable, Equatable, Identifiable {
     var workspace: String? = nil
     var workingCopyName: String? = nil
     var summary: String? = nil
+    var receiptCompletedAt: String? = nil
     var remoteRequests: [PeerHistory.Request]? = nil
 
     var id: String {

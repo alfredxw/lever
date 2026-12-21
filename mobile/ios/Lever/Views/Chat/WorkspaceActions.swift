@@ -172,6 +172,12 @@ struct ConversationTopBar<TitleMenu: View>: View {
     let sessionId: String?
     let showDrawerUnreadDot: Bool
     var showTitleChevron: Bool = false
+    var isMasterMode: Bool = false
+    var masterPadCount: Int = 0
+    var masterPadHasWaiting: Bool = false
+    var masterPadHasUnread: Bool = false
+    var onOpenMasterPad: (() -> Void)? = nil
+    var onOpenMasterProfile: (() -> Void)? = nil
     var masterHistoryCount: Int? = nil
     var onOpenMasterHistory: (() -> Void)? = nil
     let onBack: () -> Void
@@ -193,6 +199,12 @@ struct ConversationTopBar<TitleMenu: View>: View {
         sessionId: String?,
         showDrawerUnreadDot: Bool,
         showTitleChevron: Bool = false,
+        isMasterMode: Bool = false,
+        masterPadCount: Int = 0,
+        masterPadHasWaiting: Bool = false,
+        masterPadHasUnread: Bool = false,
+        onOpenMasterPad: (() -> Void)? = nil,
+        onOpenMasterProfile: (() -> Void)? = nil,
         masterHistoryCount: Int? = nil,
         onOpenMasterHistory: (() -> Void)? = nil,
         onBack: @escaping () -> Void,
@@ -212,13 +224,19 @@ struct ConversationTopBar<TitleMenu: View>: View {
         self.sessionId = sessionId
         self.showDrawerUnreadDot = showDrawerUnreadDot
         self.showTitleChevron = showTitleChevron
+        self.isMasterMode = isMasterMode
+        self.masterPadCount = masterPadCount
+        self.masterPadHasWaiting = masterPadHasWaiting
+        self.masterPadHasUnread = masterPadHasUnread
+        self.onOpenMasterPad = onOpenMasterPad
+        self.onOpenMasterProfile = onOpenMasterProfile
         self.masterHistoryCount = masterHistoryCount
         self.onOpenMasterHistory = onOpenMasterHistory
         self.onBack = onBack
         self.onOpenDrawer = onOpenDrawer
         self.onDesktopScreenshot = onDesktopScreenshot
         self.onSendTerminalReference = onSendTerminalReference
-        self.hasTitleMenu = true
+        self.hasTitleMenu = !isMasterMode
         self.titleMenu = titleMenu
     }
 
@@ -259,6 +277,15 @@ struct ConversationTopBar<TitleMenu: View>: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L("切换范围，当前：\(title)", "Switch scope, current: \(title)"))
+            } else if isMasterMode {
+                Button {
+                    Haptics.light()
+                    onOpenMasterProfile?()
+                } label: {
+                    titlePill
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L("主助手设置，当前：\(title)", "Master settings, current: \(title)"))
             } else {
                 Button {
                     onOpenDrawer()
@@ -272,6 +299,21 @@ struct ConversationTopBar<TitleMenu: View>: View {
             Spacer(minLength: 0)
 
             HStack(spacing: 8) {
+                if let onOpenMasterPad, isMasterMode {
+                    Button {
+                        Haptics.light()
+                        onOpenMasterPad()
+                    } label: {
+                        masterPadGlyph
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        masterPadCount > 0
+                            ? L("查看主助手在办任务，\(masterPadCount) 项", "View Master live tasks, \(masterPadCount) items")
+                            : L("查看主助手在办任务", "View Master live tasks")
+                    )
+                }
+
                 if let onOpenMasterHistory {
                     Button {
                         Haptics.light()
@@ -295,13 +337,15 @@ struct ConversationTopBar<TitleMenu: View>: View {
                     onSendTerminalReference: onSendTerminalReference
                 )
 
-                Button {
-                    onOpenDrawer()
-                } label: {
-                    drawerGlyph
+                if !isMasterMode {
+                    Button {
+                        onOpenDrawer()
+                    } label: {
+                        drawerGlyph
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L("展开当前 Agent 话题与对话侧栏", "Open Agent chats and topics drawer"))
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L("展开当前 Agent 话题与对话侧栏", "Open Agent chats and topics drawer"))
             }
             .fixedSize()
         }
@@ -358,6 +402,54 @@ struct ConversationTopBar<TitleMenu: View>: View {
             icon
                 .background(LeverTheme.surfaceInset, in: Circle())
                 .overlay(Circle().strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+        }
+    }
+
+    @ViewBuilder
+    private var masterPadGlyph: some View {
+        let content = HStack(spacing: 5) {
+            Image(systemName: "square.stack")
+                .font(.system(size: 13, weight: .semibold))
+            Text(masterPadCount > 0 ? L("在办 \(masterPadCount)", "Live \(masterPadCount)") : L("在办", "Live"))
+                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+            if masterPadHasWaiting {
+                Circle()
+                    .fill(LeverTheme.approvalAmberDot)
+                    .frame(width: 6, height: 6)
+            } else if masterPadHasUnread {
+                Circle()
+                    .fill(LeverTheme.unreadRed)
+                    .frame(width: 6, height: 6)
+            }
+        }
+        .foregroundStyle(masterPadHasWaiting ? LeverTheme.approvalAmber : LeverTheme.inkPrimary)
+        .padding(.horizontal, 11)
+        .frame(height: 38)
+        .contentShape(Capsule())
+
+        if #available(iOS 26.0, *) {
+            content
+                .glassEffect(.regular.interactive(), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            masterPadHasWaiting ? LeverTheme.approvalAmber.opacity(0.32) : Color.clear,
+                            lineWidth: 0.75
+                        )
+                )
+        } else {
+            content
+                .background(
+                    masterPadHasWaiting ? LeverTheme.approvalAmberSoft : LeverTheme.surfaceInset,
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            masterPadHasWaiting ? LeverTheme.approvalAmber.opacity(0.32) : LeverTheme.hairline,
+                            lineWidth: 0.5
+                        )
+                )
         }
     }
 

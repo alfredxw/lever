@@ -32,6 +32,10 @@ import app.lever.mobile.theme.LeverHaptics
 import app.lever.mobile.theme.LeverTheme
 import app.lever.mobile.theme.TabularNumberStyle
 import app.lever.mobile.theme.iosPressClickable
+import app.lever.mobile.ui.chat.MasterFeedRightPill
+import app.lever.mobile.ui.chat.MasterFeedRowTelemetry
+import app.lever.mobile.ui.chat.MasterPadBottomSheet
+import app.lever.mobile.ui.chat.MasterWorkingBars
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -47,6 +51,7 @@ fun FeedScreen(
     var showSortMenu by remember { mutableStateOf(false) }
     var showReorderSheet by remember { mutableStateOf(false) }
     var showAttentionSheet by remember { mutableStateOf(false) }
+    var showMasterPadSheet by remember { mutableStateOf(false) }
     var showHiddenAgents by remember { mutableStateOf(false) }
     val canCreateAgent = remember(state.hostDevices) {
         state.hostDevices.any { it.online && !it.draining && it.node?.supportsAgentManage == true }
@@ -414,6 +419,10 @@ fun FeedScreen(
                     items(filteredRows, key = { it.id }) { row ->
                         val isPinned = row.id in state.pinnedAgentKeys
                         val isMasterRow = masterRow?.id == row.id
+                        val masterPad = if (isMasterRow) {
+                            state.masterPadSummary?.takeIf { it.deviceId == row.device.id && it.agentId == row.agentId }
+                                ?: MasterPadSummary(deviceId = row.device.id, agentId = row.agentId, masterChatId = row.latestChat?.id, masterIsPrivate = row.isPrivate)
+                        } else null
                         SwipeableAgentRow(
                             isPinned = isPinned,
                             hasUnread = row.unreadSessionCount > 0,
@@ -427,16 +436,16 @@ fun FeedScreen(
                                 spaceId = state.spaceId,
                                 showDeviceTag = showDeviceTag,
                                 isPinned = isPinned,
-                                masterAttentionCount = if (isMasterRow) masterSnapshot.totalCount else 0,
-                                masterAttentionHasBlocker = isMasterRow && masterSnapshot.hasBlockers,
-                                masterAttentionSummary = if (isMasterRow && masterSnapshot.totalCount > 0) {
-                                    masterSnapshot.breakdownSummary
-                                } else null,
+                                isMasterRow = isMasterRow,
+                                masterPadSummary = masterPad,
                                 store = store,
                                 onTogglePin = { store.togglePinAgent(row.id) },
                                 onHide = { store.hideAgent(row.id, row.name) },
                                 onMarkRead = { store.markSessionsRead(row.device.id, row.unreadSessionMarks) },
                                 onClear = { store.clearSessions(row.device.id, row.clearableMarks, row.clearableReadMarks) },
+                                onOpenMasterPad = if (isMasterRow) {
+                                    { showMasterPadSheet = true }
+                                } else null,
                                 onOpenAgent = {
                                     LeverHaptics.light(view)
                                     if (isMasterRow) {
@@ -616,6 +625,37 @@ fun FeedScreen(
                 }
             }
         }
+
+        if (showMasterPadSheet && masterRow != null) {
+            val padSummary = state.masterPadSummary?.takeIf {
+                it.deviceId == masterRow.device.id && it.agentId == masterRow.agentId
+            } ?: MasterPadSummary(
+                deviceId = masterRow.device.id,
+                agentId = masterRow.agentId,
+                masterChatId = masterRow.latestChat?.id,
+                masterIsPrivate = masterRow.isPrivate,
+            )
+            MasterPadBottomSheet(
+                summary = padSummary,
+                masterName = masterRow.name,
+                masterAvatar = masterRow.avatar,
+                masterAvatarSpec = masterRow.avatarSpec,
+                spaceId = state.spaceId,
+                store = store,
+                showOpenMasterChatAction = true,
+                onOpenMasterChat = { openMasterChat(masterRow) },
+                onOpenProfile = null,
+                onOpenTopic = { topicRoute -> store.openTopic(topicRoute) },
+                onOpenAgentChat = { devId, aid, cid, isPriv, tid ->
+                    if (!tid.isNullOrEmpty()) {
+                        store.openTopic(TopicRoute(devId, aid, cid, isPriv, tid))
+                    } else {
+                        store.openChat(ChatRoute(deviceId = devId, agentId = aid, chatId = cid, isPrivate = isPriv, scope = ChatViewScope.SINGLE_CHAT))
+                    }
+                },
+                onDismiss = { showMasterPadSheet = false },
+            )
+        }
     }
 
     if (showReorderSheet) {
@@ -646,14 +686,14 @@ private fun AgentFeedCard(
     spaceId: String?,
     showDeviceTag: Boolean,
     isPinned: Boolean,
-    masterAttentionCount: Int = 0,
-    masterAttentionHasBlocker: Boolean = false,
-    masterAttentionSummary: String? = null,
+    isMasterRow: Boolean = false,
+    masterPadSummary: MasterPadSummary? = null,
     store: LeverStore,
     onTogglePin: () -> Unit,
     onHide: () -> Unit,
     onMarkRead: () -> Unit,
     onClear: () -> Unit,
+    onOpenMasterPad: (() -> Unit)? = null,
     onOpenAgent: () -> Unit,
     onOpenTopic: (ActiveTopicCue) -> Unit,
 ) {
@@ -693,7 +733,20 @@ private fun AgentFeedCard(
                     imageLoader = store.imagePipeline.imageLoader,
                     size = 44.dp,
                 )
-                if (row.isRunning || row.pendingApprovalCount > 0) {
+                if (isMasterRow && masterPadSummary != null) {
+                    if (masterPadSummary.hasUnreadDone && !masterPadSummary.hasLive) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .size(11.dp)
+                                .clip(CircleShape)
+                                .background(colors.surface)
+                                .padding(2.dp)
+                                .clip(CircleShape)
+                                .background(colors.unreadRed),
+                        )
+                    }
+                } else if (row.isRunning || row.pendingApprovalCount > 0) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
@@ -735,6 +788,9 @@ private fun AgentFeedCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (isMasterRow && row.isRunning) {
+                            MasterWorkingBars()
+                        }
                         if (showDeviceTag) {
                             Text(
                                 text = row.device.name,
@@ -764,70 +820,70 @@ private fun AgentFeedCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    val subtitleText = when {
-                        masterAttentionSummary != null && masterAttentionCount > 0 -> masterAttentionSummary
-                        row.chatDraftPreview != null -> L("[草稿] ${row.chatDraftPreview}", "[Draft] ${row.chatDraftPreview}")
-                        row.cleanPreview.isNotBlank() -> row.cleanPreview
-                        !row.model.isNullOrBlank() -> compactModelDisplayName(row.model)
-                        else -> L("点击开始对话", "Tap to start chatting")
-                    }
-                    Text(
-                        text = subtitleText,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = if (masterAttentionSummary != null && masterAttentionHasBlocker) FontWeight.Medium else FontWeight.Normal,
-                        color = when {
-                            masterAttentionSummary != null && masterAttentionHasBlocker -> colors.inkPrimary
-                            row.chatDraftPreview != null -> colors.approvalAmber
-                            else -> colors.inkSecondary
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-
-                    Spacer(Modifier.width(8.dp))
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (masterAttentionCount > 0) {
-                            Text(
-                                text = "$masterAttentionCount",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (masterAttentionHasBlocker) colors.approvalAmber else colors.inkSecondary,
-                                style = TabularNumberStyle,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(if (masterAttentionHasBlocker) colors.approvalAmberSoft else colors.surfaceInset)
-                                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                            )
-                        } else if (row.pendingApprovalCount > 0) {
-                            Text(
-                                text = L("待审批", "Approval"),
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.approvalAmber,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(colors.approvalAmberSoft)
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                    if (isMasterRow && masterPadSummary != null) {
+                        MasterFeedRowTelemetry(
+                            summary = masterPadSummary,
+                            spaceId = spaceId,
+                            store = store,
+                            draftPreview = row.chatDraftPreview,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (masterPadSummary.hasTelemetry && onOpenMasterPad != null) {
+                            Spacer(Modifier.width(6.dp))
+                            MasterFeedRightPill(
+                                summary = masterPadSummary,
+                                onClick = onOpenMasterPad,
                             )
                         }
-                        if (row.unreadSessionCount > 0) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.unreadRed)
-                                    .padding(horizontal = 5.dp),
-                            ) {
+                    } else {
+                        val subtitleText = when {
+                            row.chatDraftPreview != null -> L("[草稿] ${row.chatDraftPreview}", "[Draft] ${row.chatDraftPreview}")
+                            row.cleanPreview.isNotBlank() -> row.cleanPreview
+                            !row.model.isNullOrBlank() -> compactModelDisplayName(row.model)
+                            else -> L("点击开始对话", "Tap to start chatting")
+                        }
+                        Text(
+                            text = subtitleText,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Normal,
+                            color = if (row.chatDraftPreview != null) colors.approvalAmber else colors.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+
+                        Spacer(Modifier.width(8.dp))
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (row.pendingApprovalCount > 0) {
                                 Text(
-                                    text = if (row.unreadSessionCount > 99) "99+" else "${row.unreadSessionCount}",
-                                    color = Color.White,
+                                    text = L("待审批", "Approval"),
                                     fontSize = 10.5.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    style = TabularNumberStyle,
+                                    color = colors.approvalAmber,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(colors.approvalAmberSoft)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
                                 )
+                            }
+                            if (row.unreadSessionCount > 0) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.unreadRed)
+                                        .padding(horizontal = 5.dp),
+                                ) {
+                                    Text(
+                                        text = if (row.unreadSessionCount > 99) "99+" else "${row.unreadSessionCount}",
+                                        color = Color.White,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = TabularNumberStyle,
+                                    )
+                                }
                             }
                         }
                     }
@@ -835,8 +891,8 @@ private fun AgentFeedCard(
             }
         }
 
-        // Inline Active Topic Cues (up to 3 directly accessible from Feed, matching iOS FeedView)
-        if (row.activeTopics.isNotEmpty()) {
+        // Inline Active Topic Cues (regular Agents only; Master uses unified A1 live pad instead)
+        if (!isMasterRow && row.activeTopics.isNotEmpty()) {
             HorizontalDivider(color = colors.hairline, thickness = 0.5.dp, modifier = Modifier.padding(start = 69.dp))
             Column(modifier = Modifier.padding(start = 60.dp, end = 12.dp, top = 4.dp, bottom = 8.dp)) {
                 row.activeTopics.take(3).forEach { topic ->

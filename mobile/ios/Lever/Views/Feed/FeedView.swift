@@ -37,11 +37,19 @@ struct FeedView: View {
     @State private var editingProfileTarget: ProfileSheetTarget? = nil
     @State private var reconnectTargetDevice: DeviceInfo? = nil
     @State private var showAttentionSheet = false
+    @State private var masterPadTarget: MasterPadTarget? = nil
 
     private struct ProfileSheetTarget: Identifiable {
         let deviceId: String
         let agentId: String
         var id: String { "\(deviceId):\(agentId)" }
+    }
+
+    private struct MasterPadTarget: Identifiable {
+        let row: AgentFeedRow
+        let masterChatId: String?
+        let masterIsPrivate: Bool
+        var id: String { row.id }
     }
 
     private var hasMultipleDevices: Bool {
@@ -238,24 +246,38 @@ struct FeedView: View {
                                 .fill(LeverTheme.hairline)
                                 .frame(height: 0.5)
 
-                            let activeMasterSnapshot = activeMasterRowId != nil ? masterAttentionSnapshot : .empty
                             ForEach(rows) { row in
-                                let expanded = isAgentTopicsExpanded(row)
                                 let isMasterRow = row.id == activeMasterRowId
+                                let expanded = isMasterRow ? false : isAgentTopicsExpanded(row)
+                                let masterCanonicalChat: (chatId: String, isPrivate: Bool)? = isMasterRow
+                                    ? MasterPadProjector.resolveCanonicalMasterChat(
+                                        store: store,
+                                        deviceId: row.device.id,
+                                        agentId: row.agentId,
+                                        fallbackChatId: row.latestChat?.id,
+                                        fallbackIsPrivate: row.isPrivate
+                                    )
+                                    : nil
+                                let masterPad: MasterPadSummary? = isMasterRow
+                                    ? MasterPadProjector.project(
+                                        store: store,
+                                        deviceId: row.device.id,
+                                        agentId: row.agentId,
+                                        masterChatId: masterCanonicalChat?.chatId,
+                                        masterIsPrivate: masterCanonicalChat?.isPrivate ?? row.isPrivate
+                                    )
+                                    : nil
                                 AgentWeChatGroupView(
                                     store: store,
                                     works: works,
                                     row: row,
+                                    isMasterRow: isMasterRow,
+                                    masterPadSummary: masterPad,
                                     isPinned: pinnedSet.contains(row.id),
                                     isManualSort: isManualSort,
                                     canReorder: canReorderRows,
                                     isTopicsExpanded: expanded,
                                     showDeviceBadge: showDeviceBadge,
-                                    masterAttentionCount: isMasterRow ? activeMasterSnapshot.totalCount : 0,
-                                    masterAttentionHasBlocker: isMasterRow && activeMasterSnapshot.hasBlockers,
-                                    masterAttentionSummary: isMasterRow && activeMasterSnapshot.totalCount > 0
-                                        ? activeMasterSnapshot.breakdownSummary
-                                        : nil,
                                     swipeCoordinator: swipeCoordinator,
                                     onOpenChat: {
                                         swipeCoordinator.closeOpenRow()
@@ -264,6 +286,14 @@ struct FeedView: View {
                                         } else {
                                             openAgent(row, topicId: nil)
                                         }
+                                    },
+                                    onOpenMasterPad: {
+                                        swipeCoordinator.closeOpenRow()
+                                        masterPadTarget = MasterPadTarget(
+                                            row: row,
+                                            masterChatId: masterCanonicalChat?.chatId,
+                                            masterIsPrivate: masterCanonicalChat?.isPrivate ?? row.isPrivate
+                                        )
                                     },
                                     onOpenMainChat: { mainCue in
                                         swipeCoordinator.closeOpenRow()
@@ -358,6 +388,48 @@ struct FeedView: View {
             if isReordering && count < 2 {
                 isReordering = false
             }
+        }
+        .task(id: activeMasterRowId) {
+            if activeMasterRowId != nil {
+                store.refreshMasterChatDelegationsIfNeeded()
+            }
+        }
+        .sheet(item: $masterPadTarget) { target in
+            MasterPadSheetView(
+                store: store,
+                deviceId: target.row.device.id,
+                agentId: target.row.agentId,
+                masterChatId: target.masterChatId,
+                masterIsPrivate: target.masterIsPrivate,
+                showOpenMasterChatAction: true,
+                onOpenMasterChat: {
+                    openMasterChat(target.row)
+                },
+                onOpenTopic: { topicRoute in
+                    onOpenTopic(topicRoute)
+                },
+                onOpenProfile: {
+                    editingProfileTarget = ProfileSheetTarget(
+                        deviceId: target.row.device.id,
+                        agentId: target.row.agentId
+                    )
+                },
+                onOpenFullConversation: { chatRoute in
+                    if let tid = chatRoute.initialTopicId, let cid = chatRoute.chatId, !tid.isEmpty {
+                        onOpenTopic(TopicRoute(
+                            deviceId: chatRoute.deviceId,
+                            agentId: chatRoute.agentId,
+                            chatId: cid,
+                            isPrivate: chatRoute.isPrivate,
+                            topicId: tid
+                        ))
+                    } else {
+                        onOpenChat(chatRoute)
+                    }
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showCreateAgentSheet, onDismiss: {
             duplicateAgentContext = nil
@@ -1322,16 +1394,16 @@ private struct AgentWeChatGroupView: View {
     let store: LeverStore
     var works: WorksStore? = nil
     let row: AgentFeedRow
+    var isMasterRow: Bool = false
+    var masterPadSummary: MasterPadSummary? = nil
     let isPinned: Bool
     let isManualSort: Bool
     let canReorder: Bool
     let isTopicsExpanded: Bool
     let showDeviceBadge: Bool
-    var masterAttentionCount: Int = 0
-    var masterAttentionHasBlocker: Bool = false
-    var masterAttentionSummary: String? = nil
     let swipeCoordinator: SwipeRowCoordinator
     let onOpenChat: () -> Void
+    var onOpenMasterPad: (() -> Void)? = nil
     let onOpenMainChat: (ActiveMainSessionCue) -> Void
     let onOpenTopic: (ActiveTopicCue) -> Void
     var onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil
@@ -1595,22 +1667,40 @@ private struct AgentWeChatGroupView: View {
                                 size: 48
                             )
 
-                            if row.unreadSessionCount > 0 {
+                            if isMasterRow, let pad = masterPadSummary {
+                                let mainUnreadCount = row.activeMainSessions.filter(\.isUnread).count
+                                if mainUnreadCount > 0 {
+                                    UnreadBadgePill(count: mainUnreadCount)
+                                        .offset(x: 4, y: -3)
+                                } else if pad.hasUnreadDone && !pad.hasLive {
+                                    Circle()
+                                        .fill(LeverTheme.unreadRed)
+                                        .frame(width: 10, height: 10)
+                                        .overlay(Circle().stroke(LeverTheme.surface, lineWidth: 2))
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                                        .offset(x: 1, y: 1)
+                                }
+                            } else if row.unreadSessionCount > 0 {
                                 UnreadBadgePill(count: row.unreadSessionCount)
                                     .offset(x: 4, y: -3)
                             }
                         }
+                        .frame(width: 48, height: 48)
                     }
                     .buttonStyle(.plain)
 
                     VStack(alignment: .leading, spacing: 4) {
-                        // Row 1: Name + Pin + Optional Device Tag + Right-aligned Timestamp
+                        // Row 1: Name + Working Bars (Master) + Pin + Optional Device Tag + Right-aligned Timestamp
                         Button(action: onOpenChat) {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            HStack(alignment: .center, spacing: 6) {
                                 Text(row.name)
                                     .font(.system(size: 16, weight: .semibold))
                                     .foregroundStyle(LeverTheme.inkPrimary)
                                     .lineLimit(1)
+
+                                if isMasterRow && row.isRunning {
+                                    MasterWorkingBarsView()
+                                }
 
                                 if isPinned && !isManualSort {
                                     Image(systemName: "pin.fill")
@@ -1640,121 +1730,115 @@ private struct AgentWeChatGroupView: View {
                         }
                         .buttonStyle(.plain)
 
-                        // Row 2: Status + Preview + Independent right-aligned Topic fold/unfold pill
+                        // Row 2: Master A1 inline live-task telemetry OR Regular Agent status/preview + topic fold pill
                         HStack(alignment: .center, spacing: 6) {
-                            let visibleDraftPreview = row.chatDraftPreview ?? (!isTopicsExpanded ? row.topicDraftPreview : nil)
-                            Button(action: onOpenChat) {
-                                HStack(spacing: 5) {
-                                    if let masterSummary = masterAttentionSummary, masterAttentionCount > 0 {
-                                        if masterAttentionHasBlocker {
+                            if isMasterRow, let pad = masterPadSummary {
+                                Button(action: onOpenChat) {
+                                    MasterFeedRowTelemetryView(
+                                        summary: pad,
+                                        store: store,
+                                        draftPreview: row.chatDraftPreview,
+                                        isSyncingResult: row.isSyncingResult
+                                    )
+                                }
+                                .buttonStyle(.plain)
+
+                                if pad.hasTelemetry, let onOpenMasterPad {
+                                    MasterFeedRightPillButton(summary: pad, action: onOpenMasterPad)
+                                }
+                            } else {
+                                let visibleDraftPreview = row.chatDraftPreview ?? (!isTopicsExpanded ? row.topicDraftPreview : nil)
+                                Button(action: onOpenChat) {
+                                    HStack(spacing: 5) {
+                                        if row.pendingApprovalCount > 0 {
                                             Circle()
                                                 .fill(LeverTheme.approvalAmberDot)
                                                 .frame(width: 6.5, height: 6.5)
-                                        }
-                                        Text(masterSummary)
-                                            .font(.system(size: 13.5, weight: masterAttentionHasBlocker ? .medium : .regular))
-                                            .foregroundStyle(masterAttentionHasBlocker ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
-                                            .lineLimit(1)
-                                    } else if row.pendingApprovalCount > 0 {
-                                        Circle()
-                                            .fill(LeverTheme.approvalAmberDot)
-                                            .frame(width: 6.5, height: 6.5)
-                                        Text(L("[待审批]", "[Approval]"))
-                                            .font(.system(size: 13.5, weight: .medium))
-                                            .foregroundStyle(LeverTheme.approvalAmber)
-                                            .fixedSize()
-                                        Text(row.cleanPreview.isEmpty ? row.preview : row.cleanPreview)
-                                            .font(.system(size: 13.5))
-                                            .foregroundStyle(LeverTheme.inkTertiary)
-                                            .lineLimit(1)
-                                    } else if let draftPreview = visibleDraftPreview, !draftPreview.isEmpty {
-                                        if row.isRunning {
-                                            Circle()
-                                                .fill(LeverTheme.runningEmerald)
-                                                .frame(width: 6.5, height: 6.5)
-                                        }
-                                        Text(L("[草稿]", "[Draft]"))
-                                            .font(.system(size: 13.5, weight: .medium))
-                                            .foregroundStyle(LeverTheme.approvalAmber)
-                                            .fixedSize()
-                                        Text(draftPreview)
-                                            .font(.system(size: 13.5))
-                                            .foregroundStyle(LeverTheme.inkSecondary)
-                                            .lineLimit(1)
-                                    } else {
-                                        if row.isRunning {
-                                            Circle()
-                                                .fill(LeverTheme.runningEmerald)
-                                                .frame(width: 6.5, height: 6.5)
+                                            Text(L("[待审批]", "[Approval]"))
+                                                .font(.system(size: 13.5, weight: .medium))
+                                                .foregroundStyle(LeverTheme.approvalAmber)
+                                                .fixedSize()
                                             Text(row.cleanPreview.isEmpty ? row.preview : row.cleanPreview)
                                                 .font(.system(size: 13.5))
                                                 .foregroundStyle(LeverTheme.inkTertiary)
                                                 .lineLimit(1)
-                                        } else if row.isSyncingResult {
-                                            ProgressView()
-                                                .scaleEffect(0.54)
-                                                .frame(width: 11, height: 11)
-                                                .tint(LeverTheme.inkTertiary)
-                                            Text(L("正在同步结果…", "Syncing result…"))
+                                        } else if let draftPreview = visibleDraftPreview, !draftPreview.isEmpty {
+                                            if row.isRunning {
+                                                Circle()
+                                                    .fill(LeverTheme.runningEmerald)
+                                                    .frame(width: 6.5, height: 6.5)
+                                            }
+                                            Text(L("[草稿]", "[Draft]"))
+                                                .font(.system(size: 13.5, weight: .medium))
+                                                .foregroundStyle(LeverTheme.approvalAmber)
+                                                .fixedSize()
+                                            Text(draftPreview)
                                                 .font(.system(size: 13.5))
                                                 .foregroundStyle(LeverTheme.inkSecondary)
                                                 .lineLimit(1)
                                         } else {
-                                            Text(row.cleanPreview.isEmpty ? row.preview : row.cleanPreview)
-                                                .font(.system(size: 13.5))
-                                                .foregroundStyle(LeverTheme.inkTertiary)
-                                                .lineLimit(1)
-                                        }
-                                    }
-
-                                    Spacer(minLength: 4)
-                                }
-                                .frame(minHeight: 22)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            if masterAttentionCount > 0 {
-                                Text("\(masterAttentionCount)")
-                                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(masterAttentionHasBlocker ? LeverTheme.approvalAmber : LeverTheme.inkSecondary)
-                                    .padding(.horizontal, 7)
-                                    .frame(minWidth: 22, minHeight: 20)
-                                    .background(
-                                        masterAttentionHasBlocker ? LeverTheme.approvalAmberSoft : LeverTheme.surfaceInset,
-                                        in: Capsule()
-                                    )
-                            }
-
-                            if row.totalVisibleSubRowCount > 0 {
-                                Button(action: onToggleTopics) {
-                                    HStack(spacing: 3.5) {
-                                        if !isTopicsExpanded {
-                                            if row.unreadSessionCount > 0 {
+                                            if row.isRunning {
                                                 Circle()
-                                                    .fill(LeverTheme.unreadRed)
-                                                    .frame(width: 5.5, height: 5.5)
-                                            } else if row.activeWatchCount > 0 {
-                                                Image(systemName: "dot.radiowaves.left.and.right")
-                                                    .font(.system(size: 9, weight: .semibold))
-                                                    .foregroundStyle(LeverTheme.runningEmerald)
+                                                    .fill(LeverTheme.runningEmerald)
+                                                    .frame(width: 6.5, height: 6.5)
+                                                Text(row.cleanPreview.isEmpty ? row.preview : row.cleanPreview)
+                                                    .font(.system(size: 13.5))
+                                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                                    .lineLimit(1)
+                                            } else if row.isSyncingResult {
+                                                ProgressView()
+                                                    .scaleEffect(0.54)
+                                                    .frame(width: 11, height: 11)
+                                                    .tint(LeverTheme.inkTertiary)
+                                                Text(L("正在同步结果…", "Syncing result…"))
+                                                    .font(.system(size: 13.5))
+                                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                                    .lineLimit(1)
+                                            } else {
+                                                Text(row.cleanPreview.isEmpty ? row.preview : row.cleanPreview)
+                                                    .font(.system(size: 13.5))
+                                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                                    .lineLimit(1)
                                             }
                                         }
-                                        Text("\(row.totalVisibleSubRowCount)")
-                                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                                        Image(systemName: "chevron.down")
-                                            .font(.system(size: 9, weight: .semibold))
-                                            .rotationEffect(.degrees(isTopicsExpanded ? 0 : -90))
+
+                                        Spacer(minLength: 4)
                                     }
-                                    .foregroundStyle(LeverTheme.inkSecondary)
-                                    .padding(.horizontal, 7.5)
-                                    .frame(height: 22)
-                                    .background(LeverTheme.surfaceInset)
-                                    .clipShape(Capsule())
-                                    .contentShape(Capsule())
+                                    .frame(minHeight: 22)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .accessibilityLabel(isTopicsExpanded ? L("收起 \(row.name) 的会话与话题", "Collapse sessions for \(row.name)") : L("展开 \(row.name) 的会话与话题", "Expand sessions for \(row.name)"))
+
+                                if row.totalVisibleSubRowCount > 0 {
+                                    Button(action: onToggleTopics) {
+                                        HStack(spacing: 3.5) {
+                                            if !isTopicsExpanded {
+                                                if row.unreadSessionCount > 0 {
+                                                    Circle()
+                                                        .fill(LeverTheme.unreadRed)
+                                                        .frame(width: 5.5, height: 5.5)
+                                                } else if row.activeWatchCount > 0 {
+                                                    Image(systemName: "dot.radiowaves.left.and.right")
+                                                        .font(.system(size: 9, weight: .semibold))
+                                                        .foregroundStyle(LeverTheme.runningEmerald)
+                                                }
+                                            }
+                                            Text("\(row.totalVisibleSubRowCount)")
+                                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                            Image(systemName: "chevron.down")
+                                                .font(.system(size: 9, weight: .semibold))
+                                                .rotationEffect(.degrees(isTopicsExpanded ? 0 : -90))
+                                        }
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                        .padding(.horizontal, 7.5)
+                                        .frame(height: 22)
+                                        .background(LeverTheme.surfaceInset)
+                                        .clipShape(Capsule())
+                                        .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(isTopicsExpanded ? L("收起 \(row.name) 的会话与话题", "Collapse sessions for \(row.name)") : L("展开 \(row.name) 的会话与话题", "Expand sessions for \(row.name)"))
+                                }
                             }
                         }
                         .frame(minHeight: 22)
@@ -1823,7 +1907,15 @@ private struct AgentWeChatGroupView: View {
                             Label(L("清理已完成 (\(row.clearableCount))", "Clear Completed (\(row.clearableCount))"), systemImage: "archivebox")
                         }
                     }
-                    if row.totalVisibleSubRowCount > 0 {
+                    if isMasterRow {
+                        if let onOpenMasterPad {
+                            Button {
+                                onOpenMasterPad()
+                            } label: {
+                                Label(L("查看在办任务", "View Live Tasks"), systemImage: "square.stack")
+                            }
+                        }
+                    } else if row.totalVisibleSubRowCount > 0 {
                         Button {
                             onToggleTopics()
                         } label: {
@@ -1846,8 +1938,8 @@ private struct AgentWeChatGroupView: View {
             .zIndex(1)
 
             // Smooth in-place expandable sub-sessions (unread/watched main chats + active topics)
-            // clipped strictly below the Agent row so avatar unread badges always have a visible source.
-            if row.totalVisibleSubRowCount > 0 {
+            // clipped strictly below regular Agent rows; Master uses the unified A1 inline live pad instead.
+            if !isMasterRow && row.totalVisibleSubRowCount > 0 {
                 VStack(spacing: 0) {
                     if isTopicsExpanded {
                         VStack(spacing: 5) {

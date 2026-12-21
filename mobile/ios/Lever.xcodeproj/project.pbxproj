@@ -159,6 +159,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		94FED494B6CAC2B6E56B6744 /* PhotoLibrarySaver.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8DB1D72B78F5D92C80C75B6 /* PhotoLibrarySaver.swift */; };
 		FA2208ED8D13BFEF09447BB4 /* LeverModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 700092EB08D52553B063B7AD /* LeverModels.swift */; };
 		AAEE8BFD688762B7ADCD4871 /* MasterAttentionModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E27F953A78EDA549643DB2C /* MasterAttentionModel.swift */; };
+		ABEF6957FB3652DDD73C05CC /* MasterPadModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DAAB52330745B5ABE20C677 /* MasterPadModel.swift */; };
 		68C45F4C5423FAD8A7A2F09A /* WorksModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B96E9442D95B849685FC9674 /* WorksModels.swift */; };
 		52AC664D73672C6564C04A1C /* LeverStore+Agents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1978E754FE5DE9C8DF2AEE2 /* LeverStore+Agents.swift */; };
 		00BA9626CA4B12F5C5621FC9 /* LeverStore+Composer.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA9118F316BF9DEF18AD69DB /* LeverStore+Composer.swift */; };
@@ -191,6 +192,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		EE00B66C197466C265737C9B /* MarkdownContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDC9DDC5B0BA72884393286A /* MarkdownContentView.swift */; };
 		E989B246EBC99AD433D2CE68 /* MarkdownMediaLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = D418D21BEE67F2138CEACA12 /* MarkdownMediaLoader.swift */; };
 		BBC4B550306E105F54388027 /* MasterFloatingDeckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF9F5114018C4CA7B70E45A4 /* MasterFloatingDeckView.swift */; };
+		13EB9748086DD85C853FD736 /* MasterPadSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D83F1AB391B02892F081AD7 /* MasterPadSheetView.swift */; };
 		5DD3D53309E6ED1EAD93BC36 /* MermaidRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 976E7C8F5AE729351EC9A177 /* MermaidRenderer.swift */; };
 		9CABDC77C0424FAFCD3A79B4 /* MessageComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A229E25DC0FA403CC8EFF36 /* MessageComponents.swift */; };
 		66A28804C7B7E6F2845981B8 /* ModelPickerSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4E2E5C53EDDEFB07A2B4127 /* ModelPickerSheetView.swift */; };
@@ -273,6 +275,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		E8DB1D72B78F5D92C80C75B6 /* PhotoLibrarySaver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PhotoLibrarySaver.swift"; path = "Lever/Core/Media/PhotoLibrarySaver.swift"; sourceTree = "<group>"; };
 		700092EB08D52553B063B7AD /* LeverModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LeverModels.swift"; path = "Lever/Models/LeverModels.swift"; sourceTree = "<group>"; };
 		1E27F953A78EDA549643DB2C /* MasterAttentionModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MasterAttentionModel.swift"; path = "Lever/Models/MasterAttentionModel.swift"; sourceTree = "<group>"; };
+		7DAAB52330745B5ABE20C677 /* MasterPadModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MasterPadModel.swift"; path = "Lever/Models/MasterPadModel.swift"; sourceTree = "<group>"; };
 		B96E9442D95B849685FC9674 /* WorksModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorksModels.swift"; path = "Lever/Models/WorksModels.swift"; sourceTree = "<group>"; };
 		A1978E754FE5DE9C8DF2AEE2 /* LeverStore+Agents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LeverStore+Agents.swift"; path = "Lever/Store/LeverStore+Agents.swift"; sourceTree = "<group>"; };
 		AA9118F316BF9DEF18AD69DB /* LeverStore+Composer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LeverStore+Composer.swift"; path = "Lever/Store/LeverStore+Composer.swift"; sourceTree = "<group>"; };
@@ -305,6 +308,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		DDC9DDC5B0BA72884393286A /* MarkdownContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MarkdownContentView.swift"; path = "Lever/Views/Chat/MarkdownContentView.swift"; sourceTree = "<group>"; };
 		D418D21BEE67F2138CEACA12 /* MarkdownMediaLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MarkdownMediaLoader.swift"; path = "Lever/Views/Chat/MarkdownMediaLoader.swift"; sourceTree = "<group>"; };
 		FF9F5114018C4CA7B70E45A4 /* MasterFloatingDeckView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MasterFloatingDeckView.swift"; path = "Lever/Views/Chat/MasterFloatingDeckView.swift"; sourceTree = "<group>"; };
+		1D83F1AB391B02892F081AD7 /* MasterPadSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MasterPadSheetView.swift"; path = "Lever/Views/Chat/MasterPadSheetView.swift"; sourceTree = "<group>"; };
 		976E7C8F5AE729351EC9A177 /* MermaidRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MermaidRenderer.swift"; path = "Lever/Views/Chat/MermaidRenderer.swift"; sourceTree = "<group>"; };
 		2A229E25DC0FA403CC8EFF36 /* MessageComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MessageComponents.swift"; path = "Lever/Views/Chat/MessageComponents.swift"; sourceTree = "<group>"; };
 		C4E2E5C53EDDEFB07A2B4127 /* ModelPickerSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ModelPickerSheetView.swift"; path = "Lever/Views/Chat/ModelPickerSheetView.swift"; sourceTree = "<group>"; };
@@ -395,6 +399,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				E8DB1D72B78F5D92C80C75B6 /* PhotoLibrarySaver.swift */,
 				700092EB08D52553B063B7AD /* LeverModels.swift */,
 				1E27F953A78EDA549643DB2C /* MasterAttentionModel.swift */,
+				7DAAB52330745B5ABE20C677 /* MasterPadModel.swift */,
 				B96E9442D95B849685FC9674 /* WorksModels.swift */,
 				A1978E754FE5DE9C8DF2AEE2 /* LeverStore+Agents.swift */,
 				AA9118F316BF9DEF18AD69DB /* LeverStore+Composer.swift */,
@@ -427,6 +432,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				DDC9DDC5B0BA72884393286A /* MarkdownContentView.swift */,
 				D418D21BEE67F2138CEACA12 /* MarkdownMediaLoader.swift */,
 				FF9F5114018C4CA7B70E45A4 /* MasterFloatingDeckView.swift */,
+				1D83F1AB391B02892F081AD7 /* MasterPadSheetView.swift */,
 				976E7C8F5AE729351EC9A177 /* MermaidRenderer.swift */,
 				2A229E25DC0FA403CC8EFF36 /* MessageComponents.swift */,
 				C4E2E5C53EDDEFB07A2B4127 /* ModelPickerSheetView.swift */,
@@ -588,6 +594,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				94FED494B6CAC2B6E56B6744 /* PhotoLibrarySaver.swift in Sources */,
 				FA2208ED8D13BFEF09447BB4 /* LeverModels.swift in Sources */,
 				AAEE8BFD688762B7ADCD4871 /* MasterAttentionModel.swift in Sources */,
+				ABEF6957FB3652DDD73C05CC /* MasterPadModel.swift in Sources */,
 				68C45F4C5423FAD8A7A2F09A /* WorksModels.swift in Sources */,
 				52AC664D73672C6564C04A1C /* LeverStore+Agents.swift in Sources */,
 				00BA9626CA4B12F5C5621FC9 /* LeverStore+Composer.swift in Sources */,
@@ -620,6 +627,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				EE00B66C197466C265737C9B /* MarkdownContentView.swift in Sources */,
 				E989B246EBC99AD433D2CE68 /* MarkdownMediaLoader.swift in Sources */,
 				BBC4B550306E105F54388027 /* MasterFloatingDeckView.swift in Sources */,
+				13EB9748086DD85C853FD736 /* MasterPadSheetView.swift in Sources */,
 				5DD3D53309E6ED1EAD93BC36 /* MermaidRenderer.swift in Sources */,
 				9CABDC77C0424FAFCD3A79B4 /* MessageComponents.swift in Sources */,
 				66A28804C7B7E6F2845981B8 /* ModelPickerSheetView.swift in Sources */,
