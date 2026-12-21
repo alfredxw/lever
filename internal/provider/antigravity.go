@@ -3,6 +3,7 @@ package provider
 // Protocol framing, turns, approvals and persistence stay in the ACP adapter.
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -243,6 +244,7 @@ func antigravityCommand(ctx context.Context, config model.Provider, path, cwd st
 	}
 	cmd := device.Command(path, args...)
 	cmd.Dir = cwd
+	cmd.Env = device.StripControlPlaneEnv(cmd.Env)
 	remove := map[string]bool{}
 	for _, key := range strings.Fields("GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_APPLICATION_CREDENTIALS GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_LOCATION GOOGLE_CLOUD_QUOTA_PROJECT GOOGLE_GENAI_USE_VERTEXAI GCLOUD_PROJECT CLOUDSDK_CORE_PROJECT AGY_ACP_CCPA_PROJECT AGY_ACP_ENABLE_OAUTH GEMINI_HOME AGY_ACP_FORCE_FILE_STORAGE ANTIGRAVITY_HARNESS_PATH BROWSER PYTHONUNBUFFERED ELECTRON_RUN_AS_NODE CHROME_CRASHPAD_PIPE_NAME TMPDIR TEMP TMP") {
 		remove[key] = true
@@ -350,23 +352,30 @@ func (o *antigravityOutput) stdout(r io.Reader) io.Reader {
 	reader, writer := io.Pipe()
 	o.reader = reader
 	go func() {
-		scanner := bufio.NewScanner(r)
-		scanner.Buffer(make([]byte, 65536), 32<<20)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if raw, ok := strings.CutPrefix(line, antigravityAuthPrefix); ok {
-				o.authorization(raw)
+		buf := bufio.NewReaderSize(r, 65536)
+		prefix := []byte(antigravityAuthPrefix)
+		for {
+			rawLine, err := device.ReadLine(buf, device.DefaultFrameLimit)
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					_ = writer.Close()
+				} else {
+					_ = writer.CloseWithError(err)
+				}
+				return
+			}
+			if bytes.HasPrefix(rawLine, prefix) {
+				o.authorization(string(rawLine[len(prefix):]))
 				if err := o.failure(nil); err != nil {
 					_ = writer.CloseWithError(err)
 					return
 				}
 				continue
 			}
-			if _, err := fmt.Fprintln(writer, line); err != nil {
+			if _, err := writer.Write(append(rawLine, '\n')); err != nil {
 				return
 			}
 		}
-		_ = writer.CloseWithError(scanner.Err())
 	}()
 	return reader
 }

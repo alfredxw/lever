@@ -112,6 +112,24 @@ func TestAgentCLIRelayRotatesTokensAndRestrictsRoutes(t *testing.T) {
 		{http.MethodDelete, "/chats", http.StatusForbidden},
 		{http.MethodGet, "/events", http.StatusOK},
 		{http.MethodPost, "/remote", http.StatusOK},
+		{http.MethodGet, "/nodes/node-1/ports/5173/connect", http.StatusOK},
+		{http.MethodGet, "/nodes/node-1/ports/1/connect", http.StatusOK},
+		{http.MethodGet, "/nodes/node-1/ports/65535/connect", http.StatusOK},
+		{http.MethodPost, "/nodes/node-1/ports/5173/connect", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/ports/0/connect", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/ports/65536/connect", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/ports/-1/connect", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/ports/+80/connect", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/ports/080/connect", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/ports/abc/connect", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/ports/5173/connect/extra", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/ports/5173/extra/connect", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/terminals", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/remote-desktop", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/host-file", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/transfer/read", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/overview", http.StatusForbidden},
+		{http.MethodGet, "/nodes/node-1/events", http.StatusForbidden},
 		{http.MethodPost, "/desktop/attach", http.StatusForbidden},
 		{http.MethodGet, "/api/overview", http.StatusForbidden},
 		{http.MethodGet, "/automations/../../mcp", http.StatusForbidden},
@@ -165,5 +183,24 @@ func TestApplyAgentCLIEnvWritesShimAndSetsVars(t *testing.T) {
 	pathVal := envValue(cmd.Env, "PATH")
 	if !strings.HasPrefix(pathVal, wantBin) {
 		t.Fatalf("expected PATH to start with %q, got %q", wantBin, pathVal)
+	}
+
+	// Empty spec must still strip inherited LEVER_AGENT_URL and LEVER_EXECUTION_TOKEN.
+	cmdEmpty := exec.Command("true")
+	cmdEmpty.Env = []string{
+		"PATH=/usr/bin:/bin",
+		"LEVER_AGENT_URL=http://127.0.0.1:43210",
+		"LEVER_EXECUTION_TOKEN=leaked-token",
+		"LEVER_MCP_URL=http://127.0.0.1:43210/mcp",
+	}
+	applyAgentCLIEnv(cmdEmpty, agentCLIEnvSpec{})
+	if got := envValue(cmdEmpty.Env, "LEVER_AGENT_URL"); got != "" {
+		t.Fatalf("empty spec leaked LEVER_AGENT_URL=%q", got)
+	}
+	if got := envValue(cmdEmpty.Env, "LEVER_EXECUTION_TOKEN"); got != "" {
+		t.Fatalf("empty spec leaked LEVER_EXECUTION_TOKEN=%q", got)
+	}
+	if got := envValue(cmdEmpty.Env, "LEVER_MCP_URL"); got != "http://127.0.0.1:43210/mcp" {
+		t.Fatalf("empty spec should not clobber explicit LEVER_MCP_URL, got %q", got)
 	}
 }

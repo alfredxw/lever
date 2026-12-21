@@ -246,6 +246,74 @@ func TestApplyProfileEnvironmentPrecedence(t *testing.T) {
 			t.Fatalf("non-proxy lowercase var was unexpectedly cleared: %v", got)
 		}
 	})
+
+	t.Run("applyProfile and managed antigravity strip inherited Lever control-plane env", func(t *testing.T) {
+		t.Setenv("LEVER_EXECUTION_TOKEN", "host-exec-secret")
+		t.Setenv("LEVER_AGENT_URL", "http://127.0.0.1:4778/agent-cli")
+		t.Setenv("LEVER_MCP_TOKEN", "host-mcp-secret")
+		t.Setenv("LEVER_MCP_TOKEN_FILE", "/tmp/host-mcp-token")
+		t.Setenv("LEVER_MCP_URL", "http://127.0.0.1:4778/mcp")
+		t.Setenv("LEVER_DATA_DIR", "/tmp/host-lever-data")
+		t.Setenv("LEVER_PUSH_CONFIG", "/tmp/host-push.json")
+		t.Setenv("LEVER_RELAY_TOKEN", "host-relay-secret")
+
+		cmd := &exec.Cmd{
+			Env: []string{
+				"PATH=/usr/bin",
+				"LEVER_EXECUTION_TOKEN=leaked-exec",
+				"LEVER_AGENT_URL=http://127.0.0.1:4778/agent-cli",
+				"LEVER_MCP_TOKEN=leaked-mcp",
+				"LEVER_MCP_TOKEN_FILE=/tmp/leaked-token",
+				"LEVER_MCP_URL=http://127.0.0.1:4778/mcp",
+				"LEVER_MCP_BRIDGE_URL=http://127.0.0.1:4778/bridge",
+				"LEVER_MCP_BRIDGE_HEADERS={}",
+				"LEVER_DATA_DIR=/tmp/leaked-data",
+				"LEVER_PUSH_CONFIG=/tmp/leaked-push.json",
+				"LEVER_RELAY_TOKEN=leaked-relay",
+			},
+		}
+		if err := applyProfile(cmd, model.Provider{Type: "codex"}); err != nil {
+			t.Fatal(err)
+		}
+		got := envMap(cmd.Env)
+		for _, secret := range []string{
+			"LEVER_EXECUTION_TOKEN", "LEVER_AGENT_URL", "LEVER_MCP_TOKEN",
+			"LEVER_MCP_TOKEN_FILE", "LEVER_MCP_URL", "LEVER_MCP_BRIDGE_URL",
+			"LEVER_MCP_BRIDGE_HEADERS", "LEVER_DATA_DIR", "LEVER_PUSH_CONFIG",
+			"LEVER_RELAY_TOKEN",
+		} {
+			if _, leaked := got[secret]; leaked {
+				t.Fatalf("applyProfile leaked %s into provider env", secret)
+			}
+		}
+
+		// Also verify managed antigravityCommand strips control-plane env inherited from os.Environ().
+		stateDir := t.TempDir()
+		binDir := t.TempDir()
+		acpName, harnessName := antigravityNames()
+		acpPath := filepath.Join(binDir, acpName)
+		harnessPath := filepath.Join(binDir, harnessName)
+		for _, p := range []string{acpPath, harnessPath} {
+			if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		agyCmd, _, cleanup, err := antigravityCommand(WithStateDir(context.Background(), stateDir), model.Provider{ID: "agy-managed", Type: "antigravity"}, acpPath, t.TempDir(), nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		agyGot := envMap(agyCmd.Env)
+		for _, secret := range []string{
+			"LEVER_EXECUTION_TOKEN", "LEVER_AGENT_URL", "LEVER_MCP_TOKEN",
+			"LEVER_MCP_TOKEN_FILE", "LEVER_MCP_URL", "LEVER_DATA_DIR",
+			"LEVER_PUSH_CONFIG", "LEVER_RELAY_TOKEN",
+		} {
+			if _, leaked := agyGot[secret]; leaked {
+				t.Fatalf("managed antigravityCommand leaked %s", secret)
+			}
+		}
+	})
 }
 
 func TestClaudeLaunchSpecIncludesEnv(t *testing.T) {

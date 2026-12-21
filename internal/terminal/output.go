@@ -128,6 +128,7 @@ func (s *Session) signalLocked() {
 }
 
 func (s *Session) readOutput(onExit func()) {
+	defer close(s.readDone)
 	var buffer [OutputFrameBytes]byte
 	for {
 		n, err := s.Pty.Read(buffer[:])

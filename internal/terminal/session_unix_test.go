@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -397,13 +399,95 @@ func TestEnvironmentStripsMultiplexerVars(t *testing.T) {
 		"ZELLIJ_SESSION_NAME=foo",
 		"ELECTRON_RUN_AS_NODE=1",
 		"TERM=dumb",
+		"LEVER_EXECUTION_TOKEN=secret",
+		"LEVER_AGENT_URL=http://127.0.0.1:4778",
+		"LEVER_MCP_TOKEN=mcp-secret",
+		"LEVER_MCP_TOKEN_FILE=/tmp/tok",
+		"LEVER_MCP_URL=http://127.0.0.1:4778/mcp",
+		"LEVER_DATA_DIR=/tmp/lever",
+		"LEVER_PUSH_CONFIG=/tmp/push.json",
+		"LEVER_RELAY_TOKEN=relay-secret",
 	}
 	env := environment(base)
 	for _, entry := range env {
 		k, _, _ := strings.Cut(entry, "=")
 		switch k {
-		case "TMUX", "TMUX_PANE", "ZELLIJ", "ZELLIJ_SESSION_NAME", "ELECTRON_RUN_AS_NODE":
+		case "TMUX", "TMUX_PANE", "ZELLIJ", "ZELLIJ_SESSION_NAME", "ELECTRON_RUN_AS_NODE",
+			"LEVER_EXECUTION_TOKEN", "LEVER_AGENT_URL", "LEVER_MCP_TOKEN", "LEVER_MCP_TOKEN_FILE",
+			"LEVER_MCP_URL", "LEVER_DATA_DIR", "LEVER_PUSH_CONFIG", "LEVER_RELAY_TOKEN":
 			t.Fatalf("expected %s to be stripped from terminal env", k)
 		}
 	}
+}
+
+func TestDaemonizedChildHoldingPTYSlaveDoesNotHangOrLeakSession(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 required to spawn a setsid daemon child inheriting the PTY slave")
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "daemon.pid")
+	t.Cleanup(func() {
+		raw, err := os.ReadFile(pidFile)
+		if err != nil {
+			return
+		}
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+
+	released := make(chan struct{})
+	m := &Manager{grace: 80 * time.Millisecond}
+	defer m.Close()
+
+	key := Key{Agent: "a", Worktree: "w", ID: "daemon-pty"}
+	script := python + ` -c 'import subprocess, sys; p = subprocess.Popen(["sleep", "30"], start_new_session=True); open(sys.argv[1], "w").write(str(p.pid))' ` + pidFile + `; printf 'PARENT_EXITED\n'`
+	started, err := m.StartCommand(key, script, dir, func() { close(released) })
+	if err != nil || !started {
+		t.Fatalf("StartCommand: started=%v err=%v", started, err)
+	}
+
+	sess, viewer, _, err := m.Attach(key, dir, 80, 24, false, nil)
+	if err != nil || sess == nil {
+		t.Fatalf("Attach: sess=%v err=%v", sess, err)
+	}
+
+	// Viewer must receive the shell's output AND observe clean stream exit
+	// promptly even though the setsid child still holds the PTY slave FD open.
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	var buf strings.Builder
+	for {
+		frame, ready, resync := sess.Next(ctx, viewer)
+		if resync || ready {
+			continue
+		}
+		if frame == nil {
+			break
+		}
+		buf.Write(frame.Data)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("viewer hung waiting for exit with daemonized child: %v (output=%q)", ctx.Err(), buf.String())
+	}
+	if !strings.Contains(buf.String(), "PARENT_EXITED") {
+		t.Fatalf("expected PARENT_EXITED in output, got %q", buf.String())
+	}
+	if code := sess.ExitCode(); code != 0 {
+		t.Fatalf("ExitCode = %d, want 0", code)
+	}
+	select {
+	case <-released:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scope lease was not released")
+	}
+
+	// Detaching must allow the exited session to expire and free its manager slot.
+	m.Detach(key, sess, viewer)
+	waitForCondition(t, 2*time.Second, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.sessions[key] == nil
+	}, "eviction of exited session with daemonized child")
 }

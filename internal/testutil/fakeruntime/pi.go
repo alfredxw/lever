@@ -43,9 +43,19 @@ func piFixture() {
 					os.Exit(2)
 				}
 			}
-			if ready := os.Getenv("LEVER_PI_READY"); ready != "" && filepath.Base(os.Args[i+1]) == "lever.js" && os.Getenv("LEVER_MCP_TOKEN") != "" {
-				if err := os.WriteFile(ready, []byte("ready"), 0600); err != nil {
-					os.Exit(2)
+			if ready := os.Getenv("LEVER_PI_READY"); ready != "" && filepath.Base(os.Args[i+1]) == "lever.js" {
+				token := strings.TrimSpace(os.Getenv("LEVER_MCP_TOKEN"))
+				if tokenFile := os.Getenv("LEVER_MCP_TOKEN_FILE"); tokenFile != "" {
+					raw, err := os.ReadFile(tokenFile)
+					_ = os.Remove(tokenFile)
+					if err == nil && strings.TrimSpace(string(raw)) != "" {
+						token = strings.TrimSpace(string(raw))
+					}
+				}
+				if token != "" {
+					if err := os.WriteFile(ready, []byte("ready"), 0600); err != nil {
+						os.Exit(2)
+					}
 				}
 			}
 		case "--session":

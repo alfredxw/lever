@@ -816,40 +816,10 @@ func enrichDarwinProcessMetadata(ctx context.Context, ports []rawListeningPort) 
 	cCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 	defer cancel()
 	if out, err := exec.CommandContext(cCtx, "lsof", "-a", "-p", pidList, "-d", "cwd", "-Fn").Output(); err == nil || len(out) > 0 {
-		var curPID int
-		scanner := bufio.NewScanner(bytes.NewReader(out))
-		for scanner.Scan() {
-			line := scanner.Text()
-			if len(line) < 2 {
-				continue
-			}
-			switch line[0] {
-			case 'p':
-				curPID, _ = strconv.Atoi(line[1:])
-			case 'n':
-				if curPID > 0 {
-					cwds[curPID] = strings.TrimSpace(line[1:])
-				}
-			}
-		}
+		cwds = parseDarwinLsofCWDs(out)
 	}
 	if out, err := exec.CommandContext(cCtx, "ps", "-p", pidList, "-o", "pid=", "-o", "command=").Output(); err == nil || len(out) > 0 {
-		scanner := bufio.NewScanner(bytes.NewReader(out))
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
-			}
-			sp := strings.IndexAny(line, " \t")
-			if sp <= 0 {
-				continue
-			}
-			pid, err := strconv.Atoi(strings.TrimSpace(line[:sp]))
-			if err != nil || pid <= 0 {
-				continue
-			}
-			cmds[pid] = strings.TrimSpace(line[sp+1:])
-		}
+		cmds = parseDarwinPSCommands(out)
 	}
 
 	pidMetaMu.Lock()
@@ -872,6 +842,50 @@ func enrichDarwinProcessMetadata(ctx context.Context, ports []rawListeningPort) 
 		}
 	}
 	pidMetaMu.Unlock()
+}
+
+func parseDarwinLsofCWDs(out []byte) map[int]string {
+	cwds := map[int]string{}
+	r := bufio.NewReader(bytes.NewReader(out))
+	var curPID int
+	for {
+		raw, err := r.ReadString('\n')
+		line := strings.TrimRight(raw, "\r\n")
+		if len(line) >= 2 {
+			switch line[0] {
+			case 'p':
+				curPID, _ = strconv.Atoi(line[1:])
+			case 'n':
+				if curPID > 0 {
+					cwds[curPID] = strings.TrimSpace(line[1:])
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return cwds
+}
+
+func parseDarwinPSCommands(out []byte) map[int]string {
+	cmds := map[int]string{}
+	r := bufio.NewReader(bytes.NewReader(out))
+	for {
+		raw, err := r.ReadString('\n')
+		line := strings.TrimSpace(raw)
+		if line != "" {
+			if sp := strings.IndexAny(line, " \t"); sp > 0 {
+				if pid, convErr := strconv.Atoi(strings.TrimSpace(line[:sp])); convErr == nil && pid > 0 {
+					cmds[pid] = strings.TrimSpace(line[sp+1:])
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return cmds
 }
 
 func decodeProcHexAddr(hexAddr string) (string, bool) {

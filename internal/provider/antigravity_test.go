@@ -159,6 +159,15 @@ func TestAntigravityFiltersSignInOutput(t *testing.T) {
 	if err == nil || blocked.failure(nil) != errAntigravitySignIn {
 		t.Fatal("background discovery did not require explicit sign-in", err)
 	}
+
+	// Frames larger than the old 32 MiB bufio.Scanner limit must pass through intact.
+	const over32MiB = 33 << 20
+	largeJSON := append(append([]byte(`{"jsonrpc":"2.0","id":9,"result":"`), bytes.Repeat([]byte("x"), over32MiB)...), []byte("\"}\n")...)
+	bigOut := &antigravityOutput{cancel: func() {}}
+	bigData, err := io.ReadAll(bigOut.stdout(bytes.NewReader(largeJSON)))
+	if err != nil || len(bigData) != len(largeJSON) {
+		t.Fatalf("antigravityOutput.stdout failed on >32MiB frame: len=%d want=%d err=%v", len(bigData), len(largeJSON), err)
+	}
 }
 
 func TestAntigravityInstallVerifiesAndPublishesBothFiles(t *testing.T) {

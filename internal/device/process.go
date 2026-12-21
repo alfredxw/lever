@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -15,6 +16,109 @@ import (
 	"sync"
 	"time"
 )
+
+// DefaultFrameLimit is the default maximum byte length for a single
+// newline-delimited protocol frame read from a managed subprocess.
+const DefaultFrameLimit = 256 << 20
+
+// ErrFrameTooLong reports that a subprocess emitted a single line exceeding
+// the configured frame ceiling.
+var ErrFrameTooLong = errors.New("protocol frame exceeds maximum size")
+
+// StripControlPlaneEnv removes Lever control-plane, execution-capability, and
+// relay environment variables before launching provider, plugin, or terminal
+// subprocesses while keeping ordinary user toolchains and settings intact.
+func StripControlPlaneEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		upper := strings.ToUpper(key)
+		switch upper {
+		case "LEVER_EXECUTION_TOKEN",
+			"LEVER_AGENT_URL",
+			"LEVER_MCP_TOKEN",
+			"LEVER_MCP_TOKEN_FILE",
+			"LEVER_MCP_URL",
+			"LEVER_MCP_BRIDGE_URL",
+			"LEVER_MCP_BRIDGE_HEADERS",
+			"LEVER_DATA_DIR",
+			"LEVER_PUSH_CONFIG":
+			continue
+		}
+		if strings.HasPrefix(upper, "LEVER_RELAY_") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// ReadLine reads one newline-delimited line from r, stripping any trailing
+// \r\n or \n. If limit > 0 and the line payload (excluding the line ending)
+// exceeds limit bytes, ReadLine returns an error wrapping ErrFrameTooLong
+// without buffering unbounded input. On clean EOF with no unread bytes, it
+// returns nil, io.EOF.
+func ReadLine(r *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if err == nil {
+			if len(line) == 0 {
+				trimmed := trimLineEnding(frag)
+				if limit > 0 && len(trimmed) > limit {
+					return nil, fmt.Errorf("%w (%d bytes)", ErrFrameTooLong, limit)
+				}
+				return bytes.Clone(trimmed), nil
+			}
+			if limit > 0 && len(line)+len(frag) > limit+2 {
+				return nil, fmt.Errorf("%w (%d bytes)", ErrFrameTooLong, limit)
+			}
+			line = append(line, frag...)
+			trimmed := trimLineEnding(line)
+			if limit > 0 && len(trimmed) > limit {
+				return nil, fmt.Errorf("%w (%d bytes)", ErrFrameTooLong, limit)
+			}
+			return trimmed, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			// Allow up to limit+1 bytes before '\n' so a limit-byte payload
+			// whose '\r' landed at the end of this chunk still succeeds.
+			if limit > 0 && len(line)+len(frag) > limit+1 {
+				return nil, fmt.Errorf("%w (%d bytes)", ErrFrameTooLong, limit)
+			}
+			line = append(line, frag...)
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if len(line) == 0 && len(frag) == 0 {
+				return nil, io.EOF
+			}
+			if len(line) == 0 {
+				trimmed := trimLineEnding(frag)
+				if limit > 0 && len(trimmed) > limit {
+					return nil, fmt.Errorf("%w (%d bytes)", ErrFrameTooLong, limit)
+				}
+				return bytes.Clone(trimmed), nil
+			}
+			if limit > 0 && len(line)+len(frag) > limit+2 {
+				return nil, fmt.Errorf("%w (%d bytes)", ErrFrameTooLong, limit)
+			}
+			line = append(line, frag...)
+			trimmed := trimLineEnding(line)
+			if limit > 0 && len(trimmed) > limit {
+				return nil, fmt.Errorf("%w (%d bytes)", ErrFrameTooLong, limit)
+			}
+			return trimmed, nil
+		}
+		return nil, err
+	}
+}
+
+func trimLineEnding(b []byte) []byte {
+	b = bytes.TrimSuffix(b, []byte{'\n'})
+	b = bytes.TrimSuffix(b, []byte{'\r'})
+	return b
+}
 
 func Environment() []string {
 	home, _ := os.UserHomeDir()
@@ -122,6 +226,17 @@ func Command(path string, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// OwnProcess binds a started command to an OS process-tree handle (process
+// group on Unix, Job Object on Windows) so kill terminates cmd and descendant
+// processes spawned after attachment. Callers must invoke release after cmd
+// exits to avoid leaking OS handles.
+func OwnProcess(cmd *exec.Cmd) (kill func() error, release func(), err error) {
+	if cmd == nil || cmd.Process == nil {
+		return nil, nil, errors.New("process has not started")
+	}
+	return ownProcess(cmd)
+}
+
 // TerminateCommand kills cmd and its OS process group / job object when running.
 func TerminateCommand(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
@@ -170,7 +285,7 @@ type Process struct {
 }
 
 func Start(cmd *exec.Cmd) (*Process, error) {
-	return StartFrames(cmd, 32<<20)
+	return StartFrames(cmd, DefaultFrameLimit)
 }
 
 // StartFrames reads newline-delimited messages up to the protocol's frame limit.
@@ -181,10 +296,13 @@ func StartFrames(cmd *exec.Cmd, limit int) (*Process, error) {
 // StartProtocol shares process-tree ownership with the native adapters while
 // letting a protocol SDK own framing and request dispatch.
 func StartProtocol(cmd *exec.Cmd, connect func(io.Writer, io.Reader) <-chan struct{}) (*Process, error) {
-	return start(cmd, connect, 32<<20)
+	return start(cmd, connect, DefaultFrameLimit)
 }
 
 func start(cmd *exec.Cmd, connect func(io.Writer, io.Reader) <-chan struct{}, frameLimit int) (*Process, error) {
+	if frameLimit <= 0 {
+		frameLimit = DefaultFrameLimit
+	}
 	p := &Process{Cmd: cmd, Frames: make(chan json.RawMessage, 64), Done: make(chan struct{}), closing: make(chan struct{})}
 	var err error
 	p.in, err = cmd.StdinPipe()
@@ -222,10 +340,16 @@ func start(cmd *exec.Cmd, connect func(io.Writer, io.Reader) <-chan struct{}, fr
 			p.err = cmd.Wait()
 			return
 		}
-		scanner := bufio.NewScanner(out)
-		scanner.Buffer(make([]byte, min(65536, frameLimit)), frameLimit)
-		for scanner.Scan() {
-			line := bytes.Clone(scanner.Bytes())
+		reader := bufio.NewReaderSize(out, min(65536, max(frameLimit, 4096)))
+		var readErr error
+		for {
+			line, err := ReadLine(reader, frameLimit)
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					readErr = err
+				}
+				break
+			}
 			if len(bytes.TrimSpace(line)) == 0 {
 				continue
 			}
@@ -234,10 +358,10 @@ func start(cmd *exec.Cmd, connect func(io.Writer, io.Reader) <-chan struct{}, fr
 			case <-p.closing:
 			}
 		}
-		if scanner.Err() != nil {
+		if readErr != nil {
 			_ = p.kill()
 		}
-		p.err = errors.Join(scanner.Err(), cmd.Wait())
+		p.err = errors.Join(readErr, cmd.Wait())
 	}()
 	return p, nil
 }
@@ -249,8 +373,8 @@ func (p *Process) Send(v any) error {
 }
 func (p *Process) Error() error {
 	<-p.Done
-	if p.err != nil && p.stderr.String() != "" {
-		return errors.New(p.stderr.String())
+	if detail := p.stderr.String(); p.err != nil && detail != "" {
+		return &OutputError{Err: p.err, Stderr: detail}
 	}
 	return p.err
 }

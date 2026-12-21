@@ -1,6 +1,9 @@
 package provider
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"lever/internal/model"
@@ -172,5 +175,89 @@ func TestSelectionResolvesLegacyAntigravityPermission(t *testing.T) {
 				t.Errorf("%s %s input=%q: got %q, %v; want %q", tc.kind, tc.command, input.Permission, got.Permission, err, tc.want)
 			}
 		}
+	}
+}
+
+func TestAntigravityPresetArgsSetsAllowNonWorkspaceAccessExplicitly(t *testing.T) {
+	geminiHome := t.TempDir()
+	t.Setenv("GEMINI_HOME", geminiHome)
+	cliDir := filepath.Join(geminiHome, "antigravity-cli")
+	if err := os.MkdirAll(cliDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	userPath := filepath.Join(cliDir, "settings.json")
+	if err := os.WriteFile(userPath, []byte(`{"allowNonWorkspaceAccess":true,"customKey":"keep"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cwd := t.TempDir()
+	for _, tc := range []struct {
+		id              string
+		wantNonWork     bool
+		wantSandbox     bool
+		wantToolPerm    string
+	}{
+		{"request-review", false, false, "request-review"},
+		{"default", false, true, "proceed-in-sandbox"},
+		{"auto", false, true, "request-review"},
+		{antigravityTurbo, true, false, "always-proceed"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			preset := antigravityCLIPreset(tc.id)
+			if preset == nil {
+				t.Fatalf("missing preset %q", tc.id)
+			}
+			args, _, cleanup, err := antigravityPresetArgs(cwd, preset)
+			if err != nil {
+				t.Fatalf("antigravityPresetArgs(%s): %v", tc.id, err)
+			}
+			var cliDirName string
+			for i := 0; i+1 < len(args); i++ {
+				if args[i] == "--cli_dir_name" {
+					cliDirName = args[i+1]
+				}
+			}
+			if cliDirName == "" {
+				cleanup()
+				t.Fatalf("missing --cli_dir_name in args: %v", args)
+			}
+			raw, err := os.ReadFile(filepath.Join(cliDir, cliDirName, "settings.json"))
+			if err != nil {
+				cleanup()
+				t.Fatal(err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(raw, &got); err != nil {
+				cleanup()
+				t.Fatal(err)
+			}
+			val, present := got["allowNonWorkspaceAccess"]
+			if !present || val != tc.wantNonWork {
+				cleanup()
+				t.Fatalf("%s: allowNonWorkspaceAccess = (%v, present=%v), want %v", tc.id, val, present, tc.wantNonWork)
+			}
+			if got["enableTerminalSandbox"] != tc.wantSandbox || got["toolPermission"] != tc.wantToolPerm {
+				cleanup()
+				t.Fatalf("%s: unexpected preset fields: %v", tc.id, got)
+			}
+			if got["customKey"] != "keep" {
+				cleanup()
+				t.Fatalf("%s: custom user key lost: %v", tc.id, got)
+			}
+			cleanup()
+
+			// User's original settings.json must remain untouched.
+			userRaw, err := os.ReadFile(userPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var userGot map[string]any
+			if err := json.Unmarshal(userRaw, &userGot); err != nil {
+				t.Fatal(err)
+			}
+			if userGot["allowNonWorkspaceAccess"] != true || userGot["customKey"] != "keep" {
+				t.Fatalf("user settings.json was unexpectedly modified: %v", userGot)
+			}
+		})
 	}
 }

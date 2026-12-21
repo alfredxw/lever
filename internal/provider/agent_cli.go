@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -174,8 +175,23 @@ func allowedAgentCLIRoute(method, path string) bool {
 		return ok && id != "" && suffix == "withdraw" && method == http.MethodPost
 	}
 	if rest, ok := strings.CutPrefix(path, "/nodes/"); ok {
+		if method != http.MethodGet {
+			return false
+		}
 		node, route, ok := strings.Cut(rest, "/")
-		return ok && node != "" && route != "" && method == http.MethodGet
+		if !ok || node == "" {
+			return false
+		}
+		portRest, ok := strings.CutPrefix(route, "ports/")
+		if !ok {
+			return false
+		}
+		portStr, ok := strings.CutSuffix(portRest, "/connect")
+		if !ok || !singlePathSegment(portStr) {
+			return false
+		}
+		port, err := strconv.Atoi(portStr)
+		return err == nil && port >= 1 && port <= 65535 && strconv.Itoa(port) == portStr
 	}
 	return false
 }
@@ -384,12 +400,18 @@ func prependPathEnv(env []string, dir string) []string {
 }
 
 func applyAgentCLIEnv(cmd *exec.Cmd, spec agentCLIEnvSpec) {
-	if spec.url == "" || spec.token == "" {
-		return
-	}
 	env := cmd.Env
 	if len(env) == 0 {
 		env = os.Environ()
+	}
+	env = slices.DeleteFunc(env, func(entry string) bool {
+		key, _, _ := strings.Cut(entry, "=")
+		upper := strings.ToUpper(key)
+		return upper == "LEVER_AGENT_URL" || upper == "LEVER_EXECUTION_TOKEN"
+	})
+	if spec.url == "" || spec.token == "" {
+		cmd.Env = env
+		return
 	}
 	env = setEnv(env, "LEVER_AGENT_URL="+spec.url, "LEVER_EXECUTION_TOKEN="+spec.token)
 	if binDir := ensureLeverCLIShim(spec.dataDir); binDir != "" {

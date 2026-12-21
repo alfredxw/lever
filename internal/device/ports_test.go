@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/coder/websocket"
@@ -608,5 +609,28 @@ func TestSMUXPortTunnelMultiplexAndLegacyFallback(t *testing.T) {
 	n, err := st.Read(buf)
 	if err != nil || string(buf[:n]) != "ok:legacy" {
 		t.Fatalf("legacy read = (%q, %v), want ok:legacy", string(buf[:n]), err)
+	}
+}
+
+func TestParseDarwinPSCommandsExceeds64KiB(t *testing.T) {
+	longArg := strings.Repeat("A", 96<<10)
+	raw := fmt.Sprintf("  101 java -Dhuge=%s Main\n  102 node vite --port 5173\n  103 python3 -m http.server", longArg)
+	cmds := parseDarwinPSCommands([]byte(raw))
+	if len(cmds) != 3 {
+		t.Fatalf("got %d commands, want 3 (long >64KiB line must not truncate subsequent PIDs)", len(cmds))
+	}
+	if !strings.Contains(cmds[101], longArg) {
+		t.Fatalf("PID 101 command truncated: len=%d", len(cmds[101]))
+	}
+	if cmds[102] != "node vite --port 5173" {
+		t.Fatalf("PID 102 = %q", cmds[102])
+	}
+	if cmds[103] != "python3 -m http.server" {
+		t.Fatalf("PID 103 = %q", cmds[103])
+	}
+
+	cwds := parseDarwinLsofCWDs([]byte("p101\nn/workspace/a\np102\nn/workspace/b"))
+	if cwds[101] != "/workspace/a" || cwds[102] != "/workspace/b" {
+		t.Fatalf("unexpected cwds: %+v", cwds)
 	}
 }

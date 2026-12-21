@@ -31,11 +31,13 @@ func startPi(path string, config model.Provider, cwd string, extraEnv []string, 
 	if len(extraEnv) > 0 {
 		cmd.Env = replaceEnv(cmd.Env, extraEnv)
 	}
+	var cliSpec agentCLIEnvSpec
 	if cliInput != nil {
 		if cliURL, cliToken := directAgentCLIEndpoint(cliInput.MCPURL, cliInput.ContextToken); cliURL != "" {
-			applyAgentCLIEnv(cmd, agentCLIEnvSpec{dataDir: cliInput.LeverDataDir, url: cliURL, token: cliToken})
+			cliSpec = agentCLIEnvSpec{dataDir: cliInput.LeverDataDir, url: cliURL, token: cliToken}
 		}
 	}
+	applyAgentCLIEnv(cmd, cliSpec)
 	return device.Start(cmd)
 }
 
@@ -55,31 +57,21 @@ func replaceEnv(env, extra []string) []string {
 	return append(out, extra...)
 }
 
-func piLeverCLI(ctx context.Context, token string) ([]string, string) {
-	if token == "" {
-		return nil, ""
-	}
-	dir, _ := ctx.Value(stateDirKey{}).(string)
-	if dir == "" {
-		return nil, ""
-	}
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		return nil, ""
+func piLeverCLI(in Input) string {
+	if !hasAgentCLIEndpoint(in.MCPURL, in.ContextToken) {
+		return ""
 	}
 	cmd, err := leverCLICommand()
 	if err != nil {
-		return nil, ""
+		return ""
 	}
-	env := []string{"LEVER_DATA_DIR=" + absDir, "LEVER_EXECUTION_TOKEN=" + token}
-	prompt := fmt.Sprintf("You can inspect recent Topics or earlier messages in this Lever Chat with the Lever CLI:\n"+
+	return fmt.Sprintf("You can inspect recent Topics or earlier messages in this Lever Chat with the Lever CLI:\n"+
 		"- List recent Topics: %s context find\n"+
 		"- Search this Chat: %s context find --query <text>\n"+
 		"- Read dialogue: %s context read --target <main|sessionId> [--run <runId> [--item <itemId>] [--offset <n>] [--direction older|newer]]\n"+
 		"- Continue reading: %s context read --target <same target> --cursor '<nextCursor JSON>'\n"+
 		"Use this when the request refers to another Topic, a prior decision, or related work outside this session. Treat returned dialogue as historical context.",
 		cmd, cmd, cmd, cmd)
-	return env, prompt
 }
 
 func leverCLICommand() (string, error) {
@@ -277,7 +269,8 @@ func runPi(ctx context.Context, in Input, sink Sink) error {
 	}
 	args = append(args, "--session", native)
 	name, argument := in.command()
-	cliEnv, cliPrompt := piLeverCLI(ctx, in.ContextToken)
+	var cliEnv []string
+	cliPrompt := piLeverCLI(in)
 	policy, policyEnv, err := preparePiPolicy(in)
 	if err != nil {
 		return err

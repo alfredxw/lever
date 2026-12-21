@@ -1,15 +1,34 @@
-import { writeFileSync } from 'node:fs';
+import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 
 export default async function register(pi) {
   const { LEVER_MCP_URL, LEVER_PI_BRIDGE, LEVER_PI_READY } = process.env;
   if (!LEVER_PI_BRIDGE) return;
 
   const credential = Symbol.for('lever.pi.mcpCredential');
-  const LEVER_MCP_TOKEN = process.env.LEVER_MCP_TOKEN ?? globalThis[credential];
+  let LEVER_MCP_TOKEN = globalThis[credential];
+  const tokenFile = process.env.LEVER_MCP_TOKEN_FILE;
+  if (tokenFile) {
+    delete process.env.LEVER_MCP_TOKEN_FILE;
+    try {
+      const raw = readFileSync(tokenFile, 'utf8').trim();
+      if (raw) LEVER_MCP_TOKEN = raw;
+    } catch (err) {
+      console.error(`lever-pi: failed to read MCP token file: ${err?.message ?? err}`);
+    } finally {
+      try {
+        unlinkSync(tokenFile);
+      } catch {
+        // Already removed or inaccessible.
+      }
+    }
+  }
+  if (!LEVER_MCP_TOKEN && process.env.LEVER_MCP_TOKEN) {
+    LEVER_MCP_TOKEN = process.env.LEVER_MCP_TOKEN;
+  }
   if (LEVER_MCP_TOKEN) {
     globalThis[credential] = LEVER_MCP_TOKEN;
-    delete process.env.LEVER_MCP_TOKEN;
   }
+  delete process.env.LEVER_MCP_TOKEN;
 
   const gatewaysKey = Symbol.for('lever.pi.mcpGateways');
   const rawGateways = process.env.LEVER_PI_MCP_GATEWAYS ?? globalThis[gatewaysKey];

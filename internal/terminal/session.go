@@ -21,7 +21,10 @@ import (
 const (
 	reconnectGrace      = 30 * time.Second
 	defaultShellIdleTTL = 30 * time.Minute
+	ptyExitDrainTimeout = 200 * time.Millisecond
 )
+
+var wrapPTY = func(p xpty.Pty) xpty.Pty { return p }
 
 var ErrBusy = errors.New("terminal already has a connected viewer")
 
@@ -429,6 +432,7 @@ func (m *Manager) Close() {
 type Session struct {
 	xpty.Pty
 	done       chan struct{}
+	readDone   chan struct{}
 	settled    chan struct{}
 	Closing    chan struct{}
 	cmd        *exec.Cmd
@@ -479,9 +483,10 @@ func newSession(cmd *exec.Cmd, cwd string, cols, rows int, lease func(), generat
 		_ = p.Close()
 		return nil, err
 	}
+	p = wrapPTY(p)
 	now := time.Now()
 	s := &Session{
-		Pty: p, cmd: cmd, stop: stop, done: done, settled: make(chan struct{}), release: lease,
+		Pty: p, cmd: cmd, stop: stop, done: done, readDone: make(chan struct{}), settled: make(chan struct{}), release: lease,
 		generation: generation, shell: shell, createdAt: now, updatedAt: now,
 		Closing:  make(chan struct{}),
 		changed:  make(chan struct{}),
@@ -495,6 +500,23 @@ func newSession(cmd *exec.Cmd, cwd string, cols, rows int, lease func(), generat
 		_ = xpty.WaitProcess(context.Background(), cmd)
 		close(s.done)
 		finishPTY(s)
+		// Wait briefly for buffered kernel PTY output to drain naturally, then
+		// force-close the PTY so a daemonized child (setsid) holding the slave
+		// FD cannot hang readOutput or leak the Session, FD, buffer, and slot.
+		drain := time.NewTimer(ptyExitDrainTimeout)
+		select {
+		case <-s.readDone:
+			drain.Stop()
+		case <-drain.C:
+			s.closePTY()
+			// Wait briefly for readOutput to observe EOF and mark exited.
+			waitRead := time.NewTimer(time.Second)
+			select {
+			case <-s.readDone:
+				waitRead.Stop()
+			case <-waitRead.C:
+			}
+		}
 		if s.release != nil {
 			s.release()
 		}
@@ -543,6 +565,7 @@ func environment(base []string) []string {
 	if base == nil {
 		base = device.Environment()
 	}
+	base = device.StripControlPlaneEnv(base)
 	var env []string
 	for _, entry := range base {
 		key, _, _ := strings.Cut(entry, "=")

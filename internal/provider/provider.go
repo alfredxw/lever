@@ -376,6 +376,10 @@ func configVariable(kind string) string {
 // Use one environment for login, probing and turns. A new native login must
 // not be overridden by the host's API key or OAuth token.
 func applyProfile(cmd *exec.Cmd, config model.Provider) error {
+	if cmd.Env == nil {
+		cmd.Env = os.Environ()
+	}
+	cmd.Env = device.StripControlPlaneEnv(cmd.Env)
 	if config.ManagedProfile || config.ShadowHome != "" {
 		cmd.Env = slices.DeleteFunc(cmd.Env, func(entry string) bool {
 			key, _, _ := strings.Cut(entry, "=")

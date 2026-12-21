@@ -4,6 +4,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -86,5 +87,26 @@ func ownProcess(cmd *exec.Cmd) (func() error, func(), error) {
 		windows.CloseHandle(job)
 		return nil, nil, err
 	}
-	return func() error { return windows.TerminateJobObject(job, 1) }, func() { windows.CloseHandle(job) }, nil
+	var (
+		mu     sync.Mutex
+		closed bool
+	)
+	kill := func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if closed {
+			return nil
+		}
+		return windows.TerminateJobObject(job, 1)
+	}
+	release := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if closed {
+			return
+		}
+		closed = true
+		_ = windows.CloseHandle(job)
+	}
+	return kill, release, nil
 }

@@ -190,9 +190,7 @@ func antigravityPresetArgs(cwd string, preset *antigravityPreset) ([]string, fun
 	baseline := snapshotAntigravityUserKeys(settings)
 	settings["toolPermission"] = preset.toolPermission
 	settings["enableTerminalSandbox"] = preset.sandbox
-	if preset.id == antigravityTurbo {
-		settings["allowNonWorkspaceAccess"] = true
-	}
+	settings["allowNonWorkspaceAccess"] = preset.id == antigravityTurbo
 	if err := os.MkdirAll(cliDir, 0700); err != nil {
 		return nil, nil, nil, err
 	}

@@ -12,6 +12,7 @@ import (
 
 const (
 	piMCPGatewaysEnv = "LEVER_PI_MCP_GATEWAYS"
+	mcpTokenFileEnv  = "LEVER_MCP_TOKEN_FILE"
 )
 
 func piAllowsMCP(args []string) bool {
@@ -77,10 +78,15 @@ func preparePiMCP(in Input) (dir string, env []string, err error) {
 		os.RemoveAll(dir)
 		return "", nil, err
 	}
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte(in.MCPToken), 0600); err != nil {
+		os.RemoveAll(dir)
+		return "", nil, err
+	}
 	outEnv := []string{
 		"LEVER_PI_BRIDGE=" + exe,
 		"LEVER_PI_READY=" + filepath.Join(dir, "ready"),
-		mcpTokenEnv + "=" + in.MCPToken,
+		mcpTokenFileEnv + "=" + tokenFile,
 	}
 	if hasLever {
 		var required []string
