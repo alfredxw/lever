@@ -614,6 +614,24 @@ test("matchesTopicFacets, resolveDefaultSendChatId, and buildUnifiedSessionSwitc
   );
   assert.equal(sendTarget, "c-user-new");
 
+  // With conversations provided, matches canonical main Chat selection:
+  // prefers the non-localOnly direct user Chat that has a foreground main session.
+  const canonicalSendTarget = resolveDefaultSendChatId(
+    [
+      { id: "c-user-old", agentId: "a1", source: "user", createdAt: "2026-12-01T00:00:00Z", updatedAt: "2026-12-05T00:00:00Z" },
+      { id: "c-user-new", agentId: "a1", source: "user", createdAt: "2026-12-02T00:00:00Z", updatedAt: "2026-12-07T10:00:00Z" },
+      { id: "c-local-main", agentId: "a1", source: "user", localOnly: true, createdAt: "2026-12-03T00:00:00Z", updatedAt: "2026-12-08T10:00:00Z" },
+    ],
+    "a1",
+    "c-user-new",
+    [
+      { agentId: "a1", chatId: "c-user-old", kind: "main" },
+      { agentId: "a1", chatId: "c-user-new", kind: "topic" },
+      { agentId: "a1", chatId: "c-local-main", kind: "main" },
+    ],
+  );
+  assert.equal(canonicalSendTarget, "c-user-old");
+
   const groups = buildUnifiedSessionSwitchGroups({
     agentId: "a1",
     currentChatId: "c1",

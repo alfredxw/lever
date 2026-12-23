@@ -269,6 +269,42 @@ func TestAutomationDedicatedChatAndWorkItems(t *testing.T) {
 	f.request("PUT", path, input, 400, nil)
 }
 
+func TestAutomationStaleBoundChatUpdatesToCanonicalMainChat(t *testing.T) {
+	f := newFixture(t)
+	owner := f.agent("codex")
+	canonical := f.chat(owner)
+	f.wait(f.send(canonical.ID, "main", "", "Establish main chat").ID, "completed")
+
+	// Seed a legacy dedicated automation chat and bind the plan to it.
+	legacyID := app.ID()
+	if _, err := f.a.Store.DB.Exec(`INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)`,
+		legacyID, owner.ID, fmt.Sprintf(`{"id":%q,"agentId":%q,"title":"Legacy Auto","source":"automation","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"}`, legacyID, owner.ID)); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().UTC().Add(24 * time.Hour)
+	plan := f.createAutomation(model.AutomationInput{
+		Name:   "Daily debt check",
+		Prompt: "Inspect repo debt.",
+		Trigger: model.AutomationTrigger{Kind: "schedule", Schedule: &model.AutomationSchedule{
+			Date: future.Format(time.DateOnly), Time: future.Format("15:04"), Timezone: "UTC",
+		}},
+		Destination: model.AutomationDestination{Mode: "topic", AgentID: owner.ID},
+	})
+	if _, err := f.a.Store.DB.Exec(`UPDATE automations SET bound_chat_id=? WHERE id=?`, legacyID, plan.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	f.request("POST", "/tasks/automations/"+plan.ID+"/run", map[string]string{"commandId": app.ID()}, 200, nil)
+	fired := f.waitAutomationRuns(plan.ID, 1)[0]
+	f.wait(fired.Execution.RunID, "completed")
+	if !fired.Execution.Topic || fired.Execution.ChatID != canonical.ID {
+		t.Fatalf("expected automation run to land as a Topic on canonical main chat %s, got %+v", canonical.ID, fired.Execution)
+	}
+	if updated := f.automation(plan.ID); updated.BoundChatID != canonical.ID {
+		t.Fatalf("expected stale boundChatId to sync to canonical chat %s, got %q", canonical.ID, updated.BoundChatID)
+	}
+}
+
 func TestAutomationRetryUsesTheOriginalActivityAndBoardSettings(t *testing.T) {
 	f := newFixture(t)
 	agent := f.agent("codex")
@@ -950,5 +986,49 @@ func TestAutomationRunSnoozeAndBatchDismissLinkedIssues(t *testing.T) {
 	}
 	if foundLinked == nil || !foundLinked.Archived {
 		t.Fatalf("expected linked triage issue to be archived on batch dismiss, got %+v", foundLinked)
+	}
+}
+
+func TestAutomationsListAfterV18SchemaUpgrade(t *testing.T) {
+	f := newFixture(t)
+	agent := f.agent("codex")
+	plan := f.createAutomation(model.AutomationInput{
+		Name:        "Message assistant",
+		Prompt:      "Review DMs and mentions.",
+		Trigger:     model.AutomationTrigger{Kind: "schedule", Schedule: &model.AutomationSchedule{IntervalMinutes: 30}},
+		Destination: model.AutomationDestination{Mode: "chat", AgentID: agent.ID},
+	})
+	dir := f.a.Store.Dir
+	if _, err := f.a.Store.DB.Exec(`
+ALTER TABLE automations DROP COLUMN bound_session_id;
+ALTER TABLE automations DROP COLUMN bound_sessions;
+DELETE FROM schema_migrations WHERE version >= 19;
+PRAGMA user_version=18;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.HTTP.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.a.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := app.Open(dir)
+	if err != nil {
+		t.Fatalf("reopen upgraded v18 store: %v", err)
+	}
+	t.Cleanup(func() { reopened.Close() })
+	server, err := httpapi.New(reopened, "127.0.0.1:0", "", fstest.MapFS{"index.html": {Data: []byte("Lever")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.HTTP.Close() })
+	go server.Serve()
+	f.a, f.s = reopened, server
+
+	var list []model.Automation
+	f.request("GET", "/tasks/automations", nil, http.StatusOK, &list)
+	if len(list) != 1 || list[0].ID != plan.ID || list[0].BoundSessionID != "" || len(list[0].BoundSessions) != 0 {
+		t.Fatalf("unexpected automations after v18->v19 upgrade: %+v", list)
 	}
 }

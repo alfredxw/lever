@@ -420,16 +420,23 @@ func (a *App) sendAutomationLocked(ctx context.Context, fire automationFire) err
 			if boundSessionID == "" {
 				if destination.ChatID != "" {
 					existing, cErr := store.Get[model.Chat](ctx, a.Store.DB, "SELECT data FROM chats WHERE id=?", destination.ChatID)
-					if cErr != nil {
-						return cErr
-					}
-					input.ChatID = existing.ID
-					if isDirectUserChat(existing) {
-						// On a user main Chat, a single-chat automation lives as a reusable Topic.
+					if errors.Is(cErr, sql.ErrNoRows) && destination.AgentID != "" {
+						if err := resolveCanonical(destination.AgentID); err != nil {
+							return err
+						}
 						input.Operation = "topic"
 						input.WorkingCopyID = destination.WorkingCopyID
+					} else if cErr != nil {
+						return cErr
 					} else {
-						input.Operation = "main"
+						input.ChatID = existing.ID
+						if isDirectUserChat(existing) {
+							// On a user main Chat, a single-chat automation lives as a reusable Topic.
+							input.Operation = "topic"
+							input.WorkingCopyID = destination.WorkingCopyID
+						} else {
+							input.Operation = "main"
+						}
 					}
 				} else {
 					// Preserve continuity for already-bound legacy dedicated automation Chats with a main session.
@@ -461,7 +468,15 @@ func (a *App) sendAutomationLocked(ctx context.Context, fire automationFire) err
 			}
 		default: // "topic" or "newChat"
 			if destination.ChatID != "" {
-				input.ChatID = destination.ChatID
+				if _, cErr := store.Get[model.Chat](ctx, a.Store.DB, "SELECT data FROM chats WHERE id=?", destination.ChatID); cErr == nil {
+					input.ChatID = destination.ChatID
+				} else if errors.Is(cErr, sql.ErrNoRows) && destination.AgentID != "" {
+					if err := resolveCanonical(destination.AgentID); err != nil {
+						return err
+					}
+				} else {
+					return cErr
+				}
 			} else {
 				if err := resolveCanonical(destination.AgentID); err != nil {
 					return err
@@ -617,29 +632,31 @@ ON CONFLICT(id) DO UPDATE SET origin_run_id=excluded.origin_run_id, status=exclu
 	}
 	dst := model.AutomationDestination{Mode: fire.plan.Destination.Mode, ChatID: fire.target.ChatID}
 	if run.ID != "" && usesDedicatedChat(dst) {
-		if fire.target.ID == "" && fire.plan.BoundChatID == "" {
+		if fire.target.ID == "" && fire.plan.BoundChatID != run.ChatID {
 			if _, err := tx.ExecContext(ctx, "UPDATE automations SET bound_chat_id=? WHERE id=?", run.ChatID, fire.plan.ID); err != nil {
 				return err
 			}
-		} else if fire.target.ID != "" && fire.plan.BoundChats[fire.target.ID] == "" {
+		} else if fire.target.ID != "" && fire.plan.BoundChats[fire.target.ID] != run.ChatID {
+			prevChatID := fire.plan.BoundChats[fire.target.ID]
 			if _, err := tx.ExecContext(ctx, `UPDATE automations
 SET bound_chats=json_set(COALESCE(NULLIF(bound_chats,''),'{}'), ?, ?),
-    bound_chat_id=CASE WHEN bound_chat_id IS NULL THEN ? ELSE bound_chat_id END
-WHERE id=?`, "$."+fire.target.ID, run.ChatID, run.ChatID, fire.plan.ID); err != nil {
+    bound_chat_id=CASE WHEN bound_chat_id IS NULL OR bound_chat_id=? THEN ? ELSE bound_chat_id END
+WHERE id=?`, "$."+fire.target.ID, run.ChatID, prevChatID, run.ChatID, fire.plan.ID); err != nil {
 				return err
 			}
 		}
 	}
 	if run.ID != "" && fire.plan.Destination.Mode == "chat" && run.Operation == "topic" && run.SessionID != "" {
-		if fire.target.ID == "" && fire.plan.BoundSessionID == "" {
+		if fire.target.ID == "" && fire.plan.BoundSessionID != run.SessionID {
 			if _, err := tx.ExecContext(ctx, "UPDATE automations SET bound_session_id=? WHERE id=?", run.SessionID, fire.plan.ID); err != nil {
 				return err
 			}
-		} else if fire.target.ID != "" && fire.plan.BoundSessions[fire.target.ID] == "" {
+		} else if fire.target.ID != "" && fire.plan.BoundSessions[fire.target.ID] != run.SessionID {
+			prevSessionID := fire.plan.BoundSessions[fire.target.ID]
 			if _, err := tx.ExecContext(ctx, `UPDATE automations
 SET bound_sessions=json_set(COALESCE(NULLIF(bound_sessions,''),'{}'), ?, ?),
-    bound_session_id=CASE WHEN bound_session_id IS NULL THEN ? ELSE bound_session_id END
-WHERE id=?`, "$."+fire.target.ID, run.SessionID, run.SessionID, fire.plan.ID); err != nil {
+    bound_session_id=CASE WHEN bound_session_id IS NULL OR bound_session_id=? THEN ? ELSE bound_session_id END
+WHERE id=?`, "$."+fire.target.ID, run.SessionID, prevSessionID, run.SessionID, fire.plan.ID); err != nil {
 				return err
 			}
 		}

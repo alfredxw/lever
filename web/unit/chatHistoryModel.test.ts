@@ -697,3 +697,47 @@ test("masterMainThreadStatus reflects only Master's main thread and ignores back
     "unread",
   );
 });
+
+test("preferredMainChat excludes sharedScope, prefers non-localOnly, and prioritizes foreground main session", () => {
+  const chats: Chat[] = [
+    makeChat({
+      id: "c-shared",
+      sharedScope: { hubId: "h1", spaceId: "s1" },
+      updatedAt: "2026-12-23T09:00:00Z",
+    }),
+    makeChat({
+      id: "c-local-main",
+      localOnly: true,
+      updatedAt: "2026-12-23T08:00:00Z",
+    }),
+    makeChat({
+      id: "c-topic-only-newer",
+      updatedAt: "2026-12-20T00:00:00Z",
+    }),
+    makeChat({
+      id: "c-main-older",
+      updatedAt: "2026-11-18T00:00:00Z",
+    }),
+  ];
+  const conversations: Conversation[] = [
+    makeConversation({ id: "s-shared", chatId: "c-shared", kind: "main" }),
+    makeConversation({ id: "s-local", chatId: "c-local-main", kind: "main" }),
+    makeConversation({ id: "s-topic", chatId: "c-topic-only-newer", kind: "topic" }),
+    makeConversation({ id: "s-main", chatId: "c-main-older", kind: "main" }),
+  ];
+  assert.equal(
+    preferredMainChat({ chats, conversations }, "agent-1")?.id,
+    "c-main-older",
+  );
+  // Without a foreground main session, picks the newest non-localOnly direct user Chat.
+  assert.equal(
+    preferredMainChat(
+      {
+        chats,
+        conversations: conversations.filter((c) => c.id !== "s-main"),
+      },
+      "agent-1",
+    )?.id,
+    "c-topic-only-newer",
+  );
+});

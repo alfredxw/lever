@@ -677,9 +677,21 @@ function ChatContent(props: ChatProps) {
   const sendChatId = useMemo(
     () =>
       aggregateAll && !inlineTopic
-        ? resolveDefaultSendChatId(agentOverview?.chats ?? [], agent.id, chatId)
+        ? resolveDefaultSendChatId(
+            agentOverview?.chats ?? [],
+            agent.id,
+            chatId,
+            agentOverview?.conversations,
+          )
         : chatId,
-    [agent.id, agentOverview?.chats, aggregateAll, chatId, inlineTopic],
+    [
+      agent.id,
+      agentOverview?.chats,
+      agentOverview?.conversations,
+      aggregateAll,
+      chatId,
+      inlineTopic,
+    ],
   );
   const agentTopicsData = useMemo(() => {
     if (!aggregateAll) return undefined;
@@ -1877,7 +1889,17 @@ function ChatContent(props: ChatProps) {
     );
   }
 
-  const singleMainChat = Boolean(defaultToMain && !standalone && !draftActive);
+  const isCanonicalMainChat =
+    !chatMeta ||
+    ((!chatMeta.source || chatMeta.source === "user") &&
+      !chatMeta.channel &&
+      !chatMeta.taskId &&
+      !chatMeta.noteId &&
+      !chatMeta.taskSourceId &&
+      !chatMeta.sharedScope);
+  const singleMainChat = Boolean(
+    defaultToMain && !standalone && !draftActive && isCanonicalMainChat,
+  );
   if (!hasOverview) {
     return activeView.error ? (
       <ErrorNotice error={activeView.error} retry={() => void activeView.refetch()} />

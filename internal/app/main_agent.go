@@ -45,6 +45,7 @@ WHERE c.agent_id=?
  AND COALESCE(json_extract(c.data,'$.taskSourceId'),'')=''
  AND json_extract(c.data,'$.sharedScope') IS NULL
 ORDER BY
+ CASE WHEN COALESCE(json_extract(c.data,'$.localOnly'),0)=0 THEN 0 ELSE 1 END,
  CASE WHEN EXISTS(
    SELECT 1 FROM sessions s
    WHERE s.chat_id=c.id AND s.kind='main' AND COALESCE(json_extract(s.data,'$.backgroundOnly'),0)=0

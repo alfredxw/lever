@@ -633,18 +633,58 @@ export function estimateCompactTextWidth(text: string): number {
 
 /**
  * Resolves the implicit destination Chat when launching a new message/topic
- * from the unified `all` sessions view. Prefers the most recent normal user
- * Chat (matching iOS `defaultSendChat`) so new topics never leak into external
+ * from the unified `all` sessions view. Matches canonical main Chat resolution
+ * (preferring a non-localOnly normal user Chat with a foreground main session,
+ * then most recent normal user Chat) so new topics never leak into external
  * channels, automations, or task containers.
  */
 export function resolveDefaultSendChatId(
-  chats: readonly Pick<Chat, "id" | "agentId" | "source" | "channel" | "taskId" | "updatedAt" | "createdAt">[],
+  chats: readonly Pick<
+    Chat,
+    | "id"
+    | "agentId"
+    | "source"
+    | "channel"
+    | "taskId"
+    | "noteId"
+    | "taskSourceId"
+    | "sharedScope"
+    | "localOnly"
+    | "updatedAt"
+    | "createdAt"
+  >[],
   agentId: string,
   fallbackChatId: string,
+  conversations?: readonly Pick<
+    Conversation,
+    "agentId" | "chatId" | "kind" | "backgroundOnly"
+  >[],
 ): string {
-  const isNormalUser = (c: Pick<Chat, "source" | "channel" | "taskId">) =>
-    !c.channel && !c.taskId && (!c.source || c.source === "user");
-  let bestNormal: { id: string; ms: number } | undefined;
+  const isNormalUser = (
+    c: Pick<
+      Chat,
+      "source" | "channel" | "taskId" | "noteId" | "taskSourceId" | "sharedScope"
+    >,
+  ) =>
+    !c.channel &&
+    !c.taskId &&
+    !c.noteId &&
+    !c.taskSourceId &&
+    !c.sharedScope &&
+    (!c.source || c.source === "user");
+  const mainChatIds = new Set(
+    (conversations ?? [])
+      .filter(
+        (session) =>
+          session.agentId === agentId &&
+          session.kind === "main" &&
+          !session.backgroundOnly,
+      )
+      .map((session) => session.chatId),
+  );
+  let bestNormal:
+    | { id: string; localOnly: boolean; hasMain: boolean; ms: number }
+    | undefined;
   let fallback: string | undefined;
   let fallbackChatIsReadOnlyBot = false;
   for (const chat of chats) {
@@ -656,8 +696,21 @@ export function resolveDefaultSendChatId(
     fallback ??= chat.id;
     if (!isNormalUser(chat)) continue;
     const ms = Date.parse(chat.updatedAt || chat.createdAt || "") || 0;
-    if (!bestNormal || ms > bestNormal.ms) {
-      bestNormal = { id: chat.id, ms };
+    const candidate = {
+      id: chat.id,
+      localOnly: Boolean(chat.localOnly),
+      hasMain: mainChatIds.has(chat.id),
+      ms,
+    };
+    if (
+      !bestNormal ||
+      (candidate.localOnly !== bestNormal.localOnly
+        ? !candidate.localOnly
+        : candidate.hasMain !== bestNormal.hasMain
+          ? candidate.hasMain
+          : candidate.ms > bestNormal.ms)
+    ) {
+      bestNormal = candidate;
     }
   }
   if (bestNormal) return bestNormal.id;

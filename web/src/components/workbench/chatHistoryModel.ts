@@ -221,15 +221,6 @@ export function preferredMainChat(
   overview: Pick<ChatHistoryOverview, "chats" | "conversations">,
   agentId: string,
 ): Chat | undefined {
-  const userChats = overview.chats.filter(
-    (chat) =>
-      chat.agentId === agentId &&
-      (!chat.source || chat.source === "user") &&
-      !chat.channel &&
-      !chat.taskId &&
-      !chat.noteId &&
-      !chat.taskSourceId,
-  );
   const mainIds = new Set(
     overview.conversations
       .filter(
@@ -240,7 +231,30 @@ export function preferredMainChat(
       )
       .map((session) => session.chatId),
   );
-  return userChats.find((chat) => mainIds.has(chat.id)) ?? userChats[0];
+  const userChats = overview.chats
+    .filter(
+      (chat) =>
+        chat.agentId === agentId &&
+        (!chat.source || chat.source === "user") &&
+        !chat.channel &&
+        !chat.taskId &&
+        !chat.noteId &&
+        !chat.taskSourceId &&
+        !chat.sharedScope,
+    )
+    .sort((a, b) => {
+      const aLocal = a.localOnly ? 1 : 0;
+      const bLocal = b.localOnly ? 1 : 0;
+      if (aLocal !== bLocal) return aLocal - bLocal;
+      const aMain = mainIds.has(a.id) ? 0 : 1;
+      const bMain = mainIds.has(b.id) ? 0 : 1;
+      if (aMain !== bMain) return aMain - bMain;
+      return (
+        Math.max(parseTime(b.updatedAt), parseTime(b.createdAt)) -
+        Math.max(parseTime(a.updatedAt), parseTime(a.createdAt))
+      );
+    });
+  return userChats[0];
 }
 
 export const preferredMasterChat = preferredMainChat;

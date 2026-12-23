@@ -23,7 +23,11 @@ import (
 // Version 17 adds session_pr_watches and pr_watch_alerts for GitHub/GitLab PR/MR Watch tracking.
 // Version 18 adds persistent channel inbound deduplication, catch-up cursors,
 // generic bot channel delivery metadata, and channel_deliveries.context_ready.
-const CurrentSchemaVersion = 18
+// Version 19 adds automations.bound_session_id and automations.bound_sessions
+// for canonical main-chat Topic bindings.
+// Version 20 converges legacy non-shared Topics onto each Agent's canonical
+// direct user main Chat and backfills per-session source/channel attribution.
+const CurrentSchemaVersion = 20
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -35,7 +39,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v18",
+		FreshName:    "init_v20",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -109,6 +113,16 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 				Version: 18,
 				Name:    "channel_reliability_and_bot_channels",
 				Up:      migrateChannelReliability,
+			},
+			{
+				Version: 19,
+				Name:    "automation_bound_sessions",
+				Up:      migrateAutomationBoundSessions,
+			},
+			{
+				Version: 20,
+				Name:    "converge_topics_to_canonical_main_chat",
+				Up:      migrateConvergeTopicsToCanonicalMainChat,
 			},
 		},
 		OnProgress: onProgress,
@@ -235,6 +249,27 @@ func migrateChannelReliability(ctx context.Context, tx *sql.Tx) error {
 	if !hasContextReady {
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE channel_deliveries ADD COLUMN context_ready INTEGER NOT NULL DEFAULT 1"); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func migrateAutomationBoundSessions(ctx context.Context, tx *sql.Tx) error {
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"bound_session_id", "ALTER TABLE automations ADD COLUMN bound_session_id TEXT"},
+		{"bound_sessions", "ALTER TABLE automations ADD COLUMN bound_sessions TEXT NOT NULL DEFAULT '{}'"},
+	} {
+		var hasCol bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('automations') WHERE name=?)", col.name).Scan(&hasCol); err != nil {
+			return err
+		}
+		if !hasCol {
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

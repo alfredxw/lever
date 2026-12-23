@@ -2452,18 +2452,38 @@ export default function App({
     toggleSideMaximized,
     resizePanes,
   } = useWorkspaces(selected, fallback, workspaceStorageKey);
-  // Restore the old persisted hub once. Explicit navigation to All Sessions
-  // during this session must stay there, including while new messages arrive.
-  const restoredMaster = useRef<string | undefined>(undefined);
+  // Restore each Agent's persisted hub once to its canonical main Chat so
+  // legacy non-canonical or aggregate tabs converge cleanly without overriding
+  // explicit user navigation later in the session.
+  const restoredCanonicalHubs = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (!secretaryEntry || restoredMaster.current === secretaryEntry.key) return;
-    const key = secretaryEntry.key;
-    restoredMaster.current = key;
-    const tab = workspaces[key]?.tabs.find((item) => item.kind === "chats");
-    if (tab && !tab.expandedTopicId && tab.chatMode !== "draft" && masterChat) {
-      updateChatHub(key, { chatMode: "chat", chatId: masterChat.id });
+    if (!selected || !selectedAddr || !selectedOverview) return;
+    if (restoredCanonicalHubs.current.has(selected)) return;
+    const canonical = isMaster
+      ? masterChat
+      : preferredMainChat(selectedOverview, selectedAddr.agentId);
+    if (!canonical) return;
+    restoredCanonicalHubs.current.add(selected);
+    const tab = workspaces[selected]?.tabs.find(
+      (item) => item.kind === "chats",
+    );
+    if (
+      tab &&
+      !tab.expandedTopicId &&
+      tab.chatMode !== "draft" &&
+      (tab.chatMode !== "chat" || tab.chatId !== canonical.id)
+    ) {
+      updateChatHub(selected, { chatMode: "chat", chatId: canonical.id });
     }
-  }, [secretaryEntry, masterChat, workspaces, updateChatHub]);
+  }, [
+    selected,
+    selectedAddr,
+    selectedOverview,
+    isMaster,
+    masterChat,
+    workspaces,
+    updateChatHub,
+  ]);
   const allChats = selectedOverview?.chats ?? noChats;
   const tabStrips = useMemo(() => {
     const strips: Record<Pane, WorkspaceTab[]> = { main: [], side: [] };
@@ -3695,6 +3715,22 @@ export default function App({
       { mode: "keep" },
     );
   }
+  function canonicalChatIdForAgent(
+    hostId: HostId,
+    agentId: string,
+  ): string | undefined {
+    const hostOverview = overviewsByHost.get(hostId);
+    if (!hostOverview) return undefined;
+    return preferredMainChat(hostOverview, agentId)?.id;
+  }
+  function isCanonicalMainChatForAgent(
+    hostId: HostId,
+    agentId: string,
+    chatId: string,
+  ): boolean {
+    const canonicalId = canonicalChatIdForAgent(hostId, agentId);
+    return !canonicalId || canonicalId === chatId;
+  }
   function openChat(
     hostId: HostId,
     chatId: string,
@@ -3728,11 +3764,19 @@ export default function App({
         mainSession.title || displayTitle,
       );
       tabId = `topic:${mainSession.id}`;
-    } else {
+    } else if (isCanonicalMainChatForAgent(hostId, agentId, chatId)) {
       tabId = openChatInHub(agentKey, chatId, {
         chatMode: "chat",
         clearExpandedTopic: true,
       });
+    } else {
+      openTab(
+        { id: chatId, kind: "chat", title: displayTitle },
+        agentKey,
+        undefined,
+        { mode: "keep" },
+      );
+      tabId = chatId;
     }
     choose(agentKey);
     setPage("agents");
@@ -4183,6 +4227,14 @@ export default function App({
     const detachedChat = targetTabs.find(
       (item) => item.kind === "chat" && item.id === chatId,
     );
+    const revealsCanonical = isCanonicalMainChatForAgent(
+      hostId,
+      agentId,
+      chatId,
+    );
+    const shouldRevealInChat = Boolean(
+      revealInChat && (detachedChat || revealsCanonical),
+    );
     const parentTabId = detachedChat ? chatId : chatHubTabId(agentKey);
     const { topicPane, chatPane } = resolveTopicPanes({
       tabs: targetTabs,
@@ -4190,10 +4242,10 @@ export default function App({
       topicTabId: id,
       preferredPane,
       activePane: targetWorkspace?.activePane,
-      revealInChat: !!revealInChat,
+      revealInChat: shouldRevealInChat,
     });
-    if (revealInChat && chatPane) {
-      const { comparisonId } = revealInChat;
+    if (shouldRevealInChat && chatPane) {
+      const { comparisonId } = revealInChat!;
       if (detachedChat) {
         openTab(detachedChat, agentKey, chatPane, { activatePane: false });
       } else {
@@ -4268,7 +4320,13 @@ export default function App({
     const detached = tabs.find(
       (item) => item.kind === "chat" && item.id === chat.id,
     );
-    const parentTabId = detached ? chat.id : chatHubTabId(agentKey);
+    const isCanonical = isCanonicalMainChatForAgent(
+      hostId,
+      chat.agentId,
+      chat.id,
+    );
+    const useStandalone = Boolean(detached) || !isCanonical;
+    const parentTabId = useStandalone ? chat.id : chatHubTabId(agentKey);
     const targetPane = locateChatPane({
       tabs,
       chatId: parentTabId,
@@ -4276,7 +4334,7 @@ export default function App({
         ? `topic:${sourceSessionId}`
         : undefined,
     });
-    if (detached) {
+    if (useStandalone) {
       openTab(
         { id: chat.id, kind: "chat", title: displayChatTitle(chat, t) },
         agentKey,
@@ -4363,7 +4421,9 @@ export default function App({
         openTab(detached, agentKey, inlinePane);
         openedTabId = detached.id;
       } else {
-        openedTabId = openChatInHub(agentKey, chatId, {
+        const hubChatId =
+          canonicalChatIdForAgent(hostId, chat.agentId) ?? chatId;
+        openedTabId = openChatInHub(agentKey, hubChatId, {
           chatMode: "chat",
           pane: inlinePane,
           keepAggregateIfActive: true,
@@ -4409,12 +4469,12 @@ export default function App({
       const detached = targetTabs.find(
         (item) => item.kind === "chat" && item.id === chatId,
       );
-      if (detached) {
+      if (detached || !isCanonicalMainChatForAgent(hostId, chat.agentId, chatId)) {
         openedTabId = chatId;
         openTab(
           { id: chatId, kind: "chat", title: displayChatTitle(chat, t) },
           agentKey,
-          paneOf(detached),
+          detached ? paneOf(detached) : undefined,
           { mode: tabMode },
         );
         if (fromSidebar && !mode) setChatTopic(agentKey, chatId);
@@ -4606,13 +4666,19 @@ export default function App({
     const detached = tabs.find(
       (item) => item.kind === "chat" && item.id === chatId,
     );
-    const parentTabId = detached ? chatId : chatHubTabId(agentKey);
+    const isCanonical = isCanonicalMainChatForAgent(
+      hostId,
+      chat.agentId,
+      chatId,
+    );
+    const useStandalone = Boolean(detached) || !isCanonical;
+    const parentTabId = useStandalone ? chatId : chatHubTabId(agentKey);
     const targetPane = locateChatPane({
       tabs,
       chatId: parentTabId,
       sourceTopicTabId: `topic:${sessionId}`,
     });
-    if (detached) {
+    if (useStandalone) {
       openTab(
         { id: chatId, kind: "chat", title: displayChatTitle(chat, t) },
         agentKey,
