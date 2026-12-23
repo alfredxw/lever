@@ -331,6 +331,42 @@ func TestSideTopicChainedAndActiveSourceHandoff(t *testing.T) {
 	f.request("POST", "/runs/"+activeBranch.ID+"/stop", map[string]bool{}, 200, nil)
 	f.wait(activeMain.ID, "interrupted")
 	f.wait(activeBranch.ID, "interrupted")
+
+	// Opening-brief-only Topic (no settled runs yet) can also branch via /side and carries its opening brief.
+	createdTopics, err := f.a.CreateTopicsCLI(t.Context(), "", []app.TopicCreateItem{
+		{
+			ChatID: chat.ID,
+			Title:  "Migration Proposal",
+			Brief:  "Proposal brief: migrate WAL checkpoint threshold to 4000 pages.",
+		},
+	})
+	if err != nil || len(createdTopics) != 1 {
+		t.Fatalf("CreateTopicsCLI failed: %v %+v", err, createdTopics)
+	}
+	openingTopicID := createdTopics[0].SessionID
+	var openingSide model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID:            app.ID(),
+		ChatID:               chat.ID,
+		Operation:            "topic",
+		HandoffFromSessionID: openingTopicID,
+		Text:                 "evaluate rollback risk for this proposal",
+	}, 200, &openingSide)
+	openingSide = f.wait(openingSide.ID, "completed")
+	var openingSideView model.SessionView
+	f.request("GET", "/sessions/"+openingSide.SessionID, nil, 200, &openingSideView)
+	if openingSideView.Session.HandoffFrom == nil ||
+		openingSideView.Session.HandoffFrom.SessionID != openingTopicID ||
+		openingSideView.Session.HandoffFrom.Kind != "topic" {
+		t.Fatalf("expected handoffFrom pointing to opening-brief topic, got %+v", openingSideView.Session.HandoffFrom)
+	}
+	openingHistoryBytes, err := os.ReadFile(filepath.Join(f.a.Store.Dir, "sessions", openingSide.SessionID, "history-"+openingSide.ID+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(openingHistoryBytes), "migrate WAL checkpoint threshold to 4000 pages") {
+		t.Fatalf("expected opening-brief handoff JSONL to carry brief, got: %s", string(openingHistoryBytes))
+	}
 }
 
 func TestAntigravityFiltersKnownAndDisabledSkillsFromRuntimeCommands(t *testing.T) {

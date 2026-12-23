@@ -1736,7 +1736,9 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 WHERE session_id=? AND position IS NOT NULL AND status NOT IN ('queued','steering','steered','cancelled','starting','running','waiting_user','cancelling')
 ORDER BY position DESC LIMIT 1`, sourceSession.ID).Scan(&upToRunID, &upTo)
 				if errors.Is(err, sql.ErrNoRows) {
-					if sourceSession.SourceRunID == "" && sourceSession.HandoffFrom == nil {
+					if sourceSession.SourceRunID == "" &&
+						sourceSession.HandoffFrom == nil &&
+						(sourceSession.Opening == nil || strings.TrimSpace(sourceSession.Opening.Brief) == "") {
 						return conflict("This conversation has no history to carry into a new Topic yet")
 					}
 				} else if err != nil {
