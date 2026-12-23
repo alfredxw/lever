@@ -81,6 +81,11 @@ const ExternalResourceDialog = lazy(() =>
   })),
 );
 import {
+  isSelectedAgentStillResolving,
+  resolveAutoSelectedAgent,
+  type HostLoadSnapshot,
+} from "@/features/agents/agentSelection";
+import {
   RuntimeProbesEnabledProvider,
   useProviders,
 } from "@/features/runtime/queries";
@@ -1559,13 +1564,21 @@ export default function App({
         : null,
     [selected],
   );
-  const selectedHost =
-    (selectedAddr ? registry.getHost(selectedAddr.hostId) : undefined) ??
-    registry.defaultHost;
+  const selectedHostExact = selectedAddr
+    ? registry.getHost(selectedAddr.hostId)
+    : undefined;
+  const selectedHost = selectedHostExact ?? registry.defaultHost;
   const selectedHostId = selectedHost.id;
-  const selectedOverviewEntry = registry.overviews.get(selectedHostId);
-  const selectedOverview = overviewsByHost.get(selectedHostId);
-  const selectedActivity = activitiesByHost.get(selectedHostId);
+  const selectedOverview = selectedHostExact
+    ? overviewsByHost.get(selectedHostExact.id)
+    : selectedAddr
+      ? undefined
+      : overviewsByHost.get(selectedHostId);
+  const selectedActivity = selectedHostExact
+    ? activitiesByHost.get(selectedHostExact.id)
+    : selectedAddr
+      ? undefined
+      : activitiesByHost.get(selectedHostId);
   const selectedAllowedTools = selectedHost.capabilities.allowedTools;
   const selectedRecent = recentState.forHost(selectedHostId);
 
@@ -2291,26 +2304,50 @@ export default function App({
 
   const agents = selectedOverview?.agents ?? noAgents;
   const projects = selectedOverview?.projects ?? noProjects;
-  const agent = selectedAddr
-    ? agents.find((a) => a.id === selectedAddr.agentId)
-    : undefined;
+  const agent =
+    selectedAddr && selectedHostExact
+      ? agents.find((a) => a.id === selectedAddr.agentId)
+      : undefined;
   const sharedWorkspace = selected === sharedWorkspaceId;
   const createTarget = adminNodes.find((node) => node.nodeId === create?.nodeId);
-
-  if (
+  const hostLoadSnapshots: HostLoadSnapshot[] = registry.hosts.map((host) => {
+    const entry = registry.overviews.get(host.id);
+    return {
+      id: host.id,
+      online: host.capabilities.online,
+      reconnecting: host.reconnecting,
+      connecting: host.connecting,
+      hasOverview: Boolean(entry?.data),
+      overviewError: Boolean(entry?.error),
+    };
+  });
+  const selectedAgentResolving =
     !agent &&
     !sharedWorkspace &&
-    !standaloneInbox &&
-    agentOrder.rows.length > 0 &&
-    (isHub || (agentOrder.rows.length === 1 && !agentOrder.rows[0].agent.archived))
-  ) {
-    const preferred =
-      agentOrder.rows.find((row) => !row.agent.archived) ?? agentOrder.rows[0];
-    if (preferred) {
-      if (inbox && inbox.owner !== preferred.key) closeAttentionInbox();
-      setSelected(preferred.key);
-      if (innerWidth < 760) setSidebar(false);
-    }
+    isSelectedAgentStillResolving({
+      selectedAddr,
+      hosts: hostLoadSnapshots,
+      nodeDirectoryLoaded: registry.nodeDirectoryLoaded,
+      localHostId: LOCAL_HOST_ID,
+    });
+  const autoSelectedAgent = resolveAutoSelectedAgent({
+    hasResolvedAgent: Boolean(agent),
+    sharedWorkspace,
+    standaloneInbox,
+    isHub,
+    selectedAddr,
+    hosts: hostLoadSnapshots,
+    nodeDirectoryLoaded: registry.nodeDirectoryLoaded,
+    localHostId: LOCAL_HOST_ID,
+    rows: agentOrder.rows.map((row) => ({
+      key: row.key,
+      archived: Boolean(row.agent.archived),
+    })),
+  });
+  if (autoSelectedAgent && autoSelectedAgent !== selected) {
+    if (inbox && inbox.owner !== autoSelectedAgent) closeAttentionInbox();
+    setSelected(autoSelectedAgent);
+    if (innerWidth < 760) setSidebar(false);
   }
   const chats = useMemo(
     () =>
@@ -7179,7 +7216,7 @@ export default function App({
                     <div className="workspace-body">
                       {!agent && !(sharedWorkspace && (mainTab || sideTab)) ? (
                         hub ? (
-                          !anyOverviewReady ? (
+                          !anyOverviewReady || selectedAgentResolving ? (
                             <Loading />
                           ) : (
                             <div className="welcome">
@@ -7204,8 +7241,7 @@ export default function App({
                               )}
                             </div>
                           )
-                        ) : selectedHost.isRemote &&
-                          selectedOverviewEntry?.isPending ? (
+                        ) : selectedAgentResolving ? (
                           <Loading />
                         ) : !selectedHost.isRemote &&
                           (needsConnection ||

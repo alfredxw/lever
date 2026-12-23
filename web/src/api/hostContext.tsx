@@ -175,6 +175,7 @@ export interface HostRuntime {
   readonly route: string | undefined;
   readonly rttMs: number | undefined;
   readonly reconnecting: boolean;
+  readonly connecting: boolean;
   readonly diagnostics: NodeDiagnostics | undefined;
   readonly capabilities: HostCapabilities;
   readonly api: <T>(
@@ -197,6 +198,7 @@ export interface HostRuntime {
     spaceId?: string,
     reconnecting?: boolean,
     diagnostics?: NodeDiagnostics,
+    connecting?: boolean,
   ) => HostDescriptorDelta;
 }
 
@@ -242,10 +244,13 @@ function sameNodeDisplay(
   bReconnecting = false,
   aDiag?: NodeDiagnostics,
   bDiag?: NodeDiagnostics,
+  aConnecting = false,
+  bConnecting = false,
 ): boolean {
   if (
     aRoute !== bRoute ||
     aReconnecting !== bReconnecting ||
+    aConnecting !== bConnecting ||
     !sameDiagnostics(aDiag, bDiag, !bNode?.online)
   ) {
     return false;
@@ -275,6 +280,7 @@ export function createHostRuntime(options: {
   route?: string;
   rttMs?: number;
   reconnecting?: boolean;
+  connecting?: boolean;
   diagnostics?: NodeDiagnostics;
 }): HostRuntime {
   const isRemote = options.id !== LOCAL_HOST_ID;
@@ -284,6 +290,7 @@ export function createHostRuntime(options: {
   let currentRoute = options.route;
   let currentRttMs = options.rttMs;
   let currentReconnecting = Boolean(options.reconnecting);
+  let currentConnecting = Boolean(options.connecting);
   let currentDiagnostics = options.diagnostics;
   let currentPeer: PeerNodeConfig | null =
     isRemote && currentNode
@@ -319,6 +326,9 @@ export function createHostRuntime(options: {
     },
     get reconnecting() {
       return currentReconnecting;
+    },
+    get connecting() {
+      return currentConnecting;
     },
     get diagnostics() {
       return currentDiagnostics;
@@ -370,10 +380,13 @@ export function createHostRuntime(options: {
       nextSpaceId,
       nextReconnecting,
       nextDiagnostics,
+      nextConnecting,
     ) {
       const resolvedSpace = nextSpaceId ?? spaceId;
       const resolvedReconnecting =
         nextReconnecting !== undefined ? nextReconnecting : currentReconnecting;
+      const resolvedConnecting =
+        nextConnecting !== undefined ? nextConnecting : currentConnecting;
       const resolvedDiagnostics =
         nextDiagnostics !== undefined ? nextDiagnostics : currentDiagnostics;
       // Update latency & sync timestamp telemetry silently while online so
@@ -406,6 +419,8 @@ export function createHostRuntime(options: {
           resolvedReconnecting,
           currentDiagnostics,
           resolvedDiagnostics,
+          currentConnecting,
+          resolvedConnecting,
         );
       if (!changed) {
         return {
@@ -418,6 +433,7 @@ export function createHostRuntime(options: {
       currentNode = nextNode;
       currentRoute = nextRoute;
       currentReconnecting = resolvedReconnecting;
+      currentConnecting = resolvedConnecting;
       currentDiagnostics = resolvedDiagnostics;
       currentPeer =
         isRemote && nextNode
@@ -503,6 +519,9 @@ export interface HostOverviewEntry {
   readonly isPending: boolean;
   readonly isSuccess: boolean;
   readonly error: Error | null;
+  readonly online?: boolean;
+  readonly reconnecting?: boolean;
+  readonly connecting?: boolean;
   readonly refetch: () => Promise<unknown>;
 }
 
@@ -578,7 +597,10 @@ export function createHostOverviewStore() {
         prev.data === next.data &&
         prev.isPending === next.isPending &&
         prev.isSuccess === next.isSuccess &&
-        prev.error === next.error
+        prev.error === next.error &&
+        prev.online === next.online &&
+        prev.reconnecting === next.reconnecting &&
+        prev.connecting === next.connecting
       ) {
         return;
       }
@@ -673,6 +695,9 @@ const HostConnectionObserver = memo(function HostConnectionObserver({
       isPending: overview.isPending,
       isSuccess: overview.isSuccess,
       error: overview.error,
+      online,
+      reconnecting: host.reconnecting,
+      connecting: host.connecting,
       refetch: stableRefetch,
     });
   }, [
@@ -682,6 +707,9 @@ const HostConnectionObserver = memo(function HostConnectionObserver({
     overview.isPending,
     overview.isSuccess,
     overview.error,
+    online,
+    host.reconnecting,
+    host.connecting,
     stableRefetch,
   ]);
 
@@ -748,6 +776,9 @@ export function HostRegistryProvider({
             isPending: false,
             isSuccess: true,
             error: null,
+            online: host.capabilities.online,
+            reconnecting: host.reconnecting,
+            connecting: host.connecting,
             refetch: () =>
               host.client.invalidateQueries({ queryKey: ["overview"] }),
           });

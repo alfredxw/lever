@@ -3941,11 +3941,13 @@ function AuthenticatedCloudWorkbench({
           : []
         : verifiedHosts.map((h) => h.id);
     const cloudById = new Map(verifiedHosts.map((h) => [h.id, h]));
+    const targetHostIdSet = new Set(targetHosts.map((t) => t.hostId));
     const entries: Array<{
       hostId: string;
       node: NodeDescriptor;
       rttMs?: number;
       reconnecting: boolean;
+      connecting: boolean;
       diagnostics: NodeDiagnostics;
     }> = [];
     const list: HostRuntime[] = [];
@@ -3967,6 +3969,11 @@ function AuthenticatedCloudWorkbench({
           continue;
         }
         const reconnecting = false;
+        const connecting = Boolean(
+          cloudHost.online &&
+            (tunnel?.status === "connecting" ||
+              (!tunnel && targetHostIdSet.has(hostId))),
+        );
         let disconnectStage: string | undefined;
         if (!cloudHost.online) {
           disconnectStage = "host_offline";
@@ -4008,16 +4015,18 @@ function AuthenticatedCloudWorkbench({
             route: "relay",
             spaceId: hostId,
             reconnecting,
+            connecting,
             diagnostics,
           });
           hostRuntimesRef.current.set(hostId, runtime);
         }
-        entries.push({ hostId, node, reconnecting, diagnostics });
+        entries.push({ hostId, node, reconnecting, connecting, diagnostics });
         list.push(runtime);
         continue;
       }
       const reconnecting =
         tunnel.status === "reconnecting" || tunnel.status === "connecting";
+      const connecting = tunnel.status === "connecting";
       const online = tunnel.status === "connected";
       let disconnectStage: string | undefined;
       if (!online) {
@@ -4059,18 +4068,26 @@ function AuthenticatedCloudWorkbench({
           rttMs: tunnel.rttMs,
           spaceId: hostId,
           reconnecting,
+          connecting,
           diagnostics,
         });
         hostRuntimesRef.current.set(hostId, runtime);
       }
-      entries.push({ hostId, node, rttMs: tunnel.rttMs, reconnecting, diagnostics });
+      entries.push({
+        hostId,
+        node,
+        rttMs: tunnel.rttMs,
+        reconnecting,
+        connecting,
+        diagnostics,
+      });
       list.push(runtime);
     }
     const hosts = sameHostList(prevCloudHostsRef.current, list)
       ? prevCloudHostsRef.current
       : (prevCloudHostsRef.current = list);
     return { hosts, entries };
-  }, [sessionMode, standaloneHostId, verifiedHosts, tunnels]);
+  }, [sessionMode, standaloneHostId, verifiedHosts, targetHosts, tunnels]);
 
   const cloudHosts = cloudHostEntries.hosts;
 
@@ -4082,6 +4099,7 @@ function AuthenticatedCloudWorkbench({
       node,
       rttMs,
       reconnecting,
+      connecting,
       diagnostics,
     } of cloudHostEntries.entries) {
       hostRuntimesRef.current
@@ -4093,6 +4111,7 @@ function AuthenticatedCloudWorkbench({
           hostId,
           reconnecting,
           diagnostics,
+          connecting,
         );
     }
   }, [cloudHostEntries]);
