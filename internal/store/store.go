@@ -290,6 +290,9 @@ func Event(tx *sql.Tx, event model.Event) error {
 		}
 		event.Request = nil
 	}
+	if event.Runtime != nil {
+		event.Runtime = nil
+	}
 	_, err := tx.Exec("INSERT INTO events(data) VALUES (?)", JSON(event))
 	if err != nil {
 		return err
@@ -527,6 +530,7 @@ func (s *Store) ReplayPageWithEpoch(ctx context.Context, epoch string, after int
 	defer rows.Close()
 	scanned := 0
 	var lastRunIdx map[[2]string]int
+	var lastRuntimeIdx map[[2]string]int
 	dropped := 0
 	for rows.Next() {
 		scanned++
@@ -552,6 +556,16 @@ func (s *Store) ReplayPageWithEpoch(ctx context.Context, epoch string, after int
 				dropped++
 			}
 			lastRunIdx[key] = len(page.Events)
+		} else if e.Type == "session-runtime" && e.SessionID != "" {
+			key := [2]string{e.ChatID, e.SessionID}
+			if lastRuntimeIdx == nil {
+				lastRuntimeIdx = make(map[[2]string]int)
+			}
+			if prevIdx, ok := lastRuntimeIdx[key]; ok {
+				page.Events[prevIdx].Sequence = 0
+				dropped++
+			}
+			lastRuntimeIdx[key] = len(page.Events)
 		}
 		page.Events = append(page.Events, e)
 	}
@@ -578,11 +592,17 @@ func (s *Store) HydrateEvents(ctx context.Context, events []model.Event, lazyToo
 	}
 	defer tx.Rollback()
 
+	type hydratedRuntime struct {
+		agentID string
+		runtime model.SessionRuntime
+		missing bool
+	}
 	runs := map[string]*model.Run{}
 	missingRuns := map[string]bool{}
 	requests := map[string]*model.Request{}
 	missingRequests := map[string]bool{}
 	conversations := map[string]*model.Conversation{}
+	runtimes := map[string]*hydratedRuntime{}
 	out := make([]model.Event, 0, len(events))
 	for _, e := range events {
 		var sessionID string
@@ -627,6 +647,43 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.id=?
 			}
 			e.Request = requests[e.RequestID]
 			sessionID = e.Request.SessionID
+		}
+		if e.Type == "session-runtime" && e.SessionID != "" {
+			hr := runtimes[e.SessionID]
+			if hr == nil {
+				hr = &hydratedRuntime{}
+				var rawRuntime, agentID string
+				err := tx.QueryRowContext(ctx,
+					`SELECT coalesce(json_extract(s.data,'$.runtime'),''),
+						coalesce(nullif(json_extract(s.data,'$.agentId'),''), c.agent_id, '')
+					FROM sessions s LEFT JOIN chats c ON c.id=s.chat_id WHERE s.id=?`,
+					e.SessionID,
+				).Scan(&rawRuntime, &agentID)
+				if errors.Is(err, sql.ErrNoRows) {
+					hr.missing = true
+				} else if err != nil {
+					return nil, err
+				} else {
+					hr.agentID = agentID
+					if rawRuntime != "" && rawRuntime != "null" {
+						if err := json.Unmarshal([]byte(rawRuntime), &hr.runtime); err != nil {
+							return nil, err
+						}
+					}
+					// Strip internal backend-only fields before wire broadcast.
+					hr.runtime.PromptedAt = ""
+					hr.runtime.MemoryInjected = false
+				}
+				runtimes[e.SessionID] = hr
+			}
+			if hr.missing {
+				continue
+			}
+			if e.AgentID == "" && hr.agentID != "" {
+				e.AgentID = hr.agentID
+			}
+			rtCopy := hr.runtime
+			e.Runtime = &rtCopy
 		}
 		if sessionID == "" && e.SessionID != "" && (e.Type == "session-evidences" || e.Type == "session-pr" || e.Type == "script-notification") {
 			sessionID = e.SessionID

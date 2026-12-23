@@ -12,6 +12,7 @@ const (
 	liveTextCoalesceWindow       = 60 * time.Millisecond
 	liveTextCoalesceMediumWindow = 100 * time.Millisecond
 	liveTextCoalesceLargeWindow  = 160 * time.Millisecond
+	liveTextDeltaMinBaseBytes    = 2048
 )
 
 func liveTextWindowForSize(totalBytes int) time.Duration {
@@ -33,23 +34,41 @@ type LiveText struct {
 }
 
 type liveItem struct {
-	seq       int64
-	id        string
-	kind      string
-	rev       int64
-	base      string
-	append    string
-	lastEmit  time.Time
-	pending   bool
-	runChat   string
-	runSess   string
-	runID     string
-	flushTick *time.Timer
+	seq           int64
+	id            string
+	kind          string
+	rev           int64
+	base          string
+	baseUTF16     int
+	prevBase      string
+	prevBaseUTF16 int
+	append        string
+	lastEmit      time.Time
+	pending       bool
+	runChat       string
+	runSess       string
+	runID         string
+	flushTick     *time.Timer
 }
 
 func (item liveItem) wireProgress() model.TextProgress {
-	// Emit only the latest-wins full text snapshot on the wire; omitting Base
-	// and Append avoids serializing the accumulated text twice per frame.
+	// Anchor deltas to the previous persisted checkpoint (prevBase) rather than
+	// the newest base so ephemeral :live: frames can never race ahead of a newly
+	// committed :chat: checkpoint by referencing an offset the client has not
+	// yet received. Frames remain O(checkpoint window), stateless for pub/sub,
+	// lossless under latest-wins coalescing, and self-healing on drops.
+	if len(item.prevBase) >= liveTextDeltaMinBaseBytes &&
+		item.prevBaseUTF16 > 0 &&
+		strings.HasPrefix(item.base, item.prevBase) &&
+		(len(item.base) > len(item.prevBase) || item.append != "") {
+		return model.TextProgress{
+			ID:     item.id,
+			Kind:   item.kind,
+			Rev:    item.rev,
+			Offset: item.prevBaseUTF16,
+			Delta:  item.base[len(item.prevBase):] + item.append,
+		}
+	}
 	return model.TextProgress{
 		ID:   item.id,
 		Kind: item.kind,
@@ -102,19 +121,28 @@ func (live *LiveText) Checkpoint(runID string, item model.Item, seq int64) {
 		live.byRun[runID] = make(map[string]liveItem)
 	}
 	var prevRev int64
+	var prevBase string
+	var prevBaseUTF16 int
 	if prev, ok := live.byRun[runID][item.ID]; ok {
 		prevRev = prev.rev
 		if prev.flushTick != nil {
 			prev.flushTick.Stop()
 		}
+		if len(prev.base) >= liveTextDeltaMinBaseBytes && strings.HasPrefix(item.Text, prev.base) {
+			prevBase = prev.base
+			prevBaseUTF16 = prev.baseUTF16
+		}
 	}
 	live.byRun[runID][item.ID] = liveItem{
-		seq:   seq,
-		id:    item.ID,
-		kind:  item.Kind,
-		rev:   prevRev,
-		base:  item.Text,
-		runID: runID,
+		seq:           seq,
+		id:            item.ID,
+		kind:          item.Kind,
+		rev:           prevRev,
+		base:          item.Text,
+		baseUTF16:     model.UTF16Len(item.Text),
+		prevBase:      prevBase,
+		prevBaseUTF16: prevBaseUTF16,
+		runID:         runID,
 	}
 }
 
@@ -270,7 +298,7 @@ func (live *LiveText) Subscribe(chat string) (<-chan model.Event, func()) {
 	if live.watchers == nil {
 		live.watchers = make(map[chan model.Event]string)
 	}
-	ch := make(chan model.Event, 1)
+	ch := make(chan model.Event, 64)
 	live.watchers[ch] = chat
 	return ch, func() { live.mu.Lock(); delete(live.watchers, ch); live.mu.Unlock() }
 }

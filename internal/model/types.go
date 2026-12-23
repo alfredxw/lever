@@ -1878,6 +1878,7 @@ type Event struct {
 	Run             *Run                `json:"run,omitempty"`
 	Request      *Request            `json:"request,omitempty"`
 	Conversation       *Conversation       `json:"conversation,omitempty"`
+	Runtime            *SessionRuntime     `json:"runtime,omitempty"`
 	TaskReminder       *TaskReminderNotice `json:"taskReminder,omitempty"`
 	ScriptDecision     *ScriptDecision     `json:"scriptDecision,omitempty"`
 	ScriptNotification *ScriptNotification `json:"scriptNotification,omitempty"`

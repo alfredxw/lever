@@ -2461,6 +2461,7 @@ func (a *App) trackLocked(e *execution, run func() error) {
 	go func() {
 		defer a.wg.Done()
 		defer close(e.done)
+		defer a.Store.LiveText.Forget(id)
 		err := run()
 		a.mu.Lock()
 		e.finalizeOutcome(err)

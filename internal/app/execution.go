@@ -73,8 +73,11 @@ type execution struct {
 	steers             chan struct{}
 	finished           bool
 	suspendForRestart  bool
-	dirty              bool
-	itemsChanged       bool
+	dirty               bool
+	itemsChanged        bool
+	runtimeDirty        bool
+	runtimeEventPending bool
+	runtimeDirtyAt      time.Time
 	checkpointAt        time.Time
 	checkpointSeq       int64
 	titleGenActive      bool
@@ -442,26 +445,85 @@ func (e *execution) itemLocked(item model.Item) {
 	}
 }
 
+func cloneSessionRuntime(src *model.SessionRuntime) model.SessionRuntime {
+	if src == nil {
+		return model.SessionRuntime{}
+	}
+	out := *src
+	if src.Goal != nil {
+		goal := *src.Goal
+		out.Goal = &goal
+	}
+	if src.Context != nil {
+		ctxUsage := *src.Context
+		out.Context = &ctxUsage
+	}
+	if src.Commands != nil {
+		cmds := slices.Clone(*src.Commands)
+		out.Commands = &cmds
+	}
+	return out
+}
+
+func persistSessionRuntimeTx(tx *sql.Tx, sessionID, agentID, chatID string, state model.SessionRuntime, emitEvent bool) error {
+	if _, err := tx.Exec("UPDATE sessions SET data=json_set(data,'$.runtime',json(?)) WHERE id=?", store.JSON(state), sessionID); err != nil {
+		return err
+	}
+	if !emitEvent {
+		return nil
+	}
+	return store.Event(tx, model.Event{
+		Type:      "session-runtime",
+		AgentID:   agentID,
+		ChatID:    chatID,
+		SessionID: sessionID,
+	})
+}
+
 func (e *execution) UpdateRuntime(update func(*model.SessionRuntime)) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	var state model.SessionRuntime
-	if e.session.Runtime != nil {
-		state = *e.session.Runtime
-	}
-	update(&state)
-	if reflect.DeepEqual(e.session.Runtime, &state) || (e.session.Runtime == nil && state == (model.SessionRuntime{})) {
+	prev := cloneSessionRuntime(e.session.Runtime)
+	next := cloneSessionRuntime(e.session.Runtime)
+	update(&next)
+	if reflect.DeepEqual(e.session.Runtime, &next) || (e.session.Runtime == nil && next == (model.SessionRuntime{})) {
 		return nil
 	}
+	uiChanged := !reflect.DeepEqual(prev.Goal, next.Goal) ||
+		!reflect.DeepEqual(prev.Context, next.Context) ||
+		!reflect.DeepEqual(prev.Commands, next.Commands)
+	urgentUIChanged := !reflect.DeepEqual(prev.Goal, next.Goal) ||
+		!reflect.DeepEqual(prev.Commands, next.Commands)
+	internalChanged := prev.PromptedAt != next.PromptedAt || prev.MemoryInjected != next.MemoryInjected
+
+	// Context-only telemetry updates (2-4x per LLM step) update in-memory state
+	// and coalesce into the next 2s checkpoint / item commit or terminal outcome
+	// transaction instead of contending for the single SQLite writer connection
+	// on every provider stream frame.
+	if !urgentUIChanged && !internalChanged {
+		e.session.Runtime = &next
+		e.runtimeDirty = true
+		if uiChanged {
+			e.runtimeEventPending = true
+		}
+		if e.runtimeDirtyAt.IsZero() {
+			e.runtimeDirtyAt = time.Now()
+		}
+		return nil
+	}
+	emitEvent := uiChanged || e.runtimeEventPending
+	stateCopy := cloneSessionRuntime(&next)
 	// A native pause acknowledgement may arrive after Stop cancels the turn.
 	err := e.durableWrite(func(tx *sql.Tx) error {
-		if _, err := tx.Exec("UPDATE sessions SET data=json_set(data,'$.runtime',json(?)) WHERE id=?", store.JSON(state), e.session.ID); err != nil {
-			return err
-		}
-		return store.Event(tx, model.Event{Type: "session-runtime", ChatID: e.run.ChatID, SessionID: e.session.ID})
+		return persistSessionRuntimeTx(tx, e.session.ID, e.session.AgentID, e.run.ChatID, stateCopy, emitEvent)
 	})
 	if err == nil {
-		e.session.Runtime = &state
+		e.session.Runtime = &next
+		e.runtimeDirty = false
+		e.runtimeDirtyAt = time.Time{}
+		if emitEvent {
+			e.runtimeEventPending = false
+		}
 	}
 	return err
 }
@@ -544,12 +606,30 @@ func (e *execution) flush() error {
 }
 
 func (e *execution) commitItemsLocked(now time.Time, durable bool) error {
-	if !e.dirty && !e.itemsChanged {
+	hasItems := e.dirty || e.itemsChanged
+	hasRuntime := e.runtimeDirty && e.session.Runtime != nil
+	if !hasItems && !hasRuntime {
 		return nil
 	}
 	snapshot := e.run
+	var runtimeCopy model.SessionRuntime
+	emitRuntimeEvent := false
+	if hasRuntime {
+		runtimeCopy = cloneSessionRuntime(e.session.Runtime)
+		emitRuntimeEvent = e.runtimeEventPending
+	}
 	save := func(tx *sql.Tx) error {
-		return store.SaveRunSnapshot(tx, &snapshot)
+		if hasItems {
+			if err := store.SaveRunSnapshot(tx, &snapshot); err != nil {
+				return err
+			}
+		}
+		if hasRuntime {
+			if err := persistSessionRuntimeTx(tx, e.session.ID, e.session.AgentID, e.run.ChatID, runtimeCopy, emitRuntimeEvent); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	var err error
 	if durable {
@@ -558,8 +638,17 @@ func (e *execution) commitItemsLocked(now time.Time, durable bool) error {
 		err = e.app.Store.Write(context.Background(), save)
 	}
 	if err == nil {
-		e.run.Items = snapshot.Items
-		e.syncCheckpointsLocked(now)
+		if hasItems {
+			e.run.Items = snapshot.Items
+			e.syncCheckpointsLocked(now)
+		}
+		if hasRuntime {
+			e.runtimeDirty = false
+			e.runtimeDirtyAt = time.Time{}
+			if emitRuntimeEvent {
+				e.runtimeEventPending = false
+			}
+		}
 	}
 	return err
 }
@@ -577,14 +666,20 @@ func (e *execution) pollItems(now time.Time) error {
 	if tripped := e.guardrail.tick(now, e.guardrailPausedLocked(now)); tripped != nil {
 		e.tripGuardrailLocked(tripped)
 	}
-	if !e.dirty && !e.itemsChanged {
+	if !e.dirty && !e.itemsChanged && !e.runtimeDirty {
 		e.mu.Unlock()
 		return nil
 	}
-	if e.dirty || (!e.checkpointAt.IsZero() && now.Sub(e.checkpointAt) >= checkpointInterval) {
+	checkpointDue := (!e.checkpointAt.IsZero() && now.Sub(e.checkpointAt) >= checkpointInterval) ||
+		(e.runtimeDirty && !e.runtimeDirtyAt.IsZero() && now.Sub(e.runtimeDirtyAt) >= checkpointInterval)
+	if e.dirty || checkpointDue {
 		err := e.commitItemsLocked(now, false)
 		e.mu.Unlock()
 		return err
+	}
+	if !e.itemsChanged {
+		e.mu.Unlock()
+		return nil
 	}
 	needCheckpoint := len(e.run.Items) != len(e.checkpoints)
 	if !needCheckpoint {
@@ -1129,7 +1224,6 @@ func (e *execution) finalizeOutcome(err error) {
 	}
 	finalizeRunItems(&e.run)
 	e.cancel()
-	e.app.Store.LiveText.Forget(e.run.ID)
 }
 
 // The caller holds App.mu so the final status and release of the session have
@@ -1141,6 +1235,12 @@ func (e *execution) persistOutcome(ctx context.Context) (bool, error) {
 	// committed, so accepting another turn cannot overlap a stopping runtime.
 	var saved model.Run
 	var completeNote bool
+	flushRuntime := e.runtimeDirty && e.session.Runtime != nil
+	emitRuntimeEvent := e.runtimeEventPending
+	var runtimeCopy model.SessionRuntime
+	if flushRuntime {
+		runtimeCopy = cloneSessionRuntime(e.session.Runtime)
+	}
 	err := e.write(ctx, func(tx *sql.Tx) error {
 		run := e.run
 		run.Items = slices.Clone(e.run.Items)
@@ -1151,6 +1251,11 @@ func (e *execution) persistOutcome(ctx context.Context) (bool, error) {
 			return err
 		}
 		saved = run
+		if flushRuntime {
+			if err := persistSessionRuntimeTx(tx, e.session.ID, e.session.AgentID, run.ChatID, runtimeCopy, emitRuntimeEvent); err != nil {
+				return err
+			}
+		}
 		if err := acknowledgeDelegationReceiptsTx(ctx, tx, run); err != nil {
 			return err
 		}
@@ -1227,6 +1332,13 @@ SELECT NOT EXISTS(
 	})
 	if err != nil {
 		return false, err
+	}
+	if flushRuntime {
+		e.runtimeDirty = false
+		e.runtimeDirtyAt = time.Time{}
+		if emitRuntimeEvent {
+			e.runtimeEventPending = false
+		}
 	}
 	e.run = saved
 	e.app.Store.LiveText.Forget(e.run.ID)

@@ -147,7 +147,8 @@ ORDER BY position DESC LIMIT 1`, session.ID).Scan(&afterRunID, &afterSeq)
 			return err
 		}
 		if err := store.Event(tx, model.Event{
-			Type:      "session-runtime",
+			Type:      "session-context-reset",
+			AgentID:   session.AgentID,
 			ChatID:    session.ChatID,
 			SessionID: session.ID,
 		}); err != nil {
@@ -226,7 +227,8 @@ SELECT 1 FROM runs WHERE session_id=? AND position IS NOT NULL AND position>?
 			return err
 		}
 		if err := store.Event(tx, model.Event{
-			Type:      "session-runtime",
+			Type:      "session-context-reset",
+			AgentID:   session.AgentID,
 			ChatID:    session.ChatID,
 			SessionID: session.ID,
 		}); err != nil {
