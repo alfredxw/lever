@@ -119,6 +119,7 @@ type AvatarSpec struct {
 type ModelOption struct {
 	ID            string   `json:"id"`
 	Name          string   `json:"name,omitempty"`
+	Images        *bool    `json:"images,omitempty"`
 	Description   string   `json:"description,omitempty"`
 	ResolvedModel string   `json:"resolvedModel,omitempty"`
 	Efforts       []string `json:"efforts,omitempty"`

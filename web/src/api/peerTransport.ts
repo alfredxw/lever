@@ -324,6 +324,7 @@ function mapCatalog(pc: ProviderCatalog): Catalog {
   const models: ModelInfo[] = (pc.models ?? []).map((m, index) => ({
     id: m.id,
     name: m.name || m.id,
+    images: m.images,
     resolvedModel: m.resolvedModel,
     default: index === 0,
     efforts: m.efforts ?? [],

@@ -205,6 +205,7 @@ data class AvatarSpec(
 data class ModelOption(
     val id: String,
     val name: String? = null,
+    val images: Boolean? = null,
     val description: String? = null,
     val resolvedModel: String? = null,
     val efforts: List<String>? = null,
@@ -1143,6 +1144,7 @@ data class PeerAdminModelInfo(
     val id: String,
     val requiresVersion: String? = null,
     val name: String = "",
+    val images: Boolean? = null,
     val description: String? = null,
     val resolvedModel: String? = null,
     val default: Boolean = false,
@@ -1154,6 +1156,7 @@ data class PeerAdminModelInfo(
     fun toModelOption(): ModelOption = ModelOption(
         id = id,
         name = name.ifBlank { null },
+        images = images,
         description = description,
         resolvedModel = resolvedModel,
         efforts = efforts.ifEmpty { null },

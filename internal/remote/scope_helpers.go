@@ -494,6 +494,7 @@ LIMIT 1`,
 				pc.Models = append(pc.Models, p.ModelOption{
 					ID:            mInfo.ID,
 					Name:          name,
+					Images:        mInfo.Images,
 					ResolvedModel: mInfo.ResolvedModel,
 					Efforts:       mInfo.Efforts,
 					DefaultEffort: mInfo.DefaultEffort,

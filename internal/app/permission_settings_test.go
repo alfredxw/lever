@@ -20,7 +20,7 @@ func TestPermissionSetupFirstLaunchAndStarterSync(t *testing.T) {
 	t.Setenv("LEVER_CLAUDE_PATH", executable)
 	t.Setenv("LEVER_PI_PATH", executable)
 	t.Setenv("LEVER_ANTIGRAVITY_PATH", executable)
-	t.Setenv("LEVER_DSH_PATH", filepath.Join(dir, "missing-dsh"))
+	t.Setenv("LEVER_DSH_PATH", executable)
 
 	ctx := t.Context()
 	t.Run("fresh install prompts once and applies Auto or YOLO across runtimes", func(t *testing.T) {
@@ -81,6 +81,7 @@ func TestPermissionSetupFirstLaunchAndStarterSync(t *testing.T) {
 			{"claude", "full_access"},
 			{"pi", "full_access"},
 			{"antigravity", "turbo"},
+			{"dsh", "danger-full-access"},
 		} {
 			created, err := a.SaveAgent(ctx, model.Agent{
 				Name: "YOLO " + tc.provider,
@@ -136,6 +137,7 @@ func TestPermissionSetupFirstLaunchAndStarterSync(t *testing.T) {
 			{"claude", "auto"},
 			{"pi", "accept_edits"},
 			{"antigravity", "auto"},
+			{"dsh", "workspace-write"},
 		} {
 			created, err := a.SaveAgent(ctx, model.Agent{
 				Name: "Auto " + tc.provider,

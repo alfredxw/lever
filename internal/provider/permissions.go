@@ -115,7 +115,13 @@ func catalogPermissionMatch(options []model.PermissionInfo, prefs []string) stri
 }
 
 func NeedsPermissionDiscovery(config model.Provider) bool {
-	return drivers[config.Type].acp && !(config.Type == "antigravity" && IsAntigravityCLI(config, config.Command))
+	if config.Type == "antigravity" && IsAntigravityCLI(config, config.Command) {
+		return false
+	}
+	if isDSHACP(config) {
+		return false
+	}
+	return drivers[config.Type].acp
 }
 
 // permissionCatalog supplies built-in adapter modes before a runtime has been probed.
@@ -432,6 +438,9 @@ func NormalizeCatalog(config model.Provider, catalog model.Catalog) model.Catalo
 	}
 	if config.Type == "antigravity" {
 		return antigravityPermissions(config, catalog)
+	}
+	if isDSHACP(config) {
+		return dshPermissions(catalog)
 	}
 	return catalog
 }

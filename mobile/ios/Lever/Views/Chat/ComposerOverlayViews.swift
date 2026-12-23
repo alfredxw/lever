@@ -466,13 +466,17 @@ enum PermissionHelper {
         case ("antigravity", "auto"): return L("自动", "Auto")
         case ("antigravity", "plan"): return L("计划", "Plan")
         case ("antigravity", "turbo"), ("antigravity", "yolo"): return L("极速", "Turbo")
+        case ("acp", "workspace-write"): return L("工作区写入", "Workspace write")
+        case ("acp", "danger-full-access"): return L("完全访问", "Full access")
+        case ("acp", "read-only"): return L("只读沙箱", "Read-only sandbox")
         default:
             if let fallbackName, !fallbackName.isEmpty { return fallbackName }
             switch normalizeKey(optionId) {
             case "ask": return L("按需审批", "Ask for approval")
             case "auto", "auto_review": return L("自动", "Auto")
             case "accept_edits", "auto_edit", "workspace_edit": return L("自动接受编辑", "Auto-accept edits")
-            case "full_access", "bypass_permissions", "yolo", "turbo": return L("完全访问", "Full access")
+            case "workspace_write": return L("工作区写入", "Workspace write")
+            case "full_access", "bypass_permissions", "danger_full_access", "yolo", "turbo": return L("完全访问", "Full access")
             case "read_only": return L("只读", "Read-only")
             case "plan": return L("计划", "Plan")
             case "request_review": return L("请求审查", "Request Review")
@@ -503,6 +507,9 @@ enum PermissionHelper {
         case ("antigravity", "auto"): return L("由系统自动审查并执行。", "Approves edits and safe commands. Asks before irreversible actions.")
         case ("antigravity", "plan"): return L("先制定计划，再执行任务。", "Plans before executing the task.")
         case ("antigravity", "turbo"), ("antigravity", "yolo"): return L("免审批直接执行所有操作。", "Runs commands without the terminal sandbox or routine approval prompts.")
+        case ("acp", "workspace-write"): return L("可在工作区沙箱内写入，超出范围时由你审批。", "Writes within the workspace sandbox and asks before expanding access.")
+        case ("acp", "danger-full-access"): return L("脱离沙箱运行，无需审批。", "Runs outside the sandbox without approval prompts.")
+        case ("acp", "read-only"): return L("禁止编辑文件，超出范围时由你审批。", "Blocks file edits and asks before expanding access.")
         default:
             return option.description ?? ""
         }

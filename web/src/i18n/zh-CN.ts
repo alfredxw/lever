@@ -4159,6 +4159,15 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "permissions.antigravity.turbo.detail":
     "命令脱离终端沙箱运行，跳过常规审批。",
   "permissions.antigravity.yolo": "极速",
+  "permissions.acp.workspace-write": "工作区写入",
+  "permissions.acp.workspace-write.detail":
+    "可在工作区沙箱内写入，超出范围时由你审批。",
+  "permissions.acp.danger-full-access": "完全访问",
+  "permissions.acp.danger-full-access.detail":
+    "脱离沙箱运行，无需审批。",
+  "permissions.acp.read-only": "只读沙箱",
+  "permissions.acp.read-only.detail":
+    "禁止编辑文件，超出范围时由你审批。",
   "permissions.saved": "已保存的权限 · {{mode}}",
   "permissions.nextTurn": "这条消息执行时生效。",
   "permissions.currentAndNext":

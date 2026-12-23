@@ -4321,6 +4321,15 @@ export const enUS = {
   "permissions.antigravity.turbo.detail":
     "Runs commands without the terminal sandbox or routine approval prompts.",
   "permissions.antigravity.yolo": "Turbo",
+  "permissions.acp.workspace-write": "Workspace write",
+  "permissions.acp.workspace-write.detail":
+    "Writes within the workspace sandbox and asks before expanding access.",
+  "permissions.acp.danger-full-access": "Full access",
+  "permissions.acp.danger-full-access.detail":
+    "Runs outside the sandbox without approval prompts.",
+  "permissions.acp.read-only": "Read-only sandbox",
+  "permissions.acp.read-only.detail":
+    "Blocks file edits and asks before expanding access.",
   "permissions.saved": "Saved permission · {{mode}}",
   "permissions.nextTurn": "Applies when this message runs.",
   "permissions.currentAndNext":

@@ -534,6 +534,63 @@ func TestDSHKeepsItsOriginalRouteWhenImagesAreUnavailable(t *testing.T) {
 	}
 }
 
+func TestDSHPermissionsAndIDOnlyApproval(t *testing.T) {
+	t.Setenv("LEVER_FIXTURE_DSH_NO_MODES", "1")
+	// Simulate a leaked host environment variable; Lever must scrub it on discovery
+	// and explicitly govern DSH_PERMISSION_MODE per run.
+	t.Setenv("DSH_PERMISSION_MODE", "danger-full-access")
+	f := newFixture(t)
+
+	var catalog model.Catalog
+	f.request("GET", "/providers/dsh/models?cwd="+url.QueryEscape(f.root), nil, 200, &catalog)
+	if len(catalog.Permissions) != 2 ||
+		catalog.Permissions[0].ID != "workspace-write" ||
+		catalog.Permissions[1].ID != "danger-full-access" ||
+		catalog.DefaultPermission != "workspace-write" {
+		t.Fatalf("unexpected synthesized dsh catalog permissions: %+v", catalog)
+	}
+
+	agent := model.Agent{Name: "DSH Modes", Profile: model.Profile{Provider: "dsh", Scope: model.Scope{
+		Roots: []model.Root{{ID: "root", Path: f.root}}, PrimaryRootID: "root",
+	}}}
+	f.request("POST", "/agents", agent, 200, &agent)
+	chat := f.chat(agent)
+
+	// 1. workspace-write overrides leaked host env and surfaces an enriched approval card
+	//    when the runtime sends an id-only session/request_permission payload.
+	var askRun model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(), ChatID: chat.ID, Operation: "main", Text: "[id-only-approval]",
+		Selection: &model.Selection{Provider: "dsh", Permission: "workspace-write"},
+	}, 200, &askRun)
+	f.wait(askRun.ID, "waiting_user")
+	req := f.pendingRequestForRun(askRun.ID)
+	if req.Kind != "approval" || req.Title != "bash" ||
+		!strings.Contains(req.Detail, "ls /outside") ||
+		!strings.Contains(req.Detail, "Inspect outside workspace") {
+		t.Fatalf("expected enriched approval request, got %+v", req)
+	}
+	f.request("POST", "/requests/"+req.ID+"/answer", model.Answer{Allow: true, OptionID: "allow-once", Answers: map[string][]string{}}, 200, nil)
+	askReceipt := acpReceipt(t, f.wait(askRun.ID, "completed"))
+	if askReceipt["dshPermissionEnv"] != "workspace-write" || askReceipt["dshPatchPreset"] != "workspace-write" {
+		t.Fatalf("workspace-write turn did not enforce preset: %#v", askReceipt)
+	}
+
+	// 2. Switching the same session to danger-full-access passes both env + policy patch
+	//    and auto-approves any fallback permission request without pausing for user input.
+	var fullRun model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(), ChatID: chat.ID, Operation: "main", Text: "[id-only-approval]",
+		Selection: &model.Selection{Provider: "dsh", Permission: "danger-full-access"},
+	}, 200, &fullRun)
+	fullReceipt := acpReceipt(t, f.wait(fullRun.ID, "completed"))
+	if fullReceipt["dshPermissionEnv"] != "danger-full-access" ||
+		fullReceipt["dshPatchPreset"] != "danger-full-access" ||
+		fullReceipt["native"] != askReceipt["native"] {
+		t.Fatalf("danger-full-access turn mismatch: %#v (ask=%#v)", fullReceipt, askReceipt)
+	}
+}
+
 func TestPiImageInputFollowsTheSelectedModel(t *testing.T) {
 	f := newFixture(t)
 	agent := model.Agent{Name: "Pi", Profile: model.Profile{Provider: "pi", Scope: model.Scope{

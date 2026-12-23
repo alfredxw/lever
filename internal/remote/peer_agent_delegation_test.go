@@ -421,11 +421,15 @@ func TestPeerPermissionSettingsComposerMetaAndRunPermission(t *testing.T) {
 		"permission": "full_access",
 	}, http.StatusConflict)
 
-	// Uncached ACP providers must not advertise policyPermissions until discovered;
-	// cached mode-less ACP providers (e.g. dsh) advertise ask/auto/full_access with empty IDs.
-	dshCfg := model.Provider{ID: "dsh", Name: "DeepSeek Harness", Type: "acp", PluginID: "lever.dsh", Command: "dsh", Enabled: true}
+	// Uncached generic ACP providers must not advertise policyPermissions until discovered;
+	// cached mode-less ACP providers advertise ask/auto/full_access with empty IDs.
+	customCfg := model.Provider{ID: "custom-acp", Name: "Custom ACP", Type: "acp", Command: "custom-acp", Enabled: true}
+	dshCfg := model.Provider{ID: "dsh", Name: "DeepSeek Harness", Type: "acp", PluginID: "lever.dsh", Command: "dsh", Args: []string{"--profile", "acp"}, Enabled: true}
 	if err := h.App.Store.Write(t.Context(), func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`INSERT OR REPLACE INTO plugins(id,data) VALUES(?,?)`, "lever.dsh", store.JSON(model.Plugin{ID: "lever.dsh", Installed: true, Enabled: true})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO providers(id,data) VALUES(?,?)`, customCfg.ID, store.JSON(customCfg)); err != nil {
 			return err
 		}
 		_, err := tx.Exec(`INSERT OR REPLACE INTO providers(id,data) VALUES(?,?)`, dshCfg.ID, store.JSON(dshCfg))
@@ -444,12 +448,20 @@ func TestPeerPermissionSettingsComposerMetaAndRunPermission(t *testing.T) {
 		}
 		return nil
 	}
-	if dsh := findProvider("dsh"); dsh == nil || len(dsh.PolicyPermissions) != 0 {
-		t.Fatalf("expected uncached dsh to omit policyPermissions, got %+v", dsh)
+	if custom := findProvider("custom-acp"); custom == nil || len(custom.PolicyPermissions) != 0 {
+		t.Fatalf("expected uncached custom-acp to omit policyPermissions, got %+v", custom)
+	}
+	// Built-in dsh exposes synthesized presets before discovery so mobile/hub pickers stay consistent.
+	if dsh := findProvider("dsh"); dsh == nil ||
+		dsh.PolicyPermissions["ask"] != "workspace-write" ||
+		dsh.PolicyPermissions["auto"] != "workspace-write" ||
+		dsh.PolicyPermissions["full_access"] != "danger-full-access" ||
+		dsh.PolicyPermissions["read_only"] != "read-only" {
+		t.Fatalf("expected uncached dsh to expose synthesized presets, got %+v", dsh)
 	}
 	if err := h.App.Store.Write(t.Context(), func(tx *sql.Tx) error {
-		cat := model.Catalog{Provider: "dsh", Models: []model.ModelInfo{{ID: "m1", Name: "M1", Default: true}}, Permissions: []model.PermissionInfo{}}
-		_, err := tx.Exec(`INSERT INTO provider_catalogs(provider_id,config_dir,cwd,data,updated_at) VALUES(?,?,?,?,?)`, "dsh", "", rootDir, store.JSON(cat), 1)
+		cat := model.Catalog{Provider: "custom-acp", Models: []model.ModelInfo{{ID: "m1", Name: "M1", Default: true}}, Permissions: []model.PermissionInfo{}}
+		_, err := tx.Exec(`INSERT INTO provider_catalogs(provider_id,config_dir,cwd,data,updated_at) VALUES(?,?,?,?,?)`, "custom-acp", "", rootDir, store.JSON(cat), 1)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -457,24 +469,24 @@ func TestPeerPermissionSettingsComposerMetaAndRunPermission(t *testing.T) {
 	if err := json.Unmarshal(callPeer(t, h, actor, http.MethodGet, "/peer/v1/agents/agent-a/composer", nil, http.StatusOK), &meta); err != nil {
 		t.Fatal(err)
 	}
-	dsh := findProvider("dsh")
-	if dsh == nil {
-		t.Fatalf("expected dsh in composer meta")
+	custom := findProvider("custom-acp")
+	if custom == nil {
+		t.Fatalf("expected custom-acp in composer meta")
 	}
 	for _, policy := range []string{"ask", "auto", "full_access"} {
-		val, ok := dsh.PolicyPermissions[policy]
+		val, ok := custom.PolicyPermissions[policy]
 		if !ok || val != "" {
-			t.Fatalf("cached dsh PolicyPermissions[%q] = (%q, %t), want (\"\", true)", policy, val, ok)
+			t.Fatalf("cached custom-acp PolicyPermissions[%q] = (%q, %t), want (\"\", true)", policy, val, ok)
 		}
-		res, ok := dsh.PolicyResolutions[policy]
+		res, ok := custom.PolicyResolutions[policy]
 		if !ok || res.Status != string(model.PermissionResolutionRuntimeManaged) || res.Permission != "" {
-			t.Fatalf("cached dsh PolicyResolutions[%q] = (%+v, %t), want runtime_managed", policy, res, ok)
+			t.Fatalf("cached custom-acp PolicyResolutions[%q] = (%+v, %t), want runtime_managed", policy, res, ok)
 		}
 	}
-	if _, ok := dsh.PolicyPermissions["read_only"]; ok {
-		t.Fatalf("cached mode-less dsh must not advertise read_only: %+v", dsh.PolicyPermissions)
+	if _, ok := custom.PolicyPermissions["read_only"]; ok {
+		t.Fatalf("cached mode-less custom-acp must not advertise read_only: %+v", custom.PolicyPermissions)
 	}
-	if res := dsh.PolicyResolutions["read_only"]; res.Status != string(model.PermissionResolutionUnsupported) {
-		t.Fatalf("cached mode-less dsh read_only resolution = %+v, want unsupported", res)
+	if res := custom.PolicyResolutions["read_only"]; res.Status != string(model.PermissionResolutionUnsupported) {
+		t.Fatalf("cached mode-less custom-acp read_only resolution = %+v, want unsupported", res)
 	}
 }

@@ -29,10 +29,15 @@ func acpFixture() {
 		os.Exit(2)
 	}
 	dsh := len(os.Args) > 2 && os.Args[1] == "--profile" && os.Args[2] == "acp"
+	dshNoModes := dsh && os.Getenv("LEVER_FIXTURE_DSH_NO_MODES") == "1"
 	defaultModel, otherModel := "acp-model", "acp-other"
 	dshImages := false
+	dshPatchPreset := ""
 	if dsh {
 		if slices.Contains(os.Args, "--dump-config") {
+			if dshNoModes && os.Getenv("DSH_PERMISSION_MODE") != "" {
+				os.Exit(2)
+			}
 			fmt.Print(`- id: agent-default-model
   name: '@deepseek-ai/dsh-agent-default-model'
   config: {provider: deepseek-official, model: deepseek-flash}
@@ -51,14 +56,38 @@ func acpFixture() {
 					Provider, Model string
 					PageSize        int `yaml:"sessionListPageSize"`
 				}
+				Insert []struct {
+					ID     string
+					Name   string
+					Config struct {
+						Preset string
+					}
+				}
 			}
-			if err != nil || yaml.Unmarshal(data, &patch) != nil || len(patch) != 1 ||
-				patch[0].ID != "acp" || patch[0].Config.Provider != "deepseek-official" || patch[0].Config.PageSize != 17 {
+			if err != nil || yaml.Unmarshal(data, &patch) != nil || len(patch) == 0 {
 				os.Exit(2)
 			}
-			if patch[0].Config.Model == "deepseek-flash" {
-				defaultModel = `["deepseek-official","deepseek-flash"]`
-				dshImages = os.Getenv("LEVER_FIXTURE_DSH_TEXT_ONLY") == ""
+			for _, row := range patch {
+				switch {
+				case row.ID == "acp":
+					if row.Config.Provider != "deepseek-official" || row.Config.PageSize != 17 {
+						os.Exit(2)
+					}
+					if row.Config.Model == "deepseek-flash" {
+						defaultModel = `["deepseek-official","deepseek-flash"]`
+						dshImages = os.Getenv("LEVER_FIXTURE_DSH_TEXT_ONLY") == ""
+					}
+				case len(row.Insert) > 0:
+					for _, ins := range row.Insert {
+						if ins.ID == "lever-dsh-permission" && strings.HasPrefix(ins.Name, "file://") {
+							dshPatchPreset = ins.Config.Preset
+						} else {
+							os.Exit(2)
+						}
+					}
+				default:
+					os.Exit(2)
+				}
 			}
 		}
 	}
@@ -111,7 +140,7 @@ func acpFixture() {
 				modeOpt["currentValue"] = "full-mode"
 				modeOpt["options"] = []object{{"value": "full-mode", "name": "Full Access"}}
 			}
-			if slices.Contains(os.Args, "--no-permissions") {
+			if slices.Contains(os.Args, "--no-permissions") || dshNoModes {
 				options := result["configOptions"].([]object)
 				result["configOptions"] = []object{options[0], options[2]}
 			}
@@ -417,6 +446,10 @@ func acpFixture() {
 				notify(object{"sessionUpdate": "usage_update", "used": 32, "size": 4096})
 			}
 			receipt = object{"native": native, "pid": os.Getpid(), "input": input, "mode": mode, "model": model, "effort": effort, "cwd": cwd, "directories": directories, "servers": servers, "images": images, "resources": resources, "args": os.Args[1:], "clientCapabilities": clientCapabilities}
+			if dsh {
+				receipt["dshPermissionEnv"] = os.Getenv("DSH_PERMISSION_MODE")
+				receipt["dshPatchPreset"] = dshPatchPreset
+			}
 			if strings.Contains(input, "[skill-policy]") {
 				for _, directory := range directories {
 					data, err := os.ReadFile(filepath.Join(str(directory), ".agents", "skills.json"))
@@ -602,6 +635,28 @@ func acpFixture() {
 						"options": []object{
 							{"optionId": "target:staging", "name": "Staging", "kind": "allow_once"},
 							{"optionId": "target:prod", "name": "Production", "kind": "allow_once"},
+						},
+					},
+				})
+			case strings.Contains(command, "[id-only-approval]"):
+				notify(object{
+					"sessionUpdate": "tool_call",
+					"toolCallId":    "call_dsh_1",
+					"title":         "bash",
+					"kind":          "other",
+					"status":        "in_progress",
+					"rawInput":      object{"command": "ls /outside", "justification": "Inspect outside workspace"},
+				})
+				send(object{
+					"jsonrpc": "2.0",
+					"id":      "permission-original-id",
+					"method":  "session/request_permission",
+					"params": object{
+						"sessionId": native,
+						"toolCall":  object{"toolCallId": "call_dsh_1"},
+						"options": []object{
+							{"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+							{"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
 						},
 					},
 				})

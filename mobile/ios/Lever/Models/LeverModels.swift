@@ -152,6 +152,7 @@ struct ModelOption: Codable, Sendable, Equatable, Identifiable, Hashable {
     let defaultEffort: String?
     let fast: Bool?
     let speeds: [String]?
+    var images: Bool? = nil
 
     var availableSpeeds: [String] {
         let raw = (speeds?.isEmpty == false ? speeds! : (fast == true ? ["fast"] : []))

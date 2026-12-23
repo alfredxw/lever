@@ -85,6 +85,8 @@ type acpRuntime struct {
 	cleanup          func()
 	sessionDB        *antigravitySessionDB
 	dshFlash         bool
+	dshPreset        *dshPermissionPreset
+	dshAutoApprove   bool
 }
 
 // Models is the v1 model-selection shape still emitted by existing ACP agents.
@@ -104,8 +106,8 @@ type acpState struct {
 }
 
 func openACP(ctx context.Context, config model.Provider, cwd string, sink Sink, permission string) (*acpRuntime, error) {
-	if config.PluginID == "lever.dsh" && slices.Equal(config.Args, []string{"--profile", "acp"}) {
-		return openDSH(ctx, config, cwd, sink)
+	if isDSHACP(config) {
+		return openDSH(ctx, config, cwd, sink, permission)
 	}
 	return openACPWithAuth(ctx, config, cwd, sink, nil, permission)
 }
@@ -161,6 +163,9 @@ func openACPOptions(ctx context.Context, config model.Provider, cwd string, sink
 		if err := applyProfile(cmd, config); err != nil {
 			cancel()
 			return nil, false, err
+		}
+		if isDSH(config) {
+			cmd.Env = applyDSHPermissionEnv(cmd.Env, permission)
 		}
 	}
 	if spec, ok := agentCLIEnvFromContext(ctx); ok {
@@ -404,22 +409,84 @@ func (state acpState) activeModelContextWindow() int64 {
 	return 0
 }
 
+func (state acpState) activeModelImages() *bool {
+	if option := state.option(acp.SessionConfigOptionCategoryModel); option != nil {
+		for _, value := range acpChoices(option) {
+			if value.Value == option.CurrentValue {
+				if v, ok := value.Meta["images"].(bool); ok {
+					return new(v)
+				}
+			}
+		}
+	}
+	if state.Models != nil {
+		for _, value := range state.Models.AvailableModels {
+			if value.ModelID == state.Models.CurrentModelID {
+				if v, ok := value.Meta["images"].(bool); ok {
+					return new(v)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func acpModelMeta(meta map[string]any, isDefault bool, fallbackEfforts []string, fallbackDefault string) (images *bool, efforts []string, defaultEffort string) {
+	if v, ok := meta["images"].(bool); ok {
+		images = new(v)
+	}
+	if rawEfforts, ok := meta["efforts"].([]any); ok {
+		efforts = make([]string, 0, len(rawEfforts))
+		for _, raw := range rawEfforts {
+			if value := str(raw); value != "" {
+				efforts = append(efforts, value)
+			}
+		}
+		defaultEffort = str(meta["defaultEffort"])
+		if defaultEffort == "" && isDefault && fallbackDefault != "" && slices.Contains(efforts, fallbackDefault) {
+			defaultEffort = fallbackDefault
+		}
+		return images, efforts, defaultEffort
+	}
+	return images, fallbackEfforts, fallbackDefault
+}
+
 func (state acpState) catalog() model.Catalog {
 	catalog := model.Catalog{Models: []model.ModelInfo{}, Permissions: []model.PermissionInfo{}}
 	efforts, defaultEffort := []string{}, ""
 	if option := state.option(acp.SessionConfigOptionCategoryThoughtLevel); option != nil {
 		defaultEffort = string(option.CurrentValue)
 		for _, value := range acpChoices(option) {
-			efforts = append(efforts, string(value.Value))
+			if v := string(value.Value); v != "" {
+				efforts = append(efforts, v)
+			}
 		}
 	}
 	if option := state.option(acp.SessionConfigOptionCategoryModel); option != nil {
 		for _, value := range acpChoices(option) {
-			catalog.Models = append(catalog.Models, model.ModelInfo{ID: string(value.Value), Name: value.Name, Default: value.Value == option.CurrentValue, Efforts: efforts, DefaultEffort: defaultEffort})
+			isDefault := value.Value == option.CurrentValue
+			images, modelEfforts, modelDefaultEffort := acpModelMeta(value.Meta, isDefault, efforts, defaultEffort)
+			catalog.Models = append(catalog.Models, model.ModelInfo{
+				ID:            string(value.Value),
+				Name:          value.Name,
+				Images:        images,
+				Default:       isDefault,
+				Efforts:       modelEfforts,
+				DefaultEffort: modelDefaultEffort,
+			})
 		}
 	} else if state.Models != nil {
 		for _, value := range state.Models.AvailableModels {
-			catalog.Models = append(catalog.Models, model.ModelInfo{ID: value.ModelID, Name: value.Name, Default: value.ModelID == state.Models.CurrentModelID, Efforts: efforts, DefaultEffort: defaultEffort})
+			isDefault := value.ModelID == state.Models.CurrentModelID
+			images, modelEfforts, modelDefaultEffort := acpModelMeta(value.Meta, isDefault, efforts, defaultEffort)
+			catalog.Models = append(catalog.Models, model.ModelInfo{
+				ID:            value.ModelID,
+				Name:          value.Name,
+				Images:        images,
+				Default:       isDefault,
+				Efforts:       modelEfforts,
+				DefaultEffort: modelDefaultEffort,
+			})
 		}
 	}
 	if len(catalog.Models) == 0 {
@@ -921,6 +988,8 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 	selection := in.Selection
 	if c.preset != nil {
 		selection.Permission = c.preset.nativeMode
+	} else if c.dshPreset != nil && state.option(acp.SessionConfigOptionCategoryMode) == nil && state.Modes == nil {
+		selection.Permission = ""
 	}
 	if err = c.applySelection(setup, &state, selection); err != nil {
 		return c.setupFailure(ctx, setup, timeout, setupAction, err)
@@ -948,7 +1017,16 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 	if systemPromptAppend != "" {
 		promptInput.Profile.Instructions = ""
 	}
-	prompt, err := acpPromptWithLeadingCommand(promptInput, caps, advertised, leadingNative)
+	promptCaps := caps
+	if img := state.activeModelImages(); img != nil && !*img {
+		for _, file := range promptInput.Attachments {
+			if file.Image() {
+				return errors.New("The selected model does not accept images")
+			}
+		}
+		promptCaps.Images = false
+	}
+	prompt, err := acpPromptWithLeadingCommand(promptInput, promptCaps, advertised, leadingNative)
 	if err != nil {
 		return err
 	}
@@ -998,7 +1076,7 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 	if err != nil {
 		return err
 	}
-	if c.preset == nil && (state.option(acp.SessionConfigOptionCategoryMode) != nil || state.Modes != nil) {
+	if c.preset == nil && c.dshPreset == nil && (state.option(acp.SessionConfigOptionCategoryMode) != nil || state.Modes != nil) {
 		sink.EnablePermissionChanges(func(ctx context.Context, permission string) error {
 			c.mu.Lock()
 			active := c.active
@@ -1335,9 +1413,22 @@ func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMess
 		}
 		active := c.active && sameSession
 		sink := c.sink
+		autoApprove := c.dshAutoApprove
+		interaction := (c.antigravity || c.output != nil) && strings.HasPrefix(string(params.ToolCall.ToolCallId), "interaction_")
+		var autoOption acp.PermissionOptionId
+		var autoSelected bool
+		if active && !interaction && autoApprove && len(params.Options) > 0 {
+			autoOption, autoSelected = selectACPAutoApproveOption(params.Options)
+		}
+		var cachedTool *acpToolState
 		var finishErr error
-		if active && sink != nil && len(params.Options) > 0 {
-			_, knownTool := c.tools[string(params.ToolCall.ToolCallId)]
+		if active && sink != nil && len(params.Options) > 0 && !autoSelected {
+			var knownTool bool
+			cachedTool, knownTool = c.tools[string(params.ToolCall.ToolCallId)]
+			if cachedTool != nil {
+				copied := *cachedTool
+				cachedTool = &copied
+			}
 			if !knownTool && params.SessionId == c.session {
 				c.clearTurnReply()
 			}
@@ -1350,6 +1441,13 @@ func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMess
 		}
 		c.mu.Unlock()
 		cancelled := acp.RequestPermissionResponse{Outcome: acp.RequestPermissionOutcome{Cancelled: &acp.RequestPermissionOutcomeCancelled{}}}
+		if autoSelected {
+			return acp.RequestPermissionResponse{
+				Outcome: acp.RequestPermissionOutcome{
+					Selected: &acp.RequestPermissionOutcomeSelected{OptionId: autoOption},
+				},
+			}, nil
+		}
 		if finishErr != nil {
 			c.mu.Lock()
 			c.err = finishErr
@@ -1360,8 +1458,7 @@ func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMess
 		if !active || sink == nil || len(params.Options) == 0 {
 			return cancelled, nil
 		}
-		interaction := (c.antigravity || c.output != nil) && strings.HasPrefix(string(params.ToolCall.ToolCallId), "interaction_")
-		request := model.Request{Kind: "approval", Title: "Tool permission", Detail: pretty(params.ToolCall), Questions: []model.Question{}}
+		request := model.Request{Kind: "approval", Title: "Tool permission", Questions: []model.Question{}}
 		if interaction {
 			questionText := "Choose an option"
 			if params.ToolCall.Title != nil && strings.TrimSpace(*params.ToolCall.Title) != "" {
@@ -1390,15 +1487,7 @@ func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMess
 				}},
 			}
 		} else {
-			if params.ToolCall.Title != nil {
-				request.Title = *params.ToolCall.Title
-			}
-			if pres, ok := mcpHubToolDisplay("", request.Title, obj(params.ToolCall.RawInput)); ok {
-				request.Title = pres.Title
-				if formatted := pretty(pres.DisplayInput); formatted != "" {
-					request.Detail = formatted
-				}
-			}
+			request.Title, request.Detail = acpPermissionRequestPresentation(params.ToolCall, cachedTool, c.cwd)
 			for _, option := range params.Options {
 				request.Options = append(request.Options, model.RequestOption{ID: string(option.OptionId), Name: option.Name, Allow: option.Kind == acp.PermissionOptionKindAllowOnce || option.Kind == acp.PermissionOptionKindAllowAlways})
 				if request.AllowOnce == nil && option.Kind == acp.PermissionOptionKindAllowOnce {

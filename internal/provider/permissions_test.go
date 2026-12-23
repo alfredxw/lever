@@ -167,8 +167,8 @@ func TestACPDelegationUsesDeclaredModesForOpaqueIDs(t *testing.T) {
 }
 
 func TestACPWithoutPermissionModesAcceptsManagedPolicies(t *testing.T) {
-	config := model.Provider{ID: "dsh", Type: "acp", PluginID: "lever.dsh", Command: "dsh"}
-	discovered := model.Catalog{Provider: "dsh", Permissions: []model.PermissionInfo{}}
+	config := model.Provider{ID: "custom-acp", Type: "acp", Command: "custom-acp"}
+	discovered := model.Catalog{Provider: "custom-acp", Permissions: []model.PermissionInfo{}}
 
 	for _, tc := range []struct {
 		policy model.AgentPermissionPolicy
@@ -214,6 +214,66 @@ func TestACPWithoutPermissionModesAcceptsManagedPolicies(t *testing.T) {
 	}
 }
 
+func TestDSHPermissionPresetsAndPolicyResolution(t *testing.T) {
+	config := model.Provider{ID: "dsh", Type: "acp", PluginID: "lever.dsh", Command: "dsh", Args: []string{"--profile", "acp"}}
+	if NeedsPermissionDiscovery(config) {
+		t.Fatal("built-in dsh ACP provider should not require discovery before permission resolution")
+	}
+
+	// Synthesizes presets when the runtime does not advertise native ACP modes.
+	normalized := NormalizeCatalog(config, model.Catalog{Provider: "dsh", Permissions: []model.PermissionInfo{}})
+	if normalized.DefaultPermission != dshWorkspaceWrite || len(normalized.Permissions) != 2 || len(normalized.LegacyPermissions) != 1 {
+		t.Fatalf("unexpected synthesized dsh catalog: %+v", normalized)
+	}
+	for _, opt := range append(append([]model.PermissionInfo{}, normalized.Permissions...), normalized.LegacyPermissions...) {
+		if !opt.NextTurnOnly {
+			t.Errorf("expected NextTurnOnly on synthesized dsh option %q", opt.ID)
+		}
+	}
+
+	for _, discovered := range []*model.Catalog{nil, &normalized} {
+		for _, tc := range []struct {
+			policy model.AgentPermissionPolicy
+			global model.DefaultPermissionMode
+			want   string
+			status model.PermissionResolutionStatus
+		}{
+			{model.AgentPermissionAsk, model.DefaultPermissionAuto, dshWorkspaceWrite, model.PermissionResolutionExact},
+			{model.AgentPermissionAuto, model.DefaultPermissionAuto, dshWorkspaceWrite, model.PermissionResolutionSteppedDown},
+			{model.AgentPermissionFullAccess, model.DefaultPermissionAuto, dshDangerFullAccess, model.PermissionResolutionExact},
+			{model.AgentPermissionReadOnly, model.DefaultPermissionAuto, dshReadOnly, model.PermissionResolutionExact},
+			{model.AgentPermissionInherit, model.DefaultPermissionAuto, dshWorkspaceWrite, model.PermissionResolutionSteppedDown},
+			{model.AgentPermissionInherit, model.DefaultPermissionYOLO, dshDangerFullAccess, model.PermissionResolutionExact},
+		} {
+			res := ResolvePermissionPolicy(config, discovered, tc.policy, tc.global)
+			if res.Permission != tc.want || res.Status != tc.status {
+				t.Errorf("discovered=%t policy=%q global=%q: got (%q, %s), want (%q, %s)", discovered != nil, tc.policy, tc.global, res.Permission, res.Status, tc.want, tc.status)
+			}
+		}
+	}
+
+	if id, ok := CapPermission(config, &normalized, dshDangerFullAccess, "ask"); !ok || id != dshWorkspaceWrite {
+		t.Fatalf("CapPermission(ask) = (%q, %t), want (%q, true)", id, ok, dshWorkspaceWrite)
+	}
+	if id, ok := CapPermission(config, &normalized, dshDangerFullAccess, "read_only"); !ok || id != dshReadOnly {
+		t.Fatalf("CapPermission(read_only) = (%q, %t), want (%q, true)", id, ok, dshReadOnly)
+	}
+
+	// Preserves native ACP modes if a newer dsh release advertises them.
+	native := model.Catalog{
+		Provider:          "dsh",
+		DefaultPermission: "review-mode",
+		Permissions: []model.PermissionInfo{
+			{ID: "review-mode", Name: "Review safely"},
+			{ID: "build-mode", Name: "Build changes"},
+		},
+	}
+	kept := NormalizeCatalog(config, native)
+	if len(kept.Permissions) != 2 || kept.Permissions[0].ID != "review-mode" || kept.Permissions[1].ID != "build-mode" || len(kept.LegacyPermissions) != 0 {
+		t.Fatalf("native ACP modes should not be overwritten: %+v", kept)
+	}
+}
+
 func TestDefaultPermissionForModeAcrossProviders(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -226,6 +286,7 @@ func TestDefaultPermissionForModeAcrossProviders(t *testing.T) {
 		{"pi", model.Provider{ID: "pi", Type: "pi"}, "accept_edits", "full_access"},
 		{"antigravity-cli", model.Provider{ID: "antigravity", Type: "antigravity", Command: "agy"}, "auto", "turbo"},
 		{"antigravity-managed", model.Provider{ID: "agy-managed", Type: "antigravity"}, "", ""},
+		{"dsh", model.Provider{ID: "dsh", Type: "acp", PluginID: "lever.dsh", Command: "dsh", Args: []string{"--profile", "acp"}}, dshWorkspaceWrite, dshDangerFullAccess},
 		{"acp", model.Provider{ID: "custom", Type: "acp"}, "", ""},
 	}
 	for _, tc := range cases {

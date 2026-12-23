@@ -608,3 +608,86 @@ func formatACPDiff(diff *acp.ToolCallContentDiff) string {
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
+
+func selectACPAutoApproveOption(options []acp.PermissionOption) (acp.PermissionOptionId, bool) {
+	for _, option := range options {
+		if option.Kind == acp.PermissionOptionKindAllowOnce {
+			return option.OptionId, true
+		}
+	}
+	for _, option := range options {
+		if option.Kind == acp.PermissionOptionKindAllowAlways {
+			return option.OptionId, true
+		}
+	}
+	return "", false
+}
+
+func mergeACPPermissionToolCall(tc acp.ToolCallUpdate, cached *acpToolState) acp.ToolCallUpdate {
+	if cached == nil {
+		return tc
+	}
+	merged := tc
+	if (merged.Title == nil || strings.TrimSpace(*merged.Title) == "") && strings.TrimSpace(cached.Title) != "" {
+		title := strings.TrimSpace(cached.Title)
+		merged.Title = &title
+	}
+	if merged.Kind == nil && cached.Kind != "" {
+		kind := cached.Kind
+		merged.Kind = &kind
+	}
+	if merged.RawInput == nil && cached.RawInput != nil {
+		merged.RawInput = cached.RawInput
+	}
+	if len(merged.Locations) == 0 && len(cached.Locations) > 0 {
+		merged.Locations = cached.Locations
+	}
+	if len(merged.Content) == 0 && len(cached.Content) > 0 {
+		merged.Content = cached.Content
+	}
+	return merged
+}
+
+func acpPermissionRequestPresentation(tc acp.ToolCallUpdate, cached *acpToolState, cwd string) (title, detail string) {
+	merged := mergeACPPermissionToolCall(tc, cached)
+	title = "Tool permission"
+	if merged.Title != nil && strings.TrimSpace(*merged.Title) != "" {
+		title = strings.TrimSpace(*merged.Title)
+	}
+	if pres, ok := mcpHubToolDisplay("", title, obj(merged.RawInput)); ok {
+		title = pres.Title
+		if formatted := pretty(pres.DisplayInput); formatted != "" {
+			return title, clip(formatted)
+		}
+	}
+	if merged.RawInput != nil {
+		if formatted := acpPermissionInputDetail(merged.RawInput); formatted != "" {
+			return title, clip(formatted)
+		}
+	}
+	if len(merged.Locations) > 0 {
+		paths := make([]string, 0, len(merged.Locations))
+		for _, loc := range merged.Locations {
+			if p := acpDisplayPath(loc.Path, cwd); p != "" {
+				paths = append(paths, p)
+			}
+		}
+		if len(paths) > 0 {
+			return title, strings.Join(paths, "\n")
+		}
+	}
+	return title, clip(pretty(merged))
+}
+
+func acpPermissionInputDetail(raw any) string {
+	switch v := raw.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	default:
+		text := strings.TrimSpace(pretty(v))
+		if text == "" || text == "{}" || text == "null" {
+			return ""
+		}
+		return text
+	}
+}

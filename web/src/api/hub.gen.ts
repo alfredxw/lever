@@ -181,6 +181,7 @@ export interface AvatarSpec {
 export interface ModelOption {
   id: string;
   name?: string;
+  images?: boolean;
   description?: string;
   resolvedModel?: string;
   efforts?: string[];
