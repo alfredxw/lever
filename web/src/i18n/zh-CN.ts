@@ -3593,6 +3593,10 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "terminal.tailTruncated": "已截取尾部",
   "terminal.sensitiveShortHint": "可能包含敏感凭据",
   "terminal.sensitiveHint": "捕获内容中可能包含令牌或密钥，发送前请确认；在输入框按 Backspace 可移除。",
+  "terminal.observing": "只看中",
+  "terminal.viewersCount": "{{count}} 端共享",
+  "terminal.takeControl": "接管控制",
+  "terminal.switchToObserve": "切为只看",
   "workspace.welcome": "你的 Agent 工作台",
   "workspace.description":
     "为每个搭档定义职责，在同一处对话、查看文件和审阅变更。",

@@ -3724,6 +3724,10 @@ export const enUS = {
   "terminal.tailTruncated": "tail clipped",
   "terminal.sensitiveShortHint": "May contain credentials",
   "terminal.sensitiveHint": "Captured output may include a token or secret. Review before sending, or press Backspace in the input to remove it.",
+  "terminal.observing": "Observing",
+  "terminal.viewersCount": "{{count}} viewers",
+  "terminal.takeControl": "Take control",
+  "terminal.switchToObserve": "Observe",
   "workspace.welcome": "Your Agent workbench",
   "workspace.description":
     "Define each partner’s role. Chat, browse files and review changes in one place.",

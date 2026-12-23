@@ -194,6 +194,13 @@ export default function TerminalPane({
   const [restarting, setRestarting] = useState(false);
   const [trimmed, setTrimmed] = useState(false);
   const [status, setStatus] = useState<Status>({ type: "connecting" });
+  const [viewerMode, setViewerMode] = useState<"control" | "observe">(
+    readOnly ? "observe" : "control",
+  );
+  const [viewerCount, setViewerCount] = useState(1);
+  const sendControlRef = useRef<((next: "control" | "observe") => void) | null>(
+    null,
+  );
   const [selectionLines, setSelectionLines] = useState(0);
   const [failedNotice, setFailedNotice] = useState<FailedCommandNotice | null>(
     null,
@@ -371,6 +378,53 @@ export default function TerminalPane({
       const text = normalizeTerminalSnippetText(term.getSelection());
       setSelectionLines(text ? countLines(text) : 0);
     });
+    const useV3 = host.capabilities.terminalV3;
+    const clientType = host.isRemote ? "web" : "desktop";
+    let socket: WebSocket | undefined;
+    let timer: number | undefined;
+    let initialCommandTimer: number | undefined;
+    let sawOutput = false;
+    let disposed = false;
+    let writable = false;
+    let finished = false;
+    let applyingSize = false;
+    let activeMode: "control" | "observe" = readOnly ? "observe" : "control";
+    let reconnectSince: number | undefined;
+    let lastSeq = 0;
+    let generation: string | undefined;
+    let requestedSize = { cols: term.cols, rows: term.rows };
+    const result = (value: TerminalResult) => {
+      setStatus(value);
+      notifyResult.current?.(value);
+    };
+    const send = (message: object) => {
+      if (socket?.readyState === WebSocket.OPEN)
+        socket.send(JSON.stringify(message));
+    };
+    const applyMode = (
+      nextMode: "control" | "observe",
+      nextCount?: number,
+    ) => {
+      activeMode = nextMode;
+      setViewerMode(nextMode);
+      if (typeof nextCount === "number" && nextCount > 0) {
+        setViewerCount(nextCount);
+      }
+      term.options.disableStdin =
+        readOnly || !writable || nextMode !== "control";
+    };
+    sendControlRef.current = (next) => {
+      if (readOnly || !writable || finished) return;
+      if (next === "control") {
+        send({ type: "control", ...requestedSize });
+      } else {
+        send({ type: "observe" });
+      }
+      if (!useV3) {
+        applyMode(next);
+        if (next === "control") send({ type: "resize", ...requestedSize });
+      }
+    };
     term.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown" || readOnly) return true;
       const mod = isMac
@@ -387,30 +441,29 @@ export default function TerminalPane({
         }
         return false;
       }
+      // On Hub Web, typing while focused in observe mode seamlessly claims control.
+      if (
+        host.isRemote &&
+        writable &&
+        activeMode === "observe" &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        (event.key.length === 1 ||
+          event.key === "Enter" ||
+          event.key === "Backspace")
+      ) {
+        sendControlRef.current?.("control");
+      }
       return true;
     });
-    let socket: WebSocket | undefined;
-    let timer: number | undefined;
-    let initialCommandTimer: number | undefined;
-    let sawOutput = false;
-    let disposed = false;
-    let writable = false;
-    let finished = false;
-    let applyingSize = false;
-    let reconnectSince: number | undefined;
-    let lastSeq = 0;
-    let generation: string | undefined;
-    let requestedSize = { cols: term.cols, rows: term.rows };
-    const result = (value: TerminalResult) => {
-      setStatus(value);
-      notifyResult.current?.(value);
-    };
-    const send = (message: object) => {
-      if (socket?.readyState === WebSocket.OPEN)
-        socket.send(JSON.stringify(message));
-    };
     const input = (data: Uint8Array) => {
-      if (readOnly || !writable || socket?.readyState !== WebSocket.OPEN)
+      if (
+        readOnly ||
+        !writable ||
+        activeMode !== "control" ||
+        socket?.readyState !== WebSocket.OPEN
+      )
         return;
       if (socket.bufferedAmount + data.byteLength > 1 << 20) {
         socket.close();
@@ -427,11 +480,23 @@ export default function TerminalPane({
         initialCommandTimer = undefined;
       }
       const pending = initialCommandRef.current;
-      if (!pending || disposed || finished || readOnly || !writable) return;
+      if (
+        !pending ||
+        disposed ||
+        finished ||
+        readOnly ||
+        !writable ||
+        activeMode !== "control"
+      )
+        return;
       consumedInitialCommandRef.current = true;
       initialCommandRef.current = undefined;
       consumeInitialCommandRef.current?.();
-      input(encoder.encode(pending + "\r"));
+      if (useV3) {
+        send({ type: "init", command: pending });
+      } else {
+        input(encoder.encode(pending + "\r"));
+      }
     };
     const scheduleInitialCommand = (delayMs: number) => {
       window.clearTimeout(initialCommandTimer);
@@ -454,7 +519,8 @@ export default function TerminalPane({
         cols: Math.max(2, Math.min(size.cols, 500)),
         rows: Math.max(1, Math.min(size.rows, 300)),
       };
-      if (writable) send({ type: "resize", ...requestedSize });
+      if (writable && activeMode === "control")
+        send({ type: "resize", ...requestedSize });
     };
     const observer = new ResizeObserver(resize);
     observer.observe(element);
@@ -473,11 +539,12 @@ export default function TerminalPane({
       const url = new URL(host.apiUrl(path), location.href);
       url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
       url.searchParams.set("terminalId", terminalId);
-      if (!readOnly && !startedRef.current) url.searchParams.set("start", "1");
+      if (!readOnly) url.searchParams.set("start", "1");
       url.searchParams.set("cols", String(requestedSize.cols));
       url.searchParams.set("rows", String(requestedSize.rows));
       url.searchParams.set("clientId", clientIdRef.current);
-      url.searchParams.set("clientType", "desktop");
+      url.searchParams.set("clientType", clientType);
+      if (useV3) url.searchParams.set("proto", "3");
       if (readOnly) url.searchParams.set("mode", "observe");
       if (lastSeq > 0 && generation) {
         url.searchParams.set("afterSeq", String(lastSeq));
@@ -501,7 +568,13 @@ export default function TerminalPane({
           term.write(new Uint8Array(data), () => {
             if (active()) {
               send({ type: "ack" });
-              if (firstOutput && writable && initialCommandRef.current) {
+              if (
+                firstOutput &&
+                !useV3 &&
+                writable &&
+                activeMode === "control" &&
+                initialCommandRef.current
+              ) {
                 scheduleInitialCommand(50);
               }
             }
@@ -518,18 +591,45 @@ export default function TerminalPane({
               resync?: boolean;
               seq?: number;
               generation?: string;
+              mode?: "control" | "observe";
+              viewerCount?: number;
             }
           | { type: "size"; cols: number; rows: number; seq?: number }
-          | { type: "ready"; seq?: number; generation?: string }
+          | {
+              type: "ready";
+              seq?: number;
+              generation?: string;
+              mode?: "control" | "observe";
+              viewerCount?: number;
+            }
+          | {
+              type: "state";
+              mode?: "control" | "observe";
+              viewerCount?: number;
+            }
           | { type: "ended" }
           | { type: "busy" }
           | { type: "exit"; code: number }
           | { type: "error"; message: string };
         switch (message.type) {
           case "replay":
+            // Suppress stdin/VT query replies during both initial replay and
+            // mid-session resync until the matching ready frame arrives.
+            writable = false;
+            term.options.disableStdin = true;
             setTrimmed(message.trimmed);
             if (typeof message.seq === "number") lastSeq = message.seq;
             if (message.generation) generation = message.generation;
+            if (message.mode || typeof message.viewerCount === "number") {
+              applyMode(
+                readOnly
+                  ? "observe"
+                  : message.mode === "observe"
+                    ? "observe"
+                    : "control",
+                message.viewerCount,
+              );
+            }
             if (!startedRef.current) {
               startedRef.current = true;
               notifyStarted.current?.();
@@ -549,24 +649,56 @@ export default function TerminalPane({
             if (typeof message.seq === "number") lastSeq = message.seq;
             afterOutput(() => applySize(message.cols, message.rows));
             break;
-          case "ready":
+          case "ready": {
             if (typeof message.seq === "number") lastSeq = message.seq;
             if (message.generation) generation = message.generation;
+            const nextMode: "control" | "observe" = readOnly
+              ? "observe"
+              : message.mode === "observe"
+                ? "observe"
+                : "control";
+            const nextCount = message.viewerCount;
             afterOutput(() => {
               if (connection.readyState !== WebSocket.OPEN || finished) return;
               writable = true;
               reconnectSince = undefined;
-              term.options.disableStdin = readOnly;
-              send({ type: "resize", ...requestedSize });
+              applyMode(nextMode, nextCount);
+              if (nextMode === "control") {
+                send({ type: "resize", ...requestedSize });
+              }
               setStatus({ type: "ready" });
-              if (initialCommandRef.current) {
-                scheduleInitialCommand(sawOutput ? 50 : 1200);
+              if (initialCommandRef.current && nextMode === "control") {
+                if (useV3) {
+                  flushInitialCommand();
+                } else {
+                  scheduleInitialCommand(sawOutput ? 50 : 1200);
+                }
               }
             });
             break;
+          }
+          case "state": {
+            const prevMode = activeMode;
+            const nextMode: "control" | "observe" = readOnly
+              ? "observe"
+              : message.mode === "observe"
+                ? "observe"
+                : "control";
+            applyMode(nextMode, message.viewerCount);
+            if (
+              writable &&
+              nextMode === "control" &&
+              prevMode !== "control"
+            ) {
+              send({ type: "resize", ...requestedSize });
+            }
+            break;
+          }
           case "busy":
             break; // The previous connection is still being released.
-          default:
+          case "exit":
+          case "ended":
+          case "error":
             finished = true;
             writable = false;
             term.options.disableStdin = true;
@@ -577,6 +709,9 @@ export default function TerminalPane({
                   : message,
               ),
             );
+            break;
+          default:
+            break;
         }
       };
       connection.onclose = (event) => {
@@ -613,6 +748,7 @@ export default function TerminalPane({
       failedBlockRef.current = null;
       setSelectionLines(0);
       setFailedNotice(null);
+      sendControlRef.current = null;
       socket?.close();
       term.dispose();
       element.removeAttribute("title");
@@ -638,9 +774,10 @@ export default function TerminalPane({
 
   useEffect(() => {
     if (terminal.current) {
-      terminal.current.options.cursorBlink = selected && !readOnly;
+      terminal.current.options.cursorBlink =
+        selected && !readOnly && viewerMode === "control";
     }
-  }, [selected, readOnly, attempt]);
+  }, [selected, readOnly, viewerMode, attempt]);
 
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
@@ -739,6 +876,39 @@ export default function TerminalPane({
       onContextMenu={handleContextMenu}
     >
       <div className="terminal-surface" ref={container} />
+      {!readOnly &&
+        status.type === "ready" &&
+        (viewerMode === "observe" || viewerCount > 1) && (
+          <div
+            className="terminal-control-bar"
+            role="status"
+            onMouseDown={(event) => event.preventDefault()}
+          >
+            <span className="terminal-bar-meta tabular-nums">
+              {viewerMode === "observe"
+                ? viewerCount > 1
+                  ? `${t("terminal.observing")} · ${t("terminal.viewersCount", { count: viewerCount })}`
+                  : t("terminal.observing")
+                : t("terminal.viewersCount", { count: viewerCount })}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() =>
+                sendControlRef.current?.(
+                  viewerMode === "observe" ? "control" : "observe",
+                )
+              }
+            >
+              {t(
+                viewerMode === "observe"
+                  ? "terminal.takeControl"
+                  : "terminal.switchToObserve",
+              )}
+            </Button>
+          </div>
+        )}
       {canSendToChat && hasSelection && (
         <div
           className="terminal-selection-bar"

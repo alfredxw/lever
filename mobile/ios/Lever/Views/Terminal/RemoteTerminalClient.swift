@@ -70,6 +70,7 @@ final class RemoteTerminalClient {
         let clientType: String
         let afterSeq: Int64?
         let generation: String?
+        let proto: Int
     }
     private struct GridSize: Equatable { let cols, rows: Int }
     private struct Control: Decodable {
@@ -77,7 +78,7 @@ final class RemoteTerminalClient {
         let cols, rows, code, viewerCount: Int?
         let seq: Int64?
         let incremental, resync: Bool?
-        let generation, mode, message: String?
+        let generation, mode, controllerType, message: String?
     }
 
     func refreshTerminals(device: String, agent: String, session: String?) async -> [RemoteTerminalSummary] {
@@ -245,12 +246,14 @@ final class RemoteTerminalClient {
         guard mode != next else { return }
         mode = next
         guard ready else { return }
-        enqueue(.string("{\"type\":\"\(next.rawValue)\"}"))
-        status = next == .observe ? L("只看中", "View-only") : L("已连接", "Connected")
         if next == .control {
+            enqueue(.string("{\"type\":\"control\",\"cols\":\(size.cols),\"rows\":\(size.rows)}"))
             lastSentSize = nil
             sendResizeIfNeeded()
+        } else {
+            enqueue(.string("{\"type\":\"observe\"}"))
         }
+        status = next == .observe ? L("只看中", "View-only") : L("已连接", "Connected")
     }
 
     func connect(device: String, agent: String, session: String?) async {
@@ -280,7 +283,8 @@ final class RemoteTerminalClient {
                 clientId: clientId,
                 clientType: "mobile",
                 afterSeq: lastSeq > 0 ? lastSeq : nil,
-                generation: lastSeq > 0 ? generation : nil
+                generation: lastSeq > 0 ? generation : nil,
+                proto: 3
             )
 
             var terminalStop = false
@@ -331,10 +335,14 @@ final class RemoteTerminalClient {
                             let control = try JSONDecoder().decode(Control.self, from: Data(json.utf8))
                             switch control.type {
                             case "replay":
+                                ready = false
                                 startedCurrent = true
                                 if let seq = control.seq { lastSeq = seq }
                                 if let gen = control.generation { generation = gen }
                                 if let vc = control.viewerCount { activeViewerCount = vc }
+                                if let serverMode = control.mode, let parsed = RemoteTerminalMode(rawValue: serverMode) {
+                                    mode = parsed
+                                }
                                 if control.incremental != true || control.resync == true {
                                     view?.resetToInitialState()
                                 }
@@ -343,6 +351,19 @@ final class RemoteTerminalClient {
                                     let next = GridSize(cols: cols, rows: rows)
                                     remoteSize = next
                                     applyRemoteSize(next)
+                                }
+                            case "state":
+                                let prevMode = mode
+                                if let vc = control.viewerCount { activeViewerCount = vc }
+                                if let serverMode = control.mode, let parsed = RemoteTerminalMode(rawValue: serverMode) {
+                                    mode = parsed
+                                }
+                                if connected {
+                                    status = mode == .observe ? L("只看中", "View-only") : L("已连接", "Connected")
+                                }
+                                if ready && mode == .control && prevMode != .control {
+                                    lastSentSize = nil
+                                    sendResizeIfNeeded()
                                 }
                             case "size":
                                 if let seq = control.seq { lastSeq = seq }

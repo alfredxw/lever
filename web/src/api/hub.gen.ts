@@ -602,6 +602,7 @@ export const FeatureChatControls = "chat_controls_v1";
 export const FeatureDesktop = "desktop_v1";
 export const FeatureTerminal = "terminal_v1";
 export const FeatureTerminalV2 = "terminal_v2";
+export const FeatureTerminalV3 = "terminal_v3";
 export const FeatureDelegationTargets = "delegation_targets_v1";
 export const FeatureDelegate = "delegation_v1";
 export const FeatureManage = "agent_manage_v1";
@@ -620,7 +621,7 @@ export const FeatureUsage = "usage_v1";
 export const FeatureBackgroundTopicModel = "background_topic_model_v1";
 export const FeatureSubagentModel = "subagent_model_v1";
 export const FeatureModelRefresh = "model_refresh_v1";
-export type Feature = typeof FeatureWorkspaceAssets | typeof FeatureSSHGateway | typeof FeatureSSHIngress | typeof FeatureNativeBootstrap | typeof FeatureAgentSkills | typeof FeatureHealth | typeof FeatureChatControls | typeof FeatureDesktop | typeof FeatureTerminal | typeof FeatureTerminalV2 | typeof FeatureDelegationTargets | typeof FeatureDelegate | typeof FeatureManage | typeof FeatureGit | typeof FeaturePeer | typeof FeatureTunnel | typeof FeatureFiles | typeof FeatureHostFiles | typeof FeatureWorks | typeof FeatureAutomations | typeof FeatureMailbox | typeof FeatureLiveRuns | typeof FeaturePushNotices | typeof FeatureClearSync | typeof FeatureUsage | typeof FeatureBackgroundTopicModel | typeof FeatureSubagentModel | typeof FeatureModelRefresh;
+export type Feature = typeof FeatureWorkspaceAssets | typeof FeatureSSHGateway | typeof FeatureSSHIngress | typeof FeatureNativeBootstrap | typeof FeatureAgentSkills | typeof FeatureHealth | typeof FeatureChatControls | typeof FeatureDesktop | typeof FeatureTerminal | typeof FeatureTerminalV2 | typeof FeatureTerminalV3 | typeof FeatureDelegationTargets | typeof FeatureDelegate | typeof FeatureManage | typeof FeatureGit | typeof FeaturePeer | typeof FeatureTunnel | typeof FeatureFiles | typeof FeatureHostFiles | typeof FeatureWorks | typeof FeatureAutomations | typeof FeatureMailbox | typeof FeatureLiveRuns | typeof FeaturePushNotices | typeof FeatureClearSync | typeof FeatureUsage | typeof FeatureBackgroundTopicModel | typeof FeatureSubagentModel | typeof FeatureModelRefresh;
 export interface BrowseRootInfo {
   id: string;
   name: string;

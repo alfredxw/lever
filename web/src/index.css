@@ -4088,6 +4088,7 @@ button.pending-mark:focus-visible {
 }
 .terminal-actions,
 .terminal-status,
+.terminal-control-bar,
 .terminal-selection-bar,
 .terminal-failed-bar {
   display: flex;
@@ -4098,6 +4099,16 @@ button.pending-mark:focus-visible {
   background: var(--popover);
   box-shadow: var(--shadow-surface);
   color: var(--muted-foreground);
+}
+.terminal-control-bar {
+  position: absolute;
+  z-index: 3;
+  inset-block-start: 10px;
+  inset-inline-end: var(--sidebar-gutter);
+  max-width: calc(100% - 2 * var(--sidebar-gutter));
+  gap: 2px;
+  padding: 2px 4px 2px 8px;
+  font-size: 12px;
 }
 .terminal-selection-bar,
 .terminal-failed-bar {

@@ -71,6 +71,7 @@ export interface HostCapabilities {
   readonly files: boolean;
   readonly diff: boolean;
   readonly terminal: boolean;
+  readonly terminalV3: boolean;
   readonly profile: boolean;
   readonly browser: boolean;
   readonly notes: boolean;
@@ -88,6 +89,7 @@ const LOCAL_CAPABILITIES: HostCapabilities = {
   files: true,
   diff: true,
   terminal: true,
+  terminalV3: true,
   profile: true,
   browser: true,
   notes: true,
@@ -115,6 +117,8 @@ export function computeHostCapabilities(
   const terminal =
     node.accessLevel === "admin" &&
     Boolean(node.features?.includes("terminal_v1"));
+  const terminalV3 =
+    terminal && Boolean(node.features?.includes("terminal_v3"));
   const profile = canManage;
   const automations = Boolean(
     canWorkspace && node.features?.includes("automations_v1"),
@@ -133,6 +137,7 @@ export function computeHostCapabilities(
     files,
     diff,
     terminal,
+    terminalV3,
     profile,
     browser: false,
     notes: canWorkspace,

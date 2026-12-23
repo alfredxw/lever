@@ -248,6 +248,15 @@ function migrateLegacyRemoteWorkspaces(
   }
 }
 
+function clearRestoredTerminalStarted(layout: TerminalLayout): TerminalLayout {
+  if ("id" in layout) return { id: layout.id };
+  return {
+    direction: layout.direction,
+    first: clearRestoredTerminalStarted(layout.first),
+    second: clearRestoredTerminalStarted(layout.second),
+  };
+}
+
 function readWorkspaces(storageKey = "lever:workspaces"): WorkspaceState {
   try {
     const saved: Record<
@@ -260,6 +269,16 @@ function readWorkspaces(storageKey = "lever:workspaces"): WorkspaceState {
     let order = 0;
     const workspaces = Object.fromEntries(
       Object.entries(saved).map(([id, workspace]) => {
+        const tabs = workspace.tabs?.map((tab) =>
+          tab.kind === "terminal" && tab.terminalLayout
+            ? {
+                ...tab,
+                terminalLayout: clearRestoredTerminalStarted(
+                  tab.terminalLayout,
+                ),
+              }
+            : tab,
+        );
         // Older workspaces only recorded the order within each Agent.
         const tabHistory = workspace.tabHistory?.map((entry, index) => {
           const visit =
@@ -289,6 +308,7 @@ function readWorkspaces(storageKey = "lever:workspaces"): WorkspaceState {
           id,
           normalizeWorkspaceChatHub(id, {
             ...workspace,
+            ...(tabs ? { tabs } : {}),
             tabHistory,
             tabLeftOrder,
           }),

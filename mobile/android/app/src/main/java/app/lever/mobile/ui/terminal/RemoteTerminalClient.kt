@@ -103,6 +103,7 @@ class RemoteTerminalClient {
         val clientType: String = "mobile",
         val afterSeq: Long? = null,
         val generation: String? = null,
+        val proto: Int = 3,
     )
 
     @Serializable
@@ -121,6 +122,7 @@ class RemoteTerminalClient {
         val resync: Boolean? = null,
         val generation: String? = null,
         val mode: String? = null,
+        val controllerType: String? = null,
         val viewerCount: Int? = null,
         val message: String? = null,
     )
@@ -332,10 +334,12 @@ class RemoteTerminalClient {
             },
         )
         if (ready) {
-            socket?.send("""{"type":"${next.wireValue}"}""")
             if (next == RemoteTerminalMode.CONTROL) {
+                socket?.send("""{"type":"control","cols":$cols,"rows":$rows}""")
                 lastSentSize = null
                 sendResizeNow()
+            } else {
+                socket?.send("""{"type":"observe"}""")
             }
         }
     }
@@ -444,18 +448,51 @@ class RemoteTerminalClient {
                             }.getOrNull() ?: return
                             when (ctrl.type) {
                                 "replay" -> {
+                                    ready = false
+                                    emitSurface(TerminalSurfaceCommand.ReadOnly(true))
                                     startedCurrent = true
                                     ctrl.seq?.let { lastSeq = it }
                                     ctrl.generation?.let { generation = it }
                                     ctrl.viewerCount?.let { vc ->
                                         _uiState.value = _uiState.value.copy(viewerCount = vc)
                                     }
+                                    val replayMode = when (ctrl.mode) {
+                                        "observe" -> RemoteTerminalMode.OBSERVE
+                                        "control" -> RemoteTerminalMode.CONTROL
+                                        else -> mode
+                                    }
+                                    mode = replayMode
                                     if (ctrl.incremental != true || ctrl.resync == true) {
                                         emitSurface(TerminalSurfaceCommand.Reset)
                                     }
                                     if (ctrl.cols != null && ctrl.rows != null) {
                                         lastSentSize = ctrl.cols to ctrl.rows
                                         emitSurface(TerminalSurfaceCommand.Resize(ctrl.cols, ctrl.rows))
+                                    }
+                                }
+                                "state" -> {
+                                    val prevMode = mode
+                                    val resolvedMode = when (ctrl.mode) {
+                                        "observe" -> RemoteTerminalMode.OBSERVE
+                                        "control" -> RemoteTerminalMode.CONTROL
+                                        else -> mode
+                                    }
+                                    mode = resolvedMode
+                                    if (ready) {
+                                        emitSurface(TerminalSurfaceCommand.ReadOnly(resolvedMode == RemoteTerminalMode.OBSERVE))
+                                    }
+                                    _uiState.value = _uiState.value.copy(
+                                        mode = resolvedMode,
+                                        viewerCount = ctrl.viewerCount ?: _uiState.value.viewerCount,
+                                        status = if (_uiState.value.connected) {
+                                            if (resolvedMode == RemoteTerminalMode.OBSERVE) L("只看中", "Observing") else L("已连接", "Connected")
+                                        } else {
+                                            _uiState.value.status
+                                        },
+                                    )
+                                    if (ready && resolvedMode == RemoteTerminalMode.CONTROL && prevMode != RemoteTerminalMode.CONTROL) {
+                                        lastSentSize = null
+                                        sendResizeNow()
                                     }
                                 }
                                 "size" -> {
