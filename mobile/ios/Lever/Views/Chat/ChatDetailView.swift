@@ -46,53 +46,29 @@ struct ChatDetailView: View {
         self.onOpenChat = onOpenChat
         self.onLiveChatRouteChange = onLiveChatRouteChange
         self.onBottomBarHeightChange = onBottomBarHeightChange
-        _currentScope = State(initialValue: route.scope)
-        let resolvedChatId: String? = (route.scope == .chat) ? route.chatId : nil
-        let resolvedIsPrivate: Bool = (route.scope == .chat) ? route.isPrivate : false
+        let canonical = store.defaultSendChat(deviceId: route.deviceId, agentId: route.agentId)
+        let resolvedChatId: String? = (route.chatId?.isEmpty == false) ? route.chatId : canonical?.chatId
+        let resolvedIsPrivate: Bool = (route.chatId?.isEmpty == false) ? route.isPrivate : (canonical?.isPrivate ?? false)
+        _currentScope = State(initialValue: resolvedChatId != nil ? .chat : .newChat)
         _currentChatId = State(initialValue: resolvedChatId)
         _currentIsPrivate = State(initialValue: resolvedIsPrivate)
-        let initialDraftChatId: String? = (route.scope == .allTopics)
-            ? store.defaultSendChat(deviceId: route.deviceId, agentId: route.agentId)?.chatId
-            : resolvedChatId
-        let initialKey = initialDraftChatId.map { store.chatDraftKey(deviceId: route.deviceId, chatId: $0) }
+        let initialKey = resolvedChatId.map { store.chatDraftKey(deviceId: route.deviceId, chatId: $0) }
             ?? store.newChatDraftKey(deviceId: route.deviceId, agentId: route.agentId)
         if let draft = store.composerDraft(forKey: initialKey) {
             _composerText = State(initialValue: draft.text)
-            _composeNewTopic = State(initialValue: route.scope == .allTopics ? true : draft.composeNewTopic)
+            _composeNewTopic = State(initialValue: route.startWithNewTopic ? true : draft.composeNewTopic)
+            _sideModeEnabled = State(initialValue: draft.side == true)
             _selectedWorkingCopyId = State(initialValue: draft.workingCopyId)
             _draftReferences = State(initialValue: draft.references)
             _draftAttachments = State(initialValue: draft.attachments.map(DraftAttachmentItem.fromPersisted))
             _afterRunIds = State(initialValue: draft.afterRunIds)
             _comparisonAgentIds = State(initialValue: draft.comparisonAgents)
             _comparisonSharedScope = State(initialValue: draft.comparisonSharedScope ?? false)
-        } else if route.scope != .allTopics {
-            _composeNewTopic = State(initialValue: !MasterAgentIdentity.isMasterAgent(
-                store: store, deviceId: route.deviceId, agentId: route.agentId
-            ))
+        } else {
+            _composeNewTopic = State(initialValue: route.startWithNewTopic)
         }
 
-        if route.scope == .allTopics {
-            _awaitingFreshUnreadFetch = State(initialValue: false)
-            _openUnreadBaseline = State(initialValue: OpenUnreadBaseline(sessionId: nil, readCursor: 0))
-            let allKey = "\(route.deviceId)|all|\(route.agentId)"
-            let allSnap = store.agentTopicsSnapshot(deviceId: route.deviceId, agentId: route.agentId)
-            let allTailID = allSnap.entries.last.map { store.stableViewID(for: $0.id) }
-            if let saved = store.savedScrollState(forKey: allKey) {
-                if !saved.isFresh(activitySequence: 0, tailViewID: allTailID) {
-                    store.clearSavedScrollState(forKey: allKey)
-                } else if !saved.isAtBottom,
-                          let savedID = saved.anchorViewID,
-                          let idx = allSnap.entries.firstIndex(where: { store.stableViewID(for: $0.id) == savedID }) {
-                    _unreadAnchorID = State(initialValue: savedID)
-                    _unreadAnchorOffsetFromTop = State(initialValue: saved.anchorOffsetFromTop)
-                    _unreadAnchorRequest = State(initialValue: 1)
-                    let needed = min(allSnap.entries.count, allSnap.entries.count - idx + 4)
-                    if needed > Self.initialVisibleEntryLimit {
-                        _visibleEntryLimit = State(initialValue: needed)
-                    }
-                }
-            }
-        } else if let cid = resolvedChatId {
+        if let cid = resolvedChatId {
             _awaitingFreshUnreadFetch = State(initialValue: true)
             let snap = store.timelineSnapshot(deviceId: route.deviceId, chatId: cid, isPrivate: resolvedIsPrivate)
             let initialMain = snap.mainSession ?? store.mergedIndex(for: route.deviceId).first {
@@ -175,7 +151,8 @@ struct ChatDetailView: View {
 
     // Desktop-aligned Composer state (Default: Topic mode!)
     @State private var composerText = ""
-    @State private var composeNewTopic = true
+    @State private var composeNewTopic = false
+    @State private var sideModeEnabled = false
     @State private var selectedProviderId: String?
     @State private var selectedModelId: String?
     @State private var selectedEffort: String?
@@ -234,6 +211,8 @@ struct ChatDetailView: View {
     @State private var showMasterHistorySheet = false
     @State private var showMasterPadSheet = false
     @State private var showMasterProfileSheet = false
+    @State private var isResettingContext = false
+    @State private var undoingContextResetId: String? = nil
 
     private var isMasterChat: Bool {
         MasterAgentIdentity.isMasterAgent(store: store, deviceId: route.deviceId, agentId: route.agentId)
@@ -262,7 +241,19 @@ struct ChatDetailView: View {
     }
 
     private var isAllTopicsMode: Bool {
-        currentScope == .allTopics
+        false
+    }
+
+    private var canonicalMainChatTarget: (chatId: String, isPrivate: Bool)? {
+        store.defaultSendChat(deviceId: route.deviceId, agentId: route.agentId)
+    }
+
+    private var isViewingLegacyChat: Bool {
+        guard let cid = currentChatId, !cid.isEmpty,
+              let canonical = canonicalMainChatTarget else {
+            return false
+        }
+        return cid != canonical.chatId
     }
 
     private var agentTopicsSnap: AgentTopicsSnapshot {
@@ -308,14 +299,7 @@ struct ChatDetailView: View {
     }
 
     private var navigationBarTitle: String {
-        switch currentScope {
-        case .allTopics:
-            return agentName
-        case .chat:
-            return currentChatTitle
-        case .newChat:
-            return L("新对话", "New Chat")
-        }
+        isViewingLegacyChat ? currentChatTitle : agentName
     }
 
     private var hasDrawerUnreadDot: Bool {
@@ -471,7 +455,8 @@ struct ChatDetailView: View {
         }
 
         var timelineEstimatedHeight: CGFloat? {
-            foldedCleared ? 36 : nil
+            if case .contextReset = entry { return 44 }
+            return foldedCleared ? 36 : nil
         }
     }
 
@@ -662,6 +647,31 @@ struct ChatDetailView: View {
                     shouldAnimate: shouldAnimate,
                     shouldHighlight: shouldHighlight
                 )
+            case .contextReset:
+                return DisplayEntry(
+                    id: viewID,
+                    entry: entry,
+                    agentName: curAgentName,
+                    agentAvatar: curAvatar,
+                    agentAvatarSpec: curAvatarSpec,
+                    agentRoots: [],
+                    primaryRootId: nil,
+                    isBusy: false,
+                    isSessionCleared: false,
+                    foldedCleared: false,
+                    watchSummary: nil,
+                    canRetry: false,
+                    syncTransition: nil,
+                    lazySteps: nil,
+                    isLoadingSteps: false,
+                    delegatedRuns: [],
+                    localChildRequests: [:],
+                    comparisonResults: [],
+                    isLoadingComparison: false,
+                    comparisonError: nil,
+                    shouldAnimate: shouldAnimate,
+                    shouldHighlight: false
+                )
             }
         }
     }
@@ -712,15 +722,16 @@ struct ChatDetailView: View {
             let results = store.comparisonResults(deviceId: route.deviceId, comparisonId: comp.id)
             let doneCount = results.filter { $0.run.status == "completed" }.count
             return "comparison:\(comp.id)|\(results.count)|\(doneCount)"
+        case .contextReset(let reset, _):
+            return "context-reset:\(reset.id)"
         }
     }
 
     private var mainReadToken: String? {
         guard !isAllTopicsMode,
               let main = snapshot.mainSession,
-              let uSeq = main.unreadSequence,
-              uSeq > 0 else { return nil }
-        return "\(main.id):\(uSeq)"
+              store.isSessionUnread(deviceId: route.deviceId, session: main) else { return nil }
+        return "\(main.id):\(main.unreadSequence ?? 0):\(main.manualUnreadSequence ?? 0)"
     }
 
     private struct ComposerDefaults {
@@ -746,7 +757,7 @@ struct ChatDetailView: View {
             agentId: route.agentId,
             agentRecord: agentRecord
         )
-        if effectiveComposeNewTopic {
+        if effectiveComposeNewTopic && !isSideMode {
             if let rem = rememberedAgent {
                 return ComposerDefaults(
                     providerId: rem.provider.isEmpty ? nil : rem.provider,
@@ -875,6 +886,83 @@ struct ChatDetailView: View {
         comparisonAgentIds != nil && editingQueuedRun == nil
     }
 
+    private var canStartSide: Bool {
+        guard !isAllTopicsMode,
+              currentScope != .newChat,
+              let cid = currentChatId, !cid.isEmpty,
+              let main = snapshot.mainSession, !main.id.isEmpty,
+              editingQueuedRun == nil,
+              editingSentRun == nil,
+              !isComparing,
+              agentRecord?.archived != true else {
+            return false
+        }
+        let hasSettled = mainRuns.contains { SideCommandParser.isSettledHistoryStatus($0.status) }
+        let hasHandoff = main.handoffFrom != nil
+        let hasOpening = main.opening?.trimmedBrief.isEmpty == false
+        return hasSettled || hasHandoff || hasOpening || hasMoreRemoteMain
+    }
+
+    private var sidePrefix: SideCommandParser.Match {
+        SideCommandParser.extract(from: composerText)
+    }
+
+    private var inlineSideMode: Bool {
+        canStartSide
+            && !sideModeEnabled
+            && sidePrefix.matched
+            && (sidePrefix.hasDelimiter || !draftAttachments.isEmpty || quotedMessage != nil)
+    }
+
+    private var isSideMode: Bool {
+        canStartSide && !isComparing && (sideModeEnabled || inlineSideMode)
+    }
+
+    private var effectiveComposerText: String {
+        (isSideMode && sidePrefix.matched) ? sidePrefix.text : composerText
+    }
+
+    private var bareSideCommand: Bool {
+        canStartSide
+            && !isComparing
+            && sidePrefix.matched
+            && effectiveComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && draftAttachments.isEmpty
+            && quotedMessage == nil
+    }
+
+    private var canResetContext: Bool {
+        guard !effectiveComposeNewTopic,
+              !isSideMode,
+              !isComparing,
+              editingQueuedRun == nil,
+              editingSentRun == nil,
+              agentRecord?.archived != true,
+              store.hasNativeOwner(route.deviceId),
+              let cid = currentChatId, !cid.isEmpty,
+              let main = snapshot.mainSession, !main.id.isEmpty else {
+            return false
+        }
+        let hasHistory = mainRuns.contains { SideCommandParser.isSettledHistoryStatus($0.status) }
+            || main.handoffFrom != nil
+            || main.opening?.trimmedBrief.isEmpty == false
+            || hasMoreRemoteMain
+        return hasHistory
+    }
+
+    private var bareContextResetMode: String? {
+        guard canResetContext,
+              draftAttachments.isEmpty,
+              draftReferences.isEmpty,
+              quotedMessage == nil else {
+            return nil
+        }
+        let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed == "/new" { return "summary" }
+        if trimmed == "/clear" { return "clear" }
+        return nil
+    }
+
     private var isWaitingAfter: Bool {
         afterRunIds != nil
     }
@@ -897,7 +985,7 @@ struct ChatDetailView: View {
         store.listWaitableRuns(
             deviceId: route.deviceId,
             currentRoots: agentRecord?.workspaceRoots ?? [],
-            excludeSessionId: composeNewTopic ? nil : snapshot.mainSession?.id,
+            excludeSessionId: (composeNewTopic || isSideMode) ? nil : snapshot.mainSession?.id,
             excludeRunId: editingQueuedRun?.id
         )
     }
@@ -911,12 +999,12 @@ struct ChatDetailView: View {
     }
 
     private var activeMainRun: ArchiveRecord? {
-        guard !effectiveComposeNewTopic, !isComparing else { return nil }
+        guard !effectiveComposeNewTopic, !isComparing, !isSideMode else { return nil }
         return snapshot.mainActiveRun
     }
 
     private var resumableMainRun: ArchiveRecord? {
-        guard !effectiveComposeNewTopic, !isComparing else { return nil }
+        guard !effectiveComposeNewTopic, !isComparing, !isSideMode else { return nil }
         return snapshot.mainResumableRun
     }
 
@@ -925,7 +1013,7 @@ struct ChatDetailView: View {
     }
 
     private var isMainFollowUp: Bool {
-        !effectiveComposeNewTopic && !isComparing && editingQueuedRun == nil
+        !effectiveComposeNewTopic && !isComparing && !isSideMode && editingQueuedRun == nil
             && (activeMainRun != nil || (!snapshot.mainQueuedRuns.isEmpty && !canSendWithPausedQueue))
     }
 
@@ -1183,26 +1271,42 @@ struct ChatDetailView: View {
                     agentName: agentName,
                     agentAvatar: agentRecord?.avatar,
                     agentAvatarSpec: agentRecord?.avatarSpec,
-                    currentChatId: isAllTopicsMode ? nil : currentChatId,
-                    isAllTopicsSelected: isAllTopicsMode,
+                    currentChatId: currentChatId,
                     onDismissKeyboard: {
                         dismissKeyboardOnNavigation()
                     },
-                    onSelectAllTopics: {
-                        guard !isAllTopicsMode else {
+                    onOpenAutomationPlan: onOpenAutomationPlan,
+                    onSelectMainChat: {
+                        if let canonical = canonicalMainChatTarget,
+                           (currentChatId != canonical.chatId || currentIsPrivate != canonical.isPrivate) {
+                            persistCurrentDraft(immediate: false)
+                            store.prepareChatForOpen(
+                                deviceId: route.deviceId,
+                                chatId: canonical.chatId,
+                                isPrivate: canonical.isPrivate
+                            )
+                            let targetChatId = canonical.chatId
+                            let targetIsPrivate = canonical.isPrivate
+                            pendingSwitchTask?.cancel()
+                            drawerController.close(fast: true) {
+                                guard currentChatId == targetChatId && currentIsPrivate == targetIsPrivate else { return }
+                                markMainSessionRead()
+                            }
+                            pendingSwitchTask = Task { @MainActor in
+                                await Task.yield()
+                                await store.awaitChatReadyForSwitch(
+                                    deviceId: route.deviceId,
+                                    chatId: targetChatId,
+                                    isPrivate: targetIsPrivate,
+                                    timeout: .milliseconds(55)
+                                )
+                                guard !Task.isCancelled else { return }
+                                applyInPlaceChatSwitch(chatId: targetChatId, isPrivate: targetIsPrivate)
+                            }
+                        } else {
                             drawerController.close(fast: true)
-                            return
-                        }
-                        persistCurrentDraft(immediate: false)
-                        pendingSwitchTask?.cancel()
-                        drawerController.close(fast: true)
-                        pendingSwitchTask = Task { @MainActor in
-                            await Task.yield()
-                            guard !Task.isCancelled else { return }
-                            applyInPlaceAllTopicsSwitch()
                         }
                     },
-                    onOpenAutomationPlan: onOpenAutomationPlan,
                     onSelectTopic: { item in
                         persistCurrentDraft(immediate: false)
                         store.prepareTopicForOpen(
@@ -1221,13 +1325,10 @@ struct ChatDetailView: View {
                         pendingSwitchTask?.cancel()
                         drawerController.close(fast: true)
                         DispatchQueue.main.async {
-                            if !isAllTopicsMode {
-                                store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: item.chatId)
-                            }
                             onOpenTopic(targetTopic)
                         }
                     },
-                    onSelectChat: { item in
+                    onSelectLegacyChat: { item in
                         guard currentScope != .chat || currentChatId != item.id || currentIsPrivate != item.isPrivate else {
                             drawerController.close(fast: true)
                             return
@@ -1246,7 +1347,6 @@ struct ChatDetailView: View {
                             markMainSessionRead()
                         }
                         pendingSwitchTask = Task { @MainActor in
-                            // Yield one runloop turn so the GPU drawer-close spring commits immediately on Frame 0.
                             await Task.yield()
                             await store.awaitChatReadyForSwitch(
                                 deviceId: route.deviceId,
@@ -1258,18 +1358,36 @@ struct ChatDetailView: View {
                             applyInPlaceChatSwitch(chatId: targetChatId, isPrivate: targetIsPrivate)
                         }
                     },
-                    onStartNewChat: {
-                        guard currentScope != .newChat else {
-                            drawerController.close(fast: true)
-                            return
-                        }
-                        persistCurrentDraft(immediate: false)
+                    onStartNewTopic: {
+                        let canonical = canonicalMainChatTarget
+                        let needsSwitch = canonical != nil && (currentChatId != canonical?.chatId || currentIsPrivate != canonical?.isPrivate)
                         pendingSwitchTask?.cancel()
-                        drawerController.close(fast: true)
-                        pendingSwitchTask = Task { @MainActor in
-                            await Task.yield()
-                            guard !Task.isCancelled else { return }
-                            applyInPlaceNewChatSwitch()
+                        drawerController.close(fast: true) {
+                            sideModeEnabled = false
+                            composeNewTopic = true
+                            inputFocused = true
+                        }
+                        if needsSwitch, let canonical {
+                            persistCurrentDraft(immediate: false)
+                            store.prepareChatForOpen(
+                                deviceId: route.deviceId,
+                                chatId: canonical.chatId,
+                                isPrivate: canonical.isPrivate
+                            )
+                            pendingSwitchTask = Task { @MainActor in
+                                await Task.yield()
+                                await store.awaitChatReadyForSwitch(
+                                    deviceId: route.deviceId,
+                                    chatId: canonical.chatId,
+                                    isPrivate: canonical.isPrivate,
+                                    timeout: .milliseconds(55)
+                                )
+                                guard !Task.isCancelled else { return }
+                                applyInPlaceChatSwitch(chatId: canonical.chatId, isPrivate: canonical.isPrivate)
+                                sideModeEnabled = false
+                                composeNewTopic = true
+                                inputFocused = true
+                            }
                         }
                     }
                 )
@@ -1312,6 +1430,12 @@ struct ChatDetailView: View {
             handleReturningToChatIfNeeded()
             if !isAllTopicsMode {
                 scheduleDeferredMarkMainSessionRead()
+            }
+            if route.startWithNewTopic {
+                composeNewTopic = true
+                DispatchQueue.main.async {
+                    inputFocused = true
+                }
             }
             consumePendingSharedIntakeIfNeeded()
         }
@@ -1498,6 +1622,9 @@ struct ChatDetailView: View {
             persistCurrentDraft(immediate: false)
         }
         .onChange(of: afterRunIds) { _, _ in
+            persistCurrentDraft(immediate: false)
+        }
+        .onChange(of: sideModeEnabled) { _, _ in
             persistCurrentDraft(immediate: false)
         }
         .onChange(of: comparisonAgentIds) { _, _ in
@@ -1689,17 +1816,31 @@ struct ChatDetailView: View {
             let defs = composerDefaults
             let hasUploading = draftAttachments.contains(where: \.isUploading)
             let hasUploadedFiles = draftAttachments.contains { $0.uploaded != nil }
-            let canSendNow = !isSending && !hasUploading && (!composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasUploadedFiles)
+            let hasEffectiveText = !effectiveComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let canSendNow = !isSending && !hasUploading && (bareSideCommand || hasEffectiveText || hasUploadedFiles || quotedMessage != nil)
             ExpandedComposerSheetView(
                 store: store,
                 deviceId: route.deviceId,
                 agentId: route.agentId,
                 currentSessionId: isAllTopicsMode ? nil : snapshot.mainSession?.id,
-                placeholder: effectiveComposeNewTopic ? L("发起新话题，支持 Markdown 语法、/ 命令或 @ 引用…", "Start a new Topic — supports Markdown, / commands, or @ references…") : L("在主对话发消息，支持 Markdown 语法、/ 或 @…", "Message Main Chat — supports Markdown, / or @…"),
+                placeholder: isSideMode
+                    ? L("基于当前上下文另起话题提问，支持 Markdown 语法、/ 命令或 @ 引用…", "Ask a side question with this context — supports Markdown, / commands, or @ references…")
+                    : (effectiveComposeNewTopic ? L("发起新话题，支持 Markdown 语法、/ 命令或 @ 引用…", "Start a new Topic — supports Markdown, / commands, or @ references…") : L("在主对话发消息，支持 Markdown 语法、/ 或 @…", "Message Main Chat — supports Markdown, / or @…")),
                 allowModeCommands: !isAllTopicsMode,
+                allowSideCommand: canStartSide,
+                isSideMode: isSideMode,
+                isSideFromTopic: false,
+                onToggleSide: (canStartSide || isSideMode) ? {
+                    toggleSideMode(focusInline: false)
+                } : nil,
+                allowContextReset: canResetContext,
+                onResetContext: canResetContext ? {
+                    showExpandedComposer = false
+                    performContextReset(mode: "summary")
+                } : nil,
                 text: $composerText,
                 composeNewTopic: isAllTopicsMode ? .constant(true) : $composeNewTopic,
-                workingCopies: agentRecord?.groups ?? [],
+                workingCopies: isSideMode ? [] : (agentRecord?.groups ?? []),
                 selectedWorkingCopyId: $selectedWorkingCopyId,
                 attachments: draftAttachments,
                 references: draftReferences,
@@ -1922,28 +2063,18 @@ struct ChatDetailView: View {
     }
 
     private var chatNavigationBar: some View {
-        let showFilterStrip = isAllTopicsMode
-            && agentTopicsSnap.counts.all > 0
-            && (agentTopicsSnap.counts.cleared > 0
-                || agentTopicsSnap.counts.watching > 0
-                || agentTopicsSnap.counts.running > 0
-                || agentTopicsSnap.counts.all >= 4
-                || topicFilter != .all)
-
-        return VStack(spacing: 4) {
+        VStack(spacing: 4) {
             ConversationTopBar(
                 title: isMasterChat ? agentName : navigationBarTitle,
-                isSyncing: (isAllTopicsMode && (isLoadingCurrentChat || store.showForegroundSyncIndicator))
-                    || (!isAllTopicsMode && currentChatId != nil && (isSyncingCurrentChat || store.showForegroundSyncIndicator || (!initialLoadFinished && !hasMainTailInMemory))),
+                isSyncing: currentChatId != nil && (isSyncingCurrentChat || store.showForegroundSyncIndicator || (!initialLoadFinished && !hasMainTailInMemory)),
                 device: store.devices.first { $0.id == route.deviceId },
                 agentId: route.agentId,
                 agentName: agentName,
                 agentRoots: agentRecord?.workspaceRoots ?? [],
                 primaryRootId: agentRecord?.primaryRootId,
                 chatId: effectiveSendChatId,
-                sessionId: isAllTopicsMode ? nil : snapshot.mainSession?.id,
+                sessionId: snapshot.mainSession?.id,
                 showDrawerUnreadDot: hasDrawerUnreadDot,
-                showTitleChevron: !isMasterChat,
                 isMasterMode: isMasterChat,
                 masterPadCount: isMasterChat ? masterPadSummary.visibleCount : 0,
                 masterPadHasWaiting: isMasterChat && masterPadSummary.hasWaiting,
@@ -1952,10 +2083,10 @@ struct ChatDetailView: View {
                     dismissComposerKeyboard()
                     showMasterPadSheet = true
                 } : nil,
-                onOpenMasterProfile: isMasterChat ? {
+                onOpenProfile: {
                     dismissComposerKeyboard()
                     showMasterProfileSheet = true
-                } : nil,
+                },
                 masterHistoryCount: isMasterChat
                     ? (masterAttentionSnapshot.snoozed.count + store.masterResolvedReceipts.count)
                     : nil,
@@ -1974,65 +2105,13 @@ struct ChatDetailView: View {
                 onSendTerminalReference: { ref in
                     appendReference(ref, replacingRange: nil, refocusInline: true)
                 }
-            ) {
-                ChatScopeMenuContentView(
-                    store: store,
-                    deviceId: route.deviceId,
-                    agentId: route.agentId,
-                    currentScope: currentScope,
-                    currentChatId: currentChatId,
-                    currentIsPrivate: currentIsPrivate,
-                    navigationBarTitle: navigationBarTitle,
-                    onSelectAllTopics: {
-                        guard !isAllTopicsMode else { return }
-                        Haptics.light()
-                        persistCurrentDraft(immediate: false)
-                        applyInPlaceAllTopicsSwitch()
-                    },
-                    onSelectChat: { chatId, isPrivate in
-                        Haptics.light()
-                        switchToSingleChat(chatId: chatId, isPrivate: isPrivate)
-                    },
-                    onOpenDrawer: {
-                        openDrawer()
-                    },
-                    onRenameCurrentChat: { cid in
-                        Haptics.light()
-                        renameTarget = RenameConversationTarget(
-                            deviceId: route.deviceId,
-                            chatId: cid,
-                            isPrivate: currentIsPrivate,
-                            topicId: nil,
-                            currentTitle: navigationBarTitle
-                        )
-                    },
-                    onSelectNewChat: {
-                        guard currentScope != .newChat else { return }
-                        Haptics.light()
-                        persistCurrentDraft(immediate: false)
-                        applyInPlaceNewChatSwitch()
-                    }
-                )
+            )
+
+            if isViewingLegacyChat, let canonical = canonicalMainChatTarget {
+                legacyChatReturnBanner(canonicalChatId: canonical.chatId, canonicalIsPrivate: canonical.isPrivate)
             }
 
-            if showFilterStrip {
-                topicStatusFilterBar
-            }
-
-            if isAllTopicsMode,
-               (!agentTopicsSnap.unreadMainChats.isEmpty
-                || !agentTopicsSnap.runningMainChats.isEmpty
-                || !agentTopicsSnap.watchedMainChats.isEmpty) {
-                mainSessionAttentionBar
-            }
-
-            if isAllTopicsMode,
-               let unreadTopic = buriedUnreadTopicInAllTopics {
-                unreadTopicJumpBar(unreadTopic)
-            }
-
-            if !isAllTopicsMode,
-               let works,
+            if let works,
                let mainSessionId = snapshot.mainSession?.id {
                 let watches = works.sessionWatches(device: route.deviceId, sessionId: mainSessionId)
                 if !watches.isEmpty {
@@ -2047,7 +2126,7 @@ struct ChatDetailView: View {
                 }
             }
 
-            if !isAllTopicsMode, let source = snapshot.delegations?.source {
+            if let source = snapshot.delegations?.source {
                 let targetDev = (source.deviceId?.isEmpty == false) ? source.deviceId! : route.deviceId
                 let canJump = store.hostDevices.contains { $0.id == targetDev && !$0.revoked } && !source.chatId.isEmpty
                 DelegationSourceBannerView(
@@ -2067,140 +2146,28 @@ struct ChatDetailView: View {
         }
     }
 
-    private var topicStatusFilterBar: some View {
-        let counts = agentTopicsSnap.counts
-        let showFoldToggle = topicFilter == .all && counts.cleared > 0
-
-        let visibleFilterOptions = TopicStatusFilter.allCases.filter { option in
-            option != .watching || counts.watching > 0 || topicFilter == .watching
-        }
-
-        return HStack(spacing: 6) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    ForEach(visibleFilterOptions) { option in
-                        let selected = topicFilter == option
-                        let count = counts.count(for: option)
-                        Button {
-                            guard topicFilter != option else { return }
-                            Haptics.light()
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
-                                topicFilter = option
-                            }
-                        } label: {
-                            HStack(spacing: 3.5) {
-                                if option == .watching {
-                                    Image(systemName: "dot.radiowaves.left.and.right")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(selected ? LeverTheme.surface : LeverTheme.runningEmerald)
-                                }
-                                Text(option.label)
-                                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
-                                if count > 0 || option == .all {
-                                    Text("\(count)")
-                                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                        .opacity(selected ? 0.85 : 0.65)
-                                }
-                            }
-                            .foregroundStyle(selected ? LeverTheme.surface : LeverTheme.inkSecondary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 27)
-                            .background(
-                                selected ? LeverTheme.inkPrimary : LeverTheme.surfaceInset,
-                                in: Capsule()
-                            )
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            if showFoldToggle {
-                Button {
-                    Haptics.light()
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
-                        store.foldClearedTopics.toggle()
-                    }
-                } label: {
-                    Image(systemName: store.foldClearedTopics ? "rectangle.expand.vertical" : "rectangle.compress.vertical")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(store.foldClearedTopics ? LeverTheme.inkPrimary : LeverTheme.inkTertiary)
-                        .frame(width: 27, height: 27)
-                        .background(
-                            store.foldClearedTopics ? LeverTheme.surfacePill : LeverTheme.surfaceInset,
-                            in: Circle()
-                        )
-                        .overlay(
-                            Circle()
-                                .strokeBorder(
-                                    store.foldClearedTopics ? LeverTheme.hairlineStrong : Color.clear,
-                                    lineWidth: 0.5
-                                )
-                        )
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(store.foldClearedTopics ? L("展开已清理话题", "Expand cleared Topics") : L("折叠已清理话题", "Collapse cleared Topics"))
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 4)
-    }
-
-    /// Surfaces an unread topic that sits earlier in chronological order (above the newest 2 cards)
-    /// so an older watched topic receiving a new alert never stays hidden off-screen.
-    private var buriedUnreadTopicInAllTopics: TopicSummary? {
-        guard isAllTopicsMode, topicFilter == .all else { return nil }
-        let topicCards = agentTopicsSnap.entries.compactMap { entry -> TopicSummary? in
-            if case .topicCard(let t) = entry { return t }
-            return nil
-        }
-        guard topicCards.count > 2 else { return nil }
-        let tailIds = Set(topicCards.suffix(2).map(\.id))
-        return topicCards.reversed().first { $0.isUnread && !tailIds.contains($0.id) }
-    }
-
-    private func unreadTopicJumpBar(_ topic: TopicSummary) -> some View {
-        let unreadCount = agentTopicsSnap.topics.filter(\.isUnread).count
-        let label = unreadCount > 1
-            ? L("有 \(unreadCount) 个未读话题 · 「\(topic.title)」", "\(unreadCount) unread topics · “\(topic.title)”")
-            : L("较早话题「\(topic.title)」有未读更新", "Unread update in earlier topic “\(topic.title)”")
-        return Button {
+    private func legacyChatReturnBanner(canonicalChatId: String, canonicalIsPrivate: Bool) -> some View {
+        Button {
             Haptics.light()
-            dismissKeyboardOnNavigation()
-            persistCurrentDraft(immediate: false)
-            onOpenTopic(TopicRoute(
-                deviceId: route.deviceId,
-                agentId: route.agentId,
-                chatId: topic.chatId,
-                isPrivate: topic.isPrivateChat,
-                topicId: topic.id
-            ))
+            switchToSingleChat(chatId: canonicalChatId, isPrivate: canonicalIsPrivate)
         } label: {
             HStack(spacing: 6) {
-                if topic.hasActiveWatch {
-                    Image(systemName: "dot.radiowaves.left.and.right")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(LeverTheme.unreadRed)
-                } else {
-                    Circle()
-                        .fill(LeverTheme.unreadRed)
-                        .frame(width: 6, height: 6)
-                }
-                Text(label)
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                Text(L("正在查看历史旧对话", "Viewing past chat"))
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .foregroundStyle(LeverTheme.inkSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Text(L("前往", "Open"))
+                Text(L("返回主对话", "Back to Main Chat"))
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .foregroundStyle(LeverTheme.inkPrimary)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(LeverTheme.inkTertiary)
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(LeverTheme.surfaceElevated, in: Capsule())
             .overlay(
@@ -2211,107 +2178,6 @@ struct ChatDetailView: View {
             .padding(.bottom, 4)
         }
         .buttonStyle(.plain)
-    }
-
-    @ViewBuilder
-    private var mainSessionAttentionBar: some View {
-        let unread = agentTopicsSnap.unreadMainChats
-        let running = agentTopicsSnap.runningMainChats.filter { chat in
-            !unread.contains(where: { $0.id == chat.id })
-        }
-        let watched = agentTopicsSnap.watchedMainChats.filter { chat in
-            !unread.contains(where: { $0.id == chat.id }) && !running.contains(where: { $0.id == chat.id })
-        }
-        let targets = unread + running + watched
-        let hasUnread = !unread.isEmpty
-        let hasPending = targets.contains { $0.mainPendingCount > 0 }
-        let hasRunning = !running.isEmpty || targets.contains { $0.mainIsRunning }
-        let isWatchOnly = !hasUnread && !hasPending && !hasRunning && !watched.isEmpty
-        let primaryWatchSummary = targets.first?.mainSessionId.flatMap {
-            works?.sessionWatchSummary(device: route.deviceId, sessionId: $0)
-        }
-        let labelText: String = {
-            if unread.count == 1 {
-                if unread[0].mainHasActiveWatch {
-                    return L("主对话「\(unread[0].title)」有盯盘未读", "Watch alert in Main Chat “\(unread[0].title)”")
-                }
-                return L("主对话「\(unread[0].title)」有未读消息", "Unread messages in Main Chat “\(unread[0].title)”")
-            } else if unread.count > 1 {
-                return L("\(unread.count) 个对话有未读主消息", "\(unread.count) Main Chats have unread messages")
-            } else if !running.isEmpty {
-                if running.count == 1 {
-                    return hasPending ? L("主对话「\(running[0].title)」等你审批", "Main Chat “\(running[0].title)” needs approval") : L("主对话「\(running[0].title)」运行中", "Main Chat “\(running[0].title)” is running")
-                }
-                return hasPending ? L("\(running.count) 个主对话待处理", "\(running.count) Main Chats need attention") : L("\(running.count) 个主对话运行中", "\(running.count) Main Chats running")
-            } else if watched.count == 1 {
-                if let primaryWatchSummary {
-                    let status = SessionWatchFormatting.compactStatusLabel(for: primaryWatchSummary)
-                    return L("主对话「\(watched[0].title)」盯盘中 · \(status)", "Main Chat “\(watched[0].title)” watching · \(status)")
-                }
-                return L("主对话「\(watched[0].title)」正在盯盘", "Main Chat “\(watched[0].title)” has an active watch")
-            } else {
-                return L("\(watched.count) 个主对话正在盯盘", "\(watched.count) Main Chats watching")
-            }
-        }()
-        let pillContent = HStack(spacing: 6) {
-            if isWatchOnly || (unread.count == 1 && unread[0].mainHasActiveWatch) {
-                Image(systemName: "dot.radiowaves.left.and.right")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(hasUnread ? LeverTheme.unreadRed : (primaryWatchSummary?.hasError == true ? LeverTheme.unreadRed : LeverTheme.runningEmerald))
-            } else {
-                Circle()
-                    .fill(hasPending ? LeverTheme.approvalAmberDot : (hasUnread ? LeverTheme.unreadRed : LeverTheme.runningEmerald))
-                    .frame(width: 6, height: 6)
-            }
-            Text(labelText)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(LeverTheme.inkPrimary)
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            Text(L("查看", "View"))
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(LeverTheme.inkSecondary)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(LeverTheme.inkTertiary)
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 6)
-        .background(LeverTheme.surfaceElevated, in: Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
-        )
-        .padding(.horizontal, 14)
-        .padding(.bottom, 4)
-
-        if targets.count == 1, let single = targets.first {
-            Button {
-                Haptics.light()
-                switchToSingleChat(chatId: single.id, isPrivate: single.isPrivate)
-            } label: {
-                pillContent
-            }
-            .buttonStyle(.plain)
-        } else if targets.count > 1 {
-            Menu {
-                ForEach(targets) { item in
-                    ChatScopeMenuContentView.chatMenuButton(
-                        item: item,
-                        currentScope: currentScope,
-                        currentChatId: currentChatId,
-                        currentIsPrivate: currentIsPrivate,
-                        onSelect: { chatId, isPrivate in
-                            Haptics.light()
-                            switchToSingleChat(chatId: chatId, isPrivate: isPrivate)
-                        }
-                    )
-                }
-            } label: {
-                pillContent
-            }
-            .buttonStyle(.plain)
-        }
     }
 
     private func switchToSingleChat(chatId: String, isPrivate: Bool) {
@@ -2688,6 +2554,24 @@ struct ChatDetailView: View {
                 anchor: .bottom,
                 highlightCornerRadius: item.shouldHighlight ? 15 : nil
             )
+
+        case .contextReset(let reset, let isTrailing):
+            let latestResetId = snapshot.mainSession?.contextResets?.last?.id
+            let canUndo = isTrailing
+                && reset.id == latestResetId
+                && reset.trigger != "idle"
+                && activeMainRun == nil
+                && snapshot.mainQueuedRuns.isEmpty
+                && agentRecord?.archived != true
+                && store.hasNativeOwner(route.deviceId)
+            ContextResetDividerView(
+                reset: reset,
+                canUndo: canUndo,
+                undoing: undoingContextResetId == reset.id,
+                onUndo: {
+                    performUndoContextReset(resetId: reset.id)
+                }
+            )
         }
     }
 
@@ -2783,6 +2667,9 @@ struct ChatDetailView: View {
                     slashCommands: effectiveProviderCatalog?.commands ?? [],
                     mentionGroups: mentionGroups,
                     allowModeCommands: !isAllTopicsMode,
+                    allowSideCommand: canStartSide,
+                    sideActive: isSideMode,
+                    allowContextReset: canResetContext,
                     onSelectSkill: { skill in
                         if case .slash(let range, _) = trigger {
                             appendReference(skill, replacingRange: range)
@@ -2813,6 +2700,14 @@ struct ChatDetailView: View {
                         quotedMessage = nil
                         composerText = ""
                     }
+                } else if isSideMode {
+                    ComposerSideModeBanner(
+                        isFromTopic: false,
+                        onCancel: {
+                            cancelSideMode()
+                        }
+                    )
+                    .transition(.opacity)
                 } else if let compIds = comparisonAgentIds {
                     ComparisonComposerBar(
                         deviceId: route.deviceId,
@@ -2891,7 +2786,9 @@ struct ChatDetailView: View {
                         isFocused: $inputFocused,
                         placeholder: isComparing
                             ? L("输入要对比的提示词，将同时发给所选 Agent…", "Enter a prompt to compare across selected Agents…")
-                            : (effectiveComposeNewTopic ? L("发起新话题，输入 / 或 @…", "Start a new Topic, type / or @…") : L("在主对话发消息，输入 / 或 @…", "Message Main Chat, type / or @…")),
+                            : (isSideMode
+                                ? L("基于当前上下文另起话题提问", "Ask a side question with this context")
+                                : (effectiveComposeNewTopic ? L("发起新话题，输入 / 或 @…", "Start a new Topic, type / or @…") : L("在主对话发消息，输入 / 或 @…", "Message Main Chat, type / or @…"))),
                         isExpanded: false,
                         minHeight: 34,
                         maxHeight: 120,
@@ -2917,7 +2814,7 @@ struct ChatDetailView: View {
 
                 HStack(spacing: 7) {
                     ComposerPlusMenu(
-                        workingCopies: isComparing ? [] : (agentRecord?.groups ?? []),
+                        workingCopies: (isComparing || isSideMode) ? [] : (agentRecord?.groups ?? []),
                         selectedWorkingCopyId: $selectedWorkingCopyId,
                         onPickPhotos: {
                             dismissComposerKeyboard()
@@ -2942,11 +2839,14 @@ struct ChatDetailView: View {
                             }
                             inputFocused = true
                         },
+                        isSideMode: isSideMode,
+                        onToggleSide: (canStartSide || isSideMode) ? { toggleSideMode(focusInline: true) } : nil,
+                        onResetContext: canResetContext ? { performContextReset(mode: "summary") } : nil,
                         onStartAfter: editingQueuedRun == nil ? { startAfterMode() } : nil,
-                        onStartCompare: editingQueuedRun == nil ? { startCompareMode() } : nil
+                        onStartCompare: (editingQueuedRun == nil && !isSideMode) ? { startCompareMode() } : nil
                     )
 
-                    if !isComparing && !isAllTopicsMode {
+                    if !isComparing && !isAllTopicsMode && !isSideMode {
                         ComposerModeToggleButton(composeNewTopic: $composeNewTopic)
                     }
 
@@ -2969,9 +2869,10 @@ struct ChatDetailView: View {
 
                     let hasUploading = draftAttachments.contains(where: \.isUploading)
                     let hasUploadedFiles = draftAttachments.contains { $0.uploaded != nil }
-                    let hasPayload = !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasUploadedFiles || quotedMessage != nil
+                    let hasEffectiveText = !effectiveComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let hasPayload = bareContextResetMode != nil || bareSideCommand || hasEffectiveText || hasUploadedFiles || quotedMessage != nil
                     let comparisonReady = !isComparing || (comparisonAgentIds?.count ?? 0) >= 2
-                    let canSend = !isSending && !hasUploading && hasPayload && comparisonReady
+                    let canSend = !isSending && !isResettingContext && !hasUploading && hasPayload && comparisonReady
                     ComposerTrailingActionControls(
                         isSending: isSending,
                         canSend: canSend,
@@ -3113,7 +3014,7 @@ struct ChatDetailView: View {
             Text(agentName)
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(LeverTheme.inkPrimary)
-            Text(isAllTopicsMode ? L("直接输入即可发起新话题，点击顶部标题可按对话筛选。", "Type below to start a new Topic, or tap the title above to filter by Chat.") : L("默认以「话题」模式开启结构化会话，右滑可查看当前 Agent 的所有话题与历史对话。", "Starts in Topic mode for structured threads. Swipe from the right edge to view all Topics and chat history."))
+            Text(L("直接输入即可开始持续对话，可随时切为「话题」发起并行任务，右滑查看所有话题。", "Type below to chat continuously, switch to Topic for parallel work, or swipe from the right edge to view all Topics."))
                 .font(.system(size: 13))
                 .foregroundStyle(LeverTheme.inkTertiary)
                 .multilineTextAlignment(.center)
@@ -3448,6 +3349,7 @@ struct ChatDetailView: View {
         return ComposerDraft(
             text: composerText,
             composeNewTopic: savedComposeNewTopic,
+            side: sideModeEnabled ? true : nil,
             workingCopyId: selectedWorkingCopyId,
             references: draftReferences,
             attachments: draftAttachments.compactMap(\.persisted),
@@ -3475,6 +3377,7 @@ struct ChatDetailView: View {
         if let draft = store.composerDraft(forKey: key) {
             composerText = draft.text
             composeNewTopic = draft.composeNewTopic
+            sideModeEnabled = draft.side == true
             selectedWorkingCopyId = draft.workingCopyId
             draftReferences = draft.references
             draftAttachments = draft.attachments.map(DraftAttachmentItem.fromPersisted)
@@ -3484,7 +3387,8 @@ struct ChatDetailView: View {
             comparisonSelections = [:]
         } else {
             composerText = ""
-            composeNewTopic = isAllTopicsMode || !isMasterChat
+            composeNewTopic = isAllTopicsMode
+            sideModeEnabled = false
             selectedWorkingCopyId = nil
             draftReferences = []
             draftAttachments = []
@@ -3610,11 +3514,28 @@ struct ChatDetailView: View {
     private func handleReturningToChatIfNeeded() {
         guard isVisible, !isAllTopicsMode, store.activeTopicId == nil, wasCoveredOrHidden else { return }
         wasCoveredOrHidden = false
-        guard let cid = currentChatId,
-              let main = snapshot.mainSession else { return }
+        guard let cid = currentChatId else { return }
+        let key = store.chatKey(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
+        let needsMainRefresh = store.consumeMainChatNeedsRefresh(forKey: key)
+
+        guard let main = snapshot.mainSession else {
+            if needsMainRefresh {
+                Task {
+                    await store.refreshChatByKey(key, showLoading: false, forceFresh: true)
+                }
+            }
+            return
+        }
         let preRead = store.effectiveReadCursor(deviceId: route.deviceId, session: main)
         let unreadSeq = main.unreadSequence ?? 0
-        guard unreadSeq > preRead else { return }
+        guard unreadSeq > preRead else {
+            if needsMainRefresh {
+                Task {
+                    await store.refreshChatByKey(key, showLoading: false, forceFresh: true)
+                }
+            }
+            return
+        }
 
         pendingUnread = PendingUnreadStart(
             sessionId: main.id,
@@ -3626,14 +3547,18 @@ struct ChatDetailView: View {
         if maxRunUnread >= unreadSeq {
             awaitingFreshUnreadFetch = false
             advanceUnreadStart()
+            if needsMainRefresh {
+                Task {
+                    await store.refreshChatByKey(key, showLoading: false, forceFresh: true)
+                }
+            }
         } else {
             awaitingFreshUnreadFetch = true
             advanceUnreadStart()
-            let key = store.chatKey(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
             let targetChatId = cid
             let targetIsPrivate = currentIsPrivate
             Task {
-                await store.refreshChatByKey(key, showLoading: false)
+                await store.refreshChatByKey(key, showLoading: false, forceFresh: needsMainRefresh)
                 guard currentChatId == targetChatId && currentIsPrivate == targetIsPrivate else { return }
                 finishFreshUnreadFetch(forChatId: targetChatId)
                 markMainSessionRead()
@@ -3736,11 +3661,10 @@ struct ChatDetailView: View {
         guard isVisible, !isAllTopicsMode, scenePhase == .active, store.activeTopicId == nil else { return }
         capturePendingBaselineIfNeeded()
         guard let main = snapshot.mainSession,
-              let uSeq = main.unreadSequence,
-              uSeq > 0 else { return }
+              store.isSessionUnread(deviceId: route.deviceId, session: main) else { return }
         store.markSessionsRead(
             deviceId: route.deviceId,
-            marks: [ReadMark(sessionId: main.id, sequence: uSeq)]
+            marks: [ReadMark(sessionId: main.id, sequence: max(main.unreadSequence ?? 0, 1))]
         )
     }
 
@@ -3875,6 +3799,7 @@ struct ChatDetailView: View {
 
     private func startCompareMode() {
         afterRunIds = nil
+        sideModeEnabled = false
         composeNewTopic = true
         if comparisonAgentIds == nil {
             var initial = [route.agentId]
@@ -3887,14 +3812,117 @@ struct ChatDetailView: View {
         showComparisonAgentPicker = true
     }
 
+    private func cancelSideMode(focusInline: Bool = true) {
+        guard !isSending else { return }
+        Haptics.light()
+        let stripped = sidePrefix.matched ? sidePrefix.text : composerText
+        sideModeEnabled = false
+        if sidePrefix.matched {
+            composerText = stripped
+        }
+        persistCurrentDraft(immediate: true)
+        if focusInline {
+            inputFocused = true
+        }
+    }
+
+    private func toggleSideMode(focusInline: Bool = true) {
+        guard !isSending else { return }
+        if isSideMode {
+            cancelSideMode(focusInline: focusInline)
+        } else if canStartSide {
+            Haptics.light()
+            sideModeEnabled = true
+            comparisonAgentIds = nil
+            comparisonSelections = [:]
+            comparisonSharedScope = false
+            persistCurrentDraft(immediate: true)
+            if focusInline {
+                inputFocused = true
+            }
+        }
+    }
+
+    private func performContextReset(mode: String) {
+        guard !isResettingContext, !isSending else { return }
+        if activeMainRun != nil || !snapshot.mainQueuedRuns.isEmpty {
+            store.showBanner(L("当前有任务在运行，待完成后可整理上下文", "Wait for the active turn to finish before resetting context"))
+            return
+        }
+        guard let cid = currentChatId, let main = snapshot.mainSession else { return }
+        Haptics.light()
+        isResettingContext = true
+        inlineError = nil
+        let expectEpoch = main.contextResets?.count ?? 0
+        Task {
+            defer { isResettingContext = false }
+            do {
+                _ = try await store.resetSessionContext(
+                    deviceId: route.deviceId,
+                    chatId: cid,
+                    isPrivate: currentIsPrivate,
+                    sessionId: main.id,
+                    mode: mode,
+                    expectEpoch: expectEpoch
+                )
+                animatedFollowRequest &+= 1
+                store.showBanner(
+                    mode == "clear"
+                        ? L("已清空当前上下文，发下一句前可撤销", "Context cleared — undo before sending your next message")
+                        : L("已整理上一段对话，发下一句前可撤销", "Context summarized — undo before sending your next message")
+                )
+            } catch {
+                Haptics.error()
+                inlineError = error.localizedDescription
+            }
+        }
+    }
+
+    private func performUndoContextReset(resetId: String) {
+        guard undoingContextResetId == nil, let cid = currentChatId, let main = snapshot.mainSession else { return }
+        undoingContextResetId = resetId
+        inlineError = nil
+        Task {
+            defer { undoingContextResetId = nil }
+            do {
+                _ = try await store.undoSessionContextReset(
+                    deviceId: route.deviceId,
+                    chatId: cid,
+                    isPrivate: currentIsPrivate,
+                    sessionId: main.id,
+                    resetId: resetId
+                )
+                store.showBanner(L("已撤销整理，恢复原上下文", "Restored previous context"))
+            } catch {
+                Haptics.error()
+                inlineError = error.localizedDescription
+            }
+        }
+    }
+
     private func applySlashCommand(_ cmd: String, replacingRange: Range<String.Index>, refocusInline: Bool = true) {
+        if cmd == "new" || cmd == "clear" {
+            composerText.replaceSubrange(replacingRange, with: "")
+            suggestionDismissed = true
+            persistCurrentDraft(immediate: true)
+            performContextReset(mode: cmd == "clear" ? "clear" : "summary")
+            return
+        }
+        if cmd == "side" {
+            composerText.replaceSubrange(replacingRange, with: "")
+            suggestionDismissed = true
+            toggleSideMode(focusInline: refocusInline)
+            return
+        }
         if cmd == "topic" {
             composeNewTopic = true
+            sideModeEnabled = false
             composerText.replaceSubrange(replacingRange, with: "")
             suggestionDismissed = true
             return
         }
         if cmd == "chat" {
+            sideModeEnabled = false
             composerText.replaceSubrange(replacingRange, with: "")
             suggestionDismissed = true
             if isAllTopicsMode {
@@ -4706,6 +4734,7 @@ struct ChatDetailView: View {
             preEditDraft = currentDraftPayload()
         }
         editingQueuedRun = run
+        sideModeEnabled = false
         comparisonAgentIds = nil
         comparisonSelections = [:]
         comparisonSharedScope = false
@@ -4740,6 +4769,7 @@ struct ChatDetailView: View {
             preEditDraft = nil
             composerText = prev.text
             composeNewTopic = prev.composeNewTopic
+            sideModeEnabled = prev.side == true
             selectedWorkingCopyId = prev.workingCopyId
             draftReferences = prev.references
             draftAttachments = prev.attachments.map(DraftAttachmentItem.fromPersisted)
@@ -4798,8 +4828,27 @@ struct ChatDetailView: View {
     }
 
     private func submitMessage(deliveryOverride: String? = nil) {
+        if let resetMode = bareContextResetMode, !isSending, !isResettingContext {
+            if activeMainRun != nil || !snapshot.mainQueuedRuns.isEmpty {
+                store.showBanner(L("当前有任务在运行，待完成后可整理上下文", "Wait for the active turn to finish before resetting context"))
+                return
+            }
+            composerText = ""
+            persistCurrentDraft(immediate: true)
+            performContextReset(mode: resetMode)
+            return
+        }
+        if bareSideCommand && !isSending {
+            Haptics.light()
+            sideModeEnabled = true
+            composerText = ""
+            persistCurrentDraft(immediate: true)
+            inputFocused = true
+            return
+        }
         let rawText = composerText
-        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSourceText = isSideMode ? effectiveComposerText : rawText
+        let text = effectiveSourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         let uploadedRefs = draftAttachments.compactMap(\.uploaded)
         let uploadedIds = uploadedRefs.map(\.id)
         let savedQuote = quotedMessage
@@ -4951,6 +5000,7 @@ struct ChatDetailView: View {
                     if let prev = savedPreEdit {
                         composerText = prev.text
                         composeNewTopic = prev.composeNewTopic
+                        sideModeEnabled = prev.side == true
                         selectedWorkingCopyId = prev.workingCopyId
                         draftReferences = prev.references
                         draftAttachments = prev.attachments.map(DraftAttachmentItem.fromPersisted)
@@ -4962,6 +5012,93 @@ struct ChatDetailView: View {
                     }
                 } catch {
                     Haptics.error()
+                    inlineError = error.localizedDescription
+                }
+            }
+            return
+        }
+
+        // 2b. `/side` branched Topic from Main Chat
+        if isSideMode, let targetChatId = currentChatId, let mainSessionId = snapshot.mainSession?.id {
+            Haptics.light()
+            let sourceDraftKey = activeDraftKey
+            let targetIsPrivate = currentIsPrivate
+            let selection = buildSelection()
+            let savedAttachments = draftAttachments
+            let savedReferences = draftReferences
+            let savedAfterIds = (afterRunIds?.isEmpty == false) ? afterRunIds : nil
+            let savedSideMode = sideModeEnabled
+            let resolvedRefs = ComposerMediaHelper.resolveReferences(in: text, references: savedReferences)
+
+            composerText = ""
+            sideModeEnabled = false
+            draftAttachments = []
+            draftReferences = []
+            quotedMessage = nil
+            afterRunIds = nil
+            store.clearComposerDraft(
+                forKey: sourceDraftKey,
+                isChatComposer: true,
+                preserveMode: true
+            )
+            isSending = true
+            inlineError = nil
+
+            Task {
+                defer { isSending = false }
+                do {
+                    _ = try await store.sendMessage(
+                        deviceId: route.deviceId,
+                        agentId: route.agentId,
+                        chatId: targetChatId,
+                        isPrivate: targetIsPrivate,
+                        text: text,
+                        mode: .newTopic,
+                        selection: selection,
+                        attachmentIds: uploadedIds.isEmpty ? nil : uploadedIds,
+                        references: resolvedRefs.isEmpty ? nil : resolvedRefs,
+                        quote: savedQuote,
+                        delivery: savedAfterIds != nil ? "queue" : nil,
+                        afterRunIds: savedAfterIds,
+                        handoffFromSessionId: mainSessionId,
+                        onAccepted: { acceptedReceipt in
+                            if isVisible && currentChatId == targetChatId {
+                                if let newTopicId = acceptedReceipt.sessionId, !newTopicId.isEmpty {
+                                    dismissKeyboardOnNavigation()
+                                    onOpenTopic(TopicRoute(
+                                        deviceId: route.deviceId,
+                                        agentId: route.agentId,
+                                        chatId: acceptedReceipt.chatId ?? targetChatId,
+                                        isPrivate: targetIsPrivate,
+                                        topicId: newTopicId
+                                    ))
+                                } else {
+                                    store.showBanner(L("已创建分支话题", "Side topic created"))
+                                }
+                            }
+                        }
+                    )
+                } catch {
+                    Haptics.error()
+                    let restoredDraft = ComposerDraft(
+                        text: rawText,
+                        composeNewTopic: composeNewTopic,
+                        side: savedSideMode ? true : nil,
+                        workingCopyId: selectedWorkingCopyId,
+                        references: savedReferences,
+                        attachments: savedAttachments.compactMap(\.persisted),
+                        afterRunIds: savedAfterIds,
+                        updatedAt: Date().timeIntervalSince1970
+                    )
+                    store.saveComposerDraft(restoredDraft, forKey: sourceDraftKey, isChatComposer: true, immediate: true)
+                    if activeDraftKey == sourceDraftKey {
+                        composerText = rawText
+                        sideModeEnabled = savedSideMode
+                        draftAttachments = savedAttachments
+                        draftReferences = savedReferences
+                        quotedMessage = savedQuote
+                        afterRunIds = savedAfterIds
+                    }
                     inlineError = error.localizedDescription
                 }
             }
@@ -5022,7 +5159,7 @@ struct ChatDetailView: View {
         store.clearComposerDraft(
             forKey: sourceDraftKey,
             isChatComposer: true,
-            preserveMode: targetChatId != nil
+            preserveMode: true
         )
         if !effectiveComposeNewTopic {
             markMainSessionRead()
@@ -5244,138 +5381,6 @@ struct ChatDetailView: View {
                 }
             } catch {
                 inlineError = error.localizedDescription
-            }
-        }
-    }
-}
-
-/// Isolated title-bar scope menu so reading `agentDrawerData` (`draftVersion` + `deviceDataSignal`)
-/// never subscribes `ChatDetailView.body` or re-runs drawer menu construction on composer typing.
-private struct ChatScopeMenuContentView: View {
-    let store: LeverStore
-    let deviceId: String
-    let agentId: String
-    let currentScope: ChatViewScope
-    let currentChatId: String?
-    let currentIsPrivate: Bool
-    let navigationBarTitle: String
-    let onSelectAllTopics: () -> Void
-    let onSelectChat: (String, Bool) -> Void
-    let onOpenDrawer: () -> Void
-    let onRenameCurrentChat: (String) -> Void
-    let onSelectNewChat: () -> Void
-
-    private var isAllTopicsMode: Bool { currentScope == .allTopics }
-
-    var body: some View {
-        let drawer = store.agentDrawerData(deviceId: deviceId, agentId: agentId)
-        let activeCount = drawer.activeTopics.count
-        let totalTopicCount = activeCount + drawer.clearedTopics.count
-
-        Button {
-            onSelectAllTopics()
-        } label: {
-            let labelText = totalTopicCount > 0
-                ? L("全部话题（\(activeCount)/\(totalTopicCount)）", "All Topics (\(activeCount)/\(totalTopicCount))")
-                : L("全部话题", "All Topics")
-            if isAllTopicsMode {
-                Label(labelText, systemImage: "checkmark")
-            } else {
-                Label(labelText, systemImage: "square.stack")
-            }
-        }
-
-        if !drawer.activeChats.isEmpty {
-            Section(L("按对话筛选", "Filter by Chat")) {
-                ForEach(drawer.activeChats.prefix(12)) { item in
-                    scopeChatMenuButton(item)
-                }
-            }
-        }
-
-        if !drawer.historyChats.isEmpty {
-            Menu {
-                ForEach(drawer.historyChats.prefix(20)) { item in
-                    scopeChatMenuButton(item)
-                }
-                if drawer.historyChats.count > 20 {
-                    Button {
-                        onOpenDrawer()
-                    } label: {
-                        Label(L("在侧栏查看全部（\(drawer.historyChats.count)）", "View All in Drawer (\(drawer.historyChats.count))"), systemImage: "sidebar.right")
-                    }
-                }
-            } label: {
-                Label(L("历史对话（\(drawer.historyChats.count)）", "Chat History (\(drawer.historyChats.count))"), systemImage: "clock")
-            }
-        }
-
-        Divider()
-
-        if currentScope == .chat,
-           let cid = currentChatId,
-           store.hasNativeOwner(deviceId),
-           store.devices.first(where: { $0.id == deviceId })?.node?.readOnlyFs != true {
-            Button {
-                onRenameCurrentChat(cid)
-            } label: {
-                Label(L("重命名对话", "Rename Chat"), systemImage: "pencil")
-            }
-        }
-
-        Button {
-            onSelectNewChat()
-        } label: {
-            if currentScope == .newChat {
-                Label(L("新建对话", "New Chat"), systemImage: "checkmark")
-            } else {
-                Label(L("新建对话", "New Chat"), systemImage: "square.and.pencil")
-            }
-        }
-    }
-
-    private func scopeChatMenuButton(_ item: AgentDrawerChatItem) -> some View {
-        Self.chatMenuButton(
-            item: item,
-            currentScope: currentScope,
-            currentChatId: currentChatId,
-            currentIsPrivate: currentIsPrivate,
-            onSelect: onSelectChat
-        )
-    }
-
-    static func chatMenuButton(
-        item: AgentDrawerChatItem,
-        currentScope: ChatViewScope,
-        currentChatId: String?,
-        currentIsPrivate: Bool,
-        onSelect: @escaping (String, Bool) -> Void
-    ) -> some View {
-        let isSelected = currentScope == .chat && currentChatId == item.id && currentIsPrivate == item.isPrivate
-        var meta: [String] = []
-        if let badge = item.sourceBadge, !badge.isEmpty {
-            meta.append(badge)
-        }
-        if item.hasMainUnread {
-            meta.append(L("主对话未读", "Main Chat unread"))
-        } else if item.mainPendingCount > 0 {
-            meta.append(L("待审批", "Approval"))
-        } else if item.mainIsRunning {
-            meta.append(L("运行中", "Running"))
-        } else if item.mainHasActiveWatch {
-            meta.append(L("主对话盯盘中", "Main Watch"))
-        } else if item.activeTopicCount > 0 {
-            meta.append(L("\(item.activeTopicCount) 活跃", "\(item.activeTopicCount) active"))
-        }
-        let icon = isSelected ? "checkmark" : (item.sourceIconName ?? "bubble.left")
-        return Button {
-            guard !isSelected else { return }
-            onSelect(item.id, item.isPrivate)
-        } label: {
-            Label {
-                Text(meta.isEmpty ? item.title : "\(item.title) · \(meta.joined(separator: " / "))")
-            } icon: {
-                Image(systemName: icon)
             }
         }
     }

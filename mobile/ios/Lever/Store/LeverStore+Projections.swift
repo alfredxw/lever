@@ -257,6 +257,33 @@ extension LeverStore {
         return indexByDevice[deviceId] ?? []
     }
 
+    private func resolvedSubRowStatus(
+        activeStatus status: String,
+        pending: Int,
+        hasCompletionHint: Bool,
+        isUnread: Bool
+    ) -> String {
+        if pending > 0 || status == "waiting_user" {
+            return "approval"
+        }
+        if status == "unknown" {
+            return "unknown"
+        }
+        if hasCompletionHint {
+            return "syncing"
+        }
+        if isExecutingRunStatus(status) {
+            return "running"
+        }
+        if status == "queued" {
+            return "queued"
+        }
+        if isUnread {
+            return "unread"
+        }
+        return "idle"
+    }
+
     private func rebuildFeedProjection() {
         var rows: [AgentFeedRow] = []
         var nextUnreadTopics: [String: Set<String>] = [:]
@@ -307,10 +334,19 @@ extension LeverStore {
                     if lTime != rTime { return lTime > rTime }
                     return lhs.id < rhs.id
                 }
+                let canonicalUserChats = chats.filter { chat in
+                    (chat.source?.isEmpty ?? true || chat.source == "user")
+                        && (chat.channel?.isEmpty ?? true)
+                        && (chat.taskId?.isEmpty ?? true)
+                }
+                let canonicalMainChatId: String? = canonicalUserChats.first(where: { chat in
+                    (sessionsByChat[chat.id] ?? []).contains(where: { $0.type == "main" && $0.backgroundOnly != true })
+                })?.id ?? canonicalUserChats.first?.id
 
                 var unreadSessions = 0
                 var pendingApprovals = 0
                 var isRunning = false
+                var isMainRunning = false
                 var isSyncingResult = false
                 var unreadMarks: [ReadMark] = []
                 var clearableMarks: [ClearMark] = []
@@ -373,9 +409,7 @@ extension LeverStore {
                             } else {
                                 nextUnreadMainChats[agentRowId, default: []].insert(chat.id)
                             }
-                            if uSeq > 0 {
-                                unreadMarks.append(ReadMark(sessionId: sess.id, sequence: uSeq))
-                            }
+                            unreadMarks.append(ReadMark(sessionId: sess.id, sequence: max(uSeq, 1)))
                         }
                         pendingApprovals += pending
                         if status == "waiting_user" && pending == 0 {
@@ -385,7 +419,7 @@ extension LeverStore {
                         let hasCompletionHint = completionHint.map { !$0.indexSynced || state.blocked } ?? false
                         if hasCompletionHint {
                             isSyncingResult = true
-                        } else if isActiveRunStatus(status) || status == "queued" {
+                        } else if isExecutingRunStatus(status) {
                             isRunning = true
                         }
 
@@ -395,11 +429,15 @@ extension LeverStore {
                         if hasActiveWatch {
                             activeWatchCount += 1
                         }
-                        let cleared = isSessionCleared(deviceId: device.id, session: sess, isActiveRun: state.blocked || hasCompletionHint, overlay: activeOverlay)
-                        if !cleared && !state.blocked && !hasCompletionHint && !hasDraft && !isPinned && !hasActiveWatch {
+                        let isCanonicalMain = sess.type == "main" && chat.id == canonicalMainChatId
+                        if isCanonicalMain && isExecutingRunStatus(status) {
+                            isMainRunning = true
+                        }
+                        let cleared = isCanonicalMain ? false : isSessionCleared(deviceId: device.id, session: sess, isActiveRun: state.blocked || hasCompletionHint, overlay: activeOverlay)
+                        if !isCanonicalMain && !cleared && !state.blocked && !hasCompletionHint && !hasDraft && !isPinned && !hasActiveWatch {
                             clearableMarks.append(ClearMark(sessionId: sess.id, sequence: max(uSeq, 1)))
-                            if unread && uSeq > 0 {
-                                clearableReadMarks.append(ReadMark(sessionId: sess.id, sequence: uSeq))
+                            if unread {
+                                clearableReadMarks.append(ReadMark(sessionId: sess.id, sequence: max(uSeq, 1)))
                             }
                         }
 
@@ -435,18 +473,12 @@ extension LeverStore {
                                 }
                             }
                             if !cleared {
-                                let cueStatus: String
-                                if pending > 0 || status == "waiting_user" {
-                                    cueStatus = "approval"
-                                } else if hasCompletionHint {
-                                    cueStatus = "syncing"
-                                } else if isActiveRunStatus(status) || status == "queued" {
-                                    cueStatus = "running"
-                                } else if unread {
-                                    cueStatus = "unread"
-                                } else {
-                                    cueStatus = "idle"
-                                }
+                                let cueStatus = resolvedSubRowStatus(
+                                    activeStatus: status,
+                                    pending: pending,
+                                    hasCompletionHint: hasCompletionHint,
+                                    isUnread: unread
+                                )
                                 let cueCanClear = !state.blocked && !hasCompletionHint && !hasTopicDraft && !isPinned && !hasActiveWatch
                                 let topicActivityTime = max(sessTime, tDraftUpdatedAt)
                                 let topicTimeRaw = tDraftUpdatedAt > sessTime
@@ -473,46 +505,50 @@ extension LeverStore {
                                 )
                                 topicCandidates.append((sess.sessionCreatedTimestamp, topicActivityTime, cue))
                             }
-                        } else if unread || hasActiveWatch || pending > 0 || status == "waiting_user" || isActiveRunStatus(status) || status == "queued" || hasCompletionHint {
-                            // Surface main sessions that have unread activity, active watches, or live execution
-                            // directly beneath the Agent row so avatar unread badges always have a visible source.
-                            let cueStatus: String
-                            if pending > 0 || status == "waiting_user" {
-                                cueStatus = "approval"
-                            } else if hasCompletionHint {
-                                cueStatus = "syncing"
-                            } else if isActiveRunStatus(status) || status == "queued" {
-                                cueStatus = "running"
-                            } else if unread {
-                                cueStatus = "unread"
-                            } else {
-                                cueStatus = "idle"
+                        } else if !isCanonicalMain {
+                            let hasForegroundActivity = uSeq > 0 || !(sess.messageAt?.isEmpty ?? true)
+                            let showMainRow = isPinned
+                                || hasDraft
+                                || unread
+                                || hasActiveWatch
+                                || pending > 0
+                                || status == "waiting_user"
+                                || isActiveRunStatus(status)
+                                || status == "queued"
+                                || hasCompletionHint
+                                || (!cleared && hasForegroundActivity)
+                            if showMainRow {
+                                // Surface non-canonical main sessions matching Desktop AgentSidebar visibility
+                                // (pinned, drafted, unread, watched, active, or uncleared foreground activity).
+                                let cueStatus = resolvedSubRowStatus(
+                                    activeStatus: status,
+                                    pending: pending,
+                                    hasCompletionHint: hasCompletionHint,
+                                    isUnread: unread
+                                )
+                                let mainTitle = (chat.title?.isEmpty == false)
+                                    ? chat.title!
+                                    : ((sess.title?.isEmpty == false) ? sess.title! : L("主对话", "Main Chat"))
+                                let mainTimeRaw = sessTimeRaw ?? chat.updatedAt ?? chat.createdAt
+                                let mainSortTs = max(sessTime, max(LeverDate.timestamp(chat.updatedAt), LeverDate.timestamp(chat.createdAt)))
+                                mainSessionCandidates.append(ActiveMainSessionCue(
+                                    id: sess.id,
+                                    chatId: chat.id,
+                                    isPrivate: chat.isPrivate,
+                                    title: mainTitle,
+                                    status: cueStatus,
+                                    pendingCount: pending,
+                                    isUnread: unread,
+                                    unreadSequence: uSeq,
+                                    canClear: !state.blocked && !hasCompletionHint && !hasDraft && !isPinned && !hasActiveWatch,
+                                    preview: sess.preview ?? "",
+                                    updatedText: LeverDate.compact(mainTimeRaw),
+                                    sortTimestamp: mainSortTs,
+                                    hasActiveWatch: hasActiveWatch,
+                                    isPinned: isPinned,
+                                    pinnedAt: pinnedAt
+                                ))
                             }
-                            let specialBadge = chat.specialChatSourceBadge
-                            let mainTitle = (chat.title?.isEmpty == false)
-                                ? chat.title!
-                                : ((sess.title?.isEmpty == false) ? sess.title! : L("主对话", "Main Chat"))
-                            let mainTimeRaw = sessTimeRaw ?? chat.updatedAt ?? chat.createdAt
-                            let mainSortTs = max(sessTime, max(LeverDate.timestamp(chat.updatedAt), LeverDate.timestamp(chat.createdAt)))
-                            mainSessionCandidates.append(ActiveMainSessionCue(
-                                id: sess.id,
-                                chatId: chat.id,
-                                isPrivate: chat.isPrivate,
-                                title: mainTitle,
-                                status: cueStatus,
-                                pendingCount: pending,
-                                isUnread: unread,
-                                unreadSequence: uSeq,
-                                canClear: !state.blocked && !hasCompletionHint && !hasDraft && !isPinned && !hasActiveWatch,
-                                preview: sess.preview ?? "",
-                                updatedText: LeverDate.compact(mainTimeRaw),
-                                sortTimestamp: mainSortTs,
-                                sourceBadge: specialBadge?.label,
-                                sourceIconName: specialBadge?.systemImage,
-                                hasActiveWatch: hasActiveWatch,
-                                isPinned: isPinned,
-                                pinnedAt: pinnedAt
-                            ))
                         }
                     }
                     let isNonUserChat = (chat.source?.isEmpty == false) && chat.source != "user"
@@ -522,8 +558,10 @@ extension LeverStore {
                     }
                 }
 
-                // Prefer the most recent foreground chat that actually has sessions over empty "New chat" stubs
-                let latestChat = visibleChats.first { !(sessionsByChat[$0.id] ?? []).isEmpty } ?? visibleChats.first
+                // Prefer the Agent's canonical user main Chat over auxiliary/legacy chats.
+                let latestChat = canonicalMainChatId.flatMap { cid in visibleChats.first(where: { $0.id == cid }) }
+                    ?? visibleChats.first { !(sessionsByChat[$0.id] ?? []).isEmpty }
+                    ?? visibleChats.first
                 let latestChatTimeRaw: String? = latestChat.flatMap { chat in
                     let uTs = LeverDate.timestamp(chat.updatedAt)
                     let cTs = LeverDate.timestamp(chat.createdAt)
@@ -550,18 +588,8 @@ extension LeverStore {
                     displayTimeRaw = LeverDate.isoString(from: Date(timeIntervalSince1970: bestDraftTime))
                 }
 
-                // When an Agent has multiple chats, return to the chat most recently exited on iOS
-                // (falling back to latestChat if deleted or never visited).
-                let rememberedTarget = lastExitedChatByAgent[lastExitedChatKey(deviceId: device.id, agentId: aid)]
-                let preferredChat: ArchiveRecord?
-                if rememberedTarget == Self.newChatDraftSentinel && newDraftPreview != nil {
-                    preferredChat = nil
-                } else if let rememberedTarget,
-                          let matched = visibleChats.first(where: { $0.id == rememberedTarget }) {
-                    preferredChat = matched
-                } else {
-                    preferredChat = latestChat
-                }
+                // Always anchor the Agent row to its canonical single main Chat.
+                let preferredChat: ArchiveRecord? = latestChat
 
                 let activeChatDraftKey: String?
                 let activeChatDraftPreview: String?
@@ -611,9 +639,10 @@ extension LeverStore {
                         return lhs.pinnedAt > rhs.pinnedAt
                     }
                     func rank(_ c: ActiveMainSessionCue) -> Int {
-                        if c.status == "approval" { return 4 }
+                        if c.status == "approval" { return 5 }
+                        if c.status == "unknown" { return 4 }
                         if c.isUnread { return 3 }
-                        if c.status == "running" || c.status == "syncing" { return 2 }
+                        if c.status == "running" || c.status == "syncing" || c.status == "queued" { return 2 }
                         if c.hasActiveWatch { return 1 }
                         return 0
                     }
@@ -642,6 +671,7 @@ extension LeverStore {
                     unreadSessionCount: unreadSessions,
                     pendingApprovalCount: pendingApprovals,
                     isRunning: isRunning,
+                    isMainRunning: isMainRunning,
                     isSyncingResult: isSyncingResult,
                     sortTimestamp: sortTime,
                     createdTimestamp: agentCreatedTime,
@@ -689,7 +719,10 @@ extension LeverStore {
         if cachedFeedRows != sorted {
             cachedFeedRows = sorted
         }
-        let unreadSum = sorted.reduce(0) { $0 + $1.unreadSessionCount }
+        let hiddenSet = Set(hiddenAgentKeys)
+        let unreadSum = sorted.reduce(0) { acc, row in
+            hiddenSet.contains(row.id) ? acc : (acc + row.unreadSessionCount)
+        }
         let pendingSum = sorted.reduce(0) { $0 + $1.pendingApprovalCount }
         let runningSum = sorted.filter(\.isRunning).count
         if cachedTotalUnread != unreadSum { cachedTotalUnread = unreadSum }
@@ -820,6 +853,26 @@ extension LeverStore {
                 }
             }
 
+            var canonicalMainChatIdByAgent: [String: String] = [:]
+            let chatsByAgent = Dictionary(grouping: chats) { chat in
+                (chat.agentId?.isEmpty == false) ? chat.agentId! : "__chat:\(chat.id)"
+            }
+            for (aid, agentChats) in chatsByAgent {
+                let userChats = agentChats
+                    .filter(\.isNormalUserChat)
+                    .sorted { lhs, rhs in
+                        let lt = max(LeverDate.timestamp(lhs.updatedAt), LeverDate.timestamp(lhs.createdAt))
+                        let rt = max(LeverDate.timestamp(rhs.updatedAt), LeverDate.timestamp(rhs.createdAt))
+                        if lt != rt { return lt > rt }
+                        return lhs.id < rhs.id
+                    }
+                if let canonical = userChats.first(where: { chat in
+                    (sessionsByChat[chat.id] ?? []).contains(where: { $0.type == "main" && $0.backgroundOnly != true })
+                }) ?? userChats.first {
+                    canonicalMainChatIdByAgent[aid] = canonical.id
+                }
+            }
+
             for chat in chats {
                 let sessions = sessionsByChat[chat.id] ?? []
                 let mainSess = sessions.first { $0.type == "main" }
@@ -834,8 +887,10 @@ extension LeverStore {
 
                 let aid = (chat.agentId?.isEmpty == false) ? chat.agentId! : "__chat:\(chat.id)"
                 let agent = agentsMap[aid]
-                let chatTitle = (chat.title?.isEmpty == false) ? chat.title! : L("未命名对话", "Untitled Chat")
-                let agentName = (agent?.title?.isEmpty == false) ? agent!.title! : chatTitle
+                let isCanonicalChat = canonicalMainChatIdByAgent[aid] == chat.id
+                let rawChatTitle = (chat.title?.isEmpty == false) ? chat.title! : L("未命名对话", "Untitled Chat")
+                let agentName = (agent?.title?.isEmpty == false) ? agent!.title! : rawChatTitle
+                let chatTitle = isCanonicalChat ? agentName : rawChatTitle
 
                 var chatActiveTopicCount = 0
                 var chatUnreadCount = 0
@@ -920,16 +975,12 @@ extension LeverStore {
                         bestTimeRaw = tRaw
                     }
 
-                    let topicStatus: String
-                    if pending > 0 || state.status == "waiting_user" {
-                        topicStatus = "approval"
-                    } else if blocked {
-                        topicStatus = "running"
-                    } else if unread {
-                        topicStatus = "unread"
-                    } else {
-                        topicStatus = "idle"
-                    }
+                    let topicStatus = resolvedSubRowStatus(
+                        activeStatus: state.status,
+                        pending: pending,
+                        hasCompletionHint: false,
+                        isUnread: unread
+                    )
 
                     let topicTitle = (sess.title?.isEmpty == false) ? sess.title! : L("独立话题", "Topic")
                     let topicPreview = sess.preview ?? ""
@@ -1225,6 +1276,14 @@ extension LeverStore {
                 sessionsByChat[cid, default: []].append(r)
             }
         }
+        let canonicalUserChats = chats.filter { chat in
+            (chat.source?.isEmpty ?? true || chat.source == "user")
+                && (chat.channel?.isEmpty ?? true)
+                && (chat.taskId?.isEmpty ?? true)
+        }
+        let canonicalMainChatId: String? = canonicalUserChats.first(where: { chat in
+            (sessionsByChat[chat.id] ?? []).contains(where: { $0.type == "main" && $0.backgroundOnly != true })
+        })?.id ?? canonicalUserChats.first?.id
 
         let newDraftKey = newChatDraftKey(deviceId: deviceId, agentId: agentId)
         let newDraftPreview = composerDraftPreview(forKey: newDraftKey)
@@ -1306,16 +1365,17 @@ extension LeverStore {
                     chatHasForegroundSession = true
                     mainUnread = isSessionUnread(deviceId: deviceId, session: mainSess)
                     mainBlocked = mainState.blocked
-                    mainCleared = isSessionCleared(deviceId: deviceId, session: mainSess, isActiveRun: mainBlocked, overlay: activeOverlay)
+                    let isCanonicalMain = chat.id == canonicalMainChatId
+                    mainCleared = isCanonicalMain ? false : isSessionCleared(deviceId: deviceId, session: mainSess, isActiveRun: mainBlocked, overlay: activeOverlay)
                     if mainPending > 0 { chatHasAnyPending = true }
                     if mainBlocked {
                         chatHasAnyRunning = true
                         agentHasActiveSessions = true
-                    } else if !mainCleared && !hasChatDraft && !mainHasActiveWatch {
+                    } else if !isCanonicalMain && !mainCleared && !hasChatDraft && !mainHasActiveWatch {
                         let uSeq = mainSess.unreadSequence ?? 0
                         allClearableMarks.append(ClearMark(sessionId: mainSess.id, sequence: max(uSeq, 1)))
-                        if mainUnread && uSeq > 0 {
-                            allClearableReadMarks.append(ReadMark(sessionId: mainSess.id, sequence: uSeq))
+                        if mainUnread {
+                            allClearableReadMarks.append(ReadMark(sessionId: mainSess.id, sequence: max(uSeq, 1)))
                         }
                     }
                 }
@@ -1385,31 +1445,25 @@ extension LeverStore {
                         let cMark = ClearMark(sessionId: sess.id, sequence: max(uSeq, 1))
                         activeTopicClearMarks.append(cMark)
                         allClearableMarks.append(cMark)
-                        if unread && uSeq > 0 {
-                            let rMark = ReadMark(sessionId: sess.id, sequence: uSeq)
+                        if unread {
+                            let rMark = ReadMark(sessionId: sess.id, sequence: max(uSeq, 1))
                             activeTopicReadMarks.append(rMark)
                             allClearableReadMarks.append(rMark)
                         }
                     }
                 }
 
-                let status: String
                 let hasCompletionHint = pushCompletionHint(forSession: sess, deviceId: deviceId).map { !$0.indexSynced || blocked } ?? false
-                if pending > 0 || state.status == "waiting_user" {
-                    status = "approval"
-                } else if hasCompletionHint {
-                    status = "syncing"
-                } else if isForegroundTopic && blocked {
-                    status = "running"
-                } else if unread {
-                    status = "unread"
-                } else {
-                    status = "idle"
-                }
+                let status = resolvedSubRowStatus(
+                    activeStatus: isForegroundTopic ? state.status : "",
+                    pending: pending,
+                    hasCompletionHint: hasCompletionHint,
+                    isUnread: unread
+                )
 
                 // Allow clearing any idle (non-running, non-pending, non-queued, non-draft, non-pinned, non-watched) topic even if unread (auto-marks read)
                 let canClear = isForegroundTopic && !blocked && !hasCompletionHint && !cleared && !hasTopicDraft && !isPinned && !topicHasActiveWatch
-                let topicBadge: String? = chatSourceBadge ?? (sess.parentRunId?.isEmpty == false ? L("委派", "Delegation") : nil)
+                let topicBadge: String? = sess.specialSessionSourceBadge(parentChat: chat)?.label ?? chatSourceBadge
 
                 let item = AgentDrawerTopicItem(
                     id: sess.id,
@@ -1447,13 +1501,14 @@ extension LeverStore {
             // A Chat appears in "活跃对话" whenever it holds any un-cleared Topic, active main
             // session, active watch, or unsent draft, and moves to "历史对话" once all child sessions are cleared
             // — without ever mutating `main.clearedSequence` or duplicating child Topic states.
+            let isCanonicalChat = chat.id == canonicalMainChatId
             let mainIsActive = mainSess != nil && mainVisibleInForeground && !mainCleared
             let mainClearMark: ClearMark?
             let mainReadMark: ReadMark?
-            if let mainSess, mainVisibleInForeground, !mainCleared, !mainBlocked, !hasChatDraft, !mainHasActiveWatch {
+            if !isCanonicalChat, let mainSess, mainVisibleInForeground, !mainCleared, !mainBlocked, !hasChatDraft, !mainHasActiveWatch {
                 let uSeq = mainSess.unreadSequence ?? 0
                 mainClearMark = ClearMark(sessionId: mainSess.id, sequence: max(uSeq, 1))
-                mainReadMark = (mainUnread && uSeq > 0) ? ReadMark(sessionId: mainSess.id, sequence: uSeq) : nil
+                mainReadMark = mainUnread ? ReadMark(sessionId: mainSess.id, sequence: max(uSeq, 1)) : nil
             } else {
                 mainClearMark = nil
                 mainReadMark = nil
@@ -1522,20 +1577,58 @@ extension LeverStore {
             )
         }
 
-        let result = AgentDrawerData(
-            activeTopics: activeTopics.sorted(by: topicSort),
-            activeChats: activeChats.sorted {
+        let sortedActiveChats = activeChats.sorted {
+            if $0.sortTimestamp != $1.sortTimestamp { return $0.sortTimestamp > $1.sortTimestamp }
+            return $0.id < $1.id
+        }
+        let sortedHistoryChats = historyChats.sorted {
+            if $0.sortTimestamp != $1.sortTimestamp { return $0.sortTimestamp > $1.sortTimestamp }
+            return $0.id < $1.id
+        }
+        let canonicalMainItem: AgentDrawerChatItem? = canonicalMainChatId.flatMap { cid in
+            sortedActiveChats.first(where: { $0.id == cid })
+                ?? sortedHistoryChats.first(where: { $0.id == cid })
+                ?? chats.first(where: { $0.id == cid }).map { chat in
+                    let cDraftKey = chatDraftKey(deviceId: deviceId, chatId: chat.id)
+                    let cDraftPreview = composerDraftPreview(forKey: cDraftKey)
+                    return AgentDrawerChatItem(
+                        id: chat.id,
+                        mainSessionId: nil,
+                        isPrivate: chat.isPrivate,
+                        title: L("主对话", "Main Chat"),
+                        preview: cDraftPreview ?? L("暂无消息", "No messages yet"),
+                        topicCount: 0,
+                        activeTopicCount: 0,
+                        hasMainUnread: false,
+                        mainIsRunning: false,
+                        mainPendingCount: 0,
+                        mainHasActiveWatch: false,
+                        isHistory: false,
+                        clearMarks: [],
+                        clearReadMarks: [],
+                        sortTimestamp: max(LeverDate.timestamp(chat.updatedAt), LeverDate.timestamp(chat.createdAt)),
+                        timeText: LeverDate.compact(chat.updatedAt ?? chat.createdAt),
+                        draftPreview: cDraftPreview,
+                        draftKey: cDraftPreview != nil ? cDraftKey : nil,
+                        isNormalUserChat: true
+                    )
+                }
+        }
+        let legacyChats = (sortedActiveChats + sortedHistoryChats)
+            .filter { $0.id != canonicalMainChatId }
+            .sorted {
                 if $0.sortTimestamp != $1.sortTimestamp { return $0.sortTimestamp > $1.sortTimestamp }
                 return $0.id < $1.id
-            },
+            }
+
+        let result = AgentDrawerData(
+            activeTopics: activeTopics.sorted(by: topicSort),
+            activeChats: sortedActiveChats,
             clearedTopics: clearedTopics.sorted {
                 if $0.sortTimestamp != $1.sortTimestamp { return $0.sortTimestamp > $1.sortTimestamp }
                 return $0.id < $1.id
             },
-            historyChats: historyChats.sorted {
-                if $0.sortTimestamp != $1.sortTimestamp { return $0.sortTimestamp > $1.sortTimestamp }
-                return $0.id < $1.id
-            },
+            historyChats: sortedHistoryChats,
             clearableMarks: allClearableMarks,
             clearableReadMarks: allClearableReadMarks,
             hasActiveSessions: agentHasActiveSessions,
@@ -1550,7 +1643,9 @@ extension LeverStore {
             quietChats: quietChats.sorted {
                 if $0.sortTimestamp != $1.sortTimestamp { return $0.sortTimestamp > $1.sortTimestamp }
                 return $0.id < $1.id
-            }
+            },
+            canonicalMainChat: canonicalMainItem,
+            legacyChats: legacyChats
         )
         drawerDataCache[cacheKey] = result
         return result
@@ -1743,18 +1838,16 @@ extension LeverStore {
                 return lhs.id < rhs.id
             }
         guard !userChats.isEmpty else { return nil }
-        if let remembered = lastExitedChatByAgent[lastExitedChatKey(deviceId: deviceId, agentId: agentId)],
-           remembered != Self.newChatDraftSentinel,
-           let matched = userChats.first(where: { $0.id == remembered }) {
-            return (matched.id, matched.isPrivate)
-        }
-        let preferred = userChats.first { !(sessionsByChat[$0.id] ?? []).isEmpty } ?? userChats[0]
+        let preferred = userChats.first(where: { chat in
+            (sessionsByChat[chat.id] ?? []).contains(where: { $0.type == "main" && $0.backgroundOnly != true })
+        }) ?? userChats.first { !(sessionsByChat[$0.id] ?? []).isEmpty } ?? userChats[0]
         return (preferred.id, preferred.isPrivate)
     }
 
-    /// Always defaults to the unified `allTopics` sessions feed (covering both main and topic sessions).
+    /// Every Agent now defaults to its single canonical main Chat stream
+    /// (mixing main turns with inline Topics, rather than an allTopics list).
     func shouldDefaultToAllTopics(deviceId: String, agentId: String) -> Bool {
-        true
+        false
     }
 
     /// Memoized cross-chat unified topic snapshot for an Agent (`scope == .allTopics`).
@@ -1772,6 +1865,12 @@ extension LeverStore {
 
         let chats = chatsForAgent(deviceId: deviceId, agentId: agentId)
         let batchContext = makeDeviceTimelineBatchContext(deviceId: deviceId)
+        let sessionsById: [String: ArchiveRecord] = Dictionary(
+            mergedIndex(for: deviceId)
+                .filter { $0.kind == "session" }
+                .map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
 
         var collectedTopics: [TopicSummary] = []
         var seenTopicIds = Set<String>()
@@ -1792,8 +1891,11 @@ extension LeverStore {
                 guard seenTopicIds.insert(rawTopic.id).inserted else { continue }
                 var topic = rawTopic
                 topic.isPrivateChat = chat.isPrivate
-                if let badge = specialBadge {
-                    if !(chat.source == "delegation" && topic.delegationSource != nil) {
+                let sessRecord = sessionsById[rawTopic.id]
+                let resolvedBadge = sessRecord?.specialSessionSourceBadge(parentChat: chat) ?? specialBadge
+                if let badge = resolvedBadge {
+                    let isDelegation = sessRecord?.source == "delegation" || chat.source == "delegation"
+                    if !(isDelegation && topic.delegationSource != nil) {
                         topic.chatSourceBadge = badge
                     }
                 } else {
@@ -2328,10 +2430,14 @@ extension LeverStore {
             let status: String
             if pendingReq != nil || lastRun?.status == "waiting_user" || sessActiveState.pending > 0 || sessActiveState.status == "waiting_user" {
                 status = "approval"
+            } else if tRuns.contains(where: { $0.status == "unknown" }) || sessActiveState.status == "unknown" {
+                status = "unknown"
             } else if hasCompletionHint {
                 status = "syncing"
-            } else if hasBlockedDetailRun || sessActiveState.blocked {
+            } else if tRuns.contains(where: { isExecutingRunStatus($0.status) || $0.status == "sending" }) || isExecutingRunStatus(sessActiveState.status) {
                 status = "running"
+            } else if !tQueuedRuns.isEmpty || sessActiveState.status == "queued" {
+                status = "queued"
             } else if lastRun?.status == "failed" {
                 status = "failed"
             } else {
@@ -2370,7 +2476,7 @@ extension LeverStore {
             if maxTopicRunUnread > (effectiveSess.unreadSequence ?? 0) {
                 effectiveSess.unreadSequence = maxTopicRunUnread
             }
-            let isActive = status == "approval" || status == "running" || status == "syncing"
+            let isActive = status == "approval" || status == "unknown" || status == "running" || status == "queued" || status == "syncing"
             let unread = isSessionUnread(deviceId: deviceId, session: effectiveSess)
             let pinnedAt = effectiveTopicPinnedAt(deviceId: deviceId, session: effectiveSess)
             let isPinned = pinnedAt > 0
@@ -2541,8 +2647,49 @@ extension LeverStore {
             }
         }
 
+        let finalEntries: [TimelineEntry] = {
+            guard let resets = effectiveMainSess?.contextResets, !resets.isEmpty else {
+                return entries
+            }
+            let maxMainSeq = mainRuns.compactMap(\.sequence).max() ?? 0
+            let visibleMainRunIds = Set(entries.compactMap { entry -> String? in
+                if case .mainRun(let run, _) = entry { return run.id }
+                return nil
+            })
+            let latestResetId = resets.last?.id
+            var byRunId: [String: [ContextReset]] = [:]
+            var bySeq: [Int64: [ContextReset]] = [:]
+            var trailing: [ContextReset] = []
+            for reset in resets {
+                if reset.id == latestResetId && reset.afterSequence >= maxMainSeq {
+                    trailing.append(reset)
+                } else if let rid = reset.afterRunId, !rid.isEmpty, visibleMainRunIds.contains(rid) {
+                    byRunId[rid, default: []].append(reset)
+                } else {
+                    bySeq[reset.afterSequence, default: []].append(reset)
+                }
+            }
+            var out: [TimelineEntry] = []
+            out.reserveCapacity(entries.count + resets.count)
+            for entry in entries {
+                out.append(entry)
+                if case .mainRun(let run, _) = entry {
+                    if let list = byRunId[run.id] {
+                        for r in list { out.append(.contextReset(r, isTrailing: false)) }
+                    }
+                    if let seq = run.sequence, let list = bySeq[seq] {
+                        for r in list { out.append(.contextReset(r, isTrailing: false)) }
+                    }
+                }
+            }
+            for r in trailing {
+                out.append(.contextReset(r, isTrailing: true))
+            }
+            return out
+        }()
+
         return TimelineSnapshot(
-            entries: entries,
+            entries: finalEntries,
             topics: topics,
             mainSession: effectiveMainSess,
             mainHasQueuedRuns: mainHasQueuedRuns,
@@ -2566,37 +2713,36 @@ extension LeverStore {
 
     private func mergeSessionRecord(index base: ArchiveRecord, detail incoming: ArchiveRecord) -> ArchiveRecord {
         var merged = base
-        let baseUnread = base.unreadSequence ?? 0
-        let inUnread = incoming.unreadSequence ?? 0
         let baseMsgTs = LeverDate.timestamp(base.messageAt)
         let inMsgTs = LeverDate.timestamp(incoming.messageAt)
         let baseUpdTs = LeverDate.timestamp(base.updatedAt)
         let inUpdTs = LeverDate.timestamp(incoming.updatedAt)
-        // Detail records may come from an older cached chat open; never let stale
-        // detail metadata overwrite fresher index state (model selection, queuePaused, updatedAt).
-        let detailIsFresh = inUnread >= baseUnread && inMsgTs >= baseMsgTs && inUpdTs >= baseUpdTs
 
-        if let v = incoming.title, !v.isEmpty, (merged.title?.isEmpty ?? true) || detailIsFresh { merged.title = v }
+        // `GET /chats/{id}` and `GET /sessions/{id}/runs` return `model.Session`, which omits
+        // overview activity fields (`unreadSequence`, `messageAt`, `updatedAt`), while carrying
+        // authoritative session-row fields (`queuePaused`, `evidences`, `contextResets`,
+        // `workingCopyId`, `selection`, `title`). Keep activity fields from `index` and take
+        // session-row fields authoritatively from `detail`.
+        if let v = incoming.title, !v.isEmpty { merged.title = v }
         if let v = incoming.type, !v.isEmpty { merged.type = v }
-        if let v = incoming.provider, !v.isEmpty, detailIsFresh || (merged.provider?.isEmpty ?? true) { merged.provider = v }
-        if let v = incoming.model, !v.isEmpty, detailIsFresh || (merged.model?.isEmpty ?? true) { merged.model = v }
-        if let v = incoming.effort, !v.isEmpty, detailIsFresh || (merged.effort?.isEmpty ?? true) { merged.effort = v }
-        if let v = incoming.fast, detailIsFresh || merged.fast == nil { merged.fast = v }
-        if let v = incoming.speed, !v.isEmpty, detailIsFresh || (merged.speed?.isEmpty ?? true) { merged.speed = v }
-        if let v = incoming.permission, !v.isEmpty, detailIsFresh || (merged.permission?.isEmpty ?? true) { merged.permission = v }
-        if let v = incoming.comparison, detailIsFresh || merged.comparison == nil { merged.comparison = v }
-        if let v = incoming.opening, detailIsFresh || merged.opening == nil { merged.opening = v }
-        if let v = incoming.handoffFrom, detailIsFresh || merged.handoffFrom == nil { merged.handoffFrom = v }
-        if detailIsFresh {
-            merged.evidences = incoming.evidences
-        } else if merged.evidences == nil, let v = incoming.evidences {
-            merged.evidences = v
-        }
-        if let v = incoming.queuePaused, detailIsFresh || merged.queuePaused == nil { merged.queuePaused = v }
-        if let v = incoming.backgroundOnly, detailIsFresh || merged.backgroundOnly == nil { merged.backgroundOnly = v }
+        if let v = incoming.provider, !v.isEmpty { merged.provider = v }
+        if let v = incoming.model, !v.isEmpty { merged.model = v }
+        if let v = incoming.effort, !v.isEmpty { merged.effort = v }
+        if let v = incoming.fast { merged.fast = v }
+        if let v = incoming.speed, !v.isEmpty { merged.speed = v }
+        if let v = incoming.permission, !v.isEmpty { merged.permission = v }
+        if let v = incoming.comparison { merged.comparison = v }
+        if let v = incoming.opening { merged.opening = v }
+        if let v = incoming.handoffFrom { merged.handoffFrom = v }
+        merged.evidences = incoming.evidences
+        merged.contextResets = incoming.contextResets
+        // `model.Session.QueuePaused` uses `omitempty` in JSON, so clearing from `true` -> `false`
+        // arrives as `false` or `nil`; accept `detail`'s value authoritatively so clearing works.
+        merged.queuePaused = incoming.queuePaused
+        if let v = incoming.backgroundOnly { merged.backgroundOnly = v }
         if let v = incoming.parentRunId, !v.isEmpty, (merged.parentRunId?.isEmpty ?? true) { merged.parentRunId = v }
-        if let v = incoming.workingCopyId, !v.isEmpty, detailIsFresh || (merged.workingCopyId?.isEmpty ?? true) { merged.workingCopyId = v }
-        if let v = incoming.workingCopyName, !v.isEmpty, detailIsFresh || (merged.workingCopyName?.isEmpty ?? true) { merged.workingCopyName = v }
+        if let v = incoming.workingCopyId, !v.isEmpty { merged.workingCopyId = v }
+        if let v = incoming.workingCopyName, !v.isEmpty { merged.workingCopyName = v }
         if let v = incoming.sourceRunId, !v.isEmpty, (merged.sourceRunId?.isEmpty ?? true) { merged.sourceRunId = v }
         if let v = incoming.createdAt, !v.isEmpty, (merged.createdAt?.isEmpty ?? true) { merged.createdAt = v }
         if let v = incoming.updatedAt, !v.isEmpty, inUpdTs > baseUpdTs || (merged.updatedAt?.isEmpty ?? true) { merged.updatedAt = v }
@@ -2611,6 +2757,10 @@ extension LeverStore {
         if let v = incoming.replyCount { merged.replyCount = max(merged.replyCount ?? 0, v) }
         if let v = incoming.unreadSequence { merged.unreadSequence = max(merged.unreadSequence ?? 0, v) }
         if let v = incoming.readSequence { merged.readSequence = max(merged.readSequence ?? 0, v) }
+        if let v = incoming.readAt { merged.readAt = max(merged.readAt ?? 0, v) }
+        if merged.manualUnreadSequence == nil, let v = incoming.manualUnreadSequence, v > 0 {
+            merged.manualUnreadSequence = v
+        }
         if let v = incoming.clearedSequence { merged.clearedSequence = max(merged.clearedSequence ?? 0, v) }
         if merged.pinnedAt == nil, let v = incoming.pinnedAt { merged.pinnedAt = v }
         return merged

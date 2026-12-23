@@ -93,25 +93,14 @@ extension LeverStore {
         )
         pendingShareBatch = nil
 
-        let route: ChatRoute
-        if shouldDefaultToAllTopics(deviceId: row.device.id, agentId: row.agentId) {
-            route = ChatRoute(
-                deviceId: row.device.id,
-                agentId: row.agentId,
-                chatId: nil,
-                isPrivate: false,
-                initialTopicId: nil,
-                scope: .allTopics
-            )
-        } else {
-            route = ChatRoute(
-                deviceId: row.device.id,
-                agentId: row.agentId,
-                chatId: row.latestChat?.id,
-                isPrivate: row.isPrivate,
-                initialTopicId: nil
-            )
-        }
+        let canonical = defaultSendChat(deviceId: row.device.id, agentId: row.agentId)
+        let route = ChatRoute(
+            deviceId: row.device.id,
+            agentId: row.agentId,
+            chatId: canonical?.chatId ?? row.latestChat?.id,
+            isPrivate: canonical?.isPrivate ?? row.isPrivate,
+            initialTopicId: nil
+        )
         pendingNavigationRoute = route
     }
 

@@ -840,21 +840,15 @@ struct SearchView: View {
                 isPrivate: hit.isPrivate,
                 topicId: tid
             ))
-        } else if hit.kind == .agent && store.shouldDefaultToAllTopics(deviceId: hit.deviceId, agentId: hit.agentId) {
-            onOpenChat(ChatRoute(
-                deviceId: hit.deviceId,
-                agentId: hit.agentId,
-                chatId: nil,
-                isPrivate: false,
-                initialTopicId: nil,
-                scope: .allTopics
-            ))
         } else {
+            let canonical = hit.kind == .agent
+                ? store.defaultSendChat(deviceId: hit.deviceId, agentId: hit.agentId)
+                : nil
             onOpenChat(ChatRoute(
                 deviceId: hit.deviceId,
                 agentId: hit.agentId,
-                chatId: hit.chatId,
-                isPrivate: hit.isPrivate,
+                chatId: canonical?.chatId ?? hit.chatId,
+                isPrivate: canonical?.isPrivate ?? hit.isPrivate,
                 initialTopicId: nil
             ))
         }
@@ -1189,10 +1183,26 @@ private struct RecentConversationRow: View, Equatable {
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(LeverTheme.approvalAmber)
                                 .fixedSize()
+                        } else if item.status == "unknown" {
+                            Circle()
+                                .fill(LeverTheme.approvalAmberDot)
+                                .frame(width: 6, height: 6)
+                            Text(L("[需确认]", "[Needs check]"))
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(LeverTheme.approvalAmber)
+                                .fixedSize()
                         } else if item.status == "running" {
                             Circle()
                                 .fill(LeverTheme.runningEmerald)
                                 .frame(width: 6, height: 6)
+                        } else if item.status == "queued" {
+                            Circle()
+                                .fill(LeverTheme.inkSecondary)
+                                .frame(width: 6, height: 6)
+                            Text(L("[排队中]", "[Queued]"))
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                                .fixedSize()
                         } else if item.hasDraft {
                             Text(L("[草稿]", "[Draft]"))
                                 .font(.system(size: 13, weight: .medium))

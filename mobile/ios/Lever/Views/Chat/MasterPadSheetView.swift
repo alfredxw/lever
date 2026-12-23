@@ -727,10 +727,10 @@ struct MasterPadSheetView: View {
 
     private func handleOpenItem(_ item: MasterPadItem) {
         Haptics.light()
-        if item.unread && item.unreadSequence > 0 && !item.sessionId.isEmpty {
+        if item.unread && !item.sessionId.isEmpty {
             store.markSessionsRead(
                 deviceId: item.deviceId,
-                marks: [ReadMark(sessionId: item.sessionId, sequence: item.unreadSequence)]
+                marks: [ReadMark(sessionId: item.sessionId, sequence: max(item.unreadSequence, 1))]
             )
         }
         if item.kind == .topic {

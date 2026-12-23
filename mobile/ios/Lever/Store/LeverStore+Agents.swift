@@ -455,6 +455,94 @@ extension LeverStore {
         applySessionEvidencesInPlace(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, sessionId: sessionId, evidences: updated)
     }
 
+    func applySessionContextResetsInPlace(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        sessionId: String,
+        resets: [ContextReset]?
+    ) {
+        let normalized: [ContextReset]? = (resets?.isEmpty == false) ? resets : nil
+        if var records = indexByDevice[deviceId],
+           let idx = records.firstIndex(where: { $0.kind == "session" && $0.id == sessionId }) {
+            records[idx].contextResets = normalized
+            indexByDevice[deviceId] = records
+            db.upsertRecords(scope: "index:\(deviceId)", records: [records[idx]])
+            invalidateDerivedProjections(deviceId: deviceId)
+        }
+        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        if var records = chatRecordsByKey[key],
+           let idx = records.firstIndex(where: { $0.kind == "session" && $0.id == sessionId }) {
+            records[idx].contextResets = normalized
+            chatRecordsByKey[key] = records
+            db.upsertRecords(scope: "chat:\(key)", records: [records[idx]])
+            invalidateChatCache(forKey: key)
+        }
+    }
+
+    func resetSessionContext(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        sessionId: String,
+        mode: String,
+        expectEpoch: Int
+    ) async throws -> ContextResetResult {
+        guard let sPath = spacePath, hasNativeOwner(deviceId), !sessionId.isEmpty else {
+            throw NSError(domain: "Lever", code: 1, userInfo: [NSLocalizedDescriptionKey: L("当前设备离线或不可写", "Device is offline or read-only")])
+        }
+        do {
+            let result: ContextResetResult = try await bridge.request(
+                "POST",
+                path: "\(sPath)/nodes/\(deviceId)/sessions/\(urlEncode(sessionId))/context-reset",
+                body: ContextResetInput(mode: mode, expectEpoch: expectEpoch)
+            )
+            applySessionContextResetsInPlace(
+                deviceId: deviceId,
+                chatId: chatId,
+                isPrivate: isPrivate,
+                sessionId: sessionId,
+                resets: result.session.contextResets
+            )
+            return result
+        } catch {
+            let msg = error.localizedDescription.lowercased()
+            if msg.contains("404") || msg.contains("not found") || msg.contains("405") || msg.contains("501") {
+                throw NSError(
+                    domain: "Lever",
+                    code: 404,
+                    userInfo: [NSLocalizedDescriptionKey: L("当前电脑端版本暂不支持重置上下文，请升级桌面端或切到「话题」模式开启新线程", "This Desktop version does not support context reset yet. Update Desktop or use Topic mode to start a fresh thread.")]
+                )
+            }
+            throw error
+        }
+    }
+
+    func undoSessionContextReset(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        sessionId: String,
+        resetId: String
+    ) async throws -> ArchiveRecord {
+        guard let sPath = spacePath, hasNativeOwner(deviceId), !sessionId.isEmpty else {
+            throw NSError(domain: "Lever", code: 1, userInfo: [NSLocalizedDescriptionKey: L("当前设备离线或不可写", "Device is offline or read-only")])
+        }
+        let updated: PeerIndex.Session = try await bridge.request(
+            "POST",
+            path: "\(sPath)/nodes/\(deviceId)/sessions/\(urlEncode(sessionId))/context-reset/undo",
+            body: UndoContextResetInput(resetId: resetId)
+        )
+        applySessionContextResetsInPlace(
+            deviceId: deviceId,
+            chatId: chatId,
+            isPrivate: isPrivate,
+            sessionId: sessionId,
+            resets: updated.contextResets
+        )
+        return updated.record
+    }
+
     func forkSession(
         deviceId: String,
         chatId: String,

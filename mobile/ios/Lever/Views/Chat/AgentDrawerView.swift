@@ -4,9 +4,25 @@ import UIKit
 import WebKit
 
 /// Right-edge slide-over drawer inside ChatDetailView & TopicDetailView displaying the current Agent's
-/// un-cleared Topics and Chats, with an interactive toggle to inspect and restore
-/// cleared Topics and Chats (bidirectionally synced with Lever Desktop), plus 120Hz left-swipe-to-clear.
+/// unified One Chat ("主对话") entry and Topics list (active, filtered, cleared with restore, plus
+/// on-demand legacy Chats fallback), with 120Hz left-swipe-to-clear.
 struct AgentDrawerView: View {
+    private enum DrawerTopicFilter: String, CaseIterable, Identifiable {
+        case all
+        case running
+        case watching
+
+        var id: String { rawValue }
+
+        var label: String {
+            switch self {
+            case .all: return L("全部", "All")
+            case .running: return L("运行中", "Running")
+            case .watching: return L("盯盘中", "Watching")
+            }
+        }
+    }
+
     @Bindable var store: LeverStore
     var works: WorksStore? = nil
     let deviceId: String
@@ -16,21 +32,21 @@ struct AgentDrawerView: View {
     let agentAvatarSpec: AvatarSpec?
     let currentChatId: String?
     var currentTopicId: String? = nil
-    var isAllTopicsSelected: Bool = false
     var isCurrentTopicPinned: Bool = false
     var currentTopicEvidenceCount: Int = 0
     let swipeCoordinator: SwipeRowCoordinator
     var onToggleCurrentTopicPin: (() -> Void)? = nil
     var onPinCurrentTopicEvidence: (() -> Void)? = nil
-    var onSelectAllTopics: (() -> Void)? = nil
     var onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil
+    let onSelectMainChat: () -> Void
     let onSelectTopic: (AgentDrawerTopicItem) -> Void
-    let onSelectChat: (AgentDrawerChatItem) -> Void
-    let onStartNewChat: () -> Void
+    let onSelectLegacyChat: (AgentDrawerChatItem) -> Void
+    let onStartNewTopic: () -> Void
     let onClose: () -> Void
 
     @State private var showCleared = false
-    @State private var showChatsSection: Bool? = nil
+    @State private var topicFilter: DrawerTopicFilter = .all
+    @State private var showLegacyChatsSection: Bool? = nil
     @State private var showQuietDelegations = false
     @State private var showProfileSheet = false
     @State private var duplicateTemplate: ArchiveRecord? = nil
@@ -38,6 +54,42 @@ struct AgentDrawerView: View {
 
     private var data: AgentDrawerData {
         store.agentDrawerData(deviceId: deviceId, agentId: agentId)
+    }
+
+    private var isViewingCanonicalMainChat: Bool {
+        guard currentTopicId == nil else { return false }
+        if let canonicalId = data.canonicalMainChat?.id {
+            return currentChatId == nil || currentChatId == canonicalId
+        }
+        return currentChatId == nil || !data.legacyChats.contains(where: { $0.id == currentChatId })
+    }
+
+    private var isViewingLegacyChat: Bool {
+        guard currentTopicId == nil, let cid = currentChatId, !cid.isEmpty else { return false }
+        return data.legacyChats.contains(where: { $0.id == cid })
+    }
+
+    private var runningTopicCount: Int {
+        data.activeTopics.filter { $0.status == "running" || $0.status == "approval" || $0.status == "syncing" }.count
+    }
+
+    private var watchingTopicCount: Int {
+        data.activeTopics.filter(\.hasActiveWatch).count
+    }
+
+    private var filteredActiveTopics: [AgentDrawerTopicItem] {
+        switch topicFilter {
+        case .all:
+            return data.activeTopics
+        case .running:
+            return data.activeTopics.filter { $0.status == "running" || $0.status == "approval" || $0.status == "syncing" }
+        case .watching:
+            return data.activeTopics.filter(\.hasActiveWatch)
+        }
+    }
+
+    private var showTopicFilterPills: Bool {
+        topicFilter != .all || runningTopicCount > 0 || watchingTopicCount > 0
     }
 
     private var headerSubtitle: String {
@@ -61,16 +113,12 @@ struct AgentDrawerView: View {
                     currentTopicSection
                 }
 
-                if let onSelectAllTopics {
-                    allTopicsRow(action: onSelectAllTopics)
-                }
-
-                clearedToggleRow
+                mainChatRow
 
                 // Section 1: Active (Un-cleared) Topics
                 LazyVStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
-                        Text(L("未清理话题", "Active Topics"))
+                        Text(L("话题", "Topics"))
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(LeverTheme.inkTertiary)
                         Text("\(data.activeTopics.count)")
@@ -107,11 +155,21 @@ struct AgentDrawerView: View {
                         .accessibilityLabel(L("话题排序方式：\(store.topicSortPreference.label)", "Topic sort order: \(store.topicSortPreference.label)"))
                     }
                     .padding(.horizontal, 4)
-                    if data.activeTopics.isEmpty {
-                        emptyRow(L("暂无未清理的话题", "No active Topics"))
-                            .transition(.opacity)
+
+                    if showTopicFilterPills {
+                        drawerTopicFilterStrip
+                    }
+
+                    let visibleTopics = filteredActiveTopics
+                    if visibleTopics.isEmpty {
+                        emptyRow(
+                            topicFilter == .all
+                                ? L("暂无未清理的话题", "No active Topics")
+                                : L("当前筛选下暂无话题", "No Topics match this filter")
+                        )
+                        .transition(.opacity)
                     } else {
-                        ForEach(data.activeTopics) { item in
+                        ForEach(visibleTopics) { item in
                             SwipeableAgentRow(
                                 rowId: "drawer-topic:\(deviceId):\(item.id)",
                                 coordinator: swipeCoordinator,
@@ -126,69 +184,9 @@ struct AgentDrawerView: View {
                     }
                 }
 
-                // Section 2: Collapsible Chat Containers (weakened boundary; collapsed by default in allTopics view)
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    let hasNewChatDraft = data.newChatDraftKey != nil && data.newChatDraftPreview != nil
-                    let activeChatList = visibleActiveChats
-                    let totalActiveChats = activeChatList.count + (hasNewChatDraft ? 1 : 0)
-                    let hasMainAttention = activeChatList.contains { $0.hasMainUnread || $0.mainPendingCount > 0 || $0.mainIsRunning || $0.mainHasActiveWatch }
-                    let chatsExpanded = showChatsSection ?? ((!isAllTopicsSelected && currentChatId != nil) || hasNewChatDraft || hasMainAttention)
+                clearedToggleRow
 
-                    Button {
-                        Haptics.light()
-                        swipeCoordinator.closeOpenRow()
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            showChatsSection = !chatsExpanded
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(L("按对话筛选", "Filter by Chat"))
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(LeverTheme.inkTertiary)
-                            Text("\(totalActiveChats)")
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                .foregroundStyle(LeverTheme.inkTertiary)
-                            if hasMainAttention && !chatsExpanded {
-                                Circle()
-                                    .fill(activeChatList.contains(where: \.hasMainUnread) ? LeverTheme.unreadRed : LeverTheme.runningEmerald)
-                                    .frame(width: 6, height: 6)
-                            }
-                            Spacer()
-                            Image(systemName: chatsExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(LeverTheme.inkTertiary)
-                        }
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 3)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    if chatsExpanded {
-                        if !hasNewChatDraft && activeChatList.isEmpty {
-                            emptyRow(L("暂无活跃对话", "No active Chats"))
-                                .transition(.opacity)
-                        } else {
-                            if let newKey = data.newChatDraftKey, let newPreview = data.newChatDraftPreview {
-                                newChatDraftRow(preview: newPreview, draftKey: newKey)
-                            }
-                            ForEach(activeChatList) { item in
-                                SwipeableAgentRow(
-                                    rowId: "drawer-chat:\(deviceId):\(item.id)",
-                                    coordinator: swipeCoordinator,
-                                    style: .card,
-                                    leadingActions: [],
-                                    trailingActions: chatTrailingSwipeActions(item)
-                                ) {
-                                    chatRow(item, historyStyle: false)
-                                }
-                                .transition(.opacity)
-                            }
-                        }
-                    }
-                }
-
-                // Optional Section 3 & 4: Cleared Topics & History Chats when toggle is ON
+                // Optional Section 2: Cleared Topics when toggle is ON
                 if showCleared {
                     LazyVStack(alignment: .leading, spacing: 6) {
                         sectionHeader(title: L("已清理话题", "Cleared Topics"), count: data.clearedTopics.count)
@@ -203,16 +201,58 @@ struct AgentDrawerView: View {
                         }
                     }
                     .padding(.top, 2)
+                }
 
+                // On-demand fallback: ONLY shown when legacy multi-chat or dedicated SharedScope delegation chats exist
+                if !data.legacyChats.isEmpty {
                     LazyVStack(alignment: .leading, spacing: 6) {
-                        sectionHeader(title: L("历史对话", "Chat History"), count: data.historyChats.count)
-                        if data.historyChats.isEmpty {
-                            emptyRow(L("暂无历史对话", "No chat history"))
+                        let legacyHasAttention = data.legacyChats.contains {
+                            $0.hasMainUnread || $0.mainPendingCount > 0 || $0.mainIsRunning || $0.mainHasActiveWatch
+                        }
+                        let legacyExpanded = showLegacyChatsSection ?? (isViewingLegacyChat || legacyHasAttention)
+
+                        Button {
+                            Haptics.light()
+                            swipeCoordinator.closeOpenRow()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                showLegacyChatsSection = !legacyExpanded
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(L("其他历史对话", "Other Past Chats"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                Text("\(data.legacyChats.count)")
+                                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                if legacyHasAttention && !legacyExpanded {
+                                    Circle()
+                                        .fill(data.legacyChats.contains(where: \.hasMainUnread) ? LeverTheme.unreadRed : LeverTheme.runningEmerald)
+                                        .frame(width: 6, height: 6)
+                                }
+                                Spacer()
+                                Image(systemName: legacyExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                            }
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if legacyExpanded {
+                            ForEach(data.legacyChats) { item in
+                                SwipeableAgentRow(
+                                    rowId: "drawer-chat:\(deviceId):\(item.id)",
+                                    coordinator: swipeCoordinator,
+                                    style: .card,
+                                    leadingActions: [],
+                                    trailingActions: chatTrailingSwipeActions(item)
+                                ) {
+                                    chatRow(item, historyStyle: item.isHistory)
+                                }
                                 .transition(.opacity)
-                        } else {
-                            ForEach(data.historyChats) { item in
-                                chatRow(item, historyStyle: true)
-                                    .transition(.opacity)
                             }
                         }
                     }
@@ -273,10 +313,11 @@ struct AgentDrawerView: View {
             }
         }
         .task(id: "\(deviceId):\(agentId)") {
+            let prewarmChats = (data.canonicalMainChat.map { [$0] } ?? []) + Array(data.legacyChats.prefix(3))
             store.prewarmDrawerSessionsFromDisk(
                 deviceId: deviceId,
                 topics: data.activeTopics,
-                chats: visibleActiveChats
+                chats: prewarmChats
             )
         }
         .drawerTopBar {
@@ -306,22 +347,6 @@ struct AgentDrawerView: View {
         .sheet(item: $renameTarget) { target in
             RenameConversationSheetView(store: store, target: target)
         }
-    }
-
-    private var visibleActiveChats: [AgentDrawerChatItem] {
-        guard !showCleared,
-              let cid = currentChatId,
-              !cid.isEmpty,
-              !data.activeChats.contains(where: { $0.id == cid }) else {
-            return data.activeChats
-        }
-        if let currentHistory = data.historyChats.first(where: { $0.id == cid }) {
-            return [currentHistory] + data.activeChats
-        }
-        if let currentQuiet = data.quietChats.first(where: { $0.id == cid }) {
-            return [currentQuiet] + data.activeChats
-        }
-        return data.activeChats
     }
 
     private var currentClearedTopic: AgentDrawerTopicItem? {
@@ -526,41 +551,127 @@ struct AgentDrawerView: View {
         }
     }
 
-    private func allTopicsRow(action: @escaping () -> Void) -> some View {
-        let activeCount = data.activeTopics.count
-        let totalCount = activeCount + data.clearedTopics.count
-        let hasUnread = data.activeTopics.contains(where: \.isUnread)
+    private var drawerTopicFilterStrip: some View {
+        let options: [DrawerTopicFilter] = DrawerTopicFilter.allCases.filter { opt in
+            switch opt {
+            case .all: return true
+            case .running: return runningTopicCount > 0 || topicFilter == .running
+            case .watching: return watchingTopicCount > 0 || topicFilter == .watching
+            }
+        }
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                ForEach(options) { option in
+                    let selected = topicFilter == option
+                    let count: Int = {
+                        switch option {
+                        case .all: return data.activeTopics.count
+                        case .running: return runningTopicCount
+                        case .watching: return watchingTopicCount
+                        }
+                    }()
+                    Button {
+                        guard topicFilter != option else { return }
+                        Haptics.light()
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                            topicFilter = option
+                        }
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            if option == .watching {
+                                Image(systemName: "dot.radiowaves.left.and.right")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(selected ? LeverTheme.surface : LeverTheme.runningEmerald)
+                            }
+                            Text(option.label)
+                                .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                            Text("\(count)")
+                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                .opacity(selected ? 0.85 : 0.65)
+                        }
+                        .foregroundStyle(selected ? LeverTheme.surface : LeverTheme.inkSecondary)
+                        .padding(.horizontal, 9)
+                        .frame(height: 25)
+                        .background(
+                            selected ? LeverTheme.inkPrimary : LeverTheme.surfaceInset,
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+        .padding(.bottom, 2)
+    }
+
+    private var mainChatRow: some View {
+        let main = data.canonicalMainChat
+        let isSelected = isViewingCanonicalMainChat
+        let mainWatch = main?.mainSessionId.flatMap { works?.sessionWatchSummary(device: deviceId, sessionId: $0) }
+        let draftPreview = main?.draftPreview ?? data.newChatDraftPreview
 
         return Button {
             Haptics.light()
             swipeCoordinator.closeOpenRow()
-            action()
+            onSelectMainChat()
         } label: {
             HStack(spacing: 9) {
-                Image(systemName: "square.stack")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(isAllTopicsSelected ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
-                    .frame(width: 22)
+                if let mainWatch {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(mainWatch.hasError ? LeverTheme.unreadRed : (mainWatch.hasActive ? LeverTheme.runningEmerald : LeverTheme.inkTertiary))
+                        .frame(width: 22)
+                } else {
+                    ConversationIconView(kind: isSelected ? .chatFilled : .chat, size: 15)
+                        .foregroundStyle(isSelected ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
+                        .frame(width: 22)
+                }
 
-                Text(L("全部话题", "All Topics"))
-                    .font(.system(size: 14, weight: isAllTopicsSelected ? .semibold : .medium))
-                    .foregroundStyle(LeverTheme.inkPrimary)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(L("主对话", "Main Chat"))
+                            .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(LeverTheme.inkPrimary)
 
-                if totalCount > 0 {
-                    Text("\(activeCount)/\(totalCount)")
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(LeverTheme.inkTertiary)
+                        if main?.mainPendingCount ?? 0 > 0 {
+                            Text(L("待审批", "Approval"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(LeverTheme.approvalAmber)
+                        } else if main?.mainIsRunning == true {
+                            MasterWorkingBarsView()
+                        }
+                    }
+
+                    if let draftPreview, !draftPreview.isEmpty {
+                        HStack(spacing: 4) {
+                            Text(L("[草稿]", "[Draft]"))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(LeverTheme.approvalAmber)
+                                .fixedSize()
+                            Text(draftPreview)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                                .lineLimit(1)
+                        }
+                    } else if let preview = main?.preview, !preview.isEmpty {
+                        Text(preview)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .lineLimit(1)
+                    }
                 }
 
                 Spacer(minLength: 4)
 
-                if hasUnread && !isAllTopicsSelected {
+                if main?.hasMainUnread == true && !isSelected {
                     Circle()
                         .fill(LeverTheme.unreadRed)
                         .frame(width: 6.5, height: 6.5)
                 }
 
-                if isAllTopicsSelected {
+                if isSelected {
                     Image(systemName: "checkmark")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(LeverTheme.inkPrimary)
@@ -572,11 +683,11 @@ struct AgentDrawerView: View {
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 9.5)
-            .background(isAllTopicsSelected ? LeverTheme.surfacePill : LeverTheme.surfaceElevated)
+            .background(isSelected ? LeverTheme.surfacePill : LeverTheme.surfaceElevated)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(isAllTopicsSelected ? LeverTheme.hairlineStrong : LeverTheme.hairline, lineWidth: 0.5)
+                    .strokeBorder(isSelected ? LeverTheme.hairlineStrong : LeverTheme.hairline, lineWidth: 0.5)
             )
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
@@ -657,23 +768,23 @@ struct AgentDrawerView: View {
 
                     Button {
                         Haptics.light()
-                        onStartNewChat()
+                        swipeCoordinator.closeOpenRow()
+                        onStartNewTopic()
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: "square.and.pencil")
-                                .font(.system(size: 12.5, weight: .medium))
-                            Text(L("新对话", "New Chat"))
+                            ConversationIconView(kind: .topic, size: 13.5)
+                            Text(L("新话题", "New Topic"))
                                 .font(.system(size: 13.5, weight: .medium))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .foregroundStyle(LeverTheme.inkPrimary)
                         .padding(.horizontal, 16)
                         .frame(height: 44)
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .glassEffect(.regular.interactive(), in: Capsule())
-                    .accessibilityLabel(L("新建独立对话", "Start a new Chat"))
+                    .accessibilityLabel(L("发起新话题", "Start a new Topic"))
                 }
             }
             .padding(.horizontal, 14)
@@ -720,16 +831,16 @@ struct AgentDrawerView: View {
 
                 Button {
                     Haptics.light()
-                    onStartNewChat()
+                    swipeCoordinator.closeOpenRow()
+                    onStartNewTopic()
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "square.and.pencil")
-                            .font(.system(size: 12.5, weight: .medium))
-                        Text(L("新对话", "New Chat"))
+                        ConversationIconView(kind: .topic, size: 13.5)
+                        Text(L("新话题", "New Topic"))
                             .font(.system(size: 13.5, weight: .medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .foregroundStyle(LeverTheme.inkPrimary)
                     .padding(.horizontal, 16)
                     .frame(height: 44)
                     .background(.ultraThinMaterial, in: Capsule())
@@ -740,7 +851,7 @@ struct AgentDrawerView: View {
                     .shadow(color: Color.black.opacity(0.06), radius: 8, x: 0, y: 2)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(L("新建独立对话", "Start a new Chat"))
+                .accessibilityLabel(L("发起新话题", "Start a new Topic"))
             }
             .padding(.horizontal, 14)
             .padding(.top, 8)
@@ -772,7 +883,7 @@ struct AgentDrawerView: View {
                     }
                 )
             ]
-        } else if item.hasActiveWatch && item.status != "approval" && item.status != "running" {
+        } else if item.hasActiveWatch && !isBusyDrawerStatus(item.status) {
             return [
                 SwipeActionItem(
                     id: "clear-topic-watched",
@@ -786,7 +897,7 @@ struct AgentDrawerView: View {
                     }
                 )
             ]
-        } else if item.isPinned && item.status != "approval" && item.status != "running" {
+        } else if item.isPinned && !isBusyDrawerStatus(item.status) {
             return [
                 SwipeActionItem(
                     id: "clear-topic-pinned",
@@ -800,7 +911,7 @@ struct AgentDrawerView: View {
                     }
                 )
             ]
-        } else if item.hasDraft && item.status != "approval" && item.status != "running" {
+        } else if item.hasDraft && !isBusyDrawerStatus(item.status) {
             return [
                 SwipeActionItem(
                     id: "clear-topic-draft",
@@ -818,7 +929,7 @@ struct AgentDrawerView: View {
             return [
                 SwipeActionItem(
                     id: "clear-topic-busy",
-                    title: item.status == "approval" ? L("待审批", "Approval") : (item.status == "syncing" ? L("同步中", "Syncing") : L("运行中", "Running")),
+                    title: busyDrawerActionTitle(item.status),
                     systemImage: "archivebox",
                     background: LeverTheme.surfaceInset,
                     foreground: LeverTheme.inkTertiary,
@@ -1004,6 +1115,15 @@ struct AgentDrawerView: View {
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundStyle(LeverTheme.approvalAmber)
                                 }
+                            } else if item.status == "unknown" {
+                                Text(L("需确认", "Needs check"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(LeverTheme.approvalAmber)
+                                if item.hasDraft {
+                                    Text(L("· 草稿", "· Draft"))
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(LeverTheme.approvalAmber)
+                                }
                             } else if item.status == "syncing" {
                                 Text(L("同步中…", "Syncing…"))
                                     .font(.system(size: 11, weight: .medium))
@@ -1017,6 +1137,15 @@ struct AgentDrawerView: View {
                                 Text(L("运行中", "Running"))
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(LeverTheme.runningEmerald)
+                                if item.hasDraft {
+                                    Text(L("· 草稿", "· Draft"))
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(LeverTheme.approvalAmber)
+                                }
+                            } else if item.status == "queued" {
+                                Text(L("排队中", "Queued"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
                                 if item.hasDraft {
                                     Text(L("· 草稿", "· Draft"))
                                         .font(.system(size: 11, weight: .medium))
@@ -1042,7 +1171,7 @@ struct AgentDrawerView: View {
                                     .foregroundStyle(LeverTheme.inkTertiary)
                                     .lineLimit(1)
                             }
-                            if !item.timeText.isEmpty && (item.status == "approval" || item.status == "running" || item.status == "syncing" || !item.hasDraft) {
+                            if !item.timeText.isEmpty && (isBusyDrawerStatus(item.status) || !item.hasDraft) {
                                 Text("· \(item.timeText)")
                                     .font(.system(size: 11).monospacedDigit())
                                     .foregroundStyle(LeverTheme.inkTertiary)
@@ -1176,73 +1305,13 @@ struct AgentDrawerView: View {
         }
     }
 
-    private func newChatDraftRow(preview: String, draftKey: String) -> some View {
-        let isCurrent = currentChatId == nil && currentTopicId == nil
-        return HStack(spacing: 8) {
-            Button {
-                Haptics.light()
-                onStartNewChat()
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "pencil.line")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(LeverTheme.approvalAmber)
-                        .frame(width: 18)
-
-                    VStack(alignment: .leading, spacing: 2.5) {
-                        Text(L("新对话", "New Chat"))
-                            .font(.system(size: 13.5, weight: isCurrent ? .semibold : .medium))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                            .lineLimit(1)
-
-                        HStack(spacing: 5) {
-                            Text(L("[草稿]", "[Draft]"))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(LeverTheme.approvalAmber)
-                                .fixedSize()
-                            Text(preview)
-                                .font(.system(size: 11))
-                                .foregroundStyle(LeverTheme.inkTertiary)
-                                .lineLimit(1)
-                        }
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if isCurrent {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 9)
-        .background(isCurrent ? LeverTheme.surfaceInset : LeverTheme.surfaceElevated)
-        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(isCurrent ? LeverTheme.hairlineStrong : LeverTheme.hairline, lineWidth: 0.5)
-        )
-        .contextMenu {
-            Button(role: .destructive) {
-                store.discardComposerDraft(forKey: draftKey)
-            } label: {
-                Label(L("放弃草稿", "Discard Draft"), systemImage: "trash")
-            }
-        }
-    }
-
     private func chatRow(_ item: AgentDrawerChatItem, historyStyle: Bool) -> some View {
-        let isCurrent = item.id == currentChatId
+        let isCurrent = item.id == currentChatId && currentTopicId == nil
         let mainWatchSummary = item.mainSessionId.flatMap { works?.sessionWatchSummary(device: deviceId, sessionId: $0) }
         return Button {
             Haptics.light()
             swipeCoordinator.closeOpenRow()
-            onSelectChat(item)
+            onSelectLegacyChat(item)
         } label: {
             HStack(spacing: 8) {
                 if let mainWatchSummary {
@@ -1394,11 +1463,26 @@ struct AgentDrawerView: View {
         }
     }
 
+    private func isBusyDrawerStatus(_ status: String) -> Bool {
+        status == "approval" || status == "unknown" || status == "running" || status == "queued" || status == "syncing"
+    }
+
+    private func busyDrawerActionTitle(_ status: String) -> String {
+        switch status {
+        case "approval": return L("待审批", "Approval")
+        case "unknown": return L("需确认", "Needs check")
+        case "syncing": return L("同步中", "Syncing")
+        case "queued": return L("排队中", "Queued")
+        default: return L("运行中", "Running")
+        }
+    }
+
     private func topicDotColor(_ item: AgentDrawerTopicItem, cleared: Bool) -> Color {
         if cleared { return LeverTheme.inkTertiary.opacity(0.45) }
         switch item.status {
-        case "approval": return LeverTheme.approvalAmberDot
+        case "approval", "unknown": return LeverTheme.approvalAmberDot
         case "running": return LeverTheme.runningEmerald
+        case "queued": return LeverTheme.inkSecondary
         case "syncing": return LeverTheme.inkTertiary
         case "unread": return LeverTheme.inkPrimary
         default: return item.hasDraft ? LeverTheme.approvalAmberDot : LeverTheme.inkTertiary.opacity(0.65)
@@ -1653,17 +1737,16 @@ struct RightEdgeDrawerOverlay: View {
     let agentAvatarSpec: AvatarSpec?
     let currentChatId: String?
     var currentTopicId: String? = nil
-    var isAllTopicsSelected: Bool = false
     var isCurrentTopicPinned: Bool = false
     var currentTopicEvidenceCount: Int = 0
     let onDismissKeyboard: () -> Void
     var onToggleCurrentTopicPin: (() -> Void)? = nil
     var onPinCurrentTopicEvidence: (() -> Void)? = nil
-    var onSelectAllTopics: (() -> Void)? = nil
     var onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil
+    let onSelectMainChat: () -> Void
     let onSelectTopic: (AgentDrawerTopicItem) -> Void
-    let onSelectChat: (AgentDrawerChatItem) -> Void
-    let onStartNewChat: () -> Void
+    let onSelectLegacyChat: (AgentDrawerChatItem) -> Void
+    let onStartNewTopic: () -> Void
 
     var body: some View {
         ZStack(alignment: .trailing) {
@@ -1683,17 +1766,16 @@ struct RightEdgeDrawerOverlay: View {
                     agentAvatarSpec: agentAvatarSpec,
                     currentChatId: currentChatId,
                     currentTopicId: currentTopicId,
-                    isAllTopicsSelected: isAllTopicsSelected,
                     isCurrentTopicPinned: isCurrentTopicPinned,
                     currentTopicEvidenceCount: currentTopicEvidenceCount,
                     swipeCoordinator: controller.swipeCoordinator,
                     onToggleCurrentTopicPin: onToggleCurrentTopicPin,
                     onPinCurrentTopicEvidence: onPinCurrentTopicEvidence,
-                    onSelectAllTopics: onSelectAllTopics,
                     onOpenAutomationPlan: onOpenAutomationPlan,
+                    onSelectMainChat: onSelectMainChat,
                     onSelectTopic: onSelectTopic,
-                    onSelectChat: onSelectChat,
-                    onStartNewChat: onStartNewChat,
+                    onSelectLegacyChat: onSelectLegacyChat,
+                    onStartNewTopic: onStartNewTopic,
                     onClose: {
                         controller.close()
                     }

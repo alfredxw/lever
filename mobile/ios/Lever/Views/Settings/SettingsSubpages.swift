@@ -773,27 +773,6 @@ struct AgentCollaborationSettingsView: View {
                         }
                         .padding(.vertical, 2)
 
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(L("接收委派会话归组", "Incoming Delegation Grouping"))
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(LeverTheme.inkSecondary)
-                            Picker(
-                                L("接收委派会话归组", "Incoming Delegation Grouping"),
-                                selection: delegationFieldBinding(
-                                    get: { chatMode },
-                                    set: { chatMode = $0 }
-                                )
-                            ) {
-                                Text(L("合并对话", "Single Chat")).tag("single")
-                                Text(L("按发起方", "By Sender")).tag("bySender")
-                                Text(L("每次新对话", "New Chat")).tag("newChat")
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .disabled(!canEdit || isLoading)
-                        }
-                        .padding(.vertical, 2)
-
                         HStack {
                             Text(L("默认最大委派深度", "Default Max Depth"))
                                 .font(.system(size: 14.5))

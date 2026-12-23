@@ -234,6 +234,7 @@ final class AppDatabase: Sendable {
         var localReadCursors: [String: Int64] = [:]
         var localClearedCursors: [String: Int64] = [:]
         var localClearedRestoreBase: [String: Int64] = [:]
+        var localManualUnreadClears: [String: Int64] = [:]
         var failedSendCommandIds: [String: String] = [:]
         var localTopicPinOverrides: [String: LocalPinOverride] = [:]
         var starredModelsByDevice: [String: [String: [String]]] = [:]
@@ -266,6 +267,7 @@ final class AppDatabase: Sendable {
                                 "read_cursors",
                                 "cleared_cursors",
                                 "cleared_restore_base",
+                                "manual_unread_clears",
                                 "failed_send_command_ids",
                                 "pinned_topics",
                                 "starred_models",
@@ -304,6 +306,7 @@ final class AppDatabase: Sendable {
                             snap.localReadCursors = decode("read_cursors", as: [String: Int64].self) ?? [:]
                             snap.localClearedCursors = decode("cleared_cursors", as: [String: Int64].self) ?? [:]
                             snap.localClearedRestoreBase = decode("cleared_restore_base", as: [String: Int64].self) ?? [:]
+                            snap.localManualUnreadClears = decode("manual_unread_clears", as: [String: Int64].self) ?? [:]
                             snap.failedSendCommandIds = decode("failed_send_command_ids", as: [String: String].self) ?? [:]
                             snap.localTopicPinOverrides = decode("pinned_topics", as: [String: LocalPinOverride].self) ?? [:]
                             snap.starredModelsByDevice = decode("starred_models", as: [String: [String: [String]]].self) ?? [:]
@@ -698,28 +701,37 @@ final class AppDatabase: Sendable {
     }
 
     func retainDeviceScopes(_ ids: Set<String>) {
-        write { db in
-            for scope in try String.fetchAll(db, sql: "SELECT DISTINCT scope FROM records")
-            where !ids.contains(where: { scope == "index:\($0)" || scope == "priv:\($0)" || scope.hasPrefix("chat:\($0)|") }) {
-                try db.execute(sql: "DELETE FROM records WHERE scope=?", arguments: [scope])
+        writer.async {
+            if !self.pendingStream.byScope.isEmpty {
+                self.pendingStream.byScope = self.pendingStream.byScope.filter { scope, _ in
+                    ids.contains(where: { scope == "index:\($0)" || scope == "priv:\($0)" || scope.hasPrefix("chat:\($0)|") })
+                }
             }
-            for device in try String.fetchAll(db, sql: "SELECT DISTINCT device_id FROM run_steps") where !ids.contains(device) {
-                try db.execute(sql: "DELETE FROM run_steps WHERE device_id=?", arguments: [device])
-            }
-            for device in try String.fetchAll(db, sql: "SELECT DISTINCT device_id FROM note_docs") where !ids.contains(device) {
-                try db.execute(sql: "DELETE FROM note_docs WHERE device_id=?", arguments: [device])
-            }
-            for key in try String.fetchAll(db, sql: "SELECT key FROM kv")
-            where ((key.hasPrefix("index_cursor:") || key.hasPrefix("chat_cursor:") || key.hasPrefix("works:") || key.hasPrefix("automations:") || key.hasPrefix("handover:")) &&
-                !ids.contains(where: {
-                    key == "index_cursor:\($0)" ||
-                    key.hasPrefix("chat_cursor:\($0)|") ||
-                    key == "works:\($0)" ||
-                    key == "automations:\($0)" ||
-                    key.hasPrefix("handover:\($0)|")
-                })) {
-                try db.execute(sql: "DELETE FROM kv WHERE key=?", arguments: [key])
-            }
+            do {
+                try Self.pool.get().write { db in
+                    for scope in try String.fetchAll(db, sql: "SELECT DISTINCT scope FROM records")
+                    where !ids.contains(where: { scope == "index:\($0)" || scope == "priv:\($0)" || scope.hasPrefix("chat:\($0)|") }) {
+                        try db.execute(sql: "DELETE FROM records WHERE scope=?", arguments: [scope])
+                    }
+                    for device in try String.fetchAll(db, sql: "SELECT DISTINCT device_id FROM run_steps") where !ids.contains(device) {
+                        try db.execute(sql: "DELETE FROM run_steps WHERE device_id=?", arguments: [device])
+                    }
+                    for device in try String.fetchAll(db, sql: "SELECT DISTINCT device_id FROM note_docs") where !ids.contains(device) {
+                        try db.execute(sql: "DELETE FROM note_docs WHERE device_id=?", arguments: [device])
+                    }
+                    for key in try String.fetchAll(db, sql: "SELECT key FROM kv")
+                    where ((key.hasPrefix("index_cursor:") || key.hasPrefix("chat_cursor:") || key.hasPrefix("works:") || key.hasPrefix("automations:") || key.hasPrefix("handover:")) &&
+                        !ids.contains(where: {
+                            key == "index_cursor:\($0)" ||
+                            key.hasPrefix("chat_cursor:\($0)|") ||
+                            key == "works:\($0)" ||
+                            key == "automations:\($0)" ||
+                            key.hasPrefix("handover:\($0)|")
+                        })) {
+                        try db.execute(sql: "DELETE FROM kv WHERE key=?", arguments: [key])
+                    }
+                }
+            } catch { Self.log.error("Cache write failed: \(error.localizedDescription, privacy: .private)") }
         }
         checkpoint()
     }

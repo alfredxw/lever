@@ -277,7 +277,7 @@ struct ConversationTopBar<TitleMenu: View>: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L("切换范围，当前：\(title)", "Switch scope, current: \(title)"))
-            } else if isMasterMode {
+            } else if isMasterMode || onOpenMasterProfile != nil {
                 Button {
                     Haptics.light()
                     onOpenMasterProfile?()
@@ -285,7 +285,7 @@ struct ConversationTopBar<TitleMenu: View>: View {
                     titlePill
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(L("主助手设置，当前：\(title)", "Master settings, current: \(title)"))
+                .accessibilityLabel(L("Agent 配置，当前：\(title)", "Agent settings, current: \(title)"))
             } else {
                 Button {
                     onOpenDrawer()
@@ -527,6 +527,14 @@ extension ConversationTopBar where TitleMenu == EmptyView {
         chatId: String?,
         sessionId: String?,
         showDrawerUnreadDot: Bool,
+        isMasterMode: Bool = false,
+        masterPadCount: Int = 0,
+        masterPadHasWaiting: Bool = false,
+        masterPadHasUnread: Bool = false,
+        onOpenMasterPad: (() -> Void)? = nil,
+        onOpenProfile: (() -> Void)? = nil,
+        masterHistoryCount: Int? = nil,
+        onOpenMasterHistory: (() -> Void)? = nil,
         onBack: @escaping () -> Void,
         onOpenDrawer: @escaping () -> Void,
         onDesktopScreenshot: ((URL) -> Void)? = nil,
@@ -543,6 +551,14 @@ extension ConversationTopBar where TitleMenu == EmptyView {
         self.sessionId = sessionId
         self.showDrawerUnreadDot = showDrawerUnreadDot
         self.showTitleChevron = false
+        self.isMasterMode = isMasterMode
+        self.masterPadCount = masterPadCount
+        self.masterPadHasWaiting = masterPadHasWaiting
+        self.masterPadHasUnread = masterPadHasUnread
+        self.onOpenMasterPad = onOpenMasterPad
+        self.onOpenMasterProfile = onOpenProfile
+        self.masterHistoryCount = masterHistoryCount
+        self.onOpenMasterHistory = onOpenMasterHistory
         self.onBack = onBack
         self.onOpenDrawer = onOpenDrawer
         self.onDesktopScreenshot = onDesktopScreenshot

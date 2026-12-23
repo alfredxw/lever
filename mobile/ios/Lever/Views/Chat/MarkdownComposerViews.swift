@@ -1114,6 +1114,12 @@ struct ExpandedComposerSheetView: View {
     let currentSessionId: String?
     let placeholder: String
     let allowModeCommands: Bool
+    var allowSideCommand: Bool = false
+    var isSideMode: Bool = false
+    var isSideFromTopic: Bool = false
+    var onToggleSide: (() -> Void)? = nil
+    var allowContextReset: Bool = false
+    var onResetContext: (() -> Void)? = nil
 
     @Binding var text: String
     var composeNewTopic: Binding<Bool>? = nil
@@ -1191,7 +1197,18 @@ struct ExpandedComposerSheetView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if isLaunchingNewTopic, let onToggleNewTopic {
+                if isSideMode, let onToggleSide {
+                    ComposerSideModeBanner(
+                        isFromTopic: isSideFromTopic,
+                        onCancel: onToggleSide
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+                    .background(LeverTheme.surface)
+
+                    Rectangle().fill(LeverTheme.hairline).frame(height: 0.5)
+                } else if isLaunchingNewTopic, let onToggleNewTopic {
                     ComposerNewTopicModeBanner(
                         agentName: newTopicAgentName ?? "",
                         onCancel: onToggleNewTopic
@@ -1460,6 +1477,9 @@ struct ExpandedComposerSheetView: View {
                     slashCommands: modelState.providerCatalog?.commands ?? [],
                     mentionGroups: mentionGroups,
                     allowModeCommands: allowModeCommands,
+                    allowSideCommand: allowSideCommand,
+                    sideActive: isSideMode,
+                    allowContextReset: allowContextReset,
                     onSelectSkill: { skill in
                         if case .slash(let range, _) = trigger {
                             onSelectSkill(skill, range)
@@ -1539,7 +1559,7 @@ struct ExpandedComposerSheetView: View {
                     isLaunchingNewTopic: isLaunchingNewTopic,
                     hasOtherNewTopicDraft: hasOtherNewTopicDraft,
                     isNewTopicToggleDisabled: isSending,
-                    onToggleNewTopic: onToggleNewTopic.map { toggle in
+                    onToggleNewTopic: isSideMode ? nil : onToggleNewTopic.map { toggle in
                         {
                             let enteringNewTopic = !isLaunchingNewTopic
                             toggle()
@@ -1548,10 +1568,13 @@ struct ExpandedComposerSheetView: View {
                                 editorFocused = true
                             }
                         }
-                    }
+                    },
+                    isSideMode: isSideMode,
+                    onToggleSide: (allowSideCommand || isSideMode) ? onToggleSide : nil,
+                    onResetContext: allowContextReset ? onResetContext : nil
                 )
 
-                if let modeBinding = composeNewTopic {
+                if let modeBinding = composeNewTopic, !isSideMode {
                     ComposerModeToggleButton(composeNewTopic: modeBinding)
                 }
 

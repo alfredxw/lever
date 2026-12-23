@@ -17,12 +17,22 @@ extension LeverStore {
         )
     }
 
+    func effectiveManualUnreadSequence(deviceId: String, session: ArchiveRecord) -> Int64 {
+        let serverManual = session.manualUnreadSequence ?? 0
+        guard serverManual > 0 else { return 0 }
+        let key = "\(deviceId):\(session.id)"
+        if let clearedSeq = localManualUnreadClears[key], serverManual <= clearedSeq {
+            return 0
+        }
+        return serverManual
+    }
+
     func isSessionUnread(deviceId: String, session: ArchiveRecord) -> Bool {
         let unread = session.unreadSequence ?? 0
         if unread > 0 && unread > effectiveReadCursor(deviceId: deviceId, session: session) {
             return true
         }
-        let manual = session.manualUnreadSequence ?? 0
+        let manual = effectiveManualUnreadSequence(deviceId: deviceId, session: session)
         return manual > 0 && manual >= unread
     }
 
@@ -41,6 +51,134 @@ extension LeverStore {
             return max(local, server)
         }
         return server
+    }
+
+    func resetDeviceLocalCursorsForEpochChange(deviceId: String) {
+        let prefix = "\(deviceId):"
+        let nextRead = localReadCursors.filter { !$0.key.hasPrefix(prefix) }
+        if nextRead.count != localReadCursors.count {
+            localReadCursors = nextRead
+            db.saveKV(localReadCursors, forKey: "read_cursors")
+        }
+        let nextCleared = localClearedCursors.filter { !$0.key.hasPrefix(prefix) }
+        if nextCleared.count != localClearedCursors.count {
+            localClearedCursors = nextCleared
+            db.saveKV(localClearedCursors, forKey: "cleared_cursors")
+        }
+        let nextRestore = localClearedRestoreBase.filter { !$0.key.hasPrefix(prefix) }
+        if nextRestore.count != localClearedRestoreBase.count {
+            localClearedRestoreBase = nextRestore
+            db.saveKV(localClearedRestoreBase, forKey: "cleared_restore_base")
+        }
+        let nextManualClears = localManualUnreadClears.filter { !$0.key.hasPrefix(prefix) }
+        if nextManualClears.count != localManualUnreadClears.count {
+            localManualUnreadClears = nextManualClears
+            db.saveKV(localManualUnreadClears, forKey: "manual_unread_clears")
+        }
+        pendingReadSyncByDevice.removeValue(forKey: deviceId)
+        pendingClearSyncByDevice.removeValue(forKey: deviceId)
+        readReconcileBackoffByKey = readReconcileBackoffByKey.filter { !$0.key.hasPrefix(prefix) }
+        clearReconcileBackoffByKey = clearReconcileBackoffByKey.filter { !$0.key.hasPrefix(prefix) }
+        pinReconcileBackoffByKey = pinReconcileBackoffByKey.filter { !$0.key.hasPrefix(prefix) }
+        realtimeSessionMutationsByKey = realtimeSessionMutationsByKey.filter { !$0.key.hasPrefix(prefix) }
+    }
+
+    @discardableResult
+    func reconcileReadState(deviceId: String, records: [ArchiveRecord]) -> Bool {
+        let prefix = "\(deviceId):"
+        let localEntries = localReadCursors.filter { $0.key.hasPrefix(prefix) }
+        let localManualEntries = localManualUnreadClears.filter { $0.key.hasPrefix(prefix) }
+        guard !localEntries.isEmpty || !localManualEntries.isEmpty else { return false }
+        var sessionsById: [String: ArchiveRecord] = [:]
+        for r in records where r.kind == "session" {
+            sessionsById[r.id] = r
+        }
+        let now = Date()
+        var readCursorsChanged = false
+        var manualClearsChanged = false
+        var resyncBySession: [String: Int64] = [:]
+
+        for (key, localSeq) in localEntries {
+            let sessionId = String(key.dropFirst(prefix.count))
+            guard let sess = sessionsById[sessionId] else {
+                localReadCursors.removeValue(forKey: key)
+                readReconcileBackoffByKey.removeValue(forKey: key)
+                pendingReadSyncByDevice[deviceId]?.removeValue(forKey: sessionId)
+                readCursorsChanged = true
+                continue
+            }
+            let serverRead = sess.readSequence ?? 0
+            let unreadSeq = sess.unreadSequence ?? 0
+            let effectiveManual = effectiveManualUnreadSequence(deviceId: deviceId, session: sess)
+            let hasEffectiveManualUnread = effectiveManual > 0 && effectiveManual >= unreadSeq
+            if serverRead >= localSeq {
+                localReadCursors.removeValue(forKey: key)
+                if localManualUnreadClears[key] == nil {
+                    readReconcileBackoffByKey.removeValue(forKey: key)
+                }
+                readCursorsChanged = true
+                continue
+            }
+            let target = min(localSeq, unreadSeq)
+            if target > serverRead,
+               !hasEffectiveManualUnread,
+               pendingReadSyncByDevice[deviceId]?[sessionId] == nil,
+               (readReconcileBackoffByKey[key] ?? .distantPast).addingTimeInterval(15) <= now {
+                readReconcileBackoffByKey[key] = now
+                resyncBySession[sessionId] = max(resyncBySession[sessionId] ?? 0, target)
+            }
+        }
+
+        for (key, clearedManualSeq) in localManualEntries {
+            let sessionId = String(key.dropFirst(prefix.count))
+            guard let sess = sessionsById[sessionId] else {
+                localManualUnreadClears.removeValue(forKey: key)
+                readReconcileBackoffByKey.removeValue(forKey: key)
+                manualClearsChanged = true
+                continue
+            }
+            let serverManual = sess.manualUnreadSequence ?? 0
+            if serverManual == 0 || serverManual > clearedManualSeq {
+                // Host confirmed manualUnreadSequence == 0, or a newer manual unread superseded our clear.
+                localManualUnreadClears.removeValue(forKey: key)
+                if localReadCursors[key] == nil {
+                    readReconcileBackoffByKey.removeValue(forKey: key)
+                }
+                manualClearsChanged = true
+                continue
+            }
+            if pendingReadSyncByDevice[deviceId]?[sessionId] == nil,
+               (readReconcileBackoffByKey[key] ?? .distantPast).addingTimeInterval(15) <= now {
+                readReconcileBackoffByKey[key] = now
+                let target = max(sess.unreadSequence ?? 0, sess.readSequence ?? 0, clearedManualSeq, 1)
+                resyncBySession[sessionId] = max(resyncBySession[sessionId] ?? 0, target)
+            }
+        }
+
+        if pendingReadSyncByDevice[deviceId]?.isEmpty == true {
+            pendingReadSyncByDevice.removeValue(forKey: deviceId)
+        }
+        if readCursorsChanged {
+            db.saveKV(localReadCursors, forKey: "read_cursors")
+        }
+        if manualClearsChanged {
+            db.saveKV(localManualUnreadClears, forKey: "manual_unread_clears")
+        }
+        let resyncReadMarks = resyncBySession.map { ReadMark(sessionId: $0.key, sequence: $0.value) }
+        if !resyncReadMarks.isEmpty {
+            let revision = workspaceRevision
+            Task { [weak self] in
+                guard let self, self.workspaceRevision == revision else { return }
+                for start in stride(from: 0, to: resyncReadMarks.count, by: 200) {
+                    let slice = Array(resyncReadMarks[start..<min(start + 200, resyncReadMarks.count)])
+                    await self.syncReadMarks(
+                        deviceId: deviceId,
+                        payload: ReadSyncRequest(deviceId: deviceId, items: slice)
+                    )
+                }
+            }
+        }
+        return readCursorsChanged || manualClearsChanged
     }
 
     @discardableResult
@@ -283,7 +421,9 @@ extension LeverStore {
         for r in records where r.kind == "session" {
             serverPinnedBySession[r.id] = r.pinnedAt ?? 0
         }
+        let now = Date()
         var changed = false
+        var resyncPinMarks: [PinMark] = []
         for key in matchingKeys {
             guard let override = localTopicPinOverrides[key] else { continue }
             // Keep optimistic state intact while a pin/unpin request for this topic is still in flight.
@@ -294,13 +434,54 @@ extension LeverStore {
             }
             if serverPinned == override.pinnedAt || serverPinned != override.baseServerPinnedAt {
                 localTopicPinOverrides.removeValue(forKey: key)
+                pinReconcileBackoffByKey.removeValue(forKey: key)
                 changed = true
+            } else if pendingPinSyncByDevice[deviceId]?[sessionId] == nil,
+                      hasNativeOwner(deviceId),
+                      (pinReconcileBackoffByKey[key] ?? .distantPast).addingTimeInterval(15) <= now {
+                // Offline pin/unpin persisted across app restart or failed sync; retry with 15s backoff.
+                pinReconcileBackoffByKey[key] = now
+                resyncPinMarks.append(PinMark(sessionId: sessionId, pinnedAt: override.pinnedAt))
             }
         }
         if changed {
             db.saveKV(localTopicPinOverrides, forKey: "pinned_topics")
         }
+        if !resyncPinMarks.isEmpty {
+            let revision = workspaceRevision
+            Task { [weak self] in
+                guard let self, self.workspaceRevision == revision else { return }
+                for start in stride(from: 0, to: resyncPinMarks.count, by: 200) {
+                    let slice = Array(resyncPinMarks[start..<min(start + 200, resyncPinMarks.count)])
+                    await self.syncPinMarks(deviceId: deviceId, items: slice)
+                }
+            }
+        }
         return changed
+    }
+
+    private func syncPinMarks(deviceId: String, items: [PinMark]) async {
+        guard !items.isEmpty, hasNativeOwner(deviceId) else { return }
+        for item in items {
+            pendingPinSyncByDevice[deviceId, default: [:]][item.sessionId] = item.pinnedAt
+        }
+        do {
+            try await bridge.requestVoid(
+                "POST",
+                path: "/api/nodes/\(deviceId)/sessions/pinned",
+                body: SessionItemsRequest(items: items)
+            )
+            for item in items {
+                if pendingPinSyncByDevice[deviceId]?[item.sessionId] == item.pinnedAt {
+                    pendingPinSyncByDevice[deviceId]?.removeValue(forKey: item.sessionId)
+                }
+            }
+            if pendingPinSyncByDevice[deviceId]?.isEmpty == true {
+                pendingPinSyncByDevice.removeValue(forKey: deviceId)
+            }
+        } catch {
+            // Retain in pendingPinSyncByDevice and localTopicPinOverrides for next retry.
+        }
     }
 
     func removeTopicPinState(forDevice deviceId: String) {
@@ -317,17 +498,72 @@ extension LeverStore {
         pendingPinSyncByDevice.removeValue(forKey: deviceId)
         pendingReadSyncByDevice.removeValue(forKey: deviceId)
         pendingClearSyncByDevice.removeValue(forKey: deviceId)
+        readReconcileBackoffByKey = readReconcileBackoffByKey.filter { !$0.key.hasPrefix(prefix) }
         clearReconcileBackoffByKey = clearReconcileBackoffByKey.filter { !$0.key.hasPrefix(prefix) }
+        pinReconcileBackoffByKey = pinReconcileBackoffByKey.filter { !$0.key.hasPrefix(prefix) }
+        realtimeSessionMutationsByKey = realtimeSessionMutationsByKey.filter { !$0.key.hasPrefix(prefix) }
+        let nextRead = localReadCursors.filter { !$0.key.hasPrefix(prefix) }
+        if nextRead.count != localReadCursors.count {
+            localReadCursors = nextRead
+            db.saveKV(localReadCursors, forKey: "read_cursors")
+        }
+        let nextCleared = localClearedCursors.filter { !$0.key.hasPrefix(prefix) }
+        if nextCleared.count != localClearedCursors.count {
+            localClearedCursors = nextCleared
+            db.saveKV(localClearedCursors, forKey: "cleared_cursors")
+        }
+        let nextRestore = localClearedRestoreBase.filter { !$0.key.hasPrefix(prefix) }
+        if nextRestore.count != localClearedRestoreBase.count {
+            localClearedRestoreBase = nextRestore
+            db.saveKV(localClearedRestoreBase, forKey: "cleared_restore_base")
+        }
+        let nextManualClears = localManualUnreadClears.filter { !$0.key.hasPrefix(prefix) }
+        if nextManualClears.count != localManualUnreadClears.count {
+            localManualUnreadClears = nextManualClears
+            db.saveKV(localManualUnreadClears, forKey: "manual_unread_clears")
+        }
     }
 
     func pruneTopicPinState(retainingDeviceIds retained: Set<String>) {
-        let filtered = localTopicPinOverrides.filter { key, _ in
+        func keepKey(_ key: String) -> Bool {
             guard let colon = key.firstIndex(of: ":") else { return false }
             return retained.contains(String(key[..<colon]))
         }
+        let filtered = localTopicPinOverrides.filter { keepKey($0.key) }
         if filtered.count != localTopicPinOverrides.count {
             localTopicPinOverrides = filtered
             db.saveKV(localTopicPinOverrides, forKey: "pinned_topics")
+        }
+        for (k, task) in topicPinSyncTasksByKey where !keepKey(k) {
+            task.cancel()
+            topicPinSyncTasksByKey.removeValue(forKey: k)
+        }
+        pendingPinSyncByDevice = pendingPinSyncByDevice.filter { retained.contains($0.key) }
+        pendingReadSyncByDevice = pendingReadSyncByDevice.filter { retained.contains($0.key) }
+        pendingClearSyncByDevice = pendingClearSyncByDevice.filter { retained.contains($0.key) }
+        readReconcileBackoffByKey = readReconcileBackoffByKey.filter { keepKey($0.key) }
+        clearReconcileBackoffByKey = clearReconcileBackoffByKey.filter { keepKey($0.key) }
+        pinReconcileBackoffByKey = pinReconcileBackoffByKey.filter { keepKey($0.key) }
+        realtimeSessionMutationsByKey = realtimeSessionMutationsByKey.filter { keepKey($0.key) }
+        let nextRead = localReadCursors.filter { keepKey($0.key) }
+        if nextRead.count != localReadCursors.count {
+            localReadCursors = nextRead
+            db.saveKV(localReadCursors, forKey: "read_cursors")
+        }
+        let nextCleared = localClearedCursors.filter { keepKey($0.key) }
+        if nextCleared.count != localClearedCursors.count {
+            localClearedCursors = nextCleared
+            db.saveKV(localClearedCursors, forKey: "cleared_cursors")
+        }
+        let nextRestore = localClearedRestoreBase.filter { keepKey($0.key) }
+        if nextRestore.count != localClearedRestoreBase.count {
+            localClearedRestoreBase = nextRestore
+            db.saveKV(localClearedRestoreBase, forKey: "cleared_restore_base")
+        }
+        let nextManualClears = localManualUnreadClears.filter { keepKey($0.key) }
+        if nextManualClears.count != localManualUnreadClears.count {
+            localManualUnreadClears = nextManualClears
+            db.saveKV(localManualUnreadClears, forKey: "manual_unread_clears")
         }
     }
 
@@ -400,7 +636,7 @@ extension LeverStore {
 
     func activeSessionOverlay(for deviceId: String) -> [String: (status: String, pending: Int)] {
         var map: [String: (status: String, pending: Int)] = [:]
-        func merge(sessionId: String, status: String, pending: Int) {
+        func merge(sessionId: String, status: String, pending: Int, accumulatePending: Bool = true) {
             guard !sessionId.isEmpty else { return }
             let prev = map[sessionId]
             let bestStatus: String
@@ -409,7 +645,10 @@ extension LeverStore {
             } else {
                 bestStatus = status
             }
-            map[sessionId] = (bestStatus, (prev?.pending ?? 0) + pending)
+            let nextPending = accumulatePending
+                ? (prev?.pending ?? 0) + pending
+                : max(prev?.pending ?? 0, pending)
+            map[sessionId] = (bestStatus, nextPending)
         }
 
         for run in liveRunsByDevice[deviceId] ?? [] where run.superseded != true {
@@ -417,8 +656,18 @@ extension LeverStore {
             let st = run.status ?? ""
             let pending = run.pendingCount ?? 0
             if blocksClearingRunStatus(st) || pending > 0 {
-                merge(sessionId: sid, status: st, pending: pending)
+                merge(sessionId: sid, status: st, pending: pending, accumulatePending: true)
             }
+        }
+
+        var overviewPendingBySession: [String: Int] = [:]
+        for req in overviewRequestsByDevice[deviceId] ?? [] where req.status == "pending" {
+            if let sid = req.sessionId, !sid.isEmpty {
+                overviewPendingBySession[sid, default: 0] += 1
+            }
+        }
+        for (sid, count) in overviewPendingBySession where count > 0 {
+            merge(sessionId: sid, status: "waiting_user", pending: count, accumulatePending: false)
         }
 
         // Also overlay the currently open conversation's freshly loaded runs/requests
@@ -439,11 +688,11 @@ extension LeverStore {
                 guard let sid = run.sessionId, !sid.isEmpty, isForegroundVisibleRun(deviceId: deviceId, run: run) else { continue }
                 let st = run.status ?? ""
                 if blocksClearingRunStatus(st) {
-                    merge(sessionId: sid, status: st, pending: 0)
+                    merge(sessionId: sid, status: st, pending: 0, accumulatePending: false)
                 }
             }
             for (sid, count) in pendingBySession where count > 0 {
-                merge(sessionId: sid, status: "waiting_user", pending: count)
+                merge(sessionId: sid, status: "waiting_user", pending: count, accumulatePending: false)
             }
         }
         return map
@@ -455,6 +704,12 @@ extension LeverStore {
         overlay: [String: (status: String, pending: Int)]? = nil
     ) -> (status: String, pending: Int, blocked: Bool) {
         let ov = (overlay ?? activeSessionOverlay(for: deviceId))[session.id]
+        if liveRunsByDevice[deviceId] != nil {
+            let status = ov?.status ?? ""
+            let pending = ov?.pending ?? 0
+            let blocked = pending > 0 || blocksClearingRunStatus(status)
+            return (status, pending, blocked)
+        }
         let baseStatus = session.activeStatus ?? ""
         let overlayStatus = ov?.status ?? ""
         let status = runStatusPriority(overlayStatus) > runStatusPriority(baseStatus) ? overlayStatus : baseStatus
@@ -579,18 +834,61 @@ extension LeverStore {
         Haptics.light()
 
         // Mark unread idle sessions read atomically so Desktop & Mobile agree on readAndIdle + cleared
-        let filteredReadMarks = readMarks.filter { mark in
-            guard !mark.sessionId.isEmpty, mark.sequence > 0, allowedSessionIds.contains(mark.sessionId) else { return false }
+        let filteredReadMarks: [ReadMark] = readMarks.compactMap { mark in
+            guard !mark.sessionId.isEmpty, allowedSessionIds.contains(mark.sessionId) else { return nil }
+            let sess = sessionsById[mark.sessionId]
+            let unreadSeq = sess?.unreadSequence ?? 0
+            let manualSeq = sess?.manualUnreadSequence ?? 0
+            let hasManualUnread = manualSeq > 0 && manualSeq >= unreadSeq
             let key = "\(deviceId):\(mark.sessionId)"
-            let current = localReadCursors[key] ?? 0
-            return mark.sequence > current
+            let current = max(sess?.readSequence ?? 0, localReadCursors[key] ?? 0)
+            let targetSeq = max(mark.sequence, hasManualUnread ? max(unreadSeq, 1) : 0)
+            guard targetSeq > 0, (targetSeq > current || hasManualUnread) else { return nil }
+            return ReadMark(sessionId: mark.sessionId, sequence: targetSeq)
         }
         if !filteredReadMarks.isEmpty {
+            var clearedManualSessionIds = Set<String>()
+            var readCursorsChanged = false
+            var manualClearsChanged = false
             for mark in filteredReadMarks {
+                let sess = sessionsById[mark.sessionId]
+                let unreadSeq = sess?.unreadSequence ?? 0
                 let key = "\(deviceId):\(mark.sessionId)"
-                localReadCursors[key] = max(localReadCursors[key] ?? 0, mark.sequence)
+                if sess == nil || unreadSeq > 0 {
+                    let cursorTarget = sess != nil ? min(mark.sequence, unreadSeq) : mark.sequence
+                    if cursorTarget > (localReadCursors[key] ?? 0) {
+                        localReadCursors[key] = cursorTarget
+                        readCursorsChanged = true
+                    }
+                }
+                if let manualSeq = sess?.manualUnreadSequence, manualSeq > 0 {
+                    clearedManualSessionIds.insert(mark.sessionId)
+                    if manualSeq > (localManualUnreadClears[key] ?? 0) {
+                        localManualUnreadClears[key] = manualSeq
+                        manualClearsChanged = true
+                    }
+                }
             }
-            db.saveKV(localReadCursors, forKey: "read_cursors")
+            if readCursorsChanged {
+                db.saveKV(localReadCursors, forKey: "read_cursors")
+            }
+            if manualClearsChanged {
+                db.saveKV(localManualUnreadClears, forKey: "manual_unread_clears")
+            }
+            if !clearedManualSessionIds.isEmpty, var indexRecords = indexByDevice[deviceId] {
+                var updatedRecords: [ArchiveRecord] = []
+                for i in indexRecords.indices
+                where indexRecords[i].kind == "session"
+                    && clearedManualSessionIds.contains(indexRecords[i].id)
+                    && indexRecords[i].manualUnreadSequence != nil {
+                    indexRecords[i].manualUnreadSequence = nil
+                    updatedRecords.append(indexRecords[i])
+                }
+                if !updatedRecords.isEmpty {
+                    indexByDevice[deviceId] = indexRecords
+                    db.upsertRecords(scope: "index:\(deviceId)", records: updatedRecords)
+                }
+            }
         }
 
         for m in normalized {
@@ -653,7 +951,11 @@ extension LeverStore {
     }
 
     func clearSingleTopic(deviceId: String, topicId: String, unreadSequence: Int64) {
-        let readMarks = unreadSequence > 0 ? [ReadMark(sessionId: topicId, sequence: unreadSequence)] : []
+        let sess = sessionRecord(deviceId: deviceId, sessionId: topicId)
+        let isUnread = sess.map { isSessionUnread(deviceId: deviceId, session: $0) } ?? (unreadSequence > 0)
+        let readMarks = (unreadSequence > 0 || isUnread)
+            ? [ReadMark(sessionId: topicId, sequence: max(unreadSequence, 1))]
+            : []
         clearSessions(
             deviceId: deviceId,
             marks: [ClearMark(sessionId: topicId, sequence: max(unreadSequence, 1))],
@@ -690,9 +992,11 @@ extension LeverStore {
     }
 
     func markSessionsRead(deviceId: String, marks: [ReadMark], banner: String? = nil) {
+        var sessionById: [String: ArchiveRecord] = [:]
         var serverReadBySession: [String: Int64] = [:]
         var chatIdBySession: [String: String] = [:]
         for rec in mergedIndex(for: deviceId) where rec.kind == "session" {
+            sessionById[rec.id] = rec
             let readSeq = rec.readSequence ?? 0
             if let prev = serverReadBySession[rec.id] {
                 if readSeq > prev { serverReadBySession[rec.id] = readSeq }
@@ -703,29 +1007,72 @@ extension LeverStore {
                 chatIdBySession[rec.id] = cid
             }
         }
-        let filtered = marks.filter { mark in
-            guard !mark.sessionId.isEmpty, mark.sequence > 0 else { return false }
+        let filtered: [ReadMark] = marks.compactMap { mark in
+            guard !mark.sessionId.isEmpty else { return nil }
+            let sess = sessionById[mark.sessionId]
+            let unreadSeq = sess?.unreadSequence ?? 0
+            let manualSeq = sess?.manualUnreadSequence ?? 0
+            let hasManualUnread = manualSeq > 0 && manualSeq >= unreadSeq
             let key = "\(deviceId):\(mark.sessionId)"
             let current = max(
                 serverReadBySession[mark.sessionId] ?? 0,
                 localReadCursors[key] ?? 0
             )
-            return mark.sequence > current
+            let targetSeq = max(mark.sequence, hasManualUnread ? max(unreadSeq, 1) : 0)
+            guard targetSeq > 0, (targetSeq > current || hasManualUnread) else { return nil }
+            return ReadMark(sessionId: mark.sessionId, sequence: targetSeq)
         }
         guard !filtered.isEmpty else { return }
 
         var affectedChatIds = Set<String>()
         var hasUnresolvedChat = false
+        var clearedManualSessionIds = Set<String>()
+        var readCursorsChanged = false
+        var manualClearsChanged = false
         for mark in filtered {
             let key = "\(deviceId):\(mark.sessionId)"
-            localReadCursors[key] = max(localReadCursors[key] ?? 0, mark.sequence)
+            let sess = sessionById[mark.sessionId]
+            let unreadSeq = sess?.unreadSequence ?? 0
+            if sess == nil || unreadSeq > 0 {
+                let cursorTarget = sess != nil ? min(mark.sequence, unreadSeq) : mark.sequence
+                if cursorTarget > (localReadCursors[key] ?? 0) {
+                    localReadCursors[key] = cursorTarget
+                    readCursorsChanged = true
+                }
+            }
+            if let manualSeq = sess?.manualUnreadSequence, manualSeq > 0 {
+                clearedManualSessionIds.insert(mark.sessionId)
+                if manualSeq > (localManualUnreadClears[key] ?? 0) {
+                    localManualUnreadClears[key] = manualSeq
+                    manualClearsChanged = true
+                }
+            }
             if let cid = chatIdBySession[mark.sessionId] {
                 affectedChatIds.insert(cid)
             } else {
                 hasUnresolvedChat = true
             }
         }
-        db.saveKV(localReadCursors, forKey: "read_cursors")
+        if readCursorsChanged {
+            db.saveKV(localReadCursors, forKey: "read_cursors")
+        }
+        if manualClearsChanged {
+            db.saveKV(localManualUnreadClears, forKey: "manual_unread_clears")
+        }
+        if !clearedManualSessionIds.isEmpty, var indexRecords = indexByDevice[deviceId] {
+            var updatedRecords: [ArchiveRecord] = []
+            for i in indexRecords.indices
+            where indexRecords[i].kind == "session"
+                && clearedManualSessionIds.contains(indexRecords[i].id)
+                && indexRecords[i].manualUnreadSequence != nil {
+                indexRecords[i].manualUnreadSequence = nil
+                updatedRecords.append(indexRecords[i])
+            }
+            if !updatedRecords.isEmpty {
+                indexByDevice[deviceId] = indexRecords
+                db.upsertRecords(scope: "index:\(deviceId)", records: updatedRecords)
+            }
+        }
         invalidateDerivedProjections(
             deviceId: deviceId,
             affectedChatIds: (hasUnresolvedChat || affectedChatIds.isEmpty) ? nil : affectedChatIds
@@ -900,11 +1247,23 @@ extension LeverStore {
         hiddenAgentKeys.contains(rowId)
     }
 
+    private func recomputeVisibleUnreadBadge() {
+        let hiddenSet = Set(hiddenAgentKeys)
+        let unreadSum = cachedFeedRows.reduce(0) { acc, row in
+            hiddenSet.contains(row.id) ? acc : (acc + row.unreadSessionCount)
+        }
+        if cachedTotalUnread != unreadSum {
+            cachedTotalUnread = unreadSum
+        }
+        syncAppIconBadge()
+    }
+
     func hideAgent(_ rowId: String, name: String? = nil) {
         guard !rowId.isEmpty, !hiddenAgentKeys.contains(rowId) else { return }
         Haptics.light()
         hiddenAgentKeys.append(rowId)
         UserDefaults.standard.set(hiddenAgentKeys, forKey: "lever.hiddenAgents")
+        recomputeVisibleUnreadBadge()
         if let name, !name.isEmpty {
             showBanner(L("已在本设备隐藏「\(name)」", "Hidden \"\(name)\" on this device"))
         } else {
@@ -917,6 +1276,7 @@ extension LeverStore {
         Haptics.light()
         hiddenAgentKeys.remove(at: idx)
         UserDefaults.standard.set(hiddenAgentKeys, forKey: "lever.hiddenAgents")
+        recomputeVisibleUnreadBadge()
     }
 
     func unhideAgents(_ rowIds: [String]) {
@@ -927,6 +1287,7 @@ extension LeverStore {
         Haptics.light()
         hiddenAgentKeys = next
         UserDefaults.standard.set(hiddenAgentKeys, forKey: "lever.hiddenAgents")
+        recomputeVisibleUnreadBadge()
     }
 
     func isFeedDeviceIncluded(_ deviceId: String) -> Bool {

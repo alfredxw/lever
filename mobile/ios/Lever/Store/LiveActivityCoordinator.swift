@@ -9,8 +9,8 @@ struct PushTargets: Codable, Equatable, Sendable {
     var anyAvailable: Bool { (cloud == true) || !directHostIds.isEmpty }
 
     func supports(scope: String) -> Bool {
-        if cloud == true {
-            return true
+        if scope == "cloud" || scope.hasPrefix("cloud:") {
+            return cloud == true
         }
         if scope.hasPrefix("direct:") {
             let hostId = String(scope.dropFirst("direct:".count))
@@ -253,7 +253,7 @@ final class LiveActivityCoordinator {
     }
 
     static func canonicalScope(_ raw: String) -> String {
-        if raw.hasPrefix("direct:") {
+        if raw.hasPrefix("direct:") || raw == "lan" || raw.hasPrefix("lan:") {
             return raw
         }
         if raw == "cloud" || raw.hasPrefix("cloud:") {
@@ -730,6 +730,13 @@ extension LeverStore {
     }
 
     func liveActivityScope(forHost hostId: String) -> String {
+        // LAN-only hosts are not routed through Lever Cloud; never merge them into the
+        // Cloud-managed "cloud" Live Activity where Cloud APNs would overwrite them.
+        let isLANOnly = coreStatus.lanOnlyPeerIds?.contains(hostId) == true
+            || hostDevices.first(where: { $0.id == hostId }).map { isLANOnlyPeer($0) } == true
+        if isLANOnly {
+            return pushTargets.directHostIds.contains(hostId) ? "direct:\(hostId)" : "lan"
+        }
         // Lever Cloud aggregates all Cloud hosts under one unified "cloud"
         // Live Activity (matching Cloud Push-to-Start activities).
         if pushTargets.cloud == true {
@@ -898,7 +905,9 @@ extension LeverStore {
                             return parsed.deviceId == focus.deviceId && parsed.chatId == focus.chatId
                         }
                         .flatMap(\.value)
-                    let candidates = chatRecs + mergedIndex(for: focus.deviceId)
+                    let resolvedReqIds = Set(chatRecs.filter { $0.kind == "request" && $0.status != "pending" }.map(\.id))
+                    let overviewReqs = (overviewRequestsByDevice[focus.deviceId] ?? []).filter { !resolvedReqIds.contains($0.id) }
+                    let candidates = overviewReqs + chatRecs
                     if let pending = candidates.first(where: {
                         $0.kind == "request" && $0.runId == focus.runId && $0.status == "pending"
                     }) {

@@ -1610,3 +1610,151 @@ struct ScriptDecisionsBannerView: View {
         .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
     }
 }
+
+// MARK: - In-Stream Context Reset Divider (/new & /clear — Desktop ContextResetDivider parity)
+
+struct ContextResetDividerView: View {
+    let reset: ContextReset
+    let canUndo: Bool
+    let undoing: Bool
+    let onUndo: () -> Void
+
+    @State private var expanded = false
+
+    private var hasDetails: Bool {
+        !(reset.bullets ?? []).isEmpty || !(reset.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    private var label: String {
+        if reset.mode == "clear" {
+            return L("上下文已清空", "Context cleared")
+        }
+        if reset.trigger == "idle" {
+            return L("长离席已自动整理上一段对话", "Auto-summarized after idle period")
+        }
+        return L("已整理上一段对话", "Earlier conversation summarized")
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Rectangle()
+                    .fill(LeverTheme.hairlineStrong)
+                    .frame(height: 0.5)
+
+                HStack(spacing: 6) {
+                    if hasDetails {
+                        Button {
+                            Haptics.light()
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+                                expanded.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(label)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                Text("·")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                Text(expanded ? L("收起摘要", "Hide summary") : L("查看摘要", "View summary"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(LeverTheme.surfaceInset.opacity(0.75), in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(label)
+                    } else {
+                        Text(label)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                    }
+
+                    if canUndo {
+                        Button {
+                            Haptics.light()
+                            onUndo()
+                        } label: {
+                            Group {
+                                if undoing {
+                                    ProgressView()
+                                        .scaleEffect(0.6)
+                                        .frame(width: 14, height: 14)
+                                        .tint(LeverTheme.inkSecondary)
+                                } else {
+                                    Text(L("撤销", "Undo"))
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                }
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(LeverTheme.surfacePill, in: Capsule())
+                            .overlay(Capsule().strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.5))
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(undoing)
+                        .opacity(undoing ? 0.6 : 1)
+                    }
+                }
+                .fixedSize()
+
+                Rectangle()
+                    .fill(LeverTheme.hairlineStrong)
+                    .frame(height: 0.5)
+            }
+
+            if expanded && hasDetails {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(L("承接要点", "Carried over"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                        Spacer(minLength: 4)
+                        Text(L("上方记录完整保留", "Messages above remain intact"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                    }
+
+                    if let bullets = reset.bullets, !bullets.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(bullets.enumerated()), id: \.offset) { _, bullet in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text("•")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                    Text(bullet)
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    } else if let summary = reset.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                        Text(summary)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LeverTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+            }
+        }
+        .padding(.vertical, 6)
+    }
+}

@@ -857,6 +857,9 @@ struct ComposerPlusMenu: View {
     var hasOtherNewTopicDraft: Bool = false
     var isNewTopicToggleDisabled: Bool = false
     var onToggleNewTopic: (() -> Void)? = nil
+    var isSideMode: Bool = false
+    var onToggleSide: (() -> Void)? = nil
+    var onResetContext: (() -> Void)? = nil
     var onStartAfter: (() -> Void)? = nil
     var onStartCompare: (() -> Void)? = nil
 
@@ -892,7 +895,7 @@ struct ComposerPlusMenu: View {
                 Label(L("命令/技能", "Commands & Skills"), systemImage: "sparkles")
             }
 
-            if onToggleNewTopic != nil || onStartAfter != nil || onStartCompare != nil {
+            if onToggleNewTopic != nil || onToggleSide != nil || onResetContext != nil || onStartAfter != nil || onStartCompare != nil {
                 Divider()
                 if let onToggleNewTopic {
                     Button {
@@ -916,6 +919,27 @@ struct ComposerPlusMenu: View {
                     }
                     .disabled(isNewTopicToggleDisabled)
                 }
+                if let onToggleSide {
+                    Button {
+                        Haptics.light()
+                        onToggleSide()
+                    } label: {
+                        Label(
+                            isSideMode
+                                ? L("取消分支话题 (/side)", "Cancel Side Topic (/side)")
+                                : L("分支新话题 (/side)", "Branch Side Topic (/side)"),
+                            systemImage: "arrow.triangle.branch"
+                        )
+                    }
+                }
+                if let onResetContext {
+                    Button {
+                        Haptics.light()
+                        onResetContext()
+                    } label: {
+                        Label(L("整理并重置上下文 (/new)", "Reset Context (/new)"), systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
                 if let onStartAfter {
                     Button {
                         Haptics.light()
@@ -934,7 +958,7 @@ struct ComposerPlusMenu: View {
                 }
             }
 
-            if workingCopies.count > 1 {
+            if !workingCopies.isEmpty || selectedWorkingCopyId != nil {
                 Divider()
                 Menu {
                     Button {
@@ -1017,6 +1041,90 @@ struct ComposerNewTopicModeBanner: View {
                     .foregroundStyle(LeverTheme.inkSecondary)
                     .lineLimit(1)
             }
+            Spacer(minLength: 8)
+            Button(L("取消", "Cancel")) {
+                onCancel()
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(LeverTheme.inkSecondary)
+            .buttonStyle(.plain)
+        }
+        .padding(.bottom, 2)
+    }
+}
+
+enum SideCommandParser {
+    struct Match: Equatable {
+        let matched: Bool
+        let hasDelimiter: Bool
+        let text: String
+    }
+
+    private static let nonSettledStatuses: Set<String> = [
+        "queued",
+        "steering",
+        "steered",
+        "cancelled",
+        "starting",
+        "running",
+        "waiting_user",
+        "cancelling",
+    ]
+
+    static func isSettledHistoryStatus(_ status: String?) -> Bool {
+        guard let status = status?.trimmingCharacters(in: .whitespacesAndNewlines), !status.isEmpty else {
+            return false
+        }
+        return !nonSettledStatuses.contains(status)
+    }
+
+    static func extract(from raw: String) -> Match {
+        var idx = raw.startIndex
+        while idx < raw.endIndex, raw[idx] == " " || raw[idx] == "\t" {
+            idx = raw.index(after: idx)
+        }
+        let rest = raw[idx...]
+        guard rest.count >= 5, rest.prefix(5).lowercased() == "/side" else {
+            return Match(matched: false, hasDelimiter: false, text: raw)
+        }
+        let afterCmd = rest.index(rest.startIndex, offsetBy: 5)
+        if afterCmd == rest.endIndex {
+            return Match(matched: true, hasDelimiter: false, text: "")
+        }
+        let firstAfter = rest[afterCmd]
+        guard firstAfter == " " || firstAfter == "\t" || firstAfter == "\n" || firstAfter == "\r" else {
+            return Match(matched: false, hasDelimiter: false, text: raw)
+        }
+        var bodyStart = afterCmd
+        while bodyStart < rest.endIndex {
+            let ch = rest[bodyStart]
+            if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" {
+                bodyStart = rest.index(after: bodyStart)
+            } else {
+                break
+            }
+        }
+        return Match(matched: true, hasDelimiter: true, text: String(rest[bodyStart...]))
+    }
+}
+
+struct ComposerSideModeBanner: View {
+    let isFromTopic: Bool
+    let onCancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkPrimary)
+            Text(
+                isFromTopic
+                    ? L("基于当前话题分支新话题", "Branching a new Topic from this Topic")
+                    : L("基于当前对话分支新话题", "Branching a new Topic from this Chat")
+            )
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(LeverTheme.inkPrimary)
+            .lineLimit(1)
             Spacer(minLength: 8)
             Button(L("取消", "Cancel")) {
                 onCancel()
@@ -1906,6 +2014,9 @@ struct ComposerSuggestionTray: View {
     let slashCommands: [SlashCommandOption]
     let mentionGroups: [(label: String, items: [MentionCandidate])]
     let allowModeCommands: Bool
+    var allowSideCommand: Bool = false
+    var sideActive: Bool = false
+    var allowContextReset: Bool = false
     let onSelectSkill: (MessageReference) -> Void
     let onSelectSlashCommand: (String) -> Void
     let onSelectMention: (MessageReference) -> Void
@@ -1932,8 +2043,37 @@ struct ComposerSuggestionTray: View {
             builtIn.append(contentsOf: [
                 SlashCommandOption(name: "topic", description: L("切换为发起独立话题", "Start a new Topic"), argumentHint: nil),
                 SlashCommandOption(name: "chat", description: L("切换为当前主对话发送", "Continue in Main Chat"), argumentHint: nil),
-                SlashCommandOption(name: "compare", description: L("同时向多个 Agent 发起对比", "Compare replies across Agents"), argumentHint: nil),
             ])
+        }
+        if allowSideCommand || sideActive {
+            builtIn.append(
+                SlashCommandOption(
+                    name: "side",
+                    description: sideActive
+                        ? L("取消分支话题", "Cancel side Topic")
+                        : L("基于当前上下文分支新话题", "Branch a Topic from this context"),
+                    argumentHint: nil
+                )
+            )
+        }
+        if allowContextReset {
+            builtIn.append(contentsOf: [
+                SlashCommandOption(
+                    name: "new",
+                    description: L("整理上一段对话并开启新上下文", "Summarize earlier conversation and start fresh context"),
+                    argumentHint: nil
+                ),
+                SlashCommandOption(
+                    name: "clear",
+                    description: L("直接清空当前上下文（保留历史记录）", "Clear current context while keeping history"),
+                    argumentHint: nil
+                ),
+            ])
+        }
+        if allowModeCommands {
+            builtIn.append(
+                SlashCommandOption(name: "compare", description: L("同时向多个 Agent 发起对比", "Compare replies across Agents"), argumentHint: nil)
+            )
         }
         builtIn.append(contentsOf: [
             SlashCommandOption(name: "after", description: L("等待其他运行中的任务完成后发送", "Run after upstream tasks succeed"), argumentHint: nil),
@@ -1943,6 +2083,7 @@ struct ComposerSuggestionTray: View {
             seen.insert(c.name.lowercased())
             merged.append(c)
         }
+        seen.insert("side")
         let coreNative: Set<String> = ["goal", "loop", "compact", "context"]
         let explicitCommandNames = Set(
             skills.filter { $0.kind != "skill" }

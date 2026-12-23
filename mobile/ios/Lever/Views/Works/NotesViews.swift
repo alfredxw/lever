@@ -773,6 +773,9 @@ struct NoteEditorView: View {
     @State private var title = ""
     @State private var project = ""
     @State private var hasLoadedIntoWeb = false
+    @State private var loadedEditorBaseVersion = ""
+    @State private var knownNotesByVersion: [String: TaskNote] = [:]
+    @State private var isDismissing = false
 
     @State private var editor = NoteWebController()
     @State private var mentioning = false
@@ -902,8 +905,12 @@ struct NoteEditorView: View {
                         subtitle: syncSubtitle,
                         showsTitle: editor.titleScrolled,
                         onBack: {
-                            flushPendingEdits()
-                            dismiss()
+                            guard !isDismissing else { return }
+                            isDismissing = true
+                            Task {
+                                await flushPendingEditsAsync()
+                                dismiss()
+                            }
                         }
                     ) {
                         navTrailingControls
@@ -1025,7 +1032,9 @@ struct NoteEditorView: View {
         }
         .onChange(of: works.lastSaveAck) { _, ack in
             guard let ack, ack.key == key else { return }
+            recordKnownNoteVersion(ack.saved)
             note = ack.saved
+            loadedEditorBaseVersion = ack.saved.version
             editor.ackSave(
                 seq: ack.seq,
                 version: ack.version,
@@ -1042,17 +1051,35 @@ struct NoteEditorView: View {
         }
         .onChange(of: works.notes[key]?.version) { _, newVersion in
             guard let fresh = works.notes[key], let newVersion, !newVersion.isEmpty else { return }
-            if fresh.version == note?.version { return }
+            recordKnownNoteVersion(fresh)
+            if fresh.version == loadedEditorBaseVersion { return }
             if works.isLocalSavedVersion(deviceId, noteId, version: fresh.version) {
                 note = fresh
+                loadedEditorBaseVersion = fresh.version
                 return
             }
             if works.hasInFlightNoteSave(deviceId, noteId) { return }
             applyRemote(fresh)
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .inactive || phase == .background {
-                flushPendingEdits()
+            if phase != .active {
+                let app = UIApplication.shared
+                var bgTask: UIBackgroundTaskIdentifier = .invalid
+                if phase == .background {
+                    bgTask = app.beginBackgroundTask(withName: "lever.note.flush") {
+                        if bgTask != .invalid {
+                            app.endBackgroundTask(bgTask)
+                            bgTask = .invalid
+                        }
+                    }
+                }
+                Task {
+                    await flushPendingEditsAsync()
+                    if bgTask != .invalid {
+                        app.endBackgroundTask(bgTask)
+                        bgTask = .invalid
+                    }
+                }
             }
         }
         .onAppear {
@@ -1062,11 +1089,15 @@ struct NoteEditorView: View {
             }
         }
         .onDisappear {
-            flushPendingEdits()
+            Task {
+                await flushPendingEditsAsync()
+            }
         }
         .task(id: key) {
             if note?.id != noteId {
                 hasLoadedIntoWeb = false
+                loadedEditorBaseVersion = ""
+                knownNotesByVersion = [:]
             }
             wireEditorCallbacks()
             await load()
@@ -1368,14 +1399,22 @@ struct NoteEditorView: View {
             Divider()
             if currentState == "active" {
                 Button {
-                    flushPendingEdits()
-                    works.setNoteState(deviceId, noteId, state: "archived")
-                    dismiss()
+                    guard !isDismissing else { return }
+                    isDismissing = true
+                    Task {
+                        await flushPendingEditsAsync()
+                        works.setNoteState(deviceId, noteId, state: "archived")
+                        dismiss()
+                    }
                 } label: { Label(L("归档笔记", "Archive Note"), systemImage: "archivebox") }
                 Button(role: .destructive) {
-                    flushPendingEdits()
-                    works.setNoteState(deviceId, noteId, state: "deleted")
-                    dismiss()
+                    guard !isDismissing else { return }
+                    isDismissing = true
+                    Task {
+                        await flushPendingEditsAsync()
+                        works.setNoteState(deviceId, noteId, state: "deleted")
+                        dismiss()
+                    }
                 } label: { Label(L("移入最近删除", "Move to Recently Deleted"), systemImage: "trash") }
             } else {
                 Button {
@@ -1450,6 +1489,14 @@ struct NoteEditorView: View {
 
     // MARK: - Data Loading, Sync & Inline Task Actions
 
+    private func recordKnownNoteVersion(_ candidate: TaskNote?) {
+        guard let candidate, !candidate.version.isEmpty else { return }
+        if knownNotesByVersion.count > 16 {
+            knownNotesByVersion.removeAll(keepingCapacity: true)
+        }
+        knownNotesByVersion[candidate.version] = candidate
+    }
+
     private func wireEditorCallbacks() {
         editor.onChange = { markdown, editGen, sessionId, immediate in
             save(markdownOverride: markdown, clientEditGen: editGen, clientSessionId: sessionId, immediate: immediate)
@@ -1459,23 +1506,49 @@ struct NoteEditorView: View {
             project = nextProject
             save(clientEditGen: editGen, clientSessionId: sessionId, immediate: immediate)
         }
-        editor.onRebased = { _, nextTitle, nextProject, mergedMarkdown, editGen, sessionId in
+        editor.onFlushCompleted = {
+            works.flushNoteDraftImmediately(deviceId, noteId)
+        }
+        editor.onRebased = { rebasedVersion, nextTitle, nextProject, mergedMarkdown, editGen, sessionId in
             let safeTitle = nextTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? L("未命名笔记", "Untitled Note") : nextTitle
             title = nextTitle
             project = nextProject
             editor.markdown = mergedMarkdown
-            if let latestBase = works.notes[key] ?? note {
-                note = latestBase
+            let resolvedBase: TaskNote? = {
+                if !rebasedVersion.isEmpty {
+                    if let cached = knownNotesByVersion[rebasedVersion] { return cached }
+                    if let live = works.notes[key], live.version == rebasedVersion { return live }
+                    if let current = note, current.version == rebasedVersion { return current }
+                    if var fallback = draft?.base ?? note ?? works.notes[key] {
+                        fallback.version = rebasedVersion
+                        return fallback
+                    }
+                }
+                return works.notes[key] ?? note
+            }()
+            if let rebasedBase = resolvedBase {
+                recordKnownNoteVersion(rebasedBase)
+                note = rebasedBase
+                loadedEditorBaseVersion = rebasedBase.version
                 works.rebaseNoteDraft(
                     deviceId,
                     noteId,
-                    newBase: latestBase,
+                    newBase: rebasedBase,
                     title: safeTitle,
                     project: nextProject,
                     markdown: mergedMarkdown,
                     clientEditGen: editGen,
                     clientSessionId: sessionId
                 )
+                // If an even newer remote version arrived while JS was rebasing onto `rebasedVersion`,
+                // feed it into `applyRemote` so those newer remote edits are merged next.
+                if let newer = works.notes[key],
+                   !newer.version.isEmpty,
+                   newer.version != rebasedBase.version,
+                   !works.hasInFlightNoteSave(deviceId, noteId),
+                   !works.isLocalSavedVersion(deviceId, noteId, version: newer.version) {
+                    applyRemote(newer)
+                }
             }
         }
         editor.onRemoteConflict = { _ in
@@ -1542,9 +1615,10 @@ struct NoteEditorView: View {
         }
         _ = await handoverLoad
         if let fresh = await works.reloadNote(deviceId, noteId) {
+            recordKnownNoteVersion(fresh)
             if !hasLoadedIntoWeb || force {
                 apply(fresh, force: force)
-            } else if fresh.version != note?.version,
+            } else if fresh.version != loadedEditorBaseVersion,
                       !works.hasInFlightNoteSave(deviceId, noteId),
                       !works.isLocalSavedVersion(deviceId, noteId, version: fresh.version) {
                 applyRemote(fresh)
@@ -1572,6 +1646,8 @@ struct NoteEditorView: View {
     private func apply(_ saved: TaskNote?, force: Bool = false) {
         guard var shown = saved ?? draft?.base else { return }
         let baseNote = draft?.base ?? shown
+        recordKnownNoteVersion(baseNote)
+        recordKnownNoteVersion(saved)
         if let draft {
             shown.title = draft.title
             shown.project = draft.project ?? shown.project
@@ -1580,7 +1656,8 @@ struct NoteEditorView: View {
                 assets.append(h)
             }
         }
-        note = saved ?? shown
+        note = baseNote
+        loadedEditorBaseVersion = baseNote.version
         let isFreshBlank = isUntitledNoteTitle(shown.title.trimmingCharacters(in: .whitespacesAndNewlines))
             && shown.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (shown.project?.isEmpty ?? true)
@@ -1605,10 +1682,21 @@ struct NoteEditorView: View {
             locale: appLocale,
             force: force
         )
+        // When opening with an existing offline/local draft based on V1 while the saved remote
+        // note is already at V2, surface/merge V2 immediately so Desktop edits are never hidden.
+        if let saved,
+           draft != nil,
+           !saved.version.isEmpty,
+           saved.version != baseNote.version,
+           !works.hasInFlightNoteSave(deviceId, noteId),
+           !works.isLocalSavedVersion(deviceId, noteId, version: saved.version) {
+            applyRemote(saved)
+        }
     }
 
     /// Incrementally patches a genuine remote update into the open editor.
     private func applyRemote(_ fresh: TaskNote) {
+        recordKnownNoteVersion(fresh)
         let base = draft?.base ?? note
         if !hasLoadedIntoWeb {
             apply(fresh)
@@ -1616,6 +1704,7 @@ struct NoteEditorView: View {
         }
         if draft == nil {
             note = fresh
+            loadedEditorBaseVersion = fresh.version
             title = fresh.title
             project = fresh.project ?? ""
         }
@@ -1652,8 +1741,8 @@ struct NoteEditorView: View {
         )
     }
 
-    private func flushPendingEdits() {
-        editor.flush()
+    private func flushPendingEditsAsync() async {
+        await editor.flush(timeoutMs: 300)
         works.flushNoteDraftImmediately(deviceId, noteId)
     }
 
@@ -2035,9 +2124,13 @@ final class NoteWebController {
     @ObservationIgnored var onStoreAsset: ((String, String, String, Data) -> Void)?
     @ObservationIgnored var onOpenAttachment: ((String, String) -> Void)?
     @ObservationIgnored var onPreviewImage: ((String?, String, String) -> Void)?
+    @ObservationIgnored var onFlushCompleted: (() -> Void)?
 
     @ObservationIgnored private var pendingLoadScript: String?
     @ObservationIgnored private var pendingSyncScript: String?
+    @ObservationIgnored private var pendingPostReadyScripts: [(kind: String, script: String)] = []
+    @ObservationIgnored private var loadedNoteId: String?
+    @ObservationIgnored private var activeFlushTask: Task<Void, Never>?
     @ObservationIgnored private var loaded = false
     @ObservationIgnored private var lastBottomInset: CGFloat = 0
 
@@ -2070,6 +2163,10 @@ final class NoteWebController {
         force: Bool = false
     ) {
         self.markdown = markdown
+        if loadedNoteId != id || force {
+            pendingPostReadyScripts.removeAll()
+        }
+        loadedNoteId = id
         if readyNoteId != id || force {
             readyNoteId = nil
         }
@@ -2101,6 +2198,15 @@ final class NoteWebController {
         }
     }
 
+    private func enqueueOrEvaluatePostReady(kind: String, script: String) {
+        if loaded, let loadedNoteId, readyNoteId == loadedNoteId {
+            evaluate(script)
+        } else {
+            pendingPostReadyScripts.removeAll { $0.kind == kind }
+            pendingPostReadyScripts.append((kind: kind, script: script))
+        }
+    }
+
     func applyRemote(
         version: String,
         title: String,
@@ -2110,7 +2216,6 @@ final class NoteWebController {
         baseTitle: String? = nil,
         baseProject: String? = nil
     ) {
-        guard loaded else { return }
         var dict: [String: JSONValue] = [
             "version": .string(version),
             "title": .string(title),
@@ -2121,7 +2226,7 @@ final class NoteWebController {
         if let baseTitle { dict["baseTitle"] = .string(baseTitle) }
         if let baseProject { dict["baseProject"] = .string(baseProject) }
         guard let script = buildCall("applyRemote", .object(dict)) else { return }
-        evaluate(script)
+        enqueueOrEvaluatePostReady(kind: "applyRemote", script: script)
     }
 
     func ackSave(
@@ -2137,7 +2242,6 @@ final class NoteWebController {
         sentTitle: String?,
         sentProject: String?
     ) {
-        guard loaded else { return }
         var dict: [String: JSONValue] = [
             "seq": .int(Int64(seq)),
             "version": .string(version),
@@ -2152,7 +2256,7 @@ final class NoteWebController {
         if let sentTitle { dict["sentTitle"] = .string(sentTitle) }
         if let sentProject { dict["sentProject"] = .string(sentProject) }
         guard let script = buildCall("ackSave", .object(dict)) else { return }
-        evaluate(script)
+        enqueueOrEvaluatePostReady(kind: "ackSave", script: script)
     }
 
     func setBottomInset(_ px: CGFloat) {
@@ -2177,6 +2281,13 @@ final class NoteWebController {
             evaluate(pendingSyncScript)
             self.pendingSyncScript = nil
         }
+        if let loadedNoteId, readyNoteId == loadedNoteId, !pendingPostReadyScripts.isEmpty {
+            let queued = pendingPostReadyScripts
+            pendingPostReadyScripts.removeAll()
+            for item in queued {
+                evaluate(item.script)
+            }
+        }
     }
 
     func markUnloadedForRecovery() {
@@ -2184,6 +2295,7 @@ final class NoteWebController {
         readyNoteId = nil
         pendingLoadScript = nil
         pendingSyncScript = nil
+        pendingPostReadyScripts.removeAll()
     }
 
     func sync(
@@ -2220,9 +2332,48 @@ final class NoteWebController {
         evaluate("window.leverNote.command(\(json))")
     }
 
+    func flush(timeoutMs: Int = 300) async {
+        guard loaded, let webView else { return }
+        if let existing = activeFlushTask {
+            await existing.value
+            return
+        }
+        let task = Task<Void, Never> { @MainActor [weak self, weak webView] in
+            defer {
+                self?.activeFlushTask = nil
+            }
+            guard let webView else { return }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                var finished = false
+                let complete: @MainActor () -> Void = {
+                    guard !finished else { return }
+                    finished = true
+                    continuation.resume()
+                }
+                let timeoutTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(timeoutMs))
+                    complete()
+                }
+                webView.evaluateJavaScript("window.leverNote && window.leverNote.flush && window.leverNote.flush(); true") { _, _ in
+                    Task { @MainActor in
+                        timeoutTask.cancel()
+                        // Yield one turn so any WKScriptMessage emitted synchronously during flush
+                        // is processed before callers detach the message proxy or dismiss.
+                        await Task.yield()
+                        complete()
+                    }
+                }
+            }
+        }
+        activeFlushTask = task
+        await task.value
+    }
+
     func flush() {
         guard loaded else { return }
-        evaluate("window.leverNote.flush()")
+        Task { @MainActor [weak self] in
+            await self?.flush(timeoutMs: 300)
+        }
     }
 
     func resolveAsset(requestId: String, asset: [String: Any]?, error: String?) {
@@ -2271,6 +2422,13 @@ final class NoteWebController {
         case "ready":
             if let id = message["noteId"] as? String, !id.isEmpty {
                 readyNoteId = id
+                if id == loadedNoteId && !pendingPostReadyScripts.isEmpty {
+                    let queued = pendingPostReadyScripts
+                    pendingPostReadyScripts.removeAll()
+                    for item in queued {
+                        evaluate(item.script)
+                    }
+                }
             }
         case "change":
             guard let value = message["markdown"] as? String else { return }
@@ -2489,7 +2647,27 @@ fileprivate final class NoteWebViewPool {
         return makeEntry(deviceId: deviceId, store: store, isDark: isDark, target: coordinator, delegate: coordinator)
     }
 
-    func release(_ entry: WarmNoteWebEntry, isDark: Bool) {
+    func release(
+        _ entry: WarmNoteWebEntry,
+        controller: NoteWebController,
+        coordinator: NoteWebView.Coordinator,
+        isDark: Bool
+    ) {
+        guard entry.isPageLoaded else {
+            finalizeRelease(entry, isDark: isDark)
+            return
+        }
+        // Keep coordinator & message proxy attached until JS finishes flushing debounced/IME edits
+        // (crucial on interactive swipe-back where dismantleUIView runs without tapping Back).
+        Task { @MainActor [weak self] in
+            _ = coordinator
+            await controller.flush(timeoutMs: 300)
+            controller.onFlushCompleted?()
+            self?.finalizeRelease(entry, isDark: isDark)
+        }
+    }
+
+    private func finalizeRelease(_ entry: WarmNoteWebEntry, isDark: Bool) {
         entry.webView.scrollView.setContentOffset(.zero, animated: false)
         entry.webView.scrollView.isScrollEnabled = true
         if idleEntry == nil && entry.isPageLoaded {
@@ -2620,10 +2798,21 @@ struct NoteWebView: UIViewRepresentable {
         coordinator.detachKeyboardObservers()
         if let entry = coordinator.poolEntry {
             coordinator.poolEntry = nil
-            NoteWebViewPool.shared.release(entry, isDark: coordinator.lastIsDark)
+            NoteWebViewPool.shared.release(
+                entry,
+                controller: coordinator.controller,
+                coordinator: coordinator,
+                isDark: coordinator.lastIsDark
+            )
         } else {
-            web.configuration.userContentController.removeScriptMessageHandler(forName: "leverNote")
-            web.navigationDelegate = nil
+            let controller = coordinator.controller
+            Task { @MainActor in
+                _ = coordinator
+                await controller.flush(timeoutMs: 300)
+                controller.onFlushCompleted?()
+                web.configuration.userContentController.removeScriptMessageHandler(forName: "leverNote")
+                web.navigationDelegate = nil
+            }
         }
     }
 

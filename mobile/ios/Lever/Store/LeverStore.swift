@@ -49,6 +49,16 @@ struct PendingWorksTaskRoute: Equatable {
     let taskId: String
 }
 
+struct RealtimeSessionMutation: Equatable {
+    var generation: UInt64 = 0
+    var readSequence: Int64? = nil
+    var readAt: Int64? = nil
+    var manualUnreadSequence: Int64? = nil
+    var hasManualUnreadUpdate: Bool = false
+    var clearedSequence: Int64? = nil
+    var hasClearedUpdate: Bool = false
+}
+
 /// In-memory per-conversation reading position cache:
 /// - `isAtBottom == true` opens directly at the bottom of the conversation.
 /// - `isAtBottom == false` restores directly to the visually topmost visible row (`anchorViewID`)
@@ -684,11 +694,17 @@ final class LeverStore {
     var localReadCursors: [String: Int64] = [:]
     var localClearedCursors: [String: Int64] = [:] // >0 cleared up to seq; 0 explicitly restored
     var localClearedRestoreBase: [String: Int64] = [:] // server cleared seq observed when user explicitly restored (local == 0)
+    var localManualUnreadClears: [String: Int64] = [:] // "\(deviceId):\(sessionId)" -> cleared manualUnreadSequence awaiting Host confirmation
     var localTopicPinOverrides: [String: LocalPinOverride] = [:] // "\(deviceId):\(topicId)" -> optimistic / offline pin state
     @ObservationIgnored var pendingReadSyncByDevice: [String: [String: Int64]] = [:]
     @ObservationIgnored var pendingClearSyncByDevice: [String: [String: Int64]] = [:]
     @ObservationIgnored var pendingPinSyncByDevice: [String: [String: Int64]] = [:]
     @ObservationIgnored var clearReconcileBackoffByKey: [String: Date] = [:]
+    @ObservationIgnored var readReconcileBackoffByKey: [String: Date] = [:]
+    @ObservationIgnored var pinReconcileBackoffByKey: [String: Date] = [:]
+    @ObservationIgnored var realtimeSessionMutationSeq: UInt64 = 0
+    @ObservationIgnored var realtimeSessionMutationsByKey: [String: RealtimeSessionMutation] = [:]
+    @ObservationIgnored var mainChatNeedsRefreshByKey = Set<String>()
     @ObservationIgnored var failedSendCommandIds: [String: String] = [:]
     var pinnedAgentKeys: [String] = []
     var hiddenAgentKeys: [String] = []
@@ -729,6 +745,7 @@ final class LeverStore {
     @ObservationIgnored var trackedActiveRunsByKey: [String: TrackedRunMeta] = [:]
     @ObservationIgnored var recentTerminalRuns: [RecentTerminalRun] = []
     @ObservationIgnored var onWorksRefreshRequested: ((Bool) -> Void)?
+    @ObservationIgnored weak var worksStore: WorksStore?
     @ObservationIgnored var activities: LiveActivityCoordinator { .shared }
     @ObservationIgnored private var pendingActivityLink: URL?
     @ObservationIgnored private var pendingPushPayload: String?
@@ -960,7 +977,17 @@ final class LeverStore {
     @ObservationIgnored var chatRefreshGeneration: [String: Int] = [:]
     @ObservationIgnored var pendingLiveProgressByKey: [String: PeerLiveProgressEnvelope] = [:]
     @ObservationIgnored var liveProgressFlushTask: Task<Void, Never>?
+    struct IndexSyncResult: Sendable {
+        let changed: Bool
+        let indexChanged: Bool
+        let overlayChanged: Bool
+        let succeeded: Bool
+
+        static let failed = IndexSyncResult(changed: false, indexChanged: false, overlayChanged: false, succeeded: false)
+    }
+
     @ObservationIgnored var targetedIndexSyncTaskByDevice: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var inFlightDeviceIndexSyncTaskByDevice: [String: (id: UUID, task: Task<IndexSyncResult, Never>)] = [:]
     @ObservationIgnored var targetedChatRefreshTaskByKey: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var targetedAgentTopicsRefreshTaskByKey: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var inFlightAgentTopicsTasks: [String: Task<Void, Never>] = [:]
@@ -1393,12 +1420,15 @@ final class LeverStore {
             // Avoid tearing down warm sockets or triggering a duplicate refresh on the
             // routine `.inactive -> .active` transition fired right during cold launch.
             if !effectiveNetworkChanged {
-                if isInitialBootstrapSyncInFlight {
+                if isInitialBootstrapSyncInFlight && !wasBackgrounded {
                     return
                 }
                 if !wasBackgrounded,
                    let completedAt = lastBootstrapCompletedAt,
                    Date().timeIntervalSince(completedAt) < 2.0 {
+                    if pollTask == nil {
+                        startPollingLoop()
+                    }
                     return
                 }
             }
@@ -1855,15 +1885,16 @@ final class LeverStore {
         if let sid = notice.sessionId, !sid.isEmpty,
            let sess = records.first(where: { $0.kind == "session" && $0.id == sid }) {
             let seq = max(sess.unreadSequence ?? 0, sess.sequence ?? 0)
-            if seq > 0 {
-                markSessionsRead(deviceId: notice.deviceId, marks: [ReadMark(sessionId: sid, sequence: seq)])
+            if seq > 0 || isSessionUnread(deviceId: notice.deviceId, session: sess) {
+                markSessionsRead(deviceId: notice.deviceId, marks: [ReadMark(sessionId: sid, sequence: max(seq, 1))])
             }
         } else if let chatId = notice.chatId, !chatId.isEmpty {
             let marks = records
                 .filter { $0.kind == "session" && $0.chatId == chatId }
                 .compactMap { s -> ReadMark? in
                     let seq = max(s.unreadSequence ?? 0, s.sequence ?? 0)
-                    return seq > 0 ? ReadMark(sessionId: s.id, sequence: seq) : nil
+                    guard seq > 0 || isSessionUnread(deviceId: notice.deviceId, session: s) else { return nil }
+                    return ReadMark(sessionId: s.id, sequence: max(seq, 1))
                 }
             if !marks.isEmpty {
                 markSessionsRead(deviceId: notice.deviceId, marks: marks)
@@ -2256,20 +2287,31 @@ final class LeverStore {
             await resetWorkspaceState()
             return
         }
-        let retained = Set(remaining.directPeerIds ?? [])
+        var retained = Set(remaining.directPeerIds ?? []).union(remaining.cloudPeerIds ?? [])
+        if retained.isEmpty {
+            retained = Set(hostDevices.map(\.id))
+        }
+        if let removed, !removed.isEmpty {
+            retained.remove(removed)
+        }
         db.retainDeviceScopes(retained)
         LeverPushPrefetchStore.retainDevices(retained)
         LeverPushReceiptStore.retainDevices(retained)
+        worksStore?.pruneRemovedDevices(keeping: retained)
         pruneComposerDrafts(retainingDeviceIds: retained)
         pruneLastExitedChats(retainingDeviceIds: retained)
         pruneAgentOrderState(retainingDeviceIds: retained)
         pruneTopicPinState(retainingDeviceIds: retained)
-        await resetWorkspaceState(clearDisk: false)
+        pruneRemovedDevicesInMemory(retaining: retained)
         coreStatus = remaining
         await refreshDirectPeerEndpoints()
         await bridge.watch(true)
         await refreshAll(silent: false)
         startPollingLoop()
+    }
+
+    func consumeMainChatNeedsRefresh(forKey key: String) -> Bool {
+        mainChatNeedsRefreshByKey.remove(key) != nil
     }
 
     private func resetWorkspaceState(clearDisk: Bool = true) async {
@@ -2391,9 +2433,15 @@ final class LeverStore {
         localReadCursors = [:]
         localClearedCursors = [:]
         localClearedRestoreBase = [:]
+        localManualUnreadClears = [:]
         pendingReadSyncByDevice.removeAll()
         pendingClearSyncByDevice.removeAll()
         pendingPinSyncByDevice.removeAll()
+        clearReconcileBackoffByKey.removeAll()
+        readReconcileBackoffByKey.removeAll()
+        pinReconcileBackoffByKey.removeAll()
+        realtimeSessionMutationsByKey.removeAll()
+        mainChatNeedsRefreshByKey.removeAll()
         failedSendCommandIds.removeAll()
         coalescedRefreshFirstAt = nil
         chatRefreshGeneration.removeAll()
@@ -2402,6 +2450,8 @@ final class LeverStore {
         liveProgressFlushTask = nil
         for task in targetedIndexSyncTaskByDevice.values { task.cancel() }
         targetedIndexSyncTaskByDevice.removeAll()
+        for entry in inFlightDeviceIndexSyncTaskByDevice.values { entry.task.cancel() }
+        inFlightDeviceIndexSyncTaskByDevice.removeAll()
         for task in targetedChatRefreshTaskByKey.values { task.cancel() }
         targetedChatRefreshTaskByKey.removeAll()
         for task in targetedAgentTopicsRefreshTaskByKey.values { task.cancel() }

@@ -49,7 +49,7 @@ extension LeverStore {
     ) {
         var normalized = draft
         if !isChatComposer {
-            normalized.composeNewTopic = true
+            normalized.composeNewTopic = false
             normalized.workingCopyId = nil
         }
 
@@ -135,7 +135,7 @@ extension LeverStore {
         topicChatKey: String? = nil
     ) {
         let existing = composerDrafts[key]
-        let preservedMode = (isChatComposer && preserveMode) ? (existing?.composeNewTopic ?? true) : true
+        let preservedMode = (isChatComposer && preserveMode) ? (existing?.composeNewTopic ?? false) : false
         let preservedWorkingCopy = (isChatComposer && preserveMode) ? existing?.workingCopyId : nil
         let cleared = ComposerDraft(
             text: "",
@@ -544,8 +544,8 @@ extension LeverStore {
             providersByDevice[deviceId] = meta.providers
             db.saveKV(providersByDevice, forKey: "providers_by_device")
         }
-        // Merge remote starred models with local cache (remote authoritative when non-empty)
-        if !meta.starredModels.isEmpty || starredModelsByDevice[deviceId] == nil {
+        // Merge remote starred models with local cache (native owner response is authoritative even when empty).
+        if hasNativeOwner(deviceId) || !meta.starredModels.isEmpty || starredModelsByDevice[deviceId] == nil {
             if starredModelsByDevice[deviceId] != meta.starredModels {
                 starredModelsByDevice[deviceId] = meta.starredModels
                 db.saveKV(starredModelsByDevice, forKey: "starred_models")
@@ -952,13 +952,14 @@ extension LeverStore {
         agentId: String,
         chatId: String?,
         mode: SendTargetMode,
+        handoffFromSessionId: String? = nil,
         text: String,
         attachmentIds: [String]?
     ) -> String {
         let modeKey: String
         switch mode {
         case .main: modeKey = "main"
-        case .newTopic: modeKey = "topic"
+        case .newTopic: modeKey = handoffFromSessionId.map { "side:\($0)" } ?? "topic"
         case .topicReply(let tid): modeKey = "reply:\(tid)"
         }
         let attKey = (attachmentIds ?? []).joined(separator: ",")
@@ -1455,6 +1456,7 @@ extension LeverStore {
         afterRunIds: [String]? = nil,
         editRunId: String? = nil,
         replaceRunId: String? = nil,
+        handoffFromSessionId: String? = nil,
         referenceSource: Bool? = nil,
         commandId: String? = nil,
         onAccepted: ((CommandReceipt) -> Void)? = nil
@@ -1476,11 +1478,15 @@ extension LeverStore {
             sessionId = tid
         }
 
+        let cleanHandoff = handoffFromSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedHandoff = (cleanHandoff?.isEmpty == false) ? cleanHandoff : nil
+
         let fingerprint = sendRetryFingerprint(
             deviceId: deviceId,
             agentId: agentId,
             chatId: chatId,
             mode: mode,
+            handoffFromSessionId: normalizedHandoff,
             text: trimmed,
             attachmentIds: attachmentIds
         )
@@ -1502,6 +1508,7 @@ extension LeverStore {
             afterRunIds: (afterRunIds?.isEmpty == false) ? afterRunIds : nil,
             editRunId: editRunId,
             replaceRunId: replaceRunId,
+            handoffFromSessionId: normalizedHandoff,
             referenceSource: referenceSource == true ? true : nil,
             text: trimmed,
             selection: selection,
@@ -1572,11 +1579,14 @@ extension LeverStore {
         )
         let _: InboxItem = try await submit(intent, space: sPath)
         Haptics.light()
-        if let tid = activeTopicId, tid == sessionId {
-            await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid, forceFresh: true)
-        } else {
-            await refreshChatByKey(chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate), forceFresh: true)
-        }
+        await refreshTargetConversationAfterAction(
+            deviceId: deviceId,
+            chatId: chatId,
+            isPrivate: isPrivate,
+            sessionId: sessionId,
+            runId: runId,
+            forceFresh: true
+        )
         scheduleTargetedIndexSync(deviceId: deviceId)
     }
 
@@ -1605,16 +1615,22 @@ extension LeverStore {
             answer: nil
         )
         let _: InboxItem = try await submit(intent, space: sPath)
+        let targetKey = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        let requestSessionId = overviewRequestsByDevice[deviceId]?.first(where: { $0.id == requestId })?.sessionId
+            ?? chatRecordsByKey[targetKey]?.first(where: { $0.kind == "request" && $0.id == requestId })?.sessionId
         if var list = overviewRequestsByDevice[deviceId],
            let idx = list.firstIndex(where: { $0.id == requestId }) {
             list[idx].expiresAt = nil
             overviewRequestsByDevice[deviceId] = list
         }
-        if let tid = activeTopicId {
-            await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid, forceFresh: true)
-        } else {
-            await refreshChatByKey(chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate), forceFresh: true)
-        }
+        await refreshTargetConversationAfterAction(
+            deviceId: deviceId,
+            chatId: chatId,
+            isPrivate: isPrivate,
+            sessionId: requestSessionId,
+            requestId: requestId,
+            forceFresh: true
+        )
         scheduleTargetedIndexSync(deviceId: deviceId)
     }
 
@@ -1870,14 +1886,17 @@ extension LeverStore {
         }
         // Refresh visible conversation & overview in the background instead of
         // blocking the user behind 2-3 additional round-trips over high-RTT relays.
-        let tid = activeTopicId
         Task { [weak self] in
             guard let self else { return }
-            if let tid, tid == request.sessionId {
-                await self.refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid)
-            } else {
-                await self.refreshChatByKey(self.chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate))
-            }
+            await self.refreshTargetConversationAfterAction(
+                deviceId: deviceId,
+                chatId: chatId,
+                isPrivate: isPrivate,
+                sessionId: request.sessionId,
+                runId: request.runId,
+                requestId: request.id,
+                forceFresh: false
+            )
             self.scheduleTargetedIndexSync(deviceId: deviceId)
         }
     }
@@ -1931,11 +1950,14 @@ extension LeverStore {
         )
         let _: InboxItem = try await submit(intent, space: sPath)
         Haptics.success()
-        if let sid = sessionId, activeTopicId == sid {
-            await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: sid)
-        } else {
-            await refreshChatByKey(chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate))
-        }
+        await refreshTargetConversationAfterAction(
+            deviceId: deviceId,
+            chatId: chatId,
+            isPrivate: isPrivate,
+            sessionId: sessionId,
+            runId: runId,
+            forceFresh: false
+        )
         await refreshAll(silent: true)
     }
 
@@ -1968,11 +1990,14 @@ extension LeverStore {
         )
         let _: InboxItem = try await submit(intent, space: sPath)
         Haptics.success()
-        if let sid = sessionId, activeTopicId == sid {
-            await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: sid)
-        } else {
-            await refreshChatByKey(chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate))
-        }
+        await refreshTargetConversationAfterAction(
+            deviceId: deviceId,
+            chatId: chatId,
+            isPrivate: isPrivate,
+            sessionId: sessionId,
+            runId: runId,
+            forceFresh: false
+        )
         await refreshAll(silent: true)
     }
 
@@ -1997,14 +2022,16 @@ extension LeverStore {
         )
         let _: InboxItem = try await submit(intent, space: sPath)
         Haptics.medium()
-        let tid = activeTopicId
         Task { [weak self] in
             guard let self else { return }
-            if let tid {
-                await self.refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid, forceFresh: true)
-            } else {
-                await self.refreshChatByKey(self.chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate), forceFresh: true)
-            }
+            await self.refreshTargetConversationAfterAction(
+                deviceId: deviceId,
+                chatId: chatId,
+                isPrivate: isPrivate,
+                sessionId: nil,
+                runId: runId,
+                forceFresh: true
+            )
             self.scheduleTargetedIndexSync(deviceId: deviceId)
         }
     }
@@ -2030,13 +2057,55 @@ extension LeverStore {
         )
         let _: InboxItem = try await submit(intent, space: sPath)
         Haptics.light()
-        if let tid = activeTopicId, tid == sessionId {
-            await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid, forceFresh: true)
-        } else {
-            await refreshChatByKey(chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate), forceFresh: true)
-        }
+        await refreshTargetConversationAfterAction(
+            deviceId: deviceId,
+            chatId: chatId,
+            isPrivate: isPrivate,
+            sessionId: sessionId,
+            forceFresh: true
+        )
         Task { [weak self] in
             await self?.refreshAll(silent: true)
+        }
+    }
+
+    private func refreshTargetConversationAfterAction(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        sessionId: String?,
+        runId: String? = nil,
+        requestId: String? = nil,
+        forceFresh: Bool
+    ) async {
+        let targetKey = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        let resolvedSessionId: String? = {
+            if let sid = sessionId, !sid.isEmpty { return sid }
+            if let rid = runId, !rid.isEmpty {
+                return chatRecordsByKey[targetKey]?.first(where: { $0.kind == "run" && $0.id == rid })?.sessionId
+                    ?? liveRunsByDevice[deviceId]?.first(where: { $0.id == rid })?.sessionId
+                    ?? overviewRunsByDevice[deviceId]?.first(where: { $0.id == rid })?.sessionId
+            }
+            if let reqId = requestId, !reqId.isEmpty {
+                return overviewRequestsByDevice[deviceId]?.first(where: { $0.id == reqId })?.sessionId
+                    ?? chatRecordsByKey[targetKey]?.first(where: { $0.kind == "request" && $0.id == reqId })?.sessionId
+            }
+            return nil
+        }()
+        let targetTopicId: String? = {
+            if let sid = resolvedSessionId, !sid.isEmpty {
+                if (targetKey == activeChatKey && activeTopicId == sid)
+                    || sessionRecord(deviceId: deviceId, sessionId: sid)?.type == "topic" {
+                    return sid
+                }
+                return nil
+            }
+            return (targetKey == activeChatKey) ? activeTopicId : nil
+        }()
+        if let tid = targetTopicId {
+            await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid, forceFresh: forceFresh)
+        } else {
+            await refreshChatByKey(targetKey, forceFresh: forceFresh)
         }
     }
 }

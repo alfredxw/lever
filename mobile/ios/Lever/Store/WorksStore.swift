@@ -558,6 +558,8 @@ final class WorksStore {
     @ObservationIgnored private var nextEditGeneration: Int = 1
     @ObservationIgnored private var saveAckSeq: Int = 0
     @ObservationIgnored private var knownLocalVersions: [String: [String]] = [:]
+    @ObservationIgnored private var localSaveGenerationByKey: [String: Int] = [:]
+    @ObservationIgnored private var hostOnlineSinceMs: [String: Int64] = [:]
     @ObservationIgnored private var serverWorks: [String: WorksSnapshot] = [:]
     @ObservationIgnored private var localWorksOrgFallback: [String: WorksOrganizationSettings] = [:]
     @ObservationIgnored private var serverAutomations: [String: AutomationSnapshot] = [:]
@@ -582,7 +584,7 @@ final class WorksStore {
     @ObservationIgnored private var planByIdCache: [String: (rev: Int, map: [String: Automation])] = [:]
     @ObservationIgnored private var sessionWatchesByDeviceCache: [String: (rev: Int, map: [String: [Automation]])] = [:]
     @ObservationIgnored private var sortedRunsCache: (rev: Int, hostCount: Int, runs: [(device: String, run: AutomationRun)])?
-    @ObservationIgnored private var pendingRequestCache: (dataVersion: Int, reqRev: Int, map: [String: ArchiveRecord])?
+    @ObservationIgnored private var pendingRequestCache: (dataVersion: Int, attentionVersion: Int, reqRev: Int, map: [String: ArchiveRecord])?
     @ObservationIgnored private var noteTextCache: [String: (sig: String, plainText: String)] = [:]
     @ObservationIgnored private var lastReminderFingerprint: String? = nil
 
@@ -624,7 +626,10 @@ final class WorksStore {
     var notice: String?
     @ObservationIgnored var refreshing = false
 
-    init(store: LeverStore) { self.store = store }
+    init(store: LeverStore) {
+        self.store = store
+        store.worksStore = self
+    }
 
     nonisolated static func key(_ device: String, _ id: String) -> String { "\(device)|\(id)" }
 
@@ -814,7 +819,105 @@ final class WorksStore {
         }
         draftTasks.removeAll()
         store.onWorksRefreshRequested = nil
+        if store.worksStore === self {
+            store.worksStore = nil
+        }
         store.clearAllActiveWatchedSessions()
+    }
+
+    func pruneRemovedDevices(keeping validIds: Set<String>) {
+        func keepComposite(_ key: String) -> Bool {
+            guard let pipe = key.firstIndex(of: "|") else { return false }
+            return validIds.contains(String(key[..<pipe]))
+        }
+
+        let removedIds = Set(works.keys)
+            .union(serverWorks.keys)
+            .union(automations.keys)
+            .union(serverAutomations.keys)
+            .union(cachedAccess.keys)
+            .union(recentDispatch.keys)
+            .union(localWorksOrgFallback.keys)
+            .union(unreachable)
+            .union(hasLiveWorks)
+            .union(hostOnlineSinceMs.keys)
+            .subtracting(validIds)
+
+        for removedId in removedIds {
+            works.removeValue(forKey: removedId)
+            serverWorks.removeValue(forKey: removedId)
+            automations.removeValue(forKey: removedId)
+            serverAutomations.removeValue(forKey: removedId)
+            hasLiveWorks.remove(removedId)
+            hostOnlineSinceMs.removeValue(forKey: removedId)
+            consecutiveRefreshFailures.removeValue(forKey: removedId)
+            unreachable.remove(removedId)
+            lastAutomationRefreshAt.removeValue(forKey: removedId)
+            inFlightAutomationRefresh.remove(removedId)
+            boardTasksCache.removeValue(forKey: removedId)
+            issueByIdCache.removeValue(forKey: removedId)
+            planByIdCache.removeValue(forKey: removedId)
+            sessionWatchesByDeviceCache.removeValue(forKey: removedId)
+            db.deleteKV("works:\(removedId)")
+            db.deleteKV("automations:\(removedId)")
+        }
+
+        let filteredAccess = cachedAccess.filter { validIds.contains($0.key) }
+        if filteredAccess.count != cachedAccess.count {
+            cachedAccess = filteredAccess
+            db.saveKV(cachedAccess, forKey: "works-access")
+        }
+        let filteredRecent = recentDispatch.filter { validIds.contains($0.key) }
+        if filteredRecent.count != recentDispatch.count {
+            recentDispatch = filteredRecent
+            db.saveKV(recentDispatch, forKey: "works-recent-dispatch")
+        }
+        let filteredOrg = localWorksOrgFallback.filter { validIds.contains($0.key) }
+        if filteredOrg.count != localWorksOrgFallback.count {
+            localWorksOrgFallback = filteredOrg
+            db.saveKV(localWorksOrgFallback, forKey: "works-org-fallback")
+        }
+
+        for (k, task) in draftTasks where !keepComposite(k) {
+            task.cancel()
+            draftTasks.removeValue(forKey: k)
+        }
+        draftDirtySince = draftDirtySince.filter { keepComposite($0.key) }
+        knownLocalVersions = knownLocalVersions.filter { keepComposite($0.key) }
+        localSaveGenerationByKey = localSaveGenerationByKey.filter { keepComposite($0.key) }
+        pendingRemoteCheckVersions = pendingRemoteCheckVersions.filter { keepComposite($0.key) }
+        indexedNoteMeta = indexedNoteMeta.filter { keepComposite($0.key) }
+        noteTextCache = noteTextCache.filter { keepComposite($0.key) }
+        inFlightRunRequestKeys = inFlightRunRequestKeys.filter { keepComposite($0) }
+
+        let filteredNotes = notes.filter { keepComposite($0.key) }
+        if filteredNotes.count != notes.count {
+            notes = filteredNotes
+        }
+        let filteredHandovers = handovers.filter { keepComposite($0.key) }
+        if filteredHandovers.count != handovers.count {
+            handovers = filteredHandovers
+        }
+        let filteredDrafts = drafts.filter { keepComposite($0.key) }
+        if filteredDrafts.count != drafts.count {
+            drafts = filteredDrafts
+            db.saveKV(drafts, forKey: "note-drafts")
+        }
+        let filteredRunReqs = runRequestsByKey.filter { keepComposite($0.key) }
+        if filteredRunReqs.count != runRequestsByKey.count {
+            runRequestsByKey = filteredRunReqs
+        }
+        let filteredPlanHistory = planHistory.filter { keepComposite($0.key) }
+        if filteredPlanHistory.count != planHistory.count {
+            planHistory = filteredPlanHistory
+        }
+        let filteredChanges = changes.filter { validIds.contains($0.deviceId) }
+        if filteredChanges.count != changes.count {
+            changes = filteredChanges
+            db.saveKV(changes, forKey: "works-outbox")
+        }
+        sortedRunsCache = nil
+        pendingRequestCache = nil
     }
 
     func handleLocaleDidChange() async {
@@ -859,6 +962,7 @@ final class WorksStore {
                 commitAutomations(cached, for: device.id, persist: false)
             }
         }
+        store.worksStore = self
         guard eventTask == nil else { return }
         store.onWorksRefreshRequested = { [weak self] force in
             guard let self else { return }
@@ -944,19 +1048,34 @@ final class WorksStore {
             pendingRemoteCheckVersions[key] = version ?? ""
             return
         }
+        let beforeVersion = notes[key]?.version
+        let beforeSaveGen = localSaveGenerationByKey[key] ?? 0
         guard let fresh: TaskNote = try? await bridge.request("GET", path: "/api/nodes/\(deviceId)/tasks/notes/\(noteId)") else {
             // Note might have been deleted, archived, or conflicted; fall back to coalesced snapshot refresh.
             scheduleCoalescedRefresh(delayMs: 500)
             return
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if inFlightNoteKey == key {
+            pendingRemoteCheckVersions[key] = fresh.version
+            return
+        }
+        // Never regress memory or SQLite with a stale GET if a local save completed while GET was in flight.
+        let afterSaveGen = localSaveGenerationByKey[key] ?? 0
+        if let current = notes[key], fresh.version != current.version {
+            if afterSaveGen != beforeSaveGen {
+                return
+            }
+            if current.version != beforeVersion && isLocalSavedVersion(deviceId, noteId, version: current.version) {
+                return
+            }
+            if isLocalSavedVersion(deviceId, noteId, version: fresh.version) {
+                return
+            }
+        }
         // Skip full snapshot storm when this SSE event is our own save echo.
         if isLocalSavedVersion(deviceId, noteId, version: fresh.version) {
             updateSummaryFromNote(deviceId, fresh, updatedAt: nowMs)
-            return
-        }
-        if inFlightNoteKey == key {
-            pendingRemoteCheckVersions[key] = fresh.version
             return
         }
         cacheNote(deviceId, fresh, updatedAt: nowMs)
@@ -1259,8 +1378,15 @@ final class WorksStore {
 
     private nonisolated static let worksEventTypes: Set<String> = [
         "reset",
+        "sync",
         "projects",
+        "worktrees",
         "issues",
+        "task-triage",
+        "work-items",
+        "external-tasks",
+        "task-workflow",
+        "task-deadlines",
         "task-reminder",
         "task-note",
         "note-handover",
@@ -1273,6 +1399,9 @@ final class WorksStore {
         "task-notes-directory",
         "automations",
         "automation-runs",
+        "automation-memory",
+        "pr-alert",
+        "session-pr",
         "script-notification",
         "conversation-read",
         "conversation-cleared",
@@ -1295,6 +1424,29 @@ final class WorksStore {
         }
     }
 
+    private func updateHostOnlineTracking(nowMs: Int64) {
+        let currentIds = Set(store.hostDevices.map(\.id))
+        for dev in store.hostDevices {
+            if dev.online && !unreachable.contains(dev.id) {
+                if hostOnlineSinceMs[dev.id] == nil {
+                    hostOnlineSinceMs[dev.id] = nowMs
+                }
+            } else {
+                hostOnlineSinceMs.removeValue(forKey: dev.id)
+            }
+        }
+        for key in Array(hostOnlineSinceMs.keys) where !currentIds.contains(key) {
+            hostOnlineSinceMs.removeValue(forKey: key)
+        }
+    }
+
+    private struct DeviceWorksFetchResult: Sendable {
+        let deviceId: String
+        let refreshStartedMs: Int64
+        let works: Result<(WorksSnapshot, Bool), Error>
+        let automations: Result<(AutomationSnapshot, Bool), Error>
+    }
+
     func refresh(forceReconnect: Bool = false) async {
         if refreshing {
             pendingRefreshAfterInFlight = true
@@ -1309,64 +1461,127 @@ final class WorksStore {
             }
         }
         syncCachedDeviceAccess()
+        updateHostOnlineTracking(nowMs: Int64(Date().timeIntervalSince1970 * 1000))
         if forceReconnect && (store.hostDevices.contains(where: { !$0.online }) || !unreachable.isEmpty) {
             await store.refreshAll(silent: true, forceReconnect: true)
             syncCachedDeviceAccess()
+            updateHostOnlineTracking(nowMs: Int64(Date().timeIntervalSince1970 * 1000))
         }
         await flush()
+        let eligibleDevices = devices.filter { canEditWorks($0.id) || level($0.id) == "chat" }
         var sawUnknownDevice = false
-        for device in devices where canEditWorks(device.id) || level(device.id) == "chat" {
-            let refreshStartedMs = Int64(Date().timeIntervalSince1970 * 1000)
-            do {
-                let (snapshot, fromCache) = try await bridge.requestWithSource(
-                    "GET",
-                    path: "/api/nodes/\(device.id)/tasks/snapshot",
-                    as: WorksSnapshot.self
-                )
-                if !fromCache || !hasLiveWorks.contains(device.id) {
-                    if !fromCache {
-                        hasLiveWorks.insert(device.id)
-                        reconcileDropboxQueuedChanges(for: device.id, snapshot: snapshot, refreshStartedMs: refreshStartedMs)
+        var wasCancelled = false
+        let bridgeRef = self.bridge
+        await withTaskGroup(of: DeviceWorksFetchResult.self) { group in
+            for device in eligibleDevices {
+                let devId = device.id
+                group.addTask {
+                    let refreshStartedMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    async let worksRes: Result<(WorksSnapshot, Bool), Error> = {
+                        do {
+                            let res = try await bridgeRef.requestWithSource(
+                                "GET",
+                                path: "/api/nodes/\(devId)/tasks/snapshot",
+                                as: WorksSnapshot.self
+                            )
+                            return .success(res)
+                        } catch {
+                            return .failure(error)
+                        }
+                    }()
+                    async let plansRes: Result<(AutomationSnapshot, Bool), Error> = {
+                        do {
+                            let res = try await bridgeRef.requestWithSource(
+                                "GET",
+                                path: "/api/nodes/\(devId)/tasks/automation-snapshot",
+                                as: AutomationSnapshot.self
+                            )
+                            return .success(res)
+                        } catch {
+                            return .failure(error)
+                        }
+                    }()
+                    let (w, p) = await (worksRes, plansRes)
+                    return DeviceWorksFetchResult(
+                        deviceId: devId,
+                        refreshStartedMs: refreshStartedMs,
+                        works: w,
+                        automations: p
+                    )
+                }
+            }
+            for await outcome in group {
+                let devId = outcome.deviceId
+                let refreshStartedMs = outcome.refreshStartedMs
+                var deviceFailure: Error? = nil
+
+                switch outcome.works {
+                case .success(let (snapshot, fromCache)):
+                    if !fromCache || !hasLiveWorks.contains(devId) {
+                        if !fromCache {
+                            hasLiveWorks.insert(devId)
+                            if hostOnlineSinceMs[devId] == nil {
+                                hostOnlineSinceMs[devId] = refreshStartedMs
+                            }
+                            reconcileDropboxQueuedChanges(for: devId, snapshot: snapshot, refreshStartedMs: refreshStartedMs)
+                        }
+                        commitWorks(snapshot, for: devId, persist: true)
                     }
-                    commitWorks(snapshot, for: device.id, persist: true)
+                case .failure(let err):
+                    deviceFailure = err
                 }
-                let (plans, plansFromCache) = try await bridge.requestWithSource(
-                    "GET",
-                    path: "/api/nodes/\(device.id)/tasks/automation-snapshot",
-                    as: AutomationSnapshot.self
-                )
-                if !plansFromCache || automations[device.id] == nil {
-                    if !plansFromCache {
-                        lastAutomationRefreshAt[device.id] = Date()
+
+                switch outcome.automations {
+                case .success(let (plans, plansFromCache)):
+                    if !plansFromCache || automations[devId] == nil {
+                        if !plansFromCache {
+                            lastAutomationRefreshAt[devId] = Date()
+                            if hostOnlineSinceMs[devId] == nil {
+                                hostOnlineSinceMs[devId] = refreshStartedMs
+                            }
+                        }
+                        commitAutomations(plans, for: devId, persist: true)
                     }
-                    commitAutomations(plans, for: device.id, persist: true)
+                case .failure(let err):
+                    if deviceFailure == nil {
+                        deviceFailure = err
+                    }
                 }
-                Task { [weak self] in
-                    await self?.syncWaitingAutomationRequests(for: device.id)
-                }
-                consecutiveRefreshFailures[device.id] = 0
-                if unreachable.contains(device.id) {
-                    unreachable.remove(device.id)
-                }
-            } catch is CancellationError {
-                return
-            } catch {
-                if case LeverCoreError.http(404, let msg) = error, msg.localizedCaseInsensitiveContains("unknown device") {
-                    // MobileDirectory has not hydrated this cached device yet; schedule bounded retry.
-                    sawUnknownDevice = true
-                    continue
-                }
-                guard isOffline(error) else { continue }
-                let count = (consecutiveRefreshFailures[device.id] ?? 0) + 1
-                consecutiveRefreshFailures[device.id] = count
-                // Avoid single-shot LAN timeout glitches flipping online UI buttons off and on
-                // while MobileDirectory still considers the Host reachable.
-                if self.device(device.id)?.online != true || count >= 2 || forceReconnect {
-                    if !unreachable.contains(device.id) {
-                        unreachable.insert(device.id)
+
+                if let err = deviceFailure {
+                    if err is CancellationError {
+                        wasCancelled = true
+                        continue
+                    }
+                    if case LeverCoreError.http(404, let msg) = err,
+                       msg.localizedCaseInsensitiveContains("unknown device") {
+                        sawUnknownDevice = true
+                        continue
+                    }
+                    if isOffline(err) {
+                        let count = (consecutiveRefreshFailures[devId] ?? 0) + 1
+                        consecutiveRefreshFailures[devId] = count
+                        if self.device(devId)?.online != true || count >= 2 || forceReconnect {
+                            if !unreachable.contains(devId) {
+                                unreachable.insert(devId)
+                            }
+                            hostOnlineSinceMs.removeValue(forKey: devId)
+                        }
+                    }
+                } else {
+                    Task { [weak self] in
+                        await self?.syncWaitingAutomationRequests(for: devId)
+                    }
+                    consecutiveRefreshFailures[devId] = 0
+                    if unreachable.contains(devId) {
+                        unreachable.remove(devId)
+                        hostOnlineSinceMs[devId] = refreshStartedMs
                     }
                 }
             }
+        }
+        if wasCancelled {
+            return
         }
         if sawUnknownDevice && unknownDeviceRetryCount < 3 {
             unknownDeviceRetryCount += 1
@@ -1399,6 +1614,7 @@ final class WorksStore {
                 let knownVersion = notes[key]?.version ?? indexedNoteMeta[key]?.version
                 if let knownVersion, !knownVersion.isEmpty, knownVersion == summary.version { continue }
                 let beforeVersion = notes[key]?.version
+                let beforeSaveGen = localSaveGenerationByKey[key] ?? 0
                 guard let fresh: TaskNote = try? await bridge.request("GET", path: "/api/nodes/\(device.id)/tasks/notes/\(summary.id)") else {
                     if !isOnline(device.id) { break }
                     continue
@@ -1406,6 +1622,7 @@ final class WorksStore {
                 guard !Task.isCancelled else { break }
                 // Re-verify after network await so a slow warm-fetch never regresses an active edit or newer local save.
                 if drafts[key] != nil || inFlightNoteKey == key || hasQueuedChange(for: device.id, noteId: summary.id) { continue }
+                if (localSaveGenerationByKey[key] ?? 0) != beforeSaveGen { continue }
                 if notes[key]?.version != beforeVersion { continue }
                 if isLocalSavedVersion(device.id, summary.id, version: fresh.version),
                    let beforeVersion, !beforeVersion.isEmpty, beforeVersion != fresh.version { continue }
@@ -2098,6 +2315,9 @@ final class WorksStore {
                     consecutiveRefreshFailures[change.deviceId] = 0
                     if unreachable.contains(change.deviceId) {
                         unreachable.remove(change.deviceId)
+                        hostOnlineSinceMs[change.deviceId] = Int64(Date().timeIntervalSince1970 * 1000)
+                    } else if hostOnlineSinceMs[change.deviceId] == nil {
+                        hostOnlineSinceMs[change.deviceId] = Int64(Date().timeIntervalSince1970 * 1000)
                     }
                     finish(change, result: result)
                     triggerDeferredRemoteCheckIfNeeded(for: change)
@@ -2116,6 +2336,7 @@ final class WorksStore {
                         if !unreachable.contains(change.deviceId) {
                             unreachable.insert(change.deviceId)
                         }
+                        hostOnlineSinceMs.removeValue(forKey: change.deviceId)
                     }
                 } else if case LeverCoreError.http(409, let rawMessage) = error, let noteId = change.noteId {
                     let resolution = await resolveNoteConflict409(change, rawMessage: rawMessage)
@@ -2295,7 +2516,12 @@ final class WorksStore {
         if snapshotReflectsDropboxChange(change, snapshot: snapshot) {
             return true
         }
-        return change.queuedAtMs <= refreshStartedMs - Self.dropboxPruneGraceMs
+        guard let onlineSince = hostOnlineSinceMs[change.deviceId] else {
+            return false
+        }
+        let hostOnlineLongEnough = refreshStartedMs - onlineSince >= Self.dropboxPruneGraceMs
+        let changeOldEnough = change.queuedAtMs <= refreshStartedMs - Self.dropboxPruneGraceMs
+        return hostOnlineLongEnough && changeOldEnough
     }
 
     private func snapshotReflectsDropboxChange(_ change: WorkChange, snapshot: WorksSnapshot) -> Bool {
@@ -2394,11 +2620,20 @@ final class WorksStore {
                 forcedMerged: false
             )
         } else if fresh.version != latestDraft.base.version {
-            // Host moved to a newer version (e.g. merged or updated); refresh local cached copy
-            // and keep any newer local draft edits cleanly for normal save/merge.
+            // Host moved to a newer version that does not match our queued draft:
+            // cache latest Host note and clear `queuedInDropbox` + mark conflict so the user
+            // can resolve (Save Copy / Use Mobile / Discard) instead of stranding the draft.
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             cacheNote(device, fresh, updatedAt: nowMs)
             updateSummaryFromNote(device, fresh, updatedAt: nowMs)
+            if !noteMatchesDraft(fresh, latestDraft) {
+                var conflicted = latestDraft
+                conflicted.queuedInDropbox = false
+                conflicted.conflict = true
+                drafts[key] = conflicted
+                db.saveKV(drafts, forKey: "note-drafts")
+                reprojectWorks(for: device)
+            }
         }
     }
 
@@ -2522,15 +2757,23 @@ final class WorksStore {
     func reloadNote(_ device: String, _ id: String) async -> TaskNote? {
         let key = Self.key(device, id)
         let beforeVersion = notes[key]?.version
+        let beforeSaveGen = localSaveGenerationByKey[key] ?? 0
         guard let fresh: TaskNote = try? await bridge.request("GET", path: "/api/nodes/\(device)/tasks/notes/\(id)") else { return nil }
-        // Never regress memory with a stale GET if a local save ran or is running concurrently.
+        // Never regress memory or SQLite with a stale GET if a local save ran or is running concurrently.
         if inFlightNoteKey == key {
             return notes[key] ?? fresh
         }
-        if let current = notes[key], current.version != beforeVersion,
-           isLocalSavedVersion(device, id, version: fresh.version),
-           fresh.version != current.version {
-            return current
+        let afterSaveGen = localSaveGenerationByKey[key] ?? 0
+        if let current = notes[key], fresh.version != current.version {
+            if afterSaveGen != beforeSaveGen {
+                return current
+            }
+            if current.version != beforeVersion && isLocalSavedVersion(device, id, version: current.version) {
+                return current
+            }
+            if current.version != beforeVersion && isLocalSavedVersion(device, id, version: fresh.version) {
+                return current
+            }
         }
         cacheNote(device, fresh)
         if let draft = drafts[key], draft.queuedInDropbox, !draft.conflict,
@@ -2755,6 +2998,7 @@ final class WorksStore {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         // Record our own saved version BEFORE mutating `notes[key]` / `drafts[key]` so
         // NoteEditorView and SSE handlers recognize this as a self-save ACK, not a remote change.
+        localSaveGenerationByKey[key, default: 0] &+= 1
         recordLocalSavedVersion(device, id, version: saved.version)
         cacheNote(device, saved, updatedAt: nowMs)
         updateSummaryFromNote(device, saved, updatedAt: nowMs)
@@ -3967,9 +4211,13 @@ final class WorksStore {
     func pendingRequest(deviceId: String, runId: String?) -> ArchiveRecord? {
         guard let runId, !runId.isEmpty else { return nil }
         let version = store.dataVersion
+        let attentionVer = store.attentionStateVersion
         let reqRev = runRequestsRevision
         let map: [String: ArchiveRecord]
-        if let hit = pendingRequestCache, hit.dataVersion == version, hit.reqRev == reqRev {
+        if let hit = pendingRequestCache,
+           hit.dataVersion == version,
+           hit.attentionVersion == attentionVer,
+           hit.reqRev == reqRev {
             map = hit.map
         } else {
             var resolvedIDs = Set<String>()
@@ -3996,7 +4244,7 @@ final class WorksStore {
                 }
             }
             for device in store.hostDevices {
-                for rec in store.mergedIndex(for: device.id) where rec.kind == "request" && rec.status == "pending" {
+                for rec in store.overviewRequestsByDevice[device.id] ?? [] where rec.kind == "request" && rec.status == "pending" {
                     if let rid = rec.runId, !rid.isEmpty, !resolvedIDs.contains("\(device.id)|\(rec.id)") {
                         built["\(device.id)|\(rid)"] = rec
                     }
@@ -4005,7 +4253,7 @@ final class WorksStore {
             for item in chatPendingRequests {
                 built["\(item.devId)|\(item.runId)"] = item.rec
             }
-            pendingRequestCache = (version, reqRev, built)
+            pendingRequestCache = (version, attentionVer, reqRev, built)
             map = built
         }
         return map["\(deviceId)|\(runId)"]

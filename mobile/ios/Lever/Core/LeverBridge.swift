@@ -97,6 +97,7 @@ final class LeverBridge: @unchecked Sendable {
     private var credentialRevision = 0
     private var nextRequestID: UInt64 = 1
     private var watchGeneration: UInt64 = 0
+    private var chatWatchGeneration: UInt64 = 0
 
     func invalidateRequests() { lock.withLock { credentialRevision &+= 1 } }
 
@@ -381,8 +382,18 @@ final class LeverBridge: @unchecked Sendable {
         }
     }
 
-    func watchChat(nodeId: String, chatId: String, after: String = "latest") async {
+    func nextChatWatchGeneration() -> UInt64 {
+        lock.withLock {
+            chatWatchGeneration &+= 1
+            return chatWatchGeneration
+        }
+    }
+
+    func watchChat(nodeId: String, chatId: String, after: String = "latest", generation: UInt64? = nil) async {
+        let gen: UInt64 = generation ?? nextChatWatchGeneration()
         await runLifecycle {
+            let current = self.lock.withLock { self.chatWatchGeneration }
+            guard gen == current else { return }
             self.withMutableCString(nodeId) { cNode in
                 self.withMutableCString(chatId) { cChat in
                     self.withMutableCString(after) { cAfter in
@@ -393,8 +404,8 @@ final class LeverBridge: @unchecked Sendable {
         }
     }
 
-    func stopWatchChat() async {
-        await watchChat(nodeId: "", chatId: "", after: "")
+    func stopWatchChat(generation: UInt64? = nil) async {
+        await watchChat(nodeId: "", chatId: "", after: "", generation: generation)
     }
 
     func setLANAvailable(_ available: Bool) {

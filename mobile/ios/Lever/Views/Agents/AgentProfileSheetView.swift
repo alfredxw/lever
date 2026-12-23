@@ -2135,15 +2135,16 @@ struct AgentProfileSheetView: View {
             Button {
                 Haptics.light()
                 dismiss()
+                let target = store.defaultSendChat(deviceId: deviceId, agentId: agentId)
                 store.pendingNavigationRoute = ChatRoute(
                     deviceId: deviceId,
                     agentId: agentId,
-                    chatId: nil,
-                    isPrivate: false,
+                    chatId: target?.chatId,
+                    isPrivate: target?.isPrivate ?? false,
                     initialTopicId: nil
                 )
             } label: {
-                Text(L("发起新对话", "Start New Chat"))
+                Text(L("打开对话", "Open Chat"))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(LeverTheme.canvas)
                     .frame(maxWidth: .infinity)

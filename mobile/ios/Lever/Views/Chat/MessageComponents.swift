@@ -2571,8 +2571,10 @@ struct InlineTopicCardView: View, Equatable {
 
     private var isSending: Bool { topic.status == "sending" }
     private var isApproval: Bool { topic.status == "approval" }
+    private var isUnknown: Bool { topic.status == "unknown" }
     private var isSyncingResult: Bool { topic.status == "syncing" }
     private var isRunning: Bool { topic.status == "running" }
+    private var isQueued: Bool { topic.status == "queued" }
 
     private struct CardMotionKey: Equatable {
         let status: String
@@ -2891,6 +2893,18 @@ struct InlineTopicCardView: View, Equatable {
                         .background(LeverTheme.approvalAmberSoft)
                         .clipShape(Capsule())
                         .transition(.opacity)
+                    } else if isUnknown {
+                        HStack(spacing: 4) {
+                            Circle().fill(LeverTheme.approvalAmberDot).frame(width: 5.5, height: 5.5)
+                            Text(L("需确认", "Needs check"))
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(LeverTheme.approvalAmber)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(LeverTheme.approvalAmberSoft)
+                        .clipShape(Capsule())
+                        .transition(.opacity)
                     } else if isSyncingResult {
                         HStack(spacing: 4) {
                             ProgressView()
@@ -2916,6 +2930,18 @@ struct InlineTopicCardView: View, Equatable {
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
                         .background(LeverTheme.runningEmeraldSoft)
+                        .clipShape(Capsule())
+                        .transition(.opacity)
+                    } else if isQueued {
+                        HStack(spacing: 4) {
+                            Circle().fill(LeverTheme.inkSecondary).frame(width: 5.5, height: 5.5)
+                            Text(L("排队中", "Queued"))
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(LeverTheme.surfaceInset)
                         .clipShape(Capsule())
                         .transition(.opacity)
                     } else if topic.status == "failed" {

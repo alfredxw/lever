@@ -12,8 +12,6 @@ struct TopicDetailView: View {
     let route: TopicRoute
     var onSelectTopic: (TopicRoute) -> Void = { _ in }
     var onSelectChat: (ChatRoute) -> Void = { _ in }
-    var onSelectAllTopics: ((ChatRoute) -> Void)? = nil
-    var onStartNewChat: (ChatRoute) -> Void = { _ in }
     var works: WorksStore? = nil
     var onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil
     var onBottomBarHeightChange: ((CGFloat) -> Void)? = nil
@@ -66,10 +64,11 @@ struct TopicDetailView: View {
     @State private var lastContiguousTailID: String? = nil
     @State private var awaitingFreshUnreadFetch = true
 
-    // Attachments, `@` Mentions, `/` Skills, `/after` & Queue Editing
+    // Attachments, `@` Mentions, `/` Skills, `/side`, `/after` & Queue Editing
     @State private var draftAttachments: [DraftAttachmentItem] = []
     @State private var attachmentUploadTasks: [UUID: Task<Void, Never>] = [:]
     @State private var draftReferences: [MessageReference] = []
+    @State private var sideModeEnabled = false
     @State private var afterRunIds: [String]? = nil
     @State private var showWaitRunPicker = false
     @State private var editingQueuedRun: ArchiveRecord? = nil
@@ -92,8 +91,6 @@ struct TopicDetailView: View {
         route: TopicRoute,
         onSelectTopic: @escaping (TopicRoute) -> Void = { _ in },
         onSelectChat: @escaping (ChatRoute) -> Void = { _ in },
-        onSelectAllTopics: ((ChatRoute) -> Void)? = nil,
-        onStartNewChat: @escaping (ChatRoute) -> Void = { _ in },
         works: WorksStore? = nil,
         onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil,
         onBottomBarHeightChange: ((CGFloat) -> Void)? = nil
@@ -102,8 +99,6 @@ struct TopicDetailView: View {
         self.route = route
         self.onSelectTopic = onSelectTopic
         self.onSelectChat = onSelectChat
-        self.onSelectAllTopics = onSelectAllTopics
-        self.onStartNewChat = onStartNewChat
         self.works = works
         self.onOpenAutomationPlan = onOpenAutomationPlan
         self.onBottomBarHeightChange = onBottomBarHeightChange
@@ -115,6 +110,7 @@ struct TopicDetailView: View {
             _replyText = State(initialValue: draft.text)
             _draftReferences = State(initialValue: draft.references)
             _draftAttachments = State(initialValue: draft.attachments.map(DraftAttachmentItem.fromPersisted))
+            _sideModeEnabled = State(initialValue: draft.side == true)
             _afterRunIds = State(initialValue: draft.afterRunIds)
         }
 
@@ -502,8 +498,9 @@ struct TopicDetailView: View {
     }
 
     private var topicReadToken: String? {
-        guard let uSeq = topic?.unreadSequence, uSeq > 0 else { return nil }
-        return "\(currentTopicId):\(uSeq)"
+        guard let topic, topic.isUnread else { return nil }
+        let manualSeq = store.sessionRecord(deviceId: route.deviceId, sessionId: currentTopicId)?.manualUnreadSequence ?? 0
+        return "\(currentTopicId):\(topic.unreadSequence):\(manualSeq)"
     }
 
     private var latestRunToken: String? {
@@ -651,6 +648,51 @@ struct TopicDetailView: View {
         return ComposerTrigger.detect(in: replyText)
     }
 
+    private var canStartSide: Bool {
+        guard !isLaunchingNewTopic,
+              editingQueuedRun == nil,
+              editingSentRun == nil,
+              agentRecord?.archived != true,
+              !currentChatId.isEmpty,
+              !currentTopicId.isEmpty else {
+            return false
+        }
+        let sessionRec = store.sessionRecord(deviceId: route.deviceId, sessionId: currentTopicId)
+        let hasOpening = topic?.opening?.trimmedBrief.isEmpty == false
+            || sessionRec?.opening?.trimmedBrief.isEmpty == false
+        let hasHandoff = topic?.handoffFrom != nil || sessionRec?.handoffFrom != nil
+        let hasSource = sessionRec?.sourceRunId?.isEmpty == false
+        let hasSettled = contiguousRuns.contains { SideCommandParser.isSettledHistoryStatus($0.status) }
+        return hasOpening || hasHandoff || hasSource || hasSettled || hasMoreRemote
+    }
+
+    private var sidePrefix: SideCommandParser.Match {
+        SideCommandParser.extract(from: replyText)
+    }
+
+    private var inlineSideMode: Bool {
+        canStartSide
+            && !sideModeEnabled
+            && sidePrefix.matched
+            && (sidePrefix.hasDelimiter || !draftAttachments.isEmpty || quotedMessage != nil)
+    }
+
+    private var isSideMode: Bool {
+        canStartSide && (sideModeEnabled || inlineSideMode)
+    }
+
+    private var effectiveReplyText: String {
+        (isSideMode && sidePrefix.matched) ? sidePrefix.text : replyText
+    }
+
+    private var bareSideCommand: Bool {
+        canStartSide
+            && sidePrefix.matched
+            && effectiveReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && draftAttachments.isEmpty
+            && quotedMessage == nil
+    }
+
     private var isWaitingAfter: Bool {
         afterRunIds != nil
     }
@@ -659,7 +701,7 @@ struct TopicDetailView: View {
         store.listWaitableRuns(
             deviceId: route.deviceId,
             currentRoots: agentRecord?.workspaceRoots ?? [],
-            excludeSessionId: isLaunchingNewTopic ? nil : currentTopicId,
+            excludeSessionId: (isLaunchingNewTopic || isSideMode) ? nil : currentTopicId,
             excludeRunId: editingQueuedRun?.id
         )
     }
@@ -1043,26 +1085,32 @@ struct TopicDetailView: View {
                         showPinEvidenceSheet = true
                     }
                 } : nil,
-                onSelectAllTopics: onSelectAllTopics.map { handler in
-                    {
-                        persistCurrentDraft(immediate: false)
-                        store.prepareAgentTopicsForOpen(deviceId: route.deviceId, agentId: route.agentId)
-                        let allRoute = ChatRoute(
+                onOpenAutomationPlan: onOpenAutomationPlan,
+                onSelectMainChat: {
+                    persistCurrentDraft(immediate: false)
+                    let canonical = store.defaultSendChat(deviceId: route.deviceId, agentId: route.agentId)
+                    let targetChatId = canonical?.chatId ?? currentChatId
+                    let targetIsPrivate = canonical?.isPrivate ?? currentIsPrivate
+                    if !targetChatId.isEmpty {
+                        store.prepareChatForOpen(
                             deviceId: route.deviceId,
-                            agentId: route.agentId,
-                            chatId: nil,
-                            isPrivate: false,
-                            initialTopicId: nil,
-                            scope: .allTopics
+                            chatId: targetChatId,
+                            isPrivate: targetIsPrivate
                         )
-                        pendingSwitchTask?.cancel()
-                        drawerController.close(fast: true)
-                        DispatchQueue.main.async {
-                            handler(allRoute)
-                        }
+                    }
+                    let targetRoute = ChatRoute(
+                        deviceId: route.deviceId,
+                        agentId: route.agentId,
+                        chatId: targetChatId.isEmpty ? nil : targetChatId,
+                        isPrivate: targetIsPrivate,
+                        initialTopicId: nil
+                    )
+                    pendingSwitchTask?.cancel()
+                    drawerController.close(fast: true)
+                    DispatchQueue.main.async {
+                        onSelectChat(targetRoute)
                     }
                 },
-                onOpenAutomationPlan: onOpenAutomationPlan,
                 onSelectTopic: { item in
                     guard item.id != currentTopicId || item.chatId != currentChatId || item.isPrivate != currentIsPrivate else {
                         drawerController.close(fast: true)
@@ -1101,7 +1149,7 @@ struct TopicDetailView: View {
                         )
                     }
                 },
-                onSelectChat: { item in
+                onSelectLegacyChat: { item in
                     persistCurrentDraft(immediate: false)
                     store.prepareChatForOpen(
                         deviceId: route.deviceId,
@@ -1118,23 +1166,33 @@ struct TopicDetailView: View {
                     pendingSwitchTask?.cancel()
                     drawerController.close(fast: true)
                     DispatchQueue.main.async {
-                        store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: item.id)
                         onSelectChat(targetRoute)
                     }
                 },
-                onStartNewChat: {
+                onStartNewTopic: {
                     persistCurrentDraft(immediate: false)
+                    let canonical = store.defaultSendChat(deviceId: route.deviceId, agentId: route.agentId)
+                    let targetChatId = canonical?.chatId ?? currentChatId
+                    let targetIsPrivate = canonical?.isPrivate ?? currentIsPrivate
+                    if !targetChatId.isEmpty {
+                        store.prepareChatForOpen(
+                            deviceId: route.deviceId,
+                            chatId: targetChatId,
+                            isPrivate: targetIsPrivate
+                        )
+                    }
                     let targetRoute = ChatRoute(
                         deviceId: route.deviceId,
                         agentId: route.agentId,
-                        chatId: nil,
-                        isPrivate: false,
-                        initialTopicId: nil
+                        chatId: targetChatId.isEmpty ? nil : targetChatId,
+                        isPrivate: targetIsPrivate,
+                        initialTopicId: nil,
+                        startWithNewTopic: true
                     )
                     pendingSwitchTask?.cancel()
                     drawerController.close(fast: true)
                     DispatchQueue.main.async {
-                        onStartNewChat(targetRoute)
+                        onSelectChat(targetRoute)
                     }
                 }
             )
@@ -1220,6 +1278,9 @@ struct TopicDetailView: View {
         .onChange(of: afterRunIds) { _, _ in
             persistCurrentDraft(immediate: false)
         }
+        .onChange(of: sideModeEnabled) { _, _ in
+            persistCurrentDraft(immediate: false)
+        }
         .onChange(of: selectedWorkingCopyId) { _, _ in
             if isLaunchingNewTopic {
                 persistCurrentDraft(immediate: false)
@@ -1231,6 +1292,7 @@ struct TopicDetailView: View {
                 editingQueuedRun = nil
                 preEditDraft = nil
                 replyText = ""
+                sideModeEnabled = false
                 selectedWorkingCopyId = nil
                 draftReferences = []
                 draftAttachments = []
@@ -1431,18 +1493,27 @@ struct TopicDetailView: View {
             let defs = composerDefaults
             let hasUploading = draftAttachments.contains(where: \.isUploading)
             let hasUploadedAttachments = draftAttachments.contains(where: { $0.uploaded != nil })
+            let hasEffectiveText = !effectiveReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let canSendNow = !isSending
                 && !hasUploading
-                && (!replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasUploadedAttachments)
+                && (bareSideCommand || hasEffectiveText || hasUploadedAttachments || quotedMessage != nil)
             ExpandedComposerSheetView(
                 store: store,
                 deviceId: route.deviceId,
                 agentId: route.agentId,
                 currentSessionId: isLaunchingNewTopic ? nil : currentTopicId,
-                placeholder: isLaunchingNewTopic
-                    ? L("发起新话题，支持 Markdown 语法、/ 命令或 @ 引用…", "Start a new Topic — supports Markdown, / commands, or @ references…")
-                    : L("继续回复此话题，支持 Markdown 语法、/ 命令或 @ 引用…", "Reply to this Topic — supports Markdown, / commands, or @ references…"),
+                placeholder: isSideMode
+                    ? L("基于当前上下文另起话题提问，支持 Markdown 语法、/ 命令或 @ 引用…", "Ask a side question with this context — supports Markdown, / commands, or @ references…")
+                    : (isLaunchingNewTopic
+                        ? L("发起新话题，支持 Markdown 语法、/ 命令或 @ 引用…", "Start a new Topic — supports Markdown, / commands, or @ references…")
+                        : L("继续回复此话题，支持 Markdown 语法、/ 命令或 @ 引用…", "Reply to this Topic — supports Markdown, / commands, or @ references…")),
                 allowModeCommands: false,
+                allowSideCommand: canStartSide,
+                isSideMode: isSideMode,
+                isSideFromTopic: !isMainSession,
+                onToggleSide: (canStartSide || isSideMode) ? {
+                    toggleSideMode(focusInline: false)
+                } : nil,
                 text: $replyText,
                 composeNewTopic: nil,
                 isLaunchingNewTopic: isLaunchingNewTopic,
@@ -1493,7 +1564,7 @@ struct TopicDetailView: View {
                 selectedEffort: $selectedEffort,
                 selectedSpeed: $selectedSpeed,
                 selectedPermission: $selectedPermission,
-                activeRun: (!isLaunchingNewTopic && editingQueuedRun == nil) ? activeTopicRun : nil,
+                activeRun: (!isLaunchingNewTopic && !isSideMode && editingQueuedRun == nil) ? activeTopicRun : nil,
                 isUpdatingPermission: isUpdatingPermission,
                 onModelSelectionChanged: { provider, model, effort, speed in
                     store.saveComposerSelection(
@@ -2086,11 +2157,13 @@ struct TopicDetailView: View {
             replyText = draft.text
             draftReferences = draft.references
             draftAttachments = draft.attachments.map(DraftAttachmentItem.fromPersisted)
+            sideModeEnabled = draft.side == true
             afterRunIds = draft.afterRunIds
         } else {
             replyText = ""
             draftReferences = []
             draftAttachments = []
+            sideModeEnabled = false
             afterRunIds = nil
         }
         suggestionDismissed = false
@@ -2099,6 +2172,7 @@ struct TopicDetailView: View {
     private func restoreNewTopicDraft() {
         editingQueuedRun = nil
         preEditDraft = nil
+        sideModeEnabled = false
         let key = newTopicDraftKey
         if let draft = store.composerDraft(forKey: key) {
             replyText = draft.text
@@ -2281,6 +2355,7 @@ struct TopicDetailView: View {
         return ComposerDraft(
             text: replyText,
             composeNewTopic: true,
+            side: sideModeEnabled ? true : nil,
             workingCopyId: nil,
             references: draftReferences,
             attachments: draftAttachments.compactMap(\.persisted),
@@ -2322,6 +2397,8 @@ struct TopicDetailView: View {
                     slashCommands: effectiveProviderCatalog?.commands ?? [],
                     mentionGroups: mentionGroups,
                     allowModeCommands: false,
+                    allowSideCommand: canStartSide,
+                    sideActive: isSideMode,
                     onSelectSkill: { skill in
                         if case .slash(let range, _) = trigger {
                             appendReference(skill, replacingRange: range)
@@ -2354,6 +2431,14 @@ struct TopicDetailView: View {
                         quotedMessage = nil
                         replyText = ""
                     }
+                } else if isSideMode {
+                    ComposerSideModeBanner(
+                        isFromTopic: !isMainSession,
+                        onCancel: {
+                            cancelSideMode()
+                        }
+                    )
+                    .transition(.opacity)
                 } else if isLaunchingNewTopic {
                     ComposerNewTopicModeBanner(
                         agentName: agentName,
@@ -2415,11 +2500,13 @@ struct TopicDetailView: View {
                         isFocused: $inputFocused,
                         placeholder: editingQueuedRun != nil
                             ? L("编辑排队消息…", "Edit queued message…")
-                            : (isWaitingAfter
-                                ? L("输入等待目标完成后发送的消息…", "Message to send after upstream runs finish…")
-                                : (isLaunchingNewTopic
-                                    ? L("发起新话题，输入 / 或 @…", "Start a new Topic, type / or @…")
-                                    : L("继续回复此话题，输入 / 或 @…", "Reply to this Topic, type / or @…"))),
+                            : (isSideMode
+                                ? L("基于当前上下文另起话题提问", "Ask a side question with this context")
+                                : (isWaitingAfter
+                                    ? L("输入等待目标完成后发送的消息…", "Message to send after upstream runs finish…")
+                                    : (isLaunchingNewTopic
+                                        ? L("发起新话题，输入 / 或 @…", "Start a new Topic, type / or @…")
+                                        : L("继续回复此话题，输入 / 或 @…", "Reply to this Topic, type / or @…")))),
                         isExpanded: false,
                         minHeight: 34,
                         maxHeight: 120,
@@ -2471,8 +2558,12 @@ struct TopicDetailView: View {
                         isLaunchingNewTopic: isLaunchingNewTopic,
                         hasOtherNewTopicDraft: otherModeHasDraft,
                         isNewTopicToggleDisabled: isSending,
-                        onToggleNewTopic: canLaunchNewTopic ? {
+                        onToggleNewTopic: (canLaunchNewTopic && !isSideMode) ? {
                             toggleNewTopicMode(focusInline: true)
+                        } : nil,
+                        isSideMode: isSideMode,
+                        onToggleSide: (canStartSide || isSideMode) ? {
+                            toggleSideMode(focusInline: true)
                         } : nil,
                         onStartAfter: editingQueuedRun == nil ? {
                             startAfterMode()
@@ -2496,19 +2587,20 @@ struct TopicDetailView: View {
 
                     let hasUploading = draftAttachments.contains(where: \.isUploading)
                     let hasUploadedAttachments = draftAttachments.contains(where: { $0.uploaded != nil })
+                    let hasEffectiveText = !effectiveReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     let canSend = !isSending
                         && !hasUploading
-                        && (!replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasUploadedAttachments || quotedMessage != nil)
+                        && (bareSideCommand || hasEffectiveText || hasUploadedAttachments || quotedMessage != nil)
 
                     ComposerTrailingActionControls(
                         isSending: isSending,
                         canSend: canSend,
                         isEditingQueued: editingQueuedRun != nil || editingSentRun != nil,
                         isWaitingAfter: isWaitingAfter && !(afterRunIds ?? []).isEmpty,
-                        isFollowUp: isLaunchingNewTopic ? false : isTopicFollowUp,
-                        canSteer: isLaunchingNewTopic ? false : canSteerTopic,
-                        activeRun: isLaunchingNewTopic ? nil : activeTopicRun,
-                        resumableRun: isLaunchingNewTopic ? nil : resumableTopicRun,
+                        isFollowUp: (isLaunchingNewTopic || isSideMode) ? false : isTopicFollowUp,
+                        canSteer: (isLaunchingNewTopic || isSideMode) ? false : canSteerTopic,
+                        activeRun: (isLaunchingNewTopic || isSideMode) ? nil : activeTopicRun,
+                        resumableRun: (isLaunchingNewTopic || isSideMode) ? nil : resumableTopicRun,
                         onSendDefault: {
                             sendReply(deliveryOverride: nil)
                         },
@@ -2768,10 +2860,10 @@ struct TopicDetailView: View {
 
     private func markTopicRead() {
         guard isVisible, scenePhase == .active else { return }
-        guard let uSeq = topic?.unreadSequence, uSeq > 0 else { return }
+        guard let topic, topic.isUnread else { return }
         store.markSessionsRead(
             deviceId: route.deviceId,
-            marks: [ReadMark(sessionId: currentTopicId, sequence: uSeq)]
+            marks: [ReadMark(sessionId: currentTopicId, sequence: max(topic.unreadSequence, 1))]
         )
     }
 
@@ -3427,8 +3519,40 @@ struct TopicDetailView: View {
         showWaitRunPicker = true
     }
 
+    private func cancelSideMode(focusInline: Bool = true) {
+        guard !isSending else { return }
+        Haptics.light()
+        let stripped = sidePrefix.matched ? sidePrefix.text : replyText
+        sideModeEnabled = false
+        if sidePrefix.matched {
+            replyText = stripped
+        }
+        persistCurrentDraft(immediate: true)
+        if focusInline {
+            inputFocused = true
+        }
+    }
+
+    private func toggleSideMode(focusInline: Bool = true) {
+        guard !isSending else { return }
+        if isSideMode {
+            cancelSideMode(focusInline: focusInline)
+        } else if canStartSide {
+            Haptics.light()
+            sideModeEnabled = true
+            persistCurrentDraft(immediate: true)
+            if focusInline {
+                inputFocused = true
+            }
+        }
+    }
+
     private func applySlashCommand(_ cmd: String, replacingRange range: Range<String.Index>, refocusInline: Bool) {
         switch cmd {
+        case "side":
+            replyText.replaceSubrange(range, with: "")
+            suggestionDismissed = true
+            toggleSideMode(focusInline: refocusInline)
         case "after":
             replyText.replaceSubrange(range, with: "")
             suggestionDismissed = true
@@ -3469,6 +3593,7 @@ struct TopicDetailView: View {
             preEditDraft = currentDraftPayload()
         }
         editingQueuedRun = run
+        sideModeEnabled = false
         replyText = run.text ?? ""
         draftReferences = run.references ?? []
         draftAttachments = (run.attachments ?? []).map { att in
@@ -3500,11 +3625,13 @@ struct TopicDetailView: View {
             replyText = prev.text
             draftReferences = prev.references
             draftAttachments = prev.attachments.map(DraftAttachmentItem.fromPersisted)
+            sideModeEnabled = prev.side == true
             afterRunIds = prev.afterRunIds
         } else {
             replyText = ""
             draftReferences = []
             draftAttachments = []
+            sideModeEnabled = false
             afterRunIds = nil
         }
     }
@@ -3753,8 +3880,17 @@ struct TopicDetailView: View {
             sendNewTopic()
             return
         }
+        if bareSideCommand && !isSending {
+            Haptics.light()
+            sideModeEnabled = true
+            replyText = ""
+            persistCurrentDraft(immediate: true)
+            inputFocused = true
+            return
+        }
         let rawText = replyText
-        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSourceText = isSideMode ? effectiveReplyText : rawText
+        let text = effectiveSourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         let uploadedRefs = draftAttachments.compactMap(\.uploaded)
         let uploadedIds = uploadedRefs.map(\.id)
         let savedQuote = quotedMessage
@@ -3835,15 +3971,109 @@ struct TopicDetailView: View {
                         replyText = prev.text
                         draftReferences = prev.references
                         draftAttachments = prev.attachments.map(DraftAttachmentItem.fromPersisted)
+                        sideModeEnabled = prev.side == true
                         afterRunIds = prev.afterRunIds
                     } else {
                         replyText = ""
                         draftReferences = []
                         draftAttachments = []
+                        sideModeEnabled = false
                         afterRunIds = nil
                     }
                 } catch {
                     Haptics.error()
+                    inlineError = error.localizedDescription
+                }
+            }
+            return
+        }
+
+        // 1b. `/side` branched Topic from current Topic
+        if isSideMode {
+            Haptics.light()
+            let originTopicId = currentTopicId
+            let sourceDraftKey = activeDraftKey
+            let chatKey = parentChatKey
+            let selection = buildSelection()
+            let savedAttachments = draftAttachments
+            let savedReferences = draftReferences
+            let savedAfterIds = (afterRunIds?.isEmpty == false) ? afterRunIds : nil
+            let savedSideMode = sideModeEnabled
+            let resolvedRefs = ComposerMediaHelper.resolveReferences(in: text, references: savedReferences)
+
+            replyText = ""
+            sideModeEnabled = false
+            draftAttachments = []
+            draftReferences = []
+            quotedMessage = nil
+            afterRunIds = nil
+            store.clearComposerDraft(
+                forKey: sourceDraftKey,
+                isChatComposer: false,
+                preserveMode: false,
+                topicChatKey: chatKey
+            )
+            isSending = true
+            inlineError = nil
+
+            Task {
+                defer { isSending = false }
+                do {
+                    _ = try await store.sendMessage(
+                        deviceId: route.deviceId,
+                        agentId: route.agentId,
+                        chatId: targetChatId,
+                        isPrivate: targetIsPrivate,
+                        text: text,
+                        mode: .newTopic,
+                        selection: selection,
+                        attachmentIds: uploadedIds.isEmpty ? nil : uploadedIds,
+                        references: resolvedRefs.isEmpty ? nil : resolvedRefs,
+                        quote: savedQuote,
+                        delivery: savedAfterIds != nil ? "queue" : nil,
+                        afterRunIds: savedAfterIds,
+                        handoffFromSessionId: originTopicId,
+                        onAccepted: { acceptedReceipt in
+                            if isVisible && currentTopicId == originTopicId {
+                                if let newTopicId = acceptedReceipt.sessionId, !newTopicId.isEmpty {
+                                    applyInPlaceTopicSwitch(
+                                        chatId: acceptedReceipt.chatId ?? targetChatId,
+                                        isPrivate: targetIsPrivate,
+                                        topicId: newTopicId
+                                    )
+                                } else {
+                                    store.showBanner(L("已创建分支话题", "Side topic created"))
+                                }
+                            }
+                        }
+                    )
+                } catch {
+                    Haptics.error()
+                    let restoredDraft = ComposerDraft(
+                        text: rawText,
+                        composeNewTopic: true,
+                        side: savedSideMode ? true : nil,
+                        workingCopyId: nil,
+                        references: savedReferences,
+                        attachments: savedAttachments.compactMap(\.persisted),
+                        afterRunIds: savedAfterIds,
+                        updatedAt: Date().timeIntervalSince1970
+                    )
+                    store.saveComposerDraft(
+                        restoredDraft,
+                        forKey: sourceDraftKey,
+                        isChatComposer: false,
+                        topicChatKey: chatKey,
+                        immediate: true
+                    )
+                    if activeDraftKey == sourceDraftKey {
+                        replyText = rawText
+                        sideModeEnabled = savedSideMode
+                        draftAttachments = savedAttachments
+                        draftReferences = savedReferences
+                        quotedMessage = savedQuote
+                        afterRunIds = savedAfterIds
+                    }
                     inlineError = error.localizedDescription
                 }
             }

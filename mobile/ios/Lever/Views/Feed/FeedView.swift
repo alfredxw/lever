@@ -956,21 +956,15 @@ struct FeedView: View {
                 isPrivate: isPrivate,
                 topicId: topicId
             ))
-        } else if chatIdOverride == nil && store.shouldDefaultToAllTopics(deviceId: row.device.id, agentId: row.agentId) {
-            onOpenChat(ChatRoute(
-                deviceId: row.device.id,
-                agentId: row.agentId,
-                chatId: nil,
-                isPrivate: false,
-                initialTopicId: nil,
-                scope: .allTopics
-            ))
         } else {
+            let target = chatIdOverride == nil
+                ? store.defaultSendChat(deviceId: row.device.id, agentId: row.agentId)
+                : nil
             onOpenChat(ChatRoute(
                 deviceId: row.device.id,
                 agentId: row.agentId,
-                chatId: chatId,
-                isPrivate: isPrivate,
+                chatId: chatIdOverride ?? target?.chatId ?? chatId,
+                isPrivate: isPrivateOverride ?? target?.isPrivate ?? isPrivate,
                 initialTopicId: nil
             ))
         }
@@ -1461,7 +1455,25 @@ private struct AgentWeChatGroupView: View {
         return actions
     }
 
+    private func isBusySubRowStatus(_ status: String) -> Bool {
+        status == "approval" || status == "unknown" || status == "running" || status == "queued" || status == "syncing"
+    }
+
+    private func busySubRowActionTitle(_ status: String) -> String {
+        switch status {
+        case "approval": return L("待审批", "Pending")
+        case "unknown": return L("需确认", "Needs check")
+        case "syncing": return L("同步中", "Syncing")
+        case "queued": return L("排队中", "Queued")
+        default: return L("运行中", "Running")
+        }
+    }
+
     private var trailingSwipeActions: [SwipeActionItem] {
+        let hasUnknownSubRow = row.activeTopics.contains(where: { $0.status == "unknown" })
+            || row.activeMainSessions.contains(where: { $0.status == "unknown" })
+        let hasQueuedSubRow = row.activeTopics.contains(where: { $0.status == "queued" })
+            || row.activeMainSessions.contains(where: { $0.status == "queued" })
         if row.clearableCount > 0 {
             return [
                 SwipeActionItem(
@@ -1475,11 +1487,13 @@ private struct AgentWeChatGroupView: View {
                     action: onClearCompleted
                 )
             ]
-        } else if row.isRunning || row.pendingApprovalCount > 0 {
+        } else if row.isRunning || row.pendingApprovalCount > 0 || hasUnknownSubRow || hasQueuedSubRow {
             return [
                 SwipeActionItem(
                     id: "clear-busy",
-                    title: L("运行中", "Running"),
+                    title: row.pendingApprovalCount > 0
+                        ? L("待审批", "Pending")
+                        : (row.isRunning ? L("运行中", "Running") : (hasUnknownSubRow ? L("需确认", "Needs check") : L("排队中", "Queued"))),
                     systemImage: "archivebox",
                     background: LeverTheme.surfaceInset,
                     foreground: LeverTheme.inkTertiary,
@@ -1583,7 +1597,7 @@ private struct AgentWeChatGroupView: View {
                     }
                 )
             ]
-        } else if cue.hasActiveWatch && cue.status != "approval" && cue.status != "running" && cue.status != "syncing" {
+        } else if cue.hasActiveWatch && !isBusySubRowStatus(cue.status) {
             return [
                 SwipeActionItem(
                     id: "clear-topic-watched",
@@ -1597,7 +1611,7 @@ private struct AgentWeChatGroupView: View {
                     }
                 )
             ]
-        } else if cue.isPinned && cue.status != "approval" && cue.status != "running" && cue.status != "syncing" {
+        } else if cue.isPinned && !isBusySubRowStatus(cue.status) {
             return [
                 SwipeActionItem(
                     id: "clear-topic-pinned",
@@ -1611,7 +1625,7 @@ private struct AgentWeChatGroupView: View {
                     }
                 )
             ]
-        } else if cue.hasDraft && cue.status != "approval" && cue.status != "running" && cue.status != "syncing" {
+        } else if cue.hasDraft && !isBusySubRowStatus(cue.status) {
             return [
                 SwipeActionItem(
                     id: "clear-topic-draft",
@@ -1629,7 +1643,7 @@ private struct AgentWeChatGroupView: View {
             return [
                 SwipeActionItem(
                     id: "clear-topic-busy",
-                    title: cue.status == "approval" ? L("待审批", "Pending") : (cue.status == "syncing" ? L("同步中", "Syncing") : L("运行中", "Running")),
+                    title: busySubRowActionTitle(cue.status),
                     systemImage: "archivebox",
                     background: LeverTheme.surfaceInset,
                     foreground: LeverTheme.inkTertiary,
@@ -1698,7 +1712,7 @@ private struct AgentWeChatGroupView: View {
                                     .foregroundStyle(LeverTheme.inkPrimary)
                                     .lineLimit(1)
 
-                                if isMasterRow && row.isRunning {
+                                if row.isMainRunning || (isMasterRow && row.isRunning) || (!isTopicsExpanded && row.isRunning) {
                                     MasterWorkingBarsView()
                                 }
 
@@ -1978,16 +1992,6 @@ private struct AgentWeChatGroupView: View {
                                                     .rotationEffect(.degrees(30))
                                             }
 
-                                            if let sourceBadge = mainCue.sourceBadge {
-                                                Text(sourceBadge)
-                                                    .font(.system(size: 9.5, weight: .semibold))
-                                                    .foregroundStyle(LeverTheme.inkSecondary)
-                                                    .padding(.horizontal, 5.5)
-                                                    .padding(.vertical, 1.5)
-                                                    .background(LeverTheme.surfaceInset, in: Capsule())
-                                                    .fixedSize()
-                                            }
-
                                             Text(mainCue.title)
                                                 .font(.system(size: 13, weight: mainCue.isUnread ? .medium : .regular))
                                                 .foregroundStyle(mainCue.isUnread ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
@@ -1999,6 +2003,10 @@ private struct AgentWeChatGroupView: View {
                                                 Text(L("待审批", "Approval"))
                                                     .font(.system(size: 11, weight: .medium))
                                                     .foregroundStyle(LeverTheme.approvalAmber)
+                                            } else if mainCue.status == "unknown" {
+                                                Text(L("需确认", "Needs check"))
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundStyle(LeverTheme.approvalAmber)
                                             } else if mainCue.status == "syncing" {
                                                 Text(L("同步中…", "Syncing…"))
                                                     .font(.system(size: 11, weight: .medium))
@@ -2007,6 +2015,10 @@ private struct AgentWeChatGroupView: View {
                                                 Text(L("运行中", "Running"))
                                                     .font(.system(size: 11, weight: .medium))
                                                     .foregroundStyle(LeverTheme.runningEmerald)
+                                            } else if mainCue.status == "queued" {
+                                                Text(L("排队中", "Queued"))
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundStyle(LeverTheme.inkSecondary)
                                             } else if let watchSummary {
                                                 Text(SessionWatchFormatting.compactStatusLabel(for: watchSummary))
                                                     .font(.system(size: 11, weight: watchSummary.hasError ? .semibold : .medium).monospacedDigit())
@@ -2043,11 +2055,11 @@ private struct AgentWeChatGroupView: View {
                                                 Label(L("查看盯盘自动化", "View Watch Automation"), systemImage: "dot.radiowaves.left.and.right")
                                             }
                                         }
-                                        if mainCue.isUnread && mainCue.unreadSequence > 0 {
+                                        if mainCue.isUnread {
                                             Button {
                                                 store.markSessionsRead(
                                                     deviceId: row.device.id,
-                                                    marks: [ReadMark(sessionId: mainCue.id, sequence: mainCue.unreadSequence)],
+                                                    marks: [ReadMark(sessionId: mainCue.id, sequence: max(mainCue.unreadSequence, 1))],
                                                     banner: L("已将主对话「\(mainCue.title)」标为已读", "Marked \"\(mainCue.title)\" as read")
                                                 )
                                             } label: {
@@ -2121,6 +2133,15 @@ private struct AgentWeChatGroupView: View {
                                                 Text(L("待审批", "Approval"))
                                                     .font(.system(size: 11, weight: .medium))
                                                     .foregroundStyle(LeverTheme.approvalAmber)
+                                            } else if cue.status == "unknown" {
+                                                if cue.hasDraft {
+                                                    Image(systemName: "pencil.line")
+                                                        .font(.system(size: 10.5, weight: .semibold))
+                                                        .foregroundStyle(LeverTheme.approvalAmber)
+                                                }
+                                                Text(L("需确认", "Needs check"))
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundStyle(LeverTheme.approvalAmber)
                                             } else if cue.status == "syncing" {
                                                 if cue.hasDraft {
                                                     Image(systemName: "pencil.line")
@@ -2139,6 +2160,15 @@ private struct AgentWeChatGroupView: View {
                                                 Text(L("运行中", "Running"))
                                                     .font(.system(size: 11, weight: .medium))
                                                     .foregroundStyle(LeverTheme.runningEmerald)
+                                            } else if cue.status == "queued" {
+                                                if cue.hasDraft {
+                                                    Image(systemName: "pencil.line")
+                                                        .font(.system(size: 10.5, weight: .semibold))
+                                                        .foregroundStyle(LeverTheme.approvalAmber)
+                                                }
+                                                Text(L("排队中", "Queued"))
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundStyle(LeverTheme.inkSecondary)
                                             } else if cue.hasDraft {
                                                 Text(L("草稿", "Draft"))
                                                     .font(.system(size: 11, weight: .medium))
@@ -2197,11 +2227,11 @@ private struct AgentWeChatGroupView: View {
                                                 Label(L("放弃草稿", "Discard Draft"), systemImage: "trash")
                                             }
                                         }
-                                        if cue.isUnread && cue.unreadSequence > 0 {
+                                        if cue.isUnread {
                                             Button {
                                                 store.markSessionsRead(
                                                     deviceId: row.device.id,
-                                                    marks: [ReadMark(sessionId: cue.id, sequence: cue.unreadSequence)],
+                                                    marks: [ReadMark(sessionId: cue.id, sequence: max(cue.unreadSequence, 1))],
                                                     banner: L("已将话题「\(cue.title)」标为已读", "Marked topic \"\(cue.title)\" as read")
                                                 )
                                             } label: {
@@ -2295,7 +2325,7 @@ private struct AgentWeChatGroupView: View {
                     }
                 )
             )
-        } else if cue.hasActiveWatch && cue.status != "approval" && cue.status != "running" && cue.status != "syncing" {
+        } else if cue.hasActiveWatch && !isBusySubRowStatus(cue.status) {
             actions.append(
                 SwipeActionItem(
                     id: "clear-main-watched",
@@ -2313,7 +2343,7 @@ private struct AgentWeChatGroupView: View {
             actions.append(
                 SwipeActionItem(
                     id: "clear-main-busy",
-                    title: cue.status == "approval" ? L("待审批", "Pending") : (cue.status == "syncing" ? L("同步中", "Syncing") : L("运行中", "Running")),
+                    title: busySubRowActionTitle(cue.status),
                     systemImage: "archivebox",
                     background: LeverTheme.surfaceInset,
                     foreground: LeverTheme.inkTertiary,
@@ -2335,8 +2365,9 @@ private struct AgentWeChatGroupView: View {
 
     private func subStatusDotColor(_ status: String) -> Color {
         switch status {
-        case "approval": return LeverTheme.approvalAmberDot
+        case "approval", "unknown": return LeverTheme.approvalAmberDot
         case "running": return LeverTheme.runningEmerald
+        case "queued": return LeverTheme.inkSecondary
         case "syncing": return LeverTheme.inkTertiary
         case "unread": return LeverTheme.inkPrimary
         default: return LeverTheme.inkTertiary.opacity(0.6)
@@ -2345,8 +2376,9 @@ private struct AgentWeChatGroupView: View {
 
     private func subTopicDotColor(_ cue: ActiveTopicCue) -> Color {
         switch cue.status {
-        case "approval": return LeverTheme.approvalAmberDot
+        case "approval", "unknown": return LeverTheme.approvalAmberDot
         case "running": return LeverTheme.runningEmerald
+        case "queued": return LeverTheme.inkSecondary
         case "syncing": return LeverTheme.inkTertiary
         case "unread": return LeverTheme.inkPrimary
         default: return cue.hasDraft ? LeverTheme.approvalAmberDot : LeverTheme.inkTertiary.opacity(0.6)

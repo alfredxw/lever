@@ -274,6 +274,42 @@ extension String {
 }
 
 extension ArchiveRecord {
+    /// For an active (`running` / `starting`) run snapshot arriving from a `:chat:` checkpoint
+    /// or HTTP poll, preserves any already-streamed item text that strictly extends the incoming
+    /// prefix so older checkpoints never jump live streaming backwards or break UTF-16 delta offsets.
+    func preservingLongerStreamingText(from existing: ArchiveRecord) -> ArchiveRecord {
+        guard kind == "run", existing.kind == "run",
+              id == existing.id,
+              superseded != true, existing.superseded != true,
+              (status == "running" || status == "starting"),
+              (existing.status == "running" || existing.status == "starting"),
+              var nextItems = items, !nextItems.isEmpty,
+              let prevItems = existing.items, !prevItems.isEmpty else {
+            return self
+        }
+        var mutated = false
+        for i in nextItems.indices {
+            let item = nextItems[i]
+            guard (item.status == "running" || item.status == "starting"),
+                  (item.kind == "text" || item.kind == "reasoning") else {
+                continue
+            }
+            guard let prevItem = prevItems.first(where: { $0.id == item.id && $0.kind == item.kind }),
+                  let existingText = prevItem.text else {
+                continue
+            }
+            let incomingText = item.text ?? ""
+            if existingText.count > incomingText.count && existingText.hasPrefix(incomingText) {
+                nextItems[i].text = existingText
+                mutated = true
+            }
+        }
+        guard mutated else { return self }
+        var copy = self
+        copy.items = nextItems
+        return copy
+    }
+
     /// Returns updated running `text`/`reasoning` items if `self` differs from `previous`
     /// ONLY in `updatedAt` and non-empty `text` updates on already-visible running items.
     /// Returns `nil` if any structural field or item changed.
@@ -313,7 +349,8 @@ extension ArchiveRecord {
 
 struct ComposerDraft: Codable, Sendable, Equatable {
     var text: String = ""
-    var composeNewTopic: Bool = true
+    var composeNewTopic: Bool = false
+    var side: Bool? = nil
     var workingCopyId: String? = nil
     var references: [MessageReference] = []
     var attachments: [PersistedDraftAttachment] = []
@@ -330,14 +367,15 @@ struct ComposerDraft: Codable, Sendable, Equatable {
 
     func shouldPersist(isChatComposer: Bool) -> Bool {
         if hasInput { return true }
-        if afterRunIds != nil || comparisonAgents != nil { return true }
-        if isChatComposer && (!composeNewTopic || workingCopyId != nil) { return true }
+        if side == true || afterRunIds != nil || comparisonAgents != nil { return true }
+        if isChatComposer && (composeNewTopic || workingCopyId != nil) { return true }
         return false
     }
 
     func sameContent(as other: ComposerDraft) -> Bool {
         text == other.text
             && composeNewTopic == other.composeNewTopic
+            && side == other.side
             && workingCopyId == other.workingCopyId
             && references == other.references
             && attachments == other.attachments
@@ -812,6 +850,32 @@ struct SessionHandoff: Codable, Sendable, Equatable, Hashable {
     let upToRunId: String?
     let mode: String?
     let turnCount: Int?
+}
+
+struct ContextReset: Codable, Sendable, Equatable, Identifiable {
+    let id: String
+    var epoch: Int? = nil
+    var mode: String? = nil // "summary" | "clear"
+    var trigger: String? = nil // "manual" | "idle"
+    var afterSequence: Int64 = 0
+    var afterRunId: String? = nil
+    var summary: String? = nil
+    var bullets: [String]? = nil
+    var createdAt: String? = nil
+}
+
+struct ContextResetInput: Encodable {
+    let mode: String
+    let expectEpoch: Int
+}
+
+struct ContextResetResult: Decodable {
+    let session: PeerIndex.Session
+    let reset: ContextReset
+}
+
+struct UndoContextResetInput: Encodable {
+    let resetId: String
 }
 
 struct ForkSessionInput: Encodable {
@@ -1514,6 +1578,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var delegationAgentId: String?
     var subagentId: String?
     var evidences: [SessionEvidence]? = nil
+    var contextResets: [ContextReset]? = nil
     var quote: MessageQuote? = nil
     var autoRetryAt: String? = nil
     var autoRetryCount: Int? = nil
@@ -1537,7 +1602,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case localOnly, archived
         case memoryEnabled, memoryIsolateExternal, disableNativeMemory
         case source, channel, delegationSender, backgroundOnly, parentRunId
-        case localDelegation, createdAgents, createdTopics, notifications, opening, handoffFrom, delegationReceipts, delegationAgentId, subagentId, evidences
+        case localDelegation, createdAgents, createdTopics, notifications, opening, handoffFrom, delegationReceipts, delegationAgentId, subagentId, evidences, contextResets
         case quote, autoRetryAt, autoRetryCount, autoRetryReason, clarifications, channelTurn, disableWriteTools
         case privateFlag = "private"
     }
@@ -1604,6 +1669,95 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
             return TopicChatSourceBadge(chatId: id, chatTitle: chatTitle, label: raw, systemImage: "sparkles", isPrivate: isPrivate)
         }
         return nil
+    }
+
+    /// Per-Topic origin badge derived from session metadata (channel, automation, task,
+    /// delegation, comparison), falling back to the parent Chat for legacy Chats.
+    func specialSessionSourceBadge(parentChat: ArchiveRecord?) -> TopicChatSourceBadge? {
+        let resolvedChatId = parentChat?.id ?? chatId ?? id
+        let resolvedChatTitle = (parentChat?.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? parentChat!.title!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : L("对话", "Chat")
+        let resolvedPrivate = parentChat?.isPrivate ?? isPrivate
+
+        if let ch = channel?.trimmingCharacters(in: .whitespacesAndNewlines), !ch.isEmpty {
+            let lower = ch.lowercased()
+            let label: String
+            if lower.contains("larkx") {
+                label = "Larkx"
+            } else if lower.contains("feishu") || lower.contains("lark") {
+                label = L("飞书", "Feishu")
+            } else if lower.contains("telegram") {
+                label = "Telegram"
+            } else if lower.contains("slack") {
+                label = "Slack"
+            } else if lower.contains("discord") {
+                label = "Discord"
+            } else {
+                label = L("频道", "Channel")
+            }
+            return TopicChatSourceBadge(
+                chatId: resolvedChatId,
+                chatTitle: resolvedChatTitle,
+                label: label,
+                systemImage: "paperplane",
+                isPrivate: resolvedPrivate
+            )
+        }
+        let rawSource = source?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if rawSource == "delegation" || delegationSender != nil || (parentRunId?.isEmpty == false) {
+            let label = delegationSender.map { L("来自 \($0.displayLabel)", "From \($0.displayLabel)") } ?? L("委派", "Delegation")
+            return TopicChatSourceBadge(
+                chatId: resolvedChatId,
+                chatTitle: resolvedChatTitle,
+                label: label,
+                systemImage: "arrow.turn.down.right",
+                isPrivate: resolvedPrivate
+            )
+        }
+        if rawSource == "automation" || rawSource == "schedule" || rawSource == "cron" || (automationId?.isEmpty == false) {
+            return TopicChatSourceBadge(
+                chatId: resolvedChatId,
+                chatTitle: resolvedChatTitle,
+                label: L("自动化", "Automation"),
+                systemImage: "clock.arrow.circlepath",
+                isPrivate: resolvedPrivate
+            )
+        }
+        if (taskId?.isEmpty == false)
+            || rawSource == "task"
+            || rawSource == "works"
+            || rawSource == "workItem"
+            || rawSource == "note"
+            || rawSource == "taskSource"
+            || rawSource == "triage" {
+            return TopicChatSourceBadge(
+                chatId: resolvedChatId,
+                chatTitle: resolvedChatTitle,
+                label: L("任务", "Task"),
+                systemImage: "checklist",
+                isPrivate: resolvedPrivate
+            )
+        }
+        if rawSource == "comparison" || comparison != nil {
+            return TopicChatSourceBadge(
+                chatId: resolvedChatId,
+                chatTitle: resolvedChatTitle,
+                label: L("对比", "Comparison"),
+                systemImage: "rectangle.split.2x1",
+                isPrivate: resolvedPrivate
+            )
+        }
+        if rawSource == "channel" {
+            return TopicChatSourceBadge(
+                chatId: resolvedChatId,
+                chatTitle: resolvedChatTitle,
+                label: L("频道", "Channel"),
+                systemImage: "paperplane",
+                isPrivate: resolvedPrivate
+            )
+        }
+        return parentChat?.specialChatSourceBadge
     }
 
     var canAcceptDelegations: Bool { acceptDelegations != false }
@@ -1761,6 +1915,7 @@ struct CommandIntent: Codable, Sendable, Equatable {
     var afterRunIds: [String]? = nil
     var editRunId: String? = nil
     var replaceRunId: String? = nil
+    var handoffFromSessionId: String? = nil
     var referenceSource: Bool? = nil
     var allowApprovals: Bool? = nil
     var permission: String? = nil
@@ -1773,7 +1928,7 @@ struct CommandIntent: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, kind, deviceId, agentId, workingCopyId, chatId, sessionId
-        case runId, requestId, operation, delivery, steerRunId, afterRunIds, editRunId, replaceRunId, referenceSource, allowApprovals, permission
+        case runId, requestId, operation, delivery, steerRunId, afterRunIds, editRunId, replaceRunId, handoffFromSessionId, referenceSource, allowApprovals, permission
         case text, selection, attachmentIds, references, quote, answer
         case privateFlag = "private"
     }
@@ -2240,6 +2395,7 @@ struct AgentFeedRow: Identifiable, Equatable {
     let unreadSessionCount: Int
     let pendingApprovalCount: Int
     let isRunning: Bool
+    var isMainRunning: Bool = false
     var isSyncingResult: Bool = false
     let sortTimestamp: TimeInterval
     var createdTimestamp: TimeInterval = 0
@@ -2279,6 +2435,7 @@ struct AgentFeedRow: Identifiable, Equatable {
             && lhs.unreadSessionCount == rhs.unreadSessionCount
             && lhs.pendingApprovalCount == rhs.pendingApprovalCount
             && lhs.isRunning == rhs.isRunning
+            && lhs.isMainRunning == rhs.isMainRunning
             && lhs.isSyncingResult == rhs.isSyncingResult
             && lhs.sortTimestamp == rhs.sortTimestamp
             && lhs.createdTimestamp == rhs.createdTimestamp
@@ -2377,13 +2534,15 @@ struct AgentDrawerData: Equatable {
     var newChatDraftKey: String? = nil
     var quietTopics: [AgentDrawerTopicItem] = []
     var quietChats: [AgentDrawerChatItem] = []
+    var canonicalMainChat: AgentDrawerChatItem? = nil
+    var legacyChats: [AgentDrawerChatItem] = []
 
     var clearableCount: Int {
         clearableMarks.count
     }
 
     var clearedTotalCount: Int {
-        clearedTopics.count + historyChats.count
+        clearedTopics.count
     }
 
     var quietTotalCount: Int {
@@ -2480,6 +2639,7 @@ struct ChatRoute: Hashable, Identifiable {
     let isPrivate: Bool
     let initialTopicId: String?
     let scope: ChatViewScope
+    let startWithNewTopic: Bool
 
     init(
         deviceId: String,
@@ -2487,13 +2647,15 @@ struct ChatRoute: Hashable, Identifiable {
         chatId: String?,
         isPrivate: Bool,
         initialTopicId: String?,
-        scope: ChatViewScope? = nil
+        scope: ChatViewScope? = nil,
+        startWithNewTopic: Bool = false
     ) {
         self.deviceId = deviceId
         self.agentId = agentId
         self.chatId = chatId
         self.isPrivate = isPrivate
         self.initialTopicId = initialTopicId
+        self.startWithNewTopic = startWithNewTopic
         if let scope {
             self.scope = scope
         } else if let chatId, !chatId.isEmpty {
@@ -2577,12 +2739,14 @@ enum TimelineEntry: Identifiable, Equatable {
     case mainRun(ArchiveRecord, requests: [ArchiveRecord])
     case topicCard(TopicSummary)
     case comparisonCard(ComparisonRecord)
+    case contextReset(ContextReset, isTrailing: Bool)
 
     var id: String {
         switch self {
         case .mainRun(let run, _): return "run:\(run.id)"
         case .topicCard(let topic): return "topic:\(topic.id)"
         case .comparisonCard(let comparison): return "comparison:\(comparison.id)"
+        case .contextReset(let reset, _): return "context-reset:\(reset.id)"
         }
     }
 
@@ -2591,6 +2755,7 @@ enum TimelineEntry: Identifiable, Equatable {
         case .mainRun(let run, _): return LeverDate.timestamp(run.createdAt)
         case .topicCard(let topic): return topic.anchorTimestamp
         case .comparisonCard(let comparison): return LeverDate.timestamp(comparison.message.createdAt)
+        case .contextReset(let reset, _): return LeverDate.timestamp(reset.createdAt)
         }
     }
 
@@ -2599,6 +2764,7 @@ enum TimelineEntry: Identifiable, Equatable {
         case .mainRun(let run, _): return run.sequence
         case .topicCard(let topic): return topic.oldestRunSequence
         case .comparisonCard(let comparison): return comparison.sequence
+        case .contextReset(let reset, _): return reset.afterSequence
         }
     }
 }
@@ -2657,7 +2823,7 @@ struct TopicSummary: Identifiable, Equatable {
     var hasDraft: Bool { draftKey != nil }
 
     var isRunningLike: Bool {
-        status == "running" || status == "approval" || status == "sending" || !queuedRuns.isEmpty
+        status == "running" || status == "approval" || status == "unknown" || status == "queued" || status == "sending" || !queuedRuns.isEmpty
     }
 
     func matches(filter: TopicStatusFilter) -> Bool {
@@ -3676,6 +3842,15 @@ func isActiveRunStatus(_ status: String?) -> Bool {
     }
 }
 
+func isExecutingRunStatus(_ status: String?) -> Bool {
+    switch status {
+    case "starting", "running", "cancelling":
+        return true
+    default:
+        return false
+    }
+}
+
 func blocksClearingRunStatus(_ status: String?) -> Bool {
     switch status {
     case "starting", "running", "waiting_user", "cancelling", "unknown", "queued":
@@ -3888,8 +4063,16 @@ struct PeerIndex: Decodable {
             return r
         }
     }
+    struct ChannelOrigin: Decodable {
+        let channel: String?
+        let botId: String?
+        let botName: String?
+    }
     struct Session: Decodable {
         let id, chatId, agentId, kind: String
+        let source, taskId, automationId: String?
+        let channel: ChannelOrigin?
+        let delegationSender: DelegationSenderSpec?
         let title, preview, messageAt, finishedAt, sourceRunId, parentRunId, workingCopyId, workingCopyName: String?
         let unreadSequence, readSequence, readAt, manualUnreadSequence, clearedSequence, pinnedAt: Int64?
         let queuePaused, backgroundOnly: Bool?
@@ -3899,13 +4082,16 @@ struct PeerIndex: Decodable {
         let opening: TopicOpening?
         let handoffFrom: SessionHandoff?
         let evidences: [SessionEvidence]?
+        let contextResets: [ContextReset]?
         var record: ArchiveRecord {
             var r = ArchiveRecord(kind: "session", id: id, agentId: agentId, chatId: chatId, title: title, type: kind)
+            r.source = source; r.taskId = taskId; r.automationId = automationId
+            r.channel = channel?.channel; r.delegationSender = delegationSender
             r.preview = preview; r.messageAt = messageAt; r.finishedAt = finishedAt; r.sourceRunId = sourceRunId
             r.parentRunId = parentRunId; r.backgroundOnly = backgroundOnly
             r.workingCopyId = workingCopyId; r.workingCopyName = workingCopyName
             r.unreadSequence = unreadSequence; r.readSequence = readSequence; r.readAt = readAt; r.manualUnreadSequence = manualUnreadSequence; r.clearedSequence = clearedSequence; r.pinnedAt = pinnedAt
-            r.queuePaused = queuePaused; r.createdAt = createdAt; r.comparison = comparison; r.opening = opening; r.handoffFrom = handoffFrom; r.evidences = evidences
+            r.queuePaused = queuePaused; r.createdAt = createdAt; r.comparison = comparison; r.opening = opening; r.handoffFrom = handoffFrom; r.evidences = evidences; r.contextResets = contextResets
             r.provider = selection?.provider; r.model = selection?.model; r.effort = selection?.effort
             r.fast = selection?.fast; r.speed = selection?.speed; r.permission = selection?.permission
             return r
@@ -3914,6 +4100,7 @@ struct PeerIndex: Decodable {
     let delegationSettings: DelegationSettingsSpec?
     let permissionSettings: PermissionSettingsSpec?
     let agents: [Agent]?
+    let agentGroups: [String: [DirectoryGroup]]?
     let chats: [Chat]?
     let conversations: [Session]?
     let activeRuns: [ArchiveRecord]?
@@ -3927,7 +4114,7 @@ struct PeerIndex: Decodable {
     let allAgentIds: [String]?
     let allChatIds: [String]?
     let allConversationIds: [String]?
-    var records: [ArchiveRecord] {
+    var activeSessionStatusById: [String: (status: String, pending: Int)] {
         let visibility = delegationSettings?.effectiveVisibility ?? "silent"
         let showRunningDelegations = visibility == "running" || visibility == "always"
         var runMetaById: [String: (quiet: Bool, localDelegation: Bool)] = [:]
@@ -3958,6 +4145,26 @@ struct PeerIndex: Decodable {
             }
             activeBySession[sid] = (bestStatus, (prev?.pending ?? 0) + pending)
         }
+        // Also ensure any pending request from overview surfaces `waiting_user` even if its run was omitted.
+        var pendingReqCountBySession: [String: Int] = [:]
+        for req in requests ?? [] where req.status == "pending" && !req.sessionId.isEmpty {
+            pendingReqCountBySession[req.sessionId, default: 0] += 1
+        }
+        for (sid, count) in pendingReqCountBySession where count > 0 {
+            let prev = activeBySession[sid]
+            let bestStatus: String
+            if let prev, runStatusPriority(prev.status) > runStatusPriority("waiting_user") {
+                bestStatus = prev.status
+            } else {
+                bestStatus = "waiting_user"
+            }
+            activeBySession[sid] = (bestStatus, max(prev?.pending ?? 0, count))
+        }
+        return activeBySession
+    }
+
+    var records: [ArchiveRecord] {
+        let activeBySession = activeSessionStatusById
         let sessions = (conversations ?? []).map { sess -> ArchiveRecord in
             var r = sess.record
             if let active = activeBySession[sess.id] {
@@ -3971,7 +4178,12 @@ struct PeerIndex: Decodable {
             }
             return r
         }
-        return (agents ?? []).map(\.record) + (chats ?? []).map(\.record) + sessions
+        let agentRecords = (agents ?? []).map { agent -> ArchiveRecord in
+            var r = agent.record
+            r.groups = agentGroups?[agent.id]
+            return r
+        }
+        return agentRecords + (chats ?? []).map(\.record) + sessions
     }
 }
 
@@ -4253,6 +4465,9 @@ struct PeerSignalEvent: Decodable, Sendable {
     let taskNoteId: String?
     let taskNoteVersion: String?
     let readSequence: Int64?
+    let readAt: Int64?
+    let manualUnreadSequence: Int64?
+    let readAheadChanged: Bool?
     let clearedSequence: Int64?
     let sequence: Int64?
     let runStatus: String?
@@ -4268,6 +4483,8 @@ struct PeerTextProgress: Decodable, Sendable {
     let kind: String
     let rev: Int64?
     let text: String?
+    let offset: Int?
+    let delta: String?
     let base: String?
     let append: String?
 }
@@ -4295,6 +4512,9 @@ struct PeerChatStreamEvent: Decodable, @unchecked Sendable {
     let runId: String?
     let requestId: String?
     let readSequence: Int64?
+    let readAt: Int64?
+    let manualUnreadSequence: Int64?
+    let readAheadChanged: Bool?
     let clearedSequence: Int64?
     let sequence: Int64?
     let run: PeerHistory.Run?
@@ -4314,7 +4534,7 @@ struct PeerCommandBody: Encodable {
     enum Keys: String, CodingKey {
         case commandId, action, steerRunId, allow, permission
         case agentId, workingCopyId, chatId, sessionId, operation, delivery
-        case afterRunIds, editRunId, replaceRunId, referenceSource, text, selection, attachmentIds, references, quote
+        case afterRunIds, editRunId, replaceRunId, handoffFromSessionId, referenceSource, text, selection, attachmentIds, references, quote
     }
     func encode(to encoder: Encoder) throws {
         switch intent.kind {
@@ -4330,6 +4550,7 @@ struct PeerCommandBody: Encodable {
             try c.encodeIfPresent(intent.afterRunIds, forKey: .afterRunIds)
             try c.encodeIfPresent(intent.editRunId, forKey: .editRunId)
             try c.encodeIfPresent(intent.replaceRunId, forKey: .replaceRunId)
+            try c.encodeIfPresent(intent.handoffFromSessionId, forKey: .handoffFromSessionId)
             try c.encodeIfPresent(intent.referenceSource, forKey: .referenceSource)
             try c.encodeIfPresent(intent.text, forKey: .text)
             try c.encodeIfPresent(intent.selection, forKey: .selection)

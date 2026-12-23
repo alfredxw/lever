@@ -182,14 +182,18 @@ final class AutomationFormModel {
         savedSecretIds = Set(plan.sourceSecrets ?? [])
         batchSize = max(1, plan.trigger.batchSize ?? 1)
 
-        destinationMode = plan.destination.mode
+        destinationMode = plan.destination.mode == "newChat" ? "topic" : plan.destination.mode
         boundSessionId = plan.destination.sessionId
         boundChatId = plan.destination.chatId
+        let indexRecords = works.store.mergedIndex(for: deviceId)
         let boundChat = plan.destination.chatId.flatMap { cid in
-            works.store.mergedIndex(for: deviceId).first(where: { $0.id == cid })
+            indexRecords.first(where: { $0.kind == "chat" && $0.id == cid })
+        }
+        let boundSession = plan.destination.sessionId.flatMap { sid in
+            indexRecords.first(where: { $0.kind == "session" && $0.id == sid })
         }
         isChannelSession = (plan.sessionBound == true || plan.destination.mode == "session")
-            && ((boundChat?.channel?.isEmpty == false) || plan.deliverToChannel == true)
+            && ((boundChat?.channel?.isEmpty == false) || (boundSession?.channel?.isEmpty == false) || plan.deliverToChannel == true)
         deliverToChannel = plan.deliverToChannel == true
         deliveryMode = works.deliveryMode(of: plan)
         notifyPolicy = works.notifyPolicy(of: plan)
@@ -318,11 +322,11 @@ final class AutomationFormModel {
             )
         }
 
-        let isNewChat = destinationMode == "newChat"
+        let normalizedMode = destinationMode == "newChat" ? "topic" : destinationMode
         let cleanedTargets: [AutomationTarget] = targets.map { t in
             var copy = t
             copy.selection = t.selection?.cleaned
-            if isNewChat || targets.count > 1 { copy.chatId = nil }
+            if normalizedMode != "session" { copy.chatId = nil }
             if let p = copy.prompt?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
                 copy.prompt = p
             } else {
@@ -331,8 +335,8 @@ final class AutomationFormModel {
             return copy
         }
 
-        var destination = AutomationDestination(mode: destinationMode)
-        if destinationMode == "session" {
+        var destination = AutomationDestination(mode: normalizedMode)
+        if normalizedMode == "session" {
             destination.sessionId = boundSessionId
             destination.chatId = boundChatId
         }
@@ -343,8 +347,8 @@ final class AutomationFormModel {
             let primary = cleanedTargets[0]
             destination.agentId = primary.agentId
             destination.workingCopyId = primary.workingCopyId
-            if destinationMode != "session" {
-                destination.chatId = isNewChat ? nil : primary.chatId
+            if normalizedMode != "session" {
+                destination.chatId = nil
             }
             topSelection = primary.selection
         } else {
@@ -630,7 +634,6 @@ struct AutomationConfigSectionsView: View {
         let currentTarget = target.wrappedValue
         let agentRec = works.agentRecord(form.targetDevice, currentTarget.agentId)
         let copies = works.workingCopies(form.targetDevice, currentTarget.agentId)
-        let chats = works.chats(form.targetDevice, currentTarget.agentId)
         let isMulti = form.targets.count > 1
         let isEnabled = currentTarget.enabled != false
         let showExtraPrompt = isMulti && (expandedPromptTargetIds.contains(currentTarget.id) || (currentTarget.prompt?.isEmpty == false))
@@ -724,51 +727,6 @@ struct AutomationConfigSectionsView: View {
                                         target.wrappedValue.workingCopyId = copy.id
                                     }
                                 }
-                            }
-                        }
-                    }
-
-                    // Existing vs Dedicated Chat (Single Target & non-newChat)
-                    if !isMulti && form.destinationMode != "newChat" && !chats.isEmpty {
-                        HStack {
-                            Text(L("投递对话", "Destination Chat"))
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(LeverTheme.inkSecondary)
-                            Spacer()
-                            Menu {
-                                Button {
-                                    target.wrappedValue.chatId = nil
-                                } label: {
-                                    HStack {
-                                        Text(L("自动创建专属对话", "Auto-create Dedicated Chat"))
-                                        if (currentTarget.chatId ?? "").isEmpty { Image(systemName: "checkmark") }
-                                    }
-                                }
-                                Divider()
-                                ForEach(chats, id: \.id) { chat in
-                                    Button {
-                                        target.wrappedValue.chatId = chat.id
-                                    } label: {
-                                        HStack {
-                                            Text(chat.title)
-                                            if currentTarget.chatId == chat.id { Image(systemName: "checkmark") }
-                                        }
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    let currentChatTitle = chats.first(where: { $0.id == currentTarget.chatId })?.title ?? L("专属对话", "Dedicated Chat")
-                                    Text(currentChatTitle)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(LeverTheme.inkPrimary)
-                                        .lineLimit(1)
-                                    Image(systemName: "chevron.up.chevron.down")
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                        .foregroundStyle(LeverTheme.inkTertiary)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(LeverTheme.surfaceInset, in: Capsule())
                             }
                         }
                     }
@@ -1296,16 +1254,15 @@ struct AutomationConfigSectionsView: View {
 
                             MonochromeSegmentedControl(
                                 options: [
-                                    ("topic", L("每轮新建话题", "New Topic")),
-                                    ("chat", L("续接同一对话", "Same Chat")),
-                                    ("newChat", L("每次新建对话", "New Chat")),
+                                    ("topic", L("每次新建话题", "New Topic")),
+                                    ("chat", L("固定话题连续运行", "Fixed Topic")),
                                 ],
                                 selection: Binding(
-                                    get: { form.destinationMode },
+                                    get: { form.destinationMode == "chat" ? "chat" : "topic" },
                                     set: { next in
                                         form.destinationMode = next
                                         if !form.memoryTouched {
-                                            form.memoryEnabled = (next == "topic" || next == "newChat")
+                                            form.memoryEnabled = (next == "topic")
                                         }
                                     }
                                 )
@@ -1378,9 +1335,8 @@ struct AutomationConfigSectionsView: View {
 
     private var destinationModeDescription: String {
         switch form.destinationMode {
-        case "chat": L("每次运行在同一主对话中接续上下文，适合持续跟进同一状态。", "Continues context in the same Chat each run; best for ongoing tracking.")
-        case "newChat": L("每次触发都创建一个全新的独立对话，完全隔离上下文。", "Starts a fresh standalone Chat on every run with isolated context.")
-        default: L("在专属对话下每轮开启独立话题，推荐用于大多数定时巡检与汇报。", "Creates a new Topic in a dedicated Chat per run; recommended for most schedules.")
+        case "chat": L("每次运行在主线下的同一个固定话题中续接上下文，适合持续跟进同一状态。", "Continues context in one fixed Topic under the Agent's main Chat; best for ongoing tracking.")
+        default: L("每轮在主线下开启独立新话题，推荐用于大多数定时巡检与汇报。", "Creates a new Topic under the Agent's main Chat per run; recommended for most schedules.")
         }
     }
 }
