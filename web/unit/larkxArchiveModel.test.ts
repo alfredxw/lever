@@ -279,11 +279,8 @@ test("effectiveChannelReplyMode and summarizeRouteOverrides handle defaults and 
     true,
     mockT,
   );
-  assert.equal(full.count, 6);
+  assert.equal(full.count, 5);
   assert.ok(full.summary.startsWith("personal.replyMode.plain"));
-  assert.ok(
-    full.summary.includes("personal.routeOverrides.chatModeByChatShort"),
-  );
   assert.ok(full.summary.includes("personal.routeOverrides.reactionOff"));
   assert.ok(full.summary.includes("personal.advanced.noSuffix"));
   assert.ok(full.summary.includes("personal.advanced.hasPrompt"));

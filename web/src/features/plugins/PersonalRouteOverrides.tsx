@@ -2,7 +2,6 @@ import type { ChangeEvent, KeyboardEvent } from "react";
 import { ChevronDown, RotateCcw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type {
-  PersonalChannelChatMode,
   PersonalChannelReplyMode,
   PersonalChannelRoute,
   PersonalChannelSettings,
@@ -82,8 +81,7 @@ export function PersonalRouteOverrides({
   const { t } = useTranslation();
   const globalReplyMode = effectiveChannelReplyMode(globalSettings);
   const activeReplyMode = route.replyMode || globalReplyMode;
-  const globalChatMode: PersonalChannelChatMode =
-    globalSettings.chatMode === "byChat" ? "byChat" : "single";
+  void supportsChatMode;
 
   const globalReactionOpt = globalSettings.reaction
     ? reactionOption(globalSettings.reaction, t)
@@ -184,45 +182,6 @@ export function PersonalRouteOverrides({
               )
             }
           />
-          {supportsChatMode && (
-            <SettingsChoiceRow
-              title={t("personal.chatMode")}
-              description={
-                route.chatMode
-                  ? t(
-                      route.chatMode === "byChat"
-                        ? "personal.chatModeHint.byChat"
-                        : "personal.chatModeHint.single",
-                    )
-                  : t("personal.routeFollowsDefault", {
-                      value: t(`personal.chatMode.${globalChatMode}`),
-                    })
-              }
-              value={route.chatMode || "inherit"}
-              options={[
-                { value: "inherit", label: t("personal.routeInherit") },
-                {
-                  value: "single",
-                  label: t("personal.routeOverrides.chatModeSingleShort"),
-                },
-                {
-                  value: "byChat",
-                  label: t("personal.routeOverrides.chatModeByChatShort"),
-                },
-              ]}
-              onChange={(value) =>
-                onChange(
-                  {
-                    chatMode:
-                      value === "inherit"
-                        ? ""
-                        : (value as PersonalChannelChatMode),
-                  },
-                  "immediate",
-                )
-              }
-            />
-          )}
 
           <SettingsRow
             id={`${idPrefix}-reaction`}

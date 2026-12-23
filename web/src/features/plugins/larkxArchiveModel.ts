@@ -342,17 +342,9 @@ export function summarizeRouteOverrides(
   reactionLabel?: string,
 ): { count: number; summary: string } {
   const parts: string[] = [];
+  void supportsChatMode;
   if (route.replyMode && PERSONAL_REPLY_MODES.includes(route.replyMode)) {
     parts.push(t(`personal.replyMode.${route.replyMode}`));
-  }
-  if (supportsChatMode && route.chatMode) {
-    parts.push(
-      t(
-        route.chatMode === "byChat"
-          ? "personal.routeOverrides.chatModeByChatShort"
-          : "personal.routeOverrides.chatModeSingleShort",
-      ),
-    );
   }
   if (route.reaction !== undefined) {
     if (!route.reaction.trim()) {

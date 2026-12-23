@@ -2,7 +2,7 @@ import { useEffect, useId, useState } from "react";
 import { ChevronDown, SlidersHorizontal } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import type { TaskChatMode, TaskDispatchMode } from "@/api/types.gen";
+import type { TaskDispatchMode } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -17,7 +17,6 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   defaultTaskDispatchSettings,
-  taskChatModes,
   taskDispatchModes,
   useSaveTaskDispatchSettings,
   useTaskDispatchSettings,
@@ -84,7 +83,6 @@ export function TaskGlobalDispatchDialog({
   const { t } = useTranslation();
   const noteId = useId();
   const modeLabelId = useId();
-  const chatModeLabelId = useId();
   const { data } = useTaskDispatchSettings(open);
   const current = data ?? defaultTaskDispatchSettings;
   const save = useSaveTaskDispatchSettings();
@@ -93,16 +91,12 @@ export function TaskGlobalDispatchDialog({
     current.defaultMode || "execute",
   );
   const [note, setNote] = useState(current.defaultNote ?? "");
-  const [chatMode, setChatMode] = useState<TaskChatMode>(
-    current.chatMode || "single",
-  );
 
   useEffect(() => {
     if (!open) return;
     setMode(current.defaultMode || "execute");
     setNote(current.defaultNote ?? "");
-    setChatMode(current.chatMode || "single");
-  }, [open, current.defaultMode, current.defaultNote, current.chatMode]);
+  }, [open, current.defaultMode, current.defaultNote]);
 
   function appendPhrase(phrase: string) {
     setNote((prev) => {
@@ -205,34 +199,6 @@ export function TaskGlobalDispatchDialog({
               })}
             </div>
           </Field>
-
-          <div className="flex flex-col gap-1.5">
-            <span
-              id={chatModeLabelId}
-              className="text-xs font-medium text-foreground"
-            >
-              {t("settings.taskChatMode")}
-            </span>
-            <ToggleGroup
-              type="single"
-              size="sm"
-              variant="segmented"
-              aria-labelledby={chatModeLabelId}
-              className="w-full flex-wrap"
-              value={chatMode}
-              disabled={save.isPending}
-              onValueChange={(next) => {
-                const found = taskChatModes.find((m) => m === next);
-                if (found) setChatMode(found);
-              }}
-            >
-              {taskChatModes.map((item) => (
-                <ToggleGroupItem key={item} value={item} className="flex-1">
-                  {t(`settings.taskChatMode.${item}`)}
-                </ToggleGroupItem>
-              ))}
-            </ToggleGroup>
-          </div>
         </div>
 
         <DialogFooter>
@@ -250,7 +216,7 @@ export function TaskGlobalDispatchDialog({
             onClick={() => {
               save.mutate(
                 {
-                  chatMode,
+                  chatMode: "single",
                   defaultMode: mode,
                   defaultNote: note.trim(),
                 },

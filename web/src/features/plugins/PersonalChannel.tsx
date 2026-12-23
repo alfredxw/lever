@@ -1992,22 +1992,6 @@ function PersonalSettings({
             {messagingSuffixGroup}
 
             <SettingsGroup title={t("personal.replyAndScope")}>
-              {supportsChatMode && (
-                <SettingsChoiceRow
-                  title={t("personal.chatMode")}
-                  description={t(
-                    settings.chatMode === "byChat"
-                      ? "personal.chatModeHint.byChat"
-                      : "personal.chatModeHint.single",
-                  )}
-                  value={settings.chatMode === "byChat" ? "byChat" : "single"}
-                  options={personalChatModes.map((value) => ({
-                    value,
-                    label: t(`personal.chatMode.${value}`),
-                  }))}
-                  onChange={(value) => set({ chatMode: value }, "immediate")}
-                />
-              )}
               {replyModeRow}
               {reactionRows}
               {scopeRows}
@@ -2105,22 +2089,6 @@ function PersonalSettings({
       </SettingsGroup>
       <SettingsGroup title={t("personal.scope")}>{scopeRows}</SettingsGroup>
       <SettingsGroup title={t("personal.reply")}>
-        {supportsChatMode && (
-          <SettingsChoiceRow
-            title={t("personal.chatMode")}
-            description={t(
-              settings.chatMode === "byChat"
-                ? "personal.chatModeHint.byChat"
-                : "personal.chatModeHint.single",
-            )}
-            value={settings.chatMode === "byChat" ? "byChat" : "single"}
-            options={personalChatModes.map((value) => ({
-              value,
-              label: t(`personal.chatMode.${value}`),
-            }))}
-            onChange={(value) => set({ chatMode: value }, "immediate")}
-          />
-        )}
         {replyModeRow}
         {advancedReplyRows}
       </SettingsGroup>

@@ -58,7 +58,13 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { MouseSensor } from "@/lib/dndSensors";
 import type { Agent, Chat as ChatRecord, Conversation } from "@/api/types.gen";
-import type { MasterChatStatus } from "@/components/workbench/chatHistoryModel";
+import {
+  classifySessionSource,
+  preferredMainChat,
+  type ChatSourceBadge,
+  type MasterChatStatus,
+} from "@/components/workbench/chatHistoryModel";
+import { chatSourceBadgeLabel } from "@/components/workbench/ChatSourceIcon";
 import { AgentWorkingBars } from "./AgentWorkingBars";
 import type {
   AttentionDomainCounts,
@@ -196,6 +202,111 @@ function formatAutoClearWarning(
 
 function formatClearedTime(timestamp: number, locale: string) {
   return formatCompactTime(timestamp, locale);
+}
+
+function AgentMainCue({
+  status,
+  hasDraft,
+  watchSummary,
+}: {
+  status?: MasterChatStatus;
+  hasDraft?: boolean;
+  watchSummary?: SessionWatchSummary;
+}) {
+  const { t } = useTranslation();
+  if (!status && !hasDraft && !watchSummary) return null;
+  const watchLabel = formatSessionWatchLabel(watchSummary, t);
+  let statusNode: ReactNode = null;
+  switch (status) {
+    case "running":
+      statusNode = (
+        <span
+          className="sidebar-secretary-main-cue"
+          role="status"
+          aria-label={t("agents.working")}
+          title={t("agents.working")}
+        >
+          <AgentWorkingBars />
+        </span>
+      );
+      break;
+    case "waiting_user":
+      statusNode = (
+        <CirclePause
+          className="sidebar-secretary-main-icon is-attention"
+          role="status"
+          aria-label={t("status.waiting_user")}
+        />
+      );
+      break;
+    case "waiting_blocked":
+      statusNode = (
+        <CircleAlert
+          className="sidebar-secretary-main-icon is-attention"
+          role="status"
+          aria-label={t("after.statusBlocked")}
+        />
+      );
+      break;
+    case "unknown":
+      statusNode = (
+        <CircleHelp
+          className="sidebar-secretary-main-icon is-attention"
+          role="status"
+          aria-label={t("status.unknown")}
+        />
+      );
+      break;
+    case "waiting":
+    case "queued":
+    case "paused":
+      statusNode = (
+        <Clock
+          className="sidebar-secretary-main-icon"
+          role="status"
+          aria-label={t(
+            status === "waiting"
+              ? "after.statusWaiting"
+              : status === "queued"
+                ? "status.queued"
+                : "status.paused",
+          )}
+        />
+      );
+      break;
+    case "unread":
+      statusNode = (
+        <span
+          className="agent-unread"
+          role="status"
+          aria-label={t("agents.unread")}
+          title={t("agents.unread")}
+        />
+      );
+      break;
+  }
+  return (
+    <>
+      {statusNode}
+      {watchSummary && (
+        <Radio
+          className={cn(
+            "agent-watch",
+            !watchSummary.hasActive && "agent-watch-paused",
+          )}
+          role="img"
+          aria-label={watchLabel}
+        />
+      )}
+      {hasDraft && (
+        <PencilLine
+          className="agent-draft"
+          role="img"
+          aria-label={t("agents.draft")}
+        />
+      )}
+    </>
+  );
 }
 
 const SidebarListPanel = memo(
@@ -485,6 +596,7 @@ export const AgentSidebar = memo(function AgentSidebar({
       conversation: Conversation;
       agent: DirectoryRow["agent"];
       chat: WorkbenchOverview["chats"][number];
+      sourceBadge: ChatSourceBadge;
       title: string;
       unread: boolean;
       run: WorkbenchOverview["runs"][number] | undefined;
@@ -517,6 +629,12 @@ export const AgentSidebar = memo(function AgentSidebar({
     type AgentSidebarModel = {
       row: DirectoryRow;
       chats: WorkbenchOverview["chats"];
+      mainConversation?: Conversation;
+      mainStatus?: MasterChatStatus;
+      mainUnread: boolean;
+      mainDraftKey?: string;
+      mainHasDraft: boolean;
+      mainWatch?: SessionWatchSummary;
       conversations: ConversationItem[];
       entries: SidebarChildEntry[];
       draftCount: number;
@@ -557,6 +675,31 @@ export const AgentSidebar = memo(function AgentSidebar({
       );
       const unpinnedIndex = hostRecent.pins.length;
       const mainChats = new Set<string>();
+      const canonicalMainChatByAgent = new Map<
+        string,
+        WorkbenchOverview["chats"][number]
+      >();
+      const canonicalMainSessionByAgent = new Map<string, Conversation>();
+      const canonicalMainSessionIds = new Set<string>();
+
+      for (const row of hostRows) {
+        const agentChats = chatsByAgent.get(row.agent.id) ?? [];
+        const agentActivity = activityByAgent.get(row.agent.id) ?? [];
+        const canonical = preferredMainChat(
+          { chats: agentChats, conversations: agentActivity },
+          row.agent.id,
+        );
+        if (canonical) {
+          canonicalMainChatByAgent.set(row.agent.id, canonical);
+          const mainConv = agentActivity.find(
+            (item) => item.chatId === canonical.id && item.kind === "main",
+          );
+          if (mainConv) {
+            canonicalMainSessionByAgent.set(row.agent.id, mainConv);
+            canonicalMainSessionIds.add(mainConv.id);
+          }
+        }
+      }
 
       const conversationItems: ConversationItem[] = conversations.flatMap(
         (conversation) => {
@@ -564,6 +707,13 @@ export const AgentSidebar = memo(function AgentSidebar({
           const chat = chatsById.get(conversation.chatId);
           if (!agent || agent.archived || !chat) return [];
           if (conversation.kind === "main") mainChats.add(conversation.chatId);
+          // Each Agent's canonical main Chat is bound directly to the Agent row
+          // rather than listed in the child Topics list.
+          if (canonicalMainSessionIds.has(conversation.id)) return [];
+          const { badge: sourceBadge } = classifySessionSource(
+            conversation,
+            chat,
+          );
           const title =
             conversation.kind === "main"
               ? displayChatTitle(chat, t)
@@ -601,6 +751,7 @@ export const AgentSidebar = memo(function AgentSidebar({
               conversation,
               agent,
               chat,
+              sourceBadge,
               title,
               unread,
               run,
@@ -686,6 +837,63 @@ export const AgentSidebar = memo(function AgentSidebar({
         const agentRuns = runsByAgent.get(agent.id) ?? [];
         const agentActivity = activityByAgent.get(agent.id) ?? [];
         const agentConversations = itemsByAgent.get(agent.id) ?? [];
+        const canonicalMainChat = canonicalMainChatByAgent.get(agent.id);
+        const mainConversation = canonicalMainSessionByAgent.get(agent.id);
+        const mainSessionId = mainConversation?.id;
+
+        const mainRuns = mainSessionId
+          ? (runsBySession.get(mainSessionId) ?? [])
+          : [];
+        const mainPending = mainSessionId
+          ? pendingSessions.has(mainSessionId)
+          : false;
+        const mainUnread = mainConversation
+          ? isConversationUnread(
+              mainConversation,
+              readCursors[mainConversation.id] ?? 0,
+            )
+          : false;
+        let mainStatus: MasterChatStatus | undefined;
+        if (
+          mainPending ||
+          mainRuns.some((run) => run.status === "waiting_user")
+        ) {
+          mainStatus = "waiting_user";
+        } else if (mainRuns.some((run) => run.waiting && run.waitingBlocked)) {
+          mainStatus = "waiting_blocked";
+        } else if (mainRuns.some((run) => run.status === "unknown")) {
+          mainStatus = "unknown";
+        } else if (
+          mainRuns.some((run) => !run.quiet && isWorking(run.status))
+        ) {
+          mainStatus = "running";
+        } else if (
+          mainRuns.some(
+            (run) => !run.quiet && run.waiting && !run.waitingBlocked,
+          )
+        ) {
+          mainStatus = "waiting";
+        } else if (mainRuns.some((run) => !run.quiet && run.status === "paused")) {
+          mainStatus = "paused";
+        } else if (mainRuns.some((run) => !run.quiet && run.status === "queued")) {
+          mainStatus = "queued";
+        } else if (mainUnread) {
+          mainStatus = "unread";
+        }
+        const mainWatch = mainSessionId
+          ? sessionWatchesByHost?.get(hostId)?.get(mainSessionId)
+          : undefined;
+        const newChatDraftKey = draftChatId(agent.id);
+        const mainDraftKey =
+          mainConversation && draftKeys.has(mainConversation.id)
+            ? mainConversation.id
+            : canonicalMainChat && draftKeys.has(canonicalMainChat.id)
+              ? canonicalMainChat.id
+              : draftKeys.has(newChatDraftKey)
+                ? newChatDraftKey
+                : undefined;
+        const mainHasDraft = Boolean(mainDraftKey);
+
         const entries: SidebarChildEntry[] = agentConversations.map((item) => ({
           kind: "conversation",
           item,
@@ -700,25 +908,12 @@ export const AgentSidebar = memo(function AgentSidebar({
           },
         }));
         let standaloneDraftCount = 0;
-        const newChatDraftKey = draftChatId(agent.id);
-        if (draftKeys.has(newChatDraftKey)) {
-          standaloneDraftCount += 1;
-          entries.push({
-            kind: "draft",
-            draftKey: newChatDraftKey,
-            agentId: agent.id,
-            title: t("workspace.newChat"),
-            sort: {
-              id: newChatDraftKey,
-              ...sidebarDraftTimestamps(
-                undefined,
-                draftActivity?.get(newChatDraftKey),
-              ),
-            },
-          });
-        }
         for (const chat of agentChats) {
-          if (!mainChats.has(chat.id) && draftKeys.has(chat.id)) {
+          if (
+            chat.id !== canonicalMainChat?.id &&
+            !mainChats.has(chat.id) &&
+            draftKeys.has(chat.id)
+          ) {
             standaloneDraftCount += 1;
             entries.push({
               kind: "draft",
@@ -748,9 +943,18 @@ export const AgentSidebar = memo(function AgentSidebar({
         const watchCount = agentConversations.filter(
           ({ hasActiveWatch }) => hasActiveWatch,
         ).length;
+        const childRuns = mainSessionId
+          ? agentRuns.filter((run) => run.sessionId !== mainSessionId)
+          : agentRuns;
         byKey.set(row.key, {
           row,
           chats: agentChats,
+          mainConversation,
+          mainStatus,
+          mainUnread,
+          mainDraftKey,
+          mainHasDraft,
+          mainWatch,
           conversations: agentConversations,
           entries,
           draftCount,
@@ -759,16 +963,18 @@ export const AgentSidebar = memo(function AgentSidebar({
           clearable: agentConversations
             .filter(({ canClear }) => canClear)
             .map(({ conversation }) => conversation),
-          unread: agentActivity.some((item) =>
-            isConversationUnread(item, readCursors[item.id] ?? 0),
+          unread: agentActivity.some(
+            (item) =>
+              item.id !== mainSessionId &&
+              isConversationUnread(item, readCursors[item.id] ?? 0),
           ),
-          waiting: agentRuns.filter(
+          waiting: childRuns.filter(
             (run) =>
               run.status === "waiting_user" ||
               run.status === "unknown" ||
               run.waitingBlocked,
           ).length,
-          working: agentRuns.filter(
+          working: childRuns.filter(
             (run) =>
               isWorking(run.status) || (run.waiting && !run.waitingBlocked),
           ).length,
@@ -1739,9 +1945,16 @@ const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
   item: {
     row: DirectoryRow;
     chats: ChatRecord[];
+    mainConversation?: Conversation;
+    mainStatus?: MasterChatStatus;
+    mainUnread: boolean;
+    mainDraftKey?: string;
+    mainHasDraft: boolean;
+    mainWatch?: SessionWatchSummary;
     conversations: Array<{
       conversation: Conversation;
       chat: ChatRecord;
+      sourceBadge: ChatSourceBadge;
       title: string;
       unread: boolean;
       draftKey: string;
@@ -1766,6 +1979,7 @@ const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
           item: {
             conversation: Conversation;
             chat: ChatRecord;
+            sourceBadge: ChatSourceBadge;
             title: string;
             unread: boolean;
             draftKey: string;
@@ -1784,6 +1998,7 @@ const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
     cleared: Array<{
       conversation: Conversation;
       chat: ChatRecord;
+      sourceBadge: ChatSourceBadge;
       title: string;
       watchSummary?: SessionWatchSummary;
       lastActivity: number;
@@ -1831,6 +2046,12 @@ const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
   const caps = host.capabilities;
   const {
     chats,
+    mainConversation,
+    mainStatus,
+    mainUnread,
+    mainDraftKey,
+    mainHasDraft,
+    mainWatch,
     unread,
     waiting,
     working,
@@ -1898,9 +2119,14 @@ const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
         hostId,
         agent,
         hasChats: chats.length > 0,
-        unread: conversations
-          .filter((entry) => entry.unread)
-          .map((entry) => entry.conversation),
+        mainConversation,
+        mainDraftKey,
+        unread: [
+          ...(mainConversation && mainUnread ? [mainConversation] : []),
+          ...conversations
+            .filter((entry) => entry.unread)
+            .map((entry) => entry.conversation),
+        ],
         clearable: agentClearable,
         clearedCount: cleared.length,
         pinned,
@@ -1910,6 +2136,9 @@ const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
       hostId,
       agent,
       chats.length,
+      mainConversation,
+      mainDraftKey,
+      mainUnread,
       conversations,
       agentClearable,
       cleared.length,
@@ -1937,6 +2166,9 @@ const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
       onChat={handleChat}
       onTerminal={handleTerminal}
       onClear={handleClear}
+      mainStatus={mainStatus}
+      mainHasDraft={mainHasDraft}
+      mainWatch={mainWatch}
       unread={unread}
       waiting={waiting}
       working={working}
@@ -1968,6 +2200,7 @@ const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
                 hostId={hostId}
                 host={host}
                 conversation={entry.item.conversation}
+                sourceBadge={entry.item.sourceBadge}
                 chatTitle={entry.item.chat.title}
                 title={entry.item.title}
                 unread={entry.item.unread}
@@ -2046,6 +2279,7 @@ const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
                     ({
                       conversation,
                       chat,
+                      sourceBadge,
                       title,
                       watchSummary,
                       lastActivity,
@@ -2058,6 +2292,7 @@ const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
                         host={host}
                         agentKey={agentKey}
                         conversation={conversation}
+                        sourceBadge={sourceBadge}
                         chatTitle={displayChatTitle(chat, t)}
                         title={title}
                         watchSummary={watchSummary}
@@ -2117,6 +2352,7 @@ const AgentClearedRow = memo(function AgentClearedRow({
   host,
   agentKey,
   conversation,
+  sourceBadge,
   chatTitle,
   title,
   watchSummary,
@@ -2132,6 +2368,7 @@ const AgentClearedRow = memo(function AgentClearedRow({
   host: HostRuntime;
   agentKey: string;
   conversation: Conversation;
+  sourceBadge: ChatSourceBadge;
   chatTitle: string;
   title: string;
   watchSummary?: SessionWatchSummary;
@@ -2145,6 +2382,10 @@ const AgentClearedRow = memo(function AgentClearedRow({
   const restoreLabel = t("agents.restoreConversation");
   const time = formatClearedTime(conversation.clearedAt || lastActivity, locale);
   const watchLabel = formatSessionWatchLabel(watchSummary, t);
+  const sourceLabel =
+    sourceBadge !== "user"
+      ? conversation.channel?.botName || chatSourceBadgeLabel(sourceBadge, t)
+      : "";
   return (
     <li className="agent-activity-row">
       <button
@@ -2166,6 +2407,7 @@ const AgentClearedRow = memo(function AgentClearedRow({
         aria-label={label}
         title={[
           label,
+          sourceLabel,
           conversation.kind === "topic" ? chatTitle : "",
           watchLabel,
           conversation.preview !== label ? conversation.preview : "",
@@ -2292,6 +2534,7 @@ const AgentActivityRow = memo(function AgentActivityRow({
   hostId,
   host,
   conversation,
+  sourceBadge,
   chatTitle,
   title,
   unread,
@@ -2313,6 +2556,7 @@ const AgentActivityRow = memo(function AgentActivityRow({
   hostId: HostId;
   host: HostRuntime;
   conversation: Conversation;
+  sourceBadge: ChatSourceBadge;
   chatTitle: string;
   title: string;
   unread: boolean;
@@ -2362,6 +2606,10 @@ const AgentActivityRow = memo(function AgentActivityRow({
               ? LoaderCircle
               : undefined;
   const label = title || t("chat.topic");
+  const sourceLabel =
+    sourceBadge !== "user"
+      ? conversation.channel?.botName || chatSourceBadgeLabel(sourceBadge, t)
+      : "";
   const status = pending
     ? t("agents.pending")
     : waitingBlocked
@@ -2407,6 +2655,7 @@ const AgentActivityRow = memo(function AgentActivityRow({
           ))}
         title={[
           label,
+          sourceLabel,
           conversation.kind === "topic" ? chatTitle : "",
           watchLabel,
           draftTitle,
@@ -2542,6 +2791,9 @@ const AgentRow = memo(function AgentRow({
   open: controlledOpen,
   onOpenChange: controlledOpenChange,
   clearedOnly,
+  mainStatus,
+  mainHasDraft,
+  mainWatch,
   unread,
   waiting,
   working,
@@ -2567,6 +2819,9 @@ const AgentRow = memo(function AgentRow({
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   clearedOnly?: boolean;
+  mainStatus?: MasterChatStatus;
+  mainHasDraft?: boolean;
+  mainWatch?: SessionWatchSummary;
   unread: boolean;
   waiting: number;
   working: number;
@@ -2726,6 +2981,11 @@ const AgentRow = memo(function AgentRow({
     >
       <span className="contact-name">
         <span className="truncate">{agent.name}</span>
+        <AgentMainCue
+          status={mainStatus}
+          hasDraft={mainHasDraft}
+          watchSummary={mainWatch}
+        />
         {pinned && (
           <Pin
             className="agent-pin-mark size-3 shrink-0 text-muted-foreground"

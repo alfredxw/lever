@@ -4,8 +4,10 @@ import type { Chat, Conversation } from "../src/api/types.gen.ts";
 import {
   buildChatHistory,
   classifyChatSource,
+  classifySessionSource,
   filterChatHistory,
   preferredAgentChat,
+  preferredMainChat,
   preferredMasterChat,
   masterChatStatus,
   masterMainThreadStatus,
@@ -76,6 +78,48 @@ test("classifyChatSource maps all Lever chat sources and channels", () => {
     group: "delegation",
     badge: "delegation",
   });
+});
+
+test("classifySessionSource prefers per-Topic session metadata over canonical user Chat", () => {
+  const canonicalUserChat = { source: "user", channel: "" };
+  assert.deepEqual(
+    classifySessionSource(
+      { channel: { channel: "feishu", botName: "研发助手" }, source: "channel" },
+      canonicalUserChat,
+    ),
+    { group: "channel", badge: "feishu" },
+  );
+  assert.deepEqual(
+    classifySessionSource(
+      { channel: { channel: "inhouse.larkx" } },
+      canonicalUserChat,
+    ),
+    { group: "channel", badge: "larkx" },
+  );
+  assert.deepEqual(
+    classifySessionSource({ source: "automation", automationId: "auto-1" }, canonicalUserChat),
+    { group: "automation", badge: "automation" },
+  );
+  assert.deepEqual(
+    classifySessionSource({ source: "triage" }, canonicalUserChat),
+    { group: "task", badge: "task" },
+  );
+  assert.deepEqual(
+    classifySessionSource({ source: "workItem", taskId: "task-1" }, canonicalUserChat),
+    { group: "task", badge: "task" },
+  );
+  assert.deepEqual(
+    classifySessionSource({ source: "delegation" }, canonicalUserChat),
+    { group: "delegation", badge: "delegation" },
+  );
+  assert.deepEqual(
+    classifySessionSource({ source: "comparison" }, canonicalUserChat),
+    { group: "user", badge: "comparison" },
+  );
+  assert.deepEqual(
+    classifySessionSource({}, canonicalUserChat),
+    { group: "user", badge: "user" },
+  );
 });
 
 test("preferredAgentChat prefers newest user Chat over channel/automation Chats", () => {
@@ -513,11 +557,12 @@ test("buildChatHistory prioritizes chats with un-cleared topics ahead of newer c
   assert.equal(revived.entries[0].activeTopicCount, 1);
 });
 
-test("master prefers continuous user chat and never falls back to external activity", () => {
+test("preferredMainChat prefers continuous user chat and never falls back to external activity", () => {
   const other = [
     makeChat({ id: "channel", channel: "feishu" }),
     makeChat({ id: "automation", source: "automation" }),
     makeChat({ id: "task", taskId: "task-1" }),
+    makeChat({ id: "task-source", taskSourceId: "src-1" }),
     makeChat({ id: "worker", agentId: "agent-2" }),
   ];
   const topic = makeChat({ id: "recent" });
@@ -527,10 +572,14 @@ test("master prefers continuous user chat and never falls back to external activ
     makeConversation({ id: "s2", chatId: main.id }),
   ];
   const pick = (chats: Chat[]) =>
-    preferredMasterChat({ chats, conversations }, "agent-1");
+    preferredMainChat({ chats, conversations }, "agent-1");
   assert.equal(pick([...other, topic, main]), main);
   assert.equal(pick([...other, topic]), topic);
   assert.equal(pick(other), undefined);
+  assert.equal(
+    preferredMasterChat({ chats: [...other, topic, main], conversations }, "agent-1"),
+    main,
+  );
 });
 
 test("Master prioritizes its main reply over Topics and ignores unrelated activity", () => {

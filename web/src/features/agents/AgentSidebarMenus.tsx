@@ -69,6 +69,8 @@ export type MenuTarget =
       hostId: HostId;
       agent: Agent;
       hasChats: boolean;
+      mainConversation?: Conversation;
+      mainDraftKey?: string;
       unread: Conversation[];
       clearable: Conversation[];
       clearedCount: number;
@@ -200,6 +202,8 @@ export function AgentSidebarMenus({
     const {
       agent,
       hasChats,
+      mainConversation,
+      mainDraftKey,
       unread,
       clearable,
       clearedCount,
@@ -207,6 +211,12 @@ export function AgentSidebarMenus({
       hidden = false,
     } = target;
     const agentKey = agentAddressKey(hostId, agent.id);
+    const mainUnread = mainConversation
+      ? isConversationUnread(
+          mainConversation,
+          readCursors[mainConversation.id] ?? 0,
+        )
+      : false;
     label = agent.name;
     const archive: MenuAction | false = caps.canManage && caps.online && {
       id: "archive",
@@ -226,18 +236,16 @@ export function AgentSidebarMenus({
       },
     };
     group(
-      caps.canControl &&
-        caps.online &&
-        !caps.draining && {
-          id: "new-chat",
-          label: t("agents.newChat"),
-          run: () => navigation.onNewChat(hostId, agent.id),
-        },
-      hasChats && {
-        id: "last-chat",
-        label: t("agents.continueLastChat"),
-        run: () => navigation.onChat(hostId, agent),
-      },
+      (caps.canControl && caps.online && !caps.draining) || hasChats
+        ? {
+            id: "open-chat",
+            label: t("agents.openChat", { name: agent.name }),
+            run: () =>
+              caps.canControl && caps.online && !caps.draining
+                ? navigation.onNewChat(hostId, agent.id)
+                : navigation.onChat(hostId, agent),
+          }
+        : false,
     );
     group(
       !hidden && {
@@ -289,6 +297,19 @@ export function AgentSidebarMenus({
         id: "mark-all-read",
         label: t("agents.markAllRead"),
         run: () => markRead(hostId, unread),
+      },
+      mainConversation &&
+        !mainUnread &&
+        markUnread && {
+          id: "mark-main-unread",
+          label: t("agents.markUnread"),
+          run: () => markUnread(hostId, [mainConversation]),
+        },
+      !!mainDraftKey && {
+        id: "discard-main-draft",
+        label: t("agents.discardDraft"),
+        restoreFocus: false,
+        run: () => discardDraft(hostId, mainDraftKey, agentKey),
       },
       clearable.length > 0 && {
         id: "clear-read",

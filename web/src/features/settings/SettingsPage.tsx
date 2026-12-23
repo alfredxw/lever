@@ -95,17 +95,14 @@ import {
 } from "@/features/tasks/taskDeadlines";
 import {
   defaultTaskDispatchSettings,
-  taskChatModes,
   taskDispatchModes,
   useSaveTaskDispatchSettings,
   useTaskDispatchSettings,
 } from "@/features/tasks/taskDispatchSettings";
 import {
   defaultDelegationSettings,
-  delegationChatModes,
   delegationVisibilities,
   delegationWaitModes,
-  effectiveDelegationChatMode,
   effectiveDelegationVisibility,
   effectiveGlobalDelegationWaitMode,
   useDelegationSettings,
@@ -214,11 +211,6 @@ const sectionGroups = [
           "showContextUsage",
           "showContextUsageDescription",
           "workbench",
-          "taskChatMode",
-          "taskChatModeDescription",
-          "taskChatMode.single",
-          "taskChatMode.bySource",
-          "taskChatMode.newChat",
           "openNewTopicOnCreate",
           "openNewTopicOnCreateDescription",
           "agentListLayout",
@@ -269,11 +261,6 @@ const sectionGroups = [
           "delegationVisibility.silent",
           "delegationVisibility.running",
           "delegationVisibility.always",
-          "delegationChatMode",
-          "delegationChatModeDescription",
-          "delegationChatMode.single",
-          "delegationChatMode.bySender",
-          "delegationChatMode.newChat",
           "nestedDelegation",
           "nestedDelegationDescription",
           "permissions",
@@ -992,25 +979,6 @@ export function SettingsPage({
                   label: t(`tasks.dispatchMode.${value}`),
                 }))}
               />
-              <SettingsChoiceRow
-                title={t("settings.taskChatMode")}
-                description={t("settings.taskChatModeDescription")}
-                value={taskDispatch.chatMode}
-                disabled={saveTaskDispatch.isPending}
-                onChange={(value) => {
-                  const chatMode = taskChatModes.find((mode) => mode === value);
-                  if (chatMode && chatMode !== taskDispatch.chatMode) {
-                    saveTaskDispatch.mutate(
-                      { ...taskDispatch, chatMode },
-                      { onError: (error) => toast.error(error.message) },
-                    );
-                  }
-                }}
-                options={taskChatModes.map((value) => ({
-                  value,
-                  label: t(`settings.taskChatMode.${value}`),
-                }))}
-              />
               <SettingsRow
                 id="settings-open-new-topic"
                 title={t("settings.openNewTopicOnCreate")}
@@ -1466,30 +1434,6 @@ export function SettingsPage({
                 options={delegationVisibilities.map((value) => ({
                   value,
                   label: t(`settings.delegationVisibility.${value}`),
-                }))}
-              />
-              <SettingsChoiceRow
-                title={t("settings.delegationChatMode")}
-                description={t("settings.delegationChatModeDescription")}
-                value={effectiveDelegationChatMode(delegationSettings)}
-                disabled={saveDelegationSettings.isPending}
-                onChange={(value) => {
-                  const chatMode = delegationChatModes.find(
-                    (mode) => mode === value,
-                  );
-                  if (
-                    chatMode &&
-                    chatMode !== effectiveDelegationChatMode(delegationSettings)
-                  ) {
-                    saveDelegationSettings.mutate(
-                      { ...delegationSettings, chatMode },
-                      { onError: (error) => toast.error(error.message) },
-                    );
-                  }
-                }}
-                options={delegationChatModes.map((value) => ({
-                  value,
-                  label: t(`settings.delegationChatMode.${value}`),
                 }))}
               />
               <SettingsRow

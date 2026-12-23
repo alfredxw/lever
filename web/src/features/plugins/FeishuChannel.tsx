@@ -674,13 +674,20 @@ export function FeishuChannel({
                     type="button"
                     variant="outline"
                     size="sm"
-                    onClick={() =>
-                      onOpenChat(
-                        bot.chatId!,
-                        bot.settings.agentId!,
-                        `${bot.brand === "lark" ? "Lark" : "Feishu"} · ${botDisplayName(bot, t("channels.feishu"))}`,
-                      )
-                    }
+                    onClick={() => {
+                      const title = `${bot.brand === "lark" ? "Lark" : "Feishu"} · ${botDisplayName(bot, t("channels.feishu"))}`;
+                      if (bot.dmSessionId && onOpenTopic) {
+                        onOpenTopic(
+                          bot.chatId!,
+                          bot.dmSessionId,
+                          bot.settings.agentId!,
+                          title,
+                          "topic",
+                        );
+                      } else {
+                        onOpenChat(bot.chatId!, bot.settings.agentId!, title);
+                      }
+                    }}
                   >
                     {t("channels.openChat")}
                     <ArrowUpRight data-icon="inline-end" />
@@ -2457,33 +2464,6 @@ export function FeishuChannel({
                             }
                           />
                         )}
-
-                        <FeishuChoiceRow
-                          title={t("channels.bot.sessionMapping")}
-                          description={t("channels.bot.sessionMappingDesc")}
-                          value={
-                            bot.settings.advanced.sessionMapping ||
-                            "single_chat_topics"
-                          }
-                          disabled={busy}
-                          options={[
-                            {
-                              value: "single_chat_topics",
-                              label: t(
-                                "channels.bot.sessionMapping.single_chat_topics",
-                              ),
-                            },
-                            {
-                              value: "per_feishu_chat",
-                              label: t(
-                                "channels.bot.sessionMapping.per_feishu_chat",
-                              ),
-                            },
-                          ]}
-                          onChange={(sessionMapping) =>
-                            patchAdvanced({ sessionMapping })
-                          }
-                        />
 
                         <FeishuRow
                           title={t("channels.bot.senderTag")}

@@ -3,6 +3,7 @@ import type {
   Conversation,
   DelegationSettings,
   Request,
+  Session,
 } from "../../api/types.gen.ts";
 import { effectiveDelegationVisibility } from "../../features/agents/delegationPolicyModel.ts";
 import {
@@ -103,30 +104,23 @@ function parseTime(timestamp?: string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+export function classifyChannelBadge(channel?: string): ChatSourceBadge {
+  const value = channel?.toLowerCase() ?? "";
+  if (value.includes("larkx")) return "larkx";
+  if (value === "feishu" || value === "lever.feishu") return "feishu";
+  if (value === "telegram" || value === "lever.telegram") return "telegram";
+  if (value === "slack" || value === "lever.slack") return "slack";
+  if (value === "discord" || value === "lever.discord") return "discord";
+  return "channel";
+}
+
 export function classifyChatSource(chat: Pick<Chat, "source" | "channel">): {
   group: ChatSourceGroup;
   badge: ChatSourceBadge;
 } {
   switch (chat.source) {
-    case "channel": {
-      const channel = chat.channel?.toLowerCase() ?? "";
-      if (channel.includes("larkx")) {
-        return { group: "channel", badge: "larkx" };
-      }
-      if (channel === "feishu" || channel === "lever.feishu") {
-        return { group: "channel", badge: "feishu" };
-      }
-      if (channel === "telegram" || channel === "lever.telegram") {
-        return { group: "channel", badge: "telegram" };
-      }
-      if (channel === "slack" || channel === "lever.slack") {
-        return { group: "channel", badge: "slack" };
-      }
-      if (channel === "discord" || channel === "lever.discord") {
-        return { group: "channel", badge: "discord" };
-      }
-      return { group: "channel", badge: "channel" };
-    }
+    case "channel":
+      return { group: "channel", badge: classifyChannelBadge(chat.channel) };
     case "automation":
       return { group: "automation", badge: "automation" };
     case "works":
@@ -134,6 +128,7 @@ export function classifyChatSource(chat: Pick<Chat, "source" | "channel">): {
     case "task":
     case "note":
     case "taskSource":
+    case "triage":
       return { group: "task", badge: "task" };
     case "delegation":
       return { group: "delegation", badge: "delegation" };
@@ -142,6 +137,65 @@ export function classifyChatSource(chat: Pick<Chat, "source" | "channel">): {
     default:
       return { group: "user", badge: "user" };
   }
+}
+
+export function classifySessionSource(
+  session?: Pick<
+    Partial<Session & Conversation>,
+    | "source"
+    | "channel"
+    | "automationId"
+    | "taskId"
+    | "comparison"
+    | "delegatedFrom"
+    | "delegationSender"
+  >,
+  chat?: Pick<Chat, "source" | "channel">,
+): {
+  group: ChatSourceGroup;
+  badge: ChatSourceBadge;
+} {
+  if (session?.channel?.channel) {
+    return {
+      group: "channel",
+      badge: classifyChannelBadge(session.channel.channel),
+    };
+  }
+  switch (session?.source) {
+    case "channel":
+      return {
+        group: "channel",
+        badge: classifyChannelBadge(session.channel?.channel ?? chat?.channel),
+      };
+    case "automation":
+      return { group: "automation", badge: "automation" };
+    case "works":
+    case "workItem":
+    case "task":
+    case "note":
+    case "taskSource":
+    case "triage":
+      return { group: "task", badge: "task" };
+    case "delegation":
+      return { group: "delegation", badge: "delegation" };
+    case "comparison":
+      return { group: "user", badge: "comparison" };
+  }
+  if (session?.automationId) {
+    return { group: "automation", badge: "automation" };
+  }
+  if (session?.taskId) {
+    return { group: "task", badge: "task" };
+  }
+  if (session?.comparison) {
+    return { group: "user", badge: "comparison" };
+  }
+  if (session?.delegatedFrom || session?.delegationSender) {
+    return { group: "delegation", badge: "delegation" };
+  }
+  return chat
+    ? classifyChatSource(chat)
+    : { group: "user", badge: "user" };
 }
 
 /**
@@ -163,7 +217,7 @@ export function preferredAgentChat<
 
 // Keep the continuous conversation even when a newer Chat only has topics.
 // Never route a direct message to a channel, task or automation by default.
-export function preferredMasterChat(
+export function preferredMainChat(
   overview: Pick<ChatHistoryOverview, "chats" | "conversations">,
   agentId: string,
 ): Chat | undefined {
@@ -173,7 +227,8 @@ export function preferredMasterChat(
       (!chat.source || chat.source === "user") &&
       !chat.channel &&
       !chat.taskId &&
-      !chat.noteId,
+      !chat.noteId &&
+      !chat.taskSourceId,
   );
   const mainIds = new Set(
     overview.conversations
@@ -187,6 +242,8 @@ export function preferredMasterChat(
   );
   return userChats.find((chat) => mainIds.has(chat.id)) ?? userChats[0];
 }
+
+export const preferredMasterChat = preferredMainChat;
 
 function aggregateStatus(
   runs: readonly ChatHistoryRun[],

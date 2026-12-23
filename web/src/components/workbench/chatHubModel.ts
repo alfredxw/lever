@@ -62,7 +62,7 @@ export function normalizeWorkspaceChatHub<
       existingHubs.find((tab) => tab.id === hubId) ?? existingHubs[0];
     const hubPane = tabPane(primaryHub);
     const needsChatModeMigration =
-      primaryHub.chatMode === "chat" && !primaryHub.expandedTopicId;
+      primaryHub.chatMode !== "chat" && primaryHub.chatMode !== "draft";
     const needsIdOrDupFix =
       existingHubs.length > 1 || primaryHub.id !== hubId;
     const hubInPreview =
@@ -78,7 +78,7 @@ export function normalizeWorkspaceChatHub<
       ...primaryHub,
       id: hubId,
       pane: hubPane,
-      ...(needsChatModeMigration ? { chatMode: undefined } : {}),
+      ...(needsChatModeMigration ? { chatMode: "chat" as const } : {}),
     } as T;
     let inserted = false;
     const tabs: T[] = [];
@@ -149,12 +149,14 @@ export function normalizeWorkspaceChatHub<
     mainChatTabs.find((tab) => tab.kind === "chat")?.id ??
     workspace.lastChatId;
 
-  const chatMode: ChatHubMode | undefined =
+  const chatMode: ChatHubMode =
     picked.kind === "chats"
-      ? picked.chatMode
+      ? picked.chatMode === "draft"
+        ? "draft"
+        : "chat"
       : picked.kind === "draft"
         ? "draft"
-        : undefined;
+        : "chat";
 
   const expandedTopicId =
     picked.kind === "chat" || picked.kind === "chats"

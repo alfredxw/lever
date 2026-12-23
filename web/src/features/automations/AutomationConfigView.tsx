@@ -13,11 +13,11 @@ import type {
   AutomationTarget,
   AutomationTrigger,
   Chat,
+  Conversation,
   Selection,
 } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { SearchableSelect } from "@/components/ui/searchable-select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -90,6 +90,7 @@ export function AutomationConfigView({
   plan,
   agents,
   chats,
+  conversations,
   eventSources,
   busy,
   jumpTarget,
@@ -99,6 +100,7 @@ export function AutomationConfigView({
   plan: Automation;
   agents: Agent[];
   chats: Chat[];
+  conversations?: Conversation[];
   eventSources: EventSourceOption[];
   busy: boolean;
   jumpTarget?: { section: AutomationConfigSection; seq: number };
@@ -128,11 +130,7 @@ export function AutomationConfigView({
     String(plan.trigger.batchSize ?? 1),
   );
   const [mode, setMode] = useState<AutomationDestination["mode"]>(
-    plan.destination.mode,
-  );
-  const [chatId, setChatId] = useState(plan.destination.chatId ?? "");
-  const [chatSource, setChatSource] = useState<"existing" | "dedicated">(
-    plan.destination.chatId ? "existing" : "dedicated",
+    plan.destination.mode === "newChat" ? "topic" : plan.destination.mode,
   );
   const [targets, setTargets] = useState<AutomationTarget[]>(() =>
     planTargets(plan),
@@ -166,9 +164,9 @@ export function AutomationConfigView({
     setSourceKey(eventSourceKey(editorEventSource(plan)));
     setSourceFields(editorEventSource(plan)?.config ?? {});
     setBatchSize(String(plan.trigger.batchSize ?? 1));
-    setMode(plan.destination.mode);
-    setChatId(plan.destination.chatId ?? "");
-    setChatSource(plan.destination.chatId ? "existing" : "dedicated");
+    setMode(
+      plan.destination.mode === "newChat" ? "topic" : plan.destination.mode,
+    );
     setTargets(planTargets(plan));
     setSelection(plan.selection);
     setNotifyPolicy(notifyPolicyOf(plan));
@@ -201,16 +199,21 @@ export function AutomationConfigView({
   const primaryAgent = agents.find((a) => a.id === primaryTarget?.agentId);
   const isMultiTarget = targets.length > 1;
   const isSessionWatch = Boolean(plan.sessionBound) || mode === "session";
+  const overviewConversations =
+    conversations ??
+    host.client.getQueryData<{ conversations?: Conversation[] }>(["overview"])
+      ?.conversations;
   const boundChat = plan.destination.chatId
     ? chats.find((c) => c.id === plan.destination.chatId)
     : undefined;
+  const boundSession = plan.destination.sessionId
+    ? overviewConversations?.find((c) => c.id === plan.destination.sessionId)
+    : undefined;
   const isChannelWatch =
-    isSessionWatch && Boolean(boundChat?.channel || deliverToChannel);
-  const ownedChats = chats.filter(
-    (c) => !c.channel && c.agentId === primaryTarget?.agentId,
-  );
-  const sharedMode = !isSessionWatch && mode !== "newChat" && !isMultiTarget;
-  const existingChat = sharedMode && chatSource === "existing";
+    isSessionWatch &&
+    Boolean(
+      boundChat?.channel || boundSession?.channel?.channel || deliverToChannel,
+    );
 
   const selectedSource = eventSources.find(
     (item) => item.pluginId + "/" + item.contribution.id === sourceKey,
@@ -250,8 +253,6 @@ export function AutomationConfigView({
     sourceFields?: Record<string, string>;
     batchSize?: string;
     mode?: AutomationDestination["mode"];
-    chatSource?: "existing" | "dedicated";
-    chatId?: string;
     targets?: AutomationTarget[];
     selection?: Selection | null;
     notifyPolicy?: NotifyPolicy;
@@ -274,10 +275,6 @@ export function AutomationConfigView({
       overrides && "selection" in overrides
         ? (overrides.selection ?? undefined)
         : selection;
-    const nextChatSource = overrides?.chatSource ?? chatSource;
-    const nextChatId = overrides?.chatId ?? chatId;
-    const useExisting =
-      !nextMulti && nextMode !== "newChat" && nextChatSource === "existing";
     const nextNotify = overrides?.notifyPolicy ?? notifyPolicy;
     const nextDelivery = overrides?.deliveryMode ?? deliveryMode;
     const nextWorkItem = overrides?.workItem ?? workItem;
@@ -286,7 +283,6 @@ export function AutomationConfigView({
       overrides?.deliverToChannel ?? deliverToChannel;
 
     if (!nextName || !nextPrompt || !nextTargets.length) return;
-    if (useExisting && !nextChatId) return;
 
     const first = nextTargets[0];
     if (!first?.agentId) return;
@@ -329,10 +325,9 @@ export function AutomationConfigView({
       destination: {
         mode: nextMode,
         agentId: first.agentId,
-        chatId: useExisting || nextMode === "session" ? nextChatId || plan.destination.chatId : undefined,
+        chatId: nextMode === "session" ? plan.destination.chatId : undefined,
         sessionId: nextMode === "session" ? plan.destination.sessionId : undefined,
-        workingCopyId:
-          nextMode !== "chat" || !useExisting ? first.workingCopyId : undefined,
+        workingCopyId: first.workingCopyId,
       },
       selection: nextMulti ? undefined : nextSelection,
       targets: normalizedTargets,
@@ -580,13 +575,9 @@ export function AutomationConfigView({
                         ];
                         setTargets(nextTargets);
                         setSelection(locked);
-                        setChatId("");
-                        setChatSource("dedicated");
                         commit({
                           targets: nextTargets,
                           selection: locked ?? null,
-                          chatId: "",
-                          chatSource: "dedicated",
                         });
                       }}
                     />
@@ -1166,7 +1157,7 @@ export function AutomationConfigView({
                     type="single"
                     variant="segmented"
                     size="sm"
-                    value={mode}
+                    value={mode === "chat" ? "chat" : "topic"}
                     disabled={savePlan.isPending}
                     onValueChange={(value) => {
                       if (!value) return;
@@ -1175,63 +1166,12 @@ export function AutomationConfigView({
                       commit({ mode: nextMode });
                     }}
                   >
-                    {(["topic", "chat", "newChat"] as const).map((id) => (
+                    {(["topic", "chat"] as const).map((id) => (
                       <ToggleGroupItem key={id} value={id}>
                         {t("automations.destinationOption." + id)}
                       </ToggleGroupItem>
                     ))}
                   </ToggleGroup>
-                  {sharedMode && (
-                    <ToggleGroup
-                      type="single"
-                      variant="segmented"
-                      size="sm"
-                      value={chatSource}
-                      disabled={savePlan.isPending}
-                      onValueChange={(value) => {
-                        if (!value) return;
-                        const nextSrc = value as "existing" | "dedicated";
-                        setChatSource(nextSrc);
-                        if (nextSrc === "dedicated") {
-                          setChatId("");
-                          commit({ chatSource: "dedicated", chatId: "" });
-                        }
-                      }}
-                    >
-                      <ToggleGroupItem
-                        value="existing"
-                        disabled={!ownedChats.length}
-                      >
-                        {t("automations.chatSource.existing")}
-                      </ToggleGroupItem>
-                      <ToggleGroupItem value="dedicated">
-                        {t("automations.chatSource.dedicated")}
-                      </ToggleGroupItem>
-                    </ToggleGroup>
-                  )}
-                  {existingChat && (
-                    <SearchableSelect
-                      id="automation-inline-chat"
-                      label={t("workspace.chat")}
-                      className="automation-compact-select"
-                      value={chatId}
-                      placeholder={t("automations.selectChat")}
-                      searchLabel={t("conversationSearch.searchChats")}
-                      emptyLabel={t("tasks.noMatches")}
-                      disabled={savePlan.isPending || !ownedChats.length}
-                      onChange={(nextChat) => {
-                        setChatId(nextChat);
-                        commit({
-                          chatSource: "existing",
-                          chatId: nextChat,
-                        });
-                      }}
-                      options={ownedChats.map((item) => ({
-                        id: item.id,
-                        label: displayChatTitle(item, t),
-                      }))}
-                    />
-                  )}
                 </div>
               )}
             </div>

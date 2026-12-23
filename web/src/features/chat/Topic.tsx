@@ -1833,8 +1833,9 @@ function TopicConversationContent({
   const { data: channelSummaries } = useChannelSummaries(
     enabled && Boolean(parentChat?.channel || session.channel),
   );
+  const effectiveChannel = session.channel?.channel ?? parentChat?.channel;
   const isFeishuBotChat = isReadOnlyBotChannel(
-    parentChat?.channel,
+    effectiveChannel,
     channelSummaries,
   );
   const effectiveTaskId =

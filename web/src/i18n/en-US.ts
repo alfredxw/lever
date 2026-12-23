@@ -174,11 +174,11 @@ export const enUS = {
   "automations.unit.hours": "Hours",
   "automations.destination": "Destination",
   "automations.destination.topic": "New Topic each run",
-  "automations.destination.chat": "Continue the same Chat",
-  "automations.destination.newChat": "New Chat each run",
-  "automations.destinationOption.topic": "New Topic",
-  "automations.destinationOption.chat": "Same Chat",
-  "automations.destinationOption.newChat": "New Chat",
+  "automations.destination.chat": "Reuse one fixed Topic",
+  "automations.destination.newChat": "New Topic each run",
+  "automations.destinationOption.topic": "New Topic each run",
+  "automations.destinationOption.chat": "Reuse fixed Topic",
+  "automations.destinationOption.newChat": "New Topic each run",
   "automations.owner": "Agent",
   "automations.agentRequired":
     "Create an Agent on the Agents page to run this loop.",
@@ -1941,10 +1941,10 @@ export const enUS = {
   "channels.bot.dmMode": "Direct message style",
   "channels.bot.dmMode.continuous": "Continuous DM",
   "channels.bot.dmMode.continuousDesc":
-    "Keep a single ongoing conversation, ideal for a daily assistant.",
+    "Keep one fixed ongoing Topic under the target Agent's main Chat, ideal for a daily assistant.",
   "channels.bot.dmMode.topic": "Topic per message",
   "channels.bot.dmMode.topicDesc":
-    "Start an isolated thread for each new DM to keep parallel tasks separate.",
+    "Start an isolated Topic under the target Agent's main Chat for each new DM.",
   "channels.bot.replyStyle": "Reply format",
   "channels.bot.replyStyle.card": "Markdown card",
   "channels.bot.replyStyle.cardDesc":
@@ -1997,7 +1997,7 @@ export const enUS = {
   "channels.bot.nav.access": "Access & Safety",
   "channels.bot.nav.accessDesc": "Manage pending requests, admins, DM access, blocklist, and approval boundaries.",
   "channels.bot.nav.advanced": "Advanced",
-  "channels.bot.nav.advancedDesc": "Configure reactions, Lever Chat archiving, app credentials, and bot maintenance.",
+  "channels.bot.nav.advancedDesc": "Configure reactions, sender tags, app credentials, and bot maintenance.",
   "channels.bot.sectionConversation": "Conversation & Context (Defaults)",
   "channels.bot.sectionReplyStyle": "Feishu Reply Appearance",
   "channels.bot.sectionAccessMembers": "Members & Admission",

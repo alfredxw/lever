@@ -99,11 +99,7 @@ test("/side hides without history, branches in parallel from active Chat, and ch
 
   await page.reload();
   await page
-    .getByRole("button", { name: agent.name, exact: true })
-    .first()
-    .click();
-  await page
-    .getByRole("button", { name: /primary design: keep SQLite WAL enabled/ })
+    .getByRole("button", { name: `打开 ${agent.name} 的对话`, exact: true })
     .first()
     .click();
 

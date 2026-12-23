@@ -24,12 +24,10 @@ import {
 } from "@/components/ui/dialog";
 import { FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { SearchableSelect } from "@/components/ui/searchable-select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
-import { displayChatTitle } from "@/features/chat/conversationTitle";
 import { TaskAgentSelect } from "@/features/tasks/TaskAgentSelect";
 import { WorkingDirectoryPicker } from "@/features/worktrees/WorkingDirectoryPicker";
 import { availableGroup, useWorkingCopies } from "@/features/worktrees/queries";
@@ -103,7 +101,9 @@ export function AutomationEditor({
   );
   const scheduleValue = scheduleInput(schedule);
   const [mode, setMode] = useState<AutomationDestination["mode"]>(
-    plan?.destination.mode ?? "topic",
+    plan?.destination.mode === "newChat"
+      ? "topic"
+      : (plan?.destination.mode ?? "topic"),
   );
   const [agentId, setAgent] = useState(
     plan?.destination.agentId ??
@@ -114,10 +114,6 @@ export function AutomationEditor({
   const [extraTargets, setExtraTargets] = useState<AutomationTarget[]>(
     () => plan?.targets?.slice(1) ?? [],
   );
-  const [chatId, setChat] = useState(plan?.destination.chatId ?? "");
-  const [chatSource, setChatSource] = useState<
-    "existing" | "dedicated" | undefined
-  >(plan ? (plan.destination.chatId ? "existing" : "dedicated") : undefined);
   const [copyId, setCopy] = useState(plan?.destination.workingCopyId);
   const [selection, setSelection] = useState<Selection | undefined>(
     plan?.selection ?? plan?.targets?.[0]?.selection,
@@ -141,12 +137,8 @@ export function AutomationEditor({
   const [advancedOpen, setAdvancedOpen] = useState(true);
 
   const agent = agents.find((item) => item.id === agentId);
-  const ownedChats = chats.filter((item) => item.agentId === agentId);
-  const shared = mode !== "newChat" && extraTargets.length === 0;
-  const target = chatSource ?? "dedicated";
-  const existing = shared && target === "existing";
-  const chat = ownedChats.find((item) => item.id === chatId);
-  const groupApplicable = !!agent && (mode !== "chat" || !existing);
+  void chats;
+  const groupApplicable = !!agent;
   const copies = useWorkingCopies(agentId, groupApplicable);
   const selectedCopy = copies.data?.find((copy) => copy.id === copyId);
   const runtimeCwd = selectedCopy
@@ -183,7 +175,6 @@ export function AutomationEditor({
     !!prompt.trim() &&
     !!agent &&
     extraTargets.every((item) => !!item.agentId) &&
-    (!existing || !!chat) &&
     (!groupApplicable ||
       !copyId ||
       availableGroup(copies.data?.find((copy) => copy.id === copyId))) &&
@@ -215,8 +206,6 @@ export function AutomationEditor({
     const primary = ids[0] ?? "";
     if (primary !== agentId) {
       setAgent(primary);
-      setChat("");
-      setChatSource(undefined);
       setCopy(undefined);
       setSelection(undefined);
     }
@@ -312,7 +301,7 @@ export function AutomationEditor({
               destination: {
                 mode,
                 agentId,
-                chatId: existing || mode === "session" ? chatId || plan?.destination.chatId : undefined,
+                chatId: mode === "session" ? plan?.destination.chatId : undefined,
                 sessionId: mode === "session" ? plan?.destination.sessionId : undefined,
                 workingCopyId: groupApplicable ? copyId : undefined,
               },
@@ -423,8 +412,6 @@ export function AutomationEditor({
                         disabled={save.isPending}
                         onChange={(value) => {
                           setAgent(value);
-                          setChat("");
-                          setChatSource(undefined);
                           setCopy(undefined);
                           setSelection(undefined);
                         }}
@@ -738,7 +725,7 @@ export function AutomationEditor({
                     <ToggleRow
                       {...selectProps}
                       label={t("automations.destination")}
-                      value={mode}
+                      value={mode === "chat" ? "chat" : "topic"}
                       onChange={(nextMode) => {
                         setMode(nextMode);
                         if (!memoryTouched) {
@@ -747,54 +734,11 @@ export function AutomationEditor({
                           );
                         }
                       }}
-                      options={(["topic", "chat", "newChat"] as const).map(
-                        (id) => ({
-                          id,
-                          label: t("automations.destinationOption." + id),
-                        }),
-                      )}
+                      options={(["topic", "chat"] as const).map((id) => ({
+                        id,
+                        label: t("automations.destinationOption." + id),
+                      }))}
                     />
-                    {shared && (
-                      <ToggleRow
-                        {...selectProps}
-                        label={t("automations.chatSource")}
-                        value={target}
-                        onChange={(value) => {
-                          setChatSource(value);
-                          setCopy(undefined);
-                        }}
-                        options={[
-                          {
-                            id: "existing",
-                            label: t("automations.chatSource.existing"),
-                            disabled: !ownedChats.length,
-                          },
-                          {
-                            id: "dedicated",
-                            label: t("automations.chatSource.dedicated"),
-                          },
-                        ]}
-                      />
-                    )}
-                    {existing && (
-                      <FormRow id="automation-chat" label={t("workspace.chat")}>
-                        <SearchableSelect
-                          id="automation-chat"
-                          label={t("workspace.chat")}
-                          className="automation-choice"
-                          value={chat?.id}
-                          placeholder={t("automations.selectChat")}
-                          searchLabel={t("conversationSearch.searchChats")}
-                          emptyLabel={t("tasks.noMatches")}
-                          disabled={save.isPending || !ownedChats.length}
-                          onChange={setChat}
-                          options={ownedChats.map((item) => ({
-                            id: item.id,
-                            label: displayChatTitle(item, t),
-                          }))}
-                        />
-                      </FormRow>
-                    )}
                     {agent &&
                       groupApplicable &&
                       (copyId || copies.data?.some(availableGroup)) && (

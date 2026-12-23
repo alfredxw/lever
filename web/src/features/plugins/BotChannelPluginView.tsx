@@ -87,10 +87,18 @@ export function BotChannelPluginView({
   plugin,
   agents,
   onOpenChat,
+  onOpenTopic,
 }: {
   plugin: Plugin;
   agents: Agent[];
   onOpenChat?: (chatId: string, agentId: string, title: string) => void;
+  onOpenTopic?: (
+    chatId: string,
+    sessionId: string,
+    agentId: string,
+    title: string,
+    kind: "main" | "topic",
+  ) => void;
 }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -518,6 +526,7 @@ export function BotChannelPluginView({
             });
           }}
           onOpenChat={onOpenChat}
+          onOpenTopic={onOpenTopic}
         />
       )}
 
@@ -621,6 +630,7 @@ function BotDetailSection({
   onAddOverride,
   onRemoveOverride,
   onOpenChat,
+  onOpenTopic,
 }: {
   plugin: Plugin;
   bot: BotInstanceView;
@@ -645,6 +655,13 @@ function BotDetailSection({
   onAddOverride: () => void;
   onRemoveOverride: (id: string) => void;
   onOpenChat?: (chatId: string, agentId: string, title: string) => void;
+  onOpenTopic?: (
+    chatId: string,
+    sessionId: string,
+    agentId: string,
+    title: string,
+    kind: "main" | "topic",
+  ) => void;
 }) {
   const { t } = useTranslation();
   const [adminsDraft, setAdminsDraft] = useState(
@@ -713,18 +730,26 @@ function BotDetailSection({
                 {t("channels.generic.test")}
               </Button>
             )}
-            {bot.chatId && botAgentId && onOpenChat && (
+            {bot.chatId && botAgentId && (onOpenChat || onOpenTopic) && (
               <Button
                 type="button"
                 variant="outline"
                 size="xs"
-                onClick={() =>
-                  onOpenChat(
-                    bot.chatId!,
-                    botAgentId,
-                    bot.settings.displayName || bot.botName || bot.id,
-                  )
-                }
+                onClick={() => {
+                  const title =
+                    bot.settings.displayName || bot.botName || bot.id;
+                  if (bot.dmSessionId && onOpenTopic) {
+                    onOpenTopic(
+                      bot.chatId!,
+                      bot.dmSessionId,
+                      botAgentId,
+                      title,
+                      "topic",
+                    );
+                  } else if (onOpenChat) {
+                    onOpenChat(bot.chatId!, botAgentId, title);
+                  }
+                }}
               >
                 <MessageSquare data-icon="inline-start" />
                 {t("channels.openChat")}

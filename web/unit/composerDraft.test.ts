@@ -52,7 +52,7 @@ Object.defineProperty(globalThis, "localStorage", {
 function emptyDraft(overrides: Partial<Draft> = {}): Draft {
   return {
     content: textPrompt(""),
-    topic: true,
+    topic: false,
     files: [],
     quote: null,
     ...overrides,
@@ -261,15 +261,15 @@ test("clearComposerDraft clears unsent input and preserves explicit model select
   assert.equal(storage.getItem("lever:composer:draft:agent-1"), null);
 
   saveComposerDraft(
-    "chat-continuous",
-    emptyDraft({ content: textPrompt("连续对话草稿"), topic: false }),
+    "chat-topic-mode",
+    emptyDraft({ content: textPrompt("话题模式草稿"), topic: true }),
   );
-  clearComposerDraft("chat-continuous");
-  assert.equal(hasStoredComposerInput("chat-continuous"), false);
+  clearComposerDraft("chat-topic-mode");
+  assert.equal(hasStoredComposerInput("chat-topic-mode"), false);
   const keptMode = JSON.parse(
-    storage.getItem("lever:composer:chat-continuous") ?? "null",
+    storage.getItem("lever:composer:chat-topic-mode") ?? "null",
   );
-  assert.equal(keptMode?.topic, false);
+  assert.equal(keptMode?.topic, true);
 });
 
 test("formatDraftPreview falls back cleanly across draft content kinds", () => {

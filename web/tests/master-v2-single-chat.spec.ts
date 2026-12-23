@@ -96,7 +96,7 @@ test("Master single-chat + floating tasks pad + native Files/Browser split pane 
   });
 
   // Switch Composer to Topic mode, send one Topic, and verify it appears in the V2 embedded Tasks pad
-  // AND Composer auto-switches back to Chat mode.
+  // AND Composer remembers the explicit Topic mode without auto-snapping back.
   const topicToggle = inboxPage.locator(".composer-mode-button").first();
   await expect(topicToggle).toBeVisible();
   await topicToggle.click();
@@ -105,10 +105,10 @@ test("Master single-chat + floating tasks pad + native Files/Browser split pane 
   await page.keyboard.type("排查 OAuth 并发刷新锁");
   await page.keyboard.press("Enter");
 
-  // Auto-snap back to Chat mode in Master!
-  await expect(topicToggle).toHaveAttribute("aria-pressed", "false", {
-    timeout: 10_000,
-  });
+  // Mode toggle stays on Topic (no forced auto-snap back).
+  await expect(topicToggle).toHaveAttribute("aria-pressed", "true");
+  await topicToggle.click();
+  await expect(topicToggle).toHaveAttribute("aria-pressed", "false");
 
   // 1. Old ChatActiveStrip second bar must NOT appear inside Master.
   await expect(inboxPage.locator(".chat-active-strip")).toHaveCount(0);

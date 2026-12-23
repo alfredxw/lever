@@ -51,6 +51,7 @@ import {
   masterChatStatus,
   masterMainThreadStatus,
   preferredAgentChat,
+  preferredMainChat,
   preferredMasterChat,
 } from "@/components/workbench/chatHistoryModel";
 import { hasAgentSessions } from "@/components/workbench/chatHubModel";
@@ -2369,10 +2370,13 @@ export default function App({
     () =>
       isMaster
         ? masterChat
-        : selectedAddr
-          ? preferredAgentChat(activityChats, selectedAddr.agentId)
-          : undefined,
-    [activityChats, selectedAddr, isMaster, masterChat],
+        : selectedAddr && selectedOverview
+          ? (preferredMainChat(selectedOverview, selectedAddr.agentId) ??
+            preferredAgentChat(activityChats, selectedAddr.agentId))
+          : selectedAddr
+            ? preferredAgentChat(activityChats, selectedAddr.agentId)
+            : undefined,
+    [activityChats, selectedAddr, selectedOverview, isMaster, masterChat],
   );
   const fallback = useMemo<Workspace>(
     () => ({
@@ -2381,15 +2385,15 @@ export default function App({
             {
               id: chatHubTabId(selected),
               kind: "chats",
-              title: t("chat.activeChatsAll"),
-              chatMode: isMaster ? "chat" : "all",
+              title: t("workspace.chat"),
+              chatMode: "chat",
               chatId: firstChat.id,
             },
           ]
         : [],
       selected: firstChat ? chatHubTabId(selected) : "",
     }),
-    [firstChat, isMaster, selected, t],
+    [firstChat, selected, t],
   );
   const {
     workspaces,
@@ -2437,9 +2441,9 @@ export default function App({
       let title = tab.title;
       if (tab.kind === "chats")
         title = t(
-          isMaster && tab.chatMode === "chat"
-            ? "workspace.chat"
-            : "chat.activeChatsAll",
+          tab.chatMode === "all"
+            ? "chat.activeChatsAll"
+            : "workspace.chat",
         );
       else if (tab.kind === "chat") title = chatTitles.get(tab.id) ?? title;
       else if (tab.kind === "topic")
@@ -2936,11 +2940,23 @@ export default function App({
       const pendingSessions = new Set(
         activity.requests.map((request) => request.sessionId),
       );
+      const canonicalMainChatIdByAgent = new Map<string, string>();
+      for (const item of activity.agents) {
+        if (item.archived) continue;
+        const canonical = preferredMainChat(activity, item.id);
+        if (canonical) canonicalMainChatIdByAgent.set(item.id, canonical.id);
+      }
       let hostWarnings: Map<string, AutoClearEvaluation> | undefined;
       for (const conversation of activity.conversations) {
         const owner = agentsById.get(conversation.agentId);
         const chat = chatsById.get(conversation.chatId);
         if (!owner || owner.archived || !chat) continue;
+        if (
+          conversation.kind === "main" &&
+          conversation.chatId === canonicalMainChatIdByAgent.get(owner.id)
+        ) {
+          continue;
+        }
         const sessionRuns = runsBySession.get(conversation.id);
         const hasActiveOrWaitingRun = Boolean(
           sessionRuns?.some(
@@ -3566,7 +3582,7 @@ export default function App({
     agentKey: string,
     chatId: string,
     {
-      chatMode = "all",
+      chatMode = "chat",
       pane,
       activatePane = true,
       clearExpandedTopic = false,
@@ -3590,7 +3606,7 @@ export default function App({
     const keepAggregate =
       keepAggregateIfActive &&
       existingHub &&
-      (existingHub.chatMode === "all" || existingHub.chatMode === undefined);
+      existingHub.chatMode === "all";
     const resolvedMode = preserveExistingMode
       ? existingHub?.chatMode
       : keepAggregate
@@ -3604,10 +3620,12 @@ export default function App({
       {
         id: hubId,
         kind: "chats",
-        title: t("chat.activeChatsAll"),
+        title: t(
+          resolvedMode === "all" ? "chat.activeChatsAll" : "workspace.chat",
+        ),
         ...(resolvedMode !== undefined
           ? { chatMode: resolvedMode }
-          : { chatMode: undefined }),
+          : { chatMode: "chat" as const }),
         chatId: resolvedChatId,
         ...(clearExpandedTopic ? { expandedTopicId: undefined } : {}),
       },
@@ -3675,7 +3693,7 @@ export default function App({
       tabId = `topic:${mainSession.id}`;
     } else {
       tabId = openChatInHub(agentKey, chatId, {
-        chatMode: "all",
+        chatMode: "chat",
         clearExpandedTopic: true,
       });
     }
@@ -3843,8 +3861,11 @@ export default function App({
         item.id === hubId && item.kind === "chats",
     );
     const hostOverview = overviewsByHost.get(hostId);
-    const hasSessions = hasAgentSessions(hostOverview?.conversations, agentId);
+    const canonicalChat = hostOverview
+      ? preferredMainChat(hostOverview, agentId)
+      : undefined;
     const preferredChatId =
+      canonicalChat?.id ??
       existingHub?.chatId ??
       hostOverview?.chats.find((chat) => chat.agentId === agentId)?.id;
     const openStandaloneDraft =
@@ -3858,11 +3879,8 @@ export default function App({
       : {
           id: hubId,
           kind: "chats",
-          title: t("chat.activeChatsAll"),
-          chatMode:
-            hasSessions && (agentKey !== secretaryEntry?.key || masterChat)
-              ? "all"
-              : "draft",
+          title: t("workspace.chat"),
+          chatMode: canonicalChat ? "chat" : "draft",
           ...(preferredChatId ? { chatId: preferredChatId } : {}),
           expandedTopicId: undefined,
         };
@@ -3914,7 +3932,7 @@ export default function App({
       return;
     }
     const hubId = openChatInHub(agentKey, chatId, {
-      chatMode: agentKey === secretaryEntry?.key ? "chat" : "all",
+      chatMode: "chat",
       pane: fallbackPane,
       activatePane: focus,
       clearExpandedTopic: true,
@@ -3963,9 +3981,12 @@ export default function App({
         ? ({
             id: chatHubTabId(selected),
             kind: "chats",
-            title: t("chat.activeChatsAll"),
-            chatMode: "all",
-            chatId: chats[0].id,
+            title: t("workspace.chat"),
+            chatMode: "chat",
+            chatId:
+              (selectedOverview
+                ? preferredMainChat(selectedOverview, rawAgentId)?.id
+                : undefined) ?? chats[0].id,
           } satisfies WorkspaceTab)
         : newChat(selectedHostId, rawAgentId));
     openTab(target, selected, undefined, {
@@ -3976,10 +3997,13 @@ export default function App({
       if (target.expandedTopicId) return target.expandedTopicId;
       if (
         target.chatMode === "draft" ||
-        (target.chatMode !== "chat" &&
+        (target.chatMode === "all" &&
           hasAgentSessions(selectedOverview?.conversations, rawAgentId))
       ) return draftChatId(rawAgentId);
       return chats.find((chat) => chat.id === target.chatId)?.id ??
+        (selectedOverview
+          ? preferredMainChat(selectedOverview, rawAgentId)?.id
+          : undefined) ??
         preferredAgentChat(chats, rawAgentId)?.id ??
         draftChatId(rawAgentId);
     }
@@ -4137,7 +4161,7 @@ export default function App({
         openTab(detachedChat, agentKey, chatPane, { activatePane: false });
       } else {
         openChatInHub(agentKey, chatId, {
-          chatMode: "all",
+          chatMode: "chat",
           pane: chatPane,
           activatePane: false,
           keepAggregateIfActive: true,
@@ -4223,7 +4247,7 @@ export default function App({
       );
     } else {
       openChatInHub(agentKey, chat.id, {
-        chatMode: "all",
+        chatMode: "chat",
         pane: targetPane,
         clearExpandedTopic: true,
       });
@@ -4303,7 +4327,7 @@ export default function App({
         openedTabId = detached.id;
       } else {
         openedTabId = openChatInHub(agentKey, chatId, {
-          chatMode: "all",
+          chatMode: "chat",
           pane: inlinePane,
           keepAggregateIfActive: true,
         });
@@ -4359,7 +4383,7 @@ export default function App({
         if (fromSidebar && !mode) setChatTopic(agentKey, chatId);
       } else {
         openedTabId = openChatInHub(agentKey, chatId, {
-          chatMode: "all",
+          chatMode: "chat",
           clearExpandedTopic: Boolean(
             (fromSidebar && !mode) || (runId && !topicId),
           ),
@@ -4559,7 +4583,7 @@ export default function App({
       );
     } else {
       openChatInHub(agentKey, chatId, {
-        chatMode: "all",
+        chatMode: "chat",
         pane: targetPane,
         keepAggregateIfActive: true,
         clearExpandedTopic: true,
@@ -6171,7 +6195,6 @@ export default function App({
   function openAgentChat(hostId: HostId, target: Agent) {
     const agentKey = agentAddressKey(hostId, target.id);
     const hostOverview = overviewsByHost.get(hostId);
-    const hostActivity = activitiesByHost.get(hostId);
     if (agentKey === secretaryEntry?.key) {
       if (masterChat) {
         openChatInHub(agentKey, masterChat.id, {
@@ -6184,16 +6207,14 @@ export default function App({
       }
       return;
     }
-    const remembered = workspaces[agentKey]?.lastChatId;
-    const chat =
-      hostOverview?.chats.find(
-        (chat) => chat.agentId === target.id && chat.id === remembered,
-      ) ??
-      (hostActivity
-        ? preferredAgentChat(hostActivity.chats, target.id)
-        : undefined);
-    if (chat) {
-      openChatInHub(agentKey, chat.id, { preserveExistingMode: true });
+    const canonicalChat = hostOverview
+      ? preferredMainChat(hostOverview, target.id)
+      : undefined;
+    if (canonicalChat) {
+      openChatInHub(agentKey, canonicalChat.id, {
+        chatMode: "chat",
+        clearExpandedTopic: true,
+      });
       choose(agentKey);
     } else if (!target.archived) {
       newChat(hostId, target.id, "main");
@@ -7251,7 +7272,7 @@ export default function App({
                                 key={selected}
                                 agent={agent}
                                 agents={agents}
-                                defaultToMain={isMaster}
+                                defaultToMain
                                 chats={activityChats}
                                 conversations={
                                   selectedActivity?.conversations ?? []
@@ -7603,6 +7624,7 @@ export default function App({
                                           !active ? null : t.kind ===
                                           "draft" ? (
                                           <NewChat
+                                            defaultToMain
                                             visible={active}
                                             agent={panelAgent}
                                             agents={panelAgents}
@@ -7622,6 +7644,12 @@ export default function App({
                                             const isChatHub =
                                               t.kind === "chats";
                                             const panelFirstChat =
+                                              (panelOverview
+                                                ? preferredMainChat(
+                                                    panelOverview,
+                                                    panelAgent.id,
+                                                  )
+                                                : undefined) ??
                                               preferredAgentChat(
                                                 (
                                                   panelActivity?.chats ??
@@ -7735,10 +7763,7 @@ export default function App({
                                                 }
                                                 positions={panelPositions}
                                                 tabId={t.id}
-                                                defaultToMain={
-                                                  isChatHub &&
-                                                  owner === secretaryEntry?.key
-                                                }
+                                                defaultToMain={isChatHub}
                                                 standalone={!isChatHub}
                                                 chatMode={
                                                   isChatHub

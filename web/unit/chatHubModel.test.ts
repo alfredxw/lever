@@ -61,7 +61,7 @@ test("normalizeWorkspaceChatHub merges v0.3.0 main-pane chats into one hub and p
   );
   const hub = normalized.tabs[1];
   assert.equal(hub.chatId, "c2");
-  assert.equal(hub.chatMode, undefined);
+  assert.equal(hub.chatMode, "chat");
   assert.equal(hub.expandedTopicId, "t9");
   assert.equal(normalized.selected, hubId);
   assert.equal(normalized.sideSelected, "c3");
@@ -99,7 +99,7 @@ test("normalizeWorkspaceChatHub preserves active draft and leaves shared workspa
   assert.equal(normalizeWorkspaceChatHub("shared", shared), shared);
 });
 
-test("normalizeWorkspaceChatHub preserves right-pane hub, standalone main tabs, and migrates legacy single-chat hub mode", () => {
+test("normalizeWorkspaceChatHub preserves right-pane hub, standalone main tabs, and migrates legacy aggregate hub mode to single-chat", () => {
   const hubId = chatHubTabId("a3");
   const rightHub = {
     tabs: [
@@ -110,7 +110,7 @@ test("normalizeWorkspaceChatHub preserves right-pane hub, standalone main tabs, 
         kind: "chats",
         title: "全部会话",
         pane: "side" as const,
-        chatMode: "chat" as const,
+        chatMode: "all" as const,
         chatId: "c1",
       },
     ],
@@ -126,7 +126,7 @@ test("normalizeWorkspaceChatHub preserves right-pane hub, standalone main tabs, 
       { id: hubId, kind: "chats", pane: "side" },
     ],
   );
-  assert.equal(normalized.tabs[2].chatMode, undefined);
+  assert.equal(normalized.tabs[2].chatMode, "chat");
   assert.equal(normalized.selected, "topic:m1");
   assert.equal(normalized.sideSelected, hubId);
   assert.equal(normalizeWorkspaceChatHub("a3", normalized), normalized);

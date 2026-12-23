@@ -34,6 +34,7 @@ import type {
 import {
   buildChatHistory,
   classifyChatSource,
+  classifySessionSource,
   type ChatSourceGroup,
 } from "@/components/workbench/chatHistoryModel";
 import { hasAgentSessions } from "@/components/workbench/chatHubModel";
@@ -105,7 +106,7 @@ import {
   useComposerDraftActivity,
   useComposerDraftSummary,
 } from "./composerDraft";
-import { displayChatTitle } from "./conversationTitle";
+import { displayChatTitle, formatChannelOrigin } from "./conversationTitle";
 import {
   ChatActiveStrip,
   type TopicChatFacetOption,
@@ -448,9 +449,7 @@ function ChatContent(props: ChatProps) {
   const canAggregate =
     !standalone && hasAnyAgentSessions && !aggregateUnsupported;
   const wantAggregate =
-    !draftActive &&
-    canAggregate &&
-    (effectiveMode ? effectiveMode === "all" : true);
+    !draftActive && canAggregate && effectiveMode === "all";
   const agentTopicsView = useInfiniteQuery({
     ...agentTopicsQuery(agent.id, anchor),
     enabled: enabled && wantAggregate,
@@ -1018,9 +1017,7 @@ function ChatContent(props: ChatProps) {
       const sourceChat = aggregateAll
         ? chatsById.get(session.chatId)
         : chatMeta;
-      const classified = sourceChat
-        ? classifyChatSource(sourceChat)
-        : { group: "user" as const, badge: "user" as const };
+      const classified = classifySessionSource(session, sourceChat);
       const localOnly = Boolean(sourceChat?.localOnly);
       sourceCounts.set(
         classified.group,
@@ -1092,17 +1089,23 @@ function ChatContent(props: ChatProps) {
               convById.get(hf.sessionId)?.chatId === chatId,
           }
         : undefined;
-      const classified = item.sourceChat
-        ? classifyChatSource(item.sourceChat)
-        : { group: "user" as const, badge: "user" as const };
+      const classified = classifySessionSource(item.session, item.sourceChat);
       const showChatSource =
-        aggregateAll && (classified.group !== "user" || item.localOnly);
+        classified.group !== "user" ||
+        classified.badge !== "user" ||
+        (aggregateAll && item.localOnly);
+      const chatSourceTitle = item.session.channel
+        ? formatChannelOrigin(item.session.channel, t) ||
+          chatSourceBadgeLabel(classified.badge, t)
+        : item.sourceChat &&
+            item.sourceChat.source &&
+            item.sourceChat.source !== "user"
+          ? displayChatTitle(item.sourceChat, t)
+          : chatSourceBadgeLabel(classified.badge, t);
       const chatSource = showChatSource
         ? {
             id: item.session.chatId,
-            title: item.sourceChat
-              ? displayChatTitle(item.sourceChat, t)
-              : t("workspace.chat"),
+            title: chatSourceTitle,
             group: classified.group,
             badge: classified.badge,
             localOnly: item.localOnly,
@@ -1210,9 +1213,7 @@ function ChatContent(props: ChatProps) {
       const sourceChat = aggregateAll
         ? chatsById.get(session.chatId)
         : chatMeta;
-      const sourceGroup = sourceChat
-        ? classifyChatSource(sourceChat).group
-        : "user";
+      const sourceGroup = classifySessionSource(session, sourceChat).group;
       const conv = agentOverview?.conversations.find(
         (c) => c.id === session.id,
       );
@@ -1876,7 +1877,7 @@ function ChatContent(props: ChatProps) {
     );
   }
 
-  const masterSingleChat = Boolean(defaultToMain && !standalone && !draftActive);
+  const singleMainChat = Boolean(defaultToMain && !standalone && !draftActive);
   if (!hasOverview) {
     return activeView.error ? (
       <ErrorNotice error={activeView.error} retry={() => void activeView.refetch()} />
@@ -1887,28 +1888,30 @@ function ChatContent(props: ChatProps) {
   if (draftActive) {
     return (
       <div className="chat-panel" ref={panel}>
-        <ChatActiveStrip
-          agentName={agent.name}
-          currentChatId=""
-          currentChatTitle=""
-          switchGroups={switchGroups}
-          aggregateAll={false}
-          canAggregate={canAggregate}
-          draftActive
-          onSelectAggregate={selectAggregate}
-          onSelectChat={selectSpecificChat}
-          onSelectTopic={onExpand}
-          onDetachChat={onDetachChat}
-          onPrefetchChat={onPrefetchChat}
-          onCancelDraft={chatId || activeChats.length > 0 ? cancelDraft : undefined}
-          onSearchMessages={onSearchMessages}
-          showTopicFilters={false}
-          filter={topicFilter}
-          counts={topicFilterCounts}
-          onFilterChange={setTopicFilter}
-          foldCleared={foldCleared}
-          onFoldClearedChange={setFoldCleared}
-        />
+        {!defaultToMain && (
+          <ChatActiveStrip
+            agentName={agent.name}
+            currentChatId=""
+            currentChatTitle=""
+            switchGroups={switchGroups}
+            aggregateAll={false}
+            canAggregate={canAggregate}
+            draftActive
+            onSelectAggregate={selectAggregate}
+            onSelectChat={selectSpecificChat}
+            onSelectTopic={onExpand}
+            onDetachChat={onDetachChat}
+            onPrefetchChat={onPrefetchChat}
+            onCancelDraft={chatId || activeChats.length > 0 ? cancelDraft : undefined}
+            onSearchMessages={onSearchMessages}
+            showTopicFilters={false}
+            filter={topicFilter}
+            counts={topicFilterCounts}
+            onFilterChange={setTopicFilter}
+            foldCleared={foldCleared}
+            onFoldClearedChange={setFoldCleared}
+          />
+        )}
         <div className="chat-view-content">
           <NewChat
             defaultToMain={defaultToMain}
@@ -2166,7 +2169,7 @@ function ChatContent(props: ChatProps) {
           />
         ) : (
           <>
-            {masterSingleChat ? null : stripMounted ? (
+            {singleMainChat ? null : stripMounted ? (
               <ChatActiveStrip
                 agentName={agent.name}
                 currentChatId={chatId}
@@ -2661,7 +2664,7 @@ function ChatContent(props: ChatProps) {
           <ComposerDockSlot />
           {!aggregateAll && (
             <>
-              {!masterSingleChat && (
+              {!singleMainChat && (
                 <ActiveDelegationsBar
                   chatId={sendChatId}
                   sessionId={main?.id}

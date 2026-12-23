@@ -1335,6 +1335,7 @@ export default function PluginsPage({
                         plugin={plugin}
                         agents={agents}
                         onOpenChat={onOpenChat}
+                        onOpenTopic={onOpenTopic}
                       />
                     )}
                     {hasProviders && (

@@ -11,7 +11,7 @@ import type {
 } from "../../api/types.gen.ts";
 import {
   buildChatHistory,
-  classifyChatSource,
+  classifySessionSource,
   type ChatHistoryEntry,
   type ChatHistoryOverview,
   type ChatSourceBadge,
@@ -754,7 +754,7 @@ export function buildUnifiedSessionSwitchGroups({
     if (!isPinned && !running && !waiting && !unread && !hasDraft) continue;
     if (!isPinned && quietChatIds.has(conv.chatId) && !waiting) continue;
 
-    const classified = classifyChatSource(chat);
+    const classified = classifySessionSource(conv, chat);
     const chatTitle = titleOf(chat);
     const title = kind === "topic" ? conv.title || chatTitle : chatTitle;
     const lastActivityAt = conv.messageAt || chat.updatedAt || chat.createdAt;

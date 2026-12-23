@@ -969,7 +969,7 @@ export const Composer = memo(function Composer({
             files: [],
             quote: null,
             side: undefined,
-            topic: defaultToMain ? false : draft.topic,
+            topic: draft.topic,
             workingCopyId: undefined,
             comparisonAgents: undefined,
             comparisonSelection: undefined,

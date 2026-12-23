@@ -2,7 +2,6 @@ import {
   createContext,
   useCallback,
   useContext,
-  useLayoutEffect,
   useMemo,
   useSyncExternalStore,
   type Context,
@@ -66,7 +65,7 @@ type SavedDraft = Omit<Partial<Draft>, "editing"> & {
   };
 };
 
-export const defaultComposerTopic = true;
+export const defaultComposerTopic = false;
 
 const draftScopeHotData = import.meta.hot?.data as
   | { DraftScope?: Context<string> }
@@ -288,6 +287,7 @@ function restoreDraft(
   saved: SavedDraft | null,
   pending?: SendInput | ComparisonInput | null,
   legacyText = "",
+  defaultTopic = defaultComposerTopic,
 ): Draft {
   const comparison = pending && "agentIds" in pending ? pending : undefined;
   const send = pending && "operation" in pending ? pending : undefined;
@@ -317,7 +317,7 @@ function restoreDraft(
       ),
     topic:
       saved?.topic ??
-      (send ? send.operation === "topic" : defaultComposerTopic),
+      (send ? send.operation === "topic" : defaultTopic),
     side: saved?.content
       ? saved.side
       : (saved?.side ?? Boolean(send?.handoffFromSessionId)),
@@ -339,16 +339,17 @@ function readDraft(
   key: string,
   raw: string | null,
   pending = readSubmission(key),
+  defaultTopic = defaultComposerTopic,
 ) {
   const legacyText = getStoredRaw(legacyDraftStorageKey(key)) ?? "";
   if (raw !== null && !pending && !legacyText) {
     const cached = draftCache.get(key);
     if (cached && cached.raw === raw) return cached.draft;
-    const restored = restoreDraft(parse<SavedDraft>(raw), null, "");
+    const restored = restoreDraft(parse<SavedDraft>(raw), null, "", defaultTopic);
     draftCache.set(key, { raw, draft: restored });
     return restored;
   }
-  return restoreDraft(parse<SavedDraft>(raw), pending, legacyText);
+  return restoreDraft(parse<SavedDraft>(raw), pending, legacyText, defaultTopic);
 }
 
 function computeDraftSummary(
@@ -867,6 +868,7 @@ export function migrateDeviceDrafts(
 }
 
 export function useComposerDraft(key: string, defaultToMain = false) {
+  const defaultTopic = defaultToMain ? false : defaultComposerTopic;
   const subscribe = useCallback(
     (notify: () => void) => {
       attachStorageListener();
@@ -877,29 +879,16 @@ export function useComposerDraft(key: string, defaultToMain = false) {
   );
   const getSnapshot = useCallback(() => getStoredRaw(storageKey(key)), [key]);
   const raw = useSyncExternalStore(subscribe, getSnapshot);
-  const draft = useMemo(() => readDraft(key, raw), [key, raw]);
-
-  // A mode-only draft can carry the old topic default. Keep real drafts and
-  // in-flight submissions intact, and only apply the default on entry.
-  useLayoutEffect(() => {
-    if (!defaultToMain || readSubmission(key)) return;
-    const current = readDraft(key, getStoredRaw(storageKey(key)));
-    if (
-      current.topic &&
-      !hasInput(current) &&
-      !current.comparisonAgents &&
-      !current.side &&
-      !current.workingCopyId &&
-      !current.afterRunIds
-    ) {
-      saveComposerDraft(key, { ...current, topic: false });
-    }
-  }, [key, defaultToMain]);
+  const draft = useMemo(
+    () => readDraft(key, raw, undefined, defaultTopic),
+    [key, raw, defaultTopic],
+  );
 
   function updateDraft(change: Draft | ((current: Draft) => Draft)) {
     // An upload or send can finish after the original composer has unmounted.
     const latest = getSnapshot();
-    const current = latest === raw ? draft : readDraft(key, latest);
+    const current =
+      latest === raw ? draft : readDraft(key, latest, undefined, defaultTopic);
     const next = typeof change === "function" ? change(current) : change;
     if (next !== current) saveComposerDraft(key, next);
   }

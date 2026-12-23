@@ -205,6 +205,8 @@ export interface Automation extends AutomationInput {
   error?: string;
   boundChatId?: string;
   boundChats?: { [key: string]: string};
+  boundSessionId?: string;
+  boundSessions?: { [key: string]: string};
   sourceReady?: boolean;
   sourceDisabled?: boolean;
   sourceError?: string;
@@ -346,6 +348,7 @@ export interface FeishuBotView {
   connection: string;
   ownerName?: string;
   chatId?: string;
+  dmSessionId?: string;
   paired: boolean;
   pairCode?: string;
   pairCandidate?: string;
@@ -542,6 +545,7 @@ export interface BotInstanceView {
   error?: string;
   ownerName?: string;
   chatId?: string;
+  dmSessionId?: string;
   paired: boolean;
   pairCode?: string;
   pairCandidate?: string;
@@ -618,6 +622,8 @@ export interface BotCredentialsInput {
 }
 export interface ChannelOrigin {
   channel: string;
+  botId?: string;
+  botName?: string;
   chatId?: string;
   chatName?: string;
   kind?: string;
@@ -2501,6 +2507,10 @@ export interface Conversation {
   evidences?: SessionEvidence[];
   prBinding?: SessionPRBinding;
   channel?: ChannelOrigin;
+  source?: string;
+  automationId?: string;
+  taskId?: string;
+  delegationSender?: DelegationSender;
 }
 /**
  * ReadRange covers (After, Through] in one session's event sequence.
@@ -3078,7 +3088,10 @@ export interface Session extends Scope {
   chatId: string;
   agentId: string;
   kind: string;
+  source?: string;
+  automationId?: string;
   taskId?: string;
+  delegationSender?: DelegationSender;
   channel?: ChannelOrigin;
   nativeId: string;
   selection: Selection;
