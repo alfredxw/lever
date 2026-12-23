@@ -215,6 +215,40 @@ enum UsageDisplay {
         }
         return pool.first
     }
+
+    static func tightestRemaining(for sub: PeerProviderUsage, now: Date) -> Int? {
+        let pool = summaryWindows(for: sub, now: now)
+        guard let maxUsed = pool.map(\.usedPercent).max() else { return nil }
+        return max(0, min(100, Int((100.0 - maxUsed).rounded())))
+    }
+
+    static func accountMeta(for sub: PeerProviderUsage) -> String? {
+        let label = sub.accountLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let plan = sub.plan?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let nameLower = sub.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var parts: [String] = []
+        if !label.isEmpty && label.lowercased() != nameLower {
+            parts.append(label)
+        }
+        if !plan.isEmpty && !nameLower.contains(plan.lowercased()) {
+            parts.append(plan)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    static func providerGroupTitle(_ type: String) -> String {
+        switch type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "codex": return "Codex"
+        case "claude": return "Claude Code"
+        case "antigravity": return "Antigravity"
+        case "pi": return "Pi"
+        case "dsh": return "DeepSeek Harness"
+        case let other where !other.isEmpty:
+            return other.prefix(1).uppercased() + other.dropFirst()
+        default:
+            return type
+        }
+    }
 }
 
 // MARK: - Cross-Host Subscription Deduplication (Mirrors web Proposal A)
@@ -330,12 +364,119 @@ enum UsageDeduplication {
     ) -> PeerProviderUsage {
         let currentStale = isStale(current)
         let candidateStale = isStale(candidate)
+        let preferCandidate: Bool
         if currentStale != candidateStale {
-            return candidateStale ? current : candidate
+            preferCandidate = !candidateStale
+        } else {
+            let currentTime = current.sampledDate?.timeIntervalSince1970 ?? 0
+            let candidateTime = candidate.sampledDate?.timeIntervalSince1970 ?? 0
+            preferCandidate = candidateTime > currentTime
         }
-        let currentTime = current.sampledDate?.timeIntervalSince1970 ?? 0
-        let candidateTime = candidate.sampledDate?.timeIntervalSince1970 ?? 0
-        return candidateTime > currentTime ? candidate : current
+        let chosen = preferCandidate ? candidate : current
+        let other = preferCandidate ? current : candidate
+        let label = (chosen.accountLabel?.isEmpty == false) ? chosen.accountLabel : other.accountLabel
+        let plan = (chosen.plan?.isEmpty == false) ? chosen.plan : other.plan
+        if label == chosen.accountLabel && plan == chosen.plan {
+            return chosen
+        }
+        return PeerProviderUsage(
+            providerId: chosen.providerId,
+            providerIds: chosen.providerIds,
+            name: chosen.name,
+            type: chosen.type,
+            pluginId: chosen.pluginId,
+            accountKey: chosen.accountKey ?? other.accountKey,
+            accountLabel: label,
+            plan: plan,
+            windows: chosen.windows,
+            sampledAt: chosen.sampledAt,
+            stale: chosen.stale,
+            notice: chosen.notice
+        )
+    }
+
+    static func deduplicateSingleHost(
+        _ subs: [PeerProviderUsage],
+        now: Date
+    ) -> [PeerProviderUsage] {
+        var out: [PeerProviderUsage] = []
+        for sub in subs {
+            if sub.liveWindows(at: now).isEmpty {
+                out.append(sub)
+                continue
+            }
+            if let idx = out.firstIndex(where: {
+                !$0.liveWindows(at: now).isEmpty && isSameSubscriptionPool($0, sub, now: now)
+            }) {
+                out[idx] = pickRepresentative(out[idx], candidate: sub)
+            } else {
+                out.append(sub)
+            }
+        }
+        return out
+    }
+
+    struct ProviderGroup<Item: Identifiable>: Identifiable {
+        let type: String
+        let items: [Item]
+        var grouped: Bool { items.count >= 2 }
+        var id: String { "group:\(type)" }
+    }
+
+    private static func soonestResetTimestamp(for sub: PeerProviderUsage, now: Date) -> TimeInterval {
+        var exhaustedReset = TimeInterval.infinity
+        var anyReset = TimeInterval.infinity
+        for win in sub.liveWindows(at: now) {
+            guard let reset = win.resetDate, reset > now else { continue }
+            let ts = reset.timeIntervalSince1970
+            if win.usedPercent >= 95 && ts < exhaustedReset { exhaustedReset = ts }
+            if ts < anyReset { anyReset = ts }
+        }
+        return exhaustedReset.isFinite ? exhaustedReset : anyReset
+    }
+
+    static func groupByProvider<Item: Identifiable>(
+        _ items: [Item],
+        subscription: (Item) -> PeerProviderUsage,
+        now: Date
+    ) -> [ProviderGroup<Item>] {
+        var order: [String] = []
+        var buckets: [String: [Item]] = [:]
+        for item in items {
+            let sub = subscription(item)
+            let key = (sub.type.isEmpty ? sub.providerId : sub.type).lowercased()
+            if buckets[key] == nil {
+                order.append(key)
+                buckets[key] = [item]
+            } else {
+                buckets[key]?.append(item)
+            }
+        }
+        return order.map { type in
+            let list = buckets[type] ?? []
+            guard list.count >= 2 else {
+                return ProviderGroup(type: type, items: list)
+            }
+            let sorted = list.sorted { a, b in
+                let subA = subscription(a)
+                let subB = subscription(b)
+                let remA = UsageDisplay.tightestRemaining(for: subA, now: now)
+                let remB = UsageDisplay.tightestRemaining(for: subB, now: now)
+                if (remA != nil) != (remB != nil) { return remA != nil }
+                guard let remA, let remB else { return false }
+                let staleA = isStale(subA)
+                let staleB = isStale(subB)
+                if staleA != staleB { return !staleA }
+                if remA == 0 && remB == 0 {
+                    let resetA = soonestResetTimestamp(for: subA, now: now)
+                    let resetB = soonestResetTimestamp(for: subB, now: now)
+                    if resetA != resetB { return resetA < resetB }
+                }
+                if remA != remB { return remA > remB }
+                return false
+            }
+            return ProviderGroup(type: type, items: sorted)
+        }
     }
 
     @MainActor
@@ -603,7 +744,7 @@ struct SettingsUsagePreviewRow: View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
             let now = context.date
             let items = collectPreviewItems(now: now)
-            let shown = Array(items.prefix(3))
+            let shown = selectPreviewItems(items, maxCount: 3)
             let overflow = max(0, items.count - shown.count)
             let showDeviceTag = store.hostDevices.count > 1
             let warningColor = tightestWarningColor(items: items)
@@ -754,6 +895,38 @@ struct SettingsUsagePreviewRow: View {
             }
         }
         return out
+    }
+
+    /// Prioritizes the most urgent (lowest remaining) items while keeping distinct
+    /// provider families visible when more than `maxCount` accounts are configured.
+    private func selectPreviewItems(_ items: [CompactLimitItem], maxCount: Int) -> [CompactLimitItem] {
+        guard items.count > maxCount else { return items }
+        let indexed = Array(items.enumerated())
+        let byUrgency: ((offset: Int, element: CompactLimitItem), (offset: Int, element: CompactLimitItem)) -> Bool = { lhs, rhs in
+            if lhs.element.pace.usedPercent != rhs.element.pace.usedPercent {
+                return lhs.element.pace.usedPercent > rhs.element.pace.usedPercent
+            }
+            return lhs.offset < rhs.offset
+        }
+        var bestByType: [String: (offset: Int, element: CompactLimitItem)] = [:]
+        for entry in indexed {
+            let typeKey = (entry.element.sub.type.isEmpty ? entry.element.sub.providerId : entry.element.sub.type).lowercased()
+            if let existing = bestByType[typeKey] {
+                if byUrgency(entry, existing) { bestByType[typeKey] = entry }
+            } else {
+                bestByType[typeKey] = entry
+            }
+        }
+        var chosen = Array(bestByType.values.sorted(by: byUrgency).prefix(maxCount))
+        var chosenOffsets = Set(chosen.map(\.offset))
+        if chosen.count < maxCount {
+            for entry in indexed.sorted(by: byUrgency) where !chosenOffsets.contains(entry.offset) {
+                chosen.append(entry)
+                chosenOffsets.insert(entry.offset)
+                if chosen.count >= maxCount { break }
+            }
+        }
+        return chosen.sorted(by: byUrgency).map(\.element)
     }
 
     private func tightestWarningColor(items: [CompactLimitItem]) -> Color? {
@@ -954,13 +1127,27 @@ struct UsageOverviewView: View {
                             .foregroundStyle(LeverTheme.inkTertiary)
                             .padding(.vertical, 2)
                     } else {
-                        ForEach(aggregated.subscriptions) { item in
-                            providerLimitBlock(
-                                sub: item.subscription,
-                                sharedHosts: item.hosts,
-                                hostOnline: true,
-                                now: now
-                            )
+                        let groups = UsageDeduplication.groupByProvider(
+                            aggregated.subscriptions,
+                            subscription: \.subscription,
+                            now: now
+                        )
+                        ForEach(groups) { group in
+                            if group.grouped {
+                                providerGroupHeaderRow(
+                                    sample: group.items[0].subscription,
+                                    type: group.type,
+                                    count: group.items.count
+                                )
+                            }
+                            ForEach(group.items) { item in
+                                providerLimitBlock(
+                                    sub: item.subscription,
+                                    sharedHosts: item.hosts,
+                                    hostOnline: true,
+                                    now: now
+                                )
+                            }
                         }
                     }
                 } header: {
@@ -1162,8 +1349,23 @@ struct UsageOverviewView: View {
             }
             .padding(.vertical, 2)
         } else if !subs.isEmpty {
-            ForEach(subs) { sub in
-                providerLimitBlock(sub: sub, hostOnline: host.online, now: now)
+            let deduped = UsageDeduplication.deduplicateSingleHost(subs, now: now)
+            let groups = UsageDeduplication.groupByProvider(
+                deduped,
+                subscription: { $0 },
+                now: now
+            )
+            ForEach(groups) { group in
+                if group.grouped {
+                    providerGroupHeaderRow(
+                        sample: group.items[0],
+                        type: group.type,
+                        count: group.items.count
+                    )
+                }
+                ForEach(group.items) { sub in
+                    providerLimitBlock(sub: sub, hostOnline: host.online, now: now)
+                }
             }
         } else if isLoading && overview == nil {
             HStack(spacing: 10) {
@@ -1192,6 +1394,37 @@ struct UsageOverviewView: View {
         }
     }
 
+    private func providerGroupHeaderRow(
+        sample: PeerProviderUsage,
+        type: String,
+        count: Int
+    ) -> some View {
+        HStack(spacing: 7) {
+            ProviderIconView(
+                providerId: sample.providerId,
+                providerType: sample.type,
+                pluginId: sample.pluginId,
+                size: 13
+            )
+            .foregroundStyle(LeverTheme.inkSecondary)
+
+            Text(UsageDisplay.providerGroupTitle(type))
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkSecondary)
+
+            Text("\(count)")
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(LeverTheme.inkTertiary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(LeverTheme.surfaceInset)
+                .clipShape(Capsule())
+
+            Spacer()
+        }
+        .padding(.vertical, 1)
+    }
+
     private func providerLimitBlock(
         sub: PeerProviderUsage,
         sharedHosts: [DeviceInfo]? = nil,
@@ -1204,6 +1437,7 @@ struct UsageOverviewView: View {
             UsageWindowPace.compute(for: $0, now: now)
         }
         let badge = leadPace.flatMap(UsageDisplay.paceBadgeText(for:))
+        let accountMeta = UsageDisplay.accountMeta(for: sub)
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
@@ -1215,10 +1449,18 @@ struct UsageOverviewView: View {
                 )
                 .foregroundStyle(LeverTheme.inkPrimary)
 
-                Text(sub.name)
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .foregroundStyle(LeverTheme.inkPrimary)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(sub.name)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .lineLimit(1)
+                    if let accountMeta {
+                        Text(accountMeta)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .lineLimit(1)
+                    }
+                }
 
                 Spacer(minLength: 6)
 

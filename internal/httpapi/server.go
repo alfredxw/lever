@@ -1275,12 +1275,13 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/runs/{id}/retry", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			CommandID string `json:"commandId"`
+			Provider  string `json:"provider,omitempty"`
 		}
 		if err := read(w, r, &in); err != nil {
 			respond(w, nil, err)
 			return
 		}
-		v, err := a.Retry(r.Context(), r.PathValue("id"), in.CommandID)
+		v, err := a.RetryWithProvider(r.Context(), r.PathValue("id"), in.CommandID, in.Provider)
 		respond(w, v, err)
 	})
 	mux.HandleFunc("POST /api/runs/{id}/cancel-retry", func(w http.ResponseWriter, r *http.Request) {

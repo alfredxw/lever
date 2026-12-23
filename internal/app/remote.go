@@ -188,7 +188,7 @@ func (a *App) ApplyPeer(ctx context.Context, scope model.SharedScope, i p.Intent
 		err = a.CancelQuestionTimeout(ctx, i.RequestID)
 	case "retry":
 		var run model.Run
-		run, err = a.Retry(ctx, i.RunID, i.ID)
+		run, err = a.RetryWithProvider(ctx, i.RunID, i.ID, i.Provider)
 		if err == nil {
 			rec := p.Receipt{ID: i.ID, Status: "accepted", ChatID: run.ChatID, SessionID: run.SessionID, RunID: run.ID}
 			return a.RememberRemoteDecision(ctx, receiptScope, i, rec)

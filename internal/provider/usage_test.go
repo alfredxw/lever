@@ -235,3 +235,36 @@ func TestUsageAccountKeyDerivation(t *testing.T) {
 		t.Fatalf("claude accountKey must not leak raw PII: %q", cAliceOrg1)
 	}
 }
+
+func TestUsageAccountMetaExtraction(t *testing.T) {
+	label, plan := codexAccountMeta(
+		object{"account": object{"type": "chatgpt", "email": "  alice@example.com\n", "planType": "prolite"}},
+		object{"rateLimits": object{"planType": "pro"}},
+	)
+	if label != "alice@example.com" || plan != "Pro" {
+		t.Fatalf("codexAccountMeta = (%q, %q), want (alice@example.com, Pro)", label, plan)
+	}
+
+	label, plan = codexAccountMeta(
+		object{"account": object{"email": "bob@example.org", "planType": "prolite"}},
+		object{},
+	)
+	if label != "bob@example.org" || plan != "Pro Lite" {
+		t.Fatalf("codexAccountMeta fallback = (%q, %q), want (bob@example.org, Pro Lite)", label, plan)
+	}
+
+	cLabel, cPlan := claudeAccountMeta(
+		object{"account": object{"email": "carol@example.net", "organization": "Example Org"}},
+		object{"subscription_type": "claude_max_20x"},
+	)
+	if cLabel != "carol@example.net" || cPlan != "Max 20x" {
+		t.Fatalf("claudeAccountMeta = (%q, %q), want (carol@example.net, Max 20x)", cLabel, cPlan)
+	}
+
+	if got := normalizeUsagePlan("chatgpt_plus"); got != "Plus" {
+		t.Fatalf("normalizeUsagePlan(chatgpt_plus) = %q, want Plus", got)
+	}
+	if got := normalizeUsagePlan("claude_pro"); got != "Pro" {
+		t.Fatalf("normalizeUsagePlan(claude_pro) = %q, want Pro", got)
+	}
+}

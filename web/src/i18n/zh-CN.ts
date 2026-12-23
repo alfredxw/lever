@@ -2341,6 +2341,11 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "providers.shadowHome": "独立账号目录",
   "providers.shadowHomeHint":
     "单独保存此 Codex 账号的登录，同时与 CODEX_HOME 共享会话、技能和配置。",
+  "providers.shareCodexConfig": "共享本地配置与 Skills",
+  "providers.shareCodexConfigHint":
+    "共享本地 Skills、配置与会话记录，仅隔离此账号的登录态和订阅额度。",
+  "providers.duplicateAccountHint":
+    "检测到与「{{names}}」登录了同一个账号，订阅用量会自动合并显示。",
   "providers.idleCompaction": "压缩空闲会话",
   "providers.idleCompactionHint":
     "适用于上下文达到 200,000 个 token 的空闲 Claude 会话。",
@@ -4382,6 +4387,8 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "chat.autoRetryUsageScheduled":
     "已达订阅额度上限，将在 {{countdown}} 额度重置后自动继续",
   "chat.cancelAutoRetry": "取消自动续跑",
+  "chat.switchAccountContinue": "改用 {{name}} 继续",
+  "chat.switchAccountContinueWithQuota": "改用 {{name}}（剩 {{percent}}%）继续",
   "chat.copy": "复制消息",
   "chat.quote": "引用消息",
   "chat.quoteSelection": "引用",

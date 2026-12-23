@@ -32,6 +32,11 @@ import {
   scanLocalProviders,
   useModels,
 } from "@/features/runtime/queries";
+import {
+  findDuplicateAccountSiblings,
+  formatSubscriptionMeta,
+} from "@/features/runtime/subscriptionUsageModel";
+import { useCachedProviderUsages } from "@/features/usage/queries";
 import { ProviderForm } from "./ProviderForm";
 import {
   InstallGuide,
@@ -168,6 +173,8 @@ export function SettingsProviders({
   const rows = (providers.data ?? []).filter(
     (p) => !pluginId || p.pluginId === pluginId,
   );
+  const allRows = providers.data ?? [];
+  const usageByProviderId = useCachedProviderUsages(allRows);
   const types = [...(plugins.data ?? [])]
     .filter((p) => !pluginId || p.id === pluginId)
     .sort((left, right) => pluginOrder(left) - pluginOrder(right))
@@ -406,6 +413,7 @@ export function SettingsProviders({
   const local = editorInstances.find(
     (p) =>
       !p.configDir &&
+      !p.shadowHome &&
       (p.type === "antigravity"
         ? p.command === "agy"
         : p.command === (assignable?.item.command ?? "")) &&
@@ -521,6 +529,12 @@ export function SettingsProviders({
           provider={selected}
           plugin={owner}
           name={connectionName(selected, rows, t)}
+          usage={usageByProviderId.get(selected.id)}
+          duplicateNames={findDuplicateAccountSiblings(
+            selected,
+            allRows,
+            usageByProviderId,
+          ).map((other) => connectionName(other, allRows, t))}
           catalog={catalog}
           visible={visible}
           embedded={embedded}
@@ -810,6 +824,10 @@ export function SettingsProviders({
                       p.id === selected?.id ? catalog.error : undefined,
                     );
                     const name = connectionName(p, rows, t);
+                    const accountMeta = formatSubscriptionMeta(
+                      usageByProviderId.get(p.id) ?? {},
+                      name,
+                    );
                     const count =
                       status.tone === "ready"
                         ? model?.models.filter(
@@ -822,7 +840,7 @@ export function SettingsProviders({
                         name={name}
                         runtime={p}
                         description={
-                          t(providerSource(p)) +
+                          (accountMeta || t(providerSource(p))) +
                           (count !== undefined
                             ? ` · ${t("providers.modelCount", { count })}`
                             : "")

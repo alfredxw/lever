@@ -52,11 +52,12 @@ func antigravityUsageArgs(version string) []string {
 }
 
 // UsageReport bundles live subscription allowance windows with an optional
-// privacy-preserving account fingerprint used to deduplicate shared
-// subscriptions across multiple machines or profiles.
+// privacy-preserving account fingerprint and display metadata (email/plan).
 type UsageReport struct {
-	Windows    []model.UsageWindow
-	AccountKey string
+	Windows      []model.UsageWindow
+	AccountKey   string
+	AccountLabel string
+	Plan         string
 }
 
 // Usage asks the configured CLI for the signed-in account's allowance without
@@ -97,9 +98,12 @@ func Usage(ctx context.Context, config model.Provider) (UsageReport, error) {
 		if err != nil {
 			return UsageReport{}, err
 		}
+		label, plan := codexAccountMeta(acct, result)
 		return UsageReport{
-			Windows:    codexUsage(result),
-			AccountKey: codexAccountKey(acct, result),
+			Windows:      codexUsage(result),
+			AccountKey:   codexAccountKey(acct, result),
+			AccountLabel: label,
+			Plan:         plan,
 		}, nil
 	}
 	result, err := d.call("get_usage", object{"skip_behaviors": true})
@@ -109,9 +113,12 @@ func Usage(ctx context.Context, config model.Provider) (UsageReport, error) {
 	if result["rate_limits_available"] == true && obj(result["rate_limits"]) == nil {
 		return UsageReport{}, errors.New("Claude did not return a usage report")
 	}
+	label, plan := claudeAccountMeta(d.initial, result)
 	return UsageReport{
-		Windows:    claudeUsage(result),
-		AccountKey: claudeAccountKey(d.initial),
+		Windows:      claudeUsage(result),
+		AccountKey:   claudeAccountKey(d.initial),
+		AccountLabel: label,
+		Plan:         plan,
 	}, nil
 }
 
@@ -191,6 +198,126 @@ func claudeAccountKey(initial object) string {
 		str(acct["organization"]),
 	)
 	return usageAccountKey("claude", "acct", org+"|"+user)
+}
+
+func cleanUsageMeta(raw string, maxRunes int) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func normalizeUsagePlan(raw string) string {
+	cleaned := cleanUsageMeta(raw, 48)
+	if cleaned == "" {
+		return ""
+	}
+	lower := strings.ToLower(cleaned)
+	switch lower {
+	case "prolite", "pro_lite", "pro-lite":
+		return "Pro Lite"
+	case "chatgpt_plus", "plus":
+		return "Plus"
+	case "chatgpt_pro", "pro":
+		return "Pro"
+	case "chatgpt_team", "team":
+		return "Team"
+	case "chatgpt_enterprise", "enterprise":
+		return "Enterprise"
+	case "claude_max", "max":
+		return "Max"
+	case "claude_pro":
+		return "Pro"
+	case "claude_team":
+		return "Team"
+	case "claude_enterprise":
+		return "Enterprise"
+	}
+	// Strip redundant product prefix when followed by tier detail (e.g. "claude_max_20x" -> "Max 20x").
+	for _, prefix := range []string{"claude_", "claude-", "codex_", "codex-", "chatgpt_", "chatgpt-"} {
+		if rest, ok := strings.CutPrefix(lower, prefix); ok && rest != "" {
+			cleaned = rest
+			break
+		}
+	}
+	cleaned = strings.NewReplacer("_", " ", "-", " ").Replace(cleaned)
+	words := strings.Fields(cleaned)
+	for i, w := range words {
+		lw := strings.ToLower(w)
+		switch lw {
+		case "api", "ai", "vip", "gpt", "llm", "sso":
+			words[i] = strings.ToUpper(lw)
+		default:
+			if len(lw) >= 2 && lw[len(lw)-1] == 'x' {
+				allDigits := true
+				for _, ch := range lw[:len(lw)-1] {
+					if ch < '0' || ch > '9' {
+						allDigits = false
+						break
+					}
+				}
+				if allDigits {
+					words[i] = lw
+					continue
+				}
+			}
+			words[i] = strings.ToUpper(lw[:1]) + lw[1:]
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+func codexAccountMeta(acct, rateLimits object) (label, plan string) {
+	accountObj := obj(acct["account"])
+	mainLimits := obj(obj(rateLimits["rateLimitsByLimitId"])["codex"])
+	if mainLimits == nil {
+		mainLimits = obj(rateLimits["rateLimits"])
+	}
+	label = cleanUsageMeta(firstNonEmptyString(
+		str(accountObj["email"]),
+		str(acct["email"]),
+		str(accountObj["name"]),
+	), 128)
+	plan = normalizeUsagePlan(firstNonEmptyString(
+		str(mainLimits["planType"]),
+		str(obj(rateLimits["rateLimits"])["planType"]),
+		str(accountObj["planType"]),
+		str(acct["planType"]),
+	))
+	return label, plan
+}
+
+func claudeAccountMeta(initial, result object) (label, plan string) {
+	acct := obj(initial["account"])
+	label = cleanUsageMeta(firstNonEmptyString(
+		str(acct["email"]),
+		str(acct["emailAddress"]),
+		str(acct["email_address"]),
+		str(acct["organization"]),
+	), 128)
+	plan = normalizeUsagePlan(firstNonEmptyString(
+		str(result["subscription_type"]),
+		str(result["subscriptionType"]),
+		str(result["plan"]),
+		str(acct["subscriptionType"]),
+		str(acct["subscription_type"]),
+		str(acct["plan"]),
+		str(acct["billingType"]),
+	))
+	return label, plan
 }
 
 func readAntigravityUsage(ctx context.Context, config model.Provider, probeDir string) ([]model.UsageWindow, error) {

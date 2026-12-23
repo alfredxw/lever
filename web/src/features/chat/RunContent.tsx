@@ -512,7 +512,22 @@ export function RunMessages({
               </AlertTitle>
               <AlertDescription className="whitespace-pre-wrap break-words">
                 {formatGuardrailError(t, run) ?? run.error}
-                <AutoRetryNotice run={run} />
+                <AutoRetryNotice
+                  run={run}
+                  canSwitchAccount={Boolean(
+                    canRecover &&
+                      !agent.archived &&
+                      !run.channel &&
+                      !run.superseded &&
+                      !sessionBusy,
+                  )}
+                  onSwitched={() => {
+                    onRetried?.();
+                    requestAnimationFrame(() =>
+                      scroller.current?.scrollToEnd(),
+                    );
+                  }}
+                />
               </AlertDescription>
               {recovery && <AlertAction>{recovery}</AlertAction>}
             </Alert>

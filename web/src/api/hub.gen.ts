@@ -74,6 +74,8 @@ export interface PeerProviderUsage {
   stale?: boolean;
   notice?: string; // "last_reading" | "read_failed"
   accountKey?: string;
+  accountLabel?: string;
+  plan?: string;
 }
 /**
  * PeerUsageOverview combines deduplicated subscription quota windows with the

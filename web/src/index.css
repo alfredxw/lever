@@ -1144,6 +1144,26 @@ button:focus-visible,
   width: 100%;
   height: 100%;
 }
+.subscription-usage-ring-tag {
+  position: absolute;
+  right: -3px;
+  bottom: -2px;
+  min-width: 12px;
+  height: 12px;
+  padding: 0 2.5px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 7.5px;
+  font-weight: 650;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  color: var(--foreground);
+  background: var(--control-selected);
+  box-shadow: 0 0 0 1.5px var(--canvas-background);
+  pointer-events: none;
+}
 .subscription-usage-expanded > .subscription-usage-overflow {
   display: none;
   flex-shrink: 0;

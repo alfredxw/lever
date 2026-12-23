@@ -9,6 +9,9 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import {
+  deduplicateSingleHostSubscriptions,
+  formatSubscriptionMeta,
+  groupSubscriptionsByProvider,
   visibleOtherHostIssues,
   type AggregatedMultiHostUsage,
   type DeduplicatedSubscription,
@@ -18,6 +21,7 @@ import { cn } from "@/lib/utils";
 import {
   computeWindowPace,
   providerAccent,
+  providerGroupTitle,
   resetCountdown,
   windowLabel,
 } from "./format";
@@ -67,9 +71,15 @@ export function LimitsOverview({
     [i18n.language],
   );
 
-  const singleHostSubs: Subscription[] = !multiHost
-    ? (aggregated.activeHostSnapshot?.subscriptions ?? [])
-    : [];
+  const singleHostSubs = useMemo(
+    () =>
+      !multiHost
+        ? deduplicateSingleHostSubscriptions(
+            aggregated.activeHostSnapshot?.subscriptions ?? [],
+          )
+        : [],
+    [multiHost, aggregated.activeHostSnapshot],
+  );
   const allIssues = [
     ...aggregated.activeHostIssues,
     ...visibleOtherHostIssues(aggregated),
@@ -77,6 +87,25 @@ export function LimitsOverview({
   const isEmpty = multiHost
     ? aggregated.subscriptions.length === 0 && allIssues.length === 0
     : singleHostSubs.length === 0;
+
+  const groupedMultiHost = useMemo(
+    () =>
+      groupSubscriptionsByProvider(
+        aggregated.subscriptions,
+        (item) => item.subscription,
+        now,
+      ),
+    [aggregated.subscriptions, now],
+  );
+  const groupedSingleHost = useMemo(
+    () =>
+      groupSubscriptionsByProvider(
+        singleHostSubs,
+        (item) => item.subscription,
+        now,
+      ),
+    [singleHostSubs, now],
+  );
 
   const renderLimitCard = (
     sub: Subscription,
@@ -89,25 +118,34 @@ export function LimitsOverview({
     },
   ) => {
     const color = providerAccent(sub.provider.type || sub.provider.id, idx);
+    const metaText = formatSubscriptionMeta(sub, sub.provider.name);
+    const badgeLabel = sub.plan?.trim() || sub.provider.type;
     return (
       <div
         key={options?.key ?? sub.provider.id}
         className="panel-surface usage-limit-card"
       >
         <div className="usage-limit-card-head">
-          <div className="usage-limit-card-title">
-            {multiHost ? (
-              <RuntimeIcon provider={sub.provider} size={16} />
-            ) : (
-              <span
-                className="usage-series-dot"
-                style={{ backgroundColor: color }}
-              />
+          <div className="min-w-0">
+            <div className="usage-limit-card-title">
+              {multiHost ? (
+                <RuntimeIcon provider={sub.provider} size={16} />
+              ) : (
+                <span
+                  className="usage-series-dot"
+                  style={{ backgroundColor: color }}
+                />
+              )}
+              <span className="truncate">{sub.provider.name}</span>
+            </div>
+            {metaText && (
+              <div className="usage-limit-card-sub truncate" title={metaText}>
+                {metaText}
+              </div>
             )}
-            <span>{sub.provider.name}</span>
           </div>
-          <div className="inline-flex items-center gap-1.5">
-            <span className="usage-limit-badge">{sub.provider.type}</span>
+          <div className="inline-flex shrink-0 items-center gap-1.5">
+            <span className="usage-limit-badge">{badgeLabel}</span>
             {multiHost && options?.onRefreshCard && (
               <button
                 type="button"
@@ -266,25 +304,89 @@ export function LimitsOverview({
           </EmptyHeader>
         </Empty>
       ) : !multiHost ? (
-        <div className="usage-limits-grid">
-          {singleHostSubs.map((sub, idx) => renderLimitCard(sub, idx))}
+        <div className="flex flex-col gap-5">
+          {groupedSingleHost
+            .filter((g) => g.grouped)
+            .map((group) => (
+              <div key={`group:${group.type}`} className="usage-limit-group">
+                <div className="usage-limit-group-head">
+                  <RuntimeIcon
+                    provider={group.items[0].subscription.provider}
+                    size={15}
+                  />
+                  <span>{providerGroupTitle(group.type)}</span>
+                  <span className="usage-pop-group-count tabular-nums">
+                    {group.items.length}
+                  </span>
+                </div>
+                <div className="usage-limits-grid">
+                  {group.items.map((item, idx) =>
+                    renderLimitCard(item.subscription, idx, { key: item.key }),
+                  )}
+                </div>
+              </div>
+            ))}
+          {groupedSingleHost.some((g) => !g.grouped) && (
+            <div className="usage-limits-grid">
+              {groupedSingleHost
+                .filter((g) => !g.grouped)
+                .map((group, idx) =>
+                  renderLimitCard(group.items[0].subscription, idx, {
+                    key: group.items[0].key,
+                  }),
+                )}
+            </div>
+          )}
         </div>
       ) : (
         <div className="flex flex-col gap-5">
-          {aggregated.subscriptions.length > 0 && (
+          {groupedMultiHost
+            .filter((g) => g.grouped)
+            .map((group) => (
+              <div key={`group:${group.type}`} className="usage-limit-group">
+                <div className="usage-limit-group-head">
+                  <RuntimeIcon
+                    provider={group.items[0].subscription.provider}
+                    size={15}
+                  />
+                  <span>{providerGroupTitle(group.type)}</span>
+                  <span className="usage-pop-group-count tabular-nums">
+                    {group.items.length}
+                  </span>
+                </div>
+                <div className="usage-limits-grid">
+                  {group.items.map((item, idx) => {
+                    const hostIds = item.hosts.map((h) => h.id);
+                    const cardRefreshing = hostIds.some((id) =>
+                      refreshingHostIds.has(id),
+                    );
+                    return renderLimitCard(item.subscription, idx, {
+                      key: item.key,
+                      hosts: item.hosts,
+                      cardRefreshing,
+                      onRefreshCard: () => void onRefreshHosts(hostIds),
+                    });
+                  })}
+                </div>
+              </div>
+            ))}
+          {groupedMultiHost.some((g) => !g.grouped) && (
             <div className="usage-limits-grid">
-              {aggregated.subscriptions.map((item, idx) => {
-                const hostIds = item.hosts.map((h) => h.id);
-                const cardRefreshing = hostIds.some((id) =>
-                  refreshingHostIds.has(id),
-                );
-                return renderLimitCard(item.subscription, idx, {
-                  key: item.key,
-                  hosts: item.hosts,
-                  cardRefreshing,
-                  onRefreshCard: () => void onRefreshHosts(hostIds),
-                });
-              })}
+              {groupedMultiHost
+                .filter((g) => !g.grouped)
+                .map((group, idx) => {
+                  const item = group.items[0];
+                  const hostIds = item.hosts.map((h) => h.id);
+                  const cardRefreshing = hostIds.some((id) =>
+                    refreshingHostIds.has(id),
+                  );
+                  return renderLimitCard(item.subscription, idx, {
+                    key: item.key,
+                    hosts: item.hosts,
+                    cardRefreshing,
+                    onRefreshCard: () => void onRefreshHosts(hostIds),
+                  });
+                })}
             </div>
           )}
 

@@ -1258,7 +1258,11 @@ func (a *App) sendLocked(ctx context.Context, input model.SendInput, origin send
 		// Redelivery keeps its identity even when the channel's Agent changes.
 		digest = hash(*origin.channel)
 	} else if origin.retry != nil {
-		digest = hash("retry:" + origin.retry.ID)
+		if input.Selection != nil && input.Selection.Provider != "" && input.Selection.Provider != origin.retry.Selection.Provider {
+			digest = hash("retry:" + origin.retry.ID + ":" + input.Selection.Provider)
+		} else {
+			digest = hash("retry:" + origin.retry.ID)
+		}
 	} else if origin.task != nil && origin.taskRecord != model.TaskRecordNote {
 		// A retry has the same intent even if the source was synced again.
 		digest = hash(taskCommand{origin.task.TaskID, model.ExternalTaskDispatch{

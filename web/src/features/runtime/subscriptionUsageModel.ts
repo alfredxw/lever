@@ -22,6 +22,8 @@ export type Subscription = {
   stale?: boolean;
   notice?: string;
   accountKey?: string;
+  accountLabel?: string;
+  plan?: string;
 };
 
 const SHORT_WINDOW_MAX_MINUTES = 24 * 60;
@@ -230,6 +232,12 @@ export function normalizeUsageResponse(
   if (data.accountKey !== undefined) {
     out.accountKey = data.accountKey;
   }
+  if (data.accountLabel !== undefined) {
+    out.accountLabel = data.accountLabel;
+  }
+  if (data.plan !== undefined) {
+    out.plan = data.plan;
+  }
   return out;
 }
 
@@ -263,6 +271,8 @@ export function resolveSubscriptions(
           stale,
           notice: stale ? "usage.lastReading" : undefined,
           accountKey: usage?.accountKey,
+          accountLabel: usage?.accountLabel,
+          plan: usage?.plan,
         },
       ];
     }
@@ -353,6 +363,8 @@ export function peerUsageToSubscriptions(
           stale,
           notice: stale ? "usage.lastReading" : undefined,
           accountKey: item.accountKey,
+          accountLabel: item.accountLabel,
+          plan: item.plan,
         },
       ];
     }
@@ -368,6 +380,8 @@ export function peerUsageToSubscriptions(
               ? "usage.readFailedAgy"
               : "usage.readFailed",
           accountKey: item.accountKey,
+          accountLabel: item.accountLabel,
+          plan: item.plan,
         },
       ];
     }
@@ -768,9 +782,22 @@ export function deduplicateHostSubscriptions(
     .map((g) => {
       const sortedHosts = sortHostsForDisplay(g.hosts, activeHostId);
       const includesActiveHost = g.hostIds.has(activeHostId);
+      let primarySub = g.primary.subscription;
+      if (!primarySub.accountLabel || !primarySub.plan) {
+        const accountLabel =
+          primarySub.accountLabel ||
+          g.sources.find((s) => s.subscription.accountLabel)?.subscription
+            .accountLabel;
+        const plan =
+          primarySub.plan ||
+          g.sources.find((s) => s.subscription.plan)?.subscription.plan;
+        if (accountLabel !== primarySub.accountLabel || plan !== primarySub.plan) {
+          primarySub = { ...primarySub, accountLabel, plan };
+        }
+      }
       return {
         key: g.key,
-        subscription: g.primary.subscription,
+        subscription: primarySub,
         primaryHost: g.primary.host,
         hosts: sortedHosts,
         sources: g.sources,
@@ -809,5 +836,429 @@ export function deduplicateHostSubscriptions(
     otherHostIssues,
     activeHostSubscriptions,
     activeHostSnapshot,
+  };
+}
+
+/**
+ * Formats optional read-only account metadata (`email · Plan`) without repeating
+ * text already present in the connection's display title.
+ */
+export function formatSubscriptionMeta(
+  meta: Pick<Subscription, "accountLabel" | "plan">,
+  title?: string,
+): string {
+  const label = meta.accountLabel?.trim() ?? "";
+  const plan = meta.plan?.trim() ?? "";
+  const titleLower = (title ?? "").trim().toLowerCase();
+  const parts: string[] = [];
+  if (label && label.toLowerCase() !== titleLower) {
+    parts.push(label);
+  }
+  if (plan && !titleLower.includes(plan.toLowerCase())) {
+    parts.push(plan);
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * Returns the tightest remaining percentage (0..100) for a subscription's live
+ * windows, or `null` when no live windows are present.
+ */
+export function subscriptionRemainingPercent(
+  windows: UsageWindow[],
+  providerType?: string,
+  now = Date.now(),
+): number | null {
+  const live = liveUsageWindows(windows, now);
+  if (!live.length) return null;
+  const { maxUsed } = summarizeUsageRing(live, providerType);
+  return Math.max(0, Math.min(100, Math.round(100 - maxUsed)));
+}
+
+function subscriptionSoonestResetMs(
+  windows: UsageWindow[],
+  now = Date.now(),
+): number {
+  let exhaustedReset = Infinity;
+  let anyReset = Infinity;
+  for (const w of windows) {
+    if (!w.resetsAt) continue;
+    const ms = Date.parse(w.resetsAt);
+    if (!Number.isFinite(ms) || ms <= now) continue;
+    if (w.usedPercent >= 95 && ms < exhaustedReset) exhaustedReset = ms;
+    if (ms < anyReset) anyReset = ms;
+  }
+  return exhaustedReset < Infinity ? exhaustedReset : anyReset;
+}
+
+export interface DeduplicatedSingleHostSubscription {
+  key: string;
+  subscription: Subscription;
+  providerIds: string[];
+}
+
+/**
+ * Deduplicates same-account subscriptions on a single host using `isSameSubscriptionPool`
+ * while preserving notice-only entries (loading / readFailed / noAllowance).
+ */
+export function deduplicateSingleHostSubscriptions(
+  subscriptions: readonly Subscription[],
+): DeduplicatedSingleHostSubscription[] {
+  const out: DeduplicatedSingleHostSubscription[] = [];
+  for (const sub of subscriptions) {
+    if (!sub.windows.length) {
+      out.push({
+        key: sub.provider.id,
+        subscription: sub,
+        providerIds: [sub.provider.id],
+      });
+      continue;
+    }
+    const existing = out.find(
+      (item) =>
+        item.subscription.windows.length > 0 &&
+        isSameSubscriptionPool(item.subscription, sub),
+    );
+    if (!existing) {
+      out.push({
+        key: sub.accountKey ? `acct:${sub.accountKey}` : sub.provider.id,
+        subscription: sub,
+        providerIds: [sub.provider.id],
+      });
+      continue;
+    }
+    if (!existing.providerIds.includes(sub.provider.id)) {
+      existing.providerIds.push(sub.provider.id);
+    }
+    const preferNew =
+      (Boolean(existing.subscription.stale) && !sub.stale) ||
+      (Boolean(existing.subscription.stale) === Boolean(sub.stale) &&
+        sampledTimestampMs(sub) > sampledTimestampMs(existing.subscription));
+    const chosen = preferNew ? sub : existing.subscription;
+    const other = preferNew ? existing.subscription : sub;
+    existing.subscription = {
+      ...chosen,
+      accountLabel: chosen.accountLabel || other.accountLabel,
+      plan: chosen.plan || other.plan,
+    };
+  }
+  return out;
+}
+
+export interface ProviderSubscriptionGroup<T> {
+  type: string;
+  items: T[];
+  /** True only when 2+ subscriptions share the same provider type. */
+  grouped: boolean;
+}
+
+/**
+ * Groups subscriptions by canonical provider type when a type has 2+ accounts,
+ * sorting accounts inside multi-account groups by healthiest remaining quota
+ * first (and soonest reset among exhausted accounts). Single-account types stay
+ * ungrouped (`grouped: false`) so single-account UX remains unchanged.
+ */
+export function groupSubscriptionsByProvider<T>(
+  items: readonly T[],
+  getSubscription: (item: T) => Subscription,
+  now = Date.now(),
+): ProviderSubscriptionGroup<T>[] {
+  const order: string[] = [];
+  const buckets = new Map<string, T[]>();
+  for (const item of items) {
+    const sub = getSubscription(item);
+    const type = (sub.provider.type || sub.provider.id).toLowerCase();
+    const list = buckets.get(type);
+    if (list) list.push(item);
+    else {
+      order.push(type);
+      buckets.set(type, [item]);
+    }
+  }
+  return order.map((type) => {
+    const list = buckets.get(type) ?? [];
+    const grouped = list.length >= 2;
+    if (!grouped) {
+      return { type, items: list, grouped: false };
+    }
+    const sorted = [...list].sort((a, b) => {
+      const subA = getSubscription(a);
+      const subB = getSubscription(b);
+      const remA = subscriptionRemainingPercent(subA.windows, type, now);
+      const remB = subscriptionRemainingPercent(subB.windows, type, now);
+      const hasA = remA !== null;
+      const hasB = remB !== null;
+      if (hasA !== hasB) return hasA ? -1 : 1;
+      if (!hasA || !hasB) return 0;
+      const staleA = Boolean(subA.stale);
+      const staleB = Boolean(subB.stale);
+      if (staleA !== staleB) return staleA ? 1 : -1;
+      if (remA === 0 && remB === 0) {
+        const resetA = subscriptionSoonestResetMs(subA.windows, now);
+        const resetB = subscriptionSoonestResetMs(subB.windows, now);
+        if (resetA !== resetB) return resetA - resetB;
+      }
+      if (remA !== remB) return remB - remA;
+      return 0;
+    });
+    return { type, items: sorted, grouped: true };
+  });
+}
+
+/**
+ * Picks up to `maxCount` subscriptions for the compact sidebar ring strip.
+ * - When `subscriptions.length <= maxCount`, preserves existing order so
+ *   single-account setups never jump around.
+ * - When overflowing (`> maxCount`), picks the tightest (highest-used) account
+ *   of each distinct provider type first so no provider family gets crowded out,
+ *   then fills remaining slots by highest used percentage.
+ */
+export function selectSidebarSummaryRings(
+  subscriptions: readonly Subscription[],
+  maxCount = 3,
+): Subscription[] {
+  if (subscriptions.length <= maxCount) {
+    return [...subscriptions];
+  }
+  const scored = subscriptions.map((sub, index) => ({
+    sub,
+    index,
+    type: (sub.provider.type || sub.provider.id).toLowerCase(),
+    used: summarizeUsageRing(
+      sub.windows,
+      sub.provider.type || sub.provider.id,
+    ).maxUsed,
+  }));
+
+  const byUsedDesc = (
+    a: (typeof scored)[number],
+    b: (typeof scored)[number],
+  ) => b.used - a.used || a.index - b.index;
+
+  // Pick the most urgent account per provider family first.
+  const bestByType = new Map<string, (typeof scored)[number]>();
+  for (const entry of scored) {
+    const prev = bestByType.get(entry.type);
+    if (!prev || byUsedDesc(entry, prev) < 0) {
+      bestByType.set(entry.type, entry);
+    }
+  }
+  const chosen = [...bestByType.values()].sort(byUsedDesc).slice(0, maxCount);
+  const chosenSet = new Set(chosen.map((e) => e.index));
+
+  if (chosen.length < maxCount) {
+    const remaining = scored
+      .filter((entry) => !chosenSet.has(entry.index))
+      .sort(byUsedDesc);
+    for (const entry of remaining) {
+      if (chosen.length >= maxCount) break;
+      chosen.push(entry);
+      chosenSet.add(entry.index);
+    }
+  }
+
+  return chosen.sort(byUsedDesc).map((entry) => entry.sub);
+}
+
+const GENERIC_PROVIDER_PREFIX =
+  /^(?:codex|claude\s*code|claude|antigravity|pi|dsh)\s*(?:[·•:\-–—/|]\s*|\s+)?/i;
+const GENERIC_INSTANCE_LABEL = /^(?:new\s+instance|新实例|local|default|默认)$/i;
+
+/**
+ * Computes a tiny 1–2 char disambiguating badge for sidebar rings when multiple
+ * visible rings share the same provider icon (e.g. 2+ Codex accounts).
+ */
+export function subscriptionCollisionTag(
+  sub: Pick<Subscription, "provider" | "accountLabel">,
+  siblingIndex: number,
+): string {
+  const rawName = (sub.provider.name || "").trim();
+  const stripped = rawName.replace(GENERIC_PROVIDER_PREFIX, "").trim();
+  if (stripped && !GENERIC_INSTANCE_LABEL.test(stripped)) {
+    const numMatch = stripped.match(/#?(\d{1,2})$/);
+    if (numMatch && stripped.length <= 4) {
+      return numMatch[1];
+    }
+    const chars = Array.from(stripped);
+    const first = chars[0] ?? "";
+    if (first && first.charCodeAt(0) > 0x7f) {
+      return first;
+    }
+    return chars
+      .filter((c) => /[A-Za-z0-9]/.test(c))
+      .slice(0, 2)
+      .join("")
+      .toUpperCase();
+  }
+  const label = (sub.accountLabel || "").trim();
+  if (label) {
+    const head = (label.split("@")[0] ?? label).trim();
+    const chars = Array.from(head);
+    const first = chars[0] ?? "";
+    if (first && first.charCodeAt(0) > 0x7f) {
+      return first;
+    }
+    const token = chars
+      .filter((c) => /[A-Za-z0-9]/.test(c))
+      .slice(0, 2)
+      .join("")
+      .toUpperCase();
+    if (token) return token;
+  }
+  return String(siblingIndex + 1);
+}
+
+/**
+ * Finds sibling configured providers on the same host that resolved to the same
+ * underlying subscription `accountKey`.
+ */
+export function findDuplicateAccountSiblings(
+  provider: ProviderInfo,
+  providers: readonly ProviderInfo[],
+  usageByProviderId: ReadonlyMap<string, ProviderUsage | undefined>,
+): ProviderInfo[] {
+  const key = usageByProviderId.get(provider.id)?.accountKey?.trim();
+  if (!key) return [];
+  return providers.filter((other) => {
+    if (other.id === provider.id || other.type !== provider.type) return false;
+    const otherKey = usageByProviderId.get(other.id)?.accountKey?.trim();
+    return Boolean(otherKey && otherKey === key);
+  });
+}
+
+const FATAL_ERROR_PATTERNS = [
+  "unauthorized",
+  "unauthenticated",
+  "invalid api key",
+  "invalid_api_key",
+  "authentication failed",
+  "failed to authenticate",
+  "oauth token has expired",
+  "not logged in",
+  "please run /login",
+  "context_window_exceeded",
+  "context length exceeded",
+  "model_not_found",
+];
+
+const USAGE_LIMIT_ERROR_PATTERNS = [
+  "usage_limit_exceeded",
+  "usage_limit",
+  "usage limit",
+  "hit your limit",
+  "limit reached",
+  "5-hour limit",
+  "weekly limit",
+  "session limit reached",
+  "subscription limit",
+  "quota exceeded",
+  "resets at",
+  "resets in",
+];
+
+export function isUsageLimitFailure(run: {
+  status?: string;
+  error?: string;
+  autoRetryReason?: string;
+}): boolean {
+  if (run.status !== "failed") return false;
+  if (run.autoRetryReason === "usage_limit") return true;
+  const lower = (run.error ?? "").trim().toLowerCase();
+  if (!lower) return false;
+  if (FATAL_ERROR_PATTERNS.some((m) => lower.includes(m))) return false;
+  return USAGE_LIMIT_ERROR_PATTERNS.some((m) => lower.includes(m));
+}
+
+export interface SwitchableAccountCandidate {
+  provider: ProviderInfo;
+  remainingPercent?: number;
+  accountLabel?: string;
+  plan?: string;
+}
+
+/**
+ * Picks the best healthy same-type alternative account to switch to when a run
+ * hits a subscription usage limit. Excludes the current provider, any sibling
+ * sharing the same `accountKey` or `configPath`, and any account already known
+ * to have 0% remaining quota.
+ */
+export function pickBestAlternativeAccount(
+  currentProviderId: string,
+  providers: readonly ProviderInfo[],
+  usageByProviderId: ReadonlyMap<string, ProviderUsage | undefined>,
+  now = Date.now(),
+): SwitchableAccountCandidate | null {
+  const current = providers.find((p) => p.id === currentProviderId);
+  if (!current) return null;
+  const currentUsage = usageByProviderId.get(current.id);
+  const currentAccountKey = currentUsage?.accountKey?.trim() || "";
+  const currentConfigPath = (current.configPath || "").trim();
+
+  const candidates: Array<
+    SwitchableAccountCandidate & {
+      hasKnownQuota: boolean;
+      stale: boolean;
+      index: number;
+    }
+  > = [];
+
+  providers.forEach((p, index) => {
+    if (p.id === current.id || p.type !== current.type) return;
+    if (!p.enabled || !p.available || !p.installed || p.loginStatus === "signedOut") {
+      return;
+    }
+    if (
+      currentConfigPath &&
+      p.configPath &&
+      p.configPath.trim() === currentConfigPath
+    ) {
+      return;
+    }
+    const usage = usageByProviderId.get(p.id);
+    const otherKey = usage?.accountKey?.trim() || "";
+    if (currentAccountKey && otherKey && otherKey === currentAccountKey) {
+      return;
+    }
+    const remaining = usage
+      ? subscriptionRemainingPercent(usage.windows ?? [], p.type, now)
+      : null;
+    if (remaining !== null && remaining <= 0 && !usage?.stale) {
+      return;
+    }
+    candidates.push({
+      provider: p,
+      remainingPercent: remaining ?? undefined,
+      accountLabel: usage?.accountLabel,
+      plan: usage?.plan,
+      hasKnownQuota: remaining !== null,
+      stale: Boolean(usage?.stale),
+      index,
+    });
+  });
+
+  if (!candidates.length) return null;
+
+  candidates.sort((a, b) => {
+    // Prefer fresh known remaining quota over stale or unknown.
+    const aFreshKnown = a.hasKnownQuota && !a.stale;
+    const bFreshKnown = b.hasKnownQuota && !b.stale;
+    if (aFreshKnown !== bFreshKnown) return aFreshKnown ? -1 : 1;
+    if (a.hasKnownQuota !== b.hasKnownQuota) return a.hasKnownQuota ? -1 : 1;
+    if (
+      a.remainingPercent !== undefined &&
+      b.remainingPercent !== undefined &&
+      a.remainingPercent !== b.remainingPercent
+    ) {
+      return b.remainingPercent - a.remainingPercent;
+    }
+    return a.index - b.index;
+  });
+
+  const best = candidates[0];
+  return {
+    provider: best.provider,
+    remainingPercent: best.remainingPercent,
+    accountLabel: best.accountLabel,
+    plan: best.plan,
   };
 }

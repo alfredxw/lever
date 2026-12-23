@@ -3,7 +3,13 @@ import { useMutation, type UseQueryResult } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { ChevronRight, ExternalLink, LogIn } from "lucide-react";
 import { api, queryClient } from "@/api/client";
-import type { Catalog, Plugin, Provider, ProviderInfo } from "@/api/types.gen";
+import type {
+  Catalog,
+  Plugin,
+  Provider,
+  ProviderInfo,
+  ProviderUsage,
+} from "@/api/types.gen";
 import { ErrorNotice } from "@/components/common";
 import { RuntimeIcon } from "@/components/RuntimeIcon";
 import { Button } from "@/components/ui/button";
@@ -14,6 +20,7 @@ import {
   isAntigravityCLIAuthRequired,
   providersQuery,
 } from "@/features/runtime/queries";
+import { formatSubscriptionMeta } from "@/features/runtime/subscriptionUsageModel";
 import { ProviderModels } from "./ProviderModels";
 import { ProviderForm } from "./ProviderForm";
 import { SettingsGroup, SettingsRow } from "./SettingsControls";
@@ -154,7 +161,8 @@ export function providerSource(provider: ProviderInfo) {
     return provider.auth === "cli"
       ? "connections.localAntigravity"
       : "antigravity.managed";
-  if (provider.configDir) return "connections.customProfile";
+  if (provider.configDir || provider.shadowHome)
+    return "connections.customProfile";
   if (provider.pluginId === "lever.acp") return "connections.localCommand";
   if (provider.type === "acp" && provider.pluginId !== "lever.dsh")
     return "providers.source.plugin";
@@ -165,6 +173,8 @@ export function ProviderDetails({
   provider,
   plugin,
   name,
+  usage,
+  duplicateNames,
   catalog,
   visible,
   embedded,
@@ -182,6 +192,8 @@ export function ProviderDetails({
   provider: ProviderInfo;
   plugin?: Plugin;
   name: string;
+  usage?: ProviderUsage;
+  duplicateNames?: string[];
   catalog: UseQueryResult<Catalog | null>;
   visible: boolean;
   embedded?: boolean;
@@ -213,12 +225,16 @@ export function ProviderDetails({
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: providersQuery.queryKey }),
   });
+  const accountMeta = usage
+    ? formatSubscriptionMeta(usage, name)
+    : "";
   const description =
     plugin && !plugin.enabled
       ? t("plugins.disabledHint")
       : provider.available && provider.installed
         ? [
-            provider.configPath && !provider.configDir
+            accountMeta || undefined,
+            provider.configPath && !provider.configDir && !provider.shadowHome
               ? t("connections.followCLI")
               : undefined,
             provider.version || catalog.data?.version,
@@ -226,6 +242,12 @@ export function ProviderDetails({
             .filter(Boolean)
             .join(" · ")
         : undefined;
+  const duplicateNotice =
+    duplicateNames && duplicateNames.length > 0
+      ? t("providers.duplicateAccountHint", {
+          names: duplicateNames.join("、"),
+        })
+      : undefined;
 
   const enableControl = (
     <Switch
@@ -305,12 +327,17 @@ export function ProviderDetails({
               </div>
               <p>
                 {[
-                  t(providerSource(provider)),
+                  accountMeta || t(providerSource(provider)),
                   provider.version || catalog.data?.version,
                 ]
                   .filter(Boolean)
                   .join(" · ")}
               </p>
+              {duplicateNotice && (
+                <p className="mt-1 text-xs text-(--status-attention)">
+                  {duplicateNotice}
+                </p>
+              )}
             </div>
             <div className="provider-connection-actions">
               {connectionActions}
@@ -324,10 +351,16 @@ export function ProviderDetails({
                   <strong>{t("connections.launchSettings")}</strong>
                   <code
                     className="block truncate"
-                    title={provider.configDir || provider.configPath}
+                    title={
+                      provider.shadowHome ||
+                      provider.configDir ||
+                      provider.configPath
+                    }
                   >
                     {[
-                      provider.configDir || provider.configPath,
+                      provider.shadowHome ||
+                        provider.configDir ||
+                        provider.configPath,
                       provider.command,
                     ]
                       .filter(Boolean)
@@ -358,6 +391,14 @@ export function ProviderDetails({
           <ProviderConnection status={status} description={description}>
             {connectionActions}
           </ProviderConnection>
+          {duplicateNotice && (
+            <p
+              className="-mt-2 text-xs text-(--status-attention)"
+              role="status"
+            >
+              {duplicateNotice}
+            </p>
+          )}
         </>
       )}
       {provider.available && managed && visible && (

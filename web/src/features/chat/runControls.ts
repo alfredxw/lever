@@ -32,8 +32,12 @@ export function recoverRun(
   run: Pick<Run, "id" | "status" | "nativeTurnId">,
   commandId?: string,
   client: QueryClient = localQueryClient,
+  provider?: string,
 ) {
   return run.status === "paused"
     ? resumeReply(run, client)
-    : clientApi(client, `/runs/${run.id}/retry`, { commandId });
+    : clientApi(client, `/runs/${run.id}/retry`, {
+        commandId,
+        ...(provider ? { provider } : {}),
+      });
 }

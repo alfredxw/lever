@@ -47,9 +47,16 @@ WHERE session_id=? AND position>? AND status NOT IN ('queued','steering','steere
 }
 
 func (a *App) Retry(ctx context.Context, runID, commandID string) (model.Run, error) {
+	return a.RetryWithProvider(ctx, runID, commandID, "")
+}
+
+// RetryWithProvider retries a failed or stopped run, optionally switching it to
+// another configured provider (triggering a context handoff to the target account).
+func (a *App) RetryWithProvider(ctx context.Context, runID, commandID, targetProvider string) (model.Run, error) {
 	if strings.TrimSpace(commandID) == "" {
 		return model.Run{}, invalid("commandId is required")
 	}
+	targetProvider = strings.TrimSpace(targetProvider)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
@@ -70,11 +77,28 @@ func (a *App) Retry(ctx context.Context, runID, commandID string) (model.Run, er
 	if err != nil {
 		return model.Run{}, err
 	}
-	if !run.Superseded && canContinueInterruptedRun(run, session) {
+	switching := targetProvider != "" && targetProvider != run.Selection.Provider
+	if !switching && !run.Superseded && canContinueInterruptedRun(run, session) {
 		return a.continueInterruptedLocked(ctx, runID, commandID, false)
 	}
+	selection := run.Selection
+	if switching {
+		targetConfig, err := configuredProvider(ctx, a.Store.DB, targetProvider)
+		if err != nil {
+			return model.Run{}, err
+		}
+		prevConfig, _, _ := lookupProvider(ctx, a.Store.DB, run.Selection.Provider)
+		selection.Provider = targetConfig.ID
+		if prevConfig.Type == "" || prevConfig.Type != targetConfig.Type {
+			selection.Model = ""
+			selection.Effort = ""
+			selection.Permission = ""
+			selection.Speed = ""
+			selection.PendingPermission = model.PendingPermission{}
+		}
+	}
 	// Use the stored input so the retry is independent of the current draft.
-	input := model.SendInput{CommandID: commandID, ChatID: run.ChatID, Text: run.Input, Selection: &run.Selection, References: run.References, Quote: run.Quote}
+	input := model.SendInput{CommandID: commandID, ChatID: run.ChatID, Text: run.Input, Selection: &selection, References: run.References, Quote: run.Quote}
 	for _, file := range run.Attachments {
 		input.AttachmentIDs = append(input.AttachmentIDs, file.ID)
 	}

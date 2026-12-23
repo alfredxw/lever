@@ -4,13 +4,22 @@ import type { PeerUsageOverview } from "../src/api/hub.gen.ts";
 import type { ProviderInfo } from "../src/api/types.gen.ts";
 import {
   deduplicateHostSubscriptions,
+  deduplicateSingleHostSubscriptions,
+  findDuplicateAccountSiblings,
+  formatSubscriptionMeta,
   formatUsageRingTitle,
+  groupSubscriptionsByProvider,
   isSameSubscriptionPool,
+  isUsageLimitFailure,
   liveUsageWindows,
   normalizeUsageResponse,
   peerUsageToSubscriptions,
+  pickBestAlternativeAccount,
   resolveSubscriptions,
+  selectSidebarSummaryRings,
   selectSummaryWindows,
+  subscriptionCollisionTag,
+  subscriptionRemainingPercent,
   summarizeUsageRing,
   usageSources,
   visibleOtherHostIssues,
@@ -742,4 +751,168 @@ test("peerUsageCache isolates by nodeId + publicKey and prunes removed or expire
   writeCachedPeerUsage("node-3", "pubkey-C", sample, now, storage);
   pruneCachedPeerUsage(new Set(["node-other"]), storage);
   assert.equal(readCachedPeerUsage("node-3", "pubkey-C", now, storage), undefined);
+});
+
+test("single-host deduplication merges same accountKey and preserves metadata and notices", () => {
+  const codexA = providerInfo({ id: "codex-1", name: "Codex A", configPath: "/a" });
+  const codexB = providerInfo({ id: "codex-2", name: "Codex B", configPath: "/b" });
+  const codexC = providerInfo({ id: "codex-3", name: "Codex C", configPath: "/c" });
+  const agyNotice = providerInfo({ id: "agy", type: "antigravity", name: "Antigravity" });
+
+  const deduped = deduplicateSingleHostSubscriptions([
+    {
+      provider: codexA,
+      accountKey: "codex:acct:dup",
+      accountLabel: "alice@example.com",
+      plan: "Pro",
+      sampledAt: "2026-12-23T10:00:00Z",
+      windows: [{ id: "primary", minutes: 300, usedPercent: 40 }],
+    },
+    {
+      provider: codexB,
+      accountKey: "codex:acct:dup",
+      sampledAt: "2026-12-23T10:05:00Z",
+      windows: [{ id: "primary", minutes: 300, usedPercent: 45 }],
+    },
+    {
+      provider: codexC,
+      accountKey: "codex:acct:other",
+      accountLabel: "bob@example.com",
+      plan: "Plus",
+      sampledAt: "2026-12-23T10:02:00Z",
+      windows: [{ id: "primary", minutes: 300, usedPercent: 10 }],
+    },
+    {
+      provider: agyNotice,
+      windows: [],
+      notice: "usage.noAllowance",
+    },
+  ]);
+
+  assert.equal(deduped.length, 3);
+  assert.equal(deduped[0].subscription.windows[0].usedPercent, 45);
+  assert.equal(deduped[0].subscription.accountLabel, "alice@example.com");
+  assert.equal(deduped[0].subscription.plan, "Pro");
+  assert.deepEqual(deduped[0].providerIds, ["codex-1", "codex-2"]);
+  assert.equal(deduped[1].subscription.accountLabel, "bob@example.com");
+  assert.equal(deduped[2].subscription.notice, "usage.noAllowance");
+});
+
+test("selectSidebarSummaryRings prioritizes urgency without starving other provider types", () => {
+  const mk = (id: string, type: string, used: number) => ({
+    provider: providerInfo({ id, type, name: id }),
+    windows: [{ id: "primary", minutes: 300, usedPercent: used }],
+  });
+
+  // <= 3 keeps natural order unchanged for single-account setups.
+  const three = [mk("codex-1", "codex", 10), mk("claude-1", "claude", 80)];
+  assert.deepEqual(
+    selectSidebarSummaryRings(three, 3).map((s) => s.provider.id),
+    ["codex-1", "claude-1"],
+  );
+
+  // 3 Codex + 1 Claude -> picks tightest Codex + Claude + 2nd tightest Codex, sorted by urgency.
+  const four = [
+    mk("codex-1", "codex", 20),
+    mk("codex-2", "codex", 50),
+    mk("codex-3", "codex", 85),
+    mk("claude-1", "claude", 40),
+  ];
+  assert.deepEqual(
+    selectSidebarSummaryRings(four, 3).map((s) => s.provider.id),
+    ["codex-3", "codex-2", "claude-1"],
+  );
+
+  // 3 Codex + 1 Claude + 1 Antigravity -> ensures all 3 families appear, ordered by urgency.
+  const five = [
+    mk("codex-1", "codex", 10),
+    mk("codex-2", "codex", 25),
+    mk("codex-3", "codex", 30),
+    mk("claude-1", "claude", 92),
+    mk("agy-1", "antigravity", 60),
+  ];
+  assert.deepEqual(
+    selectSidebarSummaryRings(five, 3).map((s) => s.provider.id),
+    ["claude-1", "agy-1", "codex-3"],
+  );
+});
+
+test("groupSubscriptionsByProvider groups only multi-account types and sorts healthiest first", () => {
+  const now = Date.parse("2026-12-23T10:00:00Z");
+  const mk = (id: string, type: string, used: number, resetsAt?: string) => ({
+    provider: providerInfo({ id, type, name: id }),
+    windows: [{ id: "primary", minutes: 300, usedPercent: used, resetsAt }],
+  });
+
+  const groups = groupSubscriptionsByProvider(
+    [
+      mk("codex-empty-late", "codex", 100, "2026-12-23T14:00:00Z"),
+      mk("claude-only", "claude", 35),
+      mk("codex-healthy", "codex", 18),
+      mk("codex-empty-soon", "codex", 100, "2026-12-23T11:00:00Z"),
+    ],
+    (item) => item,
+    now,
+  );
+
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].type, "codex");
+  assert.equal(groups[0].grouped, true);
+  assert.deepEqual(
+    groups[0].items.map((i) => i.provider.id),
+    ["codex-healthy", "codex-empty-soon", "codex-empty-late"],
+  );
+  assert.equal(groups[1].type, "claude");
+  assert.equal(groups[1].grouped, false);
+});
+
+test("formatSubscriptionMeta, collision tags, duplicate detection, and alternative account picker", () => {
+  assert.equal(
+    formatSubscriptionMeta({ accountLabel: "alice@example.com", plan: "Pro" }, "Codex Work"),
+    "alice@example.com · Pro",
+  );
+  assert.equal(
+    formatSubscriptionMeta({ accountLabel: "alice@example.com", plan: "Pro" }, "Codex Pro"),
+    "alice@example.com",
+  );
+  assert.equal(
+    subscriptionCollisionTag({ provider: providerInfo({ name: "Codex · Work" }) }, 0),
+    "WO",
+  );
+  assert.equal(
+    subscriptionCollisionTag({ provider: providerInfo({ name: "Codex 2" }) }, 1),
+    "2",
+  );
+  assert.equal(
+    subscriptionCollisionTag(
+      { provider: providerInfo({ name: "Codex · 新实例" }), accountLabel: "bob@example.com" },
+      1,
+    ),
+    "BO",
+  );
+
+  const p1 = providerInfo({ id: "codex-1", name: "Codex 1", configPath: "/a" });
+  const p2 = providerInfo({ id: "codex-2", name: "Codex 2", configPath: "/b" });
+  const p3 = providerInfo({ id: "codex-3", name: "Codex 3", configPath: "/c" });
+  const p4 = providerInfo({ id: "codex-4", name: "Codex 4", configPath: "/d" });
+  const usageMap = new Map([
+    ["codex-1", { accountKey: "codex:acct:k1", windows: [{ id: "primary", minutes: 300, usedPercent: 100 }] }],
+    ["codex-2", { accountKey: "codex:acct:k1", windows: [{ id: "primary", minutes: 300, usedPercent: 100 }] }],
+    ["codex-3", { accountKey: "codex:acct:k3", accountLabel: "carol@example.com", plan: "Pro", windows: [{ id: "primary", minutes: 300, usedPercent: 18 }] }],
+    ["codex-4", { accountKey: "codex:acct:k4", windows: [{ id: "primary", minutes: 300, usedPercent: 60 }] }],
+  ]);
+
+  assert.deepEqual(
+    findDuplicateAccountSiblings(p1, [p1, p2, p3, p4], usageMap).map((p) => p.id),
+    ["codex-2"],
+  );
+  assert.equal(subscriptionRemainingPercent(usageMap.get("codex-3")!.windows, "codex"), 82);
+
+  const best = pickBestAlternativeAccount("codex-1", [p1, p2, p3, p4], usageMap);
+  assert.equal(best?.provider.id, "codex-3");
+  assert.equal(best?.remainingPercent, 82);
+
+  assert.equal(isUsageLimitFailure({ status: "failed", autoRetryReason: "usage_limit" }), true);
+  assert.equal(isUsageLimitFailure({ status: "failed", error: "5-hour limit reached" }), true);
+  assert.equal(isUsageLimitFailure({ status: "failed", error: "401 unauthorized" }), false);
 });

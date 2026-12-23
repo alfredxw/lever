@@ -4610,10 +4610,40 @@ struct PeerProviderUsage: Codable, Sendable, Equatable, Identifiable {
     let type: String
     let pluginId: String?
     let accountKey: String?
+    let accountLabel: String?
+    let plan: String?
     let windows: [UsageWindow]
     let sampledAt: String?
     let stale: Bool?
     let notice: String? // "last_reading" | "read_failed"
+
+    init(
+        providerId: String,
+        providerIds: [String]? = nil,
+        name: String,
+        type: String,
+        pluginId: String? = nil,
+        accountKey: String? = nil,
+        accountLabel: String? = nil,
+        plan: String? = nil,
+        windows: [UsageWindow],
+        sampledAt: String? = nil,
+        stale: Bool? = nil,
+        notice: String? = nil
+    ) {
+        self.providerId = providerId
+        self.providerIds = providerIds
+        self.name = name
+        self.type = type
+        self.pluginId = pluginId
+        self.accountKey = accountKey
+        self.accountLabel = accountLabel
+        self.plan = plan
+        self.windows = windows
+        self.sampledAt = sampledAt
+        self.stale = stale
+        self.notice = notice
+    }
 
     var id: String { providerId }
 

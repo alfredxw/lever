@@ -2438,6 +2438,11 @@ export const enUS = {
   "providers.shadowHome": "Shadow home",
   "providers.shadowHomeHint":
     "Keep this Codex login separate while sharing sessions, skills and configuration with CODEX_HOME.",
+  "providers.shareCodexConfig": "Share local config & skills",
+  "providers.shareCodexConfigHint":
+    "Share local skills, configuration, and session history while keeping this account’s sign-in and quota isolated.",
+  "providers.duplicateAccountHint":
+    "Signed in to the same account as {{names}}. Subscription usage will be merged automatically.",
   "providers.idleCompaction": "Compact idle threads",
   "providers.idleCompactionHint":
     "For idle Claude conversations of at least 200,000 tokens.",
@@ -4558,6 +4563,9 @@ export const enUS = {
   "chat.autoRetryUsageScheduled":
     "Subscription limit reached — auto-resuming in {{countdown}} after reset",
   "chat.cancelAutoRetry": "Cancel auto-retry",
+  "chat.switchAccountContinue": "Switch to {{name}} & continue",
+  "chat.switchAccountContinueWithQuota":
+    "Switch to {{name}} ({{percent}}% left) & continue",
   "chat.copy": "Copy message",
   "chat.quote": "Quote message",
   "chat.quoteSelection": "Quote",

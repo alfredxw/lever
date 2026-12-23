@@ -615,3 +615,78 @@ func TestACPModelSpecificThoughtLevelsFallBackAndCloseProbeSessions(t *testing.T
 		t.Fatal("unsupported permission mode was not rejected", failed)
 	}
 }
+
+func TestCodexNewProfileShareConfigCreatesManagedShadowHome(t *testing.T) {
+	f := newFixture(t)
+	var shared model.Provider
+	f.request("POST", "/providers", app.ProviderInput{
+		Provider: model.Provider{
+			PluginID:       "lever.codex",
+			ContributionID: "codex",
+			Type:           "codex",
+			Name:           "Codex Work",
+			Enabled:        true,
+		},
+		NewProfile:  true,
+		ShareConfig: true,
+	}, 200, &shared)
+	if shared.ShadowHome == "" || shared.ConfigDir != "" || !shared.ManagedProfile {
+		t.Fatalf("expected managed ShadowHome without ConfigDir, got %+v", shared)
+	}
+	if info, err := os.Stat(shared.ShadowHome); err != nil || !info.IsDir() {
+		t.Fatalf("expected shadow home directory to exist: %v", err)
+	}
+
+	var isolated model.Provider
+	f.request("POST", "/providers", app.ProviderInput{
+		Provider: model.Provider{
+			PluginID:       "lever.codex",
+			ContributionID: "codex",
+			Type:           "codex",
+			Name:           "Codex Isolated",
+			Enabled:        true,
+		},
+		NewProfile:  true,
+		ShareConfig: false,
+	}, 200, &isolated)
+	if isolated.ConfigDir == "" || isolated.ShadowHome != "" || !isolated.ManagedProfile {
+		t.Fatalf("expected managed ConfigDir without ShadowHome, got %+v", isolated)
+	}
+}
+
+func TestRetryWithTargetProviderSwitchesAccountWithHandoff(t *testing.T) {
+	f := newFixture(t)
+	alpha := f.acpProvider("alpha")
+	beta := f.acpProvider("beta")
+	agent := f.acpAgent(alpha)
+	chat := f.chat(agent)
+
+	// Complete first turn on alpha so handoff history exists.
+	var first model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(), ChatID: chat.ID, Operation: "main", Text: "first turn on alpha",
+		Selection: &model.Selection{Provider: alpha.ID, Model: "acp-model", Permission: "review-mode"},
+	}, 200, &first)
+	f.wait(first.ID, "completed")
+
+	// Trigger a failed turn on alpha.
+	var failed model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(), ChatID: chat.ID, Operation: "main", Text: "second turn triggers failure",
+		Selection: &model.Selection{Provider: alpha.ID, Model: "acp-model", Permission: "unknown-mode"},
+	}, 200, &failed)
+	failed = f.wait(failed.ID, "failed")
+
+	// Retry onto beta (same type, valid default after switching).
+	var switched model.Run
+	f.request("POST", "/runs/"+failed.ID+"/retry", map[string]string{
+		"commandId": app.ID(),
+		"provider":  beta.ID,
+	}, 200, &switched)
+	if switched.Selection.Provider != beta.ID {
+		t.Fatalf("expected switched provider %q, got %q", beta.ID, switched.Selection.Provider)
+	}
+	if !switched.Handoff {
+		t.Fatalf("expected provider-switch retry to trigger context handoff: %+v", switched)
+	}
+}

@@ -26,7 +26,10 @@ export function connectionName(
   if (!brand || !hasSibling(p, peers)) return p.name;
   if (p.name !== brand)
     return p.name.startsWith(brand) ? p.name : `${brand} · ${p.name}`;
-  const profile = p.configDir?.split(/[\\/]/).filter(Boolean).at(-1);
+  const profile = (p.shadowHome || p.configDir)
+    ?.split(/[\\/]/)
+    .filter(Boolean)
+    .at(-1);
   if (!p.configPath && p.type !== "antigravity")
     return `${brand} · ${[p.command || p.type, ...p.args].join(" ")}`;
   return `${brand} · ${profile || t(p.type === "antigravity" && p.auth !== "cli" ? "antigravity.managed" : "connections.localDefault")}`;

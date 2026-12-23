@@ -1385,6 +1385,7 @@ func (q *peerRequest) command(w http.ResponseWriter, r *http.Request, resource, 
 		CommandID     string              `json:"commandId"`
 		Allow         *bool               `json:"allow"`
 		Permission    string              `json:"permission"`
+		Provider      string              `json:"provider"`
 		OptionID      string              `json:"optionId"`
 		AttachmentIDs map[string][]string `json:"attachmentIds,omitempty"`
 		Answers       map[string][]string `json:"answers"`
@@ -1407,6 +1408,9 @@ func (q *peerRequest) command(w http.ResponseWriter, r *http.Request, resource, 
 		}
 		if kind == "set_permission" {
 			i.Permission = in.Permission
+		}
+		if kind == "retry" {
+			i.Provider = in.Provider
 		}
 	case "session":
 		i.SessionID = id

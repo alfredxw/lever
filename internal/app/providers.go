@@ -254,8 +254,9 @@ func validateProvider(config model.Provider) error {
 // ProviderInput contains setup-only fields that never enter a provider record or response.
 type ProviderInput struct {
 	model.Provider
-	NewProfile bool   `json:"newProfile,omitempty"`
-	APIKey     string `json:"apiKey,omitempty"`
+	NewProfile  bool   `json:"newProfile,omitempty"`
+	ShareConfig bool   `json:"shareConfig,omitempty"`
+	APIKey      string `json:"apiKey,omitempty"`
 }
 
 func (a *App) SaveProvider(ctx context.Context, input ProviderInput) (model.Provider, error) {
@@ -319,18 +320,25 @@ func (a *App) saveProviderLocked(ctx context.Context, input ProviderInput, creat
 		if err != nil {
 			return config, err
 		}
-		config.ManagedProfile = newProfile || (provider.SupportsLoginProfile(config) && filepath.Dir(config.ConfigDir) == managedRoot)
+		config.ManagedProfile = newProfile || (provider.SupportsLoginProfile(config) && (filepath.Dir(config.ConfigDir) == managedRoot || filepath.Dir(config.ShadowHome) == managedRoot))
 	}
+	var createdProfileDir string
 	if newProfile {
 		if !creating || config.ConfigDir != "" || config.ShadowHome != "" || !provider.SupportsLoginProfile(config) {
 			return config, invalid("Choose a supported runtime to create a new login profile")
 		}
-		config.ConfigDir, err = filepath.Abs(filepath.Join(a.Store.Dir, "providers", config.Type, config.ID))
+		profileDir, err := filepath.Abs(filepath.Join(a.Store.Dir, "providers", config.Type, config.ID))
 		if err != nil {
 			return config, err
 		}
-		if err := os.MkdirAll(config.ConfigDir, 0700); err != nil {
+		if err := os.MkdirAll(profileDir, 0700); err != nil {
 			return config, err
+		}
+		createdProfileDir = profileDir
+		if input.ShareConfig && config.Type == "codex" {
+			config.ShadowHome = profileDir
+		} else {
+			config.ConfigDir = profileDir
 		}
 	}
 	if key != "" {
@@ -374,8 +382,8 @@ func (a *App) saveProviderLocked(ctx context.Context, input ProviderInput, creat
 		}
 		return nil
 	})
-	if err != nil && newProfile {
-		_ = os.Remove(config.ConfigDir) // Only an empty, newly allocated profile can be removed.
+	if err != nil && createdProfileDir != "" {
+		_ = os.Remove(createdProfileDir) // Only an empty, newly allocated profile can be removed.
 	}
 	if err != nil && key != "" {
 		err = errors.Join(err, provider.SetAntigravityKey(provider.WithStateDir(ctx, a.Store.Dir), config.ID, ""))

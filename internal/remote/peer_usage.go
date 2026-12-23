@@ -139,16 +139,18 @@ func (q *peerRequest) usageOverview(w http.ResponseWriter, r *http.Request) (any
 				notice = "last_reading"
 			}
 			slots[idx] = &PeerProviderUsage{
-				ProviderID:  group.primary.ID,
-				ProviderIDs: group.providerIDs,
-				Name:        group.primary.Name,
-				Type:        group.primary.Type,
-				PluginID:    group.primary.PluginID,
-				Windows:     live,
-				SampledAt:   usage.SampledAt,
-				Stale:       usage.Stale,
-				Notice:      notice,
-				AccountKey:  usage.AccountKey,
+				ProviderID:   group.primary.ID,
+				ProviderIDs:  group.providerIDs,
+				Name:         group.primary.Name,
+				Type:         group.primary.Type,
+				PluginID:     group.primary.PluginID,
+				Windows:      live,
+				SampledAt:    usage.SampledAt,
+				Stale:        usage.Stale,
+				Notice:       notice,
+				AccountKey:   usage.AccountKey,
+				AccountLabel: usage.AccountLabel,
+				Plan:         usage.Plan,
 			}
 		}(i, src)
 	}

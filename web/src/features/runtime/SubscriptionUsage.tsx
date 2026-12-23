@@ -17,6 +17,7 @@ import {
   fmtTokens,
   fmtUsd,
   providerAccent,
+  providerGroupTitle,
   resetCountdown,
   windowLabel,
 } from "@/features/usage/format";
@@ -32,8 +33,13 @@ import {
 import "@/features/usage/usage-stats.css";
 import { cn } from "@/lib/utils";
 import {
+  deduplicateSingleHostSubscriptions,
+  formatSubscriptionMeta,
   formatUsageRingTitle,
+  groupSubscriptionsByProvider,
+  selectSidebarSummaryRings,
   selectSummaryWindows,
+  subscriptionCollisionTag,
   summarizeUsageRing,
   visibleOtherHostIssues,
   type AggregatedMultiHostUsage,
@@ -54,10 +60,12 @@ function SubscriptionRing({
   subscription,
   index,
   title,
+  collisionTag,
 }: {
   subscription: Subscription;
   index: number;
   title?: string;
+  collisionTag?: string;
 }) {
   const { outerUsed, innerUsed } = summarizeUsageRing(
     subscription.windows,
@@ -177,6 +185,14 @@ function SubscriptionRing({
       >
         <RuntimeIcon provider={subscription.provider} size={14} />
       </span>
+      {collisionTag && (
+        <span
+          className="subscription-usage-ring-tag tabular-nums"
+          aria-hidden="true"
+        >
+          {collisionTag}
+        </span>
+      )}
     </span>
   );
 }
@@ -333,13 +349,35 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
     [i18n.language],
   );
 
-  // In single-host mode, preserve legacy local notice display (loading / readFailed / noAllowance).
-  const singleHostFallbackSubs: Subscription[] = useMemo(() => {
+  // In single-host mode, deduplicate same-account subscriptions by accountKey
+  // while preserving legacy local notices (loading / readFailed / noAllowance).
+  const singleHostSubs = useMemo(() => {
     if (multiHost) return [];
-    return activeSnapshot?.subscriptions ?? [];
+    return deduplicateSingleHostSubscriptions(
+      activeSnapshot?.subscriptions ?? [],
+    );
   }, [multiHost, activeSnapshot]);
 
+  const singleHostGroups = useMemo(
+    () =>
+      groupSubscriptionsByProvider(
+        singleHostSubs,
+        (item) => item.subscription,
+        now,
+      ),
+    [singleHostSubs, now],
+  );
+
   const liveItems: DeduplicatedSubscription[] = aggregated.subscriptions;
+  const multiHostGroups = useMemo(
+    () =>
+      groupSubscriptionsByProvider(
+        liveItems,
+        (item) => item.subscription,
+        now,
+      ),
+    [liveItems, now],
+  );
   const otherIssues = useMemo(
     () => visibleOtherHostIssues(aggregated),
     [aggregated],
@@ -348,7 +386,7 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
     ? liveItems.length > 0 ||
       aggregated.activeHostIssues.length > 0 ||
       otherIssues.length > 0
-    : singleHostFallbackSubs.length > 0;
+    : singleHostSubs.length > 0;
 
   const hasAnyPaceTick = multiHost
     ? liveItems.some((item) =>
@@ -364,8 +402,8 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
             ),
           ),
       )
-    : singleHostFallbackSubs.some((s) =>
-        s.windows.some(
+    : singleHostSubs.some((s) =>
+        s.subscription.windows.some(
           (w) => computeWindowPace(w, now).elapsedPercent !== null,
         ),
       );
@@ -387,6 +425,7 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
       hosts?: DeduplicatedSubscription["hosts"];
       onRefreshCard?: () => void;
       cardRefreshing?: boolean;
+      inGroup?: boolean;
     },
   ) => {
     const { provider, windows, sampledAt, notice } = subscription;
@@ -395,6 +434,7 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
       ? resetFormat.format(sampled)
       : undefined;
     const color = providerAccent(provider.type || provider.id, idx);
+    const metaText = formatSubscriptionMeta(subscription, provider.name);
 
     const leadWindow = selectSummaryWindows(
       windows,
@@ -425,16 +465,21 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
     return (
       <section
         key={options?.key ?? provider.id}
-        className="usage-pop-provider"
+        className={cn(
+          "usage-pop-provider",
+          options?.inGroup && "usage-pop-provider--grouped",
+        )}
       >
         <div
           className={cn(
             "usage-pop-provider-name",
-            showHostPills && "usage-pop-provider-name--with-hosts",
+            (showHostPills || metaText) && "usage-pop-provider-name--with-hosts",
           )}
         >
           <span className="usage-pop-provider-title">
-            {multiHost && <RuntimeIcon provider={provider} size={14} />}
+            {multiHost && !options?.inGroup && (
+              <RuntimeIcon provider={provider} size={14} />
+            )}
             <span className="truncate">{provider.name}</span>
           </span>
           <span className="usage-pop-provider-right">
@@ -460,6 +505,12 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
             )}
           </span>
         </div>
+
+        {metaText && (
+          <div className="usage-pop-provider-sub truncate" title={metaText}>
+            {metaText}
+          </div>
+        )}
 
         {showHostPills && options?.hosts && (
           <UsageHostPills
@@ -602,19 +653,60 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
                   </div>
                 )}
 
-                {liveItems.length > 0 && (
+                {multiHostGroups.length > 0 && (
                   <div className="usage-pop-sub-list">
-                    {liveItems.map((item, idx) => {
-                      const hostIds = item.hosts.map((h) => h.id);
-                      const cardRefreshing = hostIds.some((id) =>
-                        refreshingHostIds.has(id),
+                    {multiHostGroups.map((group, groupIdx) => {
+                      if (!group.grouped) {
+                        const item = group.items[0];
+                        const hostIds = item.hosts.map((h) => h.id);
+                        const cardRefreshing = hostIds.some((id) =>
+                          refreshingHostIds.has(id),
+                        );
+                        return renderSubscriptionSection(
+                          item.subscription,
+                          groupIdx,
+                          {
+                            key: item.key,
+                            hosts: item.hosts,
+                            cardRefreshing,
+                            onRefreshCard: () => void onRefreshHosts(hostIds),
+                          },
+                        );
+                      }
+                      const sampleProvider = group.items[0].subscription.provider;
+                      return (
+                        <div key={`group:${group.type}`} className="usage-pop-group">
+                          <div className="usage-pop-group-head">
+                            <span className="usage-pop-group-title">
+                              <RuntimeIcon provider={sampleProvider} size={13} />
+                              <span>{providerGroupTitle(group.type)}</span>
+                            </span>
+                            <span className="usage-pop-group-count tabular-nums">
+                              {group.items.length}
+                            </span>
+                          </div>
+                          <div className="usage-pop-group-items">
+                            {group.items.map((item, idx) => {
+                              const hostIds = item.hosts.map((h) => h.id);
+                              const cardRefreshing = hostIds.some((id) =>
+                                refreshingHostIds.has(id),
+                              );
+                              return renderSubscriptionSection(
+                                item.subscription,
+                                idx,
+                                {
+                                  key: item.key,
+                                  hosts: item.hosts,
+                                  cardRefreshing,
+                                  onRefreshCard: () =>
+                                    void onRefreshHosts(hostIds),
+                                  inGroup: true,
+                                },
+                              );
+                            })}
+                          </div>
+                        </div>
                       );
-                      return renderSubscriptionSection(item.subscription, idx, {
-                        key: item.key,
-                        hosts: item.hosts,
-                        cardRefreshing,
-                        onRefreshCard: () => void onRefreshHosts(hostIds),
-                      });
                     })}
                   </div>
                 )}
@@ -646,9 +738,38 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
               </>
             ) : (
               <div className="usage-pop-sub-list">
-                {singleHostFallbackSubs.map((subscription, idx) =>
-                  renderSubscriptionSection(subscription, idx),
-                )}
+                {singleHostGroups.map((group, groupIdx) => {
+                  if (!group.grouped) {
+                    const item = group.items[0];
+                    return renderSubscriptionSection(
+                      item.subscription,
+                      groupIdx,
+                      { key: item.key },
+                    );
+                  }
+                  const sampleProvider = group.items[0].subscription.provider;
+                  return (
+                    <div key={`group:${group.type}`} className="usage-pop-group">
+                      <div className="usage-pop-group-head">
+                        <span className="usage-pop-group-title">
+                          <RuntimeIcon provider={sampleProvider} size={13} />
+                          <span>{providerGroupTitle(group.type)}</span>
+                        </span>
+                        <span className="usage-pop-group-count tabular-nums">
+                          {group.items.length}
+                        </span>
+                      </div>
+                      <div className="usage-pop-group-items">
+                        {group.items.map((item, idx) =>
+                          renderSubscriptionSection(item.subscription, idx, {
+                            key: item.key,
+                            inGroup: true,
+                          }),
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </>
@@ -763,8 +884,12 @@ function subscriptionRingTitle(
     subscription.windows,
     subscription.provider.type || subscription.provider.id,
   );
+  const meta = formatSubscriptionMeta(subscription, subscription.provider.name);
+  const nameWithMeta = meta
+    ? `${subscription.provider.name} (${meta})`
+    : subscription.provider.name;
   const base = formatUsageRingTitle(
-    subscription.provider.name,
+    nameWithMeta,
     summary,
     (window) => windowLabel(window, t),
   );
@@ -813,8 +938,21 @@ export const SubscriptionUsage = memo(function SubscriptionUsage({
   const measured = aggregated.activeHostSubscriptions.filter(
     ({ windows }) => windows.length,
   );
-  const summary = measured.slice(0, MAX_SUMMARY_RINGS);
+  const summary = selectSidebarSummaryRings(measured, MAX_SUMMARY_RINGS);
   const overflow = measured.length - summary.length;
+  const ringTypeCounts = new Map<string, number>();
+  for (const sub of summary) {
+    const typeKey = (sub.provider.type || sub.provider.id).toLowerCase();
+    ringTypeCounts.set(typeKey, (ringTypeCounts.get(typeKey) ?? 0) + 1);
+  }
+  const ringTypeSeen = new Map<string, number>();
+  const summaryCollisionTags = summary.map((sub) => {
+    const typeKey = (sub.provider.type || sub.provider.id).toLowerCase();
+    const seen = ringTypeSeen.get(typeKey) ?? 0;
+    ringTypeSeen.set(typeKey, seen + 1);
+    if ((ringTypeCounts.get(typeKey) ?? 0) < 2) return undefined;
+    return subscriptionCollisionTag(sub, seen);
+  });
 
   const activeSnapshot = aggregated.activeHostSnapshot;
   const activeHostName =
@@ -901,6 +1039,7 @@ export const SubscriptionUsage = memo(function SubscriptionUsage({
                     key={subscription.provider.id}
                     subscription={subscription}
                     index={index}
+                    collisionTag={summaryCollisionTags[index]}
                     title={subscriptionRingTitle(
                       subscription,
                       t,

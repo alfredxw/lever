@@ -510,6 +510,7 @@ type Intent struct {
 	Quiet                bool              `json:"quiet,omitempty"`
 	AllowApprovals       *bool             `json:"allowApprovals,omitempty"`
 	Permission           string            `json:"permission,omitempty"`
+	Provider             string            `json:"provider,omitempty"`
 	Text                 string            `json:"text,omitempty"`
 	Selection            *ModelSelection   `json:"selection,omitempty"`
 	AttachmentIDs        []string          `json:"attachmentIds,omitempty"`

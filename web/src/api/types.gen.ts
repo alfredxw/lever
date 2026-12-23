@@ -3601,6 +3601,8 @@ export interface ProviderUsage {
   sampledAt?: string;
   stale?: boolean; // The reading is older than the freshness threshold or the latest refresh failed.
   accountKey?: string;
+  accountLabel?: string;
+  plan?: string;
 }
 /**
  * Plugin installations retain their identity after uninstall so conversations

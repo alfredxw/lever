@@ -63,7 +63,11 @@ import {
   useSaveKeepAwakeSettings,
 } from "@/features/runtime/keepAwakeSettings";
 import { useProviders } from "@/features/runtime/queries";
-import { selectSummaryWindows } from "@/features/runtime/subscriptionUsageModel";
+import {
+  deduplicateSingleHostSubscriptions,
+  selectSidebarSummaryRings,
+  selectSummaryWindows,
+} from "@/features/runtime/subscriptionUsageModel";
 import {
   browserTimeZone,
   fmtTokens,
@@ -1667,7 +1671,12 @@ export function TrayPopoverApp() {
 
           {subscriptions.length > 0 && (
             <div className="tray-quota-grid">
-              {subscriptions.slice(0, 3).map((sub, idx) => {
+              {selectSidebarSummaryRings(
+                deduplicateSingleHostSubscriptions(subscriptions)
+                  .map((item) => item.subscription)
+                  .filter((sub) => sub.windows.length > 0),
+                3,
+              ).map((sub, idx) => {
                 const win = selectSummaryWindows(
                   sub.windows,
                   sub.provider.type || sub.provider.id,

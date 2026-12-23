@@ -1687,10 +1687,12 @@ type UsageWindow struct {
 }
 
 type ProviderUsage struct {
-	Windows    []UsageWindow `json:"windows"`
-	SampledAt  string        `json:"sampledAt,omitempty"`
-	Stale      bool          `json:"stale,omitempty"` // The reading is older than the freshness threshold or the latest refresh failed.
-	AccountKey string        `json:"accountKey,omitempty"`
+	Windows      []UsageWindow `json:"windows"`
+	SampledAt    string        `json:"sampledAt,omitempty"`
+	Stale        bool          `json:"stale,omitempty"` // The reading is older than the freshness threshold or the latest refresh failed.
+	AccountKey   string        `json:"accountKey,omitempty"`
+	AccountLabel string        `json:"accountLabel,omitempty"`
+	Plan         string        `json:"plan,omitempty"`
 }
 
 // Plugin installations retain their identity after uninstall so conversations

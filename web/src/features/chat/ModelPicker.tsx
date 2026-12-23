@@ -75,6 +75,11 @@ import {
   connectionName,
   hasConnectionLabel,
 } from "@/features/runtime/connections";
+import {
+  formatSubscriptionMeta,
+  subscriptionRemainingPercent,
+} from "@/features/runtime/subscriptionUsageModel";
+import { useCachedProviderUsages } from "@/features/usage/queries";
 import "./composer.css";
 
 function normalizedLabel(label: string) {
@@ -457,17 +462,46 @@ export function ModelPicker({
   const namedConnections = readyProviders.some((p) =>
     hasConnectionLabel(p, providers ?? []),
   );
+  const usageByProviderId = useCachedProviderUsages(readyProviders);
+  const readyCountByType = new Map<string, number>();
+  for (const p of readyProviders) {
+    readyCountByType.set(p.type, (readyCountByType.get(p.type) ?? 0) + 1);
+  }
   const runtimeChoices = [
     {
       id: "favorites",
       name: t("models.favorites"),
+      tooltip: t("models.favorites"),
       icon: <Star size={17} fill="currentColor" aria-hidden="true" />,
+      remainingPercent: null as number | null,
+      stale: false,
     },
-    ...readyProviders.map((provider) => ({
-      id: `provider:${provider.id}`,
-      name: connectionName(provider, providers ?? [], t),
-      icon: <RuntimeIcon provider={provider} size={17} />,
-    })),
+    ...readyProviders.map((provider) => {
+      const name = connectionName(provider, providers ?? [], t);
+      const hasMultiOfType = (readyCountByType.get(provider.type) ?? 0) >= 2;
+      const usage = usageByProviderId.get(provider.id);
+      const remaining =
+        hasMultiOfType && usage
+          ? subscriptionRemainingPercent(usage.windows, provider.type)
+          : null;
+      const meta =
+        hasMultiOfType && usage ? formatSubscriptionMeta(usage, name) : "";
+      const tooltipParts = [name];
+      if (meta) tooltipParts.push(meta);
+      if (remaining !== null) {
+        tooltipParts.push(
+          t("usage.remaining", { percent: `${remaining}%` }),
+        );
+      }
+      return {
+        id: `provider:${provider.id}`,
+        name,
+        tooltip: tooltipParts.join(" · "),
+        icon: <RuntimeIcon provider={provider} size={17} />,
+        remainingPercent: remaining,
+        stale: Boolean(usage?.stale),
+      };
+    }),
   ];
   const rawModelName = (selected?.name || value.model).trim();
   const modelName = rawModelName || t("composer.command.model");
@@ -615,25 +649,45 @@ export function ModelPicker({
                   }
                 }}
               >
-                {runtimeChoices.map(({ id, name, icon }) => (
-                  <Tooltip key={id}>
-                    <TooltipTrigger asChild>
-                      <RadioGroup.Item
-                        value={id}
-                        className="runtime-choice"
-                        aria-label={name}
-                      >
-                        {icon}
-                        {namedConnections && (
-                          <span className="truncate">{name}</span>
-                        )}
-                      </RadioGroup.Item>
-                    </TooltipTrigger>
-                    <TooltipContent side="left" sideOffset={8}>
-                      {name}
-                    </TooltipContent>
-                  </Tooltip>
-                ))}
+                {runtimeChoices.map(
+                  ({ id, name, tooltip, icon, remainingPercent, stale }) => (
+                    <Tooltip key={id}>
+                      <TooltipTrigger asChild>
+                        <RadioGroup.Item
+                          value={id}
+                          className="runtime-choice"
+                          aria-label={tooltip}
+                        >
+                          {icon}
+                          {namedConnections && (
+                            <span className="min-w-0 flex-1 truncate">
+                              {name}
+                            </span>
+                          )}
+                          {namedConnections && remainingPercent !== null && (
+                            <span
+                              className="runtime-choice-quota tabular-nums"
+                              data-tone={
+                                stale
+                                  ? "stale"
+                                  : remainingPercent <= 10
+                                    ? "critical"
+                                    : remainingPercent <= 25
+                                      ? "warn"
+                                      : "normal"
+                              }
+                            >
+                              {remainingPercent}%
+                            </span>
+                          )}
+                        </RadioGroup.Item>
+                      </TooltipTrigger>
+                      <TooltipContent side="left" sideOffset={8}>
+                        {tooltip}
+                      </TooltipContent>
+                    </Tooltip>
+                  ),
+                )}
               </RadioGroup.Root>
             </TooltipProvider>
           )}

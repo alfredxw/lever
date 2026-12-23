@@ -10,6 +10,7 @@ import { useTranslation } from "react-i18next";
 import { api, queryClient } from "@/api/client";
 import {
   LOCAL_HOST_ID,
+  useHost,
   useHostRegistry,
   type HostId,
   type HostRuntime,
@@ -19,11 +20,14 @@ import type {
   LocalStats,
   LocalStatsQuickSummary,
   ProviderInfo,
+  ProviderUsage,
 } from "@/api/types.gen";
+import { browserTimeZone } from "./format";
 import { hostDisplayName } from "@/features/nodes/useHostScope";
 import { useRuntimeProbesEnabled } from "@/features/runtime/queries";
 import {
   deduplicateHostSubscriptions,
+  normalizeUsageResponse,
   peerUsageToSubscriptions,
   resolveSubscriptions,
   usageSources,
@@ -206,6 +210,67 @@ export function useSubscriptionUsage(
     subscriptions: resolveSubscriptions(sources, samples),
     refreshAll,
   };
+}
+
+/**
+ * Reactively reads already-cached subscription usage for the current host's
+ * providers without triggering any CLI probes or network requests. Works on
+ * both local hosts (`["provider-usage", id]`) and remote hosts (`peer-usage-overview`).
+ */
+export function useCachedProviderUsages(
+  providers: readonly ProviderInfo[],
+): Map<string, ProviderUsage | undefined> {
+  const host = useHost();
+  const timeZone = useMemo(browserTimeZone, []);
+
+  const localResults = useQueries(
+    {
+      queries: host.isRemote
+        ? []
+        : providers.map((p) => ({
+            queryKey: ["provider-usage", p.id] as const,
+            queryFn: () => null as UsageResponse,
+            enabled: false,
+          })),
+    },
+    host.client,
+  );
+
+  const remoteOverview = useQuery<PeerUsageOverview>(
+    {
+      queryKey: peerUsageOverviewQueryKey(host.id, timeZone),
+      queryFn: () => ({ subscriptions: [], fetchedAt: "" }),
+      enabled: false,
+    },
+    host.client,
+  );
+
+  return useMemo(() => {
+    const map = new Map<string, ProviderUsage | undefined>();
+    if (!host.isRemote) {
+      for (let i = 0; i < providers.length; i++) {
+        const usage = normalizeUsageResponse(localResults[i]?.data);
+        if (usage) map.set(providers[i].id, usage);
+      }
+      return map;
+    }
+    const items = remoteOverview.data?.subscriptions ?? [];
+    for (const item of items) {
+      const usage: ProviderUsage = {
+        windows: item.windows ?? [],
+        sampledAt: item.sampledAt,
+        stale: Boolean(item.stale || item.notice === "last_reading"),
+        accountKey: item.accountKey,
+        accountLabel: item.accountLabel,
+        plan: item.plan,
+      };
+      map.set(item.providerId, usage);
+      for (const id of item.providerIds ?? []) {
+        if (!map.has(id)) map.set(id, usage);
+      }
+    }
+    return map;
+  }, [host.isRemote, providers, localResults, remoteOverview.data]);
 }
 
 export function peerUsageOverviewQueryKey(hostId: string, timeZone: string) {

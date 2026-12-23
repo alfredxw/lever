@@ -146,6 +146,7 @@ function ConnectionForm({
   const nativeLogin = profiles && plugin.builtin;
   const antigravity = item.driver === "antigravity";
   const [profile, setProfile] = useState(customExecutable ? "local" : "new");
+  const [shareConfig, setShareConfig] = useState(true);
   const newProfile = !existing && nativeLogin && profile === "new";
   const useDirectory =
     profiles && (!!existing || !nativeLogin || profile === "directory");
@@ -469,6 +470,8 @@ function ConnectionForm({
         env: parsedEnv.env,
         configDir: configDir || undefined,
         newProfile: newProfile || undefined,
+        shareConfig:
+          newProfile && definition?.shadowHome ? shareConfig : undefined,
         shadowHome: shadowHome || undefined,
         autoCompactWindow: Number(compact) || undefined,
         idleCompaction: idle === "default" ? undefined : idle,
@@ -596,6 +599,21 @@ function ConnectionForm({
             ],
             ["directory", "connections.useDirectory"],
           ])}
+        {newProfile && definition?.shadowHome && (
+          <SettingsRow
+            id={id + "-share-config"}
+            title={t("providers.shareCodexConfig")}
+            description={t("providers.shareCodexConfigHint")}
+          >
+            <Switch
+              id={id + "-share-config"}
+              aria-describedby={id + "-share-config-description"}
+              checked={shareConfig}
+              disabled={disabled}
+              onCheckedChange={setShareConfig}
+            />
+          </SettingsRow>
+        )}
         {useDirectory && (
           <SettingsRow
             id={id + "-directory"}

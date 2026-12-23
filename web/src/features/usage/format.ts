@@ -95,6 +95,20 @@ export function providerAccent(providerId: string, index = 0): string {
   return FALLBACK_COLORS[index % FALLBACK_COLORS.length];
 }
 
+const PROVIDER_TITLES: Record<string, string> = {
+  codex: "Codex",
+  claude: "Claude Code",
+  antigravity: "Antigravity",
+  pi: "Pi",
+  dsh: "DeepSeek Harness",
+};
+
+export function providerGroupTitle(providerType: string): string {
+  const key = providerType.trim().toLowerCase();
+  if (!key) return "";
+  return PROVIDER_TITLES[key] ?? key.charAt(0).toUpperCase() + key.slice(1);
+}
+
 export function modelAccent(providerId: string, siblingRank: number): string {
   const key = providerId.toLowerCase();
   const pair = PROVIDER_PALETTE[key];
