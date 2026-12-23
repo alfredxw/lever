@@ -6,7 +6,11 @@ import {
   useRef,
   useState,
 } from "react";
-import { useQueries, type UseQueryResult } from "@tanstack/react-query";
+import {
+  useQueries,
+  useQueryClient,
+  type UseQueryResult,
+} from "@tanstack/react-query";
 import { RadioGroup, Toolbar } from "radix-ui";
 import {
   Check,
@@ -135,6 +139,7 @@ function ModelList({
   onRemoveFavorite: () => void;
 }) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const [focusedModel, setFocusedModel] = useState<string>();
   return (
     <Toolbar.Root
@@ -206,7 +211,7 @@ function ModelList({
               disabled={disabled}
               onClick={(event) => {
                 const button = event.currentTarget;
-                toggleModelStar(provider, model.id);
+                toggleModelStar(provider, model.id, queryClient);
                 if (favorites) {
                   setFocusedModel(undefined);
                   onRemoveFavorite();
@@ -271,6 +276,7 @@ export function ModelPicker({
   label?: string;
 }) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const [favorites, setFavorites] = useState<boolean>();
   const effortList = useRef<HTMLDivElement>(null);
@@ -349,7 +355,7 @@ export function ModelPicker({
       .sort((a, b) => Number(b.starred) - Number(a.starred));
   });
   const refresh = (provider: string) => {
-    void refreshModels(provider, cwd).catch(() => {}); // The query error is rendered in the picker.
+    void refreshModels(provider, cwd, queryClient).catch(() => {}); // The query error is rendered in the picker.
   };
   const changeOpen = (next: boolean) => {
     onOpenChange(next);

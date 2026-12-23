@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { QueryClient } from "@tanstack/react-query";
 import {
+  invalidatePeerComposerCache,
+  invalidatePeerSessionCache,
   peerApi,
   peerApiBaseUrl,
   peerApiUrl,
   peerRealtimeConfig,
+  preparePeerOverview,
+  shouldApplyDirectoryOverview,
 } from "../src/api/peerTransport.ts";
 
 const sampleNode = {
@@ -264,6 +269,148 @@ test("peerApi GET /providers/{id}/models?refresh=true triggers live remote refre
   );
 });
 
+test("peerApi GET /providers/{id}/models?refresh=true evicts stale composerMeta cache and targets the matching cwd agent", async () => {
+  const fakeQC = {
+    getQueryData: (key: unknown[]) =>
+      key[0] === "overview"
+        ? {
+            agents: [
+              {
+                id: "agent-default",
+                archived: false,
+                profile: {
+                  primaryRootId: "r1",
+                  roots: [{ id: "r1", path: "/workspace" }],
+                },
+              },
+              {
+                id: "agent-repo",
+                archived: false,
+                profile: {
+                  primaryRootId: "r2",
+                  roots: [{ id: "r2", path: "/workspace/repo" }],
+                },
+              },
+            ],
+          }
+        : undefined,
+  } as never;
+
+  const modernPeer = {
+    nodeId: "node-refresh-cache",
+    node: {
+      ...sampleNode,
+      nodeId: "node-refresh-cache",
+      features: [...sampleNode.features, "model_refresh_v1"],
+    },
+    spaceId: "",
+  };
+
+  const calls: string[] = [];
+  let refreshed = false;
+  const raw = async (path: string) => {
+    calls.push(path);
+    if (path.includes("refresh=true")) {
+      refreshed = true;
+    }
+    const isCodexSuggestions = path.includes("provider=codex");
+    return {
+      providers: [
+        {
+          id: "claude",
+          name: "Claude Code",
+          type: "claude",
+          models: refreshed
+            ? [
+                { id: "default", name: "Default", resolvedModel: "relay/custom" },
+                { id: "relay/custom", name: "Relay · custom" },
+              ]
+            : [{ id: "default", name: "Default", resolvedModel: "claude-opus-5-5" }],
+        },
+      ],
+      starredModels: {},
+      skills: isCodexSuggestions
+        ? [{ kind: "command", name: "codex-cmd", id: "codex-cmd", provider: "codex" }]
+        : [{ kind: "command", name: "claude-cmd", id: "claude-cmd", provider: "claude" }],
+    } as never;
+  };
+
+  // 1. Prime cache with pre-refresh models for agent-repo.
+  const initial = await peerApi<{ models: Array<{ id: string }> }>(
+    modernPeer,
+    "/providers/claude/models?cwd=%2Fworkspace%2Frepo",
+    undefined,
+    "GET",
+    undefined,
+    raw,
+    fakeQC,
+  );
+  assert.deepEqual(
+    initial.models.map((m) => m.id),
+    ["default"],
+  );
+  assert.deepEqual(calls, [
+    "/nodes/node-refresh-cache/agents/agent-repo/composer",
+  ]);
+
+  // 2. Refresh claude models for agent-repo -> must hit agent-repo with refresh=true.
+  const fresh = await peerApi<{ models: Array<{ id: string }> }>(
+    modernPeer,
+    "/providers/claude/models?refresh=true&cwd=%2Fworkspace%2Frepo",
+    undefined,
+    "GET",
+    undefined,
+    raw,
+    fakeQC,
+  );
+  assert.deepEqual(
+    fresh.models.map((m) => m.id),
+    ["default", "relay/custom"],
+  );
+  assert.deepEqual(calls, [
+    "/nodes/node-refresh-cache/agents/agent-repo/composer",
+    "/nodes/node-refresh-cache/agents/agent-repo/composer?provider=claude&refresh=true",
+  ]);
+
+  // 3. Subsequent non-refresh model lookup must return the refreshed catalog
+  //    (not the stale pre-refresh cache) without re-fetching.
+  const after = await peerApi<{ models: Array<{ id: string }> }>(
+    modernPeer,
+    "/providers/claude/models?cwd=%2Fworkspace%2Frepo",
+    undefined,
+    "GET",
+    undefined,
+    raw,
+    fakeQC,
+  );
+  assert.deepEqual(
+    after.models.map((m) => m.id),
+    ["default", "relay/custom"],
+  );
+  assert.equal(calls.length, 2);
+
+  // 4. Provider-specific slash suggestions for a different provider must still
+  //    fetch its own skills instead of reusing claude's refreshed skills.
+  const codexSuggestions = await peerApi<Array<{ name: string }>>(
+    modernPeer,
+    "/agents/agent-repo/suggestions?kind=slash&provider=codex",
+    undefined,
+    "GET",
+    undefined,
+    raw,
+    fakeQC,
+  );
+  assert.deepEqual(
+    codexSuggestions.map((s) => s.name),
+    ["codex-cmd"],
+  );
+  assert.equal(calls.length, 3);
+  assert.equal(
+    calls[2],
+    "/nodes/node-refresh-cache/agents/agent-repo/composer?provider=codex",
+  );
+});
+
 test("peerApi GET /usage/overview forwards on usage_v1 peers and fails fast on offline/legacy hosts", async () => {
   const fakeQC = {} as never;
   const modernPeer = {
@@ -351,4 +498,162 @@ test("peerApi GET /usage/overview forwards on usage_v1 peers and fails fast on o
     (err: Error & { status?: number; code?: string }) =>
       err.status === 426 && err.code === "usage_unsupported",
   );
+});
+
+test("preparePeerOverview wires remote projects, preserves runs/requests on directory polls, and shouldApplyDirectoryOverview guards cursor regression", () => {
+  const qc = new QueryClient();
+  const node = { ...sampleNode, nodeId: "node-proj-1" };
+  const initial = preparePeerOverview(
+    {
+      node,
+      agents: [],
+      projects: [{ id: "p1", name: "Alpha", rootPath: "/alpha" }] as never,
+      chats: [],
+      conversations: [],
+      runs: [{ id: "r1", status: "running", items: [{ id: "i1", kind: "text", title: "", text: "live", status: "running" }], attachments: [] }] as never,
+      requests: [{ id: "req1", status: "pending", questions: [] }] as never,
+      cursor: 40,
+      syncCursor: { epoch: "ep-1", seq: 40 },
+    } as never,
+    node as never,
+    qc,
+  );
+  assert.equal(initial.projects.length, 1);
+  assert.equal(initial.projects[0].name, "Alpha");
+  qc.setQueryData(["overview"], initial);
+
+  // Stale directory poll (cursor <= 40) must NOT overwrite realtime overview.
+  assert.equal(
+    shouldApplyDirectoryOverview(initial, {
+      node,
+      agents: [],
+      chats: [],
+      conversations: [],
+      cursor: 35,
+      syncCursor: { epoch: "ep-1", seq: 35 },
+    } as never),
+    false,
+  );
+  assert.equal(
+    shouldApplyDirectoryOverview(
+      { ...initial, syncCursor: undefined },
+      {
+        node,
+        agents: [],
+        chats: [],
+        conversations: [],
+        cursor: 35,
+        syncCursor: { epoch: "ep-1", seq: 35 },
+      } as never,
+    ),
+    false,
+  );
+
+  // Newer directory poll without `runs`/`requests`/`projects` preserves existing live state.
+  assert.equal(
+    shouldApplyDirectoryOverview(initial, {
+      node,
+      agents: [],
+      chats: [],
+      conversations: [],
+      cursor: 45,
+      syncCursor: { epoch: "ep-1", seq: 45 },
+    } as never),
+    true,
+  );
+  const merged = preparePeerOverview(
+    {
+      node,
+      agents: [],
+      chats: [],
+      conversations: [],
+      cursor: 45,
+      syncCursor: { epoch: "ep-1", seq: 45 },
+    } as never,
+    node as never,
+    qc,
+  );
+  assert.equal(merged.cursor, 45);
+  assert.equal(merged.projects.length, 1);
+  assert.equal(merged.runs.length, 1);
+  assert.equal(merged.requests.length, 1);
+  qc.clear();
+});
+
+test("invalidatePeerSessionCache and invalidatePeerComposerCache evict cached remote session and composer metadata", async () => {
+  const qc = new QueryClient();
+  const peer = {
+    nodeId: "node-cache-1",
+    node: { ...sampleNode, nodeId: "node-cache-1" },
+    spaceId: "",
+  };
+  qc.setQueryData(["overview"], {
+    agents: [{ id: "agent-1", archived: false }],
+    chats: [],
+    conversations: [],
+    runs: [],
+    requests: [],
+  });
+
+  let sessionTitle = "Old Title";
+  let sessionFetches = 0;
+  let composerVersion = 1;
+  let composerFetches = 0;
+  const raw = async <T,>(path: string, _body?: unknown, method?: string): Promise<T> => {
+    if (path.includes("/sessions/s1/runs")) {
+      sessionFetches += 1;
+      return {
+        session: { id: "s1", chatId: "c1", agentId: "agent-1", kind: "topic", title: sessionTitle },
+        runs: [],
+        requests: [],
+        cursor: 1,
+      } as T;
+    }
+    if (path.includes("/composer")) {
+      composerFetches += 1;
+      return {
+        providers: [{ id: "claude", name: `Claude v${composerVersion}`, type: "claude" }],
+        starredModels: { claude: composerVersion === 1 ? ["m1"] : ["m2"] },
+        skills: [],
+      } as T;
+    }
+    if (path.endsWith("/settings/starred-models") && method === "PUT") {
+      return { ok: true } as T;
+    }
+    throw new Error(`unexpected path: ${path}`);
+  };
+
+  // Initial fetches populate PeerCache.
+  const s1 = await peerApi<{ session: { title: string } }>(peer, "/sessions/s1", undefined, "GET", undefined, raw, qc);
+  assert.equal(s1.session.title, "Old Title");
+  assert.equal(sessionFetches, 1);
+
+  // Without invalidation, PeerCache serves cached session.
+  sessionTitle = "Renamed Title";
+  const s1Cached = await peerApi<{ session: { title: string } }>(peer, "/sessions/s1", undefined, "GET", undefined, raw, qc);
+  assert.equal(s1Cached.session.title, "Old Title");
+  assert.equal(sessionFetches, 1);
+
+  // After invalidatePeerSessionCache, GET /sessions/s1 fetches fresh metadata from host.
+  invalidatePeerSessionCache(qc, "s1");
+  const s1Fresh = await peerApi<{ session: { title: string } }>(peer, "/sessions/s1", undefined, "GET", undefined, raw, qc);
+  assert.equal(s1Fresh.session.title, "Renamed Title");
+  assert.equal(sessionFetches, 2);
+
+  // Composer cache & starred models refresh after invalidatePeerComposerCache or PUT.
+  const stars1 = await peerApi<Record<string, string[]>>(peer, "/settings/starred-models", undefined, "GET", undefined, raw, qc);
+  assert.deepEqual(stars1, { claude: ["m1"] });
+  assert.equal(composerFetches, 1);
+
+  composerVersion = 2;
+  invalidatePeerComposerCache(qc);
+  const stars2 = await peerApi<Record<string, string[]>>(peer, "/settings/starred-models", undefined, "GET", undefined, raw, qc);
+  assert.deepEqual(stars2, { claude: ["m2"] });
+  assert.equal(composerFetches, 2);
+
+  // PUT /settings/starred-models also evicts composer cache.
+  await peerApi(peer, "/settings/starred-models", { claude: ["m3"] }, "PUT", undefined, raw, qc);
+  await peerApi(peer, "/settings/starred-models", undefined, "GET", undefined, raw, qc);
+  assert.equal(composerFetches, 3);
+  qc.clear();
 });

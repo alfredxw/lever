@@ -7,7 +7,13 @@ import {
   type InfiniteData,
   type QueryClient,
 } from "@tanstack/react-query";
-import { active, clientApi, fetchLocalOverview, localQueryClient } from "@/api/client";
+import {
+  active,
+  clientApi,
+  fetchLocalOverview,
+  localQueryClient,
+  syncOverviewRunItems,
+} from "@/api/client";
 import { MaxHistoryPageSize } from "@/api/hub.gen";
 import type {
   AgentTopicsView,
@@ -447,14 +453,17 @@ export function chatQuery(chatId: string, anchor?: string) {
     queryKey: anchor ? ["chat", chatId, "around", anchor] : ["chat", chatId],
     staleTime: 60_000,
     initialPageParam: firstCursor(anchor),
-    queryFn: ({ client, pageParam, signal }) =>
-      clientApi<ChatView>(
+    queryFn: async ({ client, pageParam, signal }) => {
+      const page = await clientApi<ChatView>(
         client,
         `/chats/${chatId}?${historyParams(pageParam, initialHistoryPageSize)}`,
         undefined,
         "GET",
         signal,
-      ),
+      );
+      if (page.runs?.length) syncOverviewRunItems(client, page.runs);
+      return page;
+    },
     getNextPageParam: (page): HistoryCursor | undefined =>
       page.hasMore && page.entries[0]
         ? { before: page.entries[0].sequence }
@@ -470,14 +479,17 @@ export function agentTopicsQuery(agentId: string, anchor?: string) {
       : ["agent-topics", agentId],
     staleTime: 60_000,
     initialPageParam: firstCursor(anchor),
-    queryFn: ({ client, pageParam, signal }) =>
-      clientApi<AgentTopicsView>(
+    queryFn: async ({ client, pageParam, signal }) => {
+      const page = await clientApi<AgentTopicsView>(
         client,
         `/agents/${encodeURIComponent(agentId)}/topics?${historyParams(pageParam, initialHistoryPageSize)}&includeMain=1`,
         undefined,
         "GET",
         signal,
-      ),
+      );
+      if (page.runs?.length) syncOverviewRunItems(client, page.runs);
+      return page;
+    },
     getNextPageParam: (page): HistoryCursor | undefined =>
       page.hasMore && page.entries[0]
         ? { before: page.entries[0].sequence }
@@ -511,14 +523,17 @@ export function sessionRunsQuery(
     queryKey: anchor ? [...baseKey, "around", anchor] : baseKey,
     staleTime: 60_000,
     initialPageParam: firstCursor(anchor),
-    queryFn: ({ client, pageParam, signal }) =>
-      clientApi<SessionRuns>(
+    queryFn: async ({ client, pageParam, signal }) => {
+      const page = await clientApi<SessionRuns>(
         client,
         `/sessions/${sessionId}/runs?${historyParams(pageParam, firstPageSize)}`,
         undefined,
         "GET",
         signal,
-      ),
+      );
+      if (page.runs?.length) syncOverviewRunItems(client, page.runs);
+      return page;
+    },
     getNextPageParam: (page): HistoryCursor | undefined =>
       page.nextBefore ? { before: page.nextBefore } : undefined,
     getPreviousPageParam: newerCursor,

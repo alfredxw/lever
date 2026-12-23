@@ -8,6 +8,7 @@ import type {
   DelegationSettings,
   LocalStatsQuickSummary,
   PermissionSettings,
+  Project,
   Request,
   Run,
   SyncCursor,
@@ -41,6 +42,8 @@ export interface NodeOverview {
   requests?: Request[]; // Pending approval/question requests on a progress request.
   node: NodeDescriptor;
   agents: Agent[];
+  projects?: Project[];
+  agentGroups?: { [key: string]: Group[]};
   chats: Chat[];
   conversations: Conversation[];
   cursor: number /* int64 */;

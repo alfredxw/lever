@@ -48,6 +48,7 @@ import {
   SquareKanban,
 } from "lucide-react";
 import { active, fetchLocalOverview } from "@/api/client";
+import { mergeRunSnapshot } from "@/api/runProgress";
 import { useHost } from "@/api/hostContext";
 import type {
   Agent,
@@ -192,15 +193,28 @@ function mergeTopicRuns(
   const runs = new Map<number, Run>(
     root && !root.superseded ? [[root.sequence, root]] : [],
   );
-  for (const run of history) runs.set(run.sequence, run);
+  for (const run of history) {
+    const existing = runs.get(run.sequence);
+    runs.set(
+      run.sequence,
+      existing && existing.id === run.id ? mergeRunSnapshot(run, existing) : run,
+    );
+  }
   for (const run of activeRuns) {
     if (
       run.sessionId === sessionId &&
       (active(run.status) ||
         run.status === "paused" ||
         (run.status === "queued" && run.id === root?.id))
-    )
-      runs.set(run.sequence, run);
+    ) {
+      const existing = runs.get(run.sequence);
+      runs.set(
+        run.sequence,
+        existing && existing.id === run.id
+          ? mergeRunSnapshot(run, existing)
+          : run,
+      );
+    }
   }
   return [...runs.values()].sort((a, b) => a.sequence - b.sequence);
 }

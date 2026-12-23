@@ -69,9 +69,9 @@ function makeCloseEvent(code: number, reason: string): CloseEvent {
 
 /**
  * Minimal closed WebSocket stand-in returned when a virtual WebSocket targets
- * a host whose E2EE tunnel is unavailable. Emits an async error + terminal
- * close (`3503`) so Centrifuge and feature panels settle cleanly without
- * throwing synchronously.
+ * a host whose E2EE tunnel is unavailable. Emits an async error + transient
+ * close (`1006`) so Centrifuge backs off transiently and `nudgeRealtimeReconnect`
+ * can immediately reconnect once the E2EE tunnel comes up.
  */
 class DisconnectedE2EEWebSocket extends EventTarget {
   static readonly CONNECTING = 0;
@@ -108,7 +108,7 @@ class DisconnectedE2EEWebSocket extends EventTarget {
       const errEv = new Event("error");
       this.onerror?.call(this as unknown as WebSocket, errEv);
       this.dispatchEvent(errEv);
-      const closeEv = makeCloseEvent(3503, reason);
+      const closeEv = makeCloseEvent(1006, reason);
       this.onclose?.call(this as unknown as WebSocket, closeEv);
       this.dispatchEvent(closeEv);
     });

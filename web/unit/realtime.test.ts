@@ -86,3 +86,118 @@ test("nudgeRealtimeReconnect wakes Cloud Web /api/spaces/<hostId>/realtime immed
     setRealtimeWebSocketFactory(null);
   }
 });
+
+test("visibilitychange cancels Centrifuge reconnect backoff immediately (wake(true))", () => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const winTarget = new EventTarget();
+  const docTarget = new EventTarget() as EventTarget & { visibilityState: string };
+  docTarget.visibilityState = "visible";
+  (globalThis as unknown as { window: unknown }).window = Object.assign(
+    winTarget,
+    { location: { href: "https://lever.invalid/" } },
+  );
+  (globalThis as unknown as { document: unknown }).document = docTarget;
+
+  StubWebSocket.instances = [];
+  setRealtimeWebSocketFactory(StubWebSocket as unknown as typeof WebSocket);
+  const path = "/api/realtime";
+  const unsub = subscribeChannel(path, "local:overview", { onMessage: () => {} });
+  try {
+    assert.equal(StubWebSocket.instances.length, 1);
+    // Enter reconnect backoff (State.Connecting).
+    StubWebSocket.instances[0].fail();
+    assert.equal(StubWebSocket.instances.length, 1);
+
+    // Returning to a visible tab must immediately cancel backoff and open a fresh socket.
+    docTarget.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(StubWebSocket.instances.length, 2);
+  } finally {
+    unsub();
+    disconnectRealtimePath(path);
+    setRealtimeWebSocketFactory(null);
+    (globalThis as unknown as { window: unknown }).window = prevWindow;
+    (globalThis as unknown as { document: unknown }).document = prevDocument;
+  }
+});
+
+test("second listener joining an already-subscribed channel receives onSubscribed via microtask", async () => {
+  StubWebSocket.instances = [];
+  class AutoSubWebSocket extends StubWebSocket {
+    constructor(url: string) {
+      super(url);
+      queueMicrotask(() => {
+        if (this.readyState === StubWebSocket.CLOSED) return;
+        this.readyState = StubWebSocket.OPEN;
+        this.onopen?.(new Event("open"));
+      });
+    }
+    override send(data: string) {
+      for (const line of String(data).split("\n")) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line) as {
+          id?: number;
+          connect?: unknown;
+          subscribe?: { channel?: string };
+        };
+        if (msg.connect) {
+          this.onmessage?.({
+            data: JSON.stringify({
+              id: msg.id,
+              connect: { client: "c1", version: "5", ping: 0 },
+            }),
+          } as MessageEvent);
+        } else if (msg.subscribe) {
+          this.onmessage?.({
+            data: JSON.stringify({
+              id: msg.id,
+              subscribe: { recoverable: true, positioned: true, epoch: "e1", offset: 0 },
+            }),
+          } as MessageEvent);
+        }
+      }
+    }
+  }
+
+  setRealtimeWebSocketFactory(AutoSubWebSocket as unknown as typeof WebSocket);
+  const path = "/api/realtime";
+  let firstSubbed = 0;
+  let secondInfo: { wasRecovering: boolean; recovered: boolean } | undefined;
+  let canceledInfo: { wasRecovering: boolean; recovered: boolean } | undefined;
+
+  const unsub1 = subscribeChannel(path, "local:chat:c1", {
+    onMessage: () => {},
+    onSubscribed: () => {
+      firstSubbed += 1;
+    },
+  });
+  let unsub2 = () => {};
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(firstSubbed, 1);
+
+    unsub2 = subscribeChannel(path, "local:chat:c1", {
+      onMessage: () => {},
+      onSubscribed: (info) => {
+        secondInfo = info;
+      },
+    });
+    const unsub3 = subscribeChannel(path, "local:chat:c1", {
+      onMessage: () => {},
+      onSubscribed: (info) => {
+        canceledInfo = info;
+      },
+    });
+    // Immediate unsubscribe before microtask must suppress onSubscribed.
+    unsub3();
+    assert.equal(secondInfo, undefined);
+    await new Promise((resolve) => queueMicrotask(() => resolve(undefined)));
+    assert.deepEqual(secondInfo, { wasRecovering: false, recovered: true });
+    assert.equal(canceledInfo, undefined);
+  } finally {
+    unsub2();
+    unsub1();
+    disconnectRealtimePath(path);
+    setRealtimeWebSocketFactory(null);
+  }
+});

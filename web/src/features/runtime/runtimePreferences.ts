@@ -1,5 +1,11 @@
-import { useMemo, useSyncExternalStore } from "react";
-import { api } from "../../api/client.ts";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import {
+  clientApi,
+  getClientPeer,
+  localQueryClient,
+  setStarredModelsSyncHandler,
+} from "../../api/client.ts";
 import type { Agent, Selection } from "@/api/types.gen";
 import {
   isMeaningfulEffortSource,
@@ -18,8 +24,21 @@ export type RuntimePreferences = {
 const changes = new EventTarget();
 // Keep the existing key so previously saved model choices still load.
 const storageKey = (agentId: string) => `lever:model-preferences:${agentId}`;
-const starredModelsKey = (provider: string) =>
-  `lever:starred-models:${provider}`;
+const LOCAL_HOST_KEY = "local";
+const starredModelsPrefix = (hostId: string) =>
+  hostId === LOCAL_HOST_KEY
+    ? "lever:starred-models:"
+    : `lever:node:${hostId}:starred-models:`;
+const starredModelsKey = (provider: string, hostId = LOCAL_HOST_KEY) =>
+  `${starredModelsPrefix(hostId)}${provider}`;
+const starredModelsMigratedKey = (hostId: string) =>
+  hostId === LOCAL_HOST_KEY
+    ? "lever:starred-models-migrated"
+    : `lever:node:${hostId}:starred-models-migrated`;
+
+function hostIdForClient(client: QueryClient): string {
+  return getClientPeer(client)?.nodeId ?? LOCAL_HOST_KEY;
+}
 
 const rawCache = new Map<string, string | null>();
 let preferenceVersion = 0;
@@ -193,12 +212,22 @@ function parseStarredModels(raw: string | null): Set<string> {
   }
 }
 
-let starredSyncStarted = false;
+const syncedStarredHosts = new Set<string>();
+const starredMutationGen = new Map<string, number>();
 
-function readAllLocalStarredModels(): Record<string, string[]> {
+function removeStoredRaw(key: string) {
+  attachStorageListener();
+  rawCache.set(key, null);
+  if (typeof localStorage !== "undefined") {
+    localStorage.removeItem(key);
+  }
+  preferenceVersion += 1;
+}
+
+function readAllLocalStarredModels(hostId = LOCAL_HOST_KEY): Record<string, string[]> {
   const out: Record<string, string[]> = {};
   if (typeof localStorage === "undefined") return out;
-  const prefix = "lever:starred-models:";
+  const prefix = starredModelsPrefix(hostId);
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i);
     if (!key?.startsWith(prefix)) continue;
@@ -209,60 +238,170 @@ function readAllLocalStarredModels(): Record<string, string[]> {
   return out;
 }
 
-function pushAllStarredModelsToServer() {
-  if (typeof window === "undefined") return;
-  void api("/settings/starred-models", readAllLocalStarredModels(), "PUT").catch(
-    () => undefined,
-  );
+function listStoredStarredProviders(hostId: string): string[] {
+  if (typeof localStorage === "undefined") return [];
+  const prefix = starredModelsPrefix(hostId);
+  const providers: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (!key?.startsWith(prefix)) continue;
+    const provider = key.slice(prefix.length);
+    if (provider) providers.push(provider);
+  }
+  return providers;
 }
 
-function ensureStarredModelsSynced() {
-  if (starredSyncStarted || typeof window === "undefined") return;
-  starredSyncStarted = true;
-  void api<Record<string, string[]>>("/settings/starred-models")
+function sameStarredLists(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const bSet = new Set(b);
+  return a.every((id) => bSet.has(id));
+}
+
+function pushAllStarredModelsToServer(
+  client: QueryClient = localQueryClient,
+  hostId = hostIdForClient(client),
+) {
+  if (typeof localStorage === "undefined") return;
+  void clientApi(
+    client,
+    "/settings/starred-models",
+    readAllLocalStarredModels(hostId),
+    "PUT",
+  ).catch(() => undefined);
+}
+
+/**
+ * Reconciles server-fetched starred models into per-host localStorage.
+ * Once migrated (and always for remote hosts), the server snapshot is treated
+ * as authoritative so unstarring a model on another device is never resurrected.
+ */
+export function applyRemoteStarredModels(
+  hostId: string,
+  remote: Record<string, string[]> | null | undefined,
+): { changedLocal: boolean; needsPush: boolean } {
+  const normalizedRemote: Record<string, string[]> = {};
+  for (const [provider, ids] of Object.entries(remote ?? {})) {
+    if (!provider || !Array.isArray(ids)) continue;
+    const deduped = [
+      ...new Set(ids.filter((id): id is string => typeof id === "string")),
+    ];
+    if (deduped.length) normalizedRemote[provider] = deduped;
+  }
+
+  const migratedKey = starredModelsMigratedKey(hostId);
+  const migrated =
+    hostId !== LOCAL_HOST_KEY || readStoredRaw(migratedKey) === "1";
+
+  let changedLocal = false;
+  let needsPush = false;
+
+  if (!migrated) {
+    // One-time migration for pre-sync local-only starred models on local host.
+    const local = readAllLocalStarredModels(hostId);
+    const merged: Record<string, string[]> = { ...local };
+    for (const [provider, ids] of Object.entries(normalizedRemote)) {
+      const set = new Set(merged[provider] ?? []);
+      const before = set.size;
+      for (const id of ids) set.add(id);
+      if (set.size > before) {
+        merged[provider] = [...set];
+        writeStoredRaw(
+          starredModelsKey(provider, hostId),
+          JSON.stringify(merged[provider]),
+        );
+        changedLocal = true;
+      }
+    }
+    for (const [provider, ids] of Object.entries(merged)) {
+      const remoteSet = new Set(normalizedRemote[provider] ?? []);
+      if (ids.some((id) => !remoteSet.has(id))) {
+        needsPush = true;
+        break;
+      }
+    }
+    writeStoredRaw(migratedKey, "1");
+  } else {
+    const existingProviders = new Set(listStoredStarredProviders(hostId));
+    for (const [provider, ids] of Object.entries(normalizedRemote)) {
+      existingProviders.delete(provider);
+      const key = starredModelsKey(provider, hostId);
+      const current = [...parseStarredModels(readStoredRaw(key))];
+      if (!sameStarredLists(current, ids)) {
+        writeStoredRaw(key, JSON.stringify(ids));
+        changedLocal = true;
+      }
+    }
+    for (const removedProvider of existingProviders) {
+      const key = starredModelsKey(removedProvider, hostId);
+      const current = parseStarredModels(readStoredRaw(key));
+      removeStoredRaw(key);
+      if (current.size > 0) changedLocal = true;
+    }
+  }
+
+  if (changedLocal) {
+    changes.dispatchEvent(new Event("change"));
+  }
+  return { changedLocal, needsPush };
+}
+
+export function syncStarredModelsForClient(
+  client: QueryClient = localQueryClient,
+  options?: { force?: boolean },
+): Promise<void> {
+  if (typeof localStorage === "undefined") return Promise.resolve();
+  const hostId = hostIdForClient(client);
+  if (!options?.force && syncedStarredHosts.has(hostId)) {
+    return Promise.resolve();
+  }
+  syncedStarredHosts.add(hostId);
+  const startGen = starredMutationGen.get(hostId) ?? 0;
+  return clientApi<Record<string, string[]>>(
+    client,
+    "/settings/starred-models",
+    undefined,
+    "GET",
+  )
     .then((remote) => {
-      const local = readAllLocalStarredModels();
-      let changedLocal = false;
-      let needsPush = false;
-      const merged: Record<string, string[]> = { ...local };
-      for (const [provider, ids] of Object.entries(remote ?? {})) {
-        const set = new Set(merged[provider] ?? []);
-        const before = set.size;
-        for (const id of ids) set.add(id);
-        if (set.size > before) {
-          merged[provider] = [...set];
-          writeStoredRaw(
-            starredModelsKey(provider),
-            JSON.stringify(merged[provider]),
-          );
-          changedLocal = true;
-        }
-      }
-      for (const [provider, ids] of Object.entries(merged)) {
-        const remoteSet = new Set(remote?.[provider] ?? []);
-        if (ids.some((id) => !remoteSet.has(id))) {
-          needsPush = true;
-          break;
-        }
-      }
-      if (changedLocal) changes.dispatchEvent(new Event("change"));
-      if (needsPush) pushAllStarredModelsToServer();
+      if ((starredMutationGen.get(hostId) ?? 0) !== startGen) return;
+      const { needsPush } = applyRemoteStarredModels(hostId, remote);
+      if (needsPush) pushAllStarredModelsToServer(client, hostId);
     })
-    .catch(() => undefined);
+    .catch(() => {
+      if (!options?.force) syncedStarredHosts.delete(hostId);
+    });
+}
+
+setStarredModelsSyncHandler((client) => {
+  void syncStarredModelsForClient(client, { force: true });
+});
+
+export function resetStarredModelsSyncStateForTests() {
+  syncedStarredHosts.clear();
+  starredMutationGen.clear();
+  rawCache.clear();
 }
 
 export function useStarredModels(provider: string) {
-  ensureStarredModelsSynced();
-  const raw = useStoredPreference(starredModelsKey(provider));
+  const queryClient = useQueryClient();
+  const hostId = hostIdForClient(queryClient);
+  useEffect(() => {
+    void syncStarredModelsForClient(queryClient);
+  }, [queryClient, hostId]);
+  const raw = useStoredPreference(starredModelsKey(provider, hostId));
   const starred = useMemo(() => parseStarredModels(raw), [raw]);
   return {
     starred,
-    toggleStar: (model: string) => toggleModelStar(provider, model),
+    toggleStar: (model: string) => toggleModelStar(provider, model, queryClient),
   };
 }
 
 export function useStarredModelsByProvider(providers: string[]) {
-  ensureStarredModelsSynced();
+  const queryClient = useQueryClient();
+  const hostId = hostIdForClient(queryClient);
+  useEffect(() => {
+    void syncStarredModelsForClient(queryClient);
+  }, [queryClient, hostId]);
   const version = useSyncExternalStore(subscribe, getPreferenceVersion);
   const providersKey = providers.join("\0");
   return useMemo(() => {
@@ -270,19 +409,29 @@ export function useStarredModelsByProvider(providers: string[]) {
     const result = new Map<string, Set<string>>();
     if (!providersKey) return result;
     for (const id of providersKey.split("\0")) {
-      result.set(id, parseStarredModels(readStoredRaw(starredModelsKey(id))));
+      result.set(
+        id,
+        parseStarredModels(readStoredRaw(starredModelsKey(id, hostId))),
+      );
     }
     return result;
-  }, [providersKey, version]);
+  }, [providersKey, hostId, version]);
 }
 
-export function toggleModelStar(provider: string, model: string) {
-  const key = starredModelsKey(provider);
+export function toggleModelStar(
+  provider: string,
+  model: string,
+  client: QueryClient = localQueryClient,
+) {
+  const hostId = hostIdForClient(client);
+  const key = starredModelsKey(provider, hostId);
   const next = parseStarredModels(readStoredRaw(key));
   if (next.has(model)) next.delete(model);
   else next.add(model);
+  starredMutationGen.set(hostId, (starredMutationGen.get(hostId) ?? 0) + 1);
+  writeStoredRaw(starredModelsMigratedKey(hostId), "1");
   savePreference(key, [...next]);
-  pushAllStarredModelsToServer();
+  pushAllStarredModelsToServer(client, hostId);
 }
 
 export function rememberModel(

@@ -1,9 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { QueryObserver, useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, Pause, Play, Radio, Square } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { useHost } from "@/api/hostContext";
+import {
+  useHost,
+  type HostId,
+  type HostRegistry,
+  type HostRuntime,
+} from "@/api/hostContext";
 import type { Automation } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import {
@@ -20,15 +25,120 @@ import {
 
 const emptyWatchesBySession: ReadonlyMap<string, SessionWatchSummary> =
   new Map();
+const emptyWatchesByHost: ReadonlyMap<
+  HostId,
+  ReadonlyMap<string, SessionWatchSummary>
+> = new Map();
 const emptySessionWatches: Automation[] = [];
+
+function supportsSessionWatches(host: HostRuntime): boolean {
+  return host.capabilities.automations && host.capabilities.online;
+}
+
+export function useAllSessionWatchesByHost(
+  registry: HostRegistry,
+  enabled = true,
+): ReadonlyMap<HostId, ReadonlyMap<string, SessionWatchSummary>> {
+  const [metaVersion, setMetaVersion] = useState(0);
+  const [dataVersion, setDataVersion] = useState(0);
+
+  useEffect(() => {
+    const unsubs = registry.hosts.map((host) =>
+      host.subscribeMeta(() => setMetaVersion((v) => v + 1)),
+    );
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [registry.hosts]);
+
+  const eligibleHosts = useMemo(() => {
+    void metaVersion;
+    return registry.hosts.filter(supportsSessionWatches);
+  }, [registry.hosts, metaVersion]);
+
+  const observersRef = useRef(
+    new Map<
+      HostId,
+      {
+        host: HostRuntime;
+        observer: QueryObserver<Automation[]>;
+        unsubscribe: () => void;
+      }
+    >(),
+  );
+
+  useEffect(() => {
+    let changed = false;
+    for (const [hostId, entry] of observersRef.current) {
+      const nextHost = eligibleHosts.find((h) => h.id === hostId);
+      if (!enabled || !nextHost || nextHost !== entry.host) {
+        entry.unsubscribe();
+        entry.observer.destroy();
+        observersRef.current.delete(hostId);
+        changed = true;
+      }
+    }
+    if (enabled) {
+      for (const host of eligibleHosts) {
+        if (observersRef.current.has(host.id)) continue;
+        const observer = new QueryObserver<Automation[]>(host.client, {
+          queryKey: automationsQuery.queryKey,
+          queryFn: ({ signal }) =>
+            host.api<Automation[]>(automationPath, undefined, "GET", signal),
+          staleTime: Infinity,
+        });
+        const unsubscribe = observer.subscribe(() => {
+          setDataVersion((v) => v + 1);
+        });
+        observersRef.current.set(host.id, { host, observer, unsubscribe });
+        changed = true;
+      }
+    }
+    if (changed) {
+      setDataVersion((v) => v + 1);
+    }
+  }, [eligibleHosts, enabled]);
+
+  useEffect(
+    () => () => {
+      for (const entry of observersRef.current.values()) {
+        entry.unsubscribe();
+        entry.observer.destroy();
+      }
+      observersRef.current.clear();
+    },
+    [],
+  );
+
+  return useMemo(() => {
+    void dataVersion;
+    if (!enabled || observersRef.current.size === 0) {
+      return emptyWatchesByHost;
+    }
+    const now = Date.now();
+    const map = new Map<HostId, ReadonlyMap<string, SessionWatchSummary>>();
+    for (const host of eligibleHosts) {
+      const data = observersRef.current
+        .get(host.id)
+        ?.observer.getCurrentResult().data;
+      if (data?.length) {
+        const grouped = groupSessionWatches(data, now);
+        if (grouped.size > 0) map.set(host.id, grouped);
+      }
+    }
+    return map.size ? map : emptyWatchesByHost;
+  }, [eligibleHosts, enabled, dataVersion]);
+}
 
 export function useSessionWatchesBySession(
   enabled = true,
 ): ReadonlyMap<string, SessionWatchSummary> {
+  const host = useHost();
+  const active = enabled && supportsSessionWatches(host);
   const query = useQuery({
     ...automationsQuery,
-    enabled,
-    subscribed: enabled,
+    enabled: active,
+    subscribed: active,
     staleTime: Infinity,
   });
   return useMemo(
@@ -41,7 +151,8 @@ export function useSessionWatchesBySession(
 }
 
 export function useSessionWatches(sessionId: string, enabled = true): Automation[] {
-  const active = enabled && Boolean(sessionId);
+  const host = useHost();
+  const active = enabled && Boolean(sessionId) && supportsSessionWatches(host);
   const query = useQuery({
     ...automationsQuery,
     enabled: active,

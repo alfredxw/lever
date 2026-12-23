@@ -141,7 +141,7 @@ export function RecentConversations({
   draftActivityByHost,
   readCursorsByHost,
   protectedAttentionSessionsByHost,
-  sessionWatchesBySession,
+  sessionWatchesByHost,
   onConversation,
   onOpenChat,
   onNewChat,
@@ -162,7 +162,10 @@ export function RecentConversations({
   selectedDraftKey?: string;
   readCursorsByHost: ReadonlyMap<HostId, Record<string, number>>;
   protectedAttentionSessionsByHost?: ReadonlyMap<HostId, ReadonlySet<string>>;
-  sessionWatchesBySession?: ReadonlyMap<string, SessionWatchSummary>;
+  sessionWatchesByHost?: ReadonlyMap<
+    HostId,
+    ReadonlyMap<string, SessionWatchSummary>
+  >;
   onConversation: (hostId: HostId, conversation: Conversation) => void;
   onOpenChat: SidebarNavigation["onOpenChat"];
   onNewChat: SidebarNavigation["onNewChat"];
@@ -288,10 +291,9 @@ export function RecentConversations({
           status: pending.has(conversation.id)
             ? "waiting_user"
             : statusBySession.get(conversation.id),
-          watchSummary:
-            hostId === LOCAL_HOST_ID
-              ? sessionWatchesBySession?.get(conversation.id)
-              : undefined,
+          watchSummary: sessionWatchesByHost
+            ?.get(hostId)
+            ?.get(conversation.id),
           sequence,
           finishedAt,
         });
@@ -485,7 +487,7 @@ export function RecentConversations({
     recent.byHost,
     draftKeysByHost,
     draftActivityByHost,
-    sessionWatchesBySession,
+    sessionWatchesByHost,
     today,
     i18n.language,
     t,

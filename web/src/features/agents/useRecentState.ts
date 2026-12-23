@@ -14,6 +14,7 @@ type RecentState = {
   cleared: Record<string, number>;
   touched: Record<string, number>;
   clearedMigrated?: boolean;
+  pinsMigrated?: boolean;
 };
 export type HostRecentState = {
   readonly pins: readonly PinEntry[];
@@ -77,9 +78,16 @@ function readRecentState(hostId: HostId): RecentState {
       cleared,
       touched,
       clearedMigrated: Boolean(saved?.clearedMigrated) && !hadLegacyCleared,
+      pinsMigrated: Boolean(saved?.pinsMigrated),
     };
   } catch {
-    return { pins: [], cleared, touched, clearedMigrated: false };
+    return {
+      pins: [],
+      cleared,
+      touched,
+      clearedMigrated: false,
+      pinsMigrated: false,
+    };
   }
 }
 
@@ -112,7 +120,20 @@ export function useRecentState(registry: HostRegistry) {
   const pushedPinnedRef = useRef<Map<HostId, Record<string, number>>>(
     new Map(),
   );
+  const pendingPinnedRef = useRef<Map<HostId, Record<string, number>>>(
+    new Map(),
+  );
   const lastPinAtRef = useRef<Map<HostId, number>>(new Map());
+  const [hostMetaVersion, setHostMetaVersion] = useState(0);
+
+  useEffect(() => {
+    const unsubs = registry.hosts.map((host) =>
+      host.subscribeMeta(() => setHostMetaVersion((v) => v + 1)),
+    );
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [registry.hosts]);
 
   // Load persisted recent state whenever a new host joins the registry.
   useEffect(() => {
@@ -253,7 +274,7 @@ export function useRecentState(registry: HostRegistry) {
     (hostId: HostId, items: { sessionId: string; sequence: number }[]) => {
       if (!items.length) return;
       const host = registryRef.current.getHost(hostId);
-      if (!host || !host.capabilities.online) return;
+      const online = Boolean(host?.capabilities.online);
       let pendingMap = pendingClearedRef.current.get(hostId);
       if (!pendingMap) {
         pendingMap = {};
@@ -265,11 +286,12 @@ export function useRecentState(registry: HostRegistry) {
         pendingMap[item.sessionId] = {
           sequence: item.sequence,
           baseServer: existing?.baseServer ?? (serverCleared[item.sessionId] ?? 0),
-          inFlight: true,
+          inFlight: online,
           settledAt: 0,
-          failed: false,
+          failed: !online,
         };
       }
+      if (!host || !online) return;
       void host
         .api("/sessions/cleared", { items })
         .then(() => {
@@ -307,32 +329,99 @@ export function useRecentState(registry: HostRegistry) {
     (hostId: HostId, items: { sessionId: string; pinnedAt: number }[]) => {
       if (!items.length) return;
       const host = registryRef.current.getHost(hostId);
-      if (!host || !host.capabilities.online) return;
+      const online = Boolean(host?.capabilities.online);
       let pushed = pushedPinnedRef.current.get(hostId);
       if (!pushed) {
         pushed = {};
         pushedPinnedRef.current.set(hostId, pushed);
       }
+      const prevPushed = new Map<string, number | undefined>();
       for (const item of items) {
+        prevPushed.set(item.sessionId, pushed[item.sessionId]);
         pushed[item.sessionId] = item.pinnedAt;
       }
       // Optimistically reflect pin changes in host overview cache.
-      const patchMap = new Map(items.map((item) => [item.sessionId, item.pinnedAt]));
-      host.client.setQueryData<Overview>(["overview"], (data) =>
-        data
-          ? {
-              ...data,
-              conversations: data.conversations.map((conv) => {
-                const pinnedAt = patchMap.get(conv.id);
-                return pinnedAt !== undefined ? { ...conv, pinnedAt } : conv;
-              }),
+      if (host) {
+        const patchMap = new Map(
+          items.map((item) => [item.sessionId, item.pinnedAt]),
+        );
+        host.client.setQueryData<Overview>(["overview"], (data) =>
+          data
+            ? {
+                ...data,
+                conversations: data.conversations.map((conv) => {
+                  const pinnedAt = patchMap.get(conv.id);
+                  return pinnedAt !== undefined ? { ...conv, pinnedAt } : conv;
+                }),
+              }
+            : data,
+        );
+      }
+      if (!host || !online) {
+        let pending = pendingPinnedRef.current.get(hostId);
+        if (!pending) {
+          pending = {};
+          pendingPinnedRef.current.set(hostId, pending);
+        }
+        for (const item of items) {
+          pending[item.sessionId] = item.pinnedAt;
+        }
+        return;
+      }
+      const pending = pendingPinnedRef.current.get(hostId);
+      if (pending) {
+        for (const item of items) {
+          if (pending[item.sessionId] === item.pinnedAt) {
+            delete pending[item.sessionId];
+          }
+        }
+      }
+      void host.api("/sessions/pinned", { items }).catch(() => {
+        const currentPushed = pushedPinnedRef.current.get(hostId);
+        if (!currentPushed) return;
+        for (const item of items) {
+          if (currentPushed[item.sessionId] === item.pinnedAt) {
+            const previous = prevPushed.get(item.sessionId);
+            if (previous === undefined) {
+              delete currentPushed[item.sessionId];
+            } else {
+              currentPushed[item.sessionId] = previous;
             }
-          : data,
-      );
-      void host.api("/sessions/pinned", { items }).catch(() => undefined);
+          }
+        }
+      });
     },
     [],
   );
+
+  // Flush queued offline cleared/pinned intents as soon as a host comes online.
+  useEffect(() => {
+    void hostMetaVersion;
+    for (const host of registry.hosts) {
+      if (!host.capabilities.online) continue;
+      const pendingCleared = pendingClearedRef.current.get(host.id);
+      if (pendingCleared) {
+        const retryItems: { sessionId: string; sequence: number }[] = [];
+        for (const [sessionId, entry] of Object.entries(pendingCleared)) {
+          if (entry.failed && !entry.inFlight) {
+            retryItems.push({ sessionId, sequence: entry.sequence });
+          }
+        }
+        if (retryItems.length) {
+          pushClearedMarks(host.id, retryItems);
+        }
+      }
+      const pendingPinned = pendingPinnedRef.current.get(host.id);
+      if (pendingPinned) {
+        const retryPins = Object.entries(pendingPinned).map(
+          ([sessionId, pinnedAt]) => ({ sessionId, pinnedAt }),
+        );
+        if (retryPins.length) {
+          pushPinnedMarks(host.id, retryPins);
+        }
+      }
+    }
+  }, [registry.hosts, hostMetaVersion, pushClearedMarks, pushPinnedMarks]);
 
   const syncHostCleared = useCallback(
     (hostId: HostId, conversations: Conversation[] | undefined) => {
@@ -511,6 +600,7 @@ export function useRecentState(registry: HostRegistry) {
   const syncHostPinned = useCallback(
     (hostId: HostId, conversations: Conversation[] | undefined) => {
       if (!conversations) return;
+      const isRemote = hostId !== LOCAL_HOST_ID;
       let serverPinnedMap = serverPinnedRef.current.get(hostId);
       if (!serverPinnedMap) {
         serverPinnedMap = {};
@@ -529,6 +619,7 @@ export function useRecentState(registry: HostRegistry) {
         });
         const remoteAdded: { id: string; pinnedAt: number }[] = [];
         const remoteRemoved = new Set<string>();
+        let pinsMigrated = current.pinsMigrated;
         for (const item of conversations) {
           const serverPinned = item.pinnedAt ?? 0;
           const curLast = lastPinAtRef.current.get(hostId) ?? 0;
@@ -548,7 +639,15 @@ export function useRecentState(registry: HostRegistry) {
               }
               if (pushed === serverPinned) delete pushedMap![item.id];
             } else if (hasLocal && pushed === undefined) {
-              toPush.push({ sessionId: item.id, pinnedAt: 0 });
+              if (!isRemote && !current.pinsMigrated) {
+                toPush.push({ sessionId: item.id, pinnedAt: 0 });
+              } else {
+                // Once migrated (or on remote hosts), server pin state is authoritative
+                // so reopening a tab never resurrects conversations unpinned on another device.
+                remoteRemoved.add(item.id);
+              }
+            } else if (pushed === 0) {
+              delete pushedMap![item.id];
             }
           } else if (serverPinned !== prevServer) {
             if (serverPinned > 0) {
@@ -565,6 +664,12 @@ export function useRecentState(registry: HostRegistry) {
             }
           }
         }
+        if (
+          !pinsMigrated &&
+          (conversations.length > 0 || localIndex.size === 0)
+        ) {
+          pinsMigrated = true;
+        }
         if (toPush.length > 0) {
           toPush.sort(
             (a, b) =>
@@ -578,7 +683,16 @@ export function useRecentState(registry: HostRegistry) {
             entry.pinnedAt = base - idx;
           });
         }
-        if (!remoteAdded.length && !remoteRemoved.size) return current;
+        if (
+          !remoteAdded.length &&
+          !remoteRemoved.size &&
+          pinsMigrated === current.pinsMigrated
+        ) {
+          return current;
+        }
+        if (!remoteAdded.length && !remoteRemoved.size) {
+          return { ...current, pinsMigrated };
+        }
         remoteAdded.sort((a, b) => b.pinnedAt - a.pinnedAt);
         const addedIds = new Set(remoteAdded.map((entry) => entry.id));
         const kept = current.pins.filter((pin) => {
@@ -587,6 +701,7 @@ export function useRecentState(registry: HostRegistry) {
         });
         return {
           ...current,
+          pinsMigrated,
           pins: [...remoteAdded.map((entry) => entry.id), ...kept],
         };
       });

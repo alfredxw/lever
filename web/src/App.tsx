@@ -213,7 +213,7 @@ import {
   pruneQuestionDrafts,
 } from "@/features/chat/questionDraft";
 import { TopicConversation } from "@/features/chat/Topic";
-import { useSessionWatchesBySession } from "@/features/chat/SessionWatchBar";
+import { useAllSessionWatchesByHost } from "@/features/chat/SessionWatchBar";
 import {
   prefetchAgentTopics,
   prefetchChat,
@@ -238,11 +238,12 @@ const Profile = lazy(() =>
 );
 import {
   agentNoticeConversationKey,
+  createAgentNotificationTracker,
   hasDesktopNotifications,
   isAttentionNoticeKind,
-  observeAgentNotifications,
   shouldShowInAppNotice,
   type AgentNotice,
+  type AgentNotificationTracker,
 } from "@/features/agents/desktopNotifications";
 import {
   isConversationUnread,
@@ -1242,17 +1243,30 @@ export default function App({
     select: selectWorkbenchOverview,
   });
 
-  const sessionWatchesBySession = useSessionWatchesBySession(
-    !isHub && shellOverviewQuery.isSuccess,
+  const anyOverviewReady = useMemo(
+    () =>
+      registry.hosts.some((host) => {
+        const entry = registry.overviews.get(host.id);
+        return Boolean(entry?.isSuccess || entry?.data);
+      }),
+    [registry.hosts, registry.overviews],
   );
-  const localWatchedSessionIds = useMemo<ReadonlySet<string>>(() => {
-    if (!sessionWatchesBySession.size) return emptyStringSet;
-    const set = new Set<string>();
-    for (const [sessionId, summary] of sessionWatchesBySession) {
-      if (summary.hasActive) set.add(sessionId);
+
+  const sessionWatchesByHost = useAllSessionWatchesByHost(
+    registry,
+    anyOverviewReady,
+  );
+  const watchedSessionIdsByHost = useMemo(() => {
+    const map = new Map<HostId, ReadonlySet<string>>();
+    for (const [hostId, bySession] of sessionWatchesByHost) {
+      const set = new Set<string>();
+      for (const [sessionId, summary] of bySession) {
+        if (summary.hasActive) set.add(sessionId);
+      }
+      if (set.size > 0) map.set(hostId, set);
     }
-    return set.size ? set : emptyStringSet;
-  }, [sessionWatchesBySession]);
+    return map;
+  }, [sessionWatchesByHost]);
 
   const draftKeysByHost = useMemo(() => {
     const map = new Map<HostId, ReadonlySet<string>>();
@@ -1290,7 +1304,7 @@ export default function App({
           wb,
           recentState.forHost(host.id).pinnedIds,
           draftKeysByHost.get(host.id) ?? emptyStringSet,
-          host.id === LOCAL_HOST_ID ? localWatchedSessionIds : undefined,
+          watchedSessionIdsByHost.get(host.id),
         ),
       );
     }
@@ -1300,17 +1314,8 @@ export default function App({
     overviewsByHost,
     recentState.byHost,
     draftKeysByHost,
-    localWatchedSessionIds,
+    watchedSessionIdsByHost,
   ]);
-
-  const anyOverviewReady = useMemo(
-    () =>
-      registry.hosts.some((host) => {
-        const entry = registry.overviews.get(host.id);
-        return Boolean(entry?.isSuccess || entry?.data);
-      }),
-    [registry.hosts, registry.overviews],
-  );
 
   // Prune stale question drafts across all connected hosts.
   const allPendingRequests = useMemo(() => {
@@ -1908,57 +1913,64 @@ export default function App({
   const originPositionsRef = useRef<MessagePositions>(new Map());
   const seenTaskReminders = useRef(new Set<string>());
   const seenScriptNotifications = useRef(new Set<string>());
-  const notifyTaskReminder = useEffectEvent((notice: TaskReminderNotice) => {
-    if (seenTaskReminders.current.has(notice.id)) return;
-    seenTaskReminders.current.add(notice.id);
-    if (page !== "tasks") setTaskAlert(true);
-    const title = notice.title || t("tasks.untitled");
-    const overdue = Date.now() > notice.dueAt;
-    const heading = notice.snoozed
-      ? t("tasks.reminder.toastSnoozedTitle")
-      : overdue
-        ? t("tasks.reminder.toastOverdueTitle")
-        : t("tasks.reminder.toastTitle");
-    if (hasDesktopNotifications && preferences.desktopNotifications) {
-      void Notifications.show(
-        notice.id,
-        { kind: "task", taskId: notice.taskId },
-        heading,
-        title,
-      ).catch((error: unknown) => console.warn("Task notification", error));
-    }
-    toast(heading, {
-      id: `task-reminder:${notice.id}`,
-      description: title,
-      duration: 12_000,
-      action: {
-        label: t("tasks.reminder.viewTask"),
-        onClick: () => showTasks(notice.taskId, "card"),
-      },
-      cancel: {
-        label: t("tasks.reminder.snooze15m"),
-        onClick: () => {
-          void shellHost
-            .api(
-              `/tasks/issues/${notice.taskId}/remind-snooze`,
-              { minutes: 15 },
-              "POST",
-            )
-            .then(() => {
-              void shellHost.client.invalidateQueries({
-                queryKey: ["issues"],
-              });
-              toast.success(t("tasks.reminder.snoozed", { count: 15 }));
-            })
-            .catch((error: unknown) =>
-              toast.error(
-                error instanceof Error ? error.message : String(error),
-              ),
-            );
+  const notifyTaskReminder = useEffectEvent(
+    (host: HostRuntime, notice: TaskReminderNotice) => {
+      const seenKey = `${host.id}:${notice.id}`;
+      if (seenTaskReminders.current.has(seenKey)) return;
+      seenTaskReminders.current.add(seenKey);
+      if (page !== "tasks") setTaskAlert(true);
+      const title = notice.title || t("tasks.untitled");
+      const overdue = Date.now() > notice.dueAt;
+      const heading = notice.snoozed
+        ? t("tasks.reminder.toastSnoozedTitle")
+        : overdue
+          ? t("tasks.reminder.toastOverdueTitle")
+          : t("tasks.reminder.toastTitle");
+      if (hasDesktopNotifications && preferences.desktopNotifications) {
+        void Notifications.show(
+          notice.id,
+          {
+            kind: "task",
+            taskId: notice.taskId,
+            nodeId: host.isRemote ? host.id : undefined,
+          },
+          heading,
+          title,
+        ).catch((error: unknown) => console.warn("Task notification", error));
+      }
+      toast(heading, {
+        id: `task-reminder:${host.id}:${notice.id}`,
+        description: title,
+        duration: 12_000,
+        action: {
+          label: t("tasks.reminder.viewTask"),
+          onClick: () => showTasks(notice.taskId, "card", host.id),
         },
-      },
-    });
-  });
+        cancel: {
+          label: t("tasks.reminder.snooze15m"),
+          onClick: () => {
+            void host
+              .api(
+                `/tasks/issues/${notice.taskId}/remind-snooze`,
+                { minutes: 15 },
+                "POST",
+              )
+              .then(() => {
+                void host.client.invalidateQueries({
+                  queryKey: ["issues"],
+                });
+                toast.success(t("tasks.reminder.snoozed", { count: 15 }));
+              })
+              .catch((error: unknown) =>
+                toast.error(
+                  error instanceof Error ? error.message : String(error),
+                ),
+              );
+          },
+        },
+      });
+    },
+  );
   const agentNoticeToastsRef = useRef(new Map<string, Set<string | number>>());
   const requestNoticeToastsRef = useRef(new Map<string, string | number>());
   const isNoticeVisibleRef = useRef<(target: NotificationTarget) => boolean>(
@@ -2096,39 +2108,63 @@ export default function App({
     );
   }, [preferences.desktopNotifications]);
 
+  const dismissRequestNotice = useEffectEvent((requestId: string) => {
+    const toastId = requestNoticeToastsRef.current.get(requestId);
+    if (toastId !== undefined) {
+      toast.dismiss(toastId);
+      requestNoticeToastsRef.current.delete(requestId);
+    }
+    if (hasDesktopNotifications) {
+      void Notifications.dismiss(requestId).catch(() => undefined);
+    }
+  });
+  const notificationTrackersRef = useRef(
+    new Map<HostId, AgentNotificationTracker>(),
+  );
+
+  const getNotificationTracker = useCallback((host: HostRuntime) => {
+    let tracker = notificationTrackersRef.current.get(host.id);
+    if (!tracker) {
+      tracker = createAgentNotificationTracker({
+        deliver: (notice) => notifyAgentActivity(host, notice),
+        onDismissRequest: (requestId) => dismissRequestNotice(requestId),
+        defaultNodeId: host.isRemote ? host.id : undefined,
+      });
+      notificationTrackersRef.current.set(host.id, tracker);
+    }
+    return tracker;
+  }, []);
+
+  // Reconcile overview snapshots per host so background chats (subscribed only
+  // to `:overview`, not `:chat:<chatId>`) deliver pending request notifications
+  // and dismiss resolved request notifications across devices.
+  useEffect(() => {
+    const activeIds = new Set(registry.hosts.map((h) => h.id));
+    for (const hostId of [...notificationTrackersRef.current.keys()]) {
+      if (!activeIds.has(hostId)) {
+        notificationTrackersRef.current.delete(hostId);
+      }
+    }
+    for (const host of registry.hosts) {
+      if (!registry.overviews.get(host.id)?.data) continue;
+      const fullOverview = host.client.getQueryData<Overview>(["overview"]);
+      if (fullOverview) {
+        getNotificationTracker(host).observeOverview(fullOverview);
+      }
+    }
+  }, [registry.hosts, registry.overviews, getNotificationTracker]);
+
   // Subscribe to realtime events across ALL hosts simultaneously so background
   // completions, approvals, and script notifications work seamlessly everywhere.
   useEffect(() => {
     const unsubs = registry.hosts.map((host) => {
-      const observeAgent = observeAgentNotifications(
-        (notice) => notifyAgentActivity(host, notice),
-        host.isRemote ? host.id : undefined,
-      );
+      const tracker = getNotificationTracker(host);
       return host.observeEvents((event) => {
-        observeAgent(event);
-        if (
-          event.type === "request" &&
-          event.request &&
-          event.request.status !== "pending"
-        ) {
-          const toastId = requestNoticeToastsRef.current.get(event.request.id);
-          if (toastId !== undefined) {
-            toast.dismiss(toastId);
-            requestNoticeToastsRef.current.delete(event.request.id);
-          }
-          if (hasDesktopNotifications) {
-            void Notifications.dismiss(event.request.id).catch(() => undefined);
-          }
-        }
+        tracker.observeEvent(event);
         if (event.type === "script-decision") {
           void host.client.invalidateQueries({
             queryKey: ["script-decisions"],
           });
-          if (shellHost.client !== host.client) {
-            void shellHost.client.invalidateQueries({
-              queryKey: ["script-decisions", host.id],
-            });
-          }
         }
         if (event.type === "pr-alert") {
           void host.client.invalidateQueries({
@@ -2154,12 +2190,8 @@ export default function App({
             queryKey: ["pr-alerts"],
           });
         }
-        if (
-          event.type === "task-reminder" &&
-          event.taskReminder &&
-          host === shellHost
-        ) {
-          notifyTaskReminder(event.taskReminder);
+        if (event.type === "task-reminder" && event.taskReminder) {
+          notifyTaskReminder(host, event.taskReminder);
         }
         if (event.type === "script-notification" && event.scriptNotification) {
           const notice = event.scriptNotification;
@@ -2250,7 +2282,7 @@ export default function App({
     return () => {
       for (const unsub of unsubs) unsub();
     };
-  }, [registry.hosts, shellHost]);
+  }, [registry.hosts, getNotificationTracker]);
 
   useEffect(() => {
     localStorage.setItem(agentStorageKey, selected);
@@ -2815,10 +2847,9 @@ export default function App({
         item.id !== entry.id.split(":").slice(0, -1).join(":") &&
         isProtectedAttentionSessionItem(item),
     );
-    const hasWatch =
-      targetHostId === LOCAL_HOST_ID
-        ? Boolean(sessionWatchesBySession.get(conversation.id)?.hasActive)
-        : false;
+    const hasWatch = Boolean(
+      sessionWatchesByHost.get(targetHostId)?.get(conversation.id)?.hasActive,
+    );
     if (
       pinned ||
       hostOpen.has(conversation.id) ||
@@ -2968,10 +2999,9 @@ export default function App({
             pending: pendingSessions.has(conversation.id),
             hasProtectedAttention: hostProtectedAttention.has(conversation.id),
             hasDraft: hasConversationDraft(hostDrafts, conversation),
-            hasActiveWatch:
-              host.id === LOCAL_HOST_ID
-                ? Boolean(sessionWatchesBySession.get(conversation.id)?.hasActive)
-                : false,
+            hasActiveWatch: Boolean(
+              sessionWatchesByHost.get(host.id)?.get(conversation.id)?.hasActive,
+            ),
             pinned,
             openInTab: hostOpenSessions.has(conversation.id),
             lastActiveAtMs:
@@ -3011,7 +3041,7 @@ export default function App({
     draftKeysByHost,
     openSessionIdsByHost,
     protectedAttentionSessionsByHost,
-    sessionWatchesBySession,
+    sessionWatchesByHost,
   ]);
 
   useEffect(() => {
@@ -6561,11 +6591,7 @@ export default function App({
                 pinnedTopicIds={targetRecent.pinnedIds}
                 readCursors={targetReadCursors}
                 clearedCursors={targetRecent.cleared}
-                watchedSessionIds={
-                  targetHost.id === LOCAL_HOST_ID
-                    ? localWatchedSessionIds
-                    : undefined
-                }
+                watchedSessionIds={watchedSessionIdsByHost.get(targetHost.id)}
                 openChatTabIds={noChatTabIds}
               />
             ) : (
@@ -6957,7 +6983,7 @@ export default function App({
                   selectedDraftKey={selectedDraftKey}
                   visible={page === "agents" && sidebar}
                   autoClearWarningsByHost={autoClearPlan.warningsByHost}
-                  sessionWatchesBySession={sessionWatchesBySession}
+                  sessionWatchesByHost={sessionWatchesByHost}
                   onOpenAutomation={stableOpenAutomation}
                   revealClearedNonce={revealClearedNonce}
                   onInteractingChange={setSidebarInteracting}
@@ -7800,9 +7826,10 @@ export default function App({
                                                     : emptyClearedCursors
                                                 }
                                                 watchedSessionIds={
-                                                  active &&
-                                                  panelHostId === LOCAL_HOST_ID
-                                                    ? localWatchedSessionIds
+                                                  active
+                                                    ? watchedSessionIdsByHost.get(
+                                                        panelHostId,
+                                                      )
                                                     : undefined
                                                 }
                                                 openChatTabIds={

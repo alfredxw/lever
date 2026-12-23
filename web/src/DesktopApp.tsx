@@ -11,7 +11,10 @@ import { toast } from "sonner";
 import App from "./App";
 import { migrateDeviceDrafts } from "@/features/chat/composerDraft";
 import { clearClientNoteDrafts } from "@/features/tasks/useTaskNote";
-import { preparePeerOverview } from "@/api/peerTransport";
+import {
+  preparePeerOverview,
+  shouldApplyDirectoryOverview,
+} from "@/api/peerTransport";
 import { clearPeerCache, localApi } from "@/api/client";
 import {
   createHostRuntime,
@@ -136,16 +139,21 @@ export function DesktopApp() {
       );
       if (entry.agents?.length) {
         const cache = host.client;
-        const previous = cache.getQueryData<Overview>(["overview"]);
+        const overviewQuery = cache
+          .getQueryCache()
+          .find({ queryKey: ["overview"] });
+        const previous = overviewQuery?.state.data as Overview | undefined;
         if (
-          !previous ||
-          previous.syncCursor?.epoch !== entry.syncCursor?.epoch ||
-          previous.cursor < entry.cursor
+          shouldApplyDirectoryOverview(previous, entry, overviewQuery?.state)
         ) {
+          const wasInvalidated = overviewQuery?.state.isInvalidated ?? false;
           cache.setQueryData(
             ["overview"],
             preparePeerOverview(entry, entry.node, cache),
           );
+          if (wasInvalidated && overviewQuery) {
+            overviewQuery.setState({ isInvalidated: true });
+          }
         }
       }
     }

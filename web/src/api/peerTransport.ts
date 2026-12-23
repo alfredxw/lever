@@ -28,6 +28,7 @@ import type {
   SessionView,
   TopicSource,
 } from "./types.gen.ts";
+import { mergeRunSnapshot, syncOverviewRunItems } from "./runProgress.ts";
 
 export type PeerNodeConfig = {
   nodeId: string;
@@ -81,6 +82,43 @@ function cacheFor(client: QueryClient, nodeId: string) {
 
 export function clearPeerCache(client: QueryClient) {
   peerCaches.delete(client);
+}
+
+export function invalidatePeerSessionCache(
+  client: QueryClient,
+  sessionId?: string,
+) {
+  const cache = peerCaches.get(client);
+  if (!cache) return;
+  if (sessionId) {
+    cache.cachedSessions.delete(sessionId);
+    cache.inflightSessionRuns.delete(sessionId);
+  } else {
+    cache.cachedSessions.clear();
+    cache.inflightSessionRuns.clear();
+  }
+}
+
+export function invalidatePeerComposerCache(client: QueryClient) {
+  const cache = peerCaches.get(client);
+  if (!cache) return;
+  cache.composerMetaCache.clear();
+  cache.composerMetaInflight.clear();
+}
+
+export function shouldApplyDirectoryOverview(
+  previous: Overview | undefined,
+  entry: PeerNodeOverview,
+  state?: { isInvalidated?: boolean; fetchStatus?: string },
+): boolean {
+  if (!previous) return true;
+  const prevEpoch = previous.syncCursor?.epoch;
+  const nextEpoch = entry.syncCursor?.epoch;
+  if (prevEpoch && nextEpoch && prevEpoch !== nextEpoch) return true;
+  const nextCursor = entry.cursor ?? 0;
+  const prevCursor = previous.cursor ?? 0;
+  if (nextCursor <= prevCursor) return false;
+  return !(state?.isInvalidated && state.fetchStatus === "fetching");
 }
 
 export function peerApiBaseUrl(peer: PeerNodeConfig | null): string {
@@ -140,46 +178,14 @@ function ensureCommandId(body: unknown): unknown {
   return { ...record, commandId: crypto.randomUUID() };
 }
 
-function normalizeRun(run: Run, fallbackItems?: Run["items"]): Run {
-  let items: Run["items"];
-  if (Array.isArray(run.items)) {
-    if (
-      (run.status === "running" || run.status === "starting") &&
-      Array.isArray(fallbackItems) &&
-      fallbackItems.length > 0
-    ) {
-      if (run.items.length === 0) {
-        items = fallbackItems;
-      } else {
-        const fbById = new Map(fallbackItems.map((it) => [it.id, it]));
-        let patched = false;
-        const merged = run.items.map((it) => {
-          const fb = fbById.get(it.id);
-          if (
-            fb &&
-            typeof fb.text === "string" &&
-            typeof it.text === "string" &&
-            fb.text.length > it.text.length &&
-            fb.text.startsWith(it.text)
-          ) {
-            patched = true;
-            return { ...it, text: fb.text };
-          }
-          return it;
-        });
-        items = patched ? merged : run.items;
-      }
-    } else {
-      items = run.items;
-    }
-  } else if (Array.isArray(fallbackItems)) {
-    items = fallbackItems;
-  } else {
-    items = [];
-  }
+function normalizeRun(run: Run, fallback?: Run): Run {
+  const items = Array.isArray(run.items) ? run.items : [];
   const attachments = Array.isArray(run.attachments) ? run.attachments : [];
-  if (items === run.items && attachments === run.attachments) return run;
-  return { ...run, items, attachments };
+  const normalized =
+    items === run.items && attachments === run.attachments
+      ? run
+      : { ...run, items, attachments };
+  return fallback ? mergeRunSnapshot(normalized, fallback) : normalized;
 }
 
 function normalizeRequest(req: Request): Request {
@@ -196,24 +202,6 @@ function normalizeAgent(agent: Agent): Agent {
   const roots = Array.isArray(agent.profile?.roots) ? agent.profile.roots : [];
   if (roots === agent.profile?.roots) return agent;
   return { ...agent, profile: { ...agent.profile, roots } };
-}
-
-function syncOverviewRunItems(queryClient: QueryClient, runs: Run[]) {
-  if (!runs.length) return;
-  const byId = new Map(runs.map((r) => [r.id, r]));
-  queryClient.setQueryData<Overview>(["overview"], (old) => {
-    if (!old?.runs?.length) return old;
-    let changed = false;
-    const nextRuns = old.runs.map((run) => {
-      const fresh = byId.get(run.id);
-      if (fresh && fresh.items.length > 0 && run.items.length === 0) {
-        changed = true;
-        return { ...run, items: fresh.items, attachments: fresh.attachments };
-      }
-      return run;
-    });
-    return changed ? { ...old, runs: nextRuns } : old;
-  });
 }
 
 function mergeOverviewRequests(
@@ -366,6 +354,7 @@ async function fetchComposerMeta(
     provider?: string;
     force?: boolean;
     refresh?: boolean;
+    providersOnly?: boolean;
     signal?: AbortSignal;
   },
 ): Promise<ComposerMeta | null> {
@@ -389,10 +378,15 @@ async function fetchComposerMeta(
     if (hit && now - hit.at < COMPOSER_META_TTL_MS) {
       return hit.data;
     }
-    // Generic /providers lookups can reuse any fresh composerMeta cached for this host.
-    if (!options?.agentId && !provider) {
-      for (const entry of composerMetaCache.values()) {
-        if (now - entry.at < COMPOSER_META_TTL_MS) {
+    // Generic /providers and provider-catalog lookups only read meta.providers,
+    // so they can reuse any fresh composerMeta cached for this agent (or host
+    // when no agent was pinned).
+    if (!provider && (!options?.agentId || options?.providersOnly)) {
+      const prefix = options?.agentId
+        ? `${peer.nodeId}:${targetAgentId}:`
+        : `${peer.nodeId}:`;
+      for (const [key, entry] of composerMetaCache) {
+        if (key.startsWith(prefix) && now - entry.at < COMPOSER_META_TTL_MS) {
           return entry.data;
         }
       }
@@ -417,6 +411,14 @@ async function fetchComposerMeta(
     options?.signal,
   )
     .then((data) => {
+      if (refresh) {
+        // Evict stale pre-refresh snapshots for this node so subsequent
+        // non-refresh provider/model reads cannot snap back to old catalogs.
+        const nodePrefix = `${peer.nodeId}:`;
+        for (const key of [...composerMetaCache.keys()]) {
+          if (key.startsWith(nodePrefix)) composerMetaCache.delete(key);
+        }
+      }
       if (composerMetaCache.size >= MAX_COMPOSER_META_ENTRIES) {
         const oldest = composerMetaCache.keys().next().value;
         if (oldest !== undefined) composerMetaCache.delete(oldest);
@@ -472,29 +474,50 @@ export function preparePeerOverview(
 ): Overview {
   const cache = cacheFor(client, node.nodeId);
   const prevOverview = client.getQueryData<Overview>(["overview"]);
-  const prevRunItems = new Map(
-    (prevOverview?.runs ?? []).map((r) => [r.id, r.items]),
+  const epochChanged = Boolean(
+    prevOverview?.syncCursor?.epoch &&
+      raw.syncCursor?.epoch &&
+      prevOverview.syncCursor.epoch !== raw.syncCursor.epoch,
+  );
+  const prevRunsById = new Map(
+    (epochChanged ? [] : (prevOverview?.runs ?? [])).map((r) => [r.id, r]),
   );
   const agents = (raw.agents ?? []).map(normalizeAgent);
   const chats = raw.chats ?? [];
   const conversations = raw.conversations ?? [];
-  const runs = (raw.runs ?? []).map((r) =>
-    normalizeRun(r, prevRunItems.get(r.id) ?? cache.cachedRuns.get(r.id)?.items),
-  );
+  const runs =
+    raw.runs !== undefined
+      ? raw.runs.map((r) =>
+          normalizeRun(
+            r,
+            prevRunsById.get(r.id) ??
+              (epochChanged ? undefined : cache.cachedRuns.get(r.id)),
+          ),
+        )
+      : epochChanged
+        ? []
+        : (prevOverview?.runs ?? []);
   cache.knownAgentIds = agents.filter((a) => !a.archived).map((a) => a.id);
   if (!cache.knownAgentIds.length) cache.knownAgentIds = agents.map((a) => a.id);
   cache.knownChatAgents = new Map(chats.map((c) => [c.id, c.agentId]));
   rememberRunsAndSessions(cache, runs);
 
-  const requests = (raw.requests ?? [])
-    .filter((req) => req.status === "pending")
-    .map(normalizeRequest);
+  const requests =
+    raw.requests !== undefined
+      ? raw.requests
+          .filter((req) => req.status === "pending")
+          .map(normalizeRequest)
+      : epochChanged
+        ? []
+        : (prevOverview?.requests ?? []);
 
   const overview: Overview = {
-    cursor: raw.cursor ?? 0,
-    syncCursor: raw.syncCursor,
+    cursor: epochChanged
+      ? (raw.cursor ?? 0)
+      : Math.max(raw.cursor ?? 0, prevOverview?.cursor ?? 0),
+    syncCursor: raw.syncCursor ?? (epochChanged ? undefined : prevOverview?.syncCursor),
     agents,
-    projects: prevOverview?.projects ?? [],
+    projects: raw.projects ?? prevOverview?.projects ?? [],
     chats,
     conversations,
     runs,
@@ -1070,10 +1093,24 @@ export async function peerApi<T>(
         );
       }
     }
+    const cwd = (params.get("cwd") ?? "").trim();
+    const matchedAgentId = cwd
+      ? queryClient
+          .getQueryData<Overview>(["overview"])
+          ?.agents.find((a) => {
+            const roots = a.profile?.roots ?? [];
+            const primary =
+              roots.find((r) => r.id === a.profile?.primaryRootId) ??
+              roots[0];
+            return primary?.path === cwd || roots.some((r) => r.path === cwd);
+          })?.id
+      : undefined;
     const meta = await fetchComposerMeta(peer, rawRequest, queryClient, {
+      agentId: matchedAgentId,
       provider: refresh ? providerId : undefined,
       force: refresh,
       refresh,
+      providersOnly: !refresh,
       signal,
     });
     const catalog = meta?.providers?.find((p) => p.id === providerId);
@@ -1224,10 +1261,20 @@ export async function peerApi<T>(
     });
   }
 
-  // 14. Starred models (GET derives from composer meta; PUT passes through to /peer/v1/settings/starred-models)
+  // 14. Starred models (GET derives from composer meta; PUT passes through and refreshes composer cache)
   if (httpMethod === "GET" && pathname === "/settings/starred-models") {
     const meta = await fetchComposerMeta(peer, rawRequest, queryClient);
     return (meta?.starredModels ?? {}) as T;
+  }
+  if (httpMethod === "PUT" && pathname === "/settings/starred-models") {
+    const res = await rawRequest<T>(
+      nodeSubPath(peer.nodeId, pathname),
+      body,
+      "PUT",
+      signal,
+    );
+    invalidatePeerComposerCache(queryClient);
+    return res;
   }
 
   // 15. Composer suggestions (slash skills + @file search)
@@ -1349,6 +1396,32 @@ export async function peerApi<T>(
     return rawRequest<T>(nodeSubPath(peer.nodeId, path), undefined, "GET", signal);
   }
 
+  // 16c. Read-only directory groups for remote Agents / Projects
+  if (
+    httpMethod === "GET" &&
+    /^\/agents\/[^/]+\/working-copies$/.test(pathname)
+  ) {
+    if (!peer.node.online) return [] as T;
+    return rawRequest<T>(
+      nodeSubPath(peer.nodeId, path),
+      undefined,
+      "GET",
+      signal,
+    ).catch(() => [] as T);
+  }
+  if (
+    httpMethod === "GET" &&
+    /^\/projects\/[^/]+\/working-copies$/.test(pathname)
+  ) {
+    if (!isAdmin || !peer.node.online) return [] as T;
+    return rawRequest<T>(
+      nodeSubPath(peer.nodeId, path),
+      undefined,
+      "GET",
+      signal,
+    ).catch(() => [] as T);
+  }
+
   // 17. Desktop-only / non-peer endpoints with safe empty defaults
   if (
     httpMethod === "GET" &&
@@ -1357,7 +1430,9 @@ export async function peerApi<T>(
       pathname === "/skills/scope" ||
       pathname === "/references/resources" ||
       pathname === "/remote" ||
-      /^\/(agents|projects)\/[^/]+\/(working-copies|worktrees)/.test(pathname) ||
+      /^\/(agents|projects)\/[^/]+\/(working-copies\/options|worktrees)/.test(
+        pathname,
+      ) ||
       pathname.startsWith("/channels/feishu/"))
   ) {
     return [] as T;

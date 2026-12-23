@@ -1,4 +1,4 @@
-import { Centrifuge, State, type Subscription } from "centrifuge";
+import { Centrifuge, State, SubscriptionState, type Subscription } from "centrifuge";
 
 export interface ChannelHandlers<T = unknown> {
   onMessage: (data: T) => void;
@@ -148,7 +148,7 @@ function acquirePool(wsPath: string): PoolEntry {
   };
 
   const onOnline = () => wake(true);
-  const onVisible = () => wake(false);
+  const onVisible = () => wake(true);
 
   if (typeof window !== "undefined") {
     window.addEventListener("online", onOnline);
@@ -224,6 +224,7 @@ export function subscribeChannel<T = unknown>(
   }
   const entry = acquirePool(wsPath);
   let subEntry = entry.subs.get(channel);
+  const isNew = !subEntry;
   const typedHandlers = handlers as ChannelHandlers<unknown>;
 
   if (!subEntry) {
@@ -261,6 +262,20 @@ export function subscribeChannel<T = unknown>(
   subEntry.listeners.add(typedHandlers);
 
   let disposed = false;
+  if (!isNew && subEntry.sub.state === SubscriptionState.Subscribed) {
+    const current = subEntry;
+    queueMicrotask(() => {
+      if (
+        disposed ||
+        entry.disposed ||
+        !current.listeners.has(typedHandlers) ||
+        current.sub.state !== SubscriptionState.Subscribed
+      ) {
+        return;
+      }
+      typedHandlers.onSubscribed?.({ wasRecovering: false, recovered: true });
+    });
+  }
   return () => {
     if (disposed) return;
     disposed = true;

@@ -2120,15 +2120,20 @@ export interface TextGenerationSettings {
 // source: text_progress.go
 
 /**
- * TextProgress carries a latest-wins text snapshot for an active streaming item.
+ * TextProgress carries a latest-wins text update for an active streaming item.
  * Rev monotonically increases per (runID, itemID) so clients can safely drop
- * stale or out-of-order frames without fragile prefix stitching.
+ * stale or out-of-order frames. For large items, Offset (UTF-16 code unit count
+ * of the committed checkpoint base) + Delta carry only the suffix grown since
+ * the latest checkpoint, keeping wire traffic O(N) while staying stateless and
+ * self-healing across dropped or coalesced frames.
  */
 export interface TextProgress {
   id: string;
   kind: string;
   rev?: number /* int64 */;
   text?: string;
+  offset?: number /* int */;
+  delta?: string;
   base?: string;
   append?: string;
 }
@@ -3744,6 +3749,7 @@ export interface Event {
   run?: Run;
   request?: Request;
   conversation?: Conversation;
+  runtime?: SessionRuntime;
   taskReminder?: TaskReminderNotice;
   scriptDecision?: ScriptDecision;
   scriptNotification?: ScriptNotification;

@@ -99,7 +99,7 @@ export function AgentSidebarMenus({
   close,
   navigation,
   overviewsByHost,
-  sessionWatchesBySession,
+  sessionWatchesByHost,
   recent,
   readCursorsByHost,
   markRead,
@@ -116,7 +116,10 @@ export function AgentSidebarMenus({
   close: () => void;
   navigation: SidebarNavigation;
   overviewsByHost: ReadonlyMap<HostId, WorkbenchOverview>;
-  sessionWatchesBySession?: ReadonlyMap<string, SessionWatchSummary>;
+  sessionWatchesByHost?: ReadonlyMap<
+    HostId,
+    ReadonlyMap<string, SessionWatchSummary>
+  >;
   recent: MultiHostRecentState;
   readCursorsByHost: ReadonlyMap<HostId, Record<string, number>>;
   markRead: (hostId: HostId, items: Conversation[]) => void;
@@ -390,14 +393,18 @@ export function AgentSidebarMenus({
         run: () => navigation.onLocate(hostId, conversation),
       },
       (() => {
-        if (hostId !== LOCAL_HOST_ID) return false;
-        const watchSummary = sessionWatchesBySession?.get(conversation.id);
+        const watchSummary = sessionWatchesByHost
+          ?.get(hostId)
+          ?.get(conversation.id);
         return watchSummary && navigation.onOpenAutomation
           ? {
               id: "open-watch",
               label: t("agents.openWatch"),
               run: () =>
-                navigation.onOpenAutomation!(watchSummary.primaryWatch.id),
+                navigation.onOpenAutomation!(
+                  watchSummary.primaryWatch.id,
+                  hostId,
+                ),
             }
           : false;
       })(),

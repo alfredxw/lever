@@ -16,8 +16,10 @@ import {
 } from "../src/api/realtime.ts";
 import {
   agentNoticeConversationKey,
+  createAgentNotificationTracker,
   observeAgentNotifications,
   shouldShowInAppNotice,
+  type AgentNotice,
 } from "../src/features/agents/desktopNotifications.ts";
 import type {
   Event,
@@ -1259,4 +1261,544 @@ test("api rejects synthetic 202 dropbox-queued responses on stateful routes whil
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("session-runtime with inline payload patches caches in place without invalidating history or unrelated agents", () => {
+  const client = createQueryClient();
+  const subs = new Map<string, Set<ChannelHandlers<unknown>>>();
+  setRealtimeSubscribeOverride((_wsPath, channel, handlers) => {
+    let set = subs.get(channel);
+    if (!set) {
+      set = new Set();
+      subs.set(channel, set);
+    }
+    set.add(handlers);
+    return () => {
+      set?.delete(handlers);
+    };
+  });
+
+  const session = {
+    id: "sess-1",
+    chatId: "chat-1",
+    agentId: "agent-1",
+    kind: "main",
+    nativeId: "",
+    selection: { provider: "claude", model: "sonnet", effort: "", fast: false },
+    createdAt: "2026-12-22T00:00:00Z",
+    runtime: { context: { used: 1000, window: 200000 } },
+  };
+  client.setQueryData(["overview"], {
+    cursor: 1,
+    agents: [],
+    projects: [],
+    chats: [],
+    conversations: [{ id: "sess-1", chatId: "chat-1", agentId: "agent-1", kind: "main", title: "", preview: "", messageAt: "", unreadSequence: 0 }],
+    runs: [],
+    requests: [],
+  });
+  client.setQueryData(["session", "sess-1", "info"], { session });
+  client.setQueryData(["session", "sess-1", "runs", 12], {
+    pages: [{ runs: [], cursor: 1 }],
+    pageParams: [0],
+  });
+  client.setQueryData(["chat", "chat-1"], {
+    pages: [{ chat: { id: "chat-1" }, sessions: [session], entries: [], runs: [], requests: [], cursor: 1, hasMore: false }],
+    pageParams: [0],
+  });
+  client.setQueryData(["agent-topics", "agent-1"], {
+    pages: [{ agentId: "agent-1", chats: [], sessions: [session], entries: [], runs: [], requests: [], cursor: 1, hasMore: false }],
+    pageParams: [0],
+  });
+  client.setQueryData(["agent-topics", "agent-2"], {
+    pages: [{ agentId: "agent-2", chats: [], sessions: [], entries: [], runs: [], requests: [], cursor: 1, hasMore: false }],
+    pageParams: [0],
+  });
+
+  const chatObs = new QueryObserver(client, {
+    queryKey: ["chat", "chat-1"],
+    queryFn: async () => client.getQueryData(["chat", "chat-1"]),
+    enabled: false,
+  });
+  const unsubObs = chatObs.subscribe(() => {});
+  const close = connectEvents(0, undefined, { client, peer: null });
+  try {
+    const chatHandlers = subs.get("local:chat:chat-1");
+    assert.ok(chatHandlers && chatHandlers.size > 0);
+    for (const h of chatHandlers) {
+      h.onMessage({
+        type: "session-runtime",
+        sequence: 10,
+        agentId: "agent-1",
+        chatId: "chat-1",
+        sessionId: "sess-1",
+        runtime: { context: { used: 42000, window: 200000, promptCacheExpiresAt: 1893456000000 } },
+      } as Event);
+    }
+
+    // All matching caches updated in place with zero invalidations.
+    assert.equal(
+      (client.getQueryData(["session", "sess-1", "info"]) as { session: { runtime?: { context?: { used: number } } } }).session.runtime?.context?.used,
+      42000,
+    );
+    assert.equal(
+      (client.getQueryData(["chat", "chat-1"]) as { pages: { sessions: { runtime?: { context?: { used: number } } }[] }[] }).pages[0].sessions[0].runtime?.context?.used,
+      42000,
+    );
+    assert.equal(
+      (client.getQueryData(["agent-topics", "agent-1"]) as { pages: { sessions: { runtime?: { context?: { used: number } } }[] }[] }).pages[0].sessions[0].runtime?.context?.used,
+      42000,
+    );
+    for (const key of [
+      ["overview"],
+      ["chat", "chat-1"],
+      ["session", "sess-1", "info"],
+      ["session", "sess-1", "runs", 12],
+      ["agent-topics", "agent-1"],
+      ["agent-topics", "agent-2"],
+    ]) {
+      assert.equal(client.getQueryState(key)?.isInvalidated, false, `unexpected invalidation for ${JSON.stringify(key)}`);
+    }
+
+    // Empty runtime payload clears session.runtime in place without invalidating.
+    for (const h of chatHandlers) {
+      h.onMessage({
+        type: "session-runtime",
+        sequence: 11,
+        agentId: "agent-1",
+        chatId: "chat-1",
+        sessionId: "sess-1",
+        runtime: {},
+      } as Event);
+    }
+    assert.equal(
+      (client.getQueryData(["session", "sess-1", "info"]) as { session: { runtime?: unknown } }).session.runtime,
+      undefined,
+    );
+    assert.equal(client.getQueryState(["chat", "chat-1"])?.isInvalidated, false);
+
+    // session-context-reset invalidates only scoped chat/info/agent-topics, not unrelated agents or runs.
+    for (const h of chatHandlers) {
+      h.onMessage({
+        type: "session-context-reset",
+        sequence: 12,
+        agentId: "agent-1",
+        chatId: "chat-1",
+        sessionId: "sess-1",
+      } as Event);
+    }
+    assert.equal(client.getQueryState(["chat", "chat-1"])?.isInvalidated, true);
+    assert.equal(client.getQueryState(["session", "sess-1", "info"])?.isInvalidated, true);
+    assert.equal(client.getQueryState(["agent-topics", "agent-1"])?.isInvalidated, true);
+    assert.equal(client.getQueryState(["agent-topics", "agent-2"])?.isInvalidated, false);
+    assert.equal(client.getQueryState(["session", "sess-1", "runs", 12])?.isInvalidated, false);
+  } finally {
+    unsubObs();
+    chatObs.destroy();
+    close();
+    client.clear();
+    setRealtimeSubscribeOverride(null);
+  }
+});
+
+test("new active/queued/waiting_user run from another device invalidates timeline while existing topic replies do not spam chat invalidation", () => {
+  const client = createQueryClient();
+  const subs = new Map<string, Set<ChannelHandlers<unknown>>>();
+  setRealtimeSubscribeOverride((_wsPath, channel, handlers) => {
+    let set = subs.get(channel);
+    if (!set) {
+      set = new Set();
+      subs.set(channel, set);
+    }
+    set.add(handlers);
+    return () => set?.delete(handlers);
+  });
+
+  client.setQueryData(["overview"], {
+    cursor: 10,
+    agents: [],
+    projects: [],
+    chats: [],
+    conversations: [],
+    runs: [],
+    requests: [],
+  });
+  client.setQueryData(["chat", "chat-1"], {
+    pages: [
+      {
+        chat: { id: "chat-1" },
+        sessions: [
+          { id: "sess-main", chatId: "chat-1", agentId: "agent-1", kind: "main" },
+          { id: "sess-topic", chatId: "chat-1", agentId: "agent-1", kind: "topic" },
+        ],
+        entries: [
+          { kind: "topic", sessionId: "sess-topic", runId: "run-topic-root", sequence: 1, replyCount: 0 },
+        ],
+        runs: [{ id: "run-topic-root", sessionId: "sess-topic", chatId: "chat-1", agentId: "agent-1", status: "completed", sequence: 1, items: [], attachments: [] }],
+        requests: [],
+        cursor: 10,
+        hasMore: false,
+      },
+    ],
+    pageParams: [0],
+  });
+  client.setQueryData(["agent-topics", "agent-1"], {
+    pages: [{ entries: [], sessions: [], runs: [], cursor: 10, hasMore: false }],
+    pageParams: [0],
+  });
+  client.setQueryData(["session", "sess-topic", "runs", 12], {
+    pages: [{ runs: [{ id: "run-topic-root", sessionId: "sess-topic", chatId: "chat-1", agentId: "agent-1", status: "completed", sequence: 1, items: [], attachments: [] }], cursor: 10 }],
+    pageParams: [0],
+  });
+
+  const chatObs = new QueryObserver(client, {
+    queryKey: ["chat", "chat-1"],
+    queryFn: async () => client.getQueryData(["chat", "chat-1"]),
+    enabled: false,
+  });
+  const unsubObs = chatObs.subscribe(() => {});
+  const close = connectEvents(0, undefined, { client, peer: null });
+  try {
+    const chatHandlers = subs.get("local:chat:chat-1");
+    assert.ok(chatHandlers && chatHandlers.size > 0);
+
+    // 1. New running message started on Mobile in main session (never saw "starting").
+    for (const h of chatHandlers) {
+      h.onMessage({
+        type: "run",
+        sequence: 20,
+        chatId: "chat-1",
+        sessionId: "sess-main",
+        runId: "run-mobile-1",
+        run: {
+          id: "run-mobile-1",
+          chatId: "chat-1",
+          sessionId: "sess-main",
+          agentId: "agent-1",
+          status: "running",
+          sequence: 2,
+          input: "hello from phone",
+          items: [{ id: "i1", kind: "text", title: "", text: "working", status: "running" }],
+          attachments: [],
+          handoff: false,
+          selection: { provider: "", model: "", effort: "", fast: false },
+          createdAt: "2026-12-22T00:00:00Z",
+        },
+      } as Event);
+    }
+    assert.equal(client.getQueryState(["chat", "chat-1"])?.isInvalidated, true);
+    assert.equal(client.getQueryState(["agent-topics", "agent-1"])?.isInvalidated, true);
+    // Overview cursor also advanced monotonically from realtime sequence 20.
+    assert.equal(client.getQueryData<Overview>(["overview"])?.cursor, 20);
+
+    // Reset invalidation flags for next check.
+    client.getQueryCache().find({ queryKey: ["chat", "chat-1"] })?.setState({ isInvalidated: false });
+    client.getQueryCache().find({ queryKey: ["agent-topics", "agent-1"] })?.setState({ isInvalidated: false });
+
+    // 2. Follow-up queued reply inside an existing topic invalidates session runs,
+    //    and when session runs isn't missing it doesn't spam chat invalidation.
+    client.setQueryData(["session", "sess-topic", "runs", 12], {
+      pages: [
+        {
+          runs: [
+            { id: "run-topic-root", sessionId: "sess-topic", chatId: "chat-1", agentId: "agent-1", status: "completed", sequence: 1, items: [], attachments: [] },
+            { id: "run-topic-reply", sessionId: "sess-topic", chatId: "chat-1", agentId: "agent-1", status: "queued", sequence: 3, items: [], attachments: [] },
+          ],
+          cursor: 21,
+        },
+      ],
+      pageParams: [0],
+    });
+    for (const h of chatHandlers) {
+      h.onMessage({
+        type: "run",
+        sequence: 22,
+        chatId: "chat-1",
+        sessionId: "sess-topic",
+        runId: "run-topic-reply",
+        run: {
+          id: "run-topic-reply",
+          chatId: "chat-1",
+          sessionId: "sess-topic",
+          agentId: "agent-1",
+          status: "running",
+          sequence: 3,
+          input: "follow-up",
+          items: [],
+          attachments: [],
+          handoff: false,
+          selection: { provider: "", model: "", effort: "", fast: false },
+          createdAt: "2026-12-22T00:00:00Z",
+        },
+      } as Event);
+    }
+    assert.equal(client.getQueryState(["chat", "chat-1"])?.isInvalidated, false);
+  } finally {
+    unsubObs();
+    chatObs.destroy();
+    close();
+    client.clear();
+    setRealtimeSubscribeOverride(null);
+  }
+});
+
+test("realtime events invalidate queue session, auto-retry-settings, agent-skills, projects, node-overview, and diff extended conversation fields", () => {
+  const client = createQueryClient();
+  const subs = new Map<string, Set<ChannelHandlers<unknown>>>();
+  setRealtimeSubscribeOverride((_wsPath, channel, handlers) => {
+    let set = subs.get(channel);
+    if (!set) {
+      set = new Set();
+      subs.set(channel, set);
+    }
+    set.add(handlers);
+    return () => set?.delete(handlers);
+  });
+
+  const baseConv = {
+    id: "sess-1",
+    chatId: "chat-1",
+    agentId: "agent-1",
+    kind: "topic",
+    title: "Topic",
+    preview: "hi",
+    messageAt: "2026-12-22T00:00:00Z",
+    unreadSequence: 5,
+    readSequence: 5,
+    readAhead: [{ after: 1, through: 3 }],
+  };
+  client.setQueryData(["overview"], {
+    cursor: 1,
+    agents: [],
+    projects: [],
+    chats: [],
+    conversations: [baseConv],
+    runs: [],
+    requests: [],
+  });
+  for (const key of [
+    ["session", "sess-1", "runs", 12],
+    ["auto-retry-settings"],
+    ["skills"],
+    ["projects"],
+    ["remote", "nodes"],
+    ["nodes"],
+  ]) {
+    client.setQueryData(key, []);
+  }
+
+  const close = connectEvents(0, undefined, { client, peer: null });
+  try {
+    const overviewHandlers = subs.get("local:overview")!;
+    const send = (ev: Event) => {
+      for (const h of overviewHandlers) h.onMessage(ev);
+    };
+
+    send({ type: "queue", sequence: 30, sessionId: "sess-1" });
+    assert.equal(client.getQueryState(["session", "sess-1", "runs", 12])?.isInvalidated, true);
+
+    send({ type: "auto-retry-settings", sequence: 31 });
+    assert.equal(client.getQueryState(["auto-retry-settings"])?.isInvalidated, true);
+
+    send({ type: "agent-skills", sequence: 32 });
+    assert.equal(client.getQueryState(["skills"])?.isInvalidated, true);
+
+    send({ type: "projects", sequence: 33 });
+    assert.equal(client.getQueryState(["projects"])?.isInvalidated, true);
+
+    send({ type: "node-overview", sequence: 34 });
+    assert.equal(client.getQueryState(["remote", "nodes"])?.isInvalidated, true);
+    assert.equal(client.getQueryState(["nodes"])?.isInvalidated, true);
+
+    // sameConversation detects changes to readAhead value, manualUnreadSequence, readAt, taskId, evidences, prBinding.
+    send({
+      type: "run",
+      sequence: 35,
+      chatId: "chat-1",
+      sessionId: "sess-1",
+      runId: "r-diff",
+      runStatus: "running",
+      conversation: {
+        ...baseConv,
+        manualUnreadSequence: 5,
+        readAt: 123456,
+        readAhead: [{ after: 1, through: 4 }],
+        taskId: "task-9",
+      },
+    });
+    const updatedConv = client.getQueryData<Overview>(["overview"])?.conversations[0];
+    assert.equal(updatedConv?.manualUnreadSequence, 5);
+    assert.equal(updatedConv?.readAt, 123456);
+    assert.deepEqual(updatedConv?.readAhead, [{ after: 1, through: 4 }]);
+    assert.equal(updatedConv?.taskId, "task-9");
+    assert.equal(client.getQueryData<Overview>(["overview"])?.cursor, 35);
+  } finally {
+    close();
+    client.clear();
+    setRealtimeSubscribeOverride(null);
+  }
+});
+
+test("syncActiveChats onSubscribed closes bootstrap gap for active Topic and All-Topics queries", () => {
+  const client = createQueryClient();
+  const subs = new Map<string, Set<ChannelHandlers<unknown>>>();
+  setRealtimeSubscribeOverride((_wsPath, channel, handlers) => {
+    let set = subs.get(channel);
+    if (!set) {
+      set = new Set();
+      subs.set(channel, set);
+    }
+    set.add(handlers);
+    return () => set?.delete(handlers);
+  });
+
+  client.setQueryData(["overview"], {
+    cursor: 20,
+    agents: [],
+    projects: [],
+    chats: [{ id: "chat-t1", agentId: "agent-t1" }],
+    conversations: [
+      { id: "sess-t1", chatId: "chat-t1", agentId: "agent-t1", kind: "topic", title: "T1", preview: "", messageAt: "", unreadSequence: 20 },
+    ],
+    runs: [],
+    requests: [],
+  });
+  client.setQueryData(
+    ["session", "sess-t1", "runs", 12],
+    { pages: [{ runs: [], cursor: 10 }], pageParams: [0] },
+    { updatedAt: Date.now() - 5000 },
+  );
+  client.setQueryData(
+    ["agent-topics", "agent-t1"],
+    { pages: [{ agentId: "agent-t1", chats: [{ id: "chat-t1" }], sessions: [], entries: [], runs: [], cursor: 10 }], pageParams: [0] },
+    { updatedAt: Date.now() - 5000 },
+  );
+
+  const sessObs = new QueryObserver(client, {
+    queryKey: ["session", "sess-t1", "runs", 12],
+    queryFn: async () => client.getQueryData(["session", "sess-t1", "runs", 12]),
+    enabled: false,
+  });
+  const topicsObs = new QueryObserver(client, {
+    queryKey: ["agent-topics", "agent-t1"],
+    queryFn: async () => client.getQueryData(["agent-topics", "agent-t1"]),
+    enabled: false,
+  });
+  const unsub1 = sessObs.subscribe(() => {});
+  const unsub2 = topicsObs.subscribe(() => {});
+  const close = connectEvents(0, undefined, { client, peer: null });
+  try {
+    const chatHandlers = subs.get("local:chat:chat-t1");
+    assert.ok(chatHandlers && chatHandlers.size > 0);
+    for (const h of chatHandlers) {
+      h.onSubscribed?.({ wasRecovering: false, recovered: true });
+    }
+    assert.equal(client.getQueryState(["session", "sess-t1", "runs", 12])?.isInvalidated, true);
+    assert.equal(client.getQueryState(["agent-topics", "agent-t1"])?.isInvalidated, true);
+  } finally {
+    unsub1();
+    unsub2();
+    sessObs.destroy();
+    topicsObs.destroy();
+    close();
+    client.clear();
+    setRealtimeSubscribeOverride(null);
+  }
+});
+
+test("createAgentNotificationTracker notifies background chats via overview/signals, deduplicates active chats, and dismisses remotely resolved requests", () => {
+  const notices: AgentNotice[] = [];
+  const dismissed: string[] = [];
+  const tracker = createAgentNotificationTracker({
+    deliver: (n) => notices.push(n),
+    onDismissRequest: (id) => dismissed.push(id),
+    defaultNodeId: "node-1",
+  });
+
+  const conv = {
+    id: "sess-bg",
+    chatId: "chat-bg",
+    agentId: "agent-bg",
+    kind: "topic",
+    title: "Background Topic",
+    preview: "",
+    messageAt: "2026-12-22T00:00:00Z",
+    unreadSequence: 1,
+  };
+
+  // Initial overview seeds existing pending request without firing stale notifications.
+  tracker.observeOverview({
+    chats: [{ id: "chat-bg", agentId: "agent-bg" }] as Overview["chats"],
+    conversations: [conv] as Overview["conversations"],
+    runs: [{ id: "run-bg", sessionId: "sess-bg", chatId: "chat-bg", agentId: "agent-bg", status: "running", items: [], attachments: [] }] as unknown as Overview["runs"],
+    requests: [{ id: "req-initial", runId: "run-0", chatId: "chat-bg", sessionId: "sess-bg", kind: "approval", status: "pending", title: "Old", detail: "", questions: [] }] as unknown as Overview["requests"],
+  });
+  assert.equal(notices.length, 0);
+
+  // New pending request in background chat arrives via overview refresh -> delivers once.
+  const newReq = {
+    id: "req-bg-1",
+    runId: "run-bg",
+    chatId: "chat-bg",
+    sessionId: "sess-bg",
+    kind: "approval",
+    status: "pending",
+    title: "Run rm?",
+    detail: "",
+    questions: [],
+  };
+  tracker.observeOverview({
+    chats: [{ id: "chat-bg", agentId: "agent-bg" }] as Overview["chats"],
+    conversations: [conv] as Overview["conversations"],
+    runs: [{ id: "run-bg", sessionId: "sess-bg", chatId: "chat-bg", agentId: "agent-bg", status: "waiting_user", items: [], attachments: [] }] as unknown as Overview["runs"],
+    requests: [newReq] as unknown as Overview["requests"],
+  });
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].id, "req-bg-1");
+  assert.equal(notices[0].kind, "approval");
+  assert.deepEqual(dismissed, ["req-initial"]);
+
+  // If the same request also arrives on `:chat:<chatId>`, dedup suppresses duplicates.
+  tracker.observeEvent({
+    type: "request",
+    sequence: 10,
+    conversation: conv as Event["conversation"],
+    request: newReq as unknown as Event["request"],
+  });
+  assert.equal(notices.length, 1);
+
+  // Resolving req-bg-1 on another device removes it from overview.requests -> dismisses notification.
+  tracker.observeOverview({
+    chats: [{ id: "chat-bg", agentId: "agent-bg" }] as Overview["chats"],
+    conversations: [conv] as Overview["conversations"],
+    runs: [{ id: "run-bg", sessionId: "sess-bg", chatId: "chat-bg", agentId: "agent-bg", status: "running", items: [], attachments: [] }] as unknown as Overview["runs"],
+    requests: [],
+  });
+  assert.deepEqual(dismissed, ["req-initial", "req-bg-1"]);
+
+  // Background chat completion arrives as signal-only `:overview` event (no `event.run`) -> notifies once.
+  tracker.observeEvent({
+    type: "run",
+    sequence: 11,
+    chatId: "chat-bg",
+    sessionId: "sess-bg",
+    runId: "run-bg",
+    runStatus: "completed",
+    conversation: conv as Event["conversation"],
+  });
+  assert.equal(notices.length, 2);
+  assert.equal(notices[1].id, "run-bg");
+  assert.equal(notices[1].kind, "completed");
+
+  // Silent backgroundOnly conversation does not fire completion notice.
+  tracker.observeEvent({
+    type: "run",
+    sequence: 12,
+    chatId: "chat-silent",
+    sessionId: "sess-silent",
+    runId: "run-silent",
+    runStatus: "completed",
+    conversation: { ...conv, id: "sess-silent", chatId: "chat-silent", backgroundOnly: true } as Event["conversation"],
+  });
+  assert.equal(notices.length, 2);
 });

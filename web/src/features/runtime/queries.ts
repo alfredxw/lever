@@ -184,23 +184,29 @@ export function useModels(provider: string, cwd = "", enabled = true) {
   });
 }
 
-export function refreshModels(
+export async function refreshModels(
   provider: string,
   cwd = "",
   client: QueryClient = localQueryClient,
 ) {
-  return client.fetchQuery({
+  const catalog = await client.fetchQuery({
     ...modelsQuery(provider, cwd),
     queryFn: ({ client: qc, signal }) =>
       clientApi<Catalog | null>(
         qc,
-        `/providers/${provider}/models?refresh=true&cwd=${encodeURIComponent(cwd)}`,
+        `/providers/${encodeURIComponent(provider)}/models?refresh=true&cwd=${encodeURIComponent(cwd)}`,
         undefined,
         "GET",
         signal,
       ),
     staleTime: 0,
   });
+  await client.invalidateQueries({
+    queryKey: ["models", provider],
+    predicate: (query) => query.queryKey[2] !== cwd,
+    refetchType: "none",
+  });
+  return catalog;
 }
 
 const agentSelectionSeq = new WeakMap<QueryClient, Map<string, number>>();

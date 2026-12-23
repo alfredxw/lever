@@ -303,6 +303,7 @@ export function TaskNoteEditor({
   const overview = useQuery({
     queryKey: ["overview"],
     queryFn: fetchLocalOverview,
+    staleTime: Infinity,
     select: selectNoteOverview,
     subscribed: visible,
   });

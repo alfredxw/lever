@@ -3,6 +3,7 @@ import test from "node:test";
 import { APIError } from "../src/api/client.ts";
 import {
   disconnectRealtimePath,
+  nudgeRealtimeReconnect,
   setRealtimeWebSocketFactory,
   subscribeChannel,
 } from "../src/api/realtime.ts";
@@ -155,7 +156,8 @@ test("WebE2EERouter isolates disconnected or removed hosts without affecting liv
     (err: unknown) => err instanceof APIError && err.status === 400,
   );
 
-  // Realtime WebSocket for removed host settles asynchronously with terminal close 3503
+  // Realtime WebSocket for unavailable host settles asynchronously with transient close 1006
+  // so Centrifuge backs off transiently and reconnects immediately on nudgeRealtimeReconnect.
   const RealtimeWS = router.createRealtimeWebSocketConstructor();
   const closedWs = new RealtimeWS(
     "wss://app.lever.wang/api/spaces/host-b/realtime",
@@ -163,7 +165,7 @@ test("WebE2EERouter isolates disconnected or removed hosts without affecting liv
   const closeEvent = await new Promise<CloseEvent>((resolve) => {
     closedWs.onclose = (ev) => resolve(ev);
   });
-  assert.equal(closeEvent.code, 3503);
+  assert.equal(closeEvent.code, 1006);
   assert.equal(closedWs.readyState, 3);
 });
 
@@ -234,6 +236,66 @@ test("disconnectRealtimePath isolates per-host Centrifuge pool teardown", () => 
   } finally {
     unsubA();
     unsubB();
+    setRealtimeWebSocketFactory(null);
+  }
+});
+
+test("DisconnectedE2EEWebSocket closes transiently (1006) so nudgeRealtimeReconnect connects once host tunnel is ready", async () => {
+  const opened: string[] = [];
+  class LiveFakeWS extends EventTarget {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+    readonly CONNECTING = 0;
+    readonly OPEN = 1;
+    readonly CLOSING = 2;
+    readonly CLOSED = 3;
+    readyState = 0;
+    readonly url: string;
+    onopen: ((ev: Event) => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: ((ev: Event) => void) | null = null;
+    onclose: ((ev: CloseEvent) => void) | null = null;
+    constructor(url: string) {
+      super();
+      this.url = url;
+      opened.push(url);
+    }
+    send() {}
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const router = new WebE2EERouter();
+  setRealtimeWebSocketFactory(router.createRealtimeWebSocketConstructor());
+  const hostId = "host-reconnect";
+  const path = `/api/spaces/${hostId}/realtime`;
+
+  const unsub = subscribeChannel(path, `node:${hostId}:overview`, {
+    onMessage: () => {},
+  });
+  try {
+    // Allow DisconnectedE2EEWebSocket microtask to emit transient close 1006.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(opened.length, 0);
+
+    // Once the E2EE tunnel comes up, register session and nudge reconnect.
+    router.setSession(hostId, {
+      requestNodeApi: async () => undefined as never,
+      fetchNodeBlob: async () => ({
+        blob: new Blob([]),
+        contentType: "application/octet-stream",
+      }),
+      createWebSocket: (url) => new LiveFakeWS(url) as unknown as WebSocket,
+    });
+    nudgeRealtimeReconnect(hostId);
+    assert.equal(opened.length, 1);
+    assert.ok(opened[0].includes(path));
+  } finally {
+    unsub();
+    disconnectRealtimePath(path);
     setRealtimeWebSocketFactory(null);
   }
 });

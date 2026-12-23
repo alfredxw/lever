@@ -13,6 +13,7 @@ import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowLeft, MessageCircle, Monitor } from "lucide-react";
 import { toast } from "sonner";
 import { active, APIError } from "@/api/client";
+import { pickFresherRun } from "@/api/runProgress";
 import { useHost } from "@/api/hostContext";
 import type {
   Agent,
@@ -971,7 +972,17 @@ function ChatContent(props: ChatProps) {
       ) {
         continue;
       }
-      const root = liveMetaById.get(entry.runId) ?? runs.get(entry.runId);
+      const liveRoot = liveMetaById.get(entry.runId);
+      const pageRoot = runs.get(entry.runId);
+      const root =
+        liveRoot &&
+        pageRoot &&
+        !active(pageRoot.status) &&
+        !["queued", "paused", "steering"].includes(pageRoot.status) &&
+        (active(liveRoot.status) ||
+          ["queued", "paused", "steering"].includes(liveRoot.status))
+          ? pageRoot
+          : (liveRoot ?? pageRoot);
       const session = sessions.get(entry.sessionId);
       if (!root || !session) continue;
       const sessionLive = liveRunsBySession.get(session.id) ?? emptyLiveRunMeta;
@@ -1308,9 +1319,11 @@ function ChatContent(props: ChatProps) {
     () =>
       chatViewData.entries
         .filter((entry) => entry.kind === "main")
-        .map(
-          (entry) =>
-            chatLiveRuns.get(entry.runId) ?? chatViewData.runs.get(entry.runId),
+        .map((entry) =>
+          pickFresherRun(
+            chatLiveRuns.get(entry.runId),
+            chatViewData.runs.get(entry.runId),
+          ),
         )
         .filter((run): run is Run => !!run),
     [chatViewData.entries, chatViewData.runs, chatLiveRuns],
@@ -1394,7 +1407,10 @@ function ChatContent(props: ChatProps) {
           if (count > 0) out.push({ entryId: comparison.id, count });
           continue;
         }
-        const run = liveRuns?.get(entry.runId) ?? runs.get(entry.runId);
+        const run = pickFresherRun(
+          liveRuns?.get(entry.runId),
+          runs.get(entry.runId),
+        );
         if (!run) continue;
         if (entry.kind === "topic" || (aggregateAll && entry.kind === "main")) {
           const count = countLocalTopicCardMatches(
@@ -1793,7 +1809,10 @@ function ChatContent(props: ChatProps) {
   }, [aggregateAll, embedded, find.open, main?.contextResets, mainRuns, visibleEntries]);
   function renderTopic(entry: TimelineEntry, background?: DelegatedRun) {
     const session = sessions.get(entry.sessionId);
-    const run = liveRuns?.get(entry.runId) ?? runs.get(entry.runId);
+    const run = pickFresherRun(
+      liveRuns?.get(entry.runId),
+      runs.get(entry.runId),
+    );
     if (!session || !run) return null;
     const topicDelegationSource = activeDelegations?.sources?.[session.id];
     const topicDelegationSenderName =
@@ -1995,8 +2014,10 @@ function ChatContent(props: ChatProps) {
       if (!link || !isBackgroundTopic(child, chatId)) return undefined;
       const topicSession = sessions.get(link.entry.sessionId);
       if (!topicSession) return undefined;
-      const topicRun =
-        liveRuns?.get(link.entry.runId) ?? runs.get(link.entry.runId);
+      const topicRun = pickFresherRun(
+        liveRuns?.get(link.entry.runId),
+        runs.get(link.entry.runId),
+      );
       const topicSummary = topicSummaries.get(topicSession.id);
       const hasPendingRequest = activeRequestsList.some(
         (req) =>
@@ -2309,9 +2330,10 @@ function ChatContent(props: ChatProps) {
                         return `context-reset:${tailItem.reset.id}`;
                       }
                       const tailEntry = tailItem.entry;
-                      const tailRun =
-                        liveRuns?.get(tailEntry.runId) ??
-                        runs.get(tailEntry.runId);
+                      const tailRun = pickFresherRun(
+                        liveRuns?.get(tailEntry.runId),
+                        runs.get(tailEntry.runId),
+                      );
                       return tailRun
                         ? `${tailRun.id}:${tailRun.status}:${tailRun.finishedAt ?? ""}:${tailRun.items.length}:${tailRun.items.at(-1)?.status ?? ""}:${tailRun.items.at(-1)?.text.length ?? 0}`
                         : tailEntry.runId;
@@ -2335,7 +2357,10 @@ function ChatContent(props: ChatProps) {
                         );
                       }
                       return estimateRunHeight(
-                        liveRuns?.get(entry.runId) ?? runs.get(entry.runId),
+                        pickFresherRun(
+                          liveRuns?.get(entry.runId),
+                          runs.get(entry.runId),
+                        ),
                       );
                     }}
                     className="chat-history"
@@ -2491,7 +2516,10 @@ function ChatContent(props: ChatProps) {
                     />
                   );
                 }
-                const run = liveRuns?.get(entry.runId) ?? runs.get(entry.runId);
+                const run = pickFresherRun(
+                  liveRuns?.get(entry.runId),
+                  runs.get(entry.runId),
+                );
                 const session = sessions.get(entry.sessionId);
                 if (!run || !session) return null;
                 const isCard =

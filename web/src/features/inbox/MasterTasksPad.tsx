@@ -26,6 +26,7 @@ import {
 import { AnimatePresence, motion } from "motion/react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { fetchLocalOverview } from "@/api/client";
 import { HostProvider, useHostRegistry, type HostRuntime } from "@/api/hostContext";
 import type { Answer, Overview } from "@/api/types.gen";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -112,7 +113,8 @@ export function useMasterPadSummary({
   const overview = useQuery<Overview, Error, MasterPadOverviewSlice>(
     {
       queryKey: ["overview"],
-      queryFn: () => host!.api<Overview>("/overview"),
+      queryFn: fetchLocalOverview,
+      staleTime: Infinity,
       enabled: queryEnabled,
       subscribed: queryEnabled,
       select: selectMasterPadOverview,

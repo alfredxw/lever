@@ -25,7 +25,10 @@ import {
   useHostRegistry,
   type HostRuntime,
 } from "@/api/hostContext";
-import { preparePeerOverview } from "@/api/peerTransport";
+import {
+  preparePeerOverview,
+  shouldApplyDirectoryOverview,
+} from "@/api/peerTransport";
 import type { Overview, TaskExecution } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -478,16 +481,19 @@ function RemoteNotePopoutBridge({
       },
     );
     if (entry.agents?.length) {
-      const previous = remoteHost.client.getQueryData<Overview>(["overview"]);
-      if (
-        !previous ||
-        previous.syncCursor?.epoch !== entry.syncCursor?.epoch ||
-        previous.cursor < entry.cursor
-      ) {
+      const overviewQuery = remoteHost.client
+        .getQueryCache()
+        .find({ queryKey: ["overview"] });
+      const previous = overviewQuery?.state.data as Overview | undefined;
+      if (shouldApplyDirectoryOverview(previous, entry, overviewQuery?.state)) {
+        const wasInvalidated = overviewQuery?.state.isInvalidated ?? false;
         remoteHost.client.setQueryData(
           ["overview"],
           preparePeerOverview(entry, entry.node, remoteHost.client),
         );
+        if (wasInvalidated && overviewQuery) {
+          overviewQuery.setState({ isInvalidated: true });
+        }
       }
     }
   }, [entry, remoteHost]);

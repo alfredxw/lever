@@ -22,11 +22,25 @@ import { parseStringList, toggleListKey } from "@/features/nodes/hostScopeLogic"
 
 export type AgentSort = "recent" | "name" | "manual";
 
+const AGENT_SORT_STORAGE_KEY = "lever:agent-sort";
+const AGENT_ORDER_STORAGE_KEY = "lever:agent-order";
+const AGENT_VIEW_STORAGE_KEY = "lever:agent-view";
 const PINNED_STORAGE_KEY = "lever:agent-pinned";
 const HIDDEN_STORAGE_KEY = "lever:agent-hidden";
 const PINNED_ONLY_STORAGE_KEY = "lever:agent-pinned-only";
 const GROUP_DEVICE_STORAGE_KEY = "lever:agent-group-device";
 const COLLAPSED_DEVICES_STORAGE_KEY = "lever:agent-collapsed-devices";
+
+const AGENT_SIDEBAR_STORAGE_KEYS = new Set([
+  AGENT_SORT_STORAGE_KEY,
+  AGENT_ORDER_STORAGE_KEY,
+  AGENT_VIEW_STORAGE_KEY,
+  PINNED_STORAGE_KEY,
+  HIDDEN_STORAGE_KEY,
+  PINNED_ONLY_STORAGE_KEY,
+  GROUP_DEVICE_STORAGE_KEY,
+  COLLAPSED_DEVICES_STORAGE_KEY,
+]);
 
 function readStringBoolMap(key: string): Record<string, boolean> {
   try {
@@ -42,50 +56,110 @@ function readStringBoolMap(key: string): Record<string, boolean> {
   }
 }
 
-export function createAgentSidebarState() {
-  const saved = localStorage.getItem("lever:agent-sort");
-  const listeners = new Set<() => void>();
-  let settings: {
-    sort: AgentSort;
-    manualOrder: string[];
-    filter: "recent" | "all";
-    pinnedAgents: string[];
-    hiddenAgents: string[];
-    pinnedOnly: boolean;
-    groupByDevice: boolean;
-    collapsedDevices: Record<string, boolean>;
-  } = {
+type AgentSidebarSettings = {
+  sort: AgentSort;
+  manualOrder: string[];
+  filter: "recent" | "all";
+  pinnedAgents: string[];
+  hiddenAgents: string[];
+  pinnedOnly: boolean;
+  groupByDevice: boolean;
+  collapsedDevices: Record<string, boolean>;
+};
+
+function readAgentSidebarSettings(): AgentSidebarSettings {
+  const saved = localStorage.getItem(AGENT_SORT_STORAGE_KEY);
+  return {
     sort: saved === "name" || saved === "manual" ? saved : "recent",
     manualOrder: readOrder(),
     filter:
-      localStorage.getItem("lever:agent-view") === "recent" ? "recent" : "all",
+      localStorage.getItem(AGENT_VIEW_STORAGE_KEY) === "recent"
+        ? "recent"
+        : "all",
     pinnedAgents: parseStringList(localStorage.getItem(PINNED_STORAGE_KEY)),
     hiddenAgents: parseStringList(localStorage.getItem(HIDDEN_STORAGE_KEY)),
     pinnedOnly: localStorage.getItem(PINNED_ONLY_STORAGE_KEY) === "1",
     groupByDevice: localStorage.getItem(GROUP_DEVICE_STORAGE_KEY) === "1",
     collapsedDevices: readStringBoolMap(COLLAPSED_DEVICES_STORAGE_KEY),
   };
-  function update(change: Partial<typeof settings>) {
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+function sameBoolMap(
+  a: Record<string, boolean>,
+  b: Record<string, boolean>,
+): boolean {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  return (
+    aKeys.length === bKeys.length && aKeys.every((key) => a[key] === b[key])
+  );
+}
+
+function sameAgentSidebarSettings(
+  a: AgentSidebarSettings,
+  b: AgentSidebarSettings,
+): boolean {
+  return (
+    a.sort === b.sort &&
+    a.filter === b.filter &&
+    a.pinnedOnly === b.pinnedOnly &&
+    a.groupByDevice === b.groupByDevice &&
+    sameStringList(a.manualOrder, b.manualOrder) &&
+    sameStringList(a.pinnedAgents, b.pinnedAgents) &&
+    sameStringList(a.hiddenAgents, b.hiddenAgents) &&
+    sameBoolMap(a.collapsedDevices, b.collapsedDevices)
+  );
+}
+
+export function createAgentSidebarState() {
+  const listeners = new Set<() => void>();
+  let settings: AgentSidebarSettings = readAgentSidebarSettings();
+  let storageAttached = false;
+
+  const onStorage = (event: StorageEvent) => {
+    if (event.storageArea && event.storageArea !== localStorage) return;
+    if (event.key !== null && !AGENT_SIDEBAR_STORAGE_KEYS.has(event.key)) {
+      return;
+    }
+    const next = readAgentSidebarSettings();
+    if (sameAgentSidebarSettings(settings, next)) return;
+    settings = next;
+    for (const listener of listeners) listener();
+  };
+
+  function update(change: Partial<AgentSidebarSettings>) {
     settings = { ...settings, ...change };
     for (const listener of listeners) listener();
   }
   return {
     subscribe(listener: () => void) {
       listeners.add(listener);
+      if (!storageAttached && typeof window !== "undefined") {
+        storageAttached = true;
+        window.addEventListener("storage", onStorage);
+      }
       return () => {
         listeners.delete(listener);
+        if (listeners.size === 0 && storageAttached && typeof window !== "undefined") {
+          storageAttached = false;
+          window.removeEventListener("storage", onStorage);
+        }
       };
     },
     getSnapshot: () => settings,
     setSort(sort: AgentSort, manualOrder = settings.manualOrder) {
-      localStorage.setItem("lever:agent-sort", sort);
+      localStorage.setItem(AGENT_SORT_STORAGE_KEY, sort);
       if (manualOrder !== settings.manualOrder)
-        localStorage.setItem("lever:agent-order", JSON.stringify(manualOrder));
+        localStorage.setItem(AGENT_ORDER_STORAGE_KEY, JSON.stringify(manualOrder));
       update({ sort, manualOrder });
     },
     setFilter(filter: "recent" | "all") {
       if (filter === settings.filter) return;
-      localStorage.setItem("lever:agent-view", filter);
+      localStorage.setItem(AGENT_VIEW_STORAGE_KEY, filter);
       update({ filter });
     },
     togglePinAgent(key: string) {

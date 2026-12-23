@@ -283,7 +283,7 @@ export const AgentSidebar = memo(function AgentSidebar({
   selectedDraftKey,
   visible,
   autoClearWarningsByHost,
-  sessionWatchesBySession,
+  sessionWatchesByHost,
   revealClearedNonce,
   onInteractingChange,
   markRead,
@@ -323,7 +323,10 @@ export const AgentSidebar = memo(function AgentSidebar({
     HostId,
     ReadonlyMap<string, AutoClearEvaluation>
   >;
-  sessionWatchesBySession?: ReadonlyMap<string, SessionWatchSummary>;
+  sessionWatchesByHost?: ReadonlyMap<
+    HostId,
+    ReadonlyMap<string, SessionWatchSummary>
+  >;
   revealClearedNonce?: number;
   onInteractingChange?: (interacting: boolean) => void;
   markRead: (hostId: HostId, items: Conversation[]) => void;
@@ -581,10 +584,9 @@ export const AgentSidebar = memo(function AgentSidebar({
             : conversationDraftKey(conversation);
           const hasDraft = hasConversationDraft(draftKeys, conversation);
           const pinIndex = pinOrder.get(conversation.id);
-          const watchSummary =
-            hostId === LOCAL_HOST_ID
-              ? sessionWatchesBySession?.get(conversation.id)
-              : undefined;
+          const watchSummary = sessionWatchesByHost
+            ?.get(hostId)
+            ?.get(conversation.id);
           const hasActiveWatch = Boolean(watchSummary?.hasActive);
           const idleForClear =
             !run &&
@@ -783,7 +785,7 @@ export const AgentSidebar = memo(function AgentSidebar({
     recent.byHost,
     draftKeysByHost,
     draftActivityByHost,
-    sessionWatchesBySession,
+    sessionWatchesByHost,
     preferences.agentTopicSort,
     t,
   ]);
@@ -1322,7 +1324,7 @@ export const AgentSidebar = memo(function AgentSidebar({
             draftActivityByHost={draftActivityByHost}
             readCursorsByHost={readCursorsByHost}
             protectedAttentionSessionsByHost={protectedAttentionSessionsByHost}
-            sessionWatchesBySession={sessionWatchesBySession}
+            sessionWatchesByHost={sessionWatchesByHost}
             recent={recent}
             onMenu={openMenu}
             onConversation={onConversation}
@@ -1344,7 +1346,7 @@ export const AgentSidebar = memo(function AgentSidebar({
         close={() => setMenu(undefined)}
         navigation={navigation}
         overviewsByHost={overviewsByHost}
-        sessionWatchesBySession={sessionWatchesBySession}
+        sessionWatchesByHost={sessionWatchesByHost}
         recent={recent}
         readCursorsByHost={readCursorsByHost}
         markRead={markRead}

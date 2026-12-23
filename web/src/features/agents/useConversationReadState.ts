@@ -77,11 +77,22 @@ export function useConversationReadState(
   const registryRef = useRef(registry);
   registryRef.current = registry;
   const syncedRef = useRef<Map<HostId, Record<string, number>>>(new Map());
+  const pendingManualUnreadRef = useRef<Map<HostId, Set<string>>>(new Map());
   const hadKnownStateRef = useRef<Map<HostId, boolean>>(new Map());
+  const [hostMetaVersion, setHostMetaVersion] = useState(0);
   const onSessionsReadRef = useRef(onSessionsRead);
   onSessionsReadRef.current = onSessionsRead;
   const getLocalOpenSessionIdsRef = useRef(getLocalOpenSessionIds);
   getLocalOpenSessionIdsRef.current = getLocalOpenSessionIds;
+
+  useEffect(() => {
+    const unsubs = registry.hosts.map((host) =>
+      host.subscribeMeta(() => setHostMetaVersion((v) => v + 1)),
+    );
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [registry.hosts]);
 
   // Ensure newly connected hosts have their persisted read cursors loaded.
   useEffect(() => {
@@ -208,7 +219,7 @@ export function useConversationReadState(
       }
       if (toSync.length) pushReadMarks(host.id, toSync);
     }
-  }, [registry.hosts, registry.overviews, legacyLocal, pushReadMarks]);
+  }, [registry.hosts, registry.overviews, hostMetaVersion, legacyLocal, pushReadMarks]);
 
   const [windowFocused, setWindowFocused] = useState(
     () => document.visibilityState === "visible" && document.hasFocus(),
@@ -362,7 +373,9 @@ export function useConversationReadState(
       const newlyRead: string[] = [];
       const clearedManualIds = new Set<string>();
       const readAtNow = Date.now();
+      const pendingUnread = pendingManualUnreadRef.current.get(hostId);
       for (const item of items) {
+        pendingUnread?.delete(item.id);
         const liveConv = convById?.get(item.id);
         const manualSeq =
           item.manualUnreadSequence ?? liveConv?.manualUnreadSequence ?? 0;
@@ -431,6 +444,44 @@ export function useConversationReadState(
     [markConversationsRead],
   );
 
+  const flushPendingManualUnread = useCallback((hostId: HostId) => {
+    const host = registryRef.current.getHost(hostId);
+    if (!host || !host.capabilities.online) return;
+    const queued = pendingManualUnreadRef.current.get(hostId);
+    if (!queued || queued.size === 0) return;
+    const sessionIds = Array.from(queued);
+    queued.clear();
+    void host
+      .api("/sessions/read", {
+        items: sessionIds.map((sessionId) => ({
+          sessionId,
+          sequence: 0,
+          unread: true,
+        })),
+      })
+      .catch(() => {
+        if (!host.capabilities.online) {
+          let retrySet = pendingManualUnreadRef.current.get(hostId);
+          if (!retrySet) {
+            retrySet = new Set();
+            pendingManualUnreadRef.current.set(hostId, retrySet);
+          }
+          for (const id of sessionIds) retrySet.add(id);
+          return;
+        }
+        void host.client.invalidateQueries({ queryKey: ["overview"] });
+      });
+  }, []);
+
+  useEffect(() => {
+    void hostMetaVersion;
+    for (const host of registry.hosts) {
+      if (host.capabilities.online) {
+        flushPendingManualUnread(host.id);
+      }
+    }
+  }, [registry.hosts, hostMetaVersion, flushPendingManualUnread]);
+
   const markConversationsUnread = useCallback(
     (hostId: HostId, items: Pick<Conversation, "id" | "unreadSequence">[]) => {
       if (!items.length) return;
@@ -457,7 +508,15 @@ export function useConversationReadState(
             : data,
         );
       }
-      if (!host || !host.capabilities.online) return;
+      if (!host || !host.capabilities.online) {
+        let queued = pendingManualUnreadRef.current.get(hostId);
+        if (!queued) {
+          queued = new Set();
+          pendingManualUnreadRef.current.set(hostId, queued);
+        }
+        for (const item of items) queued.add(item.id);
+        return;
+      }
       void host
         .api("/sessions/read", {
           items: items.map((item) => ({
@@ -467,6 +526,15 @@ export function useConversationReadState(
           })),
         })
         .catch(() => {
+          if (!host.capabilities.online) {
+            let queued = pendingManualUnreadRef.current.get(hostId);
+            if (!queued) {
+              queued = new Set();
+              pendingManualUnreadRef.current.set(hostId, queued);
+            }
+            for (const item of items) queued.add(item.id);
+            return;
+          }
           void host.client.invalidateQueries({ queryKey: ["overview"] });
         });
     },
