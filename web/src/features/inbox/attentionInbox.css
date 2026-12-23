@@ -158,6 +158,10 @@
 .master-chat-column {
   /* Card width + inset from the column edge + breathing room. */
   --master-pad-reserve: 296px;
+  --master-pad-active: 0px;
+}
+.master-chat-column[data-pad-open="true"] {
+  --master-pad-active: var(--master-pad-reserve);
 }
 .master-pad-float {
   position: absolute;
@@ -176,36 +180,51 @@
 /*
  * While the card is open, readable content keeps clear of it: it stays
  * centred when there is room beside the card, slides left just enough when
- * there is not, and only narrows once it no longer fits.
+ * there is not, and only narrows once it no longer fits. Expressing both
+ * open and closed geometry as explicit lengths lets opening/closing glide in
+ * lockstep with the card without affecting manual resizing.
  */
-.master-chat-column:has(> .master-pad-float > .master-pad-card)
-  .chat-scroll
-  .conversation {
+.master-chat-column .chat-scroll .conversation {
   max-width: min(
     var(--chat-content-width, 850px),
-    100cqw - var(--master-pad-reserve)
+    100cqw - var(--master-pad-active)
   );
   margin-inline-start: auto;
   margin-inline-end: max(
-    (100cqw - min(var(--chat-content-width, 850px), 100cqw - var(--master-pad-reserve))) / 2,
-    var(--master-pad-reserve)
+    (100cqw - min(var(--chat-content-width, 850px), 100cqw - var(--master-pad-active))) / 2,
+    var(--master-pad-active)
   );
 }
-.master-chat-column:has(> .master-pad-float > .master-pad-card)
-  .composer-dock-floating {
+.master-chat-column .composer-dock-floating {
   --master-pad-content: min(
     var(--chat-content-width, 850px),
-    100% - var(--master-pad-reserve)
+    100% - var(--master-pad-active)
   );
   --master-pad-end: max(
     (100% - var(--master-pad-content)) / 2,
-    var(--master-pad-reserve)
+    var(--master-pad-active)
   );
   padding-inline-start: calc(
     100% - var(--master-pad-content) - var(--master-pad-end) +
       var(--conversation-gutter)
   );
   padding-inline-end: calc(var(--master-pad-end) + var(--conversation-gutter));
+}
+.master-chat-column[data-pad-animated="true"] .chat-scroll .conversation {
+  transition:
+    max-width 180ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    margin-inline-end 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.master-chat-column[data-pad-animated="true"] .composer-dock-floating {
+  transition:
+    padding-inline-start 180ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    padding-inline-end 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .master-chat-column[data-pad-animated="true"] .chat-scroll .conversation,
+  .master-chat-column[data-pad-animated="true"] .composer-dock-floating {
+    transition: none;
+  }
 }
 .master-pad-card {
   display: flex;

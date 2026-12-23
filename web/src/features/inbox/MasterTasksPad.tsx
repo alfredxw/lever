@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -619,6 +620,35 @@ function MasterTasksFloatInner({
 
   const cardOpen = isMasterPadCardOpen(openState, hasRows);
   const showCard = !compact && cardOpen;
+
+  const prevShowCardRef = useRef<boolean | undefined>(undefined);
+  useLayoutEffect(() => {
+    const column = columnSlot?.parentElement;
+    if (!column) return;
+    const prev = prevShowCardRef.current;
+    prevShowCardRef.current = showCard;
+    if (showCard) column.setAttribute("data-pad-open", "true");
+    else column.removeAttribute("data-pad-open");
+    if (prev === undefined || prev === showCard || reducedMotion || !active) {
+      column.removeAttribute("data-pad-animated");
+      return;
+    }
+    column.setAttribute("data-pad-animated", "true");
+    const timer = window.setTimeout(() => {
+      column.removeAttribute("data-pad-animated");
+    }, 220);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [columnSlot, showCard, reducedMotion, active]);
+
+  useEffect(() => {
+    const column = columnSlot?.parentElement;
+    return () => {
+      column?.removeAttribute("data-pad-open");
+      column?.removeAttribute("data-pad-animated");
+    };
+  }, [columnSlot]);
 
   return (
     <>
