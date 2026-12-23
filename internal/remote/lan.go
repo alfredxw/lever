@@ -320,7 +320,7 @@ func (h *Host) listenLAN() (*lanServer, error) {
 	if !actual.IP.IsLoopback() && len(ips) > 0 {
 		ad, _ = bonjour.Advertise(h.App.Store.DeviceID, actual.Port, ips)
 	}
-	s := &http.Server{Handler: http.HandlerFunc(h.ServeLAN), TLSConfig: tlsCfg, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	s := &http.Server{Handler: http.HandlerFunc(h.ServeLAN), TLSConfig: tlsCfg, ReadHeaderTimeout: 8 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	go s.ServeTLS(l, "", "")
 	return &lanServer{
 		ln:                l,

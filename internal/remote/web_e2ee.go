@@ -2113,7 +2113,7 @@ func (l *singleConnListener) Addr() net.Addr {
 }
 
 func (s *webE2EESession) sendWSClose(streamID uint32, code int, reason string) {
-	_ = s.enqueueCtrl(webE2EEMuxFrame{
+	_ = s.enqueueData(s.ctx, webE2EEMuxFrame{
 		typ:      webE2EEFrameWSClose,
 		streamID: streamID,
 		payload:  encodeWebE2EEWSClose(code, reason),
@@ -2126,18 +2126,18 @@ func (s *webE2EESession) handleWSOpen(frame webE2EEMuxFrame, wsSem chan struct{}
 	}
 	var openReq webE2EEWSOpen
 	if err := json.Unmarshal(frame.payload, &openReq); err != nil {
-		s.sendWSClose(frame.streamID, 1002, "invalid ws_open")
+		go s.sendWSClose(frame.streamID, 1002, "invalid ws_open")
 		return
 	}
 	wsPath := strings.TrimSpace(openReq.Path)
 	if !strings.HasPrefix(wsPath, "/peer/v1/") {
-		s.sendWSClose(frame.streamID, 4404, "invalid websocket path")
+		go s.sendWSClose(frame.streamID, 4404, "invalid websocket path")
 		return
 	}
 	select {
 	case wsSem <- struct{}{}:
 	default:
-		s.sendWSClose(frame.streamID, 1013, "too many websocket streams")
+		go s.sendWSClose(frame.streamID, 1013, "too many websocket streams")
 		return
 	}
 
@@ -2154,14 +2154,14 @@ func (s *webE2EESession) handleWSOpen(frame webE2EEMuxFrame, wsSem chan struct{}
 		s.streamsMu.Unlock()
 		<-wsSem
 		wsCancel()
-		s.sendWSClose(frame.streamID, 1002, "duplicate stream id")
+		go s.sendWSClose(frame.streamID, 1002, "duplicate stream id")
 		return
 	}
 	if _, dup := s.reqStreams[frame.streamID]; dup {
 		s.streamsMu.Unlock()
 		<-wsSem
 		wsCancel()
-		s.sendWSClose(frame.streamID, 1002, "duplicate stream id")
+		go s.sendWSClose(frame.streamID, 1002, "duplicate stream id")
 		return
 	}
 	s.wsStreams[frame.streamID] = st
@@ -2340,7 +2340,7 @@ func (s *webE2EESession) handleWSFrame(frame webE2EEMuxFrame) {
 		// Slow local handler / flooded inbound stream: close just this stream,
 		// never block the session's main read loop.
 		st.closeLocal(websocket.StatusPolicyViolation, "inbound ws buffer overflow")
-		s.sendWSClose(frame.streamID, int(websocket.StatusPolicyViolation), "inbound ws buffer overflow")
+		go s.sendWSClose(frame.streamID, int(websocket.StatusPolicyViolation), "inbound ws buffer overflow")
 	}
 }
 

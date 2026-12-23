@@ -71,13 +71,62 @@ type quicPoolKey struct {
 	tlsCfg   *tls.Config
 }
 
+type pooledQUICSession struct {
+	session tunnelmux.Session
+	mu      sync.Mutex
+	active  int
+	retired bool
+}
+
+func (ps *pooledQUICSession) acquire() bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if ps.retired {
+		return false
+	}
+	ps.active++
+	return true
+}
+
+func (ps *pooledQUICSession) release() {
+	ps.mu.Lock()
+	ps.active--
+	shouldClose := ps.retired && ps.active <= 0
+	ps.mu.Unlock()
+	if shouldClose {
+		_ = ps.session.Close()
+	}
+}
+
+func (ps *pooledQUICSession) retire() {
+	ps.mu.Lock()
+	ps.retired = true
+	shouldClose := ps.active <= 0
+	ps.mu.Unlock()
+	if shouldClose {
+		_ = ps.session.Close()
+	}
+}
+
+type pooledQUICConn struct {
+	net.Conn
+	ps   *pooledQUICSession
+	once sync.Once
+}
+
+func (c *pooledQUICConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.ps.release)
+	return err
+}
+
 type quicConnectPool struct {
 	mu       sync.Mutex
-	sessions map[quicPoolKey]tunnelmux.Session
+	sessions map[quicPoolKey]*pooledQUICSession
 }
 
 var clientQUICPool = &quicConnectPool{
-	sessions: map[quicPoolKey]tunnelmux.Session{},
+	sessions: map[quicPoolKey]*pooledQUICSession{},
 }
 
 func makeQUICPoolKey(opts DialOptions) quicPoolKey {
@@ -91,32 +140,57 @@ func makeQUICPoolKey(opts DialOptions) quicPoolKey {
 func (p *quicConnectPool) get(key quicPoolKey) tunnelmux.Session {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	s := p.sessions[key]
-	if s == nil {
+	ps := p.sessions[key]
+	if ps == nil {
 		return nil
 	}
 	select {
-	case <-s.CloseChan():
+	case <-ps.session.CloseChan():
 		delete(p.sessions, key)
 		return nil
 	default:
-		return s
+		return ps.session
+	}
+}
+
+func (p *quicConnectPool) acquire(key quicPoolKey) *pooledQUICSession {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ps := p.sessions[key]
+	if ps == nil {
+		return nil
+	}
+	select {
+	case <-ps.session.CloseChan():
+		delete(p.sessions, key)
+		return nil
+	default:
+		if !ps.acquire() {
+			delete(p.sessions, key)
+			return nil
+		}
+		return ps
 	}
 }
 
 func (p *quicConnectPool) put(key quicPoolKey, s tunnelmux.Session) {
+	p.putEntry(key, &pooledQUICSession{session: s})
+}
+
+func (p *quicConnectPool) putEntry(key quicPoolKey, ps *pooledQUICSession) *pooledQUICSession {
 	p.mu.Lock()
 	old := p.sessions[key]
-	p.sessions[key] = s
+	p.sessions[key] = ps
 	p.mu.Unlock()
-	if old != nil && old != s {
-		// Leave existing streams on old to finish naturally; do not force-close active streams.
+	if old != nil && old != ps {
+		old.retire()
 	}
+	return ps
 }
 
 func (p *quicConnectPool) evict(key quicPoolKey, s tunnelmux.Session) {
 	p.mu.Lock()
-	if cur := p.sessions[key]; cur == s {
+	if cur := p.sessions[key]; cur != nil && cur.session == s {
 		delete(p.sessions, key)
 	}
 	p.mu.Unlock()
@@ -125,16 +199,27 @@ func (p *quicConnectPool) evict(key quicPoolKey, s tunnelmux.Session) {
 	}
 }
 
+func (p *quicConnectPool) evictEntry(key quicPoolKey, ps *pooledQUICSession) {
+	p.mu.Lock()
+	if cur := p.sessions[key]; cur == ps {
+		delete(p.sessions, key)
+	}
+	p.mu.Unlock()
+	if ps != nil {
+		_ = ps.session.Close()
+	}
+}
+
 func (p *quicConnectPool) closeAll() {
 	p.mu.Lock()
-	list := make([]tunnelmux.Session, 0, len(p.sessions))
-	for k, s := range p.sessions {
-		list = append(list, s)
+	list := make([]*pooledQUICSession, 0, len(p.sessions))
+	for k, ps := range p.sessions {
+		list = append(list, ps)
 		delete(p.sessions, k)
 	}
 	p.mu.Unlock()
-	for _, s := range list {
-		_ = s.Close()
+	for _, ps := range list {
+		_ = ps.session.Close()
 	}
 }
 
@@ -573,7 +658,7 @@ func DialConnect(ctx context.Context, opts DialOptions) (net.Conn, error) {
 		canPool := opts.TLSConfig == nil
 		poolKey := makeQUICPoolKey(opts)
 		if canPool {
-			if pooled := clientQUICPool.get(poolKey); pooled != nil {
+			if pooled := clientQUICPool.acquire(poolKey); pooled != nil {
 				streamCtx := ctx
 				var cancel context.CancelFunc
 				bounded := false
@@ -581,18 +666,19 @@ func DialConnect(ctx context.Context, opts DialOptions) (net.Conn, error) {
 					streamCtx, cancel = context.WithTimeout(ctx, budget)
 					bounded = true
 				}
-				conn, err := openConnectStreamQUIC(streamCtx, pooled, opts, false)
+				conn, err := openConnectStreamQUIC(streamCtx, pooled.session, opts, false)
 				if cancel != nil {
 					cancel()
 				}
 				if err == nil {
-					return conn, nil
+					return &pooledQUICConn{Conn: conn, ps: pooled}, nil
 				}
+				pooled.release()
 				if isTerminalRelayError(err) || errors.Is(ctx.Err(), context.Canceled) {
 					return nil, err
 				}
 				if ctx.Err() == nil || (bounded && errors.Is(streamCtx.Err(), context.DeadlineExceeded)) {
-					clientQUICPool.evict(poolKey, pooled)
+					clientQUICPool.evictEntry(poolKey, pooled)
 				}
 				if ctx.Err() != nil {
 					return nil, err
@@ -649,7 +735,9 @@ func dialConnectHappyEyeballs(ctx context.Context, opts DialOptions, poolKey qui
 			return
 		}
 		if canPool {
-			clientQUICPool.put(poolKey, session)
+			ps := &pooledQUICSession{session: session, active: 1}
+			clientQUICPool.putEntry(poolKey, ps)
+			st = &pooledQUICConn{Conn: st, ps: ps}
 		}
 		resCh <- dialRes{conn: st, transport: "quic"}
 	}()

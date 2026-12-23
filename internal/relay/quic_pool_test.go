@@ -370,3 +370,63 @@ func TestDialConnectPreservesPooledQUICOnCancelTinyDeadlineAndAuthError(t *testi
 		}
 	})
 }
+
+func TestQUICConnectPoolPutClosesOverwrittenIdleAndDrainedActiveSessions(t *testing.T) {
+	pool := &quicConnectPool{sessions: map[quicPoolKey]*pooledQUICSession{}}
+	key := quicPoolKey{endpoint: "https://relay.example.invalid", port: 443}
+
+	// 1. Overwriting an idle session closes it immediately instead of leaking it.
+	idleOld := newFakePooledQUICSession(nil)
+	fresh := newFakePooledQUICSession(nil)
+	pool.put(key, idleOld)
+	pool.put(key, fresh)
+	if !idleOld.closed.Load() {
+		t.Fatal("expected overwritten idle QUIC session to be closed immediately")
+	}
+	if fresh.closed.Load() || pool.get(key) != fresh {
+		t.Fatal("expected replacement QUIC session to remain open and pooled")
+	}
+
+	// 2. Overwriting an active session keeps it open while its stream is active,
+	// then closes it automatically once the last active stream releases.
+	activeEntry := pool.acquire(key)
+	if activeEntry == nil || activeEntry.session != fresh {
+		t.Fatal("expected acquire to return current pooled session")
+	}
+	newest := newFakePooledQUICSession(nil)
+	pool.put(key, newest)
+	if fresh.closed.Load() {
+		t.Fatal("active QUIC session must not be force-closed while stream is in flight")
+	}
+	activeEntry.release()
+	if !fresh.closed.Load() {
+		t.Fatal("expected retired QUIC session to close once last active stream released")
+	}
+	pool.closeAll()
+}
+
+func TestRelayDisconnectNotifiesPresenceChanged(t *testing.T) {
+	r := &Relay{
+		hosts:            map[hostKey]*hostTunnel{},
+		presenceNotifyCh: make(chan struct{}, 1),
+	}
+	_, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	hk := hostKey{accountID: "acc-1", hostID: "host-1"}
+	r.hosts[hk] = &hostTunnel{
+		key:     hk,
+		cancel:  cancel,
+		session: newFakePooledQUICSession(nil),
+		bridges: map[*activeBridge]struct{}{},
+	}
+
+	hostsClosed, _ := r.Disconnect("acc-1", "host-1", "revoked")
+	if hostsClosed != 1 {
+		t.Fatalf("expected 1 host closed, got %d", hostsClosed)
+	}
+	select {
+	case <-r.presenceNotifyCh:
+	default:
+		t.Fatal("expected Relay.Disconnect to signal presenceNotifyCh when disconnecting an active host")
+	}
+}

@@ -858,3 +858,51 @@ func BenchmarkWebE2EEHotPath64K(b *testing.B) {
 		}
 	}
 }
+
+func TestWebE2EEWSClosePreservesFIFOAfterBufferedWSFrames(t *testing.T) {
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	aead, err := makeWebE2EEAEAD(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := newWebE2EESession(t.Context(), nil, nil, peerActor{}, p.Membership{}, "", nil, aead)
+	defer sess.cancel()
+
+	// Enqueue two trailing WSFrames followed immediately by WSClose on the same stream.
+	// WSClose must share the data lane so it never overtakes buffered WSFrames.
+	if err := sess.enqueueData(t.Context(), webE2EEMuxFrame{
+		typ:      webE2EEFrameWSFrame,
+		flags:    webE2EEFlagWSText,
+		streamID: 7,
+		payload:  []byte("frame-1"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.enqueueData(t.Context(), webE2EEMuxFrame{
+		typ:      webE2EEFrameWSFrame,
+		flags:    webE2EEFlagWSText,
+		streamID: 7,
+		payload:  []byte("frame-2"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sess.sendWSClose(7, 1000, "normal")
+
+	batch, terminal := sess.popOutboundBatch(nil, webE2EEWriteBatchBytes)
+	if terminal {
+		t.Fatal("unexpected terminal flag on WSClose batch")
+	}
+	if len(batch) != 3 {
+		t.Fatalf("expected 3 frames in FIFO order, got %d", len(batch))
+	}
+	if batch[0].typ != webE2EEFrameWSFrame || string(batch[0].payload) != "frame-1" {
+		t.Fatalf("batch[0] = (%x, %q), want WSFrame frame-1", batch[0].typ, batch[0].payload)
+	}
+	if batch[1].typ != webE2EEFrameWSFrame || string(batch[1].payload) != "frame-2" {
+		t.Fatalf("batch[1] = (%x, %q), want WSFrame frame-2", batch[1].typ, batch[1].payload)
+	}
+	if batch[2].typ != webE2EEFrameWSClose {
+		t.Fatalf("batch[2].typ = %x, want WSClose (%x) strictly after trailing WSFrames", batch[2].typ, webE2EEFrameWSClose)
+	}
+}

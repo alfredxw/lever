@@ -893,6 +893,9 @@ func (r *Relay) Disconnect(accountID, deviceID, reason string) (hostsClosed, bri
 		h.closeWithNotice(reason)
 		hostsClosed++
 	}
+	if hostsClosed > 0 {
+		r.notifyPresenceChanged()
+	}
 	if deviceID != "" {
 		for _, h := range remainingAccountHosts {
 			bridgesClosed += h.closeBridgesForDevice(deviceID)
