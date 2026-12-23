@@ -3,12 +3,38 @@ import SwiftUI
 
 // MARK: - Apple Native Liquid Glass Containers & Buttons (iOS 26+ Native, iOS 18 Fallback)
 
+private struct LiquidGlassSolidCardButtonsKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    /// Forces `LiquidGlassGroup`, `LiquidGlassCapsuleButton`, and `LiquidGlassProminentButton`
+    /// onto rigid capsule surfaces instead of live iOS 26+ `UIGlassEffect` platters.
+    /// Required inside swipe-rotated cards where iOS 26+ Liquid Glass computes rotated screen-space
+    /// bounding boxes, causing buttons to inflate, merge, and flicker.
+    var leverUseSolidCardButtons: Bool {
+        get { self[LiquidGlassSolidCardButtonsKey.self] }
+        set { self[LiquidGlassSolidCardButtonsKey.self] = newValue }
+    }
+}
+
+private struct RigidCardActionButtonStyle: ButtonStyle {
+    let pressedOpacity: Double
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? pressedOpacity : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
 struct LiquidGlassGroup<Content: View>: View {
+    @Environment(\.leverUseSolidCardButtons) private var useSolidCardButtons
     var spacing: CGFloat = 8
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), !useSolidCardButtons {
             GlassEffectContainer(spacing: spacing) {
                 content()
             }
@@ -258,6 +284,7 @@ struct LiquidGlassDeviceFilterMenu: View {
 
 /// Native SwiftUI `.buttonStyle(.glass)` capsule button for secondary / contextual actions.
 struct LiquidGlassCapsuleButton: View {
+    @Environment(\.leverUseSolidCardButtons) private var useSolidCardButtons
     let title: String
     var systemImage: String? = nil
     var size: LiquidGlassButtonSize = .sm
@@ -274,7 +301,7 @@ struct LiquidGlassCapsuleButton: View {
     }
 
     var body: some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), !useSolidCardButtons {
             Button(role: role) {
                 Haptics.light()
                 action()
@@ -296,10 +323,20 @@ struct LiquidGlassCapsuleButton: View {
                     .padding(.horizontal, size.horizontalPadding)
                     .frame(height: size.fallbackHeight)
                     .frame(maxWidth: fullWidth ? .infinity : nil)
-                    .background(LeverTheme.surfaceInset, in: Capsule())
-                    .overlay(Capsule().strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+                    .fixedSize(horizontal: !fullWidth, vertical: false)
+                    .background(
+                        role == .destructive ? LeverTheme.unreadRed.opacity(0.10) : LeverTheme.surfaceInset,
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(
+                            role == .destructive ? LeverTheme.unreadRed.opacity(0.24) : LeverTheme.hairlineStrong,
+                            lineWidth: 0.55
+                        )
+                    )
+                    .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(RigidCardActionButtonStyle(pressedOpacity: 0.72))
         }
     }
 
@@ -323,6 +360,7 @@ struct LiquidGlassCapsuleButton: View {
 
 /// Native SwiftUI `.buttonStyle(.glassProminent)` capsule button for primary task-advancing actions.
 struct LiquidGlassProminentButton: View {
+    @Environment(\.leverUseSolidCardButtons) private var useSolidCardButtons
     let title: String
     var systemImage: String? = nil
     var size: LiquidGlassButtonSize = .sm
@@ -333,7 +371,7 @@ struct LiquidGlassProminentButton: View {
     let action: () -> Void
 
     var body: some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *), !useSolidCardButtons {
             Button {
                 Haptics.medium()
                 action()
@@ -355,9 +393,11 @@ struct LiquidGlassProminentButton: View {
                     .padding(.horizontal, size.horizontalPadding + 2)
                     .frame(height: size.fallbackHeight)
                     .frame(maxWidth: fullWidth ? .infinity : nil)
+                    .fixedSize(horizontal: !fullWidth, vertical: false)
                     .background(tint, in: Capsule())
+                    .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(RigidCardActionButtonStyle(pressedOpacity: 0.78))
         }
     }
 

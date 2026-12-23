@@ -545,15 +545,15 @@ private final class PendingSwipeCardAnimator {
             position: offsetX,
             velocity: max(-900, min(900, velocityX)),
             target: 0,
-            response: 0.30,
-            dampingFraction: 0.80
+            response: 0.28,
+            dampingFraction: 0.86
         )
         springY = PendingAnalyticalSpring(
             position: offsetY,
             velocity: 0,
             target: 0,
-            response: 0.30,
-            dampingFraction: 0.84
+            response: 0.28,
+            dampingFraction: 0.86
         )
         isAnimatingSpring = true
         ensureDisplayLinkRunning()
@@ -565,24 +565,24 @@ private final class PendingSwipeCardAnimator {
         commitDirection = direction
         armedDirection = direction
         let sign: CGFloat = direction == .right ? 1 : -1
-        let exitX = sign * max(cardWidth + 110, 470)
-        commitTriggerDistance = max(cardWidth * 0.86, 320)
+        let exitX = sign * max(cardWidth + 130, 500)
+        commitTriggerDistance = max(cardWidth + 56, 420)
         let launchVelocity: CGFloat = direction == .right
-            ? max(780, min(2400, velocityX))
-            : min(-780, max(-2400, velocityX))
+            ? max(960, min(2400, velocityX))
+            : min(-960, max(-2400, velocityX))
 
         springX = PendingAnalyticalSpring(
             position: offsetX,
             velocity: launchVelocity,
             target: exitX,
-            response: 0.24,
+            response: 0.22,
             dampingFraction: 0.96
         )
         springY = PendingAnalyticalSpring(
             position: offsetY,
             velocity: 0,
             target: offsetY * 0.35,
-            response: 0.24,
+            response: 0.22,
             dampingFraction: 0.96
         )
         isAnimatingSpring = true
@@ -599,7 +599,7 @@ private final class PendingSwipeCardAnimator {
         }
         recoveryWork?.cancel()
         recoveryWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.50, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
     }
 
     private func ensureDisplayLinkRunning() {
@@ -886,16 +886,22 @@ private struct PendingSwipePanHost: UIViewRepresentable {
 /// Avoid `.rotationEffect` on cards hosting iOS 26+ Liquid Glass buttons (`GlassEffectContainer` /
 /// `.buttonStyle(.glass)` / `.buttonStyle(.glassProminent)`): Liquid Glass evaluates platters from
 /// screen-aligned rotated bounding boxes, causing buttons to inflate and merge during swipe tilt.
+/// Applies GPU-composited translation + subtle natural tilt without invalidating card contents.
+/// Cards in the swipe deck render rigid capsule action buttons (via `leverUseSolidCardButtons`),
+/// keeping tilt smooth at 120Hz with zero iOS 26+ Liquid Glass rotated-AABB inflation or flicker.
 private struct PendingSwipeTransformModifier: ViewModifier {
     let animator: PendingSwipeCardAnimator
     let itemId: String
+    let reduceMotion: Bool
 
     func body(content: Content) -> some View {
         let active = animator.draggedItemId == itemId
         let x = active ? animator.offsetX : 0
         let y = active ? animator.offsetY : 0
+        let tilt = reduceMotion ? 0 : Double(max(-11, min(11, x * 0.022)))
         content
             .offset(x: x, y: y)
+            .rotationEffect(.degrees(tilt), anchor: .bottom)
     }
 }
 
@@ -925,101 +931,121 @@ private struct PendingBackCardTransformModifier: ViewModifier {
 }
 
 /// Opaque-frosted directional action veil overlaid inside the sliding front card.
-/// Veils the underlying text cleanly so mid-swipe labels NEVER collide with the card header.
+/// Always kept structurally mounted (opacity-driven) so crossing the drag threshold never causes
+/// a view-tree insertion/removal flicker, and scopes the armed pop animation strictly to the icon badge.
 private struct PendingSwipeActionVeil: View {
     let animator: PendingSwipeCardAnimator
     let itemId: String
-    let canSwipeRight: Bool
     let canSwipeLeft: Bool
-    let rightLabel: String
-    let rightIcon: String
+    let canSwipeRight: Bool
+    let leftLabel: String
+    let leftIcon: String
     let leftDisabledLabel: String
     let rightDisabledLabel: String
 
     var body: some View {
         let x = animator.draggedItemId == itemId ? animator.offsetX : 0
-        let isRight = x > 0
+        let isLeft = x < 0
         let rawProgress = min(1, max(0, (abs(x) - 14) / 76))
         let eased = rawProgress * rawProgress * (3 - 2 * rawProgress)
-
-        if eased > 0.01 {
-            let enabled = isRight ? canSwipeRight : canSwipeLeft
-            let armed = (isRight && animator.armedDirection == .right)
-                || (!isRight && animator.armedDirection == .left)
-            let accent: Color = {
-                if !enabled { return LeverTheme.inkSecondary }
-                return isRight ? LeverTheme.runningEmerald : LeverTheme.approvalAmber
-            }()
-            let softBg: Color = {
-                if !enabled { return LeverTheme.surfaceInset }
-                return isRight ? LeverTheme.runningEmeraldSoft : LeverTheme.approvalAmberSoft
-            }()
-            let iconName: String = {
-                if !enabled { return isRight ? "hand.tap" : "lock.fill" }
-                return isRight ? rightIcon : "alarm.fill"
-            }()
-            let titleText: String = {
-                if !enabled { return isRight ? rightDisabledLabel : leftDisabledLabel }
-                return isRight ? rightLabel : L("延后至明早", "Snooze")
-            }()
-            let hintText: String = {
-                if !enabled { return L("请直接点击卡片内按钮操作", "Use the card actions directly") }
-                if armed {
-                    return isRight
-                        ? L("松手立即执行", "Release to confirm")
-                        : L("松手延后至明早 09:00", "Release to snooze until 09:00")
-                }
-                return isRight
-                    ? L("继续向右滑动确认", "Keep swiping right")
-                    : L("继续向左滑动延后", "Keep swiping left")
-            }()
-
-            ZStack {
-                // High-opacity card surface veil completely separates badge text from underlying card text.
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(LeverTheme.surface.opacity(Double(eased) * 0.92))
-
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(accent.opacity(Double(eased) * (armed ? 0.10 : 0.05)))
-
-                VStack(spacing: 10) {
-                    ZStack {
-                        Circle()
-                            .fill(armed ? accent : softBg)
-                            .frame(width: 50, height: 50)
-                        Image(systemName: iconName)
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundStyle(armed ? LeverTheme.surface : accent)
-                    }
-                    .scaleEffect(armed ? 1.08 : (0.86 + 0.14 * eased))
-
-                    Text(titleText)
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(enabled ? accent : LeverTheme.inkPrimary)
-
-                    Text(hintText)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(armed ? accent : LeverTheme.inkSecondary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 4)
-                        .background(
-                            (armed ? softBg : LeverTheme.surfaceInset),
-                            in: Capsule()
-                        )
-                        .transaction { $0.animation = nil }
-                }
-                .padding(.horizontal, 20)
-                .scaleEffect(0.90 + 0.10 * eased)
-                .opacity(Double(eased))
+        let enabled = isLeft ? canSwipeLeft : canSwipeRight
+        let armed = (isLeft && animator.armedDirection == .left)
+            || (!isLeft && animator.armedDirection == .right)
+        let accent: Color = {
+            if !enabled { return LeverTheme.inkSecondary }
+            return isLeft ? LeverTheme.runningEmerald : LeverTheme.approvalAmber
+        }()
+        let softBg: Color = {
+            if !enabled { return LeverTheme.surfaceInset }
+            return isLeft ? LeverTheme.runningEmeraldSoft : LeverTheme.approvalAmberSoft
+        }()
+        let iconName: String = {
+            if !enabled { return isLeft ? "hand.tap" : "lock.fill" }
+            return isLeft ? leftIcon : "alarm.fill"
+        }()
+        let titleText: String = {
+            if !enabled { return isLeft ? leftDisabledLabel : rightDisabledLabel }
+            return isLeft ? leftLabel : L("延后至明早", "Snooze")
+        }()
+        let hintText: String = {
+            if !enabled { return L("请直接点击卡片内按钮操作", "Use the card actions directly") }
+            if armed {
+                return isLeft
+                    ? L("松手立即执行", "Release to confirm")
+                    : L("松手延后至明早 09:00", "Release to snooze until 09:00")
             }
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(accent.opacity(Double(eased) * (armed ? 0.80 : 0.45)), lineWidth: armed ? 1.6 : 1.0)
-            )
-            .allowsHitTesting(false)
-            .animation(.spring(response: 0.20, dampingFraction: 0.78), value: armed)
+            return isLeft
+                ? L("继续向左滑动处理", "Keep swiping left")
+                : L("继续向右滑动延后", "Keep swiping right")
+        }()
+
+        ZStack {
+            // High-opacity card surface veil completely separates badge text from underlying card text.
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(LeverTheme.surface.opacity(Double(eased) * 0.92))
+
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(accent.opacity(Double(eased) * (armed ? 0.10 : 0.05)))
+
+            VStack(spacing: 10) {
+                ZStack {
+                    Circle()
+                        .fill(armed ? accent : softBg)
+                        .frame(width: 50, height: 50)
+                    Image(systemName: iconName)
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(armed ? LeverTheme.surface : accent)
+                }
+                .scaleEffect(armed ? 1.08 : (0.86 + 0.14 * eased))
+                .animation(.spring(response: 0.20, dampingFraction: 0.78), value: armed)
+
+                Text(titleText)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(enabled ? accent : LeverTheme.inkPrimary)
+                    .lineLimit(1)
+
+                Text(hintText)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(armed ? accent : LeverTheme.inkSecondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+                    .background(
+                        (armed ? softBg : LeverTheme.surfaceInset),
+                        in: Capsule()
+                    )
+            }
+            .padding(.horizontal, 20)
+            .scaleEffect(0.90 + 0.10 * eased)
+            .opacity(Double(eased))
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(accent.opacity(Double(eased) * (armed ? 0.80 : 0.45)), lineWidth: armed ? 1.6 : 1.0)
+        )
+        .opacity(eased > 0.005 ? 1 : 0)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Circular overflow menu trigger inside Work cards that adapts cleanly between native Liquid Glass
+/// (stationary surfaces) and a rigid capsule circle inside swipe-rotated cards.
+private struct PendingCardOverflowMenuGlyph: View {
+    @Environment(\.leverUseSolidCardButtons) private var useSolidCardButtons
+
+    var body: some View {
+        let glyph = Image(systemName: "chevron.down")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(LeverTheme.inkPrimary)
+            .frame(width: 34, height: 34)
+            .contentShape(Circle())
+        if #available(iOS 26.0, *), !useSolidCardButtons {
+            glyph.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            glyph
+                .background(LeverTheme.surfaceInset, in: Circle())
+                .overlay(Circle().strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.55))
         }
     }
 }
@@ -1634,6 +1660,8 @@ struct UnifiedPendingSheetView: View {
                     .font(.system(size: 11, weight: .semibold))
                 Text(title)
                     .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .foregroundStyle(active ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
             .padding(.horizontal, 10)
@@ -1753,7 +1781,7 @@ struct UnifiedPendingSheetView: View {
     ) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text(L("右滑通过/已阅 · 左滑延后至明早", "Swipe right to confirm/read · left to snooze"))
+                Text(L("左滑已处理 · 右滑延后至明早", "Swipe left to handle · right to snooze"))
                     .font(.system(size: 11.5))
                     .foregroundStyle(LeverTheme.inkTertiary)
                     .lineLimit(1)
@@ -1769,52 +1797,56 @@ struct UnifiedPendingSheetView: View {
                     }
                 }
             }
+            .frame(minHeight: 32)
             .padding(.horizontal, 16)
             .padding(.bottom, 10)
 
             ScrollView {
                 VStack(spacing: 14) {
                     if let active = activeItem {
-                        let canSwipeRight = canTriggerSwipeRight(for: active)
-                        let canSwipeLeft = !active.isBlocker && active.canControl
-                        let rightLabel = swipeRightLabel(for: active)
-                        let rightIcon = swipeRightIcon(for: active)
-                        let rightThreshold: CGFloat = active.isBlocker ? 112 : 88
+                        let canSwipeLeft = canTriggerSwipePrimary(for: active)
+                        let canSwipeRight = !active.isBlocker && active.canControl
+                        let leftLabel = swipePrimaryLabel(for: active)
+                        let leftIcon = swipePrimaryIcon(for: active)
+                        let leftThreshold: CGFloat = active.isBlocker ? 112 : 88
                         let _ = swipeAnimator.syncConfiguration(
                             itemId: active.id,
                             canSwipeRight: canSwipeRight,
                             canSwipeLeft: canSwipeLeft,
-                            rightThreshold: rightThreshold,
-                            leftThreshold: 88,
+                            rightThreshold: 88,
+                            leftThreshold: leftThreshold,
                             onCommitRight: {
-                                triggerSwipeRightAction(active)
-                            },
-                            onCommitLeft: {
                                 let until = MasterDateFormat.tomorrowMorning()
                                 applySnooze([active], untilMs: Int64(until.timeIntervalSince1970 * 1000))
+                            },
+                            onCommitLeft: {
+                                triggerSwipePrimaryAction(active)
                             }
                         )
 
                         // Stationary deck stage: back cards sit cleanly aligned to the card slot's frame,
                         // peeking smoothly at the bottom edge and rising to scale 1.0 as the front card glides away.
                         pendingCardContent(active)
+                            .id(active.id)
+                            .transition(.identity)
+                            .environment(\.leverUseSolidCardButtons, true)
                             .overlay {
                                 PendingSwipeActionVeil(
                                     animator: swipeAnimator,
                                     itemId: active.id,
-                                    canSwipeRight: canSwipeRight,
                                     canSwipeLeft: canSwipeLeft,
-                                    rightLabel: rightLabel,
-                                    rightIcon: rightIcon,
-                                    leftDisabledLabel: active.isBlocker
-                                        ? L("审批不可延后", "Cannot snooze")
-                                        : L("当前离线只读", "Offline read-only"),
-                                    rightDisabledLabel: active.canControl
+                                    canSwipeRight: canSwipeRight,
+                                    leftLabel: leftLabel,
+                                    leftIcon: leftIcon,
+                                    leftDisabledLabel: active.canControl
                                         ? L("需在卡片内选择", "Choose on card")
+                                        : L("当前离线只读", "Offline read-only"),
+                                    rightDisabledLabel: active.isBlocker
+                                        ? L("审批不可延后", "Cannot snooze")
                                         : L("当前离线只读", "Offline read-only")
                                 )
                             }
-                            .modifier(PendingSwipeTransformModifier(animator: swipeAnimator, itemId: active.id))
+                            .modifier(PendingSwipeTransformModifier(animator: swipeAnimator, itemId: active.id, reduceMotion: reduceMotion))
                             .background {
                                 if visibleItems.count >= 3 {
                                     RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -2134,7 +2166,7 @@ struct UnifiedPendingSheetView: View {
 
                 if item.canControl && !isExpanded {
                     Button {
-                        triggerSwipeRightAction(item)
+                        triggerSwipePrimaryAction(item)
                     } label: {
                         Image(systemName: "checkmark")
                             .font(.system(size: 12, weight: .bold))
@@ -2143,7 +2175,7 @@ struct UnifiedPendingSheetView: View {
                             .background(LeverTheme.surfaceInset, in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(swipeRightLabel(for: item))
+                    .accessibilityLabel(swipePrimaryLabel(for: item))
                 }
             }
             .padding(12)
@@ -3138,18 +3170,7 @@ struct UnifiedPendingSheetView: View {
                                     }
                                 }
                             } label: {
-                                let glyph = Image(systemName: "chevron.down")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(LeverTheme.inkPrimary)
-                                    .frame(width: 34, height: 34)
-                                    .contentShape(Circle())
-                                if #available(iOS 26.0, *) {
-                                    glyph.glassEffect(.regular.interactive(), in: Circle())
-                                } else {
-                                    glyph
-                                        .background(LeverTheme.surfaceInset, in: Circle())
-                                        .overlay(Circle().strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
-                                }
+                                PendingCardOverflowMenuGlyph()
                             }
                             .disabled(disabled)
                             .opacity(disabled ? 0.45 : 1)
@@ -3473,7 +3494,7 @@ struct UnifiedPendingSheetView: View {
 
     // MARK: - Swipe Primary Action Resolution
 
-    private func canTriggerSwipeRight(for item: MasterAttentionItem) -> Bool {
+    private func canTriggerSwipePrimary(for item: MasterAttentionItem) -> Bool {
         guard item.canControl && !submittingIds.contains(item.id) else { return false }
         switch item.kind {
         case .request(let reqItem):
@@ -3489,7 +3510,7 @@ struct UnifiedPendingSheetView: View {
         }
     }
 
-    private func swipeRightLabel(for item: MasterAttentionItem) -> String {
+    private func swipePrimaryLabel(for item: MasterAttentionItem) -> String {
         switch item.kind {
         case .request, .script:
             return L("允许", "Allow")
@@ -3505,7 +3526,7 @@ struct UnifiedPendingSheetView: View {
         }
     }
 
-    private func swipeRightIcon(for item: MasterAttentionItem) -> String {
+    private func swipePrimaryIcon(for item: MasterAttentionItem) -> String {
         switch item.kind {
         case .request, .script:
             return "checkmark"
@@ -3516,7 +3537,7 @@ struct UnifiedPendingSheetView: View {
         }
     }
 
-    private func triggerSwipeRightAction(_ item: MasterAttentionItem) {
+    private func triggerSwipePrimaryAction(_ item: MasterAttentionItem) {
         switch item.kind {
         case .request(let reqItem):
             let ans: RequestAnswer = {
