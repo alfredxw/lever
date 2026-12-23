@@ -193,11 +193,12 @@ type relayCloudManager struct {
 	presencePushCh chan struct{}
 	httpClient     *http.Client
 
-	cloudCfgMu    sync.Mutex
-	cloudCliMu    sync.Mutex
-	cloudCli      *cloudclient.Client
-	cloudCliBase  string
-	cloudCliDevID string
+	cloudCfgMu        sync.Mutex
+	cloudCliMu        sync.Mutex
+	cloudCli          *cloudclient.Client
+	cloudCliBase      string
+	cloudCliDevID     string
+	cloudCliAccountID string
 
 	activeConnMu           sync.Mutex
 	activeCloudCancel      context.CancelFunc
@@ -487,6 +488,12 @@ func (m *relayCloudManager) persistCloudConfigLocked(ctx context.Context, cfg Cl
 	})
 }
 
+func (m *relayCloudManager) currentCloudClient(cli *cloudclient.Client, accountID string) bool {
+	m.cloudCliMu.Lock()
+	defer m.cloudCliMu.Unlock()
+	return m.cloudCli == cli && m.cloudCliAccountID == accountID
+}
+
 func (m *relayCloudManager) syncCloudClientTokens(cfg CloudConfig) {
 	base := strings.TrimRight(strings.TrimSpace(cfg.ControlPlaneURL), "/")
 	if base == "" {
@@ -497,10 +504,11 @@ func (m *relayCloudManager) syncCloudClientTokens(cfg CloudConfig) {
 	if m.cloudCli == nil {
 		return
 	}
-	if m.cloudCliBase != base || cfg.AccessToken == "" {
+	if m.cloudCliBase != base || m.cloudCliAccountID != cfg.AccountID || cfg.AccessToken == "" {
 		m.cloudCli = nil
 		m.cloudCliBase = ""
 		m.cloudCliDevID = ""
+		m.cloudCliAccountID = ""
 		return
 	}
 	m.cloudCli.SetTokensWithExpiry(cfg.AccessToken, cfg.RefreshToken, cfg.AccessExpiresAt)
@@ -557,6 +565,31 @@ func (m *relayCloudManager) updateCloudConfigQuiet(ctx context.Context, mutate f
 	return m.persistCloudConfigLocked(ctx, cur)
 }
 
+// unboundCloudClient returns a fresh, uncached cloudclient.Client with no
+// bound session tokens or refresh callbacks for unauthenticated / login flows
+// so they can never mutate or hijack the live cached m.cloudCli singleton.
+func (m *relayCloudManager) unboundCloudClient(ctx context.Context, controlPlaneURL string) (*cloudclient.Client, error) {
+	devID, priv, _, err := m.hostIdentity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rawBase := strings.TrimSpace(controlPlaneURL)
+	if rawBase == "" {
+		rawBase = defaultCloudControlPlaneURL
+	}
+	base, err := cloudclient.ValidateControlPlaneURL(rawBase)
+	if err != nil {
+		return nil, err
+	}
+	return &cloudclient.Client{
+		BaseURL:    base,
+		HTTPClient: m.httpClient,
+		UserAgent:  "Lever-Desktop/1 (" + runtime.GOOS + ")",
+		DeviceID:   devID,
+		DevicePriv: priv,
+	}, nil
+}
+
 func (m *relayCloudManager) cloudClientFor(ctx context.Context, cfg CloudConfig) (*cloudclient.Client, error) {
 	devID, priv, _, err := m.hostIdentity(ctx)
 	if err != nil {
@@ -572,10 +605,11 @@ func (m *relayCloudManager) cloudClientFor(ctx context.Context, cfg CloudConfig)
 	}
 	m.cloudCliMu.Lock()
 	defer m.cloudCliMu.Unlock()
-	if m.cloudCli != nil && m.cloudCliBase == base && m.cloudCliDevID == devID {
+	if m.cloudCli != nil && m.cloudCliBase == base && m.cloudCliDevID == devID && m.cloudCliAccountID == cfg.AccountID {
 		return m.cloudCli, nil
 	}
-	cli := &cloudclient.Client{
+	var cli *cloudclient.Client
+	cli = &cloudclient.Client{
 		BaseURL:         base,
 		HTTPClient:      m.httpClient,
 		UserAgent:       "Lever-Desktop/1 (" + runtime.GOOS + ")",
@@ -585,31 +619,47 @@ func (m *relayCloudManager) cloudClientFor(ctx context.Context, cfg CloudConfig)
 		RefreshToken:    cfg.RefreshToken,
 		AccessExpiresAt: cfg.AccessExpiresAt,
 		OnTokensRefreshed: func(acc cloudclient.Account, toks cloudclient.SessionTokens) {
-			m.mu.Lock()
-			m.cloudSessionExpired = false
-			m.mu.Unlock()
+			persisted := false
 			if err := m.updateCloudConfigQuiet(m.host.ctx, func(cur *CloudConfig) bool {
+				if cur.AccessToken == "" || !m.currentCloudClient(cli, cur.AccountID) {
+					return false
+				}
+				if cur.AccountID != "" && acc.ID != "" && acc.ID != cur.AccountID {
+					slog.Warn("ignoring cloud token refresh for mismatched account", "expected", cur.AccountID, "got", acc.ID)
+					return false
+				}
 				cur.AccessToken = toks.AccessToken
 				cur.RefreshToken = toks.RefreshToken
 				cur.AccessExpiresAt = toks.AccessExpiresAt
 				cur.RefreshExpiresAt = toks.RefreshExpiresAt
-				if acc.ID != "" {
+				if cur.AccountID == "" && acc.ID != "" {
 					cur.AccountID = acc.ID
 				}
 				if acc.Email != "" {
 					cur.Email = acc.Email
 				}
-				cur.DisplayName = acc.DisplayName
-				cur.Avatar = acc.Avatar
-				if !acc.CreatedAt.IsZero() {
-					cur.CreatedAt = acc.CreatedAt
+				if acc.ID != "" {
+					cur.DisplayName = acc.DisplayName
+					cur.Avatar = acc.Avatar
+					if !acc.CreatedAt.IsZero() {
+						cur.CreatedAt = acc.CreatedAt
+					}
 				}
+				persisted = true
 				return true
 			}); err != nil {
 				slog.Warn("failed to persist refreshed cloud tokens", "error", err)
+			} else if persisted {
+				m.mu.Lock()
+				m.cloudSessionExpired = false
+				m.mu.Unlock()
 			}
 		},
 		OnAuthExpired: func(err error) {
+			cur := m.loadCloudConfig(m.host.ctx)
+			if !m.currentCloudClient(cli, cur.AccountID) {
+				return
+			}
 			m.mu.Lock()
 			m.cloudSessionExpired = true
 			m.cloudErr = err.Error()
@@ -619,6 +669,7 @@ func (m *relayCloudManager) cloudClientFor(ctx context.Context, cfg CloudConfig)
 	m.cloudCli = cli
 	m.cloudCliBase = base
 	m.cloudCliDevID = devID
+	m.cloudCliAccountID = cfg.AccountID
 	return cli, nil
 }
 
@@ -2290,7 +2341,7 @@ func (m *relayCloudManager) AuthProvidersCached(ctx context.Context, controlPlan
 		return cached, nil
 	}
 	m.mu.RUnlock()
-	cli, err := m.cloudClientFor(ctx, cfg)
+	cli, err := m.unboundCloudClient(ctx, cfg.ControlPlaneURL)
 	if err != nil {
 		return cloudclient.AuthProvidersResult{}, err
 	}
@@ -2450,6 +2501,13 @@ func (m *relayCloudManager) CloudStatusWithOptions(ctx context.Context, includeS
 			m.cloudSessionExpired = true
 			m.mu.Unlock()
 		}
+		if meOK && cfg.AccountID != "" && freshAcc.ID != "" && freshAcc.ID != cfg.AccountID {
+			slog.Warn("ignoring /v1/me profile for mismatched account", "expected", cfg.AccountID, "got", freshAcc.ID)
+			if st.Error == "" {
+				st.Error = "cloud session account mismatch"
+			}
+			meOK = false
+		}
 		if meOK {
 			st.SessionExpired = false
 			st.Entitlements = &freshEnt
@@ -2467,6 +2525,9 @@ func (m *relayCloudManager) CloudStatusWithOptions(ctx context.Context, includeS
 				st.Ephemeral = freshSess.Ephemeral
 			}
 			_ = m.updateCloudConfigQuiet(ctx, func(cur *CloudConfig) bool {
+				if cur.AccountID != "" && freshAcc.ID != "" && freshAcc.ID != cur.AccountID {
+					return false
+				}
 				changed := false
 				if freshAcc.Email != "" && cur.Email != freshAcc.Email {
 					cur.Email = freshAcc.Email

@@ -139,18 +139,28 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if intent == "" {
 			intent = "login"
 		}
+		if intent != "login" && intent != "link" && intent != "reauth" {
+			return nil, errors.New("invalid OAuth intent")
+		}
 		cfg := m.loadCloudConfig(ctx)
+		var (
+			cli *cloudclient.Client
+			err error
+		)
 		if intent == "link" || intent == "reauth" {
 			if cfg.AccessToken == "" || cfg.AccountID == "" {
 				return nil, errors.New("sign in to Lever Cloud first")
 			}
-		} else if strings.TrimSpace(cin.ControlPlaneURL) != "" {
-			cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cin.ControlPlaneURL), "/")
-			if err := m.saveCloudConfig(ctx, cfg); err != nil {
-				return nil, err
+			cli, err = m.cloudClientFor(ctx, cfg)
+		} else {
+			if strings.TrimSpace(cin.ControlPlaneURL) != "" {
+				cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cin.ControlPlaneURL), "/")
+				if err := m.saveCloudConfig(ctx, cfg); err != nil {
+					return nil, err
+				}
 			}
+			cli, err = m.unboundCloudClient(ctx, cfg.ControlPlaneURL)
 		}
-		cli, err := m.cloudClientFor(ctx, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -192,7 +202,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if strings.TrimSpace(cin.ControlPlaneURL) != "" {
 			cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cin.ControlPlaneURL), "/")
 		}
-		cli, err := m.cloudClientFor(ctx, cfg)
+		cli, err := m.unboundCloudClient(ctx, cfg.ControlPlaneURL)
 		if err != nil {
 			return nil, err
 		}
@@ -204,6 +214,9 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 			return polled, nil
 		}
 		if polled.Intent == "link" || polled.Intent == "reauth" {
+			if polled.Account != nil || polled.Session != nil {
+				return nil, errors.New("unexpected OAuth poll response from server")
+			}
 			return map[string]any{
 				"status":           "completed",
 				"intent":           polled.Intent,
@@ -213,7 +226,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 				"cloud":            m.CloudStatus(ctx),
 			}, nil
 		}
-		if polled.Account == nil || polled.Session == nil {
+		if polled.Account == nil || polled.Session == nil || polled.Session.AccessToken == "" {
 			return nil, errors.New("oauth response missing account or session")
 		}
 		authRes := cloudclient.AuthResult{
@@ -282,7 +295,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if err := m.saveCloudConfig(ctx, cfg); err != nil {
 			return nil, err
 		}
-		cli, err := m.cloudClientFor(ctx, cfg)
+		cli, err := m.unboundCloudClient(ctx, cfg.ControlPlaneURL)
 		if err != nil {
 			return nil, err
 		}
@@ -302,7 +315,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if strings.TrimSpace(cin.ControlPlaneURL) != "" {
 			cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cin.ControlPlaneURL), "/")
 		}
-		cli, err := m.cloudClientFor(ctx, cfg)
+		cli, err := m.unboundCloudClient(ctx, cfg.ControlPlaneURL)
 		if err != nil {
 			return nil, err
 		}
@@ -394,7 +407,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if strings.TrimSpace(cin.ControlPlaneURL) != "" {
 			cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cin.ControlPlaneURL), "/")
 		}
-		cli, err := m.cloudClientFor(ctx, cfg)
+		cli, err := m.unboundCloudClient(ctx, cfg.ControlPlaneURL)
 		if err != nil {
 			return nil, err
 		}
@@ -431,7 +444,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if strings.TrimSpace(cin.ControlPlaneURL) != "" {
 			cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cin.ControlPlaneURL), "/")
 		}
-		cli, err := m.cloudClientFor(ctx, cfg)
+		cli, err := m.unboundCloudClient(ctx, cfg.ControlPlaneURL)
 		if err != nil {
 			return nil, err
 		}
@@ -876,6 +889,13 @@ func (m *relayCloudManager) completeCloudSignIn(
 	cin CloudManageInput,
 	authRes cloudclient.AuthResult,
 ) (map[string]any, error) {
+	prevAccountID := cfg.AccountID
+	if prevAccountID != "" && prevAccountID != authRes.Account.ID {
+		cfg.Registered = false
+		cfg.IsRoot = false
+		cfg.Endorsed = false
+		cfg.PinnedRootPub = nil
+	}
 	cfg.Enabled = true
 	cfg.Email = authRes.Account.Email
 	cfg.DisplayName = authRes.Account.DisplayName
@@ -901,7 +921,14 @@ func (m *relayCloudManager) completeCloudSignIn(
 		cfg.RelayTLSPin = pin
 	}
 
-	cli.SetTokens(cfg.AccessToken, cfg.RefreshToken)
+	regCli, err := m.unboundCloudClient(ctx, cfg.ControlPlaneURL)
+	if err != nil {
+		return nil, err
+	}
+	if cli != nil && cli.HTTPClient != nil {
+		regCli.HTTPClient = cli.HTTPClient
+	}
+	regCli.SetTokensWithExpiry(cfg.AccessToken, cfg.RefreshToken, cfg.AccessExpiresAt)
 
 	// Automatically register this device if not already registered on the account.
 	name := strings.TrimSpace(cin.DeviceName)
@@ -915,7 +942,7 @@ func (m *relayCloudManager) completeCloudSignIn(
 	if role == "" {
 		role = "workstation"
 	}
-	reg, regErr := cli.RegisterDevice(ctx, cfg.AccountID, name, runtime.GOOS, role, cfg.CustomRelayURL)
+	reg, regErr := regCli.RegisterDevice(ctx, cfg.AccountID, name, runtime.GOOS, role, cfg.CustomRelayURL)
 	if regErr == nil {
 		cfg.Registered = true
 		cfg.IsRoot = reg.Device.IsRoot
@@ -969,7 +996,6 @@ func (m *relayCloudManager) completeQRCloudSignIn(
 	} else {
 		cfg.PinnedRootPub = nil
 	}
-	cli.SetTokens(cfg.AccessToken, cfg.RefreshToken)
 	if err := m.saveCloudConfig(ctx, cfg); err != nil {
 		return nil, err
 	}
@@ -1143,7 +1169,7 @@ func (m *relayCloudManager) joinCloudInvite(ctx context.Context, qrLink, deviceN
 	if inv.ControlPlaneURL != "" {
 		cfg.ControlPlaneURL = inv.ControlPlaneURL
 	}
-	cli, err := m.cloudClientFor(ctx, cfg)
+	cli, err := m.unboundCloudClient(ctx, cfg.ControlPlaneURL)
 	if err != nil {
 		return nil, err
 	}

@@ -359,14 +359,24 @@ type OAuthStartResult struct {
 }
 
 type OAuthCompletionResult struct {
-	Status       string         `json:"status"` // pending | completed | failed | expired
-	Intent       string         `json:"intent,omitempty"`
-	Provider     string         `json:"provider,omitempty"`
-	Email        string         `json:"email,omitempty"`
-	Error        string         `json:"error,omitempty"`
-	Account      *Account       `json:"account,omitempty"`
-	Session      *SessionTokens `json:"session,omitempty"`
-	Entitlements *Entitlements  `json:"entitlements,omitempty"`
+	Status           string         `json:"status"` // pending | completed | failed | expired
+	OK               bool           `json:"ok,omitempty"`
+	Intent           string         `json:"intent,omitempty"`
+	Provider         string         `json:"provider,omitempty"`
+	Email            string         `json:"email,omitempty"`
+	FreshPrimaryAuth bool           `json:"freshPrimaryAuth,omitempty"`
+	Error            string         `json:"error,omitempty"`
+	Account          *Account       `json:"account,omitempty"`
+	Session          *SessionTokens `json:"session,omitempty"`
+	Entitlements     *Entitlements  `json:"entitlements,omitempty"`
+}
+
+type AppleNativeOAuthInput struct {
+	IDToken           string
+	AuthorizationCode string
+	RawNonce          string
+	DisplayName       string
+	Intent            string // "", "login", "link", "reauth"
 }
 
 // NewPKCE generates an RFC 7636 S256 PKCE (verifier, challenge) pair.
@@ -713,9 +723,6 @@ func (c *Client) EmailStart(ctx context.Context, email string) (challengeID stri
 func (c *Client) EmailVerify(ctx context.Context, email, code string) (AuthResult, error) {
 	var out AuthResult
 	err := c.do(ctx, http.MethodPost, "/v1/auth/email/verify", map[string]string{"email": email, "code": code}, &out, false, false)
-	if err == nil {
-		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
-	}
 	return out, err
 }
 
@@ -751,9 +758,6 @@ func (c *Client) OAuthPoll(ctx context.Context, loginID, pollSecret, codeVerifie
 		"pollSecret":   strings.TrimSpace(pollSecret),
 		"codeVerifier": strings.TrimSpace(codeVerifier),
 	}, &out, false, false)
-	if err == nil && out.Status == "completed" && out.Intent != "link" && out.Intent != "reauth" && out.Session != nil {
-		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
-	}
 	return out, err
 }
 
@@ -763,36 +767,30 @@ func (c *Client) OAuthExchange(ctx context.Context, code, codeVerifier string) (
 		"code":         strings.TrimSpace(code),
 		"codeVerifier": strings.TrimSpace(codeVerifier),
 	}, &out, false, false)
-	if err == nil && out.Intent != "link" && out.Intent != "reauth" && out.Session != nil {
-		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
-	}
 	return out, err
 }
 
-func (c *Client) OAuthAppleNative(ctx context.Context, idToken, authorizationCode, rawNonce, intent string) (AuthResult, error) {
-	return c.OAuthAppleNativeWithName(ctx, idToken, authorizationCode, rawNonce, "", intent)
-}
-
-func (c *Client) OAuthAppleNativeWithName(ctx context.Context, idToken, authorizationCode, rawNonce, displayName, intent string) (AuthResult, error) {
-	var out AuthResult
-	normIntent := strings.ToLower(strings.TrimSpace(intent))
+func (c *Client) OAuthAppleNative(ctx context.Context, in AppleNativeOAuthInput) (OAuthCompletionResult, error) {
+	var out OAuthCompletionResult
+	normIntent := strings.ToLower(strings.TrimSpace(in.Intent))
+	if normIntent == "" {
+		normIntent = "login"
+	}
+	if normIntent != "login" && normIntent != "link" && normIntent != "reauth" {
+		return out, fmt.Errorf("invalid Apple OAuth intent %q", in.Intent)
+	}
 	isLink := normIntent == "link"
 	isReauth := normIntent == "reauth"
 	payload := map[string]string{
-		"idToken":           strings.TrimSpace(idToken),
-		"authorizationCode": strings.TrimSpace(authorizationCode),
-		"rawNonce":          strings.TrimSpace(rawNonce),
+		"idToken":           strings.TrimSpace(in.IDToken),
+		"authorizationCode": strings.TrimSpace(in.AuthorizationCode),
+		"rawNonce":          strings.TrimSpace(in.RawNonce),
+		"intent":            normIntent,
 	}
-	if strings.TrimSpace(displayName) != "" {
-		payload["displayName"] = strings.TrimSpace(displayName)
-	}
-	if isLink || isReauth {
-		payload["intent"] = normIntent
+	if dn := strings.TrimSpace(in.DisplayName); dn != "" && normIntent == "login" {
+		payload["displayName"] = dn
 	}
 	err := c.do(ctx, http.MethodPost, "/v1/auth/oauth/apple/native", payload, &out, isLink || isReauth, isLink && c.canSignPoP())
-	if err == nil && !isLink && !isReauth && out.Session.AccessToken != "" {
-		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
-	}
 	return out, err
 }
 
@@ -1272,9 +1270,6 @@ func (c *Client) PollDeviceQRLogin(ctx context.Context, challengeID, pollSecret 
 	}
 	if err := json.Unmarshal(respRaw, &out); err != nil {
 		return out, fmt.Errorf("decode lever-cloud response: %w", err)
-	}
-	if out.Status == "approved" && out.Session != nil {
-		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
 	}
 	return out, nil
 }

@@ -611,20 +611,52 @@ func TestMobileCoreCloudOAuthAndAppleNative(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/oauth/apple/native":
 			var in map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&in)
-			if in["intent"] == "link" {
-				if r.Header.Get("Authorization") != "Bearer at-mob-g" {
+			switch in["intent"] {
+			case "link":
+				if r.Header.Get("Authorization") != "Bearer at-mob-g" || r.Header.Get("X-Lever-Device-ID") == "" || r.Header.Get("X-Lever-Signature") == "" {
 					http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 					return
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "intent": "link", "provider": "apple"})
+				if in["displayName"] != "" {
+					http.Error(w, `{"error":"link must not send displayName"}`, http.StatusBadRequest)
+					return
+				}
+				if in["idToken"] == "bad-server-login-resp" {
+					_ = json.NewEncoder(w).Encode(cloudclient.AuthResult{
+						Account: cloudclient.Account{ID: "acc-orphan", Email: "orphan@example.com", Status: "active"},
+						Session: cloudclient.SessionTokens{SessionID: "s-bad", AccessToken: "at-orphan", RefreshToken: "rt-orphan"},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":       true,
+					"intent":   "link",
+					"provider": "apple",
+					"email":    "ios-apple@example.com",
+				})
+			case "reauth":
+				if r.Header.Get("Authorization") != "Bearer at-mob-g" || r.Header.Get("X-Lever-Signature") != "" {
+					http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+					return
+				}
+				if in["displayName"] != "" {
+					http.Error(w, `{"error":"reauth must not send displayName"}`, http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":               true,
+					"intent":           "reauth",
+					"provider":         "apple",
+					"freshPrimaryAuth": true,
+				})
+			default:
+				http.Error(w, `{"error":"unexpected apple native intent"}`, http.StatusBadRequest)
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/devices":
+			if r.Header.Get("Authorization") != "Bearer at-mob-g" {
+				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(cloudclient.AuthResult{
-				Account:      cloudclient.Account{ID: "acc-mob-apple", Email: "ios-apple@example.com", Status: "active"},
-				Session:      cloudclient.SessionTokens{SessionID: "s2", AccessToken: "at-mob-a", RefreshToken: "rt-mob-a", AccessExpiresAt: now.Add(time.Hour), RefreshExpiresAt: now.Add(24 * time.Hour)},
-				Entitlements: cloudclient.Entitlements{AccountID: "acc-mob-apple", Plan: "free", Status: "active"},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/devices":
 			var in struct {
 				ID        string `json:"id"`
 				Name      string `json:"name"`
@@ -639,13 +671,25 @@ func TestMobileCoreCloudOAuthAndAppleNative(t *testing.T) {
 				"endorsed": true,
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/me":
+			if r.Header.Get("Authorization") != "Bearer at-mob-g" {
+				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"account":      cloudclient.Account{ID: "acc-mob-oauth", Email: "alice@example.com", Status: "active"},
 				"entitlements": cloudclient.Entitlements{AccountID: "acc-mob-oauth", Plan: "free", Status: "active"},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/devices":
+			if r.Header.Get("Authorization") != "Bearer at-mob-g" {
+				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"devices": []cloudclient.Device{}, "policyVersion": 1})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/auth/identities":
+			if r.Header.Get("Authorization") != "Bearer at-mob-g" {
+				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"identities": []cloudclient.AuthIdentity{
 					{Provider: "google", Email: "alice@example.com"},
@@ -653,6 +697,10 @@ func TestMobileCoreCloudOAuthAndAppleNative(t *testing.T) {
 				},
 			})
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/auth/identities/apple":
+			if r.Header.Get("Authorization") != "Bearer at-mob-g" {
+				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
 			http.NotFound(w, r)
@@ -684,17 +732,161 @@ func TestMobileCoreCloudOAuthAndAppleNative(t *testing.T) {
 
 	// Link Apple via native iOS route while signed in.
 	linkRaw, _, err := c.request(0, http.MethodPost, "/native/cloud/oauth/apple/native", `{"idToken":"tok","authorizationCode":"ac","rawNonce":"rn","intent":"link"}`)
-	if err != nil || !strings.Contains(string(linkRaw), `"intent":"link"`) {
+	if err != nil || !strings.Contains(string(linkRaw), `"intent":"link"`) || !strings.Contains(string(linkRaw), `"email":"ios-apple@example.com"`) {
 		t.Fatalf("apple native link failed: raw=%s err=%v", string(linkRaw), err)
 	}
 
-	// Status includes identities, and unlink works.
+	// Reauth Apple via native iOS route while signed in.
+	reauthRaw, _, err := c.request(0, http.MethodPost, "/native/cloud/oauth/apple/native", `{"idToken":"tok","authorizationCode":"ac","rawNonce":"rn","intent":"reauth"}`)
+	if err != nil || !strings.Contains(string(reauthRaw), `"intent":"reauth"`) || !strings.Contains(string(reauthRaw), `"freshPrimaryAuth":true`) {
+		t.Fatalf("apple native reauth failed: raw=%s err=%v", string(reauthRaw), err)
+	}
+
+	// Unexpected login-shaped response during link must fail visibly and never poison tokens.
+	if _, _, err := c.request(0, http.MethodPost, "/native/cloud/oauth/apple/native", `{"idToken":"bad-server-login-resp","authorizationCode":"ac","rawNonce":"rn","intent":"link"}`); err == nil {
+		t.Fatal("expected error when server returns login payload for link intent")
+	}
+
+	// Status includes identities (authenticated as original at-mob-g), and unlink works.
 	statusRaw, _, err := c.request(0, http.MethodGet, "/native/cloud/status", "")
 	if err != nil || !strings.Contains(string(statusRaw), `"identities"`) {
 		t.Fatalf("cloud status missing identities: raw=%s err=%v", string(statusRaw), err)
 	}
+	if cfg := c.loadMobileCloudConfig(); cfg.AccountID != "acc-mob-oauth" || cfg.Email != "alice@example.com" || cfg.AccessToken != "at-mob-g" {
+		t.Fatalf("expected original account preserved after apple link/reauth, got %+v", cfg)
+	}
 	if _, _, err := c.request(0, http.MethodDelete, "/native/cloud/identities/apple", ""); err != nil {
 		t.Fatalf("unlink apple failed: %v", err)
+	}
+}
+
+func TestMobileCoreAppleNativeLoginAndAccountIDGuards(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		seenAppleBody  map[string]string
+		meAccountID    = "acc-apple-1"
+		meEmail        = "ada@example.com"
+		meDisplayName  = "Ada Lovelace"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		now := time.Now().UTC()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/oauth/apple/native":
+			var in map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if r.Header.Get("Authorization") != "" {
+				http.Error(w, `{"error":"login must not send bearer"}`, http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			seenAppleBody = in
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(cloudclient.OAuthCompletionResult{
+				Account: &cloudclient.Account{
+					ID:          "acc-apple-1",
+					Email:       "ada@example.com",
+					DisplayName: in["displayName"],
+					Status:      "active",
+				},
+				Session: &cloudclient.SessionTokens{
+					SessionID:        "s-apple-1",
+					AccessToken:      "at-apple-1",
+					RefreshToken:     "rt-apple-1",
+					AccessExpiresAt:  now.Add(time.Hour),
+					RefreshExpiresAt: now.Add(24 * time.Hour),
+				},
+				Entitlements: &cloudclient.Entitlements{AccountID: "acc-apple-1", Plan: "free", Status: "active"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/devices":
+			var in struct {
+				ID        string `json:"id"`
+				Name      string `json:"name"`
+				Platform  string `json:"platform"`
+				Role      string `json:"role"`
+				PublicKey []byte `json:"publicKey"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device":   cloudclient.Device{ID: in.ID, AccountID: "acc-apple-1", Name: in.Name, Platform: in.Platform, Role: in.Role, PublicKey: in.PublicKey, IsRoot: true},
+				"endorsed": true,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/me":
+			mu.Lock()
+			acc := cloudclient.Account{ID: meAccountID, Email: meEmail, DisplayName: meDisplayName, Status: "active"}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account":      acc,
+				"entitlements": cloudclient.Entitlements{AccountID: acc.ID, Plan: "free", Status: "active"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/devices":
+			_ = json.NewEncoder(w).Encode(map[string]any{"devices": []cloudclient.Device{}, "policyVersion": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newCore()
+	// 1. Native iOS Apple login preserves real displayName (not literal "login") and sends intent="login".
+	loginBody, _ := json.Marshal(map[string]any{
+		"idToken":           "apple-id-tok",
+		"authorizationCode": "apple-auth-code",
+		"rawNonce":          "apple-nonce",
+		"displayName":       "Ada Lovelace",
+		"deviceName":        "Ada iPhone",
+		"controlPlaneUrl":   srv.URL,
+		"intent":            "login",
+	})
+	raw, _, err := c.request(0, http.MethodPost, "/native/cloud/oauth/apple/native", string(loginBody))
+	if err != nil {
+		t.Fatalf("apple native login failed: %v", err)
+	}
+	if !strings.Contains(string(raw), `"displayName":"Ada Lovelace"`) {
+		t.Fatalf("expected displayName preserved in login response, got %s", string(raw))
+	}
+	mu.Lock()
+	gotIntent, gotDisplayName := seenAppleBody["intent"], seenAppleBody["displayName"]
+	mu.Unlock()
+	if gotIntent != "login" || gotDisplayName != "Ada Lovelace" {
+		t.Fatalf("unexpected upstream payload: intent=%q displayName=%q", gotIntent, gotDisplayName)
+	}
+	cfg := c.loadMobileCloudConfig()
+	if cfg.AccountID != "acc-apple-1" || cfg.DisplayName != "Ada Lovelace" || cfg.AccessToken != "at-apple-1" {
+		t.Fatalf("unexpected persisted config after apple login: %+v", cfg)
+	}
+
+	// 2. OnTokensRefreshed must ignore tokens belonging to a different AccountID.
+	cli, err := c.mobileCloudClient(cfg)
+	if err != nil {
+		t.Fatalf("mobileCloudClient: %v", err)
+	}
+	cli.OnTokensRefreshed(
+		cloudclient.Account{ID: "acc-hijack", Email: "hijack@example.com", DisplayName: "link"},
+		cloudclient.SessionTokens{AccessToken: "at-hijack", RefreshToken: "rt-hijack"},
+	)
+	afterRefresh := c.loadMobileCloudConfig()
+	if afterRefresh.AccountID != "acc-apple-1" || afterRefresh.AccessToken != "at-apple-1" || afterRefresh.Email != "ada@example.com" || afterRefresh.DisplayName != "Ada Lovelace" {
+		t.Fatalf("OnTokensRefreshed overwrote config with mismatched account: %+v", afterRefresh)
+	}
+
+	// 3. GET /native/cloud/status must ignore /v1/me profile for a mismatched AccountID.
+	mu.Lock()
+	meAccountID = "acc-hijack"
+	meEmail = "hijack@example.com"
+	meDisplayName = "link"
+	mu.Unlock()
+	statusRaw, _, err := c.request(0, http.MethodGet, "/native/cloud/status?scope=summary", "")
+	if err != nil {
+		t.Fatalf("cloud status failed: %v", err)
+	}
+	if !strings.Contains(string(statusRaw), "cloud session account mismatch") {
+		t.Fatalf("expected account mismatch error in status response, got %s", string(statusRaw))
+	}
+	afterStatus := c.loadMobileCloudConfig()
+	if afterStatus.Email != "ada@example.com" || afterStatus.DisplayName != "Ada Lovelace" {
+		t.Fatalf("status /v1/me overwrote keychain with mismatched account profile: %+v", afterStatus)
 	}
 }
 

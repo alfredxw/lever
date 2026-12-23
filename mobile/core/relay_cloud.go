@@ -252,6 +252,30 @@ func (c *core) syncMobileCloudClientTokens(cfg mobileCloudConfig) {
 	c.cloudCli.SetTokensWithExpiry(cfg.AccessToken, cfg.RefreshToken, cfg.AccessExpiresAt)
 }
 
+// unboundMobileCloudClient returns a fresh, uncached cloudclient.Client with no
+// bound session tokens or refresh callbacks for unauthenticated / login flows so
+// they can never mutate or hijack the live cached c.cloudCli singleton.
+func (c *core) unboundMobileCloudClient(controlPlaneURL string) (*cloudclient.Client, error) {
+	id, err := c.loadOrCreateMobileIdentity()
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimRight(strings.TrimSpace(controlPlaneURL), "/")
+	if base == "" {
+		base = defaultMobileCloudOrigin
+	}
+	plat := c.clientPlatform()
+	if plat == "" {
+		plat = "mobile"
+	}
+	return &cloudclient.Client{
+		BaseURL:    base,
+		DeviceID:   id.ID,
+		DevicePriv: ed25519.PrivateKey(id.PrivateKey),
+		UserAgent:  "Lever-Mobile/1 (" + plat + ")",
+	}, nil
+}
+
 func (c *core) mobileCloudClient(cfg mobileCloudConfig) (*cloudclient.Client, error) {
 	id, err := c.loadOrCreateMobileIdentity()
 	if err != nil {
@@ -286,6 +310,9 @@ func (c *core) mobileCloudClient(cfg mobileCloudConfig) (*cloudclient.Client, er
 			if cur.AccessToken == "" || !c.currentCloudClient(cli, cur.AccountID) {
 				return
 			}
+			if cur.AccountID != "" && acc.ID != "" && acc.ID != cur.AccountID {
+				return
+			}
 			c.cloudStateMu.Lock()
 			c.cloudSessionExpired = false
 			c.cloudStateMu.Unlock()
@@ -293,7 +320,7 @@ func (c *core) mobileCloudClient(cfg mobileCloudConfig) (*cloudclient.Client, er
 			cur.RefreshToken = toks.RefreshToken
 			cur.AccessExpiresAt = toks.AccessExpiresAt
 			cur.RefreshExpiresAt = toks.RefreshExpiresAt
-			if acc.ID != "" {
+			if cur.AccountID == "" && acc.ID != "" {
 				cur.AccountID = acc.ID
 			}
 			if acc.Email != "" {
@@ -803,6 +830,10 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 				if cache.AccountID == "" {
 					cache.AccountID = cfg.AccountID
 				}
+				if meOK && cfg.AccountID != "" && meAcc.ID != "" && meAcc.ID != cfg.AccountID {
+					out["error"] = "cloud session account mismatch"
+					meOK = false
+				}
 				if meOK {
 					c.cloudStateMu.Lock()
 					c.cloudSessionExpired = false
@@ -831,6 +862,9 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 						cache.Ephemeral = meSess.Ephemeral
 					}
 					_, _ = c.patchMobileCloudConfig(func(cur *mobileCloudConfig) bool {
+						if cur.AccountID != "" && meAcc.ID != "" && meAcc.ID != cur.AccountID {
+							return false
+						}
 						changed := false
 						if meAcc.Email != "" && meAcc.Email != cur.Email {
 							cur.Email = meAcc.Email
@@ -924,7 +958,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			return raw, true, err
 		}
 		c.cloudStateMu.RUnlock()
-		cli, err := c.mobileCloudClient(cfg)
+		cli, err := c.unboundMobileCloudClient(cfg.ControlPlaneURL)
 		if err != nil {
 			return nil, true, err
 		}
@@ -966,16 +1000,26 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		if intent == "" {
 			intent = "login"
 		}
+		if intent != "login" && intent != "link" && intent != "reauth" {
+			return nil, true, errors.New("invalid OAuth intent")
+		}
 		cfg := c.loadMobileCloudConfig()
+		var (
+			cli *cloudclient.Client
+			err error
+		)
 		if intent == "link" || intent == "reauth" {
 			if cfg.AccessToken == "" || cfg.AccountID == "" {
 				return nil, true, errors.New("sign in to Lever Cloud first")
 			}
-		} else if strings.TrimSpace(in.ControlPlaneURL) != "" {
-			cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(in.ControlPlaneURL), "/")
-			_ = c.saveMobileCloudConfig(cfg)
+			cli, err = c.mobileCloudClient(cfg)
+		} else {
+			if strings.TrimSpace(in.ControlPlaneURL) != "" {
+				cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(in.ControlPlaneURL), "/")
+				_ = c.saveMobileCloudConfig(cfg)
+			}
+			cli, err = c.unboundMobileCloudClient(cfg.ControlPlaneURL)
 		}
-		cli, err := c.mobileCloudClient(cfg)
 		if err != nil {
 			return nil, true, err
 		}
@@ -1034,7 +1078,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		if pending.ControlPlaneURL != "" {
 			cfg.ControlPlaneURL = pending.ControlPlaneURL
 		}
-		cli, err := c.mobileCloudClient(cfg)
+		cli, err := c.unboundMobileCloudClient(cfg.ControlPlaneURL)
 		if err != nil {
 			return nil, true, err
 		}
@@ -1042,21 +1086,24 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		if err != nil {
 			return nil, true, err
 		}
-		if res.Intent == "link" || pending.Intent == "link" || res.Intent == "reauth" || pending.Intent == "reauth" {
-			resolvedIntent := res.Intent
-			if resolvedIntent == "" {
-				resolvedIntent = pending.Intent
+		expectedIntent := strings.ToLower(strings.TrimSpace(pending.Intent))
+		if expectedIntent == "" {
+			expectedIntent = "login"
+		}
+		if expectedIntent == "link" || expectedIntent == "reauth" {
+			if res.Intent != expectedIntent || res.Account != nil || res.Session != nil {
+				return nil, true, errors.New("unexpected OAuth exchange response from server")
 			}
 			raw, err := json.Marshal(map[string]any{
 				"ok":               true,
-				"intent":           resolvedIntent,
+				"intent":           res.Intent,
 				"provider":         res.Provider,
 				"email":            res.Email,
-				"freshPrimaryAuth": resolvedIntent == "reauth",
+				"freshPrimaryAuth": res.Intent == "reauth",
 			})
 			return raw, true, err
 		}
-		if res.Account == nil || res.Session == nil {
+		if res.Intent == "link" || res.Intent == "reauth" || res.Account == nil || res.Session == nil || res.Session.AccessToken == "" {
 			return nil, true, errors.New("incomplete OAuth exchange response")
 		}
 		authRes := cloudclient.AuthResult{
@@ -1085,30 +1132,70 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		if intent == "" {
 			intent = "login"
 		}
+		if intent != "login" && intent != "link" && intent != "reauth" {
+			return nil, true, errors.New("invalid OAuth intent")
+		}
 		cfg := c.loadMobileCloudConfig()
+		var (
+			cli *cloudclient.Client
+			err error
+		)
 		if intent == "link" || intent == "reauth" {
 			if cfg.AccessToken == "" || cfg.AccountID == "" {
 				return nil, true, errors.New("sign in to Lever Cloud first")
 			}
-		} else if strings.TrimSpace(in.ControlPlaneURL) != "" {
-			cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(in.ControlPlaneURL), "/")
+			cli, err = c.mobileCloudClient(cfg)
+		} else {
+			if strings.TrimSpace(in.ControlPlaneURL) != "" {
+				cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(in.ControlPlaneURL), "/")
+			}
+			cli, err = c.unboundMobileCloudClient(cfg.ControlPlaneURL)
 		}
-		cli, err := c.mobileCloudClient(cfg)
 		if err != nil {
 			return nil, true, err
 		}
-		authRes, err := cli.OAuthAppleNativeWithName(ctx, in.IDToken, in.AuthorizationCode, in.RawNonce, intent, strings.TrimSpace(in.DisplayName))
+		res, err := cli.OAuthAppleNative(ctx, cloudclient.AppleNativeOAuthInput{
+			IDToken:           in.IDToken,
+			AuthorizationCode: in.AuthorizationCode,
+			RawNonce:          in.RawNonce,
+			DisplayName:       strings.TrimSpace(in.DisplayName),
+			Intent:            intent,
+		})
 		if err != nil {
 			return nil, true, err
 		}
 		if intent == "link" || intent == "reauth" {
-			raw, err := json.Marshal(map[string]any{
-				"ok":               true,
-				"intent":           intent,
-				"provider":         "apple",
-				"freshPrimaryAuth": intent == "reauth",
-			})
+			if !res.OK || res.Intent != intent || res.Account != nil || res.Session != nil {
+				return nil, true, errors.New("unexpected Apple OAuth response from server")
+			}
+			if intent == "reauth" && !res.FreshPrimaryAuth {
+				return nil, true, errors.New("Apple step-up verification did not confirm fresh primary authentication")
+			}
+			provider := res.Provider
+			if provider == "" {
+				provider = "apple"
+			}
+			resp := map[string]any{
+				"ok":               res.OK,
+				"intent":           res.Intent,
+				"provider":         provider,
+				"freshPrimaryAuth": res.FreshPrimaryAuth,
+			}
+			if res.Email != "" {
+				resp["email"] = res.Email
+			}
+			raw, err := json.Marshal(resp)
 			return raw, true, err
+		}
+		if res.Intent == "link" || res.Intent == "reauth" || res.Account == nil || res.Session == nil || res.Session.AccessToken == "" {
+			return nil, true, errors.New("incomplete Apple OAuth sign-in response")
+		}
+		authRes := cloudclient.AuthResult{
+			Account: *res.Account,
+			Session: *res.Session,
+		}
+		if res.Entitlements != nil {
+			authRes.Entitlements = *res.Entitlements
 		}
 		return c.completeMobileCloudSignIn(ctx, cfg, cli, in.DeviceName, authRes)
 
@@ -1159,7 +1246,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(in.ControlPlaneURL), "/")
 			_ = c.saveMobileCloudConfig(cfg)
 		}
-		cli, err := c.mobileCloudClient(cfg)
+		cli, err := c.unboundMobileCloudClient(cfg.ControlPlaneURL)
 		if err != nil {
 			return nil, true, err
 		}
@@ -1188,7 +1275,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		if strings.TrimSpace(in.RelayTLSPin) != "" {
 			cfg.RelayTLSPin = strings.TrimSpace(in.RelayTLSPin)
 		}
-		cli, err := c.mobileCloudClient(cfg)
+		cli, err := c.unboundMobileCloudClient(cfg.ControlPlaneURL)
 		if err != nil {
 			return nil, true, err
 		}
@@ -2018,7 +2105,16 @@ func (c *core) completeMobileCloudSignIn(
 	cfg.AccessExpiresAt = authRes.Session.AccessExpiresAt
 	cfg.RefreshExpiresAt = authRes.Session.RefreshExpiresAt
 
-	cli.SetTokensWithExpiry(cfg.AccessToken, cfg.RefreshToken, cfg.AccessExpiresAt)
+	// Always perform device registration with a fresh unbound client so any
+	// live cached c.cloudCli singleton is never mutated before saveMobileCloudConfig commits.
+	regCli, err := c.unboundMobileCloudClient(cfg.ControlPlaneURL)
+	if err != nil {
+		return nil, true, err
+	}
+	if cli != nil && cli.HTTPClient != nil {
+		regCli.HTTPClient = cli.HTTPClient
+	}
+	regCli.SetTokensWithExpiry(cfg.AccessToken, cfg.RefreshToken, cfg.AccessExpiresAt)
 
 	c.cbMu.RLock()
 	plat, defName := c.platformName, c.defaultName
@@ -2033,7 +2129,7 @@ func (c *core) completeMobileCloudSignIn(
 	if name == "" {
 		name = "Lever Mobile"
 	}
-	reg, regErr := cli.RegisterDevice(ctx, cfg.AccountID, name, plat, "controller", "")
+	reg, regErr := regCli.RegisterDevice(ctx, cfg.AccountID, name, plat, "controller", "")
 	if regErr == nil {
 		cfg.Registered = true
 		cfg.IsRoot = reg.Device.IsRoot
@@ -2088,7 +2184,7 @@ func (c *core) joinMobileCloudInvite(ctx context.Context, qrLink, deviceName str
 	if inv.ControlPlaneURL != "" {
 		cfg.ControlPlaneURL = inv.ControlPlaneURL
 	}
-	cli, err := c.mobileCloudClient(cfg)
+	cli, err := c.unboundMobileCloudClient(cfg.ControlPlaneURL)
 	if err != nil {
 		return nil, err
 	}

@@ -258,8 +258,5 @@ func (c *Client) PollDeviceInvite(ctx context.Context, inviteID, pollSecret stri
 	if err := json.Unmarshal(respRaw, &out); err != nil {
 		return out, fmt.Errorf("decode lever-cloud response: %w", err)
 	}
-	if out.Status == "approved" && out.Session != nil {
-		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
-	}
 	return out, nil
 }

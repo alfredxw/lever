@@ -149,10 +149,55 @@ func TestOAuthClientAndPKCE(t *testing.T) {
 				Session:  &SessionTokens{SessionID: "s1", AccessToken: "at-g", RefreshToken: "rt-g"},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/oauth/apple/native":
-			_ = json.NewEncoder(w).Encode(AuthResult{
-				Account: Account{ID: "acc-a", Email: "apple-user@example.com"},
-				Session: SessionTokens{SessionID: "s2", AccessToken: "at-a", RefreshToken: "rt-a"},
-			})
+			var in map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			switch in["intent"] {
+			case "login":
+				if r.Header.Get("Authorization") != "" || r.Header.Get("X-Lever-Signature") != "" {
+					http.Error(w, `{"error":"login must not send auth or pop"}`, http.StatusBadRequest)
+					return
+				}
+				if in["displayName"] == "" {
+					http.Error(w, `{"error":"expected displayName on login"}`, http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(OAuthCompletionResult{
+					Account: &Account{ID: "acc-a", Email: "apple-user@example.com", DisplayName: in["displayName"]},
+					Session: &SessionTokens{SessionID: "s2", AccessToken: "at-a", RefreshToken: "rt-a"},
+				})
+			case "link":
+				if r.Header.Get("Authorization") != "Bearer at-a" || r.Header.Get("X-Lever-Device-ID") != "dev-ios-1" || r.Header.Get("X-Lever-Signature") == "" {
+					http.Error(w, `{"error":"link requires bearer and pop"}`, http.StatusUnauthorized)
+					return
+				}
+				if in["displayName"] != "" {
+					http.Error(w, `{"error":"link must not send displayName"}`, http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":       true,
+					"intent":   "link",
+					"provider": "apple",
+					"email":    "apple-linked@example.com",
+				})
+			case "reauth":
+				if r.Header.Get("Authorization") != "Bearer at-a" || r.Header.Get("X-Lever-Signature") != "" {
+					http.Error(w, `{"error":"reauth requires bearer without pop"}`, http.StatusUnauthorized)
+					return
+				}
+				if in["displayName"] != "" {
+					http.Error(w, `{"error":"reauth must not send displayName"}`, http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":               true,
+					"intent":           "reauth",
+					"provider":         "apple",
+					"freshPrimaryAuth": true,
+				})
+			default:
+				http.Error(w, `{"error":"unexpected intent"}`, http.StatusBadRequest)
+			}
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/auth/identities":
 			if r.Header.Get("Authorization") != "Bearer at-a" {
 				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
@@ -169,7 +214,11 @@ func TestOAuthClientAndPKCE(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cli := &Client{BaseURL: srv.URL}
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := &Client{BaseURL: srv.URL, DeviceID: "dev-ios-1", DevicePriv: priv}
 	provs, err := cli.AuthProviders(context.Background())
 	if err != nil || !provs.EmailOTP || len(provs.OAuth) != 3 {
 		t.Fatalf("AuthProviders: %+v err=%v", provs, err)
@@ -190,12 +239,52 @@ func TestOAuthClientAndPKCE(t *testing.T) {
 	if err != nil || p2.Status != "completed" || p2.Account == nil || p2.Account.ID != "acc-g" {
 		t.Fatalf("OAuthPoll(2): %+v err=%v", p2, err)
 	}
-	if at, _ := cli.tokens(); at != "at-g" {
-		t.Fatalf("expected tokens updated to at-g, got %q", at)
+	// Login methods must never implicitly mutate client tokens in place.
+	if at, rt := cli.tokens(); at != "" || rt != "" {
+		t.Fatalf("expected OAuthPoll not to mutate client tokens, got at=%q rt=%q", at, rt)
 	}
-	appleRes, err := cli.OAuthAppleNative(context.Background(), "idtok", "code", "nonce", "login")
-	if err != nil || appleRes.Account.ID != "acc-a" {
-		t.Fatalf("OAuthAppleNative: %+v err=%v", appleRes, err)
+
+	// Login with DisplayName="link" must keep DisplayName and Intent cleanly separated.
+	appleRes, err := cli.OAuthAppleNative(context.Background(), AppleNativeOAuthInput{
+		IDToken:           "idtok",
+		AuthorizationCode: "code",
+		RawNonce:          "nonce",
+		DisplayName:       "link",
+		Intent:            "login",
+	})
+	if err != nil || appleRes.Account == nil || appleRes.Account.ID != "acc-a" || appleRes.Account.DisplayName != "link" {
+		t.Fatalf("OAuthAppleNative(login): %+v err=%v", appleRes, err)
+	}
+	if at, rt := cli.tokens(); at != "" || rt != "" {
+		t.Fatalf("expected OAuthAppleNative(login) not to mutate client tokens, got at=%q rt=%q", at, rt)
+	}
+	if _, err := cli.OAuthAppleNative(context.Background(), AppleNativeOAuthInput{IDToken: "idtok", RawNonce: "nonce", Intent: "bogus"}); err == nil {
+		t.Fatal("expected invalid Apple OAuth intent to be rejected")
+	}
+
+	cli.SetTokens(appleRes.Session.AccessToken, appleRes.Session.RefreshToken)
+	linkRes, err := cli.OAuthAppleNative(context.Background(), AppleNativeOAuthInput{
+		IDToken:           "idtok",
+		AuthorizationCode: "code",
+		RawNonce:          "nonce",
+		DisplayName:       "ignored-on-link",
+		Intent:            "link",
+	})
+	if err != nil || !linkRes.OK || linkRes.Intent != "link" || linkRes.Email != "apple-linked@example.com" {
+		t.Fatalf("OAuthAppleNative(link): %+v err=%v", linkRes, err)
+	}
+	reauthRes, err := cli.OAuthAppleNative(context.Background(), AppleNativeOAuthInput{
+		IDToken:           "idtok",
+		AuthorizationCode: "code",
+		RawNonce:          "nonce",
+		DisplayName:       "ignored-on-reauth",
+		Intent:            "reauth",
+	})
+	if err != nil || !reauthRes.OK || reauthRes.Intent != "reauth" || !reauthRes.FreshPrimaryAuth {
+		t.Fatalf("OAuthAppleNative(reauth): %+v err=%v", reauthRes, err)
+	}
+	if at, _ := cli.tokens(); at != "at-a" {
+		t.Fatalf("expected tokens preserved as at-a, got %q", at)
 	}
 	ids, err := cli.ListIdentities(context.Background())
 	if err != nil || len(ids) != 1 || ids[0].Provider != "apple" {

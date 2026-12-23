@@ -563,3 +563,95 @@ func TestCloudQRLoginRejectsMultiRootUnpinnedChain(t *testing.T) {
 		t.Fatalf("unpinned QR sign-in must NOT pin a root key when multiple active isRoot anchors exist")
 	}
 }
+
+func TestDesktopCloudAccountIDGuardsAndLoginIsolation(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account":      cloudclient.Account{ID: "acc-hijack", Email: "hijack@example.com", DisplayName: "Hijacked", Status: "active"},
+				"entitlements": cloudclient.Entitlements{AccountID: "acc-hijack", Plan: "free", Status: "active"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/devices":
+			_ = json.NewEncoder(w).Encode(map[string]any{"devices": []cloudclient.Device{}, "policyVersion": 1})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/oauth/poll":
+			_ = json.NewEncoder(w).Encode(cloudclient.OAuthCompletionResult{
+				Status:   "completed",
+				Intent:   "link",
+				Provider: "google",
+				Account:  &cloudclient.Account{ID: "acc-hijack", Email: "hijack@example.com"},
+				Session:  &cloudclient.SessionTokens{AccessToken: "at-hijack", RefreshToken: "rt-hijack"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a, err := app.Open(filepath.Join(t.TempDir(), "desktop-account-guard"))
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+	h := Start(a, nil)
+	t.Cleanup(h.Close)
+
+	initial := CloudConfig{
+		Enabled:         true,
+		ControlPlaneURL: srv.URL,
+		AccountID:       "acc-A",
+		Email:           "a@example.com",
+		DisplayName:     "Alice",
+		AccessToken:     "at-A",
+		RefreshToken:    "rt-A",
+		Registered:      true,
+		IsRoot:          true,
+		Endorsed:        true,
+	}
+	if err := h.relayCloud.saveCloudConfig(ctx, initial); err != nil {
+		t.Fatalf("saveCloudConfig: %v", err)
+	}
+
+	cli, err := h.relayCloud.cloudClientFor(ctx, initial)
+	if err != nil {
+		t.Fatalf("cloudClientFor: %v", err)
+	}
+
+	// 1. OnTokensRefreshed must refuse to overwrite config with a mismatched AccountID.
+	cli.OnTokensRefreshed(
+		cloudclient.Account{ID: "acc-hijack", Email: "hijack@example.com", DisplayName: "Hijacked"},
+		cloudclient.SessionTokens{AccessToken: "at-hijack", RefreshToken: "rt-hijack"},
+	)
+	afterRefresh := h.relayCloud.loadCloudConfig(ctx)
+	if afterRefresh.AccountID != "acc-A" || afterRefresh.AccessToken != "at-A" || afterRefresh.Email != "a@example.com" || afterRefresh.DisplayName != "Alice" {
+		t.Fatalf("OnTokensRefreshed overwrote config with mismatched account: %+v", afterRefresh)
+	}
+
+	// 2. CloudStatusWithOptions must reject /v1/me profile for a mismatched AccountID without clobbering stored profile.
+	st := h.relayCloud.CloudStatusWithOptions(ctx, false, false)
+	if !strings.Contains(st.Error, "cloud session account mismatch") {
+		t.Fatalf("expected account mismatch error in status, got %+v", st)
+	}
+	afterStatus := h.relayCloud.loadCloudConfig(ctx)
+	if afterStatus.Email != "a@example.com" || afterStatus.DisplayName != "Alice" {
+		t.Fatalf("CloudStatus /v1/me overwrote stored config with mismatched account: %+v", afterStatus)
+	}
+
+	// 3. Unexpected login payload in OAuthPoll(intent=link) must be rejected and leave live client intact.
+	if _, err := h.Manage(ctx, Management{
+		Action: "cloud_oauth_poll",
+		Cloud: &CloudManageInput{
+			LoginID:         "login-bad",
+			PollSecret:      "sec-bad",
+			ControlPlaneURL: srv.URL,
+		},
+	}); err == nil {
+		t.Fatal("expected error for unexpected account/session in link OAuth poll response")
+	}
+	afterPoll := h.relayCloud.loadCloudConfig(ctx)
+	if afterPoll.AccountID != "acc-A" || afterPoll.AccessToken != "at-A" {
+		t.Fatalf("expected Account A preserved after rejected OAuth poll, got %+v", afterPoll)
+	}
+}
