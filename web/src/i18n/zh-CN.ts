@@ -2974,6 +2974,7 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "agents.clearedGroupCount": "已清理 · {{shown}}/{{total}}",
   "agents.clearedHiddenCount": "已隐藏 {{count}} 条已清理",
   "agents.clearedRemaining": "剩 {{count}}",
+  "agents.showCleared": "展开",
   "agents.hideCleared": "收起",
   "agents.hideAgentCleared": "隐藏 {{name}} 的已清理会话",
   "agents.showMoreClearedConversations": "显示更多",

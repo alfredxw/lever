@@ -2788,7 +2788,10 @@ export default function App({
           ? activeTab.id
           : undefined;
   const [sidebarInteracting, setSidebarInteracting] = useState(false);
-  const [revealClearedNonce, setRevealClearedNonce] = useState(0);
+  const [revealClearedRequest, setRevealClearedRequest] = useState<{
+    nonce: number;
+    agentKeys: string[];
+  }>();
   const [autoClearNowMs, setAutoClearNowMs] = useState(() => Date.now());
   const autoClearMinutes = hostAutoClearMinutes;
   const autoClearNoticeMinutes = hostAutoClearNoticeMinutes;
@@ -3156,6 +3159,13 @@ export default function App({
           return changed ? copy : prev;
         });
       }
+      const clearedAgentKeys = Array.from(
+        new Set(
+          items.map(({ hostId, conversation }) =>
+            agentAddressKey(hostId, conversation.agentId),
+          ),
+        ),
+      );
       const toastKey = items
         .map((item) => `${item.hostId}:${item.conversation.id}`)
         .join(",");
@@ -3178,7 +3188,10 @@ export default function App({
           onClick: () => {
             setPage("agents");
             setSidebar(true);
-            setRevealClearedNonce((count) => count + 1);
+            setRevealClearedRequest((current) => ({
+              nonce: (current?.nonce ?? 0) + 1,
+              agentKeys: clearedAgentKeys,
+            }));
           },
         },
       });
@@ -7110,7 +7123,7 @@ export default function App({
                   autoClearWarningsByHost={autoClearPlan.warningsByHost}
                   sessionWatchesByHost={sessionWatchesByHost}
                   onOpenAutomation={stableOpenAutomation}
-                  revealClearedNonce={revealClearedNonce}
+                  revealClearedRequest={revealClearedRequest}
                   onInteractingChange={setSidebarInteracting}
                   onShared={handleSidebarShared}
                   onSearch={handleSidebarSearch}

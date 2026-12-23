@@ -395,7 +395,7 @@ export const AgentSidebar = memo(function AgentSidebar({
   visible,
   autoClearWarningsByHost,
   sessionWatchesByHost,
-  revealClearedNonce,
+  revealClearedRequest,
   onInteractingChange,
   markRead,
   markUnread,
@@ -438,7 +438,10 @@ export const AgentSidebar = memo(function AgentSidebar({
     HostId,
     ReadonlyMap<string, SessionWatchSummary>
   >;
-  revealClearedNonce?: number;
+  revealClearedRequest?: {
+    nonce: number;
+    agentKeys: string[];
+  };
   onInteractingChange?: (interacting: boolean) => void;
   markRead: (hostId: HostId, items: Conversation[]) => void;
   markUnread?: (hostId: HostId, items: Conversation[]) => void;
@@ -500,8 +503,11 @@ export const AgentSidebar = memo(function AgentSidebar({
     [],
   );
   const handleMuteCleared = useCallback((agentKey: string, muted: boolean) => {
-    setMutedCleared((current) =>
-      current[agentKey] === muted ? current : { ...current, [agentKey]: muted },
+    const expanded = !muted;
+    setExpandedCleared((current) =>
+      Boolean(current[agentKey]) === expanded
+        ? current
+        : { ...current, [agentKey]: expanded },
     );
   }, []);
   const handleShowMoreCleared = useCallback((agentKey: string, nextLimit: number) => {
@@ -522,13 +528,15 @@ export const AgentSidebar = memo(function AgentSidebar({
   const [clearedLimits, setClearedLimits] = useState<Record<string, number>>(
     {},
   );
-  const [mutedCleared, setMutedCleared] = useState<Record<string, boolean>>({});
+  const [expandedCleared, setExpandedCleared] = useState<
+    Record<string, boolean>
+  >({});
   const [lensCollapsed, setLensCollapsed] = useState<Record<string, boolean>>(
     {},
   );
   const [pointerInside, setPointerInside] = useState(false);
   const [focusInside, setFocusInside] = useState(false);
-  const lastRevealClearedRef = useRef(revealClearedNonce ?? 0);
+  const lastRevealClearedRef = useRef(revealClearedRequest?.nonce ?? 0);
   const sidebarRef = useRef<HTMLDivElement>(null);
   const allPanelRef = useRef<HTMLDivElement>(null);
   const clearedToggleRef = useRef<HTMLButtonElement>(null);
@@ -1006,19 +1014,6 @@ export const AgentSidebar = memo(function AgentSidebar({
     onInteractingChange?.(interacting);
   }, [interacting, onInteractingChange]);
   useEffect(() => () => onInteractingChange?.(false), [onInteractingChange]);
-  useEffect(() => {
-    if (
-      !revealClearedNonce ||
-      revealClearedNonce === lastRevealClearedRef.current
-    )
-      return;
-    lastRevealClearedRef.current = revealClearedNonce;
-    setFilter("all");
-    setShowCleared(true);
-    setMutedCleared({});
-    setLensCollapsed({});
-  }, [revealClearedNonce, setFilter]);
-
   const captureScrollAnchor = useCallback(
     (agentKey: string | undefined, revealGroup: boolean) => {
       if (!agentKey) return;
@@ -1040,6 +1035,35 @@ export const AgentSidebar = memo(function AgentSidebar({
     },
     [],
   );
+
+  useEffect(() => {
+    if (
+      !revealClearedRequest ||
+      revealClearedRequest.nonce === lastRevealClearedRef.current
+    )
+      return;
+    lastRevealClearedRef.current = revealClearedRequest.nonce;
+    const keysToExpand =
+      revealClearedRequest.agentKeys.length > 0
+        ? revealClearedRequest.agentKeys
+        : !attentionOpen && selected
+          ? [selected]
+          : [];
+    captureScrollAnchor(keysToExpand[0] ?? selected, true);
+    setFilter("all");
+    setShowCleared(true);
+    setClearedLimits({});
+    setExpandedCleared(
+      Object.fromEntries(keysToExpand.map((key) => [key, true])),
+    );
+    setLensCollapsed({});
+  }, [
+    revealClearedRequest,
+    attentionOpen,
+    selected,
+    captureScrollAnchor,
+    setFilter,
+  ]);
 
   useLayoutEffect(() => {
     const anchor = pendingScrollAnchorRef.current;
@@ -1069,14 +1093,14 @@ export const AgentSidebar = memo(function AgentSidebar({
         panel.scrollTop += Math.min(overflowBottom, headroomTop);
       }
     }
-  }, [showingCleared, mutedCleared, lensCollapsed]);
+  }, [showingCleared, expandedCleared, lensCollapsed]);
 
   const closeClearedLens = useCallback(
     (restoreFocus = false, anchorAgentKey?: string) => {
       captureScrollAnchor(anchorAgentKey ?? selected, false);
       setShowCleared(false);
       setClearedLimits({});
-      setMutedCleared({});
+      setExpandedCleared({});
       setLensCollapsed({});
       if (restoreFocus) {
         requestAnimationFrame(() =>
@@ -1090,13 +1114,20 @@ export const AgentSidebar = memo(function AgentSidebar({
   const toggleClearedLens = useCallback(
     (next: boolean) => {
       if (next) {
-        captureScrollAnchor(selected, true);
+        const selectedAgentKey =
+          !attentionOpen && selected ? selected : undefined;
+        captureScrollAnchor(selectedAgentKey, true);
         setShowCleared(true);
+        setClearedLimits({});
+        setExpandedCleared(
+          selectedAgentKey ? { [selectedAgentKey]: true } : {},
+        );
+        setLensCollapsed({});
       } else {
         closeClearedLens();
       }
     },
-    [captureScrollAnchor, closeClearedLens, selected],
+    [attentionOpen, captureScrollAnchor, closeClearedLens, selected],
   );
 
   const revealAgentCleared = useCallback(
@@ -1104,14 +1135,18 @@ export const AgentSidebar = memo(function AgentSidebar({
       captureScrollAnchor(agentKey, true);
       setFilter("all");
       setShowCleared(true);
-      setMutedCleared((current) =>
-        current[agentKey] ? { ...current, [agentKey]: false } : current,
+      setExpandedCleared((current) =>
+        showingCleared
+          ? current[agentKey]
+            ? current
+            : { ...current, [agentKey]: true }
+          : { [agentKey]: true },
       );
       setLensCollapsed((current) =>
         current[agentKey] ? { ...current, [agentKey]: false } : current,
       );
     },
-    [captureScrollAnchor, setFilter],
+    [captureScrollAnchor, setFilter, showingCleared],
   );
 
   function selectView(view: AgentView) {
@@ -1614,7 +1649,7 @@ export const AgentSidebar = memo(function AgentSidebar({
         activeDraftKey={activeDraftKey}
         lensActive={lensActive}
         lensOpen={lensActive ? !lensCollapsed[agentKey] : undefined}
-        muted={Boolean(mutedCleared[agentKey])}
+        muted={!expandedCleared[agentKey]}
         limit={clearedLimits[agentKey] ?? clearedPageSize}
         hostWarnings={autoClearWarningsByHost?.get(hostId)}
         hasOpenAttention={Boolean(onOpenAttention)}
@@ -2235,6 +2270,7 @@ const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
                 <button
                   type="button"
                   className="agent-cleared-muted-bar"
+                  aria-expanded={false}
                   onClick={() => onMuteCleared(agentKey, false)}
                 >
                   <span className="truncate tabular-nums">
@@ -2242,7 +2278,7 @@ const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
                       count: cleared.length,
                     })}
                   </span>
-                  <span className="shrink-0">{t("settings.expanded")}</span>
+                  <span className="shrink-0">{t("agents.showCleared")}</span>
                 </button>
               </li>
             ) : (
@@ -2262,6 +2298,7 @@ const AgentDirectoryGroup = memo(function AgentDirectoryGroup({
                   <button
                     type="button"
                     className="agent-cleared-mute"
+                    aria-expanded={true}
                     aria-label={t("agents.hideAgentCleared", {
                       name: agent.name,
                     })}

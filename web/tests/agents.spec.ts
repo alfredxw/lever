@@ -4871,13 +4871,15 @@ test("cleared history follows clear time across reloads", async ({ page }) => {
     });
     expect(response.ok()).toBeTruthy();
   }
-  const rows = sidebar.locator(
-    `[data-agent-id$="${agentId}"] [data-cleared="true"]`,
-  );
+  const group = sidebar.locator(`[data-agent-id$="${agentId}"]`);
+  const rows = group.locator('[data-cleared="true"]');
+  await group.locator(".agent-select").click();
+  await expect(group.locator("> .agent-contact")).toHaveClass(/selected/);
   const show = sidebar.getByRole("button", { name: "显示已清理会话" });
   await show.click();
   await expect(rows.first()).toHaveAttribute("data-session-id", older.sessionId);
   await page.reload();
+  await expect(group.locator("> .agent-contact")).toHaveClass(/selected/);
   await show.click();
   await expect(rows.first()).toHaveAttribute("data-session-id", older.sessionId);
   await expect(rows.last()).toHaveAttribute("data-session-id", newer.sessionId);
@@ -4886,6 +4888,161 @@ test("cleared history follows clear time across reloads", async ({ page }) => {
   });
   expect(restore.ok()).toBeTruthy();
   await expect(rows).toHaveCount(0);
+});
+
+test("cleared lens auto-expands only the selected Agent and keeps others hidden until toggled", async ({
+  page,
+}) => {
+  await createAgent(page, "历史展开甲");
+  await createAgent(page, "历史展开乙");
+  await createAgent(page, "历史展开丙");
+  const overview = async (): Promise<Overview> =>
+    (await page.request.get("/api/overview")).json();
+  const agents = (await overview()).agents;
+  const agentAId = agents.find((a) => a.name === "历史展开甲")!.id;
+  const agentBId = agents.find((a) => a.name === "历史展开乙")!.id;
+  const agentCId = agents.find((a) => a.name === "历史展开丙")!.id;
+
+  const createClearedTopic = async (agentId: string, text: string) => {
+    const response = await page.request.post("/api/messages", {
+      data: { agentId, operation: "topic", commandId: randomUUID(), text },
+    });
+    expect(response.ok()).toBeTruthy();
+    const run: Run = await response.json();
+    const conversation = async () =>
+      (await overview()).conversations.find((item) => item.id === run.sessionId);
+    await expect
+      .poll(async () => (await conversation())?.finishedAt)
+      .toBeTruthy();
+    const seq = (await conversation())!.unreadSequence;
+    const item = { sessionId: run.sessionId, sequence: seq };
+    const read = await page.request.post("/api/sessions/read", {
+      data: { items: [item] },
+    });
+    expect(read.ok()).toBeTruthy();
+    const cleared = await page.request.post("/api/sessions/cleared", {
+      data: { items: [item] },
+    });
+    expect(cleared.ok()).toBeTruthy();
+    return run.sessionId;
+  };
+
+  for (let i = 1; i <= 6; i++) {
+    await createClearedTopic(agentAId, `甲已清理话题 ${i}`);
+  }
+  const bTopic1 = await createClearedTopic(agentBId, "乙已清理话题 1");
+  const bTopic2 = await createClearedTopic(agentBId, "乙已清理话题 2");
+
+  const sidebar = page.locator("#agent-sidebar");
+  const list = sidebar.getByRole("tabpanel");
+  const showCleared = sidebar.getByRole("button", {
+    name: "显示已清理会话",
+    exact: true,
+  });
+  const groupA = list.locator(`[data-agent-id="${agentAId}"]`);
+  const groupB = list.locator(`[data-agent-id="${agentBId}"]`);
+  const groupC = list.locator(`[data-agent-id="${agentCId}"]`);
+
+  // Select Agent A and open the cleared lens: only Agent A expands automatically.
+  await groupA.locator(".agent-select").click();
+  await expect(groupA.locator("> .agent-contact")).toHaveClass(/selected/);
+  await expect(showCleared).toBeEnabled();
+  await showCleared.click();
+  await expect(showCleared).toHaveAttribute("aria-pressed", "true");
+
+  await expect(groupA.locator('[data-cleared="true"]')).toHaveCount(5);
+  await expect(
+    groupA.getByRole("button", {
+      name: "隐藏 历史展开甲 的已清理会话",
+      exact: true,
+    }),
+  ).toHaveAttribute("aria-expanded", "true");
+
+  const hiddenB = groupB.getByRole("button", { name: /已隐藏 2 条已清理/ });
+  await expect(hiddenB).toBeVisible();
+  await expect(hiddenB).toHaveAttribute("aria-expanded", "false");
+  await expect(groupB.locator('[data-cleared="true"]')).toHaveCount(0);
+  await expect(groupC.locator(".agent-cleared-muted-bar")).toHaveCount(0);
+  await expect(groupC.locator('[data-cleared="true"]')).toHaveCount(0);
+
+  // Toggle non-selected Agent B open and back to hidden.
+  await hiddenB.click();
+  await expect(groupB.locator(`[data-session-id="${bTopic1}"]`)).toBeVisible();
+  await expect(groupB.locator(`[data-session-id="${bTopic2}"]`)).toBeVisible();
+  await expect(groupA.locator('[data-cleared="true"]')).toHaveCount(5);
+  await groupB
+    .getByRole("button", { name: "隐藏 历史展开乙 的已清理会话", exact: true })
+    .click();
+  await expect(groupB.locator('[data-cleared="true"]')).toHaveCount(0);
+  await expect(hiddenB).toBeVisible();
+
+  // Selected Agent A can also be collapsed into its hidden state.
+  await groupA
+    .getByRole("button", { name: "隐藏 历史展开甲 的已清理会话", exact: true })
+    .click();
+  await expect(groupA.locator('[data-cleared="true"]')).toHaveCount(0);
+  const hiddenA = groupA.getByRole("button", { name: /已隐藏 6 条已清理/ });
+  await expect(hiddenA).toBeVisible();
+  await expect(hiddenA).toHaveAttribute("aria-expanded", "false");
+
+  // Dismiss lens, select Agent B, and reopen: now Agent B expands while Agent A starts hidden.
+  await page.keyboard.press("Escape");
+  await expect(showCleared).toHaveAttribute("aria-pressed", "false");
+  await groupB.locator(".agent-select").click();
+  await expect(groupB.locator("> .agent-contact")).toHaveClass(/selected/);
+  await showCleared.click();
+  await expect(groupB.locator('[data-cleared="true"]')).toHaveCount(2);
+  await expect(groupA.locator('[data-cleared="true"]')).toHaveCount(0);
+  await expect(hiddenA).toBeVisible();
+
+  // Dismiss lens and reveal cleared history from non-selected Agent A's menu: only Agent A expands.
+  await page.keyboard.press("Escape");
+  await expect(showCleared).toHaveAttribute("aria-pressed", "false");
+  await groupA.locator(".agent-select").click({ button: "right" });
+  await page
+    .getByRole("menuitem", { name: "显示已清理会话", exact: true })
+    .click();
+  await expect(showCleared).toHaveAttribute("aria-pressed", "true");
+  await expect(groupA.locator('[data-cleared="true"]')).toHaveCount(5);
+  await expect(groupB.locator('[data-cleared="true"]')).toHaveCount(0);
+  await expect(hiddenB).toBeVisible();
+
+  // Dismiss lens, select Agent C (no cleared topics), and reopen: both A and B start hidden.
+  await page.keyboard.press("Escape");
+  await groupC.locator(".agent-select").click();
+  await expect(groupC.locator("> .agent-contact")).toHaveClass(/selected/);
+  await showCleared.click();
+  await expect(groupA.locator('[data-cleared="true"]')).toHaveCount(0);
+  await expect(groupB.locator('[data-cleared="true"]')).toHaveCount(0);
+  await expect(hiddenA).toBeVisible();
+  await expect(hiddenB).toBeVisible();
+
+  // Verify English copy uses paired Show / Hide action labels on the cleared controls.
+  await page.keyboard.press("Escape");
+  await openSettings(page);
+  await page
+    .getByRole("radiogroup", { name: "语言", exact: true })
+    .getByRole("radio", { name: "English", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Agents", exact: true }).click();
+  await groupA.locator(".agent-select").click();
+  const showClearedEn = sidebar.getByRole("button", {
+    name: "Show cleared conversations",
+    exact: true,
+  });
+  await showClearedEn.click();
+  await expect(
+    groupA.getByRole("button", {
+      name: "Hide cleared conversations for 历史展开甲",
+      exact: true,
+    }),
+  ).toContainText("Hide");
+  const hiddenBEn = groupB.getByRole("button", { name: /2 cleared hidden/ });
+  await expect(hiddenBEn).toBeVisible();
+  await expect(hiddenBEn).toContainText("Show");
+  await expect(hiddenBEn).toHaveAttribute("aria-expanded", "false");
+  await hiddenBEn.click();
+  await expect(groupB.locator('[data-cleared="true"]')).toHaveCount(2);
 });
 
 test("All and Recent share cleared sessions and the cleared lens restores them", async ({
@@ -5010,10 +5167,13 @@ test("All and Recent share cleared sessions and the cleared lens restores them",
   );
   await page.setViewportSize({ width: 1360, height: 900 });
 
-  // Zero-active agents reveal their recent 5 cleared conversations in place.
-  await expect(secondGroup.locator(secondSelector)).toContainText(
-    "第二个 Agent 的原始会话",
-  );
+  // Selected Agent expands its recent 5 cleared conversations; non-selected Agents start hidden and toggleable.
+  const secondHiddenToggle = secondGroup.getByRole("button", {
+    name: /已隐藏 1 条已清理/,
+  });
+  await expect(secondHiddenToggle).toBeVisible();
+  await expect(secondHiddenToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(secondGroup.locator(secondSelector)).toHaveCount(0);
   await expect(rows).toHaveCount(5);
   const [firstRowTop, secondRowTop] = await rows.evaluateAll((items) =>
     items.slice(0, 2).map((item) => item.getBoundingClientRect().top),
@@ -5031,13 +5191,18 @@ test("All and Recent share cleared sessions and the cleared lens restores them",
   await expect(showMore).toHaveCount(0);
   await expect(rows.nth(5)).toBeFocused();
 
-  // Individual agents can hide their cleared block while keeping the lens active.
+  // Individual non-selected agents can toggle their cleared block open and back to hidden.
+  await secondHiddenToggle.click();
+  await expect(secondGroup.locator(secondSelector)).toContainText(
+    "第二个 Agent 的原始会话",
+  );
+  await expect(rows).toHaveCount(7);
   await secondGroup
     .getByRole("button", { name: "隐藏 会话归档乙 的已清理会话", exact: true })
     .click();
   await expect(secondGroup.locator(secondSelector)).toHaveCount(0);
-  await expect(rows).toHaveCount(7);
-  await secondGroup.getByRole("button", { name: /已隐藏 1 条已清理/ }).click();
+  await expect(secondHiddenToggle).toBeVisible();
+  await secondHiddenToggle.click();
   await expect(secondGroup.locator(secondSelector)).toBeVisible();
 
   await expect(conversation).toContainText("第一个 Agent 的原始会话");
@@ -5062,6 +5227,20 @@ test("All and Recent share cleared sessions and the cleared lens restores them",
   await expect(showCleared).toHaveAttribute("aria-pressed", "false");
   await expect(list.locator('[data-cleared="true"]')).toHaveCount(0);
   await expect(conversation).toBeVisible();
+
+  // Revealing cleared history from a non-selected Agent's menu expands only that Agent.
+  await secondGroup.locator(".agent-select").click({ button: "right" });
+  await page
+    .getByRole("menuitem", { name: "显示已清理会话", exact: true })
+    .click();
+  await expect(showCleared).toHaveAttribute("aria-pressed", "true");
+  await expect(secondGroup.locator(secondSelector)).toBeVisible();
+  await expect(firstGroup.locator('[data-cleared="true"]')).toHaveCount(0);
+  await expect(
+    firstGroup.getByRole("button", { name: /已隐藏 6 条已清理/ }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(showCleared).toHaveAttribute("aria-pressed", "false");
 
   await recent.click();
   await expect(priority.locator(mainRow)).toBeVisible();
@@ -5131,8 +5310,10 @@ test("unsent drafts surface cleared conversations and new-chat drafts in the Age
   );
   const secondGroup = list.locator(`[data-agent-id="${secondAgentId}"]`);
 
-  // Reveal cleared history, open Agent A's cleared Main Chat and type a draft.
+  // Reveal cleared history: Agent B is selected, so non-selected Agent A starts hidden until toggled open.
   await showCleared.click();
+  await expect(firstGroup.locator(`${mainSelector}[data-cleared="true"]`)).toHaveCount(0);
+  await firstGroup.getByRole("button", { name: /已隐藏 2 条已清理/ }).click();
   await expect(firstGroup.locator(`${mainSelector}[data-cleared="true"]`)).toBeVisible();
   await firstGroup.locator(mainSelector).click();
   const mainComposer = page

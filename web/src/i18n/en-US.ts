@@ -3095,6 +3095,7 @@ export const enUS = {
   "agents.clearedGroupCount": "Cleared · {{shown}}/{{total}}",
   "agents.clearedHiddenCount": "{{count}} cleared hidden",
   "agents.clearedRemaining": "{{count}} left",
+  "agents.showCleared": "Show",
   "agents.hideCleared": "Hide",
   "agents.hideAgentCleared": "Hide cleared conversations for {{name}}",
   "agents.showMoreClearedConversations": "Show more",
