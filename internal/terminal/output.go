@@ -5,15 +5,12 @@ import (
 	"context"
 	"sync"
 	"time"
-
-	"github.com/charmbracelet/x/ansi"
-	"github.com/charmbracelet/x/ansi/parser"
 )
 
 const (
-	OutputFrameBytes = 16 << 10
-	historyBytes     = 2 << 20
-	historyFrames    = 4096
+	OutputFrameBytes   = 16 << 10
+	deltaHistoryBytes  = 1 << 20
+	deltaHistoryFrames = 2048
 )
 
 type Size struct {
@@ -27,19 +24,37 @@ type Output struct {
 	Size Size // PTY geometry for Data, or the new size when Data is empty
 }
 
+// SessionState carries live cross-client coordination metadata broadcast to
+// protocol v3 viewers whenever control, viewer count, geometry, cwd, or last
+// command metadata changes.
+type SessionState struct {
+	Mode           string `json:"mode"`
+	ControllerType string `json:"controllerType,omitempty"`
+	ViewerCount    int    `json:"viewerCount"`
+	Cols           int    `json:"cols"`
+	Rows           int    `json:"rows"`
+	Cwd            string `json:"cwd,omitempty"`
+	LastCommand    string `json:"lastCommand,omitempty"`
+	LastExitCode   *int   `json:"lastExitCode,omitempty"`
+}
+
 type Viewer struct {
 	clientID      string
-	clientType    string // "desktop" | "mobile"
+	clientType    string // "desktop" | "web" | "mobile"
 	mode          string // "control" | "observe" (guarded by Session.mu)
+	proto         int    // 0/2 = legacy, 3 = state broadcasts + init command
 	requestedSize Size   // guarded by Session.mu
 	next          int64  // next Seq to deliver (1-based, guarded by Session.mu)
 	replay        int64  // inclusive Seq boundary for initial replay; -1 once ready
+	replayBuf     []byte // rendered VT snapshot bytes queued for full replay / resync
+	resyncing     bool   // true from resync trigger until post-resync ready
+	lastStateVer  uint64 // last delivered Session.stateVer
 	StartSeq      int64  // Seq immediately before replay start
 	Size          Size
 	Trimmed       bool
 	Incremental   bool
+	Restored      bool
 	Generation    string
-	skipPrefix    bool
 	kicked        chan struct{}
 	kickOnce      sync.Once
 }
@@ -62,7 +77,6 @@ type outputHistory struct {
 	maxDelivered int64 // highest Seq ever delivered to any viewer; <= this is immutable
 	bytes        int
 	size         Size
-	parser       *ansi.Parser // state at the beginning of the retained bytes
 }
 
 func (h *outputHistory) end() int64     { return h.first + int64(len(h.frames)) - 1 }
@@ -82,21 +96,32 @@ func (h *outputHistory) sizeAt(seq int64, fallback Size) Size {
 	return fallback
 }
 
+func (h *outputHistory) drop() {
+	frame := &h.frames[0]
+	h.bytes -= len(frame.Data)
+	h.size = frame.Size
+	*frame = Output{}
+	h.frames = h.frames[1:]
+	h.first++
+}
+
 func (s *Session) attachLocked(opts AttachOptions, reqSize Size) *Viewer {
 	h := &s.history
-	h.align()
-
 	canIncremental := opts.AfterSeq > 0 &&
 		(opts.Generation == "" || opts.Generation == s.generation) &&
 		opts.AfterSeq >= h.first-1 &&
 		opts.AfterSeq <= h.end()
 
+	mode := resolveAttachMode(opts.Mode, opts.ClientType, s.controller != nil)
 	v := &Viewer{
 		clientID:      opts.ClientID,
 		clientType:    opts.ClientType,
-		mode:          opts.Mode,
+		mode:          mode,
+		proto:         opts.Proto,
 		requestedSize: reqSize,
 		Generation:    s.generation,
+		Restored:      s.restored,
+		lastStateVer:  s.stateVer,
 		kicked:        make(chan struct{}),
 	}
 	if canIncremental {
@@ -106,18 +131,19 @@ func (s *Session) attachLocked(opts AttachOptions, reqSize Size) *Viewer {
 		v.Size = h.sizeAt(opts.AfterSeq, s.size)
 		v.Trimmed = false
 		v.Incremental = true
-		v.skipPrefix = false
 	} else {
-		v.next = h.first
-		v.replay = h.end()
-		v.StartSeq = h.first - 1
-		v.Size = h.size
-		v.Trimmed = h.first > 1
+		snapSeq := h.end()
+		v.replayBuf = s.screen.RenderReplay()
+		v.next = snapSeq + 1
+		v.replay = snapSeq
+		v.StartSeq = snapSeq
+		v.Size = s.size
+		v.Trimmed = s.screen.WasTrimmed() || h.first > 1
 		v.Incremental = false
-		v.skipPrefix = h.parser != nil && h.parser.State() != parser.GroundState
 	}
 
 	s.viewers[v] = struct{}{}
+	s.stateVer++
 	s.signalLocked()
 	return v
 }
@@ -125,6 +151,23 @@ func (s *Session) attachLocked(opts AttachOptions, reqSize Size) *Viewer {
 func (s *Session) signalLocked() {
 	close(s.changed)
 	s.changed = make(chan struct{})
+}
+
+func (s *Session) viewerStateLocked(v *Viewer) SessionState {
+	controllerType := ""
+	if s.controller != nil {
+		controllerType = s.controller.clientType
+	}
+	return SessionState{
+		Mode:           v.mode,
+		ControllerType: controllerType,
+		ViewerCount:    len(s.viewers),
+		Cols:           s.size.Cols,
+		Rows:           s.size.Rows,
+		Cwd:            s.screen.Cwd(),
+		LastCommand:    s.screen.lastCommand,
+		LastExitCode:   cloneIntPtr(s.screen.lastExitCode),
+	}
 }
 
 func (s *Session) readOutput(onExit func()) {
@@ -151,9 +194,8 @@ func (s *Session) readOutput(onExit func()) {
 	}
 }
 
-// record appends a frame to the bounded ring buffer without ever blocking on a
-// slow viewer. Viewers that fall behind history.first automatically resync on
-// their next read instead of stalling the PTY child process.
+// record mirrors output into the headless VT emulator and appends a delta frame
+// to the bounded ring buffer without ever blocking on a slow viewer.
 func (s *Session) record(data []byte, size Size) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -170,14 +212,17 @@ func (s *Session) record(data []byte, size Size) bool {
 			return false
 		}
 		s.size = size
+		s.screen.Resize(size.Cols, size.Rows)
+		s.stateVer++
 	}
 	if size.Cols == 0 && len(data) > 0 {
-		s.osc.feed(data)
+		s.screen.Write(data)
+		s.noteOutputActivityLocked()
 	}
 	h := &s.history
 	// Coalesce tiny unread chunks into the tail frame (up to OutputFrameBytes)
-	// so bursts of small writes (e.g. shell loops) neither inflate frame counts
-	// nor trigger unnecessary WebSocket ack round-trips.
+	// so bursts of small writes neither inflate frame counts nor trigger
+	// unnecessary WebSocket ack round-trips.
 	if size.Cols == 0 && len(data) > 0 && len(h.frames) > 0 {
 		last := &h.frames[len(h.frames)-1]
 		if last.Seq > h.maxDelivered && len(last.Data) > 0 && last.Size == s.size && len(last.Data)+len(data) <= OutputFrameBytes {
@@ -189,7 +234,7 @@ func (s *Session) record(data []byte, size Size) bool {
 				}
 			}
 			if canCoalesce {
-				for len(h.frames) > 1 && h.bytes+len(data) > historyBytes {
+				for len(h.frames) > 1 && h.bytes+len(data) > deltaHistoryBytes {
 					h.drop()
 				}
 				last = &h.frames[len(h.frames)-1]
@@ -201,7 +246,7 @@ func (s *Session) record(data []byte, size Size) bool {
 			}
 		}
 	}
-	for len(h.frames) > 0 && (len(h.frames) >= historyFrames || h.bytes+len(data) > historyBytes) {
+	for len(h.frames) > 0 && (len(h.frames) >= deltaHistoryFrames || h.bytes+len(data) > deltaHistoryBytes) {
 		h.drop()
 	}
 	h.frames = append(h.frames, Output{Seq: h.nextSeq(), Data: data, Size: s.size})
@@ -211,99 +256,77 @@ func (s *Session) record(data []byte, size Size) bool {
 	return true
 }
 
-func (h *outputHistory) drop() {
-	if h.parser == nil {
-		h.parser = ansi.NewParser()
-		h.parser.SetDataSize(1024)
-	}
-	h.parser.Parse(h.frames[0].Data)
-	h.trimFirst(len(h.frames[0].Data))
-}
-
-func (h *outputHistory) trimFirst(n int) {
-	h.bytes -= n
-	frame := &h.frames[0]
-	if n < len(frame.Data) {
-		frame.Data = frame.Data[n:]
-		return
-	}
-	h.size = frame.Size
-	*frame = Output{}
-	h.frames = h.frames[1:]
-	h.first++
-}
-
-func (h *outputHistory) align() {
-	for h.parser != nil && h.parser.State() != parser.GroundState && len(h.frames) > 0 {
-		h.dropPrefix()
-	}
-}
-
-func (h *outputHistory) dropPrefix() {
-	data := h.frames[0].Data
-	for i, b := range data {
-		h.parser.Advance(b)
-		if h.parser.State() == parser.GroundState {
-			h.trimFirst(i + 1)
-			return
-		}
-	}
-	h.trimFirst(len(data))
-}
-
-// Next returns the next ordered frame for viewer v.
-//   - resync=true means v fell behind the ring buffer and was reset to the
-//     current retained head; the caller should emit a fresh replay header.
+// Next returns the next ordered frame or state update for viewer v.
+//   - resync=true means v fell behind the delta ring and was reset to a fresh
+//     rendered VT screen snapshot; the caller should emit a fresh replay header.
 //   - ready=true marks the transition from replay to live output.
-//   - frame=nil (with ready=false, resync=false) indicates exit, cancellation,
-//     closing, or viewer replacement.
-func (s *Session) Next(ctx context.Context, v *Viewer) (frame *Output, ready bool, resync bool) {
+//   - state!=nil carries an updated control/viewerCount/cwd snapshot for proto>=3.
+//   - all zero values indicate exit, cancellation, closing, or viewer replacement.
+func (s *Session) Next(ctx context.Context, v *Viewer) (frame *Output, state *SessionState, ready bool, resync bool) {
 	for ctx.Err() == nil {
 		s.mu.Lock()
 		select {
 		case <-s.Closing:
 			s.mu.Unlock()
-			return nil, false, false
+			return nil, nil, false, false
 		case <-v.kicked:
 			s.mu.Unlock()
-			return nil, false, false
+			return nil, nil, false, false
 		default:
+		}
+		if len(v.replayBuf) > 0 {
+			n := min(len(v.replayBuf), OutputFrameBytes)
+			chunk := v.replayBuf[:n]
+			v.replayBuf = v.replayBuf[n:]
+			if len(v.replayBuf) == 0 {
+				v.replayBuf = nil
+			}
+			sz := v.Size
+			seq := v.StartSeq
+			s.mu.Unlock()
+			return &Output{Seq: seq, Data: chunk, Size: sz}, nil, false, false
 		}
 		h := &s.history
 		if v.next < h.first {
-			h.align()
-			v.next = h.first
-			v.replay = h.end()
-			v.StartSeq = h.first - 1
-			v.Size = h.size
-			v.Trimmed = h.first > 1
+			snapSeq := h.end()
+			v.replayBuf = s.screen.RenderReplay()
+			v.next = snapSeq + 1
+			v.replay = snapSeq
+			v.resyncing = true
+			v.StartSeq = snapSeq
+			v.Size = s.size
+			v.Trimmed = s.screen.WasTrimmed() || h.first > 1
 			v.Incremental = false
-			v.skipPrefix = h.parser != nil && h.parser.State() != parser.GroundState
+			v.Restored = false
 			s.mu.Unlock()
-			return nil, false, true
-		}
-		if v.skipPrefix {
-			h.align()
-			if v.next < h.first {
-				v.next = h.first
-				v.StartSeq = h.first - 1
-				v.Size = h.size
-			}
-			v.skipPrefix = h.parser != nil && h.parser.State() != parser.GroundState
+			return nil, nil, false, true
 		}
 		if v.replay >= 0 && v.next > v.replay {
 			v.replay = -1
+			v.resyncing = false
+			v.lastStateVer = s.stateVer
 			s.mu.Unlock()
-			return nil, true, false
+			return nil, nil, true, false
+		}
+		if v.proto >= 3 && v.replay < 0 && v.lastStateVer < s.stateVer {
+			st := s.viewerStateLocked(v)
+			v.lastStateVer = s.stateVer
+			s.mu.Unlock()
+			return nil, &st, false, false
 		}
 		if v.next <= h.end() {
 			f := h.frames[v.next-h.first]
 			if f.Seq > h.maxDelivered {
 				h.maxDelivered = f.Seq
 			}
+			// Strip historical VT query sequences during incremental replay so
+			// reconnecting viewers cannot inject phantom responses into the PTY.
+			if v.replay >= 0 && len(f.Data) > 0 {
+				f.Data = stripVTQueries(f.Data)
+			}
 			v.next++
 			s.mu.Unlock()
-			return &f, false, false
+			return &f, nil, false, false
 		}
 		changed, exited := s.changed, s.exited
 		s.mu.Unlock()
@@ -313,11 +336,11 @@ func (s *Session) Next(ctx context.Context, v *Viewer) (frame *Output, ready boo
 		select {
 		case <-changed:
 		case <-v.kicked:
-			return nil, false, false
+			return nil, nil, false, false
 		case <-ctx.Done():
 		case <-s.Closing:
-			return nil, false, false
+			return nil, nil, false, false
 		}
 	}
-	return nil, false, false
+	return nil, nil, false, false
 }

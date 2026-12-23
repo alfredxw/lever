@@ -7,21 +7,29 @@ import (
 	"time"
 )
 
-func TestCleanTerminalTextAndProgressCollapse(t *testing.T) {
-	raw := []byte("\x1b[32mBuilding...\x1b[0m\r\n" +
-		"Downloading 10%\rDownloading 50%\rDownloading 100%\r\n" +
-		"errx\bor: \x1b[31mboom\x1b[0m   \r\n\r\n")
-	got := cleanTerminalText(raw)
-	want := "Building...\nDownloading 100%\nerror: boom"
-	if got != want {
-		t.Fatalf("cleanTerminalText = %q, want %q", got, want)
+func TestVTScreenSnapshotProgressAndCursorRedraws(t *testing.T) {
+	// Emulate a modern CLI spinner that rewrites earlier lines using CSI A + CSI 2K,
+	// plus carriage-return overwrites and backspace edits.
+	raw := []byte(
+		"\x1b[32mBuilding...\x1b[0m\r\n" +
+			"Downloading 10%\rDownloading 50%\rDownloading 100%\r\n" +
+			"Step 1: running...\r\n" +
+			"Step 2: pending...\r\n" +
+			"\x1b[2A\x1b[2KStep 1: done\r\n" +
+			"\x1b[2KStep 2: failed\r\n" +
+			"errx\bor: \x1b[31mboom\x1b[0m   \r\n\r\n",
+	)
+	snap := buildSnapshotFromRaw(raw, 80, DefaultSnapshotBytes)
+	want := "Building...\nDownloading 100%\nStep 1: done\nStep 2: failed\nerror: boom"
+	if snap.Text != want {
+		t.Fatalf("Snapshot.Text = %q, want %q", snap.Text, want)
 	}
 }
 
 func TestBuildSnapshotOSC133CompletedFailedCommand(t *testing.T) {
 	raw := []byte(
-		"\x1b]133;A\x07$ \x1b]133;B\x07echo ok\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07" +
-			"\x1b]133;A\x07$ \x1b]133;B\x07go test ./...\x1b]133;C\x07" +
+		"\x1b]133;A\x07$ \x1b]133;B\x07echo ok\x1b]133;C\x07\r\nok\r\n\x1b]133;D;0\x07" +
+			"\x1b]133;A\x07$ \x1b]133;B\x07go test ./...\x1b]133;C\x07\r\n" +
 			"\x1b[31m--- FAIL: TestFoo\x1b[0m\r\n    foo_test.go:12: expected 1 got 2\r\n" +
 			"\x1b]133;D;1\x07" +
 			"\x1b]133;A\x07$ \x1b]133;B\x07",
@@ -44,7 +52,7 @@ func TestBuildSnapshotOSC133CompletedFailedCommand(t *testing.T) {
 
 func TestBuildSnapshotOSC133RunningCommandAndSTTerminator(t *testing.T) {
 	raw := []byte(
-		"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\pnpm dev\x1b]133;C\x1b\\ready on :5179\r\nError: EADDRINUSE\r\n",
+		"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\pnpm dev\x1b]133;C\x1b\\\r\nready on :5179\r\nError: EADDRINUSE\r\n",
 	)
 	snap := buildSnapshotFromRaw(raw, 80, DefaultSnapshotBytes)
 	if snap.Command != "pnpm dev" {
@@ -77,13 +85,44 @@ func TestBuildSnapshotFallsBackWhenNoOSC133AndTruncatesTailUTF8(t *testing.T) {
 	}
 }
 
-func TestDetectAltScreenAndSensitiveOutput(t *testing.T) {
-	if !detectAltScreen([]byte("normal\x1b[?1049hvim screen")) {
-		t.Fatal("expected AltScreen=true")
+func TestVTScreenAltScreenBeyond256KiBAndReplayRehydrate(t *testing.T) {
+	screen := newVTScreen(80, 24, "", nil, nil)
+	defer screen.Close()
+	screen.Write([]byte("before-tui\r\n\x1b[?1049h\x1b[?2004h\x1b[?1h\x1b[?1000h\x1b[?1006h"))
+	// Write >300 KiB of alt-screen updates so a tail-only raw scanner would miss ?1049h.
+	chunk := "\x1b[1;1HTUI_ROW_" + strings.Repeat("x", 60) + "\r\n"
+	for range 5000 {
+		screen.Write([]byte(chunk))
 	}
-	if detectAltScreen([]byte("\x1b[?1049hvim\x1b[?1049lback")) {
+	screen.Write([]byte("\x1b[5;1HFINAL_TUI_MARKER"))
+
+	snap := screen.Snapshot(80, DefaultSnapshotBytes)
+	if !snap.AltScreen {
+		t.Fatal("expected AltScreen=true even after >300 KiB of alt-screen output")
+	}
+	if snap.Text != "" {
+		t.Fatalf("expected empty Snapshot.Text while AltScreen=true, got %q", snap.Text)
+	}
+
+	replay := string(screen.RenderReplay())
+	for _, want := range []string{"\x1b[?1049h", "\x1b[?2004h", "\x1b[?1h", "\x1b[?1000h", "\x1b[?1006h", "FINAL_TUI_MARKER"} {
+		if !strings.Contains(replay, want) {
+			t.Fatalf("RenderReplay missing %q", want)
+		}
+	}
+
+	// Leaving alt screen restores normal screen visibility.
+	screen.Write([]byte("\x1b[?1049l\r\nafter-tui\r\n"))
+	snapAfter := screen.Snapshot(80, DefaultSnapshotBytes)
+	if snapAfter.AltScreen {
 		t.Fatal("expected AltScreen=false after leaving alt screen")
 	}
+	if !strings.Contains(snapAfter.Text, "after-tui") {
+		t.Fatalf("Snapshot after leaving alt screen missing output: %q", snapAfter.Text)
+	}
+}
+
+func TestDetectSensitiveOutputAndQuerySanitizer(t *testing.T) {
 	if !DetectSensitiveOutput("Authorization: Bearer " + strings.Repeat("a", 24)) {
 		t.Fatal("expected bearer token to trigger SensitiveHint")
 	}
@@ -93,24 +132,37 @@ func TestDetectAltScreenAndSensitiveOutput(t *testing.T) {
 	if DetectSensitiveOutput("FAIL internal/terminal/snapshot_test.go:18") {
 		t.Fatal("unexpected SensitiveHint on normal test output")
 	}
+
+	raw := []byte("hello\x1b[6n\x1b[c\x1b[>0q\x1b[?u\x1b[?2004$p\x1b]11;?\x07\x1b[32mgreen\x1b[0m\x1b[?2004hworld")
+	got := string(stripVTQueries(raw))
+	want := "hello\x1b[32mgreen\x1b[0m\x1b[?2004hworld"
+	if got != want {
+		t.Fatalf("stripVTQueries = %q, want %q", got, want)
+	}
 }
 
-func TestOSCMetadataTracksChunkSplitWithColorizedCommand(t *testing.T) {
-	var meta oscMetadata
+func TestVTScreenTracksChunkSplitOSC133AndOSC7(t *testing.T) {
+	dir := t.TempDir()
+	screen := newVTScreen(100, 24, "", nil, nil)
+	defer screen.Close()
 	chunks := []string{
+		"\x1b]7;file://localhost" + dir + "\x07",
 		"\x1b]133;A\x07$ \x1b]133;B",
 		"\x07\x1b[32mgo\x1b[0m test ./internal/term",
-		"inal\x1b]133;C\x07running...\n\x1b]133;D;2",
+		"inal\x1b]133;C\x07\r\nrunning...\r\n\x1b]133;D;2",
 		"\x07",
 	}
 	for _, chunk := range chunks {
-		meta.feed([]byte(chunk))
+		screen.Write([]byte(chunk))
 	}
-	if meta.lastCommand != "go test ./internal/terminal" {
-		t.Fatalf("lastCommand = %q, want %q", meta.lastCommand, "go test ./internal/terminal")
+	if screen.Cwd() != dir {
+		t.Fatalf("Cwd = %q, want %q", screen.Cwd(), dir)
 	}
-	if meta.lastExitCode == nil || *meta.lastExitCode != 2 {
-		t.Fatalf("lastExitCode = %v, want 2", meta.lastExitCode)
+	if screen.lastCommand != "go test ./internal/terminal" {
+		t.Fatalf("lastCommand = %q, want %q", screen.lastCommand, "go test ./internal/terminal")
+	}
+	if screen.lastExitCode == nil || *screen.lastExitCode != 2 {
+		t.Fatalf("lastExitCode = %v, want 2", screen.lastExitCode)
 	}
 }
 

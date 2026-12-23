@@ -131,14 +131,14 @@ func readUntilText(t *testing.T, s *Session, v *Viewer, marker string) (string, 
 	var lastSeq = v.StartSeq
 	var sawResync bool
 	for {
-		frame, ready, resync := s.Next(ctx, v)
+		frame, state, ready, resync := s.Next(ctx, v)
 		if resync {
 			sawResync = true
 			buf.Reset()
 			lastSeq = v.StartSeq
 			continue
 		}
-		if ready {
+		if ready || state != nil {
 			continue
 		}
 		if frame == nil {
@@ -214,6 +214,7 @@ func TestMultiViewerAttachBroadcastAndSameClientReplacement(t *testing.T) {
 
 func TestSlowViewerDoesNotStallPTYAndTriggersResync(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("HISTFILE", "/dev/null")
 	dir := t.TempDir()
 	m := &Manager{grace: 80 * time.Millisecond, shellIdle: 2 * time.Second}
@@ -258,6 +259,7 @@ func TestSlowViewerDoesNotStallPTYAndTriggersResync(t *testing.T) {
 
 func TestIncrementalResumeAfterSeq(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("HISTFILE", "/dev/null")
 	dir := t.TempDir()
 	m := &Manager{grace: 80 * time.Millisecond, shellIdle: 2 * time.Second}
@@ -408,7 +410,7 @@ func TestEnvironmentStripsMultiplexerVars(t *testing.T) {
 		"LEVER_PUSH_CONFIG=/tmp/push.json",
 		"LEVER_RELAY_TOKEN=relay-secret",
 	}
-	env := environment(base)
+	env := environment(base, nil)
 	for _, entry := range env {
 		k, _, _ := strings.Cut(entry, "=")
 		switch k {
@@ -459,7 +461,7 @@ func TestDaemonizedChildHoldingPTYSlaveDoesNotHangOrLeakSession(t *testing.T) {
 	defer cancel()
 	var buf strings.Builder
 	for {
-		frame, ready, resync := sess.Next(ctx, viewer)
+		frame, _, ready, resync := sess.Next(ctx, viewer)
 		if resync || ready {
 			continue
 		}
@@ -490,4 +492,204 @@ func TestDaemonizedChildHoldingPTYSlaveDoesNotHangOrLeakSession(t *testing.T) {
 		defer m.mu.Unlock()
 		return m.sessions[key] == nil
 	}, "eviction of exited session with daemonized child")
+}
+
+func TestSingleControllerArbitrationWebObserveAndStateBroadcast(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HISTFILE", "/dev/null")
+	dir := t.TempDir()
+	m := &Manager{grace: 80 * time.Millisecond, shellIdle: 2 * time.Second}
+	defer m.Close()
+
+	key := Key{Agent: "agent-1", ID: "term-floor"}
+	s, desk, _, err := m.AttachWithOptions(key, dir, 120, 40, AttachOptions{
+		Start: true, ClientID: "desk", ClientType: "desktop", Proto: 3,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Detach(key, s, desk)
+
+	// Drain desktop initial ready so proto=3 state frames flow afterwards.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for {
+		_, _, ready, _ := s.Next(ctx, desk)
+		if ready {
+			break
+		}
+	}
+
+	// Hub Web attaches without explicit mode: must default to observe so desktop
+	// size is preserved and desktop receives a viewerCount=2 state update.
+	_, web, _, err := m.AttachWithOptions(key, dir, 60, 20, AttachOptions{
+		Start: false, ClientID: "hub-web", ClientType: "web", Proto: 3,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ViewerMode(web); got != "observe" {
+		t.Fatalf("web initial mode = %q, want observe", got)
+	}
+	if got := s.ViewerMode(desk); got != "control" {
+		t.Fatalf("desktop mode = %q, want control", got)
+	}
+
+	// Hub Web claiming control must demote desktop to observe and resize PTY.
+	s.SetMode(web, "control")
+	if got := s.ViewerMode(web); got != "control" {
+		t.Fatalf("web mode after claim = %q, want control", got)
+	}
+	if got := s.ViewerMode(desk); got != "observe" {
+		t.Fatalf("desktop mode after web claim = %q, want observe", got)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.size == (Size{Cols: 60, Rows: 20})
+	}, "web claimed PTY size")
+
+	// Desktop proto=3 viewer must receive a live state frame announcing demotion.
+	var sawDemoted bool
+	for range 16 {
+		_, st, _, _ := s.Next(ctx, desk)
+		if st != nil && st.Mode == "observe" && st.ControllerType == "web" && st.ViewerCount == 2 {
+			sawDemoted = true
+			break
+		}
+	}
+	if !sawDemoted {
+		t.Fatal("desktop did not receive state broadcast on control transfer")
+	}
+
+	// When web detaches, desktop automatically reclaims control and restores 120x40.
+	m.Detach(key, s, web)
+	if got := s.ViewerMode(desk); got != "control" {
+		t.Fatalf("desktop mode after web detach = %q, want control", got)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.size == (Size{Cols: 120, Rows: 40})
+	}, "desktop size restored after web detach")
+}
+
+func TestShellIntegrationOSC133OSC7AndInitialCommand(t *testing.T) {
+	zshPath, err := exec.LookPath("zsh")
+	if err != nil {
+		t.Skip("zsh required for live shell integration test")
+	}
+	t.Setenv("SHELL", zshPath)
+	t.Setenv("ZDOTDIR", t.TempDir())
+	t.Setenv("HISTFILE", "/dev/null")
+	t.Setenv("LEVER_SHELL_INTEGRATION", "1")
+
+	dataDir := t.TempDir()
+	workspaceDir := t.TempDir()
+	subDir := filepath.Join(workspaceDir, "subpkg")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolvedSub, err := filepath.EvalSymlinks(subDir)
+	if err != nil {
+		resolvedSub = subDir
+	}
+
+	m := &Manager{grace: 80 * time.Millisecond, shellIdle: 2 * time.Second}
+	m.SetDataDir(dataDir)
+	defer m.Close()
+
+	key := Key{Agent: "agent-1", ID: "term-zsh"}
+	s, v, _, err := m.AttachWithOptions(key, workspaceDir, 100, 30, AttachOptions{
+		Start:          true,
+		ClientID:       "desk",
+		ClientType:     "desktop",
+		Proto:          3,
+		InitialCommand: "cd subpkg && printf 'INIT_CMD_OK\\n'",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Detach(key, s, v)
+
+	readUntilText(t, s, v, "INIT_CMD_OK")
+
+	// Live OSC 7 must update Directory() and List() cwd after cd subpkg.
+	waitForCondition(t, 4*time.Second, func() bool {
+		got := s.Directory()
+		if resolved, err := filepath.EvalSymlinks(got); err == nil {
+			got = resolved
+		}
+		return got == resolvedSub
+	}, "live OSC 7 cwd update")
+
+	// Run a failing command and verify OSC 133 captures lastCommand & exitCode.
+	if !s.Input(t.Context(), v, []byte("sh -c 'echo BOOM_ERR; exit 3'\r")) {
+		t.Fatal("Input failed")
+	}
+	readUntilText(t, s, v, "BOOM_ERR")
+	waitForCondition(t, 4*time.Second, func() bool {
+		list := m.List("agent-1", "")
+		return len(list) == 1 && list[0].LastExitCode != nil && *list[0].LastExitCode == 3
+	}, "live OSC 133 exit code capture")
+
+	snap, err := m.Snapshot(key, 40, DefaultSnapshotBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.ExitCode == nil || *snap.ExitCode != 3 {
+		t.Fatalf("Snapshot ExitCode = %v, want 3", snap.ExitCode)
+	}
+	if !strings.Contains(snap.Text, "BOOM_ERR") {
+		t.Fatalf("Snapshot Text = %q, want BOOM_ERR", snap.Text)
+	}
+}
+
+func TestColdHistoryPersistsAcrossRestartAndClearsOnTerminate(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HISTFILE", "/dev/null")
+	dataDir := t.TempDir()
+	workspaceDir := t.TempDir()
+	key := Key{Agent: "agent-1", ID: "term-cold"}
+
+	m1 := &Manager{grace: 80 * time.Millisecond, shellIdle: 2 * time.Second}
+	m1.SetDataDir(dataDir)
+	s1, v1, _, err := m1.AttachWithOptions(key, workspaceDir, 90, 24, AttachOptions{
+		Start: true, ClientID: "desk", ClientType: "desktop",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s1.Input(t.Context(), v1, []byte("stty -echo; printf 'PERSISTED_LINE_42\\n'\r")) {
+		t.Fatal("Input failed")
+	}
+	readUntilText(t, s1, v1, "PERSISTED_LINE_42")
+	// Simulate clean server shutdown / desktop update restart.
+	m1.Close()
+
+	// Fresh Manager with the same DataDir cold-restores prior scrollback + divider.
+	m2 := &Manager{grace: 80 * time.Millisecond, shellIdle: 2 * time.Second}
+	m2.SetDataDir(dataDir)
+	defer m2.Close()
+	s2, v2, started, err := m2.AttachWithOptions(key, workspaceDir, 90, 24, AttachOptions{
+		Start: true, ClientID: "desk", ClientType: "desktop",
+	}, nil)
+	if err != nil || !started || s2 == nil {
+		t.Fatalf("cold restore attach failed: s=%v started=%v err=%v", s2, started, err)
+	}
+	if !v2.Restored {
+		t.Fatal("expected Viewer.Restored=true on cold restore")
+	}
+	out, _, _ := readUntilText(t, s2, v2, "Session restored")
+	if !strings.Contains(out, "PERSISTED_LINE_42") {
+		t.Fatalf("cold restore replay missing persisted output: %q", out)
+	}
+
+	// Explicit Terminate must delete the persisted cold history.
+	m2.Terminate(key)
+	if _, ok := loadPersistedHistory(dataDir, key); ok {
+		t.Fatal("expected Terminate to delete persisted cold history")
+	}
 }

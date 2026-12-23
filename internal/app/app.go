@@ -200,6 +200,7 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		textGenModelCache:        make(map[string]cachedTextGenModels),
 		textGenTitleSem:          make(chan struct{}, maxConcurrentTitleGens),
 	}
+	a.Terminals.SetDataDir(dir)
 	a.mcpGateway = newMCPGateway(a)
 	a.registerBuiltinChannelAdapters()
 	if err = migrateAgentPermissionPolicies(ctx, s); err != nil {

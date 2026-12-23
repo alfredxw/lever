@@ -549,6 +549,7 @@ const (
 	FeatureDesktop           = "desktop_v1"
 	FeatureTerminal          = "terminal_v1"
 	FeatureTerminalV2        = "terminal_v2"
+	FeatureTerminalV3        = "terminal_v3"
 	FeatureDelegationTargets = "delegation_targets_v1"
 	FeatureDelegate          = "delegation_v1"
 	FeatureManage            = "agent_manage_v1"

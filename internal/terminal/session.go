@@ -35,29 +35,31 @@ type Key struct {
 
 // AttachOptions configures a single viewer attachment to a terminal session.
 type AttachOptions struct {
-	Start      bool
-	ClientID   string
-	ClientType string // "desktop" (default) or "mobile"
-	Mode       string // "control" (default) or "observe"
-	AfterSeq   int64  // >0 requests incremental replay after this frame sequence
-	Generation string // session generation matching AfterSeq
+	Start          bool
+	ClientID       string
+	ClientType     string // "desktop" (default), "web", or "mobile"
+	Mode           string // "control", "observe", or "" (auto)
+	AfterSeq       int64  // >0 requests incremental replay after this frame sequence
+	Generation     string // session generation matching AfterSeq
+	Proto          int    // 0/2 = legacy, 3 = live state frames + server init command
+	InitialCommand string // optional one-shot launch command gated on prompt readiness
 }
 
 // Summary describes an active or recently exited interactive shell session.
 type Summary struct {
-	ID          string `json:"id"`
-	AgentID     string `json:"agentId"`
-	SessionID   string `json:"sessionId,omitempty"`
-	Cwd         string `json:"cwd"`
-	Cols        int    `json:"cols"`
-	Rows        int    `json:"rows"`
+	ID           string `json:"id"`
+	AgentID      string `json:"agentId"`
+	SessionID    string `json:"sessionId,omitempty"`
+	Cwd          string `json:"cwd"`
+	Cols         int    `json:"cols"`
+	Rows         int    `json:"rows"`
 	Status       string `json:"status"`
 	ExitCode     *int   `json:"exitCode,omitempty"`
 	LastCommand  string `json:"lastCommand,omitempty"`
 	LastExitCode *int   `json:"lastExitCode,omitempty"`
 	ViewerCount  int    `json:"viewerCount"`
-	CreatedAt   string `json:"createdAt"`
-	UpdatedAt   string `json:"updatedAt"`
+	CreatedAt    string `json:"createdAt"`
+	UpdatedAt    string `json:"updatedAt"`
 }
 
 func normalizeMode(mode string) string {
@@ -67,11 +69,30 @@ func normalizeMode(mode string) string {
 	return "control"
 }
 
-func normalizeClientType(kind string) string {
-	if kind == "mobile" {
-		return "mobile"
+func resolveAttachMode(rawMode, clientType string, hasController bool) string {
+	if rawMode == "observe" {
+		return "observe"
 	}
-	return "desktop"
+	if rawMode == "control" {
+		return "control"
+	}
+	// When another client already controls the terminal, remote web/mobile
+	// viewers attach in observe mode by default so they never shrink desktop.
+	if hasController && clientType != "desktop" {
+		return "observe"
+	}
+	return "control"
+}
+
+func normalizeClientType(kind string) string {
+	switch kind {
+	case "mobile":
+		return "mobile"
+	case "web":
+		return "web"
+	default:
+		return "desktop"
+	}
 }
 
 // Manager's zero value is ready to use.
@@ -80,9 +101,22 @@ type Manager struct {
 	sessions  map[Key]*Session
 	closed    bool
 	ended     map[Key]time.Time
+	dataDir   string
 	grace     time.Duration // zero uses reconnectGrace
 	shellIdle time.Duration // zero uses defaultShellIdleTTL
 	genSeq    atomic.Uint64
+}
+
+// SetDataDir configures the state directory for shell wrappers and cold-restore
+// scrollback snapshots, pruning expired history files asynchronously.
+func (m *Manager) SetDataDir(dir string) {
+	dir = strings.TrimSpace(dir)
+	m.mu.Lock()
+	m.dataDir = dir
+	m.mu.Unlock()
+	if dir != "" {
+		go prunePersistedHistory(dir)
+	}
 }
 
 func (m *Manager) reconnectGrace() time.Duration {
@@ -99,6 +133,13 @@ func (m *Manager) shellIdleGrace() time.Duration {
 	return defaultShellIdleTTL
 }
 
+func (m *Manager) restoreSizeGrace() time.Duration {
+	if m.grace > 0 && m.grace < remoteRestoreGrace {
+		return m.grace / 2
+	}
+	return remoteRestoreGrace
+}
+
 func (m *Manager) nextGeneration() string {
 	return strconv.FormatUint(m.genSeq.Add(1), 36)
 }
@@ -110,10 +151,10 @@ func (m *Manager) Attach(key Key, cwd string, cols, rows int, start bool, lease 
 }
 
 // AttachWithOptions attaches a viewer (supporting multiple concurrent viewers,
-// seamless same-clientId replacement, observe/control modes, and incremental
-// sequence resume) or starts an interactive shell when opts.Start is true.
+// seamless same-clientId replacement, single-controller arbitration, observe
+// mode, incremental sequence resume, and cold restore) or starts an interactive
+// shell when opts.Start is true.
 func (m *Manager) AttachWithOptions(key Key, cwd string, cols, rows int, opts AttachOptions, lease func()) (*Session, *Viewer, bool, error) {
-	opts.Mode = normalizeMode(opts.Mode)
 	opts.ClientType = normalizeClientType(opts.ClientType)
 
 	m.mu.Lock()
@@ -127,7 +168,7 @@ func (m *Manager) AttachWithOptions(key Key, cwd string, cols, rows int, opts At
 			return nil, nil, false, ErrBusy
 		default:
 		}
-		if key.Worktree == "" && s.cmd.Dir != cwd {
+		if key.Worktree == "" && s.scopeCwd != cwd {
 			return nil, nil, false, errors.New("terminal working directory has changed")
 		}
 		s.mu.Lock()
@@ -157,16 +198,30 @@ func (m *Manager) AttachWithOptions(key Key, cwd string, cols, rows int, opts At
 	if !opts.Start || time.Now().Before(m.ended[key]) {
 		return nil, nil, false, nil
 	}
-	s, err := m.startLocked(key, shellCommand(), cwd, cols, rows, lease, true)
+	dataDir := m.dataDir
+	saved, hasSaved := loadPersistedHistory(dataDir, key)
+	launchCwd := cwd
+	if hasSaved {
+		launchCwd = resolveRestoredCwd(cwd, saved.Cwd)
+	}
+	cmd, extraEnv := shellCommand(dataDir)
+	s, err := m.startLocked(key, cmd, extraEnv, cwd, launchCwd, cols, rows, lease, true)
 	if err != nil {
 		return nil, nil, false, err
 	}
 	s.mu.Lock()
+	if hasSaved && saved.Replay != "" {
+		s.restored = true
+		s.screen.Write([]byte(saved.Replay + "\r\n\x1b[2m─── Session restored ───\x1b[0m\r\n"))
+	}
 	viewer := s.attachLocked(opts, Size{Cols: cols, Rows: rows})
 	if viewer.mode == "control" {
 		s.controller = viewer
 	}
 	s.mu.Unlock()
+	if opts.InitialCommand != "" {
+		s.QueueInitialCommand(opts.InitialCommand)
+	}
 	go s.readOutput(func() { m.onSessionExit(key, s) })
 	go s.writeInput()
 	return s, viewer, true, nil
@@ -212,20 +267,24 @@ func (m *Manager) List(agentID, sessionID string) []Summary {
 				exitCode = &code
 			}
 		}
+		liveCwd := it.s.screen.Cwd()
+		if liveCwd == "" {
+			liveCwd = it.s.cmd.Dir
+		}
 		out = append(out, Summary{
-			ID:          it.key.ID,
-			AgentID:     it.key.Agent,
-			SessionID:   it.key.Conversation,
-			Cwd:         it.s.cmd.Dir,
-			Cols:        it.s.size.Cols,
-			Rows:        it.s.size.Rows,
+			ID:           it.key.ID,
+			AgentID:      it.key.Agent,
+			SessionID:    it.key.Conversation,
+			Cwd:          liveCwd,
+			Cols:         it.s.size.Cols,
+			Rows:         it.s.size.Rows,
 			Status:       status,
 			ExitCode:     exitCode,
-			LastCommand:  it.s.osc.lastCommand,
-			LastExitCode: cloneIntPtr(it.s.osc.lastExitCode),
+			LastCommand:  it.s.screen.lastCommand,
+			LastExitCode: cloneIntPtr(it.s.screen.lastExitCode),
 			ViewerCount:  len(it.s.viewers),
-			CreatedAt:   it.s.createdAt.UTC().Format(time.RFC3339Nano),
-			UpdatedAt:   it.s.updatedAt.UTC().Format(time.RFC3339Nano),
+			CreatedAt:    it.s.createdAt.UTC().Format(time.RFC3339Nano),
+			UpdatedAt:    it.s.updatedAt.UTC().Format(time.RFC3339Nano),
 		})
 		it.s.mu.Unlock()
 	}
@@ -264,7 +323,7 @@ func (m *Manager) startProcess(key Key, cmd *exec.Cmd, cwd string, lease func(),
 	if m.sessions[key] != nil || time.Now().Before(m.ended[key]) {
 		return false, nil
 	}
-	s, err := m.startLocked(key, cmd, cwd, 80, 16, lease, false)
+	s, err := m.startLocked(key, cmd, nil, cwd, cwd, 80, 16, lease, false)
 	if err != nil {
 		return false, err
 	}
@@ -305,11 +364,11 @@ func (m *Manager) onSessionExit(key Key, s *Session) {
 	s.expiry = time.AfterFunc(m.reconnectGrace(), func() { m.expire(key, s, gen) })
 }
 
-func (m *Manager) startLocked(key Key, cmd *exec.Cmd, cwd string, cols, rows int, lease func(), shell bool) (*Session, error) {
+func (m *Manager) startLocked(key Key, cmd *exec.Cmd, extraEnv []string, scopeCwd, launchCwd string, cols, rows int, lease func(), shell bool) (*Session, error) {
 	if len(m.sessions) >= 32 {
 		return nil, errors.New("close an existing terminal before opening another")
 	}
-	s, err := newSession(cmd, cwd, cols, rows, lease, m.nextGeneration(), shell)
+	s, err := newSession(cmd, extraEnv, scopeCwd, launchCwd, cols, rows, lease, m.nextGeneration(), shell)
 	if err != nil {
 		return nil, err
 	}
@@ -332,8 +391,13 @@ func (m *Manager) Detach(key Key, s *Session, viewer *Viewer) {
 		return
 	}
 	delete(s.viewers, viewer)
-	s.releaseControllerLocked(viewer)
-	s.signalLocked()
+	wasController := s.controller == viewer
+	if wasController {
+		s.releaseControllerLocked(viewer, m.restoreSizeGrace())
+	} else {
+		s.stateVer++
+		s.signalLocked()
+	}
 	if len(s.viewers) > 0 {
 		return
 	}
@@ -367,6 +431,7 @@ func (m *Manager) expire(key Key, expected *Session, gen uint64) {
 
 func (m *Manager) terminate(key Key, expected *Session, expectedGen uint64, tombstone bool) {
 	m.mu.Lock()
+	dataDir := m.dataDir
 	s := m.sessions[key]
 	if expected != nil {
 		if s != expected {
@@ -393,15 +458,23 @@ func (m *Manager) terminate(key Key, expected *Session, expectedGen uint64, tomb
 			}
 		}
 		m.ended[key] = now.Add(m.reconnectGrace())
+		deletePersistedHistory(dataDir, key)
 	}
 	if s == nil {
 		m.mu.Unlock()
 		return
 	}
+	var toSave *persistedHistory
+	if !tombstone && s.shell && dataDir != "" {
+		toSave = s.captureColdHistory()
+	}
 	// Keep the entry reserved while stopping it. Shutdown can still wait
 	// for its cleanup, and a concurrent attach sees Closing.
 	s.beginClose()
 	m.mu.Unlock()
+	if toSave != nil {
+		savePersistedHistory(dataDir, key, *toSave)
+	}
 	s.close()
 	m.mu.Lock()
 	if m.sessions[key] == s {
@@ -413,15 +486,28 @@ func (m *Manager) terminate(key Key, expected *Session, expectedGen uint64, tomb
 func (m *Manager) Close() {
 	m.mu.Lock()
 	m.closed = true
-	sessions := make([]*Session, 0, len(m.sessions))
-	for _, s := range m.sessions {
+	dataDir := m.dataDir
+	type closingEntry struct {
+		key  Key
+		s    *Session
+		save *persistedHistory
+	}
+	sessions := make([]closingEntry, 0, len(m.sessions))
+	for k, s := range m.sessions {
+		var save *persistedHistory
+		if s.shell && dataDir != "" {
+			save = s.captureColdHistory()
+		}
 		s.beginClose()
-		sessions = append(sessions, s)
+		sessions = append(sessions, closingEntry{key: k, s: s, save: save})
 	}
 	m.mu.Unlock()
 	var waiting sync.WaitGroup
-	for _, s := range sessions {
-		waiting.Go(s.close)
+	for _, entry := range sessions {
+		if entry.save != nil {
+			savePersistedHistory(dataDir, entry.key, *entry.save)
+		}
+		waiting.Go(entry.s.close)
 	}
 	waiting.Wait()
 	m.mu.Lock()
@@ -431,25 +517,33 @@ func (m *Manager) Close() {
 
 type Session struct {
 	xpty.Pty
-	done       chan struct{}
-	readDone   chan struct{}
-	settled    chan struct{}
-	Closing    chan struct{}
-	cmd        *exec.Cmd
-	stop       func()
-	release    func()
-	generation string
-	shell      bool
-	runToExit  bool
-	createdAt  time.Time
-	closing    sync.Once
-	once       sync.Once
-	ptyOnce    sync.Once
+	done            chan struct{}
+	readDone        chan struct{}
+	settled         chan struct{}
+	Closing         chan struct{}
+	promptReady     chan struct{}
+	outputSeen      chan struct{}
+	cmd             *exec.Cmd
+	scopeCwd        string
+	stop            func()
+	release         func()
+	generation      string
+	shell           bool
+	runToExit       bool
+	restored        bool
+	createdAt       time.Time
+	closing         sync.Once
+	once            sync.Once
+	ptyOnce         sync.Once
+	promptReadyOnce sync.Once
+	initCmdOnce     sync.Once
 
 	mu            sync.Mutex
 	viewers       map[*Viewer]struct{}
 	controller    *Viewer
 	restoreSize   Size
+	restoreTimer  *time.Timer
+	restoreGen    uint64
 	input         chan terminalWrite
 	resizeCh      chan struct{}
 	pendingResize *Size
@@ -457,15 +551,16 @@ type Session struct {
 	expiryGen     uint64      // guarded by Manager.mu and Session.mu
 	size          Size
 	history       outputHistory
-	osc           oscMetadata
+	screen        *vtScreen
+	stateVer      uint64
 	changed       chan struct{}
 	updatedAt     time.Time
 	exited        bool
 }
 
-func newSession(cmd *exec.Cmd, cwd string, cols, rows int, lease func(), generation string, shell bool) (*Session, error) {
-	cmd.Dir = cwd
-	cmd.Env = environment(cmd.Env)
+func newSession(cmd *exec.Cmd, extraEnv []string, scopeCwd, launchCwd string, cols, rows int, lease func(), generation string, shell bool) (*Session, error) {
+	cmd.Dir = launchCwd
+	cmd.Env = environment(cmd.Env, extraEnv)
 	prepareCommand(cmd)
 	p, err := xpty.NewPty(cols, rows)
 	if err != nil {
@@ -486,16 +581,25 @@ func newSession(cmd *exec.Cmd, cwd string, cols, rows int, lease func(), generat
 	p = wrapPTY(p)
 	now := time.Now()
 	s := &Session{
-		Pty: p, cmd: cmd, stop: stop, done: done, readDone: make(chan struct{}), settled: make(chan struct{}), release: lease,
+		Pty: p, cmd: cmd, scopeCwd: scopeCwd, stop: stop, done: done,
+		readDone: make(chan struct{}), settled: make(chan struct{}), release: lease,
 		generation: generation, shell: shell, createdAt: now, updatedAt: now,
-		Closing:  make(chan struct{}),
-		changed:  make(chan struct{}),
-		viewers:  make(map[*Viewer]struct{}),
-		input:    make(chan terminalWrite, 64),
-		resizeCh: make(chan struct{}, 1),
-		history:  outputHistory{first: 1, size: Size{cols, rows}},
-		size:     Size{cols, rows},
+		Closing:     make(chan struct{}),
+		promptReady: make(chan struct{}),
+		outputSeen:  make(chan struct{}, 1),
+		changed:     make(chan struct{}),
+		viewers:     make(map[*Viewer]struct{}),
+		input:       make(chan terminalWrite, 64),
+		resizeCh:    make(chan struct{}, 1),
+		history:     outputHistory{first: 1, size: Size{cols, rows}},
+		size:        Size{cols, rows},
 	}
+	s.screen = newVTScreen(cols, rows, launchCwd, func() {
+		s.promptReadyOnce.Do(func() { close(s.promptReady) })
+	}, func() {
+		// Called under s.mu while screen.Write runs.
+		s.stateVer++
+	})
 	go func() {
 		_ = xpty.WaitProcess(context.Background(), cmd)
 		close(s.done)
@@ -509,7 +613,6 @@ func newSession(cmd *exec.Cmd, cwd string, cols, rows int, lease func(), generat
 			drain.Stop()
 		case <-drain.C:
 			s.closePTY()
-			// Wait briefly for readOutput to observe EOF and mark exited.
 			waitRead := time.NewTimer(time.Second)
 			select {
 			case <-s.readDone:
@@ -525,6 +628,35 @@ func newSession(cmd *exec.Cmd, cwd string, cols, rows int, lease func(), generat
 	return s, nil
 }
 
+func (s *Session) noteOutputActivityLocked() {
+	select {
+	case s.outputSeen <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Session) captureColdHistory() *persistedHistory {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.screen == nil {
+		return nil
+	}
+	replay := s.screen.RenderColdHistory(persistedHistoryMaxBytes)
+	if strings.TrimSpace(replay) == "" {
+		return nil
+	}
+	cwd := s.screen.Cwd()
+	if cwd == "" {
+		cwd = s.cmd.Dir
+	}
+	return &persistedHistory{
+		Cwd:    cwd,
+		Cols:   s.size.Cols,
+		Rows:   s.size.Rows,
+		Replay: replay,
+	}
+}
+
 func (s *Session) ExitCode() int {
 	<-s.settled
 	if s.cmd.ProcessState == nil {
@@ -533,12 +665,28 @@ func (s *Session) ExitCode() int {
 	return s.cmd.ProcessState.ExitCode()
 }
 
-func (s *Session) Directory() string { return s.cmd.Dir }
+func (s *Session) Directory() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.screen != nil && s.screen.Cwd() != "" {
+		return s.screen.Cwd()
+	}
+	return s.cmd.Dir
+}
 
 func (s *Session) ViewerCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.viewers)
+}
+
+func (s *Session) ControllerType() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.controller == nil {
+		return ""
+	}
+	return s.controller.clientType
 }
 
 func (s *Session) closePTY() { s.ptyOnce.Do(func() { closePTY(s.Pty) }) }
@@ -548,6 +696,9 @@ func (s *Session) beginClose() {
 		s.expiry.Stop()
 		s.expiry = nil
 	}
+	s.mu.Lock()
+	s.cancelRestoreTimerLocked()
+	s.mu.Unlock()
 	s.closing.Do(func() { close(s.Closing) })
 }
 
@@ -556,23 +707,39 @@ func (s *Session) close() {
 		s.stop()
 		s.closePTY()
 		<-s.settled
+		s.mu.Lock()
+		scr := s.screen
+		s.mu.Unlock()
+		if scr != nil {
+			scr.Close()
+		}
 	})
 }
 
 func ValidSize(cols, rows int) bool { return cols >= 2 && cols <= 500 && rows >= 1 && rows <= 300 }
 
-func environment(base []string) []string {
+func environment(base, extra []string) []string {
 	if base == nil {
 		base = device.Environment()
 	}
 	base = device.StripControlPlaneEnv(base)
+	extraKeys := make(map[string]bool, len(extra))
+	for _, entry := range extra {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			extraKeys[strings.ToUpper(key)] = true
+		}
+	}
 	var env []string
 	for _, entry := range base {
 		key, _, _ := strings.Cut(entry, "=")
-		switch strings.ToUpper(key) {
+		upper := strings.ToUpper(key)
+		switch upper {
 		case "TERM", "COLORTERM", "TERM_PROGRAM", "NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE",
 			"TMUX", "TMUX_PANE", "STY", "WINDOW", "ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID",
-			"ELECTRON_RUN_AS_NODE", "ELECTRON_RENDERER_PORT":
+			"ELECTRON_RUN_AS_NODE", "ELECTRON_RENDERER_PORT", "LEVER_ORIG_ZDOTDIR":
+			continue
+		}
+		if extraKeys[upper] {
 			continue
 		}
 		env = append(env, entry)
@@ -580,5 +747,6 @@ func environment(base []string) []string {
 	if os.Getenv("LANG") == "" {
 		env = append(env, "LANG=en_US.UTF-8")
 	}
+	env = append(env, extra...)
 	return append(env, "TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=Lever")
 }

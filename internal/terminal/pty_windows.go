@@ -12,13 +12,16 @@ import (
 	"lever/internal/device"
 )
 
-func shellCommand() *exec.Cmd {
+func shellCommand(_ string) (*exec.Cmd, []string) {
 	for _, name := range []string{"pwsh.exe", "powershell.exe"} {
 		if path, err := device.Executable(name); err == nil {
-			return exec.Command(path, "-NoLogo")
+			if shellIntegrationEnabled() {
+				return exec.Command(path, "-NoLogo", "-NoExit", "-EncodedCommand", encodePowerShellCommand(powershellIntegrationScript)), nil
+			}
+			return exec.Command(path, "-NoLogo"), nil
 		}
 	}
-	return exec.Command("cmd.exe")
+	return exec.Command("cmd.exe"), nil
 }
 
 func setupCommand(script string) *exec.Cmd {

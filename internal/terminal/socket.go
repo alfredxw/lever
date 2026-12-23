@@ -59,17 +59,20 @@ func (m *Manager) ServeSocket(w http.ResponseWriter, r *http.Request, key Key, c
 	if afterSeq < 0 {
 		afterSeq = 0
 	}
+	proto, _ := strconv.Atoi(query.Get("proto"))
 	mode := query.Get("mode")
 	if options.OutputOnly {
 		mode = "observe"
 	}
 	attachOpts := AttachOptions{
-		Start:      options.Shell && query.Get("start") == "1",
-		ClientID:   query.Get("clientId"),
-		ClientType: query.Get("clientType"),
-		Mode:       mode,
-		AfterSeq:   afterSeq,
-		Generation: query.Get("generation"),
+		Start:          options.Shell && query.Get("start") == "1",
+		ClientID:       query.Get("clientId"),
+		ClientType:     query.Get("clientType"),
+		Mode:           mode,
+		AfterSeq:       afterSeq,
+		Generation:     query.Get("generation"),
+		Proto:          proto,
+		InitialCommand: query.Get("initialCommand"),
 	}
 	session, viewer, started, err := m.AttachWithOptions(key, cwd, cols, rows, attachOpts, release)
 	if err != nil {
@@ -94,7 +97,7 @@ func (m *Manager) ServeSocket(w http.ResponseWriter, r *http.Request, key Key, c
 	serveTerminal(r.Context(), conn, session, viewer, options.OutputOnly, options.Allowed)
 }
 
-// An attachment reads replay and live frames from the session ring buffer.
+// An attachment reads replay and live frames from the session.
 // Each rendered binary frame returns a credit to the current connection only.
 func serveTerminal(parent context.Context, conn *websocket.Conn, session *Session, viewer *Viewer, outputOnly bool, allowed func(context.Context) bool) {
 	conn.SetReadLimit(256 << 10)
@@ -118,15 +121,19 @@ func serveTerminal(parent context.Context, conn *websocket.Conn, session *Sessio
 	}
 	sendReplay := func(resync bool) error {
 		payload := map[string]any{
-			"type":        "replay",
-			"cols":        viewer.Size.Cols,
-			"rows":        viewer.Size.Rows,
-			"trimmed":     viewer.Trimmed,
-			"incremental": viewer.Incremental,
-			"generation":  viewer.Generation,
-			"seq":         viewer.StartSeq,
-			"mode":        session.ViewerMode(viewer),
-			"viewerCount": session.ViewerCount(),
+			"type":           "replay",
+			"cols":           viewer.Size.Cols,
+			"rows":           viewer.Size.Rows,
+			"trimmed":        viewer.Trimmed,
+			"incremental":    viewer.Incremental,
+			"generation":     viewer.Generation,
+			"seq":            viewer.StartSeq,
+			"mode":           session.ViewerMode(viewer),
+			"controllerType": session.ControllerType(),
+			"viewerCount":    session.ViewerCount(),
+		}
+		if viewer.Restored {
+			payload["restored"] = true
 		}
 		if resync {
 			payload["resync"] = true
@@ -158,7 +165,7 @@ func serveTerminal(parent context.Context, conn *websocket.Conn, session *Sessio
 				return
 			case <-credits:
 			}
-			frame, replayed, resync := session.Next(ctx, viewer)
+			frame, state, replayed, resync := session.Next(ctx, viewer)
 			if resync {
 				returnCredit(credits)
 				size = viewer.Size
@@ -172,15 +179,38 @@ func serveTerminal(parent context.Context, conn *websocket.Conn, session *Sessio
 				returnCredit(credits)
 				readyOnce.Do(func() { close(ready) })
 				if err := writeJSON(map[string]any{
-					"type":        "ready",
-					"cwd":         session.Directory(),
-					"seq":         lastSeq,
-					"generation":  viewer.Generation,
-					"mode":        session.ViewerMode(viewer),
-					"viewerCount": session.ViewerCount(),
-					"cols":        size.Cols,
-					"rows":        size.Rows,
+					"type":           "ready",
+					"cwd":            session.Directory(),
+					"seq":            lastSeq,
+					"generation":     viewer.Generation,
+					"mode":           session.ViewerMode(viewer),
+					"controllerType": session.ControllerType(),
+					"viewerCount":    session.ViewerCount(),
+					"cols":           size.Cols,
+					"rows":           size.Rows,
 				}); err != nil {
+					return
+				}
+				continue
+			}
+			if state != nil {
+				returnCredit(credits)
+				payload := map[string]any{
+					"type":           "state",
+					"mode":           state.Mode,
+					"controllerType": state.ControllerType,
+					"viewerCount":    state.ViewerCount,
+					"cols":           state.Cols,
+					"rows":           state.Rows,
+					"cwd":            state.Cwd,
+				}
+				if state.LastCommand != "" {
+					payload["lastCommand"] = state.LastCommand
+				}
+				if state.LastExitCode != nil {
+					payload["lastExitCode"] = *state.LastExitCode
+				}
+				if err := writeJSON(payload); err != nil {
 					return
 				}
 				continue
@@ -267,7 +297,8 @@ func serveTerminal(parent context.Context, conn *websocket.Conn, session *Sessio
 			continue
 		}
 		var message struct {
-			Type string `json:"type"`
+			Type    string `json:"type"`
+			Command string `json:"command"`
 			Size
 		}
 		if json.Unmarshal(data, &message) != nil {
@@ -284,12 +315,22 @@ func serveTerminal(parent context.Context, conn *websocket.Conn, session *Sessio
 			if outputOnly || !writable {
 				continue
 			}
+			if ValidSize(message.Cols, message.Rows) {
+				session.ResizeFor(viewer, message.Cols, message.Rows)
+			}
 			session.SetMode(viewer, "control")
 		case "observe":
 			if !writable {
 				continue
 			}
 			session.SetMode(viewer, "observe")
+		case "init":
+			if outputOnly || !writable || message.Command == "" {
+				continue
+			}
+			if session.ViewerMode(viewer) == "control" {
+				session.QueueInitialCommand(message.Command)
+			}
 		default:
 			return
 		}

@@ -71,6 +71,7 @@ type TerminalRequest struct {
 	ClientType string `json:"clientType,omitempty"`
 	AfterSeq   int64  `json:"afterSeq,omitempty"`
 	Generation string `json:"generation,omitempty"`
+	Proto      int    `json:"proto,omitempty"`
 }
 
 func validMobileTerminalID(id string) bool {
@@ -137,6 +138,9 @@ func (m *MobileTerminal) Open(dir *MobileDirectory, args TerminalRequest) (strin
 	}
 	if args.Generation != "" {
 		values.Set("generation", args.Generation)
+	}
+	if args.Proto > 0 && (args.Proto < 3 || st.Supports(p.FeatureTerminalV3)) {
+		values.Set("proto", strconv.Itoa(args.Proto))
 	}
 	return m.openPeerSocket(dir, n, args.Node, "/terminal", route, values.Encode())
 }

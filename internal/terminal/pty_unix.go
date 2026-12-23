@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -210,12 +211,33 @@ func (u *cancelableUnixPTY) Close() error {
 	return err
 }
 
-func shellCommand() *exec.Cmd {
+func shellCommand(dataDir string) (*exec.Cmd, []string) {
 	shell := os.Getenv("SHELL")
 	if shell == "" {
 		shell = "/bin/sh"
 	}
-	return exec.Command(shell, "-l")
+	if !shellIntegrationEnabled() {
+		return exec.Command(shell, "-l"), nil
+	}
+	switch strings.ToLower(filepath.Base(shell)) {
+	case "zsh":
+		if dir, err := ensureZshWrapperDir(dataDir); err == nil {
+			extra := []string{"ZDOTDIR=" + dir}
+			if orig := os.Getenv("ZDOTDIR"); orig != "" {
+				if _, statErr := os.Stat(filepath.Join(orig, zshWrapperMarker)); statErr != nil {
+					extra = append(extra, "LEVER_ORIG_ZDOTDIR="+orig)
+				}
+			}
+			return exec.Command(shell, "-l"), extra
+		}
+	case "bash":
+		if rcfile, err := ensureBashWrapperFile(dataDir); err == nil {
+			return exec.Command(shell, "--rcfile", rcfile, "-i"), nil
+		}
+	case "fish":
+		return exec.Command(shell, "-l", "-C", fishIntegrationScript), nil
+	}
+	return exec.Command(shell, "-l"), nil
 }
 
 func setupCommand(script string) *exec.Cmd { return exec.Command("/bin/sh", "-c", script) }
@@ -227,25 +249,47 @@ func prepareCommand(cmd *exec.Cmd) {
 
 func ownPTY(p xpty.Pty, cmd *exec.Cmd, done <-chan struct{}) (func(), error) {
 	pty := p.(*xpty.UnixPty)
+	slaveTTY := strings.TrimPrefix(pty.Slave().Name(), "/dev/")
 	_ = pty.Slave().Close()
+	selfPID := os.Getpid()
+	selfPGID := syscall.Getpgrp()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			// Job control puts background jobs in separate process groups too.
-			// Query only process IDs, then verify kernel session ownership before
-			// signalling a group. Shell-specific hangup handlers are not sufficient.
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			pids, _ := exec.CommandContext(ctx, "ps", "-axo", "pid=").Output()
-			cancel()
+			// Job control puts background jobs in separate process groups within
+			// the PTY's session. While the shell is alive, query only processes
+			// attached to this slave TTY (O(1) TTY); once the leader has exited,
+			// BSD/macOS clears the controlling TTY on orphaned session members,
+			// so fall back to a session-verified scan to catch lingering jobs.
 			groups := map[int]bool{}
-			for _, value := range strings.Fields(string(pids)) {
-				pid, _ := strconv.Atoi(value)
-				if pid <= 0 || pid == cmd.Process.Pid {
+			shellExited := false
+			select {
+			case <-done:
+				shellExited = true
+			default:
+			}
+			var psArgs []string
+			if !shellExited && slaveTTY != "" {
+				psArgs = []string{"-t", slaveTTY, "-o", "pid=,pgid="}
+			} else {
+				psArgs = []string{"-axo", "pid=,pgid="}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			out, _ := exec.CommandContext(ctx, "ps", psArgs...).Output()
+			cancel()
+			for _, line := range strings.Split(string(out), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) < 2 {
+					continue
+				}
+				pid, _ := strconv.Atoi(fields[0])
+				pgid, _ := strconv.Atoi(fields[1])
+				if pid <= 0 || pid == cmd.Process.Pid || pid == selfPID {
 					continue
 				}
 				if session, err := unix.Getsid(pid); err == nil && session == cmd.Process.Pid {
-					if group, err := unix.Getpgid(pid); err == nil && group > 0 && group != cmd.Process.Pid {
-						groups[group] = true
+					if pgid > 0 && pgid != cmd.Process.Pid && pgid != selfPGID {
+						groups[pgid] = true
 					}
 					// A freshly forked job may still be moving into its own group.
 					_ = syscall.Kill(pid, syscall.SIGKILL)
@@ -253,12 +297,12 @@ func ownPTY(p xpty.Pty, cmd *exec.Cmd, done <-chan struct{}) (func(), error) {
 			}
 			// Keep foreground cleanup available even when ps is unavailable.
 			_ = pty.Control(func(fd uintptr) {
-				if group, err := unix.IoctlGetInt(int(fd), unix.TIOCGPGRP); err == nil && group > 0 && group != cmd.Process.Pid {
+				if group, err := unix.IoctlGetInt(int(fd), unix.TIOCGPGRP); err == nil && group > 0 && group != cmd.Process.Pid && group != selfPGID {
 					groups[group] = true
 				}
 			})
 			for group := range groups {
-				_ = syscall.Kill(-group, syscall.SIGKILL)
+				sweepProcessGroup(group, 150*time.Millisecond)
 			}
 			select {
 			case <-done:
@@ -271,10 +315,28 @@ func ownPTY(p xpty.Pty, cmd *exec.Cmd, done <-chan struct{}) (func(), error) {
 			select {
 			case <-done:
 			case <-time.After(500 * time.Millisecond):
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				sweepProcessGroup(cmd.Process.Pid, 250*time.Millisecond)
 			}
 		})
 	}, nil
+}
+
+// sweepProcessGroup repeatedly signals a process group with SIGKILL until ESRCH
+// or timeout to close macOS's fork-vs-kill ordering window.
+func sweepProcessGroup(pgid int, within time.Duration) {
+	if pgid <= 0 {
+		return
+	}
+	deadline := time.Now().Add(within)
+	for {
+		if err := syscall.Kill(-pgid, syscall.SIGKILL); err == syscall.ESRCH {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func finishPTY(s *Session) { s.stop() }
