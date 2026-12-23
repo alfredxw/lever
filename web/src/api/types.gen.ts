@@ -1009,6 +1009,95 @@ export interface LocalStats {
 }
 
 //////////
+// source: plugin_sources.go
+
+/**
+ * PluginSource represents a configured plugin registry or discovery feed.
+ */
+export interface PluginSource {
+  id: string;
+  name: string;
+  kind: 'official' | 'git' | 'https' | 'github-topic';
+  spec: string;
+  ref?: string;
+  builtin?: boolean;
+  enabled: boolean;
+  authMode: 'none' | 'git' | 'token' | 'optional-token';
+  hasToken?: boolean;
+  publicKey?: string;
+  signedState?: '' | 'verified' | 'unsigned' | 'invalid';
+  lastSyncedAt?: string;
+  lastError?: string;
+  errorKind?: '' | 'rate_limit' | 'auth' | 'network' | 'invalid';
+  pluginCount: number /* int */;
+}
+/**
+ * PluginCatalogItem describes a discoverable plugin returned by a PluginSource.
+ * Installing or updating an item always runs through PreviewPlugin before apply.
+ */
+export interface PluginCatalogItem {
+  sourceId: string;
+  sourceName: string;
+  sourceKind: 'official' | 'git' | 'https' | 'github-topic';
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  author?: string;
+  homepage?: string;
+  tags?: string[];
+  capabilities: string[];
+  primaryKind: string;
+  repoUrl: string;
+  path?: string;
+  ref?: string;
+  commit?: string;
+  tree?: string;
+  stars?: number /* int */;
+  updatedAt?: string;
+  featured?: boolean;
+  trust: 'official' | 'intranet' | 'verified' | 'community';
+  permissions?: string[];
+  hasLocalExec?: boolean;
+  readmeSummary?: string;
+}
+/**
+ * PluginMarketSettings controls discovery caching and mirror acceleration.
+ */
+export interface PluginMarketSettings {
+  chinaMirror: boolean;
+  syncInterval: '1h' | '6h' | '24h' | 'manual';
+}
+/**
+ * PluginMarketCatalog is the unified response for the plugin marketplace view.
+ */
+export interface PluginMarketCatalog {
+  sources: PluginSource[];
+  items: PluginCatalogItem[];
+  settings: PluginMarketSettings;
+}
+/**
+ * PluginSourceInput creates a new custom plugin source.
+ */
+export interface PluginSourceInput {
+  spec: string;
+  name?: string;
+  ref?: string;
+  token?: string;
+  publicKey?: string;
+}
+/**
+ * PluginSourceUpdateInput updates an existing plugin source.
+ */
+export interface PluginSourceUpdateInput {
+  name?: string;
+  enabled?: boolean;
+  ref?: string;
+  token?: string;
+  publicKey?: string;
+}
+
+//////////
 // source: plugin_views.go
 
 export interface ViewContribution {

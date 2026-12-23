@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "name": "Lever Official",
+  "updatedAt": "2026-12-23T00:00:00Z",
+  "plugins": [
+    {
+      "id": "example.workbench-desk",
+      "name": "Workbench Desk",
+      "version": "1.0.0",
+      "description": "Official example plugin demonstrating a primary sidebar view, workspace tab, action-stdio-v1 local backend, plugin KV storage, and chat composer integration.",
+      "author": "Lever",
+      "homepage": "https://github.com/alfredxw/lever/tree/main/examples/plugins/workbench-desk",
+      "tags": ["example", "views", "workbench"],
+      "capabilities": ["views"],
+      "primaryKind": "views",
+      "repoUrl": "https://github.com/alfredxw/lever.git",
+      "path": "examples/plugins/workbench-desk",
+      "ref": "main",
+      "updatedAt": "2026-11-29",
+      "featured": true,
+      "permissions": ["storage:plugin", "agents:read", "chat:compose", "ui:navigate"],
+      "hasLocalExec": true,
+      "readmeSummary": "Demonstrates a primary navigation view, an Agent workspace tab, a local stdio backend handler, and plugin-scoped persistent storage."
+    }
+  ]
+}

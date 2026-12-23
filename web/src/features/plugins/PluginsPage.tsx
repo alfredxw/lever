@@ -22,6 +22,8 @@ import type {
   Agent,
   PersonalChannelReceipt,
   Plugin,
+  PluginMarketCatalog,
+  PluginSource,
   PluginUpdate,
   UpdateSettings,
 } from "@/api/types.gen";
@@ -74,7 +76,18 @@ import {
   useChannelSummaries,
   useFeishuChannel,
 } from "./channelQuery";
-import { pluginsQuery, pluginUpdateSettingsQuery } from "./pluginsQuery";
+import {
+  pluginMarketQuery,
+  pluginsQuery,
+  pluginUpdateSettingsQuery,
+} from "./pluginsQuery";
+import { PluginMarketView } from "./PluginMarketView";
+import { PluginSourcesDrawer } from "./PluginSourcesDrawer";
+import {
+  AddPluginSourceDialog,
+  PluginSourceTokenDialog,
+  pluginSourceDisplayName,
+} from "./PluginSourceDialog";
 import {
   PluginPackageDialog,
   releaseLabel,
@@ -110,6 +123,7 @@ const filterOptionClass =
   "px-1.5 text-xs text-muted-foreground data-[state=on]:text-foreground";
 
 const policyValues = ["inherit", "auto", "notify", "manual"] as const;
+const MARKET_VIEW = "__market__";
 const SUBSCRIPTIONS_VIEW = "__subscriptions__";
 const MCP_VIEW = "__mcp__";
 const MCP_VIEW_PREFIX = "__mcp__:";
@@ -197,18 +211,23 @@ export default function PluginsPage({
   const [packageAction, setPackageAction] = useState<PackageAction | null>(
     null,
   );
+  const [sourcesDrawerOpen, setSourcesDrawerOpen] = useState(false);
+  const [addSourceOpen, setAddSourceOpen] = useState(false);
+  const [tokenSource, setTokenSource] = useState<PluginSource | null>(null);
 
+  const marketActive = selected === MARKET_VIEW;
   const subscriptionsActive = selected === SUBSCRIPTIONS_VIEW;
   const mcpActive = selected === MCP_VIEW;
+  const market = useQuery(pluginMarketQuery);
   const mcpServers = useQuery(mcpServersQuery);
   const externalMcpCount = (mcpServers.data ?? []).filter(
     (item) => !isSystemCapabilityMcpId(item.id),
   ).length;
   const plugin =
-    subscriptionsActive || mcpActive
+    marketActive || subscriptionsActive || mcpActive
       ? undefined
       : plugins.data?.find((item) => item.id === selected);
-  const inOverview = !plugin && !subscriptionsActive && !mcpActive;
+  const inOverview = !plugin && !marketActive && !subscriptionsActive && !mcpActive;
   const automationEnvQuery = useQuery(
     automationEnvironmentQuery(
       inOverview && Boolean(onOpenBrowserComputerSettings),
@@ -282,7 +301,7 @@ export default function PluginsPage({
       detailHeading.current?.focus({ preventScroll: true });
       return;
     }
-    if (subscriptionsActive) return;
+    if (subscriptionsActive || marketActive) return;
     const saved = listReturn.current;
     listReturn.current = null;
     if (saved) scroll.current?.scrollTo({ top: saved.top });
@@ -293,10 +312,45 @@ export default function PluginsPage({
     )?.focus({
       preventScroll: true,
     });
-  }, [plugin?.id, subscriptionsActive, overlayOpen]);
+  }, [plugin?.id, marketActive, subscriptionsActive, overlayOpen]);
+
+  const refreshMarket = () => {
+    void queryClient.invalidateQueries({ queryKey: ["plugin-market"] });
+  };
+
+  const refreshAllSources = useMutation({
+    mutationFn: () =>
+      api<PluginMarketCatalog>("/plugin-market?refresh=1", undefined, "GET"),
+    onSuccess: (data) => {
+      queryClient.setQueryData(["plugin-market"], data);
+      toast.success(t("plugins.sources.syncedAll"));
+    },
+    onError: (error) => toast.error(error.message),
+  });
+
+  const refreshSingleSource = useMutation({
+    mutationFn: (id: string) =>
+      api<PluginSource>(`/plugin-sources/${id}/refresh`, {}, "POST"),
+    onSuccess: (updated) => {
+      refreshMarket();
+      const name = pluginSourceDisplayName(updated, t);
+      if (updated.lastError) {
+        toast.warning(
+          t("plugins.sources.refreshCached", {
+            name,
+            error: updated.lastError,
+          }),
+        );
+      } else {
+        toast.success(t("plugins.sources.refreshed", { name }));
+      }
+    },
+    onError: (error) => toast.error(error.message),
+  });
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["plugins"] });
+    void queryClient.invalidateQueries({ queryKey: ["plugin-market"] });
     void queryClient.invalidateQueries({ queryKey: ["providers"] });
     void queryClient.invalidateQueries({ queryKey: ["models"] });
     void queryClient.invalidateQueries({ queryKey: ["channel"] });
@@ -488,6 +542,17 @@ export default function PluginsPage({
   function showOverview() {
     setMcpServerTarget(undefined);
     setSelected("");
+    if (compact) setSidebar(false);
+  }
+
+  function showMarket() {
+    if (inOverview) {
+      listReturn.current = { top: scroll.current?.scrollTop ?? 0 };
+      setDetailSearch(overviewSearch);
+    }
+    scroll.current?.scrollTo({ top: 0 });
+    setMcpServerTarget(undefined);
+    setSelected(MARKET_VIEW);
     if (compact) setSidebar(false);
   }
 
@@ -722,6 +787,8 @@ export default function PluginsPage({
         <PluginIndex
           groups={indexGroups}
           selected={plugin?.id}
+          marketActive={marketActive}
+          marketCount={market.data?.items.length}
           subscriptionsActive={subscriptionsActive}
           mcpActive={mcpActive}
           mcpCount={externalMcpCount}
@@ -740,6 +807,7 @@ export default function PluginsPage({
           }}
           onSelect={openPlugin}
           onOverview={showOverview}
+          onMarket={showMarket}
           onSubscriptions={showSubscriptions}
           onMcp={showMcp}
           open={sidebar}
@@ -1144,6 +1212,34 @@ export default function PluginsPage({
           )}
         </section>
 
+        {marketActive && (
+          <PluginMarketView
+            catalog={market.data}
+            loading={market.isPending}
+            error={market.error}
+            refreshingAll={refreshAllSources.isPending}
+            installedPlugins={plugins.data ?? []}
+            onRetry={() => void market.refetch()}
+            onRefreshAll={() => refreshAllSources.mutate()}
+            onRefreshSource={(id) => refreshSingleSource.mutate(id)}
+            refreshingSourceId={
+              refreshSingleSource.isPending
+                ? refreshSingleSource.variables
+                : undefined
+            }
+            onOpenSourcesDrawer={() => setSourcesDrawerOpen(true)}
+            onAddSource={() => setAddSourceOpen(true)}
+            onConfigureToken={(src) => setTokenSource(src)}
+            onInstallItem={(item) =>
+              setPackageAction({ kind: "market-install", item })
+            }
+            onUpdateItem={(target, item) =>
+              setPackageAction({ kind: "market-update", plugin: target, item })
+            }
+            onOpenInstalledPlugin={(id) => openPlugin(id)}
+          />
+        )}
+
         {mcpActive && (
           <McpServersView
             agents={agents}
@@ -1415,6 +1511,58 @@ export default function PluginsPage({
           action={packageAction}
           onClose={() => setPackageAction(null)}
           onSaved={packageSaved}
+          onAddSource={() => {
+            setPackageAction(null);
+            setAddSourceOpen(true);
+          }}
+        />
+      )}
+
+      <PluginSourcesDrawer
+        open={sourcesDrawerOpen}
+        sources={market.data?.sources ?? []}
+        settings={
+          market.data?.settings ?? { chinaMirror: false, syncInterval: "6h" }
+        }
+        onClose={() => setSourcesDrawerOpen(false)}
+        onChanged={refreshMarket}
+        onAddSource={() => setAddSourceOpen(true)}
+        onConfigureToken={(src) => setTokenSource(src)}
+      />
+
+      {addSourceOpen && (
+        <AddPluginSourceDialog
+          onClose={() => setAddSourceOpen(false)}
+          onAdded={(created) => {
+            setAddSourceOpen(false);
+            refreshMarket();
+            toast.success(
+              t("plugins.sources.added", {
+                name: pluginSourceDisplayName(created, t),
+                count: created.pluginCount,
+              }),
+            );
+          }}
+        />
+      )}
+
+      {tokenSource && (
+        <PluginSourceTokenDialog
+          source={tokenSource}
+          onClose={() => setTokenSource(null)}
+          onSaved={(updated) => {
+            setTokenSource(null);
+            refreshMarket();
+            toast.success(
+              updated.hasToken
+                ? t("plugins.sources.tokenSaved", {
+                    name: pluginSourceDisplayName(updated, t),
+                  })
+                : t("plugins.sources.tokenCleared", {
+                    name: pluginSourceDisplayName(updated, t),
+                  }),
+            );
+          }}
         />
       )}
     </main>

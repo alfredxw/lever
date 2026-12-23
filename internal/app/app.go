@@ -107,6 +107,10 @@ type App struct {
 	personal                 map[string]*personalWorker
 	botChannels              *botChannelManager
 	pluginPreviews           map[string]*packagePreview
+	pluginSourceMu           sync.Mutex
+	pluginSourceSyncMu       sync.Mutex
+	pluginSourceSyncing      map[string]struct{}
+	pluginSourceLastAttempt  map[string]time.Time
 	viewActionSem            map[string]chan struct{}
 	remoteCollab             RemoteCollaborator
 	remoteTransfer           RemoteFileTransferer
@@ -190,7 +194,7 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		localStats:   localstats.NewService(s.ReadDB(), dir),
 		taskAdapters: builtin.TaskSourceAdapters(), taskSyncWake: make(chan struct{}, 1), taskReminderWake: make(chan struct{}, 1),
 		keepAwakeWake: make(chan struct{}, 1), preRunActive: map[string]bool{}, sessionNotifyKeys: map[string]map[string]time.Time{},
-		eventAdapters: builtin.EventSourceAdapters(), resourceAdapters: map[[2]string]plugin.ResourceSourceAdapter{}, personal: make(map[string]*personalWorker), botChannels: newBotChannelManager(), pluginPreviews: make(map[string]*packagePreview), viewActionSem: make(map[string]chan struct{}),
+		eventAdapters: builtin.EventSourceAdapters(), resourceAdapters: map[[2]string]plugin.ResourceSourceAdapter{}, personal: make(map[string]*personalWorker), botChannels: newBotChannelManager(), pluginPreviews: make(map[string]*packagePreview), pluginSourceSyncing: make(map[string]struct{}), pluginSourceLastAttempt: make(map[string]time.Time), viewActionSem: make(map[string]chan struct{}),
 		remoteDelegationWake:     make(chan struct{}, 1),
 		typingUntil:              make(map[string]time.Time),
 		typingDeferSince:         make(map[string]time.Time),

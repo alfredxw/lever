@@ -287,4 +287,36 @@ Lever 使用 ACP v1 和 `github.com/coder/acp-go-sdk`。支持 `session/resume` 
 
 完整参考插件见 [examples/plugins/workbench-desk/](../examples/plugins/workbench-desk/)，Agent 生成模板见 [.agents/skills/lever-plugin-view/SKILL.md](../.agents/skills/lever-plugin-view/SKILL.md)。
 
+## 插件源与插件市场
+
+在 **插件 → 插件市场** 中可浏览来自官方精选、GitHub Topic 自动发现（默认 `topic:lever-plugin`）以及自定义内网插件源的可用插件。插件源仅负责发现元数据，所有安装与升级仍统一经过 Git commit 冻结、能力/权限变更预览与本机可执行程序确认后才生效。
+
+### 支持的插件源格式
+
+- **Git 仓库 / 多插件仓库（零运维）**：填写任意 SSH 或 HTTPS Git 地址（例如 `git@git.example.com:team/lever-plugins.git`、`github:owner/repo`），直接复用本机 Git / SSH 凭据。仓库根目录包含 `lever-registry.json` 时按索引读取；否则自动扫描根目录及一二级子目录中的 `lever-plugin.json`，按插件子目录 Git tree 精确追踪更新。
+- **HTTPS / HTTP 静态索引**：指向返回 `schemaVersion: 1` JSON 的静态索引地址，支持可选只读 Bearer Token（仅以 `0600` 写入本机密钥文件，不在接口回显）以及可选 Ed25519 公钥（`ed25519:<base64>`）签名校验。签名索引使用 `{ "payload": "<JSON 字符串>", "signature": "ed25519:<base64>" }` 信封格式。
+- **GitHub Topic 自动发现**：填写 `topic:<名称>`（默认内置 `topic:lever-plugin`），自动发现带该 Topic 且包含 `lever-plugin.json` 或 `lever-registry.json` 的公开仓库；触发匿名限流时可配置只读 Fine-grained Token 提升额度。
+
+### 静态索引格式（`lever-registry.json` / `index.json`）
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "Team Plugin Index",
+  "plugins": [
+    {
+      "id": "example.desk",
+      "name": "Workbench Desk",
+      "version": "1.0.0",
+      "description": "团队工作台插件",
+      "author": "Team",
+      "capabilities": ["views"],
+      "repoUrl": "https://git.example.com/team/lever-plugins.git",
+      "path": "desk",
+      "ref": "main"
+    }
+  ]
+}
+```
+
 `@` 数据源、工具及连接器尚未定义贡献契约。后续能力在 `contributes` 中增加各自的契约和宿主处理，不改变插件安装身份与 Provider 会话归属。

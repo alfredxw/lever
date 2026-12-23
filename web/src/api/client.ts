@@ -1581,6 +1581,7 @@ export function connectEvents(
         void queryClient.invalidateQueries({
           queryKey: ["plugin-update-settings"],
         });
+        void queryClient.invalidateQueries({ queryKey: ["plugin-market"] });
         void queryClient.invalidateQueries({ queryKey: ["providers"] });
         void queryClient.invalidateQueries({ queryKey: ["models"] });
       }

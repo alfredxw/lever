@@ -6,7 +6,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { ChevronRight, Plug, Rss, Search, X } from "lucide-react";
+import { ChevronRight, Compass, Plug, Rss, Search, X } from "lucide-react";
 import type { Plugin, UpdateSettings } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import {
@@ -48,6 +48,8 @@ function persistCollapsedGroups(next: ReadonlySet<PluginGroupId>) {
 export function PluginIndex({
   groups,
   selected,
+  marketActive,
+  marketCount,
   subscriptionsActive,
   mcpActive,
   mcpCount,
@@ -60,6 +62,7 @@ export function PluginIndex({
   onSearch,
   onSelect,
   onOverview,
+  onMarket,
   onSubscriptions,
   onMcp,
   open,
@@ -69,6 +72,8 @@ export function PluginIndex({
 }: {
   groups: PluginGroup[];
   selected?: string;
+  marketActive?: boolean;
+  marketCount?: number;
   subscriptionsActive?: boolean;
   mcpActive?: boolean;
   mcpCount: number;
@@ -81,6 +86,7 @@ export function PluginIndex({
   onSearch: (value: string) => void;
   onSelect: (id: string, trigger: HTMLElement) => void;
   onOverview: () => void;
+  onMarket: () => void;
   onSubscriptions: () => void;
   onMcp: () => void;
   open: boolean;
@@ -240,10 +246,29 @@ export function PluginIndex({
       label={t("nav.plugins")}
       overviewLabel={t("plugins.allPlugins")}
       count={total}
-      current={!selected && !subscriptionsActive && !mcpActive}
+      current={!selected && !marketActive && !subscriptionsActive && !mcpActive}
       onOverview={onOverview}
       topItems={
         <>
+          <Button
+            variant="ghost"
+            className="sidebar-nav-item"
+            aria-current={marketActive ? "page" : undefined}
+            onClick={onMarket}
+          >
+            <Compass data-icon="inline-start" className="text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate text-start">
+              {t("plugins.market.title")}
+            </span>
+            {marketCount !== undefined && (
+              <span
+                className="text-[11px] text-muted-foreground tabular-nums"
+                aria-hidden="true"
+              >
+                {marketCount}
+              </span>
+            )}
+          </Button>
           <Button
             variant="ghost"
             className="sidebar-nav-item"

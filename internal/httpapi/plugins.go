@@ -9,6 +9,46 @@ import (
 func (s *Server) pluginRoutes(mux *http.ServeMux) {
 	a := s.App
 	mux.HandleFunc("GET /api/plugins", func(w http.ResponseWriter, r *http.Request) { v, err := a.Plugins(r.Context()); respond(w, v, err) })
+	mux.HandleFunc("GET /api/plugin-market", func(w http.ResponseWriter, r *http.Request) {
+		refresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+		v, err := a.PluginMarket(r.Context(), refresh)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /api/plugin-market-settings", func(w http.ResponseWriter, r *http.Request) {
+		var input model.PluginMarketSettings
+		if err := read(w, r, &input); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.SavePluginMarketSettings(r.Context(), input)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/plugin-sources", func(w http.ResponseWriter, r *http.Request) {
+		var input model.PluginSourceInput
+		if err := read(w, r, &input); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.AddPluginSource(r.Context(), input)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /api/plugin-sources/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var input model.PluginSourceUpdateInput
+		if err := read(w, r, &input); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.UpdatePluginSource(r.Context(), r.PathValue("id"), input)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/plugin-sources/{id}/refresh", func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.RefreshPluginSource(r.Context(), r.PathValue("id"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("DELETE /api/plugin-sources/{id}", func(w http.ResponseWriter, r *http.Request) {
+		err := a.DeletePluginSource(r.Context(), r.PathValue("id"))
+		respond(w, map[string]bool{"deleted": true}, err)
+	})
 	mux.HandleFunc("GET /api/plugin-update-settings", func(w http.ResponseWriter, r *http.Request) {
 		v, err := a.PluginUpdateSettings(r.Context())
 		respond(w, v, err)

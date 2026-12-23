@@ -302,4 +302,5 @@ func (a *App) pollDueSubscriptions(ctx context.Context) {
 			_, _, _ = a.AutoUpdatePlugin(ctx, p.ID)
 		}
 	}
+	a.pollDuePluginSources(ctx)
 }

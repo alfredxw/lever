@@ -8,6 +8,7 @@ import { api } from "@/api/client";
 import { Dialogs } from "@/api/desktop";
 import type {
   Plugin,
+  PluginCatalogItem,
   PluginManifest,
   PluginPreview,
   PluginPreviewInput,
@@ -35,6 +36,8 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
 export type PackageAction =
   | { kind: "install" }
+  | { kind: "market-install"; item: PluginCatalogItem }
+  | { kind: "market-update"; plugin: Plugin; item: PluginCatalogItem }
   | { kind: "update"; plugin: Plugin; commit: string }
   | { kind: "select" | "rollback"; plugin: Plugin };
 
@@ -134,9 +137,11 @@ function hasLocalExecutable(manifest?: PluginManifest) {
 function PackageReview({
   preview,
   installed,
+  marketItem,
 }: {
   preview: PluginPreview;
   installed?: Plugin;
+  marketItem?: PluginCatalogItem;
 }) {
   const { t } = useTranslation();
   const before = entries(t, installed?.manifest);
@@ -148,12 +153,28 @@ function PackageReview({
   return (
     <div className="grid gap-3 text-sm">
       <div>
-        <strong>{preview.manifest.name}</strong>
+        <div className="flex flex-wrap items-center gap-2">
+          <strong>{preview.manifest.name}</strong>
+          {marketItem && (
+            <span className="plugin-origin-pill">
+              {marketItem.trust === "official"
+                ? t("plugins.market.trustOfficial")
+                : marketItem.trust === "community"
+                  ? t("plugins.market.trustCommunity")
+                  : marketItem.sourceName}
+            </span>
+          )}
+        </div>
         <div className="break-all text-muted-foreground">
           {preview.manifest.id}
         </div>
         {preview.manifest.description && <p>{preview.manifest.description}</p>}
       </div>
+      {marketItem?.trust === "community" && (
+        <p className="rounded-md border border-[color-mix(in_srgb,var(--status-attention)_28%,transparent)] bg-[color-mix(in_srgb,var(--status-attention)_8%,transparent)] px-3 py-2 text-xs text-foreground">
+          {t("plugins.market.communityUnreviewedNotice")}
+        </p>
+      )}
       <div className="grid gap-1">
         <div className="break-all">
           {source.url}
@@ -213,24 +234,56 @@ export function PluginPackageDialog({
   action,
   onClose,
   onSaved,
+  onAddSource,
 }: {
   action: PackageAction;
   onClose: () => void;
   onSaved: (p: Plugin) => void;
+  onAddSource?: () => void;
 }) {
   const { t } = useTranslation();
   const instance = useId();
-  const installed = action.kind === "install" ? undefined : action.plugin;
+  const installed =
+    action.kind === "install" || action.kind === "market-install"
+      ? undefined
+      : action.plugin;
+  const marketItem =
+    action.kind === "market-install" || action.kind === "market-update"
+      ? action.item
+      : undefined;
   const [origin, setOrigin] = useState("git");
-  const [url, setURL] = useState(installed?.current?.source.url ?? "");
-  const [ref, setRef] = useState(installed?.current?.source.ref ?? "");
-  const [path, setPath] = useState(installed?.current?.source.path ?? "");
-  const [directory, setDirectory] = useState("");
-  const [request, setRequest] = useState<PluginPreviewInput | null>(() =>
-    action.kind === "update"
-      ? { commit: action.commit, revision: action.plugin.revision }
-      : null,
+  const [url, setURL] = useState(
+    marketItem?.repoUrl ?? installed?.current?.source.url ?? "",
   );
+  const [ref, setRef] = useState(
+    marketItem?.ref ?? installed?.current?.source.ref ?? "",
+  );
+  const [path, setPath] = useState(
+    marketItem?.path ?? installed?.current?.source.path ?? "",
+  );
+  const [directory, setDirectory] = useState("");
+  const [request, setRequest] = useState<PluginPreviewInput | null>(() => {
+    if (action.kind === "update") {
+      return { commit: action.commit, revision: action.plugin.revision };
+    }
+    if (action.kind === "market-install") {
+      return {
+        url: action.item.repoUrl,
+        ref: action.item.ref || undefined,
+        path: action.item.path || undefined,
+      };
+    }
+    if (action.kind === "market-update") {
+      return action.item.commit &&
+        action.plugin.current?.source.kind === "branch"
+        ? { commit: action.item.commit, revision: action.plugin.revision }
+        : {
+            ref: action.item.ref || action.plugin.current?.source.ref || "",
+            revision: action.plugin.revision,
+          };
+    }
+    return null;
+  });
   const preview = useQuery({
     queryKey: ["plugin-preview", instance, installed?.id, request],
     enabled: !!request,
@@ -296,7 +349,7 @@ export function PluginPackageDialog({
   };
   const title = rollback
     ? "plugins.rollback"
-    : action.kind === "install"
+    : action.kind === "install" || action.kind === "market-install"
       ? "plugins.install"
       : "plugins.reviewUpdate";
   const unavailable = reviewing
@@ -434,7 +487,11 @@ export function PluginPackageDialog({
             <p role="status">{t("plugins.preparingPreview")}</p>
           )}
           {preview.data && (
-            <PackageReview preview={preview.data} installed={installed} />
+            <PackageReview
+              preview={preview.data}
+              installed={installed}
+              marketItem={marketItem}
+            />
           )}
           {(preview.error || save.error || pick.error) && (
             <ErrorNotice
@@ -450,6 +507,17 @@ export function PluginPackageDialog({
             />
           )}
           <DialogFooter>
+            {action.kind === "install" && !reviewing && onAddSource && (
+              <Button
+                type="button"
+                variant="ghost"
+                className="sm:me-auto"
+                disabled={save.isPending}
+                onClick={onAddSource}
+              >
+                {t("plugins.sources.switchToAddSource")}
+              </Button>
+            )}
             <Button
               type="button"
               variant="outline"
@@ -458,19 +526,22 @@ export function PluginPackageDialog({
             >
               {t("common.cancel")}
             </Button>
-            {reviewing && action.kind !== "update" && (
-              <Button
-                type="button"
-                variant="outline"
-                disabled={save.isPending}
-                onClick={() => {
-                  setRequest(null);
-                  save.reset();
-                }}
-              >
-                {t("plugins.editSource")}
-              </Button>
-            )}
+            {reviewing &&
+              action.kind !== "update" &&
+              action.kind !== "market-install" &&
+              action.kind !== "market-update" && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={save.isPending}
+                  onClick={() => {
+                    setRequest(null);
+                    save.reset();
+                  }}
+                >
+                  {t("plugins.editSource")}
+                </Button>
+              )}
             <Button
               type="submit"
               disabled={save.isPending || (!rollback && unavailable)}

@@ -1,6 +1,10 @@
 import { queryOptions } from "@tanstack/react-query";
 import { clientApi } from "@/api/client";
-import type { Plugin, UpdateSettings } from "@/api/types.gen";
+import type {
+  Plugin,
+  PluginMarketCatalog,
+  UpdateSettings,
+} from "@/api/types.gen";
 
 export const pluginsQuery = queryOptions({
   queryKey: ["plugins"],
@@ -18,4 +22,17 @@ export const pluginUpdateSettingsQuery = queryOptions({
       "GET",
       signal,
     ),
+});
+
+export const pluginMarketQuery = queryOptions({
+  queryKey: ["plugin-market"],
+  queryFn: ({ client, signal }) =>
+    clientApi<PluginMarketCatalog>(
+      client,
+      "/plugin-market",
+      undefined,
+      "GET",
+      signal,
+    ),
+  staleTime: 60_000,
 });

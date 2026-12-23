@@ -152,6 +152,9 @@ const child = spawn(
       LEVER_ANTIGRAVITY_PATH: join(bin, `agy${extension}`),
       LEVER_PI_PATH: join(bin, `pi${extension}`),
       LEVER_DSH_PATH: join(bin, `dsh${extension}`),
+      LEVER_PLUGIN_MARKET_URL: process.env.LEVER_PLUGIN_MARKET_URL ?? "off",
+      LEVER_GITHUB_API_URL:
+        process.env.LEVER_GITHUB_API_URL ?? "http://127.0.0.1:1",
       ...(gitSshShim
         ? { GIT_SSH_COMMAND: gitSshShim, GIT_SSH_VARIANT: "ssh" }
         : {}),
