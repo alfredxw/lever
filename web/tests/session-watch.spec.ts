@@ -117,13 +117,32 @@ test("session watch shows indicator in Agents sidebar and jumps to Automations f
   await agentGroup.locator(".agent-activity-toggle").click();
   await topicRow.click();
 
-  // 2. SessionWatchBar shows a clickable button to jump to Automations alongside pause/stop.
-  const jumpButton = page.getByRole("button", {
+  // 2. Unified capsule + action bar shows the watch capsule alongside Promote to work item on one row.
+  const topicPanel = page.locator(".topic-conversation:visible");
+  const contextBar = topicPanel.locator(".topic-context-bar");
+  await expect(contextBar).toBeVisible();
+  await expect(topicPanel.locator(".topic-promote-bar")).toHaveCount(0);
+  const jumpButton = contextBar.getByRole("button", {
     name: `在自动化中查看「${watchName}」`,
   });
+  const promoteButton = contextBar.getByRole("button", {
+    name: "转为工作项",
+    exact: true,
+  });
   await expect(jumpButton).toBeVisible();
+  await expect(promoteButton).toBeVisible();
   await expect(jumpButton).toContainText(watchName);
   await expect(jumpButton).toContainText("每 30 分钟");
+  const jumpBox = await jumpButton.boundingBox();
+  const promoteBox = await promoteButton.boundingBox();
+  expect(jumpBox).not.toBeNull();
+  expect(promoteBox).not.toBeNull();
+  expect(
+    Math.abs(
+      jumpBox!.y + jumpBox!.height / 2 - (promoteBox!.y + promoteBox!.height / 2),
+    ),
+  ).toBeLessThanOrEqual(6);
+  expect(promoteBox!.x).toBeGreaterThan(jumpBox!.x + jumpBox!.width);
 
   // Click jump -> navigates to Automations, expands Session watches, and selects this watch.
   await jumpButton.click();
@@ -166,4 +185,15 @@ test("session watch shows indicator in Agents sidebar and jumps to Automations f
   await page.getByRole("button", { name: "停止并移除盯盘" }).click();
   await expect(topicRow).not.toHaveAttribute("data-watch");
   await expect(jumpButton).toHaveCount(0);
+  await expect(contextBar).toHaveCount(0);
+
+  // Without watches or toolbar, Promote to work item stays accessible as a quiet floating corner button.
+  const floatingPromote = topicPanel
+    .locator(".topic-floating-actions")
+    .getByRole("button", { name: "转为工作项", exact: true });
+  await expect(floatingPromote).toBeVisible();
+  await floatingPromote.click();
+  await expect(
+    page.getByRole("button", { name: "创建工作项", exact: true }),
+  ).toBeVisible();
 });

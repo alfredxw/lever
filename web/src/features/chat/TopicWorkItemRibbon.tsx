@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   ArrowUpRight,
@@ -20,6 +20,7 @@ import type {
   Issue,
   IssueCreate,
   IssueUpdate,
+  Project,
   Run,
   SendInput,
   Session,
@@ -42,35 +43,34 @@ import { computeSnoozePresetUntil } from "@/features/tasks/taskTriageLogic";
 import {
   findBoundExecutionIssue,
   resolveActionableWorkRibbonStage,
+  type ActionableWorkRibbonStage,
 } from "./topicWorkItemRibbonModel";
 
-export function TopicWorkItemRibbon({
+export type TopicWorkItemState = {
+  issue?: Issue;
+  actionableStage: ActionableWorkRibbonStage | null;
+  canPromote: boolean;
+  canWrite: boolean;
+  projects: readonly Project[];
+  defaultProjectName: string;
+};
+
+export function useTopicWorkItemState({
   session,
   agent,
   effectiveTaskId,
-  title,
   latestRun,
   activeRun,
   enabled,
-  onLocateWorkItem,
 }: {
   session: Session;
   agent: Agent;
   effectiveTaskId?: string;
-  title: string;
   latestRun?: Run;
   activeRun?: Run;
   enabled: boolean;
-  onLocateWorkItem?: (issueId: string) => void;
-}) {
-  const { t } = useTranslation();
+}): TopicWorkItemState {
   const host = useHost();
-  const [promoteOpen, setPromoteOpen] = useState(false);
-  const [promoteTitle, setPromoteTitle] = useState("");
-  const [promoteProject, setPromoteProject] = useState("");
-  const [cancelOpen, setCancelOpen] = useState(false);
-  const [cancelReason, setCancelReason] = useState("");
-
   const canWrite =
     !agent.archived && (!host.isRemote || host.capabilities.online);
 
@@ -108,6 +108,195 @@ export function TopicWorkItemRibbon({
     return "";
   }, [agent.profile.projectId, projects]);
 
+  const isRunning = Boolean(activeRun && active(activeRun.status));
+  const actionableStage =
+    host.capabilities.works && issue
+      ? resolveActionableWorkRibbonStage(issue, { isRunning, latestRun })
+      : null;
+
+  const canPromote = Boolean(
+    host.capabilities.works &&
+      !issue &&
+      canWrite &&
+      session.kind === "topic" &&
+      latestRun,
+  );
+
+  return {
+    issue,
+    actionableStage,
+    canPromote,
+    canWrite,
+    projects,
+    defaultProjectName,
+  };
+}
+
+export function TopicPromoteWorkItemPopover({
+  agentId,
+  title,
+  latestRunId,
+  projects,
+  defaultProjectName,
+  onLocateWorkItem,
+  trigger,
+  align = "end",
+}: {
+  agentId: string;
+  title: string;
+  latestRunId?: string;
+  projects: readonly Project[];
+  defaultProjectName: string;
+  onLocateWorkItem?: (issueId: string) => void;
+  trigger?: ReactNode;
+  align?: "start" | "center" | "end";
+}) {
+  const { t } = useTranslation();
+  const host = useHost();
+  const [promoteOpen, setPromoteOpen] = useState(false);
+  const [promoteTitle, setPromoteTitle] = useState("");
+  const [promoteProject, setPromoteProject] = useState("");
+
+  const promoteTopic = useMutation({
+    mutationFn: async () => {
+      const payload: IssueCreate = {
+        sourceKind: "manual",
+        title: (promoteTitle.trim() || title.trim() || t("chat.topic")).slice(
+          0,
+          80,
+        ),
+        project: promoteProject.trim() || undefined,
+        assigneeAgentId: agentId,
+        originRunId: latestRunId || undefined,
+        status: "todo",
+      };
+      return host.api<Issue>("/tasks/issues", payload, "POST");
+    },
+    onSuccess: (created) => {
+      setPromoteOpen(false);
+      void host.client.invalidateQueries({ queryKey: ["issues"] });
+      toast.success(t("tasks.topicRibbon.promotedToast"), {
+        action: onLocateWorkItem
+          ? {
+              label: t("tasks.topicRibbon.viewInWorks"),
+              onClick: () => onLocateWorkItem(created.id),
+            }
+          : undefined,
+      });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  return (
+    <Popover
+      open={promoteOpen}
+      onOpenChange={(open) => {
+        setPromoteOpen(open);
+        if (open) {
+          setPromoteTitle(title.slice(0, 80));
+          setPromoteProject(defaultProjectName);
+        }
+      }}
+    >
+      <PopoverTrigger asChild>
+        {trigger ?? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="topic-promote-trigger"
+          >
+            <ListTodo className="size-3.5" aria-hidden="true" />
+            <span>{t("tasks.topicRibbon.promoteToWork")}</span>
+          </Button>
+        )}
+      </PopoverTrigger>
+      <PopoverContent align={align} sideOffset={6} className="w-72 p-3">
+        <form
+          className="grid gap-2.5"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!promoteTopic.isPending) promoteTopic.mutate();
+          }}
+        >
+          <div className="text-xs font-semibold text-foreground">
+            {t("tasks.topicRibbon.promoteDialogTitle")}
+          </div>
+          <Input
+            className="h-8 text-xs"
+            maxLength={80}
+            value={promoteTitle}
+            placeholder={t("tasks.untitled")}
+            onChange={(event) => setPromoteTitle(event.target.value)}
+          />
+          {projects.length > 0 && (
+            <div className="grid gap-1">
+              <span className="text-[11px] text-muted-foreground">
+                {t("tasks.project")}
+              </span>
+              <div className="flex flex-wrap gap-1">
+                {projects.map((proj) => (
+                  <button
+                    key={proj.id}
+                    type="button"
+                    className="task-decision-chip"
+                    data-selected={promoteProject === proj.name || undefined}
+                    onClick={() =>
+                      setPromoteProject((prev) =>
+                        prev === proj.name ? "" : proj.name,
+                      )
+                    }
+                  >
+                    {proj.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          <div className="flex items-center justify-end gap-1.5 pt-1">
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              disabled={promoteTopic.isPending}
+              onClick={() => setPromoteOpen(false)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              type="submit"
+              size="xs"
+              disabled={promoteTopic.isPending || !promoteTitle.trim()}
+            >
+              {promoteTopic.isPending && (
+                <LoaderCircle className="size-3 animate-spin" />
+              )}
+              <span>{t("tasks.topicRibbon.confirmPromote")}</span>
+            </Button>
+          </div>
+        </form>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+export function TopicWorkItemRibbon({
+  session,
+  agent,
+  state,
+  onLocateWorkItem,
+}: {
+  session: Session;
+  agent: Agent;
+  state: TopicWorkItemState;
+  onLocateWorkItem?: (issueId: string) => void;
+}) {
+  const { t } = useTranslation();
+  const host = useHost();
+  const [cancelOpen, setCancelOpen] = useState(false);
+  const [cancelReason, setCancelReason] = useState("");
+  const { issue, actionableStage, canWrite } = state;
+
   const patchIssue = useMutation({
     mutationFn: ({ id, patch }: { id: string; patch: IssueUpdate }) =>
       host.api<Issue>(`/tasks/issues/${encodeURIComponent(id)}`, patch, "PATCH"),
@@ -140,144 +329,9 @@ export function TopicWorkItemRibbon({
     onError: (err: Error) => toast.error(err.message),
   });
 
-  const promoteTopic = useMutation({
-    mutationFn: async () => {
-      const payload: IssueCreate = {
-        sourceKind: "manual",
-        title: (promoteTitle.trim() || title.trim() || t("chat.topic")).slice(
-          0,
-          80,
-        ),
-        project: promoteProject.trim() || undefined,
-        assigneeAgentId: agent.id,
-        originRunId: latestRun?.id || undefined,
-        status: "todo",
-      };
-      return host.api<Issue>("/tasks/issues", payload, "POST");
-    },
-    onSuccess: (created) => {
-      setPromoteOpen(false);
-      void host.client.invalidateQueries({ queryKey: ["issues"] });
-      toast.success(t("tasks.topicRibbon.promotedToast"), {
-        action: onLocateWorkItem
-          ? {
-              label: t("tasks.topicRibbon.viewInWorks"),
-              onClick: () => onLocateWorkItem(created.id),
-            }
-          : undefined,
-      });
-    },
-    onError: (err: Error) => toast.error(err.message),
-  });
-
-  if (!host.capabilities.works) return null;
-
-  // Ordinary / casual topic: show only a restrained "Promote to work item" trigger.
-  if (!issue) {
-    if (!canWrite || session.kind !== "topic" || !latestRun) return null;
-    return (
-      <div className="topic-promote-bar">
-        <Popover
-          open={promoteOpen}
-          onOpenChange={(open) => {
-            setPromoteOpen(open);
-            if (open) {
-              setPromoteTitle(title.slice(0, 80));
-              setPromoteProject(defaultProjectName);
-            }
-          }}
-        >
-          <PopoverTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              className="topic-promote-trigger"
-            >
-              <ListTodo className="size-3.5" aria-hidden="true" />
-              <span>{t("tasks.topicRibbon.promoteToWork")}</span>
-            </Button>
-          </PopoverTrigger>
-          <PopoverContent align="end" className="w-72 p-3">
-            <form
-              className="grid gap-2.5"
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (!promoteTopic.isPending) promoteTopic.mutate();
-              }}
-            >
-              <div className="text-xs font-semibold text-foreground">
-                {t("tasks.topicRibbon.promoteDialogTitle")}
-              </div>
-              <Input
-                className="h-8 text-xs"
-                maxLength={80}
-                value={promoteTitle}
-                placeholder={t("tasks.untitled")}
-                onChange={(event) => setPromoteTitle(event.target.value)}
-              />
-              {projects.length > 0 && (
-                <div className="grid gap-1">
-                  <span className="text-[11px] text-muted-foreground">
-                    {t("tasks.project")}
-                  </span>
-                  <div className="flex flex-wrap gap-1">
-                    {projects.map((proj) => (
-                      <button
-                        key={proj.id}
-                        type="button"
-                        className="task-decision-chip"
-                        data-selected={
-                          promoteProject === proj.name || undefined
-                        }
-                        onClick={() =>
-                          setPromoteProject((prev) =>
-                            prev === proj.name ? "" : proj.name,
-                          )
-                        }
-                      >
-                        {proj.name}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-              <div className="flex items-center justify-end gap-1.5 pt-1">
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  disabled={promoteTopic.isPending}
-                  onClick={() => setPromoteOpen(false)}
-                >
-                  {t("common.cancel")}
-                </Button>
-                <Button
-                  type="submit"
-                  size="xs"
-                  disabled={promoteTopic.isPending || !promoteTitle.trim()}
-                >
-                  {promoteTopic.isPending && (
-                    <LoaderCircle className="size-3 animate-spin" />
-                  )}
-                  <span>{t("tasks.topicRibbon.confirmPromote")}</span>
-                </Button>
-              </div>
-            </form>
-          </PopoverContent>
-        </Popover>
-      </div>
-    );
-  }
-
   // Bound work-item topic: show the top ribbon only when a user decision is required
   // (plan ready to start execution, or completed execution ready for review).
-  const isRunning = Boolean(activeRun && active(activeRun.status));
-  const actionableStage = resolveActionableWorkRibbonStage(issue, {
-    isRunning,
-    latestRun,
-  });
-  if (!actionableStage) return null;
+  if (!issue || !actionableStage) return null;
 
   const planReady = actionableStage === "plan_ready";
   const stage = planReady

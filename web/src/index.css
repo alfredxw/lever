@@ -6844,6 +6844,54 @@ button.pending-mark:focus-visible {
   border-bottom: 1px solid var(--border);
   color: var(--muted-foreground);
 }
+.topic-context-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  flex-shrink: 0;
+  min-height: 38px;
+  padding: 5px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  background: color-mix(in srgb, var(--muted) 30%, transparent);
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.topic-context-capsules {
+  display: flex;
+  flex: 1 1 180px;
+  min-width: min(180px, 100%);
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.topic-context-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  align-self: flex-start;
+  justify-content: flex-end;
+  gap: 4px;
+  min-height: 30px;
+  margin-left: auto;
+  max-width: 100%;
+}
+.topic-context-divider {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: color-mix(in srgb, var(--border) 85%, transparent);
+  flex-shrink: 0;
+}
+.topic-context-icon-action {
+  color: var(--muted-foreground);
+}
+.topic-context-icon-action:hover,
+.topic-context-icon-action:focus-visible,
+.topic-context-icon-action[data-state="open"] {
+  color: var(--foreground);
+}
 .topic-work-ribbon {
   display: flex;
   flex-wrap: wrap;
@@ -6933,20 +6981,16 @@ button.topic-work-title:focus-visible {
   font-size: 11.5px;
   white-space: nowrap;
 }
-.topic-promote-bar {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-shrink: 0;
-  padding: 3px 12px;
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
-}
 .topic-promote-trigger {
-  height: 24px;
-  font-size: 11.5px;
+  height: 28px;
+  padding-inline: 8px;
+  gap: 5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
-.topic-promote-trigger:hover {
+.topic-promote-trigger:hover,
+.topic-promote-trigger:focus-visible,
+.topic-promote-trigger[data-state="open"] {
   color: var(--foreground);
 }
 .topic-conversation .agent-author {

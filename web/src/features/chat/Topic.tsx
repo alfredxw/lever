@@ -143,8 +143,12 @@ import {
   PinEvidencePopover,
   SessionEvidencePills,
 } from "./SessionEvidences";
-import { SessionWatchBar, useSessionWatches } from "./SessionWatchBar";
-import { TopicWorkItemRibbon } from "./TopicWorkItemRibbon";
+import { SessionWatchPills, useSessionWatches } from "./SessionWatchBar";
+import {
+  TopicPromoteWorkItemPopover,
+  TopicWorkItemRibbon,
+  useTopicWorkItemState,
+} from "./TopicWorkItemRibbon";
 import { buildTopicPreview } from "./topicPreview";
 import {
   summarizeTopicDiff,
@@ -1552,13 +1556,18 @@ function TopicCornerButton({
   className,
   visible = true,
   onClick,
+  onPointerEnter,
+  onPointerLeave,
+  onPointerCancel,
+  onFocus,
+  onBlur,
+  ...props
 }: {
   icon: ReactNode;
   label: string;
   className?: string;
   visible?: boolean;
-  onClick: () => void;
-}) {
+} & Omit<ComponentProps<"button">, "children">) {
   const reduceMotion = usePrefersReducedMotion();
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -1574,22 +1583,34 @@ function TopicCornerButton({
       type="button"
       variant="ghost"
       size="sm"
+      {...props}
       className={cn("topic-corner-action", className)}
       data-expanded={expanded || undefined}
-      aria-label={label}
+      aria-label={props["aria-label"] ?? label}
       onPointerEnter={(event) => {
         if (event.pointerType !== "touch") setHovered(true);
+        onPointerEnter?.(event);
       }}
-      onPointerLeave={() => setHovered(false)}
-      onPointerCancel={() => setHovered(false)}
+      onPointerLeave={(event) => {
+        setHovered(false);
+        onPointerLeave?.(event);
+      }}
+      onPointerCancel={(event) => {
+        setHovered(false);
+        onPointerCancel?.(event);
+      }}
       onFocus={(event) => {
         if (event.currentTarget.matches(":focus-visible")) setFocused(true);
+        onFocus?.(event);
       }}
-      onBlur={() => setFocused(false)}
-      onClick={() => {
+      onBlur={(event) => {
+        setFocused(false);
+        onBlur?.(event);
+      }}
+      onClick={(event) => {
         setHovered(false);
         setFocused(false);
-        onClick();
+        onClick?.(event);
       }}
     >
       <span className="topic-corner-action-icon" aria-hidden="true">
@@ -2159,6 +2180,14 @@ function TopicConversationContent({
       />
     ) : null;
   const sessionWatches = useSessionWatches(session.id, enabled);
+  const workItem = useTopicWorkItemState({
+    session,
+    agent,
+    effectiveTaskId,
+    latestRun,
+    activeRun,
+    enabled,
+  });
   if (!overview)
     return (
       <section
@@ -2185,12 +2214,31 @@ function TopicConversationContent({
       ? overview.agents.find((item) => item.id === delegationSource.agentId)
       : undefined;
   const evidences = session.evidences ?? [];
+  const hasWatches = sessionWatches.length > 0;
   const hasToolbar = Boolean(
     handoffFrom ||
       session.workingCopyId ||
       session.comparison ||
       linkedNotes.length > 0,
   );
+  const hasContextBar = hasToolbar || hasWatches;
+  const hasLeftContextItems = Boolean(
+    handoffFrom ||
+      linkedNotes.length > 0 ||
+      hasWatches ||
+      evidences.length > 0,
+  );
+  const hasWorkingCopyTools = Boolean(
+    session.workingCopyId || session.comparison,
+  );
+  const showBarQuietPin =
+    hasContextBar && !agent.archived && evidences.length === 0;
+  const showBarTopicActions = showBarQuietPin || workItem.canPromote;
+  const hasRightContextItems = hasWorkingCopyTools || showBarTopicActions;
+  const resolvedTopicTitle = topicTitle(session, props.root) || t("chat.topic");
+  const handleLocateWorkItem = onLocate
+    ? (issueId: string) => onLocate({ ...session, taskId: issueId })
+    : onLocateTask;
   const handleFillEvidencePrompt = composer?.fillText
     ? (text: string) => composer.fillText?.(session.id, text)
     : undefined;
@@ -2214,9 +2262,10 @@ function TopicConversationContent({
     !("message" in tailRow)
       ? `${tailRow.id}:${tailRow.status}:${tailRow.finishedAt ?? ""}:${tailRow.items.length}:${tailRow.items.at(-1)?.status ?? ""}:${tailRow.items.at(-1)?.text.length ?? 0}`
       : "";
-  const hasFloatingEvidences = !hasToolbar && evidences.length > 0;
+  const hasFloatingEvidences = !hasContextBar && evidences.length > 0;
   const showFloatingQuietPin =
-    !hasToolbar && !agent.archived && evidences.length === 0;
+    !hasContextBar && !agent.archived && evidences.length === 0;
+  const showFloatingPromote = !hasContextBar && workItem.canPromote;
   const activeComposerKey = props.composerOverride
     ? props.composerOverride.reply
       ? props.composerOverride.session?.id
@@ -2305,93 +2354,130 @@ function TopicConversationContent({
       <TopicWorkItemRibbon
         session={session}
         agent={agent}
-        effectiveTaskId={effectiveTaskId}
-        title={topicTitle(session, props.root) || t("chat.topic")}
-        latestRun={latestRun}
-        activeRun={activeRun}
-        enabled={enabled}
-        onLocateWorkItem={
-          onLocate
-            ? (issueId) => onLocate({ ...session, taskId: issueId })
-            : onLocateTask
-        }
+        state={workItem}
+        onLocateWorkItem={handleLocateWorkItem}
       />
-      {hasToolbar && (
-        <div className="topic-toolbar">
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            {handoffFrom && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="min-w-0 max-w-64 text-muted-foreground"
-                title={t("context.handoffFrom", {
-                  title: handoffLabelTitle,
-                })}
-                onClick={() =>
-                  onOpenRun(
-                    {
-                      chatId: session.chatId,
-                      sessionId: handoffFrom.sessionId,
-                      runId: handoffFrom.upToRunId ?? "",
-                      agentId: session.agentId,
-                      topic: handoffFrom.kind === "topic",
-                    },
-                    handoffLabelTitle,
-                  )
-                }
-              >
-                <CornerUpLeft data-icon="inline-start" />
-                <span className="truncate">
-                  {t("context.handoffFrom", { title: handoffLabelTitle })}
-                </span>
-              </Button>
-            )}
-            <ConversationNoteLinks notes={linkedNotes} />
-            <SessionEvidencePills
-              evidences={evidences}
-              sessionId={session.id}
-              chatId={session.chatId}
-              maxVisible={3}
-              readOnly={agent.archived}
-              onFillPrompt={handleFillEvidencePrompt}
-              onOpenPath={handleOpenEvidencePath}
-            />
-            {!agent.archived && (
-              <PinEvidencePopover
-                sessionId={session.id}
-                chatId={session.chatId}
+      {hasContextBar && (
+        <div className="topic-context-bar">
+          {hasLeftContextItems && (
+            <div className="topic-context-capsules">
+              {handoffFrom && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="min-w-0 max-w-64 text-muted-foreground"
+                  title={t("context.handoffFrom", {
+                    title: handoffLabelTitle,
+                  })}
+                  onClick={() =>
+                    onOpenRun(
+                      {
+                        chatId: session.chatId,
+                        sessionId: handoffFrom.sessionId,
+                        runId: handoffFrom.upToRunId ?? "",
+                        agentId: session.agentId,
+                        topic: handoffFrom.kind === "topic",
+                      },
+                      handoffLabelTitle,
+                    )
+                  }
+                >
+                  <CornerUpLeft data-icon="inline-start" />
+                  <span className="truncate">
+                    {t("context.handoffFrom", { title: handoffLabelTitle })}
+                  </span>
+                </Button>
+              )}
+              <ConversationNoteLinks notes={linkedNotes} />
+              <SessionWatchPills
+                watches={sessionWatches}
+                readOnly={agent.archived}
+                onOpenAutomation={onOpenAutomation}
               />
-            )}
-          </div>
-          {(session.workingCopyId || session.comparison) && (
-            <div className="flex min-w-0 flex-wrap items-center gap-1">
-              <span
-                className="max-w-48 truncate px-1 text-xs text-muted-foreground"
-                title={cwd}
-              >
-                {session.workingCopyName || cwd?.split(/[/\\]/).at(-1)}
-              </span>
-              {(["files", "diff", "terminal"] as const)
-                .filter((kind) => kind !== "diff" || !!gitRoots.data?.length)
-                .map((kind) => (
-                  <Button
-                    key={kind}
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => onOpenTool(kind, session.id, agent.id)}
+              {evidences.length > 0 && (
+                <>
+                  <SessionEvidencePills
+                    evidences={evidences}
+                    sessionId={session.id}
+                    chatId={session.chatId}
+                    maxVisible={3}
+                    readOnly={agent.archived}
+                    onFillPrompt={handleFillEvidencePrompt}
+                    onOpenPath={handleOpenEvidencePath}
+                  />
+                  {!agent.archived && (
+                    <PinEvidencePopover
+                      sessionId={session.id}
+                      chatId={session.chatId}
+                    />
+                  )}
+                </>
+              )}
+            </div>
+          )}
+          {hasRightContextItems && (
+            <div className="topic-context-actions">
+              {hasWorkingCopyTools && (
+                <>
+                  <span
+                    className="max-w-48 truncate px-1 text-xs text-muted-foreground"
+                    title={cwd}
                   >
-                    {t(`workspace.${kind}`)}
-                  </Button>
-                ))}
+                    {session.workingCopyName || cwd?.split(/[/\\]/).at(-1)}
+                  </span>
+                  {(["files", "diff", "terminal"] as const)
+                    .filter(
+                      (kind) => kind !== "diff" || !!gitRoots.data?.length,
+                    )
+                    .map((kind) => (
+                      <Button
+                        key={kind}
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => onOpenTool(kind, session.id, agent.id)}
+                      >
+                        {t(`workspace.${kind}`)}
+                      </Button>
+                    ))}
+                </>
+              )}
+              {hasWorkingCopyTools && showBarTopicActions && (
+                <span className="topic-context-divider" aria-hidden="true" />
+              )}
+              {showBarQuietPin && (
+                <PinEvidencePopover
+                  sessionId={session.id}
+                  chatId={session.chatId}
+                  align="end"
+                  trigger={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      className="topic-context-icon-action"
+                      aria-label={t("chat.evidence.pinTitle")}
+                      title={t("chat.evidence.pinTitle")}
+                    >
+                      <BookmarkPlus className="size-3.5" aria-hidden="true" />
+                    </Button>
+                  }
+                />
+              )}
+              {workItem.canPromote && (
+                <TopicPromoteWorkItemPopover
+                  agentId={agent.id}
+                  title={resolvedTopicTitle}
+                  latestRunId={latestRun?.id}
+                  projects={workItem.projects}
+                  defaultProjectName={workItem.defaultProjectName}
+                  onLocateWorkItem={handleLocateWorkItem}
+                  align="end"
+                />
+              )}
             </div>
           )}
         </div>
       )}
-      <SessionWatchBar
-        watches={sessionWatches}
-        readOnly={agent.archived}
-        onOpenAutomation={onOpenAutomation}
-      />
       <div
         className={cn(
           "topic-timeline-wrap",
@@ -2408,14 +2494,37 @@ function TopicConversationContent({
         {!preview.file &&
           (cornerAction ||
             locateWorkItemAction ||
+            showFloatingPromote ||
             hasFloatingEvidences ||
             showFloatingQuietPin) && (
             <div className="topic-floating-actions gap-1">
               {cornerAction}
               {locateWorkItemAction}
-              {hasFloatingEvidences && (cornerAction || locateWorkItemAction) && (
-                <span className="topic-evidence-divider" aria-hidden="true" />
+              {showFloatingPromote && (
+                <TopicPromoteWorkItemPopover
+                  agentId={agent.id}
+                  title={resolvedTopicTitle}
+                  latestRunId={latestRun?.id}
+                  projects={workItem.projects}
+                  defaultProjectName={workItem.defaultProjectName}
+                  onLocateWorkItem={handleLocateWorkItem}
+                  align="start"
+                  trigger={
+                    <TopicCornerButton
+                      icon={<ListTodo />}
+                      label={t("tasks.topicRibbon.promoteToWork")}
+                      className="topic-corner-action-quiet"
+                      visible={visible}
+                    />
+                  }
+                />
               )}
+              {hasFloatingEvidences &&
+                (cornerAction ||
+                  locateWorkItemAction ||
+                  showFloatingPromote) && (
+                  <span className="topic-evidence-divider" aria-hidden="true" />
+                )}
               {hasFloatingEvidences && (
                 <div className="topic-evidence-rail">
                   <SessionEvidencePills
@@ -2673,6 +2782,7 @@ function TopicConversationContent({
               hasHistory:
                 Boolean(props.source) ||
                 Boolean(session.handoffFrom) ||
+                Boolean(session.opening?.brief.trim()) ||
                 runs.some((run) => isSettledHistoryStatus(run.status)) ||
                 Boolean(query.hasNextPage),
               archived: agent.archived,

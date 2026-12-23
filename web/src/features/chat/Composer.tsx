@@ -365,7 +365,6 @@ export const Composer = memo(function Composer({
   const canStartSide = Boolean(
     hasHistory &&
       session &&
-      !fixedSession &&
       !topicLauncher &&
       !draftAgentId &&
       !draft.editing &&
@@ -2445,7 +2444,7 @@ export const Composer = memo(function Composer({
             <span className="flex min-w-0 items-center gap-1.5">
               <GitBranch className="size-3.5 shrink-0" aria-hidden="true" />
               <span className="truncate">
-                {t(reply ? "side.fromTopic" : "side.fromChat")}
+                {t(session?.kind === "topic" ? "side.fromTopic" : "side.fromChat")}
               </span>
             </span>
             <InputGroupButton

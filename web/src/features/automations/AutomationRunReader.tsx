@@ -31,6 +31,7 @@ import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import type { TaskWorkflow } from "@/features/tasks/taskWorkflow";
 import type { OpenChatFile } from "@/features/chat/ChatResponse";
 import { Composer } from "@/features/chat/Composer";
+import { isSettledHistoryStatus } from "@/features/chat/composerActions";
 import { ComposerContext } from "@/features/chat/ComposerContext";
 import type { OpenRun } from "@/features/chat/DelegatedTasks";
 import {
@@ -794,12 +795,31 @@ function AutomationRunReaderContent({
             activeRun={activeRun}
             resumableRun={resumableRun}
             queuedRuns={queuedRuns}
+            hasHistory={
+              Boolean(info.data?.source) ||
+              Boolean(session.handoffFrom) ||
+              Boolean(session.opening?.brief.trim()) ||
+              sessionRuns.some((item) => isSettledHistoryStatus(item.status)) ||
+              Boolean(sessionQuery.hasNextPage)
+            }
             archived={agent.archived}
             visible
             onSent={() => {
               invalidateAutomationRuns();
               scrollToBottom();
             }}
+            onOpenHandoffTopic={(created) =>
+              onOpenRun(
+                {
+                  chatId: created.chatId,
+                  sessionId: created.sessionId,
+                  runId: created.id,
+                  agentId: created.agentId,
+                  topic: true,
+                },
+                created.input,
+              )
+            }
           />
         </footer>
       )}

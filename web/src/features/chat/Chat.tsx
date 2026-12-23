@@ -2278,16 +2278,16 @@ function ChatContent(props: ChatProps) {
                 </Button>
               </div>
             )}
-            {!aggregateAll && linkedNotes.length > 0 && (
-              <div className="topic-toolbar">
-                <ConversationNoteLinks notes={linkedNotes} />
-              </div>
-            )}
             {!aggregateAll && (
               <SessionWatchBar
                 watches={mainWatches}
                 readOnly={agent.archived}
                 onOpenAutomation={onOpenAutomation}
+                leading={
+                  linkedNotes.length > 0 ? (
+                    <ConversationNoteLinks notes={linkedNotes} />
+                  ) : undefined
+                }
               />
             )}
             <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">

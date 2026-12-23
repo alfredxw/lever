@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { QueryObserver, useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, Pause, Play, Radio, Square } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -173,6 +173,37 @@ export function SessionWatchBar({
   watches,
   readOnly = false,
   onOpenAutomation,
+  leading,
+  trailing,
+}: {
+  watches: readonly Automation[];
+  readOnly?: boolean;
+  onOpenAutomation?: (id: string) => void;
+  leading?: ReactNode;
+  trailing?: ReactNode;
+}) {
+  if (watches.length === 0 && !leading && !trailing) return null;
+  return (
+    <div className="topic-context-bar">
+      {(leading || watches.length > 0) && (
+        <div className="topic-context-capsules">
+          {leading}
+          <SessionWatchPills
+            watches={watches}
+            readOnly={readOnly}
+            onOpenAutomation={onOpenAutomation}
+          />
+        </div>
+      )}
+      {trailing && <div className="topic-context-actions">{trailing}</div>}
+    </div>
+  );
+}
+
+export function SessionWatchPills({
+  watches,
+  readOnly = false,
+  onOpenAutomation,
 }: {
   watches: readonly Automation[];
   readOnly?: boolean;
@@ -180,7 +211,7 @@ export function SessionWatchBar({
 }) {
   if (watches.length === 0) return null;
   return (
-    <SessionWatchBarContent
+    <SessionWatchPillsContent
       watches={watches}
       readOnly={readOnly}
       onOpenAutomation={onOpenAutomation}
@@ -188,7 +219,7 @@ export function SessionWatchBar({
   );
 }
 
-function SessionWatchBarContent({
+function SessionWatchPillsContent({
   watches,
   readOnly = false,
   onOpenAutomation,
@@ -244,7 +275,7 @@ function SessionWatchBarContent({
   });
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5 border-b border-border/60 bg-muted/30 px-3 py-1.5 text-xs">
+    <>
       {watches.map((watch) => {
         const interval = watch.trigger.schedule?.intervalMinutes;
         const expiresAt = watch.trigger.schedule?.expiresAt;
@@ -379,6 +410,6 @@ function SessionWatchBarContent({
           </div>
         );
       })}
-    </div>
+    </>
   );
 }
