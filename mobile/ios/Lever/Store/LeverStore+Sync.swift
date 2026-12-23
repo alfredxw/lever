@@ -15,16 +15,22 @@ extension LeverStore {
             }
             return
         }
+        let revision = workspaceRevision
+        inFlightRefresh = true
         let task = Task<Void, Never> { @MainActor [weak self] in
             guard let self else { return }
-            await self.runRefreshLoop(initialSilent: silent, initialForceReconnect: forceReconnect)
+            await self.runRefreshLoop(
+                initialSilent: silent,
+                initialForceReconnect: forceReconnect,
+                revision: revision
+            )
         }
         inFlightRefreshTask = task
         await task.value
     }
 
-    private func runRefreshLoop(initialSilent: Bool, initialForceReconnect: Bool) async {
-        let revision = workspaceRevision
+    private func runRefreshLoop(initialSilent: Bool, initialForceReconnect: Bool, revision: Int) async {
+        guard revision == workspaceRevision else { return }
         inFlightRefresh = true
         var currentSilent = initialSilent
         var currentForceReconnect = initialForceReconnect
@@ -500,7 +506,7 @@ extension LeverStore {
             }
             indexByDevice.removeValue(forKey: removedId)
             targetedIndexSyncTaskByDevice.removeValue(forKey: removedId)?.cancel()
-            inFlightDeviceIndexSyncTaskByDevice.removeValue(forKey: removedId)?.task.cancel()
+            deviceIndexSyncQueuesByDevice.removeValue(forKey: removedId)?.cancel()
             if syncCursorByDevice.removeValue(forKey: removedId) != nil { syncCursorChanged = true }
             if providersByDevice.removeValue(forKey: removedId) != nil { providersChanged = true }
             if starredModelsByDevice.removeValue(forKey: removedId) != nil { starredChanged = true }
@@ -847,27 +853,32 @@ extension LeverStore {
 
     private func syncDeviceIndex(deviceId: String, spacePath: String, forceFull: Bool = false) async -> IndexSyncResult {
         let startRevision = workspaceRevision
-        while let existing = inFlightDeviceIndexSyncTaskByDevice[deviceId] {
-            _ = await existing.task.value
-            guard startRevision == workspaceRevision else { return .failed }
+        let queue: DeviceIndexSyncQueue
+        if let existing = deviceIndexSyncQueuesByDevice[deviceId] {
+            queue = existing
+        } else {
+            let created = DeviceIndexSyncQueue()
+            deviceIndexSyncQueuesByDevice[deviceId] = created
+            queue = created
         }
-        let taskId = UUID()
-        let task = Task<IndexSyncResult, Never> { @MainActor [weak self] in
-            guard let self else { return .failed }
-            return await self.performDeviceIndexSync(
-                deviceId: deviceId,
-                spacePath: spacePath,
-                forceFull: forceFull,
-                startRevision: startRevision
-            )
-        }
-        inFlightDeviceIndexSyncTaskByDevice[deviceId] = (id: taskId, task: task)
-        defer {
-            if inFlightDeviceIndexSyncTaskByDevice[deviceId]?.id == taskId {
-                inFlightDeviceIndexSyncTaskByDevice.removeValue(forKey: deviceId)
+        return await queue.enqueue(
+            spacePath: spacePath,
+            forceFull: forceFull,
+            revision: startRevision,
+            perform: { [weak self] path, full, revision in
+                guard let self, revision == self.workspaceRevision else { return .failed }
+                return await self.performDeviceIndexSync(
+                    deviceId: deviceId,
+                    spacePath: path,
+                    forceFull: full,
+                    startRevision: revision
+                )
+            },
+            onIdle: { [weak self, weak queue] in
+                guard let self, let queue, self.deviceIndexSyncQueuesByDevice[deviceId] === queue, queue.isIdle else { return }
+                self.deviceIndexSyncQueuesByDevice.removeValue(forKey: deviceId)
             }
-        }
-        return await task.value
+        )
     }
 
     private func applyInFlightRealtimeSessionMutations(
@@ -1193,6 +1204,7 @@ extension LeverStore {
                 succeeded: true
             )
         } catch {
+            guard startRevision == workspaceRevision else { return .failed }
             if !isUnknownDeviceError(error),
                case LeverCoreError.http(let code, _) = error,
                [401, 403, 404].contains(code) {

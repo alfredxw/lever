@@ -986,8 +986,104 @@ final class LeverStore {
         static let failed = IndexSyncResult(changed: false, indexChanged: false, overlayChanged: false, succeeded: false)
     }
 
+    /// Per-device `@MainActor` serializer for `syncDeviceIndex` with single-slot follow-up coalescing.
+    /// Guarantees at most one `performDeviceIndexSync` runs at a time per device, never spins on a
+    /// completed `Task`, and coalesces bursts of concurrent requests into one follow-up pass.
+    @MainActor
+    final class DeviceIndexSyncQueue {
+        private var isRunning = false
+        private var activeTask: Task<Void, Never>?
+        private var currentWaiters: [CheckedContinuation<IndexSyncResult, Never>] = []
+        private var nextSpacePath: String = ""
+        private var nextForceFull = false
+        private var nextRevision: Int = 0
+        private var nextWaiters: [CheckedContinuation<IndexSyncResult, Never>] = []
+
+        var isIdle: Bool {
+            !isRunning && currentWaiters.isEmpty && nextWaiters.isEmpty
+        }
+
+        func cancel() {
+            activeTask?.cancel()
+            activeTask = nil
+            let current = currentWaiters
+            currentWaiters.removeAll()
+            for waiter in current {
+                waiter.resume(returning: .failed)
+            }
+            let queued = nextWaiters
+            nextWaiters.removeAll()
+            nextForceFull = false
+            for waiter in queued {
+                waiter.resume(returning: .failed)
+            }
+        }
+
+        func enqueue(
+            spacePath: String,
+            forceFull: Bool,
+            revision: Int,
+            perform: @escaping @MainActor (String, Bool, Int) async -> IndexSyncResult,
+            onIdle: @escaping @MainActor () -> Void
+        ) async -> IndexSyncResult {
+            if isRunning {
+                nextSpacePath = spacePath
+                nextForceFull = nextForceFull || forceFull
+                nextRevision = revision
+                return await withCheckedContinuation { continuation in
+                    nextWaiters.append(continuation)
+                }
+            }
+            isRunning = true
+            return await withCheckedContinuation { firstContinuation in
+                currentWaiters = [firstContinuation]
+                activeTask = Task { @MainActor in
+                    var currentSpacePath = spacePath
+                    var currentForceFull = forceFull
+                    var currentRevision = revision
+
+                    defer {
+                        self.isRunning = false
+                        self.activeTask = nil
+                        let leftoverCurrent = self.currentWaiters
+                        self.currentWaiters.removeAll()
+                        for waiter in leftoverCurrent {
+                            waiter.resume(returning: .failed)
+                        }
+                        let leftoverNext = self.nextWaiters
+                        self.nextWaiters.removeAll()
+                        self.nextForceFull = false
+                        for waiter in leftoverNext {
+                            waiter.resume(returning: .failed)
+                        }
+                        onIdle()
+                    }
+
+                    while !Task.isCancelled {
+                        let result = await perform(currentSpacePath, currentForceFull, currentRevision)
+                        let finishedWaiters = self.currentWaiters
+                        self.currentWaiters.removeAll()
+                        for waiter in finishedWaiters {
+                            waiter.resume(returning: result)
+                        }
+
+                        guard !Task.isCancelled, !self.nextWaiters.isEmpty else {
+                            break
+                        }
+                        currentSpacePath = self.nextSpacePath
+                        currentForceFull = self.nextForceFull
+                        currentRevision = self.nextRevision
+                        self.currentWaiters = self.nextWaiters
+                        self.nextWaiters.removeAll()
+                        self.nextForceFull = false
+                    }
+                }
+            }
+        }
+    }
+
     @ObservationIgnored var targetedIndexSyncTaskByDevice: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored var inFlightDeviceIndexSyncTaskByDevice: [String: (id: UUID, task: Task<IndexSyncResult, Never>)] = [:]
+    @ObservationIgnored var deviceIndexSyncQueuesByDevice: [String: DeviceIndexSyncQueue] = [:]
     @ObservationIgnored var targetedChatRefreshTaskByKey: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var targetedAgentTopicsRefreshTaskByKey: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var inFlightAgentTopicsTasks: [String: Task<Void, Never>] = [:]
@@ -2450,8 +2546,8 @@ final class LeverStore {
         liveProgressFlushTask = nil
         for task in targetedIndexSyncTaskByDevice.values { task.cancel() }
         targetedIndexSyncTaskByDevice.removeAll()
-        for entry in inFlightDeviceIndexSyncTaskByDevice.values { entry.task.cancel() }
-        inFlightDeviceIndexSyncTaskByDevice.removeAll()
+        for queue in deviceIndexSyncQueuesByDevice.values { queue.cancel() }
+        deviceIndexSyncQueuesByDevice.removeAll()
         for task in targetedChatRefreshTaskByKey.values { task.cancel() }
         targetedChatRefreshTaskByKey.removeAll()
         for task in targetedAgentTopicsRefreshTaskByKey.values { task.cancel() }
