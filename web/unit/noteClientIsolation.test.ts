@@ -31,8 +31,9 @@ function installTaskNoteNodeHooks() {
         return { url: stubSonnerUrl, shortCircuit: true };
       }
       if (
-        specifier === "./taskDocument" &&
-        context.parentURL?.includes("/features/tasks/useTaskNote.ts")
+        (specifier === "./taskDocument" &&
+          context.parentURL?.includes("/features/tasks/useTaskNote.ts")) ||
+        specifier === "../src/features/tasks/taskDocument.ts"
       ) {
         return { url: stubTaskDocumentUrl, shortCircuit: true };
       }
@@ -84,6 +85,7 @@ function installTaskNoteNodeHooks() {
           format: "module",
           source: `
             import { Schema } from "@tiptap/pm/model";
+            import { ReplaceStep } from "@tiptap/pm/transform";
             export { markdownToNoteDoc, noteDocToMarkdown } from ${JSON.stringify(codecUrl)};
             export const taskNoteSchema = new Schema({
               nodes: {
@@ -98,7 +100,20 @@ function installTaskNoteNodeHooks() {
               },
             });
             export function taskBlocks() { return []; }
-            export function taskDocumentChange() { return null; }
+            export function taskDocumentChange(prev, next) {
+              const start = prev.content.findDiffStart(next.content);
+              if (start === null) return null;
+              const end = prev.content.findDiffEnd(next.content);
+              if (!end) return null;
+              let endA = end.a;
+              let endB = end.b;
+              if (endA < start || endB < start) {
+                const shift = Math.max(start - endA, start - endB);
+                endA += shift;
+                endB += shift;
+              }
+              return new ReplaceStep(start, endA, next.slice(start, endB));
+            }
           `,
           shortCircuit: true,
         };
@@ -239,5 +254,168 @@ test("runtime draft store isolates two QueryClients sharing the same note ID, cl
   } finally {
     useTaskNote.clearClientNoteDrafts(hostAClient);
     useTaskNote.clearClientNoteDrafts(hostBClient);
+  }
+});
+
+test("useTaskNote rebases body typed during title-save RTT on merged response, flags concurrent title conflicts, and recovers after transient errors", async () => {
+  installTaskNoteNodeHooks();
+  const useTaskNote = await import("../src/features/tasks/useTaskNote.ts");
+  const { markdownToNoteDoc, taskNoteSchema } = await import(
+    "../src/features/tasks/taskDocument.ts"
+  );
+  const {
+    decodeSelectedTaskNote,
+    encodeSelectedTaskNote,
+    readSelectedTaskNoteId,
+  } = await import("../src/features/tasks/noteQueries.ts");
+
+  // 1. Shared lever:task-note key helpers parse both scoped and legacy bare note IDs cleanly.
+  assert.equal(encodeSelectedTaskNote("node-1", "note-9"), "node-1::note-9");
+  assert.deepEqual(decodeSelectedTaskNote("node-1::note-9", "local"), {
+    hostId: "node-1",
+    noteId: "note-9",
+  });
+  assert.deepEqual(decodeSelectedTaskNote("legacy-note", "local"), {
+    hostId: "local",
+    noteId: "legacy-note",
+  });
+  assert.equal(readSelectedTaskNoteId("node-1", "node-1::note-9"), "note-9");
+  assert.equal(readSelectedTaskNoteId("local", "node-1::note-9"), "");
+  assert.equal(readSelectedTaskNoteId("local", "legacy-note"), "legacy-note");
+
+  const originalFetch = globalThis.fetch;
+  const client = createQueryClient();
+  const initialNote = makeNote({
+    id: "note-merge",
+    title: "Title v1",
+    project: "proj-a",
+    markdown: "Alpha line\n\nOmega line",
+    version: "v1",
+  });
+
+  try {
+    // 2. Title save starts with current.doc === undefined; user edits body during RTT;
+    //    server returns merged === true with remote edits to another paragraph -> must rebase, not drop!
+    let resolvePut!: (res: Response) => void;
+    let putCount = 0;
+    const putPayloads: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      putCount += 1;
+      if (typeof init?.body === "string") {
+        putPayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      if (putCount === 1) {
+        return new Promise<Response>((resolve) => {
+          resolvePut = resolve;
+        });
+      }
+      const body = putPayloads[putPayloads.length - 1];
+      return new Response(
+        JSON.stringify({ ...initialNote, ...body, version: `v${putCount + 1}`, merged: false }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    useTaskNote.changeTaskNote(initialNote, { title: "Title v2" }, client);
+    const savePromise = useTaskNote.saveTaskNote(initialNote.id, client);
+
+    // While title PUT is in flight (current.doc === undefined), user edits paragraph 1.
+    const beforeDoc = taskNoteSchema.nodeFromJSON(
+      markdownToNoteDoc(initialNote.markdown),
+    );
+    const afterDoc = taskNoteSchema.nodeFromJSON(
+      markdownToNoteDoc("Alpha local edit\n\nOmega line"),
+    );
+    useTaskNote.changeTaskNoteDocument(initialNote, beforeDoc, afterDoc, client);
+
+    // Server resolves title save with merged === true containing remote edit to paragraph 2.
+    resolvePut(
+      new Response(
+        JSON.stringify({
+          ...initialNote,
+          title: "Title v2",
+          markdown: "Alpha line\n\nOmega remote edit",
+          version: "v2",
+          merged: true,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await savePromise;
+
+    // Second save must preserve BOTH local edit AND remote merged edit.
+    assert.equal(putPayloads.length, 2);
+    assert.match(String(putPayloads[1].markdown), /Alpha local edit/);
+    assert.match(String(putPayloads[1].markdown), /Omega remote edit/);
+
+    // 3. Concurrent title edit during RTT when server merged a different remote title raises TaskNoteConflict.
+    const titleNote = makeNote({
+      id: "note-title-conflict",
+      title: "Orig",
+      markdown: "Body",
+      version: "v1",
+    });
+    let resolveTitlePut!: (res: Response) => void;
+    globalThis.fetch = (async () =>
+      new Promise<Response>((resolve) => {
+        resolveTitlePut = resolve;
+      })) as typeof fetch;
+
+    useTaskNote.changeTaskNote(titleNote, { project: "p2" }, client);
+    const titleSave = useTaskNote.saveTaskNote(titleNote.id, client);
+    useTaskNote.changeTaskNote(titleNote, { title: "Local Title" }, client);
+    resolveTitlePut(
+      new Response(
+        JSON.stringify({
+          ...titleNote,
+          title: "Remote Title",
+          project: "p2",
+          version: "v2",
+          merged: true,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await assert.rejects(titleSave, (err: unknown) => err instanceof useTaskNote.TaskNoteConflict);
+
+    // 4. Transient network error is cleared on further typing and retried via flushDirtyClientNoteDrafts.
+    const retryNote = makeNote({
+      id: "note-transient-retry",
+      title: "Start",
+      markdown: "Text",
+      version: "v1",
+    });
+    let shouldFail = true;
+    let attempts = 0;
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      attempts += 1;
+      if (shouldFail) {
+        return new Response(JSON.stringify({ error: "offline" }), { status: 503 });
+      }
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({ ...retryNote, ...parsed, version: "v2", merged: false }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    useTaskNote.changeTaskNote(retryNote, { title: "Edited 1" }, client);
+    await assert.rejects(() => useTaskNote.saveTaskNote(retryNote.id, client));
+    assert.ok(useTaskNote.getTaskDraft(client, retryNote.id)?.error);
+
+    // Further typing clears non-conflict transient error.
+    useTaskNote.changeTaskNote(retryNote, { title: "Edited 2" }, client);
+    assert.equal(useTaskNote.getTaskDraft(client, retryNote.id)?.error, undefined);
+
+    // Reconnect flush persists cleanly once network recovers.
+    shouldFail = false;
+    useTaskNote.flushDirtyClientNoteDrafts(client);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(useTaskNote.getTaskDraft(client, retryNote.id), undefined);
+    assert.ok(attempts >= 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    useTaskNote.clearClientNoteDrafts(client);
+    client.clear();
   }
 });

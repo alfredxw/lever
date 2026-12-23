@@ -799,19 +799,37 @@ function persistTaskNote(
           return saved;
         }
         // Advance the baseline while preserving newer edits made during the request.
-        const nextTitle =
-          session.draft.note.title === current.note.title
-            ? saved.title
-            : session.draft.note.title;
-        const nextProject =
-          session.draft.note.project === current.note.project
-            ? saved.project
-            : session.draft.note.project;
+        const titleEditedLocally =
+          session.draft.note.title !== current.note.title;
+        const projectEditedLocally =
+          (session.draft.note.project ?? "") !== (current.note.project ?? "");
+        const nextTitle = titleEditedLocally
+          ? session.draft.note.title
+          : saved.title;
+        const nextProject = projectEditedLocally
+          ? session.draft.note.project
+          : saved.project;
         let nextDoc = session.draft.doc;
         let nextDirtyDoc = session.draft.dirtyDoc;
         let nextError = session.draft.error;
 
         if (saved.merged) {
+          if (
+            titleEditedLocally &&
+            saved.title.trim() !== current.note.title.trim() &&
+            session.draft.note.title.trim() !== saved.title.trim()
+          ) {
+            nextError = new TaskNoteConflict();
+          }
+          if (
+            projectEditedLocally &&
+            (saved.project ?? "").trim() !==
+              (current.note.project ?? "").trim() &&
+            (session.draft.note.project ?? "").trim() !==
+              (saved.project ?? "").trim()
+          ) {
+            nextError = new TaskNoteConflict();
+          }
           const schema =
             session.draft.doc?.type.schema ??
             current.doc?.type.schema ??
@@ -823,9 +841,14 @@ function persistTaskNote(
           if (!session.draft.dirtyDoc || session.draft.doc === current.doc) {
             nextDoc = mergedDoc;
             nextDirtyDoc = false;
-          } else if (current.doc && session.draft.doc) {
+          } else if (session.draft.doc) {
+            const baseDoc =
+              current.doc ??
+              schema.nodeFromJSON(
+                markdownToNoteDoc(current.base.markdown ?? ""),
+              );
             const rebased = rebaseDisjointDoc(
-              current.doc,
+              baseDoc,
               session.draft.doc,
               mergedDoc,
             );
@@ -878,7 +901,12 @@ export function changeTaskNote(
   client: QueryClient = localQueryClient,
 ) {
   const draft = taskNoteSnapshot(base, client);
-  queueTaskDraft({ ...draft, note: { ...draft.note, ...fields } }, client);
+  const error =
+    draft.error instanceof TaskNoteConflict ? draft.error : undefined;
+  queueTaskDraft(
+    { ...draft, error, note: { ...draft.note, ...fields } },
+    client,
+  );
 }
 
 function queueTaskDraft(
@@ -914,9 +942,11 @@ export function changeTaskNoteDocument(
     ? after
     : rebaseDisjointDoc(before, after, current);
   if (doc?.eq(current)) return;
+  const error =
+    draft.error instanceof TaskNoteConflict ? draft.error : undefined;
   queueTaskDraft(
     doc
-      ? { ...draft, doc, dirtyDoc: true }
+      ? { ...draft, error, doc, dirtyDoc: true }
       : { ...draft, doc: after, dirtyDoc: true, error: new TaskNoteConflict() },
     client,
   );
@@ -991,16 +1021,27 @@ export async function recoverTaskNote(
   return copy;
 }
 
+export function flushDirtyClientNoteDrafts(client?: QueryClient): void {
+  const targets = client ? [client] : [...dirtyClients];
+  for (const target of targets) {
+    const store = clientStores.get(target);
+    if (!store) continue;
+    for (const [id, session] of store.sessions) {
+      if (
+        store.compositions.has(id) ||
+        session.draft.error instanceof TaskNoteConflict
+      ) {
+        continue;
+      }
+      void saveTaskNote(id, target).catch(() => {});
+    }
+  }
+}
+
 export function useUnsavedTaskWarning() {
   useEffect(() => {
     const flush = () => {
-      for (const client of [...dirtyClients]) {
-        const store = clientStores.get(client);
-        if (!store) continue;
-        for (const id of store.sessions.keys()) {
-          void saveTaskNote(id, client).catch(() => {});
-        }
-      }
+      flushDirtyClientNoteDrafts();
     };
     const hide = () => {
       if (document.visibilityState === "hidden") flush();
@@ -1012,10 +1053,12 @@ export function useUnsavedTaskWarning() {
       event.returnValue = "";
     };
     window.addEventListener("blur", flush);
+    window.addEventListener("online", flush);
     document.addEventListener("visibilitychange", hide);
     window.addEventListener("beforeunload", warn);
     return () => {
       window.removeEventListener("blur", flush);
+      window.removeEventListener("online", flush);
       document.removeEventListener("visibilitychange", hide);
       window.removeEventListener("beforeunload", warn);
     };

@@ -64,10 +64,13 @@ import {
 } from "@/features/tasks/useTaskControls";
 import {
   classifySaveAck,
+  coalescePendingRemoteUpdate,
   mergeMobileNoteProject,
   mergeMobileNoteTitle,
   normalizeMobileNoteProject,
   normalizeMobileNoteTitle,
+  reconcileRemoteMetaField,
+  type PendingRemoteUpdate,
 } from "./syncState";
 import {
   mobileParseTaskMarkdown,
@@ -240,15 +243,7 @@ type Load = {
   loadSeq?: number;
 };
 
-type RemoteUpdate = {
-  version?: string;
-  title?: string;
-  project?: string;
-  markdown: string;
-  baseMarkdown?: string;
-  baseTitle?: string;
-  baseProject?: string;
-};
+type RemoteUpdate = PendingRemoteUpdate;
 
 type SaveAck = {
   seq?: number;
@@ -392,9 +387,11 @@ function applyMinimalStep(editor: Editor, target: ProseMirrorNode): boolean {
 function NoteEditor({
   note,
   onMetaEdited,
+  syncMetaRef,
 }: {
   note: Load;
   onMetaEdited: (title: string, project: string) => void;
+  syncMetaRef: React.MutableRefObject<((meta: SyncMeta) => void) | null>;
 }) {
   const { t } = useTranslation();
   const [title, setTitle] = useState(note.title ?? "");
@@ -429,6 +426,8 @@ function NoteEditor({
   const lastSyncedProjectRef = useRef<string>(
     note.baseProject ?? note.project ?? "",
   );
+  const pendingRemoteTitleRef = useRef<string | undefined>(undefined);
+  const pendingRemoteProjectRef = useRef<string | undefined>(undefined);
   const pendingRemoteRef = useRef<RemoteUpdate | null>(null);
   const lastStateSig = useRef("");
   const lastFocusTarget = useRef<FocusTarget>("none");
@@ -448,26 +447,77 @@ function NoteEditor({
     document.body.dataset.noteEditable = String(note.editable);
   }, [note.editable]);
 
-  // Sync external title / project updates when user isn't actively editing that input.
-  useEffect(() => {
-    if (
-      note.title !== undefined &&
-      document.activeElement !== titleRef.current &&
-      !titleComposing.current
-    ) {
-      setTitle(note.title);
-    }
-  }, [note.title]);
+  const applyExternalMetaFields = useCallback(
+    (fields: {
+      title?: string;
+      project?: string;
+      baseTitle?: string;
+      baseProject?: string;
+      notifyParent?: boolean;
+    }) => {
+      let nextTitle = titleStateRef.current;
+      let nextProject = projectStateRef.current;
+      let changed = false;
+
+      if (fields.title !== undefined) {
+        const res = reconcileRemoteMetaField({
+          incoming: fields.title,
+          currentValue: titleStateRef.current,
+          lastSynced: lastSyncedTitleRef.current,
+          baseValue: fields.baseTitle,
+          dirtyMeta: dirtyMeta.current,
+          composing: titleComposing.current,
+          normalize: normalizeMobileNoteTitle,
+        });
+        lastSyncedTitleRef.current = res.lastSynced;
+        pendingRemoteTitleRef.current = res.deferred;
+        if (res.changedDom) {
+          nextTitle = res.value;
+          titleStateRef.current = res.value;
+          setTitle(res.value);
+          changed = true;
+        }
+      }
+
+      if (fields.project !== undefined) {
+        const res = reconcileRemoteMetaField({
+          incoming: fields.project,
+          currentValue: projectStateRef.current,
+          lastSynced: lastSyncedProjectRef.current,
+          baseValue: fields.baseProject,
+          dirtyMeta: dirtyMeta.current,
+          composing: projectComposing.current,
+          normalize: normalizeMobileNoteProject,
+        });
+        lastSyncedProjectRef.current = res.lastSynced;
+        pendingRemoteProjectRef.current = res.deferred;
+        if (res.changedDom) {
+          nextProject = res.value;
+          projectStateRef.current = res.value;
+          setProject(res.value);
+          changed = true;
+        }
+      }
+
+      if (changed && fields.notifyParent !== false) {
+        onMetaEdited(nextTitle, nextProject);
+      }
+    },
+    [onMetaEdited],
+  );
 
   useEffect(() => {
-    if (
-      note.project !== undefined &&
-      document.activeElement !== projectRef.current &&
-      !projectComposing.current
-    ) {
-      setProject(note.project);
-    }
-  }, [note.project]);
+    syncMetaRef.current = (meta: SyncMeta) => {
+      applyExternalMetaFields({
+        title: meta.title,
+        project: meta.project,
+        notifyParent: false,
+      });
+    };
+    return () => {
+      syncMetaRef.current = null;
+    };
+  }, [syncMetaRef, applyExternalMetaFields]);
 
   const resizeTitle = useCallback(() => {
     const el = titleRef.current;
@@ -648,7 +698,10 @@ function NoteEditor({
     (ed: Editor, update: RemoteUpdate) => {
       if (ed.isDestroyed) return;
       if (editorComposing.current || ed.view.composing) {
-        pendingRemoteRef.current = update;
+        pendingRemoteRef.current = coalescePendingRemoteUpdate(
+          pendingRemoteRef.current,
+          update,
+        );
         return;
       }
       pendingRemoteRef.current = null;
@@ -674,29 +727,16 @@ function NoteEditor({
         normalizeMobileNoteProject(projectStateRef.current) !==
           normalizeMobileNoteProject(baseProject);
 
-      // Fast path: incoming doc matches current editor state verbatim.
-      if (ed.state.doc.eq(incomingDoc)) {
+      // Fast path: incoming doc matches current editor state verbatim and
+      // there are no divergent local metadata edits to merge.
+      if (ed.state.doc.eq(incomingDoc) && !hasLocalMetaChanges) {
         lastSyncedDocRef.current = incomingDoc;
-        lastSyncedTitleRef.current = incomingTitle;
-        lastSyncedProjectRef.current = incomingProject;
-        if (
-          update.title !== undefined &&
-          !hasLocalMetaChanges &&
-          document.activeElement !== titleRef.current &&
-          normalizeMobileNoteTitle(update.title) !==
-            normalizeMobileNoteTitle(titleStateRef.current)
-        ) {
-          setTitle(update.title);
-        }
-        if (
-          update.project !== undefined &&
-          !hasLocalMetaChanges &&
-          document.activeElement !== projectRef.current &&
-          normalizeMobileNoteProject(update.project) !==
-            normalizeMobileNoteProject(projectStateRef.current)
-        ) {
-          setProject(update.project);
-        }
+        applyExternalMetaFields({
+          title: update.title,
+          project: update.project,
+          baseTitle,
+          baseProject,
+        });
         return;
       }
 
@@ -704,43 +744,23 @@ function NoteEditor({
       if (!hasLocalDocChanges && !hasLocalMetaChanges) {
         applyMinimalStep(ed, incomingDoc);
         lastSyncedDocRef.current = incomingDoc;
-        lastSyncedTitleRef.current = incomingTitle;
-        lastSyncedProjectRef.current = incomingProject;
-        let nextTitle = titleStateRef.current;
-        let nextProject = projectStateRef.current;
-        if (
-          update.title !== undefined &&
-          document.activeElement !== titleRef.current &&
-          normalizeMobileNoteTitle(update.title) !==
-            normalizeMobileNoteTitle(titleStateRef.current)
-        ) {
-          nextTitle = update.title;
-          setTitle(update.title);
-        }
-        if (
-          update.project !== undefined &&
-          document.activeElement !== projectRef.current &&
-          normalizeMobileNoteProject(update.project) !==
-            normalizeMobileNoteProject(projectStateRef.current)
-        ) {
-          nextProject = update.project;
-          setProject(update.project);
-        }
-        if (
-          nextTitle !== titleStateRef.current ||
-          nextProject !== projectStateRef.current
-        ) {
-          onMetaEdited(nextTitle, nextProject);
-        }
+        applyExternalMetaFields({
+          title: update.title,
+          project: update.project,
+          baseTitle,
+          baseProject,
+        });
         emitState(ed);
         return;
       }
 
       // Local uncommitted edits exist -> attempt disjoint ReplaceStep rebase;
       // overlapping edits defer to Host line-level diff3 or conflict recovery.
-      const mergedDoc = baseDoc
-        ? rebaseDisjointDoc(baseDoc, ed.state.doc, incomingDoc)
-        : null;
+      const mergedDoc = ed.state.doc.eq(incomingDoc)
+        ? ed.state.doc
+        : baseDoc
+          ? rebaseDisjointDoc(baseDoc, ed.state.doc, incomingDoc)
+          : null;
       const mergedTitle = mergeMobileNoteTitle(
         baseTitle,
         titleStateRef.current,
@@ -758,14 +778,20 @@ function NoteEditor({
         return;
       }
 
-      applyMinimalStep(ed, mergedDoc);
+      if (!ed.state.doc.eq(mergedDoc)) {
+        applyMinimalStep(ed, mergedDoc);
+      }
       lastSyncedDocRef.current = incomingDoc;
       lastSyncedTitleRef.current = incomingTitle;
       lastSyncedProjectRef.current = incomingProject;
+      pendingRemoteTitleRef.current = undefined;
+      pendingRemoteProjectRef.current = undefined;
       if (mergedTitle !== titleStateRef.current) {
+        titleStateRef.current = mergedTitle;
         setTitle(mergedTitle);
       }
       if (mergedProject !== projectStateRef.current) {
+        projectStateRef.current = mergedProject;
         setProject(mergedProject);
       }
       onMetaEdited(mergedTitle, mergedProject);
@@ -785,7 +811,7 @@ function NoteEditor({
       });
       emitState(ed);
     },
-    [emitState, onMetaEdited],
+    [applyExternalMetaFields, emitState, onMetaEdited],
   );
 
   const insertPastedFiles = useCallback(
@@ -942,6 +968,8 @@ function NoteEditor({
     dirtyContent.current = false;
     dirtyMeta.current = false;
     pendingRemoteRef.current = null;
+    pendingRemoteTitleRef.current = undefined;
+    pendingRemoteProjectRef.current = undefined;
     const { from } = editor.state.selection;
     editor.commands.setContent(markdownToNoteDoc(note.markdown ?? ""), {
       emitUpdate: false,
@@ -953,8 +981,14 @@ function NoteEditor({
       safeNodeFromMarkdown(editor, note.baseMarkdown) ?? editor.state.doc;
     lastSyncedTitleRef.current = note.baseTitle ?? note.title ?? "";
     lastSyncedProjectRef.current = note.baseProject ?? note.project ?? "";
-    if (note.title !== undefined) setTitle(note.title);
-    if (note.project !== undefined) setProject(note.project);
+    if (note.title !== undefined) {
+      titleStateRef.current = note.title;
+      setTitle(note.title);
+    }
+    if (note.project !== undefined) {
+      projectStateRef.current = note.project;
+      setProject(note.project);
+    }
     emitState(editor);
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
@@ -1321,43 +1355,30 @@ function NoteEditor({
         // Server merged concurrent remote lines and no newer local typing happened during RTT.
         if (savedDoc && !editor.state.doc.eq(savedDoc)) {
           if (editorComposing.current || editor.view.composing) {
-            pendingRemoteRef.current = {
-              version: ack.version,
-              title: ack.title,
-              project: ack.project,
-              markdown: ack.savedMarkdown!,
-              baseMarkdown: ack.sentMarkdown,
-              baseTitle: ack.sentTitle,
-              baseProject: ack.sentProject,
-            };
+            pendingRemoteRef.current = coalescePendingRemoteUpdate(
+              pendingRemoteRef.current,
+              {
+                version: ack.version,
+                title: ack.title,
+                project: ack.project,
+                markdown: ack.savedMarkdown!,
+                baseMarkdown: ack.sentMarkdown,
+                baseTitle: ack.sentTitle,
+                baseProject: ack.sentProject,
+              },
+            );
             return;
           }
           applyMinimalStep(editor, savedDoc);
           emitState(editor);
         }
         lastSyncedDocRef.current = savedDoc ?? editor.state.doc;
-        if (ack.title !== undefined) {
-          lastSyncedTitleRef.current = ack.title;
-          if (
-            document.activeElement !== titleRef.current &&
-            !titleComposing.current &&
-            normalizeMobileNoteTitle(ack.title) !==
-              normalizeMobileNoteTitle(titleStateRef.current)
-          ) {
-            setTitle(ack.title);
-          }
-        }
-        if (ack.project !== undefined) {
-          lastSyncedProjectRef.current = ack.project;
-          if (
-            document.activeElement !== projectRef.current &&
-            !projectComposing.current &&
-            normalizeMobileNoteProject(ack.project) !==
-              normalizeMobileNoteProject(projectStateRef.current)
-          ) {
-            setProject(ack.project);
-          }
-        }
+        applyExternalMetaFields({
+          title: ack.title,
+          project: ack.project,
+          baseTitle: ack.sentTitle,
+          baseProject: ack.sentProject,
+        });
         return;
       }
 
@@ -1430,6 +1451,7 @@ function NoteEditor({
     flushMeta,
     reportFocus,
     applyRemoteUpdate,
+    applyExternalMetaFields,
   ]);
 
   // Signal native layer once ProseMirror has actually painted its first frame for this note.
@@ -1462,6 +1484,16 @@ function NoteEditor({
           onFocusCapture={() => reportFocus("meta")}
           onBlurCapture={() => {
             flushMeta(true);
+            if (pendingRemoteTitleRef.current !== undefined || pendingRemoteProjectRef.current !== undefined) {
+              const deferredTitle = pendingRemoteTitleRef.current;
+              const deferredProject = pendingRemoteProjectRef.current;
+              pendingRemoteTitleRef.current = undefined;
+              pendingRemoteProjectRef.current = undefined;
+              applyExternalMetaFields({
+                title: deferredTitle,
+                project: deferredProject,
+              });
+            }
             reportFocus("none");
           }}
         >
@@ -1480,8 +1512,19 @@ function NoteEditor({
             onCompositionEnd={(e) => {
               titleComposing.current = false;
               const next = e.currentTarget.value.replace(/[\r\n]+/g, " ");
+              titleStateRef.current = next;
               setTitle(next);
-              scheduleMetaPost(next, project);
+              if (
+                pendingRemoteTitleRef.current !== undefined &&
+                normalizeMobileNoteTitle(next) ===
+                  normalizeMobileNoteTitle(lastSyncedTitleRef.current)
+              ) {
+                const deferred = pendingRemoteTitleRef.current;
+                pendingRemoteTitleRef.current = undefined;
+                applyExternalMetaFields({ title: deferred });
+              } else {
+                scheduleMetaPost(next, projectStateRef.current);
+              }
             }}
             onChange={(e) => {
               const next = e.target.value.replace(/[\r\n]+/g, " ");
@@ -1518,8 +1561,19 @@ function NoteEditor({
                 onCompositionEnd={(e) => {
                   projectComposing.current = false;
                   const next = e.currentTarget.value;
+                  projectStateRef.current = next;
                   setProject(next);
-                  scheduleMetaPost(title, next);
+                  if (
+                    pendingRemoteProjectRef.current !== undefined &&
+                    normalizeMobileNoteProject(next) ===
+                      normalizeMobileNoteProject(lastSyncedProjectRef.current)
+                  ) {
+                    const deferred = pendingRemoteProjectRef.current;
+                    pendingRemoteProjectRef.current = undefined;
+                    applyExternalMetaFields({ project: deferred });
+                  } else {
+                    scheduleMetaPost(titleStateRef.current, next);
+                  }
                 }}
                 onChange={(e) => {
                   const next = e.target.value;
@@ -1553,6 +1607,7 @@ function App() {
   const [note, setNote] = useState<Load>();
   const current = useRef<string>(undefined);
   const loadSeq = useRef(0);
+  const syncMetaRef = useRef<((meta: SyncMeta) => void) | null>(null);
 
   useEffect(() => {
     const applyDark = (dark: boolean) => {
@@ -1617,6 +1672,7 @@ function App() {
     window.leverNote.sync = (meta) => {
       if (meta.dark !== undefined) applyDark(meta.dark);
       if (meta.locale !== undefined) applyLocale(meta.locale);
+      syncMetaRef.current?.(meta);
       setNote((prev) => {
         if (!prev) return prev;
         return {
@@ -1660,6 +1716,7 @@ function App() {
       key={note.id}
       note={note}
       onMetaEdited={handleMetaEdited}
+      syncMetaRef={syncMetaRef}
     />
   ) : null;
 }

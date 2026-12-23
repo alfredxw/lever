@@ -108,6 +108,8 @@ import {
 } from "./ProjectSubItemDialog";
 import { TaskGlobalReview } from "./TaskGlobalReview";
 import {
+  decodeSelectedTaskNote,
+  encodeSelectedTaskNote,
   resolveTaskNoteId,
   selectedTaskNoteKey,
   taskNoteQuery,
@@ -265,21 +267,6 @@ function sameBoard(left: BoardView, right: BoardView) {
     const b = right.filters[field] ?? [];
     return a.length === b.length && a.every((value) => b.includes(value));
   });
-}
-
-function encodeScopedNote(hostId: HostId, noteId: string): string {
-  return noteId ? `${hostId}::${noteId}` : "";
-}
-
-function decodeScopedNote(
-  raw: string,
-  defaultHostId: HostId,
-): { hostId: HostId; noteId: string } {
-  const sep = raw.indexOf("::");
-  if (sep > 0) {
-    return { hostId: raw.slice(0, sep), noteId: raw.slice(sep + 2) };
-  }
-  return { hostId: defaultHostId, noteId: raw };
 }
 
 function scopedTaskKey(hostId: HostId | undefined, id: string): string {
@@ -653,8 +640,8 @@ export default function TasksPage({
     hostId: HostId;
     noteId: string;
   }>(() =>
-    decodeScopedNote(
-      localStorage.getItem(selectedTaskNoteKey) ?? "",
+    decodeSelectedTaskNote(
+      localStorage.getItem(selectedTaskNoteKey),
       primaryActiveHost.id || LOCAL_HOST_ID,
     ),
   );
@@ -1438,7 +1425,7 @@ export default function TasksPage({
       setReveal(task);
       localStorage.setItem(
         selectedTaskNoteKey,
-        encodeScopedNote(hostId, noteId),
+        encodeSelectedTaskNote(hostId, noteId),
       );
       if (innerWidth < 760) setSidebar(false);
     },

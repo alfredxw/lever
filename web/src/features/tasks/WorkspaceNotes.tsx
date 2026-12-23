@@ -1,4 +1,4 @@
-import { type ComponentProps, useId, useRef, useState } from "react";
+import { type ComponentProps, useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { PanelRightClose, PanelRightOpen, Plus } from "lucide-react";
 import { motion } from "motion/react";
@@ -10,6 +10,8 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { ErrorNotice } from "@/components/common";
 import { useCompactPanel } from "@/hooks/useCompactPanel";
 import {
+  encodeSelectedTaskNote,
+  readSelectedTaskNoteId,
   taskNotesQuery,
   resolveTaskNoteId,
   selectedTaskNoteKey,
@@ -47,9 +49,12 @@ export default function WorkspaceNotes(
   const [wideList, setWideList] = useState(true);
   const [compactList, setCompactList] = useState(false);
   const showList = compact ? compactList : wideList;
-  const [selected, setSelected] = useState(
-    () => localStorage.getItem(selectedTaskNoteKey) ?? "",
+  const [selected, setSelected] = useState(() =>
+    readSelectedTaskNoteId(host.id),
   );
+  useEffect(() => {
+    setSelected(readSelectedTaskNoteId(host.id));
+  }, [host.id]);
   const [creating, setCreating] = useState(false);
   const notes = useQuery({ ...taskNotesQuery, enabled: props.visible });
   const drafts = useTaskDraftSummaries(host.client);
@@ -59,7 +64,10 @@ export default function WorkspaceNotes(
   );
   useUnsavedTaskWarning();
   function selectNote(id: string) {
-    localStorage.setItem(selectedTaskNoteKey, id);
+    localStorage.setItem(
+      selectedTaskNoteKey,
+      encodeSelectedTaskNote(host.id, id),
+    );
     setSelected(id);
     if (compact) {
       setCompactList(false);

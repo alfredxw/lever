@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   classifySaveAck,
+  coalescePendingRemoteUpdate,
   mergeMobileNoteProject,
   mergeMobileNoteTitle,
+  normalizeMobileNoteProject,
   normalizeMobileNoteTitle,
+  reconcileRemoteMetaField,
 } from "../src/mobile-note/syncState.ts";
 
 describe("mobile-note sync state (anti self-conflict)", () => {
@@ -89,5 +92,97 @@ describe("mobile-note sync state (anti self-conflict)", () => {
     // True divergent renames still surface conflict
     assert.equal(mergeMobileNoteTitle("Old", "Phone", "Desktop"), null);
     assert.equal(mergeMobileNoteProject("a", "b", "c"), null);
+  });
+
+  it("keeps focused title/project DOM and lastSynced baseline in sync without desyncing", () => {
+    // Focused input with no uncommitted local edits updates BOTH DOM and lastSynced baseline.
+    const focusedClean = reconcileRemoteMetaField({
+      incoming: "Renamed on Desktop",
+      currentValue: "Old Title",
+      lastSynced: "Old Title",
+      dirtyMeta: false,
+      composing: false,
+      normalize: normalizeMobileNoteTitle,
+    });
+    assert.deepEqual(focusedClean, {
+      value: "Renamed on Desktop",
+      lastSynced: "Renamed on Desktop",
+      changedDom: true,
+    });
+
+    // Active IME composition defers BOTH DOM and lastSynced (never advances baseline while skipping DOM!).
+    const duringIme = reconcileRemoteMetaField({
+      incoming: "Renamed on Desktop",
+      currentValue: "Old Title",
+      lastSynced: "Old Title",
+      dirtyMeta: false,
+      composing: true,
+      normalize: normalizeMobileNoteTitle,
+    });
+    assert.deepEqual(duringIme, {
+      value: "Old Title",
+      lastSynced: "Old Title",
+      changedDom: false,
+      deferred: "Renamed on Desktop",
+    });
+
+    // Uncommitted local edit preserves DOM and leaves lastSynced untouched so real conflicts are detected.
+    const localEdited = reconcileRemoteMetaField({
+      incoming: "Desktop Project",
+      currentValue: "Phone Project",
+      lastSynced: "Old Project",
+      dirtyMeta: true,
+      composing: false,
+      normalize: normalizeMobileNoteProject,
+    });
+    assert.deepEqual(localEdited, {
+      value: "Phone Project",
+      lastSynced: "Old Project",
+      changedDom: false,
+    });
+
+    // External window.leverNote.sync({ title, project }) advances baseline alongside DOM.
+    const syncedProject = reconcileRemoteMetaField({
+      incoming: "ops",
+      currentValue: "core",
+      lastSynced: "core",
+      dirtyMeta: false,
+      composing: false,
+      normalize: normalizeMobileNoteProject,
+    });
+    assert.deepEqual(syncedProject, {
+      value: "ops",
+      lastSynced: "ops",
+      changedDom: true,
+    });
+  });
+
+  it("preserves earliest baseMarkdown/baseTitle/baseProject when coalescing remote updates during CJK IME composition", () => {
+    const first = coalescePendingRemoteUpdate(null, {
+      version: "v2",
+      title: "Title v2",
+      project: "proj-v2",
+      markdown: "line 1\nremote 1",
+      baseMarkdown: "line 1",
+      baseTitle: "Title v1",
+      baseProject: "proj-v1",
+    });
+    const second = coalescePendingRemoteUpdate(first, {
+      version: "v3",
+      title: "Title v3",
+      markdown: "line 1\nremote 1\nremote 2",
+      baseMarkdown: "line 1\nremote 1",
+      baseTitle: "Title v2",
+      baseProject: "proj-v2",
+    });
+    assert.deepEqual(second, {
+      version: "v3",
+      title: "Title v3",
+      project: "proj-v2",
+      markdown: "line 1\nremote 1\nremote 2",
+      baseMarkdown: "line 1",
+      baseTitle: "Title v1",
+      baseProject: "proj-v1",
+    });
   });
 });

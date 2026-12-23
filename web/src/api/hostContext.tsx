@@ -41,6 +41,7 @@ import {
   deviceDraftPrefix,
 } from "@/features/chat/composerDraft";
 import type { WorkspaceTool } from "@/features/settings/Preferences";
+import { flushDirtyClientNoteDrafts } from "@/features/tasks/useTaskNote";
 
 export const LOCAL_HOST_ID = "local" as const;
 export type HostId = typeof LOCAL_HOST_ID | (string & {});
@@ -620,6 +621,14 @@ const HostConnectionObserver = memo(function HostConnectionObserver({
   // subscription (offset, epoch) recovery state survives without a full resync.
   const realtimeActive = online || host.reconnecting;
   const wasDisconnected = useRef(!realtimeActive);
+  const wasOnline = useRef(online);
+
+  useEffect(() => {
+    if (online && !wasOnline.current) {
+      flushDirtyClientNoteDrafts(host.client);
+    }
+    wasOnline.current = online;
+  }, [host.client, online]);
 
   useEffect(() => {
     if (!realtimeActive) {
