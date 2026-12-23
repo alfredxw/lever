@@ -1263,12 +1263,12 @@ button:focus-visible,
     margin-inline-end: 3px;
   }
   .navigation-item.subscription-usage-trigger[data-usage-count="3"][data-usage-overflow="true"],
-  .navigation-item.subscription-usage-trigger[data-usage-count="3"][data-usage-alert="true"] {
+  .navigation-item.subscription-usage-trigger[data-usage-count="3"][data-usage-alert] {
     padding-inline: 4px;
   }
   .navigation-item.subscription-usage-trigger[data-usage-count="3"][data-usage-overflow="true"]
     .subscription-usage-ring,
-  .navigation-item.subscription-usage-trigger[data-usage-count="3"][data-usage-alert="true"]
+  .navigation-item.subscription-usage-trigger[data-usage-count="3"][data-usage-alert]
     .subscription-usage-ring {
     width: clamp(22px, 24cqw, 28px);
     height: clamp(22px, 24cqw, 28px);
