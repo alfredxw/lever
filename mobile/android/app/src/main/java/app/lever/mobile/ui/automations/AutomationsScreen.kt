@@ -604,7 +604,11 @@ fun AutomationsScreen(
             adminDevices = adminDevices.ifEmpty { listOfNotNull(store.deviceById(devId)) },
             initialDeviceId = devId,
             existing = existing,
-            isChannelSession = store.isChannelChat(devId, existing?.destination?.chatId),
+            isChannelSession = store.isChannelSession(
+                devId,
+                existing?.destination?.chatId,
+                existing?.destination?.sessionId,
+            ),
             agentsForDevice = { targetDevId -> state.feedRows.filter { it.device.id == targetDevId } },
             onCopyToast = { msg -> store.showBanner(msg) },
             onDismiss = { editingPlan = null },

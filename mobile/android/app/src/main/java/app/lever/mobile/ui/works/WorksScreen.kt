@@ -171,6 +171,22 @@ fun WorksScreen(
     var removingSourceTarget by remember { mutableStateOf<Pair<String, TaskSource>?>(null) }
     var selectedTask by remember { mutableStateOf<UnifiedTaskItem?>(null) }
 
+    LaunchedEffect(worksState.pendingOpenTask, worksState.unifiedTasks) {
+        val pending = worksState.pendingOpenTask ?: return@LaunchedEffect
+        val (targetDeviceId, targetTaskId) = pending
+        val matched = worksState.unifiedTasks.firstOrNull {
+            it.deviceId == targetDeviceId && (it.taskId == targetTaskId || it.compositeId == targetTaskId)
+        }
+        if (matched != null) {
+            if (worksState.worksDeviceFilter != null && worksState.worksDeviceFilter != targetDeviceId) {
+                worksStore.selectWorksDeviceFilter(null)
+            }
+            activeTab = WorksSubTab.OVERVIEW
+            selectedTask = matched
+            worksStore.consumePendingOpenTask()
+        }
+    }
+
     BackHandler(enabled = activeTab == WorksSubTab.PROJECTS && activeProject != null) {
         activeProject = null
     }

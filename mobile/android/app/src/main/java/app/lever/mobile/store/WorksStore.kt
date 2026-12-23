@@ -8,12 +8,17 @@ import app.lever.mobile.core.LeverCoreException
 import app.lever.mobile.core.push.DeadlineReminderScheduler
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -23,15 +28,20 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.File
+import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -47,6 +57,7 @@ data class WorksUiState(
     val worksDeviceFilter: String? = null,
     val automationsDeviceFilter: String? = null,
     val noteConflict: NoteConflictState? = null,
+    val pendingOpenTask: Pair<String, String>? = null,
 )
 
 @Immutable
@@ -84,11 +95,245 @@ class WorksStore(private val parent: LeverStore) {
     private val outboxMutex = Mutex()
     private var isDrainingOutbox = false
     private var redrainRequested = false
+    private var refreshJob: Job? = null
+    private var pendingRefresh = false
+    private var pendingRefreshSilent = true
     private val serverWorksByDevice = mutableMapOf<String, WorksSnapshot>()
+    private val serverAutomationsByDevice = mutableMapOf<String, AutomationSnapshot>()
     private val localOrgFallback = mutableMapOf<String, WorksOrganizationSettings>()
+    private val hostOnlineSinceMs = mutableMapOf<String, Long>()
+    private val recentLocalSavedVersions = mutableMapOf<String, LinkedHashSet<String>>()
     private val lastAutomationRefreshMs = mutableMapOf<String, Long>()
     private val inFlightAutomationRefresh = mutableSetOf<String>()
     private val noteAssetsDir: File = File(parent.appContext.filesDir, "NoteAssets").apply { mkdirs() }
+
+    private val _remoteNoteUpdates = MutableSharedFlow<Pair<String, TaskNote>>(
+        replay = 0,
+        extraBufferCapacity = 32,
+    )
+    val remoteNoteUpdates: SharedFlow<Pair<String, TaskNote>> = _remoteNoteUpdates.asSharedFlow()
+
+    fun requestOpenTask(deviceId: String, taskId: String) {
+        if (deviceId.isBlank() || taskId.isBlank()) return
+        _state.update { it.copy(pendingOpenTask = deviceId to taskId) }
+    }
+
+    fun consumePendingOpenTask(): Pair<String, String>? {
+        val current = _state.value.pendingOpenTask
+        if (current != null) {
+            _state.update { it.copy(pendingOpenTask = null) }
+        }
+        return current
+    }
+
+    fun isLocalSavedVersion(deviceId: String, noteId: String, version: String): Boolean {
+        if (version.isBlank()) return false
+        return synchronized(recentLocalSavedVersions) {
+            recentLocalSavedVersions["$deviceId|$noteId"]?.contains(version) == true
+        }
+    }
+
+    private fun recordLocalSavedVersion(deviceId: String, noteId: String, version: String) {
+        if (version.isBlank()) return
+        synchronized(recentLocalSavedVersions) {
+            val set = recentLocalSavedVersions.getOrPut("$deviceId|$noteId") { LinkedHashSet() }
+            set.remove(version)
+            set.add(version)
+            while (set.size > 12) {
+                val it = set.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+    }
+
+    suspend fun discardLocalNoteChanges(deviceId: String, noteId: String) {
+        val draftKey = "$deviceId|$noteId"
+        removeNoteDraft(draftKey)
+        val remainingCount = outboxMutex.withLock {
+            val removed = outboxChanges.removeAll { it.deviceId == deviceId && it.noteId == noteId }
+            if (removed) parent.db.saveKV("works-outbox", outboxChanges.toList())
+            outboxChanges.size
+        }
+        _state.update {
+            it.copy(
+                pendingChangesCount = remainingCount,
+                noteConflict = it.noteConflict?.takeUnless { c -> c.deviceId == deviceId && c.noteId == noteId },
+            )
+        }
+        reprojectDeviceWorks(deviceId)
+    }
+
+    suspend fun fetchRemoteNoteForApply(deviceId: String, noteId: String): TaskNote? {
+        val fresh = runCatching {
+            LeverBridge.request<TaskNote>(
+                "GET",
+                "/api/nodes/${LeverStore.enc(deviceId)}/tasks/notes/${LeverStore.enc(noteId)}",
+            )
+        }.getOrNull() ?: return null
+        parent.db.saveNoteDoc(deviceId, fresh, fresh.plainText)
+        updateSummaryFromNote(deviceId, fresh)
+        return fresh
+    }
+
+    fun handleRemoteNoteSignal(deviceId: String, noteId: String, version: String?) {
+        if (!parent.state.value.isPaired || deviceId.isBlank() || noteId.isBlank()) return
+        if (!version.isNullOrBlank() && isLocalSavedVersion(deviceId, noteId, version)) return
+        parent.scope.launch {
+            val fresh = fetchRemoteNoteForApply(deviceId, noteId) ?: return@launch
+            if (isLocalSavedVersion(deviceId, noteId, fresh.version)) return@launch
+            _remoteNoteUpdates.tryEmit(deviceId to fresh)
+        }
+    }
+
+    private fun updateSummaryFromNote(deviceId: String, note: TaskNote, updatedAt: Long = System.currentTimeMillis()) {
+        val raw = synchronized(serverWorksByDevice) {
+            val cur = serverWorksByDevice[deviceId] ?: _state.value.worksByDevice[deviceId] ?: return
+            val idx = cur.notes.indexOfFirst { it.id == note.id }
+            val nextNotes = if (idx >= 0) {
+                cur.notes.mapIndexed { i, n ->
+                    if (i != idx) n else n.copy(
+                        title = note.title,
+                        project = note.project,
+                        version = note.version,
+                        state = note.state ?: n.state,
+                        updatedAt = maxOf(updatedAt, n.updatedAt ?: 0L),
+                    )
+                }
+            } else {
+                listOf(
+                    TaskNoteSummary(
+                        id = note.id,
+                        title = note.title,
+                        project = note.project,
+                        version = note.version,
+                        updatedAt = updatedAt,
+                        state = note.state ?: "active",
+                        directory = note.directory,
+                    ),
+                ) + cur.notes
+            }
+            val updated = cur.copy(notes = nextNotes)
+            serverWorksByDevice[deviceId] = updated
+            updated
+        }
+        parent.scope.launch {
+            parent.db.saveKV("works:$deviceId", raw)
+            reprojectDeviceWorks(deviceId)
+        }
+    }
+
+    suspend fun pruneRemovedDevices(keepDeviceIds: Set<String>) {
+        val removedDevices = mutableSetOf<String>()
+        synchronized(serverWorksByDevice) {
+            removedDevices.addAll(serverWorksByDevice.keys.filter { it !in keepDeviceIds })
+            serverWorksByDevice.keys.retainAll(keepDeviceIds)
+        }
+        synchronized(serverAutomationsByDevice) {
+            removedDevices.addAll(serverAutomationsByDevice.keys.filter { it !in keepDeviceIds })
+            serverAutomationsByDevice.keys.retainAll(keepDeviceIds)
+        }
+        removedDevices.addAll(_state.value.worksByDevice.keys.filter { it !in keepDeviceIds })
+        removedDevices.addAll(_state.value.automationsByDevice.keys.filter { it !in keepDeviceIds })
+        localOrgFallback.keys.retainAll(keepDeviceIds)
+        hostOnlineSinceMs.keys.retainAll(keepDeviceIds)
+        lastAutomationRefreshMs.keys.retainAll(keepDeviceIds)
+        inFlightAutomationRefresh.retainAll(keepDeviceIds)
+        synchronized(recentLocalSavedVersions) {
+            recentLocalSavedVersions.keys.retainAll { it.substringBefore("|") in keepDeviceIds }
+        }
+        val remainingOutbox = outboxMutex.withLock {
+            val changed = outboxChanges.removeAll { it.deviceId !in keepDeviceIds }
+            if (changed) parent.db.saveKV("works-outbox", outboxChanges.toList())
+            outboxChanges.size
+        }
+        val filteredDrafts = _state.value.noteDrafts.filterKeys { it.substringBefore("|") in keepDeviceIds }
+        if (filteredDrafts.size != _state.value.noteDrafts.size) {
+            parent.db.saveKV("note-drafts", filteredDrafts)
+        }
+        parent.db.saveKV("works-org-fallback", localOrgFallback.toMap())
+        for (devId in removedDevices) {
+            parent.db.deleteDeviceNotes(devId)
+            parent.updateActiveWatchedSessions(devId, emptySet())
+        }
+        _state.update { s ->
+            s.copy(
+                worksByDevice = s.worksByDevice.filterKeys { it in keepDeviceIds },
+                automationsByDevice = s.automationsByDevice.filterKeys { it in keepDeviceIds },
+                noteDrafts = filteredDrafts,
+                pendingChangesCount = remainingOutbox,
+                worksDeviceFilter = s.worksDeviceFilter?.takeIf { it in keepDeviceIds },
+                automationsDeviceFilter = s.automationsDeviceFilter?.takeIf { it in keepDeviceIds },
+                selectedDeviceFilter = s.selectedDeviceFilter?.takeIf { it in keepDeviceIds },
+                noteConflict = s.noteConflict?.takeIf { it.deviceId in keepDeviceIds },
+                pendingOpenTask = s.pendingOpenTask?.takeIf { it.first in keepDeviceIds },
+            )
+        }
+        rebuildUnifiedTasks()
+    }
+
+    suspend fun clearAll() {
+        refreshJob?.cancel()
+        refreshJob = null
+        pendingRefresh = false
+        pendingRefreshSilent = true
+        outboxMutex.withLock {
+            outboxChanges.clear()
+            redrainRequested = false
+        }
+        synchronized(serverWorksByDevice) { serverWorksByDevice.clear() }
+        synchronized(serverAutomationsByDevice) { serverAutomationsByDevice.clear() }
+        synchronized(recentLocalSavedVersions) { recentLocalSavedVersions.clear() }
+        localOrgFallback.clear()
+        hostOnlineSinceMs.clear()
+        lastAutomationRefreshMs.clear()
+        inFlightAutomationRefresh.clear()
+        parent.clearAllActiveWatchedSessions()
+        _state.update { s ->
+            s.copy(
+                worksByDevice = emptyMap(),
+                automationsByDevice = emptyMap(),
+                unifiedTasks = emptyList(),
+                pendingChangesCount = 0,
+                noteDrafts = emptyMap(),
+                isSyncing = false,
+                noteConflict = null,
+                pendingOpenTask = null,
+            )
+        }
+        rescheduleDeadlines()
+    }
+
+    private fun activeWatchedSessionIds(snap: AutomationSnapshot?): Set<String> {
+        if (snap == null) return emptySet()
+        return snap.automations.asSequence()
+            .filter { it.sessionBound == true && it.enabled }
+            .mapNotNull { it.destination.sessionId?.trim()?.takeIf { sid -> sid.isNotEmpty() } }
+            .toSet()
+    }
+
+    private fun syncActiveWatchedSessionsToStore(deviceId: String, snap: AutomationSnapshot?) {
+        parent.updateActiveWatchedSessions(deviceId, activeWatchedSessionIds(snap))
+    }
+
+    private suspend fun reprojectDeviceWorks(deviceId: String) {
+        val raw = synchronized(serverWorksByDevice) { serverWorksByDevice[deviceId] } ?: return
+        val outboxSnapshot = outboxMutex.withLock { outboxChanges.toList() }
+        val projected = applyOptimisticWorksOverlay(
+            raw = raw,
+            deviceId = deviceId,
+            outboxChanges = outboxSnapshot,
+            noteDrafts = _state.value.noteDrafts,
+            localOrgFallback = localOrgFallback[deviceId],
+        )
+        _state.update { s ->
+            if (s.worksByDevice[deviceId] == projected) s
+            else s.copy(worksByDevice = s.worksByDevice + (deviceId to projected))
+        }
+        rebuildUnifiedTasks()
+    }
 
     fun bootstrap() {
         parent.scope.launch {
@@ -103,16 +348,26 @@ class WorksStore(private val parent: LeverStore) {
             localOrgFallback.putAll(savedOrg)
             val savedDrafts = parent.db.loadKV<Map<String, NoteDraft>>("note-drafts").orEmpty()
 
+            val outboxSnapshot = outboxMutex.withLock { outboxChanges.toList() }
             val cachedWorks = mutableMapOf<String, WorksSnapshot>()
             val cachedAutos = mutableMapOf<String, AutomationSnapshot>()
             for (dev in parent.state.value.hostDevices) {
                 parent.db.loadKV<WorksSnapshot>("works:${dev.id}")?.let { snap ->
-                    val merged = if (snap.organization.isEmpty && localOrgFallback[dev.id]?.isEmpty == false) {
-                        snap.copy(organization = localOrgFallback[dev.id]!!)
-                    } else snap
-                    cachedWorks[dev.id] = merged
+                    synchronized(serverWorksByDevice) { serverWorksByDevice[dev.id] = snap }
+                    cachedWorks[dev.id] = applyOptimisticWorksOverlay(
+                        raw = snap,
+                        deviceId = dev.id,
+                        outboxChanges = outboxSnapshot,
+                        noteDrafts = savedDrafts,
+                        localOrgFallback = localOrgFallback[dev.id],
+                    )
                 }
-                parent.db.loadKV<AutomationSnapshot>("automations:${dev.id}")?.let { cachedAutos[dev.id] = it }
+                parent.db.loadKV<AutomationSnapshot>("automations:${dev.id}")?.let { snap ->
+                    synchronized(serverAutomationsByDevice) { serverAutomationsByDevice[dev.id] = snap }
+                    val projected = applyOptimisticAutomationsOverlay(snap, dev.id, outboxSnapshot)
+                    cachedAutos[dev.id] = projected
+                    syncActiveWatchedSessionsToStore(dev.id, projected)
+                }
             }
             _state.update {
                 it.copy(
@@ -148,105 +403,231 @@ class WorksStore(private val parent: LeverStore) {
 
     fun refreshAll(silent: Boolean = false) {
         if (!parent.state.value.isPaired) return
-        parent.scope.launch {
-            if (!silent) _state.update { it.copy(isSyncing = true) }
-            drainWorkChanges()
-            val hosts = parent.state.value.hostDevices
-            val nextWorks = _state.value.worksByDevice.toMutableMap()
-            val nextAutos = _state.value.automationsByDevice.toMutableMap()
+        if (refreshJob?.isActive == true) {
+            pendingRefresh = true
+            if (!silent) pendingRefreshSilent = false
+            return
+        }
+        refreshJob = parent.scope.launch {
+            var currentSilent = silent
+            try {
+                while (parent.state.value.isPaired) {
+                    if (!currentSilent) _state.update { it.copy(isSyncing = true) }
+                    performSingleRefreshPass()
+                    if (pendingRefresh) {
+                        currentSilent = pendingRefreshSilent
+                        pendingRefresh = false
+                        pendingRefreshSilent = true
+                        continue
+                    }
+                    break
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                _state.update { it.copy(isSyncing = false) }
+            }
+        }
+    }
 
-            val liveRefreshedDevices = mutableMapOf<String, Pair<Long, WorksSnapshot>>()
+    private suspend fun performSingleRefreshPass() {
+        val nowOnlineMs = System.currentTimeMillis()
+        val hosts = parent.state.value.hostDevices
+        val onlineHostIds = mutableSetOf<String>()
+        for (h in hosts) {
+            if (h.online) {
+                onlineHostIds.add(h.id)
+                hostOnlineSinceMs.putIfAbsent(h.id, nowOnlineMs)
+            } else {
+                hostOnlineSinceMs.remove(h.id)
+            }
+        }
+        hostOnlineSinceMs.keys.retainAll(onlineHostIds)
 
-            coroutineScope {
-                hosts.map { host ->
-                    async {
-                        if (host.node?.supportsWorks != false) {
-                            val startedMs = System.currentTimeMillis()
-                            runCatching {
-                                LeverBridge.requestWithSource<WorksSnapshot>(
-                                    "GET",
-                                    "/api/nodes/${LeverStore.enc(host.id)}/tasks/snapshot",
-                                )
-                            }.getOrNull()?.let { res ->
-                                if (!res.fromCache) {
-                                    synchronized(liveRefreshedDevices) {
-                                        liveRefreshedDevices[host.id] = startedMs to res.value
+        drainWorkChanges()
+
+        val liveRefreshedWorks = mutableMapOf<String, Pair<Long, WorksSnapshot>>()
+        val fetchedWorksByDevice = mutableMapOf<String, Pair<Boolean, WorksSnapshot>>()
+        val fetchedAutosByDevice = mutableMapOf<String, Pair<Boolean, AutomationSnapshot>>()
+
+        coroutineScope {
+            hosts.map { host ->
+                async {
+                    if (host.node?.supportsWorks != false) {
+                        val startedMs = System.currentTimeMillis()
+                        runCatching {
+                            LeverBridge.requestWithSource<WorksSnapshot>(
+                                "GET",
+                                "/api/nodes/${LeverStore.enc(host.id)}/tasks/snapshot",
+                            )
+                        }.getOrNull()?.let { res ->
+                            synchronized(fetchedWorksByDevice) {
+                                fetchedWorksByDevice[host.id] = res.fromCache to res.value
+                            }
+                            if (!res.fromCache) {
+                                hostOnlineSinceMs.putIfAbsent(host.id, startedMs)
+                                synchronized(liveRefreshedWorks) {
+                                    liveRefreshedWorks[host.id] = startedMs to res.value
+                                }
+                                synchronized(serverWorksByDevice) {
+                                    serverWorksByDevice[host.id] = res.value
+                                }
+                                parent.db.saveKV("works:${host.id}", res.value)
+                            } else {
+                                val hadServer = synchronized(serverWorksByDevice) {
+                                    if (serverWorksByDevice[host.id] == null) {
                                         serverWorksByDevice[host.id] = res.value
-                                    }
+                                        false
+                                    } else true
                                 }
-                                val snap = if (res.value.organization.isEmpty && localOrgFallback[host.id]?.isEmpty == false) {
-                                    res.value.copy(organization = localOrgFallback[host.id]!!)
-                                } else res.value
-                                nextWorks[host.id] = snap
-                                parent.db.saveKV("works:${host.id}", snap)
+                                if (!hadServer && _state.value.worksByDevice[host.id] == null) {
+                                    parent.db.saveKV("works:${host.id}", res.value)
+                                }
                             }
                         }
-                        if (host.node?.supportsAutomations != false) {
-                            runCatching {
-                                LeverBridge.requestWithSource<AutomationSnapshot>(
-                                    "GET",
-                                    "/api/nodes/${LeverStore.enc(host.id)}/tasks/automation-snapshot",
-                                )
-                            }.getOrNull()?.let { res ->
-                                if (!res.fromCache) {
-                                    lastAutomationRefreshMs[host.id] = System.currentTimeMillis()
+                    }
+                    if (host.node?.supportsAutomations != false) {
+                        runCatching {
+                            LeverBridge.requestWithSource<AutomationSnapshot>(
+                                "GET",
+                                "/api/nodes/${LeverStore.enc(host.id)}/tasks/automation-snapshot",
+                            )
+                        }.getOrNull()?.let { res ->
+                            synchronized(fetchedAutosByDevice) {
+                                fetchedAutosByDevice[host.id] = res.fromCache to res.value
+                            }
+                            if (!res.fromCache) {
+                                lastAutomationRefreshMs[host.id] = System.currentTimeMillis()
+                                synchronized(serverAutomationsByDevice) {
+                                    serverAutomationsByDevice[host.id] = res.value
                                 }
-                                nextAutos[host.id] = res.value
                                 parent.db.saveKV("automations:${host.id}", res.value)
+                            } else {
+                                val hadServer = synchronized(serverAutomationsByDevice) {
+                                    if (serverAutomationsByDevice[host.id] == null) {
+                                        serverAutomationsByDevice[host.id] = res.value
+                                        false
+                                    } else true
+                                }
+                                if (!hadServer && _state.value.automationsByDevice[host.id] == null) {
+                                    parent.db.saveKV("automations:${host.id}", res.value)
+                                }
                             }
                         }
                     }
-                }.awaitAll()
-            }
-
-            val (pendingCount, remainingOutboxSnapshot) = outboxMutex.withLock {
-                if (liveRefreshedDevices.isNotEmpty()) {
-                    val pruned = outboxChanges.removeAll { ch ->
-                        val (startedMs, snap) = liveRefreshedDevices[ch.deviceId] ?: return@removeAll false
-                        shouldPruneDropboxQueuedChange(ch, snap, startedMs)
-                    }
-                    if (pruned) {
-                        parent.db.saveKV("works-outbox", outboxChanges.toList())
-                    }
                 }
-                outboxChanges.size to outboxChanges.toList()
-            }
+            }.awaitAll()
+        }
 
-            // Preserve optimistic offline-created note summaries until Host snapshot includes them.
+        // Reconcile Dropbox queued changes only against live (!fromCache) snapshots once Host has been online.
+        val (pendingCount, remainingOutboxSnapshot) = outboxMutex.withLock {
+            if (liveRefreshedWorks.isNotEmpty()) {
+                val pruned = outboxChanges.removeAll { ch ->
+                    val (startedMs, snap) = liveRefreshedWorks[ch.deviceId] ?: return@removeAll false
+                    shouldPruneDropboxQueuedChange(
+                        change = ch,
+                        snapshot = snap,
+                        refreshStartedMs = startedMs,
+                        hostOnlineSinceMs = hostOnlineSinceMs[ch.deviceId],
+                        noteDrafts = _state.value.noteDrafts,
+                    )
+                }
+                if (pruned) {
+                    parent.db.saveKV("works-outbox", outboxChanges.toList())
+                }
+            }
+            outboxChanges.size to outboxChanges.toList()
+        }
+
+        // Reconcile Dropbox-queued note drafts whose remote version has advanced on the live host.
+        if (liveRefreshedWorks.isNotEmpty()) {
             val currentDrafts = _state.value.noteDrafts
-            for (ch in remainingOutboxSnapshot) {
-                if (ch.method == "POST" && ch.path == "/tasks/notes") {
-                    val noteId = ch.noteId ?: ch.body?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull ?: continue
-                    val snap = nextWorks[ch.deviceId] ?: continue
-                    if (snap.notes.none { it.id == noteId }) {
-                        val draft = currentDrafts["${ch.deviceId}|$noteId"]
-                        val title = draft?.title?.trim()?.ifEmpty { null }
-                            ?: ch.body?.jsonObject?.get("title")?.jsonPrimitive?.contentOrNull
-                            ?: L("未命名笔记", "Untitled Note")
-                        val project = draft?.project?.trim()?.ifEmpty { null }
-                            ?: ch.body?.jsonObject?.get("project")?.jsonPrimitive?.contentOrNull
-                        val updatedAt = draft?.updatedAt ?: ch.queuedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
-                        val summary = TaskNoteSummary(
-                            id = noteId,
-                            title = title,
-                            project = project,
-                            updatedAt = updatedAt,
-                            state = "active",
-                        )
-                        nextWorks[ch.deviceId] = snap.copy(notes = listOf(summary) + snap.notes)
+            for ((devId, pair) in liveRefreshedWorks) {
+                val liveSnap = pair.second
+                val prefix = "$devId|"
+                for ((draftKey, draft) in currentDrafts) {
+                    if (!draftKey.startsWith(prefix) || !draft.queuedInDropbox || draft.conflict) continue
+                    val noteId = draftKey.removePrefix(prefix)
+                    val hasUnqueued = remainingOutboxSnapshot.any {
+                        it.deviceId == devId && it.noteId == noteId && !it.queuedInDropbox
+                    }
+                    if (hasUnqueued) continue
+                    val summaryVer = liveSnap.notes.firstOrNull { it.id == noteId }?.version.orEmpty()
+                    if (summaryVer.isNotEmpty() && summaryVer != draft.base.version) {
+                        parent.scope.launch {
+                            reconcileQueuedDraftFromLiveHost(devId, noteId, draft.updatedAt)
+                        }
                     }
                 }
             }
+        }
 
-            _state.update {
-                it.copy(
-                    worksByDevice = nextWorks,
-                    automationsByDevice = nextAutos,
-                    pendingChangesCount = pendingCount,
-                    isSyncing = false,
+        // Re-read LATEST state AFTER awaitAll so concurrent optimistic mutations are never clobbered.
+        val latestDrafts = _state.value.noteDrafts
+        val nextWorks = _state.value.worksByDevice.toMutableMap()
+        val nextAutos = _state.value.automationsByDevice.toMutableMap()
+
+        for ((devId, pair) in fetchedWorksByDevice) {
+            val (fromCache, fetchedSnap) = pair
+            if (fromCache && nextWorks.containsKey(devId)) continue
+            val baseSnap = synchronized(serverWorksByDevice) { serverWorksByDevice[devId] } ?: fetchedSnap
+            nextWorks[devId] = applyOptimisticWorksOverlay(
+                raw = baseSnap,
+                deviceId = devId,
+                outboxChanges = remainingOutboxSnapshot,
+                noteDrafts = latestDrafts,
+                localOrgFallback = localOrgFallback[devId],
+            )
+        }
+        // Also re-apply overlays for any host with live server snapshot that was skipped or had outbox pruned.
+        val serverWorkDevices = synchronized(serverWorksByDevice) { serverWorksByDevice.toMap() }
+        for ((devId, rawSnap) in serverWorkDevices) {
+            if (devId !in fetchedWorksByDevice && devId in nextWorks) {
+                nextWorks[devId] = applyOptimisticWorksOverlay(
+                    raw = rawSnap,
+                    deviceId = devId,
+                    outboxChanges = remainingOutboxSnapshot,
+                    noteDrafts = latestDrafts,
+                    localOrgFallback = localOrgFallback[devId],
                 )
             }
-            rebuildUnifiedTasks()
+        }
+
+        for ((devId, pair) in fetchedAutosByDevice) {
+            val (fromCache, fetchedSnap) = pair
+            if (fromCache && nextAutos.containsKey(devId)) continue
+            val baseSnap = synchronized(serverAutomationsByDevice) { serverAutomationsByDevice[devId] } ?: fetchedSnap
+            val projected = applyOptimisticAutomationsOverlay(baseSnap, devId, remainingOutboxSnapshot)
+            nextAutos[devId] = projected
+            syncActiveWatchedSessionsToStore(devId, projected)
+        }
+
+        _state.update {
+            it.copy(
+                worksByDevice = nextWorks,
+                automationsByDevice = nextAutos,
+                pendingChangesCount = pendingCount,
+            )
+        }
+        rebuildUnifiedTasks()
+    }
+
+    private suspend fun reconcileQueuedDraftFromLiveHost(deviceId: String, noteId: String, expectedUpdatedAt: Long) {
+        val draftKey = "$deviceId|$noteId"
+        val beforeDraft = _state.value.noteDrafts[draftKey] ?: return
+        if (!beforeDraft.queuedInDropbox || beforeDraft.conflict) return
+        val fresh = runCatching {
+            LeverBridge.request<TaskNote>(
+                "GET",
+                "/api/nodes/${LeverStore.enc(deviceId)}/tasks/notes/${LeverStore.enc(noteId)}",
+            )
+        }.getOrNull() ?: return
+        val latestDraft = _state.value.noteDrafts[draftKey] ?: return
+        if (!latestDraft.queuedInDropbox || latestDraft.conflict) return
+        parent.db.saveNoteDoc(deviceId, fresh, fresh.plainText)
+        updateSummaryFromNote(deviceId, fresh)
+        if (latestDraft.updatedAt == expectedUpdatedAt && noteMatchesDraft(fresh, latestDraft)) {
+            removeNoteDraft(draftKey)
         }
     }
 
@@ -956,7 +1337,9 @@ class WorksStore(private val parent: LeverStore) {
             ) {
                 is CoreWriteResult.Committed -> {
                     val saved = res.value
+                    recordLocalSavedVersion(deviceId, saved.id, saved.version)
                     parent.db.saveNoteDoc(deviceId, saved, saved.plainText)
+                    updateSummaryFromNote(deviceId, saved)
                     removeNoteDraft(draftKey)
                     val remainingCount = outboxMutex.withLock {
                         outboxChanges.removeAll { it.deviceId == deviceId && it.noteId == baseNote.id }
@@ -1026,6 +1409,7 @@ class WorksStore(private val parent: LeverStore) {
                 body = body,
                 assets = mergedAssets,
                 noteId = baseNote.id,
+                queuedAtMs = System.currentTimeMillis(),
             )
             enqueueWorkChange(change)
             parent.showBanner(L("离线已暂存，联网或电脑唤醒后自动同步", "Saved offline; will sync once connected or desktop wakes"))
@@ -1129,10 +1513,16 @@ class WorksStore(private val parent: LeverStore) {
                     )
                 }.getOrNull() ?: return@launch
                 if (!res.fromCache || _state.value.automationsByDevice[deviceId] == null) {
-                    parent.db.saveKV("automations:$deviceId", res.value)
+                    if (!res.fromCache) {
+                        synchronized(serverAutomationsByDevice) { serverAutomationsByDevice[deviceId] = res.value }
+                        parent.db.saveKV("automations:$deviceId", res.value)
+                    }
+                    val outboxSnap = outboxMutex.withLock { outboxChanges.toList() }
+                    val projected = applyOptimisticAutomationsOverlay(res.value, deviceId, outboxSnap)
+                    syncActiveWatchedSessionsToStore(deviceId, projected)
                     _state.update { current ->
                         val next = current.automationsByDevice.toMutableMap()
-                        next[deviceId] = res.value
+                        next[deviceId] = projected
                         current.copy(automationsByDevice = next)
                     }
                     rebuildUnifiedTasks()
@@ -1676,75 +2066,6 @@ class WorksStore(private val parent: LeverStore) {
         return bounded.lastOrNull() to bounded
     }
 
-    private fun shouldPruneDropboxQueuedChange(
-        change: WorkChange,
-        snapshot: WorksSnapshot,
-        refreshStartedMs: Long,
-    ): Boolean {
-        if (!change.queuedInDropbox) return false
-        // Offline-created notes MUST stay protected until the live Host snapshot actually contains the note,
-        // preventing optimistic vanish or premature conversion of POST into 404 PUT while drainDropbox runs.
-        if (change.method == "POST" && change.path == "/tasks/notes") {
-            val noteId = change.noteId ?: change.body?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
-            if (!noteId.isNullOrBlank()) {
-                return snapshot.notes.any { it.id == noteId }
-            }
-        }
-        if (snapshotReflectsDropboxChange(change, snapshot)) {
-            return true
-        }
-        return change.queuedAtMs <= refreshStartedMs - DROPBOX_PRUNE_GRACE_MS
-    }
-
-    private fun snapshotReflectsDropboxChange(change: WorkChange, snapshot: WorksSnapshot): Boolean {
-        if (change.method == "POST" && change.path == "/tasks/issues") {
-            val id = change.body?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
-            if (!id.isNullOrBlank()) {
-                return snapshot.issues.any { it.id == id }
-            }
-        }
-        if (change.method == "DELETE" && change.path.startsWith("/tasks/issues/")) {
-            val issueId = change.path.removePrefix("/tasks/issues/")
-            if (issueId.isNotBlank() && !issueId.contains('/')) {
-                return snapshot.issues.none { it.id == issueId }
-            }
-        }
-        if (change.method == "PATCH" && change.path.startsWith("/tasks/notes/")) {
-            val noteId = change.path.removePrefix("/tasks/notes/")
-            val targetState = change.body?.jsonObject?.get("state")?.jsonPrimitive?.contentOrNull
-            if (noteId.isNotBlank() && !noteId.contains('/') && !targetState.isNullOrBlank()) {
-                return snapshot.notes.firstOrNull { it.id == noteId }?.state == targetState
-            }
-        }
-        if (change.method == "PUT" && change.path.startsWith("/tasks/notes/") && !change.noteId.isNullOrBlank()) {
-            val noteId = change.noteId
-            val draft = _state.value.noteDrafts["${change.deviceId}|$noteId"] ?: return true
-            val summaryVer = snapshot.notes.firstOrNull { it.id == noteId }?.version.orEmpty()
-            return summaryVer.isNotEmpty() && summaryVer != draft.base.version
-        }
-        if (change.method == "PUT" && change.path == "/tasks/notes/bookmark") {
-            val target = change.body?.jsonObject?.get("noteId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            return (snapshot.bookmarkNoteId ?: "") == target
-        }
-        if (change.method == "PUT" && change.path == "/tasks/organization" && change.body != null) {
-            val submitted = runCatching {
-                LeverJson.decodeFromJsonElement(WorksOrganizationSettings.serializer(), change.body)
-            }.getOrNull()
-            if (submitted != null) {
-                return snapshot.organization == submitted
-            }
-        }
-        if (change.method == "PUT" && change.path.startsWith("/tasks/views/")) {
-            val viewId = change.path.removePrefix("/tasks/views/")
-            val submittedRev = change.body?.jsonObject?.get("revision")?.jsonPrimitive?.longOrNull
-            if (viewId.isNotBlank() && !viewId.contains('/') && submittedRev != null) {
-                val liveView = snapshot.views.firstOrNull { it.id == viewId }
-                return liveView != null && liveView.revision > submittedRev
-            }
-        }
-        return false
-    }
-
     private suspend fun recordDropboxQueuedChange(change: WorkChange) {
         val count = outboxMutex.withLock {
             if (change.noteId != null) {
@@ -1760,13 +2081,14 @@ class WorksStore(private val parent: LeverStore) {
     }
 
     private suspend fun enqueueWorkChange(change: WorkChange) {
+        val stamped = if (change.queuedAtMs > 0L) change else change.copy(queuedAtMs = System.currentTimeMillis())
         val count = outboxMutex.withLock {
-            if (change.noteId != null) {
-                outboxChanges.removeAll { it.deviceId == change.deviceId && it.noteId == change.noteId }
-            } else if (change.method == "PUT" && (change.path == "/tasks/organization" || change.path == "/tasks/notes/bookmark" || change.path.startsWith("/tasks/views/"))) {
-                outboxChanges.removeAll { it.deviceId == change.deviceId && it.method == change.method && it.path == change.path }
+            if (stamped.noteId != null) {
+                outboxChanges.removeAll { it.deviceId == stamped.deviceId && it.noteId == stamped.noteId }
+            } else if (stamped.method == "PUT" && (stamped.path == "/tasks/organization" || stamped.path == "/tasks/notes/bookmark" || stamped.path.startsWith("/tasks/views/"))) {
+                outboxChanges.removeAll { it.deviceId == stamped.deviceId && it.method == stamped.method && it.path == stamped.path }
             }
-            outboxChanges.add(change)
+            outboxChanges.add(stamped)
             parent.db.saveKV("works-outbox", outboxChanges.toList())
             outboxChanges.size
         }
@@ -1814,6 +2136,136 @@ class WorksStore(private val parent: LeverStore) {
                     val device = parent.deviceById(live.deviceId)
                     val rawBody = live.body?.let { LeverJson.encodeToString(JsonElement.serializer(), it) }.orEmpty()
                     if (device?.online == true || live.assets.isEmpty()) {
+                        if (live.noteId != null && (live.method == "PUT" || live.method == "POST")) {
+                            val noteResult = runCatching {
+                                for (h in live.assets) uploadCachedNoteAsset(live.deviceId, h)
+                                LeverBridge.requestWrite<TaskNote>(
+                                    live.method,
+                                    "/api/nodes/${LeverStore.enc(live.deviceId)}${live.path}",
+                                    rawBody,
+                                    allowDropbox = live.assets.isEmpty(),
+                                    dropboxId = live.id,
+                                )
+                            }
+                            if (noteResult.isSuccess) {
+                                when (val writeRes = noteResult.getOrThrow()) {
+                                    CoreWriteResult.QueuedInDropbox -> {
+                                        val nowMs = System.currentTimeMillis()
+                                        val count = outboxMutex.withLock {
+                                            val idx = outboxChanges.indexOfFirst { it.id == live.id }
+                                            if (idx >= 0) {
+                                                outboxChanges[idx] = outboxChanges[idx].copy(
+                                                    queuedInDropbox = true,
+                                                    queuedAtMs = nowMs,
+                                                )
+                                                parent.db.saveKV("works-outbox", outboxChanges.toList())
+                                            }
+                                            outboxChanges.size
+                                        }
+                                        _state.update { it.copy(pendingChangesCount = count) }
+                                        val draftKey = "${live.deviceId}|${live.noteId}"
+                                        _state.value.noteDrafts[draftKey]?.let { existing ->
+                                            if (existing.updatedAt <= live.queuedAtMs || live.queuedAtMs == 0L) {
+                                                persistNoteDraft(
+                                                    draftKey,
+                                                    existing.copy(
+                                                        updatedAt = nowMs,
+                                                        queuedInDropbox = true,
+                                                        lastQueuedMutationId = live.id,
+                                                        queuedMutationIds = appendQueuedMutationId(
+                                                            existing = existing.queuedMutationIds,
+                                                            lastQueued = existing.lastQueuedMutationId,
+                                                            mutationId = live.id,
+                                                        ),
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    is CoreWriteResult.Committed -> {
+                                        val saved = writeRes.value
+                                        recordLocalSavedVersion(live.deviceId, saved.id, saved.version)
+                                        parent.db.saveNoteDoc(live.deviceId, saved, saved.plainText)
+                                        updateSummaryFromNote(live.deviceId, saved)
+                                        val count = outboxMutex.withLock {
+                                            outboxChanges.removeAll { it.id == live.id }
+                                            parent.db.saveKV("works-outbox", outboxChanges.toList())
+                                            outboxChanges.size
+                                        }
+                                        _state.update { it.copy(pendingChangesCount = count) }
+                                        val draftKey = "${live.deviceId}|${live.noteId}"
+                                        val currentDraft = _state.value.noteDrafts[draftKey]
+                                        // Never delete newer edits typed while this outbox change was draining.
+                                        if (currentDraft != null &&
+                                            (currentDraft.updatedAt <= live.queuedAtMs || noteMatchesDraft(saved, currentDraft))
+                                        ) {
+                                            removeNoteDraft(draftKey)
+                                        }
+                                    }
+                                }
+                                continue
+                            }
+                            val err = noteResult.exceptionOrNull()
+                            if (err is LeverCoreException.Http && err.status == 409) {
+                                // Surface 409 Conflict to the user instead of silently deleting the offline edit!
+                                val count = outboxMutex.withLock {
+                                    outboxChanges.removeAll { it.id == live.id }
+                                    parent.db.saveKV("works-outbox", outboxChanges.toList())
+                                    outboxChanges.size
+                                }
+                                val draftKey = "${live.deviceId}|${live.noteId}"
+                                val existingDraft = _state.value.noteDrafts[draftKey]
+                                if (existingDraft != null) {
+                                    persistNoteDraft(draftKey, existingDraft.copy(conflict = true, queuedInDropbox = false))
+                                }
+                                val latest = runCatching {
+                                    LeverBridge.request<TaskNote>(
+                                        "GET",
+                                        "/api/nodes/${LeverStore.enc(live.deviceId)}/tasks/notes/${LeverStore.enc(live.noteId)}",
+                                    )
+                                }.getOrNull()
+                                if (latest != null) {
+                                    parent.db.saveNoteDoc(live.deviceId, latest, latest.plainText)
+                                    val localTitle = existingDraft?.title
+                                        ?: live.body?.jsonObject?.get("title")?.jsonPrimitive?.contentOrNull
+                                        ?: latest.title
+                                    val localProject = existingDraft?.project
+                                        ?: live.body?.jsonObject?.get("project")?.jsonPrimitive?.contentOrNull
+                                    val localMarkdown = existingDraft?.markdown
+                                        ?: live.body?.jsonObject?.get("markdown")?.jsonPrimitive?.contentOrNull
+                                        ?: latest.markdown
+                                    _state.update {
+                                        it.copy(
+                                            pendingChangesCount = count,
+                                            noteConflict = NoteConflictState(
+                                                deviceId = live.deviceId,
+                                                noteId = live.noteId,
+                                                localTitle = localTitle,
+                                                localProject = localProject,
+                                                localMarkdown = localMarkdown,
+                                                serverNote = latest,
+                                            ),
+                                        )
+                                    }
+                                } else {
+                                    _state.update { it.copy(pendingChangesCount = count) }
+                                }
+                                parent.showBanner(L("笔记存在并发编辑冲突，请打开笔记处理", "Note edit conflict detected — open the note to resolve"))
+                                continue
+                            }
+                            if (err is LeverCoreException.Http && WorksIssueApi.isPermanentClientError(err.status)) {
+                                val count = outboxMutex.withLock {
+                                    outboxChanges.removeAll { it.id == live.id }
+                                    parent.db.saveKV("works-outbox", outboxChanges.toList())
+                                    outboxChanges.size
+                                }
+                                _state.update { it.copy(pendingChangesCount = count) }
+                                parent.showBanner(err.message ?: L("离线变更已被拒绝（HTTP ${err.status}）", "Offline change rejected (HTTP ${err.status})"))
+                                continue
+                            }
+                            continue
+                        }
+
                         val result = runCatching {
                             for (h in live.assets) uploadCachedNoteAsset(live.deviceId, h)
                             LeverBridge.requestWriteVoid(
@@ -1840,24 +2292,6 @@ class WorksStore(private val parent: LeverStore) {
                                     outboxChanges.size
                                 }
                                 _state.update { it.copy(pendingChangesCount = count) }
-                                live.noteId?.let { noteId ->
-                                    val draftKey = "${live.deviceId}|$noteId"
-                                    _state.value.noteDrafts[draftKey]?.let { existing ->
-                                        persistNoteDraft(
-                                            draftKey,
-                                            existing.copy(
-                                                updatedAt = nowMs,
-                                                queuedInDropbox = true,
-                                                lastQueuedMutationId = live.id,
-                                                queuedMutationIds = appendQueuedMutationId(
-                                                    existing = existing.queuedMutationIds,
-                                                    lastQueued = existing.lastQueuedMutationId,
-                                                    mutationId = live.id,
-                                                ),
-                                            ),
-                                        )
-                                    }
-                                }
                             } else {
                                 val count = outboxMutex.withLock {
                                     outboxChanges.removeAll { it.id == live.id }
@@ -1865,7 +2299,6 @@ class WorksStore(private val parent: LeverStore) {
                                     outboxChanges.size
                                 }
                                 _state.update { it.copy(pendingChangesCount = count) }
-                                live.noteId?.let { removeNoteDraft("${live.deviceId}|$it") }
                             }
                             continue
                         }
@@ -1926,16 +2359,425 @@ class WorksStore(private val parent: LeverStore) {
     }
 
     fun rescheduleDeadlines() {
+        val settingsByDevice = _state.value.worksByDevice.mapValues { it.value.reminderSettings }
         DeadlineReminderScheduler.syncReminders(
             context = parent.appContext,
             enabled = parent.state.value.deadlineRemindersEnabled,
             tasks = _state.value.unifiedTasks,
+            settingsByDevice = settingsByDevice,
         )
     }
 
     companion object {
         private val NOTE_ASSET_HASH_REGEX = Regex("^[a-f0-9]{64}$")
         private const val MAX_QUEUED_MUTATION_IDS = 16
-        private const val DROPBOX_PRUNE_GRACE_MS = 30_000L
+        internal const val DROPBOX_PRUNE_GRACE_MS = 30_000L
+
+        private fun decodePathSegment(raw: String): String =
+            runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+
+        internal fun shouldPruneDropboxQueuedChange(
+            change: WorkChange,
+            snapshot: WorksSnapshot,
+            refreshStartedMs: Long,
+            hostOnlineSinceMs: Long?,
+            noteDrafts: Map<String, NoteDraft> = emptyMap(),
+        ): Boolean {
+            if (!change.queuedInDropbox) return false
+            // Offline-created notes MUST stay protected until the live Host snapshot actually contains the note,
+            // preventing optimistic vanish or premature conversion of POST into 404 PUT while drainDropbox runs.
+            if (change.method == "POST" && change.path == "/tasks/notes") {
+                val noteId = change.noteId ?: change.body?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
+                if (!noteId.isNullOrBlank()) {
+                    return snapshot.notes.any { it.id == noteId }
+                }
+            }
+            if (snapshotReflectsDropboxChange(change, snapshot, noteDrafts)) {
+                return true
+            }
+            // Wait for the host to actually have been ONLINE for the grace window after queuing
+            // (not just elapsed sleep time while the laptop was offline).
+            val onlineSince = hostOnlineSinceMs ?: return false
+            val effectiveStart = maxOf(change.queuedAtMs, onlineSince)
+            return refreshStartedMs - effectiveStart >= DROPBOX_PRUNE_GRACE_MS
+        }
+
+        internal fun snapshotReflectsDropboxChange(
+            change: WorkChange,
+            snapshot: WorksSnapshot,
+            noteDrafts: Map<String, NoteDraft> = emptyMap(),
+        ): Boolean {
+            if (change.method == "POST" && change.path == "/tasks/issues") {
+                val id = change.body?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
+                if (!id.isNullOrBlank()) {
+                    return snapshot.issues.any { it.id == id }
+                }
+            }
+            if (change.method == "DELETE" && change.path.startsWith("/tasks/issues/")) {
+                val issueId = decodePathSegment(change.path.removePrefix("/tasks/issues/"))
+                if (issueId.isNotBlank() && !issueId.contains('/')) {
+                    return snapshot.issues.none { it.id == issueId }
+                }
+            }
+            if (change.method == "PATCH" && change.path.startsWith("/tasks/notes/")) {
+                val noteId = decodePathSegment(change.path.removePrefix("/tasks/notes/"))
+                val targetState = change.body?.jsonObject?.get("state")?.jsonPrimitive?.contentOrNull
+                if (noteId.isNotBlank() && !noteId.contains('/') && !targetState.isNullOrBlank()) {
+                    return snapshot.notes.firstOrNull { it.id == noteId }?.state == targetState
+                }
+            }
+            if (change.method == "PUT" && change.path.startsWith("/tasks/notes/") && !change.noteId.isNullOrBlank()) {
+                val noteId = change.noteId
+                val draft = noteDrafts["${change.deviceId}|$noteId"] ?: return true
+                val summaryVer = snapshot.notes.firstOrNull { it.id == noteId }?.version.orEmpty()
+                return summaryVer.isNotEmpty() && summaryVer != draft.base.version
+            }
+            if (change.method == "PUT" && change.path == "/tasks/notes/bookmark") {
+                val target = change.body?.jsonObject?.get("noteId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                return (snapshot.bookmarkNoteId ?: "") == target
+            }
+            if (change.method == "PUT" && change.path == "/tasks/organization" && change.body != null) {
+                val submitted = runCatching {
+                    LeverJson.decodeFromJsonElement(WorksOrganizationSettings.serializer(), change.body)
+                }.getOrNull()
+                if (submitted != null) {
+                    return snapshot.organization == submitted
+                }
+            }
+            if (change.method == "PUT" && change.path.startsWith("/tasks/views/")) {
+                val viewId = decodePathSegment(change.path.removePrefix("/tasks/views/"))
+                val submittedRev = change.body?.jsonObject?.get("revision")?.jsonPrimitive?.longOrNull
+                if (viewId.isNotBlank() && !viewId.contains('/') && submittedRev != null) {
+                    val liveView = snapshot.views.firstOrNull { it.id == viewId }
+                    return liveView != null && liveView.revision > submittedRev
+                }
+            }
+            return false
+        }
+
+        private fun applyIssuePatchToIssue(iss: Issue, patch: JsonObject): Issue {
+            var next = iss
+            patch["title"]?.jsonPrimitive?.contentOrNull?.let { next = next.copy(title = it) }
+            patch["body"]?.jsonPrimitive?.contentOrNull?.let { next = next.copy(body = it) }
+            patch["localNote"]?.jsonPrimitive?.contentOrNull?.let { next = next.copy(localNote = it) }
+            patch["project"]?.jsonPrimitive?.contentOrNull?.let { next = next.copy(project = it.trim().ifEmpty { null }) }
+            patch["priority"]?.jsonPrimitive?.contentOrNull?.let {
+                next = next.copy(priority = WorksIssueApi.normalizePriority(it).ifEmpty { null })
+            }
+            patch["assigneeAgentId"]?.jsonPrimitive?.contentOrNull?.let {
+                next = next.copy(assigneeAgentId = it.trim().ifEmpty { null })
+            }
+            patch["done"]?.jsonPrimitive?.booleanOrNull?.let { done ->
+                next = next.copy(
+                    done = done,
+                    status = if (done) "done" else "todo",
+                    snoozedUntil = if (done) 0L else next.snoozedUntil,
+                    boardStatus = if (done) "done" else null,
+                )
+            }
+            patch["archived"]?.jsonPrimitive?.booleanOrNull?.let { archived ->
+                next = next.copy(archived = archived, snoozedUntil = 0L, boardStatus = null)
+            }
+            patch["snoozedUntil"]?.jsonPrimitive?.longOrNull?.let { snoozed ->
+                next = next.copy(snoozedUntil = snoozed.coerceAtLeast(0L))
+            }
+            if (patch["clearDeadline"]?.jsonPrimitive?.booleanOrNull == true) {
+                next = next.copy(
+                    dueAt = if (next.sourceKind != "external" || next.localDueOverride == true) null else next.dueAt,
+                    dueDate = if (next.sourceKind != "external" || next.localDueOverride == true) null else next.dueDate,
+                    localDueOverride = false,
+                    remindOffsets = null,
+                )
+            } else {
+                (patch["deadline"] as? JsonObject)?.let { dl ->
+                    dl["dueAt"]?.jsonPrimitive?.longOrNull?.let { dueAt ->
+                        next = next.copy(dueAt = dueAt, localDueOverride = true)
+                    }
+                    dl["dueDate"]?.jsonPrimitive?.contentOrNull?.let { dueDate ->
+                        next = next.copy(dueDate = dueDate.ifEmpty { null })
+                    }
+                }
+            }
+            patch["resolution"]?.jsonPrimitive?.contentOrNull?.let {
+                next = next.copy(resolution = it.ifEmpty { null })
+            }
+            patch["decisionReason"]?.jsonPrimitive?.contentOrNull?.let {
+                next = next.copy(decisionReason = it.ifEmpty { null })
+            }
+            patch["duplicateOfIssueId"]?.jsonPrimitive?.contentOrNull?.let {
+                next = next.copy(duplicateOfIssueId = it.ifEmpty { null })
+            }
+            when (patch["action"]?.jsonPrimitive?.contentOrNull) {
+                "accept" -> next = next.copy(
+                    status = if (next.status == "triage") "todo" else next.status,
+                    snoozedUntil = 0L,
+                    boardStatus = null,
+                )
+                "unaccept" -> next = next.copy(status = "triage", snoozedUntil = 0L, boardStatus = null)
+                "return_to_todo" -> next = next.copy(
+                    status = "todo",
+                    archived = false,
+                    returnedTodo = true,
+                    execution = null,
+                    snoozedUntil = 0L,
+                    boardStatus = null,
+                )
+                "cancel" -> next = next.copy(
+                    archived = true,
+                    done = false,
+                    resolution = "cancelled",
+                    duplicateOfIssueId = null,
+                    snoozedUntil = 0L,
+                    boardStatus = "archived",
+                )
+                "duplicate" -> next = next.copy(
+                    archived = true,
+                    done = false,
+                    resolution = "duplicate",
+                    snoozedUntil = 0L,
+                    boardStatus = "archived",
+                )
+                "reopen" -> next = next.copy(
+                    archived = false,
+                    done = false,
+                    status = "todo",
+                    resolution = null,
+                    decisionReason = null,
+                    duplicateOfIssueId = null,
+                    resolvedAt = null,
+                    snoozedUntil = 0L,
+                    boardStatus = "todo",
+                )
+            }
+            return next
+        }
+
+        internal fun applyOptimisticWorksOverlay(
+            raw: WorksSnapshot,
+            deviceId: String,
+            outboxChanges: List<WorkChange>,
+            noteDrafts: Map<String, NoteDraft> = emptyMap(),
+            localOrgFallback: WorksOrganizationSettings? = null,
+        ): WorksSnapshot {
+            val deviceChanges = outboxChanges.filter { it.deviceId == deviceId }
+            var issues = raw.issues.toMutableList()
+            var notes = raw.notes.toMutableList()
+            var views = raw.views.toMutableList()
+            var bookmarkNoteId = raw.bookmarkNoteId
+            var organization = raw.organization
+
+            // 1. Offline-created note summaries
+            for (ch in deviceChanges) {
+                if (ch.method == "POST" && ch.path == "/tasks/notes") {
+                    val noteId = ch.noteId ?: ch.body?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull ?: continue
+                    if (notes.none { it.id == noteId }) {
+                        val draft = noteDrafts["$deviceId|$noteId"]
+                        val title = draft?.title?.trim()?.ifEmpty { null }
+                            ?: ch.body?.jsonObject?.get("title")?.jsonPrimitive?.contentOrNull
+                            ?: L("未命名笔记", "Untitled Note")
+                        val project = draft?.project?.trim()?.ifEmpty { null }
+                            ?: ch.body?.jsonObject?.get("project")?.jsonPrimitive?.contentOrNull
+                        val updatedAt = draft?.updatedAt ?: ch.queuedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                        notes.add(
+                            0,
+                            TaskNoteSummary(
+                                id = noteId,
+                                title = title,
+                                project = project,
+                                updatedAt = updatedAt,
+                                state = "active",
+                            ),
+                        )
+                    }
+                }
+            }
+
+            // 2. Apply remaining device mutations in FIFO order
+            for (ch in deviceChanges) {
+                val bodyObj = ch.body as? JsonObject
+                when {
+                    ch.method == "PATCH" && ch.path.startsWith("/tasks/notes/") -> {
+                        val noteId = decodePathSegment(ch.path.removePrefix("/tasks/notes/"))
+                        val nextState = bodyObj?.get("state")?.jsonPrimitive?.contentOrNull
+                        if (!noteId.contains('/') && !nextState.isNullOrBlank()) {
+                            val idx = notes.indexOfFirst { it.id == noteId }
+                            if (idx >= 0) notes[idx] = notes[idx].copy(state = nextState)
+                        }
+                    }
+                    ch.method == "POST" && ch.path == "/tasks/issues" && bodyObj != null -> {
+                        val id = bodyObj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
+                        if (issues.none { it.id == id }) {
+                            val nowIso = LeverDate.isoNow()
+                            val sourceKind = bodyObj["sourceKind"]?.jsonPrimitive?.contentOrNull ?: "manual"
+                            issues.add(
+                                0,
+                                Issue(
+                                    id = id,
+                                    sourceKind = sourceKind,
+                                    source = if (sourceKind == "note") "written" else "workItem",
+                                    noteId = bodyObj["noteId"]?.jsonPrimitive?.contentOrNull,
+                                    noteTaskId = bodyObj["noteTaskId"]?.jsonPrimitive?.contentOrNull,
+                                    title = bodyObj["title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                                    body = bodyObj["body"]?.jsonPrimitive?.contentOrNull,
+                                    localNote = bodyObj["localNote"]?.jsonPrimitive?.contentOrNull,
+                                    project = bodyObj["project"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { null },
+                                    status = "todo",
+                                    boardStatus = "todo",
+                                    priority = bodyObj["priority"]?.jsonPrimitive?.contentOrNull?.let {
+                                        WorksIssueApi.normalizePriority(it).ifEmpty { null }
+                                    },
+                                    assigneeAgentId = bodyObj["assigneeAgentId"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { null },
+                                    done = false,
+                                    createdAt = nowIso,
+                                    updatedAt = nowIso,
+                                ),
+                            )
+                        }
+                    }
+                    ch.method == "PATCH" && ch.path.startsWith("/tasks/issues/") && bodyObj != null -> {
+                        val issueId = decodePathSegment(ch.path.removePrefix("/tasks/issues/"))
+                        if (issueId.isNotBlank() && !issueId.contains('/')) {
+                            val idx = issues.indexOfFirst { it.id == issueId }
+                            if (idx >= 0) {
+                                issues[idx] = applyIssuePatchToIssue(issues[idx], bodyObj)
+                            }
+                        }
+                    }
+                    ch.method == "DELETE" && ch.path.startsWith("/tasks/issues/") -> {
+                        val issueId = decodePathSegment(ch.path.removePrefix("/tasks/issues/"))
+                        if (issueId.isNotBlank() && !issueId.contains('/')) {
+                            issues.removeAll { it.id == issueId }
+                        }
+                    }
+                    ch.method == "PATCH" && ch.path.startsWith("/tasks/automation-runs/") && bodyObj != null -> {
+                        val runId = decodePathSegment(ch.path.removePrefix("/tasks/automation-runs/"))
+                        if (runId.isNotBlank() && !runId.contains('/')) {
+                            val done = bodyObj["done"]?.jsonPrimitive?.booleanOrNull
+                            if (done != null) {
+                                for (i in issues.indices) {
+                                    if (issues[i].id == runId) {
+                                        issues[i] = issues[i].copy(
+                                            done = done,
+                                            execution = issues[i].execution?.copy(done = done),
+                                            boardStatus = if (done) "done" else null,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ch.method == "PUT" && ch.path == "/tasks/notes/bookmark" && bodyObj != null -> {
+                        val noteId = bodyObj["noteId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        bookmarkNoteId = noteId.ifEmpty { null }
+                    }
+                    ch.method == "PUT" && ch.path.startsWith("/tasks/views/") && bodyObj != null -> {
+                        val parsedView = runCatching {
+                            LeverJson.decodeFromJsonElement<TaskView>(bodyObj)
+                        }.getOrNull()
+                        if (parsedView != null && parsedView.id.isNotBlank()) {
+                            val idx = views.indexOfFirst { it.id == parsedView.id }
+                            if (idx >= 0) views[idx] = parsedView else views.add(parsedView)
+                        }
+                    }
+                    ch.method == "PUT" && ch.path == "/tasks/organization" && bodyObj != null -> {
+                        runCatching {
+                            LeverJson.decodeFromJsonElement<WorksOrganizationSettings>(bodyObj)
+                        }.getOrNull()?.let { organization = it }
+                    }
+                }
+            }
+
+            if (organization.isEmpty && localOrgFallback != null && !localOrgFallback.isEmpty) {
+                organization = localOrgFallback
+            }
+
+            // 3. Overlay active local note drafts (title, project, recency)
+            for (i in notes.indices) {
+                val draft = noteDrafts["$deviceId|${notes[i].id}"] ?: continue
+                val title = draft.title.trim().ifEmpty { L("未命名笔记", "Untitled Note") }
+                val project = draft.project?.trim()?.ifEmpty { null }
+                notes[i] = notes[i].copy(
+                    title = title,
+                    project = project,
+                    updatedAt = maxOf(draft.updatedAt, notes[i].updatedAt ?: 0L),
+                )
+            }
+
+            return raw.copy(
+                issues = issues,
+                notes = notes,
+                views = views,
+                bookmarkNoteId = bookmarkNoteId,
+                organization = organization,
+            )
+        }
+
+        internal fun applyOptimisticAutomationsOverlay(
+            raw: AutomationSnapshot,
+            deviceId: String,
+            outboxChanges: List<WorkChange>,
+        ): AutomationSnapshot {
+            val deviceChanges = outboxChanges.filter { it.deviceId == deviceId }
+            data class RunOverride(var done: Boolean? = null, var snoozedUntil: Long? = null)
+            val overrides = mutableMapOf<String, RunOverride>()
+            for (ch in deviceChanges) {
+                val bodyObj = ch.body as? JsonObject ?: continue
+                if (ch.method == "PATCH" && ch.path.startsWith("/tasks/automation-runs/")) {
+                    val runId = decodePathSegment(ch.path.removePrefix("/tasks/automation-runs/"))
+                    if (runId.isBlank() || runId.contains('/')) continue
+                    val entry = overrides.getOrPut(runId) { RunOverride() }
+                    bodyObj["done"]?.jsonPrimitive?.booleanOrNull?.let { d ->
+                        entry.done = d
+                        if (d) entry.snoozedUntil = 0L
+                    }
+                    bodyObj["snoozedUntil"]?.jsonPrimitive?.longOrNull?.let { s ->
+                        entry.snoozedUntil = s.coerceAtLeast(0L)
+                    }
+                } else if (ch.method == "POST" && ch.path == "/tasks/automation-runs/batch") {
+                    val ids = runCatching { bodyObj["ids"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } }.getOrNull().orEmpty()
+                    val done = bodyObj["done"]?.jsonPrimitive?.booleanOrNull
+                    val snoozed = bodyObj["snoozedUntil"]?.jsonPrimitive?.longOrNull
+                    for (runId in ids) {
+                        if (runId.isBlank()) continue
+                        val entry = overrides.getOrPut(runId) { RunOverride() }
+                        if (snoozed != null) {
+                            entry.snoozedUntil = snoozed.coerceAtLeast(0L)
+                        } else if (done != null) {
+                            entry.done = done
+                            if (done) entry.snoozedUntil = 0L
+                        }
+                    }
+                }
+            }
+            if (overrides.isEmpty()) return raw
+
+            val execRunDoneByRunId = mutableMapOf<String, Boolean>()
+            val nextRuns = raw.runs.map { run ->
+                val ov = overrides[run.id] ?: return@map run
+                var updated = run
+                ov.done?.let { d ->
+                    updated = updated.copy(done = d, execution = updated.execution?.copy(done = d))
+                    updated.execution?.runId?.takeIf { it.isNotBlank() }?.let { execRunDoneByRunId[it] = d }
+                }
+                ov.snoozedUntil?.let { s ->
+                    updated = updated.copy(snoozedUntil = s.takeIf { it > 0L })
+                }
+                updated
+            }
+            val nextAutomations = if (execRunDoneByRunId.isEmpty()) {
+                raw.automations
+            } else {
+                raw.automations.map { plan ->
+                    val recent = plan.recentRuns ?: return@map plan
+                    plan.copy(
+                        recentRuns = recent.map { r ->
+                            val done = r.runId?.let { execRunDoneByRunId[it] }
+                            if (done != null) r.copy(done = done) else r
+                        },
+                    )
+                }
+            }
+            return raw.copy(runs = nextRuns, automations = nextAutomations)
+        }
     }
 }

@@ -380,7 +380,8 @@ data class PersistedDraftAttachment(
 @Serializable
 data class ComposerDraft(
     val text: String = "",
-    val composeNewTopic: Boolean = true,
+    val composeNewTopic: Boolean = false,
+    val side: Boolean = false,
     val workingCopyId: String? = null,
     val references: List<MessageReference> = emptyList(),
     val attachments: List<PersistedDraftAttachment> = emptyList(),
@@ -388,7 +389,7 @@ data class ComposerDraft(
     val updatedAt: Double = 0.0,
 ) {
     val hasInput: Boolean
-        get() = text.trim().isNotEmpty() || attachments.isNotEmpty() || references.isNotEmpty()
+        get() = text.trim().isNotEmpty() || attachments.isNotEmpty() || references.isNotEmpty() || side
 
     val previewText: String
         get() {
@@ -409,6 +410,46 @@ data class ComposerDraft(
             }
             return ""
         }
+}
+
+@Immutable
+data class SideCommandMatch(
+    val matched: Boolean,
+    val hasDelimiter: Boolean,
+    val text: String,
+)
+
+object SideCommandParser {
+    private val nonSettledStatuses = setOf(
+        "queued",
+        "steering",
+        "steered",
+        "cancelled",
+        "starting",
+        "running",
+        "waiting_user",
+        "cancelling",
+    )
+
+    private val pattern = Regex("^[ \\t]*/side(?:([ \\t\\r\\n]+)|$)", RegexOption.IGNORE_CASE)
+
+    fun isSettledHistoryStatus(status: String?): Boolean {
+        val trimmed = status?.trim().orEmpty()
+        return trimmed.isNotEmpty() && trimmed !in nonSettledStatuses
+    }
+
+    fun extract(raw: String): SideCommandMatch {
+        val match = pattern.find(raw) ?: return SideCommandMatch(
+            matched = false,
+            hasDelimiter = false,
+            text = raw,
+        )
+        return SideCommandMatch(
+            matched = true,
+            hasDelimiter = match.groupValues[1].isNotEmpty(),
+            text = raw.substring(match.range.last + 1),
+        )
+    }
 }
 
 @Immutable
@@ -785,6 +826,41 @@ data class InheritedRunsResponse(
     val runs: List<PeerHistory.Run> = emptyList(),
     val total: Int = 0,
     val truncated: Boolean? = null,
+)
+
+@Immutable
+@Serializable
+data class ContextReset(
+    val id: String = "",
+    val epoch: Int = 0,
+    val mode: String = "summary", // "summary" | "clear"
+    val trigger: String = "manual", // "manual" | "idle"
+    val afterSequence: Long = 0L,
+    val summary: String? = null,
+    val bullets: List<String>? = null,
+    val createdAt: String = "",
+    val undoneAt: String? = null,
+) {
+    val isUndone: Boolean get() = !undoneAt.isNullOrBlank()
+    val isClear: Boolean get() = mode == "clear"
+    val isIdle: Boolean get() = trigger == "idle"
+}
+
+@Serializable
+data class ContextResetInput(
+    val mode: String = "summary",
+    val expectEpoch: Int? = null,
+)
+
+@Serializable
+data class ContextResetResult(
+    val session: PeerIndex.Session? = null,
+    val reset: ContextReset? = null,
+)
+
+@Serializable
+data class UndoContextResetInput(
+    val resetId: String,
 )
 
 @Immutable
@@ -1391,6 +1467,7 @@ data class ArchiveRecord(
     val references: List<MessageReference>? = null,
     val comparisonId: String? = null,
     val comparison: ComparisonOrigin? = null,
+    val automationId: String? = null,
     val quiet: Boolean? = null,
     val queuePaused: Boolean? = null,
     val workingCopyId: String? = null,
@@ -1452,6 +1529,7 @@ data class ArchiveRecord(
     val subagentRuns: List<DelegationTargetSpec>? = null,
     val subagentId: String? = null,
     val evidences: List<SessionEvidence>? = null,
+    val contextResets: List<ContextReset>? = null,
     val quote: MessageQuote? = null,
     val autoRetryAt: String? = null,
     val autoRetryCount: Int? = null,
@@ -1570,6 +1648,7 @@ data class CommandIntent(
     val afterRunIds: List<String>? = null,
     val editRunId: String? = null,
     val replaceRunId: String? = null,
+    val handoffFromSessionId: String? = null,
     val referenceSource: Boolean? = null,
     val allowApprovals: Boolean? = null,
     val permission: String? = null,
@@ -1592,6 +1671,7 @@ data class CommandIntent(
             afterRunIds?.let { put("afterRunIds", LeverJson.encodeToJsonElement(it)) }
             editRunId?.let { put("editRunId", it) }
             replaceRunId?.let { put("replaceRunId", it) }
+            handoffFromSessionId?.let { put("handoffFromSessionId", it) }
             referenceSource?.let { put("referenceSource", it) }
             text?.let { put("text", it) }
             selection?.let { put("selection", LeverJson.encodeToJsonElement(it)) }
@@ -1985,6 +2065,7 @@ data class PeerIndex(
     val delegationSettings: DelegationSettingsSpec? = null,
     val permissionSettings: PermissionSettingsSpec? = null,
     val agents: List<Agent>? = null,
+    val agentGroups: Map<String, List<DirectoryGroup>>? = null,
     val chats: List<Chat>? = null,
     val conversations: List<Session>? = null,
     val activeRuns: List<ArchiveRecord>? = null,
@@ -2097,11 +2178,23 @@ data class PeerIndex(
     }
 
     @Serializable
+    data class ChannelOrigin(
+        val channel: String? = null,
+        val botId: String? = null,
+        val botName: String? = null,
+    )
+
+    @Serializable
     data class Session(
         val id: String,
         val chatId: String = "",
         val agentId: String = "",
         val kind: String = "main",
+        val source: String? = null,
+        val taskId: String? = null,
+        val automationId: String? = null,
+        val channel: ChannelOrigin? = null,
+        val delegationSender: DelegationSenderSpec? = null,
         val title: String? = null,
         val preview: String? = null,
         val messageAt: String? = null,
@@ -2124,6 +2217,7 @@ data class PeerIndex(
         val opening: TopicOpening? = null,
         val handoffFrom: SessionHandoff? = null,
         val evidences: List<SessionEvidence>? = null,
+        val contextResets: List<ContextReset>? = null,
     ) {
         fun toRecord(): ArchiveRecord = ArchiveRecord(
             kind = "session",
@@ -2132,6 +2226,11 @@ data class PeerIndex(
             chatId = chatId,
             title = title,
             type = kind,
+            source = source,
+            taskId = taskId,
+            automationId = automationId,
+            channel = channel?.channel,
+            delegationSender = delegationSender,
             preview = preview,
             messageAt = messageAt,
             finishedAt = finishedAt,
@@ -2152,6 +2251,7 @@ data class PeerIndex(
             opening = opening,
             handoffFrom = handoffFrom,
             evidences = evidences,
+            contextResets = contextResets,
             provider = selection?.provider,
             model = selection?.model,
             effort = selection?.effort,
@@ -2161,7 +2261,7 @@ data class PeerIndex(
         )
     }
 
-    fun toRecords(): List<ArchiveRecord> {
+    fun activeSessionStatusById(): Map<String, Pair<String, Int>> {
         val visibility = delegationSettings?.effectiveVisibility ?: "silent"
         val showRunningDelegations = visibility == "running" || visibility == "always"
         val runMetaById = runs.orEmpty().associate { it.id to ((it.quiet == true) to (it.localDelegation == true)) }
@@ -2181,6 +2281,26 @@ data class PeerIndex(
             val best = if (prev != null && runStatusPriority(prev.first) > runStatusPriority(st)) prev.first else st
             activeBySession[sid] = best to ((prev?.second ?: 0) + pending)
         }
+        val pendingRequestsBySession = mutableMapOf<String, Int>()
+        for (req in requests.orEmpty()) {
+            if (req.status == "pending" && req.sessionId.isNotEmpty()) {
+                pendingRequestsBySession[req.sessionId] = (pendingRequestsBySession[req.sessionId] ?: 0) + 1
+            }
+        }
+        for ((sid, reqPending) in pendingRequestsBySession) {
+            val prev = activeBySession[sid]
+            val best = if (prev != null && runStatusPriority(prev.first) > runStatusPriority("waiting_user")) {
+                prev.first
+            } else {
+                "waiting_user"
+            }
+            activeBySession[sid] = best to maxOf(prev?.second ?: 0, reqPending)
+        }
+        return activeBySession
+    }
+
+    fun toRecords(): List<ArchiveRecord> {
+        val activeBySession = activeSessionStatusById()
         val sessions = conversations.orEmpty().map { sess ->
             val base = sess.toRecord()
             val active = activeBySession[sess.id]
@@ -2192,7 +2312,11 @@ data class PeerIndex(
                 )
             } else base
         }
-        return agents.orEmpty().map { it.toRecord() } + chats.orEmpty().map { it.toRecord() } + sessions
+        val agentRecords = agents.orEmpty().map { agent ->
+            val rec = agent.toRecord()
+            rec.copy(groups = agentGroups?.get(agent.id))
+        }
+        return agentRecords + chats.orEmpty().map { it.toRecord() } + sessions
     }
 }
 
@@ -2228,11 +2352,19 @@ data class PeerAgentTopicsPage(
 }
 
 @Serializable
+data class ChatTimelineEntry(
+    val sequence: Long? = null,
+    val kind: String? = null,
+    val comparisonId: String? = null,
+)
+
+@Serializable
 data class PeerHistory(
     val delegations: ChatDelegationsSpec? = null,
     val chat: PeerIndex.Chat? = null,
     val session: PeerIndex.Session? = null,
     val sessions: List<PeerIndex.Session>? = null,
+    val entries: List<ChatTimelineEntry>? = null,
     val runs: List<Run>? = null,
     val queuedRuns: List<Run>? = null,
     val requests: List<Request>? = null,
@@ -2244,6 +2376,8 @@ data class PeerHistory(
     val windowRunIds: List<String>? = null,
     val windowMinSequence: Long? = null,
 ) {
+    val minEntrySequence: Long?
+        get() = entries.orEmpty().mapNotNull { it.sequence }.filter { it > 0L }.minOrNull()
     @Serializable
     data class Run(
         val id: String,
@@ -2489,10 +2623,17 @@ data class PeerSignalEvent(
     val chatId: String? = null,
     val sessionId: String? = null,
     val runId: String? = null,
+    val runStatus: String? = null,
+    val runWaiting: Boolean? = null,
+    val runModelQueuePosition: Int? = null,
+    val runCanPause: Boolean? = null,
     val requestId: String? = null,
     val taskNoteId: String? = null,
     val taskNoteVersion: String? = null,
     val readSequence: Long? = null,
+    val readAt: Long? = null,
+    val manualUnreadSequence: Long? = null,
+    val readAheadChanged: Boolean? = null,
     val clearedSequence: Long? = null,
     val sequence: Long? = null,
     val scriptNotification: PeerScriptNotification? = null,
@@ -2504,6 +2645,8 @@ data class PeerTextProgress(
     val kind: String = "",
     val rev: Long? = null,
     val text: String? = null,
+    val offset: Int? = null,
+    val delta: String? = null,
     val base: String? = null,
     val append: String? = null,
 )
@@ -2534,6 +2677,9 @@ data class PeerChatStreamEvent(
     val runId: String? = null,
     val requestId: String? = null,
     val readSequence: Long? = null,
+    val readAt: Long? = null,
+    val manualUnreadSequence: Long? = null,
+    val readAheadChanged: Boolean? = null,
     val clearedSequence: Long? = null,
     val sequence: Long? = null,
     val run: PeerHistory.Run? = null,
@@ -2718,7 +2864,8 @@ data class ChatRoute(
     val chatId: String? = null,
     val isPrivate: Boolean = false,
     val initialTopicId: String? = null,
-    val scope: ChatViewScope = ChatViewScope.ALL_SESSIONS,
+    val scope: ChatViewScope = ChatViewScope.SINGLE_CHAT,
+    val startWithNewTopic: Boolean = false,
 ) {
     val id: String get() = "$deviceId:$agentId:${scope.name}:${chatId ?: "new"}:$isPrivate"
 }
@@ -2809,6 +2956,7 @@ data class AgentDrawerTopicItem(
     val pinnedAt: Long = 0L,
     val draftPreview: String? = null,
     val draftKey: String? = null,
+    val sourceBadge: String? = null,
 )
 
 @Immutable
@@ -2829,14 +2977,17 @@ data class AgentDrawerChatItem(
     val timeText: String = "",
     val draftPreview: String? = null,
     val draftKey: String? = null,
+    val sourceBadge: String? = null,
 )
 
 @Immutable
 data class AgentDrawerData(
+    val canonicalMainChat: AgentDrawerChatItem? = null,
     val activeTopics: List<AgentDrawerTopicItem> = emptyList(),
     val activeChats: List<AgentDrawerChatItem> = emptyList(),
     val clearedTopics: List<AgentDrawerTopicItem> = emptyList(),
     val historyChats: List<AgentDrawerChatItem> = emptyList(),
+    val legacyChats: List<AgentDrawerChatItem> = emptyList(),
     val clearableMarks: List<ClearMark> = emptyList(),
     val clearableReadMarks: List<ReadMark> = emptyList(),
     val hasActiveSessions: Boolean = false,
@@ -2954,6 +3105,16 @@ sealed interface TimelineEntry {
         override val sortDate: Double get() = LeverDate.timestamp(comparison.message.createdAt)
         override val sortSequence: Long? get() = comparison.sequence
     }
+
+    @Immutable
+    data class ContextResetDivider(
+        val reset: ContextReset,
+        val isTrailing: Boolean = false,
+    ) : TimelineEntry {
+        override val id: String get() = "context-reset:${reset.id}"
+        override val sortDate: Double get() = LeverDate.timestamp(reset.createdAt)
+        override val sortSequence: Long? get() = reset.afterSequence
+    }
 }
 
 @Immutable
@@ -2993,11 +3154,14 @@ data class PendingSend(
     val text: String,
     val attachments: List<AttachmentRef> = emptyList(),
     val selection: ModelSelection? = null,
+    val delivery: String? = null,
+    val steerRunId: String? = null,
     val createdAt: Double = System.currentTimeMillis() / 1000.0,
     val createdAtISO: String = LeverDate.isoNow(),
     val confirmedChatId: String? = null,
     val confirmedSessionId: String? = null,
     val confirmedRunId: String? = null,
+    val confirmedAtMs: Long? = null,
     val excludedRunIds: Set<String> = emptySet(),
     val excludedSessionIds: Set<String> = emptySet(),
 ) {
@@ -3297,6 +3461,9 @@ fun stripMarkdownPreview(raw: String): String {
     }
     return cleaned.joinToString(" ").replace("**", "").replace("`", "")
 }
+
+fun isExecutingRunStatus(status: String?): Boolean =
+    status in setOf("starting", "running", "cancelling")
 
 fun isActiveRunStatus(status: String?): Boolean =
     status in setOf("starting", "running", "waiting_user", "cancelling", "unknown")

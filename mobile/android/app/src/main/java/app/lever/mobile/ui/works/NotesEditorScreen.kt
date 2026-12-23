@@ -34,10 +34,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.webkit.WebViewAssetLoader
 import app.lever.mobile.core.LeverBridge
 import app.lever.mobile.i18n.AppLocale
@@ -53,7 +56,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import java.io.ByteArrayInputStream
 import java.io.File
 import kotlinx.serialization.encodeToString
@@ -85,6 +91,7 @@ fun NotesEditorScreen(
 ) {
     val colors = LeverTheme.colors
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val worksState by worksStore.state.collectAsState()
     val storeState by store.state.collectAsState()
@@ -98,9 +105,19 @@ fun NotesEditorScreen(
     var latestTitle by remember { mutableStateOf("") }
     var latestProject by remember { mutableStateOf<String?>(null) }
     var latestMarkdown by remember { mutableStateOf("") }
+    var latestEditGen by remember { mutableIntStateOf(0) }
+    var latestSessionId by remember { mutableStateOf("") }
     var pendingAssets by remember { mutableStateOf<List<String>>(emptyList()) }
     var autosaveJob by remember { mutableStateOf<Job?>(null) }
     var pendingFileChooser by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    var saveInFlight by remember { mutableStateOf(false) }
+    var pendingSaveQueued by remember { mutableStateOf(false) }
+    var pendingSaveForceOverwrite by remember { mutableStateOf(false) }
+    var pendingSaveShowToast by remember { mutableStateOf(false) }
+    var pendingSaveEditGen by remember { mutableIntStateOf(0) }
+    var pendingSaveSessionId by remember { mutableStateOf("") }
+    var ackSeqCounter by remember { mutableIntStateOf(0) }
+    var closing by remember { mutableStateOf(false) }
 
     val multiFileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
@@ -158,61 +175,188 @@ fun NotesEditorScreen(
         return LeverJson.encodeToString(payload)
     }
 
+    fun sendAckToWebView(
+        updated: TaskNote,
+        sentTitle: String,
+        sentProject: String?,
+        sentMarkdown: String,
+        editGen: Int,
+        sessionId: String,
+    ) {
+        val wv = webViewRef ?: return
+        ackSeqCounter += 1
+        val seq = ackSeqCounter
+        val ack = LeverJson.encodeToString(
+            buildJsonObject {
+                put("seq", seq)
+                put("version", updated.version)
+                put("clientEditGen", editGen)
+                put("clientSessionId", sessionId)
+                put("merged", updated.merged == true)
+                put("savedMarkdown", updated.markdown)
+                put("sentMarkdown", sentMarkdown)
+                put("title", updated.title)
+                updated.project?.let { put("project", it) }
+                put("sentTitle", sentTitle)
+                sentProject?.let { put("sentProject", it) }
+            },
+        )
+        wv.post {
+            webViewRef?.evaluateJavascript("window.leverNote && window.leverNote.ackSave($ack);", null)
+        }
+    }
+
+    fun applyRemoteNoteToWebView(remote: TaskNote) {
+        if (saving || saveInFlight) return
+        val current = note ?: return
+        if (remote.version.isNotBlank() && remote.version == current.version) return
+        if (worksStore.isLocalSavedVersion(deviceId, noteId, remote.version)) return
+        val wv = webViewRef
+        note = remote
+        if (wv != null && webReady) {
+            val payload = LeverJson.encodeToString(
+                buildJsonObject {
+                    put("version", remote.version)
+                    put("title", remote.title)
+                    put("project", remote.project.orEmpty())
+                    put("markdown", remote.markdown)
+                    put("baseMarkdown", current.markdown)
+                    put("baseTitle", current.title)
+                    put("baseProject", current.project.orEmpty())
+                },
+            )
+            wv.post {
+                webViewRef?.evaluateJavascript("window.leverNote && window.leverNote.applyRemote($payload);", null)
+            }
+        } else {
+            latestTitle = remote.title
+            latestProject = remote.project
+            latestMarkdown = remote.markdown
+        }
+    }
+
+    fun hasLocalUnsavedEdits(): Boolean {
+        val base = note ?: return false
+        val normalizedTitle = latestTitle.trim().ifEmpty { L("未命名笔记", "Untitled Note") }
+        val normalizedBaseTitle = base.title.trim().ifEmpty { L("未命名笔记", "Untitled Note") }
+        return normalizedTitle != normalizedBaseTitle ||
+            latestProject.orEmpty() != base.project.orEmpty() ||
+            latestMarkdown != base.markdown ||
+            pendingAssets.isNotEmpty()
+    }
+
     fun persistCurrent(
         forceOverwrite: Boolean = false,
-        editGen: Int = 0,
-        sessionId: String = "",
+        editGen: Int = latestEditGen,
+        sessionId: String = latestSessionId,
         showToast: Boolean = false,
     ) {
-        val base = note ?: return
-        val submitTitle = latestTitle.trim().ifEmpty { L("未命名笔记", "Untitled Note") }
-        val submitProject = latestProject
-        val submitMarkdown = latestMarkdown
-        val submitAssets = pendingAssets
+        if (note == null) return
         autosaveJob?.cancel()
-        scope.launch {
-            saving = true
-            val res = worksStore.saveNote(
-                deviceId = deviceId,
-                baseNote = base,
-                title = submitTitle,
-                project = submitProject,
-                markdown = submitMarkdown,
-                assets = submitAssets,
-                forceOverwrite = forceOverwrite,
-            )
-            saving = false
-            res.onSuccess { saveResult ->
-                if (saveResult.committed) {
-                    val updated = saveResult.note
-                    note = updated
-                    pendingAssets = emptyList()
-                    val ack = LeverJson.encodeToString(
-                        buildJsonObject {
-                            put("version", updated.version)
-                            put("clientEditGen", editGen)
-                            put("clientSessionId", sessionId)
-                            put("merged", updated.merged == true)
-                            put("savedMarkdown", updated.markdown)
-                            put("sentMarkdown", submitMarkdown)
-                            put("title", updated.title)
-                            updated.project?.let { put("project", it) }
-                            put("sentTitle", submitTitle)
-                            submitProject?.let { put("sentProject", it) }
-                        },
+        if (saveInFlight) {
+            pendingSaveQueued = true
+            pendingSaveForceOverwrite = pendingSaveForceOverwrite || forceOverwrite
+            pendingSaveShowToast = pendingSaveShowToast || showToast
+            pendingSaveEditGen = editGen
+            pendingSaveSessionId = sessionId
+            return
+        }
+        saveInFlight = true
+        saving = true
+        // Run on store.scope so leaving the screen never cancels an in-flight or close-flushed save.
+        store.scope.launch {
+            var nextForce = forceOverwrite
+            var nextToast = showToast
+            var nextEditGen = editGen
+            var nextSessionId = sessionId
+            try {
+                while (true) {
+                    val base = note ?: break
+                    val submitTitle = latestTitle.trim().ifEmpty { L("未命名笔记", "Untitled Note") }
+                    val submitProject = latestProject
+                    val submitMarkdown = latestMarkdown
+                    val submitAssets = pendingAssets.toList()
+                    val res = worksStore.saveNote(
+                        deviceId = deviceId,
+                        baseNote = base,
+                        title = submitTitle,
+                        project = submitProject,
+                        markdown = submitMarkdown,
+                        assets = submitAssets,
+                        forceOverwrite = nextForce,
                     )
-                    webViewRef?.post {
-                        webViewRef?.evaluateJavascript("window.leverNote && window.leverNote.ackSave($ack);", null)
+                    res.onSuccess { saveResult ->
+                        if (saveResult.committed) {
+                            val updated = saveResult.note
+                            note = updated
+                            if (submitAssets.isNotEmpty()) {
+                                val uploaded = submitAssets.toHashSet()
+                                pendingAssets = pendingAssets.filterNot { it in uploaded }
+                            }
+                            sendAckToWebView(
+                                updated = updated,
+                                sentTitle = submitTitle,
+                                sentProject = submitProject,
+                                sentMarkdown = submitMarkdown,
+                                editGen = nextEditGen,
+                                sessionId = nextSessionId,
+                            )
+                            if (nextToast) {
+                                store.showBanner(L("笔记已保存", "Note saved"))
+                            }
+                        }
                     }
-                    if (showToast) {
-                        store.showBanner(L("笔记已保存", "Note saved"))
+                    if (!pendingSaveQueued) break
+                    pendingSaveQueued = false
+                    nextForce = pendingSaveForceOverwrite
+                    nextToast = pendingSaveShowToast
+                    nextEditGen = pendingSaveEditGen
+                    nextSessionId = pendingSaveSessionId
+                    pendingSaveForceOverwrite = false
+                    pendingSaveShowToast = false
+                }
+            } finally {
+                saveInFlight = false
+                saving = false
+            }
+        }
+    }
+
+    suspend fun flushFromWebView(timeoutMs: Long = 300L) {
+        val wv = webViewRef ?: return
+        if (!webReady) return
+        withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine<Unit> { cont ->
+                wv.post {
+                    wv.evaluateJavascript("window.leverNote && window.leverNote.flush();") {
+                        // Allow queued postMessage handler runnables from flush() to settle on Main.
+                        wv.post {
+                            if (cont.isActive) cont.resume(Unit)
+                        }
                     }
                 }
             }
         }
     }
 
+    fun flushAndPersist(closeAfter: Boolean) {
+        if (closeAfter && closing) return
+        if (closeAfter) closing = true
+        autosaveJob?.cancel()
+        store.scope.launch {
+            flushFromWebView(300L)
+            if (hasLocalUnsavedEdits() || pendingSaveQueued) {
+                persistCurrent(editGen = latestEditGen, sessionId = latestSessionId)
+            }
+            if (closeAfter) {
+                onClose()
+            }
+        }
+    }
+
     fun scheduleAutosave(editGen: Int, sessionId: String, immediate: Boolean) {
+        latestEditGen = editGen
+        latestSessionId = sessionId
         autosaveJob?.cancel()
         if (immediate) {
             persistCurrent(editGen = editGen, sessionId = sessionId)
@@ -225,8 +369,19 @@ fun NotesEditorScreen(
     }
 
     BackHandler {
-        webViewRef?.evaluateJavascript("window.leverNote && window.leverNote.flush();", null)
-        onClose()
+        flushAndPersist(closeAfter = true)
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                flushAndPersist(closeAfter = false)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     LaunchedEffect(deviceId, noteId) {
@@ -239,6 +394,31 @@ fun NotesEditorScreen(
             latestMarkdown = loaded.markdown
         }
         loading = false
+    }
+
+    // Live remote note updates pushed via node_event("task-note")
+    LaunchedEffect(deviceId, noteId) {
+        worksStore.remoteNoteUpdates.collect { (evDeviceId, remoteNote) ->
+            if (evDeviceId == deviceId && remoteNote.id == noteId) {
+                applyRemoteNoteToWebView(remoteNote)
+            }
+        }
+    }
+
+    // Also detect remote version bumps arriving via Works snapshot refresh
+    val remoteSummaryVersion = worksState.worksByDevice[deviceId]
+        ?.notes
+        ?.firstOrNull { it.id == noteId }
+        ?.version
+    LaunchedEffect(remoteSummaryVersion, webReady) {
+        val summaryVer = remoteSummaryVersion?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        val currentVer = note?.version.orEmpty()
+        if (summaryVer == currentVer || worksStore.isLocalSavedVersion(deviceId, noteId, summaryVer)) {
+            return@LaunchedEffect
+        }
+        if (saving || saveInFlight) return@LaunchedEffect
+        val fresh = worksStore.fetchRemoteNoteForApply(deviceId, noteId) ?: return@LaunchedEffect
+        applyRemoteNoteToWebView(fresh)
     }
 
     LaunchedEffect(localeTag, webReady) {
@@ -279,8 +459,7 @@ fun NotesEditorScreen(
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                 IconButton(
                     onClick = {
-                        webViewRef?.evaluateJavascript("window.leverNote && window.leverNote.flush();", null)
-                        onClose()
+                        flushAndPersist(closeAfter = true)
                     },
                 ) {
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = L("返回", "Back"), tint = colors.inkPrimary)
@@ -296,8 +475,10 @@ fun NotesEditorScreen(
                 TextButton(
                     enabled = !saving,
                     onClick = {
-                        webViewRef?.evaluateJavascript("window.leverNote && window.leverNote.flush();", null)
-                        persistCurrent(showToast = true)
+                        store.scope.launch {
+                            flushFromWebView(300L)
+                            persistCurrent(showToast = true)
+                        }
                     },
                 ) {
                     Text(if (saving) L("同步中…", "Syncing…") else L("保存", "Save"), color = colors.inkPrimary, fontWeight = FontWeight.SemiBold)
@@ -615,17 +796,33 @@ fun NotesEditorScreen(
                 TextButton(
                     onClick = {
                         worksStore.dismissNoteConflict()
-                        scope.launch {
+                        val draftAssets = worksStore.state.value.noteDrafts["$deviceId|$noteId"]?.assets.orEmpty()
+                        val allAssets = (draftAssets + pendingAssets).distinct()
+                        store.scope.launch {
                             worksStore.saveNote(
                                 deviceId = deviceId,
                                 baseNote = conflict.serverNote,
                                 title = conflict.localTitle,
                                 project = conflict.localProject,
                                 markdown = conflict.localMarkdown,
+                                assets = allAssets,
                                 forceOverwrite = true,
                             ).onSuccess { saveResult ->
                                 if (saveResult.committed) {
-                                    note = saveResult.note
+                                    val updated = saveResult.note
+                                    note = updated
+                                    if (allAssets.isNotEmpty()) {
+                                        val uploaded = allAssets.toHashSet()
+                                        pendingAssets = pendingAssets.filterNot { it in uploaded }
+                                    }
+                                    sendAckToWebView(
+                                        updated = updated,
+                                        sentTitle = conflict.localTitle,
+                                        sentProject = conflict.localProject,
+                                        sentMarkdown = conflict.localMarkdown,
+                                        editGen = latestEditGen,
+                                        sessionId = latestSessionId,
+                                    )
                                     store.showBanner(L("已以本机版本覆盖保存", "Overwritten with local version"))
                                 }
                             }
@@ -638,13 +835,15 @@ fun NotesEditorScreen(
                     TextButton(
                         onClick = {
                             worksStore.dismissNoteConflict()
-                            scope.launch {
+                            store.scope.launch {
                                 worksStore.createNote(
                                     deviceId = deviceId,
                                     title = "${conflict.localTitle} (copy)",
                                     project = conflict.localProject,
                                     markdown = worksStore.renewTasks(conflict.localMarkdown),
                                 ).onSuccess {
+                                    worksStore.discardLocalNoteChanges(deviceId, noteId)
+                                    pendingAssets = emptyList()
                                     note = conflict.serverNote
                                     latestTitle = conflict.serverNote.title
                                     latestProject = conflict.serverNote.project
@@ -659,12 +858,16 @@ fun NotesEditorScreen(
                     TextButton(
                         onClick = {
                             worksStore.dismissNoteConflict()
+                            pendingAssets = emptyList()
                             note = conflict.serverNote
                             latestTitle = conflict.serverNote.title
                             latestProject = conflict.serverNote.project
                             latestMarkdown = conflict.serverNote.markdown
                             val json = buildLoadJson(conflict.serverNote, colors.isDark, force = true)
                             webViewRef?.evaluateJavascript("window.leverNote && window.leverNote.load($json);", null)
+                            store.scope.launch {
+                                worksStore.discardLocalNoteChanges(deviceId, noteId)
+                            }
                         },
                     ) { Text(L("放弃修改", "Discard"), color = colors.unreadRed) }
                 }

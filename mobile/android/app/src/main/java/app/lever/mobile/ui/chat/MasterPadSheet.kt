@@ -412,8 +412,8 @@ fun MasterPadBottomSheet(
 
     fun handleOpenItem(item: MasterPadItem) {
         LeverHaptics.light(view)
-        if (item.unread && item.unreadSequence > 0L && item.sessionId.isNotEmpty()) {
-            store.markSessionsRead(item.deviceId, listOf(ReadMark(item.sessionId, item.unreadSequence)))
+        if (item.unread && item.sessionId.isNotEmpty()) {
+            store.markSessionsRead(item.deviceId, listOf(ReadMark(item.sessionId, maxOf(item.unreadSequence, 1L))))
         }
         onDismiss()
         if (item.kind == MasterPadItemKind.TOPIC) {

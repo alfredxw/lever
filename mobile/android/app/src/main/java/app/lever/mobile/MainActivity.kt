@@ -82,10 +82,14 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         val pushPayload = intent.getStringExtra(LeverMessagingService.EXTRA_PUSH_PAYLOAD)
         if (!pushPayload.isNullOrBlank()) {
+            intent.removeExtra(LeverMessagingService.EXTRA_PUSH_PAYLOAD)
+            intent.data = null
             appStore.handlePushPayloadOpen(pushPayload)
             return
         }
-        intent.data?.let { uri ->
+        val uri = intent.data
+        if (uri != null) {
+            intent.data = null
             appStore.handleIncomingUri(uri)
         }
     }

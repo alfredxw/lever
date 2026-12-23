@@ -83,19 +83,47 @@ object LeverBridge {
     private val started = AtomicBoolean(false)
     private val nextRequestId = AtomicLong(1L)
     private val watchGen = AtomicLong(0L)
+    private val chatWatchGen = AtomicLong(0L)
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val watchDispatcher = Dispatchers.IO.limitedParallelism(1)
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val chatWatchDispatcher = Dispatchers.IO.limitedParallelism(1)
+
     @Volatile
     private var secretStore: KeystoreSecretStore? = null
 
-    private val _events = MutableSharedFlow<CoreEvent>(
+    /** Durable control events (chat_event, node_event, refresh, unpaired) isolated from high-frequency progress frames. */
+    private val _controlEvents = MutableSharedFlow<CoreEvent>(
+        replay = 0,
+        extraBufferCapacity = 1024,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val controlEvents: SharedFlow<CoreEvent> = _controlEvents.asSharedFlow()
+
+    /** High-frequency ephemeral progress frames (run_progress, transfer.progress). */
+    private val _ephemeralEvents = MutableSharedFlow<CoreEvent>(
         replay = 0,
         extraBufferCapacity = 256,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
-    val events: SharedFlow<CoreEvent> = _events.asSharedFlow()
+    val ephemeralEvents: SharedFlow<CoreEvent> = _ephemeralEvents.asSharedFlow()
+
+    /** Compatibility alias for ephemeral transfer/progress listeners. */
+    val events: SharedFlow<CoreEvent> = ephemeralEvents
+
+    internal fun isEphemeralEventKind(kind: String): Boolean =
+        kind == "run_progress" || kind == "transfer.progress"
+
+    internal fun dispatchCoreEvent(kind: String, payload: String) {
+        val ev = CoreEvent(kind, payload)
+        if (isEphemeralEventKind(kind)) {
+            _ephemeralEvents.tryEmit(ev)
+        } else {
+            _controlEvents.tryEmit(ev)
+        }
+    }
 
     fun start(context: Context) {
         if (!started.compareAndSet(false, true)) return
@@ -111,7 +139,7 @@ object LeverBridge {
                 override fun onSecretSet(key: String, value: String): Boolean = store.set(key, value)
                 override fun onSecretDelete(key: String): Boolean = store.delete(key)
                 override fun onEvent(kind: String, payload: String) {
-                    _events.tryEmit(CoreEvent(kind, payload))
+                    dispatchCoreEvent(kind, payload)
                 }
                 override fun onDiscoveryHook() {
                     discovery.allowDiscovery()
@@ -337,8 +365,16 @@ object LeverBridge {
         }
     }
 
-    fun watchChat(nodeId: String, chatId: String, after: String = "") {
-        LeverCoreNative.nativeWatchChat(nodeId, chatId, after)
+    fun watchChat(nodeId: String, chatId: String, after: String = "latest") {
+        val gen = chatWatchGen.incrementAndGet()
+        jniIoScope.launch(chatWatchDispatcher) {
+            if (chatWatchGen.get() != gen) return@launch
+            LeverCoreNative.nativeWatchChat(nodeId, chatId, after)
+        }
+    }
+
+    fun stopWatchChat() {
+        watchChat("", "", "")
     }
 
     fun setLANAvailable(available: Boolean) {

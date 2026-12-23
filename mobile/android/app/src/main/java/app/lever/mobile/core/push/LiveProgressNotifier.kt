@@ -28,7 +28,65 @@ object LiveProgressNotifier {
     const val CHANNEL_APPROVALS = "lever_approvals"
     const val CHANNEL_RESULTS = "lever_results"
     const val CHANNEL_DEADLINES = "lever_deadlines"
+    const val EXTRA_NOTIF_DEVICE_ID = "lever_notif_device_id"
+    const val EXTRA_NOTIF_CHAT_ID = "lever_notif_chat_id"
+    const val EXTRA_NOTIF_SESSION_ID = "lever_notif_session_id"
+    const val EXTRA_NOTIF_REQUEST_ID = "lever_notif_request_id"
+    const val EXTRA_NOTIF_RUN_ID = "lever_notif_run_id"
     private const val LIVE_NOTIFICATION_ID = 77001
+
+    fun cancelNotificationsForSession(
+        context: Context,
+        deviceId: String,
+        sessionId: String?,
+        chatId: String? = null,
+    ) {
+        if (deviceId.isBlank()) return
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            for (sbn in nm.activeNotifications) {
+                if (sbn.id == LIVE_NOTIFICATION_ID) continue
+                val extras = sbn.notification.extras ?: continue
+                if (extras.getString(EXTRA_NOTIF_DEVICE_ID) != deviceId) continue
+                val nSession = extras.getString(EXTRA_NOTIF_SESSION_ID).orEmpty()
+                val nChat = extras.getString(EXTRA_NOTIF_CHAT_ID).orEmpty()
+                val matched = when {
+                    !sessionId.isNullOrBlank() && nSession.isNotEmpty() -> nSession == sessionId
+                    !sessionId.isNullOrBlank() && nSession.isEmpty() && !chatId.isNullOrBlank() -> nChat == chatId
+                    sessionId.isNullOrBlank() && !chatId.isNullOrBlank() -> nChat == chatId
+                    else -> false
+                }
+                if (matched) {
+                    nm.cancel(sbn.tag, sbn.id)
+                }
+            }
+        }
+    }
+
+    fun cancelNotificationsForRequest(
+        context: Context,
+        deviceId: String,
+        requestId: String? = null,
+        runId: String? = null,
+    ) {
+        if (deviceId.isBlank()) return
+        if (requestId.isNullOrBlank() && runId.isNullOrBlank()) return
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            for (sbn in nm.activeNotifications) {
+                if (sbn.id == LIVE_NOTIFICATION_ID) continue
+                val extras = sbn.notification.extras ?: continue
+                if (extras.getString(EXTRA_NOTIF_DEVICE_ID) != deviceId) continue
+                val nReq = extras.getString(EXTRA_NOTIF_REQUEST_ID).orEmpty()
+                val nRun = extras.getString(EXTRA_NOTIF_RUN_ID).orEmpty()
+                val matched = (!requestId.isNullOrBlank() && nReq == requestId) ||
+                    (!runId.isNullOrBlank() && nRun == runId && nReq.isNotEmpty())
+                if (matched) {
+                    nm.cancel(sbn.tag, sbn.id)
+                }
+            }
+        }
+    }
 
     fun ensureChannels(context: Context) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

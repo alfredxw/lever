@@ -361,9 +361,13 @@ fun RunTurnView(
             // Collapsible Tool & Thinking Steps (Two-stage lazy hydration)
             if (totalStepCount > 0) {
                 var expanded by remember(run.id) { mutableStateOf(false) }
-                LaunchedEffect(expanded, deferredSteps, device?.id, run.id) {
-                    if (expanded && deferredSteps && loadedSteps == null && device != null) {
-                        store.loadRunSteps(device.id, run.id)
+                val expectedSteps = run.stepCount ?: 0
+                LaunchedEffect(expanded, deferredSteps, device?.id, run.id, expectedSteps, loadedSteps?.size) {
+                    if (expanded && deferredSteps && device != null) {
+                        val needsFetch = loadedSteps == null || !LeverStore.satisfiesExpectedSteps(loadedSteps, expectedSteps)
+                        if (needsFetch) {
+                            store.loadRunSteps(device.id, run.id, expectedSteps)
+                        }
                     }
                 }
                 Column(
@@ -1327,8 +1331,9 @@ fun TopicTimelineCard(
 ) {
     val colors = LeverTheme.colors
     val statusColor = when (topic.status) {
-        "approval" -> colors.approvalAmber
+        "approval", "unknown" -> colors.approvalAmber
         "running", "sending" -> colors.runningEmerald
+        "queued" -> colors.inkSecondary
         "failed" -> colors.unreadRed
         else -> colors.inkTertiary
     }

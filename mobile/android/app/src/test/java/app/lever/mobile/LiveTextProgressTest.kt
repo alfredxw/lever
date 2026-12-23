@@ -2,8 +2,10 @@ package app.lever.mobile
 
 import app.lever.mobile.model.ArchiveRecord
 import app.lever.mobile.model.PeerLiveProgressEvent
+import app.lever.mobile.model.PeerSignalEvent
 import app.lever.mobile.model.PeerTextProgress
 import app.lever.mobile.model.RunItem
+import app.lever.mobile.store.LeverStore
 import app.lever.mobile.store.LiveTextProgress
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -47,5 +49,93 @@ class LiveTextProgressTest {
         assertNull(apply(updated, patch.copy(rev = 0, text = "短")))
         val appended = legacy.copy(base = null, append = "一二三")
         assertEquals("一二三", apply(updated, appended)?.items?.single()?.text)
+    }
+
+    @Test fun checkpointAnchoredUtf16OffsetDeltaHandlesEmojiAndLag() {
+        // "一🌱" has UTF-16 length 3 (1 + surrogate pair 2).
+        val emojiRun = run.copy(items = listOf(item.copy(text = "一🌱")))
+        val ahead = PeerTextProgress(id = "cmd", kind = "tool", rev = 10, offset = 5, delta = "后续")
+        assertNull(apply(emojiRun, ahead))
+
+        val step1 = apply(emojiRun, PeerTextProgress(id = "cmd", kind = "tool", rev = 8, offset = 3, delta = "二"))!!
+        assertEquals("一🌱二", step1.items?.single()?.text)
+
+        val step2 = apply(step1, PeerTextProgress(id = "cmd", kind = "tool", rev = 9, offset = 3, delta = "二三"))!!
+        assertEquals("一🌱二三", step2.items?.single()?.text)
+
+        // Previously skipped rev=10 now applies cleanly once local text reaches offset=5.
+        val step3 = apply(step2, ahead)!!
+        assertEquals("一🌱二三后续", step3.items?.single()?.text)
+    }
+
+    @Test fun nodeSignalPolicyIgnoresSessionRuntimeAndThrottlesSteadyRunCheckpoints() {
+        val knownRun = ArchiveRecord(kind = "run", id = "r1", status = "running", canPause = true)
+
+        // session-runtime is ignored on Mobile.
+        assertNull(
+            LeverStore.nodeSignalIndexSyncDelayMs(
+                signal = PeerSignalEvent(type = "session-runtime", nodeId = "mac", chatId = "c1", sessionId = "s1"),
+                watchedByChatStream = false,
+                knownLiveRuns = listOf(knownRun),
+                knownChatRecords = emptyList(),
+            ),
+        )
+
+        // Steady running "run" checkpoint: skipped for watched chat, throttled to 2500ms for background chat.
+        val steadyRun = PeerSignalEvent(
+            type = "run",
+            nodeId = "mac",
+            chatId = "c1",
+            runId = "r1",
+            runStatus = "running",
+            runWaiting = false,
+            runCanPause = true,
+        )
+        assertNull(
+            LeverStore.nodeSignalIndexSyncDelayMs(
+                signal = steadyRun,
+                watchedByChatStream = true,
+                knownLiveRuns = listOf(knownRun),
+                knownChatRecords = emptyList(),
+            ),
+        )
+        assertEquals(
+            2_500L,
+            LeverStore.nodeSignalIndexSyncDelayMs(
+                signal = steadyRun,
+                watchedByChatStream = false,
+                knownLiveRuns = listOf(knownRun),
+                knownChatRecords = emptyList(),
+            ),
+        )
+
+        // Terminal transition, waiting_user, or unknown run triggers urgent 350ms overview sync.
+        assertEquals(
+            350L,
+            LeverStore.nodeSignalIndexSyncDelayMs(
+                signal = steadyRun.copy(runStatus = "completed"),
+                watchedByChatStream = true,
+                knownLiveRuns = listOf(knownRun),
+                knownChatRecords = emptyList(),
+            ),
+        )
+        assertEquals(
+            350L,
+            LeverStore.nodeSignalIndexSyncDelayMs(
+                signal = steadyRun.copy(runWaiting = true),
+                watchedByChatStream = true,
+                knownLiveRuns = listOf(knownRun),
+                knownChatRecords = emptyList(),
+            ),
+        )
+        assertEquals(
+            350L,
+            LeverStore.nodeSignalIndexSyncDelayMs(
+                signal = steadyRun.copy(runId = "r-new"),
+                watchedByChatStream = true,
+                knownLiveRuns = listOf(knownRun),
+                knownChatRecords = emptyList(),
+            ),
+        )
     }
 }

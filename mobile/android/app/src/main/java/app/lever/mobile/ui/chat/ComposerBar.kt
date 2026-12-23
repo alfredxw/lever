@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -85,6 +86,18 @@ fun ComposerBar(
     hasOtherModeDraft: Boolean = false,
     newTopicAgentName: String? = null,
     onToggleNewTopic: (() -> Unit)? = null,
+    canStartSide: Boolean = false,
+    sideSourceIsTopic: Boolean = !isChatComposer,
+    onSendSide: ((
+        text: String,
+        attachments: List<AttachmentRef>,
+        references: List<MessageReference>,
+        selection: ModelSelection?,
+    ) -> Unit)? = null,
+    canResetContext: Boolean = false,
+    resetContextBusy: Boolean = false,
+    onResetContext: ((mode: String) -> Unit)? = null,
+    startWithNewTopicSignal: Int = 0,
     providers: List<ProviderCatalog>,
     skills: List<MessageReference>,
     defaultProviderId: String?,
@@ -137,10 +150,25 @@ fun ComposerBar(
         }
     }
     var composeNewTopic by remember(draftKey) { mutableStateOf(initialDraft?.composeNewTopic ?: !defaultToMain) }
+    var sideModeEnabled by remember(draftKey) { mutableStateOf(initialDraft?.side == true) }
+    var showContextResetMenu by remember { mutableStateOf(false) }
+    LaunchedEffect(startWithNewTopicSignal) {
+        if (startWithNewTopicSignal > 0 && isChatComposer) {
+            composeNewTopic = true
+            sideModeEnabled = false
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
+    LaunchedEffect(isLaunchingNewTopic) {
+        if (isLaunchingNewTopic) {
+            sideModeEnabled = false
+        }
+    }
     LaunchedEffect(editingSentRun?.id) {
         val target = editingSentRun ?: return@LaunchedEffect
         text = target.text.orEmpty()
         composeNewTopic = false
+        sideModeEnabled = false
         runCatching { focusRequester.requestFocus() }
     }
     LaunchedEffect(quotedMessage) {
@@ -160,6 +188,7 @@ fun ComposerBar(
             if (text.isEmpty() && attachments.isEmpty() && references.isEmpty()) {
                 text = initialDraft.text
                 attachments = initialDraft.attachments.map { it.uploaded }
+                sideModeEnabled = initialDraft.side
             }
             if (initialDraft.references != references && initialDraft.references.isNotEmpty()) {
                 references = initialDraft.references
@@ -203,6 +232,7 @@ fun ComposerBar(
     fun persistDraftNow(
         nextText: String = text,
         nextNewTopic: Boolean = composeNewTopic,
+        nextSide: Boolean = sideModeEnabled,
         nextAtts: List<AttachmentRef> = attachments,
         nextRefs: List<MessageReference> = references,
     ) {
@@ -211,6 +241,7 @@ fun ComposerBar(
             ComposerDraft(
                 text = nextText,
                 composeNewTopic = nextNewTopic,
+                side = nextSide,
                 references = nextRefs,
                 attachments = nextAtts.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
             ),
@@ -379,14 +410,87 @@ fun ComposerBar(
     val activeModel = activeProvider?.models.orEmpty().firstOrNull { it.id == selectedModelId }
     val modelLabel = activeModel?.compactDisplayName ?: selectedModelId?.let(::compactModelDisplayName) ?: L("默认模型", "Default Model")
 
+    val canSideNow = canStartSide && onSendSide != null && !isLaunchingNewTopic && editingSentRun == null
+    val sidePrefix = remember(text) { SideCommandParser.extract(text) }
+    val inlineSide = canSideNow &&
+        !sideModeEnabled &&
+        sidePrefix.matched &&
+        (sidePrefix.hasDelimiter || attachments.isNotEmpty() || quotedMessage != null)
+    val sideMode = canSideNow && (sideModeEnabled || inlineSide)
+    val effectiveText = if (sideMode && sidePrefix.matched) sidePrefix.text else text
+    val bareSideCommand = canSideNow &&
+        sidePrefix.matched &&
+        effectiveText.trim().isEmpty() &&
+        attachments.isEmpty() &&
+        references.isEmpty() &&
+        quotedMessage == null
+
+    fun cancelSideMode() {
+        val nextText = if (sidePrefix.matched) sidePrefix.text else text
+        sideModeEnabled = false
+        if (sidePrefix.matched) {
+            text = nextText
+        }
+        persistDraftNow(nextText = nextText, nextSide = false)
+    }
+
+    val canResetContextNow = canResetContext &&
+        onResetContext != null &&
+        isChatComposer &&
+        !composeNewTopic &&
+        !sideMode &&
+        !isLaunchingNewTopic &&
+        editingSentRun == null
+    val trimmedCommand = text.trim()
+    val bareResetMode = if (canResetContextNow &&
+        attachments.isEmpty() &&
+        references.isEmpty() &&
+        quotedMessage == null
+    ) {
+        when {
+            trimmedCommand.equals("/new", ignoreCase = true) -> "summary"
+            trimmedCommand.equals("/clear", ignoreCase = true) -> "clear"
+            else -> null
+        }
+    } else {
+        null
+    }
+
     // Quick slash/skill autocomplete bar when typing `/` or `$`
     val lastWord = remember(text) { text.substringAfterLast(' ').substringAfterLast('\n') }
-    val suggestions = remember(lastWord, activeProvider, skills) {
+    val suggestions = remember(lastWord, activeProvider, skills, canSideNow, sideMode, canResetContextNow) {
         when {
-            lastWord.startsWith("/") -> activeProvider?.commands.orEmpty()
-                .filter { it.name.contains(lastWord.drop(1), ignoreCase = true) }
-                .take(6)
-                .map { "/${it.name}" to it.description.orEmpty() }
+            lastWord.startsWith("/") -> {
+                val query = lastWord.drop(1)
+                val builtIn = buildList {
+                    if (canResetContextNow) {
+                        if ("new".contains(query, ignoreCase = true)) {
+                            add("/new" to L("整理上一段对话并重置上下文", "Summarize & reset context"))
+                        }
+                        if ("clear".contains(query, ignoreCase = true)) {
+                            add("/clear" to L("直接清空当前上下文", "Clear current context"))
+                        }
+                    }
+                    if ((canSideNow || sideMode) && "side".contains(query, ignoreCase = true)) {
+                        add(
+                            "/side" to if (sideMode) {
+                                L("取消分支话题", "Cancel side Topic")
+                            } else {
+                                L("基于当前上下文分支新话题", "Branch a Topic from this context")
+                            },
+                        )
+                    }
+                }
+                val native = activeProvider?.commands.orEmpty()
+                    .filter {
+                        !it.name.equals("side", ignoreCase = true) &&
+                            (!canResetContextNow || (!it.name.equals("new", ignoreCase = true) && !it.name.equals("clear", ignoreCase = true))) &&
+                            it.name.contains(query, ignoreCase = true)
+                    }
+                    .take(6)
+                    .map { "/${it.name}" to it.description.orEmpty() }
+                (builtIn + native).take(6)
+            }
             lastWord.startsWith("$") -> skills
                 .filter { it.name.contains(lastWord.drop(1), ignoreCase = true) }
                 .take(6)
@@ -422,9 +526,30 @@ fun ComposerBar(
                             .background(colors.surface)
                             .border(0.5.dp, colors.hairlineStrong, RoundedCornerShape(10.dp))
                             .iosPressClickable {
-                                val prefix = text.dropLast(lastWord.length)
-                                text = "$prefix$token "
-                                persistDraftNow(nextText = text)
+                                if ((token == "/new" || token == "/clear") && canResetContextNow && !resetContextBusy) {
+                                    LeverHaptics.light(view)
+                                    val stripped = text.dropLast(lastWord.length).trim()
+                                    text = stripped
+                                    persistDraftNow(nextText = stripped)
+                                    onResetContext?.invoke(if (token == "/clear") "clear" else "summary")
+                                } else if (token == "/side" && (canSideNow || sideMode)) {
+                                    LeverHaptics.light(view)
+                                    val stripped = text.dropLast(lastWord.length)
+                                    if (sideMode) {
+                                        sideModeEnabled = false
+                                        text = stripped
+                                        persistDraftNow(nextText = stripped, nextSide = false)
+                                    } else {
+                                        sideModeEnabled = true
+                                        text = stripped
+                                        persistDraftNow(nextText = stripped, nextSide = true)
+                                    }
+                                    runCatching { focusRequester.requestFocus() }
+                                } else {
+                                    val prefix = text.dropLast(lastWord.length)
+                                    text = "$prefix$token "
+                                    persistDraftNow(nextText = text)
+                                }
                             }
                             .padding(horizontal = 10.dp, vertical = 5.dp),
                     )
@@ -623,7 +748,51 @@ fun ComposerBar(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (!isChatComposer && isLaunchingNewTopic && onToggleNewTopic != null) {
+            if (sideMode) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.CallSplit,
+                            contentDescription = null,
+                            tint = colors.inkPrimary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = if (sideSourceIsTopic) {
+                                L("基于当前话题分支新话题", "Branching a new Topic from this Topic")
+                            } else {
+                                L("基于当前对话分支新话题", "Branching a new Topic from this Chat")
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.inkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = L("取消", "Cancel"),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.inkSecondary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .iosPressClickable {
+                                LeverHaptics.light(view)
+                                cancelSideMode()
+                            }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
+            } else if (!isChatComposer && isLaunchingNewTopic && onToggleNewTopic != null) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -692,6 +861,7 @@ fun ComposerBar(
                 if (text.isEmpty()) {
                     Text(
                         text = when {
+                            sideMode -> L("基于当前上下文另起话题提问…", "Ask a side question with this context…")
                             isChatComposer && composeNewTopic -> L("发起新话题，或输入 / 命令…", "Start a new topic, or type / for commands…")
                             !isChatComposer && isLaunchingNewTopic -> L("发起新话题，或输入 / 命令…", "Start a new topic, or type / for commands…")
                             !isChatComposer -> L("继续回复此话题…", "Reply to this topic…")
@@ -747,8 +917,72 @@ fun ComposerBar(
                         Icon(Icons.Outlined.AttachFile, contentDescription = L("文件", "Files"), tint = colors.inkSecondary, modifier = Modifier.size(18.dp))
                     }
 
+                    if (canResetContextNow) {
+                        Box {
+                            IconButton(
+                                enabled = !resetContextBusy,
+                                onClick = {
+                                    LeverHaptics.light(view)
+                                    showContextResetMenu = true
+                                },
+                                modifier = Modifier.size(30.dp),
+                            ) {
+                                if (resetContextBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 1.6.dp,
+                                        color = colors.inkSecondary,
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Outlined.AutoAwesome,
+                                        contentDescription = L("整理上下文 (/new)", "Reset Context (/new)"),
+                                        tint = colors.inkSecondary,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showContextResetMenu,
+                                containerColor = colors.surface,
+                                onDismissRequest = { showContextResetMenu = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(L("整理并重置上下文 (/new)", "Summarize & reset context (/new)"), color = colors.inkPrimary, fontSize = 13.5.sp)
+                                            Text(L("提炼承接要点，上方记录完整保留", "Carry over key points, keep messages above"), color = colors.inkTertiary, fontSize = 11.sp)
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(17.dp))
+                                    },
+                                    onClick = {
+                                        showContextResetMenu = false
+                                        onResetContext?.invoke("summary")
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(L("清空上下文 (/clear)", "Clear context (/clear)"), color = colors.inkPrimary, fontSize = 13.5.sp)
+                                            Text(L("不带入上文，直接从新起点继续", "Start fresh without carrying over context"), color = colors.inkTertiary, fontSize = 11.sp)
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Outlined.CleaningServices, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(17.dp))
+                                    },
+                                    onClick = {
+                                        showContextResetMenu = false
+                                        onResetContext?.invoke("clear")
+                                    },
+                                )
+                            }
+                        }
+                    }
+
                     // New Topic vs Main Chat Toggle (only in single-chat ChatDetailScreen)
-                    if (isChatComposer && !newSessionOnly) {
+                    if (isChatComposer && !newSessionOnly && !sideMode) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -775,7 +1009,7 @@ fun ComposerBar(
                                 color = colors.inkPrimary,
                             )
                         }
-                    } else if (onToggleNewTopic != null) {
+                    } else if (onToggleNewTopic != null && !sideMode) {
                         // In-place New Topic Toggle inside TopicDetailScreen (Desktop & iOS parity)
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -820,6 +1054,7 @@ fun ComposerBar(
                         activeRun.canSteer == true &&
                         !(isChatComposer && composeNewTopic) &&
                         !isLaunchingNewTopic &&
+                        !sideMode &&
                         editingSentRun == null
                     if (showSteerToggle) {
                         Row(
@@ -868,8 +1103,8 @@ fun ComposerBar(
 
                 Spacer(Modifier.width(8.dp))
 
-                val canSend = (text.trim().isNotEmpty() || attachments.isNotEmpty() || references.isNotEmpty() || quotedMessage != null) && !hasActiveUpload
-                if (!canSend && !hasActiveUpload && activeRun != null && onStopActiveRun != null) {
+                val canSend = (bareResetMode != null || bareSideCommand || effectiveText.trim().isNotEmpty() || attachments.isNotEmpty() || references.isNotEmpty() || quotedMessage != null) && !hasActiveUpload && !resetContextBusy
+                if (!canSend && !hasActiveUpload && !sideMode && activeRun != null && onStopActiveRun != null) {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -891,6 +1126,21 @@ fun ComposerBar(
                             .clip(CircleShape)
                             .background(if (canSend) colors.userBubbleBg else colors.surfaceInset)
                             .iosPressClickable(enabled = canSend) {
+                                if (bareResetMode != null) {
+                                    LeverHaptics.light(view)
+                                    text = ""
+                                    store.saveDraft(draftKey, ComposerDraft(composeNewTopic = composeNewTopic))
+                                    onResetContext?.invoke(bareResetMode)
+                                    return@iosPressClickable
+                                }
+                                if (bareSideCommand) {
+                                    LeverHaptics.light(view)
+                                    sideModeEnabled = true
+                                    text = ""
+                                    persistDraftNow(nextText = "", nextSide = true)
+                                    runCatching { focusRequester.requestFocus() }
+                                    return@iosPressClickable
+                                }
                                 LeverHaptics.confirm(view)
                                 val sel = ModelSelection(
                                     provider = selectedProviderId,
@@ -899,13 +1149,19 @@ fun ComposerBar(
                                     speed = selectedSpeed,
                                     permission = selectedPermission,
                                 )
-                                val payloadText = text
+                                val sideCallback = if (sideMode) onSendSide else null
+                                val payloadText = if (sideCallback != null) effectiveText else text
                                 val payloadAtts = attachments
                                 val payloadRefs = references
                                 text = ""
+                                sideModeEnabled = false
                                 attachments = emptyList()
                                 references = emptyList()
                                 store.saveDraft(draftKey, ComposerDraft(composeNewTopic = composeNewTopic))
+                                if (sideCallback != null) {
+                                    sideCallback.invoke(payloadText, payloadAtts, payloadRefs, sel)
+                                    return@iosPressClickable
+                                }
                                 val useFollowUp = activeRun != null &&
                                     !(isChatComposer && composeNewTopic) &&
                                     !isLaunchingNewTopic &&

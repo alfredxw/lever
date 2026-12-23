@@ -159,6 +159,7 @@ class LeverCoreLogicTest {
             steerRunId = "run-steer",
             afterRunIds = listOf("run-prev"),
             editRunId = "run-edit",
+            handoffFromSessionId = "sess-src",
             referenceSource = true,
             allowApprovals = true,
             permission = "auto",
@@ -172,10 +173,12 @@ class LeverCoreLogicTest {
         val expectedKeys = setOf(
             "commandId", "agentId", "workingCopyId", "chatId", "sessionId",
             "operation", "delivery", "steerRunId", "afterRunIds", "editRunId",
-            "referenceSource", "text", "selection", "attachmentIds", "references",
+            "handoffFromSessionId", "referenceSource", "text", "selection",
+            "attachmentIds", "references",
         )
         assertEquals(expectedKeys, sendJson.keys)
         assertEquals("cmd-1", sendJson["commandId"]?.jsonPrimitive?.content)
+        assertEquals("sess-src", sendJson["handoffFromSessionId"]?.jsonPrimitive?.content)
         assertEquals("hello", sendJson["text"]?.jsonPrimitive?.content)
         assertEquals(null, sendJson["kind"])
         assertEquals(null, sendJson["id"])
@@ -194,6 +197,38 @@ class LeverCoreLogicTest {
         assertEquals("cmd-2", answerJson["commandId"]?.jsonPrimitive?.content)
         assertEquals("true", answerJson["allow"]?.jsonPrimitive?.content)
         assertEquals("approve", answerJson["optionId"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun parsesSideCommandAndSettledHistoryStatuses() {
+        val inline = SideCommandParser.extract("  /side  explain WAL tuning")
+        assertTrue(inline.matched)
+        assertTrue(inline.hasDelimiter)
+        assertEquals("explain WAL tuning", inline.text)
+
+        val bare = SideCommandParser.extract("/SIDE")
+        assertTrue(bare.matched)
+        assertFalse(bare.hasDelimiter)
+        assertEquals("", bare.text)
+
+        val trailing = SideCommandParser.extract("/side ")
+        assertTrue(trailing.matched)
+        assertTrue(trailing.hasDelimiter)
+        assertEquals("", trailing.text)
+
+        assertFalse(SideCommandParser.extract("/sidebar hello").matched)
+        assertFalse(SideCommandParser.extract("line1\n/side line2").matched)
+
+        assertTrue(SideCommandParser.isSettledHistoryStatus("completed"))
+        assertTrue(SideCommandParser.isSettledHistoryStatus("interrupted"))
+        assertTrue(SideCommandParser.isSettledHistoryStatus("failed"))
+        assertTrue(SideCommandParser.isSettledHistoryStatus("paused"))
+        assertFalse(SideCommandParser.isSettledHistoryStatus("running"))
+        assertFalse(SideCommandParser.isSettledHistoryStatus("starting"))
+        assertFalse(SideCommandParser.isSettledHistoryStatus("queued"))
+        assertFalse(SideCommandParser.isSettledHistoryStatus("waiting_user"))
+        assertFalse(SideCommandParser.isSettledHistoryStatus(null))
+        assertFalse(SideCommandParser.isSettledHistoryStatus(""))
     }
 
     @Test
@@ -250,8 +285,8 @@ class LeverCoreLogicTest {
         assertEquals(1, rows.size)
         assertEquals("Coder", rows[0].name)
         assertEquals(1, rows[0].unreadSessionCount)
-        assertEquals(2, rows[0].activeTopics.size)
-        assertEquals(setOf("sess-main", "sess-topic-1"), rows[0].activeTopics.map { it.id }.toSet())
+        assertEquals(1, rows[0].activeTopics.size)
+        assertEquals(setOf("sess-topic-1"), rows[0].activeTopics.map { it.id }.toSet())
         assertEquals("Android Refactor", rows[0].activeTopics.first { it.id == "sess-topic-1" }.title)
     }
 
@@ -322,8 +357,10 @@ class LeverCoreLogicTest {
             composerDrafts = emptyMap(),
             topicSortPreference = TopicSortPreference.RECENT,
         )
-        assertEquals(2, drawer.activeTopics.size)
-        // Pinned main session is protected; unpinned topic session is clearable.
+        // Canonical main chat lives in canonicalMainChat (never in activeTopics or clearableMarks).
+        assertEquals("chat-1", drawer.canonicalMainChat?.id)
+        assertTrue(drawer.legacyChats.isEmpty())
+        assertEquals(listOf("sess-topic"), drawer.activeTopics.map { it.id })
         assertEquals(listOf("sess-topic"), drawer.clearableMarks.map { it.sessionId })
     }
 
@@ -401,9 +438,10 @@ class LeverCoreLogicTest {
             composerDrafts = emptyMap(),
             topicSortPreference = TopicSortPreference.RECENT,
         )
-        // Quiet session stays out of drawer active list; pinned background main session is promoted.
-        assertEquals(listOf("sess-quiet-pinned"), drawer.activeTopics.map { it.id })
+        // Quiet topic stays out of drawer active list; canonical main session anchors canonicalMainChat.
+        assertTrue(drawer.activeTopics.isEmpty())
         assertTrue(drawer.clearedTopics.isEmpty())
+        assertEquals("chat-auto", drawer.canonicalMainChat?.id)
     }
 
     @Test
@@ -1118,5 +1156,316 @@ class LeverCoreLogicTest {
                 latestRun = completedRun,
             ),
         )
+    }
+
+    @Test
+    fun `reconcileActiveSessionStatuses clears stale active status and absorbs pending requests`() {
+        val staleRunning = ArchiveRecord(
+            kind = "session",
+            id = "sess-1",
+            chatId = "chat-1",
+            agentId = "agent-1",
+            type = "topic",
+            activeStatus = "running",
+            pendingCount = 2,
+        )
+        val waitingByRequest = ArchiveRecord(
+            kind = "session",
+            id = "sess-2",
+            chatId = "chat-1",
+            agentId = "agent-1",
+            type = "topic",
+            activeStatus = null,
+            pendingCount = null,
+        )
+        val index = PeerIndex(
+            activeRuns = emptyList(),
+            requests = listOf(
+                PeerHistory.Request(
+                    id = "req-1",
+                    sessionId = "sess-2",
+                    chatId = "chat-1",
+                    runId = "run-2",
+                    status = "pending",
+                ),
+            ),
+        )
+
+        val reconciled = LeverStoreProjections.reconcileActiveSessionStatuses(
+            records = listOf(staleRunning, waitingByRequest),
+            activeBySession = index.activeSessionStatusById(),
+        )
+
+        val s1 = reconciled.first { it.id == "sess-1" }
+        assertNull(s1.activeStatus)
+        assertNull(s1.pendingCount)
+
+        val s2 = reconciled.first { it.id == "sess-2" }
+        assertEquals("waiting_user", s2.activeStatus)
+        assertEquals(1, s2.pendingCount)
+    }
+
+    @Test
+    fun `feed projection distinguishes unknown queued statuses and normalizes manual unread marks`() {
+        val device = DeviceInfo(id = "mac-1", name = "Mac", role = "workstation", online = true)
+        val records = listOf(
+            ArchiveRecord(kind = "agent", id = "agent-1", title = "Codex"),
+            ArchiveRecord(kind = "chat", id = "chat-1", agentId = "agent-1", title = "Main"),
+            ArchiveRecord(kind = "session", id = "sess-main", agentId = "agent-1", chatId = "chat-1", type = "main"),
+            ArchiveRecord(
+                kind = "session",
+                id = "topic-unknown",
+                agentId = "agent-1",
+                chatId = "chat-1",
+                type = "topic",
+                title = "Needs check topic",
+                activeStatus = "unknown",
+                unreadSequence = 5L,
+                readSequence = 5L,
+            ),
+            ArchiveRecord(
+                kind = "session",
+                id = "topic-queued",
+                agentId = "agent-1",
+                chatId = "chat-1",
+                type = "topic",
+                title = "Queued topic",
+                activeStatus = "queued",
+                unreadSequence = 6L,
+                readSequence = 6L,
+            ),
+            ArchiveRecord(
+                kind = "session",
+                id = "topic-manual-empty",
+                agentId = "agent-1",
+                chatId = "chat-1",
+                type = "topic",
+                title = "Manual unread topic",
+                unreadSequence = 0L,
+                readSequence = 0L,
+                manualUnreadSequence = 1L,
+                messageAt = "2026-12-22T10:00:00Z",
+            ),
+        )
+
+        val rows = LeverStoreProjections.buildFeedRows(
+            devices = listOf(device),
+            indexByDevice = mapOf("mac-1" to records),
+            localReadCursors = emptyMap(),
+            localClearedCursors = emptyMap(),
+            localRestoreBase = emptyMap(),
+            localPinOverrides = emptyMap(),
+            composerDrafts = emptyMap(),
+            sortPreference = AgentSortPreference.RECENT,
+            topicSortPreference = TopicSortPreference.CREATED_ASC,
+            prioritizePendingApprovals = true,
+            pinnedAgentKeys = emptySet(),
+            manualOrder = emptyList(),
+        )
+
+        val row = rows.single()
+        assertFalse(row.isRunning)
+        assertEquals(1, row.unreadSessionCount)
+        assertEquals(listOf(ReadMark("topic-manual-empty", 1L)), row.unreadSessionMarks)
+        assertEquals("unknown", row.activeTopics.first { it.id == "topic-unknown" }.status)
+        assertEquals("queued", row.activeTopics.first { it.id == "topic-queued" }.status)
+        assertEquals("unread", row.activeTopics.first { it.id == "topic-manual-empty" }.status)
+    }
+
+    @Test
+    fun `peer realtime events decode manual unread and read ahead fields`() {
+        val raw = """{"type":"conversation-read","nodeId":"mac-1","sessionId":"sess-1","readSequence":0,"readAt":1734900000,"manualUnreadSequence":12,"readAheadChanged":true}"""
+        val sig = LeverJson.decodeFromString(PeerSignalEvent.serializer(), raw)
+        assertEquals("conversation-read", sig.type)
+        assertEquals(0L, sig.readSequence)
+        assertEquals(1734900000L, sig.readAt)
+        assertEquals(12L, sig.manualUnreadSequence)
+        assertEquals(true, sig.readAheadChanged)
+
+        val streamEv = LeverJson.decodeFromString(PeerChatStreamEvent.serializer(), raw)
+        assertEquals(12L, streamEv.manualUnreadSequence)
+        assertEquals(true, streamEv.readAheadChanged)
+    }
+
+    @Test
+    fun separatesCanonicalMainChatTopicsAndLegacyChatsInDrawer() {
+        val records = listOf(
+            ArchiveRecord(
+                kind = "chat",
+                id = "chat-main",
+                agentId = "ag-1",
+                title = "Main Thread",
+                source = "user",
+                updatedAt = "2026-12-22T10:00:00Z",
+            ),
+            ArchiveRecord(
+                kind = "chat",
+                id = "chat-legacy-user",
+                agentId = "ag-1",
+                title = "Old Parallel Chat",
+                source = "user",
+                updatedAt = "2026-12-20T10:00:00Z",
+            ),
+            ArchiveRecord(
+                kind = "chat",
+                id = "chat-feishu",
+                agentId = "ag-1",
+                title = "Feishu Thread",
+                channel = "feishu",
+                updatedAt = "2026-12-22T11:00:00Z",
+            ),
+            ArchiveRecord(
+                kind = "session",
+                id = "sess-main",
+                agentId = "ag-1",
+                chatId = "chat-main",
+                type = "main",
+                preview = "Latest main reply",
+                unreadSequence = 5L,
+                readSequence = 3L,
+                clearedSequence = 5L, // Canonical main must never be treated as cleared
+                messageAt = "2026-12-22T10:05:00Z",
+            ),
+            ArchiveRecord(
+                kind = "session",
+                id = "sess-topic-1",
+                agentId = "ag-1",
+                chatId = "chat-main",
+                type = "topic",
+                title = "Topic A",
+                unreadSequence = 2L,
+                readSequence = 2L,
+                messageAt = "2026-12-22T10:06:00Z",
+            ),
+            ArchiveRecord(
+                kind = "session",
+                id = "sess-topic-feishu",
+                agentId = "ag-1",
+                chatId = "chat-feishu",
+                type = "topic",
+                title = "Feishu Followup",
+                unreadSequence = 1L,
+                readSequence = 0L,
+                messageAt = "2026-12-22T11:05:00Z",
+            ),
+        )
+
+        val drawer = LeverStoreProjections.buildAgentDrawerData(
+            deviceId = "mac-1",
+            agentId = "ag-1",
+            indexRecords = records,
+            localReadCursors = emptyMap(),
+            localClearedCursors = emptyMap(),
+            localRestoreBase = emptyMap(),
+            localPinOverrides = emptyMap(),
+            composerDrafts = emptyMap(),
+            topicSortPreference = TopicSortPreference.RECENT,
+        )
+
+        assertEquals("chat-main", drawer.canonicalMainChat?.id)
+        assertTrue(drawer.canonicalMainChat?.hasMainUnread == true)
+        assertEquals(listOf("sess-topic-feishu", "sess-topic-1"), drawer.activeTopics.map { it.id })
+        assertEquals("feishu", drawer.activeTopics.first { it.id == "sess-topic-feishu" }.sourceBadge)
+        assertNull(drawer.activeTopics.first { it.id == "sess-topic-1" }.sourceBadge)
+        assertEquals(listOf("chat-feishu", "chat-legacy-user"), drawer.legacyChats.map { it.id })
+        assertEquals("feishu", drawer.legacyChats.first { it.id == "chat-feishu" }.sourceBadge)
+        assertFalse(drawer.clearableMarks.any { it.sessionId == "sess-main" })
+    }
+
+    @Test
+    fun interleavesContextResetDividersAndPreservesInSessionMerge() {
+        val reset1 = ContextReset(
+            id = "rst-1",
+            epoch = 1,
+            mode = "summary",
+            trigger = "manual",
+            afterSequence = 1L,
+            bullets = listOf("Point A", "Point B"),
+            createdAt = "2026-12-22T10:01:00Z",
+        )
+        val undoneReset = ContextReset(
+            id = "rst-undone",
+            epoch = 2,
+            mode = "clear",
+            trigger = "manual",
+            afterSequence = 1L,
+            createdAt = "2026-12-22T10:01:30Z",
+            undoneAt = "2026-12-22T10:01:45Z",
+        )
+        val reset2 = ContextReset(
+            id = "rst-2",
+            epoch = 3,
+            mode = "clear",
+            trigger = "manual",
+            afterSequence = 2L,
+            createdAt = "2026-12-22T10:03:00Z",
+        )
+        val mainSess = ArchiveRecord(
+            kind = "session",
+            id = "sess-main",
+            agentId = "ag-1",
+            chatId = "chat-1",
+            type = "main",
+            contextResets = listOf(reset1, undoneReset, reset2),
+        )
+        val run1 = ArchiveRecord(
+            kind = "run",
+            id = "run-1",
+            agentId = "ag-1",
+            chatId = "chat-1",
+            sessionId = "sess-main",
+            status = "completed",
+            text = "First",
+            sequence = 1L,
+            createdAt = "2026-12-22T10:00:00Z",
+        )
+        val run2 = ArchiveRecord(
+            kind = "run",
+            id = "run-2",
+            agentId = "ag-1",
+            chatId = "chat-1",
+            sessionId = "sess-main",
+            status = "completed",
+            text = "Second",
+            sequence = 2L,
+            createdAt = "2026-12-22T10:02:00Z",
+        )
+
+        val snap = LeverStoreProjections.buildTimelineSnapshot(
+            deviceId = "mac-1",
+            chatId = "chat-1",
+            agentId = "ag-1",
+            records = listOf(mainSess, run1, run2),
+            queuedRuns = emptyList(),
+            comparisons = emptyList(),
+            pendingSends = emptyList(),
+            localReadCursors = emptyMap(),
+            localClearedCursors = emptyMap(),
+            localRestoreBase = emptyMap(),
+            localPinOverrides = emptyMap(),
+            composerDrafts = emptyMap(),
+        )
+        assertEquals(
+            listOf("run:run-1", "context-reset:rst-1", "run:run-2", "context-reset:rst-2"),
+            snap.entries.map { it.id },
+        )
+        val firstDiv = snap.entries[1] as TimelineEntry.ContextResetDivider
+        val trailingDiv = snap.entries[3] as TimelineEntry.ContextResetDivider
+        assertFalse(firstDiv.isTrailing)
+        assertTrue(trailingDiv.isTrailing)
+
+        // Subsequent overview session without contextResets must not wipe existing contextResets
+        val sparseIncoming = ArchiveRecord(
+            kind = "session",
+            id = "sess-main",
+            agentId = "ag-1",
+            chatId = "chat-1",
+            type = "main",
+            preview = "Updated preview",
+            unreadSequence = 10L,
+        )
+        val merged = app.lever.mobile.store.LeverStore.mergeSessionRecord(mainSess, sparseIncoming)
+        assertEquals(3, merged.contextResets?.size)
+        assertEquals("Updated preview", merged.preview)
     }
 }

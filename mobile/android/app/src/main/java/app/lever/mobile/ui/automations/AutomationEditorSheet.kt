@@ -237,7 +237,8 @@ fun AutomationEditorSheet(
     }
 
     var destinationMode by remember(existing?.id) {
-        mutableStateOf(existing?.destination?.mode?.ifBlank { "topic" } ?: "topic")
+        val raw = existing?.destination?.mode?.ifBlank { "topic" } ?: "topic"
+        mutableStateOf(if (raw == "newChat") "topic" else raw)
     }
     var deliveryMode by remember(existing?.id) { mutableStateOf(existing?.deliveryMode.orEmpty()) }
     var notifyPolicy by remember(existing?.id) { mutableStateOf(existing?.notifyPolicy.orEmpty()) }
@@ -314,9 +315,11 @@ fun AutomationEditorSheet(
                             batchSize = batchSize.toIntOrNull() ?: 1,
                             existingTrigger = editorTrigger,
                         )
+                        val normalizedMode = if (destinationMode == "newChat") "topic" else destinationMode
                         val dest = (existing?.destination ?: AutomationDestination()).copy(
-                            mode = destinationMode,
+                            mode = normalizedMode,
                             agentId = primaryAgentId,
+                            chatId = if (normalizedMode == "session") existing?.destination?.chatId else null,
                         )
                         val keepTargets = if (targets.size > 1 || !existing?.targets.isNullOrEmpty()) targets else null
                         val input = (existing?.toInput() ?: AutomationInput(
@@ -667,11 +670,10 @@ fun AutomationEditorSheet(
                     Text(L("会话落点", "Destination"), style = MaterialTheme.typography.labelMedium, color = colors.inkSecondary)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                         listOf(
-                            "topic" to L("新建话题", "New Topic"),
-                            "chat" to L("复用对话", "Same Chat"),
-                            "newChat" to L("新建对话", "New Chat"),
+                            "topic" to L("每次新建话题", "New Topic"),
+                            "chat" to L("固定话题连续运行", "Fixed Topic"),
                         ).forEach { (k, lbl) ->
-                            FilterChip(selected = destinationMode == k, onClick = { destinationMode = k }, label = { Text(lbl) })
+                            FilterChip(selected = (if (destinationMode == "chat") "chat" else "topic") == k, onClick = { destinationMode = k }, label = { Text(lbl) })
                         }
                     }
                 }

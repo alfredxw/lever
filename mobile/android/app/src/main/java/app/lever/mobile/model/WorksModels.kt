@@ -609,6 +609,7 @@ data class UnifiedTaskItem(
     val dueAt: Long? = null,
     val dueDate: String? = null,
     val localDueOverride: Boolean = false,
+    val remindOffsets: List<Int>? = null,
     val snoozedUntil: Long? = null,
     val execution: TaskExecution? = null,
     val externalUrl: String? = null,

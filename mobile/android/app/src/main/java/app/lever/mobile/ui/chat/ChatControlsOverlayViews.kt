@@ -1,5 +1,6 @@
 package app.lever.mobile.ui.chat
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -22,8 +23,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -32,9 +38,11 @@ import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Update
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -62,6 +70,7 @@ import app.lever.mobile.i18n.L
 import app.lever.mobile.model.ArchiveRecord
 import app.lever.mobile.model.Automation
 import app.lever.mobile.model.ChatRoute
+import app.lever.mobile.model.ContextReset
 import app.lever.mobile.model.LeverDate
 import app.lever.mobile.model.MessageQuote
 import app.lever.mobile.model.SendTargetMode
@@ -1129,6 +1138,197 @@ private fun ScriptDecisionCard(
                     ) {
                         Text(L("批准", "Approve"), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = colors.userBubbleInk)
                     }
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+fun ContextResetDividerView(
+    reset: ContextReset,
+    canUndo: Boolean,
+    undoing: Boolean,
+    onUndo: () -> Unit,
+) {
+    val colors = LeverTheme.colors
+    val view = LocalView.current
+    val bullets = remember(reset.bullets) {
+        reset.bullets.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+    }
+    val summaryText = reset.summary?.trim().orEmpty()
+    val hasSummary = !reset.isClear && (bullets.isNotEmpty() || summaryText.isNotEmpty())
+    var expanded by remember(reset.id) { mutableStateOf(false) }
+
+    val label = when {
+        reset.isClear -> L("上下文已清空", "Context cleared")
+        reset.isIdle -> L("长离席已自动整理上一段对话", "Auto-summarized after idle period")
+        else -> L("已整理上一段对话", "Earlier conversation summarized")
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            HorizontalDivider(
+                modifier = Modifier.weight(1f),
+                thickness = 0.5.dp,
+                color = colors.hairlineStrong,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.surface)
+                    .border(0.5.dp, colors.hairlineStrong, RoundedCornerShape(999.dp))
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = if (hasSummary) {
+                        Modifier.iosPressClickable {
+                            LeverHaptics.light(view)
+                            expanded = !expanded
+                        }
+                    } else {
+                        Modifier
+                    },
+                ) {
+                    Icon(
+                        imageVector = if (reset.isClear) Icons.Outlined.CleaningServices else Icons.Outlined.AutoAwesome,
+                        contentDescription = null,
+                        tint = colors.inkSecondary,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = label,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.inkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (hasSummary) {
+                        Icon(
+                            imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            contentDescription = if (expanded) L("收起摘要", "Hide summary") else L("查看摘要", "View summary"),
+                            tint = colors.inkTertiary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+                if (canUndo) {
+                    Box(
+                        modifier = Modifier
+                            .width(0.5.dp)
+                            .height(12.dp)
+                            .background(colors.hairlineStrong),
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .iosPressClickable(enabled = !undoing) {
+                                LeverHaptics.light(view)
+                                onUndo()
+                            }
+                            .padding(horizontal = 3.dp, vertical = 1.dp),
+                    ) {
+                        if (undoing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(11.dp),
+                                strokeWidth = 1.5.dp,
+                                color = colors.inkPrimary,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.Undo,
+                                contentDescription = L("撤销", "Undo"),
+                                tint = colors.inkPrimary,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                        Text(
+                            text = L("撤销", "Undo"),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.inkPrimary,
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(
+                modifier = Modifier.weight(1f),
+                thickness = 0.5.dp,
+                color = colors.hairlineStrong,
+            )
+        }
+
+        AnimatedVisibility(visible = expanded && hasSummary) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surface)
+                    .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = L("承接要点", "Carried over"),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.inkPrimary,
+                    )
+                    Text(
+                        text = L("上方记录完整保留", "Messages above remain intact"),
+                        fontSize = 11.sp,
+                        color = colors.inkTertiary,
+                    )
+                }
+                if (bullets.isNotEmpty()) {
+                    bullets.forEach { bullet ->
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Text(
+                                text = "•",
+                                fontSize = 12.5.sp,
+                                color = colors.inkTertiary,
+                            )
+                            Text(
+                                text = bullet,
+                                fontSize = 12.5.sp,
+                                lineHeight = 18.sp,
+                                color = colors.inkSecondary,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                } else if (summaryText.isNotEmpty()) {
+                    Text(
+                        text = summaryText,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        color = colors.inkSecondary,
+                    )
                 }
             }
         }

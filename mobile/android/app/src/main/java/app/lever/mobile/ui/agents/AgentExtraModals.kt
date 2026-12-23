@@ -479,18 +479,6 @@ fun AgentCollaborationSettingsSheet(
                         )
                     }
 
-                    SettingsCardBlock(title = L("委派会话承载模式", "Delegation Chat Mode")) {
-                        OptionChipRow(
-                            options = listOf(
-                                "single" to L("单会话复用", "Single"),
-                                "bySender" to L("按发起方隔离", "By Sender"),
-                                "newChat" to L("每次新建", "New Chat"),
-                            ),
-                            selected = chatMode,
-                            onSelect = { chatMode = it },
-                        )
-                    }
-
                     SettingsCardBlock(title = L("最大委派深度 (Max Depth)", "Max Delegation Depth")) {
                         OptionChipRow(
                             options = listOf(1, 2, 3).map { it.toString() to L("$it 跳", "$it hops") },

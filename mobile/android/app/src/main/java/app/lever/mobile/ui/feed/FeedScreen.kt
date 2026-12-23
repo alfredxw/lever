@@ -448,19 +448,7 @@ fun FeedScreen(
                                 } else null,
                                 onOpenAgent = {
                                     LeverHaptics.light(view)
-                                    if (isMasterRow) {
-                                        openMasterChat(row)
-                                    } else {
-                                        store.openChat(
-                                            ChatRoute(
-                                                deviceId = row.device.id,
-                                                agentId = row.agentId,
-                                                chatId = row.latestChat?.id,
-                                                isPrivate = row.isPrivate,
-                                                scope = ChatViewScope.ALL_SESSIONS,
-                                            ),
-                                        )
-                                    }
+                                    openMasterChat(row)
                                 },
                                 onOpenTopic = { topic ->
                                     LeverHaptics.light(view)
@@ -480,9 +468,9 @@ fun FeedScreen(
                                             ChatRoute(
                                                 deviceId = row.device.id,
                                                 agentId = row.agentId,
-                                                chatId = null,
-                                                isPrivate = topic.isPrivate,
-                                                scope = ChatViewScope.ALL_SESSIONS,
+                                                chatId = row.latestChat?.id,
+                                                isPrivate = row.isPrivate,
+                                                scope = ChatViewScope.SINGLE_CHAT,
                                             ),
                                         )
                                     }
@@ -788,7 +776,7 @@ private fun AgentFeedCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (isMasterRow && row.isRunning) {
+                        if (row.isRunning) {
                             MasterWorkingBars()
                         }
                         if (showDeviceTag) {
@@ -906,8 +894,9 @@ private fun AgentFeedCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         val dotColor = when (topic.status) {
-                            "approval" -> colors.approvalAmber
+                            "approval", "unknown" -> colors.approvalAmber
                             "running" -> colors.runningEmerald
+                            "queued" -> colors.inkSecondary
                             "unread" -> colors.unreadRed
                             else -> colors.inkTertiary
                         }
@@ -915,7 +904,7 @@ private fun AgentFeedCard(
                         Text(
                             text = topic.title,
                             style = MaterialTheme.typography.bodySmall,
-                            fontWeight = if (topic.isUnread || topic.status == "approval") FontWeight.Medium else FontWeight.Normal,
+                            fontWeight = if (topic.isUnread || topic.status == "approval" || topic.status == "unknown") FontWeight.Medium else FontWeight.Normal,
                             color = colors.inkPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,

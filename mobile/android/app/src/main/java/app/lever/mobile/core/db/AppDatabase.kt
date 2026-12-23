@@ -234,6 +234,69 @@ class AppDatabase(context: Context) {
 
     suspend fun deleteScope(scope: String) = replaceScopeRecords(scope, emptyList())
 
+    suspend fun deleteRecords(scope: String, keys: List<Pair<String, String>>) = withContext(writerDispatcher) {
+        if (keys.isEmpty()) return@withContext
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            for ((kind, id) in keys) {
+                db.delete("records", "scope = ? AND kind = ? AND id = ?", arrayOf(scope, kind, id))
+            }
+            db.setTransactionSuccessful()
+        } catch (t: Throwable) {
+            Log.e(TAG, "deleteRecords($scope) failed", t)
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    suspend fun deleteDeviceChatCaches(deviceId: String) = withContext(writerDispatcher) {
+        if (deviceId.isBlank()) return@withContext
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("records", "scope LIKE ?", arrayOf("chat:$deviceId|%"))
+            db.delete("run_steps", "device_id = ?", arrayOf(deviceId))
+            db.setTransactionSuccessful()
+        } catch (t: Throwable) {
+            Log.e(TAG, "deleteDeviceChatCaches($deviceId) failed", t)
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    suspend fun deleteDeviceNotes(deviceId: String) = withContext(writerDispatcher) {
+        if (deviceId.isBlank()) return@withContext
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("note_docs", "device_id = ?", arrayOf(deviceId))
+            db.delete("kv", "key IN (?, ?)", arrayOf("works:$deviceId", "automations:$deviceId"))
+            db.setTransactionSuccessful()
+        } catch (t: Throwable) {
+            Log.e(TAG, "deleteDeviceNotes($deviceId) failed", t)
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    suspend fun deleteDeviceAll(deviceId: String) = withContext(writerDispatcher) {
+        if (deviceId.isBlank()) return@withContext
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("records", "scope = ? OR scope LIKE ?", arrayOf("index:$deviceId", "chat:$deviceId|%"))
+            db.delete("run_steps", "device_id = ?", arrayOf(deviceId))
+            db.delete("note_docs", "device_id = ?", arrayOf(deviceId))
+            db.delete("kv", "key IN (?, ?)", arrayOf("works:$deviceId", "automations:$deviceId"))
+            db.setTransactionSuccessful()
+        } catch (t: Throwable) {
+            Log.e(TAG, "deleteDeviceAll($deviceId) failed", t)
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     private fun insertRecordsInTx(db: SQLiteDatabase, scope: String, records: List<ArchiveRecord>) {
         val now = System.currentTimeMillis() / 1000L
         for (rec in records) {

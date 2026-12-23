@@ -67,10 +67,26 @@ fun ChatDetailScreen(
     val timeline = state.activeTimeline
     val isAllSessions = route.scope == ChatViewScope.ALL_SESSIONS
     val agentLoadKey = "agent:${route.deviceId}:${route.agentId}"
+    val canonicalMainChat = remember(route.deviceId, route.agentId, state.feedRows, state.activeDrawer) {
+        store.canonicalMainChat(route.deviceId, route.agentId)
+    }
+    val isLegacyChat = !isAllSessions && !route.chatId.isNullOrEmpty() && canonicalMainChat != null && route.chatId != canonicalMainChat.id
     val chatKey = route.chatId?.let { LeverStore.chatKey(route.deviceId, it, route.isPrivate) }
-    val isLoading = if (isAllSessions) agentLoadKey in state.loadingChatKeys else (chatKey != null && chatKey in state.loadingChatKeys)
-    val hasMore = !isAllSessions && chatKey != null && state.hasMoreMainByKey[chatKey] == true
-    val isLoadingOlder = !isAllSessions && chatKey != null && chatKey in state.loadingOlderKeys
+    val isLoading = if (isAllSessions) {
+        agentLoadKey in state.loadingChatKeys
+    } else {
+        chatKey != null && chatKey in state.loadingChatKeys
+    }
+    val hasMore = if (isAllSessions) {
+        state.hasMoreAgentSessionsByKey[agentLoadKey] == true
+    } else {
+        chatKey != null && state.hasMoreMainByKey[chatKey] == true
+    }
+    val isLoadingOlder = if (isAllSessions) {
+        agentLoadKey in state.loadingOlderKeys
+    } else {
+        chatKey != null && chatKey in state.loadingOlderKeys
+    }
 
     val listState = rememberLazyListState()
     val anchor = rememberTimelineScrollAnchorState(listState)
@@ -81,6 +97,14 @@ fun ChatDetailScreen(
     var editingSentRun by remember(route.deviceId, route.chatId) { mutableStateOf<ArchiveRecord?>(null) }
     var forwardQuote by remember { mutableStateOf<MessageQuote?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var resettingContext by remember(route.deviceId, route.chatId) { mutableStateOf(false) }
+    var undoingResetId by remember(route.deviceId, route.chatId) { mutableStateOf<String?>(null) }
+    var startWithNewTopicSignal by remember(route.id) { mutableIntStateOf(if (route.startWithNewTopic) 1 else 0) }
+    LaunchedEffect(route.id, route.startWithNewTopic) {
+        if (route.startWithNewTopic && startWithNewTopicSignal == 0) {
+            startWithNewTopicSignal = 1
+        }
+    }
     val worksState by store.worksStore.state.collectAsState()
     val mainSessionId = timeline.mainSession?.id.orEmpty()
     val sessionWatches = remember(worksState.automationsByDevice, route.deviceId, mainSessionId) {
@@ -142,28 +166,68 @@ fun ChatDetailScreen(
 
     ObserveTimelineScrollAnchor(anchor)
 
-    val draftKey = if (isAllSessions) {
-        "${route.deviceId}|draft|${route.agentId}"
-    } else {
-        route.chatId?.let { "${route.deviceId}|chat|$it" } ?: "${route.deviceId}|draft|${route.agentId}"
-    }
-    val (allSessionsSendChatId, allSessionsSendIsPrivate) = remember(
-        isAllSessions,
-        route.deviceId,
-        route.agentId,
-        route.chatId,
-        route.isPrivate,
-        state.feedRows,
-    ) {
-        if (isAllSessions) {
-            store.resolveNewTopicDestination(
+    val draftKey = route.chatId?.let { "${route.deviceId}|chat|$it" } ?: "${route.deviceId}|draft|${route.agentId}"
+
+    fun performContextReset(mode: String) {
+        if (resettingContext) return
+        if (timeline.mainActiveRun != null || timeline.mainQueuedRuns.isNotEmpty()) {
+            store.showBanner(L("当前有任务在运行，待完成后可整理上下文", "Wait for the active turn to finish before resetting context"))
+            return
+        }
+        val cid = route.chatId?.takeIf { it.isNotBlank() }
+        val sid = mainSessionId.takeIf { it.isNotBlank() }
+        if (cid == null || sid == null) {
+            store.showBanner(L("当前还没有可整理的对话上下文", "No conversation context to reset yet"))
+            return
+        }
+        if (!canMutatePeer) {
+            store.showBanner(L("设备离线或为只读模式，无法整理上下文", "Device is offline or read-only"))
+            return
+        }
+        resettingContext = true
+        val expectEpoch = timeline.mainSession?.contextResets.orEmpty().maxOfOrNull { it.epoch }
+        scope.launch {
+            store.resetSessionContext(
                 deviceId = route.deviceId,
-                agentId = route.agentId,
-                currentChatId = route.chatId.orEmpty(),
-                currentIsPrivate = route.isPrivate,
-            )
-        } else {
-            route.chatId to route.isPrivate
+                chatId = cid,
+                isPrivate = route.isPrivate,
+                sessionId = sid,
+                mode = mode,
+                expectEpoch = expectEpoch,
+            ).onSuccess {
+                anchor.scrollToBottom(animated = true)
+                store.showBanner(
+                    if (mode == "clear") {
+                        L("已清空当前上下文，发下一句前可撤销", "Context cleared — undo before sending your next message")
+                    } else {
+                        L("已整理上一段对话，发下一句前可撤销", "Context summarized — undo before sending your next message")
+                    },
+                )
+            }.onFailure { err ->
+                store.showBanner(err.message ?: L("整理上下文失败", "Failed to reset context"))
+            }
+            resettingContext = false
+        }
+    }
+
+    fun performUndoContextReset(resetId: String) {
+        if (undoingResetId != null) return
+        val cid = route.chatId?.takeIf { it.isNotBlank() } ?: return
+        val sid = mainSessionId.takeIf { it.isNotBlank() } ?: return
+        undoingResetId = resetId
+        scope.launch {
+            store.undoSessionContextReset(
+                deviceId = route.deviceId,
+                chatId = cid,
+                isPrivate = route.isPrivate,
+                sessionId = sid,
+                resetId = resetId,
+            ).onSuccess {
+                store.showBanner(L("已撤销整理，恢复原上下文", "Restored previous context"))
+            }.onFailure { err ->
+                store.showBanner(err.message ?: L("撤销整理失败", "Failed to undo context reset"))
+            }
+            undoingResetId = null
         }
     }
 
@@ -194,9 +258,8 @@ fun ChatDetailScreen(
             .background(colors.canvas),
     ) {
         val chatDisplayTitle = when {
-            isMasterChat -> agentName
-            isAllSessions -> "$agentName · ${L("全部会话", "All sessions")}"
-            else -> timeline.mainSession?.title?.takeIf { it.isNotBlank() } ?: agentName
+            isLegacyChat -> timeline.mainSession?.title?.takeIf { it.isNotBlank() } ?: agentName
+            else -> agentName
         }
         ConversationTopBar(
             title = chatDisplayTitle,
@@ -213,7 +276,7 @@ fun ChatDetailScreen(
                     showMasterPad = true
                 }
             } else null,
-            onOpenMasterProfile = if (isMasterChat && device != null && agent != null) {
+            onOpenProfile = if (device != null && agent != null) {
                 {
                     LeverHaptics.light(view)
                     onOpenAgentProfile(device, agent)
@@ -228,11 +291,7 @@ fun ChatDetailScreen(
                     showMasterHistory = true
                 }
             } else null,
-            onRename = if (!isMasterChat && !isAllSessions && canMutatePeer && !route.chatId.isNullOrEmpty()) {
-                { showRenameDialog = true }
-            } else {
-                null
-            },
+            onRename = null,
             onBack = { store.closeChat() },
             onOpenDrawer = {
                 LeverHaptics.light(view)
@@ -250,6 +309,46 @@ fun ChatDetailScreen(
                 else onOpenTerminal(device, route.agentId, timeline.mainSession?.id, draftKey)
             },
         )
+
+        if (isLegacyChat) {
+            val returnTarget = canonicalMainChat ?: return@Column
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceInset)
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = L("正在查看历史旧对话", "Viewing an older past chat"),
+                    fontSize = 12.sp,
+                    color = colors.inkSecondary,
+                )
+                Text(
+                    text = L("返回主对话", "Back to Main Chat"),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.inkPrimary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colors.surface)
+                        .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
+                        .iosPressClickable {
+                            LeverHaptics.light(view)
+                            store.openChat(
+                                ChatRoute(
+                                    deviceId = route.deviceId,
+                                    agentId = route.agentId,
+                                    chatId = returnTarget.id,
+                                    isPrivate = returnTarget.isPrivate,
+                                ),
+                            )
+                        }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
 
         if (sessionWatches.isNotEmpty()) {
             SessionWatchBar(
@@ -287,13 +386,21 @@ fun ChatDetailScreen(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    val loadOlderChatId = if (hasMore) route.chatId else null
-                    if (loadOlderChatId != null) {
+                    val canLoadOlder = hasMore && (isAllSessions || !route.chatId.isNullOrBlank())
+                    if (canLoadOlder) {
                         item(key = "load-older") {
                             Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                                 TextButton(
                                     enabled = !isLoadingOlder,
-                                    onClick = { store.loadOlderMain(route.deviceId, loadOlderChatId, route.isPrivate) },
+                                    onClick = {
+                                        if (isAllSessions) {
+                                            store.loadOlderAgentSessions(route.deviceId, route.agentId)
+                                        } else {
+                                            route.chatId?.let { cid ->
+                                                store.loadOlderMain(route.deviceId, cid, route.isPrivate)
+                                            }
+                                        }
+                                    },
                                 ) {
                                     if (isLoadingOlder) {
                                         CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.8.dp, color = colors.inkSecondary)
@@ -455,6 +562,21 @@ fun ChatDetailScreen(
                                     Text(entry.comparison.message.input, style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary, maxLines = 3)
                                 }
                             }
+                            is TimelineEntry.ContextResetDivider -> {
+                                val canUndo = !entry.reset.isUndone &&
+                                    entry.isTrailing &&
+                                    canMutatePeer &&
+                                    agent?.archived != true &&
+                                    timeline.mainActiveRun == null &&
+                                    timeline.mainQueuedRuns.isEmpty() &&
+                                    !resettingContext
+                                ContextResetDividerView(
+                                    reset = entry.reset,
+                                    canUndo = canUndo,
+                                    undoing = undoingResetId == entry.reset.id,
+                                    onUndo = { performUndoContextReset(entry.reset.id) },
+                                )
+                            }
                         }
                     }
                     item(key = "bottom-spacer") {
@@ -531,17 +653,34 @@ fun ChatDetailScreen(
             )
         }
 
+        val mainRuns = remember(timeline.entries) {
+            timeline.entries.mapNotNull { (it as? TimelineEntry.MainRun)?.run }
+        }
+        val canStartSide = !route.chatId.isNullOrBlank() &&
+            mainSessionId.isNotBlank() &&
+            editingSentRun == null &&
+            agent?.archived != true &&
+            (mainRuns.any { SideCommandParser.isSettledHistoryStatus(it.status) } ||
+                timeline.mainSession?.handoffFrom != null ||
+                timeline.mainSession?.opening?.trimmedBrief?.isNotEmpty() == true ||
+                hasMore)
+        val canResetContext = !route.chatId.isNullOrBlank() &&
+            mainSessionId.isNotBlank() &&
+            canMutatePeer &&
+            agent?.archived != true &&
+            (mainRuns.isNotEmpty() || hasMore)
+
         ComposerBar(
             desktopScreenshot = desktopShot,
             onDesktopScreenshotConsumed = { desktopShot = null },
             deviceId = route.deviceId,
             agentId = route.agentId,
-            chatId = if (isAllSessions) allSessionsSendChatId else route.chatId,
-            isPrivate = if (isAllSessions) allSessionsSendIsPrivate else route.isPrivate,
+            chatId = route.chatId,
+            isPrivate = route.isPrivate,
             draftKey = draftKey,
             isChatComposer = true,
-            newSessionOnly = isAllSessions,
-            defaultToMain = isMasterChat && !isAllSessions,
+            newSessionOnly = false,
+            defaultToMain = true,
             initialDraft = state.composerDrafts[draftKey],
             quotedMessage = quotedMessage,
             onClearQuote = { quotedMessage = null },
@@ -550,14 +689,69 @@ fun ChatDetailScreen(
                 editingSentRun = null
                 quotedMessage = null
             },
+            canStartSide = canStartSide,
+            sideSourceIsTopic = false,
+            onSendSide = { text, attachments, references, selection ->
+                val targetChatId = route.chatId ?: return@ComposerBar
+                val sourceSessionId = mainSessionId.takeIf { it.isNotBlank() } ?: return@ComposerBar
+                val sourceDraftKey = draftKey
+                val activeQuote = quotedMessage
+                quotedMessage = null
+                store.sendMessage(
+                    deviceId = route.deviceId,
+                    agentId = route.agentId,
+                    chatId = targetChatId,
+                    isPrivate = route.isPrivate,
+                    mode = SendTargetMode.NewTopic,
+                    text = text,
+                    attachments = attachments,
+                    references = references,
+                    quote = activeQuote,
+                    selection = selection,
+                    handoffFromSessionId = sourceSessionId,
+                    onSent = { createdChatId, createdTopicId ->
+                        val stillInChat = store.state.value.activeChatRoute?.chatId == targetChatId &&
+                            store.state.value.activeTopicRoute == null
+                        if (stillInChat && createdTopicId != null) {
+                            store.openTopic(
+                                TopicRoute(
+                                    deviceId = route.deviceId,
+                                    agentId = route.agentId,
+                                    chatId = createdChatId ?: targetChatId,
+                                    isPrivate = route.isPrivate,
+                                    topicId = createdTopicId,
+                                ),
+                            )
+                        } else {
+                            store.showBanner(L("已创建分支话题", "Side topic created"))
+                        }
+                    },
+                    onError = {
+                        store.saveDraft(
+                            sourceDraftKey,
+                            ComposerDraft(
+                                text = text,
+                                composeNewTopic = false,
+                                side = true,
+                                references = references,
+                                attachments = attachments.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
+                            ),
+                        )
+                    },
+                )
+            },
+            canResetContext = canResetContext,
+            resetContextBusy = resettingContext,
+            onResetContext = { mode -> performContextReset(mode) },
+            startWithNewTopicSignal = startWithNewTopicSignal,
             providers = state.providersByDevice[route.deviceId].orEmpty(),
             skills = state.skillsByDevice[route.deviceId].orEmpty(),
-            defaultProviderId = if (isAllSessions) agent?.provider else (timeline.mainProvider ?: agent?.provider),
-            defaultModelId = if (isAllSessions) agent?.model else (timeline.mainModel ?: agent?.model),
-            defaultEffort = if (isAllSessions) agent?.effort else (timeline.mainEffort ?: agent?.effort),
-            defaultSpeed = if (isAllSessions) agent?.resolvedSpeed.orEmpty() else timeline.mainSpeed.ifEmpty { agent?.resolvedSpeed.orEmpty() },
-            defaultPermission = if (isAllSessions) agent?.permission else (timeline.mainPermission ?: agent?.permission),
-            activeRun = if (isAllSessions) null else timeline.mainActiveRun,
+            defaultProviderId = timeline.mainProvider ?: agent?.provider,
+            defaultModelId = timeline.mainModel ?: agent?.model,
+            defaultEffort = timeline.mainEffort ?: agent?.effort,
+            defaultSpeed = timeline.mainSpeed.ifEmpty { agent?.resolvedSpeed.orEmpty() },
+            defaultPermission = timeline.mainPermission ?: agent?.permission,
+            activeRun = timeline.mainActiveRun,
             store = store,
             onSend = { text, newTopic, attachments, references, selection ->
                 scope.launch { anchor.scrollToBottom(animated = true) }
@@ -566,11 +760,11 @@ fun ChatDetailScreen(
                 val sourceDraftKey = draftKey
                 editingSentRun = null
                 quotedMessage = null
-                val targetChatId = if (isAllSessions) allSessionsSendChatId else (route.chatId ?: activeSentEdit?.chatId)
-                val targetIsPrivate = if (isAllSessions) allSessionsSendIsPrivate else route.isPrivate
+                val targetChatId = route.chatId ?: activeSentEdit?.chatId
+                val targetIsPrivate = route.isPrivate
                 val targetMode = when {
                     activeSentEdit != null -> SendTargetMode.Main
-                    isAllSessions || newTopic -> SendTargetMode.NewTopic
+                    newTopic -> SendTargetMode.NewTopic
                     else -> SendTargetMode.Main
                 }
                 store.sendMessage(
@@ -605,11 +799,11 @@ fun ChatDetailScreen(
                 val sourceDraftKey = draftKey
                 editingSentRun = null
                 quotedMessage = null
-                val targetChatId = if (isAllSessions) allSessionsSendChatId else (route.chatId ?: activeSentEdit?.chatId)
-                val targetIsPrivate = if (isAllSessions) allSessionsSendIsPrivate else route.isPrivate
+                val targetChatId = route.chatId ?: activeSentEdit?.chatId
+                val targetIsPrivate = route.isPrivate
                 val targetMode = when {
                     activeSentEdit != null -> SendTargetMode.Main
-                    isAllSessions || newTopic -> SendTargetMode.NewTopic
+                    newTopic -> SendTargetMode.NewTopic
                     else -> SendTargetMode.Main
                 }
                 store.sendMessage(
@@ -623,8 +817,8 @@ fun ChatDetailScreen(
                     references = references,
                     quote = activeQuote,
                     selection = selection,
-                    delivery = if (activeSentEdit != null || isAllSessions) null else delivery,
-                    steerRunId = if (activeSentEdit != null || isAllSessions) null else steerRunId,
+                    delivery = if (activeSentEdit != null) null else delivery,
+                    steerRunId = if (activeSentEdit != null) null else steerRunId,
                     replaceRunId = activeSentEdit?.id,
                     onError = {
                         store.saveDraft(
@@ -639,14 +833,10 @@ fun ChatDetailScreen(
                     },
                 )
             },
-            onStopActiveRun = if (isAllSessions) {
-                null
-            } else {
-                timeline.mainActiveRun?.let { active ->
-                    {
-                        route.chatId?.let { cid ->
-                            store.sendRunAction("stop", route.deviceId, cid, route.isPrivate, active.id)
-                        }
+            onStopActiveRun = timeline.mainActiveRun?.let { active ->
+                {
+                    route.chatId?.let { cid ->
+                        store.sendRunAction("stop", route.deviceId, cid, route.isPrivate, active.id)
                     }
                 }
             },
@@ -663,16 +853,44 @@ fun ChatDetailScreen(
             drawer = state.activeDrawer,
             store = store,
             onDismiss = { showDrawer = false },
-            onSelectChat = { newChatId ->
+            onSelectMainChat = {
+                val targetCid = canonicalMainChat?.id
+                val targetPriv = canonicalMainChat?.isPrivate ?: false
+                if (targetCid != route.chatId || targetPriv != route.isPrivate) {
+                    store.openChat(
+                        ChatRoute(
+                            deviceId = route.deviceId,
+                            agentId = route.agentId,
+                            chatId = targetCid,
+                            isPrivate = targetPriv,
+                        ),
+                    )
+                }
+            },
+            onSelectLegacyChat = { legacyChatId, legacyIsPrivate ->
                 store.openChat(
                     ChatRoute(
                         deviceId = route.deviceId,
                         agentId = route.agentId,
-                        chatId = newChatId,
-                        isPrivate = route.isPrivate,
-                        scope = if (newChatId == null) ChatViewScope.ALL_SESSIONS else ChatViewScope.SINGLE_CHAT,
+                        chatId = legacyChatId,
+                        isPrivate = legacyIsPrivate,
                     ),
                 )
+            },
+            onStartNewTopic = {
+                if (isLegacyChat) {
+                    store.openChat(
+                        ChatRoute(
+                            deviceId = route.deviceId,
+                            agentId = route.agentId,
+                            chatId = canonicalMainChat?.id,
+                            isPrivate = canonicalMainChat?.isPrivate ?: false,
+                            startWithNewTopic = true,
+                        ),
+                    )
+                } else {
+                    startWithNewTopicSignal++
+                }
             },
             onSelectTopic = { topicItem ->
                 val cid = topicItem.chatId.ifEmpty { route.chatId.orEmpty() }
@@ -785,6 +1003,7 @@ fun ConversationTopBar(
     masterPadHasWaiting: Boolean = false,
     masterPadHasUnread: Boolean = false,
     onOpenMasterPad: (() -> Unit)? = null,
+    onOpenProfile: (() -> Unit)? = null,
     onOpenMasterProfile: (() -> Unit)? = null,
     masterHistoryCount: Int? = null,
     onOpenMasterHistory: (() -> Unit)? = null,
@@ -799,6 +1018,7 @@ fun ConversationTopBar(
     val colors = LeverTheme.colors
     var titleMenuExpanded by remember { mutableStateOf(false) }
     val showTitleMenu = onInspectWorkItem != null
+    val effectiveOpenProfile = onOpenProfile ?: onOpenMasterProfile
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -829,10 +1049,12 @@ fun ConversationTopBar(
                     .iosPressClickable {
                         if (showTitleMenu) {
                             titleMenuExpanded = true
-                        } else if (isMasterMode) {
-                            onOpenMasterProfile?.invoke()
+                        } else if (onRename != null) {
+                            onRename()
+                        } else if (effectiveOpenProfile != null) {
+                            effectiveOpenProfile()
                         } else {
-                            (onRename ?: onOpenDrawer)()
+                            onOpenDrawer()
                         }
                     }
                     .padding(horizontal = 4.dp, vertical = 6.dp),

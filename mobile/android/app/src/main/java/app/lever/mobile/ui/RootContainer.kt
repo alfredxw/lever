@@ -143,7 +143,7 @@ fun RootContainer(store: LeverStore) {
                     onSendToChat = target.draftKey?.let { key ->
                         { ref ->
                             val existing = store.state.value.composerDrafts[key]
-                                ?: ComposerDraft(composeNewTopic = !key.contains("|topic|"))
+                                ?: ComposerDraft()
                             val nextRefs = if (existing.references.any { it.stableId == ref.stableId }) {
                                 existing.references
                             } else {

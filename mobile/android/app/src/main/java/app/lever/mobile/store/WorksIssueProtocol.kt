@@ -244,6 +244,7 @@ object WorksIssueApi {
                         dueAt = issue.dueAt?.takeIf { it > 0L },
                         dueDate = issue.dueDate?.takeIf { it.isNotBlank() },
                         localDueOverride = issue.localDueOverride == true,
+                        remindOffsets = issue.remindOffsets,
                         snoozedUntil = issue.snoozedUntil?.takeIf { it > 0L },
                         execution = exec,
                         externalUrl = issue.externalUrl?.takeIf { it.isNotBlank() },

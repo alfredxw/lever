@@ -738,6 +738,19 @@ fun TopicDetailScreen(
             )
         }
 
+        val topicSessionRec = store.sessionRecord(route.deviceId, route.topicId)
+        val canStartSide = !isLaunchingNewTopic &&
+            editingSentRun == null &&
+            agent?.archived != true &&
+            route.chatId.isNotBlank() &&
+            route.topicId.isNotBlank() &&
+            (opening != null ||
+                handoffFrom != null ||
+                topicSessionRec?.handoffFrom != null ||
+                !topicSessionRec?.sourceRunId.isNullOrBlank() ||
+                runs.any { SideCommandParser.isSettledHistoryStatus(it.status) } ||
+                hasMore)
+
         ComposerBar(
             desktopScreenshot = desktopShot,
             onDesktopScreenshotConsumed = { desktopShot = null },
@@ -763,6 +776,52 @@ fun TopicDetailScreen(
                 { isLaunchingNewTopic = !isLaunchingNewTopic }
             } else {
                 null
+            },
+            canStartSide = canStartSide,
+            sideSourceIsTopic = !isMainSession,
+            onSendSide = { text, attachments, references, selection ->
+                val originTopicId = route.topicId
+                val sourceDraftKey = activeDraftKey
+                val activeQuote = quotedMessage
+                quotedMessage = null
+                store.sendMessage(
+                    deviceId = route.deviceId,
+                    agentId = route.agentId,
+                    chatId = route.chatId,
+                    isPrivate = route.isPrivate,
+                    mode = SendTargetMode.NewTopic,
+                    text = text,
+                    attachments = attachments,
+                    references = references,
+                    quote = activeQuote,
+                    selection = selection,
+                    handoffFromSessionId = originTopicId,
+                    onSent = { createdChatId, createdTopicId ->
+                        val stillInOrigin = store.state.value.activeTopicRoute?.topicId == originTopicId
+                        if (stillInOrigin && createdTopicId != null) {
+                            store.openTopic(
+                                route.copy(
+                                    chatId = createdChatId ?: route.chatId,
+                                    topicId = createdTopicId,
+                                ),
+                            )
+                        } else {
+                            store.showBanner(L("已创建分支话题", "Side topic created"))
+                        }
+                    },
+                    onError = {
+                        store.saveDraft(
+                            sourceDraftKey,
+                            ComposerDraft(
+                                text = text,
+                                composeNewTopic = false,
+                                side = true,
+                                references = references,
+                                attachments = attachments.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
+                            ),
+                        )
+                    },
+                )
             },
             providers = state.providersByDevice[route.deviceId].orEmpty(),
             skills = state.skillsByDevice[route.deviceId].orEmpty(),
@@ -1074,8 +1133,38 @@ fun TopicDetailScreen(
             drawer = state.activeDrawer,
             store = store,
             onDismiss = { showDrawer = false },
-            onSelectChat = { newChatId ->
-                store.openChat(ChatRoute(route.deviceId, route.agentId, newChatId, route.isPrivate))
+            onSelectMainChat = {
+                val canonical = store.canonicalMainChat(route.deviceId, route.agentId)
+                store.openChat(
+                    ChatRoute(
+                        deviceId = route.deviceId,
+                        agentId = route.agentId,
+                        chatId = canonical?.id ?: route.chatId,
+                        isPrivate = canonical?.isPrivate ?: route.isPrivate,
+                    ),
+                )
+            },
+            onSelectLegacyChat = { legacyChatId, legacyIsPrivate ->
+                store.openChat(
+                    ChatRoute(
+                        deviceId = route.deviceId,
+                        agentId = route.agentId,
+                        chatId = legacyChatId,
+                        isPrivate = legacyIsPrivate,
+                    ),
+                )
+            },
+            onStartNewTopic = {
+                val canonical = store.canonicalMainChat(route.deviceId, route.agentId)
+                store.openChat(
+                    ChatRoute(
+                        deviceId = route.deviceId,
+                        agentId = route.agentId,
+                        chatId = canonical?.id ?: route.chatId,
+                        isPrivate = canonical?.isPrivate ?: route.isPrivate,
+                        startWithNewTopic = true,
+                    ),
+                )
             },
             onSelectTopic = { topicItem ->
                 if (topicItem.id == route.topicId && topicItem.chatId == route.chatId && topicItem.isPrivate == route.isPrivate) {

@@ -191,7 +191,7 @@ fun MessageAttachmentsView(
                                 } else {
                                     val transferId = UUID.randomUUID().toString().lowercase()
                                     progressJob = launch {
-                                        LeverBridge.events.collect { event ->
+                                        LeverBridge.ephemeralEvents.collect { event ->
                                             if (event.kind != "transfer.progress") return@collect
                                             val prog = runCatching {
                                                 LeverJson.decodeFromString(TransferProgressEvent.serializer(), event.payload)

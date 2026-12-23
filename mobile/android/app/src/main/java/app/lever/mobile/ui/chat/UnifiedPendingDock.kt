@@ -1046,7 +1046,7 @@ fun UnifiedPendingSheet(
                                                     agentId = master.agentId,
                                                     chatId = master.latestChat?.id,
                                                     isPrivate = master.isPrivate,
-                                                    scope = if (master.latestChat != null) ChatViewScope.SINGLE_CHAT else ChatViewScope.ALL_SESSIONS,
+                                                    scope = ChatViewScope.SINGLE_CHAT,
                                                 ),
                                             )
                                         }
