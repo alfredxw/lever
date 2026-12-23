@@ -339,7 +339,15 @@ func (q *peerRequest) scopedChatDelegations(ctx context.Context, chatID string) 
 	return q.host.App.Store.ChatDelegations(ctx, chatID)
 }
 
+func (q *peerRequest) scopedChatDelegationsTx(ctx context.Context, tx *sql.Tx, chatID string) (model.ChatDelegations, error) {
+	return q.host.App.Store.ChatDelegationsTx(ctx, tx, chatID)
+}
+
 func (q *peerRequest) appendDelegatedChildRequests(ctx context.Context, existing []model.Request, d model.ChatDelegations) []model.Request {
+	return q.appendDelegatedChildRequestsQuery(ctx, q.host.App.Store.ReadDB(), existing, d)
+}
+
+func (q *peerRequest) appendDelegatedChildRequestsQuery(ctx context.Context, db store.Queryer, existing []model.Request, d model.ChatDelegations) []model.Request {
 	if len(d.Outgoing) == 0 {
 		return existing
 	}
@@ -360,7 +368,7 @@ func (q *peerRequest) appendDelegatedChildRequests(ctx context.Context, existing
 	if len(childRunIDs) == 0 {
 		return existing
 	}
-	extra, err := store.List[model.Request](ctx, q.host.App.Store.DB, `SELECT req.data FROM requests req
+	extra, err := store.List[model.Request](ctx, db, `SELECT req.data FROM requests req
 		JOIN peer_chats v ON v.chat_id=req.chat_id
 		WHERE v.hub=?1 AND v.space=?2 AND req.status='pending'
 		AND req.run_id IN (SELECT value FROM json_each(?3)) ORDER BY req.rowid`,

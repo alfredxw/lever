@@ -961,15 +961,21 @@ func (d *MobileDirectory) Request(ctx context.Context, space, method, path, body
 }
 
 func (d *MobileDirectory) requestJSON(ctx context.Context, n *Node, method, route string, payload []byte, headers http.Header, snapKind snapshotKind) (json.RawMessage, string, error) {
+	return d.requestJSONAttempt(ctx, n, method, route, payload, headers, snapKind, true)
+}
+
+func (d *MobileDirectory) requestJSONAttempt(ctx context.Context, n *Node, method, route string, payload []byte, headers http.Header, snapKind snapshotKind, sendIfNoneMatch bool) (json.RawMessage, string, error) {
 	var previous mobileSnapshot
 	var grant string
 	if snapKind != snapshotNone && n.Status().Route == "relay" {
 		grant = n.DirectGrant()
 		headers = make(http.Header)
 		headers.Set(p.HeaderRevalidate, "1")
-		if cached, ok := n.getSnapshot(snapKind, route, grant); ok {
-			previous = cached
-			headers.Set("If-None-Match", previous.tag)
+		if sendIfNoneMatch {
+			if cached, ok := n.getSnapshot(snapKind, route, grant); ok {
+				previous = cached
+				headers.Set("If-None-Match", previous.tag)
+			}
 		}
 	}
 	resp, err := n.Open(ctx, method, "/"+route, payload, headers)
@@ -978,9 +984,14 @@ func (d *MobileDirectory) requestJSON(ctx context.Context, n *Node, method, rout
 	}
 	defer resp.Body.Close()
 	source := resp.Header.Get("X-Lever-Source")
-	if resp.StatusCode == http.StatusNotModified && previous.tag != "" &&
-		resp.Header.Get("ETag") == previous.tag && n.DirectGrant() == grant && resp.Header.Get(p.HeaderRevoked) != "1" {
-		return bytes.Clone(previous.body), source, nil
+	if resp.StatusCode == http.StatusNotModified {
+		if previous.tag != "" && resp.Header.Get("ETag") == previous.tag && n.DirectGrant() == grant && resp.Header.Get(p.HeaderRevoked) != "1" {
+			return bytes.Clone(previous.body), source, nil
+		}
+		if sendIfNoneMatch && previous.tag != "" && resp.Header.Get(p.HeaderRevoked) != "1" {
+			_ = resp.Body.Close()
+			return d.requestJSONAttempt(ctx, n, method, route, payload, nil, snapKind, false)
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))

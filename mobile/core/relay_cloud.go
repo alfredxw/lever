@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 
 	"lever/internal/cloudclient"
+	"lever/internal/model"
 	"lever/internal/multinode"
 	"lever/internal/relay"
 	p "lever/internal/remoteproto"
@@ -661,6 +662,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		c.accountMu.Unlock()
 		c.lan.ClearDiscoveryBackoff()
 		c.directory.Clear()
+		c.restartWatchIfActive()
 		c.emit("refresh", "")
 		return json.RawMessage(`{"ok":true}`), true, nil
 
@@ -2385,6 +2387,7 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 			pruned = c.purgeCloudAccountPeers(cfg.AccountID, nil, false)
 			if pruned {
 				c.lan.ClearDiscoveryBackoff()
+				c.restartWatchIfActive()
 				c.emit("refresh", "")
 			}
 			return 0, nil
@@ -2396,6 +2399,7 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 	if len(targets) == 0 && len(hintUpdates) == 0 {
 		if pruned {
 			c.lan.ClearDiscoveryBackoff()
+			c.restartWatchIfActive()
 			c.emit("refresh", "")
 		}
 		return alreadyPaired, nil
@@ -2504,6 +2508,7 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 	}
 	if newlySynced > 0 || hintsChanged || pruned {
 		c.lan.ClearDiscoveryBackoff()
+		c.restartWatchIfActive()
 		c.emit("refresh", "")
 	}
 	return alreadyPaired + newlySynced, nil
@@ -2673,6 +2678,8 @@ func (c *core) enqueueMobileDropbox(ctx context.Context, targetHostID string, ta
 	}
 
 	var endpoint, tlsPin, ticket string
+	var cloudCli *cloudclient.Client
+	usedCloud := false
 	ccfg := c.loadMobileCloudConfig()
 	if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
 		if cli, cerr := c.mobileCloudClient(ccfg); cerr == nil {
@@ -2680,6 +2687,8 @@ func (c *core) enqueueMobileDropbox(ctx context.Context, targetHostID string, ta
 				endpoint = mobileTicketRoute(ct).endpoint
 				tlsPin = ccfg.RelayTLSPin
 				ticket = ct.Ticket
+				cloudCli = cli
+				usedCloud = true
 			}
 		}
 	}
@@ -2691,37 +2700,56 @@ func (c *core) enqueueMobileDropbox(ctx context.Context, targetHostID string, ta
 		endpoint, tlsPin, ticket = rcfg.Endpoint, rcfg.TLSPin, rcfg.Secret
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint, "/")+"/relay/v1/dropbox/"+url.PathEscape(targetHostID), bytes.NewReader(ciphertext))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+ticket)
-	req.Header.Set("X-Lever-Device-ID", id.ID)
-	req.Header.Set("X-Lever-Dropbox-Kind", kind)
-	if replaceKey != "" {
-		req.Header.Set(p.HeaderDropboxReplaceKey, replaceKey)
-	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	httpCli := cloudclient.DefaultHTTPClient()
-	if tlsPin != "" {
-		httpCli = p.PinnedClient(tlsPin)
-	}
-	resp, err := httpCli.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	uploadTo := func(ep, pin, tok string) (int, string, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(ep, "/")+"/relay/v1/dropbox/"+url.PathEscape(targetHostID), bytes.NewReader(ciphertext))
+		if err != nil {
+			return 0, "", err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("X-Lever-Device-ID", id.ID)
+		req.Header.Set("X-Lever-Dropbox-Kind", kind)
+		if replaceKey != "" {
+			req.Header.Set(p.HeaderDropboxReplaceKey, replaceKey)
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		httpCli := cloudclient.DefaultHTTPClient()
+		if pin != "" {
+			httpCli = p.PinnedClient(pin)
+		}
+		resp, err := httpCli.Do(req)
+		if err != nil {
+			return 0, "", err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return resp.StatusCode, "", nil
+		}
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return fmt.Errorf("dropbox upload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return resp.StatusCode, strings.TrimSpace(string(b)), nil
+	}
+
+	status, msg, err := uploadTo(endpoint, tlsPin, ticket)
+	if err == nil && usedCloud && cloudCli != nil && (status == http.StatusUnauthorized || status == http.StatusForbidden) {
+		failed := failedRelayDial{ticket: ticket, auth: true}
+		if fresh, fErr := c.getOrMintMobileConnectTicket(ctx, cloudCli, targetHostID, &failed); fErr == nil {
+			endpoint = mobileTicketRoute(fresh).endpoint
+			ticket = fresh.Ticket
+			status, msg, err = uploadTo(endpoint, tlsPin, ticket)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("dropbox upload HTTP %d: %s", status, msg)
 	}
 	return nil
 }
 
 // tryEnqueueMobileDropboxForRequest seals and uploads offline-safe writes to the
 // target Host's encrypted Relay dropbox when the Host is currently offline.
-// Monotonic cursor writes (/sessions/read, /sessions/cleared) are always allowed;
-// stateful MailboxAllows writes require explicit allowMailbox opt-in.
+// Monotonic cursor writes (/sessions/read, /sessions/cleared, /sessions/pinned)
+// are always allowed; stateful MailboxAllows writes require explicit allowMailbox opt-in.
 func (c *core) tryEnqueueMobileDropboxForRequest(ctx context.Context, targetHostID string, targetHostPub ed25519.PublicKey, method, routePath string, body []byte, allowMailbox bool, msgID, replaceSlot string) bool {
 	if targetHostID == "" || len(targetHostPub) != ed25519.PublicKeySize || !c.canDialRelayPeer(targetHostID) {
 		return false
@@ -2769,6 +2797,20 @@ func (c *core) tryEnqueueMobileDropboxForRequest(ctx context.Context, targetHost
 			"kind":       "cursor",
 			"clearMarks": in.Items,
 			"ts":         time.Now().UTC().Unix(),
+		}
+	case method == http.MethodPost && cleanPath == "/sessions/pinned":
+		var in struct {
+			Items []model.PinMark `json:"items"`
+		}
+		if err := json.Unmarshal(body, &in); err != nil || len(in.Items) == 0 {
+			return false
+		}
+		kind = "cursor"
+		envelope = map[string]any{
+			"msgId":    msgID,
+			"kind":     "cursor",
+			"pinMarks": in.Items,
+			"ts":       time.Now().UTC().Unix(),
 		}
 	case allowMailbox && p.MailboxAllows(method, cleanPath):
 		kind = "mailbox"

@@ -40,12 +40,12 @@ func subscribeNodeOverviewPair(client *cgo.Client, c *core, nodeID string, onOve
 			}
 		})
 		sub.OnSubscribed(func(e cgo.SubscribedEvent) {
-			if e.WasRecovering && !e.Recovered {
-				c.emit("refresh", "")
+			if isOverview && onOverviewSub != nil {
+				onOverviewSub(e)
 				return
 			}
-			if isOverview && !e.WasRecovering && onOverviewSub != nil {
-				onOverviewSub(e)
+			if e.WasRecovering && !e.Recovered {
+				c.emit("refresh", "")
 			}
 		})
 		_ = sub.Subscribe()
@@ -76,12 +76,12 @@ func subscribeChatPair(client *cgo.Client, c *core, nodeID, chatID string, onCha
 			c.emit("chat_event", `{"nodeId":`+strconv.Quote(nodeID)+`,"chatId":`+strconv.Quote(chatID)+`,"event":`+string(e.Data)+`}`)
 		})
 		chatSub.OnSubscribed(func(e cgo.SubscribedEvent) {
-			if e.WasRecovering && !e.Recovered {
-				c.emit("chat_event", `{"nodeId":`+strconv.Quote(nodeID)+`,"chatId":`+strconv.Quote(chatID)+`,"event":{"type":"reset"}}`)
+			if onChatSub != nil {
+				onChatSub(e)
 				return
 			}
-			if !e.WasRecovering && onChatSub != nil {
-				onChatSub(e)
+			if e.WasRecovering && !e.Recovered {
+				c.emit("chat_event", `{"nodeId":`+strconv.Quote(nodeID)+`,"chatId":`+strconv.Quote(chatID)+`,"event":{"type":"reset"}}`)
 			}
 		})
 		_ = chatSub.Subscribe()
@@ -106,14 +106,16 @@ func subscribeChatPair(client *cgo.Client, c *core, nodeID, chatID string, onCha
 // multiplexing of overview, works, active chat, and ephemeral live frames on
 // one socket.
 type directPeerRealtime struct {
-	core                   *core
-	st                     p.ClientState
-	nodeID                 string
-	connected              atomic.Bool
-	viaRelay               atomic.Bool
-	reconcileOverviewOnSub atomic.Bool
-	reconcileChatOnSub     atomic.Bool
-	startedAtUnixNano      atomic.Int64
+	core                       *core
+	st                         p.ClientState
+	nodeID                     string
+	connected                  atomic.Bool
+	viaRelay                   atomic.Bool
+	reconcileFullRefreshOnSub  atomic.Bool
+	reconcileOverviewOnSub     atomic.Bool
+	reconcileChatOnSub         atomic.Bool
+	reconcileChatUntilUnixNano atomic.Int64
+	startedAtUnixNano          atomic.Int64
 
 	mu             sync.Mutex
 	closed         bool
@@ -149,19 +151,43 @@ func (dr *directPeerRealtime) enableResumeReconcile() {
 	}
 	dr.reconcileOverviewOnSub.Store(true)
 	dr.reconcileChatOnSub.Store(true)
+	dr.reconcileChatUntilUnixNano.Store(time.Now().Add(resumeChatReconcileLimit).UnixNano())
 }
 
-func (dr *directPeerRealtime) onOverviewSubscribed(_ cgo.SubscribedEvent) {
-	if dr.reconcileOverviewOnSub.Swap(false) {
+func (dr *directPeerRealtime) onOverviewSubscribed(e cgo.SubscribedEvent) {
+	if e.WasRecovering && !e.Recovered {
+		dr.reconcileFullRefreshOnSub.Store(false)
+		dr.reconcileOverviewOnSub.Store(false)
+		dr.core.emit("refresh", "")
+		return
+	}
+	if dr.reconcileFullRefreshOnSub.Swap(false) {
+		dr.reconcileOverviewOnSub.Store(false)
+		dr.core.emit("refresh", "")
+		return
+	}
+	if !e.WasRecovering && dr.reconcileOverviewOnSub.Swap(false) {
 		dr.core.emit("node_event", `{"type":"sync","nodeId":`+strconv.Quote(dr.nodeID)+`}`)
 	}
 }
 
-func (dr *directPeerRealtime) onChatSubscribed(chatID string, _ cgo.SubscribedEvent) {
+func (dr *directPeerRealtime) onChatSubscribed(chatID string, e cgo.SubscribedEvent) {
+	dr.mu.Lock()
+	current := dr.chatID
+	dr.mu.Unlock()
+	if current != chatID {
+		return
+	}
+	if e.WasRecovering && !e.Recovered {
+		dr.reconcileChatOnSub.Store(false)
+		dr.core.emit("chat_event", `{"nodeId":`+strconv.Quote(dr.nodeID)+`,"chatId":`+strconv.Quote(chatID)+`,"event":{"type":"reset"}}`)
+		return
+	}
 	if !dr.reconcileChatOnSub.Swap(false) {
 		return
 	}
-	if started := dr.startedAtUnixNano.Load(); started > 0 && time.Since(time.Unix(0, started)) < resumeChatReconcileLimit {
+	until := dr.reconcileChatUntilUnixNano.Load()
+	if until == 0 || time.Now().UnixNano() < until {
 		dr.core.emit("chat_event", `{"nodeId":`+strconv.Quote(dr.nodeID)+`,"chatId":`+strconv.Quote(chatID)+`,"event":{"type":"reset"}}`)
 	}
 }
@@ -256,6 +282,10 @@ func (dr *directPeerRealtime) WatchChat(chatID string) {
 	}
 	dr.chatSubs = nil
 	if chatID != "" {
+		if dr.connected.Load() {
+			dr.reconcileChatUntilUnixNano.Store(0)
+			dr.reconcileChatOnSub.Store(true)
+		}
 		dr.chatSubs = subscribeChatPair(dr.client, dr.core, dr.nodeID, chatID, func(e cgo.SubscribedEvent) {
 			dr.onChatSubscribed(chatID, e)
 		})
@@ -345,14 +375,21 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 				go dr.core.reconcileRealtimeRoutes()
 			}
 			if needsFullRefresh.Swap(false) {
-				dr.reconcileOverviewOnSub.Store(false)
-				dr.reconcileChatOnSub.Store(false)
-				dr.core.emit("refresh", "")
 				dr.mu.Lock()
-				activeChat := dr.chatID
+				overviewActive := dr.overviewActive
+				hasActiveChat := dr.chatID != ""
 				dr.mu.Unlock()
-				if activeChat != "" {
-					dr.core.emit("chat_event", `{"nodeId":`+strconv.Quote(dr.nodeID)+`,"chatId":`+strconv.Quote(activeChat)+`,"event":{"type":"reset"}}`)
+				if overviewActive {
+					dr.reconcileOverviewOnSub.Store(false)
+					dr.reconcileFullRefreshOnSub.Store(true)
+				} else {
+					dr.core.emit("refresh", "")
+				}
+				if hasActiveChat {
+					dr.reconcileChatUntilUnixNano.Store(0)
+					dr.reconcileChatOnSub.Store(true)
+				} else {
+					dr.reconcileChatOnSub.Store(false)
 				}
 			}
 		})

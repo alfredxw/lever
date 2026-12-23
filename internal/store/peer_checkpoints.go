@@ -3,7 +3,7 @@ package store
 import "database/sql"
 
 // WorksEventTypes lists the events that change Works or Automations.
-const WorksEventTypes = `'issues','task-note','note-handover','task-bookmark-note','works-organization','work-items','external-tasks','task-workflow','task-triage','task-views','task-deadlines','task-reminder-settings','task-dispatch-settings','task-sources','task-notes-directory','automations','automation-runs','automation-memory'`
+const WorksEventTypes = `'issues','task-note','note-handover','task-bookmark-note','works-organization','work-items','external-tasks','task-workflow','task-triage','task-views','task-deadlines','task-reminder','task-reminder-settings','task-dispatch-settings','task-sources','task-notes-directory','automations','automation-runs','automation-memory'`
 
 // dropLegacyPeerCheckpoints removes the v0.5.0 peer_clock / revision triggers
 // and tables superseded by direct tunnel control frames and Store.Subscribe.

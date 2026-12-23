@@ -410,3 +410,166 @@ func TestRelayProbeGraceAndRevocation(t *testing.T) {
 		t.Fatalf("revocation ignored: %+v", s)
 	}
 }
+
+func TestProbeFailureClearsCanControl(t *testing.T) {
+	host := p.NewID()
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrl, _, _ := ed25519.GenerateKey(rand.Reader)
+	id := p.Identity{ID: host, PublicKey: pub}
+	controller := p.Identity{ID: p.NewID(), PublicKey: ctrl}
+	st := p.ClientState{
+		Direct: true, LANAddr: "127.0.0.1:4779",
+		Membership:  p.Membership{Hub: id, SpaceID: host, DeviceID: controller.ID},
+		DirectGrant: p.IssueGrant(p.Grant{HubID: host, SpaceID: host, UserID: "local", Controller: controller, Host: id, Policy: 1, Expires: time.Now().Add(time.Hour).Unix()}, priv),
+	}
+	lan := &lanclient.Client{}
+	target := Target{Info: p.Device{Identity: id}, LAN: &st}
+	n := New(target, lan)
+	online := p.Device{
+		Identity: id,
+		Node: &p.NodeDescriptor{
+			NodeID:                host,
+			PublicKey:             pub,
+			CanControl:            true,
+			ProtocolVersion:       p.Version,
+			MinCompatibleProtocol: p.Version,
+			Features:              []string{p.FeaturePeer},
+		},
+	}
+	n.recordProbe(target, online, nil, 10*time.Millisecond)
+	if s := n.Status(); s.Route == "" || !s.CanControl {
+		t.Fatalf("expected online CanControl=true, got %+v", s)
+	}
+	n.recordProbe(target, p.Device{}, errors.New("dial tcp: connection refused"), 10*time.Millisecond)
+	if s := n.Status(); s.Route != "" || s.CanControl {
+		t.Fatalf("expected CanControl=false when Route is cleared after probe failure, got %+v", s)
+	}
+}
+
+func TestMobileRequestJSONRetriesOnMismatched304OrRotatedGrant(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+	hostIdent := p.Identity{ID: hostID, PublicKey: hostPub}
+
+	makeGrant := func(policy int64) string {
+		return p.IssueGrant(p.Grant{
+			HubID:      hostID,
+			SpaceID:    hostID,
+			UserID:     "local",
+			Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+			Host:       hostIdent,
+			Policy:     policy,
+			Expires:    time.Now().Add(time.Hour).Unix(),
+		}, hostPriv)
+	}
+
+	var (
+		mode     atomic.Int32 // 0=normal 200, 1=mismatched 304 on If-None-Match, 2=rotate grant then 304
+		nRef     *Node
+		grant2   = makeGrant(2)
+		stBase   p.ClientState
+		requests atomic.Int32
+	)
+	sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	leaf := x509.Certificate{
+		SerialNumber: sn,
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, &leaf, &leaf, hostPub, hostPriv)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/host" {
+			_ = json.NewEncoder(w).Encode(p.Device{
+				Identity: hostIdent,
+				Node: &p.NodeDescriptor{
+					NodeID: hostID, PublicKey: hostPub, ProtocolVersion: p.Version,
+					MinCompatibleProtocol: p.Version, Features: []string{p.FeaturePeer}, Online: true,
+				},
+			})
+			return
+		}
+		if r.URL.Path == "/peer/v1/overview" {
+			requests.Add(1)
+			inm := r.Header.Get("If-None-Match")
+			switch mode.Load() {
+			case 1:
+				if inm != "" {
+					w.Header().Set("ETag", `W/"wrong-tag"`)
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				w.Header().Set("ETag", `W/"fresh-1"`)
+				_, _ = w.Write([]byte(`{"v":1}`))
+				return
+			case 2:
+				if inm != "" {
+					rotated := stBase
+					rotated.DirectGrant = grant2
+					nRef.Update(Target{Info: p.Device{Identity: hostIdent}, LAN: &rotated})
+					w.Header().Set("ETag", inm)
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				w.Header().Set("ETag", `W/"fresh-2"`)
+				_, _ = w.Write([]byte(`{"v":2}`))
+				return
+			default:
+				w.Header().Set("ETag", `W/"tag-0"`)
+				_, _ = w.Write([]byte(`{"v":0}`))
+				return
+			}
+		}
+		http.NotFound(w, r)
+	})}
+	go srv.Serve(tls.NewListener(ln, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: hostPriv}},
+	}))
+	defer srv.Close()
+
+	stBase = p.ClientState{
+		Direct: true, LANAddr: p.RelayAddrPrefix + hostID, Key: ctrlPriv,
+		DirectGrant: makeGrant(1),
+		Membership:  p.Membership{Hub: hostIdent, SpaceID: hostID, UserID: "local", DeviceID: ctrlID, Role: p.Controller},
+	}
+	lan := &lanclient.Client{
+		DialCustom: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
+		},
+	}
+	lan.SetLANAvailable(false)
+
+	var dir MobileDirectory
+	dir.Refresh(t.Context(), Accounts{ClientState: stBase}, lan)
+	nRef = dir.node(hostID)
+
+	// Seed snapshot cache with tag-0.
+	raw, _, _, err := dir.Request(t.Context(), "", http.MethodGet, "/api/nodes/"+hostID+"/overview", "")
+	if err != nil || string(raw) != `{"v":0}` {
+		t.Fatalf("seed overview: raw=%s err=%v", raw, err)
+	}
+
+	// Case 1: 304 with mismatched ETag retries once without If-None-Match and succeeds with {"v":1}.
+	requests.Store(0)
+	mode.Store(1)
+	raw, _, _, err = dir.Request(t.Context(), "", http.MethodGet, "/api/nodes/"+hostID+"/overview", "")
+	if err != nil || string(raw) != `{"v":1}` || requests.Load() != 2 {
+		t.Fatalf("mismatched 304 retry: raw=%s err=%v requests=%d", raw, err, requests.Load())
+	}
+
+	// Case 2: 304 after DirectGrant rotated retries once without If-None-Match and succeeds with {"v":2}.
+	requests.Store(0)
+	mode.Store(2)
+	raw, _, _, err = dir.Request(t.Context(), "", http.MethodGet, "/api/nodes/"+hostID+"/overview", "")
+	if err != nil || string(raw) != `{"v":2}` || requests.Load() != 2 {
+		t.Fatalf("rotated grant 304 retry: raw=%s err=%v requests=%d", raw, err, requests.Load())
+	}
+}

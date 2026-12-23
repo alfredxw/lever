@@ -2,6 +2,7 @@ package remote
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -43,7 +44,16 @@ func (h *Host) addBrowseRoot(ctx context.Context, path string) (any, error) {
 	if !workspace.PeerAllowsRoot(root, data) {
 		return nil, os.ErrPermission
 	}
-	_, err = h.App.Store.DB.ExecContext(ctx, "INSERT INTO remote_browse_roots(id,name,path) VALUES(?,?,?) ON CONFLICT(path) DO NOTHING", p.NewID(), filepath.Base(root), root)
+	err = h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, "INSERT INTO remote_browse_roots(id,name,path) VALUES(?,?,?) ON CONFLICT(path) DO NOTHING", p.NewID(), filepath.Base(root), root)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			return store.Event(tx, model.Event{Type: "peer-visibility"})
+		}
+		return nil
+	})
 	return true, err
 }
 

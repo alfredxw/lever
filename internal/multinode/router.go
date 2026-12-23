@@ -326,6 +326,7 @@ func (n *Node) recordProbe(t Target, direct p.Device, directErr error, lanTime t
 	// Keep the display stable during a short network transition. With no
 	// verified route, writes are blocked immediately.
 	n.status.Route = ""
+	n.status.CanControl = false
 	n.status.AccessMode = accessMode
 	n.status.CloudManaged = cloudManaged
 	n.status.LastRoute = n.lastRoute
@@ -413,6 +414,7 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 				n.openFailures++
 			} else {
 				n.status.Route = ""
+				n.status.CanControl = false
 				if reprobed {
 					n.lastProbeFailedAt = time.Now()
 				} else {

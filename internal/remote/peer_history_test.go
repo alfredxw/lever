@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -195,9 +196,10 @@ func TestPeerHistoryWindowRunIDsPrunesSupersededRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"/chats/" + chat.ID, "/sessions/" + session.ID + "/runs"} {
-		// Even when `after` filters out unchanged runs, windowRunIds must still report the live
-		// window so clients can deterministically prune superseded/cancelled ghost runs.
-		body := callPeer(t, host, actor, http.MethodGet, "/peer/v1"+path+"?limit=15&after=999999", nil, 200)
+		// Even when Mobile delta `before=0&after=...` filters out unchanged runs,
+		// windowRunIds must still report the live window so clients can
+		// deterministically prune superseded/cancelled ghost runs.
+		body := callPeer(t, host, actor, http.MethodGet, "/peer/v1"+path+"?limit=15&before=0&after=999999", nil, 200)
 		var out struct {
 			Runs              []model.Run `json:"runs"`
 			WindowRunIDs      []string    `json:"windowRunIds"`
@@ -211,6 +213,99 @@ func TestPeerHistoryWindowRunIDsPrunesSupersededRuns(t *testing.T) {
 		}
 		if !slices.Equal(out.WindowRunIDs, []string{"run-keep"}) || out.WindowMinSequence <= 0 {
 			t.Fatalf("%s expected windowRunIds=[run-keep] with positive windowMinSequence, got ids=%v minSeq=%d", path, out.WindowRunIDs, out.WindowMinSequence)
+		}
+	}
+}
+
+func TestPeerHistoryThroughForwardAfterAndDeltaMutatedRuns(t *testing.T) {
+	host, actor, _ := setupPeerTestHost(t, p.AccessChat)
+	chat := model.Chat{ID: "page-chat", AgentID: "agent-a"}
+	session := model.Session{ID: "page-main", ChatID: chat.ID, AgentID: chat.AgentID, Kind: "main"}
+	var inserted []model.Run
+	var eventBeforeMutation int64
+	if err := host.App.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, chat.AgentID, store.JSON(chat)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO sessions(id,chat_id,kind,data) VALUES(?,?,?,?)", session.ID, chat.ID, session.Kind, store.JSON(session)); err != nil {
+			return err
+		}
+		for i := range 6 {
+			r := model.Run{
+				ID:        "run-" + string(rune('a'+i)),
+				AgentID:   chat.AgentID,
+				ChatID:    chat.ID,
+				SessionID: session.ID,
+				Status:    "completed",
+				Input:     "turn",
+			}
+			if err := store.InsertRun(tx, &r, r.ID, r.ID); err != nil {
+				return err
+			}
+			inserted = append(inserted, r)
+		}
+		if err := store.Event(tx, model.Event{Type: "chats", ChatID: chat.ID}); err != nil {
+			return err
+		}
+		if err := tx.QueryRow("SELECT MAX(sequence) FROM events").Scan(&eventBeforeMutation); err != nil {
+			return err
+		}
+		// Post-completion mutation on older run-b (sequence <= eventBeforeMutation) emits a run event.
+		return store.Event(tx, model.Event{Type: "run", ChatID: chat.ID, SessionID: session.ID, RunID: "run-b"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"/chats/" + chat.ID, "/sessions/" + session.ID + "/runs"} {
+		// 1. Web `through` pagination reveals older run-b with NextAfter > 0 and does not apply filterRunsAfter.
+		body := callPeer(t, host, actor, http.MethodGet, "/peer/v1"+path+"?limit=2&through=run-b", nil, 200)
+		var throughOut struct {
+			Runs      []model.Run `json:"runs"`
+			NextAfter int64       `json:"nextAfter"`
+		}
+		if err := json.Unmarshal(body, &throughOut); err != nil {
+			t.Fatal(err)
+		}
+		if len(throughOut.Runs) != 2 || throughOut.NextAfter == 0 {
+			t.Fatalf("%s through=run-b expected 2 runs and nextAfter>0, got runs=%d nextAfter=%d", path, len(throughOut.Runs), throughOut.NextAfter)
+		}
+
+		// 2. Web forward `after` pagination (no `before` param) returns newer runs.
+		fwdBody := callPeer(t, host, actor, http.MethodGet, "/peer/v1"+path+"?limit=2&after="+strconv.FormatInt(throughOut.NextAfter, 10), nil, 200)
+		var fwdOut struct {
+			Runs []model.Run `json:"runs"`
+		}
+		if err := json.Unmarshal(fwdBody, &fwdOut); err != nil {
+			t.Fatal(err)
+		}
+		if len(fwdOut.Runs) != 2 {
+			t.Fatalf("%s forward after expected 2 runs, got %d", path, len(fwdOut.Runs))
+		}
+
+		// 3. Mobile delta mode (`before=0&after=...`) retains older completed run-b because
+		// a run event for run-b was emitted after eventBeforeMutation.
+		deltaAfter := max(eventBeforeMutation, inserted[len(inserted)-1].Sequence)
+		if eventBeforeMutation < inserted[len(inserted)-1].Sequence {
+			// Ensure our mutation event sequence is strictly greater than deltaAfter.
+			if err := host.App.Store.Write(t.Context(), func(tx *sql.Tx) error {
+				return store.Event(tx, model.Event{Type: "run", ChatID: chat.ID, SessionID: session.ID, RunID: "run-b"})
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		deltaBody := callPeer(t, host, actor, http.MethodGet, "/peer/v1"+path+"?limit=15&before=0&after="+strconv.FormatInt(deltaAfter, 10), nil, 200)
+		var deltaOut struct {
+			Runs         []model.Run `json:"runs"`
+			WindowRunIDs []string    `json:"windowRunIds"`
+		}
+		if err := json.Unmarshal(deltaBody, &deltaOut); err != nil {
+			t.Fatal(err)
+		}
+		if len(deltaOut.Runs) != 1 || deltaOut.Runs[0].ID != "run-b" {
+			t.Fatalf("%s delta mode expected mutated older run-b retained, got %+v", path, deltaOut.Runs)
+		}
+		if len(deltaOut.WindowRunIDs) != 6 {
+			t.Fatalf("%s delta mode expected all 6 windowRunIds, got %v", path, deltaOut.WindowRunIDs)
 		}
 	}
 }

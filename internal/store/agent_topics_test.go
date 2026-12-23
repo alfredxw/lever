@@ -340,3 +340,95 @@ func TestAgentTopicsPageEnforcesPeerChatsVisibility(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentTopicsPeerScopeWithThroughAndAfter(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	ctx := context.Background()
+
+	scopeA := model.SharedScope{HubID: "hub-a", SpaceID: "space-a"}
+	if err := s.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO agents(id,data) VALUES ('agent-1','{"id":"agent-1","name":"Alpha"}')`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO remote_memberships(hub,space,origin,credential,epoch,lan,policy,expose_all)
+			VALUES ('hub-a','space-a','','{"role":"workstation"}','ep-1',1,1,1)`); err != nil {
+			return err
+		}
+		seq := int64(10)
+		// Insert 6 visible chats and 2 interleaved localOnly chats so PeerScope
+		// exercises ?5/?6 SQL binding in readHistoryWindow's EXISTS check.
+		for i := 0; i < 8; i++ {
+			chatID := fmt.Sprintf("chat-%d", i)
+			ch := model.Chat{ID: chatID, AgentID: "agent-1", Title: chatID, LocalOnly: i == 2 || i == 5}
+			if _, err := tx.Exec(`INSERT INTO chats(id,agent_id,data) VALUES (?,?,?)`, ch.ID, ch.AgentID, JSON(ch)); err != nil {
+				return err
+			}
+			sid := chatID + "-topic"
+			sess := model.Session{ID: sid, ChatID: chatID, AgentID: "agent-1", Kind: "topic", Title: sid}
+			if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data) VALUES (?,?,?,?)`, sid, chatID, "topic", JSON(sess)); err != nil {
+				return err
+			}
+			run := model.Run{
+				ID:        chatID + "-run-0",
+				AgentID:   "agent-1",
+				ChatID:    chatID,
+				SessionID: sid,
+				Sequence:  seq,
+				Status:    "completed",
+				Input:     "prompt " + chatID,
+			}
+			seq += 2
+			if _, err := tx.Exec(`INSERT INTO runs(id,session_id,chat_id,agent_id,command_id,input_hash,status,data) VALUES (?,?,?,?,?,?,?,?)`,
+				run.ID, sid, chatID, "agent-1", run.ID, run.ID, run.Status, JSON(run)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Reveal an older visible topic with ThroughID + small limit so
+	// readHistoryWindow enters the EXISTS(positions) branch with PeerScope extraArgs.
+	throughPage, err := s.AgentTopicsPageWithOptions(ctx, "agent-1", 0, 2, PageOptions{
+		IncludeMain: true,
+		ThroughID:   "chat-1-topic",
+		PeerScope:   &scopeA,
+	})
+	if err != nil {
+		t.Fatalf("AgentTopicsPageWithOptions(PeerScope + ThroughID): %v", err)
+	}
+	if len(throughPage.Entries) != 2 {
+		t.Fatalf("expected 2 entries around chat-1-topic, got %d: %+v", len(throughPage.Entries), throughPage.Entries)
+	}
+	if throughPage.NextAfter == 0 {
+		t.Fatalf("expected non-zero NextAfter when newer visible topics exist, got %+v", throughPage)
+	}
+	for _, ch := range throughPage.Chats {
+		if ch.LocalOnly {
+			t.Fatalf("leaked localOnly chat %q in ThroughID page", ch.ID)
+		}
+	}
+
+	// 2. Forward pagination using After + PeerScope (also enters EXISTS branch).
+	fwdPage, err := s.AgentTopicsPageWithOptions(ctx, "agent-1", 0, 2, PageOptions{
+		IncludeMain: true,
+		After:       throughPage.NextAfter,
+		PeerScope:   &scopeA,
+	})
+	if err != nil {
+		t.Fatalf("AgentTopicsPageWithOptions(PeerScope + After): %v", err)
+	}
+	if len(fwdPage.Entries) != 2 || !fwdPage.HasMore {
+		t.Fatalf("expected 2 forward entries with HasMore=true, got entries=%d hasMore=%v", len(fwdPage.Entries), fwdPage.HasMore)
+	}
+	for _, ch := range fwdPage.Chats {
+		if ch.LocalOnly {
+			t.Fatalf("leaked localOnly chat %q in After page", ch.ID)
+		}
+	}
+}

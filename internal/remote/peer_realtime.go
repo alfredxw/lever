@@ -95,7 +95,10 @@ func (h *Host) ensurePeerRealtimeWatcherLocked() {
 	}
 	rtCtx, rtCancel := context.WithCancel(parentCtx)
 	h.rtCancel = rtCancel
-	go h.runPeerRealtimeWatcher(rtCtx)
+	curCtx, curCancel := context.WithTimeout(parentCtx, 2*time.Second)
+	initialCursor, err := h.App.Store.LatestEventSequence(curCtx)
+	curCancel()
+	go h.runPeerRealtimeWatcher(rtCtx, initialCursor, err == nil)
 }
 
 func (h *Host) ensurePeerRealtime(scope model.SharedScope) *realtime.Broker {
@@ -298,7 +301,7 @@ func (h *Host) clearPeerRealtimeHistory(nodeID string) {
 // grace window) or marks a recovery gap so returning clients deterministically
 // resync without silent event loss. Ephemeral live frames are dispatched through
 // a single-owner latest-wins queue off the execution hot path.
-func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
+func (h *Host) runPeerRealtimeWatcher(ctx context.Context, initialCursor int64, hasInitialCursor bool) {
 	nodeID := h.App.Store.DeviceID
 	prefix := "node:" + nodeID + ":"
 	const liveVisCacheTTL = 500 * time.Millisecond
@@ -404,9 +407,11 @@ func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
 	}()
 	defer func() { <-evictDone }()
 
-	realtime.WatchStore(
+	realtime.WatchStoreFrom(
 		ctx,
 		h.App.Store,
+		initialCursor,
+		hasInitialCursor,
 		h.hasPeerRealtimeClients,
 		func() {
 			h.clearPeerRealtimeHistory(nodeID)
@@ -597,7 +602,7 @@ func (h *Host) invalidatePeerRealtimeScope(scope model.SharedScope, terminal boo
 	if broker == nil {
 		return
 	}
-	broker.ClearHistoryPrefix("node:" + h.App.Store.DeviceID + ":")
+	broker.MarkRecoveryGapPrefix("node:" + h.App.Store.DeviceID + ":")
 	code := realtime.DisconnectInvalidated
 	if terminal {
 		code = realtime.DisconnectRevoked
@@ -626,7 +631,7 @@ func (h *Host) invalidateAllPeerRealtime(terminal bool) {
 		code = realtime.DisconnectRevoked
 	}
 	for _, broker := range brokers {
-		broker.ClearHistoryPrefix(prefix)
+		broker.MarkRecoveryGapPrefix(prefix)
 		_ = broker.DisconnectAll(code)
 	}
 }

@@ -745,6 +745,11 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 		if err := store.Event(tx, model.Event{Type: "agents"}); err != nil {
 			return err
 		}
+		if visibilityChanged {
+			if err := store.Event(tx, model.Event{Type: "peer-visibility"}); err != nil {
+				return err
+			}
+		}
 		if afterSave != nil {
 			return afterSave(tx, agent)
 		}

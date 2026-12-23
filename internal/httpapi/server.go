@@ -1028,8 +1028,10 @@ func (s *Server) routes(mux *http.ServeMux) {
 			}
 		}
 		err := a.Store.Write(r.Context(), func(tx *sql.Tx) error {
-			_, err := tx.Exec("INSERT INTO settings(key,value) VALUES('starred_models',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", store.JSON(cleaned))
-			return err
+			if _, err := tx.Exec("INSERT INTO settings(key,value) VALUES('starred_models',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", store.JSON(cleaned)); err != nil {
+				return err
+			}
+			return store.Event(tx, model.Event{Type: "starred-models"})
 		})
 		respond(w, cleaned, err)
 	})

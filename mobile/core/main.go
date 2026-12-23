@@ -103,6 +103,7 @@ type core struct {
 	stopWatch    context.CancelFunc
 	watchCtx     context.Context
 	watchGen     uint64
+	watchSeq     uint64
 	watchStopped bool
 	directRTs    map[string]*directPeerRealtime
 	chatWatchMu  sync.Mutex
@@ -241,6 +242,7 @@ var instance = newCore()
 
 func newCore() *core {
 	c := &core{
+		watchGen:    1,
 		memStore:    map[string]string{},
 		secretCache: map[string][]byte{},
 		reqCancels:  map[uint64]context.CancelFunc{},
@@ -661,8 +663,14 @@ func (c *core) closeRealtimeLocked() {
 func (c *core) restartWatchIfActive() bool {
 	c.mu.Lock()
 	active := c.stopWatch != nil
+	if c.watchGen == 0 {
+		c.watchGen = 1
+	}
 	gen := c.watchGen
+	var seq uint64
 	if active {
+		c.watchSeq++
+		seq = c.watchSeq
 		c.stopWatch()
 		c.stopWatch = nil
 		c.watchStopped = true
@@ -670,7 +678,7 @@ func (c *core) restartWatchIfActive() bool {
 	}
 	c.mu.Unlock()
 	if active {
-		_ = c.watch(true, gen)
+		_ = c.watchInternal(true, gen, seq, true)
 	}
 	return active
 }
@@ -1417,6 +1425,10 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 }
 
 func (c *core) watch(active bool, gen uint64) error {
+	return c.watchInternal(active, gen, 0, false)
+}
+
+func (c *core) watchInternal(active bool, gen, expectedSeq uint64, isRestart bool) error {
 	if c.isDemoMode() {
 		return nil
 	}
@@ -1429,13 +1441,25 @@ func (c *core) watch(active bool, gen uint64) error {
 		}
 	}
 	c.mu.Lock()
-	if gen > 0 && gen < c.watchGen {
+	if gen == 0 {
+		if c.watchGen > 1 {
+			c.mu.Unlock()
+			return nil
+		}
+		if c.watchGen == 0 {
+			c.watchGen = 1
+		}
+	} else if gen < c.watchGen {
+		c.mu.Unlock()
+		return nil
+	} else {
+		c.watchGen = gen
+	}
+	if isRestart && c.watchSeq != expectedSeq {
 		c.mu.Unlock()
 		return nil
 	}
-	if gen > c.watchGen {
-		c.watchGen = gen
-	}
+	c.watchSeq++
 	if !active {
 		c.terminal.Close()
 		c.screen.Close()

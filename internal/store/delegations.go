@@ -54,11 +54,15 @@ func (s *Store) ChatDelegations(ctx context.Context, chatID string) (model.ChatD
 		return model.ChatDelegations{Outgoing: map[string][]model.DelegatedRun{}}, err
 	}
 	defer tx.Rollback()
-	view, err := chatDelegationsTx(ctx, tx, chatID)
+	view, err := s.ChatDelegationsTx(ctx, tx, chatID)
 	if err != nil {
 		return view, err
 	}
 	return view, tx.Commit()
+}
+
+func (s *Store) ChatDelegationsTx(ctx context.Context, tx *sql.Tx, chatID string) (model.ChatDelegations, error) {
+	return chatDelegationsTx(ctx, tx, chatID)
 }
 
 func chatDelegationsTx(ctx context.Context, tx *sql.Tx, chatID string) (model.ChatDelegations, error) {

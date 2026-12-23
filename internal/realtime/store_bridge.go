@@ -52,6 +52,47 @@ func IsWorksEvent(eventType string) bool {
 	return worksEventSet[eventType]
 }
 
+var remoteOverviewEventSet = map[string]bool{
+	"agents":                  true,
+	"projects":                true,
+	"worktrees":               true,
+	"provider-usage":          true,
+	"providers":               true,
+	"skills":                  true,
+	"agent-skills":            true,
+	"delegation-settings":     true,
+	"permission-settings":     true,
+	"change-actions-settings": true,
+	"starred-models":          true,
+	"peer-visibility":         true,
+}
+
+var remoteWorksExtraEventSet = map[string]bool{
+	"script-decision":          true,
+	"pr-alert":                 true,
+	"agent-memory":             true,
+	"mcp-servers":              true,
+	"plugins":                  true,
+	"auto-retry-settings":      true,
+	"guardrail-settings":       true,
+	"keep-awake-settings":      true,
+	"question-settings":        true,
+	"text-generators":          true,
+	"text-generation-settings": true,
+}
+
+// IsRemoteOverviewEvent reports whether a chat-less event is safe for AccessChat+
+// subscribers on node:<id>:overview.
+func IsRemoteOverviewEvent(eventType string) bool {
+	return remoteOverviewEventSet[eventType]
+}
+
+// IsRemoteWorksEvent reports whether a chat-less event belongs strictly to
+// node:<id>:works (requires AccessWorkspace+).
+func IsRemoteWorksEvent(eventType string) bool {
+	return worksEventSet[eventType] || remoteWorksExtraEventSet[eventType]
+}
+
 // BridgeOptions customizes how store events are projected onto Centrifuge channels.
 type BridgeOptions struct {
 	// NodeID selects channel naming: empty uses `local:*`, non-empty uses `node:<id>:*`.
@@ -74,21 +115,39 @@ func WatchStore(
 	onLive func(model.Event),
 	onBatch func(events []model.Event, reset bool, cursor int64),
 ) {
+	WatchStoreFrom(ctx, st, 0, false, hasListeners, onSkipped, onLive, onBatch)
+}
+
+// WatchStoreFrom behaves like WatchStore, except when hasInitialCursor is true
+// it starts replaying directly from initialCursor instead of asynchronously
+// sampling LatestEventSequence after the goroutine begins running.
+func WatchStoreFrom(
+	ctx context.Context,
+	st *store.Store,
+	initialCursor int64,
+	hasInitialCursor bool,
+	hasListeners func() bool,
+	onSkipped func(),
+	onLive func(model.Event),
+	onBatch func(events []model.Event, reset bool, cursor int64),
+) {
 	if st == nil || onBatch == nil {
 		return
 	}
-	var cursor int64
-	for attempt := 0; ; attempt++ {
-		var err error
-		cursor, err = st.LatestEventSequence(ctx)
-		if err == nil {
-			break
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		if !waitRetryTimer(ctx, storeRetryBackoff(attempt), nil) {
-			return
+	cursor := initialCursor
+	if !hasInitialCursor {
+		for attempt := 0; ; attempt++ {
+			var err error
+			cursor, err = st.LatestEventSequence(ctx)
+			if err == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if !waitRetryTimer(ctx, storeRetryBackoff(attempt), nil) {
+				return
+			}
 		}
 	}
 
@@ -201,12 +260,13 @@ func clipOverviewRunes(s string, maxLen int) string {
 
 func overviewSignal(e model.Event) model.Event {
 	out := model.Event{
-		Type:            e.Type,
-		Sequence:        e.Sequence,
-		Epoch:           e.Epoch,
-		NodeID:          e.NodeID,
-		ChatID:          e.ChatID,
-		SessionID:       e.SessionID,
+		Type:                 e.Type,
+		Sequence:             e.Sequence,
+		Epoch:                e.Epoch,
+		NodeID:               e.NodeID,
+		AgentID:              e.AgentID,
+		ChatID:               e.ChatID,
+		SessionID:            e.SessionID,
 		RunID:           e.RunID,
 		RequestID:            e.RequestID,
 		ReadSequence:         e.ReadSequence,
@@ -295,6 +355,12 @@ func BridgeStore(ctx context.Context, st *store.Store, broker *Broker, opts Brid
 				RouteRemoteEvent(broker, opts.NodeID, e)
 				continue
 			}
+			if e.Type == "session-runtime" {
+				if e.ChatID != "" {
+					_, _ = broker.Publish(chatCh(e.ChatID), e)
+				}
+				continue
+			}
 			if e.ChatID != "" {
 				_, _ = broker.Publish(chatCh(e.ChatID), e)
 				_, _ = broker.Publish(overviewCh, overviewSignal(e))
@@ -334,8 +400,14 @@ func RouteRemoteEventTo(nodeID string, e model.Event, emit func(channel string, 
 		emit(NodeWorksChannel(nodeID), e, true)
 		return
 	}
-	if e.Type == "provider-usage" {
+	if e.Type == "provider-usage" || e.Type == "node-overview" {
 		emit(NodeOverviewChannel(nodeID), e, false)
+		return
+	}
+	if e.Type == "session-runtime" {
+		if e.ChatID != "" {
+			emit(NodeChatChannel(nodeID, e.ChatID), e, true)
+		}
 		return
 	}
 	if e.ChatID != "" {
@@ -346,7 +418,11 @@ func RouteRemoteEventTo(nodeID string, e model.Event, emit func(channel string, 
 		}
 		return
 	}
-	if worksEventSet[e.Type] || e.Type == "script-decision" || e.Type == "pr-alert" {
+	if remoteOverviewEventSet[e.Type] {
+		emit(NodeOverviewChannel(nodeID), e, true)
+		return
+	}
+	if IsRemoteWorksEvent(e.Type) {
 		emit(NodeWorksChannel(nodeID), e, true)
 	}
 }

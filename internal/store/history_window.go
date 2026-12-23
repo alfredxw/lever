@@ -88,7 +88,8 @@ func readHistoryWindow(ctx context.Context, tx *sql.Tx, positions, scope string,
 		} else {
 			low, high = high+1, math.MaxInt64
 		}
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS("+positions+")", scope, low, high).Scan(&more); err != nil {
+		existsArgs := append([]any{scope, low, high, 1}, extraArgs...)
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS("+positions+" LIMIT ?4)", existsArgs...).Scan(&more); err != nil {
 			return window, err
 		}
 		if more && forward {

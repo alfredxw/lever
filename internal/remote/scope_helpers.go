@@ -100,6 +100,30 @@ func (h *Host) markScopeSessionsCleared(ctx context.Context, hubID, spaceID, con
 	return h.App.MarkSessionsCleared(ctx, allowed)
 }
 
+func (h *Host) markScopeSessionsPinned(ctx context.Context, hubID, spaceID, controllerID string, items []model.PinMark) error {
+	allowed := make([]model.PinMark, 0, len(items))
+	for _, item := range items {
+		if item.SessionID == "" {
+			continue
+		}
+		var visible bool
+		query := "SELECT EXISTS(SELECT 1 FROM sessions s JOIN chats c ON c.id=s.chat_id WHERE s.id=?1 AND ((" + sharedChatCond("?2", "?3") + ") OR (" + personalPeerChatCond("?2", "?3") + ")"
+		args := []any{item.SessionID, hubID, spaceID}
+		if controllerID != "" {
+			query += " OR (" + controllerPeerChatCond("?2", "?3", "?4") + ")"
+			args = append(args, controllerID)
+		}
+		query += "))"
+		if err := h.App.Store.DB.QueryRowContext(ctx, query, args...).Scan(&visible); err != nil {
+			return err
+		}
+		if visible {
+			allowed = append(allowed, model.PinMark{SessionID: item.SessionID, PinnedAt: item.PinnedAt})
+		}
+	}
+	return h.App.MarkSessionsPinned(ctx, allowed)
+}
+
 func personalScopePeerChatCond(hubP, spaceP string) string {
 	return fmt.Sprintf(`EXISTS(SELECT 1 FROM peer_chats v
 		JOIN remote_memberships m ON m.hub=v.hub AND m.space=v.space
@@ -229,8 +253,10 @@ func (h *Host) saveStarredModels(ctx context.Context, in map[string][]string) (m
 		}
 	}
 	err := h.App.Store.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.Exec("INSERT INTO settings(key,value) VALUES('starred_models',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", store.JSON(cleaned))
-		return err
+		if _, err := tx.Exec("INSERT INTO settings(key,value) VALUES('starred_models',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", store.JSON(cleaned)); err != nil {
+			return err
+		}
+		return store.Event(tx, model.Event{Type: "starred-models"})
 	})
 	return cleaned, err
 }

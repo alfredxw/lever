@@ -1200,12 +1200,20 @@ func (s *Store) SessionRunPage(ctx context.Context, id string, before int64, lim
 }
 
 func (s *Store) SessionRunPageWithOptions(ctx context.Context, id string, before int64, limit int, opts PageOptions) (model.SessionRuns, error) {
-	var v model.SessionRuns
 	tx, err := s.ReadDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return model.SessionRuns{}, err
+	}
+	defer tx.Rollback()
+	v, err := s.SessionRunPageTx(ctx, tx, id, before, limit, opts)
 	if err != nil {
 		return v, err
 	}
-	defer tx.Rollback()
+	return v, tx.Commit()
+}
+
+func (s *Store) SessionRunPageTx(ctx context.Context, tx *sql.Tx, id string, before int64, limit int, opts PageOptions) (model.SessionRuns, error) {
+	var v model.SessionRuns
 	var target int64
 	if opts.ThroughID != "" {
 		err := tx.QueryRowContext(ctx, `SELECT position FROM runs WHERE id=? AND session_id=? AND position IS NOT NULL
@@ -1247,7 +1255,7 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'`+sessionHist
 	}
 	v.Cursor = cursor.Sequence
 	v.SyncCursor = &cursor
-	return v, tx.Commit()
+	return v, nil
 }
 
 func (s *Store) ChatTopics(ctx context.Context, chatID string, limit int) ([]model.TopicSummary, error) {
@@ -1384,12 +1392,21 @@ func (s *Store) ChatPage(ctx context.Context, chatID string, before int64, limit
 }
 
 func (s *Store) ChatPageWithOptions(ctx context.Context, chatID string, before int64, limit int, opts PageOptions) (model.ChatView, error) {
-	v := model.ChatView{Sessions: []model.Session{}, Entries: []model.TimelineEntry{}, Runs: []model.Run{}, Requests: []model.Request{}}
 	tx, err := s.ReadDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return model.ChatView{Sessions: []model.Session{}, Entries: []model.TimelineEntry{}, Runs: []model.Run{}, Requests: []model.Request{}}, err
+	}
+	defer tx.Rollback()
+	v, err := s.ChatPageTx(ctx, tx, chatID, before, limit, opts)
 	if err != nil {
 		return v, err
 	}
-	defer tx.Rollback()
+	return v, tx.Commit()
+}
+
+func (s *Store) ChatPageTx(ctx context.Context, tx *sql.Tx, chatID string, before int64, limit int, opts PageOptions) (model.ChatView, error) {
+	v := model.ChatView{Sessions: []model.Session{}, Entries: []model.TimelineEntry{}, Runs: []model.Run{}, Requests: []model.Request{}}
+	var err error
 	v.Chat, err = Get[model.Chat](ctx, tx, "SELECT "+ChatDisplayData+" FROM chats WHERE id=?", chatID)
 	if err != nil {
 		return v, err
@@ -1508,5 +1525,5 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'
 	}
 	v.Cursor = cursor.Sequence
 	v.SyncCursor = &cursor
-	return v, tx.Commit()
+	return v, nil
 }

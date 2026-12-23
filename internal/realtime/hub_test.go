@@ -473,6 +473,7 @@ func TestOverviewSignalModelQueue(t *testing.T) {
 func TestOverviewSignalConversationReadFields(t *testing.T) {
 	ev := model.Event{
 		Type:                 "conversation-read",
+		AgentID:              "agent-1",
 		ChatID:               "chat-1",
 		SessionID:            "sess-1",
 		ReadSequence:         42,
@@ -481,8 +482,50 @@ func TestOverviewSignalConversationReadFields(t *testing.T) {
 		ReadAheadChanged:     true,
 	}
 	got := overviewSignal(ev)
-	if got.ReadSequence != 42 || got.ReadAt != 1734700000000 || got.ManualUnreadSequence != 42 || !got.ReadAheadChanged {
-		t.Fatalf("overviewSignal dropped conversation-read metadata: %+v", got)
+	if got.AgentID != "agent-1" || got.ReadSequence != 42 || got.ReadAt != 1734700000000 || got.ManualUnreadSequence != 42 || !got.ReadAheadChanged {
+		t.Fatalf("overviewSignal dropped conversation-read/agentId metadata: %+v", got)
+	}
+}
+
+func TestSessionRuntimeRoutesOnlyToChatNotOverview(t *testing.T) {
+	type emitted struct {
+		channel string
+		ev      model.Event
+		retain  bool
+	}
+	var got []emitted
+	rt := &model.SessionRuntime{Context: &model.ContextUsage{Used: 12000, Window: 200000}}
+	RouteRemoteEventTo("node-1", model.Event{
+		Type:      "session-runtime",
+		AgentID:   "agent-1",
+		ChatID:    "chat-1",
+		SessionID: "sess-1",
+		Runtime:   rt,
+	}, func(channel string, ev model.Event, retain bool) {
+		got = append(got, emitted{channel: channel, ev: ev, retain: retain})
+	})
+	if len(got) != 1 {
+		t.Fatalf("expected session-runtime routed to chat channel only, got %d: %+v", len(got), got)
+	}
+	if got[0].channel != NodeChatChannel("node-1", "chat-1") || !got[0].retain || got[0].ev.Runtime == nil {
+		t.Fatalf("unexpected session-runtime routing: %+v", got[0])
+	}
+
+	// Rare manual session-context-reset still notifies both chat and overview with AgentID intact.
+	got = nil
+	RouteRemoteEventTo("node-1", model.Event{
+		Type:      "session-context-reset",
+		AgentID:   "agent-1",
+		ChatID:    "chat-1",
+		SessionID: "sess-1",
+	}, func(channel string, ev model.Event, retain bool) {
+		got = append(got, emitted{channel: channel, ev: ev, retain: retain})
+	})
+	if len(got) != 2 {
+		t.Fatalf("expected session-context-reset on chat + overview, got %d: %+v", len(got), got)
+	}
+	if got[0].channel != NodeChatChannel("node-1", "chat-1") || got[1].channel != NodeOverviewChannel("node-1") || got[1].ev.AgentID != "agent-1" {
+		t.Fatalf("unexpected session-context-reset routing: %+v", got)
 	}
 }
 
@@ -546,6 +589,58 @@ func TestDefaultCheckOriginStrictHostMatch(t *testing.T) {
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected 403 for spoofed origin %q, got %d", origin, resp.StatusCode)
+		}
+	}
+}
+
+func TestRouteRemoteEventOverviewAndWorksAllowlists(t *testing.T) {
+	if !IsWorksEvent("task-reminder") {
+		t.Fatal("expected task-reminder to be classified as WorksEvent")
+	}
+
+	overviewRetained := []string{
+		"agents", "projects", "worktrees", "providers", "skills", "agent-skills",
+		"delegation-settings", "permission-settings", "change-actions-settings",
+		"starred-models", "peer-visibility",
+	}
+	for _, typ := range overviewRetained {
+		var channels []string
+		var retained []bool
+		RouteRemoteEventTo("node-1", model.Event{Type: typ}, func(channel string, _ model.Event, retain bool) {
+			channels = append(channels, channel)
+			retained = append(retained, retain)
+		})
+		if len(channels) != 1 || channels[0] != NodeOverviewChannel("node-1") || !retained[0] {
+			t.Fatalf("event %q routed to (%v, retain=%v), want [%s] retain=true", typ, channels, retained, NodeOverviewChannel("node-1"))
+		}
+	}
+
+	overviewNoHistory := []string{"provider-usage", "node-overview"}
+	for _, typ := range overviewNoHistory {
+		var channels []string
+		var retained []bool
+		RouteRemoteEventTo("node-1", model.Event{Type: typ}, func(channel string, _ model.Event, retain bool) {
+			channels = append(channels, channel)
+			retained = append(retained, retain)
+		})
+		if len(channels) != 1 || channels[0] != NodeOverviewChannel("node-1") || retained[0] {
+			t.Fatalf("event %q routed to (%v, retain=%v), want [%s] retain=false", typ, channels, retained, NodeOverviewChannel("node-1"))
+		}
+	}
+
+	worksOnly := []string{
+		"task-reminder", "work-items", "issues", "script-decision", "pr-alert",
+		"agent-memory", "mcp-servers", "plugins", "auto-retry-settings",
+		"guardrail-settings", "keep-awake-settings", "question-settings",
+		"text-generators", "text-generation-settings",
+	}
+	for _, typ := range worksOnly {
+		var channels []string
+		RouteRemoteEventTo("node-1", model.Event{Type: typ}, func(channel string, _ model.Event, _ bool) {
+			channels = append(channels, channel)
+		})
+		if len(channels) != 1 || channels[0] != NodeWorksChannel("node-1") {
+			t.Fatalf("workspace/admin event %q routed to %v, want strictly [%s]", typ, channels, NodeWorksChannel("node-1"))
 		}
 	}
 }

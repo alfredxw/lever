@@ -160,8 +160,19 @@ type DropboxEnvelope struct {
 	Body       json.RawMessage `json:"body,omitempty"`
 	ReadMarks  []p.ReadMark    `json:"readMarks,omitempty"`
 	ClearMarks []p.ClearMark   `json:"clearMarks,omitempty"`
+	PinMarks   []model.PinMark `json:"pinMarks,omitempty"`
 	Timestamp  int64           `json:"ts"`
 }
+
+type dropboxDrainTarget struct {
+	ctx      context.Context
+	endpoint string
+	tlsPin   string
+	deviceID string
+	ticketFn func(context.Context) (string, error)
+}
+
+const maxDropboxRetries = 5
 
 const (
 	dropboxMaxPastAge    = 8 * 24 * time.Hour // 7d dropbox TTL + 1d clock skew margin
@@ -209,6 +220,14 @@ type relayCloudManager struct {
 	hostLease     cloudclient.HostTicket
 	hostLeaseKey  string
 	connectLeases map[string]cloudclient.ConnectTicket
+
+	dropboxMu        sync.Mutex
+	dropboxExecMu    sync.Mutex
+	dropboxRunning   bool
+	dropboxDirty     bool
+	dropboxRetry     *time.Timer
+	dropboxRetryStep int
+	dropboxTargets   map[string]*dropboxDrainTarget
 
 	mu               sync.RWMutex
 	standaloneOnline bool
@@ -841,18 +860,23 @@ func (m *relayCloudManager) connectStandaloneOnce(ctx context.Context, cfg Relay
 		m.activeConnMu.Unlock()
 	}()
 
-	drainFn := func() {
-		dCtx, cancel := context.WithTimeout(connCtx, 15*time.Second)
-		defer cancel()
-		m.drainDropbox(dCtx, cfg.Endpoint, cfg.TLSPin, cfg.Secret, devID)
-	}
+	m.setDropboxTarget("standalone", &dropboxDrainTarget{
+		ctx:      connCtx,
+		endpoint: cfg.Endpoint,
+		tlsPin:   cfg.TLSPin,
+		deviceID: devID,
+		ticketFn: func(context.Context) (string, error) {
+			return cfg.Secret, nil
+		},
+	})
+	defer m.setDropboxTarget("standalone", nil)
 	if hc.Hello.DropboxEnabled && hc.Hello.PendingDropbox > 0 {
-		go drainFn()
+		m.triggerDropboxDrain()
 	}
 
 	return connectedAt, m.serveHostConnOverLAN(connCtx, hc, func(f relay.ControlFrame) {
 		if f.Type == "dropbox_notify" {
-			go drainFn()
+			m.triggerDropboxDrain()
 		}
 	})
 }
@@ -1041,17 +1065,22 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 		}
 	}()
 
-	drainFn := func() {
-		dCtx, cancel := context.WithTimeout(connCtx, 15*time.Second)
-		defer cancel()
-		fresh, err := m.getOrMintHostTicket(dCtx, cli, cfg, false)
-		if err != nil {
-			return
-		}
-		m.drainDropbox(dCtx, endpoint, cfg.RelayTLSPin, fresh.Ticket, cli.DeviceID)
-	}
+	m.setDropboxTarget("cloud", &dropboxDrainTarget{
+		ctx:      connCtx,
+		endpoint: endpoint,
+		tlsPin:   cfg.RelayTLSPin,
+		deviceID: cli.DeviceID,
+		ticketFn: func(dCtx context.Context) (string, error) {
+			fresh, err := m.getOrMintHostTicket(dCtx, cli, cfg, false)
+			if err != nil {
+				return "", err
+			}
+			return fresh.Ticket, nil
+		},
+	})
+	defer m.setDropboxTarget("cloud", nil)
 	if hc.Hello.DropboxEnabled && hc.Hello.PendingDropbox > 0 {
-		go drainFn()
+		m.triggerDropboxDrain()
 	}
 
 	// Event-driven pure-count Live Activity reporting (<400ms latency, 90s
@@ -1117,7 +1146,7 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 	return connectedAt, m.serveHostConnOverLAN(connCtx, hc, func(f relay.ControlFrame) {
 		switch f.Type {
 		case "dropbox_notify":
-			go drainFn()
+			m.triggerDropboxDrain()
 		case "devices_changed":
 			go func() {
 				sCtx, cancel := context.WithTimeout(connCtx, 15*time.Second)
@@ -1691,6 +1720,8 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 			go m.ensureCloudPeerPaired(m.host.ctx, cfg.AccountID, d)
 		}
 	}
+	// Newly verified sender public keys may unblock queued encrypted Dropbox items.
+	m.triggerDropboxDrain()
 	return views, nil
 }
 
@@ -1711,7 +1742,7 @@ func cloudDevicesDigest(views []CloudDeviceView) string {
 		if v.RevokedAt != nil {
 			rev = "1"
 		}
-		parts = append(parts, fmt.Sprintf("%s:%t:%s:%s", v.ID, v.VerifiedEndorsed, rev, v.Name))
+		parts = append(parts, fmt.Sprintf("%s:%t:%s:%t:%t:%s", v.ID, v.VerifiedEndorsed, rev, v.Draining, v.Online, v.Name))
 	}
 	return strings.Join(parts, "|")
 }
@@ -1998,15 +2029,133 @@ func (m *relayCloudManager) lookupSenderPublicKey(ctx context.Context, senderDev
 	return nil, false
 }
 
-func (m *relayCloudManager) drainDropbox(ctx context.Context, endpoint, tlsPin, ticket, deviceID string) {
-	_, priv, _, err := m.hostIdentity(ctx)
-	if err != nil {
+func (m *relayCloudManager) setDropboxTarget(slot string, target *dropboxDrainTarget) {
+	m.dropboxMu.Lock()
+	if m.dropboxTargets == nil {
+		m.dropboxTargets = map[string]*dropboxDrainTarget{}
+	}
+	if target == nil {
+		delete(m.dropboxTargets, slot)
+		if len(m.dropboxTargets) == 0 && m.dropboxRetry != nil {
+			m.dropboxRetry.Stop()
+			m.dropboxRetry = nil
+			m.dropboxRetryStep = 0
+		}
+	} else {
+		m.dropboxTargets[slot] = target
+	}
+	m.dropboxMu.Unlock()
+}
+
+func (m *relayCloudManager) triggerDropboxDrain() {
+	m.dropboxMu.Lock()
+	if len(m.dropboxTargets) == 0 {
+		m.dropboxMu.Unlock()
 		return
 	}
-	cli := m.httpClientForRelay(tlsPin)
-	listReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(endpoint, "/")+"/relay/v1/dropbox", nil)
-	if err != nil {
+	if m.dropboxRetry != nil {
+		m.dropboxRetry.Stop()
+		m.dropboxRetry = nil
+	}
+	if m.dropboxRunning {
+		m.dropboxDirty = true
+		m.dropboxMu.Unlock()
 		return
+	}
+	m.dropboxRunning = true
+	m.dropboxDirty = false
+	m.dropboxMu.Unlock()
+	go m.runDropboxDrainLoop()
+}
+
+func (m *relayCloudManager) runDropboxDrainLoop() {
+	for {
+		m.dropboxMu.Lock()
+		targets := make([]*dropboxDrainTarget, 0, len(m.dropboxTargets))
+		for _, t := range m.dropboxTargets {
+			if t != nil && t.ctx.Err() == nil {
+				targets = append(targets, t)
+			}
+		}
+		m.dropboxMu.Unlock()
+
+		needsRetry := false
+		for _, t := range targets {
+			if t.ctx.Err() != nil {
+				continue
+			}
+			dCtx, cancel := context.WithTimeout(t.ctx, 60*time.Second)
+			ticket, err := t.ticketFn(dCtx)
+			if err != nil {
+				cancel()
+				if t.ctx.Err() == nil {
+					needsRetry = true
+				}
+				continue
+			}
+			incomplete := m.drainDropbox(dCtx, t.endpoint, t.tlsPin, ticket, t.deviceID)
+			cancel()
+			if incomplete && t.ctx.Err() == nil {
+				needsRetry = true
+			}
+		}
+
+		m.dropboxMu.Lock()
+		if m.dropboxDirty {
+			m.dropboxDirty = false
+			m.dropboxRetryStep = 0
+			m.dropboxMu.Unlock()
+			continue
+		}
+		m.dropboxRunning = false
+		if needsRetry && len(m.dropboxTargets) > 0 && m.dropboxRetryStep < maxDropboxRetries {
+			delay := min(5*time.Second<<min(m.dropboxRetryStep, 4), 60*time.Second)
+			m.dropboxRetryStep++
+			if m.dropboxRetry != nil {
+				m.dropboxRetry.Stop()
+			}
+			m.dropboxRetry = time.AfterFunc(delay, func() {
+				m.triggerDropboxDrain()
+			})
+		} else {
+			m.dropboxRetryStep = 0
+		}
+		m.dropboxMu.Unlock()
+		return
+	}
+}
+
+func (m *relayCloudManager) drainDropbox(ctx context.Context, endpoint, tlsPin, ticket, deviceID string) bool {
+	m.dropboxExecMu.Lock()
+	defer m.dropboxExecMu.Unlock()
+
+	_, priv, _, err := m.hostIdentity(ctx)
+	if err != nil {
+		return true
+	}
+	cli := m.httpClientForRelay(tlsPin)
+	baseURL := strings.TrimRight(endpoint, "/")
+	deleteItem := func(id string) {
+		delCtx := ctx
+		var delCancel context.CancelFunc
+		if delCtx.Err() != nil {
+			delCtx, delCancel = context.WithTimeout(context.Background(), 5*time.Second)
+			defer delCancel()
+		}
+		delReq, err := http.NewRequestWithContext(delCtx, http.MethodDelete, baseURL+"/relay/v1/dropbox/"+url.PathEscape(id), nil)
+		if err != nil {
+			return
+		}
+		delReq.Header.Set("Authorization", "Bearer "+ticket)
+		delReq.Header.Set("X-Lever-Device-ID", deviceID)
+		if delResp, derr := cli.Do(delReq); derr == nil {
+			_ = delResp.Body.Close()
+		}
+	}
+
+	listReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/relay/v1/dropbox", nil)
+	if err != nil {
+		return true
 	}
 	listReq.Header.Set("Authorization", "Bearer "+ticket)
 	listReq.Header.Set("X-Lever-Device-ID", deviceID)
@@ -2015,7 +2164,7 @@ func (m *relayCloudManager) drainDropbox(ctx context.Context, endpoint, tlsPin, 
 		if listResp != nil {
 			_ = listResp.Body.Close()
 		}
-		return
+		return true
 	}
 	var listed struct {
 		Items []relay.DropboxItem `json:"items"`
@@ -2023,51 +2172,64 @@ func (m *relayCloudManager) drainDropbox(ctx context.Context, endpoint, tlsPin, 
 	_ = json.NewDecoder(listResp.Body).Decode(&listed)
 	_ = listResp.Body.Close()
 
+	needsRetry := false
 	for _, item := range listed.Items {
+		if ctx.Err() != nil {
+			return true
+		}
 		senderPub, ok := m.lookupSenderPublicKey(ctx, item.SenderDeviceID)
 		if !ok {
+			needsRetry = true
 			continue
 		}
-		getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(endpoint, "/")+"/relay/v1/dropbox/"+url.PathEscape(item.ID), nil)
+		getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/relay/v1/dropbox/"+url.PathEscape(item.ID), nil)
 		if err != nil {
+			needsRetry = true
 			continue
 		}
 		getReq.Header.Set("Authorization", "Bearer "+ticket)
 		getReq.Header.Set("X-Lever-Device-ID", deviceID)
 		getResp, err := cli.Do(getReq)
-		if err != nil || getResp.StatusCode != http.StatusOK {
-			if getResp != nil {
-				_ = getResp.Body.Close()
-			}
+		if err != nil {
+			needsRetry = true
 			continue
 		}
+		if getResp.StatusCode == http.StatusNotFound {
+			_ = getResp.Body.Close()
+			continue
+		}
+		if getResp.StatusCode != http.StatusOK {
+			_ = getResp.Body.Close()
+			needsRetry = true
+			continue
+		}
+		expectedLen := getResp.ContentLength
 		ciphertext, err := io.ReadAll(io.LimitReader(getResp.Body, 21<<20))
 		_ = getResp.Body.Close()
-		if err != nil {
+		if err != nil || (expectedLen >= 0 && int64(len(ciphertext)) != expectedLen) {
+			needsRetry = true
 			continue
 		}
 		aad := []byte(item.SenderDeviceID + "->" + deviceID + ":" + item.Kind)
 		plain, err := cloudclient.OpenDropboxPayload(priv, senderPub, aad, ciphertext)
 		if err != nil {
+			// Sender key is verified and payload arrived intact; delete permanently
+			// undecryptable poison items so they cannot starve the queue for 7 days.
+			deleteItem(item.ID)
 			continue
 		}
 		var env DropboxEnvelope
 		if err := json.Unmarshal(plain, &env); err != nil {
+			deleteItem(item.ID)
 			continue
 		}
 		if !m.applyDropboxEnvelope(ctx, dropboxDedupID(item.SenderDeviceID, env, ciphertext), item.SenderDeviceID, env) {
+			needsRetry = true
 			continue
 		}
-
-		delReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, strings.TrimRight(endpoint, "/")+"/relay/v1/dropbox/"+url.PathEscape(item.ID), nil)
-		if err == nil {
-			delReq.Header.Set("Authorization", "Bearer "+ticket)
-			delReq.Header.Set("X-Lever-Device-ID", deviceID)
-			if delResp, derr := cli.Do(delReq); derr == nil {
-				_ = delResp.Body.Close()
-			}
-		}
+		deleteItem(item.ID)
 	}
+	return needsRetry
 }
 
 func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, dedupID, senderDeviceID string, env DropboxEnvelope) bool {
@@ -2097,6 +2259,9 @@ func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, dedupID, s
 		}
 		if len(env.ClearMarks) > 0 && len(env.ClearMarks) <= 500 {
 			_ = m.host.markScopeSessionsCleared(ctx, scopeID, scopeID, senderDeviceID, env.ClearMarks)
+		}
+		if len(env.PinMarks) > 0 && len(env.PinMarks) <= 500 {
+			_ = m.host.markScopeSessionsPinned(ctx, scopeID, scopeID, senderDeviceID, env.PinMarks)
 		}
 		if dedupID != "" {
 			_, _ = m.host.App.Store.DB.ExecContext(ctx, "INSERT OR IGNORE INTO remote_mailbox VALUES(?,?,?,?)", scopeID, scopeID, dedupID, `{"status":"applied"}`)
@@ -2179,6 +2344,8 @@ func (m *relayCloudManager) enqueueDropboxWithReplaceKey(ctx context.Context, ta
 	}
 
 	var endpoint, tlsPin, ticket string
+	var cloudCli *cloudclient.Client
+	usedCloud := false
 	ccfg := m.loadCloudConfig(ctx)
 	if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
 		if cli, cerr := m.cloudClientFor(ctx, ccfg); cerr == nil {
@@ -2189,6 +2356,8 @@ func (m *relayCloudManager) enqueueDropboxWithReplaceKey(ctx context.Context, ta
 				}
 				tlsPin = ccfg.RelayTLSPin
 				ticket = ct.Ticket
+				cloudCli = cli
+				usedCloud = true
 			}
 		}
 	}
@@ -2200,34 +2369,56 @@ func (m *relayCloudManager) enqueueDropboxWithReplaceKey(ctx context.Context, ta
 		endpoint, tlsPin, ticket = rcfg.Endpoint, rcfg.TLSPin, rcfg.Secret
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint, "/")+"/relay/v1/dropbox/"+url.PathEscape(targetHostID), bytes.NewReader(ciphertext))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+ticket)
-	req.Header.Set("X-Lever-Device-ID", devID)
-	req.Header.Set("X-Lever-Dropbox-Kind", env.Kind)
-	if replaceKey != "" {
-		req.Header.Set(p.HeaderDropboxReplaceKey, replaceKey)
-	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := m.httpClientForRelay(tlsPin).Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	uploadTo := func(ep, pin, tok string) (int, string, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(ep, "/")+"/relay/v1/dropbox/"+url.PathEscape(targetHostID), bytes.NewReader(ciphertext))
+		if err != nil {
+			return 0, "", err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("X-Lever-Device-ID", devID)
+		req.Header.Set("X-Lever-Dropbox-Kind", env.Kind)
+		if replaceKey != "" {
+			req.Header.Set(p.HeaderDropboxReplaceKey, replaceKey)
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		resp, err := m.httpClientForRelay(pin).Do(req)
+		if err != nil {
+			return 0, "", err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return resp.StatusCode, "", nil
+		}
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return fmt.Errorf("dropbox upload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return resp.StatusCode, strings.TrimSpace(string(msg)), nil
+	}
+
+	status, msg, err := uploadTo(endpoint, tlsPin, ticket)
+	if err == nil && usedCloud && cloudCli != nil && (status == http.StatusUnauthorized || status == http.StatusForbidden) {
+		m.invalidateConnectLease(targetHostID)
+		if fresh, fErr := m.getOrMintConnectTicket(ctx, cloudCli, targetHostID, true); fErr == nil {
+			endpoint = strings.TrimRight(fresh.Relay.Endpoint, "/")
+			if fresh.CustomRelayURL != "" {
+				endpoint = strings.TrimRight(fresh.CustomRelayURL, "/")
+			}
+			ticket = fresh.Ticket
+			status, msg, err = uploadTo(endpoint, tlsPin, ticket)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("dropbox upload HTTP %d: %s", status, msg)
 	}
 	return nil
 }
 
 // tryEnqueueOfflineDropbox seals and uploads offline-safe writes to the target
 // Host's encrypted Relay dropbox when a direct/relay peer is offline.
-// Monotonic cursor writes (/sessions/read, /sessions/cleared) are always allowed;
-// stateful MailboxAllows writes require explicit caller opt-in (allowMailbox)
-// so unadapted callers never decode synthetic 202 queued replies as entities.
+// Monotonic cursor writes (/sessions/read, /sessions/cleared, /sessions/pinned)
+// are always allowed; stateful MailboxAllows writes require explicit caller opt-in
+// (allowMailbox) so unadapted callers never decode synthetic 202 queued replies as entities.
 func (m *relayCloudManager) tryEnqueueOfflineDropbox(ctx context.Context, targetHostID string, targetHostPub ed25519.PublicKey, method, routePath string, body []byte, allowMailbox bool, msgID, replaceSlot string) bool {
 	if targetHostID == "" || len(targetHostPub) != ed25519.PublicKeySize || !m.host.canDialRelayPeer(targetHostID) {
 		return false
@@ -2257,6 +2448,14 @@ func (m *relayCloudManager) tryEnqueueOfflineDropbox(ctx context.Context, target
 			return false
 		}
 		env = DropboxEnvelope{MessageID: strings.TrimSpace(msgID), Kind: "cursor", ClearMarks: in.Items}
+	case method == http.MethodPost && cleanPath == "/sessions/pinned":
+		var in struct {
+			Items []model.PinMark `json:"items"`
+		}
+		if err := json.Unmarshal(body, &in); err != nil || len(in.Items) == 0 {
+			return false
+		}
+		env = DropboxEnvelope{MessageID: strings.TrimSpace(msgID), Kind: "cursor", PinMarks: in.Items}
 	case allowMailbox && p.MailboxAllows(method, cleanPath):
 		env = DropboxEnvelope{MessageID: strings.TrimSpace(msgID), Kind: "mailbox", Method: method, Path: routePath, Body: append([]byte(nil), body...)}
 	default:

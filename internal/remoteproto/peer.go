@@ -40,6 +40,8 @@ type NodeOverview struct {
 	Requests             []model.Request             `json:"requests,omitempty"`   // Pending approval/question requests on a progress request.
 	Node                 NodeDescriptor              `json:"node"`
 	Agents               []model.Agent               `json:"agents"`
+	Projects             []model.Project             `json:"projects,omitempty"`
+	AgentGroups          map[string][]Group          `json:"agentGroups,omitempty"`
 	Chats                []model.Chat                `json:"chats"`
 	Conversations        []model.Conversation        `json:"conversations"`
 	Cursor               int64                       `json:"cursor"`

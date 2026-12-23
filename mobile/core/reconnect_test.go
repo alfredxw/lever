@@ -695,3 +695,219 @@ func TestDirectPeerRealtimeResumeReconcilesAfterSubscribe(t *testing.T) {
 		t.Fatalf("expected post-resume sync & chat reset, got sawSync=%v sawChatReset=%v events=%+v", sawSync, sawChatReset, events)
 	}
 }
+
+func TestDirectPeerRealtimeReconnectRefreshesAfterSubscribed(t *testing.T) {
+	c := newCore()
+	st, priv := mobileRelayState()
+	hostID := st.Membership.Hub.ID
+
+	var subCount atomic.Int32
+	broker, err := realtime.New(realtime.Config{
+		CheckOrigin: func(*http.Request) bool { return true },
+		AuthenticateToken: func(_ context.Context, raw string) (string, error) {
+			if _, err := realtime.ParseLANToken(raw); err != nil {
+				return "", err
+			}
+			return "ctrl-1", nil
+		},
+		Authorize: func(_ context.Context, _, channel string) bool {
+			if channel == realtime.NodeOverviewChannel(hostID) {
+				// Delay subscribe ack briefly so a premature emit in OnConnected would arrive before subCount increments.
+				time.Sleep(80 * time.Millisecond)
+				subCount.Add(1)
+			}
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, stopPeer := startTestPeer(t, hostID, "Mac", priv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/peer/v1/realtime" {
+			http.NotFound(w, r)
+			return
+		}
+		broker.ServeClient(w, r, "")
+	}))
+	defer func() {
+		stopPeer()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = broker.Close(ctx)
+		cancel()
+	}()
+
+	c.lan.SetLANAvailable(false)
+	c.lan.DialCustom = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+
+	var (
+		mu                   sync.Mutex
+		refreshSubCountSeen  int32 = -1
+		chatResetSeen        bool
+	)
+	c.cbMu.Lock()
+	c.eventHook = func(kind, payload string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if kind == "refresh" && refreshSubCountSeen < 0 {
+			refreshSubCountSeen = subCount.Load()
+		}
+		if kind == "chat_event" && strings.Contains(payload, `"chat-1"`) && strings.Contains(payload, `"reset"`) {
+			chatResetSeen = true
+		}
+	}
+	c.cbMu.Unlock()
+
+	dr := newDirectPeerRealtime(c, st, hostID)
+	dr.chatID = "chat-1"
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	defer dr.Close()
+	dr.Start(ctx)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && subCount.Load() < 1 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if subCount.Load() < 1 {
+		t.Fatal("timed out waiting for initial overview subscribe")
+	}
+
+	// Reset recorded events and simulate server-initiated policy invalidation (3014)
+	// with a recovery gap. Reconnect must emit refresh/reset AFTER the 2nd Subscribe ack.
+	mu.Lock()
+	refreshSubCountSeen = -1
+	chatResetSeen = false
+	mu.Unlock()
+
+	broker.MarkRecoveryGapPrefix("node:" + hostID + ":")
+	_ = broker.DisconnectAll(realtime.DisconnectInvalidated)
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		gotSub := refreshSubCountSeen
+		gotReset := chatResetSeen
+		mu.Unlock()
+		if gotSub >= 2 && gotReset {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	t.Fatalf("expected refresh after 2nd subscribe (subCount>=2) and chat reset, got refreshSubCountSeen=%d subCount=%d chatReset=%v",
+		refreshSubCountSeen, subCount.Load(), chatResetSeen)
+}
+
+func TestWatchGenZeroCannotBypassNewerStop(t *testing.T) {
+	c := newCore()
+	st, priv := mobileRelayState()
+	hostID := st.Membership.Hub.ID
+	addr, _, stopPeer := startTestRealtimePeer(t, hostID, priv, nil, nil)
+	defer stopPeer()
+
+	c.lan.SetLANAvailable(false)
+	c.lan.DialCustom = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	raw, err := json.Marshal(multinode.Accounts{ClientState: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.secretSet(accountKey, raw); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start with gen=0 (legacy/unversioned), stop with gen=2, then attempt stale gen=0 start.
+	if err := c.watch(true, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.watch(false, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.watch(true, 0); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	active := c.stopWatch != nil
+	c.mu.Unlock()
+	if active {
+		t.Fatal("watch(true, 0) bypassed newer watch(false, 2)")
+	}
+}
+
+func TestMobileDropboxPinnedCursorAndLeaseRefreshOn401(t *testing.T) {
+	c := newCore()
+	targetID := p.NewID()
+	targetPub, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	var mintCalls atomic.Int32
+	var uploadCalls atomic.Int32
+	var gotKind atomic.Value
+	var relaySrv *httptest.Server
+	relaySrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uploadCalls.Add(1)
+		gotKind.Store(r.Header.Get("X-Lever-Dropbox-Kind"))
+		if r.Header.Get("Authorization") == "Bearer stale-mobile-ticket" {
+			http.Error(w, "expired", http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer fresh-mobile-ticket" {
+			http.Error(w, "bad token", http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer relaySrv.Close()
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/relay/connect-ticket" {
+			n := mintCalls.Add(1)
+			tok := "stale-mobile-ticket"
+			if n >= 2 {
+				tok = "fresh-mobile-ticket"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ticket":    tok,
+				"reusable":  true,
+				"expiresAt": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				"relay":     map[string]any{"id": "r1", "endpoint": relaySrv.URL},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer cloudSrv.Close()
+
+	if err := c.saveMobileCloudConfig(mobileCloudConfig{
+		Enabled:         true,
+		ControlPlaneURL: cloudSrv.URL,
+		AccountID:       "acc-1",
+		AccessToken:     "tok-1",
+		Registered:      true,
+		Endorsed:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ok := c.tryEnqueueMobileDropboxForRequest(
+		t.Context(),
+		targetID,
+		targetPub,
+		http.MethodPost,
+		"/sessions/pinned",
+		[]byte(`{"items":[{"sessionId":"sess-1","pinnedAt":1735000000}]}`),
+		false,
+		"pin-msg-1",
+		"",
+	)
+	if !ok {
+		t.Fatal("expected /sessions/pinned to be accepted for mobile offline dropbox and recover on 401")
+	}
+	if mintCalls.Load() != 2 || uploadCalls.Load() != 2 || gotKind.Load() != "cursor" {
+		t.Fatalf("expected 2 mints (initial stale + 401 refresh), 2 uploads, kind=cursor; got mint=%d upload=%d kind=%v",
+			mintCalls.Load(), uploadCalls.Load(), gotKind.Load())
+	}
+}

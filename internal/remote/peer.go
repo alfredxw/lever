@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -273,6 +274,7 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("GET /peer/v1/attachments/{id}/preview", p.AccessWorkspace, "attachment", (*peerRequest).attachment)
 	handle("GET /peer/v1/attachments/{id}/preview/fs/{asset...}", p.AccessWorkspace, "attachment", (*peerRequest).attachmentPreviewAsset)
 	handle("GET /peer/v1/agents/{id}/composer", p.AccessChat, "agent", (*peerRequest).composer)
+	handle("GET /peer/v1/agents/{id}/working-copies", p.AccessChat, "agent", (*peerRequest).agentWorkingCopies)
 	handle("PUT /peer/v1/agents/{id}/selection", p.AccessChat, "agent", (*peerRequest).saveAgentSelection)
 	handle("GET /peer/v1/agents/{id}/changes", p.AccessChat, "agent", (*peerRequest).changes)
 	handle("GET /peer/v1/agents/{id}/files", p.AccessWorkspace, "agent", (*peerRequest).files)
@@ -285,10 +287,12 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("GET /peer/v1/host-files", p.AccessWorkspace, "", (*peerRequest).hostFiles)
 	handle("GET /peer/v1/host-file", p.AccessWorkspace, "", (*peerRequest).hostFile)
 	handle("GET /peer/v1/host-file-preview/{rootKey}/{asset...}", p.AccessWorkspace, "", (*peerRequest).hostFilePreviewAsset)
-	for _, route := range []string{"providers", "providers/{id}/models", "projects", "skills", "mcp-servers", "automation/environment", "text-generators", "fs/browse"} {
+	handle("GET /peer/v1/projects", p.AccessWorkspace, "", (*peerRequest).adminInfo)
+	for _, route := range []string{"providers", "providers/{id}/models", "skills", "mcp-servers", "automation/environment", "text-generators", "fs/browse"} {
 		handle("GET /peer/v1/"+route, p.AccessAdmin, "", (*peerRequest).adminInfo)
 	}
 	handle("POST /peer/v1/projects", p.AccessAdmin, "", (*peerRequest).createProject)
+	handle("GET /peer/v1/projects/{id}/working-copies", p.AccessAdmin, "", (*peerRequest).projectWorkingCopies)
 	handle("PATCH /peer/v1/mcp-servers/{id}/enabled", p.AccessAdmin, "", (*peerRequest).setMCPServerEnabled)
 	handle("PATCH /peer/v1/mcp-servers/{id}/scope", p.AccessAdmin, "", (*peerRequest).setMCPServerScope)
 	handle("PATCH /peer/v1/mcp-servers/{id}/tool-loading", p.AccessAdmin, "", (*peerRequest).setMCPServerToolLoading)
@@ -504,11 +508,11 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 							fullReset = true
 							break
 						}
-						if ev.Type == "reset" {
+						if ev.Type == "reset" || ev.Type == "peer-visibility" {
 							fullReset = true
 							break
 						}
-						if ev.Type == "agents" || ev.AgentID != "" {
+						if ev.Type == "agents" || ev.Type == "worktrees" || ev.Type == "projects" || ev.AgentID != "" {
 							agentsDirty = true
 						}
 						if ev.ChatID != "" {
@@ -523,12 +527,18 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 					if !fullReset {
 						out.Incremental = true
 						if agentsDirty {
-							out.Agents, err = store.List[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id IN (SELECT agent_id FROM peer_agents WHERE hub=? AND space=?) ORDER BY id", args...)
+							out.Agents, err = store.List[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id IN (SELECT agent_id FROM peer_agents WHERE hub=? AND space=?) ORDER BY COALESCE(json_extract(data,'$.createdAt'),''), id", args...)
 							if err != nil {
 								return nil, err
 							}
 							for i := range out.Agents {
 								sanitizePeerAgent(&out.Agents[i], q.policy.level)
+							}
+							out.AgentGroups = loadPeerAgentGroupsTx(ctx, tx, out.Agents)
+							if q.policy.level.Allows(p.AccessWorkspace) {
+								if projects, pErr := loadPeerProjectsTx(ctx, tx, st.Dir); pErr == nil {
+									out.Projects = projects
+								}
 							}
 							allAgentIDs := make([]string, 0, len(out.Agents))
 							for _, a := range out.Agents {
@@ -593,12 +603,18 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 		if reqAfter > 0 || reqEpoch != "" {
 			out.Reset = true
 		}
-		out.Agents, err = store.List[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id IN (SELECT agent_id FROM peer_agents WHERE hub=? AND space=?) ORDER BY id", args...)
+		out.Agents, err = store.List[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id IN (SELECT agent_id FROM peer_agents WHERE hub=? AND space=?) ORDER BY COALESCE(json_extract(data,'$.createdAt'),''), id", args...)
 		if err != nil {
 			return nil, err
 		}
 		for i := range out.Agents {
 			sanitizePeerAgent(&out.Agents[i], q.policy.level)
+		}
+		out.AgentGroups = loadPeerAgentGroupsTx(ctx, tx, out.Agents)
+		if q.policy.level.Allows(p.AccessWorkspace) {
+			if projects, pErr := loadPeerProjectsTx(ctx, tx, st.Dir); pErr == nil {
+				out.Projects = projects
+			}
 		}
 		out.Chats, err = store.List[model.Chat](ctx, tx, "SELECT "+store.ChatDisplayData+" FROM chats WHERE id IN "+visible+" ORDER BY json_extract(data,'$.updatedAt') DESC", args...)
 		if err != nil {
@@ -641,7 +657,15 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 	if r.URL.Query().Get("progress") == "1" || r.URL.Query().Get("runs") == "1" {
 		runs, err := store.List[model.Run](ctx, tx, `SELECT `+store.RunWithOverviewFields+` FROM runs r
             LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'
-            WHERE r.status IN ('starting','running','waiting_user','cancelling','unknown','queued','paused')
+            WHERE (
+                r.status IN ('starting','running','waiting_user','cancelling','unknown','queued')
+                OR (r.status='paused' AND NOT EXISTS(
+                    SELECT 1 FROM sessions s WHERE s.id=r.session_id
+                      AND NOT (coalesce(json_extract(s.activity,'$.pinnedAt'),0) > 0)
+                      AND coalesce(json_extract(s.activity,'$.clearedSequence'),0) > 0
+                      AND coalesce(json_extract(s.activity,'$.clearedSequence'),0) >= coalesce(json_extract(s.activity,'$.unreadSequence'),0)
+                ))
+            )
             AND coalesce(json_extract(r.data,'$.superseded'),0)=0 AND r.chat_id IN `+visible+` ORDER BY r.sequence ASC`, args...)
 		if err != nil {
 			return nil, err
@@ -747,13 +771,54 @@ func peerRun(r *model.Run, includeWorkspace bool) {
 		r.ScopePaths = nil
 	}
 }
-func filterRunsAfter(runs []model.Run, afterSeq int64) []model.Run {
+func mutatedRunIDsSinceTx(ctx context.Context, tx store.Queryer, afterSeq int64, chatID string) (map[string]bool, bool) {
+	if afterSeq <= 0 {
+		return nil, false
+	}
+	var minSeq int64
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MIN(sequence), 0) FROM events").Scan(&minSeq); err != nil {
+		return nil, true
+	}
+	if minSeq > 0 && afterSeq < minSeq-1 {
+		// Events since afterSeq were pruned; keep full window so no mutated runs are missed.
+		return nil, true
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT COALESCE(json_extract(data,'$.runId'),'')
+		FROM events
+		WHERE sequence > ?1
+		  AND COALESCE(json_extract(data,'$.runId'),'') <> ''
+		  AND (?2 = '' OR COALESCE(json_extract(data,'$.chatId'),'') IN ('', ?2))`, afterSeq, chatID)
+	if err != nil {
+		return nil, true
+	}
+	defer rows.Close()
+	mutated := map[string]bool{}
+	for rows.Next() {
+		var rid string
+		if err := rows.Scan(&rid); err != nil {
+			return nil, true
+		}
+		if rid != "" {
+			mutated[rid] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, true
+	}
+	return mutated, false
+}
+
+func filterRunsAfter(runs []model.Run, afterSeq int64, mutatedOpts ...map[string]bool) []model.Run {
 	if afterSeq <= 0 || len(runs) == 0 {
 		return runs
 	}
+	var mutated map[string]bool
+	if len(mutatedOpts) > 0 {
+		mutated = mutatedOpts[0]
+	}
 	out := make([]model.Run, 0, len(runs))
 	for _, r := range runs {
-		if r.Sequence > afterSeq || r.Status == "starting" || r.Status == "running" || r.Status == "waiting_user" || r.Status == "cancelling" || r.Status == "unknown" || r.Status == "queued" || r.Status == "paused" {
+		if r.Sequence > afterSeq || mutated[r.ID] || r.Status == "starting" || r.Status == "running" || r.Status == "waiting_user" || r.Status == "cancelling" || r.Status == "unknown" || r.Status == "queued" || r.Status == "paused" {
 			out = append(out, r)
 		}
 	}
@@ -812,11 +877,35 @@ func (q *peerRequest) chat(_ http.ResponseWriter, r *http.Request) (any, error) 
 	if e != nil {
 		return nil, e
 	}
-	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
-	steps := r.URL.Query().Get("steps")
+	ctx := r.Context()
+	query := r.URL.Query()
+	hasBefore := query.Has("before")
+	through := query.Get("through")
+	afterSeq, _ := strconv.ParseInt(query.Get("after"), 10, 64)
+	if afterSeq < 0 {
+		afterSeq = 0
+	}
+	forwardPage := through != "" || (afterSeq > 0 && !hasBefore)
+	deltaMode := !forwardPage && hasBefore && b == 0 && afterSeq > 0
+	steps := query.Get("steps")
 	allowWorkspace := q.policy.level.Allows(p.AccessWorkspace)
 	lazySteps := steps == "lazy" || steps == "collapsed"
-	page, e := q.host.App.Store.ChatPageWithOptions(r.Context(), r.PathValue("id"), b, l, store.PageOptions{LazyToolOutputs: lazySteps || r.URL.Query().Get("toolOutput") == "lazy", LazySteps: lazySteps})
+	opts := store.PageOptions{
+		LazyToolOutputs: lazySteps || query.Get("toolOutput") == "lazy",
+		LazySteps:       lazySteps,
+	}
+	if forwardPage {
+		opts.ThroughID = through
+		opts.After = afterSeq
+	}
+
+	tx, err := q.host.App.Store.ReadDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	page, e := q.host.App.Store.ChatPageTx(ctx, tx, r.PathValue("id"), b, l, opts)
 	if e != nil {
 		return nil, e
 	}
@@ -828,7 +917,12 @@ func (q *peerRequest) chat(_ http.ResponseWriter, r *http.Request) (any, error) 
 			windowMinSeq = run.Sequence
 		}
 	}
-	page.Runs = filterRunsAfter(page.Runs, afterSeq)
+	if deltaMode {
+		mutated, keepAll := mutatedRunIDsSinceTx(ctx, tx, afterSeq, page.Chat.ID)
+		if !keepAll {
+			page.Runs = filterRunsAfter(page.Runs, afterSeq, mutated)
+		}
+	}
 	for i := range page.Runs {
 		peerRun(&page.Runs[i], allowWorkspace)
 		projectPeerSteps(&page.Runs[i], steps)
@@ -836,16 +930,16 @@ func (q *peerRequest) chat(_ http.ResponseWriter, r *http.Request) (any, error) 
 	for i := range page.Sessions {
 		peerSession(&page.Sessions[i], allowWorkspace)
 	}
-	page.Requests, e = q.pageRequests(r.Context(), page.Chat.ID, "", page.Runs)
+	page.Requests, e = q.pageRequestsQuery(ctx, tx, page.Chat.ID, "", page.Runs)
 	if e != nil {
 		return nil, e
 	}
 	var delegations *model.ChatDelegations
-	if d, dErr := q.scopedChatDelegations(r.Context(), page.Chat.ID); dErr == nil {
+	if d, dErr := q.scopedChatDelegationsTx(ctx, tx, page.Chat.ID); dErr == nil {
 		delegations = &d
-		page.Requests = q.appendDelegatedChildRequests(r.Context(), page.Requests, d)
+		page.Requests = q.appendDelegatedChildRequestsQuery(ctx, tx, page.Requests, d)
 	}
-	queued, e := store.List[model.Run](r.Context(), q.host.App.Store.DB, `SELECT `+store.RunWithWaitingOn+` FROM runs r
+	queued, e := store.List[model.Run](ctx, tx, `SELECT `+store.RunWithWaitingOn+` FROM runs r
 		LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'
 		WHERE r.chat_id=? AND r.status='queued' AND coalesce(json_extract(r.data,'$.superseded'),0)=0 ORDER BY r.sequence ASC`, page.Chat.ID)
 	if e != nil {
@@ -862,12 +956,12 @@ func (q *peerRequest) chat(_ http.ResponseWriter, r *http.Request) (any, error) 
 		WindowMinSequence int64                  `json:"windowMinSequence,omitempty"`
 	}{page, queued, delegations, windowRunIDs, windowMinSeq}, nil
 }
-func (q *peerRequest) pageRequests(ctx context.Context, chat, session string, runs []model.Run) ([]model.Request, error) {
+func (q *peerRequest) pageRequestsQuery(ctx context.Context, db store.Queryer, chat, session string, runs []model.Run) ([]model.Request, error) {
 	ids := make([]string, 0, len(runs))
 	for _, run := range runs {
 		ids = append(ids, run.ID)
 	}
-	return store.List[model.Request](ctx, q.host.App.Store.DB, `SELECT q.data FROM requests q
+	return store.List[model.Request](ctx, db, `SELECT q.data FROM requests q
 		JOIN runs r ON r.id=q.run_id WHERE (?1='' OR q.chat_id=?1) AND (?2='' OR r.session_id=?2)
 		AND (q.status='pending' OR q.run_id IN (SELECT value FROM json_each(?3))) ORDER BY q.rowid`, chat, session, store.JSON(ids))
 }
@@ -883,12 +977,36 @@ func (q *peerRequest) runs(_ http.ResponseWriter, r *http.Request) (any, error) 
 	if e != nil {
 		return nil, e
 	}
-	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
-	steps := r.URL.Query().Get("steps")
+	ctx := r.Context()
+	query := r.URL.Query()
+	hasBefore := query.Has("before")
+	through := query.Get("through")
+	afterSeq, _ := strconv.ParseInt(query.Get("after"), 10, 64)
+	if afterSeq < 0 {
+		afterSeq = 0
+	}
+	forwardPage := through != "" || (afterSeq > 0 && !hasBefore)
+	deltaMode := !forwardPage && hasBefore && b == 0 && afterSeq > 0
+	steps := query.Get("steps")
 	allowWorkspace := q.policy.level.Allows(p.AccessWorkspace)
 	sessionID := r.PathValue("id")
 	lazySteps := steps == "lazy" || steps == "collapsed"
-	page, e := q.host.App.Store.SessionRunPageWithOptions(r.Context(), sessionID, b, l, store.PageOptions{LazyToolOutputs: lazySteps || r.URL.Query().Get("toolOutput") == "lazy", LazySteps: lazySteps})
+	opts := store.PageOptions{
+		LazyToolOutputs: lazySteps || query.Get("toolOutput") == "lazy",
+		LazySteps:       lazySteps,
+	}
+	if forwardPage {
+		opts.ThroughID = through
+		opts.After = afterSeq
+	}
+
+	tx, err := q.host.App.Store.ReadDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	page, e := q.host.App.Store.SessionRunPageTx(ctx, tx, sessionID, b, l, opts)
 	if e != nil {
 		return nil, e
 	}
@@ -900,23 +1018,33 @@ func (q *peerRequest) runs(_ http.ResponseWriter, r *http.Request) (any, error) 
 			windowMinSeq = run.Sequence
 		}
 	}
-	page.Runs = filterRunsAfter(page.Runs, afterSeq)
-	for i := range page.Runs {
-		peerRun(&page.Runs[i], allowWorkspace)
-		projectPeerSteps(&page.Runs[i], steps)
-	}
 	var sess *model.Session
-	if s, err := store.Get[model.Session](r.Context(), q.host.App.Store.DB, "SELECT data FROM sessions WHERE id=?", sessionID); err == nil {
+	chatID := ""
+	if s, sErr := store.Get[model.Session](ctx, tx, "SELECT data FROM sessions WHERE id=?", sessionID); sErr == nil {
+		chatID = s.ChatID
 		if s.Kind == "main" && strings.TrimSpace(s.Title) == "" && s.ChatID != "" {
 			var chatTitle string
-			if tErr := q.host.App.Store.DB.QueryRowContext(r.Context(), "SELECT COALESCE(json_extract(data,'$.title'),'') FROM chats WHERE id=?", s.ChatID).Scan(&chatTitle); tErr == nil && chatTitle != "" {
+			if tErr := tx.QueryRowContext(ctx, "SELECT COALESCE(json_extract(data,'$.title'),'') FROM chats WHERE id=?", s.ChatID).Scan(&chatTitle); tErr == nil && chatTitle != "" {
 				s.Title = chatTitle
 			}
 		}
 		peerSession(&s, allowWorkspace)
 		sess = &s
 	}
-	queued, err := store.List[model.Run](r.Context(), q.host.App.Store.DB, `SELECT `+store.RunWithWaitingOn+` FROM runs r
+	if chatID == "" && len(page.Runs) > 0 {
+		chatID = page.Runs[0].ChatID
+	}
+	if deltaMode {
+		mutated, keepAll := mutatedRunIDsSinceTx(ctx, tx, afterSeq, chatID)
+		if !keepAll {
+			page.Runs = filterRunsAfter(page.Runs, afterSeq, mutated)
+		}
+	}
+	for i := range page.Runs {
+		peerRun(&page.Runs[i], allowWorkspace)
+		projectPeerSteps(&page.Runs[i], steps)
+	}
+	queued, err := store.List[model.Run](ctx, tx, `SELECT `+store.RunWithWaitingOn+` FROM runs r
 		LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'
 		WHERE r.session_id=? AND r.status='queued' AND coalesce(json_extract(r.data,'$.superseded'),0)=0 ORDER BY r.sequence ASC`, sessionID)
 	if err != nil {
@@ -925,12 +1053,12 @@ func (q *peerRequest) runs(_ http.ResponseWriter, r *http.Request) (any, error) 
 	for i := range queued {
 		peerRun(&queued[i], allowWorkspace)
 	}
-	requests, err := q.pageRequests(r.Context(), "", sessionID, page.Runs)
+	requests, err := q.pageRequestsQuery(ctx, tx, "", sessionID, page.Runs)
 	var delegations *model.ChatDelegations
-	if err == nil && sess != nil && sess.ChatID != "" {
-		if d, dErr := q.scopedChatDelegations(r.Context(), sess.ChatID); dErr == nil {
+	if err == nil && chatID != "" {
+		if d, dErr := q.scopedChatDelegationsTx(ctx, tx, chatID); dErr == nil {
 			delegations = &d
-			requests = q.appendDelegatedChildRequests(r.Context(), requests, d)
+			requests = q.appendDelegatedChildRequestsQuery(ctx, tx, requests, d)
 		}
 	}
 	page.Requests = requests
@@ -1634,15 +1762,33 @@ func (q *peerRequest) pinned(w http.ResponseWriter, r *http.Request) (any, error
 }
 
 func (h *Host) peerEventVisible(ctx context.Context, scope model.SharedScope, allowWorks bool, chat string, e *model.Event) (bool, error) {
-	if chat == "" && e.Type == "provider-usage" {
-		e.NodeID = h.App.Store.DeviceID
-		return true, nil
+	if e.ChatID == "" {
+		if chat != "" {
+			return false, nil
+		}
+		if realtime.IsRemoteOverviewEvent(e.Type) {
+			e.NodeID = h.App.Store.DeviceID
+			return true, nil
+		}
+		if allowWorks && realtime.IsRemoteWorksEvent(e.Type) {
+			if e.Type == "agent-memory" && e.AgentID != "" {
+				var visible string
+				err := h.App.Store.ReadDB().QueryRowContext(ctx,
+					"SELECT agent_id FROM peer_agents WHERE hub=?1 AND space=?2 AND agent_id=?3",
+					scope.HubID, scope.SpaceID, e.AgentID).Scan(&visible)
+				if errors.Is(err, sql.ErrNoRows) {
+					return false, nil
+				}
+				if err != nil {
+					return false, err
+				}
+			}
+			e.NodeID = h.App.Store.DeviceID
+			return true, nil
+		}
+		return false, nil
 	}
-	if allowWorks && e.ChatID == "" && realtime.IsWorksEvent(e.Type) {
-		e.NodeID = h.App.Store.DeviceID
-		return true, nil
-	}
-	if e.ChatID == "" || (chat != "" && e.ChatID != chat) {
+	if chat != "" && e.ChatID != chat {
 		return false, nil
 	}
 	e.NodeID = h.App.Store.DeviceID
@@ -1719,47 +1865,48 @@ func (q *peerRequest) events(w http.ResponseWriter, r *http.Request) (any, error
 		Visible: func(e *model.Event) (bool, error) {
 			now := time.Now()
 			ver := q.host.policyVersion.Load()
-			if allowAdmin && chat == "" && e.Type == "agent-memory" && e.AgentID != "" {
-				if c, ok := agentVisCache[e.AgentID]; ok && c.version == ver && now.Before(c.until) {
-					if c.visible {
-						e.NodeID = q.host.App.Store.DeviceID
-					}
-					return c.visible, nil
-				}
-				var visible string
-				err := q.host.App.Store.ReadDB().QueryRowContext(ctx,
-					"SELECT agent_id FROM peer_agents WHERE hub=?1 AND space=?2 AND agent_id=?3",
-					q.actor.scope.HubID, q.actor.scope.SpaceID, e.AgentID).Scan(&visible)
-				if errors.Is(err, sql.ErrNoRows) {
-					if len(agentVisCache) >= maxStreamVisibilityCache {
-						clear(agentVisCache)
-					}
-					agentVisCache[e.AgentID] = cachedVisibility{visible: false, until: now.Add(streamAuthCacheTTL), version: ver}
+			if e.ChatID == "" {
+				if chat != "" {
 					return false, nil
 				}
-				if err != nil {
-					return false, err
+				if realtime.IsRemoteOverviewEvent(e.Type) {
+					e.NodeID = q.host.App.Store.DeviceID
+					return true, nil
 				}
-				if len(agentVisCache) >= maxStreamVisibilityCache {
-					clear(agentVisCache)
+				allowWorksEvent := works || (allowAdmin && (e.Type == "agent-memory" || e.Type == "script-decision"))
+				if allowWorksEvent && realtime.IsRemoteWorksEvent(e.Type) {
+					if e.Type == "agent-memory" && e.AgentID != "" {
+						if c, ok := agentVisCache[e.AgentID]; ok && c.version == ver && now.Before(c.until) {
+							if c.visible {
+								e.NodeID = q.host.App.Store.DeviceID
+							}
+							return c.visible, nil
+						}
+						var visible string
+						err := q.host.App.Store.ReadDB().QueryRowContext(ctx,
+							"SELECT agent_id FROM peer_agents WHERE hub=?1 AND space=?2 AND agent_id=?3",
+							q.actor.scope.HubID, q.actor.scope.SpaceID, e.AgentID).Scan(&visible)
+						if errors.Is(err, sql.ErrNoRows) {
+							if len(agentVisCache) >= maxStreamVisibilityCache {
+								clear(agentVisCache)
+							}
+							agentVisCache[e.AgentID] = cachedVisibility{visible: false, until: now.Add(streamAuthCacheTTL), version: ver}
+							return false, nil
+						}
+						if err != nil {
+							return false, err
+						}
+						if len(agentVisCache) >= maxStreamVisibilityCache {
+							clear(agentVisCache)
+						}
+						agentVisCache[e.AgentID] = cachedVisibility{visible: true, until: now.Add(streamAuthCacheTTL), version: ver}
+					}
+					e.NodeID = q.host.App.Store.DeviceID
+					return true, nil
 				}
-				agentVisCache[e.AgentID] = cachedVisibility{visible: true, until: now.Add(streamAuthCacheTTL), version: ver}
-				e.NodeID = q.host.App.Store.DeviceID
-				return true, nil
+				return false, nil
 			}
-			if allowAdmin && chat == "" && e.Type == "script-decision" {
-				e.NodeID = q.host.App.Store.DeviceID
-				return true, nil
-			}
-			if chat == "" && e.Type == "provider-usage" {
-				e.NodeID = q.host.App.Store.DeviceID
-				return true, nil
-			}
-			if works && e.ChatID == "" && realtime.IsWorksEvent(e.Type) {
-				e.NodeID = q.host.App.Store.DeviceID
-				return true, nil
-			}
-			if e.ChatID == "" || (chat != "" && e.ChatID != chat) {
+			if chat != "" && e.ChatID != chat {
 				return false, nil
 			}
 			if c, ok := chatVisCache[e.ChatID]; ok && c.version == ver && now.Before(c.until) {
@@ -1814,4 +1961,159 @@ func (q *peerRequest) saveAgentSelection(w http.ResponseWriter, r *http.Request)
 	}
 	sanitizePeerAgent(&agent, q.policy.level)
 	return agent, nil
+}
+
+func sanitizePeerWorkingCopies(copies []model.WorkingCopy, allowWorkspace bool) []model.WorkingCopy {
+	if copies == nil {
+		return []model.WorkingCopy{}
+	}
+	if allowWorkspace {
+		return copies
+	}
+	out := make([]model.WorkingCopy, len(copies))
+	for i, wc := range copies {
+		wc.Scope = model.Scope{}
+		if len(wc.Checkouts) > 0 {
+			checkouts := make([]model.CopyCheckout, len(wc.Checkouts))
+			for j, c := range wc.Checkouts {
+				c.Path = ""
+				c.GitDir = ""
+				if c.Source != "" {
+					c.Source = filepath.Base(c.Source)
+				}
+				checkouts[j] = c
+			}
+			wc.Checkouts = checkouts
+		}
+		out[i] = wc
+	}
+	return out
+}
+
+func (q *peerRequest) agentWorkingCopies(_ http.ResponseWriter, r *http.Request) (any, error) {
+	copies, err := q.host.App.WorkingCopies(r.Context(), r.PathValue("id"))
+	if err != nil {
+		return nil, err
+	}
+	return sanitizePeerWorkingCopies(copies, q.policy.level.Allows(p.AccessWorkspace)), nil
+}
+
+func (q *peerRequest) projectWorkingCopies(_ http.ResponseWriter, r *http.Request) (any, error) {
+	copies, err := q.host.App.ProjectWorkingCopies(r.Context(), r.PathValue("id"))
+	if err != nil {
+		return nil, err
+	}
+	return sanitizePeerWorkingCopies(copies, q.policy.level.Allows(p.AccessWorkspace)), nil
+}
+
+// loadPeerProjectsTx loads peer-allowed projects inside the overview read
+// transaction, filtering out disallowed roots and stripping WorktreeSetup.
+func loadPeerProjectsTx(ctx context.Context, tx store.Queryer, storeDir string) ([]model.Project, error) {
+	dataDir, err := workspace.Canonical(storeDir)
+	if err != nil {
+		return nil, err
+	}
+	projects, err := store.List[model.Project](ctx, tx, "SELECT data FROM projects ORDER BY COALESCE(json_extract(data,'$.createdAt'),''), id")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.Project, 0, len(projects))
+	for _, proj := range projects {
+		allowed := true
+		for _, root := range proj.Roots {
+			if !workspace.PeerAllowsRoot(root.Path, dataDir) {
+				allowed = false
+				break
+			}
+		}
+		if !allowed {
+			continue
+		}
+		proj.WorktreeSetup = nil
+		out = append(out, proj)
+	}
+	return out, nil
+}
+
+// loadPeerAgentGroupsTx computes available (non-archived, ready) directory groups
+// per Agent strictly from SQLite inside the overview read transaction, avoiding
+// any Git subprocess overhead or leaking host paths.
+func loadPeerAgentGroupsTx(ctx context.Context, tx store.Queryer, agents []model.Agent) map[string][]p.Group {
+	if len(agents) == 0 {
+		return nil
+	}
+	projectGroupsCache := map[string][]p.Group{}
+	loadOwnerGroups := func(project bool, ownerID string) []p.Group {
+		if project {
+			if cached, ok := projectGroupsCache[ownerID]; ok {
+				return cached
+			}
+		}
+		copyTable, wtTable, col := "working_copies", "worktrees", "agent_id"
+		if project {
+			copyTable, wtTable, col = "project_working_copies", "project_worktrees", "project_id"
+		}
+		groups, err := store.List[model.DirectoryGroup](ctx, tx, "SELECT data FROM "+copyTable+" WHERE "+col+"=? ORDER BY rowid DESC", ownerID)
+		if err != nil || len(groups) == 0 {
+			if project {
+				projectGroupsCache[ownerID] = nil
+			}
+			return nil
+		}
+		checkouts, err := store.List[model.CopyCheckout](ctx, tx, "SELECT data FROM "+wtTable+" WHERE "+col+"=?", ownerID)
+		if err != nil {
+			if project {
+				projectGroupsCache[ownerID] = nil
+			}
+			return nil
+		}
+		byID := make(map[string]model.CopyCheckout, len(checkouts))
+		for _, c := range checkouts {
+			byID[c.ID] = c
+		}
+		var ready []p.Group
+		for _, g := range groups {
+			if g.Archived || len(g.WorktreeIDs) == 0 {
+				continue
+			}
+			ok := true
+			for _, wtID := range g.WorktreeIDs {
+				c, exists := byID[wtID]
+				if !exists || !c.Ready || c.Error != "" {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+			ready = append(ready, p.Group{ID: g.ID, Name: g.Name, State: "ready"})
+		}
+		if project {
+			projectGroupsCache[ownerID] = ready
+		}
+		return ready
+	}
+
+	var out map[string][]p.Group
+	for _, a := range agents {
+		var groups []p.Group
+		if a.Profile.ProjectID != "" {
+			var exists bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)", a.Profile.ProjectID).Scan(&exists); err == nil && exists {
+				groups = loadOwnerGroups(true, a.Profile.ProjectID)
+			} else {
+				groups = loadOwnerGroups(false, a.ID)
+			}
+		} else {
+			groups = loadOwnerGroups(false, a.ID)
+		}
+		if len(groups) > 0 {
+			if out == nil {
+				out = make(map[string][]p.Group, len(agents))
+			}
+			out[a.ID] = groups
+		}
+	}
+	return out
 }

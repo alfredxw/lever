@@ -271,6 +271,8 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 	var previousRoute string
 	var loggedRoute string
 	var previousLevel p.AccessLevel
+	var prevOnline bool
+	var prevStatusRoute string
 	var overviewDirty atomic.Bool
 	overviewDirty.Store(true)
 	var lastOverviewAt time.Time
@@ -280,8 +282,26 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 	var watchCursor int64
 	var watchEpoch string
 	var offlineBackoff time.Duration
+	var overviewFailBackoff time.Duration
 	const minOverviewRefreshGap = 500 * time.Millisecond
 	const minRelayOverviewRefreshGap = 1500 * time.Millisecond
+	publishNodeOverview := func(nodeID string, seq int64, epoch string) {
+		if nodeID == "" {
+			return
+		}
+		broker := h.getLocalRealtimeBroker()
+		if broker == nil {
+			return
+		}
+		ev := model.Event{
+			Type:     "node-overview",
+			NodeID:   nodeID,
+			Sequence: seq,
+			Epoch:    epoch,
+		}
+		_, _ = broker.PublishNoHistory(realtime.NodeOverviewChannel(nodeID), ev)
+		_, _ = broker.PublishNoHistory(realtime.LocalOverviewChannel, ev)
+	}
 	n.probeDirty.Store(true)
 	for ctx.Err() == nil {
 		status := n.router.Status()
@@ -323,6 +343,9 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			h.forgetRevokedDirectPeer(ctx, status.NodeID, status.PublicKey)
 			return
 		}
+		statusTransitioned := status.Online != prevOnline || status.Route != prevStatusRoute
+		prevOnline = status.Online
+		prevStatusRoute = status.Route
 		if status.Denied {
 			h.nodesMu.Lock()
 			n.view = NodeOverview{}
@@ -330,13 +353,18 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			previousRoute = ""
 			previousLevel = ""
 			lastOverviewETag = ""
+			overviewFailBackoff = 0
 			overviewDirty.Store(true)
 			watchCursorMu.Lock()
 			watchCursor, watchEpoch = 0, ""
 			watchCursorMu.Unlock()
 		} else if status.Route == "" {
 			previousRoute = ""
+			overviewFailBackoff = 0
 			overviewDirty.Store(true)
+			watchCursorMu.Lock()
+			watchCursor, watchEpoch = 0, ""
+			watchCursorMu.Unlock()
 		}
 		routeOrLevelChanged := previousRoute != status.Route || previousLevel != status.AccessLevel
 		wantOverview := !status.Denied && status.Route != "" && (routeOrLevelChanged || overviewDirty.Load())
@@ -351,6 +379,9 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 				overviewCooldown = gap
 			}
 		}
+		overviewUpdated := false
+		var publishedSeq int64
+		var publishedEpoch string
 		if wantOverview {
 			overviewTimeout := 8 * time.Second
 			if status.Route == "relay" {
@@ -391,10 +422,13 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 				lastOverviewETag = ""
 				overviewDirty.Store(true)
 				n.probeDirty.Store(true)
+				overviewFailBackoff = 0
+				overviewUpdated = true
 			} else if notModified {
 				n.lastSyncedAt = time.Now().UTC()
 				previousRoute, previousLevel = status.Route, status.AccessLevel
 				overviewDirty.Store(false)
+				overviewFailBackoff = 0
 			} else if err == nil && view.Node.NodeID == status.NodeID && bytes.Equal(view.Node.PublicKey, status.PublicKey) {
 				view.TagResources()
 				n.view = view
@@ -402,21 +436,43 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 				lastOverviewETag = respETag
 				previousRoute, previousLevel = status.Route, status.AccessLevel
 				overviewDirty.Store(false)
-				watchCursorMu.Lock()
-				if watchCursor == 0 {
-					watchCursor = view.Cursor
-					if view.SyncCursor != nil {
-						watchEpoch = view.SyncCursor.Epoch
-						if view.SyncCursor.Sequence > watchCursor {
-							watchCursor = view.SyncCursor.Sequence
-						}
+				overviewFailBackoff = 0
+				viewCursor := view.Cursor
+				viewEpoch := ""
+				if view.SyncCursor != nil {
+					viewEpoch = view.SyncCursor.Epoch
+					if view.SyncCursor.Sequence > viewCursor {
+						viewCursor = view.SyncCursor.Sequence
 					}
 				}
+				watchCursorMu.Lock()
+				if viewEpoch != "" && viewEpoch != watchEpoch {
+					watchEpoch = viewEpoch
+					watchCursor = viewCursor
+				} else if viewCursor > watchCursor {
+					watchCursor = viewCursor
+				}
 				watchCursorMu.Unlock()
+				overviewUpdated = true
+				publishedSeq = viewCursor
+				publishedEpoch = viewEpoch
 			} else if err != nil {
 				n.probeDirty.Store(true)
+				if overviewFailBackoff <= 0 {
+					overviewFailBackoff = 1500 * time.Millisecond
+				} else {
+					overviewFailBackoff = min(overviewFailBackoff*2, 8*time.Second)
+				}
 			}
 			h.nodesMu.Unlock()
+		}
+		if overviewUpdated || statusTransitioned {
+			if !overviewUpdated {
+				watchCursorMu.Lock()
+				publishedSeq, publishedEpoch = watchCursor, watchEpoch
+				watchCursorMu.Unlock()
+			}
+			publishNodeOverview(status.NodeID, publishedSeq, publishedEpoch)
 		}
 		wantRoute := status.Route
 		if watched != wantRoute || (watchDone != nil && closed(watchDone)) {
@@ -441,9 +497,28 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 					h.nodesMu.RUnlock()
 				}
 				nodeID := status.NodeID
+				watchStarted := time.Now()
 				go func(done chan struct{}, after int64, ep string) {
 					defer cancel()
-					defer close(done)
+					defer func() {
+						close(done)
+						if child.Err() != nil {
+							return
+						}
+						if time.Since(watchStarted) >= time.Second {
+							n.pokeWatch()
+							return
+						}
+						go func() {
+							timer := time.NewTimer(time.Second)
+							defer timer.Stop()
+							select {
+							case <-ctx.Done():
+							case <-timer.C:
+								n.pokeWatch()
+							}
+						}()
+					}()
 					q := "scope=all&live=1&toolOutput=lazy&after=" + strconv.FormatInt(after, 10)
 					if ep != "" {
 						q += "&epoch=" + ep
@@ -503,6 +578,9 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			offlineBackoff = 0
 			if overviewCooldown > 0 && overviewCooldown < wait {
 				wait = overviewCooldown
+			}
+			if overviewFailBackoff > 0 && overviewFailBackoff < wait {
+				wait = overviewFailBackoff
 			}
 		} else {
 			if offlineBackoff <= 0 {

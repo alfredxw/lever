@@ -138,7 +138,16 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		if in.Action == "add_browse_root" {
 			return h.addBrowseRoot(ctx, in.Path)
 		}
-		_, err := h.App.Store.DB.ExecContext(ctx, "DELETE FROM remote_browse_roots WHERE id=?", in.ID)
+		err := h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+			res, err := tx.ExecContext(ctx, "DELETE FROM remote_browse_roots WHERE id=?", in.ID)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				return store.Event(tx, model.Event{Type: "peer-visibility"})
+			}
+			return nil
+		})
 		return true, err
 	case "local_only":
 		table := ""
@@ -158,8 +167,19 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 			if n, _ := result.RowsAffected(); n != 1 {
 				return sql.ErrNoRows
 			}
-			_, err = tx.Exec("UPDATE remote_memberships SET epoch=?", p.NewID())
-			return err
+			if _, err = tx.Exec("UPDATE remote_memberships SET epoch=?", p.NewID()); err != nil {
+				return err
+			}
+			if table == "agents" {
+				if err := store.Event(tx, model.Event{Type: "agents"}); err != nil {
+					return err
+				}
+			} else {
+				if err := store.Event(tx, model.Event{Type: "chats", ChatID: in.ID}); err != nil {
+					return err
+				}
+			}
+			return store.Event(tx, model.Event{Type: "peer-visibility"})
 		})
 		if err == nil {
 			h.invalidateAllPeerRealtime(false)
@@ -435,10 +455,15 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 			return nil, errors.New("automatic trust requires a personal space")
 		}
 		if !isPersonal {
-			_, err := h.App.Store.DB.ExecContext(ctx, `INSERT INTO remote_access(hub,space,level,read_only,confirm)
-				VALUES(?,?,coalesce(nullif(?,''),'workspace'),coalesce(?,0),coalesce(?,1))
-				ON CONFLICT(hub,space) DO UPDATE SET level=coalesce(nullif(?,''),level),read_only=coalesce(?,read_only),confirm=coalesce(?,confirm)`,
-				in.Scope.HubID, in.Scope.SpaceID, in.AccessLevel, in.ReadOnlyFS, in.RequireApproval, in.AccessLevel, in.ReadOnlyFS, in.RequireApproval)
+			err := h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+				if _, err := tx.Exec(`INSERT INTO remote_access(hub,space,level,read_only,confirm)
+					VALUES(?,?,coalesce(nullif(?,''),'workspace'),coalesce(?,0),coalesce(?,1))
+					ON CONFLICT(hub,space) DO UPDATE SET level=coalesce(nullif(?,''),level),read_only=coalesce(?,read_only),confirm=coalesce(?,confirm)`,
+					in.Scope.HubID, in.Scope.SpaceID, in.AccessLevel, in.ReadOnlyFS, in.RequireApproval, in.AccessLevel, in.ReadOnlyFS, in.RequireApproval); err != nil {
+					return err
+				}
+				return store.Event(tx, model.Event{Type: "peer-visibility"})
+			})
 			if err == nil {
 				h.invalidatePeerRealtimeScope(in.Scope, false)
 				h.notifyHubPolicy(in.Scope, "")
@@ -446,15 +471,17 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 			return true, err
 		}
 		err = h.App.Store.Write(ctx, func(tx *sql.Tx) error {
-			_, err := tx.Exec(`INSERT INTO remote_access(hub,space,level,read_only,confirm)
+			if _, err := tx.Exec(`INSERT INTO remote_access(hub,space,level,read_only,confirm)
 				SELECT m.hub,m.space,coalesce(nullif(?1,''),'workspace'),coalesce(?2,0),CASE WHEN m.origin='' THEN 0 ELSE coalesce(?3,0) END
 				FROM remote_memberships m WHERE `+personalExecCond+`
 				ON CONFLICT(hub,space) DO UPDATE SET
 					level=coalesce(nullif(?1,''),remote_access.level),
 					read_only=coalesce(?2,remote_access.read_only),
 					confirm=CASE WHEN (SELECT origin FROM remote_memberships WHERE hub=remote_access.hub AND space=remote_access.space)='' THEN 0 ELSE coalesce(?3,remote_access.confirm) END`,
-				in.AccessLevel, in.ReadOnlyFS, in.RequireApproval)
-			return err
+				in.AccessLevel, in.ReadOnlyFS, in.RequireApproval); err != nil {
+				return err
+			}
+			return store.Event(tx, model.Event{Type: "peer-visibility"})
 		})
 		if err == nil {
 			h.invalidateAllPeerRealtime(false)
@@ -469,10 +496,26 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		}
 		h.configMu.Lock()
 		defer h.configMu.Unlock()
-		if isPersonal {
-			_, err = h.App.Store.DB.ExecContext(ctx, "UPDATE remote_memberships SET allow_delegation=? WHERE "+personalExecCond, in.Enabled)
-		} else {
-			_, err = h.App.Store.DB.ExecContext(ctx, "UPDATE remote_memberships SET allow_delegation=? WHERE hub=? AND space=?", in.Enabled, in.Scope.HubID, in.Scope.SpaceID)
+		err = h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+			if isPersonal {
+				if _, err := tx.Exec("UPDATE remote_memberships SET allow_delegation=? WHERE "+personalExecCond, in.Enabled); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec("UPDATE remote_memberships SET allow_delegation=? WHERE hub=? AND space=?", in.Enabled, in.Scope.HubID, in.Scope.SpaceID); err != nil {
+					return err
+				}
+			}
+			return store.Event(tx, model.Event{Type: "peer-visibility"})
+		})
+		if err == nil {
+			if isPersonal {
+				h.invalidateAllPeerRealtime(false)
+				h.notifyHubPolicyAll("")
+			} else {
+				h.invalidatePeerRealtimeScope(in.Scope, false)
+				h.notifyHubPolicy(in.Scope, "")
+			}
 		}
 		return true, err
 	case "expose_all":
@@ -483,16 +526,26 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		defer h.configMu.Unlock()
 		err = h.App.Store.Write(ctx, func(tx *sql.Tx) error {
 			if in.Enabled {
-				if _, err := tx.Exec("UPDATE agents SET data=json_remove(data,'$.localOnly') WHERE coalesce(json_extract(data,'$.archived'),0)=0 AND coalesce(json_extract(data,'$.localOnly'),0)!=0"); err != nil {
+				res, err := tx.Exec("UPDATE agents SET data=json_remove(data,'$.localOnly') WHERE coalesce(json_extract(data,'$.archived'),0)=0 AND coalesce(json_extract(data,'$.localOnly'),0)!=0")
+				if err != nil {
 					return err
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					if err := store.Event(tx, model.Event{Type: "agents"}); err != nil {
+						return err
+					}
 				}
 			}
 			if isPersonal {
-				_, err := tx.Exec("UPDATE remote_memberships SET expose_all=? WHERE "+personalExecCond, in.Enabled)
-				return err
+				if _, err := tx.Exec("UPDATE remote_memberships SET expose_all=? WHERE "+personalExecCond, in.Enabled); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec("UPDATE remote_memberships SET expose_all=? WHERE hub=? AND space=?", in.Enabled, in.Scope.HubID, in.Scope.SpaceID); err != nil {
+					return err
+				}
 			}
-			_, err := tx.Exec("UPDATE remote_memberships SET expose_all=? WHERE hub=? AND space=?", in.Enabled, in.Scope.HubID, in.Scope.SpaceID)
-			return err
+			return store.Event(tx, model.Event{Type: "peer-visibility"})
 		})
 		if err == nil {
 			if isPersonal {
@@ -513,25 +566,39 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		err = h.App.Store.Write(ctx, func(tx *sql.Tx) error {
 			if in.Action == "hide" {
 				if isPersonal {
-					_, err := tx.Exec("DELETE FROM hub_exposed_agents WHERE agent_id=? AND EXISTS(SELECT 1 FROM remote_memberships m WHERE m.hub=hub_exposed_agents.hub AND m.space=hub_exposed_agents.space AND "+personalExecCond+")", in.AgentID)
-					return err
+					if _, err := tx.Exec("DELETE FROM hub_exposed_agents WHERE agent_id=? AND EXISTS(SELECT 1 FROM remote_memberships m WHERE m.hub=hub_exposed_agents.hub AND m.space=hub_exposed_agents.space AND "+personalExecCond+")", in.AgentID); err != nil {
+						return err
+					}
+				} else {
+					if _, err := tx.Exec("DELETE FROM hub_exposed_agents WHERE hub=? AND space=? AND agent_id=?", in.Scope.HubID, in.Scope.SpaceID, in.AgentID); err != nil {
+						return err
+					}
 				}
-				_, err := tx.Exec("DELETE FROM hub_exposed_agents WHERE hub=? AND space=? AND agent_id=?", in.Scope.HubID, in.Scope.SpaceID, in.AgentID)
-				return err
+				return store.Event(tx, model.Event{Type: "peer-visibility"})
 			}
 			var id string
 			if err := tx.QueryRow("SELECT id FROM agents WHERE id=? AND coalesce(json_extract(data,'$.archived'),0)=0", in.AgentID).Scan(&id); err != nil {
 				return err
 			}
-			if _, err := tx.Exec("UPDATE agents SET data=json_remove(data,'$.localOnly') WHERE id=? AND coalesce(json_extract(data,'$.localOnly'),0)!=0", id); err != nil {
+			res, err := tx.Exec("UPDATE agents SET data=json_remove(data,'$.localOnly') WHERE id=? AND coalesce(json_extract(data,'$.localOnly'),0)!=0", id)
+			if err != nil {
 				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				if err := store.Event(tx, model.Event{Type: "agents"}); err != nil {
+					return err
+				}
 			}
 			if isPersonal {
-				_, err := tx.Exec("INSERT OR IGNORE INTO hub_exposed_agents SELECT hub,space,? FROM remote_memberships WHERE "+personalExecCond, id)
-				return err
+				if _, err := tx.Exec("INSERT OR IGNORE INTO hub_exposed_agents SELECT hub,space,? FROM remote_memberships WHERE "+personalExecCond, id); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec("INSERT OR IGNORE INTO hub_exposed_agents VALUES(?,?,?)", in.Scope.HubID, in.Scope.SpaceID, id); err != nil {
+					return err
+				}
 			}
-			_, err := tx.Exec("INSERT OR IGNORE INTO hub_exposed_agents VALUES(?,?,?)", in.Scope.HubID, in.Scope.SpaceID, id)
-			return err
+			return store.Event(tx, model.Event{Type: "peer-visibility"})
 		})
 		if err == nil {
 			if isPersonal {
