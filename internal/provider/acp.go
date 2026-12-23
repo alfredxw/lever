@@ -64,6 +64,7 @@ type acpRuntime struct {
 	interruptDone         <-chan struct{}
 	items            map[string]model.Item
 	tools            map[string]*acpToolState
+	toolUpdated      chan struct{}
 	subagents        map[string]*subagent
 	assets           string
 	runID            string
@@ -409,6 +410,23 @@ func (state acpState) activeModelContextWindow() int64 {
 	return 0
 }
 
+func (state acpState) hasMode(id string) bool {
+	if id == "" {
+		return false
+	}
+	if option := state.option(acp.SessionConfigOptionCategoryMode); option != nil {
+		return slices.ContainsFunc(acpChoices(option), func(value acp.SessionConfigSelectOption) bool {
+			return string(value.Value) == id
+		})
+	}
+	if state.Modes != nil {
+		return slices.ContainsFunc(state.Modes.AvailableModes, func(mode acp.SessionMode) bool {
+			return string(mode.Id) == id
+		})
+	}
+	return false
+}
+
 func (state acpState) activeModelImages() *bool {
 	if option := state.option(acp.SessionConfigOptionCategoryModel); option != nil {
 		for _, value := range acpChoices(option) {
@@ -665,6 +683,7 @@ func (c *acpRuntime) resetTurnState(config model.Provider, sink Sink, assets, ru
 	c.assets = assets
 	c.runID = runID
 	c.active = false
+	c.signalToolUpdateLocked()
 	c.modeTouched = false
 	c.orphanedBackground = false
 	c.promptStarted = nil
@@ -849,6 +868,7 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 		if poolEnabled && canPark && err == nil && ctx.Err() == nil && !interrupted.Load() && !modeTouched && !orphaned && res.nativeID != "" && res.alive() {
 			c.mu.Lock()
 			c.active = false
+			c.signalToolUpdateLocked()
 			c.sink = nil
 			c.mu.Unlock()
 			if res.mcpRelay != nil {
@@ -863,6 +883,7 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 		if orphaned {
 			c.mu.Lock()
 			c.active = false
+			c.signalToolUpdateLocked()
 			c.sink = nil
 			c.mu.Unlock()
 			if c.conn != nil && session != "" {
@@ -988,7 +1009,7 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 	selection := in.Selection
 	if c.preset != nil {
 		selection.Permission = c.preset.nativeMode
-	} else if c.dshPreset != nil && state.option(acp.SessionConfigOptionCategoryMode) == nil && state.Modes == nil {
+	} else if c.dshPreset != nil && !state.hasMode(selection.Permission) {
 		selection.Permission = ""
 	}
 	if err = c.applySelection(setup, &state, selection); err != nil {
@@ -1157,6 +1178,7 @@ func (c *acpRuntime) prompt(ctx context.Context, prompt []acp.ContentBlock, outc
 	outputErr := c.err
 	c.setModelQueue(nil)
 	c.active = false
+	c.signalToolUpdateLocked()
 	c.mu.Unlock()
 	if outputErr != nil {
 		return outputErr
@@ -1399,6 +1421,58 @@ func (c *acpRuntime) traeQueueStatus(meta map[string]any) {
 	}
 }
 
+const acpPermissionToolCacheWait = 200 * time.Millisecond
+
+func (c *acpRuntime) isSameSessionLocked(sessionID acp.SessionId) bool {
+	if sessionID == c.session {
+		return true
+	}
+	return c.antigravity && c.sessionDB != nil && sessionID != "" &&
+		c.sessionDB.ownsChildSession(string(c.session), string(sessionID))
+}
+
+func (c *acpRuntime) signalToolUpdateLocked() {
+	if c.toolUpdated != nil {
+		close(c.toolUpdated)
+		c.toolUpdated = nil
+	}
+}
+
+// acp-go-sdk dispatches inbound requests concurrently with queued notifications,
+// so a preceding tool_call update may still be in flight when an id-only
+// session/request_permission arrives.
+func (c *acpRuntime) waitForPermissionToolLocked(ctx context.Context, sessionID acp.SessionId, callID string) {
+	if callID == "" || c.tools[callID] != nil {
+		return
+	}
+	var runtimeDone <-chan struct{}
+	if c.ctx != nil {
+		runtimeDone = c.ctx.Done()
+	}
+	timer := time.NewTimer(acpPermissionToolCacheWait)
+	defer timer.Stop()
+	for c.active && c.isSameSessionLocked(sessionID) && c.sink != nil && c.tools[callID] == nil {
+		if c.toolUpdated == nil {
+			c.toolUpdated = make(chan struct{})
+		}
+		ch := c.toolUpdated
+		c.mu.Unlock()
+		select {
+		case <-ch:
+			c.mu.Lock()
+		case <-timer.C:
+			c.mu.Lock()
+			return
+		case <-ctx.Done():
+			c.mu.Lock()
+			return
+		case <-runtimeDone:
+			c.mu.Lock()
+			return
+		}
+	}
+}
+
 func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMessage) (any, *acp.RequestError) {
 	switch method {
 	case "session/request_permission":
@@ -1407,10 +1481,7 @@ func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMess
 			return nil, acp.NewInvalidParams(err.Error())
 		}
 		c.mu.Lock()
-		sameSession := params.SessionId == c.session
-		if !sameSession && c.antigravity && c.sessionDB != nil && params.SessionId != "" {
-			sameSession = c.sessionDB.ownsChildSession(string(c.session), string(params.SessionId))
-		}
+		sameSession := c.isSameSessionLocked(params.SessionId)
 		active := c.active && sameSession
 		sink := c.sink
 		autoApprove := c.dshAutoApprove
@@ -1420,11 +1491,19 @@ func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMess
 		if active && !interaction && autoApprove && len(params.Options) > 0 {
 			autoOption, autoSelected = selectACPAutoApproveOption(params.Options)
 		}
+		callID := string(params.ToolCall.ToolCallId)
+		if active && sink != nil && len(params.Options) > 0 && !autoSelected && !interaction &&
+			acpPermissionNeedsToolCache(params.ToolCall) {
+			c.waitForPermissionToolLocked(ctx, params.SessionId, callID)
+			sameSession = c.isSameSessionLocked(params.SessionId)
+			active = c.active && sameSession
+			sink = c.sink
+		}
 		var cachedTool *acpToolState
 		var finishErr error
 		if active && sink != nil && len(params.Options) > 0 && !autoSelected {
 			var knownTool bool
-			cachedTool, knownTool = c.tools[string(params.ToolCall.ToolCallId)]
+			cachedTool, knownTool = c.tools[callID]
 			if cachedTool != nil {
 				copied := *cachedTool
 				cachedTool = &copied

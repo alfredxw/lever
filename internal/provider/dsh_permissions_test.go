@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	acp "github.com/coder/acp-go-sdk"
 	"go.yaml.in/yaml/v3"
@@ -120,6 +121,8 @@ func (s *dshPermissionTestSink) Ask(_ context.Context, r model.Request) (model.A
 	return s.reply, nil
 }
 
+func (s *dshPermissionTestSink) Item(model.Item) error { return nil }
+
 func TestACPPermissionRequestEnrichesIDOnlyToolCallAndAutoApprovesDSHFullAccess(t *testing.T) {
 	t.Run("enriches id-only permission card from cached tool_call", func(t *testing.T) {
 		sink := &dshPermissionTestSink{
@@ -179,6 +182,84 @@ func TestACPPermissionRequestEnrichesIDOnlyToolCallAndAutoApprovesDSHFullAccess(
 		}
 	})
 
+	t.Run("waits for concurrent tool_call update before rendering id-only permission card", func(t *testing.T) {
+		sink := &dshPermissionTestSink{
+			reply: model.Answer{Allow: true, OptionID: "allow-once"},
+		}
+		c := &acpRuntime{
+			ctx:     t.Context(),
+			active:  true,
+			session: "sess-1",
+			sink:    sink,
+			cwd:     "/repo",
+			items:   map[string]model.Item{},
+			tools:   map[string]*acpToolState{},
+		}
+		permRaw, err := json.Marshal(acp.RequestPermissionRequest{
+			SessionId: "sess-1",
+			ToolCall:  acp.ToolCallUpdate{ToolCallId: "call_race"},
+			Options: []acp.PermissionOption{
+				{OptionId: "allow-once", Name: "Allow once", Kind: acp.PermissionOptionKindAllowOnce},
+				{OptionId: "reject-once", Name: "Reject", Kind: acp.PermissionOptionKindRejectOnce},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		updateRaw, err := json.Marshal(map[string]any{
+			"sessionId": "sess-1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    "call_race",
+				"title":         "bash",
+				"kind":          "other",
+				"status":        "in_progress",
+				"rawInput": map[string]any{
+					"command":       "ls /outside",
+					"justification": "Queued notification arrived after request_permission",
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		var res any
+		var reqErr *acp.RequestError
+		go func() {
+			defer close(done)
+			res, reqErr = c.handle(t.Context(), "session/request_permission", permRaw)
+		}()
+		// Wait until handle has entered the waiter loop before delivering tool_call.
+		deadline := time.Now().Add(time.Second)
+		for {
+			c.mu.Lock()
+			waiting := c.toolUpdated != nil
+			c.mu.Unlock()
+			if waiting {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for request_permission to subscribe for tool_call")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if _, uErr := c.handle(t.Context(), "session/update", updateRaw); uErr != nil {
+			t.Fatalf("unexpected update err: %v", uErr)
+		}
+		<-done
+		if reqErr != nil {
+			t.Fatalf("unexpected reqErr: %v", reqErr)
+		}
+		resp, ok := res.(acp.RequestPermissionResponse)
+		if !ok || resp.Outcome.Selected == nil || resp.Outcome.Selected.OptionId != "allow-once" {
+			t.Fatalf("unexpected response: %#v", res)
+		}
+		if len(sink.asked) != 1 || sink.asked[0].Title != "bash" || !strings.Contains(sink.asked[0].Detail, "ls /outside") {
+			t.Fatalf("expected enriched approval after concurrent tool_call, got %+v", sink.asked)
+		}
+	})
+
 	t.Run("auto-approves fallback permission request under dsh full access without asking", func(t *testing.T) {
 		sink := &dshPermissionTestSink{}
 		c := &acpRuntime{
@@ -214,6 +295,43 @@ func TestACPPermissionRequestEnrichesIDOnlyToolCallAndAutoApprovesDSHFullAccess(
 			t.Fatalf("expected 0 interactive prompts under dsh full access, got %d", len(sink.asked))
 		}
 	})
+}
+
+func TestACPStateHasMode(t *testing.T) {
+	modeCat := acp.SessionConfigOptionCategoryMode
+	withConfig := acpState{
+		ConfigOptions: []acp.SessionConfigOption{{
+			Select: &acp.SessionConfigOptionSelect{
+				Id:           "mode",
+				Category:     &modeCat,
+				CurrentValue: "review-mode",
+				Options: acp.SessionConfigSelectOptions{
+					Ungrouped: &acp.SessionConfigSelectOptionsUngrouped{
+						{Value: "review-mode", Name: "Review"},
+						{Value: "build-mode", Name: "Build"},
+					},
+				},
+			},
+		}},
+	}
+	if !withConfig.hasMode("review-mode") || withConfig.hasMode(dshWorkspaceWrite) || withConfig.hasMode("") {
+		t.Fatalf("unexpected hasMode results for ConfigOptions state")
+	}
+
+	withLegacy := acpState{
+		Modes: &acp.SessionModeState{
+			CurrentModeId: "review-mode",
+			AvailableModes: []acp.SessionMode{
+				{Id: "review-mode", Name: "Review"},
+			},
+		},
+	}
+	if !withLegacy.hasMode("review-mode") || withLegacy.hasMode(dshWorkspaceWrite) {
+		t.Fatalf("unexpected hasMode results for legacy Modes state")
+	}
+	if (acpState{}).hasMode(dshWorkspaceWrite) {
+		t.Fatalf("empty state should not match any mode")
+	}
 }
 
 func TestLiveDSHDiscoveryAndPermissionSwitch(t *testing.T) {

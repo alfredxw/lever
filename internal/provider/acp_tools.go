@@ -53,6 +53,7 @@ func (c *acpRuntime) mergeToolCall(tool *acp.SessionUpdateToolCall) *acpToolStat
 	if tool.Meta != nil {
 		state.Meta = tool.Meta
 	}
+	c.signalToolUpdateLocked()
 	return state
 }
 
@@ -87,6 +88,7 @@ func (c *acpRuntime) mergeToolCallUpdate(tool *acp.SessionToolCallUpdate) *acpTo
 	if tool.Meta != nil {
 		state.Meta = tool.Meta
 	}
+	c.signalToolUpdateLocked()
 	return state
 }
 
@@ -607,6 +609,14 @@ func formatACPDiff(diff *acp.ToolCallContentDiff) string {
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func acpPermissionNeedsToolCache(tc acp.ToolCallUpdate) bool {
+	if tc.ToolCallId == "" {
+		return false
+	}
+	hasTitle := tc.Title != nil && strings.TrimSpace(*tc.Title) != ""
+	return !hasTitle && tc.RawInput == nil && len(tc.Locations) == 0 && len(tc.Content) == 0
 }
 
 func selectACPAutoApproveOption(options []acp.PermissionOption) (acp.PermissionOptionId, bool) {
