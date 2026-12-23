@@ -1,6 +1,6 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createRoot } from "react-dom/client";
-import { Toaster } from "sonner";
+import { AppToaster } from "@/components/ui/sonner";
 import { queryClient } from "@/api/client";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { PreferencesProvider } from "@/features/settings/Preferences";
@@ -15,11 +15,7 @@ createRoot(document.getElementById("root")!).render(
     <PreferencesProvider>
       <TooltipProvider>
         <CloudWorkbenchApp />
-        <Toaster
-          position="top-right"
-          offset={{ top: 52, right: 16 }}
-          toastOptions={{ className: "notification-surface" }}
-        />
+        <AppToaster />
       </TooltipProvider>
     </PreferencesProvider>
   </QueryClientProvider>,

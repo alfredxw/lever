@@ -1,10 +1,9 @@
 import i18n from "@/i18n";
-import { useTranslation } from "react-i18next";
 import { isDesktopApp, desktopRuntime } from "@/api/desktop";
 import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { Toaster } from "sonner";
+import { AppToaster } from "@/components/ui/sonner";
 import { queryClient, pair } from "@/api/client";
 import { ErrorNotice, Loading } from "@/components/common";
 import { events } from "@/api/desktop";
@@ -45,15 +44,7 @@ if (desktop)
   });
 
 function Notifications() {
-  const { t } = useTranslation();
-  return (
-    <Toaster
-      position="top-right"
-      offset={{ top: 52, right: 16 }}
-      toastOptions={{ className: "notification-surface" }}
-      containerAriaLabel={t("common.notifications")}
-    />
-  );
+  return <AppToaster />;
 }
 
 const root = ReactDOM.createRoot(document.getElementById("root")!);

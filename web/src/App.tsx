@@ -104,6 +104,13 @@ import type { JSONContent } from "@tiptap/core";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Plus } from "lucide-react";
+import { ScriptNotificationToast } from "@/components/notifications/ScriptNotificationToast";
+import {
+  formatNotificationPlainPreview,
+  isRichNotificationBody,
+  resolveScriptNotificationDuration,
+  resolveScriptNotificationSourceLabel,
+} from "@/components/notifications/scriptNotificationToastModel";
 import {
   Empty,
   EmptyDescription,
@@ -2183,32 +2190,58 @@ export default function App({
             runId: event.runId || undefined,
             nodeId: host.isRemote ? host.id : undefined,
           };
+          const agentId =
+            matchedConv?.agentId ??
+            event.agentId ??
+            overviewData?.chats.find((chat) => chat.id === target.chatId)
+              ?.agentId;
+          const agentName = agentId
+            ? overviewData?.agents.find((item) => item.id === agentId)?.name
+            : undefined;
+          const deviceLabel = host.isRemote ? host.node?.name : undefined;
+          const sessionTitle =
+            matchedConv?.kind === "topic" ? matchedConv.title : undefined;
+          const sourceLabel = resolveScriptNotificationSourceLabel({
+            agentName,
+            deviceLabel,
+            sessionTitle,
+            title: notice.title,
+          });
+          const canOpen = Boolean(
+            target.chatId && !isNoticeVisibleRef.current(target),
+          );
           const toastId = `script-notify:${host.id}:${notice.id}`;
-          const toastOptions = {
-            id: toastId,
-            description: notice.body || undefined,
-            action:
-              target.chatId && !isNoticeVisibleRef.current(target)
-                ? {
-                    label: t("agents.notification.open"),
-                    onClick: () => {
-                      toast.dismiss(toastId);
-                      void openNotifiedConversation(target);
-                    },
-                  }
-                : undefined,
-          };
-          if (notice.severity === "error") {
-            toast.error(notice.title, toastOptions);
-          } else {
-            toast(notice.title, toastOptions);
-          }
+          const richBody = isRichNotificationBody(notice.body);
+          toast.custom(
+            (id) => (
+              <ScriptNotificationToast
+                notice={notice}
+                sourceLabel={sourceLabel}
+                onOpen={
+                  canOpen
+                    ? () => {
+                        toast.dismiss(id);
+                        void openNotifiedConversation(target);
+                      }
+                    : undefined
+                }
+                onClose={() => toast.dismiss(id)}
+              />
+            ),
+            {
+              id: toastId,
+              duration: resolveScriptNotificationDuration(notice),
+              className: richBody
+                ? "notification-rich-toast notification-rich-toast-wide"
+                : "notification-rich-toast",
+            },
+          );
           if (hasDesktopNotifications && preferences.desktopNotifications) {
             void Notifications.show(
               toastId,
               target,
               notice.title,
-              notice.body || "",
+              formatNotificationPlainPreview(notice.body, 280),
             ).catch(() => {});
           }
         }
