@@ -402,12 +402,27 @@ func TestPiModelsAndNativeResume(t *testing.T) {
 	var first model.Run
 	f.request("POST", "/messages", input, 200, &first)
 	first = f.wait(first.ID, "completed")
+	piMessages := func(text string) []string {
+		t.Helper()
+		var raw []string
+		if err := json.Unmarshal([]byte(text), &raw); err != nil {
+			t.Fatalf("invalid Pi transcript JSON %q: %v", text, err)
+		}
+		out := make([]string, len(raw))
+		for i, item := range raw {
+			if at := strings.LastIndex(item, "\n\nCurrent user message:\n"); at >= 0 {
+				item = item[at+len("\n\nCurrent user message:\n"):]
+			}
+			out[i] = item
+		}
+		return out
+	}
 	if len(first.Items) != 3 || first.Items[0].Kind != "tool" || first.Items[0].Text != "Tool result" ||
-		first.Items[1].Kind != "reasoning" || first.Items[2].Text != `["first Pi message"]` {
+		first.Items[1].Kind != "reasoning" || !slices.Equal(piMessages(first.Items[2].Text), []string{"first Pi message"}) {
 		t.Fatal(first.Items)
 	}
 	second := f.wait(f.send(chat.ID, "main", "", "second Pi message").ID, "completed")
-	if second.SessionID != first.SessionID || second.Items[2].Text != `["first Pi message","second Pi message"]` {
+	if second.SessionID != first.SessionID || !slices.Equal(piMessages(second.Items[2].Text), []string{"first Pi message", "second Pi message"}) {
 		t.Fatal(second)
 	}
 
@@ -417,7 +432,7 @@ func TestPiModelsAndNativeResume(t *testing.T) {
 		t.Fatal(rejected.Error)
 	}
 	afterReject := f.wait(f.send(chat.ID, "main", "", "after rejection").ID, "completed")
-	if afterReject.Items[2].Text != `["first Pi message","second Pi message","after rejection"]` {
+	if !slices.Equal(piMessages(afterReject.Items[2].Text), []string{"first Pi message", "second Pi message", "after rejection"}) {
 		t.Fatal(afterReject)
 	}
 	f.wait(f.send(chat.ID, "main", "", "[pi-disconnect]").ID, "unknown")
@@ -488,7 +503,7 @@ func TestDeepSeekHarnessUsesBuiltInACPProfile(t *testing.T) {
 	args := second["args"].([]any)
 	if len(args) != 4 || !slices.Equal(args[:3], []any{"--profile", "acp", "--patch"}) ||
 		second["native"] != first["native"] || second["model"] != `["deepseek-official","deepseek-flash"]` ||
-		second["images"] != float64(1) || !strings.HasPrefix(first["input"].(string), "dsh first") ||
+		second["images"] != float64(1) || !strings.Contains(first["input"].(string), "dsh first") ||
 		!slices.Equal(second["history"].([]any), []any{first["input"], second["input"]}) {
 		t.Fatal(first, second)
 	}

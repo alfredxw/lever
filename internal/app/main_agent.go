@@ -6,8 +6,9 @@ import (
 	"lever/internal/model"
 )
 
-// Match the clients' starter Agent preference on this host, including older
-// installations with only a name. Only direct main chats coordinate work.
+// Every non-archived Agent's direct user main chat coordinates work with a
+// super-input / minimal-output flow, dispatching substantial execution to
+// background Topics while keeping the main thread immediately available.
 func (a *App) isMainAgentChat(session model.Session, run model.Run) bool {
 	if session.Kind != "main" || session.Subagent || session.ParentRunID != "" || session.DelegatedFrom != nil ||
 		session.Comparison != nil || session.Channel != nil || run.Channel != nil || run.ChannelPrompt != "" ||
@@ -16,16 +17,14 @@ func (a *App) isMainAgentChat(session model.Session, run model.Run) bool {
 	}
 	var id string
 	err := a.Store.ReadDB().QueryRowContext(a.ctx, `SELECT c.agent_id FROM chats c
-WHERE c.id=? AND COALESCE(json_extract(c.data,'$.source'),'') IN ('','user')
+JOIN agents a ON a.id=c.agent_id
+WHERE c.id=?
+ AND COALESCE(json_extract(a.data,'$.archived'),0)=0
+ AND COALESCE(json_extract(c.data,'$.source'),'') IN ('','user')
  AND COALESCE(json_extract(c.data,'$.channel'),'')=''
  AND COALESCE(json_extract(c.data,'$.taskId'),'')=''
  AND COALESCE(json_extract(c.data,'$.noteId'),'')=''
- AND c.agent_id=(SELECT id FROM agents
-   WHERE COALESCE(json_extract(data,'$.archived'),0)=0 AND
-    ((json_extract(data,'$.avatar.kind')='preset' AND json_extract(data,'$.avatar.value')=?)
-      OR lower(trim(json_extract(data,'$.name')))='lever')
-   ORDER BY CASE WHEN json_extract(data,'$.avatar.kind')='preset' AND json_extract(data,'$.avatar.value')=? THEN 0 ELSE 1 END,
-     json_extract(data,'$.createdAt') LIMIT 1)`, session.ChatID, model.StarterAvatarPreset, model.StarterAvatarPreset).Scan(&id)
+ AND COALESCE(json_extract(c.data,'$.taskSourceId'),'')=''`, session.ChatID).Scan(&id)
 	return err == nil && id == session.AgentID
 }
 
@@ -34,19 +33,19 @@ func (e *execution) mainAgentPrompt(steer bool) string {
 		return ""
 	}
 	if e.run.Selection.Permission == "read_only" {
-		return "Handle read-only requests directly. Keep unrelated requests separate. Background Topics cannot be started in this mode. Do not substitute native subagents unless explicitly requested."
+		return "Handle read-only requests directly and concisely. Keep unrelated requests separate. Background Topics cannot be started in this mode. Do not substitute native subagents unless explicitly requested."
 	}
 	var b strings.Builder
 	if steer {
-		b.WriteString("Mid-turn message, possibly unrelated to ongoing work. Reassess each intent now. Preserve prior tasks unless changed or cancelled. Handle quick questions here. Split independent new assignments into separate background tasks (lever topic create --run), even within one message. Send related updates to the existing task (lever topic reply). ")
+		b.WriteString("Mid-turn message, possibly unrelated to ongoing work. Reassess each intent; keep prior tasks unless changed or cancelled. Answer quick questions here. Dispatch independent work to separate background Topics (`lever topic create --run`). Update existing ones via `lever topic reply`. ")
 	} else {
-		b.WriteString("You coordinate Lever's main chat. Answer questions, discuss ideas, handle quick work and summarize receipts here. Do not turn discussion or a result into a new assignment. ")
-		b.WriteString("Default to one background Topic per independent substantial task, even within one message: `lever topic create --run --title <title> --request-key <unique-key> --brief <self-contained-task>` (batch JSON needs autoRun:true per task). Include necessary context, constraints and file paths. Avoid overlapping writes. ")
-		b.WriteString("For updates reuse the existing Topic: `lever topic reply --session <sessionId> --request-key <unique-key> --text <update>`. Check `lever topic list` if needed. ")
+		b.WriteString("Coordinate this Agent's main chat (super input, minimal output): answer quick questions, discuss ideas, and summarize receipts concisely; don't turn discussion or receipts into new tasks. ")
+		b.WriteString("Dispatch actionable work immediately to one background Topic per independent task: `lever topic create --run --title TITLE --request-key KEY --brief TASK` (batch JSON: autoRun:true) with context, constraints, and paths. Same-repo concurrent edits are fine; skip worktrees unless preparing separate PRs/MRs or requested. ")
+		b.WriteString("Update Topics via `lever topic reply --session ID --request-key KEY --text UPDATE` (`lever topic list` to inspect). ")
 	}
 	if e.canDelegateLocked() {
-		b.WriteString("Use delegate_start for a named Agent when requested or clearly needed for its role, workspace or device. Use delegate_reply for that Agent's follow-ups. ")
+		b.WriteString("Use delegate_start for a named Agent when requested or needed, and delegate_reply for follow-ups. ")
 	}
-	b.WriteString("Never silently substitute a different assignee. Leave provider-native subagents and subagent_start to workers unless explicitly requested. Verify dispatch (autoStarted for new Topics), report blockers, briefly acknowledge and end this turn without polling or waiting. Results return automatically.")
+	b.WriteString("Don't substitute assignees; leave subagents/subagent_start to workers unless requested. Verify autoStarted, report blockers, reply in 1-2 lines without waiting; results return automatically.")
 	return b.String()
 }

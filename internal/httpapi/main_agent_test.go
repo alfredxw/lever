@@ -297,3 +297,81 @@ func TestMainAgentRemainsAvailableWithActiveTopic(t *testing.T) {
 	}
 	t.Fatal("child completion failed to wake idle main chat")
 }
+
+func TestIndependentAgentMainChatCoordinationAndReceipts(t *testing.T) {
+	f := newFixture(t)
+	f.startLocalCLI()
+	// Create an ordinary independent project Agent (NOT named Lever, no starter preset).
+	agent := f.agent("pi")
+	agent.Name = "Project Alpha"
+	f.request("PUT", "/agents/"+agent.ID, agent, 200, &agent)
+	chat := f.chat(agent)
+
+	// Verify independent Agent's direct main chat gets super-input coordination prompt
+	// (including same-repo concurrent guidance), while a standalone Topic does not.
+	first := f.wait(f.send(chat.ID, "main", "", "quick question").ID, "completed")
+	out := app.RunOutputText(first)
+	if !strings.Contains(out, "lever topic create --run") || !strings.Contains(out, "Same-repo concurrent edits are fine") {
+		t.Fatalf("independent Agent main chat missing coordination instructions: %s", out)
+	}
+	manualTopic := f.wait(f.send(chat.ID, "topic", "", "manual isolated topic").ID, "completed")
+	if strings.Contains(app.RunOutputText(manualTopic), "lever topic create --run") {
+		t.Fatal("main chat prompt leaked into manual Topic on independent Agent")
+	}
+
+	// Dispatch background Topic from independent Agent's main chat and verify automatic receipt + reply CLI.
+	parent := f.wait(f.send(chat.ID, "main", "", "[pi-question]").ID, "waiting_user")
+	token, err := os.ReadFile(filepath.Join(f.root, "pi-execution-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LEVER_AGENT_URL", f.s.URL+"/agent-cli")
+	t.Setenv("LEVER_EXECUTION_TOKEN", strings.TrimSpace(string(token)))
+	call := func(out any, args ...string) error {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		_, err := cli.RunWithInput(args, f.a.Store.Dir, strings.NewReader(""), &stdout, &stderr)
+		if err == nil && out != nil {
+			if err := json.Unmarshal(stdout.Bytes(), out); err != nil {
+				t.Fatalf("invalid result: %v %s", err, stdout.String())
+			}
+		}
+		return err
+	}
+	var created app.TopicCreateResult
+	if err := call(&created, "topic", "create", "--run", "--title", "Create commits", "--request-key", "commits", "--brief", "[pi-question]"); err != nil {
+		t.Fatal(err)
+	}
+	if !created.AutoStarted || created.SessionID == "" {
+		t.Fatalf("expected auto-started background Topic on independent Agent: %+v", created)
+	}
+	var follow model.Delegation
+	if err := call(&follow, "topic", "reply", "--session", created.SessionID, "--request-key", "amend", "--text", "group by package"); err != nil {
+		t.Fatalf("independent Agent topic reply failed: %v", err)
+	}
+	if follow.Turn != 2 {
+		t.Fatalf("unexpected follow-up turn: %+v", follow)
+	}
+	var links model.ChatDelegations
+	f.request("GET", "/chats/"+chat.ID+"/delegations", nil, 200, &links)
+	if len(links.Outgoing[parent.ID]) != 2 {
+		t.Fatalf("expected 2 background topic runs (turn 1 + follow-up) on independent Agent: %+v", links)
+	}
+	f.wait(links.Outgoing[parent.ID][0].RunID, "waiting_user")
+	f.wait(follow.RunID, "queued")
+	f.continueMainAgentQuestion(links.Outgoing[parent.ID][0].RunID)
+	f.wait(follow.RunID, "completed")
+	f.continueMainAgentQuestion(parent.ID)
+
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		var page model.ChatView
+		f.request("GET", "/chats/"+chat.ID, nil, 200, &page)
+		for _, r := range page.Runs {
+			if len(r.DelegationReceipts) > 0 && r.SessionID == parent.SessionID {
+				f.wait(r.ID, "completed")
+				return
+			}
+		}
+	}
+	t.Fatal("independent Agent main chat did not receive automatic background Topic receipt")
+}

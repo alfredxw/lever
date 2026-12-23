@@ -521,7 +521,7 @@ func TestQuestionTimelinePositionAnchoredBeforeSubsequentRepliesAndSteer(t *test
 				postIdx = i
 			case item.Kind == "user" && item.Message != nil && item.Message.Input == "Check git history too":
 				userIdx = i
-			case item.Kind == "text" && strings.Contains(item.Text, "Steered: Check git history too"):
+			case item.Kind == "text" && strings.HasPrefix(item.Text, "Steered: ") && strings.Contains(item.Text, "Check git history too"):
 				finalIdx = i
 			}
 		}

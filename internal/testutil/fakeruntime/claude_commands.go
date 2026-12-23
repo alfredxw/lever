@@ -36,7 +36,7 @@ func fixtureClaudeCommand(session, text string) bool {
 				result()
 			})
 		}
-	case text == "cancel the fixed loop":
+	case fixtureCommands(text) == "cancel the fixed loop":
 		tool("CronDelete", "delete", object{"id": "job-7"})
 	default:
 		return false

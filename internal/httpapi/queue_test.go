@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -120,7 +121,13 @@ func TestDeferredSteerIsBoundToOneRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			completed := f.wait(first.ID, "completed")
-			if completed.SteerPending || !hasPauseTestOutput(completed, "after: change direction") || hasPauseTestOutput(completed, "next turn only") {
+			hasSteered := slices.ContainsFunc(completed.Items, func(item model.Item) bool {
+				return strings.HasPrefix(item.Text, "after: ") && strings.Contains(item.Text, "change direction")
+			})
+			hasQueued := slices.ContainsFunc(completed.Items, func(item model.Item) bool {
+				return strings.Contains(item.Text, "next turn only")
+			})
+			if completed.SteerPending || !hasSteered || hasQueued {
 				t.Fatal(completed)
 			}
 			if got := f.wait(deferred.ID, "steered"); got.Error != "" {
@@ -143,7 +150,10 @@ func TestClaudeSteerPreservesInFlightTool(t *testing.T) {
 	var follow model.Run
 	f.request("POST", "/messages", model.SendInput{CommandID: app.ID(), ChatID: chat.ID, Operation: "main", Text: "new instruction", Delivery: "steer", SteerRunID: first.ID}, 200, &follow)
 	got := f.wait(first.ID, "completed")
-	if !hasPauseTestOutput(got, "before steer") || !hasPauseTestOutput(got, "new instruction") {
+	hasNewInstruction := slices.ContainsFunc(got.Items, func(item model.Item) bool {
+		return strings.Contains(item.Text, "new instruction")
+	})
+	if !hasPauseTestOutput(got, "before steer") || !hasNewInstruction {
 		t.Fatal(got)
 	}
 	if ack := f.wait(follow.ID, "steered"); ack.Error != "" {

@@ -337,7 +337,7 @@ func TestClaudeStreamDoesNotDuplicateFinalText(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		run := f.send(chat.ID, "main", "", "one answer")
 		run = f.wait(run.ID, "completed")
-		if len(run.Items) != 1 || run.Items[0].Text != "one answer" {
+		if len(run.Items) != 1 || !strings.HasSuffix(run.Items[0].Text, "\nCurrent user message:\none answer") || strings.Count(run.Items[0].Text, "one answer") != 1 {
 			t.Fatalf("stream and wrapper duplicated: %+v", run.Items)
 		}
 	}
