@@ -1802,8 +1802,10 @@ function TopicConversationContent({
   const host = useHost();
   const composer = useContext(ComposerContext);
   const preview = useImagePreview();
+  const [topicSendSyncSeq, setTopicSendSyncSeq] = useState(0);
   const [topicDockRef, topicDockHeight] = useFloatingDockHeight<HTMLElement>(
     `${props.session.id}:${Boolean(props.composerOverride)}`,
+    topicSendSyncSeq,
   );
   const { session, agent } = props;
   const handoffFrom = session.handoffFrom;
@@ -2116,8 +2118,8 @@ function TopicConversationContent({
     const ack = Math.max(readCursor ?? 0, unreadSequence);
     if (ack > 0) onRead(session.id, ack);
     setAnchor(undefined);
-    requestAnimationFrame(() => scroller.current?.scrollToEnd());
-  }, [onRead, readCursor, scroller, session.id, setAnchor, unreadSequence]);
+    setTopicSendSyncSeq((seq) => seq + 1);
+  }, [onRead, readCursor, session.id, setAnchor, unreadSequence]);
   const handleOpenHandoffTopic = useEventCallback((run: Run) => {
     if (onOpenSiblingTopic) onOpenSiblingTopic(run.sessionId);
     else
@@ -2603,6 +2605,7 @@ function TopicConversationContent({
             items={rows}
             historyAnchor={anchor}
             activitySequence={unreadSequence}
+            scrollToEndSeq={topicSendSyncSeq}
             onVisibleEnd={visible && unreadSequence > lastReadCursor ? acknowledgeTopic : undefined}
             tailContentSig={tailContentSig}
             itemKey={topicRowKey}

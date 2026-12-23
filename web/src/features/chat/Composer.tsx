@@ -13,6 +13,7 @@ import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import type { JSONContent } from "@tiptap/core";
 import { useEventCallback } from "@/hooks/useEventCallback";
 import {
+  notifyManager,
   useIsMutating,
   useQueryClient,
   useMutation,
@@ -44,6 +45,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { APIError, fetchLocalOverview } from "@/api/client";
+import { seedSentRunInCaches } from "@/api/sendCache";
 import { useHost } from "@/api/hostContext";
 import { MaxComparisonAgents } from "@/api/types.gen";
 import type {
@@ -956,7 +958,7 @@ export const Composer = memo(function Composer({
       "agentIds" in input
         ? host.api<Comparison>("/comparisons", input)
         : host.api<Run>("/messages", input),
-    onSuccess: async (result, { input, launchedFromTopicId, preserveDraft }) => {
+    onSuccess: (result, { input, launchedFromTopicId, preserveDraft }) => {
       if (preview.file) preview.close({ restoreFocus: false });
       const isSessionMessage =
         "operation" in input && input.operation !== "topic";
@@ -990,14 +992,40 @@ export const Composer = memo(function Composer({
               : draft.sessionSelection,
             topicSelection: undefined,
           };
-      // Fire background invalidations instead of blocking input clearing &
-      // composer unlock behind a second round-trip over high-latency relays.
-      void queryClient.invalidateQueries({ queryKey: ["chat", result.chatId] });
-      void queryClient.invalidateQueries({ queryKey: ["agent-topics", agentId] });
-      if (session) {
-        void queryClient.invalidateQueries({ queryKey: ["session", session.id] });
-      }
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      // Seed the canonical Run returned by POST /messages synchronously in the
+      // same batch as draft clearing so the new topic/message appears without
+      // waiting for a second GET /chats round-trip, then reconcile in background.
+      notifyManager.batch(() => {
+        if (
+          "operation" in input &&
+          "sessionId" in result &&
+          !input.editRunId &&
+          !input.replaceRunId
+        ) {
+          seedSentRunInCaches(queryClient, {
+            run: result,
+            agentId,
+            scope: currentScope,
+            projectId: profile.projectId,
+            workingCopyId: copy?.id,
+            workingCopyName: copy?.name,
+            sourceSession: session,
+            handoffFromSessionId: input.handoffFromSessionId,
+            isNewChat: Boolean(draftAgentId),
+          });
+        }
+        void queryClient.invalidateQueries({ queryKey: ["chat", result.chatId] });
+        void queryClient.invalidateQueries({ queryKey: ["agent-topics", agentId] });
+        if (session) {
+          void queryClient.invalidateQueries({ queryKey: ["session", session.id] });
+        }
+        if ("sessionId" in result && result.sessionId && result.sessionId !== session?.id) {
+          void queryClient.invalidateQueries({
+            queryKey: ["session", result.sessionId],
+          });
+        }
+        void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      });
       if (preserveDraft) {
         if (draftAgentId) saveComposerDraft(scope + result.chatId, draft);
         onSent(result, launchedFromTopicId);

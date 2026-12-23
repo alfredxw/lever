@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -119,4 +120,45 @@ func TestCreateTopicFromCompletedChatTurn(t *testing.T) {
 	if len(view.Entries) != 2 || view.Entries[1].RunID != replacement.ID {
 		t.Fatalf("Topic replies changed the main timeline: %+v", view.Entries)
 	}
+}
+
+func TestSendTopicReservesImmediatelyWithoutTransientQueuedState(t *testing.T) {
+	f := newFixture(t)
+	agent := f.agent("codex")
+	chat := f.chat(agent)
+
+	// An idle Topic send reserves directly into "starting" inside the initial
+	// transaction so clients never observe a transient "queued" flash before
+	// POST /messages returns.
+	run := f.send(chat.ID, "topic", "", "[hang] immediate-topic")
+	if run.Status != "starting" && run.Status != "running" {
+		t.Fatalf("expected immediate topic to start without queued state, got status=%q", run.Status)
+	}
+	if run.StartedAt == "" {
+		t.Fatalf("expected StartedAt on immediately started topic run: %+v", run)
+	}
+	wantRoot, err := filepath.EvalSymlinks(f.root)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", f.root, err)
+	}
+	if len(run.ScopePaths) != 1 || run.ScopePaths[0] != wantRoot {
+		t.Fatalf("expected ScopePaths=[%q], got %+v", wantRoot, run.ScopePaths)
+	}
+	f.wait(run.ID, "running")
+
+	// A Topic with an unsatisfied /after dependency must remain "queued".
+	var waiting model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID:   app.ID(),
+		ChatID:      chat.ID,
+		Operation:   "topic",
+		Text:        "dependent-topic",
+		AfterRunIDs: []string{run.ID},
+	}, 200, &waiting)
+	if waiting.Status != "queued" {
+		t.Fatalf("expected dependent topic to stay queued, got status=%q", waiting.Status)
+	}
+
+	f.request("POST", "/runs/"+run.ID+"/stop", map[string]any{}, 200, nil)
+	f.wait(run.ID, "interrupted")
 }

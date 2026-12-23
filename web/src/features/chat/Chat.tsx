@@ -1266,8 +1266,9 @@ function ChatContent(props: ChatProps) {
   );
   const readCursor = view.hasPreviousPage ? undefined : latestPage?.cursor;
   const panel = useRef<HTMLDivElement>(null);
+  const [sendSyncSeq, setSendSyncSeq] = useState(0);
   const [composerDockRef, composerDockHeight] =
-    useFloatingDockHeight<HTMLDivElement>();
+    useFloatingDockHeight<HTMLDivElement>(undefined, sendSyncSeq);
   const pendingComposerFocus = useRef(false);
   const focusActiveComposerNow = useCallback(() => {
     const editor = panel.current?.querySelector<HTMLElement>(
@@ -1282,11 +1283,6 @@ function ChatContent(props: ChatProps) {
   const onSent = useEventCallback(
     (result: Run | Comparison, launchedFromTopicId?: string) => {
       const isTopicRun = "operation" in result && result.operation === "topic";
-      if ("operation" in result) {
-        void host.client.invalidateQueries({
-          queryKey: ["agent-topics", agent.id],
-        });
-      }
       if (!launchedFromTopicId) {
         if (!inlineTopic) {
           if (!isTopicRun && main && !aggregateAll) {
@@ -1300,7 +1296,7 @@ function ChatContent(props: ChatProps) {
             setTopicFilter("all");
           }
           setAnchor(undefined);
-          requestAnimationFrame(() => scroller.current?.scrollToEnd());
+          setSendSyncSeq((seq) => seq + 1);
         }
         return;
       }
@@ -1588,8 +1584,11 @@ function ChatContent(props: ChatProps) {
     composer?.edit(session.id, message);
   });
   const handleOpenHandoffTopic = useEventCallback((run: Run) => {
-    if (inlineTopic) onExpand(run.sessionId);
-    else
+    if (inlineTopic) {
+      onExpand(run.sessionId);
+    } else {
+      setAnchor(undefined);
+      setSendSyncSeq((seq) => seq + 1);
       onOpenRun(
         {
           chatId: run.chatId,
@@ -1600,6 +1599,7 @@ function ChatContent(props: ChatProps) {
         },
         run.input,
       );
+    }
   });
   const collapseTopic = useEventCallback((focusInput?: boolean) => {
     // The corner action can also collapse a read-only or uploading composer.
@@ -2346,6 +2346,7 @@ function ChatContent(props: ChatProps) {
                     items={timelineItems}
                     historyAnchor={anchor}
                     activitySequence={aggregateAll ? 0 : unreadSequence}
+                    scrollToEndSeq={sendSyncSeq}
                     onVisibleEnd={visible && unreadSequence > lastReadCursor && !inlineTopic && !aggregateAll && hasMainMessages
                       ? acknowledgeMain : undefined}
                     tailContentSig={(() => {
@@ -2376,9 +2377,22 @@ function ChatContent(props: ChatProps) {
                         entry.kind === "topic" ||
                         (aggregateAll && entry.kind === "main");
                       if (isCard) {
+                        const summary = topicSummaries.get(entry.sessionId);
+                        const hasRelations = Boolean(
+                          summary &&
+                            (summary.handoff ||
+                              summary.blocks.length > 0 ||
+                              summary.outgoingDelegations.length > 0 ||
+                              summary.relatedRefs.length > 0),
+                        );
                         return estimateTopicCardHeight(
                           topicPreviews.get(entry.sessionId)?.length ?? 0,
-                          foldClearedCards && !!topicSummaries.get(entry.sessionId)?.cleared,
+                          foldClearedCards && !!summary?.cleared,
+                          pickFresherRun(
+                            liveRuns?.get(entry.runId),
+                            runs.get(entry.runId),
+                          ),
+                          hasRelations,
                         );
                       }
                       return estimateRunHeight(

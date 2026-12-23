@@ -2127,7 +2127,27 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 				// manual retries; automatic retries restore queue progression on success.
 				session.QueuePaused = !origin.autoRetry
 			}
-			if origin.retry != nil || replaced.ID != "" || startAfterPause {
+			startImmediately := !a.closed &&
+				origin.channel == nil &&
+				origin.automation == nil &&
+				origin.personal == nil &&
+				!agent.Archived &&
+				!session.QueuePaused &&
+				current == nil &&
+				!a.hasActiveSessionLocked(session.ID) &&
+				len(afterRunIDs) == 0
+			if startImmediately && !create {
+				var blocked bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+SELECT 1 FROM runs WHERE session_id=? AND (
+  status IN ('queued','starting','running','waiting_user','cancelling','unknown')
+  OR coalesce(json_extract(data,'$.resumeAfterShutdown'),0)=1
+))`, session.ID).Scan(&blocked); err != nil {
+					return err
+				}
+				startImmediately = !blocked
+			}
+			if origin.retry != nil || replaced.ID != "" || startAfterPause || startImmediately {
 				finishedPaused, err = reserveRun(tx, &run, &session, config)
 				if err != nil {
 					return err
@@ -2327,6 +2347,13 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 		a.launchLocked(run, session, launchProfile, launchProvider, nil)
 		if finishedPaused != nil {
 			a.onRunTerminatedLocked(*finishedPaused, runTerminationOptions{skipAdvanceQueue: true})
+		}
+		if len(session.Roots) > 0 {
+			paths := make([]string, len(session.Roots))
+			for i, root := range session.Roots {
+				paths[i] = root.Path
+			}
+			run.ScopePaths = paths
 		}
 		return run, nil
 	}

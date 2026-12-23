@@ -136,8 +136,25 @@ export function estimateRunHeight(run: Run | undefined): number {
 export function estimateTopicCardHeight(
   previewRunCount: number,
   folded = false,
+  root?: Pick<Run, "input" | "attachments" | "quote">,
+  hasRelations = false,
 ): number {
   // .topic-cleared-compact has a single 24px row, 8px padding and two borders.
   if (folded) return 34;
-  return previewRunCount > 0 ? 184 + Math.min(previewRunCount, 3) * 44 : 156;
+  let base = 148;
+  if (root) {
+    const text = root.input ?? "";
+    let lines = 0;
+    for (const line of text.split("\n")) {
+      lines += Math.max(1, Math.ceil(line.length / 68));
+    }
+    lines = Math.max(1, Math.min(6, lines));
+    base += (lines - 1) * 24;
+    if (root.attachments?.length) base += 48;
+    if (root.quote) base += 56;
+  }
+  if (hasRelations) base += 24;
+  return previewRunCount > 0
+    ? base + 36 + Math.min(previewRunCount, 3) * 44
+    : base;
 }

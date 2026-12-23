@@ -229,10 +229,12 @@ export function MessageScrollerItem({
 
 export function useFloatingDockHeight<T extends HTMLElement = HTMLElement>(
   measureKey?: unknown,
+  syncSeq?: number,
 ) {
   const nodeRef = React.useRef<T | null>(null);
   const [node, setNodeState] = React.useState<T | null>(null);
   const [height, setHeight] = React.useState(() => lastFloatingDockHeight);
+  const lastSyncSeqRef = React.useRef(syncSeq);
   const setNode = React.useCallback((el: T | null) => {
     nodeRef.current = el;
     setNodeState((prev) => (prev === el ? prev : el));
@@ -270,6 +272,13 @@ export function useFloatingDockHeight<T extends HTMLElement = HTMLElement>(
     observer.observe(current);
     return () => observer.disconnect();
   }, [node, measureKey, applyHeight]);
+  React.useLayoutEffect(() => {
+    if (lastSyncSeqRef.current === syncSeq) return;
+    lastSyncSeqRef.current = syncSeq;
+    const current = nodeRef.current;
+    if (!current) return;
+    applyHeight(current.getBoundingClientRect().height);
+  }, [syncSeq, applyHeight]);
   return [setNode, height] as const;
 }
 
@@ -282,6 +291,7 @@ export function MessageTimeline<Item>({
   historyAnchor,
   activitySequence = 0,
   tailContentSig = "",
+  scrollToEndSeq = 0,
   onLoadNewer,
   loadingNewer,
   onLatest,
@@ -302,6 +312,7 @@ export function MessageTimeline<Item>({
   historyAnchor?: string;
   activitySequence?: number;
   tailContentSig?: string;
+  scrollToEndSeq?: number;
   onLoadNewer?: () => void;
   loadingNewer?: boolean;
   onLatest?: () => void;
@@ -673,6 +684,48 @@ export function MessageTimeline<Item>({
     [],
   );
   const getScrollElement = React.useCallback(() => viewport.current, []);
+  const pendingMeasureTailKeyRef = React.useRef<string | null>(null);
+  const justMeasuredTailRef = React.useRef(false);
+  if (
+    initializedRef.current &&
+    wasActiveRef.current &&
+    active &&
+    tailKey &&
+    tailKey !== prevTailKeyRef.current &&
+    !windowRef.current.hasNewer
+  ) {
+    pendingMeasureTailKeyRef.current = tailKey;
+  } else if (!active || !tailKey) {
+    pendingMeasureTailKeyRef.current = null;
+  }
+  const measureRowElement = React.useCallback(
+    (
+      element: HTMLDivElement,
+      entry: ResizeObserverEntry | undefined,
+      instance: Virtualizer<HTMLDivElement, HTMLDivElement>,
+    ) => {
+      if (
+        !entry &&
+        pendingMeasureTailKeyRef.current !== null
+      ) {
+        const index = instance.indexFromElement(element);
+        const key = instance.options.getItemKey(index);
+        if (
+          !instance.itemSizeCache.has(key) &&
+          String(key) === pendingMeasureTailKeyRef.current
+        ) {
+          const measured = Math.round(element.getBoundingClientRect().height);
+          if (measured > 0) {
+            pendingMeasureTailKeyRef.current = null;
+            justMeasuredTailRef.current = true;
+            return measured;
+          }
+        }
+      }
+      return measureVisibleRowElement(element, entry, instance);
+    },
+    [],
+  );
   const paddingEnd = onLoadNewer ? 12 : (bottomInset > 0 ? 20 : 24) + bottomInset;
   const list = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: items.length,
@@ -680,7 +733,7 @@ export function MessageTimeline<Item>({
     getScrollElement,
     observeElementRect: observeViewportRect,
     observeElementOffset: observeViewportOffset,
-    measureElement: measureVisibleRowElement,
+    measureElement: measureRowElement,
     estimateSize,
     initialRect: lastMeasuredViewportRect,
     paddingStart,
@@ -1039,23 +1092,41 @@ export function MessageTimeline<Item>({
     scrollToEndNow,
   ]);
 
+  const lastScrollToEndSeqRef = React.useRef(scrollToEndSeq);
   React.useLayoutEffect(() => {
+    const requestedScrollToEnd =
+      lastScrollToEndSeqRef.current !== scrollToEndSeq;
+    lastScrollToEndSeqRef.current = scrollToEndSeq;
     const prevTail = prevTailKeyRef.current;
     prevTailKeyRef.current = tailKey;
-    if (
-      !active ||
-      !tailKey ||
-      !prevTail ||
-      tailKey === prevTail ||
-      pendingReveal.current ||
-      windowRef.current.hasNewer
-    ) {
+    if (!active || windowRef.current.hasNewer) return;
+    if (requestedScrollToEnd && scrollToEndSeq > 0) {
+      preparedRevealRef.current = null;
+      clearPendingReveal();
+      scrollToEndNow("instant");
+      return;
+    }
+    if (!tailKey || !prevTail || tailKey === prevTail || pendingReveal.current) {
       return;
     }
     if (atEndRef.current) {
       scrollToEndNow("instant");
     }
-  }, [active, tailKey, scrollToEndNow]);
+  }, [active, tailKey, scrollToEndSeq, clearPendingReveal, scrollToEndNow]);
+
+  React.useLayoutEffect(() => {
+    if (!justMeasuredTailRef.current) return;
+    justMeasuredTailRef.current = false;
+    if (
+      !active ||
+      !atEndRef.current ||
+      pendingReveal.current ||
+      windowRef.current.hasNewer
+    ) {
+      return;
+    }
+    scrollToEndNow("instant");
+  });
 
   React.useLayoutEffect(() => {
     if (!active) return;

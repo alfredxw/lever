@@ -1,0 +1,356 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { InfiniteData } from "@tanstack/react-query";
+import { createQueryClient } from "../src/api/client.ts";
+import {
+  appendRunToAgentTopicsHistory,
+  appendRunToChatHistory,
+  appendRunToSessionRuns,
+  buildSeedSession,
+  seedSentRunInCaches,
+} from "../src/api/sendCache.ts";
+import type {
+  AgentTopicsView,
+  ChatView,
+  Overview,
+  Run,
+  Session,
+  SessionRuns,
+  SessionView,
+} from "../src/api/types.gen.ts";
+
+function makeRun(overrides: Partial<Run> = {}): Run {
+  return {
+    id: "run-topic-1",
+    sessionId: "sess-topic-1",
+    chatId: "chat-1",
+    agentId: "agent-1",
+    sequence: 10,
+    input: "Investigate OAuth lock\nSecond line",
+    selection: { provider: "codex", model: "gpt-5", effort: "medium", fast: false },
+    attachments: [],
+    handoff: false,
+    status: "starting",
+    items: [],
+    createdAt: "2026-12-23T09:00:00Z",
+    operation: "topic",
+    ...overrides,
+  };
+}
+
+function makeChatHistory(): InfiniteData<ChatView> {
+  return {
+    pages: [
+      {
+        chat: {
+          id: "chat-1",
+          agentId: "agent-1",
+          title: "Main chat",
+          source: "user",
+          createdAt: "2026-12-23T08:00:00Z",
+          updatedAt: "2026-12-23T08:30:00Z",
+        },
+        sessions: [
+          {
+            id: "sess-main",
+            chatId: "chat-1",
+            agentId: "agent-1",
+            kind: "main",
+            nativeId: "",
+            selection: { provider: "codex", model: "gpt-5", effort: "", fast: false },
+            roots: [{ id: "root", path: "/repo" }],
+            primaryRootId: "root",
+            createdAt: "2026-12-23T08:00:00Z",
+          },
+        ],
+        entries: [
+          {
+            sessionId: "sess-main",
+            runId: "run-main-1",
+            kind: "main",
+            sequence: 5,
+            replyCount: 0,
+          },
+        ],
+        runs: [
+          makeRun({
+            id: "run-main-1",
+            sessionId: "sess-main",
+            sequence: 5,
+            operation: "main",
+            status: "completed",
+            input: "Hello",
+          }),
+        ],
+        requests: [],
+        cursor: 50,
+        hasMore: false,
+      },
+    ],
+    pageParams: [{ before: 0 }],
+  };
+}
+
+test("appendRunToChatHistory inserts a newly created topic at the live tail and dedupes repeats", () => {
+  const history = makeChatHistory();
+  const run = makeRun();
+  const session = buildSeedSession({ run, kind: "topic" });
+
+  const next = appendRunToChatHistory(history, run, session);
+  assert.ok(next);
+  assert.equal(next.pages[0].entries.length, 2);
+  assert.deepEqual(next.pages[0].entries[1], {
+    sessionId: "sess-topic-1",
+    runId: "run-topic-1",
+    kind: "topic",
+    sequence: 10,
+    replyCount: 0,
+  });
+  assert.equal(next.pages[0].runs.length, 2);
+  assert.equal(next.pages[0].sessions.length, 2);
+  assert.equal(next.pages[0].sessions[1].kind, "topic");
+
+  // Idempotent on duplicate call.
+  assert.equal(appendRunToChatHistory(next, run, session), undefined);
+
+  // Enriches existing session with handoffFrom when called later with more context.
+  const enrichedSession: Session = {
+    ...session,
+    handoffFrom: { sessionId: "sess-main", kind: "main", upToSequence: 0, turnCount: 0 },
+  };
+  const enriched = appendRunToChatHistory(next, run, enrichedSession);
+  assert.ok(enriched);
+  assert.equal(enriched.pages[0].entries.length, 2);
+  assert.equal(enriched.pages[0].sessions[1].handoffFrom?.sessionId, "sess-main");
+});
+
+test("appendRunToChatHistory skips anchored pages, replies, queued main runs, and local delegations", () => {
+  const history = makeChatHistory();
+  const run = makeRun();
+  const session = buildSeedSession({ run, kind: "topic" });
+
+  // Anchored page (nextAfter set) is untouched.
+  const anchored: InfiniteData<ChatView> = {
+    ...history,
+    pages: [{ ...history.pages[0], nextAfter: 5 }],
+  };
+  assert.equal(appendRunToChatHistory(anchored, run, session), undefined);
+
+  // Topic replies do not create new ChatView entries.
+  assert.equal(
+    appendRunToChatHistory(
+      history,
+      makeRun({ id: "run-reply-1", operation: "reply", sequence: 11 }),
+      session,
+    ),
+    undefined,
+  );
+
+  // Queued main messages belong in QueuedMessages, not ChatView entries.
+  assert.equal(
+    appendRunToChatHistory(
+      history,
+      makeRun({
+        id: "run-main-queued",
+        sessionId: "sess-main",
+        operation: "main",
+        status: "queued",
+        sequence: 11,
+      }),
+    ),
+    undefined,
+  );
+
+  // Local delegations embed inside parent runs and are skipped.
+  assert.equal(
+    appendRunToChatHistory(
+      history,
+      makeRun({ id: "run-deleg-1", localDelegation: true }),
+      session,
+    ),
+    undefined,
+  );
+
+  // Queued topics (e.g. waiting on /after dependencies) DO appear as topic cards.
+  const waitingTopic = makeRun({
+    id: "run-topic-queued",
+    sessionId: "sess-topic-queued",
+    status: "queued",
+    afterRunIds: ["run-main-1"],
+  });
+  const withWaiting = appendRunToChatHistory(
+    history,
+    waitingTopic,
+    buildSeedSession({ run: waitingTopic, kind: "topic" }),
+  );
+  assert.ok(withWaiting);
+  assert.equal(withWaiting.pages[0].entries.at(-1)?.runId, "run-topic-queued");
+});
+
+test("appendRunToAgentTopicsHistory and appendRunToSessionRuns maintain sequence order and dedupe", () => {
+  const agentTopics: InfiniteData<AgentTopicsView> = {
+    pages: [
+      {
+        agentId: "agent-1",
+        chats: [],
+        sessions: [],
+        entries: [],
+        runs: [],
+        requests: [],
+        cursor: 10,
+        hasMore: false,
+      },
+    ],
+    pageParams: [{ before: 0 }],
+  };
+  const run = makeRun({ sequence: 20 });
+  const session = buildSeedSession({ run, kind: "topic" });
+  const nextTopics = appendRunToAgentTopicsHistory(agentTopics, run, session);
+  assert.ok(nextTopics);
+  assert.equal(nextTopics.pages[0].entries.length, 1);
+  assert.equal(appendRunToAgentTopicsHistory(nextTopics, run, session), undefined);
+
+  const sessionRuns: InfiniteData<SessionRuns> = {
+    pages: [{ runs: [makeRun({ id: "run-1", sequence: 10, status: "completed" })], cursor: 10 }],
+    pageParams: [{ before: 0 }],
+  };
+  const reply = makeRun({ id: "run-2", operation: "reply", sequence: 12, status: "starting" });
+  const nextRuns = appendRunToSessionRuns(sessionRuns, reply);
+  assert.ok(nextRuns);
+  assert.deepEqual(
+    nextRuns.pages[0].runs.map((r) => r.id),
+    ["run-1", "run-2"],
+  );
+  // Queued follow-up reply is not appended to executed session runs.
+  assert.equal(
+    appendRunToSessionRuns(
+      nextRuns,
+      makeRun({ id: "run-3", operation: "reply", sequence: 13, status: "queued" }),
+    ),
+    undefined,
+  );
+});
+
+test("seedSentRunInCaches updates chat, agent-topics, overview, and session caches atomically while preserving invalidation", () => {
+  const client = createQueryClient();
+  client.setQueryData<Overview>(["overview"], {
+    agents: [],
+    projects: [],
+    chats: [
+      {
+        id: "chat-1",
+        agentId: "agent-1",
+        title: "Main chat",
+        source: "user",
+        createdAt: "2026-12-23T08:00:00Z",
+        updatedAt: "2026-12-23T08:30:00Z",
+      },
+    ],
+    conversations: [],
+    runs: [],
+    requests: [],
+  });
+  client.setQueryData<InfiniteData<ChatView>>(["chat", "chat-1"], makeChatHistory());
+  client.setQueryData<InfiniteData<AgentTopicsView>>(["agent-topics", "agent-1"], {
+    pages: [
+      {
+        agentId: "agent-1",
+        chats: [],
+        sessions: [],
+        entries: [],
+        runs: [],
+        requests: [],
+        cursor: 50,
+        hasMore: false,
+      },
+    ],
+    pageParams: [{ before: 0 }],
+  });
+
+  const run = makeRun();
+  const mainSession = makeChatHistory().pages[0].sessions[0];
+  seedSentRunInCaches(client, {
+    run,
+    agentId: "agent-1",
+    scope: { roots: [{ id: "root", path: "/repo" }], primaryRootId: "root" },
+    sourceSession: mainSession,
+    handoffFromSessionId: "sess-main",
+    workingCopyId: "wc-1",
+    workingCopyName: "feat/oauth",
+  });
+
+  const chat = client.getQueryData<InfiniteData<ChatView>>(["chat", "chat-1"]);
+  assert.equal(chat?.pages[0].entries.length, 2);
+  assert.equal(chat?.pages[0].entries[1].runId, "run-topic-1");
+  assert.equal(chat?.pages[0].sessions[1].workingCopyName, "feat/oauth");
+  assert.equal(chat?.pages[0].sessions[1].handoffFrom?.sessionId, "sess-main");
+
+  const topics = client.getQueryData<InfiniteData<AgentTopicsView>>([
+    "agent-topics",
+    "agent-1",
+  ]);
+  assert.equal(topics?.pages[0].entries.length, 1);
+
+  const overview = client.getQueryData<Overview>(["overview"]);
+  assert.equal(overview?.runs.length, 1);
+  assert.equal(overview?.conversations.length, 1);
+  assert.equal(overview?.conversations[0].id, "sess-topic-1");
+  assert.equal(overview?.conversations[0].title, "Investigate OAuth lock");
+
+  const info = client.getQueryData<SessionView>(["session", "sess-topic-1", "info"]);
+  assert.equal(info?.session.id, "sess-topic-1");
+  assert.equal(info?.root?.id, "run-topic-1");
+  assert.equal(
+    client.getQueryState(["session", "sess-topic-1", "info"])?.isInvalidated,
+    true,
+  );
+
+  const runs = client.getQueryData<InfiniteData<SessionRuns>>([
+    "session",
+    "sess-topic-1",
+    "runs",
+    12,
+  ]);
+  assert.equal(runs?.pages[0].runs.length, 1);
+  assert.equal(
+    client.getQueryState(["session", "sess-topic-1", "runs", 12])?.isInvalidated,
+    true,
+  );
+  client.clear();
+});
+
+test("seedSentRunInCaches bootstraps initial chat cache when sending from a draft chat", () => {
+  const client = createQueryClient();
+  client.setQueryData<Overview>(["overview"], {
+    agents: [],
+    projects: [],
+    chats: [],
+    conversations: [],
+    runs: [],
+    requests: [],
+  });
+  const run = makeRun({ chatId: "chat-brand-new", sessionId: "sess-new-topic" });
+  seedSentRunInCaches(client, {
+    run,
+    agentId: "agent-1",
+    scope: { roots: [{ id: "root", path: "/repo" }], primaryRootId: "root" },
+    isNewChat: true,
+  });
+
+  const overview = client.getQueryData<Overview>(["overview"]);
+  assert.equal(overview?.chats.length, 1);
+  assert.equal(overview?.chats[0].id, "chat-brand-new");
+  assert.equal(overview?.conversations.length, 1);
+
+  const chat = client.getQueryData<InfiniteData<ChatView>>([
+    "chat",
+    "chat-brand-new",
+  ]);
+  assert.equal(chat?.pages[0].entries.length, 1);
+  assert.equal(chat?.pages[0].entries[0].kind, "topic");
+  assert.equal(
+    client.getQueryState(["chat", "chat-brand-new"])?.isInvalidated,
+    true,
+  );
+  client.clear();
+});

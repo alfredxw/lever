@@ -30,6 +30,11 @@ import {
   resetProgressRevisions,
   syncOverviewRunItems,
 } from "./runProgress.ts";
+import {
+  appendRunToAgentTopicsHistory,
+  appendRunToChatHistory,
+  buildSeedSession,
+} from "./sendCache.ts";
 import { subscribeChannel } from "./realtime.ts";
 import {
   clearPeerCache,
@@ -1458,6 +1463,39 @@ export function connectEvents(
             );
           });
         missingInTimeline = missingInChat || missingInSessionRuns;
+      }
+      if (
+        !run.superseded &&
+        !["steering", "steered", "cancelled"].includes(run.status) &&
+        (run.operation === "topic" ||
+          event.conversation?.kind === "topic" ||
+          (run.operation === "main" && run.status !== "queued"))
+      ) {
+        const overviewData = queryClient.getQueryData<Overview>(["overview"]);
+        const agentProfile = overviewData?.agents?.find(
+          (item) => item.id === run.agentId,
+        )?.profile;
+        const seedKind: "topic" | "main" =
+          run.operation === "topic" || event.conversation?.kind === "topic"
+            ? "topic"
+            : "main";
+        const seedSession = buildSeedSession({
+          run,
+          kind: seedKind,
+          scope: agentProfile,
+          projectId: agentProfile?.projectId,
+          conversation: event.conversation,
+        });
+        patchHistoryQueries<InfiniteData<ChatView>>(
+          queryClient,
+          ["chat", run.chatId],
+          (old) => appendRunToChatHistory(old, run, seedSession),
+        );
+        patchHistoryQueries<InfiniteData<AgentTopicsView>>(
+          queryClient,
+          ["agent-topics", run.agentId],
+          (old) => appendRunToAgentTopicsHistory(old, run, seedSession),
+        );
       }
       if (needsRefresh) {
         void queryClient.invalidateQueries({ queryKey: ["diff", run.agentId] });
