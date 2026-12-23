@@ -73,11 +73,47 @@ func gitCommonArgs(dir string, args ...string) []string {
 }
 
 func gitEnv(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
-	return device.OutputEnv(ctx, "git", env, gitCommonArgs(dir, args...)...)
+	return gitEnvInput(ctx, dir, env, nil, args...)
 }
 
 func gitEnvInput(ctx context.Context, dir string, env []string, input io.Reader, args ...string) ([]byte, error) {
-	return device.OutputEnvWithInput(ctx, "git", env, input, gitCommonArgs(dir, args...)...)
+	path, err := device.Executable("git")
+	if err != nil {
+		return nil, err
+	}
+	cmd := device.Command(path, gitCommonArgs(dir, args...)...)
+	cmd.Env = sanitizeGitEnv(cmd.Env, env)
+	cmd.Stdin = input
+	return device.OutputCommand(ctx, cmd)
+}
+
+func sanitizeGitEnv(base, extra []string) []string {
+	out := make([]string, 0, len(base)+len(extra)+1)
+	for _, entry := range base {
+		key, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "GIT_DIR",
+			"GIT_WORK_TREE",
+			"GIT_INDEX_FILE",
+			"GIT_COMMON_DIR",
+			"GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_CONFIG",
+			"GIT_CONFIG_COUNT",
+			"GIT_CONFIG_PARAMETERS",
+			"GIT_IMPLICIT_WORK_TREE",
+			"GIT_PREFIX",
+			"GIT_SHALLOW_FILE",
+			"GIT_GRAFT_FILE",
+			"GIT_NO_REPLACE_OBJECTS",
+			"GIT_REPLACE_REF_BASE",
+			"GIT_TERMINAL_PROMPT":
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out, "GIT_TERMINAL_PROMPT=0")
+	return append(out, extra...)
 }
 
 func quoteGitAlternatePath(path string) string {

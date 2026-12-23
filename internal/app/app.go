@@ -60,8 +60,12 @@ type App struct {
 	restarts                 []store.RestartRun
 	closed                   bool
 	wg                       sync.WaitGroup
-	worktreeMu               sync.Mutex
-	removingCheckout         string
+	worktreeLocksMu          sync.Mutex
+	worktreeLocks            map[string]*sync.Mutex
+	removingCheckouts        map[string]struct{}
+	trashQueueMu             sync.Mutex
+	trashQueue               chan string
+	trashClosed              bool
 	scopeUsers               map[string]int
 	initializing             map[string]bool // Physical checkouts leased for setup.
 	catalogs                 map[catalogKey]*catalogEntry
@@ -199,6 +203,9 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		textGenClient:            textgen.NewClient(nil),
 		textGenModelCache:        make(map[string]cachedTextGenModels),
 		textGenTitleSem:          make(chan struct{}, maxConcurrentTitleGens),
+		worktreeLocks:            make(map[string]*sync.Mutex),
+		removingCheckouts:        make(map[string]struct{}),
+		trashQueue:               make(chan string, 64),
 	}
 	a.Terminals.SetDataDir(dir)
 	a.mcpGateway = newMCPGateway(a)
@@ -245,15 +252,17 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		slog.Warn("reconcile completed delegation receipts", "error", err)
 	}
 	a.advanceReadyDependentRuns()
-	a.wg.Add(4)
+	a.wg.Add(5)
 	go a.runTaskSourceSync()
 	go a.runTaskReminders()
 	go a.runSubscriptionUpdates()
+	go a.runWorktreeTrashWorker()
 	go func() {
 		defer a.wg.Done()
 		_ = a.PruneUnusedAvatars(a.ctx, 24*time.Hour)
 		a.cleanupTurnCaptureTemp()
 		a.cleanupLegacyMCPTempFiles()
+		a.sweepWorktreeTrash(a.ctx)
 		a.pruneTurnDiffs(a.ctx)
 		_ = a.PruneLegacyTurnRefsOnce(a.ctx)
 		a.runPeriodicTurnDiffPrune()
@@ -299,6 +308,7 @@ func (a *App) Shutdown() {
 	a.mcpGateway.Close()
 	a.revokeSessionMCPToken("")
 	a.Terminals.Close()
+	a.closeWorktreeTrashQueue()
 	a.wg.Wait()
 	a.localStats.Close()
 	a.DisableAnalytics()

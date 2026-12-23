@@ -236,11 +236,22 @@ func (a *App) SaveProject(ctx context.Context, project model.Project) (model.Pro
 }
 
 func (a *App) DeleteProject(ctx context.Context, id string) error {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
+	checkouts, err := store.List[model.CopyCheckout](ctx, a.Store.ReadDB(), "SELECT data FROM project_worktrees WHERE project_id=?", id)
+	if err != nil {
+		return err
+	}
+	lockKeys := make([]string, 0, len(checkouts)+1)
+	lockKeys = append(lockKeys, "owner:"+id)
+	for _, checkout := range checkouts {
+		if checkout.GitDir != "" {
+			lockKeys = append(lockKeys, checkout.GitDir)
+		}
+	}
+	unlock := a.lockWorktreeKeys(lockKeys...)
+	defer unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	checkouts, err := store.List[model.CopyCheckout](ctx, a.Store.DB, "SELECT data FROM project_worktrees WHERE project_id=?", id)
+	checkouts, err = store.List[model.CopyCheckout](ctx, a.Store.DB, "SELECT data FROM project_worktrees WHERE project_id=?", id)
 	if err != nil {
 		return err
 	}
@@ -307,9 +318,7 @@ func (a *App) ProjectWorkingCopyOptions(ctx context.Context, projectID, id strin
 }
 
 func (a *App) SaveProjectWorkingCopy(ctx context.Context, projectID, id string, in model.CreateWorkingCopy) (model.WorkingCopy, error) {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	owner, err := a.projectWorktreeOwner(ctx, a.Store.DB, projectID)
+	owner, err := a.projectWorktreeOwner(ctx, a.Store.ReadDB(), projectID)
 	if err != nil {
 		return model.WorkingCopy{}, err
 	}
@@ -317,43 +326,49 @@ func (a *App) SaveProjectWorkingCopy(ctx context.Context, projectID, id string, 
 }
 
 func (a *App) PrepareProjectWorkingCopy(ctx context.Context, projectID, id string) (model.WorkingCopy, error) {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	owner, err := a.projectWorktreeOwner(ctx, a.Store.DB, projectID)
+	owner, err := a.projectWorktreeOwner(ctx, a.Store.ReadDB(), projectID)
 	if err != nil {
 		return model.WorkingCopy{}, err
 	}
-	group, err := getGroupForOwner(ctx, a.Store.DB, owner, id)
+	group, err := getGroupForOwner(ctx, a.Store.ReadDB(), owner, id)
 	if err != nil {
 		return model.WorkingCopy{}, err
 	}
-	return a.prepareGroupForOwner(ctx, owner, group)
+	return a.prepareGroupWithLockForOwner(ctx, owner, group)
 }
 
 func (a *App) ArchiveProjectWorkingCopy(ctx context.Context, projectID, id string, archived bool) (model.DirectoryGroup, error) {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	owner, err := a.projectWorktreeOwner(ctx, a.Store.DB, projectID)
+	owner, err := a.projectWorktreeOwner(ctx, a.Store.ReadDB(), projectID)
 	if err != nil {
 		return model.DirectoryGroup{}, err
 	}
-	group, err := getGroupForOwner(ctx, a.Store.DB, owner, id)
-	if err != nil {
-		return group, err
-	}
-	group.Archived = archived
-	return group, saveGroupForOwner(ctx, a.Store.DB, owner, group)
+	var group model.DirectoryGroup
+	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		var err error
+		group, err = getGroupForOwner(ctx, tx, owner, id)
+		if err != nil {
+			return err
+		}
+		group.Archived = archived
+		if err := saveGroupForOwner(ctx, tx, owner, group); err != nil {
+			return err
+		}
+		return emitWorktreesEvent(tx)
+	})
+	return group, err
 }
 
 func (a *App) DeleteProjectWorkingCopy(ctx context.Context, projectID, id string) error {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	_, err := a.Store.DB.ExecContext(ctx, "DELETE FROM project_working_copies WHERE id=? AND project_id=?", id, projectID)
-	return err
+	return a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM project_working_copies WHERE id=? AND project_id=?", id, projectID); err != nil {
+			return err
+		}
+		return emitWorktreesEvent(tx)
+	})
 }
 
 func (a *App) ProjectWorktrees(ctx context.Context, projectID string) ([]model.CopyCheckout, error) {
-	owner, err := a.projectWorktreeOwner(ctx, a.Store.DB, projectID)
+	owner, err := a.projectWorktreeOwner(ctx, a.Store.ReadDB(), projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -361,9 +376,7 @@ func (a *App) ProjectWorktrees(ctx context.Context, projectID string) ([]model.C
 }
 
 func (a *App) CreateProjectWorktree(ctx context.Context, projectID string, in model.CreateWorktree) (model.CopyCheckout, error) {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	owner, err := a.projectWorktreeOwner(ctx, a.Store.DB, projectID)
+	owner, err := a.projectWorktreeOwner(ctx, a.Store.ReadDB(), projectID)
 	if err != nil {
 		return model.CopyCheckout{}, err
 	}
@@ -371,23 +384,32 @@ func (a *App) CreateProjectWorktree(ctx context.Context, projectID string, in mo
 }
 
 func (a *App) PrepareProjectWorktree(ctx context.Context, projectID, id string) (model.CopyCheckout, error) {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	owner, err := a.projectWorktreeOwner(ctx, a.Store.DB, projectID)
+	owner, err := a.projectWorktreeOwner(ctx, a.Store.ReadDB(), projectID)
 	if err != nil {
 		return model.CopyCheckout{}, err
 	}
 	return a.prepareWorktreeForOwner(ctx, owner, id)
 }
 
-func (a *App) DeleteProjectWorktree(ctx context.Context, projectID, id string) error {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	owner, err := a.projectWorktreeOwner(ctx, a.Store.DB, projectID)
+func (a *App) InspectProjectWorktreeRemoval(ctx context.Context, projectID, id string) (model.WorktreeRemovalCheck, error) {
+	owner, err := a.projectWorktreeOwner(ctx, a.Store.ReadDB(), projectID)
 	if err != nil {
-		return err
+		return model.WorktreeRemovalCheck{}, err
 	}
-	return a.deleteWorktreeForOwner(ctx, owner, id)
+	return a.inspectWorktreeRemovalForOwner(ctx, owner, id)
+}
+
+func (a *App) DeleteProjectWorktree(ctx context.Context, projectID, id string) error {
+	_, err := a.DeleteProjectWorktreeOptions(ctx, projectID, id, false)
+	return err
+}
+
+func (a *App) DeleteProjectWorktreeOptions(ctx context.Context, projectID, id string, force bool) (model.RemoveWorktreeResult, error) {
+	owner, err := a.projectWorktreeOwner(ctx, a.Store.ReadDB(), projectID)
+	if err != nil {
+		return model.RemoveWorktreeResult{}, err
+	}
+	return a.deleteWorktreeForOwner(ctx, owner, id, force)
 }
 
 func (a *App) StartProjectWorktreeSetup(ctx context.Context, projectID string, key terminal.Key, path, command string) error {

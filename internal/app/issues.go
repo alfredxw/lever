@@ -1563,14 +1563,11 @@ func resolveIssueReadOnlyCeiling(ctx context.Context, q store.Queryer, agent mod
 }
 
 func (a *App) createIssueWorkingCopy(ctx context.Context, agentID, issueID, title string) (string, error) {
-	a.worktreeMu.Lock()
-	owner, err := a.agentWorktreeOwner(ctx, a.Store.DB, agentID)
+	owner, err := a.agentWorktreeOwner(ctx, a.Store.ReadDB(), agentID)
 	if err != nil {
-		a.worktreeMu.Unlock()
 		return "", err
 	}
 	repos, err := scopeRepositories(ctx, owner.scope)
-	a.worktreeMu.Unlock()
 	if err != nil || len(repos) == 0 {
 		return "", nil
 	}

@@ -81,3 +81,23 @@ type CreateWorktree struct {
 	Name   string     `json:"name"`
 	Choice CopyChoice `json:"choice"`
 }
+
+// WorktreeRemovalCheck summarizes local changes and managed branch state
+// before deleting a Lever-managed worktree.
+type WorktreeRemovalCheck struct {
+	DirtyFiles           int      `json:"dirtyFiles"`
+	UnmergedCommits      int      `json:"unmergedCommits"`
+	UniqueIgnoredConfigs []string `json:"uniqueIgnoredConfigs,omitempty"`
+	Branch               string   `json:"branch,omitempty"`
+	Locked               bool     `json:"locked,omitempty"`
+	Missing              bool     `json:"missing,omitempty"`
+	CanRemove            bool     `json:"canRemove"`
+	RequiresForce        bool     `json:"requiresForce,omitempty"`
+	Blocker              string   `json:"blocker,omitempty"`
+}
+
+// RemoveWorktreeResult reports branch cleanup outcome after removing a worktree.
+type RemoveWorktreeResult struct {
+	DeletedBranch   string `json:"deletedBranch,omitempty"`
+	PreservedBranch string `json:"preservedBranch,omitempty"`
+}

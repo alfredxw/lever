@@ -1,14 +1,32 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
+	"time"
 
 	"lever/internal/model"
+)
+
+const (
+	WorktreeTrashDirName      = ".trash"
+	maxUniqueIgnoredEnvReport = 10
+	maxEnvCompareBytes        = 1 << 20 // 1 MiB
+)
+
+var (
+	ErrCheckoutDirty  = errors.New("worktree has uncommitted changes")
+	trashEntryPattern = regexp.MustCompile(`^wt-\d+-[0-9a-f]{8}$`)
 )
 
 func CheckoutRoot(ctx context.Context, dir string) (string, error) {
@@ -27,24 +45,86 @@ func GitDir(ctx context.Context, dir string) (string, error) {
 	return Canonical(strings.TrimSuffix(string(value), "\n"))
 }
 
+// ManagedWorktreeBranch builds a human-readable, Git-valid managed branch name
+// (e.g. "lever/billing-split-9a3f8c") while staying collision-free via the
+// request ID prefix and multi-repo slot index.
+func ManagedWorktreeBranch(name, requestID string, slot int) string {
+	var slug strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			slug.WriteRune(r)
+			lastDash = false
+		} else if !lastDash && slug.Len() > 0 {
+			slug.WriteByte('-')
+			lastDash = true
+		}
+		if slug.Len() >= 32 {
+			break
+		}
+	}
+	label := strings.Trim(slug.String(), "-")
+	if label == "" {
+		label = "worktree"
+	}
+	cleanID := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(requestID)), "-", "")
+	shortID := cleanID
+	if len(shortID) > 6 {
+		shortID = shortID[:6]
+	}
+	if shortID == "" {
+		shortID = "wt"
+	}
+	branch := "lever/" + label + "-" + shortID
+	if slot > 1 {
+		branch += "-" + strconv.Itoa(slot)
+	}
+	return branch
+}
+
 func CheckoutOptions(ctx context.Context, dir string) (string, []model.GitCommit, []model.GitCheckout, error) {
 	head, err := revision(ctx, dir, "HEAD")
 	if err != nil {
 		head = ""
 	}
 	bases := []model.GitCommit{}
+	seenSubjects := map[string]bool{}
 	if head != "" {
 		bases = append(bases, model.GitCommit{Hash: head, Subject: "HEAD"})
+		seenSubjects["HEAD"] = true
 	}
-	refs, err := git(ctx, dir, "for-each-ref", "--format=%(objectname) %(refname:lstrip=2)", "refs/heads")
-	if err != nil {
-		return "", nil, nil, err
-	}
-	for line := range strings.SplitSeq(strings.TrimSuffix(string(refs), "\n"), "\n") {
-		if sha, name, ok := strings.Cut(line, " "); ok {
+	appendRefs := func(prefix string) error {
+		refs, err := gitReadOnly(ctx, dir, "for-each-ref", "--format=%(objectname)%00%(refname:lstrip=2)%00%(symref)", prefix)
+		if err != nil {
+			return err
+		}
+		for line := range strings.SplitSeq(strings.TrimSuffix(string(refs), "\n"), "\n") {
+			if line == "" {
+				continue
+			}
+			parts := strings.SplitN(line, "\x00", 3)
+			if len(parts) < 2 {
+				continue
+			}
+			sha, name := parts[0], parts[1]
+			symref := ""
+			if len(parts) == 3 {
+				symref = parts[2]
+			}
+			// Skip symbolic aliases like origin/HEAD.
+			if symref != "" || sha == "" || name == "" || seenSubjects[name] {
+				continue
+			}
+			seenSubjects[name] = true
 			bases = append(bases, model.GitCommit{Hash: sha, Subject: name})
 		}
+		return nil
 	}
+	if err := appendRefs("refs/heads"); err != nil {
+		return "", nil, nil, err
+	}
+	_ = appendRefs("refs/remotes")
+
 	checkouts, err := worktrees(ctx, dir)
 	if err != nil {
 		return "", nil, nil, err
@@ -60,12 +140,13 @@ func CheckoutOptions(ctx context.Context, dir string) (string, []model.GitCommit
 
 type checkoutEntry struct {
 	model.GitCheckout
+	head        string
 	unavailable bool
 	locked      bool
 }
 
 func worktrees(ctx context.Context, dir string) ([]checkoutEntry, error) {
-	b, err := git(ctx, dir, "worktree", "list", "--porcelain", "-z")
+	b, err := gitReadOnly(ctx, dir, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +157,14 @@ func worktrees(ctx context.Context, dir string) ([]checkoutEntry, error) {
 			key, value, _ := strings.Cut(line, " ")
 			switch key {
 			case "worktree":
-				entry.Path = filepath.Clean(value)
+				cleaned := filepath.Clean(value)
+				if canonical, err := Canonical(cleaned); err == nil {
+					entry.Path = canonical
+				} else {
+					entry.Path = cleaned
+				}
+			case "HEAD":
+				entry.head = value
 			case "branch":
 				entry.Branch = strings.TrimPrefix(value, "refs/heads/")
 			case "detached":
@@ -94,21 +182,33 @@ func worktrees(ctx context.Context, dir string) ([]checkoutEntry, error) {
 	return result, nil
 }
 
-func registeredCheckout(ctx context.Context, copy model.CopyCheckout) (*checkoutEntry, error) {
+func sameWorktreePath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ca, errA := Canonical(a)
+	cb, errB := Canonical(b)
+	if errA == nil && errB == nil {
+		return ca == cb
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func registeredCheckout(ctx context.Context, copy model.CopyCheckout) (*checkoutEntry, []checkoutEntry, error) {
 	entries, err := worktrees(ctx, copy.GitDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	for _, entry := range entries {
-		if entry.Path == copy.Path {
-			return &entry, nil
+	for i := range entries {
+		if sameWorktreePath(entries[i].Path, copy.Path) {
+			return &entries[i], entries, nil
 		}
 	}
-	return nil, nil
+	return nil, entries, nil
 }
 
 func PrepareCheckout(ctx context.Context, copy model.CopyCheckout) error {
-	entry, err := registeredCheckout(ctx, copy)
+	entry, _, err := registeredCheckout(ctx, copy)
 	if err != nil {
 		return err
 	}
@@ -122,7 +222,16 @@ func PrepareCheckout(ctx context.Context, copy model.CopyCheckout) error {
 		return errors.New("selected checkout is unavailable")
 	}
 	if entry != nil {
-		return errors.New("Git still lists a missing checkout; repair it with Git before retrying")
+		// Self-heal prunable records left behind after a directory was removed
+		// externally, rather than forcing the user to run `git worktree prune`.
+		_, _ = git(ctx, copy.GitDir, "worktree", "prune")
+		entry, _, err = registeredCheckout(ctx, copy)
+		if err != nil {
+			return err
+		}
+		if entry != nil {
+			return errors.New("Git still lists a missing checkout; repair it with Git before retrying")
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(copy.Path), 0700); err != nil {
 		return err
@@ -157,7 +266,7 @@ func ValidateCheckout(ctx context.Context, copy model.CopyCheckout) error {
 }
 
 func ValidateOwnedCheckout(ctx context.Context, copy model.CopyCheckout) error {
-	entry, err := registeredCheckout(ctx, copy)
+	entry, _, err := registeredCheckout(ctx, copy)
 	if err != nil {
 		return err
 	}
@@ -167,45 +276,468 @@ func ValidateOwnedCheckout(ctx context.Context, copy model.CopyCheckout) error {
 	return ValidateCheckout(ctx, copy)
 }
 
-func CheckRemovableCheckout(ctx context.Context, copy model.CopyCheckout) error {
-	entry, err := registeredCheckout(ctx, copy)
+func isDangerousRemovalPath(worktreePath, repoSource string, entries []checkoutEntry) string {
+	cleanTarget := filepath.Clean(worktreePath)
+	if cleanTarget == "" || cleanTarget == "." {
+		return "refusing to delete an empty worktree path"
+	}
+	if sameWorktreePath(cleanTarget, repoSource) {
+		return "refusing to delete the primary repository checkout"
+	}
+	if filepath.Dir(cleanTarget) == cleanTarget {
+		return "refusing to delete a filesystem root directory"
+	}
+	if Contains(cleanTarget, repoSource) {
+		return "refusing to delete a directory containing the primary repository"
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if canonicalHome, err := Canonical(home); err == nil {
+			home = canonicalHome
+		}
+		if Contains(cleanTarget, home) {
+			return "refusing to delete a directory containing the home directory"
+		}
+	}
+	for _, entry := range entries {
+		if sameWorktreePath(entry.Path, cleanTarget) {
+			continue
+		}
+		if Contains(cleanTarget, entry.Path) {
+			return fmt.Sprintf("worktree contains another registered worktree: %s", entry.Path)
+		}
+	}
+	return ""
+}
+
+func countPorcelainStatusEntries(raw []byte) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	parts := bytes.Split(raw, []byte{0})
+	count := 0
+	for i := 0; i < len(parts); i++ {
+		entry := parts[i]
+		if len(entry) < 3 {
+			continue
+		}
+		count++
+		// Rename/copy entries in `status --porcelain -z` emit a second NUL-terminated path.
+		if entry[0] == 'R' || entry[0] == 'C' || entry[1] == 'R' || entry[1] == 'C' {
+			i++
+		}
+	}
+	return count
+}
+
+func isIgnoredEnvCandidate(rel string) bool {
+	slash := filepath.ToSlash(rel)
+	for seg := range strings.SplitSeq(slash, "/") {
+		switch seg {
+		case ".git", "node_modules", "vendor", "target", "dist", "build", ".next", ".venv", "__pycache__":
+			return false
+		}
+	}
+	base := filepath.Base(rel)
+	return base == ".env" || strings.HasPrefix(base, ".env.")
+}
+
+func regularFilesEqual(a, b string) bool {
+	stA, err := os.Lstat(a)
+	if err != nil || !stA.Mode().IsRegular() || stA.Size() > maxEnvCompareBytes {
+		return false
+	}
+	stB, err := os.Lstat(b)
+	if err != nil || !stB.Mode().IsRegular() || stB.Size() != stA.Size() {
+		return false
+	}
+	dataA, err := os.ReadFile(a)
 	if err != nil {
-		return err
+		return false
+	}
+	dataB, err := os.ReadFile(b)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(dataA, dataB)
+}
+
+func findUniqueIgnoredEnvFiles(ctx context.Context, sourceRoot, worktreePath string) []string {
+	out, err := gitReadOnly(ctx, worktreePath, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	var unique []string
+	for raw := range bytes.SplitSeq(out, []byte{0}) {
+		if len(raw) == 0 {
+			continue
+		}
+		rel := string(raw)
+		if !filepath.IsLocal(rel) || !isIgnoredEnvCandidate(rel) {
+			continue
+		}
+		wtFile := filepath.Join(worktreePath, filepath.FromSlash(rel))
+		info, err := os.Lstat(wtFile)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		srcFile := filepath.Join(sourceRoot, filepath.FromSlash(rel))
+		if !regularFilesEqual(srcFile, wtFile) {
+			unique = append(unique, filepath.ToSlash(rel))
+			if len(unique) >= maxUniqueIgnoredEnvReport {
+				break
+			}
+		}
+	}
+	return unique
+}
+
+func branchCleanupTargets(ctx context.Context, gitDir string) []string {
+	seen := map[string]bool{}
+	var targets []string
+	addRef := func(ref string) {
+		sha, err := revision(ctx, gitDir, ref)
+		if err != nil || sha == "" || seen[sha] {
+			return
+		}
+		seen[sha] = true
+		targets = append(targets, sha)
+	}
+	addRef("HEAD")
+	if sym, err := gitReadOnly(ctx, gitDir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil {
+		addRef(strings.TrimSpace(string(sym)))
+	}
+	for _, candidate := range []string{"refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"} {
+		addRef(candidate)
+	}
+	return targets
+}
+
+// branchProvenMerged reports whether branchHead has zero unmerged work relative
+// to copy.Base or any primary target ref (including identical trees and
+// patch-equivalent squash/rebase merges) without writing any objects to Git.
+func branchProvenMerged(ctx context.Context, gitDir, branchHead, baseSHA string) bool {
+	if branchHead == "" {
+		return true
+	}
+	if baseSHA != "" && branchHead == baseSHA {
+		return true
+	}
+	targets := branchCleanupTargets(ctx, gitDir)
+	for _, target := range targets {
+		if _, err := gitReadOnly(ctx, gitDir, "merge-base", "--is-ancestor", branchHead, target); err == nil {
+			return true
+		}
+		if _, err := gitReadOnly(ctx, gitDir, "diff", "--quiet", target, branchHead); err == nil {
+			return true
+		}
+		if out, err := gitReadOnly(ctx, gitDir, "cherry", target, branchHead); err == nil {
+			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+			if len(lines) > 0 && lines[0] != "" {
+				allApplied := true
+				for _, line := range lines {
+					if !strings.HasPrefix(line, "- ") {
+						allApplied = false
+						break
+					}
+				}
+				if allApplied {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func countUnmergedCommits(ctx context.Context, gitDir, commitSHA, baseSHA string) int {
+	if commitSHA == "" || branchProvenMerged(ctx, gitDir, commitSHA, baseSHA) {
+		return 0
+	}
+	targets := branchCleanupTargets(ctx, gitDir)
+	if baseSHA != "" {
+		targets = append(targets, baseSHA)
+	}
+	best := -1
+	for _, target := range targets {
+		out, err := gitReadOnly(ctx, gitDir, "rev-list", "--count", target+".."+commitSHA)
+		if err != nil {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(string(out)))
+		if err == nil && (best < 0 || n < best) {
+			best = n
+		}
+	}
+	if best < 0 {
+		return 0
+	}
+	return best
+}
+
+// InspectCheckoutRemoval inspects local changes, ignored `.env*` differences,
+// and unmerged commits on a Lever-managed worktree without mutating Git state.
+func InspectCheckoutRemoval(ctx context.Context, copy model.CopyCheckout) (model.WorktreeRemovalCheck, error) {
+	entry, entries, err := registeredCheckout(ctx, copy)
+	if err != nil {
+		return model.WorktreeRemovalCheck{}, err
 	}
 	if entry == nil || entry.unavailable {
-		if _, err := os.Lstat(copy.Path); os.IsNotExist(err) {
-			return nil // Already removed, or a checkout that never finished creating.
+		if _, statErr := os.Lstat(copy.Path); os.IsNotExist(statErr) {
+			return model.WorktreeRemovalCheck{
+				Branch:    copy.Branch,
+				Missing:   true,
+				CanRemove: true,
+			}, nil
 		}
-		return errors.New("path exists without a usable Git worktree")
+		return model.WorktreeRemovalCheck{
+			Branch:    copy.Branch,
+			CanRemove: false,
+			Blocker:   "path exists without a usable Git worktree",
+		}, nil
 	}
 	if err := ValidateCheckout(ctx, copy); err != nil {
-		return err
+		return model.WorktreeRemovalCheck{
+			Branch:    entry.Branch,
+			CanRemove: false,
+			Blocker:   err.Error(),
+		}, nil
+	}
+	if danger := isDangerousRemovalPath(copy.Path, copy.Source, entries); danger != "" {
+		return model.WorktreeRemovalCheck{
+			Branch:    entry.Branch,
+			CanRemove: false,
+			Blocker:   danger,
+		}, nil
 	}
 	if entry.locked {
-		return errors.New("Git worktree is locked")
+		return model.WorktreeRemovalCheck{
+			Branch:    entry.Branch,
+			Locked:    true,
+			CanRemove: false,
+			Blocker:   "Git worktree is locked",
+		}, nil
 	}
-	if entry.Branch != copy.Branch {
-		return fmt.Errorf("check out %s to keep this worktree's commits before removing it", copy.Branch)
+
+	// Check tracked modifications and untracked source files ONLY (do NOT pass
+	// --ignored so dependency/build outputs like node_modules never block removal).
+	statusOut, err := gitReadOnly(ctx, copy.Path, "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none")
+	if err != nil {
+		return model.WorktreeRemovalCheck{}, err
 	}
-	b, err := git(ctx, copy.Path, "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none")
+	dirtyFiles := countPorcelainStatusEntries(statusOut)
+	uniqueEnvs := findUniqueIgnoredEnvFiles(ctx, copy.Source, copy.Path)
+
+	unmerged := 0
+	if copy.Base != "" {
+		if entry.Branch == "HEAD" && entry.head != "" {
+			// Detached HEAD commits would become unreachable if deleted blindly.
+			unmerged = countUnmergedCommits(ctx, copy.GitDir, entry.head, copy.Base)
+		} else if copy.Branch != "" && copy.Branch != "HEAD" {
+			if branchHead, err := revision(ctx, copy.GitDir, "refs/heads/"+copy.Branch); err == nil {
+				unmerged = countUnmergedCommits(ctx, copy.GitDir, branchHead, copy.Base)
+			}
+		}
+	}
+
+	requiresForce := dirtyFiles > 0 || (entry.Branch == "HEAD" && unmerged > 0)
+	return model.WorktreeRemovalCheck{
+		DirtyFiles:           dirtyFiles,
+		UnmergedCommits:      unmerged,
+		UniqueIgnoredConfigs: uniqueEnvs,
+		Branch:               entry.Branch,
+		CanRemove:            true,
+		RequiresForce:        requiresForce,
+	}, nil
+}
+
+func randomHex4() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%08x", uint32(time.Now().UnixNano()))
+}
+
+func renameWithRetry(src, dst string) error {
+	maxAttempts := 1
+	if runtime.GOOS == "windows" {
+		maxAttempts = 4
+	}
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err = os.Rename(src, dst)
+		if err == nil {
+			return nil
+		}
+		if attempt+1 < maxAttempts {
+			time.Sleep(time.Duration(150*(1<<attempt)) * time.Millisecond)
+		}
+	}
+	return err
+}
+
+func moveCheckoutToTrash(worktreePath, trashRoot string) (string, error) {
+	if trashRoot == "" {
+		return "", errors.New("trash root unavailable")
+	}
+	if err := os.MkdirAll(trashRoot, 0o700); err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(trashRoot)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("invalid worktree trash root: %s", trashRoot)
+	}
+	trashPath := filepath.Join(trashRoot, fmt.Sprintf("wt-%d-%s", time.Now().UnixMilli(), randomHex4()))
+	if err := renameWithRetry(worktreePath, trashPath); err != nil {
+		return "", err
+	}
+	return trashPath, nil
+}
+
+func isBranchCheckedOut(ctx context.Context, gitDir, branch string) bool {
+	entries, err := worktrees(ctx, gitDir)
+	if err != nil {
+		return true // Fail safe: avoid deleting a branch if we cannot verify occupancy.
+	}
+	for _, entry := range entries {
+		if !entry.unavailable && entry.Branch == branch {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanupManagedBranch(ctx context.Context, copy model.CopyCheckout) model.RemoveWorktreeResult {
+	if copy.Base == "" || copy.Branch == "" || copy.Branch == "HEAD" {
+		return model.RemoveWorktreeResult{}
+	}
+	branchRef := "refs/heads/" + copy.Branch
+	branchHead, err := revision(ctx, copy.GitDir, branchRef)
+	if err != nil || branchHead == "" {
+		return model.RemoveWorktreeResult{}
+	}
+	if isBranchCheckedOut(ctx, copy.GitDir, copy.Branch) {
+		return model.RemoveWorktreeResult{}
+	}
+	if _, err := git(ctx, copy.GitDir, "branch", "-d", "--", copy.Branch); err == nil {
+		return model.RemoveWorktreeResult{DeletedBranch: copy.Branch}
+	}
+	if !branchProvenMerged(ctx, copy.GitDir, branchHead, copy.Base) {
+		return model.RemoveWorktreeResult{PreservedBranch: copy.Branch}
+	}
+	if isBranchCheckedOut(ctx, copy.GitDir, copy.Branch) {
+		return model.RemoveWorktreeResult{}
+	}
+	// CAS delete ensures a concurrent commit on the branch is never discarded.
+	if _, err := git(ctx, copy.GitDir, "update-ref", "-d", branchRef, branchHead); err != nil {
+		return model.RemoveWorktreeResult{PreservedBranch: copy.Branch}
+	}
+	_, _ = git(ctx, copy.GitDir, "config", "--remove-section", "branch."+copy.Branch)
+	return model.RemoveWorktreeResult{DeletedBranch: copy.Branch}
+}
+
+func deregisterMissingWorktree(ctx context.Context, copy model.CopyCheckout) error {
+	if _, err := git(ctx, copy.GitDir, "worktree", "remove", "--force", "--", copy.Path); err == nil {
+		return nil
+	}
+	if _, err := git(ctx, copy.GitDir, "worktree", "prune"); err != nil {
+		return err
+	}
+	entry, _, err := registeredCheckout(ctx, copy)
 	if err != nil {
 		return err
 	}
-	if len(b) != 0 {
-		return errors.New("worktree has local changes or ignored files")
+	if entry != nil && !entry.unavailable {
+		return fmt.Errorf("Git still lists worktree registration for %s", copy.Path)
 	}
 	return nil
 }
 
-func RemoveCheckout(ctx context.Context, copy model.CopyCheckout) error {
-	if err := CheckRemovableCheckout(ctx, copy); err != nil {
-		return err
+// RemoveCheckout safely removes a Lever-managed checkout. When trashRoot is on
+// the same volume, it atomically renames the checkout aside and returns its
+// trashPath for deferred background deletion after Git deregistration succeeds.
+func RemoveCheckout(ctx context.Context, copy model.CopyCheckout, trashRoot string, force bool) (model.RemoveWorktreeResult, string, error) {
+	check, err := InspectCheckoutRemoval(ctx, copy)
+	if err != nil {
+		return model.RemoveWorktreeResult{}, "", err
 	}
-	if _, err := os.Lstat(copy.Path); os.IsNotExist(err) {
-		return nil
+	if check.Missing {
+		_, _ = git(ctx, copy.GitDir, "worktree", "prune")
+		return cleanupManagedBranch(ctx, copy), "", nil
 	}
-	_, err := git(ctx, copy.GitDir, "worktree", "remove", "--", copy.Path)
-	return err
+	if !check.CanRemove {
+		return model.RemoveWorktreeResult{}, "", errors.New(check.Blocker)
+	}
+	if check.RequiresForce && !force {
+		return model.RemoveWorktreeResult{}, "", ErrCheckoutDirty
+	}
+
+	var trashPath string
+	movedToTrash := false
+	if trashRoot != "" {
+		if tp, moveErr := moveCheckoutToTrash(copy.Path, trashRoot); moveErr == nil {
+			trashPath = tp
+			movedToTrash = true
+		}
+	}
+
+	if movedToTrash {
+		if err := deregisterMissingWorktree(ctx, copy); err != nil {
+			// Roll back the directory move so Git registration and disk stay consistent.
+			_ = renameWithRetry(trashPath, copy.Path)
+			return model.RemoveWorktreeResult{}, "", err
+		}
+		// Clean up the now-empty request container (<dataDir>/worktrees/<id>) when safe.
+		parent := filepath.Dir(copy.Path)
+		if filepath.Dir(parent) == filepath.Dir(trashRoot) {
+			_ = os.Remove(parent)
+		}
+	} else {
+		if _, err := git(ctx, copy.GitDir, "worktree", "remove", "--force", "--", copy.Path); err != nil {
+			return model.RemoveWorktreeResult{}, "", err
+		}
+		// On Windows, `git worktree remove` can leave NTFS junctions behind.
+		if _, statErr := os.Lstat(copy.Path); statErr == nil {
+			if rmErr := os.RemoveAll(copy.Path); rmErr != nil {
+				return model.RemoveWorktreeResult{}, "", rmErr
+			}
+			_, _ = git(ctx, copy.GitDir, "worktree", "prune")
+		}
+	}
+
+	return cleanupManagedBranch(ctx, copy), trashPath, nil
+}
+
+// SweepWorktreeTrash removes any trashed worktree directories left behind by an
+// earlier process exit or crash. Only entries matching the generated name format
+// inside a real directory trashRoot are touched.
+func SweepWorktreeTrash(ctx context.Context, trashRoot string) {
+	if trashRoot == "" {
+		return
+	}
+	info, err := os.Lstat(trashRoot)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	entries, err := os.ReadDir(trashRoot)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		name := entry.Name()
+		if !trashEntryPattern.MatchString(name) {
+			continue
+		}
+		target := filepath.Join(trashRoot, name)
+		st, err := os.Lstat(target)
+		if err != nil || st.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		_ = os.RemoveAll(target)
+	}
 }
 
 // SnapshotLocation addresses immutable Git trees even after a checkout is removed.

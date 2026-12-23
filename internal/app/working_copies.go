@@ -244,9 +244,7 @@ func (a *App) selectGroupForTarget(ctx context.Context, q store.Queryer, agent m
 // SaveWorkingCopy registers the selected checkouts and saves their references
 // in one transaction before touching Git. A partial preparation can be retried.
 func (a *App) SaveWorkingCopy(ctx context.Context, agentID, id string, in model.CreateWorkingCopy) (model.WorkingCopy, error) {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	owner, err := a.agentWorktreeOwner(ctx, a.Store.DB, agentID)
+	owner, err := a.agentWorktreeOwner(ctx, a.Store.ReadDB(), agentID)
 	if err != nil {
 		return model.WorkingCopy{}, err
 	}
@@ -265,12 +263,28 @@ func (a *App) saveWorkingCopyForOwner(ctx context.Context, owner worktreeOwner, 
 	if !editing {
 		id = in.ID
 	}
-	existing, err := getGroupForOwner(ctx, a.Store.DB, owner, id)
+	options, err := a.workingCopyOptionsForOwner(ctx, owner, in.ID)
+	if err != nil {
+		return model.WorkingCopy{}, err
+	}
+	lockKeys := make([]string, 0, len(in.Choices)+1)
+	for _, choice := range in.Choices {
+		if idx := slices.IndexFunc(options.Groups, func(repo model.CheckoutOptions) bool { return repo.Source == choice.Source }); idx >= 0 && options.Groups[idx].GitDir != "" {
+			lockKeys = append(lockKeys, options.Groups[idx].GitDir)
+		}
+	}
+	if len(lockKeys) == 0 {
+		lockKeys = append(lockKeys, "owner:"+owner.id)
+	}
+	unlock := a.lockWorktreeKeys(lockKeys...)
+	defer unlock()
+
+	existing, err := getGroupForOwner(ctx, a.Store.ReadDB(), owner, id)
 	if err != nil && (editing || !errors.Is(err, sql.ErrNoRows)) {
 		return model.WorkingCopy{}, err
 	}
 	if existing.ID != "" {
-		catalogue, err := worktreeCatalogueForOwner(ctx, a.Store.DB, owner)
+		catalogue, err := worktreeCatalogueForOwner(ctx, a.Store.ReadDB(), owner)
 		if err != nil {
 			return model.WorkingCopy{}, err
 		}
@@ -293,10 +307,6 @@ func (a *App) saveWorkingCopyForOwner(ctx context.Context, owner worktreeOwner, 
 			return model.WorkingCopy{}, conflict("This request ID already belongs to a different directory group")
 		}
 	}
-	options, err := a.workingCopyOptionsForOwner(ctx, owner, in.ID)
-	if err != nil {
-		return model.WorkingCopy{}, err
-	}
 	if options.PrimaryRootID != in.Scope.PrimaryRootID || !slices.Equal(options.Roots, in.Scope.Roots) {
 		return model.WorkingCopy{}, conflict("The Agent Scope changed; reopen the directory group editor")
 	}
@@ -313,7 +323,7 @@ func (a *App) saveWorkingCopyForOwner(ctx context.Context, owner worktreeOwner, 
 			return model.WorkingCopy{}, invalid("Select one checkout per repository")
 		}
 		seen[choice.Source] = true
-		checkout, err := planCheckout(options.Groups, choice, name)
+		checkout, err := planCheckout(options.Groups, choice, name, in.ID)
 		if err != nil {
 			return model.WorkingCopy{}, err
 		}
@@ -331,7 +341,10 @@ func (a *App) saveWorkingCopyForOwner(ctx context.Context, owner worktreeOwner, 
 		if _, err := resolveGroupScope(options.Scope, options.Groups, checkouts); err != nil {
 			return err
 		}
-		return saveGroupForOwner(ctx, tx, owner, group)
+		if err := saveGroupForOwner(ctx, tx, owner, group); err != nil {
+			return err
+		}
+		return emitWorktreesEvent(tx)
 	})
 	if err != nil {
 		return model.WorkingCopy{}, err
@@ -340,13 +353,35 @@ func (a *App) saveWorkingCopyForOwner(ctx context.Context, owner worktreeOwner, 
 }
 
 func (a *App) PrepareWorkingCopy(ctx context.Context, agentID, id string) (model.WorkingCopy, error) {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	owner, err := a.agentWorktreeOwner(ctx, a.Store.DB, agentID)
+	owner, err := a.agentWorktreeOwner(ctx, a.Store.ReadDB(), agentID)
 	if err != nil {
 		return model.WorkingCopy{}, err
 	}
-	group, err := getGroupForOwner(ctx, a.Store.DB, owner, id)
+	group, err := getGroupForOwner(ctx, a.Store.ReadDB(), owner, id)
+	if err != nil {
+		return model.WorkingCopy{}, err
+	}
+	return a.prepareGroupWithLockForOwner(ctx, owner, group)
+}
+
+func (a *App) prepareGroupWithLockForOwner(ctx context.Context, owner worktreeOwner, group model.DirectoryGroup) (model.WorkingCopy, error) {
+	catalogue, err := worktreeCatalogueForOwner(ctx, a.Store.ReadDB(), owner)
+	if err != nil {
+		return model.WorkingCopy{}, err
+	}
+	lockKeys := make([]string, 0, len(group.WorktreeIDs)+1)
+	for _, checkout := range groupCheckouts(group, catalogue) {
+		if checkout.GitDir != "" {
+			lockKeys = append(lockKeys, checkout.GitDir)
+		}
+	}
+	if len(lockKeys) == 0 {
+		lockKeys = append(lockKeys, "owner:"+owner.id)
+	}
+	unlock := a.lockWorktreeKeys(lockKeys...)
+	defer unlock()
+
+	group, err = getGroupForOwner(ctx, a.Store.ReadDB(), owner, group.ID)
 	if err != nil {
 		return model.WorkingCopy{}, err
 	}
@@ -357,7 +392,7 @@ func (a *App) prepareGroupForOwner(ctx context.Context, owner worktreeOwner, gro
 	if owner.archived {
 		return model.WorkingCopy{}, conflict("Agent is archived")
 	}
-	catalogue, err := worktreeCatalogueForOwner(ctx, a.Store.DB, owner)
+	catalogue, err := worktreeCatalogueForOwner(ctx, a.Store.ReadDB(), owner)
 	if err != nil {
 		return model.WorkingCopy{}, err
 	}
@@ -392,29 +427,37 @@ func (a *App) prepareGroupForOwner(ctx context.Context, owner worktreeOwner, gro
 }
 
 func (a *App) ArchiveWorkingCopy(ctx context.Context, agentID, id string, archived bool) (model.DirectoryGroup, error) {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	owner, err := a.agentWorktreeOwner(ctx, a.Store.DB, agentID)
+	owner, err := a.agentWorktreeOwner(ctx, a.Store.ReadDB(), agentID)
 	if err != nil {
 		return model.DirectoryGroup{}, err
 	}
-	group, err := getGroupForOwner(ctx, a.Store.DB, owner, id)
-	if err != nil {
-		return group, err
-	}
-	group.Archived = archived
-	return group, saveGroupForOwner(ctx, a.Store.DB, owner, group)
+	var group model.DirectoryGroup
+	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		var err error
+		group, err = getGroupForOwner(ctx, tx, owner, id)
+		if err != nil {
+			return err
+		}
+		group.Archived = archived
+		if err := saveGroupForOwner(ctx, tx, owner, group); err != nil {
+			return err
+		}
+		return emitWorktreesEvent(tx)
+	})
+	return group, err
 }
 
 func (a *App) DeleteWorkingCopy(ctx context.Context, agentID, id string) error {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	owner, err := a.agentWorktreeOwner(ctx, a.Store.DB, agentID)
+	owner, err := a.agentWorktreeOwner(ctx, a.Store.ReadDB(), agentID)
 	if err != nil {
 		return err
 	}
-	_, err = a.Store.DB.ExecContext(ctx, "DELETE FROM "+owner.copyTable()+" WHERE id=? AND "+owner.ownerColumn()+"=?", id, owner.id)
-	return err
+	return a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+owner.copyTable()+" WHERE id=? AND "+owner.ownerColumn()+"=?", id, owner.id); err != nil {
+			return err
+		}
+		return emitWorktreesEvent(tx)
+	})
 }
 
 // Older rows embedded both Git checkouts and a Scope. Keep the group identity

@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"lever/internal/analytics"
 	"lever/internal/model"
@@ -22,6 +24,103 @@ var copyID = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 type worktreeStore interface {
 	store.Queryer
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func emitWorktreesEvent(tx *sql.Tx) error {
+	return store.Event(tx, model.Event{Type: "worktrees"})
+}
+
+// lockWorktreeKeys serializes Git worktree mutations per canonical repository
+// gitDir (or owner key) instead of blocking unrelated repositories globally.
+// Keys are deduplicated and acquired in sorted order to prevent deadlocks.
+func (a *App) lockWorktreeKeys(keys ...string) func() {
+	unique := make([]string, 0, len(keys))
+	for _, key := range keys {
+		key = strings.TrimSpace(key)
+		if key == "" || slices.Contains(unique, key) {
+			continue
+		}
+		unique = append(unique, key)
+	}
+	if len(unique) == 0 {
+		return func() {}
+	}
+	slices.Sort(unique)
+	locks := make([]*sync.Mutex, len(unique))
+	a.worktreeLocksMu.Lock()
+	if a.worktreeLocks == nil {
+		a.worktreeLocks = make(map[string]*sync.Mutex)
+	}
+	for i, key := range unique {
+		mu := a.worktreeLocks[key]
+		if mu == nil {
+			mu = &sync.Mutex{}
+			a.worktreeLocks[key] = mu
+		}
+		locks[i] = mu
+	}
+	a.worktreeLocksMu.Unlock()
+	for _, mu := range locks {
+		mu.Lock()
+	}
+	return func() {
+		for i := len(locks) - 1; i >= 0; i-- {
+			locks[i].Unlock()
+		}
+	}
+}
+
+func (a *App) worktreeTrashRoot() string {
+	if a == nil || a.Store == nil || a.Store.Dir == "" {
+		return ""
+	}
+	dir := a.Store.Dir
+	if canonical, err := workspace.Canonical(dir); err == nil {
+		dir = canonical
+	}
+	return filepath.Join(dir, "worktrees", workspace.WorktreeTrashDirName)
+}
+
+func (a *App) runWorktreeTrashWorker() {
+	defer a.wg.Done()
+	for path := range a.trashQueue {
+		if path != "" {
+			_ = os.RemoveAll(path)
+		}
+	}
+}
+
+func (a *App) enqueueWorktreeTrash(trashPath string) {
+	if trashPath == "" {
+		return
+	}
+	a.trashQueueMu.Lock()
+	if a.trashClosed || a.trashQueue == nil {
+		a.trashQueueMu.Unlock()
+		return
+	}
+	select {
+	case a.trashQueue <- trashPath:
+		a.trashQueueMu.Unlock()
+		return
+	default:
+		// Queue full: fall back to direct cleanup in a bounded goroutine.
+		a.trashQueueMu.Unlock()
+		go func() { _ = os.RemoveAll(trashPath) }()
+	}
+}
+
+func (a *App) closeWorktreeTrashQueue() {
+	a.trashQueueMu.Lock()
+	if !a.trashClosed && a.trashQueue != nil {
+		a.trashClosed = true
+		close(a.trashQueue)
+	}
+	a.trashQueueMu.Unlock()
+}
+
+func (a *App) sweepWorktreeTrash(ctx context.Context) {
+	workspace.SweepWorktreeTrash(ctx, a.worktreeTrashRoot())
 }
 
 func getCheckoutForOwner(ctx context.Context, q store.Queryer, owner worktreeOwner, id string) (model.CopyCheckout, error) {
@@ -86,7 +185,7 @@ SELECT 1 FROM worktrees WHERE path=? AND (agent_id!=? OR source!=? OR COALESCE(j
 }
 
 func (a *App) worktreesForOwner(ctx context.Context, owner worktreeOwner) ([]model.CopyCheckout, error) {
-	checkouts, err := listCheckoutsForOwner(ctx, a.Store.DB, owner)
+	checkouts, err := listCheckoutsForOwner(ctx, a.Store.ReadDB(), owner)
 	for i, checkout := range checkouts {
 		if checkout.Ready {
 			if path, err := workspace.Canonical(checkout.Path); err != nil || path != checkout.Path {
@@ -98,7 +197,7 @@ func (a *App) worktreesForOwner(ctx context.Context, owner worktreeOwner) ([]mod
 }
 
 func (a *App) Worktrees(ctx context.Context, agentID string) ([]model.CopyCheckout, error) {
-	owner, err := a.agentWorktreeOwner(ctx, a.Store.DB, agentID)
+	owner, err := a.agentWorktreeOwner(ctx, a.Store.ReadDB(), agentID)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +221,7 @@ func (a *App) workingCopyOptionsForOwner(ctx context.Context, owner worktreeOwne
 	if err != nil {
 		return options, err
 	}
-	catalogue, err := listCheckoutsForOwner(ctx, a.Store.DB, owner)
+	catalogue, err := listCheckoutsForOwner(ctx, a.Store.ReadDB(), owner)
 	if err != nil {
 		return options, err
 	}
@@ -140,25 +239,25 @@ func (a *App) workingCopyOptionsForOwner(ctx context.Context, owner worktreeOwne
 				existing[j].Name = catalogue[index].Name
 			}
 		}
-		slot := fmt.Sprintf("%d", i+1)
+		slot := i + 1
 		repo.Head, repo.Bases, repo.Existing = head, bases, existing
 		repo.Setup = owner.worktreeSetup[repo.GitDir]
-		repo.NewPath = filepath.Join(dir, "worktrees", id, slot+"-"+filepath.Base(repo.Source))
-		repo.NewBranch = "lever/" + id + "-" + slot
+		repo.NewPath = filepath.Join(dir, "worktrees", id, fmt.Sprintf("%d-%s", slot, filepath.Base(repo.Source)))
+		repo.NewBranch = workspace.ManagedWorktreeBranch("", id, slot)
 		options.Groups = append(options.Groups, repo)
 	}
 	return options, nil
 }
 
 func (a *App) WorkingCopyOptions(ctx context.Context, agentID, id string) (model.CopyOptions, error) {
-	owner, err := a.agentWorktreeOwner(ctx, a.Store.DB, agentID)
+	owner, err := a.agentWorktreeOwner(ctx, a.Store.ReadDB(), agentID)
 	if err != nil {
 		return model.CopyOptions{}, err
 	}
 	return a.workingCopyOptionsForOwner(ctx, owner, id)
 }
 
-func planCheckout(repositories []model.CheckoutOptions, choice model.CopyChoice, name string) (model.CopyCheckout, error) {
+func planCheckout(repositories []model.CheckoutOptions, choice model.CopyChoice, name, requestID string) (model.CopyCheckout, error) {
 	index := slices.IndexFunc(repositories, func(repo model.CheckoutOptions) bool { return repo.Source == choice.Source })
 	if index < 0 || (choice.Base == "") == (choice.Path == "") {
 		return model.CopyCheckout{}, invalid("Select one checkout or starting commit for a Scope repository")
@@ -172,7 +271,11 @@ func planCheckout(repositories []model.CheckoutOptions, choice model.CopyChoice,
 		if workspace.Contains(repo.Source, repo.NewPath) {
 			return checkout, invalid("The Lever data directory must be outside the repository to create its worktree")
 		}
-		checkout.Path, checkout.Branch, checkout.Base, checkout.Name = repo.NewPath, repo.NewBranch, choice.Base, name
+		branch := repo.NewBranch
+		if requestID != "" {
+			branch = workspace.ManagedWorktreeBranch(name, requestID, index+1)
+		}
+		checkout.Path, checkout.Branch, checkout.Base, checkout.Name = repo.NewPath, branch, choice.Base, name
 	} else {
 		index := slices.IndexFunc(repo.Existing, func(item model.GitCheckout) bool { return item.Path == choice.Path })
 		if index < 0 {
@@ -195,7 +298,14 @@ func (a *App) createWorktreeForOwner(ctx context.Context, owner worktreeOwner, i
 	if err != nil {
 		return model.CopyCheckout{}, err
 	}
-	existing, err := getCheckoutForOwner(ctx, a.Store.DB, owner, in.ID)
+	lockKey := "owner:" + owner.id
+	if idx := slices.IndexFunc(options.Groups, func(repo model.CheckoutOptions) bool { return repo.Source == in.Choice.Source }); idx >= 0 && options.Groups[idx].GitDir != "" {
+		lockKey = options.Groups[idx].GitDir
+	}
+	unlock := a.lockWorktreeKeys(lockKey)
+	defer unlock()
+
+	existing, err := getCheckoutForOwner(ctx, a.Store.ReadDB(), owner, in.ID)
 	if err == nil {
 		if existing.Source != in.Choice.Source || existing.Base != in.Choice.Base ||
 			(in.Choice.Base != "" && (in.Choice.Path != "" || existing.Name != name)) ||
@@ -212,22 +322,26 @@ func (a *App) createWorktreeForOwner(ctx context.Context, owner worktreeOwner, i
 	if !errors.Is(err, sql.ErrNoRows) {
 		return existing, err
 	}
-	checkout, err := planCheckout(options.Groups, in.Choice, name)
+	checkout, err := planCheckout(options.Groups, in.Choice, name, in.ID)
 	if err != nil {
 		return checkout, err
 	}
 	checkout.ID = in.ID
-	checkout, err = reserveCheckoutForOwner(ctx, a.Store.DB, owner, checkout)
-	if err != nil {
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		saved, err := reserveCheckoutForOwner(ctx, tx, owner, checkout)
+		if err != nil {
+			return err
+		}
+		checkout = saved
+		return emitWorktreesEvent(tx)
+	}); err != nil {
 		return checkout, err
 	}
 	return a.prepareCheckoutForOwner(ctx, owner, checkout)
 }
 
 func (a *App) CreateWorktree(ctx context.Context, agentID string, in model.CreateWorktree) (model.CopyCheckout, error) {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	owner, err := a.agentWorktreeOwner(ctx, a.Store.DB, agentID)
+	owner, err := a.agentWorktreeOwner(ctx, a.Store.ReadDB(), agentID)
 	if err != nil {
 		return model.CopyCheckout{}, err
 	}
@@ -239,7 +353,18 @@ func (a *App) CreateWorktree(ctx context.Context, agentID string, in model.Creat
 }
 
 func (a *App) prepareWorktreeForOwner(ctx context.Context, owner worktreeOwner, id string) (model.CopyCheckout, error) {
-	checkout, err := getCheckoutForOwner(ctx, a.Store.DB, owner, id)
+	checkout, err := getCheckoutForOwner(ctx, a.Store.ReadDB(), owner, id)
+	if err != nil {
+		return checkout, err
+	}
+	lockKey := checkout.GitDir
+	if lockKey == "" {
+		lockKey = "owner:" + owner.id
+	}
+	unlock := a.lockWorktreeKeys(lockKey)
+	defer unlock()
+
+	checkout, err = getCheckoutForOwner(ctx, a.Store.ReadDB(), owner, id)
 	if err != nil {
 		return checkout, err
 	}
@@ -259,9 +384,7 @@ func (a *App) prepareWorktreeForOwner(ctx context.Context, owner worktreeOwner, 
 }
 
 func (a *App) PrepareWorktree(ctx context.Context, agentID, id string) (model.CopyCheckout, error) {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	owner, err := a.agentWorktreeOwner(ctx, a.Store.DB, agentID)
+	owner, err := a.agentWorktreeOwner(ctx, a.Store.ReadDB(), agentID)
 	if err != nil {
 		return model.CopyCheckout{}, err
 	}
@@ -277,46 +400,107 @@ func (a *App) prepareCheckoutForOwner(ctx context.Context, owner worktreeOwner, 
 	} else {
 		checkout.Ready, checkout.Error = true, ""
 	}
-	return checkout, updateCheckoutForOwner(context.WithoutCancel(ctx), a.Store.DB, owner, checkout)
+	writeCtx := context.WithoutCancel(ctx)
+	err := a.Store.Write(writeCtx, func(tx *sql.Tx) error {
+		if err := updateCheckoutForOwner(writeCtx, tx, owner, checkout); err != nil {
+			return err
+		}
+		return emitWorktreesEvent(tx)
+	})
+	return checkout, err
 }
 
-func (a *App) deleteWorktreeForOwner(ctx context.Context, owner worktreeOwner, id string) error {
-	checkout, err := getCheckoutForOwner(ctx, a.Store.DB, owner, id)
+func (a *App) inspectWorktreeRemovalForOwner(ctx context.Context, owner worktreeOwner, id string) (model.WorktreeRemovalCheck, error) {
+	checkout, err := getCheckoutForOwner(ctx, a.Store.ReadDB(), owner, id)
 	if err != nil {
-		return err
+		return model.WorktreeRemovalCheck{}, err
+	}
+	if err := a.checkCheckoutRemovalConstraints(ctx, checkout); err != nil {
+		return model.WorktreeRemovalCheck{
+			Branch:    checkout.Branch,
+			CanRemove: false,
+			Blocker:   err.Error(),
+		}, nil
+	}
+	if checkout.Base == "" {
+		return model.WorktreeRemovalCheck{
+			Branch:    checkout.Branch,
+			CanRemove: true,
+		}, nil
+	}
+	return workspace.InspectCheckoutRemoval(ctx, checkout)
+}
+
+func (a *App) InspectWorktreeRemoval(ctx context.Context, agentID, id string) (model.WorktreeRemovalCheck, error) {
+	owner, err := a.agentWorktreeOwner(ctx, a.Store.ReadDB(), agentID)
+	if err != nil {
+		return model.WorktreeRemovalCheck{}, err
+	}
+	return a.inspectWorktreeRemovalForOwner(ctx, owner, id)
+}
+
+func (a *App) deleteWorktreeForOwner(ctx context.Context, owner worktreeOwner, id string, force bool) (model.RemoveWorktreeResult, error) {
+	checkout, err := getCheckoutForOwner(ctx, a.Store.ReadDB(), owner, id)
+	if err != nil {
+		return model.RemoveWorktreeResult{}, err
+	}
+	lockKey := checkout.GitDir
+	if lockKey == "" {
+		lockKey = "owner:" + owner.id
+	}
+	unlock := a.lockWorktreeKeys(lockKey)
+	defer unlock()
+
+	checkout, err = getCheckoutForOwner(ctx, a.Store.ReadDB(), owner, id)
+	if err != nil {
+		return model.RemoveWorktreeResult{}, err
 	}
 	if err := a.reserveCheckoutRemoval(ctx, checkout); err != nil {
-		return err
+		return model.RemoveWorktreeResult{}, err
 	}
+	var result model.RemoveWorktreeResult
+	var trashPath string
 	if checkout.Base != "" {
 		defer func() {
 			a.mu.Lock()
-			a.removingCheckout = ""
+			delete(a.removingCheckouts, checkout.Path)
 			a.mu.Unlock()
 		}()
 		a.evictRuntimeSessions(provider.EvictFilter{PathPrefix: checkout.Path})
-		if err := workspace.RemoveCheckout(ctx, checkout); err != nil {
-			return conflict(err.Error())
+		result, trashPath, err = workspace.RemoveCheckout(ctx, checkout, a.worktreeTrashRoot(), force)
+		if err != nil {
+			return model.RemoveWorktreeResult{}, conflict(err.Error())
 		}
 	}
-	_, err = a.Store.DB.ExecContext(context.WithoutCancel(ctx), "DELETE FROM "+owner.worktreeTable()+" WHERE id=?", id)
-	return err
+	writeCtx := context.WithoutCancel(ctx)
+	err = a.Store.Write(writeCtx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(writeCtx, "DELETE FROM "+owner.worktreeTable()+" WHERE id=?", id); err != nil {
+			return err
+		}
+		return emitWorktreesEvent(tx)
+	})
+	if trashPath != "" {
+		a.enqueueWorktreeTrash(trashPath)
+	}
+	return result, err
 }
 
 func (a *App) DeleteWorktree(ctx context.Context, agentID, id string) error {
-	a.worktreeMu.Lock()
-	defer a.worktreeMu.Unlock()
-	owner, err := a.agentWorktreeOwner(ctx, a.Store.DB, agentID)
-	if err != nil {
-		return err
-	}
-	return a.deleteWorktreeForOwner(ctx, owner, id)
+	_, err := a.DeleteWorktreeOptions(ctx, agentID, id, false)
+	return err
 }
 
-func (a *App) reserveCheckoutRemoval(ctx context.Context, checkout model.CopyCheckout) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	groups, err := store.List[model.DirectoryGroup](ctx, a.Store.DB, `
+func (a *App) DeleteWorktreeOptions(ctx context.Context, agentID, id string, force bool) (model.RemoveWorktreeResult, error) {
+	owner, err := a.agentWorktreeOwner(ctx, a.Store.ReadDB(), agentID)
+	if err != nil {
+		return model.RemoveWorktreeResult{}, err
+	}
+	return a.deleteWorktreeForOwner(ctx, owner, id, force)
+}
+
+func (a *App) checkCheckoutRemovalConstraintsLocked(ctx context.Context, checkout model.CopyCheckout) error {
+	db := a.Store.ReadDB()
+	groups, err := store.List[model.DirectoryGroup](ctx, db, `
 SELECT data FROM working_copies AS g WHERE EXISTS (
   SELECT 1 FROM json_each(g.data,'$.worktreeIds') AS choice
   JOIN worktrees AS w ON w.id=choice.value
@@ -337,7 +521,10 @@ SELECT data FROM project_working_copies AS g WHERE EXISTS (
 	if checkout.Base == "" {
 		return nil
 	}
-	agents, err := store.List[model.Agent](ctx, a.Store.DB, "SELECT data FROM agents")
+	if _, active := a.removingCheckouts[checkout.Path]; active {
+		return conflict("The worktree is being removed")
+	}
+	agents, err := store.List[model.Agent](ctx, db, "SELECT data FROM agents")
 	if err != nil {
 		return err
 	}
@@ -346,7 +533,7 @@ SELECT data FROM project_working_copies AS g WHERE EXISTS (
 			return conflict("An Agent Scope uses this worktree: " + agent.Name)
 		}
 	}
-	projects, err := store.List[model.Project](ctx, a.Store.DB, "SELECT data FROM projects")
+	projects, err := store.List[model.Project](ctx, db, "SELECT data FROM projects")
 	if err != nil {
 		return err
 	}
@@ -355,16 +542,33 @@ SELECT data FROM project_working_copies AS g WHERE EXISTS (
 			return conflict("A Project Scope uses this worktree: " + project.Name)
 		}
 	}
-	if err := a.checkCheckoutActivity(ctx, checkout.Path); err != nil {
+	return a.checkCheckoutActivity(ctx, checkout.Path)
+}
+
+func (a *App) checkCheckoutRemovalConstraints(ctx context.Context, checkout model.CopyCheckout) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.checkCheckoutRemovalConstraintsLocked(ctx, checkout)
+}
+
+func (a *App) reserveCheckoutRemoval(ctx context.Context, checkout model.CopyCheckout) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.checkCheckoutRemovalConstraintsLocked(ctx, checkout); err != nil {
 		return err
 	}
-	a.removingCheckout = checkout.Path
+	if checkout.Base != "" {
+		if a.removingCheckouts == nil {
+			a.removingCheckouts = map[string]struct{}{}
+		}
+		a.removingCheckouts[checkout.Path] = struct{}{}
+	}
 	return nil
 }
 
 // The caller holds a.mu so a send cannot be accepted while leasing a checkout.
 func (a *App) checkCheckoutActivity(ctx context.Context, path string) error {
-	busy, err := store.List[model.Session](ctx, a.Store.DB, `SELECT s.data FROM sessions s WHERE EXISTS
+	busy, err := store.List[model.Session](ctx, a.Store.ReadDB(), `SELECT s.data FROM sessions s WHERE EXISTS
 (SELECT 1 FROM runs r WHERE r.session_id=s.id AND r.status IN ('queued','starting','running','waiting_user','cancelling','unknown'))`)
 	if err != nil {
 		return err
@@ -395,8 +599,10 @@ func overlap(a, b string) bool { return workspace.Contains(a, b) || workspace.Co
 
 func (a *App) checkRemoval(scope model.Scope) error {
 	for _, root := range scope.Roots {
-		if a.removingCheckout != "" && overlap(root.Path, a.removingCheckout) {
-			return conflict("The worktree is being removed")
+		for removing := range a.removingCheckouts {
+			if overlap(root.Path, removing) {
+				return conflict("The worktree is being removed")
+			}
 		}
 	}
 	return nil

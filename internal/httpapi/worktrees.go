@@ -76,10 +76,18 @@ func (s *Server) workingCopyRoutes(mux *http.ServeMux, a *app.App) {
 		v, err := a.PrepareWorktree(ctx, r.PathValue("id"), r.PathValue("worktree"))
 		respond(w, v, err)
 	})
+	mux.HandleFunc("GET "+worktrees+"/{worktree}/removal-check", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		v, err := a.InspectWorktreeRemoval(ctx, r.PathValue("id"), r.PathValue("worktree"))
+		respond(w, v, err)
+	})
 	mux.HandleFunc("DELETE "+worktrees+"/{worktree}", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 		defer cancel()
-		respond(w, nil, a.DeleteWorktree(ctx, r.PathValue("id"), r.PathValue("worktree")))
+		force := r.URL.Query().Get("force") == "true" || r.URL.Query().Get("force") == "1"
+		v, err := a.DeleteWorktreeOptions(ctx, r.PathValue("id"), r.PathValue("worktree"), force)
+		respond(w, v, err)
 	})
 	const setup = worktrees + "/{worktree}/setup/{attempt}"
 	mux.HandleFunc("POST "+setup, func(w http.ResponseWriter, r *http.Request) {
