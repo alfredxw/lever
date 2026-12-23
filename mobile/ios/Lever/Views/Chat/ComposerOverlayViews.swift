@@ -208,6 +208,23 @@ enum PermissionHelper {
         let legacyPermissions: [PermissionOption]
         let defaultPermission: String
         let policyPermissions: [String: String]
+        let policyResolutions: [String: PermissionResolution]
+
+        init(
+            providerType: String,
+            permissions: [PermissionOption],
+            legacyPermissions: [PermissionOption],
+            defaultPermission: String,
+            policyPermissions: [String: String],
+            policyResolutions: [String: PermissionResolution] = [:]
+        ) {
+            self.providerType = providerType
+            self.permissions = permissions
+            self.legacyPermissions = legacyPermissions
+            self.defaultPermission = defaultPermission
+            self.policyPermissions = policyPermissions
+            self.policyResolutions = policyResolutions
+        }
 
         func find(_ id: String?) -> PermissionOption? {
             guard let id, !id.isEmpty else { return nil }
@@ -215,12 +232,23 @@ enum PermissionHelper {
                 ?? legacyPermissions.first(where: { $0.id == id })
         }
 
+        func resolveAgentPolicyResolution(_ policy: String?) -> PermissionResolution? {
+            let trimmed = (policy ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return policyResolutions[trimmed]
+        }
+
         func resolveAgentPolicy(_ policy: String?) -> String {
             let trimmed = (policy ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let resolution = policyResolutions[trimmed] {
+                if resolution.status != "unsupported" {
+                    return resolution.permission ?? ""
+                }
+                return ""
+            }
             if trimmed.isEmpty {
                 return defaultPermission
             }
-            if let mapped = policyPermissions[trimmed], !mapped.isEmpty {
+            if let mapped = policyPermissions[trimmed] {
                 return mapped
             }
             // Support older records that already stored a native permission ID directly
@@ -232,10 +260,33 @@ enum PermissionHelper {
     }
 
     static func normalizeKey(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "-", with: "_")
-            .replacingOccurrences(of: " ", with: "_")
+        let scalars = Array(text.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars)
+        guard !scalars.isEmpty else { return "" }
+        var out = ""
+        out.reserveCapacity(scalars.count + 4)
+        var sep = false
+        for i in scalars.indices {
+            let s = scalars[i]
+            if s == " " || s == "\t" || s == "\n" || s == "\r" || s == "-" || s == "_" {
+                if !sep && !out.isEmpty {
+                    out.append("_")
+                    sep = true
+                }
+                continue
+            }
+            if CharacterSet.uppercaseLetters.contains(s) && !sep && !out.isEmpty {
+                let prev = scalars[i - 1]
+                let nextLower = (i + 1 < scalars.count) && CharacterSet.lowercaseLetters.contains(scalars[i + 1])
+                if CharacterSet.lowercaseLetters.contains(prev)
+                    || CharacterSet.decimalDigits.contains(prev)
+                    || (CharacterSet.uppercaseLetters.contains(prev) && nextLower) {
+                    out.append("_")
+                }
+            }
+            out.append(String(s).lowercased())
+            sep = false
+        }
+        return out.hasSuffix("_") ? String(out.dropLast()) : out
     }
 
     static func inferredProviderType(catalog: ProviderCatalog?, fallbackProviderType: String?) -> String {
@@ -281,7 +332,8 @@ enum PermissionHelper {
                 permissions: perms,
                 legacyPermissions: legacy,
                 defaultPermission: defPerm,
-                policyPermissions: policyMap
+                policyPermissions: policyMap,
+                policyResolutions: catalog?.policyResolutions ?? [:]
             )
         }
 
@@ -374,7 +426,8 @@ enum PermissionHelper {
                 permissions: [],
                 legacyPermissions: [],
                 defaultPermission: "",
-                policyPermissions: [:]
+                policyPermissions: catalog?.policyPermissions ?? [:],
+                policyResolutions: catalog?.policyResolutions ?? [:]
             )
         }
     }
@@ -462,21 +515,21 @@ enum PermissionHelper {
         guard let option else {
             return ("shield", LeverTheme.inkSecondary)
         }
-        let key = (option.mode?.isEmpty == false) ? option.mode! : normalizeKey(option.id)
+        let key = (option.mode?.isEmpty == false) ? normalizeKey(option.mode!) : normalizeKey(option.id)
         switch key {
-        case "ask":
+        case "ask", "supervised", "manual", "approval_required", "ask_for_approval", "confirm":
             return ("shield.lefthalf.filled", LeverTheme.approvalAmber)
         case "request_review":
             return ("eye", LeverTheme.approvalAmber)
-        case "auto":
+        case "auto", "auto_review", "auto_approve":
             return ("checkmark.shield", LeverTheme.runningEmerald)
-        case "accept_edits", "workspace_edit":
+        case "accept_edits", "auto_edit", "auto_edits", "auto_accept_edits", "workspace_edit", "workspace_write":
             return ("pencil.line", LeverTheme.runningEmerald)
-        case "full_access", "bypass_permissions":
+        case "full_access", "bypass_permissions", "danger_full_access", "turbo", "yolo", "unrestricted", "allow_all":
             return ("exclamationmark.shield", LeverTheme.unreadRed)
-        case "read_only":
+        case "read_only", "readonly":
             return ("lock.shield", LeverTheme.inkSecondary)
-        case "plan":
+        case "plan", "plan_mode":
             return ("list.clipboard", LeverTheme.inkSecondary)
         default:
             return ("shield", LeverTheme.inkSecondary)
@@ -493,23 +546,40 @@ enum PermissionHelper {
             return currentId
         }
         let sourceOpt = fromCatalog.find(currentId)
-        let mode = (sourceOpt?.mode?.isEmpty == false) ? sourceOpt!.mode! : normalizeKey(currentId)
-        if let direct = toCatalog.permissions.first(where: { $0.mode == mode }) {
+        let mode = (sourceOpt?.mode?.isEmpty == false) ? normalizeKey(sourceOpt!.mode!) : normalizeKey(currentId)
+        if let direct = toCatalog.permissions.first(where: { opt in
+            guard let m = opt.mode, !m.isEmpty else { return false }
+            return normalizeKey(m) == mode
+        }) {
             return direct.id
         }
         let policyKey: String? = {
             switch mode {
-            case "ask", "request_review": return "ask"
-            case "auto", "accept_edits", "workspace_edit": return "auto"
-            case "full_access", "bypass_permissions", "turbo", "yolo": return "full_access"
-            case "read_only", "plan": return "read_only"
-            default: return nil
+            case "ask", "request_review", "default", "dont_ask", "supervised", "manual", "approval_required", "ask_for_approval", "confirm":
+                return "ask"
+            case "auto", "auto_review", "auto_approve", "accept_edits", "auto_edit", "auto_edits", "auto_accept_edits", "workspace_edit", "workspace_write":
+                return "auto"
+            case "full_access", "bypass_permissions", "danger_full_access", "turbo", "yolo", "unrestricted", "allow_all":
+                return "full_access"
+            case "read_only", "readonly", "plan", "plan_mode":
+                return "read_only"
+            default:
+                return nil
             }
         }()
-        if let policyKey,
-           let mapped = toCatalog.policyPermissions[policyKey],
-           toCatalog.permissions.contains(where: { $0.id == mapped }) {
-            return mapped
+        if let policyKey {
+            if let res = toCatalog.policyResolutions[policyKey],
+               res.status != "unsupported",
+               let mapped = res.permission,
+               !mapped.isEmpty,
+               toCatalog.permissions.contains(where: { $0.id == mapped }) {
+                return mapped
+            }
+            if let mapped = toCatalog.policyPermissions[policyKey],
+               !mapped.isEmpty,
+               toCatalog.permissions.contains(where: { $0.id == mapped }) {
+                return mapped
+            }
         }
         return nil
     }

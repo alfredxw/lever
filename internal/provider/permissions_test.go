@@ -40,13 +40,115 @@ func TestAgentPermissionAtTargetRuntime(t *testing.T) {
 		{ID: "p1", Name: "Ask"}, {ID: "p2", Mode: "full_access"},
 	}}
 	for _, tc := range []struct {
+		policy     model.AgentPermissionPolicy
+		want       string
+		wantStatus model.PermissionResolutionStatus
+	}{
+		{"", "p2", model.PermissionResolutionExact},
+		{"ask", "p1", model.PermissionResolutionExact},
+		// Auto safely steps down to Ask instead of escalating to full_access or hard-failing.
+		{"auto", "p1", model.PermissionResolutionSteppedDown},
+		{"full_access", "p2", model.PermissionResolutionExact},
+		{"read_only", "p1", model.PermissionResolutionSteppedDown},
+	} {
+		res := ResolvePermissionPolicy(config, &catalog, tc.policy, model.DefaultPermissionYOLO)
+		if res.Permission != tc.want || res.Status != tc.wantStatus {
+			t.Errorf("ACP %s: got (%q, %s), want (%q, %s)", tc.policy, res.Permission, res.Status, tc.want, tc.wantStatus)
+		}
+	}
+}
+
+func TestMonotonicLatticeNeverEscalatesAndHandlesCamelCaseAndOpaqueModes(t *testing.T) {
+	config := model.Provider{Type: "acp"}
+
+	// 1. CamelCase ACP modes (e.g. acceptEdits, bypassPermissions, dontAsk) resolve accurately.
+	camelCatalog := model.Catalog{
+		DefaultPermission: "default",
+		Permissions: []model.PermissionInfo{
+			{ID: "default", Name: "Default"},
+			{ID: "acceptEdits", Name: "Accept edits"},
+			{ID: "plan", Name: "Plan"},
+			{ID: "bypassPermissions", Name: "Bypass permissions"},
+		},
+	}
+	for _, tc := range []struct {
 		policy model.AgentPermissionPolicy
 		want   string
-		ok     bool
-	}{{"", "p2", true}, {"ask", "p1", true}, {"auto", "", false}, {"full_access", "p2", true}} {
-		if got, ok := PermissionForPolicy(config, &catalog, tc.policy, model.DefaultPermissionYOLO); got != tc.want || ok != tc.ok {
-			t.Errorf("ACP %s: got (%q, %t), want (%q, %t)", tc.policy, got, ok, tc.want, tc.ok)
+		status model.PermissionResolutionStatus
+	}{
+		{model.AgentPermissionAsk, "default", model.PermissionResolutionExact},
+		{model.AgentPermissionAuto, "acceptEdits", model.PermissionResolutionExact},
+		{model.AgentPermissionFullAccess, "bypassPermissions", model.PermissionResolutionExact},
+		{model.AgentPermissionReadOnly, "plan", model.PermissionResolutionExact},
+	} {
+		res := ResolvePermissionPolicy(config, &camelCatalog, tc.policy, model.DefaultPermissionAuto)
+		if res.Permission != tc.want || res.Status != tc.status {
+			t.Errorf("camelCase ACP %q: got (%q, %s), want (%q, %s)", tc.policy, res.Permission, res.Status, tc.want, tc.status)
 		}
+	}
+
+	// 2. Runtime offering only full_access MUST NOT escalate ask, auto, inherit(auto), or read_only.
+	yoloOnly := model.Catalog{
+		DefaultPermission: "danger-full-access",
+		Permissions: []model.PermissionInfo{
+			{ID: "danger-full-access", Name: "Danger Full Access"},
+		},
+	}
+	for _, tc := range []struct {
+		policy model.AgentPermissionPolicy
+		global model.DefaultPermissionMode
+		want   string
+		status model.PermissionResolutionStatus
+	}{
+		{model.AgentPermissionFullAccess, model.DefaultPermissionAuto, "danger-full-access", model.PermissionResolutionExact},
+		{model.AgentPermissionInherit, model.DefaultPermissionYOLO, "danger-full-access", model.PermissionResolutionExact},
+		{model.AgentPermissionInherit, model.DefaultPermissionAuto, "", model.PermissionResolutionUnsupported},
+		{model.AgentPermissionAuto, model.DefaultPermissionAuto, "", model.PermissionResolutionUnsupported},
+		{model.AgentPermissionAsk, model.DefaultPermissionAuto, "", model.PermissionResolutionUnsupported},
+		{model.AgentPermissionReadOnly, model.DefaultPermissionAuto, "", model.PermissionResolutionUnsupported},
+	} {
+		res := ResolvePermissionPolicy(config, &yoloOnly, tc.policy, tc.global)
+		if res.Permission != tc.want || res.Status != tc.status {
+			t.Errorf("yoloOnly policy=%q global=%q: got (%q, %s), want (%q, %s)", tc.policy, tc.global, res.Permission, res.Status, tc.want, tc.status)
+		}
+	}
+
+	// 3. Opaque custom ACP modes use runtime_default consistently across inherit/ask/auto/full_access,
+	//    while legacy read_only stays fail-closed.
+	opaque := model.Catalog{
+		DefaultPermission: "review-mode",
+		Permissions: []model.PermissionInfo{
+			{ID: "review-mode", Name: "Review safely"},
+			{ID: "build-mode", Name: "Build changes"},
+		},
+	}
+	for _, policy := range []model.AgentPermissionPolicy{
+		model.AgentPermissionInherit,
+		model.AgentPermissionAsk,
+		model.AgentPermissionAuto,
+		model.AgentPermissionFullAccess,
+	} {
+		res := ResolvePermissionPolicy(config, &opaque, policy, model.DefaultPermissionYOLO)
+		if res.Permission != "review-mode" || res.Status != model.PermissionResolutionRuntimeDefault {
+			t.Errorf("opaque ACP %q: got (%q, %s), want (\"review-mode\", runtime_default)", policy, res.Permission, res.Status)
+		}
+	}
+	if res := ResolvePermissionPolicy(config, &opaque, model.AgentPermissionReadOnly, model.DefaultPermissionAuto); res.Status != model.PermissionResolutionUnsupported {
+		t.Errorf("opaque ACP read_only: got %+v, want unsupported", res)
+	}
+
+	// 4. Consistent Follow-global (YOLO) vs explicit full_access when runtime only has [Ask, Auto].
+	askAuto := model.Catalog{
+		DefaultPermission: "ask-id",
+		Permissions: []model.PermissionInfo{
+			{ID: "ask-id", Name: "Supervised"},
+			{ID: "auto-id", Name: "Workspace Write"},
+		},
+	}
+	inheritYOLO := ResolvePermissionPolicy(config, &askAuto, model.AgentPermissionInherit, model.DefaultPermissionYOLO)
+	explicitFull := ResolvePermissionPolicy(config, &askAuto, model.AgentPermissionFullAccess, model.DefaultPermissionYOLO)
+	if inheritYOLO != explicitFull || explicitFull.Permission != "auto-id" || explicitFull.Status != model.PermissionResolutionSteppedDown {
+		t.Errorf("inherit(YOLO)=%+v and full_access=%+v must both step down to auto-id", inheritYOLO, explicitFull)
 	}
 }
 
@@ -61,6 +163,54 @@ func TestACPDelegationUsesDeclaredModesForOpaqueIDs(t *testing.T) {
 	}
 	if _, ok := CapPermission(config, &catalog, "p2", "read_only"); ok {
 		t.Fatal("target does not offer a read-only mode")
+	}
+}
+
+func TestACPWithoutPermissionModesAcceptsManagedPolicies(t *testing.T) {
+	config := model.Provider{ID: "dsh", Type: "acp", PluginID: "lever.dsh", Command: "dsh"}
+	discovered := model.Catalog{Provider: "dsh", Permissions: []model.PermissionInfo{}}
+
+	for _, tc := range []struct {
+		policy model.AgentPermissionPolicy
+		ok     bool
+	}{
+		{model.AgentPermissionInherit, true},
+		{model.AgentPermissionAsk, true},
+		{model.AgentPermissionAuto, true},
+		{model.AgentPermissionFullAccess, true},
+		{model.AgentPermissionReadOnly, false},
+	} {
+		if id, ok := PermissionForPolicy(config, &discovered, tc.policy, model.DefaultPermissionYOLO); id != "" || ok != tc.ok {
+			t.Errorf("discovered mode-less ACP %q: got (%q, %t), want (\"\", %t)", tc.policy, id, ok, tc.ok)
+		}
+	}
+
+	// Before discovery, explicit policies stay unresolved so discovery is not bypassed.
+	for _, policy := range []model.AgentPermissionPolicy{
+		model.AgentPermissionAsk,
+		model.AgentPermissionAuto,
+		model.AgentPermissionFullAccess,
+		model.AgentPermissionReadOnly,
+	} {
+		if id, ok := PermissionForPolicy(config, nil, policy, model.DefaultPermissionYOLO); id != "" || ok {
+			t.Errorf("undiscovered ACP %q: got (%q, %t), want (\"\", false)", policy, id, ok)
+		}
+	}
+
+	advertised := ApplyDefaultPermission(config, discovered, model.DefaultPermissionYOLO)
+	for _, policy := range []string{"ask", "auto", "full_access"} {
+		val, exists := advertised.PolicyPermissions[policy]
+		if !exists || val != "" {
+			t.Errorf("PolicyPermissions[%q] = (%q, %t), want (\"\", true)", policy, val, exists)
+		}
+	}
+	if _, exists := advertised.PolicyPermissions["read_only"]; exists {
+		t.Errorf("mode-less ACP must not advertise read_only policy: %+v", advertised.PolicyPermissions)
+	}
+
+	// Delegation ceilings must remain fail-closed when the target advertises no modes.
+	if id, ok := CapPermission(config, &discovered, "", "ask"); ok || id != "" {
+		t.Errorf("CapPermission on mode-less ACP = (%q, %t), want (\"\", false)", id, ok)
 	}
 }
 

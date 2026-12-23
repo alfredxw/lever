@@ -13,7 +13,8 @@ import {
   ShieldQuestionMark,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import type { PermissionInfo } from "@/api/types.gen";
+import type { PermissionInfo, PermissionResolution } from "@/api/types.gen";
+import { normalizePermissionKey } from "./permissionPolicy";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -124,6 +125,30 @@ export function PermissionOptions({
   );
 }
 
+export function permissionResolutionNotice(
+  t: TFunction,
+  policy: string | undefined,
+  resolution: PermissionResolution | undefined,
+): string | undefined {
+  if (!resolution) return undefined;
+  if (
+    resolution.status !== "stepped_down" &&
+    resolution.status !== "runtime_default"
+  ) {
+    return undefined;
+  }
+  const policyKey = policy || "inherit";
+  const policyLabel = t(`profile.permissionPolicy.${policyKey}`, {
+    defaultValue: policyKey,
+  });
+  return t(
+    resolution.status === "stepped_down"
+      ? "permissions.policySteppedDown"
+      : "permissions.policyRuntimeDefault",
+    { policy: policyLabel },
+  );
+}
+
 const neutral = { icon: Shield, tone: "stroke-muted-foreground" };
 const ask = {
   icon: ShieldQuestionMark,
@@ -136,25 +161,43 @@ const edit = {
 const fullAccess = { icon: ShieldAlert, tone: "stroke-destructive" };
 const appearance = new Map<string, typeof neutral>([
   ["ask", ask],
+  ["supervised", ask],
+  ["manual", ask],
+  ["approval_required", ask],
+  ["ask_for_approval", ask],
+  ["confirm", ask],
   ["request_review", { ...ask, icon: Eye }],
   ["auto", { ...edit, icon: ShieldCheck }],
+  ["auto_review", { ...edit, icon: ShieldCheck }],
+  ["auto_approve", { ...edit, icon: ShieldCheck }],
   ["read_only", { ...neutral, icon: LockKeyhole }],
+  ["readonly", { ...neutral, icon: LockKeyhole }],
   ["full_access", fullAccess],
   ["bypass_permissions", fullAccess],
+  ["danger_full_access", fullAccess],
+  ["turbo", fullAccess],
+  ["yolo", fullAccess],
+  ["unrestricted", fullAccess],
+  ["allow_all", fullAccess],
   ["plan", { ...neutral, icon: ClipboardList }],
+  ["plan_mode", { ...neutral, icon: ClipboardList }],
   ["accept_edits", edit],
+  ["auto_edit", edit],
+  ["auto_edits", edit],
+  ["auto_accept_edits", edit],
   ["workspace_edit", edit],
+  ["workspace_write", edit],
 ]);
 
 function permissionAppearance(option?: PermissionInfo) {
   if (!option) return neutral;
-  if (option.mode) return appearance.get(option.mode) ?? neutral;
+  if (option.mode)
+    return appearance.get(normalizePermissionKey(option.mode)) ?? neutral;
   // ACP IDs are runtime-defined. A recognizable label can describe an opaque
   // ID such as "default" for display without mapping it across providers.
-  const key = (text: string) => text.toLowerCase().replace(/[\s-]+/g, "_");
   return (
-    appearance.get(key(option.id)) ??
-    appearance.get(key(option.name)) ??
+    appearance.get(normalizePermissionKey(option.id)) ??
+    appearance.get(normalizePermissionKey(option.name)) ??
     neutral
   );
 }
@@ -170,6 +213,7 @@ export function PermissionMenu({
   nextTurn,
   activeValue,
   autoApproving,
+  notice,
   showLabel,
   compact,
   side = "top",
@@ -184,6 +228,7 @@ export function PermissionMenu({
   nextTurn: boolean;
   activeValue?: string;
   autoApproving?: boolean;
+  notice?: string;
   showLabel?: boolean;
   compact?: boolean;
   side?: "top" | "bottom";
@@ -205,6 +250,7 @@ export function PermissionMenu({
   const status = autoApproving
     ? `${current} · ${t("permissions.allowRun")}`
     : current;
+  const triggerTitle = notice ? `${label} · ${status}\n${notice}` : `${label} · ${status}`;
   const { icon: CurrentIcon, tone } = autoApproving
     ? fullAccess
     : permissionAppearance(selected);
@@ -219,7 +265,7 @@ export function PermissionMenu({
             size={compact ? "xs" : "sm"}
             disabled={disabled || pending}
             aria-label={`${label} · ${status}`}
-            title={`${label} · ${status}`}
+            title={triggerTitle}
             className={className}
           >
             {pending ? (
@@ -243,7 +289,7 @@ export function PermissionMenu({
             size="icon-sm"
             disabled={disabled || pending}
             aria-label={`${label} · ${status}`}
-            title={`${label} · ${status}`}
+            title={triggerTitle}
             className={className}
           >
             {pending ? (
@@ -301,14 +347,21 @@ export function PermissionMenu({
             );
           })}
         </DropdownMenuRadioGroup>
-        {nextTurn && (
+        {(nextTurn || notice) && (
           <>
             <DropdownMenuSeparator />
-            <DropdownMenuLabel className="font-normal">
-              {activeValue && activeValue !== value
-                ? t("permissions.currentAndNext", { mode: current })
-                : t("permissions.nextTurn")}
-            </DropdownMenuLabel>
+            {notice && (
+              <DropdownMenuLabel className="font-normal text-muted-foreground">
+                {notice}
+              </DropdownMenuLabel>
+            )}
+            {nextTurn && (
+              <DropdownMenuLabel className="font-normal">
+                {activeValue && activeValue !== value
+                  ? t("permissions.currentAndNext", { mode: current })
+                  : t("permissions.nextTurn")}
+              </DropdownMenuLabel>
+            )}
           </>
         )}
       </DropdownMenuContent>

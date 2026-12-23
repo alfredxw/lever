@@ -141,7 +141,10 @@ import {
 import { ContextMeter } from "./ContextMeter";
 import { modelSelection } from "./useComposerModel";
 import { registerComposerHandle } from "@/components/workbench/commandBridge";
-import { PermissionMenu } from "@/features/runtime/Permissions";
+import {
+  PermissionMenu,
+  permissionResolutionNotice,
+} from "@/features/runtime/Permissions";
 import {
   modelSpeeds,
   resolveModelSpeed,
@@ -150,7 +153,9 @@ import {
 } from "@/features/runtime/speed";
 import { directoryName } from "@/lib/paths";
 import {
+  isAgentPermissionSupported,
   resolveAgentPermissionForCatalog,
+  resolveAgentPermissionResolution,
   usePermissionMapping,
   type PermissionSource,
 } from "@/features/runtime/permissionMapping";
@@ -928,6 +933,10 @@ export const Composer = memo(function Composer({
     sessionSelection?.provider === selection.provider
       ? sessionSelection.pendingPermission?.policy
       : profile.permission;
+  const policyResolution = resolveAgentPermissionResolution(
+    policy,
+    catalog.data,
+  );
   const profilePermission = resolveAgentPermissionForCatalog(
     policy,
     catalog.data,
@@ -1354,10 +1363,19 @@ export const Composer = memo(function Composer({
     : modelUnavailable && !replaySelection
       ? t("composer.modelUnavailable")
       : "";
+  const hasPermissionOptions = Boolean(catalog.data?.permissions.length);
   const permissionError =
-    policy && !permission && catalog.data && !catalog.data.provisional
-      ? t("permissions.policyUnavailable")
+    !nativePermission && !isAgentPermissionSupported(policy, catalog.data)
+      ? t(
+          hasPermissionOptions
+            ? "permissions.policyUnavailable"
+            : "permissions.policyUnavailableNoModes",
+        )
       : "";
+  const permissionNotice =
+    !nativePermission && !matchingRun && !catalog.data?.provisional
+      ? permissionResolutionNotice(t, policy, policyResolution)
+      : undefined;
   const imageError = !capabilities?.images
     ? t("composer.unsupportedImages")
     : model?.images === false
@@ -2827,6 +2845,7 @@ export const Composer = memo(function Composer({
                       }
                       activeValue={matchingRun?.selection.permission}
                       autoApproving={approvalRun?.allowApprovals}
+                      notice={permissionNotice}
                     />
                     <ModelPicker
                       key={draft.editing?.runId ?? selectionField}

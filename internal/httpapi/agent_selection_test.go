@@ -263,18 +263,94 @@ func TestACPAgentPolicyDiscoversNativeModeOnFirstUse(t *testing.T) {
 	if catalog.PolicyPermissions["auto"] != "build-mode" || catalog.PolicyPermissions["ask"] != "review-mode" {
 		t.Fatal("preview and actual ACP permissions differ", catalog.PolicyPermissions)
 	}
+	if res := catalog.PolicyResolutions["full_access"]; res.Permission != "build-mode" || res.Status != model.PermissionResolutionSteppedDown {
+		t.Fatalf("expected full_access to step down to build-mode, got %+v", res)
+	}
 	agent.Profile.Permission = model.AgentPermissionFullAccess
 	f.request("PUT", "/agents/"+agent.ID, agent, 200, &agent)
-	// The existing session keeps the approved native mode. A fresh session
-	// cannot grant full access on a runtime which only advertises Ask and Auto.
+	// Existing session keeps its approved mode; a fresh session safely steps down
+	// from full_access to the highest available mode (Auto / build-mode).
 	if next := f.wait(f.send(chat.ID, "main", "", "continue").ID, "completed"); next.Selection.Permission != "build-mode" {
 		t.Fatal(next.Selection)
 	}
-	input := model.SendInput{CommandID: app.ID(), AgentID: agent.ID, Operation: "main", Text: "check permissions"}
-	f.request("POST", "/messages", input, 400, nil)
-	input.Selection = &model.Selection{Provider: config.ID, Permission: "review-mode"}
+	input := model.SendInput{CommandID: app.ID(), AgentID: agent.ID, Operation: "topic", Text: "step down full_access"}
+	f.request("POST", "/messages", input, 200, &run)
+	if result := acpReceipt(t, f.wait(run.ID, "completed")); result["mode"] != "build-mode" {
+		t.Fatalf("expected stepped-down mode build-mode, got %+v", result)
+	}
+	// Explicit native permission override still takes precedence.
+	input = model.SendInput{CommandID: app.ID(), AgentID: agent.ID, Operation: "topic", Text: "explicit review", Selection: &model.Selection{Provider: config.ID, Permission: "review-mode"}}
 	f.request("POST", "/messages", input, 200, &run)
 	if result := acpReceipt(t, f.wait(run.ID, "completed")); result["mode"] != "review-mode" {
 		t.Fatal(result)
 	}
+
+	// Never escalate: a runtime exposing only Full Access rejects an Ask policy
+	// until the user selects the native permission explicitly.
+	yoloOnly := f.acpProvider("yolo-only", "--full-access-only")
+	restricted := f.acpAgent(yoloOnly)
+	restricted.Profile.Permission = model.AgentPermissionAsk
+	f.request("PUT", "/agents/"+restricted.ID, restricted, 200, &restricted)
+	var yoloCat model.Catalog
+	f.request("GET", "/providers/"+yoloOnly.ID+"/models?cwd="+url.QueryEscape(f.root), nil, 200, &yoloCat)
+	if res := yoloCat.PolicyResolutions["ask"]; res.Status != model.PermissionResolutionUnsupported {
+		t.Fatalf("expected ask on yolo-only runtime to be unsupported, got %+v", res)
+	}
+	escalate := model.SendInput{CommandID: app.ID(), AgentID: restricted.ID, Operation: "main", Text: "must not escalate"}
+	f.request("POST", "/messages", escalate, 400, nil)
+	escalate.Selection = &model.Selection{Provider: yoloOnly.ID, Permission: "full-mode"}
+	f.request("POST", "/messages", escalate, 200, &run)
+	if result := acpReceipt(t, f.wait(run.ID, "completed")); result["mode"] != "full-mode" {
+		t.Fatal(result)
+	}
+}
+
+func TestACPAgentPolicyWithoutAdvertisedModes(t *testing.T) {
+	f := newFixture(t)
+	config := f.acpProvider("no-modes", "--no-permissions")
+	agent := f.acpAgent(config)
+	agent.Profile.Permission = model.AgentPermissionFullAccess
+	f.request("PUT", "/agents/"+agent.ID, agent, 200, &agent)
+
+	// Cold first-use discovery accepts full_access on a runtime with no selectable permission modes.
+	chat := f.chat(agent)
+	run := f.wait(f.send(chat.ID, "main", "", "first use").ID, "completed")
+	if run.Selection.Permission != "" || run.Selection.PendingPermission != (model.PendingPermission{}) {
+		t.Fatalf("unexpected selection after cold discovery: %+v", run.Selection)
+	}
+
+	var catalog model.Catalog
+	f.request("GET", "/providers/"+config.ID+"/models?cwd="+url.QueryEscape(f.root), nil, 200, &catalog)
+	if len(catalog.Permissions) != 0 {
+		t.Fatalf("expected no advertised permissions, got %+v", catalog.Permissions)
+	}
+	for _, policy := range []string{"ask", "auto", "full_access"} {
+		val, ok := catalog.PolicyPermissions[policy]
+		if !ok || val != "" {
+			t.Fatalf("PolicyPermissions[%q] = (%q, %t), want (\"\", true)", policy, val, ok)
+		}
+	}
+	if _, ok := catalog.PolicyPermissions["read_only"]; ok {
+		t.Fatalf("read_only must not be supported on a mode-less ACP runtime: %+v", catalog.PolicyPermissions)
+	}
+
+	// Fresh topics with auto and ask succeed; legacy read_only remains rejected.
+	for _, policy := range []model.AgentPermissionPolicy{model.AgentPermissionAuto, model.AgentPermissionAsk} {
+		agent.Profile.Permission = policy
+		f.request("PUT", "/agents/"+agent.ID, agent, 200, &agent)
+		var next model.Run
+		f.request("POST", "/messages", model.SendInput{
+			CommandID: app.ID(), AgentID: agent.ID, Operation: "topic", Text: "policy " + string(policy),
+		}, 200, &next)
+		done := f.wait(next.ID, "completed")
+		if done.Selection.Permission != "" {
+			t.Fatalf("policy %q produced unexpected native permission %q", policy, done.Selection.Permission)
+		}
+	}
+
+	agent.Profile.Permission = model.AgentPermissionReadOnly
+	f.request("PUT", "/agents/"+agent.ID, agent, 200, &agent)
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(), AgentID: agent.ID, Operation: "topic", Text: "must reject read_only",
+	}, 400, nil)
 }

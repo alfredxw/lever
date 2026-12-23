@@ -455,10 +455,21 @@ LIMIT 1`,
 			cat = model.Catalog{}
 		}
 		cat = provider.NormalizeCatalog(prov, cat)
-		cat = provider.ApplyDefaultPermission(prov, cat, permSettings.DefaultMode)
+		if catErr == nil || !provider.NeedsPermissionDiscovery(prov) {
+			cat = provider.ApplyDefaultPermission(prov, cat, permSettings.DefaultMode)
+		}
 		pc.DefaultPermission = cat.DefaultPermission
 		if len(cat.PolicyPermissions) > 0 {
 			pc.PolicyPermissions = cat.PolicyPermissions
+		}
+		if len(cat.PolicyResolutions) > 0 {
+			pc.PolicyResolutions = make(map[string]p.PermissionResolution, len(cat.PolicyResolutions))
+			for k, v := range cat.PolicyResolutions {
+				pc.PolicyResolutions[k] = p.PermissionResolution{
+					Permission: v.Permission,
+					Status:     string(v.Status),
+				}
+			}
 		}
 		pc.Permissions = mapPermissions(cat.Permissions)
 		pc.LegacyPermissions = mapPermissions(cat.LegacyPermissions)

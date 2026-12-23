@@ -596,9 +596,10 @@ type Catalog struct {
 	FastUnavailable   string               `json:"fastUnavailable,omitempty"`
 	Permissions       []PermissionInfo     `json:"permissions"`
 	LegacyPermissions []PermissionInfo     `json:"legacyPermissions,omitempty"`
-	DefaultPermission string               `json:"defaultPermission"`
-	PolicyPermissions map[string]string    `json:"policyPermissions,omitempty"` // Supported Agent policies and their native permission IDs.
-	Capabilities      ProviderCapabilities `json:"capabilities"`
+	DefaultPermission string                          `json:"defaultPermission"`
+	PolicyPermissions map[string]string               `json:"policyPermissions,omitempty"` // Supported Agent policies and their native permission IDs.
+	PolicyResolutions map[string]PermissionResolution `json:"policyResolutions,omitempty"` // Structured resolution outcomes for Agent permission policies.
+	Capabilities      ProviderCapabilities            `json:"capabilities"`
 }
 
 // NativeCommand is executed by the selected runtime at the start of a prompt.

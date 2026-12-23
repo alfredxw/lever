@@ -17,6 +17,7 @@ packages:
         DelegationSettings,
         LocalStatsQuickSummary,
         PermissionSettings,
+        Project,
         Request,
         Run,
         SyncCursor,
@@ -31,6 +32,7 @@ packages:
       model.DelegationSettings: "DelegationSettings"
       model.LocalStatsQuickSummary: "LocalStatsQuickSummary"
       model.PermissionSettings: "PermissionSettings"
+      model.Project: "Project"
       model.Request: "Request"
       model.Run: "Run"
       model.SyncCursor: "SyncCursor"

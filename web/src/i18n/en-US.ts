@@ -2527,6 +2527,9 @@ export const enUS = {
   "composer.runtimeDisabled":
     "This connection is unavailable. Choose another connection or check its status in Settings → Providers.",
   "permissions.policyUnavailable": "This runtime cannot apply the Agent permission policy. Choose another permission or runtime.",
+  "permissions.policyUnavailableNoModes": "This runtime does not expose permission modes for the Agent permission policy. Choose another runtime or update the Agent permission policy.",
+  "permissions.policySteppedDown": "Agent policy is {{policy}}. This runtime uses the closest safer mode available.",
+  "permissions.policyRuntimeDefault": "Agent policy is {{policy}}. Using this runtime’s default mode.",
   "composer.modelUnavailable":
     "The selected model is unavailable. Choose another model or runtime.",
   "queue.title": "Message queue",
@@ -4243,6 +4246,7 @@ export const enUS = {
   "profile.permissionPolicyHint":
     "New conversations, delegations, external channels, and dispatched work apply this policy when they run.",
   "profile.permissionPolicy.inherit": "Follow global",
+  "profile.permissionPolicy.read_only": "Read-only",
   "profile.permissionPolicy.ask": "Ask",
   "profile.permissionPolicy.auto": "Auto",
   "profile.permissionPolicy.full_access": "Full access",

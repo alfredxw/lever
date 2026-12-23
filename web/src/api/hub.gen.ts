@@ -235,6 +235,10 @@ export interface PermissionOption {
   mode?: string;
   nextTurnOnly?: boolean;
 }
+export interface PermissionResolution {
+  permission?: string;
+  status: 'exact' | 'stepped_down' | 'runtime_managed' | 'runtime_default' | 'unsupported';
+}
 export interface ProviderCatalog {
   id: string;
   name: string;
@@ -247,6 +251,7 @@ export interface ProviderCatalog {
   legacyPermissions?: PermissionOption[];
   defaultPermission?: string;
   policyPermissions?: { [key: string]: string};
+  policyResolutions?: { [key: string]: PermissionResolution};
 }
 export interface ComposerMeta {
   providers: ProviderCatalog[];

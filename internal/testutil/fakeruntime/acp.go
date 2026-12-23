@@ -106,6 +106,15 @@ func acpFixture() {
 				options := result["configOptions"].([]object)[1]["options"].([]object)
 				options[0]["name"], options[1]["name"] = "Ask", "Auto"
 			}
+			if slices.Contains(os.Args, "--full-access-only") {
+				modeOpt := result["configOptions"].([]object)[1]
+				modeOpt["currentValue"] = "full-mode"
+				modeOpt["options"] = []object{{"value": "full-mode", "name": "Full Access"}}
+			}
+			if slices.Contains(os.Args, "--no-permissions") {
+				options := result["configOptions"].([]object)
+				result["configOptions"] = []object{options[0], options[2]}
+			}
 			if modelEfforts {
 				options := result["configOptions"].([]object)
 				options[0]["options"] = append(options[0]["options"].([]object), object{"value": "acp-plain", "name": "ACP Plain"})
@@ -257,6 +266,8 @@ func acpFixture() {
 			mode, model, effort = "review-mode", defaultModel, "balanced"
 			if nativeCLI {
 				mode = "default"
+			} else if slices.Contains(os.Args, "--full-access-only") {
+				mode = "full-mode"
 			}
 			native = str(params["sessionId"])
 			title = ""

@@ -175,18 +175,23 @@ type PermissionOption struct {
 	Mode         string `json:"mode,omitempty"`
 	NextTurnOnly bool   `json:"nextTurnOnly,omitempty"`
 }
+type PermissionResolution struct {
+	Permission string `json:"permission,omitempty"`
+	Status     string `json:"status" tstype:"'exact' | 'stepped_down' | 'runtime_managed' | 'runtime_default' | 'unsupported'"`
+}
 type ProviderCatalog struct {
-	ID                string                `json:"id"`
-	Name              string                `json:"name"`
-	Type              string                `json:"type"`
-	PluginID          string                `json:"pluginId,omitempty"`
-	Models            []ModelOption         `json:"models,omitempty"`
-	Commands          []SlashCommand        `json:"commands,omitempty"`
-	Capabilities      *ProviderCapabilities `json:"capabilities,omitempty"`
-	Permissions       []PermissionOption    `json:"permissions,omitempty"`
-	LegacyPermissions []PermissionOption    `json:"legacyPermissions,omitempty"`
-	DefaultPermission string                `json:"defaultPermission,omitempty"`
-	PolicyPermissions map[string]string     `json:"policyPermissions,omitempty"`
+	ID                string                          `json:"id"`
+	Name              string                          `json:"name"`
+	Type              string                          `json:"type"`
+	PluginID          string                          `json:"pluginId,omitempty"`
+	Models            []ModelOption                   `json:"models,omitempty"`
+	Commands          []SlashCommand                  `json:"commands,omitempty"`
+	Capabilities      *ProviderCapabilities           `json:"capabilities,omitempty"`
+	Permissions       []PermissionOption              `json:"permissions,omitempty"`
+	LegacyPermissions []PermissionOption              `json:"legacyPermissions,omitempty"`
+	DefaultPermission string                          `json:"defaultPermission,omitempty"`
+	PolicyPermissions map[string]string               `json:"policyPermissions,omitempty"`
+	PolicyResolutions map[string]PermissionResolution `json:"policyResolutions,omitempty"`
 }
 type ComposerMeta struct {
 	Providers      []ProviderCatalog   `json:"providers"`

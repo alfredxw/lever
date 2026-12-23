@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"unicode"
 
 	"lever/internal/model"
 )
@@ -14,14 +15,14 @@ func Permissions(kind string) []string {
 }
 
 func normalizePermissionKey(text string) string {
-	text = strings.TrimSpace(strings.ToLower(text))
-	if text == "" {
+	runes := []rune(strings.TrimSpace(text))
+	if len(runes) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	b.Grow(len(text))
+	b.Grow(len(runes) + 4)
 	sep := false
-	for _, r := range text {
+	for i, r := range runes {
 		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '-' || r == '_' {
 			if !sep && b.Len() > 0 {
 				b.WriteByte('_')
@@ -29,16 +30,27 @@ func normalizePermissionKey(text string) string {
 			}
 			continue
 		}
-		b.WriteRune(r)
+		if unicode.IsUpper(r) && !sep && b.Len() > 0 {
+			prev := runes[i-1]
+			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+				b.WriteByte('_')
+			}
+		}
+		b.WriteRune(unicode.ToLower(r))
 		sep = false
 	}
 	return strings.TrimSuffix(b.String(), "_")
 }
 
 var (
-	readOnlyPermissionPreference = []string{
+	readOnlyExactPreference = []string{
 		"read_only",
+		"readonly",
 		"plan",
+		"plan_mode",
+	}
+	readOnlyAskFallbackPreference = []string{
 		"request_review",
 		"ask",
 	}
@@ -46,23 +58,50 @@ var (
 		"ask",
 		"request_review",
 		"default",
+		"supervised",
+		"manual",
+		"approval_required",
+		"ask_for_approval",
+		"confirm",
+		"dont_ask",
 	}
-	autoPermissionPreference = []string{
-		"auto",
-		"auto_review",
+	acceptEditsPermissionPreference = []string{
 		"accept_edits",
 		"auto_edit",
+		"auto_edits",
+		"auto_accept_edits",
 		"workspace_edit",
+		"workspace_write",
 	}
-	fullPermissionPreference = []string{"full_access", "bypass_permissions", "yolo", "turbo"}
-	yoloPermissionPreference = slices.Concat(fullPermissionPreference, autoPermissionPreference)
+	autoExactPreference = []string{
+		"auto",
+		"auto_review",
+		"auto_approve",
+	}
+	autoPermissionPreference = slices.Concat(autoExactPreference, acceptEditsPermissionPreference)
+	fullPermissionPreference = []string{
+		"full_access",
+		"bypass_permissions",
+		"danger_full_access",
+		"yolo",
+		"turbo",
+		"unrestricted",
+		"allow_all",
+	}
+	tierPreferences = [][]string{
+		readOnlyExactPreference,
+		askPermissionPreference,
+		acceptEditsPermissionPreference,
+		autoExactPreference,
+		fullPermissionPreference,
+	}
 )
 
 func catalogPermissionMatch(options []model.PermissionInfo, prefs []string) string {
 	for _, target := range prefs {
 		for _, option := range options {
 			if option.Mode != "" {
-				if option.Mode == target {
+				if normalizePermissionKey(option.Mode) == target {
 					return option.ID
 				}
 				continue
@@ -95,30 +134,151 @@ func permissionCatalog(config model.Provider, discovered *model.Catalog) model.C
 	return NormalizeCatalog(config, model.Catalog{})
 }
 
-// PermissionForPolicy resolves an Agent policy against the target runtime only.
-// An empty native ID is valid for an inherited, runtime-managed default.
-func PermissionForPolicy(config model.Provider, discovered *model.Catalog, policy model.AgentPermissionPolicy, globalMode model.DefaultPermissionMode) (string, bool) {
-	catalog := permissionCatalog(config, discovered)
-	var prefs []string
+func targetTierForPolicy(policy model.AgentPermissionPolicy, globalMode model.DefaultPermissionMode) (int, bool) {
 	switch policy {
 	case model.AgentPermissionInherit:
-		return DefaultPermissionForCatalog(catalog, globalMode), true
-	case model.AgentPermissionAsk:
-		prefs = askPermissionPreference
-	case model.AgentPermissionAuto:
-		prefs = autoPermissionPreference
-	case model.AgentPermissionFullAccess:
-		prefs = fullPermissionPreference
-	case model.AgentPermissionReadOnly:
-		prefs = readOnlyPermissionPreference
-		if config.Type == "antigravity" && IsAntigravityCLI(config, catalog.Path) {
-			prefs = []string{"read_only", "request_review", "plan", "ask"}
+		if globalMode == model.DefaultPermissionYOLO {
+			return slices.Index(delegationModes, "full_access"), true
 		}
+		return slices.Index(delegationModes, "auto"), true
+	case model.AgentPermissionReadOnly:
+		return slices.Index(delegationModes, "read_only"), true
+	case model.AgentPermissionAsk:
+		return slices.Index(delegationModes, "ask"), true
+	case model.AgentPermissionAuto:
+		return slices.Index(delegationModes, "auto"), true
+	case model.AgentPermissionFullAccess:
+		return slices.Index(delegationModes, "full_access"), true
 	default:
-		return "", false
+		return -1, false
 	}
-	id := catalogPermissionMatch(slices.Concat(catalog.Permissions, catalog.LegacyPermissions), prefs)
-	return id, id != ""
+}
+
+func exactPreferencesForTier(rank int) []string {
+	switch rank {
+	case 0:
+		return readOnlyExactPreference
+	case 1:
+		return askPermissionPreference
+	case 2:
+		return acceptEditsPermissionPreference
+	case 3:
+		return autoPermissionPreference
+	case 4:
+		return fullPermissionPreference
+	default:
+		return nil
+	}
+}
+
+func bestOptionBelowTier(options []model.PermissionInfo, limit int) string {
+	for rank := limit - 1; rank >= 0; rank-- {
+		if id := catalogPermissionMatch(options, tierPreferences[rank]); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+// ResolvePermissionPolicy resolves an Agent permission policy against a target
+// runtime using a single monotonic safety lattice:
+//
+//	read_only (0) < ask (1) < accept_edits (2) < auto (3) < full_access (4)
+//
+// Follow-global ("") expands to the user's global Auto or YOLO target and runs
+// through the same pipeline so inherited and explicit policies stay consistent.
+// Policies may safely step down to a more conservative mode on the target
+// runtime, but never silently escalate above the requested tier.
+func ResolvePermissionPolicy(config model.Provider, discovered *model.Catalog, policy model.AgentPermissionPolicy, globalMode model.DefaultPermissionMode) model.PermissionResolution {
+	targetRank, valid := targetTierForPolicy(policy, globalMode)
+	if !valid {
+		return model.PermissionResolution{Status: model.PermissionResolutionUnsupported}
+	}
+	catalog := permissionCatalog(config, discovered)
+	allOptions := slices.Concat(catalog.Permissions, catalog.LegacyPermissions)
+
+	// 1. No advertised permission options.
+	if len(allOptions) == 0 {
+		if policy == model.AgentPermissionInherit {
+			return model.PermissionResolution{
+				Permission: catalog.DefaultPermission,
+				Status:     model.PermissionResolutionRuntimeManaged,
+			}
+		}
+		if discovered != nil && drivers[config.Type].acp && policy != model.AgentPermissionReadOnly {
+			return model.PermissionResolution{Status: model.PermissionResolutionRuntimeManaged}
+		}
+		return model.PermissionResolution{Status: model.PermissionResolutionUnsupported}
+	}
+
+	// 2. Legacy read_only stays fail-closed: only read_only/plan (exact) or
+	//    interactive ask/request_review fallback are accepted.
+	if policy == model.AgentPermissionReadOnly {
+		if config.Type == "antigravity" && IsAntigravityCLI(config, catalog.Path) {
+			if id := catalogPermissionMatch(allOptions, []string{"read_only", "readonly"}); id != "" {
+				return model.PermissionResolution{Permission: id, Status: model.PermissionResolutionExact}
+			}
+			if id := catalogPermissionMatch(allOptions, []string{"request_review"}); id != "" {
+				return model.PermissionResolution{Permission: id, Status: model.PermissionResolutionSteppedDown}
+			}
+			if id := catalogPermissionMatch(allOptions, []string{"plan", "plan_mode"}); id != "" {
+				return model.PermissionResolution{Permission: id, Status: model.PermissionResolutionExact}
+			}
+			if id := catalogPermissionMatch(allOptions, []string{"ask"}); id != "" {
+				return model.PermissionResolution{Permission: id, Status: model.PermissionResolutionSteppedDown}
+			}
+			return model.PermissionResolution{Status: model.PermissionResolutionUnsupported}
+		}
+		if id := catalogPermissionMatch(allOptions, readOnlyExactPreference); id != "" {
+			return model.PermissionResolution{Permission: id, Status: model.PermissionResolutionExact}
+		}
+		if id := catalogPermissionMatch(allOptions, readOnlyAskFallbackPreference); id != "" {
+			return model.PermissionResolution{Permission: id, Status: model.PermissionResolutionSteppedDown}
+		}
+		return model.PermissionResolution{Status: model.PermissionResolutionUnsupported}
+	}
+
+	// 3. Exact match for the target policy tier (prefer active options over legacy).
+	exactPrefs := exactPreferencesForTier(targetRank)
+	if id := catalogPermissionMatch(catalog.Permissions, exactPrefs); id != "" {
+		return model.PermissionResolution{Permission: id, Status: model.PermissionResolutionExact}
+	}
+	if id := catalogPermissionMatch(catalog.LegacyPermissions, exactPrefs); id != "" {
+		return model.PermissionResolution{Permission: id, Status: model.PermissionResolutionExact}
+	}
+
+	// 4. Monotonic step-down: pick the highest known tier strictly below targetRank.
+	if id := bestOptionBelowTier(catalog.Permissions, targetRank); id != "" {
+		return model.PermissionResolution{Permission: id, Status: model.PermissionResolutionSteppedDown}
+	}
+	if id := bestOptionBelowTier(catalog.LegacyPermissions, targetRank); id != "" {
+		return model.PermissionResolution{Permission: id, Status: model.PermissionResolutionSteppedDown}
+	}
+
+	// 5. Opaque/custom modes: use the runtime's advertised default mode unless
+	//    that default is known to exceed targetRank (never escalate).
+	if def := catalog.DefaultPermission; def != "" {
+		defRank := -1
+		for _, opt := range allOptions {
+			if opt.ID == def {
+				defRank = slices.Index(delegationModes, delegationMode(opt))
+				break
+			}
+		}
+		if defRank < 0 || defRank <= targetRank {
+			return model.PermissionResolution{Permission: def, Status: model.PermissionResolutionRuntimeDefault}
+		}
+	}
+
+	return model.PermissionResolution{Status: model.PermissionResolutionUnsupported}
+}
+
+// PermissionForPolicy resolves an Agent policy against the target runtime only.
+// An empty native ID is valid when the runtime manages permissions itself
+// without advertising selectable modes.
+func PermissionForPolicy(config model.Provider, discovered *model.Catalog, policy model.AgentPermissionPolicy, globalMode model.DefaultPermissionMode) (string, bool) {
+	res := ResolvePermissionPolicy(config, discovered, policy, globalMode)
+	return res.Permission, res.Status != model.PermissionResolutionUnsupported
 }
 
 // DefaultPermissionForMode is the global default before runtime discovery.
@@ -127,31 +287,36 @@ func DefaultPermissionForMode(config model.Provider, mode model.DefaultPermissio
 }
 
 // DefaultPermissionForCatalog picks the permission option in catalog that best
-// matches the user's global Auto or YOLO default mode, falling back to the
-// catalog's native default when no matching option is advertised.
+// matches the user's global Auto or YOLO default mode without escalating above
+// it, falling back to the catalog's native default for opaque modes.
 func DefaultPermissionForCatalog(catalog model.Catalog, mode model.DefaultPermissionMode) string {
-	prefs := autoPermissionPreference
-	if mode == model.DefaultPermissionYOLO {
-		prefs = yoloPermissionPreference
-	}
-	if id := catalogPermissionMatch(catalog.Permissions, prefs); id != "" {
-		return id
-	}
-	return catalog.DefaultPermission
+	return ResolvePermissionPolicy(model.Provider{}, &catalog, model.AgentPermissionInherit, mode).Permission
 }
 
-// ApplyDefaultPermission returns catalog with DefaultPermission updated to
-// reflect the user's global Auto or YOLO default permission mode.
+// ApplyDefaultPermission returns catalog with DefaultPermission,
+// PolicyPermissions, and PolicyResolutions updated to reflect the user's
+// global Auto or YOLO default permission mode.
 func ApplyDefaultPermission(config model.Provider, catalog model.Catalog, mode model.DefaultPermissionMode) model.Catalog {
-	catalog.DefaultPermission = DefaultPermissionForCatalog(catalog, mode)
-	if catalog.DefaultPermission == "" {
-		catalog.DefaultPermission = DefaultPermissionForMode(config, mode)
-	}
+	source := catalog
 	catalog.PolicyPermissions = make(map[string]string)
-	for _, policy := range []model.AgentPermissionPolicy{model.AgentPermissionAsk, model.AgentPermissionAuto, model.AgentPermissionFullAccess, model.AgentPermissionReadOnly} {
-		if id, ok := PermissionForPolicy(config, &catalog, policy, mode); ok {
-			catalog.PolicyPermissions[string(policy)] = id
+	catalog.PolicyResolutions = make(map[string]model.PermissionResolution, 5)
+	for _, policy := range []model.AgentPermissionPolicy{
+		model.AgentPermissionInherit,
+		model.AgentPermissionAsk,
+		model.AgentPermissionAuto,
+		model.AgentPermissionFullAccess,
+		model.AgentPermissionReadOnly,
+	} {
+		res := ResolvePermissionPolicy(config, &source, policy, mode)
+		catalog.PolicyResolutions[string(policy)] = res
+		if policy != model.AgentPermissionInherit && res.Status != model.PermissionResolutionUnsupported {
+			catalog.PolicyPermissions[string(policy)] = res.Permission
 		}
+	}
+	inheritRes := catalog.PolicyResolutions[string(model.AgentPermissionInherit)]
+	catalog.DefaultPermission = inheritRes.Permission
+	if catalog.DefaultPermission == "" && inheritRes.Status != model.PermissionResolutionUnsupported {
+		catalog.DefaultPermission = DefaultPermissionForMode(config, mode)
 	}
 	return catalog
 }
@@ -164,15 +329,15 @@ func delegationMode(option model.PermissionInfo) string {
 	}
 	for _, key := range keys {
 		switch normalizePermissionKey(key) {
-		case "read_only", "plan":
+		case "read_only", "readonly", "plan", "plan_mode":
 			return "read_only"
-		case "ask", "request_review", "default", "dont_ask":
+		case "ask", "request_review", "default", "dont_ask", "supervised", "manual", "approval_required", "ask_for_approval", "confirm":
 			return "ask"
-		case "accept_edits", "auto_edit", "workspace_edit":
+		case "accept_edits", "auto_edit", "auto_edits", "auto_accept_edits", "workspace_edit", "workspace_write":
 			return "accept_edits"
-		case "auto", "auto_review":
+		case "auto", "auto_review", "auto_approve":
 			return "auto"
-		case "full_access", "bypass_permissions", "turbo", "yolo":
+		case "full_access", "bypass_permissions", "danger_full_access", "turbo", "yolo", "unrestricted", "allow_all":
 			return "full_access"
 		}
 	}

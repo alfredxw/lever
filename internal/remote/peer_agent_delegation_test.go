@@ -420,4 +420,61 @@ func TestPeerPermissionSettingsComposerMetaAndRunPermission(t *testing.T) {
 		"commandId":  "22222222-2222-4222-8222-222222222222",
 		"permission": "full_access",
 	}, http.StatusConflict)
+
+	// Uncached ACP providers must not advertise policyPermissions until discovered;
+	// cached mode-less ACP providers (e.g. dsh) advertise ask/auto/full_access with empty IDs.
+	dshCfg := model.Provider{ID: "dsh", Name: "DeepSeek Harness", Type: "acp", PluginID: "lever.dsh", Command: "dsh", Enabled: true}
+	if err := h.App.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO plugins(id,data) VALUES(?,?)`, "lever.dsh", store.JSON(model.Plugin{ID: "lever.dsh", Installed: true, Enabled: true})); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT OR REPLACE INTO providers(id,data) VALUES(?,?)`, dshCfg.ID, store.JSON(dshCfg))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(callPeer(t, h, actor, http.MethodGet, "/peer/v1/agents/agent-a/composer", nil, http.StatusOK), &meta); err != nil {
+		t.Fatal(err)
+	}
+	findProvider := func(id string) *p.ProviderCatalog {
+		for i := range meta.Providers {
+			if meta.Providers[i].ID == id {
+				return &meta.Providers[i]
+			}
+		}
+		return nil
+	}
+	if dsh := findProvider("dsh"); dsh == nil || len(dsh.PolicyPermissions) != 0 {
+		t.Fatalf("expected uncached dsh to omit policyPermissions, got %+v", dsh)
+	}
+	if err := h.App.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		cat := model.Catalog{Provider: "dsh", Models: []model.ModelInfo{{ID: "m1", Name: "M1", Default: true}}, Permissions: []model.PermissionInfo{}}
+		_, err := tx.Exec(`INSERT INTO provider_catalogs(provider_id,config_dir,cwd,data,updated_at) VALUES(?,?,?,?,?)`, "dsh", "", rootDir, store.JSON(cat), 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(callPeer(t, h, actor, http.MethodGet, "/peer/v1/agents/agent-a/composer", nil, http.StatusOK), &meta); err != nil {
+		t.Fatal(err)
+	}
+	dsh := findProvider("dsh")
+	if dsh == nil {
+		t.Fatalf("expected dsh in composer meta")
+	}
+	for _, policy := range []string{"ask", "auto", "full_access"} {
+		val, ok := dsh.PolicyPermissions[policy]
+		if !ok || val != "" {
+			t.Fatalf("cached dsh PolicyPermissions[%q] = (%q, %t), want (\"\", true)", policy, val, ok)
+		}
+		res, ok := dsh.PolicyResolutions[policy]
+		if !ok || res.Status != string(model.PermissionResolutionRuntimeManaged) || res.Permission != "" {
+			t.Fatalf("cached dsh PolicyResolutions[%q] = (%+v, %t), want runtime_managed", policy, res, ok)
+		}
+	}
+	if _, ok := dsh.PolicyPermissions["read_only"]; ok {
+		t.Fatalf("cached mode-less dsh must not advertise read_only: %+v", dsh.PolicyPermissions)
+	}
+	if res := dsh.PolicyResolutions["read_only"]; res.Status != string(model.PermissionResolutionUnsupported) {
+		t.Fatalf("cached mode-less dsh read_only resolution = %+v, want unsupported", res)
+	}
 }

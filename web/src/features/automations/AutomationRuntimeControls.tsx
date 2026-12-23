@@ -18,11 +18,17 @@ import {
   useComposerModel,
 } from "@/features/chat/useComposerModel";
 import {
+  isAgentPermissionSupported,
   isAskPermission,
   recommendedUnattendedPermission,
   resolveAgentPermissionForCatalog,
+  resolveAgentPermissionResolution,
 } from "@/features/runtime/permissionMapping";
-import { PermissionMenu, permissionLabel } from "@/features/runtime/Permissions";
+import {
+  PermissionMenu,
+  permissionLabel,
+  permissionResolutionNotice,
+} from "@/features/runtime/Permissions";
 import { modelsQuery } from "@/features/runtime/queries";
 import {
   agentProfileSelection,
@@ -324,13 +330,31 @@ export function AutomationRuntimeControls({
     );
   }
 
+  const hasPermissionOptions = Boolean(catalog.data?.permissions.length);
+  const policyResolution = resolveAgentPermissionResolution(
+    agent.profile.permission,
+    catalog.data,
+  );
   const runtimeError = runtimeUnavailable
     ? t("composer.runtimeDisabled")
     : modelUnavailable
       ? t("composer.modelUnavailable")
-      : agent.profile.permission && !effectivePermission && catalog.data && !catalog.data.provisional
-        ? t("permissions.policyUnavailable")
+      : !candidate.permission &&
+          !isAgentPermissionSupported(agent.profile.permission, catalog.data)
+        ? t(
+            hasPermissionOptions
+              ? "permissions.policyUnavailable"
+              : "permissions.policyUnavailableNoModes",
+          )
         : "";
+  const permissionNotice =
+    !candidate.permission && !catalog.data?.provisional
+      ? permissionResolutionNotice(
+          t,
+          agent.profile.permission,
+          policyResolution,
+        )
+      : undefined;
 
   return (
     <>
@@ -368,6 +392,7 @@ export function AutomationRuntimeControls({
           onChange={applyPermission}
           disabled={disabled}
           nextTurn={false}
+          notice={permissionNotice}
           showLabel
           compact={compact}
           side="bottom"

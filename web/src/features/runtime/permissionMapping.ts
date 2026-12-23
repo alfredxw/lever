@@ -1,12 +1,17 @@
 import type { Catalog, Selection } from "@/api/types.gen";
-import { findPermission } from "./permissionPolicy";
+import { mapPermissionAcrossCatalogs } from "./permissionPolicy";
 import { useModels } from "./queries";
 
 export {
+  canonicalPolicyForMode,
   findPermission,
+  isAgentPermissionSupported,
   isAskPermission,
+  mapPermissionAcrossCatalogs,
+  normalizePermissionKey,
   recommendedUnattendedPermission,
   resolveAgentPermissionForCatalog,
+  resolveAgentPermissionResolution,
 } from "./permissionPolicy";
 
 export type PermissionSource = Pick<Selection, "provider" | "permission">;
@@ -25,28 +30,16 @@ export function usePermissionMapping(
   );
   const from = sameProvider ? catalog : original.data;
   const id = source?.permission || from?.defaultPermission;
-  const mode = findPermission(from, id)?.mode;
-  const options = catalog?.permissions;
-  const permission = sameProvider
-    ? findPermission(catalog, id)?.id
-    : mode
-      ? (
-          options?.find((option) => option.mode === mode) ??
-          (mode === "auto"
-            ? options?.find(
-                (option) =>
-                  option.mode === "accept_edits" ||
-                  option.mode === "workspace_edit",
-              )
-            : undefined) ??
-          options?.find((option) => option.mode === "ask")
-        )?.id
-      : undefined;
+  const permission = mapPermissionAcrossCatalogs(
+    from,
+    source?.permission,
+    catalog,
+    sameProvider,
+  );
   return {
     permission,
     pending:
       !!source &&
-      ((!sameProvider && original.isPending) ||
-        (!catalog && !!(sameProvider ? id : mode))),
+      ((!sameProvider && original.isPending) || (!catalog && !!id)),
   };
 }

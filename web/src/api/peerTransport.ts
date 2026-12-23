@@ -341,6 +341,7 @@ function mapCatalog(pc: ProviderCatalog): Catalog {
       : undefined,
     defaultPermission: pc.defaultPermission ?? "",
     policyPermissions: pc.policyPermissions,
+    policyResolutions: pc.policyResolutions,
     capabilities: mapCapabilities(pc.capabilities),
   };
 }

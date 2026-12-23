@@ -3,6 +3,7 @@ import test from "node:test";
 import type { Catalog } from "../src/api/types.gen.ts";
 import {
   isAskPermission,
+  mapPermissionAcrossCatalogs,
   recommendedUnattendedPermission,
 } from "../src/features/runtime/permissionPolicy.ts";
 
@@ -96,4 +97,53 @@ test("recommendedUnattendedPermission picks safest non-ask permission per provid
   assert.equal(recommendedUnattendedPermission(agy, "yolo")?.id, "turbo");
   assert.equal(recommendedUnattendedPermission(codex, "yolo")?.id, "full_access");
   assert.equal(recommendedUnattendedPermission(pi, "yolo")?.id, "full_access");
+});
+
+test("mapPermissionAcrossCatalogs maps via backend policyResolutions without escalating", () => {
+  const codex = makeCatalog("codex", "auto_review", [
+    { id: "ask", name: "", mode: "ask" },
+    { id: "auto_review", name: "", mode: "auto" },
+    { id: "full_access", name: "", mode: "full_access" },
+  ]);
+  const acpAskAuto: Catalog = {
+    ...makeCatalog("acp", "build-mode", [
+      { id: "review-mode", name: "Ask" },
+      { id: "build-mode", name: "Auto" },
+    ]),
+    policyResolutions: {
+      "": { permission: "build-mode", status: "stepped_down" },
+      ask: { permission: "review-mode", status: "exact" },
+      auto: { permission: "build-mode", status: "exact" },
+      full_access: { permission: "build-mode", status: "stepped_down" },
+      read_only: { permission: "review-mode", status: "stepped_down" },
+    },
+  };
+  const acpYoloOnly: Catalog = {
+    ...makeCatalog("acp-yolo", "", [
+      { id: "bypassPermissions", name: "Bypass permissions" },
+    ]),
+    policyResolutions: {
+      "": { status: "unsupported" },
+      ask: { status: "unsupported" },
+      auto: { status: "unsupported" },
+      full_access: { permission: "bypassPermissions", status: "exact" },
+      read_only: { status: "unsupported" },
+    },
+  };
+
+  // full_access -> ACP [Ask, Auto] steps down cleanly to Auto (not Ask).
+  assert.equal(
+    mapPermissionAcrossCatalogs(codex, "full_access", acpAskAuto, false),
+    "build-mode",
+  );
+  // ask -> ACP [YOLO only] refuses to escalate.
+  assert.equal(
+    mapPermissionAcrossCatalogs(codex, "ask", acpYoloOnly, false),
+    undefined,
+  );
+  // full_access -> ACP [YOLO only] matches camelCase bypassPermissions.
+  assert.equal(
+    mapPermissionAcrossCatalogs(codex, "full_access", acpYoloOnly, false),
+    "bypassPermissions",
+  );
 });

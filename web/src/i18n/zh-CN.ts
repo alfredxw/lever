@@ -2420,6 +2420,9 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "composer.runtimeDisabled":
     "此连接不可用。请选择其他连接，或在「设置 → 运行时」查看状态。",
   "permissions.policyUnavailable": "当前运行时无法应用此 Agent 的权限策略，请选择其他权限或运行时。",
+  "permissions.policyUnavailableNoModes": "当前运行时未提供权限模式，无法应用此 Agent 的权限策略。请选择其他运行时或修改 Agent 的权限策略。",
+  "permissions.policySteppedDown": "Agent 策略为「{{policy}}」，当前运行时已自动降级为最高可用的安全模式。",
+  "permissions.policyRuntimeDefault": "Agent 策略为「{{policy}}」，当前运行时使用其默认权限模式。",
   "composer.modelUnavailable": "所选模型不可用，请重新选择模型或运行时。",
   "queue.title": "消息队列",
   "queue.toChat": "将排队消息改为对话",
@@ -4090,6 +4093,7 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "profile.permissionPolicyHint":
     "新会话、委派、外部通道和工作项派发在执行时应用此策略。",
   "profile.permissionPolicy.inherit": "跟随全局",
+  "profile.permissionPolicy.read_only": "只读",
   "profile.permissionPolicy.ask": "询问",
   "profile.permissionPolicy.auto": "自动",
   "profile.permissionPolicy.full_access": "完全访问",

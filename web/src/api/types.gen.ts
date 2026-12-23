@@ -17,6 +17,24 @@ export const AgentPermissionFullAccess: AgentPermissionPolicy = "full_access";
  */
 export const AgentPermissionReadOnly: AgentPermissionPolicy = "read_only";
 /**
+ * PermissionResolutionStatus describes how an Agent permission policy resolves
+ * against a target runtime's advertised permission modes.
+ */
+export type PermissionResolutionStatus = string;
+export const PermissionResolutionExact: PermissionResolutionStatus = "exact";
+export const PermissionResolutionSteppedDown: PermissionResolutionStatus = "stepped_down";
+export const PermissionResolutionRuntimeManaged: PermissionResolutionStatus = "runtime_managed";
+export const PermissionResolutionRuntimeDefault: PermissionResolutionStatus = "runtime_default";
+export const PermissionResolutionUnsupported: PermissionResolutionStatus = "unsupported";
+/**
+ * PermissionResolution is the single-source-of-truth outcome of applying an
+ * Agent permission policy to a runtime catalog.
+ */
+export interface PermissionResolution {
+  permission?: string;
+  status: 'exact' | 'stepped_down' | 'runtime_managed' | 'runtime_default' | 'unsupported';
+}
+/**
  * PendingPermission captures a queued turn's choices until an ACP runtime
  * first advertises its native modes for the selected workspace.
  */
@@ -2568,6 +2586,7 @@ export interface Catalog {
   legacyPermissions?: PermissionInfo[];
   defaultPermission: string;
   policyPermissions?: { [key: string]: string}; // Supported Agent policies and their native permission IDs.
+  policyResolutions?: { [key: string]: PermissionResolution}; // Structured resolution outcomes for Agent permission policies.
   capabilities: ProviderCapabilities;
 }
 /**

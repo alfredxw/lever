@@ -609,6 +609,11 @@ struct PermissionOption: Codable, Sendable, Equatable, Hashable, Identifiable {
     }
 }
 
+struct PermissionResolution: Codable, Sendable, Equatable, Hashable {
+    var permission: String? = nil
+    let status: String
+}
+
 struct ProviderCatalog: Codable, Sendable, Equatable, Hashable, Identifiable {
     let id: String
     let name: String
@@ -621,6 +626,7 @@ struct ProviderCatalog: Codable, Sendable, Equatable, Hashable, Identifiable {
     var legacyPermissions: [PermissionOption]? = nil
     var defaultPermission: String? = nil
     var policyPermissions: [String: String]? = nil
+    var policyResolutions: [String: PermissionResolution]? = nil
 }
 
 struct ComposerMeta: Codable, Sendable, Equatable {
