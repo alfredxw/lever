@@ -9,12 +9,15 @@ import {
   formatSubscriptionMeta,
   formatUsageRingTitle,
   groupSubscriptionsByProvider,
+  hostIssueFailedSubscriptions,
+  hostIssueSeverity,
   isSameSubscriptionPool,
   isUsageLimitFailure,
   liveUsageWindows,
   normalizeUsageResponse,
   peerUsageToSubscriptions,
   pickBestAlternativeAccount,
+  resolveSidebarTriggerUsage,
   resolveSubscriptions,
   selectSidebarSummaryRings,
   selectSummaryWindows,
@@ -915,4 +918,237 @@ test("formatSubscriptionMeta, collision tags, duplicate detection, and alternati
   assert.equal(isUsageLimitFailure({ status: "failed", autoRetryReason: "usage_limit" }), true);
   assert.equal(isUsageLimitFailure({ status: "failed", error: "5-hour limit reached" }), true);
   assert.equal(isUsageLimitFailure({ status: "failed", error: "401 unauthorized" }), false);
+});
+
+test("deduplicateHostSubscriptions consolidates per-host provider read failures and preserves sibling loading state", () => {
+  const now = Date.parse("2026-12-23T10:00:00Z");
+  const localHost = { id: "local", name: "This device", isRemote: false, online: true, supportsUsage: true };
+  const windowsHost = { id: "win-1", name: "Windows", isRemote: true, route: "relay", online: true, supportsUsage: true };
+
+  const agg = deduplicateHostSubscriptions(
+    [
+      {
+        host: localHost,
+        status: "ready",
+        subscriptions: [
+          {
+            provider: providerInfo({ id: "codex", type: "codex", name: "Codex" }),
+            windows: [],
+            notice: "usage.loading",
+          },
+          {
+            provider: providerInfo({ id: "antigravity", type: "antigravity", name: "Antigravity" }),
+            windows: [],
+            notice: "usage.readFailedAgy",
+          },
+          {
+            provider: providerInfo({ id: "claude", type: "claude", name: "Claude Code" }),
+            windows: [],
+            notice: "usage.readFailed",
+          },
+        ],
+      },
+      {
+        host: windowsHost,
+        status: "ready",
+        subscriptions: [
+          {
+            provider: providerInfo({ id: "codex", type: "codex", name: "Codex" }),
+            windows: [{ id: "primary", minutes: 300, usedPercent: 0, resetsAt: "2026-12-23T14:00:00Z" }],
+            stale: true,
+            notice: "usage.lastReading",
+          },
+          {
+            provider: providerInfo({ id: "antigravity", type: "antigravity", name: "Antigravity" }),
+            windows: [{ id: "gemini-5h", group: "Gemini Models", minutes: 300, usedPercent: 7, resetsAt: "2026-12-23T13:09:00Z" }],
+          },
+        ],
+      },
+    ],
+    "local",
+    now,
+  );
+
+  // One consolidated host issue card for local instead of duplicate cards, preserving loading Codex too.
+  assert.equal(agg.activeHostIssues.length, 1);
+  const issue = agg.activeHostIssues[0];
+  assert.equal(issue.kind, "read_failed");
+  assert.deepEqual(
+    hostIssueFailedSubscriptions(issue).map((s) => [s.provider.id, s.notice]),
+    [
+      ["antigravity", "usage.readFailedAgy"],
+      ["claude", "usage.readFailed"],
+    ],
+  );
+  assert.deepEqual(
+    issue.loadingSubscriptions?.map((s) => s.provider.id),
+    ["codex"],
+  );
+  assert.equal(hostIssueSeverity(issue), "danger");
+
+  // Option A sidebar trigger: falls back to online Windows rings while keeping local error alert dot.
+  const trigger = resolveSidebarTriggerUsage(agg, true);
+  assert.equal(trigger.fromOtherHosts, true);
+  assert.equal(trigger.alertTone, "danger");
+  assert.equal(trigger.activeDegraded, true);
+  assert.deepEqual(
+    trigger.items.map((item) => [item.subscription.provider.id, item.hostLabel]),
+    [
+      ["codex", "Windows"],
+      ["antigravity", "Windows"],
+    ],
+  );
+});
+
+test("resolveSidebarTriggerUsage handles local-only errors, informational notices, partial failures, and offline isolation", () => {
+  const now = Date.parse("2026-12-23T10:00:00Z");
+  const localHost = { id: "local", name: "This device", isRemote: false, online: true, supportsUsage: true };
+  const offlineHost = { id: "ssh-off", name: "Devbox", isRemote: true, route: "ssh", online: false, supportsUsage: true };
+  const emptyOnlineHost = { id: "ssh-on", name: "Devbox", isRemote: true, route: "ssh", online: true, supportsUsage: true };
+
+  // 1. Local host with ONLY read failure and no other host: surfaces danger dot on local host too.
+  const localOnlyFail = deduplicateHostSubscriptions(
+    [
+      {
+        host: localHost,
+        status: "ready",
+        subscriptions: [
+          {
+            provider: providerInfo({ id: "antigravity", type: "antigravity", name: "Antigravity" }),
+            windows: [],
+            notice: "usage.readFailedAgy",
+          },
+        ],
+      },
+    ],
+    "local",
+    now,
+  );
+  const localFailTrigger = resolveSidebarTriggerUsage(localOnlyFail, false);
+  assert.equal(localFailTrigger.items.length, 0);
+  assert.equal(localFailTrigger.alertTone, "danger");
+  assert.equal(localFailTrigger.activeDegraded, true);
+
+  // 2. Informational noAllowance does NOT trigger a danger alert dot.
+  const noAllowanceAgg = deduplicateHostSubscriptions(
+    [
+      {
+        host: localHost,
+        status: "ready",
+        subscriptions: [
+          {
+            provider: providerInfo({ id: "antigravity", type: "antigravity", name: "Antigravity" }),
+            windows: [],
+            notice: "usage.noAllowance",
+          },
+        ],
+      },
+    ],
+    "local",
+    now,
+  );
+  assert.equal(hostIssueSeverity(noAllowanceAgg.activeHostIssues[0]), "info");
+  const noAllowanceTrigger = resolveSidebarTriggerUsage(noAllowanceAgg, false);
+  assert.equal(noAllowanceTrigger.alertTone, undefined);
+  assert.equal(noAllowanceTrigger.activeDegraded, false);
+
+  // 3. backendUpdate maps to attention severity (amber), not danger.
+  const backendUpdateAgg = deduplicateHostSubscriptions(
+    [
+      {
+        host: localHost,
+        status: "ready",
+        subscriptions: [
+          {
+            provider: providerInfo({ id: "antigravity", type: "antigravity", name: "Antigravity" }),
+            windows: [],
+            notice: "usage.backendUpdate",
+          },
+        ],
+      },
+    ],
+    "local",
+    now,
+  );
+  assert.equal(hostIssueSeverity(backendUpdateAgg.activeHostIssues[0]), "attention");
+  assert.equal(resolveSidebarTriggerUsage(backendUpdateAgg, false).alertTone, "attention");
+
+  // 4. Local host has live Codex + failed Antigravity: keeps Codex ring AND flags danger dot.
+  const partialAgg = deduplicateHostSubscriptions(
+    [
+      {
+        host: localHost,
+        status: "ready",
+        subscriptions: [
+          {
+            provider: providerInfo({ id: "codex", type: "codex", name: "Codex" }),
+            windows: [{ id: "primary", minutes: 300, usedPercent: 20, resetsAt: "2026-12-23T14:00:00Z" }],
+          },
+          {
+            provider: providerInfo({ id: "antigravity", type: "antigravity", name: "Antigravity" }),
+            windows: [],
+            notice: "usage.readFailedAgy",
+          },
+        ],
+      },
+    ],
+    "local",
+    now,
+  );
+  const partialTrigger = resolveSidebarTriggerUsage(partialAgg, false);
+  assert.equal(partialTrigger.fromOtherHosts, false);
+  assert.deepEqual(
+    partialTrigger.items.map((i) => i.subscription.provider.id),
+    ["codex"],
+  );
+  assert.equal(partialTrigger.alertTone, "danger");
+
+  // 5. Offline active remote host NEVER borrows local rings; shows attention offline state.
+  const offlineAgg = deduplicateHostSubscriptions(
+    [
+      {
+        host: localHost,
+        status: "ready",
+        subscriptions: [
+          {
+            provider: providerInfo({ id: "codex", type: "codex", name: "Codex" }),
+            windows: [{ id: "primary", minutes: 300, usedPercent: 20, resetsAt: "2026-12-23T14:00:00Z" }],
+          },
+        ],
+      },
+      { host: offlineHost, status: "offline", subscriptions: [] },
+    ],
+    "ssh-off",
+    now,
+  );
+  const offlineTrigger = resolveSidebarTriggerUsage(offlineAgg, true);
+  assert.equal(offlineTrigger.activeOffline, true);
+  assert.equal(offlineTrigger.items.length, 0);
+  assert.equal(offlineTrigger.alertTone, "attention");
+
+  // 6. Online active remote host without quota CLIs falls back to local rings cleanly without error dot.
+  const emptyRemoteAgg = deduplicateHostSubscriptions(
+    [
+      {
+        host: localHost,
+        status: "ready",
+        subscriptions: [
+          {
+            provider: providerInfo({ id: "antigravity", type: "antigravity", name: "Antigravity" }),
+            windows: [{ id: "gemini", group: "Gemini Models", minutes: 300, usedPercent: 10, resetsAt: "2026-12-23T14:00:00Z" }],
+          },
+        ],
+      },
+      { host: emptyOnlineHost, status: "ready", subscriptions: [] },
+    ],
+    "ssh-on",
+    now,
+  );
+  const emptyRemoteTrigger = resolveSidebarTriggerUsage(emptyRemoteAgg, true);
+  assert.equal(emptyRemoteTrigger.fromOtherHosts, true);
+  assert.equal(emptyRemoteTrigger.alertTone, undefined);
+  assert.deepEqual(
+    emptyRemoteTrigger.items.map((i) => [i.subscription.provider.id, i.hostLabel]),
+    [["antigravity", "This device"]],
+  );
 });

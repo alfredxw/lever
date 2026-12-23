@@ -3,9 +3,11 @@ import { RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { RuntimeIcon } from "@/components/RuntimeIcon";
 import { HostIcon } from "@/features/nodes/HostScopeMenu";
-import type {
-  HostUsageIssue,
-  UsageHostMeta,
+import {
+  hostIssueFailedSubscriptions,
+  hostIssueSeverity,
+  type HostUsageIssue,
+  type UsageHostMeta,
 } from "@/features/runtime/subscriptionUsageModel";
 import { cn } from "@/lib/utils";
 import {
@@ -102,23 +104,33 @@ export function UsageHostIssueCard({
 }) {
   const { t, i18n } = useTranslation();
   const [reconnecting, setReconnecting] = useState(false);
-  const { host, kind, cachedSubscriptions, cachedExpired, failedSubscription } =
-    issue;
+  const { host, kind, cachedSubscriptions, cachedExpired } = issue;
+  const failedSubscriptions = hostIssueFailedSubscriptions(issue);
+  const loadingSubscriptions = issue.loadingSubscriptions ?? [];
+  const severity = hostIssueSeverity(issue);
   const isCurrent = host.id === activeHostId;
   const isSsh = host.isRemote && host.route === "ssh";
   const lastTime = formatShortTime(issue.lastUpdatedAt, i18n.language);
 
   let dotClass = "usage-host-dot--offline";
-  let badgeText = t("usage.hostOfflineBadge");
+  let badgeText: string | null = t("usage.hostOfflineBadge");
   if (kind === "unsupported") {
     dotClass = "usage-host-dot--warn";
     badgeText = t("usage.hostUnsupportedBadge");
-  } else if (kind === "error" || kind === "read_failed") {
-    dotClass = "usage-host-dot--error";
-    badgeText = t("usage.hostErrorBadge");
   } else if (kind === "loading") {
     dotClass = "usage-host-dot--online";
     badgeText = t("usage.hostOnlineBadge");
+  } else if (kind === "error") {
+    dotClass = "usage-host-dot--error";
+    badgeText = t("usage.hostErrorBadge");
+  } else if (kind === "read_failed") {
+    dotClass =
+      severity === "danger"
+        ? "usage-host-dot--error"
+        : severity === "attention"
+          ? "usage-host-dot--warn"
+          : "usage-host-dot--offline";
+    badgeText = null;
   }
 
   const canReconnect = kind === "offline" && host.isRemote && Boolean(onReconnect);
@@ -126,6 +138,7 @@ export function UsageHostIssueCard({
     (kind === "error" || kind === "read_failed") &&
     host.online &&
     Boolean(onRetry);
+  const hasAction = canReconnect || canRetry;
 
   let statusLine: string | null = null;
   let warnTone = false;
@@ -145,11 +158,9 @@ export function UsageHostIssueCard({
   } else if (kind === "loading") {
     statusLine = t("usage.hostLoading");
   } else if (kind === "read_failed") {
-    statusLine = failedSubscription?.notice
-      ? t("usage.hostProviderReadFailed", {
-          name: failedSubscription.provider.name,
-        })
-      : t("usage.hostErrorUnavailable");
+    if (failedSubscriptions.length === 0) {
+      statusLine = t("usage.hostErrorUnavailable");
+    }
   } else if (kind === "error") {
     if (cachedSubscriptions.length > 0) {
       warnTone = true;
@@ -174,7 +185,9 @@ export function UsageHostIssueCard({
             }}
             className="size-3 shrink-0 text-muted-foreground"
           />
-          <span className="truncate">{host.name}</span>
+          <span className="truncate" title={host.name}>
+            {host.name}
+          </span>
           {isSsh && (
             <span className="usage-host-issue-route">
               {t("usage.hostRouteSsh")}
@@ -185,7 +198,6 @@ export function UsageHostIssueCard({
               {t("usage.currentHost")}
             </span>
           )}
-          <span className="usage-host-issue-badge">· {badgeText}</span>
         </span>
 
         {canReconnect && (
@@ -233,7 +245,45 @@ export function UsageHostIssueCard({
             <span>{t("usage.hostRetry")}</span>
           </button>
         )}
+
+        {!hasAction && badgeText && (
+          <span className="usage-host-issue-badge">{badgeText}</span>
+        )}
       </div>
+
+      {kind === "read_failed" &&
+        (failedSubscriptions.length > 0 || loadingSubscriptions.length > 0) && (
+          <div className="usage-host-issue-providers">
+            {failedSubscriptions.map((sub) => (
+              <div
+                key={`${host.id}:${sub.provider.id}`}
+                className="usage-host-issue-provider"
+              >
+                <div className="usage-host-issue-provider-head">
+                  <RuntimeIcon provider={sub.provider} size={12} />
+                  <span className="truncate">{sub.provider.name}</span>
+                </div>
+                <p className="usage-host-issue-desc">
+                  {t(sub.notice ?? "usage.readFailed")}
+                </p>
+              </div>
+            ))}
+            {loadingSubscriptions.map((sub) => (
+              <div
+                key={`${host.id}:loading:${sub.provider.id}`}
+                className="usage-host-issue-provider"
+              >
+                <div className="usage-host-issue-provider-head">
+                  <RuntimeIcon provider={sub.provider} size={12} />
+                  <span className="truncate">{sub.provider.name}</span>
+                  <span className="usage-host-issue-badge">
+                    {t("usage.loading")}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
       {statusLine && (
         <p className={warnTone ? "usage-host-issue-warn" : "usage-host-issue-desc"}>

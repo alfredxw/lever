@@ -1076,21 +1076,36 @@ private fun UsageOverviewSheet(
                             overview.subscriptions.forEach { sub ->
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(sub.name, style = MaterialTheme.typography.labelMedium, color = colors.inkPrimary)
-                                    sub.windows.forEach { win ->
-                                        val pct = (win.usedPercent / 100.0).toFloat().coerceIn(0f, 1f)
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                        ) {
-                                            Text(win.group ?: win.id, fontSize = 11.5.sp, color = colors.inkSecondary)
-                                            Text("${win.usedPercent.toInt()}%", fontSize = 11.5.sp, fontFamily = MonoCodeFamily, color = colors.inkPrimary, style = TabularNumberStyle)
-                                        }
-                                        LinearProgressIndicator(
-                                            progress = { pct },
-                                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
-                                            color = if (pct > 0.85f) colors.approvalAmber else colors.inkPrimary,
-                                            trackColor = colors.surfaceInset,
+                                    if (sub.windows.isEmpty() && sub.notice == "read_failed") {
+                                        Text(
+                                            L("暂时无法读取实时额度，请稍后重试", "Unable to read live quota. Try again later."),
+                                            fontSize = 11.5.sp,
+                                            color = colors.inkTertiary,
                                         )
+                                    } else {
+                                        if (sub.stale == true || sub.notice == "last_reading") {
+                                            Text(
+                                                L("上次成功读取的额度", "Last successful reading"),
+                                                fontSize = 11.sp,
+                                                color = colors.inkTertiary,
+                                            )
+                                        }
+                                        sub.windows.forEach { win ->
+                                            val pct = (win.usedPercent / 100.0).toFloat().coerceIn(0f, 1f)
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Text(win.group ?: win.id, fontSize = 11.5.sp, color = colors.inkSecondary)
+                                                Text("${win.usedPercent.toInt()}%", fontSize = 11.5.sp, fontFamily = MonoCodeFamily, color = colors.inkPrimary, style = TabularNumberStyle)
+                                            }
+                                            LinearProgressIndicator(
+                                                progress = { pct },
+                                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                                                color = if (pct > 0.85f) colors.approvalAmber else colors.inkPrimary,
+                                                trackColor = colors.surfaceInset,
+                                            )
+                                        }
                                     }
                                 }
                             }

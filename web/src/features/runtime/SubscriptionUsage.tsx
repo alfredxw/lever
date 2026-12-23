@@ -37,6 +37,8 @@ import {
   formatSubscriptionMeta,
   formatUsageRingTitle,
   groupSubscriptionsByProvider,
+  hostIssueFailedSubscriptions,
+  resolveSidebarTriggerUsage,
   selectSidebarSummaryRings,
   selectSummaryWindows,
   subscriptionCollisionTag,
@@ -935,8 +937,10 @@ export const SubscriptionUsage = memo(function SubscriptionUsage({
     now: open ? now : undefined,
   });
 
-  const measured = aggregated.activeHostSubscriptions.filter(
-    ({ windows }) => windows.length,
+  const trigger = resolveSidebarTriggerUsage(aggregated, multiHost);
+  const measured = trigger.items.map((item) => item.subscription);
+  const hostLabelBySub = new Map(
+    trigger.items.map((item) => [item.subscription, item.hostLabel]),
   );
   const summary = selectSidebarSummaryRings(measured, MAX_SUMMARY_RINGS);
   const overflow = measured.length - summary.length;
@@ -955,32 +959,46 @@ export const SubscriptionUsage = memo(function SubscriptionUsage({
   });
 
   const activeSnapshot = aggregated.activeHostSnapshot;
-  const activeHostName =
-    multiHost && activeSnapshot ? activeSnapshot.host.name : undefined;
-  const activeRemoteOffline = Boolean(
-    activeSnapshot?.host.isRemote &&
-      (!activeSnapshot.host.online || activeSnapshot.status === "offline"),
-  );
-  const activeRemoteDegraded = Boolean(
-    activeSnapshot?.host.isRemote &&
-      (activeSnapshot.status === "error" ||
-        activeSnapshot.status === "unsupported" ||
-        aggregated.activeHostIssues.some((i) => i.kind === "read_failed")),
-  );
 
   const warmFullStats = () => {
     void prefetchLocalStats("7d", "all", timeZone);
   };
 
-  const triggerTitle = summary.length
-    ? summary
-        .map((sub) => subscriptionRingTitle(sub, t, activeHostName))
-        .join("\n")
-    : activeRemoteOffline && activeSnapshot
-      ? t("usage.triggerHostOffline", { host: activeSnapshot.host.name })
-      : activeRemoteDegraded && activeSnapshot
-        ? t("usage.triggerHostUnavailable", { host: activeSnapshot.host.name })
-        : t("usage.navigation");
+  const ringTooltipLines = summary.map((sub) =>
+    subscriptionRingTitle(sub, t, hostLabelBySub.get(sub)),
+  );
+  const statusTooltipLines: string[] = [];
+  if (trigger.activeOffline && activeSnapshot) {
+    statusTooltipLines.push(
+      t("usage.triggerHostOffline", { host: activeSnapshot.host.name }),
+    );
+  } else if (trigger.activeDegraded && activeSnapshot) {
+    for (const issue of trigger.degradedIssues) {
+      if (issue.kind === "read_failed") {
+        const failed = hostIssueFailedSubscriptions(issue).filter(
+          (sub) => sub.notice !== "usage.noAllowance",
+        );
+        if (failed.length > 0) {
+          for (const sub of failed) {
+            const detail = sub.notice ? t(sub.notice) : t("usage.readFailed");
+            statusTooltipLines.push(
+              multiHost
+                ? `${activeSnapshot.host.name} · ${sub.provider.name}: ${detail}`
+                : `${sub.provider.name}: ${detail}`,
+            );
+          }
+          continue;
+        }
+      }
+      statusTooltipLines.push(
+        t("usage.triggerHostUnavailable", { host: activeSnapshot.host.name }),
+      );
+    }
+  }
+  const triggerTitle =
+    ringTooltipLines.length || statusTooltipLines.length
+      ? [...ringTooltipLines, ...statusTooltipLines].join("\n")
+      : t("usage.navigation");
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -990,6 +1008,7 @@ export const SubscriptionUsage = memo(function SubscriptionUsage({
           className="navigation-item subscription-usage-trigger data-[state=open]:bg-control-hover data-[state=open]:text-foreground"
           data-usage-count={summary.length}
           data-usage-overflow={overflow > 0 || undefined}
+          data-usage-alert={trigger.alertTone || undefined}
           aria-label={t("usage.title")}
           title={triggerTitle}
           onPointerEnter={prefetchAll}
@@ -999,13 +1018,14 @@ export const SubscriptionUsage = memo(function SubscriptionUsage({
             <>
               <span className="usage-trigger-icon-wrap" aria-hidden="true">
                 <Gauge size={18} strokeWidth={1.6} />
-                {(activeRemoteOffline || activeRemoteDegraded) && (
+                {trigger.alertTone && (
                   <span
                     className="usage-trigger-status-dot"
                     style={{
-                      backgroundColor: activeRemoteOffline
-                        ? "var(--status-attention)"
-                        : "var(--destructive)",
+                      backgroundColor:
+                        trigger.alertTone === "attention"
+                          ? "var(--status-attention)"
+                          : "var(--destructive)",
                     }}
                   />
                 )}
@@ -1021,6 +1041,13 @@ export const SubscriptionUsage = memo(function SubscriptionUsage({
                 <SubscriptionRing subscription={summary[0]} index={0} />
               </span>
               <span>{t("usage.navigation")}</span>
+              {trigger.alertTone && (
+                <span
+                  className="navigation-item-badge navigation-item-badge-dot usage-trigger-alert-dot"
+                  data-tone={trigger.alertTone}
+                  aria-hidden="true"
+                />
+              )}
             </>
           ) : (
             <>
@@ -1036,14 +1063,14 @@ export const SubscriptionUsage = memo(function SubscriptionUsage({
               <span className="subscription-usage-expanded">
                 {summary.map((subscription, index) => (
                   <SubscriptionRing
-                    key={subscription.provider.id}
+                    key={`${hostLabelBySub.get(subscription) ?? ""}:${subscription.provider.id}`}
                     subscription={subscription}
                     index={index}
                     collisionTag={summaryCollisionTags[index]}
                     title={subscriptionRingTitle(
                       subscription,
                       t,
-                      activeHostName,
+                      hostLabelBySub.get(subscription),
                     )}
                   />
                 ))}
@@ -1056,6 +1083,13 @@ export const SubscriptionUsage = memo(function SubscriptionUsage({
                   </span>
                 )}
               </span>
+              {trigger.alertTone && (
+                <span
+                  className="navigation-item-badge navigation-item-badge-dot usage-trigger-alert-dot"
+                  data-tone={trigger.alertTone}
+                  aria-hidden="true"
+                />
+              )}
             </>
           )}
         </button>

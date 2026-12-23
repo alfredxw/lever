@@ -422,6 +422,28 @@
   line-height: 1.45;
 }
 
+.usage-host-issue-providers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.usage-host-issue-provider {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.usage-host-issue-provider-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--foreground);
+  min-width: 0;
+}
+
 .usage-host-issue-warn {
   font-size: 11.5px;
   color: var(--status-attention);

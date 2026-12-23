@@ -273,7 +273,7 @@ struct UsageHostStatusIssue: Identifiable {
     let kind: Kind
     let cachedSubscriptions: [PeerProviderUsage]
     let errorMessage: String?
-    let failedProviderName: String?
+    let failedProviders: [PeerProviderUsage]
     let lastUpdatedAt: Date?
 }
 
@@ -509,7 +509,7 @@ enum UsageDeduplication {
                     kind: .offline,
                     cachedSubscriptions: cachedLive,
                     errorMessage: nil,
-                    failedProviderName: nil,
+                    failedProviders: [],
                     lastUpdatedAt: lastUpdated
                 ))
                 continue
@@ -522,7 +522,7 @@ enum UsageDeduplication {
                     kind: .unsupported,
                     cachedSubscriptions: [],
                     errorMessage: nil,
-                    failedProviderName: nil,
+                    failedProviders: [],
                     lastUpdatedAt: nil
                 ))
                 continue
@@ -535,7 +535,7 @@ enum UsageDeduplication {
                     kind: .error,
                     cachedSubscriptions: [],
                     errorMessage: errText,
-                    failedProviderName: nil,
+                    failedProviders: [],
                     lastUpdatedAt: lastUpdated
                 ))
                 continue
@@ -549,7 +549,7 @@ enum UsageDeduplication {
                         kind: .loading,
                         cachedSubscriptions: [],
                         errorMessage: nil,
-                        failedProviderName: nil,
+                        failedProviders: [],
                         lastUpdatedAt: nil
                     ))
                 }
@@ -569,7 +569,7 @@ enum UsageDeduplication {
                     kind: .error,
                     cachedSubscriptions: liveSubs,
                     errorMessage: errText,
-                    failedProviderName: nil,
+                    failedProviders: [],
                     lastUpdatedAt: lastUpdated
                 ))
                 continue
@@ -599,14 +599,14 @@ enum UsageDeduplication {
                 }
             }
 
-            if let firstFailed = failedSubs.first {
+            if !failedSubs.isEmpty {
                 issues.append(UsageHostStatusIssue(
-                    id: "\(host.id):read_failed:\(firstFailed.providerId)",
+                    id: "\(host.id):read_failed",
                     host: host,
                     kind: .readFailed,
                     cachedSubscriptions: [],
                     errorMessage: nil,
-                    failedProviderName: firstFailed.name,
+                    failedProviders: failedSubs,
                     lastUpdatedAt: lastUpdated
                 ))
             }
@@ -1197,11 +1197,12 @@ struct UsageOverviewView: View {
             case .loading: return LeverTheme.runningEmerald
             }
         }()
-        let badgeText: String = {
+        let badgeText: String? = {
             switch issue.kind {
             case .offline: return L("离线", "Offline")
             case .unsupported: return L("需升级", "Update")
-            case .error, .readFailed: return L("异常", "Error")
+            case .error: return L("异常", "Error")
+            case .readFailed: return nil
             case .loading: return L("读取中", "Loading")
             }
         }()
@@ -1232,9 +1233,11 @@ struct UsageOverviewView: View {
                         .clipShape(Capsule())
                 }
 
-                Text("· \(badgeText)")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(LeverTheme.inkTertiary)
+                if let badgeText {
+                    Text("· \(badgeText)")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                }
 
                 Spacer(minLength: 6)
 
@@ -1292,10 +1295,34 @@ struct UsageOverviewView: View {
                         .foregroundStyle(LeverTheme.inkSecondary)
                 }
             case .readFailed:
-                let name = issue.failedProviderName ?? "CLI"
-                Text(L("\(name) 暂时无法读取实时额度，请稍后重试", "Unable to read live quota for \(name). Try again later."))
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(LeverTheme.inkSecondary)
+                if issue.failedProviders.isEmpty {
+                    Text(L("暂时无法读取实时额度，请稍后重试", "Unable to read live quota. Try again later."))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(issue.failedProviders) { sub in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    ProviderIconView(
+                                        providerId: sub.providerId,
+                                        providerType: sub.type,
+                                        pluginId: sub.pluginId,
+                                        size: 12
+                                    )
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                    Text(sub.name)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                        .lineLimit(1)
+                                }
+                                Text(L("暂时无法读取实时额度，请稍后重试", "Unable to read live quota. Try again later."))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                            }
+                        }
+                    }
+                }
             case .error:
                 if !issue.cachedSubscriptions.isEmpty {
                     let timeDesc = issue.lastUpdatedAt.map {

@@ -1090,6 +1090,13 @@ button:focus-visible,
     background: var(--status-positive);
   }
 }
+.navigation-item.subscription-usage-trigger > .usage-trigger-alert-dot {
+  z-index: 1;
+  box-shadow: 0 0 0 1.5px var(--canvas-background);
+}
+.navigation-item.subscription-usage-trigger > .usage-trigger-icon-wrap {
+  display: inline-flex;
+}
 .navigation-item.subscription-usage-trigger > .subscription-usage-single-ring {
   display: inline-flex;
   align-items: center;
@@ -1199,9 +1206,17 @@ button:focus-visible,
     align-items: center;
     justify-content: flex-start;
     gap: 8px;
-    width: 100%;
+    flex: 1 1 auto;
     min-width: 0;
     overflow: visible;
+  }
+  .navigation-item.subscription-usage-trigger > .usage-trigger-alert-dot {
+    box-shadow: none;
+  }
+  .navigation-item.subscription-usage-trigger[data-usage-count="2"]
+    > .usage-trigger-alert-dot {
+    margin-inline-start: 4px;
+    margin-inline-end: 4px;
   }
   .navigation-item.subscription-usage-trigger[data-usage-count="2"]
     .subscription-usage-ring {
@@ -1233,7 +1248,7 @@ button:focus-visible,
     align-items: center;
     justify-content: space-between;
     gap: 2px;
-    width: 100%;
+    flex: 1 1 auto;
     min-width: 0;
     overflow: visible;
   }
@@ -1242,13 +1257,21 @@ button:focus-visible,
     width: clamp(24px, 27cqw, 30px);
     height: clamp(24px, 27cqw, 30px);
   }
-  .navigation-item.subscription-usage-trigger[data-usage-count="3"][data-usage-overflow="true"] {
+  .navigation-item.subscription-usage-trigger[data-usage-count="3"]
+    > .usage-trigger-alert-dot {
+    margin-inline-start: 4px;
+    margin-inline-end: 3px;
+  }
+  .navigation-item.subscription-usage-trigger[data-usage-count="3"][data-usage-overflow="true"],
+  .navigation-item.subscription-usage-trigger[data-usage-count="3"][data-usage-alert="true"] {
     padding-inline: 4px;
   }
   .navigation-item.subscription-usage-trigger[data-usage-count="3"][data-usage-overflow="true"]
+    .subscription-usage-ring,
+  .navigation-item.subscription-usage-trigger[data-usage-count="3"][data-usage-alert="true"]
     .subscription-usage-ring {
-    width: clamp(23px, 24.5cqw, 28px);
-    height: clamp(23px, 24.5cqw, 28px);
+    width: clamp(22px, 24cqw, 28px);
+    height: clamp(22px, 24cqw, 28px);
   }
 }
 @container primary-navigation (min-width: 6.75rem) {

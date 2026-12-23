@@ -438,8 +438,158 @@ export interface HostUsageIssue {
   cachedSubscriptions: Subscription[];
   cachedExpired: boolean;
   failedSubscription?: Subscription;
+  failedSubscriptions?: Subscription[];
+  loadingSubscriptions?: Subscription[];
   lastUpdatedAt?: string;
   errorMessage?: string;
+}
+
+export type HostIssueSeverity = "danger" | "attention" | "info";
+
+export function hostIssueFailedSubscriptions(
+  issue: Pick<HostUsageIssue, "failedSubscription" | "failedSubscriptions">,
+): Subscription[] {
+  if (issue.failedSubscriptions?.length) return issue.failedSubscriptions;
+  return issue.failedSubscription ? [issue.failedSubscription] : [];
+}
+
+export function hostIssueSeverity(issue: HostUsageIssue): HostIssueSeverity {
+  if (issue.kind === "offline" || issue.kind === "unsupported") {
+    return "attention";
+  }
+  if (issue.kind === "error") {
+    return "danger";
+  }
+  if (issue.kind === "loading") {
+    return "info";
+  }
+  const failed = hostIssueFailedSubscriptions(issue);
+  if (!failed.length) return "danger";
+  if (
+    failed.some(
+      (sub) =>
+        sub.notice !== "usage.noAllowance" &&
+        sub.notice !== "usage.backendUpdate",
+    )
+  ) {
+    return "danger";
+  }
+  if (failed.some((sub) => sub.notice === "usage.backendUpdate")) {
+    return "attention";
+  }
+  return "info";
+}
+
+export interface SidebarTriggerItem {
+  subscription: Subscription;
+  /** Host label to prefix in tooltip (undefined in single-host mode). */
+  hostLabel?: string;
+}
+
+export interface SidebarTriggerUsage {
+  items: SidebarTriggerItem[];
+  /** True when rings fall back to other online hosts because the active host has no live readings. */
+  fromOtherHosts: boolean;
+  /** Indicator dot tone when the active host is offline or degraded. */
+  alertTone?: "attention" | "danger";
+  activeOffline: boolean;
+  activeDegraded: boolean;
+  degradedIssues: HostUsageIssue[];
+}
+
+/**
+ * Resolves the sidebar usage trigger state from aggregated multi-host usage:
+ * - Active host offline: keeps rings empty and surfaces an attention dot.
+ * - Active host online with its own live subscriptions: shows those rings (plus
+ *   an alert dot if another provider on the active host failed to read).
+ * - Active host online with 0 live subscriptions: falls back to already-loaded
+ *   live subscriptions from other online hosts (with source host tooltips) so
+ *   rings stay visible instead of collapsing to a bare gauge, while still
+ *   surfacing an alert dot when the active host itself is degraded.
+ */
+export function resolveSidebarTriggerUsage(
+  aggregated: AggregatedMultiHostUsage,
+  multiHost: boolean,
+): SidebarTriggerUsage {
+  const activeSnapshot = aggregated.activeHostSnapshot;
+  const activeOffline = Boolean(
+    activeSnapshot &&
+      (!activeSnapshot.host.online || activeSnapshot.status === "offline"),
+  );
+  const degradedIssues = activeOffline
+    ? []
+    : aggregated.activeHostIssues.filter(
+        (issue) =>
+          issue.kind !== "offline" &&
+          issue.kind !== "loading" &&
+          hostIssueSeverity(issue) !== "info",
+      );
+  const activeDegraded = degradedIssues.length > 0;
+
+  let alertTone: "attention" | "danger" | undefined;
+  if (activeOffline) {
+    alertTone = "attention";
+  } else if (degradedIssues.some((i) => hostIssueSeverity(i) === "danger")) {
+    alertTone = "danger";
+  } else if (degradedIssues.some((i) => hostIssueSeverity(i) === "attention")) {
+    alertTone = "attention";
+  }
+
+  if (activeOffline) {
+    return {
+      items: [],
+      fromOtherHosts: false,
+      alertTone,
+      activeOffline,
+      activeDegraded: false,
+      degradedIssues: [],
+    };
+  }
+
+  const activeItems = aggregated.subscriptions.filter(
+    (item) => item.includesActiveHost && item.subscription.windows.length > 0,
+  );
+  if (activeItems.length > 0) {
+    const activeLabel = multiHost ? activeSnapshot?.host.name : undefined;
+    return {
+      items: activeItems.map((item) => ({
+        subscription: item.subscription,
+        hostLabel: activeLabel,
+      })),
+      fromOtherHosts: false,
+      alertTone,
+      activeOffline,
+      activeDegraded,
+      degradedIssues,
+    };
+  }
+
+  const fallbackItems = aggregated.subscriptions.filter(
+    (item) => item.subscription.windows.length > 0,
+  );
+  if (fallbackItems.length > 0) {
+    return {
+      items: fallbackItems.map((item) => ({
+        subscription: item.subscription,
+        hostLabel:
+          item.hosts.map((h) => h.name).join(" · ") || item.primaryHost.name,
+      })),
+      fromOtherHosts: true,
+      alertTone,
+      activeOffline,
+      activeDegraded,
+      degradedIssues,
+    };
+  }
+
+  return {
+    items: [],
+    fromOtherHosts: false,
+    alertTone,
+    activeOffline,
+    activeDegraded,
+    degradedIssues,
+  };
 }
 
 export interface AggregatedMultiHostUsage {
@@ -706,8 +856,8 @@ export function deduplicateHostSubscriptions(
     }
 
     let liveCount = 0;
-    let loadingCount = 0;
-    let issueCount = 0;
+    const loadingSubs: Subscription[] = [];
+    const failedSubs: Subscription[] = [];
 
     for (const rawSub of snap.subscriptions) {
       const liveWins = liveUsageWindows(rawSub.windows, now);
@@ -749,31 +899,38 @@ export function deduplicateHostSubscriptions(
       }
 
       if (rawSub.notice === "usage.loading") {
-        loadingCount++;
+        loadingSubs.push(rawSub);
         continue;
       }
 
       if (rawSub.notice) {
-        issueCount++;
-        pushIssue({
-          key: `${host.id}:read_failed:${rawSub.provider.id}`,
-          host,
-          kind: "read_failed",
-          cachedSubscriptions: [],
-          cachedExpired: false,
-          failedSubscription: rawSub,
-          lastUpdatedAt: rawSub.sampledAt ?? snap.fetchedAt,
-        });
+        failedSubs.push(rawSub);
       }
     }
 
-    if (liveCount === 0 && issueCount === 0 && loadingCount > 0) {
+    if (failedSubs.length > 0) {
+      pushIssue({
+        key: `${host.id}:read_failed`,
+        host,
+        kind: "read_failed",
+        cachedSubscriptions: [],
+        cachedExpired: false,
+        failedSubscription: failedSubs[0],
+        failedSubscriptions: failedSubs,
+        loadingSubscriptions: loadingSubs.length > 0 ? loadingSubs : undefined,
+        lastUpdatedAt: latestTimestamp([
+          snap.fetchedAt,
+          ...failedSubs.map((s) => s.sampledAt),
+        ]),
+      });
+    } else if (liveCount === 0 && loadingSubs.length > 0) {
       pushIssue({
         key: `${host.id}:loading`,
         host,
         kind: "loading",
         cachedSubscriptions: [],
         cachedExpired: false,
+        loadingSubscriptions: loadingSubs,
       });
     }
   }
