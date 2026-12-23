@@ -6733,6 +6733,7 @@ export default function App({
           snoozedItems={unifiedPending.snoozed}
           offlineHosts={unifiedPending.offlineHosts}
           onReconnectHost={registry.reconnectPeer}
+          onWakeHostSSH={registry.wakeSSH}
           activeSessionKeys={unifiedPending.activeSessionKeys}
           domainCounts={unifiedPending.domainCounts}
           secretary={secretaryMatch}

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -1330,6 +1331,34 @@ func (m *relayCloudManager) serveHostConnOverLAN(ctx context.Context, hc *relay.
 
 // --- Client-Side Relay Dialing & LAN-First Automatic Fallback ---
 
+// isCloudHost reports whether hostID is a verified workstation/executor device
+// belonging to accountID on Lever Cloud. Before the first Cloud device sync
+// completes after startup, it falls back to previously persisted Cloud-endorsed
+// entries in remote_trusted_controllers so non-Cloud direct peers are never
+// misclassified as Cloud Relay targets.
+func (m *relayCloudManager) isCloudHost(ctx context.Context, accountID, hostID string) bool {
+	if m == nil || hostID == "" {
+		return false
+	}
+	m.mu.RLock()
+	if m.cloudHostIDs[hostID] {
+		m.mu.RUnlock()
+		return true
+	}
+	synced := m.lastDevicesDigest != ""
+	m.mu.RUnlock()
+	if synced || strings.TrimSpace(accountID) == "" {
+		return false
+	}
+	var known bool
+	_ = m.host.App.Store.ReadDB().QueryRowContext(
+		ctx,
+		"SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE controller=? AND cloud_account_id=?)",
+		hostID, accountID,
+	).Scan(&known)
+	return known
+}
+
 func (h *Host) canDialRelayPeer(hostID string) bool {
 	if h.relayCloud == nil || hostID == "" {
 		return false
@@ -1339,7 +1368,7 @@ func (h *Host) canDialRelayPeer(hostID string) bool {
 		return true
 	}
 	ccfg := h.relayCloud.loadCloudConfig(h.ctx)
-	if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
+	if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered && h.relayCloud.isCloudHost(h.ctx, ccfg.AccountID, hostID) {
 		return true
 	}
 	return false
@@ -1393,7 +1422,10 @@ func (m *relayCloudManager) getOrMintConnectTicket(ctx context.Context, cli *clo
 func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID string) (net.Conn, error) {
 	var cloudErr error
 	ccfg := m.loadCloudConfig(ctx)
-	if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
+	rcfg := m.loadRelayConfig(ctx)
+	standaloneReady := rcfg.Enabled && rcfg.Endpoint != "" && rcfg.Secret != ""
+	tryCloud := ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered && (!standaloneReady || m.isCloudHost(ctx, ccfg.AccountID, targetHostID))
+	if tryCloud {
 		cli, err := m.cloudClientFor(ctx, ccfg)
 		if err != nil {
 			cloudErr = err
@@ -1440,15 +1472,14 @@ func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID s
 			// If cloud ticket minting failed because target is not a cloud host, fall through to standalone.
 			var apiErr *cloudclient.APIError
 			if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
-				if !m.loadRelayConfig(ctx).Enabled {
+				if !standaloneReady {
 					return nil, cloudErr
 				}
 			}
 		}
 	}
 
-	rcfg := m.loadRelayConfig(ctx)
-	if rcfg.Enabled && rcfg.Endpoint != "" && rcfg.Secret != "" {
+	if standaloneReady {
 		devID, _, _, err := m.hostIdentity(ctx)
 		if err != nil {
 			return nil, err
@@ -1633,6 +1664,7 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 
 	digest := cloudDevicesDigest(views)
 	m.mu.Lock()
+	hostIDsChanged := !maps.Equal(m.cloudHostIDs, hostIDs)
 	m.verifiedDevices = verified
 	m.cloudHostIDs = hostIDs
 	m.lastDevices = append([]CloudDeviceView(nil), views...)
@@ -1651,6 +1683,12 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 		}
 	}
 	m.mu.Unlock()
+	if hostIDsChanged && m.host != nil {
+		select {
+		case m.host.nodesChanged <- struct{}{}:
+		default:
+		}
+	}
 	if devicesChanged && m.host != nil && m.host.App != nil && m.host.App.Store != nil {
 		_ = m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
 			return store.Event(tx, model.Event{Type: "cloud-devices"})

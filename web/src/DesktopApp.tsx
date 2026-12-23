@@ -202,7 +202,11 @@ export function DesktopApp() {
           localClient.invalidateQueries({ queryKey: ["remote", "cloud-status"] }),
           peerHost?.client.invalidateQueries({ queryKey: ["overview"] }),
         ]);
-        toast.success(isSsh ? "已重新发起 SSH 连接" : "已重新发起远程连接");
+        toast.success(
+          isSsh
+            ? "已重新发起 SSH 连接，正在检测状态"
+            : "已重新发起远程连接，正在检测状态",
+        );
       } catch (e) {
         toast.error(e instanceof Error ? e.message : String(e));
       }

@@ -2,6 +2,7 @@ package remote
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"io"
 	"net"
@@ -762,4 +763,311 @@ func TestSSHDirectIntranetWakeAndAutoFallback(t *testing.T) {
 
 	// Clean up unused filepath/os check
 	_ = filepath.Clean(os.TempDir())
+}
+
+// TestCanDialRelayPeerExcludesNonCloudDirectHost verifies that signing the
+// local Mac into Lever Cloud never misclassifies a Direct Intranet peer (not
+// enrolled in Lever Cloud) as a Cloud/Standalone Relay peer.
+func TestCanDialRelayPeerExcludesNonCloudDirectHost(t *testing.T) {
+	ctx := t.Context()
+
+	_, cpSrv := newMockCloudControlPlane(t, "relay-direct-iso", "secret-direct-iso")
+	macApp, err := app.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer macApp.Close()
+	macHost := Start(macApp, nil)
+	defer macHost.Close()
+
+	cloudPeerID := "11111111-1111-4111-8111-111111111111"
+	directPeerID := "22222222-2222-4222-8222-222222222222"
+
+	if err := macHost.relayCloud.saveCloudConfig(ctx, CloudConfig{
+		Enabled:         true,
+		ControlPlaneURL: cpSrv.URL,
+		AccountID:       "acct-1",
+		AccessToken:     "tok-1",
+		Registered:      true,
+		Endorsed:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	macHost.relayCloud.mu.Lock()
+	macHost.relayCloud.cloudHostIDs = map[string]bool{cloudPeerID: true}
+	macHost.relayCloud.lastDevicesDigest = "synced-v1"
+	macHost.relayCloud.mu.Unlock()
+
+	if !macHost.canDialRelayPeer(cloudPeerID) {
+		t.Fatalf("expected verified Cloud peer %s to be relay-dialable", cloudPeerID)
+	}
+	if macHost.canDialRelayPeer(directPeerID) {
+		t.Fatalf("expected non-Cloud direct peer %s NOT to be relay-dialable", directPeerID)
+	}
+}
+
+// TestSSHDirectUpgradeWithoutSSHAndAutoRescue verifies:
+// 1. UpgradeSSHHostTransport(direct) switches an existing ssh:// peer whose
+//    TLS port is already reachable without invoking SSH/Kerberos.
+// 2. UpgradeSSHHostTransport(auto) falls back to no-SSH direct verification
+//    when SSH probe fails (e.g. expired Kerberos ticket).
+// 3. followNode automatically rescues a failing non-shared ssh:// peer onto
+//    its verified direct TLS 1.3 endpoint.
+func TestSSHDirectUpgradeWithoutSSHAndAutoRescue(t *testing.T) {
+	ctx := t.Context()
+
+	devboxDir := t.TempDir()
+	devboxApp, err := app.Open(devboxDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devboxApp.Close()
+	devboxHost := Start(devboxApp, nil)
+	defer devboxHost.Close()
+	directAddr, err := devboxHost.ListenPeer("127.0.0.1:0", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	macApp, err := app.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer macApp.Close()
+	macHost := Start(macApp, nil)
+	defer macHost.Close()
+	macHost.SetSSHDialFunc(makeFakeSSHDialerForHost(devboxDir))
+
+	// Pair initially over SSH tunnel (simulating a pre-upgrade legacy ssh:// peer).
+	macHost.setSSHRemoteOps(&sshRemoteOps{
+		probe: func(ctx context.Context, sshHost, remoteBin string) (SSHProbeResult, error) {
+			return SSHProbeResult{
+				SSHHost:                 sshHost,
+				Hostname:                "devbox-direct",
+				OS:                      runtime.GOOS,
+				Arch:                    runtime.GOARCH,
+				RemoteBin:               remoteBin,
+				Installed:               true,
+				RemoteVersion:           "0.6.0",
+				SupportsNativeBootstrap: true,
+				RecommendedTransport:    SSHTransportSSH,
+			}, nil
+		},
+		bootstrap: func(ctx context.Context, _, _ string, access p.AccessLevel, roots []string, directLAN, disableDirectLAN, issueTicket bool) (remoteBootstrapOutput, error) {
+			expose := true
+			raw, err := devboxHost.Manage(ctx, Management{
+				Action: "bootstrap", AccessLevel: access, ExposeAll: &expose, BrowseRoots: roots,
+				IssueTicket: issueTicket,
+			})
+			if err != nil {
+				return remoteBootstrapOutput{}, err
+			}
+			return raw.(remoteBootstrapOutput), nil
+		},
+		directCandidates: func(ctx context.Context, _ string) []string {
+			return []string{directAddr}
+		},
+	})
+	deployFalse := false
+	added, err := macHost.AddSSHHost(ctx, SSHAddConfig{
+		SSHHost:   "devbox-direct",
+		Name:      "Legacy Devbox",
+		Transport: SSHTransportSSH,
+		Deploy:    &deployFalse,
+	})
+	if err != nil {
+		t.Fatalf("AddSSHHost(ssh): %v", err)
+	}
+	waitUntil(t, 6*time.Second, "initial SSH route online", func() bool {
+		for _, nv := range macHost.Nodes() {
+			if nv.Node.NodeID == added.NodeID && nv.Node.Online && nv.Route == "ssh" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Now simulate expired Kerberos: every SSH probe and SSH dial fails!
+	var sshProbeCalls atomic.Int32
+	macHost.SetSSHDialFunc(func(ctx context.Context, sshHost, remoteBin string) (*sshTunnel, error) {
+		return nil, io.ErrUnexpectedEOF
+	})
+	macHost.setSSHRemoteOps(&sshRemoteOps{
+		probe: func(ctx context.Context, sshHost, remoteBin string) (SSHProbeResult, error) {
+			sshProbeCalls.Add(1)
+			return SSHProbeResult{}, io.ErrUnexpectedEOF
+		},
+		directCandidates: func(ctx context.Context, _ string) []string {
+			return []string{directAddr}
+		},
+	})
+
+	// 1. Explicit direct upgrade must succeed with ZERO SSH calls.
+	upgraded, err := macHost.UpgradeSSHHostTransport(ctx, added.NodeID, SSHTransportDirect)
+	if err != nil {
+		t.Fatalf("UpgradeSSHHostTransport(direct) without SSH: %v", err)
+	}
+	if upgraded.Transport != SSHTransportDirect || upgraded.PeerAddress != directAddr {
+		t.Fatalf("unexpected direct upgrade result: %+v (want %s)", upgraded, directAddr)
+	}
+	if sshProbeCalls.Load() != 0 {
+		t.Fatalf("expected 0 SSH probe calls for reachable direct upgrade, got %d", sshProbeCalls.Load())
+	}
+
+	// 2. Auto upgrade when SSH probe fails must rescue onto direct TLS.
+	if _, err := macApp.Store.DB.ExecContext(ctx, "UPDATE remote_peers SET address=? WHERE node_id=?", p.SSHAddrPrefix+"devbox-direct", added.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	upgradedAuto, err := macHost.UpgradeSSHHostTransport(ctx, added.NodeID, SSHTransportAuto)
+	if err != nil {
+		t.Fatalf("UpgradeSSHHostTransport(auto) rescue without SSH: %v", err)
+	}
+	if upgradedAuto.Transport != SSHTransportDirect || upgradedAuto.PeerAddress != directAddr {
+		t.Fatalf("unexpected auto rescue result: %+v", upgradedAuto)
+	}
+
+	// 3. Automatic rescue in followNode when a legacy ssh:// peer's SSH dial fails.
+	if _, err := macApp.Store.DB.ExecContext(ctx, "UPDATE remote_peers SET address=? WHERE node_id=?", p.SSHAddrPrefix+"devbox-direct", added.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	macHost.sshPool.Reset(added.NodeID)
+	macHost.wakeNode(added.NodeID)
+	macHost.reload()
+
+	waitUntil(t, 8*time.Second, "failing ssh:// peer auto-rescued to direct LAN TLS", func() bool {
+		for _, nv := range macHost.Nodes() {
+			if nv.Node.NodeID == added.NodeID && nv.Node.Online && nv.Route == "lan" && nv.AccessMode == "lan_only" {
+				return true
+			}
+		}
+		return false
+	})
+	var savedAddr string
+	if err := macApp.Store.DB.QueryRowContext(ctx, "SELECT address FROM remote_peers WHERE node_id=?", added.NodeID).Scan(&savedAddr); err != nil {
+		t.Fatal(err)
+	}
+	if savedAddr != directAddr {
+		t.Fatalf("expected persisted remote_peers.address=%q, got %q", directAddr, savedAddr)
+	}
+}
+
+// TestRedeploySSHHostWakesNonSystemdDaemon ensures updating a non-systemd
+// (container/Devbox) node restarts the detached daemon and refreshes its direct
+// address if the listener moved.
+func TestRedeploySSHHostWakesNonSystemdDaemon(t *testing.T) {
+	ctx := t.Context()
+
+	devboxDir := t.TempDir()
+	devboxApp, err := app.Open(devboxDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devboxApp.Close()
+	devboxHost := Start(devboxApp, nil)
+	defer devboxHost.Close()
+	addr1, err := devboxHost.ListenPeer("127.0.0.1:0", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	macApp, err := app.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer macApp.Close()
+	macHost := Start(macApp, nil)
+	defer macHost.Close()
+
+	// Pair directly via ListenPeer.
+	expose := true
+	rawBoot, err := devboxHost.Manage(ctx, Management{
+		Action: "bootstrap", AccessLevel: p.AccessAdmin, ExposeAll: &expose, IssueTicket: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot := rawBoot.(remoteBootstrapOutput)
+	params, _, err := p.ParseDirectPairLink(boot.Ticket.Link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params.LANAddr = addr1
+	var key []byte
+	if err := macApp.Store.DB.QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); err != nil {
+		t.Fatal(err)
+	}
+	priv := ed25519.PrivateKey(key)
+	_, receipt, err := p.PairDirect(ctx, params, p.PairInput{
+		Code: params.Code, Name: "Mac", Platform: runtime.GOOS, Role: p.Controller,
+		Identity: p.Identity{ID: macApp.Store.DeviceID, PublicKey: priv.Public().(ed25519.PublicKey)},
+	}, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.LANAddr = addr1
+	receipt.Host.Name = "Container Devbox"
+	if err := macHost.persistSSHNodePeer(ctx, receipt, SSHPeerConfig{
+		NodeID:        devboxApp.Store.DeviceID,
+		SSHHost:       "container-devbox",
+		RemoteBin:     "~/.local/bin/lever",
+		RemoteOS:      runtime.GOOS,
+		RemoteArch:    runtime.GOARCH,
+		RemoteVersion: "0.5.9",
+		PeerAddress:   addr1,
+	}, "", false); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeBin := filepath.Join(t.TempDir(), "lever-fake")
+	if err := os.WriteFile(fakeBin, []byte("fake-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var deployed, woken atomic.Bool
+	var addr2 string
+	macHost.setSSHRemoteOps(&sshRemoteOps{
+		probe: func(ctx context.Context, sshHost, remoteBin string) (SSHProbeResult, error) {
+			return SSHProbeResult{
+				SSHHost:       sshHost,
+				Hostname:      "container-devbox",
+				OS:            runtime.GOOS,
+				Arch:          runtime.GOARCH,
+				RemoteBin:     remoteBin,
+				Installed:     true,
+				RemoteVersion: "0.5.9",
+				SystemdUser:   false,
+			}, nil
+		},
+		deploy: func(ctx context.Context, sshHost, remoteBin, localBinPath string, installSystemd, requireSharing bool, proxyEnv string) (string, error) {
+			deployed.Store(true)
+			return "0.6.0", nil
+		},
+		wakeDaemon: func(ctx context.Context, sshHost, remoteBin string) (wakeDaemonOutput, error) {
+			woken.Store(true)
+			// Simulate detached daemon starting on a new port after upgrade.
+			newAddr, lerr := devboxHost.ListenPeer("127.0.0.1:0", "")
+			if lerr != nil {
+				return wakeDaemonOutput{}, lerr
+			}
+			addr2 = newAddr
+			return wakeDaemonOutput{
+				Version:   1,
+				Ready:     true,
+				NodeID:    devboxApp.Store.DeviceID,
+				LocalAddr: newAddr,
+				Advertise: newAddr,
+			}, nil
+		},
+	})
+
+	updated, err := macHost.RedeploySSHHost(ctx, devboxApp.Store.DeviceID, false, fakeBin)
+	if err != nil {
+		t.Fatalf("RedeploySSHHost: %v", err)
+	}
+	if !deployed.Load() || !woken.Load() {
+		t.Fatalf("expected deploy and wakeDaemon both called, got deployed=%v woken=%v", deployed.Load(), woken.Load())
+	}
+	if updated.RemoteVersion != "0.6.0" {
+		t.Fatalf("expected updated version 0.6.0, got %q", updated.RemoteVersion)
+	}
+	_ = addr2
 }

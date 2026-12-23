@@ -2232,6 +2232,7 @@ export const AttentionInbox = memo(function AttentionInbox({
   snoozedItems = [],
   offlineHosts = [],
   onReconnectHost,
+  onWakeHostSSH,
   activeSessionKeys,
   domainCounts,
   secretary,
@@ -2272,6 +2273,7 @@ export const AttentionInbox = memo(function AttentionInbox({
   snoozedItems?: AttentionItem[];
   offlineHosts?: readonly OfflineHostAttentionInfo[];
   onReconnectHost?: (nodeId: string) => void | Promise<void>;
+  onWakeHostSSH?: (nodeId: string) => void | Promise<void>;
   activeSessionKeys?: ReadonlySet<string>;
   domainCounts?: AttentionDomainCounts;
   secretary?: SecretaryAgentMatch;
@@ -4344,9 +4346,32 @@ export const AttentionInbox = memo(function AttentionInbox({
             const syncMs = syncIso ? Date.parse(syncIso) : 0;
             const syncAge =
               syncMs > 0 ? formatWaitDuration(syncMs, nowMs, zh) : "";
+            const stage = (oh.disconnectStage ?? "").trim().toLowerCase();
+            const stageHint =
+              stage === "ssh_unreachable"
+                ? t("attentionInbox.offlineReasonSsh", {
+                    defaultValue: "SSH 隧道已断开",
+                  })
+                : stage === "host_offline"
+                  ? t("attentionInbox.offlineReasonHostOffline", {
+                      defaultValue: "远端节点未启动",
+                    })
+                  : "";
+            const showWake =
+              Boolean(oh.canWakeSsh) &&
+              oh.accessMode !== "ssh" &&
+              Boolean(onWakeHostSSH);
+            const chipTitle = oh.disconnectReason || stageHint || undefined;
             return (
-              <span key={oh.hostId} className="attention-offline-chip">
+              <span
+                key={oh.hostId}
+                className="attention-offline-chip"
+                title={chipTitle}
+              >
                 <span className="font-medium">{oh.name}</span>
+                {stageHint && (
+                  <span className="text-muted-foreground">· {stageHint}</span>
+                )}
                 {syncAge && (
                   <span className="text-muted-foreground tabular-nums">
                     {t("attentionInbox.lastSyncedAge", {
@@ -4363,6 +4388,18 @@ export const AttentionInbox = memo(function AttentionInbox({
                       defaultValue: "{{count}} 条离线缓存",
                     })}
                   </span>
+                )}
+                {showWake && onWakeHostSSH && (
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-0.5 rounded px-1 text-[11px] font-medium text-foreground underline-offset-2 hover:underline focus-visible:bg-control-focus focus-visible:underline focus-visible:outline-none"
+                    onClick={() => void onWakeHostSSH(oh.hostId)}
+                  >
+                    <Terminal className="size-2.5" />
+                    <span>
+                      {t("common.wake", { defaultValue: "唤醒" })}
+                    </span>
+                  </button>
                 )}
                 {onReconnectHost && (
                   <button

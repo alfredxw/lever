@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { QRCodeSVG } from "qrcode.react";
 import {
+  ArrowUpRight,
   Check,
   ChevronRight,
   Copy,
@@ -422,6 +423,13 @@ export function RemoteDevices({
         void qc.invalidateQueries({ queryKey: ["overview"] });
       }
       void qc.invalidateQueries({ queryKey: ["remote"] });
+      if (
+        action === "ssh_upgrade_transport" ||
+        action === "ssh_wake" ||
+        action === "peer_reconnect"
+      ) {
+        void qc.invalidateQueries({ queryKey: ["nodes"] });
+      }
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -1107,6 +1115,45 @@ export function RemoteDevices({
                 </div>
 
                 <div className="flex items-center gap-1.5">
+                  {!d.isSelf &&
+                    !isPendingEndorse &&
+                    d.viaSSH &&
+                    d.sshManaged && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={mutation.isPending}
+                        onClick={() =>
+                          mutation.mutate(
+                            {
+                              action: "ssh_upgrade_transport",
+                              id: d.id,
+                              transport: "auto",
+                            },
+                            {
+                              onSuccess: (res) => {
+                                const tr = (res as SSHPeerConfig | undefined)
+                                  ?.transport;
+                                const label =
+                                  tr === "cloud"
+                                    ? "Lever Cloud"
+                                    : tr === "relay"
+                                      ? "独立中继"
+                                      : tr === "direct"
+                                        ? "内网直连"
+                                        : "SSH 隧道";
+                                toast.success(
+                                  `「${d.name}」已切换为 ${label} 通信`,
+                                );
+                              },
+                            },
+                          )
+                        }
+                      >
+                        <ArrowUpRight data-icon="inline-start" />
+                        脱离 SSH
+                      </Button>
+                    )}
                   {!d.isSelf &&
                     !d.online &&
                     !isPendingEndorse &&

@@ -31,22 +31,26 @@ var (
 	nodeOnlineProbeInterval   = 4 * time.Second
 	nodeOfflineBackoffInitial = 4 * time.Second
 	nodeOfflineBackoffMax     = 60 * time.Second
+	sshDirectRescueInterval   = 30 * time.Second
 )
 
 type connectedNode struct {
-	router       *multinode.Node
-	cancel       context.CancelFunc
-	view         NodeOverview
-	customName   string
-	sshHost      string
-	lastLANAddr  string
-	lastSyncedAt time.Time
-	watchWake    chan struct{}
-	probeDirty   atomic.Bool
+	router              *multinode.Node
+	cancel              context.CancelFunc
+	view                NodeOverview
+	customName          string
+	sshHost             string
+	lastLANAddr         string
+	lastSyncedAt        time.Time
+	watchWake           chan struct{}
+	probeDirty          atomic.Bool
+	directRescueDirty   atomic.Bool
+	directRescueRunning atomic.Bool
 }
 
 func (n *connectedNode) wakeWatch() {
 	n.probeDirty.Store(true)
+	n.directRescueDirty.Store(true)
 	n.pokeWatch()
 }
 
@@ -82,14 +86,13 @@ func (h *Host) directPeers(ctx context.Context) ([]p.ClientState, error) {
 	}
 	if h.relayCloud != nil {
 		cfg := h.relayCloud.loadCloudConfig(ctx)
-		h.relayCloud.mu.RLock()
-		cloudIDs := h.relayCloud.cloudHostIDs
-		for i := range peers {
-			if cfg.AccountID != "" && cloudIDs[peers[i].Membership.Hub.ID] {
-				peers[i].CloudAccountID = cfg.AccountID
+		if cfg.Enabled && cfg.AccountID != "" {
+			for i := range peers {
+				if h.relayCloud.isCloudHost(ctx, cfg.AccountID, peers[i].Membership.Hub.ID) {
+					peers[i].CloudAccountID = cfg.AccountID
+				}
 			}
 		}
-		h.relayCloud.mu.RUnlock()
 	}
 	return peers, nil
 }
@@ -277,6 +280,7 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 	overviewDirty.Store(true)
 	var lastOverviewAt time.Time
 	var lastProbeAt time.Time
+	var lastDirectRescueAt time.Time
 	var lastOverviewETag string
 	var watchCursorMu sync.Mutex
 	var watchCursor int64
@@ -330,6 +334,34 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			}
 			lastProbeAt = time.Now()
 			status = n.router.Status()
+			if status.Route == "" && !status.Denied && !status.Revoked && ctx.Err() == nil {
+				if st, ok := n.router.DirectState(); ok && st.Via == nil && p.IsSSHAddr(st.LANAddr) {
+					rescueForced := n.directRescueDirty.Swap(false)
+					if (rescueForced || lastDirectRescueAt.IsZero() || time.Since(lastDirectRescueAt) >= sshDirectRescueInterval) &&
+						n.directRescueRunning.CompareAndSwap(false, true) {
+						lastDirectRescueAt = time.Now()
+						h.nodesMu.RLock()
+						sshHost := n.sshHost
+						h.nodesMu.RUnlock()
+						if sshHost == "" {
+							sshHost = p.SSHHostFromAddr(st.LANAddr)
+						}
+						nodeID := status.NodeID
+						nodeName := status.Name
+						h.wg.Add(1)
+						go func() {
+							defer h.wg.Done()
+							defer n.directRescueRunning.Store(false)
+							if h.isSSHPeerShared(ctx, nodeID) {
+								return
+							}
+							if verifiedAddr, rerr := h.tryUpgradeSSHPeerDirectNoSSH(ctx, nodeID, sshHost); rerr == nil && verifiedAddr != "" {
+								slog.Info("auto-upgraded failing ssh peer to direct tls", "node", nodeID, "name", nodeName, "addr", verifiedAddr)
+							}
+						}()
+					}
+				}
+			}
 			if status.Route != loggedRoute && ctx.Err() == nil {
 				if loggedRoute != "" && status.Route == "" {
 					slog.Warn("remote node route lost", "node", status.NodeID, "name", status.Name, "prevRoute", loggedRoute, "online", status.Online, "denied", status.Denied)

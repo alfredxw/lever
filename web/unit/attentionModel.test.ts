@@ -1011,6 +1011,9 @@ test("selectUnifiedAttentionItems retains offline remote cached items as read-on
         } as unknown as NodeDescriptor,
         nodeDiagnostics: {
           lastSyncedAt: "2026-12-21T09:30:00Z",
+          accessMode: "lan_only",
+          lastRoute: "lan",
+          canWakeSsh: true,
           disconnectStage: "host_offline",
         },
         overview: remoteOfflineOverview,
@@ -1024,6 +1027,9 @@ test("selectUnifiedAttentionItems retains offline remote cached items as read-on
   assert.equal(res.offlineHosts[0].hostId, "node-gpu");
   assert.equal(res.offlineHosts[0].name, "Mac Studio GPU");
   assert.equal(res.offlineHosts[0].lastSyncedAt, "2026-12-21T09:30:00Z");
+  assert.equal(res.offlineHosts[0].accessMode, "lan_only");
+  assert.equal(res.offlineHosts[0].lastRoute, "lan");
+  assert.equal(res.offlineHosts[0].canWakeSsh, true);
   assert.equal(res.offlineHosts[0].cachedPendingCount, 1);
 
   // Cached remote approval is retained as read-only (online=false, canControl=false) and NOT batch-cleanable.

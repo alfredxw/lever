@@ -164,6 +164,10 @@ export interface OfflineHostAttentionInfo {
   name: string;
   lastSyncedAt?: string;
   lastSeenAt?: string;
+  accessMode?: string;
+  route?: string;
+  lastRoute?: string;
+  canWakeSsh?: boolean;
   disconnectStage?: string;
   disconnectReason?: string;
   cachedPendingCount: number;
@@ -176,6 +180,9 @@ export interface AttentionHostSource {
   nodeDiagnostics?: {
     lastSyncedAt?: string;
     lastSeenAt?: string;
+    accessMode?: string;
+    lastRoute?: string;
+    canWakeSsh?: boolean;
     disconnectStage?: string;
     disconnectReason?: string;
   };
@@ -1165,6 +1172,9 @@ export function selectUnifiedAttentionItems(params: {
         name: host.node.name || host.hostId,
         lastSyncedAt: host.nodeDiagnostics?.lastSyncedAt,
         lastSeenAt: host.nodeDiagnostics?.lastSeenAt,
+        accessMode: host.nodeDiagnostics?.accessMode,
+        lastRoute: host.nodeDiagnostics?.lastRoute,
+        canWakeSsh: host.nodeDiagnostics?.canWakeSsh,
         disconnectStage: host.nodeDiagnostics?.disconnectStage,
         disconnectReason: host.nodeDiagnostics?.disconnectReason,
         cachedPendingCount: cachedByHost.get(host.hostId) ?? 0,

@@ -857,8 +857,9 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 		c.LANAvailable() &&
 		!time.Now().Before(r.relayReprobeAfter)
 
+	transportChanged := r.address != "" && p.IsSSHAddr(r.address) != p.IsSSHAddr(st.LANAddr)
 	discovered := false
-	if r.address == "" || forceDiscover || tryRelayUpgrade {
+	if r.address == "" || forceDiscover || tryRelayUpgrade || transportChanged {
 		discovered = true
 		if p.IsSSHAddr(st.LANAddr) {
 			if c.DialCustom == nil {

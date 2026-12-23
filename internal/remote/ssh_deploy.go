@@ -194,7 +194,13 @@ PROXY_URL="${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}"
 if [ -z "$PROXY_URL" ] && command -v systemctl >/dev/null 2>&1; then
   PROXY_URL="$(systemctl --user show-environment 2>/dev/null | sed -n 's/^HTTPS_PROXY=//p;s/^https_proxy=//p;s/^HTTP_PROXY=//p;s/^http_proxy=//p' | head -n 1 || true)"
 fi
+if [ -z "$PROXY_URL" ] && command -v bash >/dev/null 2>&1; then
+  PROXY_URL="$(bash -lc 'printf "__LEVER_PROXY__=%%s\n" "${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}"' </dev/null 2>/dev/null | sed -n 's/^__LEVER_PROXY__=//p' | tail -n 1 || true)"
+fi
 printf 'PROXY=%%s\n' "$PROXY_URL"
+if [ -n "$PROXY_URL" ] && [ -z "${HTTPS_PROXY:-${https_proxy:-}}" ]; then
+  export HTTPS_PROXY="$PROXY_URL" HTTP_PROXY="$PROXY_URL"
+fi
 check_url() {
   url="$1"; insecure="$2"
   [ -n "$url" ] || return 1
@@ -844,6 +850,22 @@ func (h *Host) RedeploySSHHost(ctx context.Context, nodeID string, rebuild bool,
 	cfg.RemoteArch = probe.Arch
 	cfg.LastError = ""
 	cfg.Transport = h.inferSSHPeerTransport(ctx, cfg.NodeID, cfg.PeerAddress)
+	// On non-systemd hosts (e.g. Devbox / Docker containers), deployBinarySSH
+	// stops the old detached daemon before swapping the binary. Explicitly wake
+	// the new resident daemon so Cloud, Relay, and Direct nodes recover without
+	// waiting for a manual SSH wake.
+	if !probe.SystemdUser {
+		wake, werr := ops.wakeDaemon(ctx, cfg.SSHHost, cfg.RemoteBin)
+		if werr != nil {
+			h.recordSSHPeerError(cfg.NodeID, werr.Error())
+			return cfg, fmt.Errorf("远端二进制已更新，但重启守护进程失败: %w", werr)
+		}
+		if !p.IsSSHAddr(cfg.PeerAddress) && !p.IsRelayAddr(cfg.PeerAddress) {
+			if verified := h.refreshDirectPeerAddrFromWake(ctx, cfg.NodeID, wake); verified != "" {
+				cfg.PeerAddress = verified
+			}
+		}
+	}
 	_, _ = h.App.Store.DB.ExecContext(ctx, `UPDATE remote_ssh_peers SET remote_os=?,remote_arch=?,remote_version=?,last_error='' WHERE node_id=?`,
 		cfg.RemoteOS, cfg.RemoteArch, cfg.RemoteVersion, cfg.NodeID)
 	if h.sshPool != nil {

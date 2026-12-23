@@ -56,14 +56,11 @@ func (h *Host) inferSSHPeerTransport(ctx context.Context, nodeID, peerAddr strin
 		return SSHTransportSSH
 	}
 	if h.relayCloud != nil {
-		h.relayCloud.mu.RLock()
-		isCloudHost := h.relayCloud.cloudHostIDs[nodeID]
-		h.relayCloud.mu.RUnlock()
-		if isCloudHost {
+		ccfg := h.relayCloud.loadCloudConfig(ctx)
+		if ccfg.Enabled && h.relayCloud.isCloudHost(ctx, ccfg.AccountID, nodeID) {
 			return SSHTransportCloud
 		}
 		if p.IsRelayAddr(addr) {
-			ccfg := h.relayCloud.loadCloudConfig(ctx)
 			rcfg := h.relayCloud.loadRelayConfig(ctx)
 			if rcfg.Enabled && rcfg.Endpoint != "" && (!ccfg.Enabled || !ccfg.Registered) {
 				return SSHTransportRelay
@@ -207,13 +204,14 @@ type wakeDaemonOutput struct {
 // sshRemoteOps holds remote SSH execution hooks so production code uses OpenSSH
 // while end-to-end tests can execute against real in-process Lever Hosts.
 type sshRemoteOps struct {
-	probe           func(ctx context.Context, sshHost, remoteBin string) (SSHProbeResult, error)
-	deploy          func(ctx context.Context, sshHost, remoteBin, localBinPath string, installSystemd, requireSharing bool, proxyEnv string) (string, error)
-	bootstrap       func(ctx context.Context, sshHost, remoteBin string, access p.AccessLevel, browseRoots []string, directLAN, disableDirectLAN, issueTicket bool) (remoteBootstrapOutput, error)
-	cloudJoinInvite func(ctx context.Context, sshHost, remoteBin, qrLink, displayName, role string) error
-	relayEnroll     func(ctx context.Context, sshHost, remoteBin, endpoint, inviterHostID, token string, quicPort int, tlsPin string) error
-	relaySet        func(ctx context.Context, sshHost, remoteBin string, cfg RelayConfig) error
-	wakeDaemon      func(ctx context.Context, sshHost, remoteBin string) (wakeDaemonOutput, error)
+	probe            func(ctx context.Context, sshHost, remoteBin string) (SSHProbeResult, error)
+	deploy           func(ctx context.Context, sshHost, remoteBin, localBinPath string, installSystemd, requireSharing bool, proxyEnv string) (string, error)
+	bootstrap        func(ctx context.Context, sshHost, remoteBin string, access p.AccessLevel, browseRoots []string, directLAN, disableDirectLAN, issueTicket bool) (remoteBootstrapOutput, error)
+	cloudJoinInvite  func(ctx context.Context, sshHost, remoteBin, qrLink, displayName, role string) error
+	relayEnroll      func(ctx context.Context, sshHost, remoteBin, endpoint, inviterHostID, token string, quicPort int, tlsPin string) error
+	relaySet         func(ctx context.Context, sshHost, remoteBin string, cfg RelayConfig) error
+	wakeDaemon       func(ctx context.Context, sshHost, remoteBin string) (wakeDaemonOutput, error)
+	directCandidates func(ctx context.Context, sshHost string) []string
 }
 
 func (h *Host) setSSHRemoteOps(ops *sshRemoteOps) {
@@ -222,13 +220,14 @@ func (h *Host) setSSHRemoteOps(ops *sshRemoteOps) {
 
 func (h *Host) effectiveSSHOps() sshRemoteOps {
 	ops := sshRemoteOps{
-		probe:           h.probeSSHExec,
-		deploy:          deployBinarySSH,
-		bootstrap:       runRemoteBootstrapSSHWithOptions,
-		cloudJoinInvite: runRemoteCloudJoinInviteSSH,
-		relayEnroll:     runRemoteRelayEnrollSSH,
-		relaySet:        runRemoteRelaySetSSH,
-		wakeDaemon:      runRemoteWakeDaemonSSH,
+		probe:            h.probeSSHExec,
+		deploy:           deployBinarySSH,
+		bootstrap:        runRemoteBootstrapSSHWithOptions,
+		cloudJoinInvite:  runRemoteCloudJoinInviteSSH,
+		relayEnroll:      runRemoteRelayEnrollSSH,
+		relaySet:         runRemoteRelaySetSSH,
+		wakeDaemon:       runRemoteWakeDaemonSSH,
+		directCandidates: collectSSHDirectCandidates,
 	}
 	if h.sshOps != nil {
 		if h.sshOps.probe != nil {
@@ -252,8 +251,100 @@ func (h *Host) effectiveSSHOps() sshRemoteOps {
 		if h.sshOps.wakeDaemon != nil {
 			ops.wakeDaemon = h.sshOps.wakeDaemon
 		}
+		if h.sshOps.directCandidates != nil {
+			ops.directCandidates = h.sshOps.directCandidates
+		}
 	}
 	return ops
+}
+
+func collectSSHDirectCandidates(ctx context.Context, sshHost string) []string {
+	host := resolveSSHDirectCandidate(ctx, sshHost)
+	if host == "" {
+		return nil
+	}
+	return p.SanitizePeerAddrs([]string{
+		net.JoinHostPort(host, "8091"),
+		net.JoinHostPort(host, strconv.Itoa(p.DefaultLANPort)),
+	})
+}
+
+func (h *Host) isSSHPeerShared(ctx context.Context, nodeID string) bool {
+	if nodeID == "" {
+		return false
+	}
+	var shared bool
+	_ = h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM remote_ssh_shares WHERE node_id=?)", nodeID).Scan(&shared)
+	return shared
+}
+
+// tryUpgradeSSHPeerDirectNoSSH verifies whether an already-paired SSH node is
+// directly reachable over TLS 1.3 using its existing pinned Ed25519 identity
+// and signed grant (requiring no SSH/Kerberos round-trip). On success it
+// switches remote_peers.address to the verified direct endpoint and drops the
+// persistent SSH tunnel.
+func (h *Host) tryUpgradeSSHPeerDirectNoSSH(ctx context.Context, nodeID, sshHost string) (string, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	sshHost = strings.TrimSpace(sshHost)
+	if nodeID == "" || sshHost == "" {
+		return "", errDirectUnreachable
+	}
+	ops := h.effectiveSSHOps()
+	candidates := p.SanitizePeerAddrs(ops.directCandidates(ctx, sshHost))
+	if len(candidates) == 0 {
+		return "", errDirectUnreachable
+	}
+	var key []byte
+	if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); err != nil {
+		return "", err
+	}
+	if len(key) != ed25519.PrivateKeySize {
+		return "", errors.New("invalid local identity key")
+	}
+	var membershipRaw, grant, addr, name, platform string
+	if err := h.App.Store.ReadDB().QueryRowContext(
+		ctx,
+		"SELECT membership, grant, address, name, platform FROM remote_peers WHERE node_id=?",
+		nodeID,
+	).Scan(&membershipRaw, &grant, &addr, &name, &platform); err != nil {
+		return "", err
+	}
+	var m p.Membership
+	if err := json.Unmarshal([]byte(membershipRaw), &m); err != nil || m.Hub.ID != nodeID || len(m.Hub.PublicKey) != ed25519.PublicKeySize {
+		return "", errors.New("invalid peer membership")
+	}
+	st := p.ClientState{
+		Key:          key,
+		Membership:   m,
+		DirectGrant:  grant,
+		LANAddr:      addr,
+		HostName:     name,
+		HostPlatform: platform,
+		Direct:       true,
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	verified, _, err := h.lanClient.VerifyAndPinDirectAddr(probeCtx, st, nodeID, candidates)
+	if err != nil {
+		return "", err
+	}
+	if err := h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec("UPDATE remote_peers SET address=? WHERE node_id=?", verified, nodeID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("UPDATE remote_ssh_peers SET last_error='' WHERE node_id=?", nodeID); err != nil {
+			return err
+		}
+		return saveSSHSharing(tx, nodeID, "", false)
+	}); err != nil {
+		return "", err
+	}
+	if h.sshPool != nil {
+		h.sshPool.Reset(nodeID)
+	}
+	h.wakeNode(nodeID)
+	h.reload()
+	return verified, nil
 }
 
 func runRemoteCloudJoinInviteSSH(ctx context.Context, sshHost, remoteBin, qrLink, displayName, role string) error {
@@ -904,9 +995,34 @@ func (h *Host) UpgradeSSHHostTransport(ctx context.Context, nodeID, requestedTra
 	}
 	cfg.RemoteBin = effectiveRemoteBin(cfg.RemoteBin)
 
+	// Fast path: if migrating to Direct Intranet TLS and the remote node's TLS
+	// port is already reachable with its existing pinned key & grant, switch
+	// immediately without requiring SSH/Kerberos authentication.
+	if transport == SSHTransportDirect {
+		if verified, derr := h.tryUpgradeSSHPeerDirectNoSSH(ctx, cfg.NodeID, cfg.SSHHost); derr == nil && verified != "" {
+			cfg.LastError = ""
+			cfg.PeerAddress = verified
+			cfg.Transport = SSHTransportDirect
+			cfg.Shared = false
+			return cfg, nil
+		}
+	}
+
 	ops := h.effectiveSSHOps()
 	probe, err := ops.probe(ctx, cfg.SSHHost, cfg.RemoteBin)
 	if err != nil {
+		// In auto mode, if SSH fails (e.g. expired Kerberos ticket) but the
+		// remote node is already directly reachable over TLS 1.3, rescue onto
+		// Direct Intranet TLS instead of stranding the user on SSH.
+		if transport == SSHTransportAuto {
+			if verified, derr := h.tryUpgradeSSHPeerDirectNoSSH(ctx, cfg.NodeID, cfg.SSHHost); derr == nil && verified != "" {
+				cfg.LastError = ""
+				cfg.PeerAddress = verified
+				cfg.Transport = SSHTransportDirect
+				cfg.Shared = false
+				return cfg, nil
+			}
+		}
 		return cfg, err
 	}
 	// Resolve auto choice and upgrade remote binary if needed for native bootstrap.
@@ -1080,6 +1196,36 @@ func (h *Host) establishSSHNodeTransport(
 	return "", zero, errors.New("未能建立与远端节点的连接")
 }
 
+func (h *Host) refreshDirectPeerAddrFromWake(ctx context.Context, nodeID string, wake wakeDaemonOutput) string {
+	var membershipRaw string
+	if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT membership FROM remote_peers WHERE node_id=?", nodeID).Scan(&membershipRaw); err != nil {
+		return ""
+	}
+	var m p.Membership
+	if json.Unmarshal([]byte(membershipRaw), &m) != nil || len(m.Hub.PublicKey) != ed25519.PublicKeySize {
+		return ""
+	}
+	var candidates []string
+	for _, a := range wake.LANAddrs {
+		if !isLoopbackPeerAddr(a) {
+			candidates = append(candidates, a)
+		}
+	}
+	if wake.Advertise != "" && !isLoopbackPeerAddr(wake.Advertise) {
+		candidates = append(candidates, wake.Advertise)
+	}
+	candidates = p.SanitizePeerAddrs(candidates)
+	if len(candidates) == 0 {
+		return ""
+	}
+	verified, verr := pickVerifiedDirectAddr(ctx, candidates, m.Hub.PublicKey, 2500*time.Millisecond)
+	if verr != nil || verified == "" {
+		return ""
+	}
+	_, _ = h.App.Store.DB.ExecContext(ctx, "UPDATE remote_peers SET address=? WHERE node_id=?", verified, nodeID)
+	return verified
+}
+
 // WakeSSHHost performs a lightweight Wake-on-SSH: invokes `lever serve --daemon`
 // over a one-shot SSH command so a stopped or container-restarted remote daemon
 // starts back up, refreshes any changed direct intranet IP, clears transport
@@ -1090,10 +1236,9 @@ func (h *Host) WakeSSHHost(ctx context.Context, nodeID string) (SSHPeerConfig, e
 	if nodeID == "" {
 		return cfg, errors.New("请选择需要唤醒的节点")
 	}
-	var membershipRaw string
-	err := h.App.Store.DB.QueryRowContext(ctx, `SELECT s.node_id,s.ssh_host,s.remote_bin,s.remote_os,s.remote_arch,s.remote_version,s.last_error,p.name,p.platform,p.address,p.membership
+	err := h.App.Store.DB.QueryRowContext(ctx, `SELECT s.node_id,s.ssh_host,s.remote_bin,s.remote_os,s.remote_arch,s.remote_version,s.last_error,p.name,p.platform,p.address
 		FROM remote_ssh_peers s JOIN remote_peers p ON p.node_id=s.node_id WHERE s.node_id=?`, nodeID).
-		Scan(&cfg.NodeID, &cfg.SSHHost, &cfg.RemoteBin, &cfg.RemoteOS, &cfg.RemoteArch, &cfg.RemoteVersion, &cfg.LastError, &cfg.Name, &cfg.Platform, &cfg.PeerAddress, &membershipRaw)
+		Scan(&cfg.NodeID, &cfg.SSHHost, &cfg.RemoteBin, &cfg.RemoteOS, &cfg.RemoteArch, &cfg.RemoteVersion, &cfg.LastError, &cfg.Name, &cfg.Platform, &cfg.PeerAddress)
 	if err != nil {
 		return cfg, err
 	}
@@ -1108,24 +1253,8 @@ func (h *Host) WakeSSHHost(ctx context.Context, nodeID string) (SSHPeerConfig, e
 
 	// For Direct Intranet peers, verify and refresh the saved IP if the container/VM IP changed.
 	if !p.IsSSHAddr(cfg.PeerAddress) && !p.IsRelayAddr(cfg.PeerAddress) {
-		var m p.Membership
-		if json.Unmarshal([]byte(membershipRaw), &m) == nil && len(m.Hub.PublicKey) == ed25519.PublicKeySize {
-			var candidates []string
-			for _, a := range wake.LANAddrs {
-				if !isLoopbackPeerAddr(a) {
-					candidates = append(candidates, a)
-				}
-			}
-			if wake.Advertise != "" && !isLoopbackPeerAddr(wake.Advertise) {
-				candidates = append(candidates, wake.Advertise)
-			}
-			candidates = p.SanitizePeerAddrs(candidates)
-			if len(candidates) > 0 {
-				if verified, verr := pickVerifiedDirectAddr(ctx, candidates, m.Hub.PublicKey, 2500*time.Millisecond); verr == nil && verified != "" {
-					cfg.PeerAddress = verified
-					_, _ = h.App.Store.DB.ExecContext(ctx, "UPDATE remote_peers SET address=? WHERE node_id=?", verified, cfg.NodeID)
-				}
-			}
+		if verified := h.refreshDirectPeerAddrFromWake(ctx, cfg.NodeID, wake); verified != "" {
+			cfg.PeerAddress = verified
 		}
 	}
 
