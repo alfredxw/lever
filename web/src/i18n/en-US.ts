@@ -5331,10 +5331,19 @@ export const enUS = {
   "worktrees.archived": "Archived",
   "worktrees.retry": "Retry preparation",
   "worktrees.remove": "Delete local worktree",
+  "worktrees.forceRemove": "Force delete worktree",
   "worktrees.detach": "Unlink worktree",
   "worktrees.detachHint": "Remove this worktree from the Agent’s managed list.",
   "worktrees.removeHint":
-    "Branches and chat history are kept. Further runs from removed directories will be blocked.",
+    "Merged or empty managed branches are cleaned up automatically; unmerged branches and chat history are kept.",
+  "worktrees.dirtyWarning":
+    "Contains {{count}} uncommitted change(s). Deleting will permanently discard them.",
+  "worktrees.unmergedBranchNote":
+    "Branch {{branch}} has {{count}} unmerged commit(s) and will be kept in Git.",
+  "worktrees.uniqueEnvWarning":
+    "Local ignored config file(s) differ from the main repo and will be removed: {{files}}",
+  "worktrees.branchPreserved":
+    "Worktree deleted. Unmerged branch {{branch}} was kept.",
   "worktrees.topics": "Associated conversations",
   "worktrees.busy": "In use",
   "worktrees.empty": "No worktrees yet",

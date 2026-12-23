@@ -5138,10 +5138,19 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "worktrees.archived": "已归档",
   "worktrees.retry": "重试准备",
   "worktrees.remove": "删除本地 worktree",
+  "worktrees.forceRemove": "强制删除 worktree",
   "worktrees.detach": "解除关联",
   "worktrees.detachHint": "从此 Agent 的管理列表中移除此 worktree。",
   "worktrees.removeHint":
-    "分支和会话历史会保留。移除后，关联话题无法在这些目录中继续执行。",
+    "已合并或无改动的托管分支会自动清理，未合并分支和会话历史会保留。",
+  "worktrees.dirtyWarning":
+    "包含 {{count}} 处未提交改动，删除后将永久丢弃。",
+  "worktrees.unmergedBranchNote":
+    "分支 {{branch}} 有 {{count}} 个未合并提交，删除目录后分支会保留。",
+  "worktrees.uniqueEnvWarning":
+    "以下本地忽略配置文件与主仓库不同，删除时会一并清除：{{files}}",
+  "worktrees.branchPreserved":
+    "已删除 worktree，未合并分支 {{branch}} 已保留。",
   "worktrees.topics": "关联会话",
   "worktrees.busy": "使用中",
   "worktrees.empty": "暂无 worktree",

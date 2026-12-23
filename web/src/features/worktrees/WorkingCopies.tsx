@@ -2,9 +2,16 @@ import { useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Ellipsis, Folders, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { clientApi } from "@/api/client";
 import { useHost } from "@/api/hostContext";
-import type { Agent, CopyCheckout, WorkingCopy } from "@/api/types.gen";
+import type {
+  Agent,
+  CopyCheckout,
+  RemoveWorktreeResult,
+  WorkingCopy,
+  WorktreeRemovalCheck,
+} from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import {
@@ -31,7 +38,8 @@ import { WorktreeSetup, type useWorktreeSetup } from "./WorktreeSetup";
 
 type Action =
   | { kind: "archive" | "prepareGroup" | "deleteGroup"; group: WorkingCopy }
-  | { kind: "prepareWorktree" | "deleteWorktree"; checkout: CopyCheckout };
+  | { kind: "prepareWorktree"; checkout: CopyCheckout }
+  | { kind: "deleteWorktree"; checkout: CopyCheckout; force?: boolean };
 
 export type ScopeTab = "directories" | "setup" | ScopeEdit["kind"];
 
@@ -74,7 +82,26 @@ export function WorkingCopies({
   const [worktreeEdit, setWorktreeEdit] = useState<ScopeEdit>();
   const [removing, setRemoving] = useState<CopyCheckout>();
   const [busy, setBusy] = useState(false);
-  const action = useMutation({
+  const removalCheck = useQuery({
+    queryKey: [
+      "worktree-removal-check",
+      owner,
+      agentId,
+      removing?.id ?? "",
+    ],
+    queryFn: ({ client: qc, signal }) =>
+      clientApi<WorktreeRemovalCheck>(
+        qc,
+        `${worktreePath(agentId, owner)}/${removing!.id}/removal-check`,
+        undefined,
+        undefined,
+        signal,
+      ),
+    enabled: Boolean(removing?.base && agentId),
+    staleTime: 0,
+    gcTime: 0,
+  });
+  const action = useMutation<RemoveWorktreeResult | void, Error, Action>({
     mutationFn: async (action: Action) => {
       if ("group" in action) {
         const path = `${copyPath(agentId, owner)}/${action.group.id}`;
@@ -82,14 +109,27 @@ export function WorkingCopies({
         else if (action.kind === "archive")
           await host.api(path, { archived: !action.group.archived }, "PATCH");
         else await host.api(path, {}, "DELETE");
-      } else {
-        const path = `${worktreePath(agentId, owner)}/${action.checkout.id}`;
-        if (action.kind === "prepareWorktree") await host.api(`${path}/prepare`, {});
-        else await host.api(path, {}, "DELETE");
+        return;
       }
+      const path = `${worktreePath(agentId, owner)}/${action.checkout.id}`;
+      if (action.kind === "prepareWorktree") {
+        await host.api(`${path}/prepare`, {});
+        return;
+      }
+      const query = action.force ? "?force=true" : "";
+      return host.api<RemoveWorktreeResult>(`${path}${query}`, {}, "DELETE");
     },
-    onSuccess: (_, action) => {
-      if (action.kind === "deleteWorktree") setRemoving(undefined);
+    onSuccess: (result, action) => {
+      if (action.kind === "deleteWorktree") {
+        setRemoving(undefined);
+        if (result?.preservedBranch) {
+          toast.info(
+            t("worktrees.branchPreserved", {
+              branch: result.preservedBranch,
+            }),
+          );
+        }
+      }
     },
     onSettled: () =>
       Promise.all([
@@ -300,6 +340,38 @@ export function WorkingCopies({
                 removing.base ? "worktrees.removeHint" : "worktrees.detachHint",
               )}
             </p>
+            {removing.base && removalCheck.isPending && <Loading />}
+            {removing.base && removalCheck.data?.blocker && (
+              <ErrorNotice error={removalCheck.data.blocker} />
+            )}
+            {removing.base &&
+              removalCheck.data &&
+              removalCheck.data.dirtyFiles > 0 && (
+                <p className="text-xs text-destructive">
+                  {t("worktrees.dirtyWarning", {
+                    count: removalCheck.data.dirtyFiles,
+                  })}
+                </p>
+              )}
+            {removing.base &&
+              removalCheck.data &&
+              (removalCheck.data.uniqueIgnoredConfigs?.length ?? 0) > 0 && (
+                <p className="text-xs text-amber-600 dark:text-amber-400 break-all">
+                  {t("worktrees.uniqueEnvWarning", {
+                    files: removalCheck.data.uniqueIgnoredConfigs!.join(", "),
+                  })}
+                </p>
+              )}
+            {removing.base &&
+              removalCheck.data &&
+              removalCheck.data.unmergedCommits > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  {t("worktrees.unmergedBranchNote", {
+                    branch: removalCheck.data.branch || removing.branch,
+                    count: removalCheck.data.unmergedCommits,
+                  })}
+                </p>
+              )}
             {actionError}
             <div className="flex flex-wrap justify-end gap-2">
               <Button
@@ -316,12 +388,28 @@ export function WorkingCopies({
               <Button
                 type="button"
                 variant="destructive"
-                disabled={mutating}
+                disabled={
+                  mutating ||
+                  (Boolean(removing.base) && removalCheck.isPending) ||
+                  (Boolean(removing.base) &&
+                    removalCheck.data !== undefined &&
+                    !removalCheck.data.canRemove)
+                }
                 onClick={() =>
-                  action.mutate({ kind: "deleteWorktree", checkout: removing })
+                  action.mutate({
+                    kind: "deleteWorktree",
+                    checkout: removing,
+                    force: Boolean(removalCheck.data?.requiresForce),
+                  })
                 }
               >
-                {t(removing.base ? "worktrees.remove" : "worktrees.detach")}
+                {t(
+                  !removing.base
+                    ? "worktrees.detach"
+                    : removalCheck.data?.requiresForce
+                      ? "worktrees.forceRemove"
+                      : "worktrees.remove",
+                )}
               </Button>
             </div>
           </div>

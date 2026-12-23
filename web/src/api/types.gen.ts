@@ -4104,3 +4104,25 @@ export interface CreateWorktree {
   name: string;
   choice: CopyChoice;
 }
+/**
+ * WorktreeRemovalCheck summarizes local changes and managed branch state
+ * before deleting a Lever-managed worktree.
+ */
+export interface WorktreeRemovalCheck {
+  dirtyFiles: number /* int */;
+  unmergedCommits: number /* int */;
+  uniqueIgnoredConfigs?: string[];
+  branch?: string;
+  locked?: boolean;
+  missing?: boolean;
+  canRemove: boolean;
+  requiresForce?: boolean;
+  blocker?: string;
+}
+/**
+ * RemoveWorktreeResult reports branch cleanup outcome after removing a worktree.
+ */
+export interface RemoveWorktreeResult {
+  deletedBranch?: string;
+  preservedBranch?: string;
+}
