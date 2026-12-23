@@ -1,4 +1,12 @@
-import { Fragment, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Command } from "cmdk";
 import {
@@ -148,6 +156,8 @@ export function ExternalSourceScope({
   visible = true,
   pending,
   inDialog = false,
+  preamble,
+  footerError,
   onSuggestedName,
   onAccountChange,
   onCancel,
@@ -159,6 +169,8 @@ export function ExternalSourceScope({
   visible?: boolean;
   pending: boolean;
   inDialog?: boolean;
+  preamble?: ReactNode;
+  footerError?: ReactNode;
   onSuggestedName?: (name: string) => void;
   onAccountChange?: (account: string) => void;
   onCancel?: () => void;
@@ -722,7 +734,17 @@ export function ExternalSourceScope({
   if (inDialog) {
     return (
       <>
-        <div className="external-source-dialog-scroll">{body}</div>
+        <div className="external-source-dialog-scroll">
+          <div className="flex flex-col gap-5">
+            {preamble}
+            {body}
+          </div>
+        </div>
+        {footerError && (
+          <div className="shrink-0 border-t border-border/60 px-4 py-2.5 sm:px-6">
+            {footerError}
+          </div>
+        )}
         <div className="external-source-dialog-footer">
           <span className="text-xs text-muted-foreground tabular-nums">
             {inspected?.ready && preview.data

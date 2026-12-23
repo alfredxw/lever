@@ -10,6 +10,7 @@ export function TaskAgentSelect({
   id,
   label,
   placeholder,
+  clearLabel,
   className,
   disabled,
   capsule,
@@ -20,6 +21,7 @@ export function TaskAgentSelect({
   id?: string;
   label: string;
   placeholder?: string;
+  clearLabel?: string;
   className?: string;
   disabled?: boolean;
   capsule?: boolean;
@@ -30,6 +32,7 @@ export function TaskAgentSelect({
       id={id}
       label={label}
       placeholder={placeholder ?? t("tasks.selectAgent")}
+      clearLabel={clearLabel}
       searchLabel={t("tasks.searchAgents")}
       emptyLabel={t("tasks.noAgents")}
       options={agents.map((agent) => ({

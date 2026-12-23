@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, ChevronRight, RefreshCw, Repeat } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -99,12 +99,18 @@ export function LarkSourceScope({
   source,
   visible = true,
   pending,
+  inDialog = false,
+  preamble,
+  footerError,
   onCancel,
   onSave,
 }: {
   source?: TaskSource;
   visible?: boolean;
   pending: boolean;
+  inDialog?: boolean;
+  preamble?: ReactNode;
+  footerError?: ReactNode;
   onCancel?: () => void;
   onSave: (target: string, scope: LarkTaskScope) => void;
 }) {
@@ -249,8 +255,8 @@ export function LarkSourceScope({
     </>
   );
 
-  return (
-    <>
+  const body = (
+    <div className="flex flex-col gap-5">
       <SettingsGroup title={t("tasks.sourceScope")}>
         <SettingsChoiceRow
           title={t("tasks.larkGroups")}
@@ -313,7 +319,7 @@ export function LarkSourceScope({
           <div>
             <h3 id={previewId}>{t("tasks.larkExistingTasks")}</h3>
             {data && !unavailable && (
-              <p className="text-xs text-muted-foreground">
+              <p className="text-xs text-muted-foreground tabular-nums">
                 {t("tasks.larkSelectionCount", {
                   count,
                   total: candidates.length,
@@ -429,6 +435,41 @@ export function LarkSourceScope({
           </>
         )}
       </section>
+    </div>
+  );
+
+  if (inDialog) {
+    return (
+      <>
+        <div className="external-source-dialog-scroll">
+          <div className="flex flex-col gap-5">
+            {preamble}
+            {body}
+          </div>
+        </div>
+        {footerError && (
+          <div className="shrink-0 border-t border-border/60 px-4 py-2.5 sm:px-6">
+            {footerError}
+          </div>
+        )}
+        <div className="external-source-dialog-footer">
+          <span className="text-xs text-muted-foreground tabular-nums">
+            {data && !unavailable
+              ? t("tasks.externalDialogSummary", {
+                  total: candidates.length,
+                  count,
+                })
+              : ""}
+          </span>
+          <div className="flex items-center gap-2">{footer}</div>
+        </div>
+      </>
+    );
+  }
+
+  return (
+    <>
+      {body}
       {source ? (
         <div className="flex flex-wrap justify-end gap-2">{footer}</div>
       ) : (

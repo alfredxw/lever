@@ -33,7 +33,6 @@ import {
 } from "@/components/ui/dialog";
 import {
   Field,
-  FieldGroup,
   FieldLabel,
   FieldTitle,
 } from "@/components/ui/field";
@@ -59,9 +58,10 @@ import { LarkSourceScope } from "./LarkSourceScope";
 import { TaskAgentSelect } from "./TaskAgentSelect";
 import { TaskSourceIcon } from "./TaskSourceIcon";
 
-const scopeDialog = "max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg";
-const externalScopeDialog =
-  "flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden p-0 sm:max-w-2xl";
+const simpleSourceDialog =
+  "max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg";
+const scopedSourceDialog =
+  "flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden p-0 sm:max-w-2xl [&>[data-slot=dialog-close]]:top-3.5 [&>[data-slot=dialog-close]]:right-4";
 const taskSourcesKey = ["task-sources"] as const;
 const syncKinds = [
   TaskSourceKindIssue,
@@ -350,6 +350,13 @@ export function TaskSourceDetail({
                         })
                       : t("tasks.sourceDefaultAgentPlaceholder")
                   }
+                  clearLabel={
+                    inheritedProjectAgent
+                      ? t("tasks.sourceDefaultAgentFollowProject", {
+                          agent: inheritedProjectAgent.name,
+                        })
+                      : t("tasks.sourceDefaultAgentPlaceholder")
+                  }
                   value={defaultAgent?.id}
                   disabled={change.isPending}
                   className="w-56 max-w-full"
@@ -364,6 +371,7 @@ export function TaskSourceDetail({
                     type="button"
                     variant="ghost"
                     size="sm"
+                    className="text-muted-foreground hover:text-foreground"
                     disabled={change.isPending}
                     onClick={() => change.mutate({ defaultAgentId: "" })}
                   >
@@ -538,20 +546,23 @@ function SyncKindPicker({
   labelId,
   value,
   disabled,
+  fullWidth = false,
   onChange,
 }: {
   labelId: string;
   value: TaskSourceKind;
   disabled: boolean;
+  fullWidth?: boolean;
   onChange: (value: TaskSourceKind) => void;
 }) {
   const { t } = useTranslation();
   return (
     <ToggleGroup
       type="single"
-      size="sm"
+      size={fullWidth ? "default" : "sm"}
       variant="segmented"
-      className="max-w-full flex-wrap"
+      required
+      className={fullWidth ? "w-full flex-wrap" : "max-w-full flex-wrap"}
       aria-labelledby={labelId}
       value={value}
       disabled={disabled}
@@ -561,7 +572,11 @@ function SyncKindPicker({
       }}
     >
       {syncKinds.map((kind) => (
-        <ToggleGroupItem key={kind} value={kind}>
+        <ToggleGroupItem
+          key={kind}
+          value={kind}
+          className={fullWidth ? "flex-1" : undefined}
+        >
           {t("tasks.syncKind." + kind)}
         </ToggleGroupItem>
       ))}
@@ -573,20 +588,23 @@ function IntakeModePicker({
   labelId,
   value,
   disabled,
+  fullWidth = false,
   onChange,
 }: {
   labelId: string;
   value: TaskSourceIntakeMode;
   disabled: boolean;
+  fullWidth?: boolean;
   onChange: (value: TaskSourceIntakeMode) => void;
 }) {
   const { t } = useTranslation();
   return (
     <ToggleGroup
       type="single"
-      size="sm"
+      size={fullWidth ? "default" : "sm"}
       variant="segmented"
-      className="max-w-full flex-wrap"
+      required
+      className={fullWidth ? "w-full flex-wrap" : "max-w-full flex-wrap"}
       aria-labelledby={labelId}
       value={value}
       disabled={disabled}
@@ -596,7 +614,11 @@ function IntakeModePicker({
       }}
     >
       {intakeModes.map((mode) => (
-        <ToggleGroupItem key={mode} value={mode}>
+        <ToggleGroupItem
+          key={mode}
+          value={mode}
+          className={fullWidth ? "flex-1" : undefined}
+        >
           {t("tasks.intakeMode." + mode)}
         </ToggleGroupItem>
       ))}
@@ -682,10 +704,15 @@ export function AddTaskSourceDialog({
       onClose();
     },
   });
+  const syncSettingsId = useId();
   const canAdd =
     type && !lark && !externalStdio && target.trim() && !add.isPending;
+  const scopedDialog = Boolean(type && (externalStdio || lark));
   const addError = add.error;
-  const errorNotice = (plugins.error || addError) && (
+  const pluginsErrorNotice = plugins.error && (
+    <ErrorNotice error={plugins.error} />
+  );
+  const addErrorNotice = addError && (
     <ErrorNotice
       error={
         addError instanceof APIError &&
@@ -695,187 +722,258 @@ export function AddTaskSourceDialog({
                 addError.code.slice("task_source_".length),
               { defaultValue: addError.message },
             )
-          : (addError ?? plugins.error)
+          : addError
       }
     />
   );
 
-  const typeAndNameFields = type && (
-    <FieldGroup
-      className={
-        externalStdio && types.length > 1 && type.customName
-          ? "grid gap-3 sm:grid-cols-[10rem_minmax(0,1fr)]"
-          : "gap-4"
-      }
-    >
-      {types.length > 1 && (
-        <Field>
-          <FieldLabel htmlFor="task-source-type">
-            {t("tasks.filterSource")}
-          </FieldLabel>
-          <Select
-            value={sourceTypeKey(type)}
-            onValueChange={(value) => {
-              setSelection(value);
-              setTarget("");
-              setName(undefined);
-              setSuggestedName(undefined);
-              setSyncKind(TaskSourceKindBoth);
-              setIntakeMode(TaskSourceIntakeModeTriage);
-              setDefaultAgentId("");
-              add.reset();
-            }}
-            disabled={add.isPending}
-          >
-            <SelectTrigger id="task-source-type" className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectGroup>
-                {types.map((item) => (
-                  <SelectItem
-                    key={sourceTypeKey(item)}
-                    value={sourceTypeKey(item)}
-                  >
-                    <span className="flex items-center gap-2">
-                      <TaskSourceIcon
-                        pluginId={item.pluginId}
-                        contributionId={item.contributionId}
-                        size={14}
-                      />
-                      <span>{item.name}</span>
-                    </span>
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        </Field>
-      )}
-      {!lark && !externalStdio && (
-        <Field>
-          <FieldLabel htmlFor="task-source-target">
-            {t(github ? "tasks.githubRepository" : "tasks.sourceTarget")}
-          </FieldLabel>
-          <Input
-            id="task-source-target"
-            placeholder={github ? "owner/repo" : undefined}
-            autoFocus
-            required
-            value={target}
-            disabled={add.isPending}
-            onChange={(event) => {
-              setTarget(event.target.value);
-              add.reset();
-            }}
-          />
-        </Field>
-      )}
-      {(lark || (externalStdio && type.customName)) && (
-        <Field>
-          <FieldLabel htmlFor="task-source-name">
-            {t("tasks.sourceName")}
-          </FieldLabel>
-          <Input
-            id="task-source-name"
-            maxLength={100}
-            placeholder={suggestedName || type.name}
-            value={name ?? (externalStdio ? (suggestedName ?? type.name) : type.name)}
-            disabled={add.isPending}
-            onChange={(event) => {
-              setName(event.target.value);
-              add.reset();
-            }}
-          />
-        </Field>
-      )}
-      {github && (
-        <Field data-disabled={add.isPending || undefined}>
-          <FieldTitle id="task-source-sync-kind">
-            {t("tasks.syncKind")}
-          </FieldTitle>
-          <SyncKindPicker
-            labelId="task-source-sync-kind"
-            value={syncKind}
-            disabled={add.isPending}
-            onChange={setSyncKind}
-          />
-        </Field>
-      )}
-      <Field data-disabled={add.isPending || undefined}>
-        <FieldTitle id="task-source-intake-mode">
-          {t("tasks.intakeMode")}
-        </FieldTitle>
-        <IntakeModePicker
-          labelId="task-source-intake-mode"
-          value={intakeMode}
+  const hasHost = Boolean(hostPicker);
+  const hasTypeSelect = Boolean(type && types.length > 1);
+  const hasTargetField = Boolean(type && !lark && !externalStdio);
+  const hasNameField = Boolean(
+    type && (lark || (externalStdio && type.customName)),
+  );
+  const hasPrimaryTextField = hasTargetField || hasNameField;
+
+  const sourceTypeField = hasTypeSelect && type && (
+    <Field>
+      <FieldLabel htmlFor="task-source-type">
+        {t("tasks.filterSource")}
+      </FieldLabel>
+      <Select
+        value={sourceTypeKey(type)}
+        onValueChange={(value) => {
+          setSelection(value);
+          setTarget("");
+          setName(undefined);
+          setSuggestedName(undefined);
+          setSyncKind(TaskSourceKindBoth);
+          setIntakeMode(TaskSourceIntakeModeTriage);
+          setDefaultAgentId("");
+          add.reset();
+        }}
+        disabled={add.isPending}
+      >
+        <SelectTrigger id="task-source-type" className="w-full">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectGroup>
+            {types.map((item) => (
+              <SelectItem
+                key={sourceTypeKey(item)}
+                value={sourceTypeKey(item)}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <TaskSourceIcon
+                    pluginId={item.pluginId}
+                    contributionId={item.contributionId}
+                    size={14}
+                  />
+                  <span className="truncate">{item.name}</span>
+                </span>
+              </SelectItem>
+            ))}
+          </SelectGroup>
+        </SelectContent>
+      </Select>
+    </Field>
+  );
+
+  const primaryTextField =
+    hasTargetField && type ? (
+      <Field>
+        <FieldLabel htmlFor="task-source-target">
+          {t(github ? "tasks.githubRepository" : "tasks.sourceTarget")}
+        </FieldLabel>
+        <Input
+          id="task-source-target"
+          placeholder={github ? "owner/repo" : undefined}
+          autoFocus
+          required
+          value={target}
           disabled={add.isPending}
-          onChange={setIntakeMode}
+          onChange={(event) => {
+            setTarget(event.target.value);
+            add.reset();
+          }}
         />
       </Field>
-      {projects.length > 0 && (
-        <Field data-disabled={add.isPending || undefined}>
-          <FieldLabel htmlFor="task-source-project">
-            {t("tasks.sourceProject")}
-          </FieldLabel>
-          <Select
-            value={projectId || "__none__"}
-            disabled={add.isPending}
-            onValueChange={(value) => setProjectId(value === "__none__" ? "" : value)}
-          >
-            <SelectTrigger id="task-source-project" className="w-full">
-              <SelectValue placeholder={t("tasks.noProject")} />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectGroup>
-                <SelectItem value="__none__">{t("tasks.noProject")}</SelectItem>
-                {projects.map((proj) => (
-                  <SelectItem key={proj.id} value={proj.id}>
-                    {proj.name}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        </Field>
-      )}
-      {activeAgents.length > 0 && (
-        <Field data-disabled={add.isPending || undefined}>
-          <FieldLabel htmlFor="task-source-default-agent">
-            {t("tasks.sourceDefaultAgent")}
-          </FieldLabel>
-          <div className="flex min-w-0 items-center gap-2">
-            <TaskAgentSelect
-              id="task-source-default-agent"
-              agents={dialogOrderedAgents}
-              label={t("tasks.sourceDefaultAgent")}
-              placeholder={
-                dialogInheritedAgent
-                  ? t("tasks.sourceDefaultAgentFollowProject", {
-                      agent: dialogInheritedAgent.name,
-                    })
-                  : t("tasks.sourceDefaultAgentPlaceholder")
-              }
-              value={defaultAgentId || undefined}
-              disabled={add.isPending}
-              className="flex-1"
-              onChange={setDefaultAgentId}
-            />
-            {defaultAgentId && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                disabled={add.isPending}
-                onClick={() => setDefaultAgentId("")}
-              >
-                {t("tasks.handoverClearAgent")}
-              </Button>
-            )}
+    ) : hasNameField && type ? (
+      <Field>
+        <FieldLabel htmlFor="task-source-name">
+          {t("tasks.sourceName")}
+        </FieldLabel>
+        <Input
+          id="task-source-name"
+          maxLength={100}
+          placeholder={suggestedName || type.name}
+          value={
+            name ?? (externalStdio ? (suggestedName ?? type.name) : type.name)
+          }
+          disabled={add.isPending}
+          onChange={(event) => {
+            setName(event.target.value);
+            add.reset();
+          }}
+        />
+      </Field>
+    ) : null;
+
+  const identityFields = (hasHost || hasTypeSelect || hasPrimaryTextField) && (
+    <div className="task-source-dialog-fields flex flex-col gap-3">
+      {hasHost && hasTypeSelect ? (
+        <>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {hostPicker}
+            {sourceTypeField}
           </div>
-        </Field>
+          {primaryTextField}
+        </>
+      ) : !hasHost && hasTypeSelect && hasPrimaryTextField ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-[13rem_minmax(0,1fr)]">
+          {sourceTypeField}
+          {primaryTextField}
+        </div>
+      ) : hasHost && !hasTypeSelect && hasPrimaryTextField ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {hostPicker}
+          {primaryTextField}
+        </div>
+      ) : (
+        <>
+          {hostPicker}
+          {sourceTypeField}
+          {primaryTextField}
+        </>
       )}
-    </FieldGroup>
+    </div>
+  );
+
+  const defaultAgentFallbackLabel = dialogInheritedAgent
+    ? t("tasks.sourceDefaultAgentFollowProject", {
+        agent: dialogInheritedAgent.name,
+      })
+    : t("tasks.sourceDefaultAgentPlaceholder");
+
+  const syncSettingsSection = type && (
+    <section className="settings-section" aria-labelledby={syncSettingsId}>
+      <h3 id={syncSettingsId}>{t("tasks.sourceSyncSettings")}</h3>
+      <div className="task-source-dialog-fields task-source-dialog-card panel-surface">
+        {github && (
+          <div className="task-source-dialog-card-row">
+            <Field data-disabled={add.isPending || undefined}>
+              <FieldTitle id="task-source-sync-kind">
+                {t("tasks.syncKind")}
+              </FieldTitle>
+              <SyncKindPicker
+                labelId="task-source-sync-kind"
+                value={syncKind}
+                disabled={add.isPending}
+                fullWidth
+                onChange={setSyncKind}
+              />
+            </Field>
+          </div>
+        )}
+        <div className="task-source-dialog-card-row">
+          <Field data-disabled={add.isPending || undefined}>
+            <FieldTitle id="task-source-intake-mode">
+              {t("tasks.intakeMode")}
+            </FieldTitle>
+            <IntakeModePicker
+              labelId="task-source-intake-mode"
+              value={intakeMode}
+              disabled={add.isPending}
+              fullWidth
+              onChange={setIntakeMode}
+            />
+          </Field>
+        </div>
+        {(projects.length > 0 || activeAgents.length > 0) && (
+          <div className="task-source-dialog-card-row">
+            <div
+              className={
+                projects.length > 0 && activeAgents.length > 0
+                  ? "grid grid-cols-1 gap-3 sm:grid-cols-2"
+                  : "grid grid-cols-1 gap-3"
+              }
+            >
+              {projects.length > 0 && (
+                <Field data-disabled={add.isPending || undefined}>
+                  <FieldLabel htmlFor="task-source-project">
+                    {t("tasks.sourceProject")}
+                  </FieldLabel>
+                  <Select
+                    value={projectId || "__none__"}
+                    disabled={add.isPending}
+                    onValueChange={(value) =>
+                      setProjectId(value === "__none__" ? "" : value)
+                    }
+                  >
+                    <SelectTrigger id="task-source-project" className="w-full">
+                      <SelectValue placeholder={t("tasks.noProject")} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        <SelectItem value="__none__">
+                          {t("tasks.noProject")}
+                        </SelectItem>
+                        {projects.map((proj) => (
+                          <SelectItem key={proj.id} value={proj.id}>
+                            {proj.name}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </Field>
+              )}
+              {activeAgents.length > 0 && (
+                <Field data-disabled={add.isPending || undefined}>
+                  <div className="flex min-h-[18px] items-center justify-between gap-2">
+                    <FieldLabel htmlFor="task-source-default-agent">
+                      {t("tasks.sourceDefaultAgent")}
+                    </FieldLabel>
+                    {defaultAgentId && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="-my-0.5 -mr-1.5 h-5 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+                        disabled={add.isPending}
+                        onClick={() => setDefaultAgentId("")}
+                      >
+                        {t("tasks.handoverClearAgent")}
+                      </Button>
+                    )}
+                  </div>
+                  <TaskAgentSelect
+                    id="task-source-default-agent"
+                    agents={dialogOrderedAgents}
+                    label={t("tasks.sourceDefaultAgent")}
+                    placeholder={defaultAgentFallbackLabel}
+                    clearLabel={defaultAgentFallbackLabel}
+                    value={defaultAgentId || undefined}
+                    disabled={add.isPending}
+                    className="w-full"
+                    onChange={setDefaultAgentId}
+                  />
+                </Field>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+
+  const dialogPreamble = (
+    <>
+      {identityFields}
+      {syncSettingsSection}
+      {pluginsErrorNotice}
+    </>
   );
 
   return (
@@ -886,18 +984,14 @@ export function AddTaskSourceDialog({
       }}
     >
       <DialogContent
-        className={
-          externalStdio
-            ? externalScopeDialog
-            : lark
-              ? scopeDialog
-              : undefined
-        }
+        className={scopedDialog ? scopedSourceDialog : simpleSourceDialog}
         onCloseAutoFocus={onCloseAutoFocus}
       >
         <DialogHeader
           className={
-            externalStdio ? "shrink-0 border-b border-border/60 px-6 py-4" : undefined
+            scopedDialog
+              ? "shrink-0 gap-1 border-b border-border/60 px-4 py-3.5 pr-12 sm:px-6 sm:py-4"
+              : "gap-1 pr-8"
           }
         >
           <DialogTitle>{t("tasks.addSource")}</DialogTitle>
@@ -919,17 +1013,14 @@ export function AddTaskSourceDialog({
         </DialogHeader>
         {externalStdio && type ? (
           <div className="flex min-h-0 flex-1 flex-col">
-            <div className="shrink-0 space-y-3 px-6 pt-4">
-              {hostPicker}
-              {typeAndNameFields}
-              {errorNotice}
-            </div>
             <ExternalSourceScope
               key={sourceTypeKey(type)}
               pluginId={type.pluginId}
               contributionId={type.contributionId}
               pending={add.isPending}
               inDialog
+              preamble={dialogPreamble}
+              footerError={addErrorNotice}
               onSuggestedName={setSuggestedName}
               onCancel={onClose}
               onSave={(config) =>
@@ -945,9 +1036,31 @@ export function AddTaskSourceDialog({
               }
             />
           </div>
+        ) : lark && type ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <LarkSourceScope
+              pending={add.isPending}
+              inDialog
+              preamble={dialogPreamble}
+              footerError={addErrorNotice}
+              onCancel={onClose}
+              onSave={(target, larkScope) =>
+                add.mutate({
+                  pluginId: type.pluginId,
+                  contributionId: type.contributionId,
+                  target,
+                  name: name?.trim() || undefined,
+                  intakeMode,
+                  ...(projectId ? { projectId } : {}),
+                  ...(defaultAgentId ? { defaultAgentId } : {}),
+                  larkScope,
+                })
+              }
+            />
+          </div>
         ) : (
           <form
-            className="grid gap-4"
+            className="flex flex-col gap-5"
             onSubmit={(event) => {
               event.preventDefault();
               if (canAdd)
@@ -962,41 +1075,21 @@ export function AddTaskSourceDialog({
                 });
             }}
           >
-            {hostPicker}
-            {typeAndNameFields}
-            {errorNotice}
-            {lark ? (
-              <LarkSourceScope
-                pending={add.isPending}
-                onCancel={onClose}
-                onSave={(target, larkScope) =>
-                  add.mutate({
-                    pluginId: type.pluginId,
-                    contributionId: type.contributionId,
-                    target,
-                    name: name?.trim() || undefined,
-                    intakeMode,
-                    ...(projectId ? { projectId } : {}),
-                    ...(defaultAgentId ? { defaultAgentId } : {}),
-                    larkScope,
-                  })
-                }
-              />
-            ) : (
-              <DialogFooter>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  disabled={add.isPending}
-                  onClick={onClose}
-                >
-                  {t("common.cancel")}
-                </Button>
-                <Button type="submit" disabled={!canAdd}>
-                  {t(add.isPending ? "tasks.addingSource" : "tasks.addSource")}
-                </Button>
-              </DialogFooter>
-            )}
+            {dialogPreamble}
+            {addErrorNotice}
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={add.isPending}
+                onClick={onClose}
+              >
+                {t("common.cancel")}
+              </Button>
+              <Button type="submit" disabled={!canAdd}>
+                {t(add.isPending ? "tasks.addingSource" : "tasks.addSource")}
+              </Button>
+            </DialogFooter>
           </form>
         )}
       </DialogContent>

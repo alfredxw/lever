@@ -3481,13 +3481,15 @@ export default function TasksPage({
                 agents={dataByHost.get(targetHost.id)?.agents ?? []}
                 projects={dataByHost.get(targetHost.id)?.projects ?? []}
                 hostPicker={
-                  <HostTargetSelect
-                    hosts={sourceAdminHosts}
-                    value={targetHost.id}
-                    onChange={(hostId) =>
-                      setCreating({ kind: "sources", hostId })
-                    }
-                  />
+                  sourceAdminHosts.length > 1 ? (
+                    <HostTargetSelect
+                      hosts={sourceAdminHosts}
+                      value={targetHost.id}
+                      onChange={(hostId) =>
+                        setCreating({ kind: "sources", hostId })
+                      }
+                    />
+                  ) : undefined
                 }
                 onClose={() => setCreating(undefined)}
                 onCloseAutoFocus={restoreCreateFocus}

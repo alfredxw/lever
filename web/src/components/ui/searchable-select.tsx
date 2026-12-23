@@ -32,6 +32,7 @@ export function SearchableSelect({
   options,
   value,
   currentLabel,
+  clearLabel,
   onChange,
   onCloseAutoFocus,
   disabled,
@@ -50,6 +51,7 @@ export function SearchableSelect({
   options: readonly Option[];
   value?: string;
   currentLabel?: string;
+  clearLabel?: string;
   onChange: (value: string) => void;
   onCloseAutoFocus?: ComponentProps<typeof PopoverContent>["onCloseAutoFocus"];
   disabled?: boolean;
@@ -81,7 +83,7 @@ export function SearchableSelect({
             aria-describedby={valueLabel ? valueId : undefined}
             disabled={disabled}
           >
-            <span className="flex min-w-0 items-center gap-2">
+            <span className="flex min-w-0 flex-1 items-center gap-2">
               {selected?.icon}
               <span
                 id={valueId}
@@ -111,7 +113,11 @@ export function SearchableSelect({
           className="flex min-h-0 w-full flex-col gap-1"
           label={searchLabel}
           defaultValue={
-            selected && !selected.disabled ? `option:${selected.id}` : undefined
+            selected && !selected.disabled
+              ? `option:${selected.id}`
+              : !value && clearLabel
+                ? "__clear__"
+                : undefined
           }
           filter={(_, search, keywords) =>
             Number(
@@ -139,6 +145,37 @@ export function SearchableSelect({
               {emptyLabel}
             </Command.Empty>
             <Command.Group>
+              {clearLabel && (
+                <>
+                  <Command.Item
+                    value="__clear__"
+                    keywords={[clearLabel]}
+                    aria-label={clearLabel}
+                    aria-current={!value || undefined}
+                    className="flex min-h-8 cursor-default items-center gap-2 rounded-md px-2 py-1.5 text-control text-muted-foreground data-[selected=true]:bg-control-focus data-[selected=true]:text-foreground"
+                    onSelect={() => {
+                      setOpen(false);
+                      if (value) onChange("");
+                    }}
+                  >
+                    <span className="min-w-0 flex-1 truncate" title={clearLabel}>
+                      {clearLabel}
+                    </span>
+                    {!value && (
+                      <Check
+                        className="size-4 shrink-0 text-foreground"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </Command.Item>
+                  {options.length > 0 && (
+                    <div
+                      role="separator"
+                      className="my-1 h-px bg-border/60"
+                    />
+                  )}
+                </>
+              )}
               {options.map((option) => (
                 <Command.Item
                   key={option.id}
