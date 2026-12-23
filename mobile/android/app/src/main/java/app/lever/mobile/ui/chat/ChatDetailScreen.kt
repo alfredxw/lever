@@ -185,7 +185,7 @@ fun ChatDetailScreen(
             return
         }
         resettingContext = true
-        val expectEpoch = timeline.mainSession?.contextResets.orEmpty().maxOfOrNull { it.epoch }
+        val expectEpoch = timeline.mainSession?.contextResets?.size ?: 0
         scope.launch {
             store.resetSessionContext(
                 deviceId = route.deviceId,
@@ -563,8 +563,10 @@ fun ChatDetailScreen(
                                 }
                             }
                             is TimelineEntry.ContextResetDivider -> {
-                                val canUndo = !entry.reset.isUndone &&
+                                val latestResetId = timeline.mainSession?.contextResets?.lastOrNull()?.id
+                                val canUndo = entry.reset.canBeUndone &&
                                     entry.isTrailing &&
+                                    entry.reset.id == latestResetId &&
                                     canMutatePeer &&
                                     agent?.archived != true &&
                                     timeline.mainActiveRun == null &&

@@ -5788,9 +5788,6 @@ class LeverStore(context: Context) {
         internal fun isTerminalRunStatus(status: String?): Boolean =
             status == "completed" || status == "failed" || status == "interrupted" || status == "cancelled"
 
-        private fun isActiveRunStatus(status: String?): Boolean =
-            status == "running" || status == "starting" || status == "waiting" || status == "pending"
-
         internal fun isUnsettledRunForDelta(run: ArchiveRecord): Boolean {
             val st = run.status
             if (isActiveRunStatus(st) || st == "queued" || st == "unverifiable" || st == "paused" || st == "sending") {

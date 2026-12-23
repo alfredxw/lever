@@ -229,6 +229,27 @@ class MultiDeviceSyncTest {
             11L,
             LeverStore.computeDeltaAfterSequence(listOf(mainSess, settledRun, unverifiableRun), sessionId = null),
         )
+        // waiting_user / cancelling / unknown runs with populated items must also be treated as unsettled.
+        for (activeStatus in listOf("waiting_user", "cancelling", "unknown")) {
+            val activeRun = ArchiveRecord(
+                kind = "run",
+                id = "r-$activeStatus",
+                sessionId = "main-1",
+                status = activeStatus,
+                sequence = 12L,
+                stepCount = 1,
+                items = listOf(RunItem(id = "i-$activeStatus", kind = "text", text = "In progress")),
+            )
+            assertTrue("expected $activeStatus to be unsettled", LeverStore.isUnsettledRunForDelta(activeRun))
+            assertEquals(
+                11L,
+                LeverStore.computeDeltaAfterSequence(listOf(mainSess, settledRun, activeRun), sessionId = null),
+            )
+        }
+        // Automatic idle resets and already-undone resets cannot be undone.
+        assertTrue(ContextReset(id = "r1", trigger = "manual").canBeUndone)
+        assertFalse(ContextReset(id = "r2", trigger = "idle").canBeUndone)
+        assertFalse(ContextReset(id = "r3", trigger = "manual", undoneAt = "2026-12-22T10:00:00Z").canBeUndone)
         // Non-cancelled run with empty items/error/stepCount rewinds to 10.
         assertEquals(
             10L,

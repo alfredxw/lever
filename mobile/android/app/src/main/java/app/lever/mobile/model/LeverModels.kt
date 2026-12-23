@@ -844,6 +844,7 @@ data class ContextReset(
     val isUndone: Boolean get() = !undoneAt.isNullOrBlank()
     val isClear: Boolean get() = mode == "clear"
     val isIdle: Boolean get() = trigger == "idle"
+    val canBeUndone: Boolean get() = !isUndone && !isIdle
 }
 
 @Serializable

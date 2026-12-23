@@ -70,7 +70,7 @@ struct AgentDrawerView: View {
     }
 
     private var runningTopicCount: Int {
-        data.activeTopics.filter { $0.status == "running" || $0.status == "approval" || $0.status == "syncing" }.count
+        data.activeTopics.filter { isBusyDrawerStatus($0.status) }.count
     }
 
     private var watchingTopicCount: Int {
@@ -82,7 +82,7 @@ struct AgentDrawerView: View {
         case .all:
             return data.activeTopics
         case .running:
-            return data.activeTopics.filter { $0.status == "running" || $0.status == "approval" || $0.status == "syncing" }
+            return data.activeTopics.filter { isBusyDrawerStatus($0.status) }
         case .watching:
             return data.activeTopics.filter(\.hasActiveWatch)
         }
