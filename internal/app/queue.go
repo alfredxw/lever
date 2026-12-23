@@ -20,8 +20,10 @@ func (a *App) pauseQueueLocked(ctx context.Context, sessionID string) error {
 
 func pauseQueue(tx *sql.Tx, sessionID string) error {
 	var chatID, chatSource string
-	err := tx.QueryRow(`SELECT s.chat_id, coalesce(json_extract(c.data,'$.source'),'')
-FROM sessions s JOIN chats c ON c.id=s.chat_id WHERE s.id=?`, sessionID).Scan(&chatID, &chatSource)
+	var hasSessionChannel bool
+	err := tx.QueryRow(`SELECT s.chat_id, coalesce(json_extract(c.data,'$.source'),''),
+  coalesce(json_type(s.data,'$.channel'),'')='object' OR coalesce(json_extract(s.data,'$.source'),'')='channel'
+FROM sessions s JOIN chats c ON c.id=s.chat_id WHERE s.id=?`, sessionID).Scan(&chatID, &chatSource, &hasSessionChannel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -30,7 +32,7 @@ FROM sessions s JOIN chats c ON c.id=s.chat_id WHERE s.id=?`, sessionID).Scan(&c
 	}
 	// Headless external IM channels have no desktop "Resume queue" control;
 	// a single stopped or failed turn must not permanently deadlock later messages.
-	if chatSource == "channel" {
+	if chatSource == "channel" || hasSessionChannel {
 		return nil
 	}
 	if _, err := tx.Exec("UPDATE sessions SET data=json_set(data,'$.queuePaused',json('true')) WHERE id=?", sessionID); err != nil {

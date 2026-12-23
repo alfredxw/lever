@@ -534,6 +534,10 @@ type Conversation struct {
 	Evidences            []SessionEvidence `json:"evidences,omitempty"`
 	PRBinding            *SessionPRBinding `json:"prBinding,omitempty"`
 	Channel              *ChannelOrigin    `json:"channel,omitempty"`
+	Source               string            `json:"source,omitempty"`
+	AutomationID         string            `json:"automationId,omitempty"`
+	TaskID               string            `json:"taskId,omitempty"`
+	DelegationSender     *DelegationSender `json:"delegationSender,omitempty"`
 }
 
 // ReadRange covers (After, Through] in one session's event sequence.
@@ -1136,7 +1140,10 @@ type Session struct {
 	ChatID             string                  `json:"chatId"`
 	AgentID            string                  `json:"agentId"`
 	Kind               string                  `json:"kind"`
+	Source             string                  `json:"source,omitempty"`
+	AutomationID       string                  `json:"automationId,omitempty"`
 	TaskID             string                  `json:"taskId,omitempty"`
+	DelegationSender   *DelegationSender       `json:"delegationSender,omitempty"`
 	Channel            *ChannelOrigin          `json:"channel,omitempty"`
 	NativeID           string                  `json:"nativeId"`
 	Selection          Selection               `json:"selection"`

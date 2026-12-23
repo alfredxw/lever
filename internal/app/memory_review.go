@@ -1117,6 +1117,14 @@ func isQualifyingMemoryReviewChat(chat model.Chat) bool {
 	return true
 }
 
+func isQualifyingMemoryReviewSession(session model.Session) bool {
+	switch session.Source {
+	case "automation", "triage", "delegation":
+		return false
+	}
+	return true
+}
+
 func (a *App) listAgentMemoryReviewUtterances(ctx context.Context, q store.Queryer, agentID, excludeRunID string, sinceSeq, ceilingSeq int64, limit int) (MemoryReviewUtterancesOutput, error) {
 	out := MemoryReviewUtterancesOutput{
 		SinceSeq:   sinceSeq,
@@ -1152,6 +1160,7 @@ WHERE r.agent_id=? AND r.sequence>? AND (?=0 OR r.sequence<=?) AND r.id<>?
   AND COALESCE(json_extract(r.data,'$.localDelegation'),0)=0
   AND COALESCE(json_extract(s.data,'$.parentRunId'),'')=''
   AND json_extract(s.data,'$.comparison') IS NULL
+  AND COALESCE(json_extract(s.data,'$.source'),'') NOT IN ('automation','triage','delegation')
   AND COALESCE(json_extract(c.data,'$.source'),'') NOT IN ('automation','triage','delegation')
 ORDER BY r.sequence ASC`, agentID, sinceSeq, ceilingSeq, ceilingSeq, excludeRunID)
 	if err != nil {
@@ -1177,7 +1186,7 @@ ORDER BY r.sequence ASC`, agentID, sinceSeq, ceilingSeq, ceilingSeq, excludeRunI
 		if json.Unmarshal([]byte(runRaw), &run) != nil || json.Unmarshal([]byte(sessionRaw), &session) != nil || json.Unmarshal([]byte(chatRaw), &chat) != nil {
 			continue
 		}
-		if !isQualifyingMemoryReviewChat(chat) {
+		if !isQualifyingMemoryReviewChat(chat) || !isQualifyingMemoryReviewSession(session) {
 			continue
 		}
 		if isolate {

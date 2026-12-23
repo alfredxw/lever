@@ -115,8 +115,8 @@ func TestTaskDispatchUsesSavedNoteAndKeepsTopicLink(t *testing.T) {
 	}
 	var chat model.ChatView
 	f.request("GET", "/chats/"+run.ChatID, nil, 200, &chat)
-	if chat.Chat.Source != "works" || chat.Chat.Title != "Works" || len(chat.Sessions) != 1 ||
-		chat.Sessions[0].Kind != "topic" || chat.Sessions[0].TaskID != taskID || chat.Sessions[0].Title != "Check search" ||
+	if chat.Chat.Source != "user" || len(chat.Sessions) != 1 ||
+		chat.Sessions[0].Kind != "topic" || chat.Sessions[0].Source != "note" || chat.Sessions[0].TaskID != taskID || chat.Sessions[0].Title != "Check search" ||
 		len(chat.Runs) != 1 || chat.Runs[0].Input != input.Text {
 		t.Fatalf("editing the note changed the Chat or its input: %#v", chat)
 	}
@@ -153,6 +153,9 @@ func TestNoteHandoverReusesChatAndRespectsOverrides(t *testing.T) {
 	}
 	firstRun := dispatch(agent.ID, "First", "[approval]")
 	f.wait(firstRun.ID, "waiting_user")
+	// Establish the foreground main session on agent's canonical main Chat so an extra
+	// explicitly created Chat used for NoteHandover override stays secondary.
+	f.wait(f.send(firstRun.ChatID, "main", "", "seed canonical main").ID, "completed")
 	existing := f.chat(agent)
 	settings := model.NoteHandover{AgentID: other.ID, ChatID: existing.ID, OneClick: true}
 	f.request("PUT", path+"/handover", settings, 400, nil)

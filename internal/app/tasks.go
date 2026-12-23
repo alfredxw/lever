@@ -301,99 +301,51 @@ type taskDestination struct {
 	taskID       string
 }
 
-func resolveTaskDestination(ctx context.Context, q store.Queryer, mode model.TaskChatMode, record model.TaskRecord, task model.TaskDispatch, delivery taskDelivery) (taskDestination, error) {
+func resolveTaskDestination(ctx context.Context, q store.Queryer, _ model.TaskChatMode, record model.TaskRecord, task model.TaskDispatch, delivery taskDelivery) (taskDestination, error) {
 	if record == model.TaskRecordNote {
 		chat, err := explicitNoteHandoverChat(ctx, q, task)
 		if err != nil {
 			return taskDestination{}, err
 		}
 		if chat.ID != "" {
-			return taskDestination{chat: chat, operation: "topic"}, nil
+			return taskDestination{chat: chat, operation: "topic", source: "note"}, nil
 		}
 	}
-	switch mode {
-	case model.TaskChatModeNewChat:
-		return taskDestination{
-			operation: "main",
-			source:    "task",
-			title:     task.Title,
-			taskID:    task.TaskID,
-		}, nil
-	case model.TaskChatModeBySource:
-		switch record {
-		case model.TaskRecordNote:
-			chat, err := noteDedicatedChat(ctx, q, task.AgentID, task.NoteID)
-			return taskDestination{
-				chat:      chat,
-				operation: "topic",
-				source:    "note",
-				title:     delivery.noteTitle,
-				noteID:    task.NoteID,
-			}, err
-		case model.TaskRecordExternal:
-			chat, err := store.Get[model.Chat](ctx, q, `SELECT data FROM chats
-WHERE agent_id=? AND json_type(data,'$.taskSourceId')='text' AND json_extract(data,'$.taskSourceId')=?`, task.AgentID, delivery.sourceID)
-			if errors.Is(err, sql.ErrNoRows) {
-				err = nil
-			}
-			title := delivery.sourceTitle
-			if title == "" {
-				title = taskSourceChatTitle
-			}
-			return taskDestination{
-				chat:         chat,
-				operation:    "topic",
-				source:       "taskSource",
-				title:        title,
-				taskSourceID: delivery.sourceID,
-			}, err
-		case model.TaskRecordWorkItem:
-			chat, err := store.Get[model.Chat](ctx, q, `SELECT data FROM chats
-WHERE agent_id=? AND json_extract(data,'$.source')='workItem'`, task.AgentID)
-			if errors.Is(err, sql.ErrNoRows) {
-				err = nil
-			}
-			return taskDestination{
-				chat:      chat,
-				operation: "topic",
-				source:    "workItem",
-				title:     workItemsChatTitle,
-			}, err
-		default:
-			return taskDestination{
-				operation: "main",
-				source:    "task",
-				title:     task.Title,
-				taskID:    task.TaskID,
-			}, nil
-		}
-	default:
-		chat, err := store.Get[model.Chat](ctx, q, `SELECT data FROM chats
-WHERE agent_id=? AND json_extract(data,'$.source')='works'`, task.AgentID)
-		if errors.Is(err, sql.ErrNoRows) {
-			err = nil
-		}
-		return taskDestination{
-			chat:      chat,
-			operation: "topic",
-			source:    "works",
-			title:     worksChatTitle,
-		}, err
+	chat, err := canonicalAgentMainChat(ctx, q, task.AgentID)
+	if err != nil {
+		return taskDestination{}, err
 	}
+	source := "task"
+	switch record {
+	case model.TaskRecordNote:
+		source = "note"
+	case model.TaskRecordExternal:
+		source = "taskSource"
+	case model.TaskRecordWorkItem:
+		source = "workItem"
+	}
+	return taskDestination{
+		chat:         chat,
+		operation:    "topic",
+		source:       source,
+		title:        task.Title,
+		noteID:       task.NoteID,
+		taskSourceID: delivery.sourceID,
+		taskID:       task.TaskID,
+	}, nil
 }
 
 func resolveBatchTaskDestination(ctx context.Context, q store.Queryer, agentID string) (taskDestination, error) {
-	chat, err := store.Get[model.Chat](ctx, q, `SELECT data FROM chats
-WHERE agent_id=? AND json_extract(data,'$.source')='works'`, agentID)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
+	chat, err := canonicalAgentMainChat(ctx, q, agentID)
+	if err != nil {
+		return taskDestination{}, err
 	}
 	return taskDestination{
 		chat:      chat,
 		operation: "topic",
 		source:    "works",
 		title:     worksChatTitle,
-	}, err
+	}, nil
 }
 
 func originConversationReference(ctx context.Context, q store.Queryer, origin *model.RunLocation) (*model.Reference, error) {

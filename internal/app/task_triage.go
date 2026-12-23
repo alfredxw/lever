@@ -163,13 +163,7 @@ func (a *App) TaskTriageCapabilities(ctx context.Context) ([]model.TaskTriageAge
 }
 
 func resolveTriageChat(ctx context.Context, tx *sql.Tx, agentID string) (model.Chat, error) {
-	chat, err := store.Get[model.Chat](ctx, tx, `SELECT data FROM chats
-WHERE agent_id=? AND json_extract(data,'$.source')='triage'
-ORDER BY rowid ASC LIMIT 1`, agentID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return model.Chat{}, nil
-	}
-	return chat, err
+	return canonicalAgentMainChat(ctx, tx, agentID)
 }
 
 func (a *App) loadTriagePromptTasks(ctx context.Context, targets []model.TaskTriageTarget) ([]triagePromptTask, error) {

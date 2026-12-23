@@ -136,16 +136,20 @@ func shouldTrackFeishuReceiptRoot(meta feishuDeliveryMeta) bool {
 
 // resolve runs atomically inside sendLocked's write transaction so concurrent
 // inbound bursts in the same Feishu chat/thread never race into duplicate Topics.
+// All bot conversations (DM and group) organize as Topics under the bound
+// Agent's canonical main Chat; legacy dedicated channel Chats remain readable
+// archives while new messages cut over cleanly to canonical Topics.
 func (turn *feishuTurn) resolve(ctx context.Context, tx *sql.Tx) (feishuDestination, error) {
 	// 1. Fixed Lever topic binding (main timeline of a pinned group).
-	// Pinned sessions never auto-rotate on idle; if deleted/wrong-agent, fall through cleanly.
+	// Only kind='topic' is allowed so external groups never write into main.
+	// Pinned sessions never auto-rotate on idle; if deleted/wrong-agent/main, fall through cleanly.
 	if turn.pinnedSessionID != "" {
-		var chatData, sessionID, sessionKind string
-		err := tx.QueryRowContext(ctx, `SELECT c.data, s.id, s.kind
+		var chatData, sessionID string
+		err := tx.QueryRowContext(ctx, `SELECT c.data, s.id
 FROM sessions s
 JOIN chats c ON c.id = s.chat_id
-WHERE s.id = ? AND c.agent_id = ?`,
-			turn.pinnedSessionID, turn.agentID).Scan(&chatData, &sessionID, &sessionKind)
+WHERE s.id = ? AND c.agent_id = ? AND s.kind = 'topic'`,
+			turn.pinnedSessionID, turn.agentID).Scan(&chatData, &sessionID)
 		if err == nil {
 			var chat model.Chat
 			if uerr := json.Unmarshal([]byte(chatData), &chat); uerr == nil && chat.ID != "" && chat.AgentID == turn.agentID {
@@ -153,9 +157,6 @@ WHERE s.id = ? AND c.agent_id = ?`,
 				title := chat.Title
 				if title == "" {
 					title = turn.chatTitle
-				}
-				if sessionKind == "main" {
-					return feishuDestination{chat: chat, operation: "main", chatTitle: title}, nil
 				}
 				return feishuDestination{chat: chat, operation: "reply", sessionID: sessionID, chatTitle: title}, nil
 			}
@@ -175,33 +176,21 @@ WHERE s.id = ? AND c.agent_id = ?`,
 			return feishuDestination{}, err
 		}
 	}
-	if chat.ID == "" && turn.scopeKey != "" {
-		c, err := store.Get[model.Chat](ctx, tx, `SELECT c.data FROM channel_routes r
-JOIN chats c ON c.id=r.chat_id
-WHERE r.channel=? AND r.bot_id=? AND r.route_kind='chat' AND r.route_key=?`,
-			larkbot.ChannelID, turn.botID, turn.scopeKey)
-		if err == nil && c.AgentID == turn.agentID {
-			chat = c
-		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if chat.ID == "" {
+		canonical, err := canonicalAgentMainChat(ctx, tx, turn.agentID)
+		if err != nil {
 			return feishuDestination{}, err
 		}
-	}
-	if chat.ID == "" && turn.fallbackChat != "" {
-		c, err := store.Get[model.Chat](ctx, tx, "SELECT data FROM chats WHERE id=?", turn.fallbackChat)
-		if err == nil && c.AgentID == turn.agentID {
-			chat = c
-		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return feishuDestination{}, err
-		}
+		chat = canonical
 	}
 
 	idleRolled := false
 	if chat.ID != "" && turn.routeKey != "" {
-		var sessionID, sessionKind, routeUpdatedAt string
-		err := tx.QueryRowContext(ctx, `SELECT s.id, s.kind, COALESCE(r.updated_at,'') FROM channel_routes r
+		var sessionID, routeUpdatedAt string
+		err := tx.QueryRowContext(ctx, `SELECT s.id, COALESCE(r.updated_at,'') FROM channel_routes r
 JOIN sessions s ON s.id=r.session_id
-WHERE r.channel=? AND r.bot_id=? AND r.route_kind='session' AND r.route_key=? AND s.chat_id=?`,
-			larkbot.ChannelID, turn.botID, turn.routeKey, chat.ID).Scan(&sessionID, &sessionKind, &routeUpdatedAt)
+WHERE r.channel=? AND r.bot_id=? AND r.route_kind='session' AND r.route_key=? AND s.chat_id=? AND s.kind='topic'`,
+			larkbot.ChannelID, turn.botID, turn.routeKey, chat.ID).Scan(&sessionID, &routeUpdatedAt)
 		if err == nil {
 			expired := false
 			if turn.idleResetHours > 0 {
@@ -216,9 +205,6 @@ WHERE r.channel=? AND r.bot_id=? AND r.route_kind='session' AND r.route_key=? AN
 				}
 			}
 			if !expired {
-				if sessionKind == "main" {
-					return feishuDestination{chat: chat, operation: "main", chatTitle: turn.chatTitle}, nil
-				}
 				return feishuDestination{chat: chat, operation: "reply", sessionID: sessionID, chatTitle: turn.chatTitle}, nil
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
@@ -226,17 +212,6 @@ WHERE r.channel=? AND r.bot_id=? AND r.route_kind='session' AND r.route_key=? AN
 		}
 	}
 
-	if turn.preferMain && !idleRolled {
-		hasMain := false
-		if chat.ID != "" {
-			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sessions WHERE chat_id=? AND kind='main')", chat.ID).Scan(&hasMain); err != nil {
-				return feishuDestination{}, err
-			}
-		}
-		if !hasMain {
-			return feishuDestination{chat: chat, operation: "main", chatTitle: turn.chatTitle}, nil
-		}
-	}
 	sessionTitle := turn.sessionTitle
 	if idleRolled && sessionTitle != "" {
 		sessionTitle = sessionTitle + " · " + time.Now().Format("01/02")
@@ -595,6 +570,14 @@ WHERE channel=? AND bot_id=? AND route_kind='session' AND route_key IN (?,?)`,
 	chatLabel := m.ChatID
 	if override != nil && override.ChatName != "" {
 		chatLabel = override.ChatName
+	} else if !isGroup {
+		if senderName := a.cachedFeishuUserNameLocked(cfg.ID, m.UserID); senderName != "" {
+			chatLabel = senderName
+		} else if cfg.Binding.ChatID == m.ChatID && cfg.Binding.Name != "" && cfg.Binding.Name != "DM" {
+			chatLabel = cfg.Binding.Name
+		} else {
+			chatLabel = cfg.displayTitle()
+		}
 	}
 
 	historyLimit := 0
@@ -632,6 +615,8 @@ WHERE channel=? AND bot_id=? AND route_kind='session' AND route_key IN (?,?)`,
 		context:         initialContext,
 		origin: &model.ChannelOrigin{
 			Channel:  larkbot.ChannelID,
+			BotID:    cfg.ID,
+			BotName:  cfg.displayTitle(),
 			ChatID:   m.ChatID,
 			ChatName: chatLabel,
 			Kind:     m.ChatType,
@@ -726,12 +711,6 @@ WHERE channel=? AND bot_id=? AND route_kind='session' AND route_key IN (?,?)`,
 }
 
 func bindFeishuDMTarget(ctx context.Context, tx *sql.Tx, bot *feishuBotConfig, agentID string) error {
-	scopeKey := feishuChatScopeKey(bot.ID, bot.Settings, bot.Binding.ChatID)
-	if existingChat := lookupFeishuChatRoute(ctx, tx, bot.ID, scopeKey, agentID); existingChat != "" {
-		bot.Binding.AgentID = agentID
-		bot.Binding.LeverChatID = existingChat
-		return nil
-	}
 	return writeFeishuBotTarget(ctx, tx, bot, agentID)
 }
 
@@ -990,11 +969,11 @@ func resolveFeishuRouteSpec(cfg feishuBotConfig, s model.FeishuBotSettings, over
 		spec.sessionTitle = cfg.displayTitle() + " DM"
 		if s.DMMode == "topic" {
 			spec.routeKey = threadMapKey(m)
-			spec.preferMain = false
+			spec.sessionTitle = ""
 		} else {
 			spec.routeKey = m.ChatID + ":dm"
-			spec.preferMain = pairedDM || s.Advanced.SessionMapping != "single_chat_topics"
 		}
+		spec.preferMain = false
 		return spec
 	}
 
@@ -1037,7 +1016,7 @@ func resolveFeishuRouteSpec(cfg feishuBotConfig, s model.FeishuBotSettings, over
 			}
 			// Fallback route if the pinned topic was deleted/archived.
 			spec.routeKey = m.ChatID + ":main"
-			spec.preferMain = s.Advanced.SessionMapping == "per_feishu_chat"
+			spec.preferMain = false
 		}
 	case "per_group":
 		// Group main timeline shares one continuous Lever topic (independent of Feishu reply placement);
@@ -1048,7 +1027,7 @@ func resolveFeishuRouteSpec(cfg feishuBotConfig, s model.FeishuBotSettings, over
 		} else {
 			spec.routeKey = m.ChatID + ":main"
 			spec.idleResetHours = idleHours
-			spec.preferMain = s.Advanced.SessionMapping == "per_feishu_chat"
+			spec.preferMain = false
 		}
 	default: // "per_thread"
 		if m.RootID != "" {

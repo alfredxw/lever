@@ -102,8 +102,12 @@ func (a *App) ListTopicsCLI(ctx context.Context, authHeader string, in ListTopic
 			}
 		} else {
 			owner.mu.Lock()
+			isolated := owner.isExternalIsolatedLocked()
 			chatID = owner.run.ChatID
 			owner.mu.Unlock()
+			if isolated {
+				return []model.TopicSummary{}, nil
+			}
 		}
 	} else {
 		if chatID == "" {
@@ -166,7 +170,10 @@ func (e *execution) canCreateTopicsLocked() bool {
 		e.run.Selection.Permission != "read_only" &&
 		!e.run.Quiet &&
 		e.session.ParentRunID == "" &&
-		e.session.DelegatedFrom == nil
+		e.session.DelegatedFrom == nil &&
+		e.session.Channel == nil &&
+		e.run.Channel == nil &&
+		e.run.ChannelPrompt == ""
 }
 
 // Updates to an active Topic reuse its slot. A follow-up to an idle one

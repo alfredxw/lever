@@ -773,13 +773,42 @@ func (a *App) BotChannelView(ctx context.Context, pluginID string) (model.BotCha
 		if lastMsgAt == "" {
 			lastMsgAt = b.Binding.LastMessageAt
 		}
-		var primaryChat string
+		var routeChat string
 		_ = a.Store.ReadDB().QueryRowContext(ctx,
 			`SELECT r.chat_id FROM channel_routes r JOIN chats c ON c.id=r.chat_id
 WHERE r.channel=? AND r.bot_id=? AND r.route_kind='chat' ORDER BY r.updated_at DESC LIMIT 1`,
-			p.ID, b.ID).Scan(&primaryChat)
+			p.ID, b.ID).Scan(&routeChat)
+		hasRoute := b.Binding.ID != "" || b.Binding.LeverChatID != "" || lastMsgAt != "" || routeChat != ""
+		var primaryChat string
+		if hasRoute {
+			if effAgent := b.effectiveAgentID(); effAgent != "" {
+				if canonical, cerr := canonicalAgentMainChat(ctx, a.Store.ReadDB(), effAgent); cerr == nil && canonical.ID != "" {
+					primaryChat = canonical.ID
+				}
+			}
+		}
+		if primaryChat == "" {
+			primaryChat = routeChat
+		}
 		if primaryChat == "" {
 			primaryChat = b.Binding.LeverChatID
+		}
+		dmSessionID := ""
+		if b.Binding.ChatID != "" {
+			_ = a.Store.ReadDB().QueryRowContext(ctx,
+				`SELECT r.session_id FROM channel_routes r JOIN sessions s ON s.id=r.session_id
+WHERE r.channel=? AND r.bot_id=? AND r.route_kind='session' AND r.route_key=? AND s.kind='topic'
+  AND (?='' OR s.chat_id=?)
+ORDER BY r.updated_at DESC LIMIT 1`,
+				p.ID, b.ID, b.Binding.ChatID+":dm", primaryChat, primaryChat).Scan(&dmSessionID)
+		}
+		if dmSessionID == "" {
+			_ = a.Store.ReadDB().QueryRowContext(ctx,
+				`SELECT r.session_id FROM channel_routes r JOIN sessions s ON s.id=r.session_id
+WHERE r.channel=? AND r.bot_id=? AND r.route_kind='session' AND r.route_key LIKE '%:dm' AND s.kind='topic'
+  AND (?='' OR s.chat_id=?)
+ORDER BY r.updated_at DESC LIMIT 1`,
+				p.ID, b.ID, primaryChat, primaryChat).Scan(&dmSessionID)
 		}
 		view.Bots = append(view.Bots, model.BotInstanceView{
 			ID:               b.ID,
@@ -791,6 +820,7 @@ WHERE r.channel=? AND r.bot_id=? AND r.route_kind='chat' ORDER BY r.updated_at D
 			Error:            snap.lastErr,
 			OwnerName:        b.Binding.Name,
 			ChatID:           primaryChat,
+			DMSessionID:      dmSessionID,
 			Paired:           b.Binding.ID != "",
 			PairCode:         snap.pairCode,
 			PairCandidate:    snap.pairCand,
@@ -1026,6 +1056,57 @@ func (a *App) UpdateBotChannelSettings(ctx context.Context, pluginID, botID stri
 		idx := slices.IndexFunc(bots, func(b botChannelConfig) bool { return b.ID == botID })
 		if idx < 0 {
 			return notFound("Bot instance not found")
+		}
+		prevAgent := bots[idx].effectiveAgentID()
+		effectiveAgent := in.AgentID
+		if effectiveAgent == "" {
+			effectiveAgent = bots[idx].Binding.AgentID
+		}
+		agentChanged := in.AgentID != "" && in.AgentID != prevAgent
+		if agentChanged {
+			for i := range in.ChatOverrides {
+				if in.ChatOverrides[i].SessionMode == "pinned" {
+					in.ChatOverrides[i].SessionMode = "per_group"
+					in.ChatOverrides[i].TargetChatID = ""
+					in.ChatOverrides[i].TargetSessionID = ""
+					in.ChatOverrides[i].TargetTitle = ""
+				}
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM channel_routes WHERE channel=? AND bot_id=?", pluginID, botID); err != nil {
+				return err
+			}
+		} else {
+			prevOverrides := make(map[string]model.BotChatOverride, len(bots[idx].Settings.ChatOverrides))
+			for _, o := range bots[idx].Settings.ChatOverrides {
+				prevOverrides[o.ChatID] = o
+			}
+			for i := range in.ChatOverrides {
+				o := &in.ChatOverrides[i]
+				if o.SessionMode != "pinned" || o.TargetSessionID == "" {
+					continue
+				}
+				prev, hadPrev := prevOverrides[o.ChatID]
+				changedTarget := !hadPrev || prev.SessionMode != "pinned" || prev.TargetSessionID != o.TargetSessionID
+				if effectiveAgent == "" {
+					if changedTarget {
+						return invalid("Select a target agent before pinning a group to a Lever topic")
+					}
+					continue
+				}
+				var targetChatID string
+				qErr := tx.QueryRowContext(ctx, `SELECT c.id FROM sessions s JOIN chats c ON c.id=s.chat_id
+WHERE s.id=? AND c.agent_id=? AND s.kind='topic'`, o.TargetSessionID, effectiveAgent).Scan(&targetChatID)
+				if errors.Is(qErr, sql.ErrNoRows) {
+					if changedTarget {
+						return invalid("Pinned Lever topic must be a Topic owned by the bot's active target agent")
+					}
+					continue
+				}
+				if qErr != nil {
+					return qErr
+				}
+				o.TargetChatID = targetChatID
+			}
 		}
 		bots[idx].Settings = in
 		return saveBotChannelBotsTx(ctx, tx, pluginID, bots)
@@ -1384,7 +1465,7 @@ SELECT s.chat_id, COALESCE(json_extract(c.data,'$.title'),''), s.id, s.kind,
   CASE WHEN s.kind='main' THEN COALESCE(json_extract(c.data,'$.title'),'') ELSE COALESCE(json_extract(s.activity,'$.title'), json_extract(s.data,'$.title'), '') END,
   COALESCE(json_extract(s.activity,'$.messageAt'), json_extract(c.data,'$.updatedAt'), '')
 FROM sessions s JOIN chats c ON c.id=s.chat_id
-WHERE c.agent_id=? AND COALESCE(json_extract(c.data,'$.archived'),0)=0
+WHERE c.agent_id=? AND s.kind='topic' AND COALESCE(json_extract(c.data,'$.archived'),0)=0
 ORDER BY COALESCE(json_extract(s.activity,'$.messageAt'), json_extract(c.data,'$.updatedAt'), '') DESC
 LIMIT 100`, agentID)
 	if err != nil {

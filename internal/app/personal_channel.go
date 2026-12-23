@@ -707,6 +707,7 @@ func (turn *personalTurn) topicTitle(includeSource bool) string {
 func (turn *personalTurn) channelOrigin() *model.ChannelOrigin {
 	return &model.ChannelOrigin{
 		Channel:  turn.install,
+		BotName:  turn.channelName,
 		ChatID:   turn.remoteChat,
 		ChatName: turn.chatName,
 		Kind:     turn.kind,
@@ -725,84 +726,57 @@ WHERE p.binding=? AND p.agent_id=? AND p.scope=?`, turn.binding, agent, scope)
 }
 
 func (turn *personalTurn) resolve(ctx context.Context, tx *sql.Tx, agent string) (personalDestination, error) {
+	canonical, err := canonicalAgentMainChat(ctx, tx, agent)
+	if err != nil {
+		return personalDestination{}, err
+	}
+	// All personal channel conversations organize as Topics under the Agent's
+	// canonical main Chat. Legacy dedicated channel Chats stay readable archives;
+	// new messages cut over cleanly to canonical Topics.
 	if turn.thread != "" || turn.parent != "" {
-		var sessionID, sessionKind, chatData string
-		err := tx.QueryRowContext(ctx, `SELECT s.id, s.kind, c.data FROM personal_channel_turns t
-JOIN runs r ON r.id=t.run_id JOIN sessions s ON s.id=r.session_id JOIN chats c ON c.id=r.chat_id
-WHERE t.binding=? AND t.chat=? AND c.agent_id=? AND ((?<>'' AND t.conversation=?) OR (?<>'' AND t.answer_id=?))
+		var sessionID, chatRaw string
+		err := tx.QueryRowContext(ctx, `SELECT s.id, c.data FROM personal_channel_turns t
+JOIN runs r ON r.id=t.run_id
+JOIN sessions s ON s.id=r.session_id
+JOIN chats c ON c.id=r.chat_id
+WHERE t.binding=? AND t.chat=? AND c.agent_id=? AND s.kind='topic'
+  AND COALESCE(json_extract(c.data,'$.source'),'') IN ('','user')
+  AND COALESCE(json_extract(c.data,'$.channel'),'')=''
+  AND ((?<>'' AND t.conversation=?) OR (?<>'' AND t.answer_id=?))
 ORDER BY (?<>'' AND t.conversation=?) DESC, t.rowid DESC LIMIT 1`,
 			turn.binding, turn.remoteChat, agent,
 			turn.thread, turn.thread,
 			turn.parent, turn.parent,
 			turn.thread, turn.thread,
-		).Scan(&sessionID, &sessionKind, &chatData)
+		).Scan(&sessionID, &chatRaw)
 		if err == nil {
-			var chat model.Chat
-			if err := json.Unmarshal([]byte(chatData), &chat); err != nil {
-				return personalDestination{}, err
+			var matchedChat model.Chat
+			if uerr := json.Unmarshal([]byte(chatRaw), &matchedChat); uerr == nil && matchedChat.ID != "" {
+				return personalDestination{chat: matchedChat, sessionID: sessionID, operation: "reply"}, nil
 			}
-			if sessionKind == "topic" {
-				return personalDestination{chat: chat, sessionID: sessionID, operation: "reply"}, nil
-			}
-			return personalDestination{chat: chat, operation: "main"}, nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return personalDestination{}, err
+		}
+	}
+	if canonical.ID != "" && turn.thread == "" {
+		var sessionID string
+		err := tx.QueryRowContext(ctx, `SELECT s.id FROM personal_channel_turns t
+JOIN runs r ON r.id=t.run_id JOIN sessions s ON s.id=r.session_id
+WHERE t.binding=? AND t.chat=? AND r.chat_id=? AND s.kind='topic' AND t.conversation=?
+ORDER BY t.rowid DESC LIMIT 1`, turn.binding, turn.remoteChat, canonical.ID, turn.conversation).Scan(&sessionID)
+		if err == nil {
+			return personalDestination{chat: canonical, sessionID: sessionID, operation: "reply"}, nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return personalDestination{}, err
 		}
 	}
-	switch turn.chatMode {
-	case model.PersonalChannelChatByChat:
-		scope := "chat:" + turn.remoteChat
-		chat, err := turn.scopedChat(ctx, tx, agent, scope)
-		if err != nil {
-			return personalDestination{}, err
-		}
-		operation, sessionTitle := "topic", turn.topicTitle(false)
-		if turn.thread == "" {
-			operation, sessionTitle = "main", ""
-		}
-		registerScope := ""
-		if chat.ID == "" {
-			registerScope = scope
-		}
-		return personalDestination{
-			chat:          chat,
-			operation:     operation,
-			title:         turn.channelName + " · " + turn.sourceLabel(),
-			sessionTitle:  sessionTitle,
-			registerScope: registerScope,
-		}, nil
-	default:
-		scope := "agent"
-		chat, err := turn.scopedChat(ctx, tx, agent, scope)
-		if err != nil {
-			return personalDestination{}, err
-		}
-		if chat.ID != "" && turn.thread == "" {
-			var sessionID string
-			err := tx.QueryRowContext(ctx, `SELECT s.id FROM personal_channel_turns t
-JOIN runs r ON r.id=t.run_id JOIN sessions s ON s.id=r.session_id
-WHERE t.binding=? AND t.chat=? AND r.chat_id=? AND s.kind='topic' AND t.conversation=?
-ORDER BY t.rowid DESC LIMIT 1`, turn.binding, turn.remoteChat, chat.ID, turn.conversation).Scan(&sessionID)
-			if err == nil {
-				return personalDestination{chat: chat, sessionID: sessionID, operation: "reply"}, nil
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return personalDestination{}, err
-			}
-		}
-		registerScope := ""
-		if chat.ID == "" {
-			registerScope = scope
-		}
-		return personalDestination{
-			chat:          chat,
-			operation:     "topic",
-			title:         turn.channelName,
-			sessionTitle:  turn.topicTitle(true),
-			registerScope: registerScope,
-		}, nil
-	}
+	return personalDestination{
+		chat:         canonical,
+		operation:    "topic",
+		sessionTitle: turn.topicTitle(true),
+	}, nil
 }
 
 func (turn *personalTurn) record(ctx context.Context, tx *sql.Tx, runID string) error {

@@ -101,6 +101,8 @@ func addStoreColumns(tx *sql.Tx) error {
 		{"note_handovers", "one_click", "INTEGER NOT NULL DEFAULT 0"},
 		{"automations", "bound_chat_id", "TEXT REFERENCES chats(id)"},
 		{"automations", "bound_chats", "TEXT NOT NULL DEFAULT '{}'"},
+		{"automations", "bound_session_id", "TEXT"},
+		{"automations", "bound_sessions", "TEXT NOT NULL DEFAULT '{}'"},
 		{"automation_runs", "work_item", "INTEGER NOT NULL DEFAULT 1"},
 		{"automation_runs", "target_id", "TEXT NOT NULL DEFAULT ''"},
 		{"automation_runs", "agent_id", "TEXT NOT NULL DEFAULT ''"},

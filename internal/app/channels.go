@@ -453,7 +453,8 @@ func (a *App) loadFeishuBots(ctx context.Context) ([]feishuBotConfig, error) {
 	var hasPausedChannel bool
 	_ = a.Store.ReadDB().QueryRowContext(ctx, `SELECT EXISTS(
 SELECT 1 FROM sessions s JOIN chats c ON c.id=s.chat_id
-WHERE json_extract(s.data,'$.queuePaused')=1 AND coalesce(json_extract(c.data,'$.source'),'')='channel')`).Scan(&hasPausedChannel)
+WHERE json_extract(s.data,'$.queuePaused')=1
+  AND (json_type(s.data,'$.channel')='object' OR coalesce(json_extract(c.data,'$.source'),'')='channel'))`).Scan(&hasPausedChannel)
 
 	stored, err := store.Get[feishuStoreConfig](ctx, a.Store.ReadDB(), "SELECT data FROM channel_connections WHERE kind=?", larkbot.ChannelID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -614,7 +615,10 @@ VALUES(?,?,?,?,?,?,?)`, larkbot.ChannelID, b.ID, "session", b.Binding.ChatID+":d
 		if hasPausedChannel {
 			if _, err := tx.ExecContext(ctx, `UPDATE sessions SET data=json_set(data,'$.queuePaused',json('false'))
 WHERE json_extract(data,'$.queuePaused')=1
-  AND chat_id IN (SELECT id FROM chats WHERE coalesce(json_extract(data,'$.source'),'')='channel')`); err != nil {
+  AND (
+    json_type(data,'$.channel')='object'
+    OR chat_id IN (SELECT id FROM chats WHERE coalesce(json_extract(data,'$.source'),'')='channel')
+  )`); err != nil {
 				return err
 			}
 		}
@@ -634,7 +638,10 @@ func (a *App) unstickPausedChannelSessions(ctx context.Context) error {
 	return a.Store.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE sessions SET data=json_set(data,'$.queuePaused',json('false'))
 WHERE json_extract(data,'$.queuePaused')=1
-  AND chat_id IN (SELECT id FROM chats WHERE coalesce(json_extract(data,'$.source'),'')='channel')`)
+  AND (
+    json_type(data,'$.channel')='object'
+    OR chat_id IN (SELECT id FROM chats WHERE coalesce(json_extract(data,'$.source'),'')='channel')
+  )`)
 		return err
 	})
 }
@@ -1003,13 +1010,39 @@ func (a *App) botViewLocked(cfg feishuBotConfig) model.FeishuBotView {
 	if rt := a.feishu.runtimes[cfg.ID]; rt != nil {
 		conn = rt.state
 	}
-	chatID := cfg.Binding.LeverChatID
-	if chatID == "" {
-		chatID = lookupFeishuPrimaryChatID(a.ctx, a.Store.ReadDB(), cfg.ID)
-	}
 	lastMessageAt := lookupFeishuLastMessageAt(a.ctx, a.Store.ReadDB(), cfg.ID)
 	if lastMessageAt == "" {
 		lastMessageAt = cfg.Binding.LastMessageAt
+	}
+	hasRoute := cfg.Binding.ID != "" || cfg.Binding.LeverChatID != "" || lastMessageAt != "" || lookupFeishuPrimaryChatID(a.ctx, a.Store.ReadDB(), cfg.ID) != ""
+	chatID := ""
+	if hasRoute && settings.AgentID != "" {
+		if canonical, err := canonicalAgentMainChat(a.ctx, a.Store.ReadDB(), settings.AgentID); err == nil && canonical.ID != "" {
+			chatID = canonical.ID
+		}
+	}
+	if chatID == "" {
+		chatID = cfg.Binding.LeverChatID
+	}
+	if chatID == "" {
+		chatID = lookupFeishuPrimaryChatID(a.ctx, a.Store.ReadDB(), cfg.ID)
+	}
+	dmSessionID := ""
+	if cfg.Binding.ChatID != "" {
+		_ = a.Store.ReadDB().QueryRowContext(a.ctx, `SELECT r.session_id FROM channel_routes r
+JOIN sessions s ON s.id=r.session_id
+WHERE r.channel=? AND r.bot_id=? AND r.route_kind='session' AND r.route_key=? AND s.kind='topic'
+  AND (?='' OR s.chat_id=?)
+ORDER BY r.updated_at DESC LIMIT 1`,
+			larkbot.ChannelID, cfg.ID, cfg.Binding.ChatID+":dm", chatID, chatID).Scan(&dmSessionID)
+	}
+	if dmSessionID == "" {
+		_ = a.Store.ReadDB().QueryRowContext(a.ctx, `SELECT r.session_id FROM channel_routes r
+JOIN sessions s ON s.id=r.session_id
+WHERE r.channel=? AND r.bot_id=? AND r.route_kind='session' AND r.route_key LIKE '%:dm' AND s.kind='topic'
+  AND (?='' OR s.chat_id=?)
+ORDER BY r.updated_at DESC LIMIT 1`,
+			larkbot.ChannelID, cfg.ID, chatID, chatID).Scan(&dmSessionID)
 	}
 	ownerName := cfg.Binding.Name
 	if (ownerName == "" || ownerName == "DM") && cfg.Binding.UserID != "" {
@@ -1026,6 +1059,7 @@ func (a *App) botViewLocked(cfg feishuBotConfig) model.FeishuBotView {
 		Connection:      conn,
 		OwnerName:       ownerName,
 		ChatID:          chatID,
+		DMSessionID:     dmSessionID,
 		Paired:          cfg.Binding.ID != "",
 		LastMessageAt:   lastMessageAt,
 		MissingScopes:   filterFeishuMissingScopes(cfg.MissingScopes, settings),
@@ -1673,7 +1707,7 @@ LEFT JOIN runs first_run ON first_run.id = (
   WHERE session_id=s.id AND position IS NOT NULL AND status NOT IN ('steering','steered','cancelled')
   ORDER BY position LIMIT 1
 )
-WHERE c.agent_id = ?
+WHERE c.agent_id = ? AND s.kind = 'topic'
 ORDER BY updated_at DESC, s.rowid DESC
 LIMIT 120`, agentID)
 	if err != nil {
@@ -1708,7 +1742,7 @@ LEFT JOIN runs first_run ON first_run.id = (
   WHERE session_id=s.id AND position IS NOT NULL AND status NOT IN ('steering','steered','cancelled')
   ORDER BY position LIMIT 1
 )
-WHERE s.id = ? AND c.agent_id = ?`,
+WHERE s.id = ? AND c.agent_id = ? AND s.kind = 'topic'`,
 		sessionID, agentID).Scan(&chatID, &title)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", false, nil
@@ -1884,6 +1918,13 @@ func (a *App) ensureActiveAgent(ctx context.Context, agentID string) error {
 	return err
 }
 
+func effectiveSessionChannel(chat model.Chat, session model.Session) string {
+	if session.Channel != nil && session.Channel.Channel != "" {
+		return session.Channel.Channel
+	}
+	return chat.Channel
+}
+
 func checkDesktopChat(chat model.Chat) error {
 	if chat.Channel == larkbot.ChannelID {
 		return conflict("Continue this conversation in its messaging channel")
@@ -1898,26 +1939,44 @@ func (a *App) checkDesktopChat(ctx context.Context, q store.Queryer, chat model.
 	return nil
 }
 
-func writeFeishuBotTarget(ctx context.Context, tx *sql.Tx, bot *feishuBotConfig, agentID string) error {
-	platform := "Feishu"
-	if bot.brand() == larkbot.Lark {
-		platform = "Lark"
+func (a *App) checkDesktopSession(ctx context.Context, q store.Queryer, chat model.Chat, session model.Session) error {
+	if a.isReadOnlyBotChannel(ctx, q, effectiveSessionChannel(chat, session)) {
+		return conflict("Continue this conversation in its messaging channel")
 	}
-	label := bot.Binding.Name
-	if label == "" {
-		label = bot.displayTitle()
+	return nil
+}
+
+func writeFeishuBotTarget(ctx context.Context, tx *sql.Tx, bot *feishuBotConfig, agentID string) error {
+	canonical, err := canonicalAgentMainChat(ctx, tx, agentID)
+	if err != nil {
+		return err
 	}
 	createdAt := now()
-	chat := model.Chat{ID: ID(), AgentID: agentID, Title: platform + " · " + label, Source: "channel", Channel: larkbot.ChannelID, CreatedAt: createdAt, UpdatedAt: createdAt}
-	bot.Binding.AgentID, bot.Binding.LeverChatID = agentID, chat.ID
-	if _, err := tx.ExecContext(ctx, "INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, agentID, store.JSON(chat)); err != nil {
-		return err
+	created := false
+	if canonical.ID == "" {
+		canonical = model.Chat{
+			ID:        ID(),
+			AgentID:   agentID,
+			Title:     "New chat",
+			Source:    "user",
+			CreatedAt: createdAt,
+			UpdatedAt: createdAt,
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", canonical.ID, agentID, store.JSON(canonical)); err != nil {
+			return err
+		}
+		created = true
 	}
+	bot.Binding.AgentID = agentID
+	bot.Binding.LeverChatID = canonical.ID
 	scopeKey := feishuChatScopeKey(bot.ID, bot.Settings, bot.Binding.ChatID)
-	if err := upsertFeishuRoute(ctx, tx, bot.ID, "chat", scopeKey, chat.ID, "", createdAt); err != nil {
+	if err := upsertFeishuRoute(ctx, tx, bot.ID, "chat", scopeKey, canonical.ID, "", createdAt); err != nil {
 		return err
 	}
-	return store.Event(tx, model.Event{Type: "chats", ChatID: chat.ID})
+	if created {
+		return store.Event(tx, model.Event{Type: "chats", ChatID: canonical.ID})
+	}
+	return nil
 }
 
 func (a *App) UnbindFeishuBotDM(ctx context.Context, botID string) (model.ChannelView, error) {

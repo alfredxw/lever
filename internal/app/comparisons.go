@@ -164,7 +164,7 @@ func (a *App) addComparisonTopic(ctx context.Context, tx *sql.Tx, comparisonID s
 	profile := agent.Profile
 	choice := input.Selections[agent.ID]
 	session := model.Session{
-		ID: ID(), ChatID: source.ID, AgentID: agent.ID, Kind: "topic", ProjectID: profile.ProjectID, Scope: profile.Scope,
+		ID: ID(), ChatID: source.ID, AgentID: agent.ID, Kind: "topic", Source: "comparison", ProjectID: profile.ProjectID, Scope: profile.Scope,
 		CreatedAt:  source.UpdatedAt,
 		Comparison: &model.ComparisonOrigin{ID: comparisonID, ChatID: source.ID, ModelName: choice.ModelName},
 	}
@@ -192,17 +192,27 @@ func (a *App) addComparisonTopic(ctx context.Context, tx *sql.Tx, comparisonID s
 	if err := validateSkillReferences(refs, profile.DisabledSkills); err != nil {
 		return run, err
 	}
+	createCanonical := false
 	if agent.ID != source.AgentID {
-		session.ChatID = ID()
+		canonical, cErr := canonicalAgentMainChat(ctx, tx, agent.ID)
+		if cErr != nil {
+			return run, cErr
+		}
+		if canonical.ID != "" {
+			session.ChatID = canonical.ID
+		} else {
+			session.ChatID = ID()
+			createCanonical = true
+		}
 	}
 	run = model.Run{
 		ID: ID(), SessionID: session.ID, ChatID: session.ChatID, AgentID: agent.ID, ComparisonID: comparisonID,
 		Input: input.Text, Selection: selection, Attachments: files, References: refs, Quote: quote,
 		Status: "queued", Items: []model.Item{}, Operation: "topic", CreatedAt: session.CreatedAt,
 	}
-	if session.ChatID != source.ID {
-		chat := model.Chat{ID: session.ChatID, AgentID: agent.ID, Title: store.ChatTitle(run), Source: "comparison", CreatedAt: session.CreatedAt, UpdatedAt: session.CreatedAt}
-		if _, err := tx.Exec("INSERT INTO chats(id,agent_id,data,title_run_id) VALUES(?,?,?,?)", chat.ID, agent.ID, store.JSON(chat), run.ID); err != nil {
+	if createCanonical {
+		chat := model.Chat{ID: session.ChatID, AgentID: agent.ID, Title: "New chat", Source: "user", CreatedAt: session.CreatedAt, UpdatedAt: session.CreatedAt}
+		if _, err := tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, agent.ID, store.JSON(chat)); err != nil {
 			return run, err
 		}
 	}

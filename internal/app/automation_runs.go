@@ -379,31 +379,96 @@ func (a *App) sendAutomationLocked(ctx context.Context, fire automationFire) err
 			input.Operation = "main"
 		}
 	} else {
-		input.ChatID = destination.ChatID
-		if usesDedicatedChat(destination) {
-			if target.ID != "" && plan.BoundChats[target.ID] != "" {
-				input.ChatID = plan.BoundChats[target.ID]
-			} else if target.ID == "" || len(plan.Targets) <= 1 {
-				input.ChatID = plan.BoundChatID
-			}
-		}
-		if input.ChatID == "" {
-			input.AgentID = destination.AgentID
-		}
-		if destination.Mode == "topic" {
-			input.Operation = "topic"
-		}
-		if input.AgentID != "" || input.Operation == "topic" {
-			input.WorkingCopyID = destination.WorkingCopyID
-		} else if usesDedicatedChat(destination) && destination.WorkingCopyID != "" {
-			// A dedicated Chat may contain Topics before its first main message.
-			var hasMain bool
-			if err := a.Store.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sessions WHERE chat_id=? AND kind='main')", input.ChatID).Scan(&hasMain); err != nil {
+		resolveCanonical := func(agentID string) error {
+			canonical, err := canonicalAgentMainChat(ctx, a.Store.DB, agentID)
+			if err != nil {
 				return err
 			}
-			if !hasMain {
-				input.WorkingCopyID = destination.WorkingCopyID
+			if canonical.ID != "" {
+				input.ChatID = canonical.ID
+			} else {
+				input.AgentID = agentID
 			}
+			return nil
+		}
+		isDirectUserChat := func(c model.Chat) bool {
+			return (c.Source == "" || c.Source == "user") && c.Channel == "" && c.TaskID == "" && c.NoteID == "" && c.TaskSourceID == ""
+		}
+		switch destination.Mode {
+		case "chat":
+			boundSessionID := ""
+			if target.ID != "" && plan.BoundSessions[target.ID] != "" {
+				boundSessionID = plan.BoundSessions[target.ID]
+			} else if (target.ID == "" || len(plan.Targets) <= 1) && plan.BoundSessionID != "" {
+				boundSessionID = plan.BoundSessionID
+			}
+			if boundSessionID != "" {
+				if sess, sErr := store.Get[model.Session](ctx, a.Store.DB, "SELECT data FROM sessions WHERE id=?", boundSessionID); sErr == nil {
+					input.ChatID = sess.ChatID
+					input.SessionID = sess.ID
+					if sess.Kind == "topic" {
+						input.Operation = "reply"
+					} else {
+						input.Operation = "main"
+					}
+				} else if !errors.Is(sErr, sql.ErrNoRows) {
+					return sErr
+				} else {
+					boundSessionID = ""
+				}
+			}
+			if boundSessionID == "" {
+				if destination.ChatID != "" {
+					existing, cErr := store.Get[model.Chat](ctx, a.Store.DB, "SELECT data FROM chats WHERE id=?", destination.ChatID)
+					if cErr != nil {
+						return cErr
+					}
+					input.ChatID = existing.ID
+					if isDirectUserChat(existing) {
+						// On a user main Chat, a single-chat automation lives as a reusable Topic.
+						input.Operation = "topic"
+						input.WorkingCopyID = destination.WorkingCopyID
+					} else {
+						input.Operation = "main"
+					}
+				} else {
+					// Preserve continuity for already-bound legacy dedicated automation Chats with a main session.
+					legacyBoundChatID := ""
+					if target.ID != "" && plan.BoundChats[target.ID] != "" {
+						legacyBoundChatID = plan.BoundChats[target.ID]
+					} else if (target.ID == "" || len(plan.Targets) <= 1) && plan.BoundChatID != "" {
+						legacyBoundChatID = plan.BoundChatID
+					}
+					continuedLegacy := false
+					if legacyBoundChatID != "" {
+						if legacyChat, cErr := store.Get[model.Chat](ctx, a.Store.DB, "SELECT data FROM chats WHERE id=?", legacyBoundChatID); cErr == nil && legacyChat.Source == "automation" {
+							var hasMain bool
+							if mErr := a.Store.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sessions WHERE chat_id=? AND kind='main')", legacyChat.ID).Scan(&hasMain); mErr == nil && hasMain {
+								input.ChatID = legacyChat.ID
+								input.Operation = "main"
+								continuedLegacy = true
+							}
+						}
+					}
+					if !continuedLegacy {
+						if err := resolveCanonical(destination.AgentID); err != nil {
+							return err
+						}
+						input.Operation = "topic"
+						input.WorkingCopyID = destination.WorkingCopyID
+					}
+				}
+			}
+		default: // "topic" or "newChat"
+			if destination.ChatID != "" {
+				input.ChatID = destination.ChatID
+			} else {
+				if err := resolveCanonical(destination.AgentID); err != nil {
+					return err
+				}
+			}
+			input.Operation = "topic"
+			input.WorkingCopyID = destination.WorkingCopyID
 		}
 	}
 	override := target.Selection
@@ -417,7 +482,7 @@ func (a *App) sendAutomationLocked(ctx context.Context, fire automationFire) err
 		}
 	}
 	if override != nil {
-		base, err := a.automationSelectionBase(ctx, input.ChatID, destination.AgentID, destination.Mode)
+		base, err := a.automationSelectionBase(ctx, input.ChatID, input.SessionID, destination.AgentID, destination.Mode)
 		if err != nil {
 			return err
 		}
@@ -444,7 +509,16 @@ func (a *App) resolveAutomationAgentID(ctx context.Context, plan model.Automatio
 	return plan.Destination.AgentID
 }
 
-func (a *App) automationSelectionBase(ctx context.Context, chatID, agentID, mode string) (model.Selection, error) {
+func (a *App) automationSelectionBase(ctx context.Context, chatID, sessionID, agentID, mode string) (model.Selection, error) {
+	if sessionID != "" {
+		session, err := store.Get[model.Session](ctx, a.Store.DB, "SELECT data FROM sessions WHERE id=?", sessionID)
+		if err == nil {
+			return session.Selection, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return model.Selection{}, err
+		}
+	}
 	if chatID != "" && mode == "chat" {
 		session, err := store.Get[model.Session](ctx, a.Store.DB, "SELECT data FROM sessions WHERE chat_id=? AND kind='main'", chatID)
 		if err == nil {
@@ -552,6 +626,20 @@ ON CONFLICT(id) DO UPDATE SET origin_run_id=excluded.origin_run_id, status=exclu
 SET bound_chats=json_set(COALESCE(NULLIF(bound_chats,''),'{}'), ?, ?),
     bound_chat_id=CASE WHEN bound_chat_id IS NULL THEN ? ELSE bound_chat_id END
 WHERE id=?`, "$."+fire.target.ID, run.ChatID, run.ChatID, fire.plan.ID); err != nil {
+				return err
+			}
+		}
+	}
+	if run.ID != "" && fire.plan.Destination.Mode == "chat" && run.Operation == "topic" && run.SessionID != "" {
+		if fire.target.ID == "" && fire.plan.BoundSessionID == "" {
+			if _, err := tx.ExecContext(ctx, "UPDATE automations SET bound_session_id=? WHERE id=?", run.SessionID, fire.plan.ID); err != nil {
+				return err
+			}
+		} else if fire.target.ID != "" && fire.plan.BoundSessions[fire.target.ID] == "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE automations
+SET bound_sessions=json_set(COALESCE(NULLIF(bound_sessions,''),'{}'), ?, ?),
+    bound_session_id=CASE WHEN bound_session_id IS NULL THEN ? ELSE bound_session_id END
+WHERE id=?`, "$."+fire.target.ID, run.SessionID, run.SessionID, fire.plan.ID); err != nil {
 				return err
 			}
 		}

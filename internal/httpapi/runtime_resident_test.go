@@ -173,7 +173,7 @@ func TestClaudeQuietRunKeepsWarmResidentAndBuiltinSkills(t *testing.T) {
 		Prompt:      "[wire] quiet maintenance",
 		Quiet:       true,
 		Trigger:     model.AutomationTrigger{Kind: "event", BatchSize: 1},
-		Destination: model.AutomationDestination{ChatID: chat.ID, Mode: "chat"},
+		Destination: model.AutomationDestination{ChatID: chat.ID, SessionID: r1.SessionID, Mode: "session"},
 	})
 	f.postAutomationEvent(plan, plan.EventToken, "quiet-1", "{}", http.StatusOK)
 	history := f.waitAutomationRuns(plan.ID, 1)

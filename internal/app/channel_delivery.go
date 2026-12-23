@@ -57,8 +57,9 @@ func channelRetryDelay(attempt int) (time.Duration, bool) {
 }
 
 func lookupSessionChannelTarget(ctx context.Context, q store.Queryer, chat model.Chat, sessionID string, preferredRunIDs []string, fallbackToSession bool) *delegationWakeChannel {
-	if chat.Channel == "" {
-		return nil
+	effectiveChannel := chat.Channel
+	if effectiveChannel == "" && sessionID != "" {
+		_ = q.QueryRowContext(ctx, "SELECT COALESCE(json_extract(data,'$.channel.channel'),'') FROM sessions WHERE id=?", sessionID).Scan(&effectiveChannel)
 	}
 	var runID, bindingID, messageID string
 	for i := len(preferredRunIDs) - 1; i >= 0; i-- {
@@ -85,7 +86,7 @@ ORDER BY r.sequence DESC LIMIT 1`, sessionID).Scan(&runID, &bindingID, &messageI
 		messageID: messageID,
 	}
 	_ = q.QueryRowContext(ctx, "SELECT COALESCE(json_extract(data,'$.channelPrompt'),'') FROM runs WHERE id=?", runID).Scan(&out.prompt)
-	if chat.Channel == larkbot.ChannelID {
+	if effectiveChannel == larkbot.ChannelID {
 		if meta, err := store.Get[feishuDeliveryMeta](ctx, q, "SELECT data FROM feishu_delivery_meta WHERE run_id=?", runID); err == nil {
 			meta.ReactionAck = false
 			meta.ReactionID = ""
@@ -96,6 +97,17 @@ ORDER BY r.sequence DESC LIMIT 1`, sessionID).Scan(&runID, &bindingID, &messageI
 			meta.StreamThreadID = ""
 			out.feishuMeta = &meta
 		}
+		return out
+	}
+	if meta, err := store.Get[feishuDeliveryMeta](ctx, q, "SELECT data FROM feishu_delivery_meta WHERE run_id=?", runID); err == nil && meta.BotID != "" {
+		meta.ReactionAck = false
+		meta.ReactionID = ""
+		meta.ContextPending = false
+		meta.StreamCardID = ""
+		meta.StreamMessageID = ""
+		meta.StreamRootID = ""
+		meta.StreamThreadID = ""
+		out.feishuMeta = &meta
 		return out
 	}
 	if meta, err := store.Get[botDeliveryMeta](ctx, q, "SELECT data FROM bot_channel_delivery_meta WHERE run_id=?", runID); err == nil && meta.PluginID != "" {
@@ -594,7 +606,7 @@ func (a *App) RetryChannelReply(ctx context.Context, runID string, confirmUnknow
 		return conflict("The channel is no longer active")
 	}
 	var channel string
-	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT COALESCE(json_extract(c.data,'$.channel'),'') FROM chats c JOIN runs r ON r.chat_id=c.id WHERE r.id=?", runID).Scan(&channel); err != nil {
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT COALESCE(NULLIF(json_extract(s.data,'$.channel.channel'),''), json_extract(c.data,'$.channel'), '') FROM runs r JOIN chats c ON r.chat_id=c.id LEFT JOIN sessions s ON r.session_id=s.id WHERE r.id=?", runID).Scan(&channel); err != nil {
 		return err
 	}
 	if channel == "" {

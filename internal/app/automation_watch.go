@@ -204,7 +204,7 @@ func (a *App) enqueueWatchChannelDeliveryTx(ctx context.Context, tx *sql.Tx, run
 		return nil
 	}
 	chat, err := store.Get[model.Chat](ctx, tx, "SELECT data FROM chats WHERE id=?", run.ChatID)
-	if err != nil || chat.Channel == "" {
+	if err != nil {
 		return nil
 	}
 	target := lookupSessionChannelTarget(ctx, tx, chat, run.SessionID, nil, true)

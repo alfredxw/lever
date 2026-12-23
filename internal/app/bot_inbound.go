@@ -65,12 +65,12 @@ ON CONFLICT(channel,bot_id,route_kind,route_key) DO UPDATE SET
 }
 
 func (turn *botChannelTurn) resolve(ctx context.Context, tx *sql.Tx) (botChannelDestination, error) {
-	// 1. Pinned Lever topic override
+	// 1. Pinned Lever topic override (topic only — never allow pinning into main).
 	if turn.pinnedSessionID != "" {
-		var chatData, sessionID, sessionKind string
-		err := tx.QueryRowContext(ctx, `SELECT c.data, s.id, s.kind
+		var chatData, sessionID string
+		err := tx.QueryRowContext(ctx, `SELECT c.data, s.id
 FROM sessions s JOIN chats c ON c.id=s.chat_id
-WHERE s.id=? AND c.agent_id=?`, turn.pinnedSessionID, turn.agentID).Scan(&chatData, &sessionID, &sessionKind)
+WHERE s.id=? AND c.agent_id=? AND s.kind='topic'`, turn.pinnedSessionID, turn.agentID).Scan(&chatData, &sessionID)
 		if err == nil {
 			var chat model.Chat
 			if uerr := json.Unmarshal([]byte(chatData), &chat); uerr == nil && chat.ID != "" {
@@ -78,9 +78,6 @@ WHERE s.id=? AND c.agent_id=?`, turn.pinnedSessionID, turn.agentID).Scan(&chatDa
 				title := chat.Title
 				if title == "" {
 					title = turn.chatTitle
-				}
-				if sessionKind == "main" {
-					return botChannelDestination{chat: chat, operation: "main", chatTitle: title}, nil
 				}
 				return botChannelDestination{chat: chat, operation: "reply", sessionID: sessionID, chatTitle: title}, nil
 			}
@@ -90,30 +87,29 @@ WHERE s.id=? AND c.agent_id=?`, turn.pinnedSessionID, turn.agentID).Scan(&chatDa
 	}
 
 	var chat model.Chat
-	if turn.pinnedChatID != "" {
+	if turn.pinnedSessionID == "" && turn.pinnedChatID != "" {
 		if c, err := store.Get[model.Chat](ctx, tx, "SELECT data FROM chats WHERE id=?", turn.pinnedChatID); err == nil && c.AgentID == turn.agentID {
 			chat = c
 			turn.usedPinned = true
-		}
-	}
-	if chat.ID == "" && turn.scopeKey != "" {
-		if c, err := store.Get[model.Chat](ctx, tx, `SELECT c.data FROM channel_routes r
-JOIN chats c ON c.id=r.chat_id
-WHERE r.channel=? AND r.bot_id=? AND r.route_kind='chat' AND r.route_key=?`,
-			turn.pluginID, turn.botID, turn.scopeKey); err == nil && c.AgentID == turn.agentID {
-			chat = c
 		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return botChannelDestination{}, err
 		}
 	}
+	if chat.ID == "" {
+		canonical, err := canonicalAgentMainChat(ctx, tx, turn.agentID)
+		if err != nil {
+			return botChannelDestination{}, err
+		}
+		chat = canonical
+	}
 
 	idleRolled := false
 	if chat.ID != "" && turn.routeKey != "" {
-		var sessionID, sessionKind, routeUpdatedAt string
-		err := tx.QueryRowContext(ctx, `SELECT s.id, s.kind, COALESCE(r.updated_at,'') FROM channel_routes r
+		var sessionID, routeUpdatedAt string
+		err := tx.QueryRowContext(ctx, `SELECT s.id, COALESCE(r.updated_at,'') FROM channel_routes r
 JOIN sessions s ON s.id=r.session_id
-WHERE r.channel=? AND r.bot_id=? AND r.route_kind='session' AND r.route_key=? AND s.chat_id=?`,
-			turn.pluginID, turn.botID, turn.routeKey, chat.ID).Scan(&sessionID, &sessionKind, &routeUpdatedAt)
+WHERE r.channel=? AND r.bot_id=? AND r.route_kind='session' AND r.route_key=? AND s.chat_id=? AND s.kind='topic'`,
+			turn.pluginID, turn.botID, turn.routeKey, chat.ID).Scan(&sessionID, &routeUpdatedAt)
 		if err == nil {
 			expired := false
 			if turn.idleResetHours > 0 {
@@ -128,9 +124,6 @@ WHERE r.channel=? AND r.bot_id=? AND r.route_kind='session' AND r.route_key=? AN
 				}
 			}
 			if !expired {
-				if sessionKind == "main" {
-					return botChannelDestination{chat: chat, operation: "main", chatTitle: turn.chatTitle}, nil
-				}
 				return botChannelDestination{chat: chat, operation: "reply", sessionID: sessionID, chatTitle: turn.chatTitle}, nil
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
@@ -138,17 +131,6 @@ WHERE r.channel=? AND r.bot_id=? AND r.route_kind='session' AND r.route_key=? AN
 		}
 	}
 
-	if turn.preferMain && !idleRolled {
-		hasMain := false
-		if chat.ID != "" {
-			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sessions WHERE chat_id=? AND kind='main')", chat.ID).Scan(&hasMain); err != nil {
-				return botChannelDestination{}, err
-			}
-		}
-		if !hasMain {
-			return botChannelDestination{chat: chat, operation: "main", chatTitle: turn.chatTitle}, nil
-		}
-	}
 	sessionTitle := turn.sessionTitle
 	if idleRolled && sessionTitle != "" {
 		sessionTitle = sessionTitle + " · " + time.Now().Format("01/02")
@@ -466,7 +448,16 @@ func (a *App) receiveBotChannelMessage(ctx context.Context, rt *botChannelRuntim
 
 	scopeKey := "bot:" + cfg.ID
 	routeKey := botRouteKey(m, isGroup)
-	preferMain := !isGroup && s.DMMode == "continuous"
+	if !isGroup && s.DMMode == "topic" {
+		if m.ThreadID != "" {
+			routeKey = m.ChatID + ":" + m.ThreadID
+		} else if m.RootID != "" {
+			routeKey = m.ChatID + ":" + m.RootID
+		} else {
+			routeKey = m.ChatID + ":" + m.ID
+		}
+	}
+	preferMain := false
 	if isGroup && sessionMode == "per_thread" && m.ThreadID == "" && m.RootID == "" {
 		routeKey = m.ChatID + ":" + m.ID
 	}
@@ -477,10 +468,12 @@ func (a *App) receiveBotChannelMessage(ctx context.Context, rt *botChannelRuntim
 	chatTitle := rt.channelName + " · " + cfg.displayTitle()
 	sessionTitle := chatLabel
 	if !isGroup {
-		if m.UserName != "" {
+		if s.DMMode == "topic" {
+			sessionTitle = ""
+		} else if m.UserName != "" {
 			sessionTitle = m.UserName
 		} else {
-			sessionTitle = "DM"
+			sessionTitle = cfg.displayTitle() + " DM"
 		}
 	}
 
@@ -508,6 +501,8 @@ func (a *App) receiveBotChannelMessage(ctx context.Context, rt *botChannelRuntim
 		context:         senderCtx,
 		origin: &model.ChannelOrigin{
 			Channel:  rt.pluginID,
+			BotID:    cfg.ID,
+			BotName:  cfg.displayTitle(),
 			ChatID:   m.ChatID,
 			ChatName: chatLabel,
 			Kind:     m.ChatType,

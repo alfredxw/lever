@@ -26,7 +26,6 @@ import (
 	"lever/internal/model"
 	"lever/internal/plugin"
 	"lever/internal/plugin/builtin"
-	larkbot "lever/internal/plugin/builtin/lark-bot"
 	"lever/internal/provider"
 	p "lever/internal/remoteproto"
 	"lever/internal/store"
@@ -1426,36 +1425,12 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 			return err
 		}
 		if newChat {
+			// Every non-shared entry point (channels, automations, tasks, triage,
+			// local/personal delegations) organizes as Topics under the Agent's
+			// canonical direct user Chat. Only explicit SharedScope delegations keep
+			// a dedicated delegation Chat for peer_chats visibility isolation.
 			chat = model.Chat{ID: ID(), AgentID: input.AgentID, Title: "New chat", Source: "user", CreatedAt: now(), UpdatedAt: now()}
-			if turn := origin.personal; turn != nil {
-				chat.Source, chat.Channel, chat.Title = "channel", turn.install, personalDest.title
-			} else if turn := origin.feishu; turn != nil {
-				title := feishuDest.chatTitle
-				if title == "" {
-					title = "Feishu"
-				}
-				chat.Source, chat.Channel, chat.Title = "channel", larkbot.ChannelID, title
-			} else if turn := origin.botChannel; turn != nil {
-				title := botChannelDest.chatTitle
-				if title == "" {
-					title = turn.channelName
-				}
-				chat.Source, chat.Channel, chat.Title = "channel", turn.pluginID, title
-			}
-			if task != nil || origin.batchTasks != nil {
-				chat.Title, chat.Source = destination.title, destination.source
-				chat.NoteID, chat.TaskSourceID, chat.TaskID = destination.noteID, destination.taskSourceID, destination.taskID
-			}
-			if origin.triage != nil {
-				chat.Title, chat.Source = taskTriageChatTitle, "triage"
-			}
-			if fire := origin.automation; fire != nil {
-				chat.Title, chat.Source = fire.plan.Name, "automation"
-				if fire.plan.Destination.Mode == "newChat" && fire.plan.CreatesWorkItem() {
-					chat.Source, chat.TaskID = "task", fire.id
-				}
-			}
-			if origin.remoteDelegation != nil || origin.delegationStart != nil {
+			if (origin.remoteDelegation != nil || origin.delegationStart != nil) && delegationDest.dedicatedChat {
 				chat.Source = "delegation"
 				chat.Title = delegationDest.chatTitle
 				chat.DelegationGroup = delegationDest.group
@@ -1647,6 +1622,11 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 		default:
 			return invalid("operation must be main, topic or reply")
 		}
+		if !create && origin.channel == nil && origin.delegationWake == nil && !sessionWatchSend {
+			if err := a.checkDesktopSession(ctx, tx, chat, session); err != nil {
+				return err
+			}
+		}
 		if create {
 			kind := input.Operation
 			session = model.Session{ID: ID(), ChatID: chat.ID, AgentID: agent.ID, Kind: kind, ParentRunID: origin.parentRunID, ProjectID: agent.Profile.ProjectID, Scope: agent.Profile.Scope, Selection: profileRuntimeSelection(agent.Profile), CreatedAt: now()}
@@ -1685,29 +1665,47 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 			if kind == "topic" && origin.delegationSessionTitle != "" {
 				session.Title = origin.delegationSessionTitle
 			}
+			if origin.remoteDelegation != nil || origin.delegationStart != nil {
+				session.Source = "delegation"
+				session.DelegationSender = delegationDest.sender
+			}
 			if origin.personal != nil {
+				session.Source = "channel"
 				session.Channel = origin.personal.channelOrigin()
 				if kind == "topic" && personalDest.sessionTitle != "" {
 					session.Title = personalDest.sessionTitle
 				}
 			} else if origin.feishu != nil {
+				session.Source = "channel"
 				session.Channel = origin.feishu.origin
 				if kind == "topic" && feishuDest.sessionTitle != "" {
 					session.Title = feishuDest.sessionTitle
 				}
 			} else if origin.botChannel != nil {
+				session.Source = "channel"
 				session.Channel = origin.botChannel.origin
 				if kind == "topic" && botChannelDest.sessionTitle != "" {
 					session.Title = botChannelDest.sessionTitle
 				}
 			} else if task != nil && kind == "topic" {
+				if destination.source != "" {
+					session.Source = destination.source
+				} else {
+					session.Source = "task"
+				}
 				session.Title, session.TaskID = task.Title, task.TaskID
 			} else if origin.batchTasks != nil && kind == "topic" {
+				session.Source = "works"
 				session.Title = origin.batchTasks.sessionTitle
 			} else if origin.automation != nil && kind == "topic" {
+				session.Source = "automation"
+				session.AutomationID = origin.automation.plan.ID
 				session.Title = origin.automation.plan.Name
-			} else if origin.triage != nil && kind == "topic" && origin.triage.sessionTitle != "" {
-				session.Title = origin.triage.sessionTitle
+			} else if origin.triage != nil && kind == "topic" {
+				session.Source = "triage"
+				if origin.triage.sessionTitle != "" {
+					session.Title = origin.triage.sessionTitle
+				}
 			}
 			if editing.ID != "" && editing.SessionID != "" {
 				sourceSession, err := store.Get[model.Session](ctx, tx, "SELECT data FROM sessions WHERE id=? AND chat_id=?", editing.SessionID, chat.ID)
@@ -1914,6 +1912,11 @@ EXISTS(SELECT 1 FROM runs WHERE session_id=? AND status='queued')`, session.ID, 
 				return err
 			}
 		}
+		if !create && origin.channel == nil && origin.delegationWake == nil && !sessionWatchSend {
+			if err := a.checkDesktopSession(ctx, tx, chat, session); err != nil {
+				return err
+			}
+		}
 		if create {
 			session.Selection = selection
 			if _, err = tx.Exec("INSERT INTO sessions(id,chat_id,kind,data) VALUES(?,?,?,?)", session.ID, chat.ID, session.Kind, store.JSON(session)); err != nil {
@@ -2006,8 +2009,10 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 					return err
 				}
 			}
-			if err := store.SeedChatTitle(tx, &chat, run, model.Run{}); err != nil {
-				return err
+			if session.Channel == nil && (session.Source == "" || session.Source == "user") {
+				if err := store.SeedChatTitle(tx, &chat, run, model.Run{}); err != nil {
+					return err
+				}
 			}
 			chat.UpdatedAt = ts
 			if _, err = tx.Exec("UPDATE chats SET data=json_set(data,'$.title',?,'$.updatedAt',?) WHERE id=?", chat.Title, chat.UpdatedAt, chat.ID); err != nil {
@@ -2245,10 +2250,12 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 		} else if origin.retry != nil {
 			previous = *origin.retry
 		}
-		if err := store.SeedChatTitle(tx, &chat, run, previous); err != nil {
-			return err
+		if session.Channel == nil && (session.Source == "" || session.Source == "user") {
+			if err := store.SeedChatTitle(tx, &chat, run, previous); err != nil {
+				return err
+			}
 		}
-		if !run.Quiet || chat.Source == "delegation" {
+		if !run.Quiet || chat.Source == "delegation" || session.Source == "delegation" {
 			chat.UpdatedAt = now()
 		}
 		if _, err = tx.Exec("UPDATE chats SET data=json_set(data,'$.title',?,'$.updatedAt',?) WHERE id=?", chat.Title, chat.UpdatedAt, chat.ID); err != nil {

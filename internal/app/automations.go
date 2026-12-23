@@ -40,6 +40,8 @@ const automationProjection = `SELECT json_patch(a.data, json_object(
   )),
   'boundChatId',a.bound_chat_id,
   'boundChats',json(COALESCE(NULLIF(a.bound_chats,''),'{}')),
+  'boundSessionId',a.bound_session_id,
+  'boundSessions',json(COALESCE(NULLIF(a.bound_sessions,''),'{}')),
   'sourceReady',json(CASE WHEN src.cursor<>'' THEN 'true' ELSE 'false' END),
   'sourceDisabled',json(CASE WHEN src.automation_id IS NOT NULL AND NOT ` + automationPluginEnabled + ` THEN 'true' ELSE 'false' END),
   'sourceError',NULLIF(src.error,''),
@@ -244,10 +246,15 @@ func (a *App) SaveAutomation(ctx context.Context, id string, input model.Automat
 			if err != nil {
 				return model.Automation{}, err
 			}
-			if chat.Channel == "" {
+			session, err := store.Get[model.Session](ctx, a.Store.DB, "SELECT data FROM sessions WHERE id=?", input.Destination.SessionID)
+			if err != nil {
+				return model.Automation{}, err
+			}
+			target := lookupSessionChannelTarget(ctx, a.Store.DB, chat, input.Destination.SessionID, nil, true)
+			if effectiveSessionChannel(chat, session) == "" && target == nil {
 				return model.Automation{}, invalid("Channel delivery is only available for session watches in a messaging channel")
 			}
-			if lookupSessionChannelTarget(ctx, a.Store.DB, chat, input.Destination.SessionID, nil, true) == nil {
+			if target == nil {
 				return model.Automation{}, invalid("This session has no outbound channel reply target")
 			}
 		}
@@ -326,11 +333,19 @@ func (a *App) SaveAutomation(ctx context.Context, id string, input model.Automat
 			bound = ""
 		}
 		boundChats := retainBoundChats(old, input)
-		if _, err := tx.ExecContext(ctx, `INSERT INTO automations(id,data,state,next_at,event_token,bound_chat_id,bound_chats)
-VALUES(?,?,'active',NULLIF(?,0),?,NULLIF(?,''),?) ON CONFLICT(id) DO UPDATE SET
+		boundSession := old.BoundSessionID
+		if input.Destination.Mode != "chat" || input.Destination.AgentID != old.Destination.AgentID ||
+			input.Destination.ChatID != old.Destination.ChatID ||
+			input.Destination.WorkingCopyID != old.Destination.WorkingCopyID {
+			boundSession = ""
+		}
+		boundSessions := retainBoundSessions(old, input)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO automations(id,data,state,next_at,event_token,bound_chat_id,bound_chats,bound_session_id,bound_sessions)
+VALUES(?,?,'active',NULLIF(?,0),?,NULLIF(?,''),?,NULLIF(?,''),?) ON CONFLICT(id) DO UPDATE SET
 data=excluded.data,next_at=excluded.next_at,event_token=excluded.event_token,
-bound_chat_id=excluded.bound_chat_id,bound_chats=excluded.bound_chats,error=''`,
-			id, store.JSON(input), nextAt, token, bound, store.JSON(boundChats)); err != nil {
+bound_chat_id=excluded.bound_chat_id,bound_chats=excluded.bound_chats,
+bound_session_id=excluded.bound_session_id,bound_sessions=excluded.bound_sessions,error=''`,
+			id, store.JSON(input), nextAt, token, bound, store.JSON(boundChats), boundSession, store.JSON(boundSessions)); err != nil {
 			return err
 		}
 		if source != nil || old.Trigger.Source != nil {
@@ -377,6 +392,30 @@ func retainBoundChats(old model.Automation, input model.AutomationInput) map[str
 		if chatID != "" && hadPrev && prev.AgentID == t.AgentID &&
 			(input.Destination.Mode != "chat" || prev.WorkingCopyID == t.WorkingCopyID) {
 			out[t.ID] = chatID
+		}
+	}
+	return out
+}
+
+func retainBoundSessions(old model.Automation, input model.AutomationInput) map[string]string {
+	out := map[string]string{}
+	if len(input.Targets) == 0 || input.Destination.Mode != "chat" {
+		return out
+	}
+	oldTargets := make(map[string]model.AutomationTarget, len(old.Targets))
+	for _, t := range old.Targets {
+		oldTargets[t.ID] = t
+	}
+	for _, t := range input.Targets {
+		sessionID := old.BoundSessions[t.ID]
+		prev, hadPrev := oldTargets[t.ID]
+		if sessionID == "" && !hadPrev && len(old.Targets) == 0 && t.AgentID == old.Destination.AgentID && old.BoundSessionID != "" {
+			sessionID = old.BoundSessionID
+			prev = model.AutomationTarget{AgentID: old.Destination.AgentID, ChatID: old.Destination.ChatID, WorkingCopyID: old.Destination.WorkingCopyID}
+			hadPrev = true
+		}
+		if sessionID != "" && hadPrev && prev.AgentID == t.AgentID && prev.ChatID == t.ChatID && prev.WorkingCopyID == t.WorkingCopyID {
+			out[t.ID] = sessionID
 		}
 	}
 	return out

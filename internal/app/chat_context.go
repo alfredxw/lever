@@ -150,13 +150,17 @@ func (a *App) FindChatContextCLI(ctx context.Context, authHeader string, in Find
 			if err := a.checkChatExists(ctx, explicitChat); err != nil {
 				return FindContextResult{}, err
 			}
-			return a.findChatContext(ctx, explicitChat, "", findContextInput{Query: in.Query})
+			return a.findChatContext(ctx, explicitChat, "", "", findContextInput{Query: in.Query})
 		}
 		owner.mu.Lock()
 		run := owner.run
+		isolatedSessionID := ""
+		if owner.isExternalIsolatedLocked() {
+			isolatedSessionID = owner.session.ID
+		}
 		owner.mu.Unlock()
 		out, _, err := runExecutionContext(ctx, owner, func(ctx context.Context) (FindContextResult, error) {
-			return a.findChatContext(ctx, run.ChatID, run.ID, findContextInput{Query: in.Query})
+			return a.findChatContext(ctx, run.ChatID, run.ID, isolatedSessionID, findContextInput{Query: in.Query})
 		})
 		return out, err
 	}
@@ -169,7 +173,7 @@ func (a *App) FindChatContextCLI(ctx context.Context, authHeader string, in Find
 	if err := a.checkChatExists(ctx, chatID); err != nil {
 		return FindContextResult{}, err
 	}
-	return a.findChatContext(ctx, chatID, "", findContextInput{Query: in.Query})
+	return a.findChatContext(ctx, chatID, "", "", findContextInput{Query: in.Query})
 }
 
 func (a *App) ReadChatContextCLI(ctx context.Context, authHeader string, in ReadContextCLIInput) (ReadContextResult, error) {
@@ -191,13 +195,17 @@ func (a *App) ReadChatContextCLI(ctx context.Context, authHeader string, in Read
 			if err := a.checkChatExists(ctx, explicitChat); err != nil {
 				return ReadContextResult{}, err
 			}
-			return a.readChatContext(ctx, model.Run{ChatID: explicitChat}, req)
+			return a.readChatContext(ctx, model.Run{ChatID: explicitChat}, "", req)
 		}
 		owner.mu.Lock()
 		run := owner.run
+		isolatedSessionID := ""
+		if owner.isExternalIsolatedLocked() {
+			isolatedSessionID = owner.session.ID
+		}
 		owner.mu.Unlock()
 		out, _, err := runExecutionContext(ctx, owner, func(ctx context.Context) (ReadContextResult, error) {
-			return a.readChatContext(ctx, run, req)
+			return a.readChatContext(ctx, run, isolatedSessionID, req)
 		})
 		return out, err
 	}
@@ -221,13 +229,17 @@ func (a *App) ReadChatContextCLI(ctx context.Context, authHeader string, in Read
 	} else if err := a.checkChatExists(ctx, chatID); err != nil {
 		return ReadContextResult{}, err
 	}
-	return a.readChatContext(ctx, model.Run{ChatID: chatID}, req)
+	return a.readChatContext(ctx, model.Run{ChatID: chatID}, "", req)
 }
 
-func (a *App) findChatContext(ctx context.Context, chatID, currentRunID string, in findContextInput) (FindContextResult, error) {
+func (a *App) findChatContext(ctx context.Context, chatID, currentRunID, onlySessionID string, in findContextInput) (FindContextResult, error) {
 	var out FindContextResult
 	query := strings.TrimSpace(in.Query)
 	if query == "" {
+		if onlySessionID != "" {
+			out.Topics = []model.TopicSummary{}
+			return out, nil
+		}
 		topics, err := a.Store.ChatTopics(ctx, chatID, contextPageRecords)
 		out.Topics = topics
 		for len(out.Topics) > 0 && len(store.JSON(out)) > contextPageBytes {
@@ -242,6 +254,7 @@ func (a *App) findChatContext(ctx context.Context, chatID, currentRunID string, 
 	err := a.Store.WalkSearchableMessages(ctx, store.MessageSearchFilter{
 		Query:        query,
 		ChatID:       chatID,
+		SessionID:    onlySessionID,
 		ExcludeRunID: currentRunID,
 	}, func(row store.IndexedMessage) (bool, error) {
 		hit := match.FindStringIndex(row.Text)
@@ -272,7 +285,7 @@ func (a *App) findChatContext(ctx context.Context, chatID, currentRunID string, 
 	return out, err
 }
 
-func (a *App) readChatContext(ctx context.Context, run model.Run, in readContextInput) (ReadContextResult, error) {
+func (a *App) readChatContext(ctx context.Context, run model.Run, isolatedSessionID string, in readContextInput) (ReadContextResult, error) {
 	out := ReadContextResult{Messages: []ContextMessage{}}
 	position, direction := in.Anchor, in.Direction
 	if in.Cursor != nil {
@@ -315,9 +328,15 @@ LIMIT 1`, targetID, targetID, run.SessionID, run.SessionID).Scan(&delegatedSessi
 	}
 	isMemoryReview := run.MemoryReview != "" && run.AgentID != ""
 	var sessionID, chatID, kind, sourceID string
-	err = tx.QueryRowContext(ctx, `SELECT id,chat_id,kind,COALESCE(json_extract(data,'$.sourceRunId'),'') FROM sessions
+	if isolatedSessionID != "" {
+		err = tx.QueryRowContext(ctx, `SELECT id,chat_id,kind,COALESCE(json_extract(data,'$.sourceRunId'),'') FROM sessions
+WHERE (id=? AND (id=? OR ? OR ?)) OR (id=? AND ?='main' AND kind='main')`,
+			targetID, isolatedSessionID, mentioned, localDelegated, isolatedSessionID, targetID).Scan(&sessionID, &chatID, &kind, &sourceID)
+	} else {
+		err = tx.QueryRowContext(ctx, `SELECT id,chat_id,kind,COALESCE(json_extract(data,'$.sourceRunId'),'') FROM sessions
 WHERE (id=? AND (chat_id=? OR ? OR ?)) OR (chat_id=? AND ?='main' AND kind='main')`,
-		targetID, run.ChatID, mentioned, localDelegated, run.ChatID, targetID).Scan(&sessionID, &chatID, &kind, &sourceID)
+			targetID, run.ChatID, mentioned, localDelegated, run.ChatID, targetID).Scan(&sessionID, &chatID, &kind, &sourceID)
+	}
 	if errors.Is(err, sql.ErrNoRows) && isMemoryReview && targetID != "" && targetID != "main" {
 		if allowed, sID, cID, k, srcID, aErr := allowMemoryReviewSessionRead(ctx, tx, run, targetID); aErr != nil {
 			return out, aErr
@@ -508,7 +527,7 @@ func allowMemoryReviewSessionRead(ctx context.Context, tx *sql.Tx, caller model.
 	if err != nil {
 		return false, "", "", "", "", err
 	}
-	if targetChat.AgentID != caller.AgentID || !isQualifyingMemoryReviewChat(targetChat) {
+	if targetChat.AgentID != caller.AgentID || !isQualifyingMemoryReviewChat(targetChat) || !isQualifyingMemoryReviewSession(targetSession) {
 		return false, "", "", "", "", nil
 	}
 	if isolate && isMemoryIsolatedContext(ctx, tx, targetChat, targetSession) {
@@ -519,7 +538,7 @@ func allowMemoryReviewSessionRead(ctx context.Context, tx *sql.Tx, caller model.
 
 // PeerSessionContext pages the exact Owner session after transport authorization.
 func (a *App) PeerSessionContext(ctx context.Context, chat, session string, position *ContextAnchor, direction string) (ReadContextResult, error) {
-	return a.readChatContext(ctx, model.Run{ChatID: chat}, readContextInput{Target: session, Anchor: position, Direction: direction})
+	return a.readChatContext(ctx, model.Run{ChatID: chat}, "", readContextInput{Target: session, Anchor: position, Direction: direction})
 }
 
 func (a *App) readRemoteChatContext(ctx context.Context, scope model.SharedScope, deviceID, remoteChatID, remoteSessionID string, position *ContextAnchor, direction string, newer bool) (ReadContextResult, error) {

@@ -74,7 +74,9 @@ func TestFeishuChannelPrivateChatDelivery(t *testing.T) {
 	if bytes.Contains(raw, []byte(secret)) || bytes.Contains(raw, []byte("oc_owner")) {
 		t.Fatal("channel view exposed secret or routing data")
 	}
-	f.request("POST", "/messages", model.SendInput{ChatID: chatID, CommandID: app.ID(), Operation: "main", Text: "desktop input"}, 409, nil)
+	// Canonical main Chat remains usable from Desktop; Feishu DM lands in its own read-only Topic.
+	desktopMain := f.send(chatID, "main", "", "desktop input")
+	f.wait(desktopMain.ID, "completed")
 	f.request("POST", "/channels/feishu/bots/"+botID+"/test", nil, 200, nil)
 	if test := feishu.nextPost(); test.parent != "oc_owner" {
 		t.Fatal("test message was not sent to the paired chat", test)
@@ -92,6 +94,15 @@ func TestFeishuChannelPrivateChatDelivery(t *testing.T) {
 	if waiting.parent != "approval" || !strings.Contains(waiting.text, "Open Lever") {
 		t.Fatal("approval did not point back to Lever", waiting)
 	}
+	var dmSessionID string
+	f.request("GET", "/channels/feishu", nil, 200, &channel)
+	if len(channel.Bots) > 0 {
+		dmSessionID = channel.Bots[0].DMSessionID
+	}
+	if dmSessionID == "" {
+		t.Fatal("expected bot DMSessionID after Feishu DM")
+	}
+	f.request("POST", "/messages", model.SendInput{ChatID: chatID, SessionID: dmSessionID, CommandID: app.ID(), Operation: "reply", Text: "desktop reply to bot topic"}, 409, nil)
 	var overview model.Overview
 	f.request("GET", "/overview", nil, 200, &overview)
 	if len(overview.Requests) != 1 {
@@ -138,10 +149,12 @@ func TestFeishuChannelPrivateChatDelivery(t *testing.T) {
 		t.Fatal("redelivery was rerouted to the new Agent", post)
 	}
 	feishu.waitReply(f, channel.ChatID, "new Agent chat", "sent")
-	var old model.ChatView
-	f.request("GET", "/chats/"+chatID, nil, 200, &old)
-	if len(old.Runs) != 4 {
-		t.Fatal("duplicate, paused, or unauthorized input was accepted", old.Runs)
+	var oldDM struct {
+		Runs []model.Run `json:"runs"`
+	}
+	f.request("GET", "/sessions/"+dmSessionID+"/runs", nil, 200, &oldDM)
+	if len(oldDM.Runs) != 4 {
+		t.Fatal("duplicate, paused, or unauthorized input was accepted", oldDM.Runs)
 	}
 
 	if err := socket.CloseNow(); err != nil {
@@ -738,6 +751,20 @@ func (f *feishuFixture) waitReply(lever *fixture, chat, input, state string) mod
 		for _, run := range view.Runs {
 			if run.Input == input && run.Channel != nil && run.Channel.Status == state {
 				return run
+			}
+		}
+		for _, sess := range view.Sessions {
+			if sess.Kind != "topic" {
+				continue
+			}
+			var rpage struct {
+				Runs []model.Run `json:"runs"`
+			}
+			lever.request("GET", "/sessions/"+sess.ID+"/runs", nil, 200, &rpage)
+			for _, run := range rpage.Runs {
+				if run.Input == input && run.Channel != nil && run.Channel.Status == state {
+					return run
+				}
 			}
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -1872,29 +1899,37 @@ func TestFeishuV020MigrationFromLegacyMapsAndBindingID(t *testing.T) {
 		t.Fatalf("migrated failed delivery did not retry cleanly: %+v", post)
 	}
 
-	// New DM continues legacy main session, and thread_free group message (no @mention) continues legacy topic!
+	// Under single-mainline unification, post-migration DM cuts over cleanly to a
+	// new Topic on the Agent's canonical main Chat while keeping the legacy channel Chat readable.
 	feishu.event(sock, appID, "post-mig-dm", "oc_legacy_dm", "ou_legacy", "p2p", "user", "continue legacy dm")
 	if post := feishu.nextPost(); post.parent != "post-mig-dm" {
 		t.Fatalf("unexpected post-migration DM reply: %+v", post)
 	}
-	var dmSess string
-	if err := f.a.Store.DB.QueryRow(`SELECT r.session_id FROM runs r JOIN channel_deliveries d ON d.run_id=r.id WHERE d.message_id='post-mig-dm' AND d.part='answer'`).Scan(&dmSess); err != nil {
+	var dmChatID, dmSess, dmKind string
+	if err := f.a.Store.DB.QueryRow(`SELECT r.chat_id, r.session_id, s.kind FROM runs r JOIN sessions s ON s.id=r.session_id JOIN channel_deliveries d ON d.run_id=r.id WHERE d.message_id='post-mig-dm' AND d.part='answer'`).Scan(&dmChatID, &dmSess, &dmKind); err != nil {
 		t.Fatal(err)
 	}
-	if dmSess != legacyMainSessID {
-		t.Fatalf("post-migration DM did not continue legacy main session: got %q want %q", dmSess, legacyMainSessID)
+	if dmChatID == legacyChatID || dmSess == legacyMainSessID || dmKind != "topic" {
+		t.Fatalf("post-migration DM should cut over to a Topic on canonical main Chat: chat=%q sess=%q kind=%q (legacy chat=%q sess=%q)", dmChatID, dmSess, dmKind, legacyChatID, legacyMainSessID)
+	}
+	// Legacy channel chat remains intact and readable.
+	var legacyView model.ChatView
+	f.request("GET", "/chats/"+legacyChatID, nil, 200, &legacyView)
+	if legacyView.Chat.ID != legacyChatID {
+		t.Fatalf("legacy channel chat should remain readable: %+v", legacyView.Chat)
 	}
 
-	feishu.groupEvent(sock, appID, "post-mig-grp", "oc_legacy_grp", "ou_legacy", "root_legacy", "thread free followup", nil)
-	if post := feishu.nextPost(); post.parent != "post-mig-grp" {
-		t.Fatalf("expected thread_free migrated group thread reply, got %+v", post)
+	// Subsequent DM reuses the new continuous DM Topic on canonical main Chat.
+	feishu.event(sock, appID, "post-mig-dm-2", "oc_legacy_dm", "ou_legacy", "p2p", "user", "followup dm")
+	if post := feishu.nextPost(); post.parent != "post-mig-dm-2" {
+		t.Fatalf("unexpected post-migration DM followup reply: %+v", post)
 	}
-	var grpSess string
-	if err := f.a.Store.DB.QueryRow(`SELECT r.session_id FROM runs r JOIN channel_deliveries d ON d.run_id=r.id WHERE d.message_id='post-mig-grp' AND d.part='answer'`).Scan(&grpSess); err != nil {
+	var dmSess2 string
+	if err := f.a.Store.DB.QueryRow(`SELECT r.session_id FROM runs r JOIN channel_deliveries d ON d.run_id=r.id WHERE d.message_id='post-mig-dm-2' AND d.part='answer'`).Scan(&dmSess2); err != nil {
 		t.Fatal(err)
 	}
-	if grpSess != legacyTopicSessID {
-		t.Fatalf("post-migration group thread did not continue legacy topic: got %q want %q", grpSess, legacyTopicSessID)
+	if dmSess2 != dmSess {
+		t.Fatalf("followup DM should reuse the new continuous DM Topic: got %q want %q", dmSess2, dmSess)
 	}
 }
 
@@ -2669,31 +2704,52 @@ func TestFeishuBotNameSyncAndChatTitleAlignment(t *testing.T) {
 		return len(c.Bots) == 1 && c.Bots[0].Connection == "online"
 	})
 
-	// 2. Receive DM so Lever creates the primary channel chat titled "Feishu · 老王的助手".
+	// 2. Receive DM so Lever creates the DM Topic on the Agent's canonical user main Chat
+	// (canonical main Chat title is NOT overwritten by the bot name, while the DM Topic carries botName).
 	feishu.event(sock, appID, "om_sync_dm_1", "oc_sync_dm", "ou_user_sync", "p2p", "user", "你好")
 	_ = feishu.nextPost()
 	var afterDM model.ChannelView
 	f.request("GET", "/channels/feishu", nil, 200, &afterDM)
 	chatID := afterDM.Bots[0].ChatID
-	if chatID == "" {
-		t.Fatal("expected primary channel chat id after DM")
+	dmSessionID := afterDM.Bots[0].DMSessionID
+	if chatID == "" || dmSessionID == "" {
+		t.Fatalf("expected canonical chat id and dmSessionId after DM, got %+v", afterDM.Bots[0])
 	}
-	readChatTitle := func() string {
+	readChat := func(id string) model.Chat {
 		var raw string
-		if err := f.a.Store.DB.QueryRow(`SELECT data FROM chats WHERE id=?`, chatID).Scan(&raw); err != nil {
-			t.Fatalf("read chat %s: %v", chatID, err)
+		if err := f.a.Store.DB.QueryRow(`SELECT data FROM chats WHERE id=?`, id).Scan(&raw); err != nil {
+			t.Fatalf("read chat %s: %v", id, err)
 		}
 		var chat model.Chat
 		if err := json.Unmarshal([]byte(raw), &chat); err != nil {
-			t.Fatalf("unmarshal chat %s: %v", chatID, err)
+			t.Fatalf("unmarshal chat %s: %v", id, err)
 		}
-		return chat.Title
+		return chat
 	}
-	if got := readChatTitle(); got != "Feishu · 老王的助手" {
-		t.Fatalf("expected initial chat title 'Feishu · 老王的助手', got %q", got)
+	if c := readChat(chatID); c.Source != "user" || c.Title != "New chat" {
+		t.Fatalf("canonical main Chat should remain user source and untitled, got source=%q title=%q", c.Source, c.Title)
+	}
+	var dmSessView model.SessionView
+	f.request("GET", "/sessions/"+dmSessionID, nil, 200, &dmSessView)
+	if dmSessView.Session.Channel == nil || dmSessView.Session.Channel.BotName != "老王的助手" {
+		t.Fatalf("expected DM Topic channel.botName='老王的助手', got %+v", dmSessView.Session.Channel)
 	}
 
-	// 3. Rename bot on Feishu Open Platform and reconnect: Lever syncs BotName and aligns chat title.
+	// Also seed a legacy source="channel" chat route to verify legacy channel chat titles still sync.
+	legacyChatID := app.ID()
+	legacyTS := time.Now().UTC().Format(time.RFC3339Nano)
+	legacyChatJSON, _ := json.Marshal(model.Chat{
+		ID: legacyChatID, AgentID: agent.ID, Title: "Feishu · 老王的助手", Source: "channel", Channel: "feishu", CreatedAt: legacyTS, UpdatedAt: legacyTS,
+	})
+	if _, err := f.a.Store.DB.Exec(`INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)`, legacyChatID, agent.ID, string(legacyChatJSON)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.a.Store.DB.Exec(`INSERT OR REPLACE INTO channel_routes(channel,bot_id,route_kind,route_key,chat_id,session_id,updated_at) VALUES(?,?,?,?,?,?,?)`,
+		"feishu", bot.ID, "chat", "legacy:"+bot.ID, legacyChatID, "", legacyTS); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Rename bot on Feishu Open Platform and reconnect: Lever syncs BotName and aligns legacy channel chat title without touching canonical main Chat.
 	feishu.mu.Lock()
 	feishu.botAppName = "研发新助手"
 	feishu.mu.Unlock()
@@ -2705,19 +2761,22 @@ func TestFeishuBotNameSyncAndChatTitleAlignment(t *testing.T) {
 	if synced.Bots[0].Settings.DisplayName != "" {
 		t.Fatalf("expected empty DisplayName after Feishu rename, got %q", synced.Bots[0].Settings.DisplayName)
 	}
-	if got := readChatTitle(); got != "Feishu · 研发新助手" {
-		t.Fatalf("expected synced chat title 'Feishu · 研发新助手', got %q", got)
+	if got := readChat(chatID).Title; got != "New chat" {
+		t.Fatalf("canonical main Chat title must not be overwritten, got %q", got)
+	}
+	if got := readChat(legacyChatID).Title; got != "Feishu · 研发新助手" {
+		t.Fatalf("expected legacy channel chat title 'Feishu · 研发新助手', got %q", got)
 	}
 
-	// 4. Custom alias can be set and cleared via credentials endpoint, keeping chat title aligned.
+	// 4. Custom alias can be set and cleared via credentials endpoint, keeping legacy channel chat title aligned.
 	var aliased model.ChannelView
 	f.request("PUT", "/channels/feishu/bots/"+bot.ID+"/credentials", model.FeishuBotCredentialsInput{
 		AppID:       appID,
 		Brand:       "feishu",
 		DisplayName: "本地别名",
 	}, 200, &aliased)
-	if aliased.Bots[0].Settings.DisplayName != "本地别名" || readChatTitle() != "Feishu · 本地别名" {
-		t.Fatalf("expected custom alias and aligned chat title, got displayName=%q chatTitle=%q", aliased.Bots[0].Settings.DisplayName, readChatTitle())
+	if aliased.Bots[0].Settings.DisplayName != "本地别名" || readChat(legacyChatID).Title != "Feishu · 本地别名" {
+		t.Fatalf("expected custom alias and aligned legacy chat title, got displayName=%q chatTitle=%q", aliased.Bots[0].Settings.DisplayName, readChat(legacyChatID).Title)
 	}
 
 	var cleared model.ChannelView
@@ -2726,9 +2785,9 @@ func TestFeishuBotNameSyncAndChatTitleAlignment(t *testing.T) {
 		Brand:       "feishu",
 		DisplayName: "",
 	}, 200, &cleared)
-	if cleared.Bots[0].Settings.DisplayName != "" || cleared.Bots[0].BotName != "研发新助手" || readChatTitle() != "Feishu · 研发新助手" {
+	if cleared.Bots[0].Settings.DisplayName != "" || cleared.Bots[0].BotName != "研发新助手" || readChat(legacyChatID).Title != "Feishu · 研发新助手" {
 		t.Fatalf("expected clearing DisplayName to re-sync to Feishu BotName, got displayName=%q botName=%q chatTitle=%q",
-			cleared.Bots[0].Settings.DisplayName, cleared.Bots[0].BotName, readChatTitle())
+			cleared.Bots[0].Settings.DisplayName, cleared.Bots[0].BotName, readChat(legacyChatID).Title)
 	}
 }
 

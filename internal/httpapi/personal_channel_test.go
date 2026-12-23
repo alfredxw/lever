@@ -243,9 +243,14 @@ done
 		t.Fatal("missing confirmed reaction", status, err)
 	}
 	for _, chat := range overview.Chats {
-		if chat.Channel != installed.ID || chat.Source != "channel" {
-			t.Fatal(chat)
+		if chat.Channel != "" || chat.Source != "user" {
+			t.Fatalf("expected canonical user main Chat without channel binding, got %+v", chat)
 		}
+	}
+	var origSess model.SessionView
+	f.request("GET", "/sessions/"+original.SessionID, nil, 200, &origSess)
+	if origSess.Session.Kind != "topic" || origSess.Session.Source != "channel" || origSess.Session.Channel == nil || origSess.Session.Channel.Channel != installed.ID {
+		t.Fatalf("expected channel metadata on Topic session, got %+v", origSess.Session)
 	}
 	f.request("GET", path, nil, 200, &view)
 	if view.Last == nil || view.Last.Status != "unknown" || view.Last.AgentID != first.ID ||
@@ -486,8 +491,8 @@ done
 	}
 	var singleChat model.ChatView
 	f.request("GET", "/chats/"+r201.ChatID, nil, 200, &singleChat)
-	if singleChat.Chat.Title != "Larkx" {
-		t.Fatalf("unexpected single chat title: %q", singleChat.Chat.Title)
+	if singleChat.Chat.Source != "user" || singleChat.Chat.Channel != "" {
+		t.Fatalf("expected canonical user main Chat, got source=%q channel=%q", singleChat.Chat.Source, singleChat.Chat.Channel)
 	}
 	var s201, s203 model.SessionView
 	f.request("GET", "/sessions/"+r201.SessionID, nil, 200, &s201)
@@ -522,10 +527,11 @@ done
 		t.Fatalf("unexpected direct group topic metadata: %+v", s205.Session)
 	}
 
-	// 2. Switch to byChat:
-	// - Explicit Feishu thread reply still continues its original single-mode Topic.
-	// - New DM / direct group chat gets its own dedicated Chat (main session) immediately, even for existing DM 400!
-	// - Group threads under ThreadReply=true share one dedicated Chat per Feishu group with separate Topics.
+	// 2. Even if legacy ChatMode="byChat" is saved, all personal channel turns remain unified
+	// as Topics on the Agent's canonical main Chat:
+	// - Explicit thread reply continues its original Topic.
+	// - Group threads under ThreadReply=true create separate Topics on canonical main Chat.
+	// - DM continues on the fixed continuous DM Topic inside canonical main Chat.
 	f.request("POST", path+"/pause", map[string]string{}, 200, nil)
 	settings.ChatMode = model.PersonalChannelChatByChat
 	settings.ThreadReply = true
@@ -538,35 +544,29 @@ done
 		event("211", "100", "400", "张三", "/ai 切到多Chat后的私聊第二句", "dm", ""),
 	}, "\n")+"\n", 0600)
 	f.request("POST", path+"/connect", map[string]string{}, 200, nil)
-	waitUntil("byChat turns not delivered", func() bool { return deliveredCount() == 11 })
+	waitUntil("unified turns not delivered", func() bool { return deliveredCount() == 11 })
 
 	r207, r208, r209, r210, r211 := runByMessage("207"), runByMessage("208"), runByMessage("209"), runByMessage("210"), runByMessage("211")
 	if r207.ChatID != r201.ChatID || r207.SessionID != r201.SessionID {
-		t.Fatalf("existing single-mode thread lost continuity after switching to byChat: got (%s,%s) want (%s,%s)", r207.ChatID, r207.SessionID, r201.ChatID, r201.SessionID)
+		t.Fatalf("existing thread lost continuity: got (%s,%s) want (%s,%s)", r207.ChatID, r207.SessionID, r201.ChatID, r201.SessionID)
 	}
-	if r208.ChatID == r201.ChatID || r208.ChatID != r209.ChatID || r208.SessionID == r209.SessionID {
-		t.Fatalf("byChat group should share one dedicated Chat with separate Topics: r208=(%s,%s) r209=(%s,%s)", r208.ChatID, r208.SessionID, r209.ChatID, r209.SessionID)
+	if r208.ChatID != r201.ChatID || r209.ChatID != r201.ChatID || r208.SessionID == r209.SessionID {
+		t.Fatalf("group threads should share canonical main Chat with separate Topics: r208=(%s,%s) r209=(%s,%s)", r208.ChatID, r208.SessionID, r209.ChatID, r209.SessionID)
 	}
-	var groupChat, dmChat model.ChatView
-	f.request("GET", "/chats/"+r208.ChatID, nil, 200, &groupChat)
-	f.request("GET", "/chats/"+r210.ChatID, nil, 200, &dmChat)
-	if groupChat.Chat.Title != "Larkx · 研发群" || dmChat.Chat.Title != "Larkx · 张三" {
-		t.Fatalf("unexpected byChat titles: group=%q dm=%q", groupChat.Chat.Title, dmChat.Chat.Title)
-	}
-	if r210.ChatID == r201.ChatID || r210.ChatID == r208.ChatID || r210.ChatID != r211.ChatID || r210.SessionID != r211.SessionID {
-		t.Fatalf("byChat DM should use its own dedicated Chat and main session: r210=(%s,%s) r211=(%s,%s)", r210.ChatID, r210.SessionID, r211.ChatID, r211.SessionID)
+	if r210.ChatID != r201.ChatID || r211.ChatID != r201.ChatID || r210.SessionID != r203.SessionID || r211.SessionID != r203.SessionID {
+		t.Fatalf("DM should continue in the fixed continuous DM Topic on canonical main Chat: r210=(%s,%s) r211=(%s,%s) want (%s,%s)", r210.ChatID, r210.SessionID, r211.ChatID, r211.SessionID, r201.ChatID, r203.SessionID)
 	}
 	var s210 model.SessionView
 	f.request("GET", "/sessions/"+r210.SessionID, nil, 200, &s210)
-	if s210.Session.Kind != "main" {
-		t.Fatalf("expected byChat DM to use main session, got %q", s210.Session.Kind)
+	if s210.Session.Kind != "topic" {
+		t.Fatalf("expected DM to use topic session, got %q", s210.Session.Kind)
 	}
 	f.request("GET", path, nil, 200, &view)
-	if view.Last == nil || view.Last.Topic || view.Last.ChatID != r211.ChatID || view.Last.ChatName != "张三" {
-		t.Fatalf("unexpected receipt for byChat DM: %+v", view.Last)
+	if view.Last == nil || !view.Last.Topic || view.Last.ChatID != r211.ChatID || view.Last.ChatName != "张三" {
+		t.Fatalf("unexpected receipt for DM: %+v", view.Last)
 	}
 
-	// Direct-reply group under byChat uses main session in that group's dedicated Chat.
+	// Direct-reply group continues on one fixed Topic inside the canonical main Chat.
 	f.request("POST", path+"/pause", map[string]string{}, 200, nil)
 	settings.ThreadReply = false
 	f.request("PUT", path, settings, 200, nil)
@@ -575,20 +575,19 @@ done
 		event("213", "100", "302", "前端群", "/ai 主聊天二", "group", ""),
 	}, "\n")+"\n", 0600)
 	f.request("POST", path+"/connect", map[string]string{}, 200, nil)
-	waitUntil("byChat direct group turns not delivered", func() bool { return deliveredCount() == 13 })
+	waitUntil("direct group turns not delivered", func() bool { return deliveredCount() == 13 })
 
 	r212, r213 := runByMessage("212"), runByMessage("213")
-	if r212.ChatID != r213.ChatID || r212.SessionID != r213.SessionID || r212.ChatID == r201.ChatID {
-		t.Fatalf("byChat direct group should continue in one main session: r212=(%s,%s) r213=(%s,%s)", r212.ChatID, r212.SessionID, r213.ChatID, r213.SessionID)
+	if r212.ChatID != r201.ChatID || r213.ChatID != r201.ChatID || r212.SessionID != r213.SessionID || r212.SessionID == r205.SessionID {
+		t.Fatalf("direct group should use one dedicated Topic per group on canonical main Chat: r212=(%s,%s) r213=(%s,%s)", r212.ChatID, r212.SessionID, r213.ChatID, r213.SessionID)
 	}
 	var s212 model.SessionView
 	f.request("GET", "/sessions/"+r212.SessionID, nil, 200, &s212)
-	if s212.Session.Kind != "main" {
-		t.Fatalf("expected byChat direct group to use main session, got %q", s212.Session.Kind)
+	if s212.Session.Kind != "topic" {
+		t.Fatalf("expected direct group to use topic session, got %q", s212.Session.Kind)
 	}
 
-	// 3. Switching back to single resumes the DM Topic inside the shared Chat,
-	// while explicit replies in a byChat thread still continue inside that byChat Topic.
+	// 3. Switching ChatMode back to single keeps exact same Topic continuity.
 	f.request("POST", path+"/pause", map[string]string{}, 200, nil)
 	settings.ChatMode = model.PersonalChannelChatSingle
 	settings.ThreadReply = true
@@ -602,22 +601,22 @@ done
 
 	r214, r215 := runByMessage("214"), runByMessage("215")
 	if r214.ChatID != r201.ChatID || r214.SessionID != r203.SessionID {
-		t.Fatalf("switching back to single should resume the shared Chat DM Topic: got (%s,%s) want (%s,%s)", r214.ChatID, r214.SessionID, r201.ChatID, r203.SessionID)
+		t.Fatalf("DM should continue the fixed DM Topic: got (%s,%s) want (%s,%s)", r214.ChatID, r214.SessionID, r201.ChatID, r203.SessionID)
 	}
 	if r215.ChatID != r208.ChatID || r215.SessionID != r208.SessionID {
-		t.Fatalf("explicit reply in byChat thread should stay in that thread Topic: got (%s,%s) want (%s,%s)", r215.ChatID, r215.SessionID, r208.ChatID, r208.SessionID)
+		t.Fatalf("explicit reply in thread should stay in that thread Topic: got (%s,%s) want (%s,%s)", r215.ChatID, r215.SessionID, r208.ChatID, r208.SessionID)
 	}
 
-	// 4. Switching accounts in single mode isolates the unified Chat by binding.
+	// 4. Switching accounts isolates continuous Topics by binding inside the Agent's canonical main Chat.
 	f.request("POST", path+"/logout", map[string]string{}, 200, nil)
 	write("account", "200", 0600)
-	write("inbox", event("216", "200", "300", "研发群", "/ai 另一个账号", "group", "")+"\n", 0600)
+	write("inbox", event("216", "200", "400", "张三", "/ai 另一个账号私聊", "dm", "")+"\n", 0600)
 	f.request("POST", path+"/login", map[string]string{"region": "feishu"}, 200, nil)
 	waitUntil("second account turn not delivered", func() bool { return deliveredCount() == 16 })
 
 	r216 := runByMessage("216")
-	if r216.ChatID == r201.ChatID {
-		t.Fatalf("second account must not reuse first account's unified Chat: %s", r216.ChatID)
+	if r216.ChatID != r201.ChatID || r216.SessionID == r203.SessionID {
+		t.Fatalf("second account should use canonical main Chat with an isolated Topic per binding: r216=(%s,%s) prevDM=(%s,%s)", r216.ChatID, r216.SessionID, r201.ChatID, r203.SessionID)
 	}
 }
 
@@ -1155,11 +1154,11 @@ done
 		t.Fatalf("lever-only /draft must never send reply to channel, got %+v", c)
 	}
 
-	// Verify /plain used byChat (dedicated Chat) while /inherit /quote /draft used single Chat.
+	// Verify all routes unify into Topics on the Agent's single canonical main Chat.
 	var overview model.Overview
 	f.request("GET", "/overview", nil, 200, &overview)
-	if len(overview.Chats) != 2 {
-		t.Fatalf("expected 2 chats (1 shared single chat + 1 byChat for /plain), got %d", len(overview.Chats))
+	if len(overview.Chats) != 1 || overview.Chats[0].Source != "user" {
+		t.Fatalf("expected 1 canonical user main Chat for all routes, got %+v", overview.Chats)
 	}
 
 	// Inspect wire receipts & channelPrompt per command to verify prompts!

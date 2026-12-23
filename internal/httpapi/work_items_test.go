@@ -247,13 +247,13 @@ func TestWorkItemDispatchUsesDedicatedChatTopicAndOriginReference(t *testing.T) 
 	}
 	var ownerChat model.ChatView
 	f.request("GET", "/chats/"+firstRun.ChatID, nil, 200, &ownerChat)
-	if ownerChat.Chat.Source != "works" || ownerChat.Chat.Title != "Works" || ownerChat.Chat.TaskID != "" || len(ownerChat.Sessions) != 2 {
-		t.Fatalf("unexpected unified Works Chat: %+v", ownerChat)
+	if ownerChat.Chat.Source != "user" || ownerChat.Chat.TaskID != "" || len(ownerChat.Sessions) != 2 {
+		t.Fatalf("unexpected canonical main Chat for work items: %+v", ownerChat)
 	}
 	titles := map[string]string{}
 	for _, s := range ownerChat.Sessions {
-		if s.Kind != "topic" || s.TaskID == "" {
-			t.Fatalf("expected task Topic session: %+v", s)
+		if s.Kind != "topic" || s.Source != "workItem" || s.TaskID == "" {
+			t.Fatalf("expected workItem Topic session: %+v", s)
 		}
 		titles[s.TaskID] = s.Title
 	}
@@ -261,9 +261,9 @@ func TestWorkItemDispatchUsesDedicatedChatTopicAndOriginReference(t *testing.T) 
 		t.Fatalf("unexpected Topic titles: %+v", titles)
 	}
 
-	// 2. Origin-linked work items (from main or topic) do not disturb the origin Chat,
+	// 2. Origin-linked work items (from main or topic in another Agent's Chat) do not disturb the origin Chat,
 	//    and instead attach a conversation Reference readable via read_chat_context.
-	originChat := f.chat(owner)
+	originChat := f.chat(other)
 	mainSeed := f.wait(f.send(originChat.ID, "main", "", "main origin secret context").ID, "completed")
 	topicSeed := f.wait(f.send(originChat.ID, "topic", "", "topic origin secret context").ID, "completed")
 

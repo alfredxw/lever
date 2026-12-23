@@ -534,7 +534,7 @@ func (e *execution) isMemoryIsolated(ctx context.Context, profile model.Profile)
 	if !profile.EffectiveMemoryIsolateExternal() {
 		return false
 	}
-	if e.session.Channel != nil || e.session.DelegatedFrom != nil {
+	if e.session.Channel != nil || e.session.DelegatedFrom != nil || e.run.Channel != nil || e.run.ChannelPrompt != "" {
 		return true
 	}
 	chat, err := store.Get[model.Chat](ctx, e.app.Store.ReadDB(), "SELECT data FROM chats WHERE id=?", e.session.ChatID)

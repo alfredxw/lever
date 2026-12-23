@@ -1424,7 +1424,8 @@ func TestDelegationSettingsVisibilityAndChatModes(t *testing.T) {
 	}
 	f.wait(dA1Reply.RunID, "completed")
 
-	// 3. Switch to bySender + running: each sender gets its own grouped Chat with Topics, still quiet after finish.
+	// 3. Switch to bySender + running: local delegations still unify onto worker's canonical main Chat as Topics
+	// with per-Topic delegationSender attribution, still quiet after finish.
 	f.request("PUT", "/settings/delegation", model.DelegationSettings{
 		DefaultPolicy: model.DelegationPolicyNone,
 		Visibility:    model.DelegationVisibilityRunningOnly,
@@ -1453,17 +1454,21 @@ func TestDelegationSettingsVisibilityAndChatModes(t *testing.T) {
 	f.wait(dByA1.RunID, "completed")
 	f.wait(dByA2.RunID, "completed")
 	f.wait(dByB1.RunID, "completed")
-	if dByA1.ChatID != dByA2.ChatID || dByA1.ChatID == dA1.ChatID || dByA1.ChatID == dByB1.ChatID {
-		t.Fatalf("bySender should group per sender separately from unified chat: unified=%s A1=%s A2=%s B1=%s", dA1.ChatID, dByA1.ChatID, dByA2.ChatID, dByB1.ChatID)
+	if dByA1.ChatID != dA1.ChatID || dByA2.ChatID != dA1.ChatID || dByB1.ChatID != dA1.ChatID {
+		t.Fatalf("local delegations should unify onto worker canonical main Chat: unified=%s A1=%s A2=%s B1=%s", dA1.ChatID, dByA1.ChatID, dByA2.ChatID, dByB1.ChatID)
+	}
+	if dByA1.SessionID == dByA2.SessionID || dByA1.SessionID == dByB1.SessionID {
+		t.Fatalf("each local delegation should get its own Topic session: A1=%s A2=%s B1=%s", dByA1.SessionID, dByA2.SessionID, dByB1.SessionID)
 	}
 	f.request("GET", "/overview", nil, 200, &overview)
 	for _, c := range overview.Conversations {
-		if c.ID == dByA1.SessionID && (!c.BackgroundOnly || c.UnreadSequence != 0) {
-			t.Fatalf("running-only visibility should leave no unread after finish: %+v", c)
+		if c.ID == dByA1.SessionID && (!c.BackgroundOnly || c.UnreadSequence != 0 || c.Source != "delegation") {
+			t.Fatalf("running-only visibility should leave no unread after finish with delegation source: %+v", c)
 		}
 	}
 
-	// 4. Switch to newChat + always: every delegation creates a fresh standalone main Chat with normal unread.
+	// 4. Switch to newChat + always: local delegations still create Topics on worker's canonical main Chat,
+	// now foreground with normal unread.
 	f.request("PUT", "/settings/delegation", model.DelegationSettings{
 		DefaultPolicy: model.DelegationPolicyNone,
 		Visibility:    model.DelegationVisibilityAlways,
@@ -1482,21 +1487,21 @@ func TestDelegationSettingsVisibilityAndChatModes(t *testing.T) {
 	_ = json.Unmarshal(rNew.Results[1].Body, &dNew2)
 	runNew1 := f.wait(dNew1.RunID, "completed")
 	f.wait(dNew2.RunID, "completed")
-	if dNew1.ChatID == dNew2.ChatID || dNew1.ChatID == dA1.ChatID {
-		t.Fatalf("newChat mode should create distinct standalone chats: new1=%s new2=%s unified=%s", dNew1.ChatID, dNew2.ChatID, dA1.ChatID)
+	if dNew1.ChatID != dA1.ChatID || dNew2.ChatID != dA1.ChatID || dNew1.SessionID == dNew2.SessionID {
+		t.Fatalf("local delegations should create distinct Topics on worker canonical main Chat: new1=(%s,%s) new2=(%s,%s) unified=%s", dNew1.ChatID, dNew1.SessionID, dNew2.ChatID, dNew2.SessionID, dA1.ChatID)
 	}
 	if runNew1.Quiet {
 		t.Fatalf("always visibility run must not be quiet: %+v", runNew1)
 	}
 	var newLinks model.ChatDelegations
 	f.request("GET", "/chats/"+dNew1.ChatID+"/delegations", nil, 200, &newLinks)
-	if newLinks.Source == nil || newLinks.Source.AgentID != leadA.ID {
-		t.Fatalf("newChat mode should populate main Chat Source: %+v", newLinks)
+	if src := newLinks.Sources[dNew1.SessionID]; src.AgentID != leadA.ID {
+		t.Fatalf("delegation Topic should populate Sources map: %+v", newLinks)
 	}
 	f.request("GET", "/overview", nil, 200, &overview)
 	for _, c := range overview.Conversations {
-		if c.ID == dNew1.SessionID && (c.BackgroundOnly || c.UnreadSequence == 0 || c.Kind != "main") {
-			t.Fatalf("always+newChat delegation should be foreground main session with unread: %+v", c)
+		if c.ID == dNew1.SessionID && (c.BackgroundOnly || c.UnreadSequence == 0 || c.Kind != "topic" || c.Source != "delegation") {
+			t.Fatalf("always visibility delegation should be foreground Topic session with unread: %+v", c)
 		}
 	}
 }

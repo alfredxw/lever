@@ -393,13 +393,13 @@ func TestMemoryReviewUtterancesCrossChatReadAndEmptySkip(t *testing.T) {
 	})
 
 	normalCaller := model.Run{ID: "r-dream-caller", ChatID: callerChat.ID, SessionID: callerSess.ID, AgentID: agent.ID}
-	if _, err := a.readChatContext(ctx, normalCaller, readContextInput{Target: privSess.ID}); err == nil {
+	if _, err := a.readChatContext(ctx, normalCaller, "", readContextInput{Target: privSess.ID}); err == nil {
 		t.Fatal("expected cross-chat read denied for normal run")
 	}
 
 	reviewCaller := normalCaller
 	reviewCaller.MemoryReview = "review"
-	res, err := a.readChatContext(ctx, reviewCaller, readContextInput{Target: privSess.ID, Anchor: &ContextAnchor{RunID: "r-steer"}})
+	res, err := a.readChatContext(ctx, reviewCaller, "", readContextInput{Target: privSess.ID, Anchor: &ContextAnchor{RunID: "r-steer"}})
 	if err != nil {
 		t.Fatalf("expected cross-chat read allowed in memoryReview run: %v", err)
 	}
@@ -407,10 +407,10 @@ func TestMemoryReviewUtterancesCrossChatReadAndEmptySkip(t *testing.T) {
 	if !strings.Contains(string(rawCtx), "never mock SQLite") || !strings.Contains(string(rawCtx), "mock database") {
 		t.Fatalf("expected both steered message and prior assistant reply, got %s", rawCtx)
 	}
-	if _, err := a.readChatContext(ctx, reviewCaller, readContextInput{Target: extSess.ID}); err == nil {
+	if _, err := a.readChatContext(ctx, reviewCaller, "", readContextInput{Target: extSess.ID}); err == nil {
 		t.Fatal("expected external isolated session denied even during memoryReview")
 	}
-	if _, err := a.readChatContext(ctx, reviewCaller, readContextInput{Target: otherSess.ID}); err == nil {
+	if _, err := a.readChatContext(ctx, reviewCaller, "", readContextInput{Target: otherSess.ID}); err == nil {
 		t.Fatal("expected other agent session denied even during memoryReview")
 	}
 

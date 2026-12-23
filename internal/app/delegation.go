@@ -27,12 +27,13 @@ const (
 )
 
 type delegationDestination struct {
-	chat         model.Chat
-	operation    string
-	group        string
-	sender       *model.DelegationSender
-	chatTitle    string
-	sessionTitle string
+	chat          model.Chat
+	operation     string
+	group         string
+	sender        *model.DelegationSender
+	chatTitle     string
+	sessionTitle  string
+	dedicatedChat bool
 }
 
 func delegationTaskTitle(task string) string {
@@ -45,41 +46,56 @@ func delegationTaskTitle(task string) string {
 
 func resolveDelegationDestination(ctx context.Context, q store.Queryer, mode model.DelegationChatMode, targetAgentID string, sharedScope *model.SharedScope, sender *model.DelegationSender, task string) (delegationDestination, error) {
 	taskTitle := delegationTaskTitle(task)
+	var storedSender *model.DelegationSender
+	if sender != nil && sender.AgentID != "" {
+		cp := *sender
+		storedSender = &cp
+	}
+	// Shared-space delegations must keep an isolated SharedScope Chat so peer_chats
+	// visibility never leaks the target Agent's private canonical main Chat.
+	if sharedScope == nil {
+		chat, err := canonicalAgentMainChat(ctx, q, targetAgentID)
+		if err != nil {
+			return delegationDestination{}, err
+		}
+		return delegationDestination{
+			chat:         chat,
+			operation:    "topic",
+			sender:       storedSender,
+			sessionTitle: taskTitle,
+		}, nil
+	}
 	if mode == model.DelegationChatModeNewChat {
 		return delegationDestination{
-			operation: "main",
-			chatTitle: taskTitle,
+			operation:     "main",
+			sender:        storedSender,
+			chatTitle:     taskTitle,
+			dedicatedChat: true,
 		}, nil
 	}
 	group := delegationGroupAll
 	chatTitle := delegationUnifiedTitle
-	var storedSender *model.DelegationSender
-	if mode == model.DelegationChatModeBySender && sender != nil && sender.AgentID != "" {
-		cp := *sender
-		storedSender = &cp
-		if cp.DeviceID != "" {
-			group = "remote:" + cp.DeviceID + ":" + cp.AgentID
-			label := cp.AgentName
+	if mode == model.DelegationChatModeBySender && storedSender != nil {
+		if storedSender.DeviceID != "" {
+			group = "remote:" + storedSender.DeviceID + ":" + storedSender.AgentID
+			label := storedSender.AgentName
 			if label == "" {
-				label = cp.AgentID
+				label = storedSender.AgentID
 			}
-			if cp.DeviceName != "" {
-				label = cp.DeviceName + " · " + label
+			if storedSender.DeviceName != "" {
+				label = storedSender.DeviceName + " · " + label
 			}
 			chatTitle = delegationUnifiedTitle + " · " + label
 		} else {
-			group = "agent:" + cp.AgentID
-			label := cp.AgentName
+			group = "agent:" + storedSender.AgentID
+			label := storedSender.AgentName
 			if label == "" {
-				label = cp.AgentID
+				label = storedSender.AgentID
 			}
 			chatTitle = delegationUnifiedTitle + " · " + label
 		}
 	}
-	hubID, spaceID := "", ""
-	if sharedScope != nil {
-		hubID, spaceID = sharedScope.HubID, sharedScope.SpaceID
-	}
+	hubID, spaceID := sharedScope.HubID, sharedScope.SpaceID
 	chat, err := store.Get[model.Chat](ctx, q, `SELECT data FROM chats
 WHERE agent_id=?
   AND json_extract(data,'$.source')='delegation'
@@ -91,12 +107,13 @@ LIMIT 1`, targetAgentID, group, hubID, spaceID)
 		err = nil
 	}
 	return delegationDestination{
-		chat:         chat,
-		operation:    "topic",
-		group:        group,
-		sender:       storedSender,
-		chatTitle:    chatTitle,
-		sessionTitle: taskTitle,
+		chat:          chat,
+		operation:     "topic",
+		group:         group,
+		sender:        storedSender,
+		chatTitle:     chatTitle,
+		sessionTitle:  taskTitle,
+		dedicatedChat: true,
 	}, err
 }
 
@@ -1665,7 +1682,11 @@ WHERE child_run_id=? AND auto_wake=1 AND receipt_consumed=0 AND wake_run_id=''`,
 }
 
 func (a *App) lookupDelegationWakeChannel(parentChat model.Chat, parentSessionID string, parentRunIDs []string) *delegationWakeChannel {
-	return lookupSessionChannelTarget(a.ctx, a.Store.DB, parentChat, parentSessionID, parentRunIDs, a.isReadOnlyBotChannel(a.ctx, a.Store.DB, parentChat.Channel))
+	effectiveChannel := parentChat.Channel
+	if effectiveChannel == "" && parentSessionID != "" {
+		_ = a.Store.DB.QueryRowContext(a.ctx, "SELECT COALESCE(json_extract(data,'$.channel.channel'),'') FROM sessions WHERE id=?", parentSessionID).Scan(&effectiveChannel)
+	}
+	return lookupSessionChannelTarget(a.ctx, a.Store.DB, parentChat, parentSessionID, parentRunIDs, a.isReadOnlyBotChannel(a.ctx, a.Store.DB, effectiveChannel))
 }
 
 func (a *App) deliverPendingDelegationReceiptsLocked(parentSessionID string) {

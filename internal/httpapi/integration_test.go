@@ -659,12 +659,21 @@ func TestDelegationIsScopedAndIdempotent(t *testing.T) {
 	f.request("GET", "/overview", nil, 200, &overview)
 	childChats := 0
 	for _, c := range overview.Chats {
-		if c.AgentID == child.ID && c.Source == "delegation" {
+		if c.AgentID == child.ID && c.Source == "user" {
 			childChats++
 		}
 	}
 	if childChats != 1 {
-		t.Fatal("duplicate child chat")
+		t.Fatalf("expected 1 canonical main chat for child agent, got %d", childChats)
+	}
+	childDelegTopics := 0
+	for _, conv := range overview.Conversations {
+		if conv.AgentID == child.ID && conv.Kind == "topic" && conv.Source == "delegation" {
+			childDelegTopics++
+		}
+	}
+	if childDelegTopics != 1 {
+		t.Fatalf("expected 1 delegation topic for child agent, got %d", childDelegTopics)
 	}
 	var links model.ChatDelegations
 	f.request("GET", "/chats/"+chat.ID+"/delegations", nil, 200, &links)

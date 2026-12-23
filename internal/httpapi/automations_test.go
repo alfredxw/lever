@@ -163,8 +163,8 @@ func TestAutomationScheduleDestinationsAndOneShotCatchUp(t *testing.T) {
 	scheduled := f.waitAutomationRuns(fresh.ID, 1)[0]
 	f.wait(scheduled.Execution.RunID, "completed")
 	if scheduled.Trigger != "schedule" || scheduled.PlannedAt != due.Unix() ||
-		scheduled.Execution.ChatID == main.ChatID || scheduled.Execution.Topic || f.automation(fresh.ID).NextAt != 0 {
-		t.Fatalf("once schedule was not consumed in its own Chat: %+v", scheduled)
+		scheduled.Execution.ChatID == main.ChatID || !scheduled.Execution.Topic || f.automation(fresh.ID).NextAt != 0 {
+		t.Fatalf("once schedule was not consumed as a new Topic on the Agent's main Chat: %+v", scheduled)
 	}
 }
 
@@ -241,9 +241,11 @@ func TestAutomationDedicatedChatAndWorkItems(t *testing.T) {
 	input.WorkItem = new(true)
 	f.request("PUT", path, input, 200, nil)
 	third, fourth := fire(3), fire(4)
-	if third.Topic || fourth.Topic || third.ChatID != first.ChatID ||
-		fourth.ChatID != first.ChatID || third.SessionID != fourth.SessionID {
-		t.Fatal("the dedicated Chat did not preserve its main conversation")
+	if !third.Topic || !fourth.Topic || third.ChatID != first.ChatID ||
+		fourth.ChatID != first.ChatID || third.SessionID != fourth.SessionID ||
+		third.SessionID == first.SessionID || third.SessionID == second.SessionID ||
+		f.automation(plan.ID).BoundSessionID != third.SessionID {
+		t.Fatalf("single-chat automation did not persist as a reusable Topic on the Agent's main Chat: third=%+v fourth=%+v", third, fourth)
 	}
 	f.request("GET", "/tasks/issues", nil, 200, &issues)
 	if len(issues) != 2 || issues[0].ID != fourth.TaskID || issues[1].ID != third.TaskID {
@@ -514,8 +516,14 @@ func TestAutomationOutputsAndRepliesStayWithTheirRun(t *testing.T) {
 		return f.wait(f.waitAutomationRuns(plan.ID, count)[0].Execution.RunID, "completed")
 	}
 	first := fire(1)
-	f.wait(f.send(chat.ID, "main", first.SessionID, "Follow up on the first report").ID, "completed")
+	if first.Operation != "topic" {
+		t.Fatalf("expected chat-mode automation on user Chat to run as a reusable Topic, got %+v", first)
+	}
+	f.wait(f.send(chat.ID, "reply", first.SessionID, "Follow up on the first report").ID, "completed")
 	second := fire(2)
+	if second.SessionID != first.SessionID {
+		t.Fatalf("expected second run to reuse bound automation Topic %s, got %s", first.SessionID, second.SessionID)
+	}
 	result := "## Report\n\nFix ready for [review](https://github.com/sample/lever/pull/418).\n\n- **Guard the cursor**\n- Cover the empty case\n- Keep the parser small\n- Fourth finding stays in the full response\n\nhttps://github.com/SAMPLE/lever/pull/418/files\n\n`https://github.com/sample/lever/pull/17`\n\n[not GitHub](https://github.com.example.org/sample/lever/pull/19)"
 	items, err := json.Marshal([]model.Item{{Kind: "text", Text: "Planning https://github.com/sample/lever/pull/1"}, {Kind: "tool", Text: "Internal tool output"}, {Kind: "text", Text: result}})
 	if err != nil {

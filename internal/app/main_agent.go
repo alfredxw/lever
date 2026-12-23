@@ -1,9 +1,13 @@
 package app
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"strings"
 
 	"lever/internal/model"
+	"lever/internal/store"
 )
 
 // Every non-archived Agent's direct user main chat coordinates work with a
@@ -26,6 +30,32 @@ WHERE c.id=?
  AND COALESCE(json_extract(c.data,'$.noteId'),'')=''
  AND COALESCE(json_extract(c.data,'$.taskSourceId'),'')=''`, session.ChatID).Scan(&id)
 	return err == nil && id == session.AgentID
+}
+
+// canonicalAgentMainChat returns the Agent's canonical direct user Chat,
+// preferring the most recently active one that already has a foreground main
+// session. Returns an empty Chat with nil error if none exists yet.
+func canonicalAgentMainChat(ctx context.Context, q store.Queryer, agentID string) (model.Chat, error) {
+	chat, err := store.Get[model.Chat](ctx, q, `SELECT c.data FROM chats c
+WHERE c.agent_id=?
+ AND COALESCE(json_extract(c.data,'$.source'),'') IN ('','user')
+ AND COALESCE(json_extract(c.data,'$.channel'),'')=''
+ AND COALESCE(json_extract(c.data,'$.taskId'),'')=''
+ AND COALESCE(json_extract(c.data,'$.noteId'),'')=''
+ AND COALESCE(json_extract(c.data,'$.taskSourceId'),'')=''
+ AND json_extract(c.data,'$.sharedScope') IS NULL
+ORDER BY
+ CASE WHEN EXISTS(
+   SELECT 1 FROM sessions s
+   WHERE s.chat_id=c.id AND s.kind='main' AND COALESCE(json_extract(s.data,'$.backgroundOnly'),0)=0
+ ) THEN 0 ELSE 1 END,
+ COALESCE(json_extract(c.data,'$.updatedAt'), json_extract(c.data,'$.createdAt'), '') DESC,
+ c.rowid DESC
+LIMIT 1`, agentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Chat{}, nil
+	}
+	return chat, err
 }
 
 func (e *execution) mainAgentPrompt(steer bool) string {

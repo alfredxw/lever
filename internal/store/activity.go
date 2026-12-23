@@ -41,7 +41,11 @@ const ConversationQuery = `SELECT COALESCE(CASE
       AND s.data->'$.roots'=a.data->'$.profile.roots' THEN 'true' ELSE 'false' END),
     '$.evidences', CASE WHEN json_type(s.data,'$.evidences')='array' AND json_array_length(s.data,'$.evidences')>0 THEN s.data->'$.evidences' END,
     '$.prBinding', CASE WHEN json_type(s.data,'$.prBinding')='object' THEN json_remove(s.data->'$.prBinding','$.checks','$.unresolvedComments') END,
-    '$.channel', CASE WHEN json_type(s.data,'$.channel')='object' THEN s.data->'$.channel' END
+    '$.channel', CASE WHEN json_type(s.data,'$.channel')='object' THEN s.data->'$.channel' END,
+    '$.source', NULLIF(COALESCE(json_extract(s.data,'$.source'),''),''),
+    '$.automationId', NULLIF(COALESCE(json_extract(s.data,'$.automationId'),''),''),
+    '$.taskId', NULLIF(COALESCE(json_extract(s.data,'$.taskId'),''),''),
+    '$.delegationSender', CASE WHEN json_type(s.data,'$.delegationSender')='object' THEN s.data->'$.delegationSender' END
   )
 END,'null') FROM sessions s JOIN chats c ON c.id=s.chat_id LEFT JOIN agents a ON a.id=c.agent_id`
 

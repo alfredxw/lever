@@ -31,6 +31,7 @@ type FeishuBotView struct {
 	Connection      string                `json:"connection"`
 	OwnerName       string                `json:"ownerName,omitempty"`
 	ChatID          string                `json:"chatId,omitempty"`
+	DMSessionID     string                `json:"dmSessionId,omitempty"`
 	Paired          bool                  `json:"paired"`
 	PairCode        string                `json:"pairCode,omitempty"`
 	PairCandidate   string                `json:"pairCandidate,omitempty"`
@@ -246,6 +247,7 @@ type BotInstanceView struct {
 	Error           string              `json:"error,omitempty"`
 	OwnerName       string              `json:"ownerName,omitempty"`
 	ChatID          string              `json:"chatId,omitempty"`
+	DMSessionID     string              `json:"dmSessionId,omitempty"`
 	Paired          bool                `json:"paired"`
 	PairCode        string              `json:"pairCode,omitempty"`
 	PairCandidate   string              `json:"pairCandidate,omitempty"`
@@ -330,6 +332,8 @@ type BotCredentialsInput struct {
 
 type ChannelOrigin struct {
 	Channel  string `json:"channel"`
+	BotID    string `json:"botId,omitempty"`
+	BotName  string `json:"botName,omitempty"`
 	ChatID   string `json:"chatId,omitempty"`
 	ChatName string `json:"chatName,omitempty"`
 	Kind     string `json:"kind,omitempty"`

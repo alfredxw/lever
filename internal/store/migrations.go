@@ -657,7 +657,9 @@ CREATE TABLE automations(
   state TEXT NOT NULL CHECK(state IN ('active','paused','archived')),
   next_at INTEGER, event_token TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
   bound_chat_id TEXT REFERENCES chats(id),
-  bound_chats TEXT NOT NULL DEFAULT '{}'
+  bound_chats TEXT NOT NULL DEFAULT '{}',
+  bound_session_id TEXT,
+  bound_sessions TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX automation_due ON automations(next_at) WHERE state='active';
 CREATE TABLE automation_runs(
@@ -830,7 +832,9 @@ CREATE TABLE IF NOT EXISTS automations(
   state TEXT NOT NULL CHECK(state IN ('active','paused','archived')),
   next_at INTEGER, event_token TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
   bound_chat_id TEXT REFERENCES chats(id),
-  bound_chats TEXT NOT NULL DEFAULT '{}'
+  bound_chats TEXT NOT NULL DEFAULT '{}',
+  bound_session_id TEXT,
+  bound_sessions TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS automation_due ON automations(next_at) WHERE state='active';
 CREATE TABLE IF NOT EXISTS automation_runs(

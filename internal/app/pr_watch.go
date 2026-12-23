@@ -283,7 +283,7 @@ func (a *App) BindSessionPRWatch(ctx context.Context, sessionID string, in model
 	if err != nil {
 		return model.SessionPRStatusResponse{}, err
 	}
-	if err := a.checkDesktopChat(ctx, a.Store.ReadDB(), chat); err != nil {
+	if err := a.checkDesktopSession(ctx, a.Store.ReadDB(), chat, session); err != nil {
 		return model.SessionPRStatusResponse{}, err
 	}
 
@@ -1296,7 +1296,7 @@ func (a *App) OperateSessionPRCheck(ctx context.Context, sessionID string, in mo
 	if err != nil {
 		return model.OperatePRCheckResponse{}, err
 	}
-	if err := checkDesktopChat(chat); err != nil {
+	if err := a.checkDesktopSession(ctx, a.Store.ReadDB(), chat, session); err != nil {
 		return model.OperatePRCheckResponse{}, err
 	}
 	row, exists, err := getSessionPRWatchTx(ctx, a.Store.ReadDB(), sessionID)

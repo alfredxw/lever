@@ -164,6 +164,8 @@ type Automation struct {
 	Error           string                 `json:"error,omitempty"`
 	BoundChatID     string                 `json:"boundChatId,omitempty"`
 	BoundChats      map[string]string      `json:"boundChats,omitempty"`
+	BoundSessionID  string                 `json:"boundSessionId,omitempty"`
+	BoundSessions   map[string]string      `json:"boundSessions,omitempty"`
 	SourceReady     bool                   `json:"sourceReady,omitempty"`
 	SourceDisabled  bool                   `json:"sourceDisabled,omitempty"`
 	SourceError     string                 `json:"sourceError,omitempty"`

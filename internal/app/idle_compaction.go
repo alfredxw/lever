@@ -53,7 +53,7 @@ AND s.data->>'nativeId'<>'' AND coalesce(s.data->>'queuePaused',0)=0
 AND coalesce(s.data->>'$.runtime.goal.status','')<>'active'
 AND s.data->>'$.runtime.context.used'>=200000 AND s.data->>'$.runtime.context.promptCacheExpiresAt' BETWEEN ? AND ?
 AND coalesce(a.data->>'archived',0)=0 AND c.data->>'channel' IS NULL AND c.data->>'taskId' IS NULL
-AND s.data->>'comparison' IS NULL AND s.data->>'parentRunId' IS NULL AND s.data->>'taskId' IS NULL
+AND s.data->>'channel' IS NULL AND s.data->>'comparison' IS NULL AND s.data->>'parentRunId' IS NULL AND s.data->>'taskId' IS NULL
 AND r.status='completed' AND r.session_id=s.id AND coalesce(r.data->>'superseded',0)=0
 AND r.data->>'automationId' IS NULL AND r.data->>'task' IS NULL AND r.data->>'input' NOT LIKE '/compact%'
 AND r.sequence=(SELECT MAX(sequence) FROM runs WHERE session_id=s.id)

@@ -902,8 +902,12 @@ func (e *execution) resolvePendingPermission() error {
 	return err
 }
 
+func (e *execution) isExternalIsolatedLocked() bool {
+	return e.session.Channel != nil || e.session.DelegatedFrom != nil || e.run.Channel != nil || e.run.ChannelPrompt != ""
+}
+
 func (e *execution) isChannelChat() bool {
-	if e.session.Channel != nil {
+	if e.session.Channel != nil || e.run.Channel != nil || e.run.ChannelPrompt != "" {
 		return true
 	}
 	var channel string

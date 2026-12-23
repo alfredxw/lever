@@ -131,11 +131,22 @@ func TestTaskDispatchChatModes(t *testing.T) {
 	}
 	var worksChat model.ChatView
 	f.request("GET", "/chats/"+wiSingleRun.ChatID, nil, 200, &worksChat)
-	if worksChat.Chat.Source != "works" || worksChat.Chat.Title != "Works" || len(worksChat.Sessions) != 3 {
-		t.Fatalf("unexpected unified works Chat: %+v", worksChat)
+	if worksChat.Chat.Source != "user" || len(worksChat.Sessions) != 3 {
+		t.Fatalf("unexpected canonical main Chat for tasks: %+v", worksChat)
+	}
+	sourcesByID := map[string]string{}
+	for _, s := range worksChat.Sessions {
+		sourcesByID[s.ID] = s.Source
+	}
+	if sourcesByID[wiSingleRun.SessionID] != "workItem" || sourcesByID[noteSingleRun.SessionID] != "note" || sourcesByID[extSingleRun.SessionID] != "taskSource" {
+		t.Fatalf("expected per-Topic task source attribution, got %+v", sourcesByID)
 	}
 
-	// Explicit NoteHandover.ChatID still overrides "single" mode.
+	// Establish the foreground main session on agentA's canonical main Chat so an extra
+	// explicitly created Chat used for NoteHandover override stays secondary.
+	f.wait(f.send(wiSingleRun.ChatID, "main", "", "seed canonical main").ID, "completed")
+
+	// Explicit NoteHandover.ChatID still overrides canonical main Chat routing.
 	pinnedChat := f.chat(agentA)
 	f.request("PUT", "/tasks/notes/"+note.ID+"/handover", model.NoteHandover{
 		AgentID: agentA.ID, ChatID: pinnedChat.ID,
@@ -146,11 +157,12 @@ func TestTaskDispatchChatModes(t *testing.T) {
 	})
 	f.wait(pinnedSingleRun.ID, "completed")
 	if pinnedSingleRun.ChatID != pinnedChat.ID || pinnedSingleRun.Operation != "topic" {
-		t.Fatalf("explicit note handover did not override single mode: %+v", pinnedSingleRun)
+		t.Fatalf("explicit note handover did not override canonical main Chat: %+v", pinnedSingleRun)
 	}
 	f.request("PUT", "/tasks/notes/"+note.ID+"/handover", model.NoteHandover{}, 200, nil)
 
-	// 2. "bySource" mode: workItem, note, and external source each get their own dedicated Chat + Topic.
+	// 2. Legacy "bySource" setting still routes all tasks as Topics onto canonical main Chat
+	//    with per-Topic source attribution.
 	f.request("PUT", "/settings/task-dispatch", model.TaskDispatchSettings{ChatMode: model.TaskChatModeBySource}, 200, &settings)
 	if settings.ChatMode != model.TaskChatModeBySource {
 		t.Fatalf("expected bySource mode, got %+v", settings)
@@ -172,34 +184,23 @@ func TestTaskDispatchChatModes(t *testing.T) {
 	})
 	f.wait(extBySourceRun.ID, "completed")
 
-	if wiBySourceRun.ChatID == wiSingleRun.ChatID || wiBySourceRun.ChatID == noteBySourceRun.ChatID ||
-		noteBySourceRun.ChatID == extBySourceRun.ChatID || wiBySourceRun.ChatID == extBySourceRun.ChatID {
-		t.Fatalf("bySource mode did not isolate per-source Chats: wi=%s note=%s ext=%s works=%s",
+	if wiBySourceRun.ChatID != wiSingleRun.ChatID || noteBySourceRun.ChatID != wiSingleRun.ChatID || extBySourceRun.ChatID != wiSingleRun.ChatID {
+		t.Fatalf("tasks should unify onto canonical main Chat: wi=%s note=%s ext=%s canonical=%s",
 			wiBySourceRun.ChatID, noteBySourceRun.ChatID, extBySourceRun.ChatID, wiSingleRun.ChatID)
 	}
-	var wiChat, noteChat, extChat model.ChatView
-	f.request("GET", "/chats/"+wiBySourceRun.ChatID, nil, 200, &wiChat)
-	f.request("GET", "/chats/"+noteBySourceRun.ChatID, nil, 200, &noteChat)
-	f.request("GET", "/chats/"+extBySourceRun.ChatID, nil, 200, &extChat)
-	if wiChat.Chat.Source != "workItem" || wiChat.Chat.Title != "Work items" || wiChat.Sessions[0].Kind != "topic" {
-		t.Fatalf("unexpected bySource workItem Chat: %+v", wiChat)
-	}
-	if noteChat.Chat.Source != "note" || noteChat.Chat.NoteID != note.ID || noteChat.Chat.Title != "Sprint" || noteChat.Sessions[0].Kind != "topic" {
-		t.Fatalf("unexpected bySource note Chat: %+v", noteChat)
-	}
-	if extChat.Chat.Source != "taskSource" || extChat.Chat.TaskSourceID != source.ID || extChat.Chat.Title != "example/mode" || extChat.Sessions[0].Kind != "topic" {
-		t.Fatalf("unexpected bySource external Chat: %+v", extChat)
+	if wiBySourceRun.SessionID == noteBySourceRun.SessionID || noteBySourceRun.SessionID == extBySourceRun.SessionID {
+		t.Fatalf("each task should open a distinct Topic: wi=%s note=%s ext=%s", wiBySourceRun.SessionID, noteBySourceRun.SessionID, extBySourceRun.SessionID)
 	}
 
-	// 3. "newChat" mode: each task creates a standalone source="task" Chat with main session,
-	//    origin-linked work items remain non-intrusive with a conversation Reference,
-	//    and explicit NoteHandover.ChatID still overrides "newChat".
+	// 3. Legacy "newChat" setting also routes tasks as Topics onto canonical main Chat,
+	//    origin-linked work items keep their conversation Reference,
+	//    and explicit NoteHandover.ChatID still overrides routing.
 	f.request("PUT", "/settings/task-dispatch", model.TaskDispatchSettings{ChatMode: model.TaskChatModeNewChat}, 200, &settings)
 	if settings.ChatMode != model.TaskChatModeNewChat {
 		t.Fatalf("expected newChat mode, got %+v", settings)
 	}
 
-	originChat := f.chat(agentA)
+	originChat := f.chat(agentB)
 	originRun := f.wait(f.send(originChat.ID, "main", "", "origin context for newChat mode").ID, "completed")
 	var wiNewChat model.Issue
 	f.request("POST", "/tasks/issues", model.IssueCreate{
@@ -221,31 +222,31 @@ func TestTaskDispatchChatModes(t *testing.T) {
 	})
 	f.wait(extNewRun.ID, "completed")
 
-	if wiNewRun.ChatID == originChat.ID || wiNewRun.ChatID == noteNewRun.ChatID || noteNewRun.ChatID == extNewRun.ChatID {
-		t.Fatalf("newChat mode did not create standalone Chats: wi=%s note=%s ext=%s origin=%s",
-			wiNewRun.ChatID, noteNewRun.ChatID, extNewRun.ChatID, originChat.ID)
+	if wiNewRun.ChatID != wiSingleRun.ChatID || noteNewRun.ChatID != wiSingleRun.ChatID || extNewRun.ChatID != wiSingleRun.ChatID {
+		t.Fatalf("all tasks should unify onto canonical main Chat: wi=%s note=%s ext=%s canonical=%s",
+			wiNewRun.ChatID, noteNewRun.ChatID, extNewRun.ChatID, wiSingleRun.ChatID)
 	}
 	if len(wiNewDone.References) != 1 || wiNewDone.References[0].Kind != "chat" || wiNewDone.References[0].ID != originRun.SessionID {
-		t.Fatalf("origin-linked work item in newChat mode lost its origin Reference: %+v", wiNewDone.References)
+		t.Fatalf("origin-linked work item lost its origin Reference: %+v", wiNewDone.References)
 	}
 	for label, check := range map[string]struct {
-		chatID string
-		taskID string
-		title  string
+		sessionID string
+		source    string
+		taskID    string
+		title     string
 	}{
-		"workItem": {wiNewRun.ChatID, wiNewChat.ID, "WI newChat"},
-		"note":     {noteNewRun.ChatID, noteTaskIDs["Note newChat"], "Note newChat"},
-		"external": {extNewRun.ChatID, extByTitle["Ext newChat"].ID, "Ext newChat"},
+		"workItem": {wiNewRun.SessionID, "workItem", wiNewChat.ID, "WI newChat"},
+		"note":     {noteNewRun.SessionID, "note", noteTaskIDs["Note newChat"], "Note newChat"},
+		"external": {extNewRun.SessionID, "taskSource", extByTitle["Ext newChat"].ID, "Ext newChat"},
 	} {
-		var view model.ChatView
-		f.request("GET", "/chats/"+check.chatID, nil, 200, &view)
-		if view.Chat.Source != "task" || view.Chat.TaskID != check.taskID || view.Chat.Title != check.title ||
-			len(view.Sessions) != 1 || view.Sessions[0].Kind != "main" {
-			t.Fatalf("unexpected newChat view for %s: %+v", label, view)
+		var sview model.SessionView
+		f.request("GET", "/sessions/"+check.sessionID, nil, 200, &sview)
+		if sview.Session.Kind != "topic" || sview.Session.Source != check.source || sview.Session.TaskID != check.taskID || sview.Session.Title != check.title {
+			t.Fatalf("unexpected task Topic session for %s: %+v", label, sview.Session)
 		}
 	}
 
-	// Explicit NoteHandover.ChatID still overrides "newChat" mode.
+	// Explicit NoteHandover.ChatID still overrides routing.
 	f.request("PUT", "/tasks/notes/"+note.ID+"/handover", model.NoteHandover{
 		AgentID: agentA.ID, ChatID: pinnedChat.ID,
 	}, 200, nil)
@@ -255,7 +256,7 @@ func TestTaskDispatchChatModes(t *testing.T) {
 	})
 	f.wait(pinnedNewRun.ID, "completed")
 	if pinnedNewRun.ChatID != pinnedChat.ID || pinnedNewRun.Operation != "topic" {
-		t.Fatalf("explicit note handover did not override newChat mode: %+v", pinnedNewRun)
+		t.Fatalf("explicit note handover did not override routing: %+v", pinnedNewRun)
 	}
 }
 

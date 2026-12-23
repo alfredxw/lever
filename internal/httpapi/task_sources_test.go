@@ -414,21 +414,22 @@ func TestExternalTaskDispatchGroupsBySourceChatAndKeepsOpenTopicOutOfScope(t *te
 	if alphaTwoRun.ChatID != alphaOneRun.ChatID || alphaTwoRun.SessionID == alphaOneRun.SessionID {
 		t.Fatalf("tasks from the same external source did not share one Chat with distinct Topics: one=%+v two=%+v", alphaOneRun, alphaTwoRun)
 	}
-	if betaRun.ChatID == alphaOneRun.ChatID {
-		t.Fatal("tasks from different external sources shared the same Chat")
+	if betaRun.ChatID != alphaOneRun.ChatID || betaRun.SessionID == alphaOneRun.SessionID || betaRun.SessionID == alphaTwoRun.SessionID {
+		t.Fatalf("tasks from different external sources should unify onto canonical main Chat with distinct Topics: alpha1=%+v alpha2=%+v beta=%+v", alphaOneRun, alphaTwoRun, betaRun)
 	}
 
-	var alphaChat, betaChat model.ChatView
-	f.request("GET", "/chats/"+alphaOneRun.ChatID, nil, 200, &alphaChat)
-	f.request("GET", "/chats/"+betaRun.ChatID, nil, 200, &betaChat)
-	if alphaChat.Chat.Source != "taskSource" || alphaChat.Chat.TaskSourceID != alpha.ID || alphaChat.Chat.Title != "example/alpha" || len(alphaChat.Sessions) != 2 {
-		t.Fatalf("unexpected alpha source Chat: %+v", alphaChat)
+	var agentAChat model.ChatView
+	f.request("GET", "/chats/"+alphaOneRun.ChatID, nil, 200, &agentAChat)
+	if agentAChat.Chat.Source != "user" || len(agentAChat.Sessions) != 3 {
+		t.Fatalf("unexpected canonical main Chat for external sources: %+v", agentAChat)
 	}
-	if betaChat.Chat.Source != "taskSource" || betaChat.Chat.TaskSourceID != beta.ID || betaChat.Chat.Title != "example/beta" || len(betaChat.Sessions) != 1 || betaChat.Sessions[0].Kind != "topic" {
-		t.Fatalf("unexpected beta source Chat: %+v", betaChat)
+	for _, s := range agentAChat.Sessions {
+		if s.Kind != "topic" || s.Source != "taskSource" {
+			t.Fatalf("expected taskSource Topic session: %+v", s)
+		}
 	}
 
-	// Dispatching a task from example/alpha to another Agent creates that Agent's own source Chat.
+	// Dispatching a task from example/alpha to another Agent uses that Agent's own canonical main Chat.
 	var otherAgentRes model.IssueDispatchResult
 	f.request("POST", "/tasks/issues/"+byTitle["Alpha untouched"].ID+"/dispatch", model.IssueDispatchInput{
 		CommandID: app.ID(), AgentID: agentB.ID,
@@ -436,7 +437,7 @@ func TestExternalTaskDispatchGroupsBySourceChatAndKeepsOpenTopicOutOfScope(t *te
 	otherAgentRun := *otherAgentRes.Run
 	f.wait(otherAgentRun.ID, "completed")
 	if otherAgentRun.ChatID == alphaOneRun.ChatID {
-		t.Fatal("different Agents shared a taskSource Chat")
+		t.Fatal("different Agents shared a Chat")
 	}
 
 	// Removing example/alpha while its dispatched Topic tasks are still open (done=false) must keep them visible.

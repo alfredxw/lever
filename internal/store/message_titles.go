@@ -85,7 +85,8 @@ func clipChatTitle(text string) string {
 // SeedChatTitle remembers which message supplied the placeholder, including
 // when a Chat starts with a Topic. An explicitly named Chat has no such owner.
 func SeedChatTitle(tx *sql.Tx, chat *model.Chat, run, previous model.Run) error {
-	if run.Quiet || (chat.Source != "user" && chat.Source != "") || (chat.Title != "New chat" && previous.ID == "") {
+	if run.Quiet || run.AutomationID != "" || run.ChannelPrompt != "" || run.Task != nil || run.LocalDelegation || run.ComparisonID != "" ||
+		(chat.Source != "user" && chat.Source != "") || (chat.Title != "New chat" && previous.ID == "") {
 		return nil
 	}
 	var owner sql.NullString
