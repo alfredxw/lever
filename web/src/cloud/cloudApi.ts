@@ -11,7 +11,10 @@ import {
   type EndorsableCloudDevice,
 } from "./crypto";
 
-import type { CloudAccountAvatar } from "@/features/cloud/cloudStatusModel";
+import type {
+  CloudAccountAvatar,
+  CloudReferralSummary,
+} from "@/features/cloud/cloudStatusModel";
 
 export interface CloudAccount {
   id: string;
@@ -39,15 +42,19 @@ export interface CloudEntitlements {
   plan: string;
   status: string;
   provider?: string;
+  planSource?: "free" | "stripe" | "manual" | "referral" | string;
   currentPeriodEnd?: string;
+  referralProUntil?: string;
   maxOnlineHosts: number;
   maxDevices: number;
   monthlyRelayBytes: number;
+  relayUnmetered?: boolean;
   allowPremiumRelay: boolean;
   usedBytesIn: number;
   usedBytesOut: number;
   monthKey?: string;
   checkoutEnabled?: boolean;
+  maxCheckoutEnabled?: boolean;
   portalEnabled?: boolean;
 }
 
@@ -326,13 +333,18 @@ export async function verifyEmailOTP(
   baseUrl: string,
   email: string,
   code: string,
+  referralCode?: string,
 ): Promise<{
   account: CloudAccount;
   session: CloudSessionTokens;
   entitlements: CloudEntitlements;
 }> {
   return cloudFetch(baseUrl, "POST", "/v1/auth/email/verify", {
-    body: { email, code },
+    body: {
+      email,
+      code,
+      ...(referralCode?.trim() ? { referralCode: referralCode.trim() } : {}),
+    },
   });
 }
 
@@ -375,6 +387,7 @@ export async function startOAuthLogin(
     returnUrl?: string;
     codeChallenge?: string;
     intent?: "login" | "link" | "reauth";
+    referralCode?: string;
     accessToken?: string;
   },
 ): Promise<CloudOAuthStartResponse> {
@@ -390,6 +403,9 @@ export async function startOAuthLogin(
         returnUrl: params.returnUrl,
         codeChallenge: params.codeChallenge,
         intent: params.intent ?? "login",
+        ...(params.referralCode?.trim()
+          ? { referralCode: params.referralCode.trim() }
+          : {}),
       },
     },
   );
@@ -632,6 +648,31 @@ export async function createCloudBillingPortal(
   return cloudFetch(baseUrl, "POST", "/v1/billing/portal", {
     accessToken,
     body: { returnUrl },
+  });
+}
+
+export async function getCloudReferrals(
+  baseUrl: string,
+  accessToken: string,
+): Promise<CloudReferralSummary> {
+  return cloudFetch<CloudReferralSummary>(baseUrl, "GET", "/v1/referrals", {
+    accessToken,
+  });
+}
+
+export async function claimCloudReferral(
+  baseUrl: string,
+  accessToken: string,
+  code: string,
+): Promise<{
+  ok: boolean;
+  rewarded: boolean;
+  referral?: CloudReferralSummary;
+  entitlements?: CloudEntitlements;
+}> {
+  return cloudFetch(baseUrl, "POST", "/v1/referrals/claim", {
+    accessToken,
+    body: { code },
   });
 }
 

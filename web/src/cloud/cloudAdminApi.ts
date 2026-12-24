@@ -20,16 +20,18 @@ export interface AdminUserRow {
   avatar?: CloudAccountAvatar;
   status: "active" | "suspended" | string;
   createdAt: string;
-  plan: "free" | "pro" | "team" | string;
+  plan: "free" | "pro" | "max" | string;
   rawPlan: string;
   subStatus: string;
-  provider: "none" | "manual" | "stripe" | "apple" | string;
+  provider: "none" | "manual" | "stripe" | "apple" | "referral" | string;
   externalCustomerId?: string;
   currentPeriodEnd?: string;
+  referralProUntil?: string;
   grantNote?: string;
   maxOnlineHosts: number;
   maxDevices: number;
   monthlyRelayBytes: number;
+  relayUnmetered?: boolean;
   overrideMaxOnlineHosts?: number | null;
   overrideMaxDevices?: number | null;
   overrideMonthlyRelayBytes?: number | null;
@@ -90,13 +92,36 @@ export interface AdminUsersResponse {
 }
 
 export interface AdminPlanConfig {
-  plan: "free" | "pro" | "team" | string;
+  plan: "free" | "pro" | "max" | string;
   maxOnlineHosts: number;
   maxDevices: number;
   monthlyRelayBytes: number;
   allowPremiumRelay: boolean;
   userCount: number;
   updatedAt: string;
+}
+
+export interface AdminReferralRow {
+  id: string;
+  referrerEmail: string;
+  refereeEmail: string;
+  code: string;
+  status: string;
+  rejectReason?: string;
+  rewardDays: number;
+  createdAt: string;
+  rewardedAt?: string;
+}
+
+export interface AdminReferralOverview {
+  totalReferrals: number;
+  pendingReferrals: number;
+  rewardedReferrals: number;
+  rejectedReferrals: number;
+  expiredReferrals: number;
+  totalRewardDaysGranted: number;
+  rewardDaysPerReferral: number;
+  recent: AdminReferralRow[];
 }
 
 export interface AdminAuditLog {
@@ -305,4 +330,11 @@ export function fetchAdminAuditLogs(
     `/v1/admin/audit-logs?page=${page}&pageSize=${pageSize}`,
     { accessToken },
   );
+}
+
+export function fetchAdminReferrals(
+  baseUrl: string,
+  accessToken: string,
+): Promise<AdminReferralOverview> {
+  return cloudFetch(baseUrl, "GET", "/v1/admin/referrals", { accessToken });
 }

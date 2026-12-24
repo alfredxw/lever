@@ -94,7 +94,9 @@ import {
 import {
   accountDisplayName,
   accountInitial as resolveAccountInitial,
+  CLOUD_REFERRALS_QUERY_KEY,
   canShowCloudBillingPortal,
+  canShowCloudMaxUpgrade,
   canShowCloudUpgrade,
   cloudUsagePercent,
   cloudUsedBytes,
@@ -103,9 +105,12 @@ import {
   formatSessionLabel,
   isCustomDisplayName,
   isReauthRequiredError,
+  isRelayQuotaExceeded,
+  isRelayUnmetered,
   type CloudAccountAvatar,
   type CloudVisualState,
 } from "@/features/cloud/cloudStatusModel";
+import { CloudReferralCard } from "@/features/cloud/CloudReferralCard";
 import {
   chatFontSizes,
   chatWidths,
@@ -129,6 +134,7 @@ import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import {
   CloudAPIError,
+  claimCloudReferral,
   confirmCloudEmailChange,
   createCloudBillingPortal,
   createCloudCheckout,
@@ -137,6 +143,7 @@ import {
   generatePKCE,
   getAuthProviders,
   getCloudMe,
+  getCloudReferrals,
   getCloudWebPushState,
   listAuthIdentities,
   listCloudDevices,
@@ -220,7 +227,38 @@ const DEFAULT_CONTROL_PLANE = "https://api.lever.wang";
 const STORAGE_KEY = "lever.cloud.web.session.v1";
 const SAVED_CONTROL_PLANE_KEY = "lever.cloud.controlPlane.v1";
 const OAUTH_PENDING_KEY = "lever.cloud.oauth.pending.v1";
+const REFERRAL_CODE_SESSION_KEY = "lever.cloud.referral.code.v1";
 const MAX_EAGER_CLOUD_TUNNELS = 8;
+
+function sanitizeReferralCodeParam(raw: string | null | undefined): string {
+  const cleaned = (raw ?? "").trim().toUpperCase();
+  return /^[A-Z0-9]{4,16}$/.test(cleaned) ? cleaned : "";
+}
+
+function readInitialReferralCode(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = sanitizeReferralCodeParam(params.get("ref"));
+    if (fromQuery) {
+      sessionStorage.setItem(REFERRAL_CODE_SESSION_KEY, fromQuery);
+      return fromQuery;
+    }
+    return sanitizeReferralCodeParam(
+      sessionStorage.getItem(REFERRAL_CODE_SESSION_KEY),
+    );
+  } catch {
+    return "";
+  }
+}
+
+function clearStoredReferralCode() {
+  try {
+    sessionStorage.removeItem(REFERRAL_CODE_SESSION_KEY);
+  } catch {
+    /* ignore storage errors */
+  }
+}
 
 interface PendingWebOAuth {
   controlPlaneUrl: string;
@@ -553,7 +591,10 @@ function CloudLoginView({
       }),
     [],
   );
-  const [tab, setTab] = useState<LoginTab>("qr");
+  const [referralCode] = useState<string>(() => readInitialReferralCode());
+  const [tab, setTab] = useState<LoginTab>(() =>
+    readInitialReferralCode() ? "email" : "qr",
+  );
   const [ephemeral, setEphemeral] = useState(true);
   const [controlPlaneUrl, setControlPlaneUrl] = useState(initialCp.activeUrl);
   const [pendingControlPlaneUrl, setPendingControlPlaneUrl] = useState<string | null>(
@@ -807,6 +848,7 @@ function CloudLoginView({
         );
         if (cancelled) return;
         saveCustomControlPlane(cp);
+        clearStoredReferralCode();
         onAuthenticated(
           {
             mode: "cloud",
@@ -872,6 +914,7 @@ function CloudLoginView({
         returnUrl,
         codeChallenge: challenge,
         intent: "login",
+        referralCode: referralCode || undefined,
       });
       const safeAuthUrl = assertSafeHttpUrl(started.authUrl);
       const pending: PendingWebOAuth = {
@@ -909,7 +952,12 @@ function CloudLoginView({
     setBusy(true);
     try {
       const cp = resolveActiveControlPlaneForSubmit();
-      const auth = await verifyEmailOTP(cp, email.trim(), otpCode.trim());
+      const auth = await verifyEmailOTP(
+        cp,
+        email.trim(),
+        otpCode.trim(),
+        referralCode || undefined,
+      );
       const id = await generateBrowserIdentity();
       await registerWebEphemeralDevice(
         cp,
@@ -919,6 +967,7 @@ function CloudLoginView({
         deviceName,
       );
       saveCustomControlPlane(cp);
+      clearStoredReferralCode();
       onAuthenticated(
         {
           mode: "cloud",
@@ -1138,6 +1187,11 @@ function CloudLoginView({
 
         {tab === "email" && (
           <div className="flex flex-col gap-3">
+            {referralCode && (
+              <div className="rounded-lg border border-(--surface-border) bg-muted/40 px-3 py-2 text-xs leading-relaxed text-foreground">
+                {t("cloudReferral.loginInviteBanner", { code: referralCode })}
+              </div>
+            )}
             {pendingControlPlaneUrl && (
               <div className="rounded-lg border border-(--surface-border) bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
                 {isZh
@@ -1927,6 +1981,24 @@ function AuthenticatedCloudWorkbench({
     !isTemporaryCloudSession &&
     Boolean(cloudMeQuery.data?.isAdmin);
 
+  const [claimingReferral, setClaimingReferral] = useState(false);
+  const cloudReferralsQuery = useQuery({
+    queryKey: [
+      ...CLOUD_REFERRALS_QUERY_KEY,
+      persisted.mode === "cloud" ? persisted.account.id : "none",
+    ],
+    enabled: persisted.mode === "cloud" && !isTemporaryCloudSession,
+    staleTime: 60_000,
+    queryFn: async () => {
+      const cur = persistedRef.current;
+      if (cur.mode !== "cloud") return null;
+      return await withCloudAuthRetry((token) =>
+        getCloudReferrals(cur.controlPlaneUrl, token),
+      );
+    },
+    retry: false,
+  });
+
   useEffect(() => {
     if (
       cloudDevicesQuery.error instanceof CloudAPIError &&
@@ -2688,23 +2760,30 @@ function AuthenticatedCloudWorkbench({
             </div>
             {persisted.mode === "cloud" &&
               cloudEntitlements &&
-              cloudEntitlements.monthlyRelayBytes > 0 && (
-                <>
-                  <div className="cloud-pop-stat-row">
-                    <span>{t("cloudNav.monthlyTraffic")}</span>
-                    <strong>
-                      {formatCloudBytes(cloudUsed)} /{" "}
-                      {formatCloudBytes(cloudEntitlements.monthlyRelayBytes)}
-                    </strong>
-                  </div>
-                  <div className="cloud-pop-progress" aria-hidden="true">
-                    <div
-                      className="cloud-pop-progress-fill"
-                      style={{ width: `${cloudUsagePct}%` }}
-                    />
-                  </div>
-                </>
-              )}
+              (isRelayUnmetered(cloudEntitlements) ? (
+                <div className="cloud-pop-stat-row">
+                  <span>{t("cloudNav.monthlyTraffic")}</span>
+                  <strong>{t("cloudNav.unmeteredTraffic")}</strong>
+                </div>
+              ) : (
+                cloudEntitlements.monthlyRelayBytes > 0 && (
+                  <>
+                    <div className="cloud-pop-stat-row">
+                      <span>{t("cloudNav.monthlyTraffic")}</span>
+                      <strong>
+                        {formatCloudBytes(cloudUsed)} /{" "}
+                        {formatCloudBytes(cloudEntitlements.monthlyRelayBytes)}
+                      </strong>
+                    </div>
+                    <div className="cloud-pop-progress" aria-hidden="true">
+                      <div
+                        className="cloud-pop-progress-fill"
+                        style={{ width: `${cloudUsagePct}%` }}
+                      />
+                    </div>
+                  </>
+                )
+              ))}
             {persisted.mode === "cloud" && verifiedHosts.length > 0 && (
               <div className="cloud-pop-devices">
                 {verifiedHosts.slice(0, 4).map((host) => {
@@ -3793,6 +3872,48 @@ function AuthenticatedCloudWorkbench({
                     </SettingsGroup>
                   )}
 
+                  {persisted.mode === "cloud" && !isTemporaryCloudSession && (
+                    <CloudReferralCard
+                      summary={cloudReferralsQuery.data ?? undefined}
+                      loading={cloudReferralsQuery.isLoading}
+                      isClaiming={claimingReferral}
+                      onClaim={async (code) => {
+                        setClaimingReferral(true);
+                        try {
+                          const res = await withCloudAuthRetry((tok) =>
+                            claimCloudReferral(
+                              persisted.controlPlaneUrl,
+                              tok,
+                              code,
+                            ),
+                          );
+                          toast.success(
+                            res.rewarded
+                              ? t("cloudReferral.claimSuccessRewarded", {
+                                  days: res.referral?.rewardDays || 14,
+                                })
+                              : t("cloudReferral.claimSuccessPending"),
+                          );
+                          await Promise.all([
+                            qc.invalidateQueries({
+                              queryKey: CLOUD_REFERRALS_QUERY_KEY,
+                            }),
+                            qc.invalidateQueries({
+                              queryKey: ["cloud-web:me"],
+                            }),
+                          ]);
+                        } catch (err) {
+                          toast.error(
+                            err instanceof Error ? err.message : String(err),
+                          );
+                          throw err;
+                        } finally {
+                          setClaimingReferral(false);
+                        }
+                      }}
+                    />
+                  )}
+
                   <SettingsGroup
                     title={
                       isTemporaryCloudSession
@@ -3805,13 +3926,18 @@ function AuthenticatedCloudWorkbench({
                         title={persisted.account.email}
                         description={
                           entitlements
-                            ? t("cloudWeb.planUsageSummary", {
-                                plan: entitlements.plan.toUpperCase(),
-                                used: formatBytes(usedBytes),
-                                quota: formatBytes(
-                                  entitlements.monthlyRelayBytes,
-                                ),
-                              })
+                            ? isRelayUnmetered(entitlements)
+                              ? t("cloudWeb.planUnmeteredSummary", {
+                                  plan: entitlements.plan.toUpperCase(),
+                                  hosts: entitlements.maxOnlineHosts || 10,
+                                })
+                              : t("cloudWeb.planUsageSummary", {
+                                  plan: entitlements.plan.toUpperCase(),
+                                  used: formatBytes(usedBytes),
+                                  quota: formatBytes(
+                                    entitlements.monthlyRelayBytes,
+                                  ),
+                                })
                             : t("cloudWeb.e2eeSessionDesc")
                         }
                       >
@@ -3830,75 +3956,121 @@ function AuthenticatedCloudWorkbench({
                       </div>
                     )}
                     {persisted.mode === "cloud" &&
+                      isRelayQuotaExceeded(entitlements) && (
+                        <div className="px-4 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                          {t("cloudAccount.planQuotaExceededHint")}
+                        </div>
+                      )}
+                    {persisted.mode === "cloud" &&
                       !isTemporaryCloudSession &&
                       (canShowCloudUpgrade(entitlements) ||
+                        canShowCloudMaxUpgrade(entitlements) ||
                         canShowCloudBillingPortal(entitlements)) && (
                         <SettingsRow
                           title={t("cloudAccount.planGroup")}
                           description={
                             entitlements
-                              ? t("cloudWeb.planUsageSummary", {
-                                  plan: entitlements.plan.toUpperCase(),
-                                  used: formatBytes(usedBytes),
-                                  quota: formatBytes(
-                                    entitlements.monthlyRelayBytes,
-                                  ),
-                                })
+                              ? isRelayUnmetered(entitlements)
+                                ? t("cloudWeb.planUnmeteredSummary", {
+                                    plan: entitlements.plan.toUpperCase(),
+                                    hosts: entitlements.maxOnlineHosts || 10,
+                                  })
+                                : t("cloudWeb.planUsageSummary", {
+                                    plan: entitlements.plan.toUpperCase(),
+                                    used: formatBytes(usedBytes),
+                                    quota: formatBytes(
+                                      entitlements.monthlyRelayBytes,
+                                    ),
+                                  })
                               : undefined
                           }
                         >
-                          {canShowCloudUpgrade(entitlements) ? (
-                            <Button
-                              type="button"
-                              size="sm"
-                              onClick={async () => {
-                                try {
-                                  const tok = await getValidAccessToken();
-                                  const { url } = await createCloudCheckout(
-                                    persisted.controlPlaneUrl,
-                                    tok,
-                                    "pro",
-                                  );
-                                  if (url) openSafeExternalUrl(url);
-                                } catch (err) {
-                                  toast.error(
-                                    err instanceof Error
-                                      ? err.message
-                                      : String(err),
-                                  );
-                                }
-                              }}
-                            >
-                              <ExternalLink data-icon="inline-start" />
-                              {t("cloudNav.upgradePro")}
-                            </Button>
-                          ) : (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              onClick={async () => {
-                                try {
-                                  const tok = await getValidAccessToken();
-                                  const { url } =
-                                    await createCloudBillingPortal(
+                          <div className="flex flex-wrap items-center gap-2">
+                            {canShowCloudUpgrade(entitlements) && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                onClick={async () => {
+                                  try {
+                                    const tok = await getValidAccessToken();
+                                    const { url } = await createCloudCheckout(
                                       persisted.controlPlaneUrl,
                                       tok,
+                                      "pro",
                                     );
-                                  if (url) openSafeExternalUrl(url);
-                                } catch (err) {
-                                  toast.error(
-                                    err instanceof Error
-                                      ? err.message
-                                      : String(err),
-                                  );
+                                    if (url) openSafeExternalUrl(url);
+                                  } catch (err) {
+                                    toast.error(
+                                      err instanceof Error
+                                        ? err.message
+                                        : String(err),
+                                    );
+                                  }
+                                }}
+                              >
+                                <ExternalLink data-icon="inline-start" />
+                                {t("cloudNav.upgradePro")}
+                              </Button>
+                            )}
+                            {canShowCloudMaxUpgrade(entitlements) && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant={
+                                  canShowCloudUpgrade(entitlements)
+                                    ? "outline"
+                                    : "default"
                                 }
-                              }}
-                            >
-                              <ExternalLink data-icon="inline-start" />
-                              {t("cloudNav.manageBilling")}
-                            </Button>
-                          )}
+                                onClick={async () => {
+                                  try {
+                                    const tok = await getValidAccessToken();
+                                    const { url } = await createCloudCheckout(
+                                      persisted.controlPlaneUrl,
+                                      tok,
+                                      "max",
+                                    );
+                                    if (url) openSafeExternalUrl(url);
+                                  } catch (err) {
+                                    toast.error(
+                                      err instanceof Error
+                                        ? err.message
+                                        : String(err),
+                                    );
+                                  }
+                                }}
+                              >
+                                <ExternalLink data-icon="inline-start" />
+                                {t("cloudNav.upgradeMax")}
+                              </Button>
+                            )}
+                            {canShowCloudBillingPortal(entitlements) && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                onClick={async () => {
+                                  try {
+                                    const tok = await getValidAccessToken();
+                                    const { url } =
+                                      await createCloudBillingPortal(
+                                        persisted.controlPlaneUrl,
+                                        tok,
+                                      );
+                                    if (url) openSafeExternalUrl(url);
+                                  } catch (err) {
+                                    toast.error(
+                                      err instanceof Error
+                                        ? err.message
+                                        : String(err),
+                                    );
+                                  }
+                                }}
+                              >
+                                <ExternalLink data-icon="inline-start" />
+                                {t("cloudNav.manageBilling")}
+                              </Button>
+                            )}
+                          </div>
                         </SettingsRow>
                       )}
                     <SettingsRow

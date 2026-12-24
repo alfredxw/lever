@@ -4,7 +4,9 @@ import {
   accountDisplayName,
   accountInitial,
   activeCloudDevices,
+  buildReferralInstallPrompt,
   canShowCloudBillingPortal,
+  canShowCloudMaxUpgrade,
   canShowCloudUpgrade,
   cloudUsagePercent,
   cloudUsedBytes,
@@ -16,6 +18,8 @@ import {
   getAccountAvatarColor,
   isPrivateRelayEmail,
   isReauthRequiredError,
+  isRelayQuotaExceeded,
+  isRelayUnmetered,
   isWebCloudPlatform,
   pendingCloudEndorsementDevices,
   splitSafetyCode,
@@ -148,19 +152,68 @@ test("activeCloudDevices filters revoked devices and prioritizes current then on
   );
 });
 
-test("canShowCloudUpgrade and canShowCloudBillingPortal hide unconfigured billing actions", () => {
+test("canShowCloudUpgrade, canShowCloudMaxUpgrade, and canShowCloudBillingPortal respect Free/Pro/Max and referral Pro", () => {
   assert.equal(canShowCloudUpgrade(undefined), false);
   assert.equal(canShowCloudUpgrade({ plan: "free" }), false);
   assert.equal(canShowCloudUpgrade({ plan: "free", checkoutEnabled: false }), false);
   assert.equal(canShowCloudUpgrade({ plan: "free", checkoutEnabled: true }), true);
   assert.equal(canShowCloudUpgrade({ plan: "pro", checkoutEnabled: true }), false);
+  // Referral Pro users can still subscribe to paid Pro
+  assert.equal(
+    canShowCloudUpgrade({ plan: "pro", planSource: "referral", checkoutEnabled: true }),
+    true,
+  );
+
+  assert.equal(canShowCloudMaxUpgrade(undefined), false);
+  assert.equal(canShowCloudMaxUpgrade({ plan: "free", maxCheckoutEnabled: true }), true);
+  assert.equal(canShowCloudMaxUpgrade({ plan: "pro", maxCheckoutEnabled: true }), true);
+  assert.equal(canShowCloudMaxUpgrade({ plan: "max", maxCheckoutEnabled: true }), false);
+  assert.equal(canShowCloudMaxUpgrade({ plan: "pro", maxCheckoutEnabled: false }), false);
 
   assert.equal(canShowCloudBillingPortal(undefined), false);
   assert.equal(canShowCloudBillingPortal({ plan: "free", portalEnabled: true }), false);
   assert.equal(canShowCloudBillingPortal({ plan: "pro" }), false);
   assert.equal(canShowCloudBillingPortal({ plan: "pro", portalEnabled: false }), false);
   assert.equal(canShowCloudBillingPortal({ plan: "pro", portalEnabled: true }), true);
-  assert.equal(canShowCloudBillingPortal({ plan: "team", portalEnabled: true }), true);
+  assert.equal(canShowCloudBillingPortal({ plan: "max", portalEnabled: true }), true);
+  assert.equal(
+    canShowCloudBillingPortal({ plan: "pro", planSource: "referral", portalEnabled: true }),
+    false,
+  );
+});
+
+test("isRelayUnmetered, isRelayQuotaExceeded, and buildReferralInstallPrompt behave as expected", () => {
+  assert.equal(isRelayUnmetered(undefined), false);
+  assert.equal(isRelayUnmetered({ plan: "free", monthlyRelayBytes: 10 * 1024 ** 3 }), false);
+  assert.equal(isRelayUnmetered({ plan: "pro", monthlyRelayBytes: 0, relayUnmetered: true }), true);
+  assert.equal(isRelayUnmetered({ plan: "max", monthlyRelayBytes: 0 }), true);
+
+  assert.equal(
+    isRelayQuotaExceeded({
+      plan: "free",
+      monthlyRelayBytes: 1000,
+      usedBytesIn: 600,
+      usedBytesOut: 400,
+    }),
+    true,
+  );
+  assert.equal(
+    isRelayQuotaExceeded({
+      plan: "pro",
+      monthlyRelayBytes: 0,
+      relayUnmetered: true,
+      usedBytesIn: 999999,
+      usedBytesOut: 0,
+    }),
+    false,
+  );
+
+  const zhPrompt = buildReferralInstallPrompt("AB12CD34", "https://lever.wang/?ref=AB12CD34", "zh-CN", 14);
+  assert.match(zhPrompt, /AB12CD34/);
+  assert.match(zhPrompt, /14/);
+  const enPrompt = buildReferralInstallPrompt("AB12CD34", "https://lever.wang/?ref=AB12CD34", "en-US", 14);
+  assert.match(enPrompt, /AB12CD34/);
+  assert.match(enPrompt, /14 days/);
 });
 
 test("accountDisplayName & accountInitial respect custom name, skip private relay emails, and fall back cleanly", () => {

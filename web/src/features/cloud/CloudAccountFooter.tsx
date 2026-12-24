@@ -39,6 +39,7 @@ import {
   cloudUsedBytes,
   deriveCloudVisualState,
   formatCloudBytes,
+  isRelayUnmetered,
   summarizePendingDeviceNames,
   type CloudAccountAvatar,
   type CloudAuthProvidersResponse,
@@ -784,23 +785,29 @@ export function CloudAccountFooter({
             />
           </button>
         </div>
-        {entitlements && entitlements.monthlyRelayBytes > 0 && (
-          <>
+        {entitlements &&
+          (isRelayUnmetered(entitlements) ? (
             <div className="cloud-pop-stat-row">
               <span>{t("cloudNav.monthlyTraffic")}</span>
-              <strong>
-                {formatCloudBytes(usedBytes)} /{" "}
-                {formatCloudBytes(entitlements.monthlyRelayBytes)}
-              </strong>
+              <strong>{t("cloudNav.unmeteredTraffic")}</strong>
             </div>
-            <div className="cloud-pop-progress" aria-hidden="true">
-              <div
-                className="cloud-pop-progress-fill"
-                style={{ width: `${usagePercent}%` }}
-              />
-            </div>
-          </>
-        )}
+          ) : entitlements.monthlyRelayBytes > 0 ? (
+            <>
+              <div className="cloud-pop-stat-row">
+                <span>{t("cloudNav.monthlyTraffic")}</span>
+                <strong>
+                  {formatCloudBytes(usedBytes)} /{" "}
+                  {formatCloudBytes(entitlements.monthlyRelayBytes)}
+                </strong>
+              </div>
+              <div className="cloud-pop-progress" aria-hidden="true">
+                <div
+                  className="cloud-pop-progress-fill"
+                  style={{ width: `${usagePercent}%` }}
+                />
+              </div>
+            </>
+          ) : null)}
         {devices.length > 0 && (
           <div className="cloud-pop-devices">
             {devices.slice(0, MAX_CHIP_DEVICES).map((dev) => (

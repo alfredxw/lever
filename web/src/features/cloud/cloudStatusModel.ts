@@ -7,14 +7,61 @@ export interface CloudAccountAvatar {
 export interface CloudEntitlements {
   plan: string;
   status: string;
+  provider?: string;
+  planSource?: "free" | "stripe" | "manual" | "referral" | string;
   maxOnlineHosts: number;
   maxDevices: number;
   monthlyRelayBytes: number;
+  relayUnmetered?: boolean;
+  allowPremiumRelay?: boolean;
+  currentPeriodEnd?: string;
+  referralProUntil?: string;
   usedBytesIn: number;
   usedBytesOut: number;
   monthKey?: string;
   checkoutEnabled?: boolean;
+  maxCheckoutEnabled?: boolean;
   portalEnabled?: boolean;
+}
+
+export interface CloudReferralItem {
+  id: string;
+  refereeEmail: string;
+  status: "pending_host" | "rewarded" | "rejected" | "expired" | string;
+  rewardDays: number;
+  rewardType?: string;
+  creditCents?: number;
+  createdAt: string;
+  activatedAt?: string;
+  rewardedAt?: string;
+}
+
+export interface CloudReferredByInfo {
+  code: string;
+  referrerEmail: string;
+  status: "pending_host" | "rewarded" | "rejected" | "expired" | string;
+  rewardDays: number;
+  createdAt: string;
+  rewardedAt?: string;
+}
+
+export interface CloudReferralSummary {
+  code: string;
+  inviteUrl: string;
+  rewardDays: number;
+  maxYearlyRewards: number;
+  claimWindowDays: number;
+  activateWindowDays: number;
+  rewardedCount: number;
+  pendingCount: number;
+  totalRewardDays: number;
+  totalCreditCents?: number;
+  yearlyRewardedCount: number;
+  remainingYearlyRewards: number;
+  canClaim: boolean;
+  claimDeadline?: string;
+  referredBy?: CloudReferredByInfo;
+  items: CloudReferralItem[];
 }
 
 export interface CloudDeviceView {
@@ -122,6 +169,7 @@ export const CLOUD_SECURITY_QUERY_KEY = [
   "cloud-status",
   "security",
 ] as const;
+export const CLOUD_REFERRALS_QUERY_KEY = ["remote", "cloud-referrals"] as const;
 
 export interface AccountAvatarColorSpec {
   id: string;
@@ -420,22 +468,68 @@ export function deriveCloudVisualState(cloud?: CloudStatus): CloudVisualState {
   return "offline";
 }
 
+export function isRelayUnmetered(
+  entitlements?: Pick<CloudEntitlements, "monthlyRelayBytes" | "relayUnmetered">,
+): boolean {
+  if (!entitlements) return false;
+  return (
+    entitlements.relayUnmetered === true ||
+    !Number.isFinite(entitlements.monthlyRelayBytes) ||
+    entitlements.monthlyRelayBytes <= 0
+  );
+}
+
+export function isRelayQuotaExceeded(
+  entitlements?: Pick<
+    CloudEntitlements,
+    "monthlyRelayBytes" | "relayUnmetered" | "usedBytesIn" | "usedBytesOut"
+  >,
+): boolean {
+  if (!entitlements || isRelayUnmetered(entitlements)) return false;
+  return cloudUsedBytes(entitlements) >= entitlements.monthlyRelayBytes;
+}
+
+export function buildReferralInstallPrompt(
+  code: string,
+  inviteUrl: string,
+  locale: string,
+  rewardDays = 14,
+): string {
+  const cleanCode = code.trim().toUpperCase();
+  const isZh = locale.toLowerCase().startsWith("zh");
+  if (isZh) {
+    return `帮我在这台电脑上安装并配置 Lever（https://github.com/alfredxw/lever）：\n\n1. 先查看仓库 README 和 GitHub Releases，直接安装适配我当前系统的 Lever 桌面安装包；若没有预编译包再按源码构建并启动。\n2. 启动后确认已检测到的本机运行时 CLI（如 Codex、Claude Code、Pi、Antigravity 等）。\n3. 提醒我登录 Lever Cloud 账号并在 7 天内填写好友邀请码 ${cleanCode}（或通过 ${inviteUrl} 登录），绑定首台电脑后双方各得 ${rewardDays} 天不限流量 Pro。`;
+  }
+  return `Install and set up Lever (https://github.com/alfredxw/lever) on this machine:\n\n1. Check the README and GitHub Releases first and install the Lever desktop package for my OS (or build from source if unavailable), then launch Lever.\n2. Confirm which local runtime CLIs (such as Codex, Claude Code, Pi, or Antigravity) are detected.\n3. Remind me to sign in to Lever Cloud and enter referral code ${cleanCode} within 7 days (or sign in via ${inviteUrl}) so both of us receive ${rewardDays} days of unmetered Pro once this host connects.`;
+}
+
 export function canShowCloudUpgrade(
-  entitlements?: Pick<CloudEntitlements, "plan" | "checkoutEnabled">,
+  entitlements?: Pick<CloudEntitlements, "plan" | "planSource" | "checkoutEnabled">,
 ): boolean {
   return Boolean(
     entitlements &&
-      entitlements.plan === "free" &&
+      (entitlements.plan === "free" || entitlements.planSource === "referral") &&
       entitlements.checkoutEnabled === true,
   );
 }
 
+export function canShowCloudMaxUpgrade(
+  entitlements?: Pick<CloudEntitlements, "plan" | "maxCheckoutEnabled">,
+): boolean {
+  return Boolean(
+    entitlements &&
+      entitlements.plan !== "max" &&
+      entitlements.maxCheckoutEnabled === true,
+  );
+}
+
 export function canShowCloudBillingPortal(
-  entitlements?: Pick<CloudEntitlements, "plan" | "portalEnabled">,
+  entitlements?: Pick<CloudEntitlements, "plan" | "planSource" | "portalEnabled">,
 ): boolean {
   return Boolean(
     entitlements &&
       entitlements.plan !== "free" &&
+      entitlements.planSource !== "referral" &&
       entitlements.portalEnabled === true,
   );
 }

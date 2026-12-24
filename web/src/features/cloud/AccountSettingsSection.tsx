@@ -45,6 +45,7 @@ import {
 } from "@/features/settings/SettingsControls";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { AccountAvatar } from "./AccountAvatar";
+import { CloudReferralCard } from "./CloudReferralCard";
 import { assertSafeHttpUrl, openSafeExternalUrl } from "./safeHttpUrl";
 import {
   ChangeEmailDialog,
@@ -53,11 +54,13 @@ import {
   StepUpReauthDialog,
 } from "./AccountDialogs";
 import {
+  CLOUD_REFERRALS_QUERY_KEY,
   CLOUD_SECURITY_QUERY_KEY,
   CLOUD_STATUS_QUERY_KEY,
   accountDisplayName,
   activeCloudDevices,
   canShowCloudBillingPortal,
+  canShowCloudMaxUpgrade,
   canShowCloudUpgrade,
   cloudUsagePercent,
   cloudUsedBytes,
@@ -67,8 +70,11 @@ import {
   isCustomDisplayName,
   isPrivateRelayEmail,
   isReauthRequiredError,
+  isRelayQuotaExceeded,
+  isRelayUnmetered,
   type CloudAccountAvatar,
   type CloudAuthProvidersResponse,
+  type CloudReferralSummary,
   type CloudStatus,
   type PendingDesktopOAuth,
 } from "./cloudStatusModel";
@@ -104,6 +110,42 @@ export function AccountSettingsSection({
   const cloud = cloudQuery.data;
   const visualState = deriveCloudVisualState(cloud);
   const signedIn = visualState !== "signed-out";
+
+  const referralsQuery = useQuery({
+    queryKey: CLOUD_REFERRALS_QUERY_KEY,
+    enabled: visible && signedIn && !cloud?.ephemeral,
+    queryFn: () =>
+      api<CloudReferralSummary>("/remote", {
+        action: "cloud_referrals",
+      }),
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const claimReferralMutation = useMutation({
+    mutationFn: (code: string) =>
+      api<{
+        ok: boolean;
+        rewarded: boolean;
+        referral?: CloudReferralSummary;
+      }>("/remote", {
+        action: "cloud_referral_claim",
+        cloud: { referralCode: code },
+      }),
+    onSuccess: (res) => {
+      const days = res.referral?.rewardDays ?? referralsQuery.data?.rewardDays ?? 14;
+      toast.success(
+        res.rewarded
+          ? t("cloudReferral.claimSuccessRewarded", { days })
+          : t("cloudReferral.claimSuccessPending"),
+      );
+      void qc.invalidateQueries({ queryKey: CLOUD_REFERRALS_QUERY_KEY });
+      void qc.invalidateQueries({ queryKey: CLOUD_STATUS_QUERY_KEY });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
 
   // Sign-in form state (when signed out)
   const [loginEmail, setLoginEmail] = useState("");
@@ -521,6 +563,9 @@ export function AccountSettingsSection({
   const entitlements = cloud?.entitlements;
   const usedBytes = cloudUsedBytes(entitlements);
   const usagePercent = cloudUsagePercent(entitlements);
+  const unmeteredRelay = isRelayUnmetered(entitlements);
+  const quotaExceeded = isRelayQuotaExceeded(entitlements);
+  const unlimitedDevices = !entitlements || entitlements.maxDevices <= 0;
   const devicePercent =
     entitlements && entitlements.maxDevices > 0
       ? Math.min(100, (devices.length / entitlements.maxDevices) * 100)
@@ -536,8 +581,19 @@ export function AccountSettingsSection({
 
   const planTierBadge = (() => {
     const plan = (entitlements?.plan ?? "").toLowerCase();
+    if (entitlements?.planSource === "referral" && entitlements.referralProUntil) {
+      const d = new Date(entitlements.referralProUntil);
+      const formatted = Number.isNaN(d.getTime())
+        ? entitlements.referralProUntil.slice(0, 10)
+        : d.toLocaleDateString(i18n.resolvedLanguage, {
+            month: "short",
+            day: "numeric",
+          });
+      return t("cloudAccount.planReferralBadge", { date: formatted });
+    }
     if (plan === "free") return t("cloudAccount.planPersonalFree");
     if (plan === "pro") return t("cloudAccount.planProBadge");
+    if (plan === "max") return t("cloudAccount.planMaxBadge");
     return entitlements?.plan ? entitlements.plan.toUpperCase() : "";
   })();
 
@@ -1037,78 +1093,95 @@ export function AccountSettingsSection({
                 </p>
               </div>
 
-              {canShowCloudUpgrade(entitlements) ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={cloudActionMutation.isPending}
-                  onClick={() =>
-                    cloudActionMutation.mutate({
-                      action: "cloud_checkout",
-                      cloud: { plan: "pro" },
-                    })
-                  }
-                >
-                  <ExternalLink data-icon="inline-start" />
-                  {t("cloudNav.upgradePro")}
-                </Button>
-              ) : canShowCloudBillingPortal(entitlements) ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={cloudActionMutation.isPending}
-                  onClick={() =>
-                    cloudActionMutation.mutate({ action: "cloud_portal" })
-                  }
-                >
-                  <ExternalLink data-icon="inline-start" />
-                  {t("cloudNav.manageBilling")}
-                </Button>
-              ) : null}
+              <div className="flex flex-wrap items-center gap-2">
+                {canShowCloudUpgrade(entitlements) && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={cloudActionMutation.isPending}
+                    onClick={() =>
+                      cloudActionMutation.mutate({
+                        action: "cloud_checkout",
+                        cloud: { plan: "pro" },
+                      })
+                    }
+                  >
+                    <ExternalLink data-icon="inline-start" />
+                    {t("cloudNav.upgradePro")}
+                  </Button>
+                )}
+                {canShowCloudMaxUpgrade(entitlements) && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={canShowCloudUpgrade(entitlements) ? "outline" : "default"}
+                    disabled={cloudActionMutation.isPending}
+                    onClick={() =>
+                      cloudActionMutation.mutate({
+                        action: "cloud_checkout",
+                        cloud: { plan: "max" },
+                      })
+                    }
+                  >
+                    <ExternalLink data-icon="inline-start" />
+                    {t("cloudNav.upgradeMax")}
+                  </Button>
+                )}
+                {canShowCloudBillingPortal(entitlements) && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={cloudActionMutation.isPending}
+                    onClick={() =>
+                      cloudActionMutation.mutate({ action: "cloud_portal" })
+                    }
+                  >
+                    <ExternalLink data-icon="inline-start" />
+                    {t("cloudNav.manageBilling")}
+                  </Button>
+                )}
+              </div>
             </div>
 
-            <div className="account-quota-grid">
-              {entitlements.monthlyRelayBytes > 0 && (
-                <div className="account-quota-metric">
-                  <span className="text-[11.5px] font-medium text-muted-foreground">
-                    {t("cloudAccount.quotaRelayTraffic")}
-                  </span>
-                  <div className="flex items-baseline gap-1 text-[15px] font-semibold tracking-tight text-foreground tabular-nums">
-                    <span>{formatCloudBytes(usedBytes)}</span>
-                    <span className="text-xs font-normal text-muted-foreground">
-                      / {formatCloudBytes(entitlements.monthlyRelayBytes)}
-                    </span>
-                  </div>
-                  <div className="h-1 overflow-hidden rounded-full bg-control-selected">
-                    <div
-                      className="h-full rounded-full bg-foreground/72 transition-all"
-                      style={{
-                        width: `${Math.max(usedBytes > 0 ? 4 : 0, usagePercent)}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
+            {quotaExceeded && (
+              <div className="border-t border-(--surface-border) bg-(--status-attention)/10 px-5 py-2.5 text-xs leading-relaxed text-(--status-attention)">
+                {t("cloudAccount.planQuotaExceededHint")}
+              </div>
+            )}
 
+            <div className="account-quota-grid">
               <div className="account-quota-metric">
                 <span className="text-[11.5px] font-medium text-muted-foreground">
-                  {t("cloudAccount.quotaDevicesLabel")}
+                  {t("cloudAccount.quotaRelayTraffic")}
                 </span>
-                <div className="flex items-baseline gap-1 text-[15px] font-semibold tracking-tight text-foreground tabular-nums">
-                  <span>{devices.length}</span>
-                  <span className="text-xs font-normal text-muted-foreground">
-                    {t("cloudAccount.quotaCountOf", {
-                      max: entitlements.maxDevices,
-                    })}
-                  </span>
-                </div>
-                <div className="h-1 overflow-hidden rounded-full bg-control-selected">
-                  <div
-                    className="h-full rounded-full bg-foreground/72 transition-all"
-                    style={{ width: `${devicePercent}%` }}
-                  />
-                </div>
+                {unmeteredRelay ? (
+                  <>
+                    <div className="flex items-baseline gap-1.5 text-[15px] font-semibold tracking-tight text-foreground">
+                      <span>{t("cloudAccount.quotaUnmetered")}</span>
+                    </div>
+                    <span className="text-[11px] text-muted-foreground">
+                      {t("cloudAccount.quotaUnmeteredDesc")}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-baseline gap-1 text-[15px] font-semibold tracking-tight text-foreground tabular-nums">
+                      <span>{formatCloudBytes(usedBytes)}</span>
+                      <span className="text-xs font-normal text-muted-foreground">
+                        / {formatCloudBytes(entitlements.monthlyRelayBytes)}
+                      </span>
+                    </div>
+                    <div className="h-1 overflow-hidden rounded-full bg-control-selected">
+                      <div
+                        className="h-full rounded-full bg-foreground/72 transition-all"
+                        style={{
+                          width: `${Math.max(usedBytes > 0 ? 4 : 0, usagePercent)}%`,
+                        }}
+                      />
+                    </div>
+                  </>
+                )}
               </div>
 
               <div className="account-quota-metric">
@@ -1130,8 +1203,48 @@ export function AccountSettingsSection({
                   />
                 </div>
               </div>
+
+              <div className="account-quota-metric">
+                <span className="text-[11.5px] font-medium text-muted-foreground">
+                  {t("cloudAccount.quotaDevicesLabel")}
+                </span>
+                <div className="flex items-baseline gap-1 text-[15px] font-semibold tracking-tight text-foreground tabular-nums">
+                  <span>{devices.length}</span>
+                  <span className="text-xs font-normal text-muted-foreground">
+                    {unlimitedDevices
+                      ? `/ ${t("cloudAccount.quotaUnlimited")}`
+                      : t("cloudAccount.quotaCountOf", {
+                          max: entitlements.maxDevices,
+                        })}
+                  </span>
+                </div>
+                {!unlimitedDevices && (
+                  <div className="h-1 overflow-hidden rounded-full bg-control-selected">
+                    <div
+                      className="h-full rounded-full bg-foreground/72 transition-all"
+                      style={{ width: `${devicePercent}%` }}
+                    />
+                  </div>
+                )}
+              </div>
             </div>
           </div>
+        </section>
+      )}
+
+      {!cloud?.ephemeral && (
+        <section className="settings-section" aria-labelledby="account-referral-heading">
+          <div className="settings-section-heading">
+            <h3 id="account-referral-heading">{t("cloudReferral.groupTitle")}</h3>
+          </div>
+          <CloudReferralCard
+            summary={referralsQuery.data}
+            loading={referralsQuery.isLoading}
+            isClaiming={claimReferralMutation.isPending}
+            onClaim={async (code) => {
+              await claimReferralMutation.mutateAsync(code);
+            }}
+          />
         </section>
       )}
 

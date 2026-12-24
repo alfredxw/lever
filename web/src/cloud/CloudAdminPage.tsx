@@ -46,6 +46,7 @@ import {
   fetchAdminAuditLogs,
   fetchAdminOverview,
   fetchAdminPlans,
+  fetchAdminReferrals,
   fetchAdminUserDetail,
   fetchAdminUsers,
   resetAdminUserUsage,
@@ -102,7 +103,8 @@ function userUsagePct(u: Pick<AdminUserRow, "usedBytesIn" | "usedBytesOut" | "mo
 }
 
 function bytesToGiBInput(bytes?: number | null): string {
-  if (!bytes || bytes <= 0) return "";
+  if (bytes == null || bytes < 0) return "";
+  if (bytes === 0) return "0";
   const gib = bytes / GIB;
   return Number.isInteger(gib) ? String(gib) : gib.toFixed(1);
 }
@@ -125,7 +127,7 @@ function PlanBadge({
   const { t } = useTranslation();
   const normalized = plan.toLowerCase();
   const colorCls =
-    normalized === "team"
+    normalized === "max"
       ? "bg-[#6c52a3]/12 text-[#6c52a3] dark:bg-[#b79aee]/15 dark:text-[#b79aee]"
       : normalized === "pro"
         ? "bg-[#3d5ea8]/12 text-[#3d5ea8] dark:bg-[#87a8f0]/15 dark:text-[#87a8f0]"
@@ -133,9 +135,11 @@ function PlanBadge({
   const srcLabel =
     provider === "stripe"
       ? ` · ${t("cloudAdmin.sourceStripe")}`
-      : provider === "manual"
-        ? ` · ${t("cloudAdmin.sourceManual")}`
-        : "";
+      : provider === "referral"
+        ? ` · ${t("cloudAdmin.sourceReferral")}`
+        : provider === "manual"
+          ? ` · ${t("cloudAdmin.sourceManual")}`
+          : "";
   return (
     <Badge
       variant="secondary"
@@ -198,7 +202,7 @@ export default function CloudAdminPage({
   // Users table controls
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
-  const [planFilter, setPlanFilter] = useState<"all" | "free" | "pro" | "team">("all");
+  const [planFilter, setPlanFilter] = useState<"all" | "free" | "pro" | "max">("all");
   const [sourceFilter, setSourceFilter] = useState<"all" | "attention" | "manual" | "stripe" | "suspended">("all");
   const [sortField, setSortField] = useState<"usage" | "hosts" | "created">("usage");
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
@@ -212,7 +216,7 @@ export default function CloudAdminPage({
 
   // Inspector drawer state
   const [drawerUserId, setDrawerUserId] = useState<string | null>(null);
-  const [draftPlan, setDraftPlan] = useState<"free" | "pro" | "team">("free");
+  const [draftPlan, setDraftPlan] = useState<"free" | "pro" | "max">("free");
   const [draftDur, setDraftDur] = useState<DurationPreset>("permanent");
   const [draftCustomDate, setDraftCustomDate] = useState<string>(() => addDaysISO(90));
   const [draftOverrideOn, setDraftOverrideOn] = useState(false);
@@ -227,7 +231,7 @@ export default function CloudAdminPage({
   const [modalSearch, setModalSearch] = useState("");
   const [debouncedModalSearch, setDebouncedModalSearch] = useState("");
   const [modalPickedUser, setModalPickedUser] = useState<AdminUserRow | null>(null);
-  const [modalPlan, setModalPlan] = useState<"pro" | "team">("pro");
+  const [modalPlan, setModalPlan] = useState<"pro" | "max">("pro");
   const [modalDur, setModalDur] = useState<Exclude<DurationPreset, "custom">>("permanent");
   const [modalReason, setModalReason] = useState("");
   const [modalStripeConfirmed, setModalStripeConfirmed] = useState(false);
@@ -283,6 +287,16 @@ export default function CloudAdminPage({
       return fetchAdminOverview(controlPlaneUrl, tok);
     },
     staleTime: 20_000,
+  });
+
+  const referralsOverviewQuery = useQuery({
+    queryKey: ["cloud-admin", "referrals", controlPlaneUrl],
+    enabled: section === "overview",
+    queryFn: async () => {
+      const tok = await getAccessToken();
+      return fetchAdminReferrals(controlPlaneUrl, tok);
+    },
+    staleTime: 30_000,
   });
 
   const usersQuery = useQuery({
@@ -365,7 +379,7 @@ export default function CloudAdminPage({
       return;
     }
     hydratedUserIdRef.current = `${u.id}:${u.plan}:${u.currentPeriodEnd ?? ""}:${u.hasOverride}`;
-    const p = (u.plan === "pro" || u.plan === "team" ? u.plan : "free") as "free" | "pro" | "team";
+    const p = (u.plan === "pro" || u.plan === "max" ? u.plan : "free") as "free" | "pro" | "max";
     setDraftPlan(p);
     setDraftDur(u.currentPeriodEnd ? "custom" : "permanent");
     setDraftCustomDate(formatDateYMD(u.currentPeriodEnd) || addDaysISO(90));
@@ -916,7 +930,7 @@ export default function CloudAdminPage({
                       </ToggleGroupItem>
                       <ToggleGroupItem value="free">Free</ToggleGroupItem>
                       <ToggleGroupItem value="pro">Pro</ToggleGroupItem>
-                      <ToggleGroupItem value="team">Team</ToggleGroupItem>
+                      <ToggleGroupItem value="max">Max</ToggleGroupItem>
                     </ToggleGroup>
 
                     <ToggleGroup
@@ -1213,23 +1227,28 @@ export default function CloudAdminPage({
                                         {formatCloudBytes(used)}
                                       </strong>{" "}
                                       <span className="text-muted-foreground">
-                                        / {formatCloudBytes(u.monthlyRelayBytes)}
+                                        /{" "}
+                                        {u.monthlyRelayBytes > 0
+                                          ? formatCloudBytes(u.monthlyRelayBytes)
+                                          : t("cloudAdmin.unmeteredLabel")}
                                       </span>
                                     </span>
-                                    <span
-                                      className={cn(
-                                        "text-[11px]",
-                                        pct >= 100
-                                          ? "font-semibold text-destructive"
-                                          : pct >= 85
-                                            ? "font-medium text-(--status-attention)"
-                                            : "text-muted-foreground",
-                                      )}
-                                    >
-                                      {pct}%
-                                    </span>
+                                    {u.monthlyRelayBytes > 0 && (
+                                      <span
+                                        className={cn(
+                                          "text-[11px]",
+                                          pct >= 100
+                                            ? "font-semibold text-destructive"
+                                            : pct >= 85
+                                              ? "font-medium text-(--status-attention)"
+                                              : "text-muted-foreground",
+                                        )}
+                                      >
+                                        {pct}%
+                                      </span>
+                                    )}
                                   </div>
-                                  <UsageBar pct={pct} />
+                                  {u.monthlyRelayBytes > 0 && <UsageBar pct={pct} />}
                                 </td>
                                 <td className="whitespace-nowrap px-3 py-2.5 tabular-nums">
                                   <div className="text-[12.5px]">
@@ -1243,8 +1262,10 @@ export default function CloudAdminPage({
                                     </span>
                                   </div>
                                   <div className="text-[11px] text-muted-foreground">
-                                    {u.deviceCount} / {u.maxDevices}{" "}
-                                    {t("cloudAdmin.devicesUnit")}
+                                    {u.deviceCount} /{" "}
+                                    {u.maxDevices > 0
+                                      ? `${u.maxDevices} ${t("cloudAdmin.devicesUnit")}`
+                                      : t("cloudAdmin.unlimitedDevicesLabel")}
                                   </div>
                                 </td>
                                 <td className="whitespace-nowrap px-3 py-2.5">
@@ -1427,11 +1448,14 @@ export default function CloudAdminPage({
                                   {formatCloudBytes(used)}
                                 </strong>{" "}
                                 <span className="text-muted-foreground">
-                                  / {formatCloudBytes(u.monthlyRelayBytes)}
+                                  /{" "}
+                                  {u.monthlyRelayBytes > 0
+                                    ? formatCloudBytes(u.monthlyRelayBytes)
+                                    : t("cloudAdmin.unmeteredLabel")}
                                 </span>
                               </span>
                             </div>
-                            <UsageBar pct={pct} />
+                            {u.monthlyRelayBytes > 0 && <UsageBar pct={pct} />}
                           </button>
                         );
                       })}
@@ -1439,6 +1463,27 @@ export default function CloudAdminPage({
                   </div>
 
                   <div className="flex flex-col gap-4">
+                    {referralsOverviewQuery.data && (
+                      <div className="panel-surface px-4 py-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="text-[13.5px] font-semibold">
+                            {t("cloudAdmin.referralsTitle")}
+                          </h3>
+                          <Badge variant="secondary" className="text-[11px] tabular-nums">
+                            +{referralsOverviewQuery.data.rewardDaysPerReferral}d Pro
+                          </Badge>
+                        </div>
+                        <p className="mt-1.5 text-xs text-muted-foreground tabular-nums">
+                          {t("cloudAdmin.referralsSummary", {
+                            total: referralsOverviewQuery.data.totalReferrals,
+                            rewarded: referralsOverviewQuery.data.rewardedReferrals,
+                            pending: referralsOverviewQuery.data.pendingReferrals,
+                            rejected: referralsOverviewQuery.data.rejectedReferrals,
+                            days: referralsOverviewQuery.data.totalRewardDaysGranted,
+                          })}
+                        </p>
+                      </div>
+                    )}
                     <div className="panel-surface overflow-hidden">
                       <div className="flex items-center justify-between border-b border-(--surface-border) px-4 py-3">
                         <h3 className="text-[13.5px] font-semibold">
@@ -1565,12 +1610,17 @@ export default function CloudAdminPage({
                         </div>
 
                         <div className="flex flex-col gap-1">
-                          <label className="text-xs font-medium text-muted-foreground">
-                            {t("cloudAdmin.fieldRelayGiB")}
-                          </label>
+                          <div className="flex items-center justify-between">
+                            <label className="text-xs font-medium text-muted-foreground">
+                              {t("cloudAdmin.fieldRelayGiB")}
+                            </label>
+                            <span className="text-[11px] text-muted-foreground">
+                              {t("cloudAdmin.fieldRelayGiBHint")}
+                            </span>
+                          </div>
                           <Input
                             type="number"
-                            min={1}
+                            min={0}
                             className="h-8 tabular-nums"
                             value={draft.gib}
                             onChange={(e) =>
@@ -1601,12 +1651,17 @@ export default function CloudAdminPage({
                         </div>
 
                         <div className="flex flex-col gap-1">
-                          <label className="text-xs font-medium text-muted-foreground">
-                            {t("cloudAdmin.fieldMaxDevices")}
-                          </label>
+                          <div className="flex items-center justify-between">
+                            <label className="text-xs font-medium text-muted-foreground">
+                              {t("cloudAdmin.fieldMaxDevices")}
+                            </label>
+                            <span className="text-[11px] text-muted-foreground">
+                              {t("cloudAdmin.fieldMaxDevicesHint")}
+                            </span>
+                          </div>
                           <Input
                             type="number"
-                            min={1}
+                            min={0}
                             className="h-8 tabular-nums"
                             value={draft.devices}
                             onChange={(e) =>
@@ -1626,13 +1681,20 @@ export default function CloudAdminPage({
                             const gib = Number(draft.gib);
                             const hosts = Number(draft.hosts);
                             const devices = Number(draft.devices);
-                            if (!Number.isFinite(gib) || gib < 1 || !Number.isFinite(hosts) || hosts < 1 || !Number.isFinite(devices) || devices < 1) {
+                            if (
+                              !Number.isFinite(gib) ||
+                              gib < 0 ||
+                              !Number.isFinite(hosts) ||
+                              hosts < 1 ||
+                              !Number.isFinite(devices) ||
+                              devices < 0
+                            ) {
                               toast.error("Invalid quota values");
                               return;
                             }
                             savePlanMutation.mutate({
                               plan: pl.plan,
-                              monthlyRelayBytes: Math.round(gib * GIB),
+                              monthlyRelayBytes: gib === 0 ? 0 : Math.round(gib * GIB),
                               maxOnlineHosts: Math.round(hosts),
                               maxDevices: Math.round(devices),
                             });
@@ -1818,16 +1880,22 @@ export default function CloudAdminPage({
                       <strong className="font-semibold text-foreground">
                         {formatCloudBytes(userUsedBytes(drawerUser))}
                       </strong>{" "}
-                      / {formatCloudBytes(drawerUser.monthlyRelayBytes)} (
-                      {userUsagePct(drawerUser)}%)
+                      /{" "}
+                      {drawerUser.monthlyRelayBytes > 0
+                        ? `${formatCloudBytes(drawerUser.monthlyRelayBytes)} (${userUsagePct(drawerUser)}%)`
+                        : t("cloudAdmin.unmeteredLabel")}
                     </span>
                   </div>
-                  <UsageBar pct={userUsagePct(drawerUser)} />
+                  {drawerUser.monthlyRelayBytes > 0 && (
+                    <UsageBar pct={userUsagePct(drawerUser)} />
+                  )}
                   <div className="flex items-center justify-between pt-0.5">
                     <span className="text-[11.5px] text-muted-foreground tabular-nums">
                       {drawerUser.onlineHosts}/{drawerUser.maxOnlineHosts}{" "}
                       {t("cloudAdmin.hostsUnit")} · {drawerUser.deviceCount}/
-                      {drawerUser.maxDevices} {t("cloudAdmin.devicesUnit")}
+                      {drawerUser.maxDevices > 0
+                        ? `${drawerUser.maxDevices} ${t("cloudAdmin.devicesUnit")}`
+                        : t("cloudAdmin.unlimitedDevicesLabel")}
                     </span>
                     <Button
                       type="button"
@@ -1861,7 +1929,7 @@ export default function CloudAdminPage({
                     className="w-full"
                     value={draftPlan}
                     onValueChange={(v) => {
-                      if (v) setDraftPlan(v as "free" | "pro" | "team");
+                      if (v) setDraftPlan(v as "free" | "pro" | "max");
                     }}
                   >
                     <ToggleGroupItem value="free" className="flex-1">
@@ -1870,8 +1938,8 @@ export default function CloudAdminPage({
                     <ToggleGroupItem value="pro" className="flex-1">
                       Pro
                     </ToggleGroupItem>
-                    <ToggleGroupItem value="team" className="flex-1">
-                      Team
+                    <ToggleGroupItem value="max" className="flex-1">
+                      Max
                     </ToggleGroupItem>
                   </ToggleGroup>
 
@@ -1935,7 +2003,7 @@ export default function CloudAdminPage({
                         </label>
                         <Input
                           type="number"
-                          min={1}
+                          min={0}
                           className="h-8 tabular-nums"
                           placeholder={bytesToGiBInput(
                             drawerPlanDefaults?.monthlyRelayBytes,
@@ -1967,7 +2035,7 @@ export default function CloudAdminPage({
                         </label>
                         <Input
                           type="number"
-                          min={1}
+                          min={0}
                           className="h-8 tabular-nums"
                           placeholder={
                             drawerPlanDefaults
@@ -2317,14 +2385,14 @@ export default function CloudAdminPage({
                 className="w-full"
                 value={modalPlan}
                 onValueChange={(v) => {
-                  if (v) setModalPlan(v as "pro" | "team");
+                  if (v) setModalPlan(v as "pro" | "max");
                 }}
               >
                 <ToggleGroupItem value="pro" className="flex-1">
                   Pro
                 </ToggleGroupItem>
-                <ToggleGroupItem value="team" className="flex-1">
-                  Team
+                <ToggleGroupItem value="max" className="flex-1">
+                  Max
                 </ToggleGroupItem>
               </ToggleGroup>
             </div>
