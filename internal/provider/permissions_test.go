@@ -472,3 +472,43 @@ func TestAntigravityPresetArgsSetsAllowNonWorkspaceAccessExplicitly(t *testing.T
 		})
 	}
 }
+
+func TestClaudePlanExitCeilingAndLaunchSpec(t *testing.T) {
+	if !PermissionWithinCeiling("ask", "") || !PermissionWithinCeiling("ask", "ask") || !PermissionWithinCeiling("plan", "ask") {
+		t.Fatal("expected modes within ceiling to be allowed")
+	}
+	if PermissionWithinCeiling("accept_edits", "ask") || PermissionWithinCeiling("ask", "read_only") || PermissionWithinCeiling("unknown_mode", "ask") {
+		t.Fatal("expected modes above ceiling or unknown modes to fail closed")
+	}
+
+	if opts := claudePlanExitOptions(Input{DisableWriteTools: true}); len(opts) != 0 {
+		t.Fatalf("DisableWriteTools must block ExitPlanMode options, got %+v", opts)
+	}
+	if opts := claudePlanExitOptions(Input{MaxPermissionMode: "read_only"}); len(opts) != 0 {
+		t.Fatalf("read_only ceiling must block ExitPlanMode options, got %+v", opts)
+	}
+	askOpts := claudePlanExitOptions(Input{MaxPermissionMode: "ask"})
+	if len(askOpts) != 1 || askOpts[0].ID != claudePlanOptDefault || askOpts[0].Recommended {
+		t.Fatalf("ask ceiling must allow only default review option without Recommended, got %+v", askOpts)
+	}
+	fullOpts := claudePlanExitOptions(Input{})
+	if len(fullOpts) != 2 || fullOpts[0].ID != claudePlanOptAcceptEdits || fullOpts[1].ID != claudePlanOptDefault || fullOpts[0].Recommended || fullOpts[1].Recommended {
+		t.Fatalf("unrestricted ExitPlanMode must offer both options without Recommended, got %+v", fullOpts)
+	}
+
+	cfg := model.Provider{ID: "claude", Type: "claude"}
+	rawSuggestions := []any{
+		object{"type": "setMode", "mode": "acceptEdits"},
+		object{"type": "setMode", "mode": "default"},
+	}
+	filtered := claudeSessionPermissionUpdates(rawSuggestions, cfg, nil, "ask")
+	if len(filtered) != 1 || str(filtered[0]["mode"]) != "default" {
+		t.Fatalf("expected setMode suggestions above ask ceiling to be dropped, got %+v", filtered)
+	}
+
+	specRW := newClaudeLaunchSpec(Input{Provider: cfg}, "/bin/claude", "/tmp", "lever", nil)
+	specRO := newClaudeLaunchSpec(Input{Provider: cfg, DisableWriteTools: true}, "/bin/claude", "/tmp", "lever", nil)
+	if specRW.DisableWriteTools == specRO.DisableWriteTools {
+		t.Fatal("expected DisableWriteTools to distinguish pooled Claude launch specs")
+	}
+}

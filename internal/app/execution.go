@@ -158,6 +158,7 @@ func (e *execution) providerInput(run model.Run) provider.Input {
 		Skills: e.skills, RunID: run.ID, Text: runPrompt(run),
 		Assets: filepath.Join(e.app.Store.Dir, "sessions", e.session.ID), Selection: run.Selection,
 		References: run.References, Steers: e.steers, Recovery: e.recovery, ChannelPrompt: run.ChannelPrompt,
+		DisableWriteTools: run.DisableWriteTools, MaxPermissionMode: run.MaxPermissionMode,
 		LeverDataDir: e.app.Store.Dir,
 	}
 	var directives []string

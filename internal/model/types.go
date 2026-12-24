@@ -1292,6 +1292,7 @@ type Run struct {
 	CustomNotified          bool           `json:"customNotified,omitempty"` // Run emitted a custom lever run notify alert; skip redundant generic completion alert.
 	LocalDelegation         bool           `json:"localDelegation,omitempty"`
 	DisableWriteTools       bool           `json:"disableWriteTools,omitempty"`
+	MaxPermissionMode       string         `json:"maxPermissionMode,omitempty"`
 	Task                    *RunTask       `json:"task,omitempty"`
 	TaskCompletionRequested bool           `json:"taskCompletionRequested,omitempty"` // Explicit delivery requested by this execution.
 	Sequence                int64          `json:"sequence"`                          // Position in the conversation timeline.

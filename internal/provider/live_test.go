@@ -125,6 +125,7 @@ func (s *liveSink) UpdateRuntime(func(*model.SessionRuntime)) error             
 func (s *liveSink) Usage([]model.UsageWindow) error                             { return nil }
 func (s *liveSink) Title(string) error                                          { return nil }
 func (s *liveSink) EnablePermissionChanges(func(context.Context, string) error) {}
+func (s *liveSink) SyncPermission(string) error                                 { return nil }
 func (s *liveSink) SetFinishWaiting(func() error)                                 {}
 
 func (s *liveSink) Bind(id string) error  { s.native = id; return nil }

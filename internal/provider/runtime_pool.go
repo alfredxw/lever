@@ -439,6 +439,7 @@ type commonLaunchSpec struct {
 	ManagedSubagents    bool
 	NativeSubagentModel string
 	DelegationAllowWait bool
+	DisableWriteTools   bool
 	SkillDisabled       []string
 }
 
@@ -456,6 +457,7 @@ func newCommonLaunchSpec(in Input, executablePath, cwd string) commonLaunchSpec 
 		ManagedSubagents:    in.ManagedSubagents,
 		NativeSubagentModel: in.NativeSubagentModel,
 		DelegationAllowWait: in.DelegationAllowWait,
+		DisableWriteTools:   in.DisableWriteTools,
 		SkillDisabled:       sortedStrings(in.Skills.Disabled),
 	}
 }

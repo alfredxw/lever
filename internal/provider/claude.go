@@ -69,6 +69,52 @@ func claudePermission(permission string) string {
 	}
 }
 
+func claudePermissionFromNative(mode string) string {
+	switch mode {
+	case "acceptEdits":
+		return "accept_edits"
+	case "auto", "plan":
+		return mode
+	case "dontAsk":
+		return "dont_ask"
+	case "bypassPermissions":
+		return "full_access"
+	default:
+		return "ask"
+	}
+}
+
+func claudeDisallowedTools(in Input) []string {
+	var tools []string
+	if in.ManagedSubagents || in.Session.Subagent {
+		tools = append(tools, "Agent", "Task")
+	}
+	if in.DisableWriteTools {
+		tools = append(tools, "Edit", "Write", "MultiEdit", "NotebookEdit", "ExitPlanMode")
+	}
+	return tools
+}
+
+func claudePlanExitOptions(in Input) []model.QuestionOption {
+	if in.DisableWriteTools {
+		return nil
+	}
+	var options []model.QuestionOption
+	if PermissionWithinCeiling("accept_edits", in.MaxPermissionMode) {
+		options = append(options, model.QuestionOption{
+			ID:    claudePlanOptAcceptEdits,
+			Label: "Approve and auto-accept edits",
+		})
+	}
+	if PermissionWithinCeiling("ask", in.MaxPermissionMode) {
+		options = append(options, model.QuestionOption{
+			ID:    claudePlanOptDefault,
+			Label: "Approve and review each edit",
+		})
+	}
+	return options
+}
+
 type claudePermissionChange struct {
 	reqID string
 	mode  string
@@ -249,8 +295,9 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 			}
 		}
 		args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--replay-user-messages", "--permission-mode", nativePermission, "--allow-dangerously-skip-permissions", "--permission-prompt-tool", "stdio"}
-		if in.ManagedSubagents || in.Session.Subagent {
-			args = append(args, "--disallowedTools", "Agent", "Task")
+		if disallowed := claudeDisallowedTools(in); len(disallowed) > 0 {
+			args = append(args, "--disallowedTools")
+			args = append(args, disallowed...)
 		}
 		if in.Selection.Model != "" {
 			args = append(args, "--model", in.Selection.Model)
@@ -1115,7 +1162,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 				subagentID := subagents.approvalSource(f)
 				autoAcceptElicit := r.getPermission() == "bypassPermissions"
 				approvals.Go(func() {
-					if err := claudeApproval(approvalCtx, p, sink, f, subagentID, allowResumeDialog, autoAcceptElicit, in.Provider, userSettings, r); err != nil {
+					if err := claudeApproval(approvalCtx, p, sink, f, subagentID, allowResumeDialog, autoAcceptElicit, in, userSettings, r); err != nil {
 						select {
 						case approvalErr <- err:
 						case <-approvalCtx.Done():
@@ -1601,7 +1648,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 	}
 }
 
-func claudeApproval(ctx context.Context, p *device.Process, sink Sink, frame object, subagentID string, allowResumeDialog, autoAcceptElicitation bool, config model.Provider, userSettings object, resident *claudeResident) error {
+func claudeApproval(ctx context.Context, p *device.Process, sink Sink, frame object, subagentID string, allowResumeDialog, autoAcceptElicitation bool, in Input, userSettings object, resident *claudeResident) error {
 	r := obj(frame["request"])
 	if str(r["subtype"]) == "request_user_dialog" {
 		response := object{"behavior": "cancelled"}
@@ -1693,61 +1740,76 @@ func claudeApproval(ctx context.Context, p *device.Process, sink Sink, frame obj
 			planID := "plan:" + cmp.Or(toolUseID, str(frame["request_id"]))
 			_ = sink.Item(model.Item{ID: planID, Kind: "plan", Title: "Plan", Text: clip(planText), Status: "completed"})
 		}
-		request := model.Request{
-			Kind:       "question",
-			Title:      "Review plan",
-			Detail:     clip(planText),
-			SubagentID: subagentID,
-			Questions: []model.Question{{
-				ID:          "plan",
-				Header:      "Plan",
-				Text:        "Approve this plan, or enter feedback to revise it.",
-				AllowCustom: boolPtr(true),
-				Options: []model.QuestionOption{
-					{ID: claudePlanOptAcceptEdits, Label: "Approve and auto-accept edits", Recommended: true},
-					{ID: claudePlanOptDefault, Label: "Approve and review each edit"},
-				},
-			}},
-		}
-		answer, err := sink.Ask(ctx, request)
-		if err != nil {
-			return err
-		}
+		planOptions := claudePlanExitOptions(in)
 		var response object
-		selected := ""
-		if vals := answer.Answers["plan"]; len(vals) > 0 {
-			selected = strings.TrimSpace(strings.Join(vals, "\n"))
-		}
-		switch {
-		case !answer.Allow:
+		if len(planOptions) == 0 {
 			response = object{
 				"behavior":               "deny",
-				"message":                "The user declined the plan. Wait for feedback before making changes.",
+				"message":                "This run is locked to read-only mode and cannot exit plan mode or edit files. Present your final plan or analysis directly.",
 				"decisionClassification": "user_reject",
 			}
-		case selected == claudePlanOptAcceptEdits || selected == "":
-			mode := "acceptEdits"
-			response = object{
-				"behavior":               "allow",
-				"updatedInput":           input,
-				"updatedPermissions":     []object{{"type": "setMode", "mode": mode, "destination": "session"}},
-				"decisionClassification": "user_temporary",
+		} else {
+			request := model.Request{
+				Kind:       "question",
+				Title:      "Review plan",
+				Detail:     clip(planText),
+				SubagentID: subagentID,
+				NoTimeout:  true,
+				Questions: []model.Question{{
+					ID:          "plan",
+					Header:      "Plan",
+					Text:        "Approve this plan, or enter feedback to revise it.",
+					AllowCustom: boolPtr(true),
+					Options:     planOptions,
+				}},
 			}
-			resident.setPermission(mode)
-		case selected == claudePlanOptDefault:
-			mode := "default"
-			response = object{
-				"behavior":               "allow",
-				"updatedInput":           input,
-				"updatedPermissions":     []object{{"type": "setMode", "mode": mode, "destination": "session"}},
-				"decisionClassification": "user_temporary",
+			answer, err := sink.Ask(ctx, request)
+			if err != nil {
+				return err
 			}
-			resident.setPermission(mode)
-		default:
-			response = object{
-				"behavior":               "deny",
-				"message":                "The user requested changes to the plan:\n" + selected,
-				"decisionClassification": "user_reject",
+			selected := ""
+			if vals := answer.Answers["plan"]; len(vals) > 0 {
+				selected = strings.TrimSpace(strings.Join(vals, "\n"))
+			}
+			hasPlanOption := func(id string) bool {
+				return slices.ContainsFunc(planOptions, func(opt model.QuestionOption) bool { return opt.ID == id })
+			}
+			var nativeMode, leverPerm string
+			switch {
+			case !answer.Allow || selected == "":
+				response = object{
+					"behavior":               "deny",
+					"message":                "The user declined the plan. Wait for feedback before making changes.",
+					"decisionClassification": "user_reject",
+				}
+			case selected == claudePlanOptAcceptEdits && hasPlanOption(claudePlanOptAcceptEdits):
+				nativeMode, leverPerm = "acceptEdits", "accept_edits"
+			case selected == claudePlanOptDefault && hasPlanOption(claudePlanOptDefault):
+				nativeMode, leverPerm = "default", "ask"
+			case selected == claudePlanOptAcceptEdits || selected == claudePlanOptDefault:
+				response = object{
+					"behavior":               "deny",
+					"message":                "The requested permission mode exceeds this run's permission limit.",
+					"decisionClassification": "user_reject",
+				}
+			default:
+				response = object{
+					"behavior":               "deny",
+					"message":                "The user requested changes to the plan:\n" + selected,
+					"decisionClassification": "user_reject",
+				}
+			}
+			if nativeMode != "" {
+				if err := sink.SyncPermission(leverPerm); err != nil {
+					return err
+				}
+				resident.setPermission(nativeMode)
+				response = object{
+					"behavior":               "allow",
+					"updatedInput":           input,
+					"updatedPermissions":     []object{{"type": "setMode", "mode": nativeMode, "destination": "session"}},
+					"decisionClassification": "user_temporary",
+				}
 			}
 		}
 		if toolUseID != "" {
@@ -1812,8 +1874,8 @@ func claudeApproval(ctx context.Context, p *device.Process, sink Sink, frame obj
 			request.Questions = append(request.Questions, question)
 		}
 	} else if r["requires_user_interaction"] != true && r["server_policy_ask_only"] != true {
-		if r["suppress_always_allow_rule"] != true {
-			sessionUpdates = claudeSessionPermissionUpdates(r["permission_suggestions"], config, userSettings)
+		if r["suppress_always_allow_rule"] != true && !in.DisableWriteTools && NormalizedPermissionMode(in.MaxPermissionMode) != "read_only" {
+			sessionUpdates = claudeSessionPermissionUpdates(r["permission_suggestions"], in.Provider, userSettings, in.MaxPermissionMode)
 		}
 		if len(sessionUpdates) > 0 {
 			request.Options = []model.RequestOption{
@@ -1840,6 +1902,16 @@ func claudeApproval(ctx context.Context, p *device.Process, sink Sink, frame obj
 			}
 			input["answers"] = answers
 		} else if answer.OptionID == claudeOptAllowSession && len(sessionUpdates) > 0 {
+			for _, u := range sessionUpdates {
+				if str(u["type"]) == "setMode" {
+					if target := str(u["mode"]); target != "" {
+						if err := sink.SyncPermission(claudePermissionFromNative(target)); err != nil {
+							return err
+						}
+						resident.setPermission(target)
+					}
+				}
+			}
 			response["updatedPermissions"] = sessionUpdates
 			response["decisionClassification"] = "user_permanent"
 		} else {

@@ -12,12 +12,75 @@ import (
 	"lever/internal/store"
 )
 
+func (e *execution) permissionLockedReadOnlyLocked() bool {
+	return e.run.DisableWriteTools || provider.NormalizedPermissionMode(e.run.MaxPermissionMode) == "read_only"
+}
+
+func (a *App) validateRunPermissionCeiling(ctx context.Context, config model.Provider, scope model.Scope, disableWriteTools bool, maxPermissionMode, permission string) error {
+	if disableWriteTools {
+		return conflict("Permissions cannot be changed during a read-only run")
+	}
+	if maxPermissionMode == "" {
+		return nil
+	}
+	var catalog *model.Catalog
+	if a != nil && a.Store != nil {
+		catalog, _ = cachedCatalogForProvider(ctx, a.Store.ReadDB(), config, scope)
+	}
+	mode := provider.DelegationPermissionMode(config, catalog, permission)
+	if mode == "" {
+		mode = provider.NormalizedPermissionMode(permission)
+	}
+	if !provider.PermissionWithinCeiling(mode, maxPermissionMode) {
+		return conflict("Requested permission exceeds this run's permission limit")
+	}
+	return nil
+}
+
 func (e *execution) EnablePermissionChanges(set func(context.Context, string) error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.permissionLockedReadOnlyLocked() {
+		return
+	}
 	e.setPermission = set
 	e.run.PermissionMutable = true
 	e.dirty = true
+}
+
+func (e *execution) SyncPermission(permission string) error {
+	if permission == "" || len(permission) > 200 || strings.ContainsAny(permission, "\x00\r\n") {
+		return invalid("Choose a valid permission option")
+	}
+	for {
+		e.mu.Lock()
+		ch := e.permissionChange
+		if ch == nil {
+			break
+		}
+		e.mu.Unlock()
+		select {
+		case <-ch:
+		case <-e.ctx.Done():
+			return e.ctx.Err()
+		}
+	}
+	defer e.mu.Unlock()
+	if e.finished || e.ctx.Err() != nil {
+		return conflict("The execution is no longer active")
+	}
+	if e.run.Selection.Permission == permission {
+		return nil
+	}
+	selection := e.run.Selection
+	selection.Permission = permission
+	if _, err := provider.ResolveSelection(selection, e.run.Selection, e.provider); err != nil {
+		return invalid(err.Error())
+	}
+	if err := e.app.validateRunPermissionCeiling(e.ctx, e.provider, e.session.Scope, e.run.DisableWriteTools, e.run.MaxPermissionMode, permission); err != nil {
+		return err
+	}
+	return e.savePermissionLocked(permission)
 }
 
 func (a *App) activeExecution(id string) *execution {
@@ -53,6 +116,10 @@ func (a *App) SetRunPermission(ctx context.Context, id, permission string) error
 	if _, err := provider.ResolveSelection(selection, e.run.Selection, e.provider); err != nil {
 		e.mu.Unlock()
 		return invalid(err.Error())
+	}
+	if err := a.validateRunPermissionCeiling(ctx, e.provider, e.session.Scope, e.run.DisableWriteTools, e.run.MaxPermissionMode, permission); err != nil {
+		e.mu.Unlock()
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		e.mu.Unlock()

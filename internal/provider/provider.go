@@ -78,6 +78,8 @@ type Input struct {
 	ManagedSubagents                               bool
 	NativeSubagentModel                            string
 	DelegationAllowWait                            bool
+	DisableWriteTools                              bool
+	MaxPermissionMode                              string `json:",omitempty"`
 	LeverDataDir                                   string `json:",omitempty"`
 	ForkSourceNativeID                             string `json:",omitempty"`
 	Recovery                                       *Recovery
@@ -251,6 +253,7 @@ type Sink interface {
 	TurnDiff(string) error
 	Ask(context.Context, model.Request) (model.Answer, error)
 	EnablePermissionChanges(func(context.Context, string) error)
+	SyncPermission(string) error
 	SetFinishWaiting(func() error)
 	SetSteerState(SteerState) error
 	SetModelQueue(position *int)

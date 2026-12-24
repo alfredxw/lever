@@ -1009,13 +1009,22 @@ func claude() {
 	cwd, _ := os.Getwd()
 	dirs := []string{cwd}
 	var plugins []string
-	for i, arg := range os.Args {
+	var disallowedTools []string
+	for i := 0; i < len(os.Args); i++ {
+		arg := os.Args[i]
 		if arg == "--resume" && i+1 < len(os.Args) {
 			native = os.Args[i+1]
 			resumed = true
 		}
 		if arg == "--fork-session" {
 			forkSession = true
+		}
+		if arg == "--disallowedTools" {
+			for j := i + 1; j < len(os.Args) && !strings.HasPrefix(os.Args[j], "-"); j++ {
+				disallowedTools = append(disallowedTools, os.Args[j])
+				i = j
+			}
+			continue
 		}
 		if i+1 < len(os.Args) {
 			switch arg {
@@ -1152,6 +1161,15 @@ func claude() {
 				send(object{"type": "result", "subtype": "success", "session_id": native, "result": text})
 			}
 			if r["request_id"] == "claude-question" || r["request_id"] == "claude-elicitation" || r["request_id"] == "claude-exit-plan" || r["request_id"] == "claude-suggestions" {
+				if resp := obj(r["response"]); str(resp["behavior"]) == "allow" {
+					if updates, ok := resp["updatedPermissions"].([]any); ok {
+						for _, raw := range updates {
+							if u := obj(raw); str(u["type"]) == "setMode" && str(u["mode"]) != "" {
+								permission = str(u["mode"])
+							}
+						}
+					}
+				}
 				data, _ := json.Marshal(r["response"])
 				text := "Claude question: " + string(data)
 				send(object{"type": "assistant", "message": object{"id": "msg-question", "content": []object{{"type": "text", "text": text}}}})
@@ -1258,7 +1276,7 @@ func claude() {
 						images++
 					}
 				}
-				b, _ := json.Marshal(object{"native": native, "pid": os.Getpid(), "entrypoint": os.Getenv("CLAUDE_CODE_ENTRYPOINT"), "model": modelName, "effort": effort, "fast": settings["fastMode"], "images": images, "input": text, "instructions": instructions, "permission": permission, "cwd": cwd, "availableSkills": fixtureVisibleSkills(commands)})
+				b, _ := json.Marshal(object{"native": native, "pid": os.Getpid(), "entrypoint": os.Getenv("CLAUDE_CODE_ENTRYPOINT"), "model": modelName, "effort": effort, "fast": settings["fastMode"], "images": images, "input": text, "instructions": instructions, "permission": permission, "disallowedTools": disallowedTools, "cwd": cwd, "availableSkills": fixtureVisibleSkills(commands)})
 				text = "wire:" + string(b)
 			}
 			if strings.TrimSpace(text) == "/clear" {

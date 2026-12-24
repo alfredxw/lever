@@ -371,6 +371,18 @@ func DelegationPermissionMode(config model.Provider, discovered *model.Catalog, 
 	return ""
 }
 
+// PermissionWithinCeiling reports whether mode is at or below ceiling in the
+// canonical permission ladder. Empty ceiling allows any mode; unknown modes or
+// ceilings fail closed when a ceiling is active.
+func PermissionWithinCeiling(mode, ceiling string) bool {
+	if ceiling == "" {
+		return true
+	}
+	limit := slices.Index(delegationModes, NormalizedPermissionMode(ceiling))
+	rank := slices.Index(delegationModes, NormalizedPermissionMode(mode))
+	return limit >= 0 && rank >= 0 && rank <= limit
+}
+
 // CapPermission selects a native mode at or below the delegating run's ceiling.
 func CapPermission(config model.Provider, discovered *model.Catalog, desired, ceiling string) (string, bool) {
 	catalog := permissionCatalog(config, discovered)

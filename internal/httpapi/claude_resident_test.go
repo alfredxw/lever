@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"lever/internal/app"
 	"lever/internal/model"
@@ -414,5 +416,201 @@ func TestClaudeProtocolEnhancements(t *testing.T) {
 	_ = json.Unmarshal([]byte(strings.TrimPrefix(r2.Items[0].Text, "wire:")), &w2)
 	if w1.Native == "" || w2.Native != w1.Native || w2.PID == w1.PID || w2.Model != "claude-review" {
 		t.Fatalf("expected set_model rejection to restart cleanly, w1=%+v w2=%+v", w1, w2)
+	}
+}
+
+func TestClaudeExitPlanModeNoTimeoutSyncAndReadOnlyLock(t *testing.T) {
+	f := newFixture(t)
+	agent := f.agent("claude")
+	chat := f.chat(agent)
+
+	// Configure an aggressive 1s question timeout to verify ExitPlanMode never auto-escalates.
+	f.request("PUT", "/settings/questions", model.QuestionSettings{TimeoutSeconds: 1}, 200, nil)
+
+	// 1. Start a Claude plan turn and trigger ExitPlanMode.
+	var first model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(),
+		ChatID:    chat.ID,
+		Operation: "main",
+		Text:      "[wire] enter plan",
+		Selection: &model.Selection{Provider: "claude", Permission: "plan"},
+	}, 200, &first)
+	first = f.wait(first.ID, "completed")
+	var wFirst struct {
+		PID        int
+		Permission string
+	}
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(first.Items[0].Text, "wire:")), &wFirst); err != nil {
+		t.Fatalf("decode first wire: %v (%+v)", err, first.Items)
+	}
+	if wFirst.Permission != "plan" {
+		t.Fatalf("expected initial permission plan, got %+v", wFirst)
+	}
+
+	var planRun model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(),
+		ChatID:    chat.ID,
+		Operation: "main",
+		Text:      "[claude-exit-plan]",
+		Selection: &model.Selection{Provider: "claude", Permission: "plan"},
+	}, 200, &planRun)
+	f.wait(planRun.ID, "waiting_user")
+	planReq := f.pendingRequestForRun(planRun.ID)
+	if !planReq.NoTimeout || planReq.ExpiresAt != "" {
+		t.Fatalf("ExitPlanMode must never arm an auto-proceed timeout: %+v", planReq)
+	}
+	for _, opt := range planReq.Questions[0].Options {
+		if opt.Recommended {
+			t.Fatalf("ExitPlanMode option %q must not be marked Recommended: %+v", opt.ID, opt)
+		}
+	}
+
+	// Wait past the 1s question timeout and verify the plan gate stays pending without auto-approving.
+	time.Sleep(1300 * time.Millisecond)
+	var stillWaiting model.Run
+	f.request("GET", "/runs/"+planRun.ID, nil, 200, &stillWaiting)
+	if stillWaiting.Status != "waiting_user" {
+		t.Fatalf("expected ExitPlanMode run to remain waiting_user past question timeout, got %s", stillWaiting.Status)
+	}
+	if pendingAgain := f.pendingRequestForRun(planRun.ID); pendingAgain.ID != planReq.ID || pendingAgain.Status != "pending" {
+		t.Fatalf("expected ExitPlanMode request to stay pending, got %+v", pendingAgain)
+	}
+
+	// 2. Explicit user approval switches mode and syncs Run, Session, and subsequent resident turns.
+	f.request("POST", "/requests/"+planReq.ID+"/answer", model.Answer{
+		Allow:   true,
+		Answers: map[string][]string{"plan": {"accept_edits"}},
+	}, 200, nil)
+	planDone := f.wait(planRun.ID, "completed")
+	if planDone.Selection.Permission != "accept_edits" {
+		t.Fatalf("expected run.Selection.Permission synced to accept_edits, got %q", planDone.Selection.Permission)
+	}
+	var chatView model.ChatView
+	f.request("GET", "/chats/"+chat.ID, nil, 200, &chatView)
+	sessionSynced := false
+	for _, s := range chatView.Sessions {
+		if s.ID == planDone.SessionID {
+			if s.Selection.Permission != "accept_edits" {
+				t.Fatalf("expected session permission synced to accept_edits, got %q", s.Selection.Permission)
+			}
+			sessionSynced = true
+		}
+	}
+	if !sessionSynced {
+		t.Fatalf("expected session %s in chat view: %+v", planDone.SessionID, chatView.Sessions)
+	}
+
+	// Next turn without explicit selection reuses the same resident PID and keeps acceptEdits.
+	next := f.wait(f.send(chat.ID, "main", "", "[wire] after approve").ID, "completed")
+	var wNext struct {
+		PID        int
+		Permission string
+	}
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(next.Items[0].Text, "wire:")), &wNext); err != nil {
+		t.Fatalf("decode next wire: %v (%+v)", err, next.Items)
+	}
+	if wNext.PID != wFirst.PID || wNext.Permission != "acceptEdits" {
+		t.Fatalf("expected reused PID %d with persisted acceptEdits, got %+v", wFirst.PID, wNext)
+	}
+
+	// 3. Read-only locked dispatch passes --disallowedTools, hard-denies ExitPlanMode while preserving plan item,
+	// and blocks mid-run permission escalation.
+	var wireIssue model.Issue
+	f.request("POST", "/tasks/issues", model.IssueCreate{Title: "[wire] readonly tools"}, 200, &wireIssue)
+	var wireDispatch model.IssueDispatchResult
+	f.request("POST", "/tasks/issues/"+wireIssue.ID+"/dispatch", model.IssueDispatchInput{
+		AgentID:   agent.ID,
+		CommandID: app.ID(),
+		ReadOnly:  true,
+	}, 200, &wireDispatch)
+	wireDone := f.wait(wireDispatch.Run.ID, "completed")
+	if !wireDone.DisableWriteTools || wireDone.MaxPermissionMode != "read_only" || wireDone.Selection.Permission != "plan" {
+		t.Fatalf("unexpected read-only run metadata: disable=%v max=%q perm=%q", wireDone.DisableWriteTools, wireDone.MaxPermissionMode, wireDone.Selection.Permission)
+	}
+	var wRO struct {
+		Permission      string
+		DisallowedTools []string
+	}
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(wireDone.Items[0].Text, "wire:")), &wRO); err != nil {
+		t.Fatalf("decode readonly wire: %v (%+v)", err, wireDone.Items)
+	}
+	for _, tool := range []string{"Edit", "Write", "MultiEdit", "NotebookEdit", "ExitPlanMode"} {
+		if !slices.Contains(wRO.DisallowedTools, tool) {
+			t.Fatalf("expected --disallowedTools to contain %q, got %v", tool, wRO.DisallowedTools)
+		}
+	}
+
+	var exitIssue model.Issue
+	f.request("POST", "/tasks/issues", model.IssueCreate{Title: "[claude-exit-plan]"}, 200, &exitIssue)
+	var exitDispatch model.IssueDispatchResult
+	f.request("POST", "/tasks/issues/"+exitIssue.ID+"/dispatch", model.IssueDispatchInput{
+		AgentID:   agent.ID,
+		CommandID: app.ID(),
+		ReadOnly:  true,
+	}, 200, &exitDispatch)
+	exitDone := f.wait(exitDispatch.Run.ID, "completed")
+	if exitDone.Selection.Permission != "plan" {
+		t.Fatalf("read-only run permission mutated to %q", exitDone.Selection.Permission)
+	}
+	exitOut := runTextOutput(exitDone)
+	if !strings.Contains(exitOut, `"behavior":"deny"`) || !strings.Contains(exitOut, "locked to read-only") {
+		t.Fatalf("expected read-only ExitPlanMode to be denied automatically, got %s", exitOut)
+	}
+	hasPlan := false
+	for _, item := range exitDone.Items {
+		if item.Kind == "plan" && strings.Contains(item.Text, "Edit main.go") {
+			hasPlan = true
+		}
+	}
+	if !hasPlan {
+		t.Fatalf("expected plan timeline item preserved even when ExitPlanMode is denied: %+v", exitDone.Items)
+	}
+
+	var pausableIssue model.Issue
+	f.request("POST", "/tasks/issues", model.IssueCreate{Title: "[pausable] readonly live"}, 200, &pausableIssue)
+	var pausableDispatch model.IssueDispatchResult
+	f.request("POST", "/tasks/issues/"+pausableIssue.ID+"/dispatch", model.IssueDispatchInput{
+		AgentID:   agent.ID,
+		CommandID: app.ID(),
+		ReadOnly:  true,
+	}, 200, &pausableDispatch)
+	pausableID := pausableDispatch.Run.ID
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var live model.Run
+		f.request("GET", "/runs/"+pausableID, nil, 200, &live)
+		if live.Status == "running" && len(live.Items) > 0 {
+			if live.PermissionMutable {
+				t.Fatalf("read-only locked run must not advertise PermissionMutable=true: %+v", live)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for read-only pausable run: %+v", live)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	f.request("POST", "/runs/"+pausableID+"/permission", map[string]string{"permission": "accept_edits"}, 409, nil)
+	f.request("POST", "/runs/"+pausableID+"/stop", nil, 200, nil)
+	f.wait(pausableID, "interrupted")
+
+	// 4. Claude AI Triage (untrusted task text + DisableWriteTools=true) cannot escape via ExitPlanMode.
+	var triageSnap model.TaskTriageSnapshot
+	f.request("POST", "/tasks/triage", model.TaskTriageInput{
+		CommandID: app.ID(),
+		AgentID:   agent.ID,
+		Language:  "en-US",
+		Tasks: []model.TaskTriageTarget{
+			{ID: exitIssue.ID, TaskLocation: model.TaskLocation{Record: model.TaskRecordWorkItem}},
+		},
+	}, 200, &triageSnap)
+	triageDone := f.wait(triageSnap.RunID, "completed")
+	if !triageDone.DisableWriteTools || triageDone.Selection.Permission != "plan" {
+		t.Fatalf("expected Claude AI triage run to stay read-only plan, got disable=%v perm=%q", triageDone.DisableWriteTools, triageDone.Selection.Permission)
+	}
+	if out := runTextOutput(triageDone); !strings.Contains(out, `"behavior":"deny"`) || !strings.Contains(out, "locked to read-only") {
+		t.Fatalf("expected Claude AI triage ExitPlanMode attempt to be denied automatically, got %s", out)
 	}
 }

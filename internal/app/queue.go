@@ -111,7 +111,7 @@ func (a *App) advanceQueueLocked(sessionID string) error {
 		}
 		// Older queued messages can omit permissions. Resolve them before saving
 		// the session so its own policy remains the fallback for the next run.
-		run.Selection, config, err = resolveSelection(ctx, tx, run.Selection, session.Selection, model.AgentPermissionInherit, session.Scope, "")
+		run.Selection, config, err = resolveSelection(ctx, tx, run.Selection, session.Selection, model.AgentPermissionInherit, session.Scope, run.MaxPermissionMode)
 		if err != nil {
 			return invalid(err.Error())
 		}

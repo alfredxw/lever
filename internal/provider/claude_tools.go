@@ -342,7 +342,7 @@ func protoVarint(buf []byte) (uint64, int) {
 	return 0, 0
 }
 
-func claudeSessionPermissionUpdates(raw any, config model.Provider, userSettings object) []object {
+func claudeSessionPermissionUpdates(raw any, config model.Provider, userSettings object, maxPermissionMode string) []object {
 	suggestions := arr(raw)
 	if len(suggestions) == 0 {
 		return nil
@@ -356,8 +356,13 @@ func claudeSessionPermissionUpdates(raw any, config model.Provider, userSettings
 		cp := maps.Clone(s)
 		if str(cp["type"]) == "setMode" {
 			target := str(cp["mode"])
-			if target != "" && resolveClaudePermissionMode(config, userSettings, target) != target {
-				continue
+			if target != "" {
+				if resolveClaudePermissionMode(config, userSettings, target) != target {
+					continue
+				}
+				if !PermissionWithinCeiling(claudePermissionFromNative(target), maxPermissionMode) {
+					continue
+				}
 			}
 		}
 		cp["destination"] = "session"

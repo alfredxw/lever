@@ -3323,6 +3323,7 @@ export interface Run {
   customNotified?: boolean; // Run emitted a custom lever run notify alert; skip redundant generic completion alert.
   localDelegation?: boolean;
   disableWriteTools?: boolean;
+  maxPermissionMode?: string;
   task?: RunTask;
   taskCompletionRequested?: boolean; // Explicit delivery requested by this execution.
   sequence: number /* int64 */; // Position in the conversation timeline.

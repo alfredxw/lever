@@ -50,6 +50,7 @@ func (s *recordingSink) Usage([]model.UsageWindow) error                        
 func (s *recordingSink) Title(title string) error                                    { s.titles = append(s.titles, title); return nil }
 func (s *recordingSink) TurnDiff(string) error                                       { return nil }
 func (s *recordingSink) EnablePermissionChanges(func(context.Context, string) error) {}
+func (s *recordingSink) SyncPermission(string) error                                 { return nil }
 func (s *recordingSink) SetFinishWaiting(fn func() error) {
 	s.mu.Lock()
 	s.finishWaiting = fn

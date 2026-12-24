@@ -2047,6 +2047,7 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 		run.QuietFailure = origin.delegationQuietFailure
 		run.LocalDelegation = origin.localDelegation
 		run.DisableWriteTools = origin.disableWriteTools
+		run.MaxPermissionMode = provider.NormalizedPermissionMode(origin.maxPermissionMode)
 		if origin.delegationWake != nil {
 			run.DelegationReceipts = origin.delegationWake.receipts
 			if origin.delegationWake.channel != nil && origin.delegationWake.channel.prompt != "" {
@@ -2073,7 +2074,10 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 			run.AutomationID, run.Quiet = sourceRun.AutomationID, sourceRun.Quiet
 			run.QuietFailure = sourceRun.QuietFailure
 			run.LocalDelegation = sourceRun.LocalDelegation
-			run.DisableWriteTools = sourceRun.DisableWriteTools
+			run.DisableWriteTools = run.DisableWriteTools || sourceRun.DisableWriteTools
+			if run.MaxPermissionMode == "" {
+				run.MaxPermissionMode = sourceRun.MaxPermissionMode
+			}
 			run.MemoryReview, run.MemoryReviewCeiling = sourceRun.MemoryReview, sourceRun.MemoryReviewCeiling
 			run.Task, err = taskForReplay(ctx, tx, sourceRun, chat.TaskID, session.Kind)
 			if err != nil {
