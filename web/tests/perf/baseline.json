@@ -143,8 +143,8 @@
     },
     "ci-macos-arm64": {
       "meta": {
-        "version": "0.4.0",
-        "recordedAt": "2026-12-08"
+        "version": "0.7.0",
+        "recordedAt": "2026-12-24"
       },
       "budgets": {
         "latency": {
@@ -174,61 +174,61 @@
       },
       "metrics": {
         "cold1x": {
-          "coldSameAgentAvgMs": 170.8,
-          "coldSameAgentP95Ms": 253.4,
-          "coldSameAgentLongTasksMs": 551.5,
-          "coldSameAgentSessionFetches": 18,
-          "coldPointerLeadAvgMs": 95.7,
-          "coldPointerLeadP95Ms": 109.5,
-          "coldCrossAgentAvgMs": 143,
-          "coldCrossAgentP95Ms": 171.8,
-          "coldCrossAgentSessionFetches": 12,
-          "coldTopicsAvgMs": 182.3,
-          "coldTopicsP95Ms": 218,
-          "warmSameAgentAvgMs": 67.1,
-          "warmSameAgentP95Ms": 90,
-          "warmSameAgentLongTasksMs": 213,
+          "coldSameAgentAvgMs": 260.1,
+          "coldSameAgentP95Ms": 315.8,
+          "coldSameAgentLongTasksMs": 2046,
+          "coldSameAgentSessionFetches": 12,
+          "coldPointerLeadAvgMs": 174.7,
+          "coldPointerLeadP95Ms": 237.3,
+          "coldCrossAgentAvgMs": 203.5,
+          "coldCrossAgentP95Ms": 231.9,
+          "coldCrossAgentSessionFetches": 8,
+          "coldTopicsAvgMs": 175.8,
+          "coldTopicsP95Ms": 322.6,
+          "warmSameAgentAvgMs": 103.4,
+          "warmSameAgentP95Ms": 122.8,
+          "warmSameAgentLongTasksMs": 510,
           "warmSameAgentSessionFetches": 0,
-          "scrollLongTasksMs": 103,
-          "scrollP95FrameMs": 41.7,
-          "typingMaxFrameMs": 79.3,
-          "typingKeyAvgMs": 19.4,
-          "typingKeyP95Ms": 46.3
+          "scrollLongTasksMs": 0,
+          "scrollP95FrameMs": 33.4,
+          "typingMaxFrameMs": 68.2,
+          "typingKeyAvgMs": 23,
+          "typingKeyP95Ms": 53.9
         },
         "cold4x": {
-          "coldSameAgentAvgMs": 508.8,
-          "coldSameAgentP95Ms": 615.2,
-          "coldSameAgentLongTasksMs": 3029,
-          "coldSameAgentSessionFetches": 18,
-          "coldPointerLeadAvgMs": 508.7,
-          "coldPointerLeadP95Ms": 752.4,
-          "coldCrossAgentAvgMs": 784.2,
-          "coldCrossAgentP95Ms": 927.1,
-          "coldCrossAgentSessionFetches": 12,
-          "coldTopicsAvgMs": 1045.4,
-          "coldTopicsP95Ms": 1245.4,
-          "warmSameAgentAvgMs": 403,
-          "warmSameAgentP95Ms": 652.4,
-          "warmSameAgentLongTasksMs": 3089,
+          "coldSameAgentAvgMs": 577.6,
+          "coldSameAgentP95Ms": 672.2,
+          "coldSameAgentLongTasksMs": 8571,
+          "coldSameAgentSessionFetches": 12,
+          "coldPointerLeadAvgMs": 491.7,
+          "coldPointerLeadP95Ms": 632,
+          "coldCrossAgentAvgMs": 588.9,
+          "coldCrossAgentP95Ms": 759.2,
+          "coldCrossAgentSessionFetches": 8,
+          "coldTopicsAvgMs": 594.3,
+          "coldTopicsP95Ms": 891.9,
+          "warmSameAgentAvgMs": 306.3,
+          "warmSameAgentP95Ms": 479.3,
+          "warmSameAgentLongTasksMs": 2444,
           "warmSameAgentSessionFetches": 0,
-          "scrollLongTasksMs": 2825.5,
-          "scrollP95FrameMs": 158,
-          "typingMaxFrameMs": 192.3,
-          "typingKeyAvgMs": 55.6,
-          "typingKeyP95Ms": 175.1
+          "scrollLongTasksMs": 992,
+          "scrollP95FrameMs": 83.4,
+          "typingMaxFrameMs": 308.4,
+          "typingKeyAvgMs": 142.1,
+          "typingKeyP95Ms": 451.4
         },
         "streaming1x": {
-          "firstVisitP50Ms": 168.5,
-          "firstVisitMaxMs": 284,
-          "revisitP50Ms": 71.5,
-          "revisitMaxMs": 127,
-          "revisitOver25ms": 10.5,
-          "switchingHttpRequests": 2,
-          "typingMaxFrameMs": 45.5,
-          "typingKeyP95Ms": 21,
-          "liveScrollMaxFrameMs": 100,
-          "underLoadLongTasksMs": 1222.5,
-          "underLoadOver50ms": 31.5
+          "firstVisitP50Ms": 177,
+          "firstVisitMaxMs": 259,
+          "revisitP50Ms": 73,
+          "revisitMaxMs": 250,
+          "revisitOver25ms": 16,
+          "switchingHttpRequests": 1,
+          "typingMaxFrameMs": 24,
+          "typingKeyP95Ms": 23,
+          "liveScrollMaxFrameMs": 133,
+          "underLoadLongTasksMs": 908,
+          "underLoadOver50ms": 22
         }
       }
     }
@@ -289,6 +289,20 @@
       "warmSameAgent4xAvgMs": 125.3,
       "streamingRevisitP50Ms": 24,
       "streamingTypingMaxFrameMs": 17
+    },
+    {
+      "version": "0.7.0",
+      "recordedAt": "2026-12-24",
+      "profile": "ci-macos-arm64",
+      "startupJsBytes": 4752239,
+      "startupCssBytes": 522208,
+      "coldSameAgent1xAvgMs": 260.1,
+      "warmSameAgent1xAvgMs": 103.4,
+      "coldTopics1xAvgMs": 175.8,
+      "coldSameAgent4xAvgMs": 577.6,
+      "warmSameAgent4xAvgMs": 306.3,
+      "streamingRevisitP50Ms": 73,
+      "streamingTypingMaxFrameMs": 24
     }
   ]
 }
