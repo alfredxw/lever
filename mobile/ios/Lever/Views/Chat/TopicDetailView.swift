@@ -284,16 +284,32 @@ struct TopicDetailView: View {
 
     private var topicSessionDelegations: [DelegatedRunSpec] {
         guard let outgoing = chatDelegations?.outgoing, !outgoing.isEmpty else { return [] }
-        let topicRunIds = Set(contiguousRuns.map(\.id))
+        var visitedParentIds = Set<String>()
         var out: [DelegatedRunSpec] = []
-        for (parentRunId, list) in outgoing {
-            if topicRunIds.contains(parentRunId) {
-                out.append(contentsOf: list)
-            } else {
+        for run in contiguousRuns {
+            guard visitedParentIds.insert(run.id).inserted,
+                  let list = outgoing[run.id], !list.isEmpty else { continue }
+            out.append(contentsOf: list)
+        }
+        for parentRunId in outgoing.keys.sorted() where !visitedParentIds.contains(parentRunId) {
+            if let list = outgoing[parentRunId] {
                 out.append(contentsOf: list.filter { $0.parentSessionId == currentTopicId })
             }
         }
         return out
+    }
+
+    private func relevantTopicChildRequests(for delegations: [DelegatedRunSpec]) -> [String: [ArchiveRecord]] {
+        guard !delegations.isEmpty else { return [:] }
+        let all = localChildRequestsByRun
+        guard !all.isEmpty else { return [:] }
+        var filtered: [String: [ArchiveRecord]] = [:]
+        for d in delegations where !d.runId.isEmpty {
+            if let reqs = all[d.runId], !reqs.isEmpty {
+                filtered[d.runId] = reqs
+            }
+        }
+        return filtered
     }
 
     private var topicTitle: String {
@@ -921,12 +937,13 @@ struct TopicDetailView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if !topicSessionDelegations.isEmpty {
+            let sessionDelegations = topicSessionDelegations
+            if !sessionDelegations.isEmpty {
                 ActiveDelegationsBarView(
                     store: store,
                     parentDeviceId: route.deviceId,
-                    sessionDelegations: topicSessionDelegations,
-                    localChildRequestsByRun: localChildRequestsByRun,
+                    sessionDelegations: sessionDelegations,
+                    localChildRequestsByRun: relevantTopicChildRequests(for: sessionDelegations),
                     parentRunActive: topic?.activeRun != nil,
                     onPeek: { dRun in
                         activePeekItem = .fromRun(dRun)
@@ -957,6 +974,7 @@ struct TopicDetailView: View {
                         }
                     }
                 )
+                .equatable()
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 

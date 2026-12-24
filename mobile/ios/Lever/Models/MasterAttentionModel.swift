@@ -279,18 +279,15 @@ enum MasterAgentIdentity {
 
     @MainActor
     static func isMasterAgent(store: LeverStore, deviceId: String, agentId: String) -> Bool {
+        let rowId = "\(deviceId):\(agentId)"
         if let record = store.agentRecord(deviceId: deviceId, agentId: agentId) {
             if record.archived == true { return false }
             if isPresetLever(avatarSpec: record.avatarSpec) { return true }
-            if let masterRow = findMasterRow(in: store.cachedFeedRows) {
-                return masterRow.device.id == deviceId && masterRow.agentId == agentId
-            }
+            if store.masterAgentRowId == rowId { return true }
+            if store.masterAgentRowId != nil { return false }
             return isNameFallback(record.title ?? "")
         }
-        if let masterRow = findMasterRow(in: store.cachedFeedRows) {
-            return masterRow.device.id == deviceId && masterRow.agentId == agentId
-        }
-        return false
+        return store.masterAgentRowId == rowId
     }
 }
 

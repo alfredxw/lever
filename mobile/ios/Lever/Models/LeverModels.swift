@@ -346,6 +346,36 @@ extension ArchiveRecord {
         normalized.items = normItems
         return normalized == previous ? diffs : nil
     }
+
+    /// Returns true when a running topic run only changed internal non-visible steps
+    /// (`tool`, `reasoning`, `plan`, `subagent`, `stepCount`, `updatedAt`) without changing
+    /// status, error, selection, notifications, or any visible `text`/`user`/`question` items
+    /// displayed by the parent chat timeline's topic card or embedded delegation summary.
+    func isTopicInternalStepOnlyUpdate(from previous: ArchiveRecord) -> Bool {
+        guard kind == "run", previous.kind == "run",
+              id == previous.id,
+              status == "running", previous.status == "running",
+              superseded != true, previous.superseded != true,
+              error == previous.error,
+              text == previous.text,
+              model == previous.model,
+              effort == previous.effort,
+              fast == previous.fast,
+              speed == previous.speed,
+              provider == previous.provider,
+              permission == previous.permission,
+              sequence == previous.sequence,
+              unreadSequence == previous.unreadSequence,
+              delegationReceipts == previous.delegationReceipts,
+              notifications == previous.notifications,
+              createdAgents == previous.createdAgents,
+              createdTopics == previous.createdTopics else {
+            return false
+        }
+        let prevVisible = (previous.items ?? []).filter { $0.kind == "text" || $0.kind == "user" || $0.kind == "question" }
+        let nextVisible = (items ?? []).filter { $0.kind == "text" || $0.kind == "user" || $0.kind == "question" }
+        return prevVisible == nextVisible
+    }
 }
 
 struct ComposerDraft: Codable, Sendable, Equatable {

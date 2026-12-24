@@ -590,7 +590,7 @@ struct InheritedContextCardView: View {
 
 // MARK: - Inline Outgoing Delegated Collaborator Cards + Forwarded Approvals
 
-struct InlineDelegatedTasksView: View {
+struct InlineDelegatedTasksView: View, Equatable {
     let runs: [DelegatedRunSpec]
     let localChildRequestsByRun: [String: [ArchiveRecord]]
     let parentDeviceId: String?
@@ -600,6 +600,13 @@ struct InlineDelegatedTasksView: View {
     var onStop: ((DelegatedRunSpec) -> Void)? = nil
     var onAnswerLocalChild: ((ArchiveRecord, RequestAnswer?, Bool) -> Void)? = nil
     var onAnswerRemoteChild: ((DelegatedRunSpec, ArchiveRecord, RequestAnswer?, Bool) -> Void)? = nil
+
+    static func == (lhs: InlineDelegatedTasksView, rhs: InlineDelegatedTasksView) -> Bool {
+        lhs.runs == rhs.runs
+            && lhs.localChildRequestsByRun == rhs.localChildRequestsByRun
+            && lhs.parentDeviceId == rhs.parentDeviceId
+            && lhs.isBusy == rhs.isBusy
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -810,7 +817,7 @@ struct InlineDelegatedTasksView: View {
 
 // MARK: - Docked Active Delegations Bar Above Composer
 
-struct ActiveDelegationsBarView: View {
+struct ActiveDelegationsBarView: View, Equatable {
     let store: LeverStore
     let parentDeviceId: String
     let sessionDelegations: [DelegatedRunSpec]
@@ -819,6 +826,13 @@ struct ActiveDelegationsBarView: View {
     let onPeek: (DelegatedRunSpec) -> Void
     let onStopOne: (DelegatedRunSpec) -> Void
     let onStopAll: () -> Void
+
+    static func == (lhs: ActiveDelegationsBarView, rhs: ActiveDelegationsBarView) -> Bool {
+        lhs.parentDeviceId == rhs.parentDeviceId
+            && lhs.sessionDelegations == rhs.sessionDelegations
+            && lhs.localChildRequestsByRun == rhs.localChildRequestsByRun
+            && lhs.parentRunActive == rhs.parentRunActive
+    }
 
     @State private var expanded = false
 
@@ -959,30 +973,28 @@ struct ActiveDelegationsBarView: View {
             }
             Group {
                 if #available(iOS 26.0, *) {
+                    let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
                     panel
-                        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .strokeBorder(
-                                    pendingCount > 0 ? LeverTheme.approvalAmber.opacity(0.32) : Color.clear,
-                                    lineWidth: 0.75
-                                )
-                        )
-                        .shadow(color: Color.black.opacity(0.10), radius: 12, x: 0, y: 5)
+                        .glassEffect(.regular, in: shape)
+                        .overlay {
+                            if pendingCount > 0 {
+                                shape.strokeBorder(LeverTheme.approvalAmber.opacity(0.32), lineWidth: 0.75)
+                            }
+                        }
                 } else {
+                    let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
                     panel
-                        .background(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .background {
+                            shape
                                 .fill(LeverTheme.surfaceElevated.opacity(0.96))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                        .strokeBorder(
-                                            pendingCount > 0 ? LeverTheme.approvalAmber.opacity(0.35) : LeverTheme.hairlineStrong,
-                                            lineWidth: 0.5
-                                        )
-                                )
+                                .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
+                        }
+                        .overlay(
+                            shape.strokeBorder(
+                                pendingCount > 0 ? LeverTheme.approvalAmber.opacity(0.35) : LeverTheme.hairlineStrong,
+                                lineWidth: 0.5
+                            )
                         )
-                        .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
                 }
             }
             .padding(.horizontal, 12)

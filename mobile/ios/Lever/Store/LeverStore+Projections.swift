@@ -3,6 +3,27 @@ import Foundation
 extension LeverStore {
     // MARK: - Projection Cache Management
 
+    private func bumpChatAndSessionSignals(deviceId: String, affectedChatIds: Set<String>? = nil) {
+        let prefix = "\(deviceId)|"
+        for (key, sig) in chatSignalsByKey where key.hasPrefix(prefix) {
+            if let affected = affectedChatIds {
+                guard let parsed = parseChatKey(key), affected.contains(parsed.chatId) else { continue }
+            }
+            if activeTopicId != nil && activeChatKey == key {
+                dirtyOccludedChatKeys.insert(key)
+            } else {
+                sig.bump()
+            }
+        }
+        for (sKey, sig) in sessionSignalsByKey where sKey.hasPrefix(prefix) {
+            if let affected = affectedChatIds {
+                let parts = sKey.split(separator: "|", maxSplits: 3)
+                guard parts.count >= 2, affected.contains(String(parts[1])) else { continue }
+            }
+            sig.bump()
+        }
+    }
+
     func invalidateAllProjections() {
         feedProjectionRebuildTask?.cancel()
         feedProjectionRebuildTask = nil
@@ -15,18 +36,38 @@ extension LeverStore {
         recentConversationsCache = nil
         rebuildFeedProjection()
         for sig in deviceDataSignalsById.values { sig.bump() }
+        for sig in deviceAgentsSignalsById.values { sig.bump() }
+        for (key, sig) in chatSignalsByKey {
+            if activeTopicId != nil && activeChatKey == key {
+                dirtyOccludedChatKeys.insert(key)
+            } else {
+                sig.bump()
+            }
+        }
+        for sig in sessionSignalsByKey.values { sig.bump() }
+        for sig in agentTopicsSignalsByKey.values { sig.bump() }
         attentionStateVersion &+= 1
         dataVersion &+= 1
     }
 
-    /// Device-scoped invalidation for index syncs so updates on one device never discard
-    /// caches or invalidate active chat/topic views belonging to other devices.
-    func invalidateDeviceProjections(deviceId: String, invalidateTimelines: Bool = true, bumpDeviceSignal: Bool = true) {
+    /// Device-scoped invalidation for index syncs so updates on one device (or a single
+    /// background delegated chat on that device) never discard caches or invalidate
+    /// unrelated active chat/topic views.
+    func invalidateDeviceProjections(
+        deviceId: String,
+        invalidateTimelines: Bool = true,
+        bumpDeviceSignal: Bool = true,
+        affectedChatIds: Set<String>? = nil,
+        agentsChanged: Bool = true,
+        rebuildFeed: Bool = true
+    ) {
         feedProjectionRebuildTask?.cancel()
         feedProjectionRebuildTask = nil
         let colonPrefix = "\(deviceId):"
-        for key in Array(agentRecordCache.keys) where key.hasPrefix(colonPrefix) {
-            agentRecordCache.removeValue(forKey: key)
+        if agentsChanged {
+            for key in Array(agentRecordCache.keys) where key.hasPrefix(colonPrefix) {
+                agentRecordCache.removeValue(forKey: key)
+            }
         }
         for key in Array(sessionRecordCache.keys) where key.hasPrefix(colonPrefix) {
             sessionRecordCache.removeValue(forKey: key)
@@ -39,13 +80,31 @@ extension LeverStore {
         }
         if invalidateTimelines {
             let chatPrefix = "\(deviceId)|"
-            for key in Array(timelineSnapshotCache.keys) where key.hasPrefix(chatPrefix) {
-                timelineSnapshotCache.removeValue(forKey: key)
-                timelineSnapshotTextDirtyKeys.remove(key)
+            if let affected = affectedChatIds {
+                if !affected.isEmpty {
+                    for key in Array(timelineSnapshotCache.keys) where key.hasPrefix(chatPrefix) {
+                        if let parsed = parseChatKey(key), affected.contains(parsed.chatId) {
+                            timelineSnapshotCache.removeValue(forKey: key)
+                            timelineSnapshotTextDirtyKeys.remove(key)
+                        }
+                    }
+                    bumpChatAndSessionSignals(deviceId: deviceId, affectedChatIds: affected)
+                }
+            } else {
+                for key in Array(timelineSnapshotCache.keys) where key.hasPrefix(chatPrefix) {
+                    timelineSnapshotCache.removeValue(forKey: key)
+                    timelineSnapshotTextDirtyKeys.remove(key)
+                }
+                bumpChatAndSessionSignals(deviceId: deviceId, affectedChatIds: nil)
             }
         }
         recentConversationsCache = nil
-        rebuildFeedProjection()
+        if rebuildFeed {
+            rebuildFeedProjection()
+        }
+        if agentsChanged {
+            deviceAgentsSignalsById[deviceId]?.bump()
+        }
         if bumpDeviceSignal {
             deviceDataSignalsById[deviceId]?.bump()
         }
@@ -85,6 +144,10 @@ extension LeverStore {
             }
             recentConversationsCache = nil
             rebuildFeedProjection()
+            bumpChatAndSessionSignals(
+                deviceId: deviceId,
+                affectedChatIds: (affectedChatIds?.isEmpty == false) ? affectedChatIds : nil
+            )
             deviceDataSignalsById[deviceId]?.bump()
             attentionStateVersion &+= 1
             dataVersion &+= 1
@@ -96,6 +159,14 @@ extension LeverStore {
             drawerDataCache.removeAll(keepingCapacity: true)
             recentConversationsCache = nil
             rebuildFeedProjection()
+            for (key, sig) in chatSignalsByKey {
+                if activeTopicId != nil && activeChatKey == key {
+                    dirtyOccludedChatKeys.insert(key)
+                } else {
+                    sig.bump()
+                }
+            }
+            for sig in sessionSignalsByKey.values { sig.bump() }
             for sig in deviceDataSignalsById.values { sig.bump() }
             attentionStateVersion &+= 1
             dataVersion &+= 1
@@ -288,9 +359,10 @@ extension LeverStore {
         var rows: [AgentFeedRow] = []
         var nextUnreadTopics: [String: Set<String>] = [:]
         var nextUnreadMainChats: [String: Set<String>] = [:]
+        var nextCanonicalMainChatByAgent: [String: (chatId: String, isPrivate: Bool)] = [:]
 
         for device in hostDevices where !device.revoked {
-            let records = mergedIndex(for: device.id)
+            let records = indexByDevice[device.id] ?? []
             let activeOverlay = activeSessionOverlay(for: device.id)
             var agentsMap: [String: ArchiveRecord] = [:]
             var chatsByAgent: [String: [ArchiveRecord]] = [:]
@@ -342,6 +414,14 @@ extension LeverStore {
                 let canonicalMainChatId: String? = canonicalUserChats.first(where: { chat in
                     (sessionsByChat[chat.id] ?? []).contains(where: { $0.type == "main" && $0.backgroundOnly != true })
                 })?.id ?? canonicalUserChats.first?.id
+                if let canonicalTarget = defaultSendChat(
+                    deviceId: device.id,
+                    agentId: aid,
+                    chats: rawChats,
+                    sessionsByChat: sessionsByChat
+                ) {
+                    nextCanonicalMainChatByAgent["\(device.id):\(aid)"] = canonicalTarget
+                }
 
                 var unreadSessions = 0
                 var pendingApprovals = 0
@@ -715,6 +795,22 @@ extension LeverStore {
         }
         unreadTopicIdsByAgent = nextUnreadTopics
         unreadMainChatIdsByAgent = nextUnreadMainChats
+
+        let allCanonicalKeys = Set(canonicalMainChatByAgentKey.keys).union(nextCanonicalMainChatByAgent.keys)
+        for key in allCanonicalKeys {
+            let prev = canonicalMainChatByAgentKey[key]
+            let next = nextCanonicalMainChatByAgent[key]
+            if prev?.chatId != next?.chatId || prev?.isPrivate != next?.isPrivate {
+                agentCanonicalChatSignalsByKey[key]?.bump()
+            }
+        }
+        canonicalMainChatByAgentKey = nextCanonicalMainChatByAgent
+        canonicalMainChatPopulated = true
+
+        let nextMasterRowId = MasterAgentIdentity.findMasterRow(in: sorted)?.id
+        if masterAgentRowId != nextMasterRowId {
+            masterAgentRowId = nextMasterRowId
+        }
 
         if cachedFeedRows != sorted {
             cachedFeedRows = sorted
@@ -1652,7 +1748,7 @@ extension LeverStore {
     }
 
     func agentRecord(deviceId: String, agentId: String) -> ArchiveRecord? {
-        let _ = deviceDataSignal(for: deviceId).version
+        let _ = deviceAgentsSignal(for: deviceId).version
         let key = "\(deviceId):\(agentId)"
         if let hit = agentRecordCache[key] {
             return hit
@@ -1726,18 +1822,16 @@ extension LeverStore {
     /// - Projects authentic session/run `model` & `effort` for both main Chat and every Topic
     func timelineSnapshot(deviceId: String, chatId: String, isPrivate: Bool) -> TimelineSnapshot {
         let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
-        let _ = deviceDataSignal(for: deviceId).version
         let _ = chatSignal(for: key).version
         let _ = pendingSendVersion
         return cachedOrComputeTimelineSnapshot(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, key: key)
     }
 
-    /// Topic-scoped timeline snapshot subscription: updates ONLY when this device's index,
-    /// `pendingSendVersion`, or THIS specific topic's session signal changes (ignoring sibling
-    /// topics / main-session churn in the same chat).
+    /// Topic-scoped timeline snapshot subscription: updates ONLY when `pendingSendVersion`
+    /// or THIS specific topic's session signal changes (ignoring sibling topics, main-session
+    /// churn, and unrelated chats on the same device).
     func topicTimelineSnapshot(deviceId: String, chatId: String, isPrivate: Bool, topicId: String) -> TimelineSnapshot {
         let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
-        let _ = deviceDataSignal(for: deviceId).version
         let _ = sessionSignal(for: key, sessionId: topicId).version
         let _ = pendingSendVersion
         return cachedOrComputeTimelineSnapshot(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, key: key)
@@ -1804,6 +1898,11 @@ extension LeverStore {
     /// `allTopics` view. Only picks normal user chats (never delegation/channel/task chats)
     /// so new topics never leak into external/system chat containers.
     func defaultSendChat(deviceId: String, agentId: String) -> (chatId: String, isPrivate: Bool)? {
+        if canonicalMainChatPopulated {
+            let key = "\(deviceId):\(agentId)"
+            let _ = agentCanonicalChatSignal(for: key).version
+            return canonicalMainChatByAgentKey[key]
+        }
         let records = mergedIndex(for: deviceId)
         var sessionsByChat: [String: [ArchiveRecord]] = [:]
         for r in records where r.kind == "session" {
@@ -2706,7 +2805,7 @@ extension LeverStore {
             mainPermission: mainPermission,
             oldestMainSequence: oldestMainSeq,
             allRequestsByRun: requestsByRun,
-            chatTitleFromDetail: chatTitleFromDetail,
+            chatTitleFromDetail: fallbackChatTitle,
             mainSessionSummary: mainSessionSummary
         )
     }

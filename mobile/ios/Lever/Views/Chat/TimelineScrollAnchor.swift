@@ -1014,6 +1014,7 @@ where Item.ID == String {
     private var lastInlineResizeTriggeredAt: ContinuousClock.Instant? = nil
     private var preferAnimatedFollowUntil: ContinuousClock.Instant? = nil
     private var deferredPrependConfig: Configuration? = nil
+    private var hasPendingVisibleReconfigure = false
 
     private var anchorVerifyTask: Task<Void, Never>?
     private var revealFailsafeTask: Task<Void, Never>?
@@ -1371,6 +1372,7 @@ where Item.ID == String {
         farFromBottom = false
         unseen = false
         deferredPrependConfig = nil
+        hasPendingVisibleReconfigure = false
 
         if let targetID = config.anchorTargetID {
             following = false
@@ -1512,7 +1514,15 @@ where Item.ID == String {
                 } else {
                     refreshVisibleTopHeader(config: config)
                 }
-                reconfigureChangedVisibleCells(oldItems: oldItems, newItems: config.items, config: config)
+                reconfigureChangedVisibleCells(
+                    oldItems: oldItems,
+                    newItems: config.items,
+                    config: config,
+                    deferWhileScrolling: !forceImmediate
+                )
+                if forceImmediate {
+                    flushPendingVisibleReconfigureIfNeeded()
+                }
                 return
             }
         }
@@ -1584,7 +1594,15 @@ where Item.ID == String {
             } else {
                 refreshVisibleTopHeader(config: config)
             }
-            reconfigureChangedVisibleCells(oldItems: oldItems, newItems: newItems, config: config)
+            reconfigureChangedVisibleCells(
+                oldItems: oldItems,
+                newItems: newItems,
+                config: config,
+                deferWhileScrolling: !forceImmediate
+            )
+            if forceImmediate {
+                flushPendingVisibleReconfigureIfNeeded()
+            }
             return
         }
 
@@ -1714,7 +1732,15 @@ where Item.ID == String {
 
         syncObservedOffset()
         refreshVisibleTopHeader(config: config)
-        reconfigureChangedVisibleCells(oldByID: oldByID, newItems: newItems, config: config)
+        reconfigureChangedVisibleCells(
+            oldByID: oldByID,
+            newItems: newItems,
+            config: config,
+            deferWhileScrolling: !forceImmediate
+        )
+        if forceImmediate {
+            flushPendingVisibleReconfigureIfNeeded()
+        }
         TimelineHeightStore.shared.prune(conversationKey: conversationKey, retaining: newIDSet)
 
         if isPurePrepend {
@@ -1766,6 +1792,7 @@ where Item.ID == String {
         layout.clearInlineResize()
         layout.pendingPrependAnchor = nil
         layout.resetTransientAdjustments()
+        hasPendingVisibleReconfigure = false
 
         UIView.performWithoutAnimation {
             CATransaction.begin()
@@ -1876,32 +1903,82 @@ where Item.ID == String {
         syncObservedOffset()
     }
 
-    private func reconfigureChangedVisibleCells(oldItems: [Item], newItems: [Item], config: Configuration) {
+    private func reconfigureChangedVisibleCells(
+        oldItems: [Item],
+        newItems: [Item],
+        config: Configuration,
+        deferWhileScrolling: Bool
+    ) {
         let count = collectionView.numberOfItems(inSection: 0)
+        let isActivelyScrolling = deferWhileScrolling && (collectionView.isDragging || collectionView.isDecelerating)
         var changedIndexPaths: [IndexPath] = []
+        var deferredAny = false
         for indexPath in collectionView.indexPathsForVisibleItems {
             let idx = indexPath.item
             guard idx < count, idx < oldItems.count, idx < newItems.count,
                   let cell = collectionView.cellForItem(at: indexPath) as? TimelineRowCell else { continue }
             let oldItem = oldItems[idx]
             let newItem = newItems[idx]
-            if oldItem != newItem || cell.boundItemID != newItem.id || cell.lastEnvVersion != envVersion {
-                changedIndexPaths.append(indexPath)
+            let boundMismatch = cell.boundItemID != newItem.id
+            let cachedItem = cell.lastRenderedSnapshot as? Item
+            if boundMismatch || oldItem != newItem || cachedItem != newItem || cell.lastEnvVersion != envVersion {
+                if isActivelyScrolling && !boundMismatch {
+                    deferredAny = true
+                } else {
+                    changedIndexPaths.append(indexPath)
+                }
             }
+        }
+        if deferredAny {
+            hasPendingVisibleReconfigure = true
         }
         reconfigureVisibleIndexPaths(changedIndexPaths)
     }
 
-    private func reconfigureChangedVisibleCells(oldByID: [String: Item], newItems: [Item], config: Configuration) {
+    private func reconfigureChangedVisibleCells(
+        oldByID: [String: Item],
+        newItems: [Item],
+        config: Configuration,
+        deferWhileScrolling: Bool
+    ) {
         let count = collectionView.numberOfItems(inSection: 0)
+        let isActivelyScrolling = deferWhileScrolling && (collectionView.isDragging || collectionView.isDecelerating)
         var changedIndexPaths: [IndexPath] = []
+        var deferredAny = false
         for indexPath in collectionView.indexPathsForVisibleItems {
             let idx = indexPath.item
             guard idx < count, idx < newItems.count,
                   let cell = collectionView.cellForItem(at: indexPath) as? TimelineRowCell else { continue }
             let newItem = newItems[idx]
             let oldItem = oldByID[newItem.id]
-            if oldItem != newItem || cell.boundItemID != newItem.id || cell.lastEnvVersion != envVersion {
+            let boundMismatch = cell.boundItemID != newItem.id
+            let cachedItem = cell.lastRenderedSnapshot as? Item
+            if boundMismatch || oldItem != newItem || cachedItem != newItem || cell.lastEnvVersion != envVersion {
+                if isActivelyScrolling && !boundMismatch {
+                    deferredAny = true
+                } else {
+                    changedIndexPaths.append(indexPath)
+                }
+            }
+        }
+        if deferredAny {
+            hasPendingVisibleReconfigure = true
+        }
+        reconfigureVisibleIndexPaths(changedIndexPaths)
+    }
+
+    private func flushPendingVisibleReconfigureIfNeeded() {
+        guard hasPendingVisibleReconfigure else { return }
+        hasPendingVisibleReconfigure = false
+        let count = collectionView.numberOfItems(inSection: 0)
+        var changedIndexPaths: [IndexPath] = []
+        for indexPath in collectionView.indexPathsForVisibleItems {
+            let idx = indexPath.item
+            guard idx < count, idx < items.count,
+                  let cell = collectionView.cellForItem(at: indexPath) as? TimelineRowCell else { continue }
+            let item = items[idx]
+            let cachedItem = cell.lastRenderedSnapshot as? Item
+            if cell.boundItemID != item.id || cachedItem != item || cell.lastEnvVersion != envVersion {
                 changedIndexPaths.append(indexPath)
             }
         }
@@ -2178,6 +2255,7 @@ where Item.ID == String {
         cancelAnchor(notifyFinished: true)
         cancelProgrammaticAnimation()
         stopDecelerationIfNeeded()
+        flushPendingVisibleReconfigureIfNeeded()
         layout.clearInlineResize()
         layout.isUserInteracting = false
         layout.isScrollingUp = false
@@ -2739,6 +2817,7 @@ where Item.ID == String {
         layout.isUserInteracting = false
         layout.isScrollingUp = false
         flushDeferredPrependIfNeeded(force: true)
+        flushPendingVisibleReconfigureIfNeeded()
 
         let nextFollowing = followTracker.settle(
             minOffsetY: minOffsetY,

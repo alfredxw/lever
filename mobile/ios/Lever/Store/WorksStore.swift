@@ -1403,11 +1403,7 @@ final class WorksStore {
         "pr-alert",
         "session-pr",
         "script-notification",
-        "conversation-read",
-        "conversation-cleared",
         "request",
-        "agents",
-        "chats",
     ]
 
     private nonisolated static func isWorksRelevantEventType(_ type: String?) -> Bool {

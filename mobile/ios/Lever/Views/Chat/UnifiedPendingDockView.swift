@@ -116,18 +116,20 @@ struct UnifiedPendingAccessoryBar: View {
         } else if #available(iOS 26.0, *) {
             content
                 .glassEffect(.regular.interactive(), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(
-                            snapshot.hasBlockers ? LeverTheme.approvalAmber.opacity(0.32) : Color.clear,
-                            lineWidth: 0.75
-                        )
-                )
-                .shadow(color: Color.black.opacity(0.10), radius: 14, x: 0, y: 6)
+                .overlay {
+                    if snapshot.hasBlockers {
+                        Capsule()
+                            .strokeBorder(LeverTheme.approvalAmber.opacity(0.32), lineWidth: 0.75)
+                    }
+                }
                 .padding(.horizontal, horizontalPadding)
         } else {
             content
-                .background(LeverTheme.surfaceElevated.opacity(0.96), in: Capsule())
+                .background {
+                    Capsule()
+                        .fill(LeverTheme.surfaceElevated.opacity(0.96))
+                        .shadow(color: Color.black.opacity(0.14), radius: 14, x: 0, y: 6)
+                }
                 .overlay(
                     Capsule()
                         .strokeBorder(
@@ -135,7 +137,6 @@ struct UnifiedPendingAccessoryBar: View {
                             lineWidth: 0.75
                         )
                 )
-                .shadow(color: Color.black.opacity(0.14), radius: 14, x: 0, y: 6)
                 .padding(.horizontal, horizontalPadding)
         }
     }

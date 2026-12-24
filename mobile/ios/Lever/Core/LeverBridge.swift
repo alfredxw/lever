@@ -42,14 +42,14 @@ private struct Envelope<T: Decodable>: Decodable {
         source = try c.decodeIfPresent(String.self, forKey: .source)
         error = try c.decodeIfPresent(String.self, forKey: .error)
         status = try c.decodeIfPresent(Int.self, forKey: .status)
-        if ok, c.contains(.data) {
+        if ok, source != "dropbox", c.contains(.data) {
             if try c.decodeNil(forKey: .data) {
                 data = JSONValue.null as? T
             } else {
                 data = try c.decode(T.self, forKey: .data)
             }
         } else {
-            data = try c.decodeIfPresent(T.self, forKey: .data)
+            data = nil
         }
     }
 }
@@ -507,16 +507,15 @@ final class LeverBridge: @unchecked Sendable {
         defer { LeverCore_Free(ptr) }
         let len = strlen(ptr)
         let data = Data(bytesNoCopy: ptr, count: len, deallocator: .none)
-        let raw = try JSONDecoder().decode(RawEnvelope.self, from: data)
-        if !raw.ok {
-            if let status = raw.status { throw LeverCoreError.http(status, raw.error ?? L("操作失败", "Operation failed")) }
-            throw LeverCoreError.message(raw.error ?? L("操作失败", "Operation failed"))
+        let env = try JSONDecoder().decode(Envelope<T>.self, from: data)
+        if !env.ok {
+            if let status = env.status { throw LeverCoreError.http(status, env.error ?? L("操作失败", "Operation failed")) }
+            throw LeverCoreError.message(env.error ?? L("操作失败", "Operation failed"))
         }
-        if raw.source == "dropbox" {
+        if env.source == "dropbox" {
             // Never decode synthetic {"queued":true,"via":"dropbox"} into an expected domain entity.
             throw LeverCoreError.http(503, L("远端主机离线", "Remote host is offline"))
         }
-        let env = try JSONDecoder().decode(Envelope<T>.self, from: data)
         guard let value = env.data else {
             throw LeverCoreError.invalidResponse
         }
@@ -528,15 +527,14 @@ final class LeverBridge: @unchecked Sendable {
         defer { LeverCore_Free(ptr) }
         let len = strlen(ptr)
         let data = Data(bytesNoCopy: ptr, count: len, deallocator: .none)
-        let raw = try JSONDecoder().decode(RawEnvelope.self, from: data)
-        if !raw.ok {
-            if let status = raw.status { throw LeverCoreError.http(status, raw.error ?? L("操作失败", "Operation failed")) }
-            throw LeverCoreError.message(raw.error ?? L("操作失败", "Operation failed"))
+        let env = try JSONDecoder().decode(Envelope<T>.self, from: data)
+        if !env.ok {
+            if let status = env.status { throw LeverCoreError.http(status, env.error ?? L("操作失败", "Operation failed")) }
+            throw LeverCoreError.message(env.error ?? L("操作失败", "Operation failed"))
         }
-        if raw.source == "dropbox" {
+        if env.source == "dropbox" {
             return .queuedInDropbox
         }
-        let env = try JSONDecoder().decode(Envelope<T>.self, from: data)
         guard let value = env.data else {
             throw LeverCoreError.invalidResponse
         }

@@ -218,17 +218,6 @@ struct ChatDetailView: View {
         MasterAgentIdentity.isMasterAgent(store: store, deviceId: route.deviceId, agentId: route.agentId)
     }
 
-    private var masterPadSummary: MasterPadSummary {
-        guard isMasterChat else { return .empty() }
-        return MasterPadProjector.project(
-            store: store,
-            deviceId: route.deviceId,
-            agentId: route.agentId,
-            masterChatId: effectiveSendChatId ?? currentChatId,
-            masterIsPrivate: currentIsPrivate
-        )
-    }
-
     private var masterAttentionSnapshot: MasterAttentionSnapshot {
         guard isMasterChat else { return .empty }
         return MasterAttentionProjector.project(
@@ -320,21 +309,13 @@ struct ChatDetailView: View {
 
     private var agentName: String {
         if let title = agentRecord?.title, !title.isEmpty { return title }
-        if let cid = currentChatId,
-           let chat = store.mergedIndex(for: route.deviceId).first(where: { $0.kind == "chat" && $0.id == cid }),
-           let title = chat.title, !title.isEmpty {
-            return title
-        }
+        if let title = snapshot.chatTitleFromDetail, !title.isEmpty { return title }
         return L("Agent 对话", "Agent Chat")
     }
 
     private var currentChatTitle: String {
-        guard let cid = currentChatId else { return L("新对话", "New Chat") }
+        guard currentChatId != nil else { return L("新对话", "New Chat") }
         if let title = snapshot.chatTitleFromDetail, !title.isEmpty {
-            return title
-        }
-        if let chat = store.mergedIndex(for: route.deviceId).first(where: { $0.kind == "chat" && $0.id == cid }),
-           let title = chat.title?.trimmedFast, !title.isEmpty {
             return title
         }
         return agentName
@@ -357,16 +338,34 @@ struct ChatDetailView: View {
     private var mainSessionDelegations: [DelegatedRunSpec] {
         guard let outgoing = snapshot.delegations?.outgoing, !outgoing.isEmpty else { return [] }
         let mainSessId = snapshot.mainSession?.id
-        let mainRunIds = Set(mainRuns.map(\.id))
+        var visitedParentIds = Set<String>()
         var out: [DelegatedRunSpec] = []
-        for (parentRunId, list) in outgoing {
-            if mainRunIds.contains(parentRunId) {
-                out.append(contentsOf: list)
-            } else if let mainSessId {
-                out.append(contentsOf: list.filter { $0.parentSessionId == mainSessId })
+        for run in mainRuns {
+            guard visitedParentIds.insert(run.id).inserted,
+                  let list = outgoing[run.id], !list.isEmpty else { continue }
+            out.append(contentsOf: list)
+        }
+        if let mainSessId {
+            for parentRunId in outgoing.keys.sorted() where !visitedParentIds.contains(parentRunId) {
+                if let list = outgoing[parentRunId] {
+                    out.append(contentsOf: list.filter { $0.parentSessionId == mainSessId })
+                }
             }
         }
         return out
+    }
+
+    private func relevantChildRequests(for delegations: [DelegatedRunSpec]) -> [String: [ArchiveRecord]] {
+        guard !delegations.isEmpty else { return [:] }
+        let all = localChildRequestsByRun
+        guard !all.isEmpty else { return [:] }
+        var filtered: [String: [ArchiveRecord]] = [:]
+        for d in delegations where !d.runId.isEmpty {
+            if let reqs = all[d.runId], !reqs.isEmpty {
+                filtered[d.runId] = reqs
+            }
+        }
+        return filtered
     }
 
     private var isLoadingCurrentChat: Bool {
@@ -1143,39 +1142,43 @@ struct ChatDetailView: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    if !isAllTopicsMode, let cid = currentChatId, !mainSessionDelegations.isEmpty {
-                        ActiveDelegationsBarView(
-                            store: store,
-                            parentDeviceId: route.deviceId,
-                            sessionDelegations: mainSessionDelegations,
-                            localChildRequestsByRun: localChildRequestsByRun,
-                            parentRunActive: snapshot.mainActiveRun != nil,
-                            onPeek: { dRun in
-                                activePeekItem = .fromRun(dRun)
-                            },
-                            onStopOne: { dRun in
-                                Task {
-                                    await store.stopDelegationRun(
-                                        deviceId: route.deviceId,
-                                        chatId: cid,
-                                        isPrivate: currentIsPrivate,
-                                        run: dRun
-                                    )
+                    if !isAllTopicsMode, let cid = currentChatId {
+                        let sessionDelegations = mainSessionDelegations
+                        if !sessionDelegations.isEmpty {
+                            ActiveDelegationsBarView(
+                                store: store,
+                                parentDeviceId: route.deviceId,
+                                sessionDelegations: sessionDelegations,
+                                localChildRequestsByRun: relevantChildRequests(for: sessionDelegations),
+                                parentRunActive: snapshot.mainActiveRun != nil,
+                                onPeek: { dRun in
+                                    activePeekItem = .fromRun(dRun)
+                                },
+                                onStopOne: { dRun in
+                                    Task {
+                                        await store.stopDelegationRun(
+                                            deviceId: route.deviceId,
+                                            chatId: cid,
+                                            isPrivate: currentIsPrivate,
+                                            run: dRun
+                                        )
+                                    }
+                                },
+                                onStopAll: {
+                                    guard let mainId = snapshot.mainSession?.id else { return }
+                                    Task {
+                                        await store.stopAllSessionDelegations(
+                                            deviceId: route.deviceId,
+                                            chatId: cid,
+                                            isPrivate: currentIsPrivate,
+                                            sessionId: mainId
+                                        )
+                                    }
                                 }
-                            },
-                            onStopAll: {
-                                guard let mainId = snapshot.mainSession?.id else { return }
-                                Task {
-                                    await store.stopAllSessionDelegations(
-                                        deviceId: route.deviceId,
-                                        chatId: cid,
-                                        isPrivate: currentIsPrivate,
-                                        sessionId: mainId
-                                    )
-                                }
-                            }
-                        )
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                            )
+                            .equatable()
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
 
                     if !isAllTopicsMode,
@@ -1226,23 +1229,15 @@ struct ChatDetailView: View {
                     }
 
                     if isMasterChat {
-                        let snap = masterAttentionSnapshot
-                        if !snap.pending.isEmpty {
-                            UnifiedPendingAccessoryBar(
-                                store: store,
-                                works: works,
-                                snapshot: snap,
-                                isNativeAccessory: false,
-                                horizontalPadding: 12,
-                                onOpenSheet: { filter in
-                                    dismissComposerKeyboard()
-                                    masterPendingInitialFilter = filter
-                                    showMasterPendingSheet = true
-                                }
-                            )
-                            .padding(.bottom, 4)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
+                        MasterPendingBottomBarBridge(
+                            store: store,
+                            works: works,
+                            onOpenSheet: { filter in
+                                dismissComposerKeyboard()
+                                masterPendingInitialFilter = filter
+                                showMasterPendingSheet = true
+                            }
+                        )
                     }
 
                     desktopAlignedComposer
@@ -2064,21 +2059,22 @@ struct ChatDetailView: View {
 
     private var chatNavigationBar: some View {
         VStack(spacing: 4) {
-            ConversationTopBar(
+            ChatConversationTopBarBridge(
+                store: store,
+                works: works,
+                deviceId: route.deviceId,
+                agentId: route.agentId,
+                chatId: effectiveSendChatId,
+                isPrivate: currentIsPrivate,
                 title: isMasterChat ? agentName : navigationBarTitle,
                 isSyncing: currentChatId != nil && (isSyncingCurrentChat || store.showForegroundSyncIndicator || (!initialLoadFinished && !hasMainTailInMemory)),
                 device: store.devices.first { $0.id == route.deviceId },
-                agentId: route.agentId,
                 agentName: agentName,
                 agentRoots: agentRecord?.workspaceRoots ?? [],
                 primaryRootId: agentRecord?.primaryRootId,
-                chatId: effectiveSendChatId,
                 sessionId: snapshot.mainSession?.id,
                 showDrawerUnreadDot: hasDrawerUnreadDot,
                 isMasterMode: isMasterChat,
-                masterPadCount: isMasterChat ? masterPadSummary.visibleCount : 0,
-                masterPadHasWaiting: isMasterChat && masterPadSummary.hasWaiting,
-                masterPadHasUnread: isMasterChat && masterPadSummary.hasUnreadDone,
                 onOpenMasterPad: isMasterChat ? {
                     dismissComposerKeyboard()
                     showMasterPadSheet = true
@@ -2087,9 +2083,6 @@ struct ChatDetailView: View {
                     dismissComposerKeyboard()
                     showMasterProfileSheet = true
                 },
-                masterHistoryCount: isMasterChat
-                    ? (masterAttentionSnapshot.snoozed.count + store.masterResolvedReceipts.count)
-                    : nil,
                 onOpenMasterHistory: isMasterChat ? {
                     dismissComposerKeyboard()
                     showMasterHistorySheet = true
@@ -5389,6 +5382,110 @@ struct ChatDetailView: View {
             } catch {
                 inlineError = error.localizedDescription
             }
+        }
+    }
+}
+
+/// Isolates Master-only top-bar telemetry (`MasterPadProjector` & `MasterAttentionProjector`,
+/// which observe `store.dataVersion` and `attentionStateVersion`) from `ChatDetailView.body`
+/// so background delegated run churn never invalidates the scrolling timeline.
+private struct ChatConversationTopBarBridge: View {
+    let store: LeverStore
+    let works: WorksStore?
+    let deviceId: String
+    let agentId: String
+    let chatId: String?
+    let isPrivate: Bool
+    let title: String
+    let isSyncing: Bool
+    let device: DeviceInfo?
+    let agentName: String
+    let agentRoots: [WorkspaceRoot]
+    let primaryRootId: String?
+    let sessionId: String?
+    let showDrawerUnreadDot: Bool
+    let isMasterMode: Bool
+    let onOpenMasterPad: (() -> Void)?
+    let onOpenProfile: () -> Void
+    let onOpenMasterHistory: (() -> Void)?
+    let onBack: () -> Void
+    let onOpenDrawer: () -> Void
+    let onDesktopScreenshot: (URL) -> Void
+    let onSendTerminalReference: (MessageReference) -> Void
+
+    var body: some View {
+        let padSummary: MasterPadSummary? = isMasterMode
+            ? MasterPadProjector.project(
+                store: store,
+                deviceId: deviceId,
+                agentId: agentId,
+                masterChatId: chatId,
+                masterIsPrivate: isPrivate
+            )
+            : nil
+        let historyCount: Int? = isMasterMode
+            ? (MasterAttentionProjector.project(
+                store: store,
+                works: works,
+                includedDeviceIds: nil,
+                dismissedIds: store.masterOptimisticDismissedIds,
+                snoozedAutomationUntil: store.masterSnoozedAutomations
+            ).snoozed.count + store.masterResolvedReceipts.count)
+            : nil
+
+        ConversationTopBar(
+            title: title,
+            isSyncing: isSyncing,
+            device: device,
+            agentId: agentId,
+            agentName: agentName,
+            agentRoots: agentRoots,
+            primaryRootId: primaryRootId,
+            chatId: chatId,
+            sessionId: sessionId,
+            showDrawerUnreadDot: showDrawerUnreadDot,
+            isMasterMode: isMasterMode,
+            masterPadCount: padSummary?.visibleCount ?? 0,
+            masterPadHasWaiting: padSummary?.hasWaiting ?? false,
+            masterPadHasUnread: padSummary?.hasUnreadDone ?? false,
+            onOpenMasterPad: onOpenMasterPad,
+            onOpenProfile: onOpenProfile,
+            masterHistoryCount: historyCount,
+            onOpenMasterHistory: onOpenMasterHistory,
+            onBack: onBack,
+            onOpenDrawer: onOpenDrawer,
+            onDesktopScreenshot: onDesktopScreenshot,
+            onSendTerminalReference: onSendTerminalReference
+        )
+    }
+}
+
+/// Isolates Master's bottom pending accessory bar from `ChatDetailView.body` so global
+/// attention-version updates only refresh this bar instead of rebuilding the timeline.
+private struct MasterPendingBottomBarBridge: View {
+    @Bindable var store: LeverStore
+    var works: WorksStore?
+    let onOpenSheet: (MasterAttentionFilter) -> Void
+
+    var body: some View {
+        let snap = MasterAttentionProjector.project(
+            store: store,
+            works: works,
+            includedDeviceIds: nil,
+            dismissedIds: store.masterOptimisticDismissedIds,
+            snoozedAutomationUntil: store.masterSnoozedAutomations
+        )
+        if !snap.pending.isEmpty {
+            UnifiedPendingAccessoryBar(
+                store: store,
+                works: works,
+                snapshot: snap,
+                isNativeAccessory: false,
+                horizontalPadding: 12,
+                onOpenSheet: onOpenSheet
+            )
+            .padding(.bottom, 4)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }
 }

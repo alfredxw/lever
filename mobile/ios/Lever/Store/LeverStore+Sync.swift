@@ -452,7 +452,9 @@ extension LeverStore {
         var sessSelChanged = false
 
         for removedId in removedIds {
-            liveRunsByDevice[removedId] = nil
+            if liveRunsByDevice.removeValue(forKey: removedId) != nil {
+                attentionStateVersion &+= 1
+            }
             trackedActiveRunsByKey = trackedActiveRunsByKey.filter { $0.value.deviceId != removedId }
             recentTerminalRuns.removeAll { $0.meta.deviceId == removedId }
             overviewRunsByDevice.removeValue(forKey: removedId)
@@ -479,6 +481,9 @@ extension LeverStore {
             unreadMainChatIdsByAgent = unreadMainChatIdsByAgent.filter { !$0.key.hasPrefix(devColonPrefix) }
             activeWatchedSessionIdsByDevice.removeValue(forKey: removedId)
             deviceDataSignalsById.removeValue(forKey: removedId)
+            deviceAgentsSignalsById.removeValue(forKey: removedId)
+            canonicalMainChatByAgentKey = canonicalMainChatByAgentKey.filter { !$0.key.hasPrefix(devColonPrefix) }
+            agentCanonicalChatSignalsByKey = agentCanonicalChatSignalsByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
             agentTopicsSnapshotCache = agentTopicsSnapshotCache.filter { !$0.key.hasPrefix(devColonPrefix) }
             remoteTargetsByDevice.removeValue(forKey: removedId)
             comparisonResultsByKey = comparisonResultsByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
@@ -503,6 +508,10 @@ extension LeverStore {
             for (tKey, task) in targetedChatRefreshTaskByKey where tKey.hasPrefix(devPipePrefix) {
                 task.cancel()
                 targetedChatRefreshTaskByKey.removeValue(forKey: tKey)
+            }
+            for (dKey, task) in delegationRefreshTaskByKey where dKey.hasPrefix(devPipePrefix) {
+                task.cancel()
+                delegationRefreshTaskByKey.removeValue(forKey: dKey)
             }
             indexByDevice.removeValue(forKey: removedId)
             targetedIndexSyncTaskByDevice.removeValue(forKey: removedId)?.cancel()
@@ -565,7 +574,15 @@ extension LeverStore {
                 if result.changed {
                     changed = true
                     if revision == workspaceRevision {
-                        invalidateDeviceProjections(deviceId: hostId)
+                        let affectsTimelines = result.indexChanged || result.overlayChanged || (result.affectedChatIds?.isEmpty == false)
+                        invalidateDeviceProjections(
+                            deviceId: hostId,
+                            invalidateTimelines: affectsTimelines,
+                            bumpDeviceSignal: result.indexChanged || result.overlayChanged,
+                            affectedChatIds: result.affectedChatIds,
+                            agentsChanged: result.agentsChanged,
+                            rebuildFeed: result.feedNeedsRebuild
+                        )
                     } else {
                         invalidatedAllChangedHosts = false
                     }
@@ -965,7 +982,9 @@ extension LeverStore {
                     resetDeviceLocalCursorsForEpochChange(deviceId: deviceId)
                 }
             }
-            let prevOverlaySig = liveRunOverlaySignature(liveRunsByDevice[deviceId])
+            let prevLiveRuns = liveRunsByDevice[deviceId]
+            let prevOverlaySig = liveRunOverlaySignature(prevLiveRuns)
+            let prevOverviewRuns = overviewRunsByDevice[deviceId] ?? []
             var delegationSettingsChanged = false
             if let ds = index.delegationSettings, delegationSettingsByDevice[deviceId] != ds {
                 delegationSettingsByDevice[deviceId] = ds
@@ -979,10 +998,10 @@ extension LeverStore {
                 permissionSettingsChanged = true
             }
             let nextOverviewRuns = (index.runs ?? []).map(\.record)
-            let overviewRunsChanged = !fromCache && overviewRunsByDevice[deviceId] != nextOverviewRuns
+            let overviewRunsChanged = !fromCache && prevOverviewRuns != nextOverviewRuns
             if !fromCache && overviewRunsChanged {
                 overviewRunsByDevice[deviceId] = nextOverviewRuns
-            } else if fromCache && (overviewRunsByDevice[deviceId]?.isEmpty ?? true) && !nextOverviewRuns.isEmpty {
+            } else if fromCache && prevOverviewRuns.isEmpty && !nextOverviewRuns.isEmpty {
                 overviewRunsByDevice[deviceId] = nextOverviewRuns
             }
             let nextOverviewRequests = (index.requests ?? []).map(\.record).filter { $0.status == "pending" }
@@ -1101,13 +1120,18 @@ extension LeverStore {
                             if active[idx].localDelegation == nil { active[idx].localDelegation = meta.1 }
                         }
                     }
-                    liveRunsByDevice[deviceId] = active
-                } else {
+                    if liveRunsByDevice[deviceId] != active {
+                        liveRunsByDevice[deviceId] = active
+                    }
+                } else if liveRunsByDevice[deviceId]?.isEmpty != true {
                     liveRunsByDevice[deviceId] = []
                 }
             }
             let nextOverlaySig = liveRunOverlaySignature(liveRunsByDevice[deviceId])
             let overlayChanged = prevOverlaySig != nextOverlaySig
+            if overlayChanged {
+                attentionStateVersion &+= 1
+            }
             if !epochReset {
                 rows = applyInFlightRealtimeSessionMutations(to: rows, deviceId: deviceId, since: requestStartMutationSeq)
             }
@@ -1187,6 +1211,134 @@ extension LeverStore {
                 syncCursorByDevice[deviceId] = cur
                 db.saveKV(syncCursorByDevice, forKey: "sync_cursor_by_device")
             }
+            let fullScopeReset = epochReset || latestAfterDiff.isEmpty
+            let agentsChanged = fullScopeReset
+                || scopeChanged.contains { $0.kind == "agent" }
+                || scopeDeleted.contains { $0.kind == "agent" }
+
+            let affectedChatIds: Set<String>? = {
+                if fullScopeReset || pinReconciled || readReconciled || clearReconciled || hintsMarkedIndexSynced {
+                    return nil
+                }
+                var chats = Set<String>()
+                var allAffected = false
+
+                for rec in scopeChanged {
+                    switch rec.kind {
+                    case "chat":
+                        chats.insert(rec.id)
+                    case "session":
+                        if let cid = rec.chatId, !cid.isEmpty {
+                            chats.insert(cid)
+                        } else {
+                            allAffected = true
+                        }
+                    default:
+                        break
+                    }
+                }
+                if !allAffected && !scopeDeleted.isEmpty {
+                    var prevSessionChatById: [String: String]? = nil
+                    for del in scopeDeleted {
+                        if del.kind == "chat" {
+                            chats.insert(del.id)
+                        } else if del.kind == "session" {
+                            if prevSessionChatById == nil {
+                                var map: [String: String] = [:]
+                                for rec in latestAfterDiff where rec.kind == "session" {
+                                    if let cid = rec.chatId, !cid.isEmpty {
+                                        map[rec.id] = cid
+                                    }
+                                }
+                                prevSessionChatById = map
+                            }
+                            if let cid = prevSessionChatById?[del.id] {
+                                chats.insert(cid)
+                            } else {
+                                allAffected = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if !allAffected && overlayChanged {
+                    let prevMap = Dictionary(uniqueKeysWithValues: prevOverlaySig.map { ($0.sessionId, ($0.status, $0.pendingCount)) })
+                    let nextMap = Dictionary(uniqueKeysWithValues: nextOverlaySig.map { ($0.sessionId, ($0.status, $0.pendingCount)) })
+                    var changedSessionIds = Set<String>()
+                    for sid in Set(prevMap.keys).union(nextMap.keys) {
+                        let p = prevMap[sid]
+                        let n = nextMap[sid]
+                        if p?.0 != n?.0 || p?.1 != n?.1 {
+                            changedSessionIds.insert(sid)
+                        }
+                    }
+                    if !changedSessionIds.isEmpty {
+                        var chatBySessionId: [String: String] = [:]
+                        for r in prevLiveRuns ?? [] {
+                            if let sid = r.sessionId, let cid = r.chatId, !sid.isEmpty, !cid.isEmpty {
+                                chatBySessionId[sid] = cid
+                            }
+                        }
+                        for r in liveRunsByDevice[deviceId] ?? [] {
+                            if let sid = r.sessionId, let cid = r.chatId, !sid.isEmpty, !cid.isEmpty {
+                                chatBySessionId[sid] = cid
+                            }
+                        }
+                        for rec in effectiveRows where rec.kind == "session" && changedSessionIds.contains(rec.id) {
+                            if let cid = rec.chatId, !cid.isEmpty {
+                                chatBySessionId[rec.id] = cid
+                            }
+                        }
+                        for sid in changedSessionIds {
+                            if let cid = chatBySessionId[sid] {
+                                chats.insert(cid)
+                            } else {
+                                allAffected = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if !allAffected && overviewRunsChanged {
+                    func queuedByChat(_ runs: [ArchiveRecord]) -> [String: [ArchiveRecord]] {
+                        var map: [String: [ArchiveRecord]] = [:]
+                        for run in runs where run.status == "queued" && run.superseded != true {
+                            if let cid = run.chatId, !cid.isEmpty {
+                                map[cid, default: []].append(run)
+                            }
+                        }
+                        return map
+                    }
+                    let prevQueued = queuedByChat(prevOverviewRuns)
+                    let nextQueued = queuedByChat(nextOverviewRuns)
+                    for cid in Set(prevQueued.keys).union(nextQueued.keys) where prevQueued[cid] != nextQueued[cid] {
+                        chats.insert(cid)
+                    }
+                }
+                return allAffected ? nil : chats
+            }()
+
+            let feedNeedsRebuild = indexRowsChanged
+                || overlayChanged
+                || pinReconciled
+                || readReconciled
+                || clearReconciled
+                || hintsMarkedIndexSynced
+            let trackedSessionChanged: Bool = {
+                guard indexRowsChanged, !trackedActiveRunsByKey.isEmpty else { return false }
+                let trackedSessionIds = Set(
+                    trackedActiveRunsByKey.values
+                        .filter { $0.deviceId == deviceId }
+                        .map(\.sessionId)
+                )
+                guard !trackedSessionIds.isEmpty else { return false }
+                return scopeChanged.contains { $0.kind == "session" && trackedSessionIds.contains($0.id) }
+            }()
+            let liveActivityRelevant = fullScopeReset
+                || overlayChanged
+                || overviewRequestsChanged
+                || agentsChanged
+                || trackedSessionChanged
             let changed = indexRowsChanged
                 || overlayChanged
                 || overviewRunsChanged
@@ -1201,6 +1353,10 @@ extension LeverStore {
                 changed: changed,
                 indexChanged: indexRowsChanged || pinReconciled || readReconciled || clearReconciled || delegationSettingsChanged || permissionSettingsChanged,
                 overlayChanged: overlayChanged,
+                agentsChanged: agentsChanged,
+                affectedChatIds: affectedChatIds,
+                feedNeedsRebuild: feedNeedsRebuild,
+                liveActivityRelevant: liveActivityRelevant,
                 succeeded: true
             )
         } catch {
@@ -1208,7 +1364,9 @@ extension LeverStore {
             if !isUnknownDeviceError(error),
                case LeverCoreError.http(let code, _) = error,
                [401, 403, 404].contains(code) {
-                liveRunsByDevice[deviceId] = nil
+                if liveRunsByDevice.removeValue(forKey: deviceId) != nil {
+                    attentionStateVersion &+= 1
+                }
                 overviewRunsByDevice.removeValue(forKey: deviceId)
                 overviewRequestsByDevice.removeValue(forKey: deviceId)
                 for old in indexByDevice[deviceId] ?? [] where old.kind == "chat" { forgetHistory(device: deviceId, chat: old.id) }
@@ -1218,7 +1376,16 @@ extension LeverStore {
                     db.saveKV(syncCursorByDevice, forKey: "sync_cursor_by_device")
                 }
                 db.deleteScope("index:\(deviceId)"); db.deleteScope("priv:\(deviceId)")
-                return IndexSyncResult(changed: hadRows, indexChanged: hadRows, overlayChanged: hadRows, succeeded: false)
+                return IndexSyncResult(
+                    changed: hadRows,
+                    indexChanged: hadRows,
+                    overlayChanged: hadRows,
+                    agentsChanged: hadRows,
+                    affectedChatIds: nil,
+                    feedNeedsRebuild: hadRows,
+                    liveActivityRelevant: hadRows,
+                    succeeded: false
+                )
             }
             return .failed
         }
@@ -2337,14 +2504,28 @@ extension LeverStore {
             let incoming = page.records
             let mainSessId = incoming.first(where: { $0.kind == "session" && $0.type == "main" })?.id
                 ?? (chatRecordsByKey[key] ?? []).first(where: { $0.kind == "session" && $0.type == "main" })?.id
-            await prewarmMarkdownNow(
-                from: incoming,
-                focusSessionId: mainSessId,
-                maxPriorityRuns: 12,
-                maxConcurrent: isBackground ? 2 : 4,
-                priority: isBackground ? .utility : .userInitiated,
-                timeout: isBackground ? .milliseconds(400) : .milliseconds(160)
-            )
+            let hasCachedChat = !(chatRecordsByKey[key] ?? []).isEmpty
+            if !hasCachedChat {
+                await prewarmMarkdownNow(
+                    from: incoming,
+                    focusSessionId: mainSessId,
+                    maxPriorityRuns: 12,
+                    maxConcurrent: isBackground ? 2 : 4,
+                    priority: isBackground ? .utility : .userInitiated,
+                    timeout: isBackground ? .milliseconds(400) : .milliseconds(80)
+                )
+            } else {
+                Task { [weak self] in
+                    await self?.prewarmMarkdownNow(
+                        from: incoming,
+                        focusSessionId: mainSessId,
+                        maxPriorityRuns: 12,
+                        maxConcurrent: isBackground ? 2 : 4,
+                        priority: .utility,
+                        timeout: .milliseconds(200)
+                    )
+                }
+            }
             guard !Task.isCancelled, revision == workspaceRevision else { return false }
             chatRefreshGeneration[key, default: 0] &+= 1
             var chatChanged = false
@@ -2962,14 +3143,28 @@ extension LeverStore {
             let page = try await ownerHistory(device: deviceId, space: sPath, chat: chatId, topic: topicId, after: afterSeq)
             guard !Task.isCancelled, revision == workspaceRevision else { return false }
             let incoming = page.records
-            await prewarmMarkdownNow(
-                from: incoming,
-                focusSessionId: topicId,
-                maxPriorityRuns: 12,
-                maxConcurrent: isBackground ? 2 : 4,
-                priority: isBackground ? .utility : .userInitiated,
-                timeout: isBackground ? .milliseconds(400) : .milliseconds(160)
-            )
+            let hasCachedTopic = (chatRecordsByKey[key] ?? []).contains(where: { $0.kind == "run" && $0.sessionId == topicId })
+            if !hasCachedTopic {
+                await prewarmMarkdownNow(
+                    from: incoming,
+                    focusSessionId: topicId,
+                    maxPriorityRuns: 12,
+                    maxConcurrent: isBackground ? 2 : 4,
+                    priority: isBackground ? .utility : .userInitiated,
+                    timeout: isBackground ? .milliseconds(400) : .milliseconds(80)
+                )
+            } else {
+                Task { [weak self] in
+                    await self?.prewarmMarkdownNow(
+                        from: incoming,
+                        focusSessionId: topicId,
+                        maxPriorityRuns: 12,
+                        maxConcurrent: isBackground ? 2 : 4,
+                        priority: .utility,
+                        timeout: .milliseconds(200)
+                    )
+                }
+            }
             guard !Task.isCancelled, revision == workspaceRevision else { return false }
             chatRefreshGeneration[key, default: 0] &+= 1
             var topicChanged = false
@@ -4808,6 +5003,7 @@ extension LeverStore {
             live.removeAll { terminalRunIds.contains($0.id) }
             if live.count != before {
                 liveRunsByDevice[deviceId] = live
+                attentionStateVersion &+= 1
                 overlayChanged = true
             }
         }
@@ -5439,16 +5635,21 @@ extension LeverStore {
             return
         }
         if type == "delegations" {
-            refreshMasterChatDelegationsIfNeeded()
+            var scheduledActiveKey: String? = nil
             if let nodeId = signal.nodeId, !nodeId.isEmpty,
                let activeKey = activeChatKey,
                let parsed = parseChatKey(activeKey),
                parsed.deviceId == nodeId,
                (signal.chatId?.isEmpty ?? true) || signal.chatId == parsed.chatId {
-                Task { @MainActor [weak self] in
-                    await self?.refreshChatDelegations(deviceId: parsed.deviceId, chatId: parsed.chatId, isPrivate: parsed.isPrivate)
-                }
+                scheduledActiveKey = activeKey
+                scheduleChatDelegationsRefresh(
+                    deviceId: parsed.deviceId,
+                    chatId: parsed.chatId,
+                    isPrivate: parsed.isPrivate
+                )
             }
+            refreshMasterChatDelegationsIfNeeded(excludingChatKey: scheduledActiveKey)
+            return
         }
         if type == "agents" || type == "projects" {
             if let nodeId = signal.nodeId, !nodeId.isEmpty {
@@ -5831,6 +6032,36 @@ extension LeverStore {
                     }
                     return
                 }
+
+                // Second fast path: when a background topic / delegated sub-session inside the
+                // same chat only updates internal non-visible tool/reasoning/plan steps while
+                // keeping status, error, selection, and visible text/user/question items identical,
+                // persist the run and notify only that topic's session signal so the parent main
+                // session (`ChatDetailView`) never rebuilds its timeline or reconfigures cells.
+                if let sid = nextRun.sessionId,
+                   !sid.isEmpty,
+                   sessionRecord(deviceId: env.nodeId, sessionId: sid)?.type == "topic" {
+                    let topicStepOnlyRun: ArchiveRecord? = mutateChatRecords(forKey: cKey) { records -> ArchiveRecord? in
+                        guard let rIdx = records.firstIndex(where: { $0.kind == "run" && $0.id == nextRun.id }) else {
+                            return nil
+                        }
+                        let prev = records[rIdx]
+                        let effectiveRun = nextRun.preservingLongerStreamingText(from: prev)
+                        guard !shouldPreserveExistingRecord(existing: prev, incoming: effectiveRun, fromCache: false, isOlderPage: false),
+                              effectiveRun.isTopicInternalStepOnlyUpdate(from: prev) else {
+                            return nil
+                        }
+                        records[rIdx] = effectiveRun
+                        return effectiveRun
+                    } ?? nil
+                    if let updatedRun = topicStepOnlyRun {
+                        syncLiveItemTextBoxes(for: updatedRun)
+                        timelineSnapshotTextDirtyKeys.insert(cKey)
+                        db.upsertStreamingRecords(scope: "chat:\(cKey)", records: [updatedRun])
+                        sessionSignalsByKey["\(cKey)|\(sid)"]?.bump()
+                        return
+                    }
+                }
             }
 
             let diff = mergeRecordsDiff(existing: chatRecordsByKey[cKey] ?? [], incoming: incoming)
@@ -5974,13 +6205,18 @@ extension LeverStore {
             let result = await self.syncDeviceIndex(deviceId: deviceId, spacePath: sPath)
             guard !Task.isCancelled, self.workspaceRevision == revision else { return }
             if result.changed {
-                let affectsTimelines = result.indexChanged || result.overlayChanged
+                let affectsTimelines = result.indexChanged || result.overlayChanged || (result.affectedChatIds?.isEmpty == false)
                 self.invalidateDeviceProjections(
                     deviceId: deviceId,
                     invalidateTimelines: affectsTimelines,
-                    bumpDeviceSignal: affectsTimelines
+                    bumpDeviceSignal: result.indexChanged || result.overlayChanged,
+                    affectedChatIds: result.affectedChatIds,
+                    agentsChanged: result.agentsChanged,
+                    rebuildFeed: result.feedNeedsRebuild
                 )
-                self.updateLiveActivity()
+                if result.liveActivityRelevant {
+                    self.updateLiveActivity()
+                }
             }
         }
     }

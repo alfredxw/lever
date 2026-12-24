@@ -807,12 +807,15 @@ extension View {
             }
         } else {
             self
-                .background(.ultraThinMaterial, in: shape)
+                .background {
+                    shape
+                        .fill(.ultraThinMaterial)
+                        .shadow(color: Color.black.opacity(0.08), radius: 14, x: 0, y: 4)
+                }
                 .background(tint ?? .clear, in: shape)
                 .overlay(
                     shape.strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.5)
                 )
-                .shadow(color: Color.black.opacity(0.08), radius: 14, x: 0, y: 4)
         }
     }
 }

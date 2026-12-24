@@ -169,13 +169,13 @@ final class LeverStore {
 
     @ObservationIgnored var chatRecordsByKey: [String: [ArchiveRecord]] = [:]
     var chatRouteStreamByKey: [String: String] = [:]
-    var queuedRunsByChatKey: [String: [ArchiveRecord]] = [:]
-    var queuedRunsByTopicKey: [String: [ArchiveRecord]] = [:]
-    var comparisonsByChatKey: [String: [ComparisonRecord]] = [:]
+    @ObservationIgnored var queuedRunsByChatKey: [String: [ArchiveRecord]] = [:]
+    @ObservationIgnored var queuedRunsByTopicKey: [String: [ArchiveRecord]] = [:]
+    @ObservationIgnored var comparisonsByChatKey: [String: [ComparisonRecord]] = [:]
     var comparisonResultsByKey: [String: [ComparisonResultItem]] = [:]
     var comparisonErrorByKey: [String: String] = [:]
     var loadingComparisonKeys: Set<String> = []
-    var overviewRunsByDevice: [String: [ArchiveRecord]] = [:]
+    @ObservationIgnored var overviewRunsByDevice: [String: [ArchiveRecord]] = [:]
     var overviewRequestsByDevice: [String: [ArchiveRecord]] = [:] {
         didSet { attentionStateVersion &+= 1 }
     }
@@ -186,7 +186,7 @@ final class LeverStore {
     var usageErrorByDevice: [String: String] = [:]
     var usageUnsupportedDevices: Set<String> = []
     @ObservationIgnored var usageLastFetchedAt: [String: Date] = [:]
-    var chatDelegationsByKey: [String: ChatDelegationsSpec] = [:]
+    @ObservationIgnored var chatDelegationsByKey: [String: ChatDelegationsSpec] = [:]
     var remoteTargetsByDevice: [String: [RemoteAgentTargetSpec]] = [:]
     var pendingScrollToRunId: String? = nil
 
@@ -214,6 +214,7 @@ final class LeverStore {
 
     // Pre-computed O(1) feed projections & reactive revision tokens
     var cachedFeedRows: [AgentFeedRow] = []
+    var masterAgentRowId: String? = nil
     var cachedTotalUnread: Int = 0
     var cachedTotalPending: Int = 0
     var cachedTotalRunning: Int = 0
@@ -221,9 +222,13 @@ final class LeverStore {
     /// Fine-grained tracked version for `MasterAttentionProjector` memoization.
     var attentionStateVersion: Int = 0
     @ObservationIgnored var deviceDataSignalsById: [String: ObservationSignal] = [:]
+    @ObservationIgnored var deviceAgentsSignalsById: [String: ObservationSignal] = [:]
     @ObservationIgnored var chatSignalsByKey: [String: ObservationSignal] = [:]
     @ObservationIgnored var sessionSignalsByKey: [String: ObservationSignal] = [:]
     @ObservationIgnored var agentTopicsSignalsByKey: [String: ObservationSignal] = [:]
+    @ObservationIgnored var canonicalMainChatByAgentKey: [String: (chatId: String, isPrivate: Bool)] = [:]
+    @ObservationIgnored var canonicalMainChatPopulated: Bool = false
+    @ObservationIgnored var agentCanonicalChatSignalsByKey: [String: ObservationSignal] = [:]
     @ObservationIgnored var liveItemTextByKey: [String: LiveItemTextBox] = [:]
     @ObservationIgnored var liveTopicPreviewBySession: [String: LiveTopicPreviewBox] = [:]
     @ObservationIgnored var lastTopicPreviewUpdateAtBySession: [String: TimeInterval] = [:]
@@ -520,6 +525,20 @@ final class LeverStore {
         return created
     }
 
+    func deviceAgentsSignal(for deviceId: String) -> ObservationSignal {
+        if let existing = deviceAgentsSignalsById[deviceId] { return existing }
+        let created = ObservationSignal()
+        deviceAgentsSignalsById[deviceId] = created
+        return created
+    }
+
+    func agentCanonicalChatSignal(for key: String) -> ObservationSignal {
+        if let existing = agentCanonicalChatSignalsByKey[key] { return existing }
+        let created = ObservationSignal()
+        agentCanonicalChatSignalsByKey[key] = created
+        return created
+    }
+
     func chatSignal(for key: String) -> ObservationSignal {
         if let existing = chatSignalsByKey[key] { return existing }
         let created = ObservationSignal()
@@ -739,9 +758,7 @@ final class LeverStore {
     var rememberedSelectionsBySession: [String: RememberedSessionSelection] = [:]
     var lastExitedChatByAgent: [String: String] = [:] // "\(deviceId):\(agentId)" -> chatId or newChatDraftSentinel
 
-    @ObservationIgnored var liveRunsByDevice: [String: [ArchiveRecord]] = [:] {
-        didSet { attentionStateVersion &+= 1 }
-    }
+    @ObservationIgnored var liveRunsByDevice: [String: [ArchiveRecord]] = [:]
     @ObservationIgnored var trackedActiveRunsByKey: [String: TrackedRunMeta] = [:]
     @ObservationIgnored var recentTerminalRuns: [RecentTerminalRun] = []
     @ObservationIgnored var onWorksRefreshRequested: ((Bool) -> Void)?
@@ -977,13 +994,27 @@ final class LeverStore {
     @ObservationIgnored var chatRefreshGeneration: [String: Int] = [:]
     @ObservationIgnored var pendingLiveProgressByKey: [String: PeerLiveProgressEnvelope] = [:]
     @ObservationIgnored var liveProgressFlushTask: Task<Void, Never>?
+    @ObservationIgnored var delegationRefreshTaskByKey: [String: Task<Void, Never>] = [:]
     struct IndexSyncResult: Sendable {
         let changed: Bool
         let indexChanged: Bool
         let overlayChanged: Bool
+        let agentsChanged: Bool
+        let affectedChatIds: Set<String>?
+        let feedNeedsRebuild: Bool
+        let liveActivityRelevant: Bool
         let succeeded: Bool
 
-        static let failed = IndexSyncResult(changed: false, indexChanged: false, overlayChanged: false, succeeded: false)
+        static let failed = IndexSyncResult(
+            changed: false,
+            indexChanged: false,
+            overlayChanged: false,
+            agentsChanged: false,
+            affectedChatIds: nil,
+            feedNeedsRebuild: false,
+            liveActivityRelevant: false,
+            succeeded: false
+        )
     }
 
     /// Per-device `@MainActor` serializer for `syncDeviceIndex` with single-slot follow-up coalescing.
@@ -2565,6 +2596,8 @@ final class LeverStore {
         deviceIndexSyncQueuesByDevice.removeAll()
         for task in targetedChatRefreshTaskByKey.values { task.cancel() }
         targetedChatRefreshTaskByKey.removeAll()
+        for task in delegationRefreshTaskByKey.values { task.cancel() }
+        delegationRefreshTaskByKey.removeAll()
         for task in targetedAgentTopicsRefreshTaskByKey.values { task.cancel() }
         targetedAgentTopicsRefreshTaskByKey.removeAll()
         for task in inFlightAgentTopicsTasks.values { task.cancel() }
@@ -2588,6 +2621,13 @@ final class LeverStore {
         sessionSignalsByKey.removeAll(keepingCapacity: false)
         deviceDataSignalsById.values.forEach { $0.bump() }
         deviceDataSignalsById.removeAll(keepingCapacity: false)
+        deviceAgentsSignalsById.values.forEach { $0.bump() }
+        deviceAgentsSignalsById.removeAll(keepingCapacity: false)
+        canonicalMainChatByAgentKey.removeAll(keepingCapacity: false)
+        canonicalMainChatPopulated = false
+        agentCanonicalChatSignalsByKey.values.forEach { $0.bump() }
+        agentCanonicalChatSignalsByKey.removeAll(keepingCapacity: false)
+        masterAgentRowId = nil
         liveItemTextByKey.removeAll(keepingCapacity: false)
         liveTopicPreviewBySession.removeAll(keepingCapacity: false)
         lastTopicPreviewUpdateAtBySession.removeAll(keepingCapacity: false)

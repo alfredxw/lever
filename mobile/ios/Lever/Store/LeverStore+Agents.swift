@@ -307,6 +307,26 @@ extension LeverStore {
 
     // MARK: - Delegation Live Controls & Peek Hydration
 
+    func scheduleChatDelegationsRefresh(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        delayNs: UInt64 = 120_000_000
+    ) {
+        guard isPaired, spacePath != nil, hasNativeOwner(deviceId), !chatId.isEmpty else { return }
+        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        delegationRefreshTaskByKey[key]?.cancel()
+        let revision = workspaceRevision
+        delegationRefreshTaskByKey[key] = Task(priority: .utility) { @MainActor [weak self] in
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard !Task.isCancelled, let self, self.workspaceRevision == revision else { return }
+            self.delegationRefreshTaskByKey.removeValue(forKey: key)
+            await self.refreshChatDelegations(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        }
+    }
+
     func refreshChatDelegations(deviceId: String, chatId: String, isPrivate: Bool) async {
         guard let sPath = spacePath, hasNativeOwner(deviceId), !chatId.isEmpty else { return }
         let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
@@ -322,7 +342,7 @@ extension LeverStore {
         }
     }
 
-    func refreshMasterChatDelegationsIfNeeded() {
+    func refreshMasterChatDelegationsIfNeeded(excludingChatKey: String? = nil) {
         guard isPaired, spacePath != nil else { return }
         guard let masterRow = MasterAgentIdentity.findMasterRow(in: cachedFeedRows) else { return }
         guard masterRow.device.online, !masterRow.device.draining, masterRow.device.node?.supportsDelegation == true else { return }
@@ -333,15 +353,14 @@ extension LeverStore {
             fallbackChatId: masterRow.latestChat?.id,
             fallbackIsPrivate: masterRow.isPrivate
         ) else { return }
-        let revision = workspaceRevision
-        Task(priority: .utility) { @MainActor [weak self] in
-            guard let self, revision == self.workspaceRevision else { return }
-            await self.refreshChatDelegations(
-                deviceId: masterRow.device.id,
-                chatId: target.chatId,
-                isPrivate: target.isPrivate
-            )
-        }
+        let targetKey = chatKey(deviceId: masterRow.device.id, chatId: target.chatId, isPrivate: target.isPrivate)
+        if excludingChatKey == targetKey { return }
+        scheduleChatDelegationsRefresh(
+            deviceId: masterRow.device.id,
+            chatId: target.chatId,
+            isPrivate: target.isPrivate,
+            delayNs: 120_000_000
+        )
     }
 
     func stopDelegationRun(

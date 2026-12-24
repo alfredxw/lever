@@ -1430,6 +1430,7 @@ struct RunTurnView: View, Equatable {
                     onAnswerLocalChild: onAnswer,
                     onAnswerRemoteChild: onAnswerRemoteDelegation
                 )
+                .equatable()
             }
 
             ForEach(trailingUnanchored) { req in
@@ -3068,14 +3069,16 @@ struct InlineTopicCardView: View, Equatable {
             .padding(.horizontal, 14)
             .padding(.vertical, 13)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(LeverTheme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .background {
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(LeverTheme.surface)
+                    .shadow(color: Color.black.opacity(0.03), radius: 6, x: 0, y: 2)
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: 15, style: .continuous)
                     .strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.5)
             )
             .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-            .shadow(color: Color.black.opacity(0.03), radius: 6, x: 0, y: 2)
             .animation(.easeOut(duration: 0.22), value: cardMotionKey)
     }
 }

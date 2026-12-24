@@ -1711,6 +1711,7 @@ extension LeverStore {
         excludeSessionId: String? = nil,
         excludeRunId: String? = nil
     ) -> [WaitableRunCandidate] {
+        let _ = dataVersion
         let runs = overviewRunsByDevice[deviceId] ?? []
         guard !runs.isEmpty else { return [] }
         let index = mergedIndex(for: deviceId)
