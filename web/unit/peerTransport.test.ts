@@ -657,3 +657,120 @@ test("invalidatePeerSessionCache and invalidatePeerComposerCache evict cached re
   assert.equal(composerFetches, 3);
   qc.clear();
 });
+
+test("peerApi GET /overview requests runs+requests with incremental cursor and coalesces anchored session runs", async () => {
+  const qc = new QueryClient();
+  const peer = {
+    nodeId: "node-inc-1",
+    node: { ...sampleNode, nodeId: "node-inc-1" },
+    spaceId: "",
+  };
+  const calls: string[] = [];
+  let overviewCall = 0;
+  let sessionRunCalls = 0;
+  const raw = async <T,>(path: string): Promise<T> => {
+    calls.push(path);
+    if (path.includes("/overview?")) {
+      overviewCall += 1;
+      if (overviewCall === 1) {
+        return {
+          node: peer.node,
+          agents: [{ id: "a1", name: "Alpha", archived: false }],
+          chats: [
+            { id: "c1", agentId: "a1", title: "One", updatedAt: "2026-12-23T01:00:00Z" },
+            { id: "c2", agentId: "a1", title: "Two", updatedAt: "2026-12-23T02:00:00Z" },
+          ],
+          conversations: [
+            { id: "s1", chatId: "c1", agentId: "a1", kind: "main", title: "One", preview: "p1", messageAt: "2026-12-23T01:00:00Z" },
+          ],
+          runs: [],
+          requests: [],
+          cursor: 10,
+          syncCursor: { epoch: "ep-1", sequence: 10 },
+        } as T;
+      }
+      if (overviewCall === 2) {
+        return {
+          node: peer.node,
+          incremental: true,
+          noChanges: true,
+          agents: [],
+          chats: [],
+          conversations: [],
+          runs: [],
+          requests: [],
+          cursor: 10,
+          syncCursor: { epoch: "ep-1", sequence: 10 },
+        } as T;
+      }
+      return {
+        node: peer.node,
+        incremental: true,
+        agents: [],
+        allChatIds: ["c1", "c3"],
+        allConversationIds: ["s1"],
+        chats: [
+          { id: "c3", agentId: "a1", title: "Three", updatedAt: "2026-12-23T03:00:00Z" },
+        ],
+        conversations: [
+          { id: "s1", chatId: "c1", agentId: "a1", kind: "main", title: "One", preview: "updated", messageAt: "2026-12-23T03:00:00Z" },
+        ],
+        runs: [],
+        requests: [],
+        cursor: 15,
+        syncCursor: { epoch: "ep-1", sequence: 15 },
+      } as T;
+    }
+    if (path.includes("/sessions/s-anchor/runs")) {
+      sessionRunCalls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return {
+        session: { id: "s-anchor", chatId: "c1", agentId: "a1", kind: "topic", title: "Anchored" },
+        runs: [{ id: "r-anchor", chatId: "c1", sessionId: "s-anchor", agentId: "a1", status: "completed", sequence: 5 }],
+        requests: [],
+        cursor: 5,
+      } as T;
+    }
+    throw new Error(`unexpected path: ${path}`);
+  };
+
+  // 1. Cold overview requests runs+requests without progress=1.
+  const ov1 = await peerApi<{ agents: Array<{ id: string }>; chats: Array<{ id: string }>; cursor: number }>(
+    peer, "/overview", undefined, "GET", undefined, raw, qc,
+  );
+  assert.equal(calls[0], "/nodes/node-inc-1/overview?runs=1&requests=1");
+  assert.equal(ov1.agents.length, 1);
+  assert.equal(ov1.chats.length, 2);
+  qc.setQueryData(["overview"], ov1);
+
+  // 2. Subsequent overview passes incremental after+epoch; noChanges preserves cached data.
+  const ov2 = await peerApi<{ agents: Array<{ id: string }>; chats: Array<{ id: string }>; cursor: number }>(
+    peer, "/overview", undefined, "GET", undefined, raw, qc,
+  );
+  assert.equal(calls[1], "/nodes/node-inc-1/overview?runs=1&requests=1&after=10&epoch=ep-1");
+  assert.equal(ov2.agents.length, 1);
+  assert.equal(ov2.chats.length, 2);
+  qc.setQueryData(["overview"], ov2);
+
+  // 3. Delta merges new chat c3, prunes removed c2, updates conversation preview, keeps agents.
+  const ov3 = await peerApi<{
+    agents: Array<{ id: string }>;
+    chats: Array<{ id: string }>;
+    conversations: Array<{ id: string; preview: string }>;
+    cursor: number;
+  }>(peer, "/overview", undefined, "GET", undefined, raw, qc);
+  assert.equal(ov3.agents.length, 1);
+  assert.deepEqual(ov3.chats.map((c) => c.id), ["c3", "c1"]);
+  assert.equal(ov3.conversations[0].preview, "updated");
+  assert.equal(ov3.cursor, 15);
+
+  // 4. Anchored /sessions/{id}/runs?through=... coalesces concurrent GET /sessions/{id} into 1 RTT.
+  const [runsRes, sessRes] = await Promise.all([
+    peerApi<{ runs: Array<{ id: string }> }>(peer, "/sessions/s-anchor/runs?before=0&limit=30&through=r-anchor", undefined, "GET", undefined, raw, qc),
+    peerApi<{ session: { title: string } }>(peer, "/sessions/s-anchor", undefined, "GET", undefined, raw, qc),
+  ]);
+  assert.equal(sessionRunCalls, 1);
+  assert.equal(runsRes.runs[0].id, "r-anchor");
+  assert.equal(sessRes.session.title, "Anchored");
+  qc.clear();
+});

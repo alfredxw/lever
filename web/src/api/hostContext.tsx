@@ -682,7 +682,7 @@ const HostConnectionObserver = memo(function HostConnectionObserver({
     queryKey: ["overview"],
     queryFn: fetchLocalOverview,
     staleTime: Infinity,
-    refetchOnMount: host.isRemote ? "always" : true,
+    refetchOnMount: true,
     enabled: online,
     // Project shell-only metadata so TanStack Query's structural sharing
     // absorbs 60fps run-progress streaming updates without notifying HostRegistry.

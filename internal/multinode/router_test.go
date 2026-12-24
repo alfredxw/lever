@@ -675,3 +675,87 @@ func TestRecordProbeFeedsLANHintsAndUpgradesOffRelay(t *testing.T) {
 	}
 }
 
+func TestMobileDirectoryRevalidatesETagOnLANAndWorksSnapshots(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+	hostIdent := p.Identity{ID: hostID, PublicKey: hostPub}
+
+	grant := p.IssueGrant(p.Grant{
+		HubID:      hostID,
+		SpaceID:    hostID,
+		UserID:     "local",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       hostIdent,
+		Policy:     1,
+		Expires:    time.Now().Add(time.Hour).Unix(),
+	}, hostPriv)
+
+	sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	leaf := x509.Certificate{
+		SerialNumber: sn,
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, &leaf, &leaf, hostPub, hostPriv)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got304 atomic.Int32
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/host":
+			_ = json.NewEncoder(w).Encode(p.Device{
+				Identity: hostIdent,
+				Node: &p.NodeDescriptor{
+					NodeID: hostID, PublicKey: hostPub, ProtocolVersion: p.Version,
+					MinCompatibleProtocol: p.Version, Features: []string{p.FeaturePeer, p.FeatureWorks}, Online: true,
+				},
+			})
+		case "/peer/v1/tasks/snapshot":
+			if r.Header.Get(p.HeaderRevalidate) != "1" {
+				t.Errorf("expected %s=1 on LAN route", p.HeaderRevalidate)
+			}
+			const tag = `W/"works-v1"`
+			w.Header().Set("ETag", tag)
+			if r.Header.Get("If-None-Match") == tag {
+				got304.Add(1)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			_, _ = w.Write([]byte(`{"items":[{"id":"t1"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})}
+	go srv.Serve(tls.NewListener(ln, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: hostPriv}},
+	}))
+	defer srv.Close()
+
+	st := p.ClientState{
+		Direct: true, LANAddr: ln.Addr().String(), Key: ctrlPriv,
+		DirectGrant: grant,
+		Membership:  p.Membership{Hub: hostIdent, SpaceID: hostID, UserID: "local", DeviceID: ctrlID, Role: p.Controller},
+	}
+	lan := &lanclient.Client{}
+	var dir MobileDirectory
+	dir.Refresh(t.Context(), Accounts{ClientState: st}, lan)
+	if n := dir.node(hostID); n == nil || n.Status().Route != "lan" {
+		t.Fatalf("expected direct LAN route, got %+v", n)
+	}
+
+	raw1, _, _, err := dir.Request(t.Context(), "", http.MethodGet, "/api/nodes/"+hostID+"/tasks/snapshot", "")
+	if err != nil || string(raw1) != `{"items":[{"id":"t1"}]}` {
+		t.Fatalf("first works snapshot failed: raw=%s err=%v", raw1, err)
+	}
+	raw2, _, _, err := dir.Request(t.Context(), "", http.MethodGet, "/api/nodes/"+hostID+"/tasks/snapshot", "")
+	if err != nil || string(raw2) != `{"items":[{"id":"t1"}]}` || got304.Load() != 1 {
+		t.Fatalf("expected 304 revalidation on LAN works snapshot, raw=%s err=%v got304=%d", raw2, err, got304.Load())
+	}
+}

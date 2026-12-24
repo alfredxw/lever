@@ -703,7 +703,7 @@ test("peerApi aligns explicit verbs, unified paths, bare Run, and overview pendi
     method?: string,
   ): Promise<T> => {
     calls.push({ path, body, method });
-    if (path === "/nodes/node-1/overview?progress=1") {
+    if (path.startsWith("/nodes/node-1/overview?")) {
       return {
         node: peer.node,
         agents: [],
@@ -1801,4 +1801,82 @@ test("createAgentNotificationTracker notifies background chats via overview/sign
     conversation: { ...conv, id: "sess-silent", chatId: "chat-silent", backgroundOnly: true } as Event["conversation"],
   });
   assert.equal(notices.length, 2);
+});
+
+test("remote node-overview skips redundant refetch when overview cursor is current and non-task signal run skips issues invalidation", () => {
+  const client = createQueryClient();
+  const subs = new Map<string, Set<ChannelHandlers<unknown>>>();
+  setRealtimeSubscribeOverride((_wsPath, channel, handlers) => {
+    let set = subs.get(channel);
+    if (!set) {
+      set = new Set();
+      subs.set(channel, set);
+    }
+    set.add(handlers);
+    return () => set?.delete(handlers);
+  });
+
+  const remotePeer: PeerNodeConfig = {
+    nodeId: "node-sync-opt",
+    spaceId: "",
+    node: {
+      nodeId: "node-sync-opt",
+      publicKey: "",
+      name: "Remote Mac",
+      platform: "darwin",
+      protocolVersion: 1,
+      minCompatibleProtocol: 1,
+      features: ["peer_v1"],
+      online: true,
+      draining: false,
+      canControl: true,
+      accessLevel: "admin",
+      readOnlyFs: false,
+    },
+  };
+
+  client.setQueryData(["overview"], {
+    cursor: 50,
+    syncCursor: { epoch: "ep-1", sequence: 50 },
+    agents: [],
+    projects: [],
+    chats: [],
+    conversations: [],
+    runs: [{ id: "r-chat", chatId: "c1", sessionId: "s1", agentId: "a1", status: "running", items: [], attachments: [] }],
+    requests: [],
+  });
+  client.setQueryData(["issues"], []);
+
+  const close = connectEvents(0, undefined, { client, peer: remotePeer });
+  try {
+    const overviewHandlers = subs.get("node:node-sync-opt:overview")!;
+    const send = (ev: Event) => {
+      for (const h of overviewHandlers) h.onMessage(ev);
+    };
+
+    // node-overview with same epoch and sequence <= cached cursor must NOT invalidate overview.
+    send({ type: "node-overview", nodeId: "node-sync-opt", sequence: 50, epoch: "ep-1" });
+    assert.equal(client.getQueryState(["overview"])?.isInvalidated, false);
+
+    // Non-task signal-only run completion must NOT invalidate unrelated ["issues"].
+    send({
+      type: "run",
+      nodeId: "node-sync-opt",
+      sequence: 51,
+      epoch: "ep-1",
+      chatId: "c1",
+      sessionId: "s1",
+      runId: "r-chat",
+      runStatus: "completed",
+    });
+    assert.equal(client.getQueryState(["issues"])?.isInvalidated, false);
+
+    // node-overview with a newer epoch MUST invalidate overview.
+    send({ type: "node-overview", nodeId: "node-sync-opt", sequence: 1, epoch: "ep-2" });
+    assert.equal(client.getQueryState(["overview"])?.isInvalidated, true);
+  } finally {
+    close();
+    client.clear();
+    setRealtimeSubscribeOverride(null);
+  }
 });

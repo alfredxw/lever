@@ -535,3 +535,75 @@ func TestCloudDevicesDigestAndDropboxPoisonPinAndLeaseRefresh(t *testing.T) {
 		t.Fatalf("expected 1 lease refresh mint and 2 upload attempts, got mint=%d upload=%d", mintCalls.Load(), uploadCalls.Load())
 	}
 }
+
+func TestMergeNodeOverviewIncrementalDeltaAndReset(t *testing.T) {
+	node := p.NodeDescriptor{NodeID: "node-a", Name: "Studio"}
+	base := NodeOverview{
+		Node: node,
+		Agents: []model.Agent{
+			{ID: "a1", Name: "Alpha"},
+		},
+		Chats: []model.Chat{
+			{ID: "c1", AgentID: "a1", Title: "One", UpdatedAt: "2026-12-23T01:00:00Z"},
+			{ID: "c2", AgentID: "a1", Title: "Two", UpdatedAt: "2026-12-23T02:00:00Z"},
+		},
+		Conversations: []model.Conversation{
+			{ID: "s1", ChatID: "c1", AgentID: "a1", Preview: "old", MessageAt: "2026-12-23T01:00:00Z"},
+			{ID: "s2", ChatID: "c2", AgentID: "a1", Preview: "two", MessageAt: "2026-12-23T02:00:00Z"},
+		},
+		Cursor:     10,
+		SyncCursor: &model.SyncCursor{Epoch: "ep-1", Sequence: 10},
+	}
+
+	// 1. NoChanges preserves agents/chats/conversations while advancing cursor and updating runs.
+	noChange := mergeNodeOverview(base, NodeOverview{
+		Node:        node,
+		Incremental: true,
+		NoChanges:   true,
+		Runs:        []model.Run{{ID: "r1", Status: "running"}},
+		Cursor:      11,
+		SyncCursor:  &model.SyncCursor{Epoch: "ep-1", Sequence: 11},
+	})
+	if len(noChange.Agents) != 1 || len(noChange.Chats) != 2 || len(noChange.Runs) != 1 || noChange.Cursor != 11 {
+		t.Fatalf("noChanges merge unexpected: %+v", noChange)
+	}
+
+	// 2. Delta updates c1/s1, removes c2/s2 via AllChatIDs/AllConversationIDs, keeps agents untouched.
+	delta := mergeNodeOverview(noChange, NodeOverview{
+		Node:               node,
+		Incremental:        true,
+		AllChatIDs:         []string{"c1", "c3"},
+		AllConversationIDs: []string{"s1"},
+		Chats: []model.Chat{
+			{ID: "c1", AgentID: "a1", Title: "One Updated", UpdatedAt: "2026-12-23T03:00:00Z"},
+			{ID: "c3", AgentID: "a1", Title: "Three", UpdatedAt: "2026-12-23T04:00:00Z"},
+		},
+		Conversations: []model.Conversation{
+			{ID: "s1", ChatID: "c1", AgentID: "a1", Preview: "fresh", MessageAt: "2026-12-23T03:00:00Z"},
+		},
+		Cursor:     15,
+		SyncCursor: &model.SyncCursor{Epoch: "ep-1", Sequence: 15},
+	})
+	if len(delta.Agents) != 1 || delta.Agents[0].ID != "a1" {
+		t.Fatalf("expected existing agents preserved, got %+v", delta.Agents)
+	}
+	if len(delta.Chats) != 2 || delta.Chats[0].ID != "c3" || delta.Chats[1].ID != "c1" || delta.Chats[1].Title != "One Updated" {
+		t.Fatalf("unexpected merged chats: %+v", delta.Chats)
+	}
+	if len(delta.Conversations) != 1 || delta.Conversations[0].Preview != "fresh" || delta.Conversations[0].NodeID != "node-a" {
+		t.Fatalf("unexpected merged conversations: %+v", delta.Conversations)
+	}
+
+	// 3. Reset replaces state wholesale.
+	reset := mergeNodeOverview(delta, NodeOverview{
+		Node:       node,
+		Reset:      true,
+		Agents:     []model.Agent{{ID: "a2", Name: "Beta"}},
+		Chats:      []model.Chat{},
+		Cursor:     1,
+		SyncCursor: &model.SyncCursor{Epoch: "ep-2", Sequence: 1},
+	})
+	if len(reset.Agents) != 1 || reset.Agents[0].ID != "a2" || len(reset.Chats) != 0 {
+		t.Fatalf("reset merge unexpected: %+v", reset)
+	}
+}

@@ -256,6 +256,104 @@ func (h *Host) refreshNodes(ctx context.Context) bool {
 	}
 	return true
 }
+func mergeNodeOverview(prev, delta NodeOverview) NodeOverview {
+	if !delta.Incremental || delta.Reset || prev.Node.NodeID == "" || prev.Node.NodeID != delta.Node.NodeID {
+		delta.TagResources()
+		return delta
+	}
+	merged := prev
+	merged.Node = delta.Node
+	merged.DelegationSettings = delta.DelegationSettings
+	merged.PermissionSettings = delta.PermissionSettings
+	merged.ChangeActionSettings = delta.ChangeActionSettings
+	merged.Runs = delta.Runs
+	merged.Requests = delta.Requests
+	merged.ActiveRuns = delta.ActiveRuns
+	merged.Cursor = delta.Cursor
+	merged.SyncCursor = delta.SyncCursor
+	merged.Incremental = false
+	merged.NoChanges = false
+	merged.Reset = false
+	merged.AllAgentIDs = nil
+	merged.AllChatIDs = nil
+	merged.AllConversationIDs = nil
+	if delta.NoChanges {
+		merged.TagResources()
+		return merged
+	}
+	if len(delta.AllAgentIDs) > 0 || len(delta.Agents) > 0 {
+		merged.Agents = delta.Agents
+		merged.AgentGroups = delta.AgentGroups
+		merged.Projects = delta.Projects
+	}
+	if len(delta.AllChatIDs) > 0 || len(delta.Chats) > 0 {
+		var keep map[string]struct{}
+		if len(delta.AllChatIDs) > 0 {
+			keep = make(map[string]struct{}, len(delta.AllChatIDs))
+			for _, id := range delta.AllChatIDs {
+				keep[id] = struct{}{}
+			}
+		}
+		byID := make(map[string]model.Chat, len(prev.Chats)+len(delta.Chats))
+		for _, ch := range prev.Chats {
+			if keep != nil {
+				if _, ok := keep[ch.ID]; !ok {
+					continue
+				}
+			}
+			byID[ch.ID] = ch
+		}
+		for _, ch := range delta.Chats {
+			byID[ch.ID] = ch
+		}
+		chats := make([]model.Chat, 0, len(byID))
+		for _, ch := range byID {
+			chats = append(chats, ch)
+		}
+		slices.SortFunc(chats, func(a, b model.Chat) int {
+			if c := strings.Compare(b.UpdatedAt, a.UpdatedAt); c != 0 {
+				return c
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
+		merged.Chats = chats
+	}
+	if len(delta.AllConversationIDs) > 0 || len(delta.Conversations) > 0 {
+		var keep map[string]struct{}
+		if len(delta.AllConversationIDs) > 0 {
+			keep = make(map[string]struct{}, len(delta.AllConversationIDs))
+			for _, id := range delta.AllConversationIDs {
+				keep[id] = struct{}{}
+			}
+		}
+		byID := make(map[string]model.Conversation, len(prev.Conversations)+len(delta.Conversations))
+		for _, cv := range prev.Conversations {
+			if keep != nil {
+				if _, ok := keep[cv.ID]; !ok {
+					continue
+				}
+			}
+			byID[cv.ID] = cv
+		}
+		for _, cv := range delta.Conversations {
+			byID[cv.ID] = cv
+		}
+		convs := make([]model.Conversation, 0, len(byID))
+		for _, cv := range byID {
+			convs = append(convs, cv)
+		}
+		slices.SortFunc(convs, func(a, b model.Conversation) int {
+			if c := strings.Compare(b.MessageAt, a.MessageAt); c != 0 {
+				return c
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
+		merged.Conversations = convs
+	}
+	merged.TagResources()
+	return merged
+}
+
 func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 	defer h.wg.Done()
 	var watched string
@@ -276,11 +374,14 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 	var prevOnline bool
 	var prevStatusRoute string
 	var overviewDirty atomic.Bool
+	var needFullOverview atomic.Bool
 	overviewDirty.Store(true)
+	needFullOverview.Store(true)
 	var lastOverviewAt time.Time
 	var lastProbeAt time.Time
 	var lastDirectRescueAt time.Time
 	var lastOverviewETag string
+	var lastOverviewReqPath string
 	var watchCursorMu sync.Mutex
 	var watchCursor int64
 	var watchEpoch string
@@ -288,7 +389,7 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 	var overviewFailBackoff time.Duration
 	const minOverviewRefreshGap = 500 * time.Millisecond
 	const minRelayOverviewRefreshGap = 1500 * time.Millisecond
-	publishNodeOverview := func(nodeID string, seq int64, epoch string) {
+	publishNodeOverview := func(nodeID string, seq int64, epoch string, broadcastToNodeChannel bool) {
 		if nodeID == "" {
 			return
 		}
@@ -302,7 +403,9 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			Sequence: seq,
 			Epoch:    epoch,
 		}
-		_, _ = broker.PublishNoHistory(realtime.NodeOverviewChannel(nodeID), ev)
+		if broadcastToNodeChannel {
+			_, _ = broker.PublishNoHistory(realtime.NodeOverviewChannel(nodeID), ev)
+		}
 		_, _ = broker.PublishNoHistory(realtime.LocalOverviewChannel, ev)
 	}
 	n.probeDirty.Store(true)
@@ -310,10 +413,14 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 		status := n.router.Status()
 		watchAlive := watchDone != nil && !closed(watchDone)
 		probeInterval := nodeOnlineProbeInterval
-		if status.Route == "relay" && watchAlive && probeInterval >= 2*time.Second {
-			// When the SSE event stream is live over Relay, back off /host probes
-			// from 4s to 20s to avoid steady control chatter on high-RTT links.
-			probeInterval = 20 * time.Second
+		if watchAlive && probeInterval >= 2*time.Second {
+			// When the SSE event stream is live, back off periodic /host probes
+			// to avoid redundant control chatter while still tracking RTT/LAN upgrades.
+			if status.Route == "relay" {
+				probeInterval = 20 * time.Second
+			} else {
+				probeInterval = 12 * time.Second
+			}
 		}
 		needProbe := lastProbeAt.IsZero() ||
 			n.probeDirty.Swap(false) ||
@@ -390,15 +497,20 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			previousRoute = ""
 			previousLevel = ""
 			lastOverviewETag = ""
+			lastOverviewReqPath = ""
 			overviewFailBackoff = 0
 			overviewDirty.Store(true)
+			needFullOverview.Store(true)
 			watchCursorMu.Lock()
 			watchCursor, watchEpoch = 0, ""
 			watchCursorMu.Unlock()
 		} else if status.Route == "" {
 			previousRoute = ""
+			lastOverviewETag = ""
+			lastOverviewReqPath = ""
 			overviewFailBackoff = 0
 			overviewDirty.Store(true)
+			needFullOverview.Store(true)
 			watchCursorMu.Lock()
 			watchCursor, watchEpoch = 0, ""
 			watchCursorMu.Unlock()
@@ -417,6 +529,8 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			}
 		}
 		overviewUpdated := false
+		overviewNoChanges := false
+		overviewNeedsPeerBroadcast := false
 		var publishedSeq int64
 		var publishedEpoch string
 		if wantOverview {
@@ -424,16 +538,28 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			if status.Route == "relay" {
 				overviewTimeout = 15 * time.Second
 			}
-			timeout, cancel := context.WithTimeout(ctx, overviewTimeout)
-			var reqHeaders http.Header
-			if status.Route == "relay" {
-				reqHeaders = http.Header{}
-				reqHeaders.Set(p.HeaderRevalidate, "1")
-				if lastOverviewETag != "" && !routeOrLevelChanged {
-					reqHeaders.Set("If-None-Match", lastOverviewETag)
-				}
+			var prevViewSeq int64
+			var prevViewEpoch string
+			var hasPrevView bool
+			h.nodesMu.RLock()
+			if n.view.Node.NodeID == status.NodeID && n.view.SyncCursor != nil && n.view.SyncCursor.Epoch != "" && n.view.SyncCursor.Sequence > 0 {
+				hasPrevView = true
+				prevViewSeq = n.view.SyncCursor.Sequence
+				prevViewEpoch = n.view.SyncCursor.Epoch
 			}
-			resp, err := n.router.Open(timeout, "GET", "/overview?requests=1&runs=1", nil, reqHeaders)
+			h.nodesMu.RUnlock()
+
+			reqPath := "/overview?requests=1&runs=1"
+			if hasPrevView && !routeOrLevelChanged && !needFullOverview.Load() {
+				reqPath += "&after=" + strconv.FormatInt(prevViewSeq, 10) + "&epoch=" + url.QueryEscape(prevViewEpoch)
+			}
+			timeout, cancel := context.WithTimeout(ctx, overviewTimeout)
+			reqHeaders := http.Header{}
+			reqHeaders.Set(p.HeaderRevalidate, "1")
+			if lastOverviewETag != "" && lastOverviewReqPath == reqPath && !routeOrLevelChanged {
+				reqHeaders.Set("If-None-Match", lastOverviewETag)
+			}
+			resp, err := n.router.Open(timeout, "GET", reqPath, nil, reqHeaders)
 			var view NodeOverview
 			discard := false
 			notModified := false
@@ -457,29 +583,37 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			if discard {
 				n.view = NodeOverview{}
 				lastOverviewETag = ""
+				lastOverviewReqPath = ""
 				overviewDirty.Store(true)
+				needFullOverview.Store(true)
 				n.probeDirty.Store(true)
 				overviewFailBackoff = 0
 				overviewUpdated = true
+				overviewNeedsPeerBroadcast = true
 			} else if notModified {
 				n.lastSyncedAt = time.Now().UTC()
 				previousRoute, previousLevel = status.Route, status.AccessLevel
 				overviewDirty.Store(false)
+				needFullOverview.Store(false)
 				overviewFailBackoff = 0
 			} else if err == nil && view.Node.NodeID == status.NodeID && bytes.Equal(view.Node.PublicKey, status.PublicKey) {
-				view.TagResources()
-				n.view = view
+				wasReset := !view.Incremental || view.Reset
+				overviewNoChanges = view.Incremental && view.NoChanges
+				merged := mergeNodeOverview(n.view, view)
+				n.view = merged
 				n.lastSyncedAt = time.Now().UTC()
 				lastOverviewETag = respETag
+				lastOverviewReqPath = reqPath
 				previousRoute, previousLevel = status.Route, status.AccessLevel
 				overviewDirty.Store(false)
+				needFullOverview.Store(false)
 				overviewFailBackoff = 0
-				viewCursor := view.Cursor
+				viewCursor := merged.Cursor
 				viewEpoch := ""
-				if view.SyncCursor != nil {
-					viewEpoch = view.SyncCursor.Epoch
-					if view.SyncCursor.Sequence > viewCursor {
-						viewCursor = view.SyncCursor.Sequence
+				if merged.SyncCursor != nil {
+					viewEpoch = merged.SyncCursor.Epoch
+					if merged.SyncCursor.Sequence > viewCursor {
+						viewCursor = merged.SyncCursor.Sequence
 					}
 				}
 				watchCursorMu.Lock()
@@ -491,6 +625,9 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 				}
 				watchCursorMu.Unlock()
 				overviewUpdated = true
+				if wasReset || routeOrLevelChanged || !watchAlive {
+					overviewNeedsPeerBroadcast = true
+				}
 				publishedSeq = viewCursor
 				publishedEpoch = viewEpoch
 			} else if err != nil {
@@ -503,13 +640,13 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			}
 			h.nodesMu.Unlock()
 		}
-		if overviewUpdated || statusTransitioned {
+		if statusTransitioned || (overviewUpdated && !overviewNoChanges) {
 			if !overviewUpdated {
 				watchCursorMu.Lock()
 				publishedSeq, publishedEpoch = watchCursor, watchEpoch
 				watchCursorMu.Unlock()
 			}
-			publishNodeOverview(status.NodeID, publishedSeq, publishedEpoch)
+			publishNodeOverview(status.NodeID, publishedSeq, publishedEpoch, statusTransitioned || overviewNeedsPeerBroadcast)
 		}
 		wantRoute := status.Route
 		if watched != wantRoute || (watchDone != nil && closed(watchDone)) {
@@ -572,6 +709,7 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 								watchCursorMu.Lock()
 								watchCursor, watchEpoch = 0, ""
 								watchCursorMu.Unlock()
+								needFullOverview.Store(true)
 								overviewDirty.Store(true)
 								n.pokeWatch()
 								if broker := h.getLocalRealtimeBroker(); broker != nil && nodeID != "" {

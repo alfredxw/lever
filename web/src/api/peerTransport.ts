@@ -484,9 +484,75 @@ export function preparePeerOverview(
   const prevRunsById = new Map(
     (epochChanged ? [] : (prevOverview?.runs ?? [])).map((r) => [r.id, r]),
   );
-  const agents = (raw.agents ?? []).map(normalizeAgent);
-  const chats = raw.chats ?? [];
-  const conversations = raw.conversations ?? [];
+  const isIncremental = Boolean(
+    raw.incremental && !raw.reset && !epochChanged && prevOverview,
+  );
+
+  let agents: Agent[];
+  let projects = raw.projects ?? prevOverview?.projects ?? [];
+  let chats = raw.chats ?? [];
+  let conversations = raw.conversations ?? [];
+
+  if (isIncremental && prevOverview) {
+    if (raw.noChanges) {
+      agents = prevOverview.agents;
+      projects = raw.projects ?? prevOverview.projects;
+      chats = prevOverview.chats;
+      conversations = prevOverview.conversations;
+    } else {
+      const agentsRefreshed =
+        Boolean(raw.allAgentIds?.length) || Boolean(raw.agents?.length);
+      agents = agentsRefreshed
+        ? (raw.agents ?? []).map(normalizeAgent)
+        : prevOverview.agents;
+      projects = agentsRefreshed
+        ? (raw.projects ?? prevOverview.projects)
+        : prevOverview.projects;
+
+      if (raw.allChatIds?.length || raw.chats?.length) {
+        const keepChats = raw.allChatIds?.length
+          ? new Set(raw.allChatIds)
+          : undefined;
+        const chatById = new Map(
+          prevOverview.chats
+            .filter((c) => !keepChats || keepChats.has(c.id))
+            .map((c) => [c.id, c]),
+        );
+        for (const ch of raw.chats ?? []) {
+          chatById.set(ch.id, ch);
+        }
+        chats = Array.from(chatById.values()).sort((a, b) =>
+          (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "") ||
+          a.id.localeCompare(b.id),
+        );
+      } else {
+        chats = prevOverview.chats;
+      }
+
+      if (raw.allConversationIds?.length || raw.conversations?.length) {
+        const keepConvs = raw.allConversationIds?.length
+          ? new Set(raw.allConversationIds)
+          : undefined;
+        const convById = new Map(
+          prevOverview.conversations
+            .filter((cv) => !keepConvs || keepConvs.has(cv.id))
+            .map((cv) => [cv.id, cv]),
+        );
+        for (const cv of raw.conversations ?? []) {
+          convById.set(cv.id, cv);
+        }
+        conversations = Array.from(convById.values()).sort((a, b) =>
+          (b.messageAt ?? "").localeCompare(a.messageAt ?? "") ||
+          a.id.localeCompare(b.id),
+        );
+      } else {
+        conversations = prevOverview.conversations;
+      }
+    }
+  } else {
+    agents = (raw.agents ?? []).map(normalizeAgent);
+  }
+
   const runs =
     raw.runs !== undefined
       ? raw.runs.map((r) =>
@@ -519,7 +585,7 @@ export function preparePeerOverview(
       : Math.max(raw.cursor ?? 0, prevOverview?.cursor ?? 0),
     syncCursor: raw.syncCursor ?? (epochChanged ? undefined : prevOverview?.syncCursor),
     agents,
-    projects: raw.projects ?? prevOverview?.projects ?? [],
+    projects,
     chats,
     conversations,
     runs,
@@ -575,10 +641,18 @@ export async function peerApi<T>(
   const canWorkspace = ["workspace", "admin"].includes(peer.node.accessLevel);
   const canFiles = peer.node.features?.includes("fs_v1") && canWorkspace;
 
-  // 1. Overview
+  // 1. Overview (request lightweight runs+requests without per-run step-count scans,
+  // and pass incremental cursor when a prior epoch snapshot is already cached).
   if (httpMethod === "GET" && pathname === "/overview") {
+    const prevOverview = queryClient.getQueryData<Overview>(["overview"]);
+    const prevEpoch = prevOverview?.syncCursor?.epoch;
+    const prevSeq = prevOverview?.syncCursor?.sequence ?? prevOverview?.cursor ?? 0;
+    const overviewQuery =
+      prevEpoch && prevSeq > 0
+        ? `/overview?runs=1&requests=1&after=${encodeURIComponent(String(prevSeq))}&epoch=${encodeURIComponent(prevEpoch)}`
+        : "/overview?runs=1&requests=1";
     const raw = await rawRequest<PeerNodeOverview>(
-      nodeSubPath(peer.nodeId, "/overview?progress=1"),
+      nodeSubPath(peer.nodeId, overviewQuery),
       undefined,
       "GET",
       signal,
@@ -656,10 +730,9 @@ export async function peerApi<T>(
   const sessionRunsMatch = pathname.match(/^\/sessions\/([^/]+)\/runs$/);
   if (httpMethod === "GET" && sessionRunsMatch) {
     const sessionId = decodeURIComponent(sessionRunsMatch[1]);
-    const isInitialPage =
+    const canCoalesceSessionInfo =
       (!params.get("before") || params.get("before") === "0") &&
-      !params.get("after") &&
-      !params.get("through");
+      !params.get("after");
     const fetchPromise = rawRequest<PeerSessionRunsResponse>(
       nodeSubPath(peer.nodeId, path),
       undefined,
@@ -678,7 +751,7 @@ export async function peerApi<T>(
       mergeOverviewRequests(queryClient, page.requests);
       return page;
     });
-    if (isInitialPage) {
+    if (canCoalesceSessionInfo) {
       cache.inflightSessionRuns.set(sessionId, fetchPromise);
       void fetchPromise.finally(() => {
         if (cache.inflightSessionRuns.get(sessionId) === fetchPromise) {

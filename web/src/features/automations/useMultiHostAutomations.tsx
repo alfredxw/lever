@@ -139,7 +139,7 @@ const HostAutomationObserver = memo(function HostAutomationObserver({
     refetchInterval: (query) => {
       const items = query.state.data;
       if (items?.some((run) => run.status === "queued" || active(run.status))) {
-        return 2500;
+        return 10_000;
       }
       return false;
     },

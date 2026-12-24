@@ -833,7 +833,7 @@ type mobileSnapshot struct {
 
 const (
 	maxSnapshotBytes      = 1 << 20
-	maxMobileHistorySlots = 8
+	maxMobileHistorySlots = 16
 )
 
 type snapshotKind uint8
@@ -848,6 +848,9 @@ func classifySnapshotRoute(route string) snapshotKind {
 	path, query, _ := strings.Cut(route, "?")
 	if path == "overview" {
 		return snapshotOverview
+	}
+	if path == "tasks/snapshot" || path == "tasks/automation-snapshot" {
+		return snapshotHistory
 	}
 	parts := strings.Split(path, "/")
 	if (len(parts) == 2 && parts[0] == "chats") ||
@@ -967,7 +970,7 @@ func (d *MobileDirectory) requestJSON(ctx context.Context, n *Node, method, rout
 func (d *MobileDirectory) requestJSONAttempt(ctx context.Context, n *Node, method, route string, payload []byte, headers http.Header, snapKind snapshotKind, sendIfNoneMatch bool) (json.RawMessage, string, error) {
 	var previous mobileSnapshot
 	var grant string
-	if snapKind != snapshotNone && n.Status().Route == "relay" {
+	if snapKind != snapshotNone {
 		grant = n.DirectGrant()
 		headers = make(http.Header)
 		headers.Set(p.HeaderRevalidate, "1")

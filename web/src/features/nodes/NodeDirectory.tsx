@@ -21,14 +21,20 @@ const ACCESS_LABEL: Record<string, string> = {
 };
 
 export function useNodeDirectory(enabled = true) {
-  // Topology discovery (new/removed/online/offline/route) polls /api/nodes.
-  // Live Agent/chat/run updates for each online peer flow directly through its
-  // HostConnectionObserver realtime stream without re-fetching all peers here.
+  // Topology discovery (new/removed/online/offline/route) receives realtime
+  // `node-overview` pushes over local:overview; keep an adaptive fallback poll
+  // (5s while any peer is offline/reconnecting, 15s when all peers are healthy).
   return useQuery({
     queryKey: directoryKey,
     queryFn: () => localApi<NodeOverview[]>("/nodes"),
     enabled,
-    refetchInterval: enabled ? 5000 : false,
+    refetchInterval: (query) => {
+      if (!enabled) return false;
+      const entries = query.state.data;
+      if (!entries) return 5000;
+      const hasOffline = entries.some((entry) => !entry.node.online);
+      return hasOffline ? 5000 : 15_000;
+    },
   });
 }
 

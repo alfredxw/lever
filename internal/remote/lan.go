@@ -847,8 +847,13 @@ func writeLANJSON(w http.ResponseWriter, r *http.Request, v any) {
 	// Compare the complete, freshly authorized representation, including
 	// permissions, pending requests and cursors. A cursor alone isn't a validator.
 	if r.Method == http.MethodGet && r.Header.Get(p.HeaderRevalidate) == "1" && len(raw) >= lanGzipMinBytes {
-		switch r.Pattern {
-		case "GET /peer/v1/overview", "GET /peer/v1/agents/{id}/topics", "GET /peer/v1/chats/{id}", "GET /peer/v1/sessions/{id}/runs":
+		switch {
+		case r.Pattern == "GET /peer/v1/overview",
+			r.Pattern == "GET /peer/v1/agents/{id}/topics",
+			r.Pattern == "GET /peer/v1/chats/{id}",
+			r.Pattern == "GET /peer/v1/sessions/{id}/runs",
+			r.URL.Path == "/peer/v1/tasks/snapshot",
+			r.URL.Path == "/peer/v1/tasks/automation-snapshot":
 			tag := fmt.Sprintf(`W/"%x"`, sha256.Sum256(raw))
 			w.Header().Set("ETag", tag)
 			w.Header().Set("Cache-Control", "private, no-cache")

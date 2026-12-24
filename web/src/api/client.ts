@@ -575,59 +575,65 @@ export function connectEvents(
   const { client: queryClient, peer } = device;
   const rt = peerRealtimeConfig(peer);
 
+  let applyingProgress = false;
   const applyProgressImmediate = (events: Iterable<Event>) => {
-    notifyManager.batch(() => {
-      for (const event of events) {
-        const prevOverviewQuery = queryClient
-          .getQueryCache()
-          .find({ queryKey: ["overview"] });
-        const overviewWasInvalidated =
-          prevOverviewQuery?.state.isInvalidated ?? false;
-        const overviewUpdatedAt = prevOverviewQuery?.state.dataUpdatedAt ?? 0;
-        queryClient.setQueryData<Overview>(
-          ["overview"],
-          (old) => {
-            const runs = old && progressRuns(old.runs, event);
-            return old && runs ? { ...old, runs } : undefined;
-          },
-          overviewUpdatedAt > 0 ? { updatedAt: overviewUpdatedAt } : undefined,
-        );
-        if (overviewWasInvalidated && prevOverviewQuery) {
-          prevOverviewQuery.setState({ isInvalidated: true });
+    applyingProgress = true;
+    try {
+      notifyManager.batch(() => {
+        for (const event of events) {
+          const prevOverviewQuery = queryClient
+            .getQueryCache()
+            .find({ queryKey: ["overview"] });
+          const overviewWasInvalidated =
+            prevOverviewQuery?.state.isInvalidated ?? false;
+          const overviewUpdatedAt = prevOverviewQuery?.state.dataUpdatedAt ?? 0;
+          queryClient.setQueryData<Overview>(
+            ["overview"],
+            (old) => {
+              const runs = old && progressRuns(old.runs, event);
+              return old && runs ? { ...old, runs } : undefined;
+            },
+            overviewUpdatedAt > 0 ? { updatedAt: overviewUpdatedAt } : undefined,
+          );
+          if (overviewWasInvalidated && prevOverviewQuery) {
+            prevOverviewQuery.setState({ isInvalidated: true });
+          }
+          patchHistoryQueries<InfiniteData<ChatView>>(
+            queryClient,
+            ["chat", event.chatId],
+            (old) => progressHistory(old, event),
+          );
+          patchHistoryQueries<InfiniteData<SessionRuns>>(
+            queryClient,
+            ["session", event.sessionId, "runs"],
+            (old) => progressHistory(old, event),
+          );
+          queryClient.setQueryData<Run>(["run", event.runId], (old) => {
+            const next = old && applyRunProgress(old, event);
+            return next !== old ? next : undefined;
+          });
+          queryClient.setQueriesData<ComparisonResult[]>(
+            {
+              queryKey: ["comparison"],
+              type: "active",
+              predicate: (query) => query.queryKey.length === 2,
+            },
+            (old) => {
+              const index =
+                old?.findIndex((item) => item.run.id === event.runId) ?? -1;
+              if (!old || index < 0) return;
+              const run = applyRunProgress(old[index].run, event);
+              if (run === old[index].run) return;
+              const results = old.slice();
+              results[index] = { ...results[index], run };
+              return results;
+            },
+          );
         }
-        patchHistoryQueries<InfiniteData<ChatView>>(
-          queryClient,
-          ["chat", event.chatId],
-          (old) => progressHistory(old, event),
-        );
-        patchHistoryQueries<InfiniteData<SessionRuns>>(
-          queryClient,
-          ["session", event.sessionId, "runs"],
-          (old) => progressHistory(old, event),
-        );
-        queryClient.setQueryData<Run>(["run", event.runId], (old) => {
-          const next = old && applyRunProgress(old, event);
-          return next !== old ? next : undefined;
-        });
-        queryClient.setQueriesData<ComparisonResult[]>(
-          {
-            queryKey: ["comparison"],
-            type: "active",
-            predicate: (query) => query.queryKey.length === 2,
-          },
-          (old) => {
-            const index =
-              old?.findIndex((item) => item.run.id === event.runId) ?? -1;
-            if (!old || index < 0) return;
-            const run = applyRunProgress(old[index].run, event);
-            if (run === old[index].run) return;
-            const results = old.slice();
-            results[index] = { ...results[index], run };
-            return results;
-          },
-        );
-      }
-    });
+      });
+    } finally {
+      applyingProgress = false;
+    }
   };
 
   // Coalesce bursty run-progress frames to one latest-wins React Query batch
@@ -847,7 +853,21 @@ export function connectEvents(
       void queryClient.invalidateQueries({ queryKey: ["remote", "nodes"] });
       void queryClient.invalidateQueries({ queryKey: ["nodes"] });
       if (peer) {
-        invalidateOverview();
+        const prevOverview = queryClient.getQueryData<Overview>(["overview"]);
+        const sameEpoch =
+          !event.epoch ||
+          !prevOverview?.syncCursor?.epoch ||
+          prevOverview.syncCursor.epoch === event.epoch;
+        const alreadyUpToDate =
+          Boolean(prevOverview) &&
+          sameEpoch &&
+          event.sequence !== undefined &&
+          event.sequence > 0 &&
+          (prevOverview!.syncCursor?.sequence ?? prevOverview!.cursor ?? 0) >=
+            event.sequence;
+        if (!alreadyUpToDate) {
+          invalidateOverview();
+        }
         advanceOverviewCursorInCache(queryClient, event.sequence);
       }
       return;
@@ -1671,7 +1691,28 @@ export function connectEvents(
               queryKey: ["chat", event.chatId],
             });
           }
-          if (!["steering", "steered"].includes(event.runStatus ?? "")) {
+          const taskChanged =
+            Boolean(existingRun?.task) ||
+            Boolean(event.conversation?.taskId) ||
+            queryClient.isFetching({ queryKey: ["issues"] }) > 0 ||
+            queryClient
+              .getQueryData<Issue[]>(["issues"])
+              ?.some(({ execution }) =>
+                execution
+                  ? execution.automationId
+                    ? execution.runId === event.runId &&
+                      execution.status !== event.runStatus
+                    : !existingRun?.automationId &&
+                      execution.sessionId ===
+                        (event.sessionId ?? existingRun?.sessionId) &&
+                      (execution.runId !== event.runId ||
+                        execution.status !== event.runStatus)
+                  : false,
+              );
+          if (
+            taskChanged &&
+            !["steering", "steered"].includes(event.runStatus ?? "")
+          ) {
             void queryClient.invalidateQueries({
               queryKey: ["issues"],
             });
@@ -1703,8 +1744,14 @@ export function connectEvents(
       }
       if (event.type === "queue") {
         invalidatePeerSessionCache(queryClient, event.sessionId);
-        void queryClient.invalidateQueries({ queryKey: ["chat"] });
-        void queryClient.invalidateQueries({ queryKey: ["agent-topics"] });
+        void queryClient.invalidateQueries({
+          queryKey: event.chatId ? ["chat", event.chatId] : ["chat"],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: event.agentId
+            ? ["agent-topics", event.agentId]
+            : ["agent-topics"],
+        });
         void queryClient.invalidateQueries({
           queryKey: event.sessionId ? ["session", event.sessionId] : ["session"],
         });
@@ -2186,6 +2233,7 @@ export function connectEvents(
 
   syncActiveChats();
   const unsubCache = queryClient.getQueryCache().subscribe((event) => {
+    if (applyingProgress) return;
     const head = event.query.queryKey[0];
     if (
       (head === "chat" ||
