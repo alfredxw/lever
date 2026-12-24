@@ -202,23 +202,29 @@ func TestSSHUpgradeFromTunnelToLeverCloud(t *testing.T) {
 			}
 			rec.PollSecret = "poll-" + id
 			rec.Status = "claimed"
+			pollSecret := rec.PollSecret
 			invMu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"pollSecret": rec.PollSecret, "expiresAt": time.Now().UTC().Add(5 * time.Minute)})
+			_ = json.NewEncoder(w).Encode(map[string]any{"pollSecret": pollSecret, "expiresAt": time.Now().UTC().Add(5 * time.Minute)})
 			return
 
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/auth/device-invite/") && !strings.HasSuffix(r.URL.Path, "/poll"):
 			id := strings.TrimPrefix(r.URL.Path, "/v1/auth/device-invite/")
 			invMu.Lock()
 			rec := invites[id]
+			var snap invRec
+			found := rec != nil
+			if found {
+				snap = *rec
+			}
 			invMu.Unlock()
-			if rec == nil {
+			if !found {
 				http.NotFound(w, r)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"inviteId": rec.ID, "status": rec.Status, "expiresAt": time.Now().UTC().Add(5 * time.Minute), "joiner": rec.Joiner,
+				"inviteId": snap.ID, "status": snap.Status, "expiresAt": time.Now().UTC().Add(5 * time.Minute), "joiner": snap.Joiner,
 			})
 			return
 
@@ -261,14 +267,19 @@ func TestSSHUpgradeFromTunnelToLeverCloud(t *testing.T) {
 			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/auth/device-invite/"), "/poll")
 			invMu.Lock()
 			rec := invites[id]
+			var snap invRec
+			found := rec != nil
+			if found {
+				snap = *rec
+			}
 			invMu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			if rec == nil {
+			if !found {
 				_ = json.NewEncoder(w).Encode(map[string]any{"status": "expired"})
 				return
 			}
-			if rec.Status != "approved" {
-				_ = json.NewEncoder(w).Encode(map[string]any{"status": rec.Status})
+			if snap.Status != "approved" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": snap.Status})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -279,7 +290,7 @@ func TestSSHUpgradeFromTunnelToLeverCloud(t *testing.T) {
 					AccessExpiresAt: time.Now().Add(time.Hour), RefreshExpiresAt: time.Now().Add(24 * time.Hour),
 				},
 				"entitlements": cloudclient.Entitlements{AccountID: cp.accountID, Plan: "pro", Status: "active", MaxDevices: 20},
-				"device":       rec.Device,
+				"device":       snap.Device,
 			})
 			return
 		}
