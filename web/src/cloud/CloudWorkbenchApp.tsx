@@ -194,7 +194,9 @@ import {
   b64Decode,
   b64urlDecode,
   deviceSafetyCode,
+  deletePersistedBrowserIdentity,
   generateBrowserIdentity,
+  persistBrowserIdentity,
   restoreBrowserIdentity,
   serializeBrowserIdentity,
   verifyEndorsementChain,
@@ -334,7 +336,17 @@ function savePersistedSession(data: PersistedWebSession) {
     if (data.ephemeral) {
       return;
     }
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    // Never serialize private key material into localStorage; only deviceId +
+    // publicKeyB64 are persisted here while the non-extractable CryptoKey lives
+    // in IndexedDB.
+    const sanitized: PersistedWebSession = {
+      ...data,
+      identity: {
+        deviceId: data.identity.deviceId,
+        publicKeyB64: data.identity.publicKeyB64,
+      },
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitized));
   } catch {
     /* private mode quota fallback */
   }
@@ -386,11 +398,28 @@ export function CloudWorkbenchApp() {
       setRestoring(false);
       return;
     }
+    if (
+      identity &&
+      identity.deviceId === stored.identity.deviceId &&
+      identity.publicKeyB64 === stored.identity.publicKeyB64 &&
+      !stored.identity.pkcs8B64
+    ) {
+      setRestoring(false);
+      return;
+    }
     let cancelled = false;
     setRestoring(true);
     restoreBrowserIdentity(stored.identity)
       .then((id) => {
         if (!cancelled) {
+          if (stored.identity.pkcs8B64) {
+            const migrated: PersistedWebSession = {
+              ...stored,
+              identity: serializeBrowserIdentity(id),
+            };
+            savePersistedSession(migrated);
+            setStored(migrated);
+          }
           setIdentity(id);
           setRestoring(false);
         }
@@ -398,6 +427,7 @@ export function CloudWorkbenchApp() {
       .catch(() => {
         if (!cancelled) {
           clearPersistedSession();
+          void deletePersistedBrowserIdentity(stored.identity.deviceId);
           setStored(null);
           setIdentity(null);
           setRestoring(false);
@@ -406,13 +436,29 @@ export function CloudWorkbenchApp() {
     return () => {
       cancelled = true;
     };
-  }, [stored?.identity.deviceId, stored?.identity.pkcs8B64]);
+  }, [stored?.identity.deviceId, stored?.identity.publicKeyB64, stored?.identity.pkcs8B64]);
 
   const handleAuthenticated = useCallback(
     (next: PersistedWebSession, nextIdentity: BrowserEd25519Identity) => {
-      savePersistedSession(next);
       setIdentity(nextIdentity);
       setStored(next);
+      if (!next.ephemeral) {
+        void persistBrowserIdentity(nextIdentity).then((persisted) => {
+          if (persisted) {
+            savePersistedSession(next);
+          } else {
+            // Strict private browsing without IndexedDB: stay ephemeral in
+            // memory rather than falling back to plaintext localStorage keys.
+            const fallback: PersistedWebSession = { ...next, ephemeral: true };
+            savePersistedSession(fallback);
+            setStored((cur) =>
+              cur?.identity.deviceId === next.identity.deviceId ? fallback : cur,
+            );
+          }
+        });
+      } else {
+        savePersistedSession(next);
+      }
     },
     [],
   );
@@ -426,6 +472,7 @@ export function CloudWorkbenchApp() {
       setApiWebSocketFactory(undefined);
       setRealtimeWebSocketFactory(null);
       clearPersistedSession();
+      void deletePersistedBrowserIdentity(cur?.identity.deviceId);
       setStored(null);
       setIdentity(null);
       if (cur?.mode === "cloud" && opts?.reason !== "expired") {

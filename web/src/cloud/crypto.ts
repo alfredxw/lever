@@ -106,7 +106,6 @@ export interface BrowserEd25519Identity {
   publicKeyRaw: Uint8Array<ArrayBuffer>;
   publicKeyB64: string;
   publicKeyB64Url: string;
-  pkcs8B64: string;
   privateKey: CryptoKey;
   publicKey: CryptoKey;
 }
@@ -114,23 +113,157 @@ export interface BrowserEd25519Identity {
 export interface SerializedBrowserIdentity {
   deviceId: string;
   publicKeyB64: string;
-  pkcs8B64: string;
+  // Legacy localStorage field; read once for seamless upgrade to IndexedDB and
+  // stripped immediately on save.
+  pkcs8B64?: string;
+}
+
+interface StoredBrowserIdentityRecord {
+  deviceId: string;
+  publicKeyRaw: Uint8Array;
+  privateKey: CryptoKey;
+  publicKey: CryptoKey;
+}
+
+const IDENTITY_KEY_DB = "lever-cloud-identity-v1";
+const IDENTITY_KEY_STORE = "identities";
+
+// Optional override for unit tests where global indexedDB is absent.
+export interface BrowserIdentityKeyStore {
+  get(deviceId: string): Promise<StoredBrowserIdentityRecord | null>;
+  put(record: StoredBrowserIdentityRecord): Promise<boolean>;
+  delete(deviceId: string): Promise<void>;
+}
+
+let customIdentityKeyStore: BrowserIdentityKeyStore | null = null;
+
+export function setBrowserIdentityKeyStoreForTest(
+  store: BrowserIdentityKeyStore | null,
+): void {
+  customIdentityKeyStore = store;
+}
+
+function openIdentityDB(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDENTITY_KEY_DB, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDENTITY_KEY_STORE)) {
+          db.createObjectStore(IDENTITY_KEY_STORE);
+        }
+      };
+      req.onerror = () => resolve(null);
+      req.onsuccess = () => resolve(req.result);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function readIdentityRecord(
+  deviceId: string,
+): Promise<StoredBrowserIdentityRecord | null> {
+  if (customIdentityKeyStore) {
+    return customIdentityKeyStore.get(deviceId);
+  }
+  const db = await openIdentityDB();
+  if (!db) return null;
+  try {
+    return await new Promise<StoredBrowserIdentityRecord | null>((resolve) => {
+      const tx = db.transaction(IDENTITY_KEY_STORE, "readonly");
+      const req = tx.objectStore(IDENTITY_KEY_STORE).get(deviceId);
+      req.onsuccess = () => {
+        const val = req.result as Partial<StoredBrowserIdentityRecord> | undefined;
+        if (
+          val &&
+          val.deviceId === deviceId &&
+          val.publicKeyRaw instanceof Uint8Array &&
+          val.publicKeyRaw.byteLength === 32 &&
+          val.privateKey &&
+          val.publicKey
+        ) {
+          resolve(val as StoredBrowserIdentityRecord);
+          return;
+        }
+        resolve(null);
+      };
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+export async function persistBrowserIdentity(
+  id: BrowserEd25519Identity,
+): Promise<boolean> {
+  const record: StoredBrowserIdentityRecord = {
+    deviceId: id.deviceId,
+    publicKeyRaw: new Uint8Array(id.publicKeyRaw),
+    privateKey: id.privateKey,
+    publicKey: id.publicKey,
+  };
+  if (customIdentityKeyStore) {
+    return customIdentityKeyStore.put(record);
+  }
+  const db = await openIdentityDB();
+  if (!db) return false;
+  try {
+    return await new Promise<boolean>((resolve) => {
+      const tx = db.transaction(IDENTITY_KEY_STORE, "readwrite");
+      tx.objectStore(IDENTITY_KEY_STORE).put(record, id.deviceId);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+    });
+  } catch {
+    return false;
+  } finally {
+    db.close();
+  }
+}
+
+export async function deletePersistedBrowserIdentity(
+  deviceId?: string,
+): Promise<void> {
+  if (!deviceId) return;
+  if (customIdentityKeyStore) {
+    await customIdentityKeyStore.delete(deviceId);
+    return;
+  }
+  const db = await openIdentityDB();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(IDENTITY_KEY_STORE, "readwrite");
+      tx.objectStore(IDENTITY_KEY_STORE).delete(deviceId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch {
+    /* best-effort cleanup */
+  } finally {
+    db.close();
+  }
 }
 
 export async function generateBrowserIdentity(deviceId?: string): Promise<BrowserEd25519Identity> {
   const kp = (await crypto.subtle.generateKey(
     { name: "Ed25519" },
-    true,
+    false,
     ["sign", "verify"],
   )) as CryptoKeyPair;
   const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
-  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", kp.privateKey));
   return {
     deviceId: deviceId || crypto.randomUUID(),
     publicKeyRaw: pubRaw,
     publicKeyB64: b64Encode(pubRaw),
     publicKeyB64Url: b64urlEncode(pubRaw),
-    pkcs8B64: b64Encode(pkcs8),
     privateKey: kp.privateKey,
     publicKey: kp.publicKey,
   };
@@ -138,27 +271,49 @@ export async function generateBrowserIdentity(deviceId?: string): Promise<Browse
 
 export async function restoreBrowserIdentity(saved: SerializedBrowserIdentity): Promise<BrowserEd25519Identity> {
   const pubRaw = b64Decode(saved.publicKeyB64);
-  const pkcs8 = b64Decode(saved.pkcs8B64);
-  const [privateKey, publicKey] = await Promise.all([
-    crypto.subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, true, ["sign"]),
-    crypto.subtle.importKey("raw", pubRaw, { name: "Ed25519" }, true, ["verify"]),
-  ]);
-  return {
-    deviceId: saved.deviceId,
-    publicKeyRaw: pubRaw,
-    publicKeyB64: saved.publicKeyB64,
-    publicKeyB64Url: b64urlEncode(pubRaw),
-    pkcs8B64: saved.pkcs8B64,
-    privateKey,
-    publicKey,
-  };
+  const stored = await readIdentityRecord(saved.deviceId);
+  if (stored) {
+    const storedPubB64 = b64Encode(stored.publicKeyRaw);
+    if (storedPubB64 === saved.publicKeyB64) {
+      const copy = new Uint8Array(new ArrayBuffer(stored.publicKeyRaw.byteLength));
+      copy.set(stored.publicKeyRaw);
+      return {
+        deviceId: saved.deviceId,
+        publicKeyRaw: copy,
+        publicKeyB64: saved.publicKeyB64,
+        publicKeyB64Url: b64urlEncode(copy),
+        privateKey: stored.privateKey,
+        publicKey: stored.publicKey,
+      };
+    }
+  }
+  // One-time seamless migration from legacy localStorage PKCS#8 private key
+  // into non-extractable IndexedDB CryptoKey storage.
+  if (saved.pkcs8B64) {
+    const pkcs8 = b64Decode(saved.pkcs8B64);
+    const [privateKey, publicKey] = await Promise.all([
+      crypto.subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, false, ["sign"]),
+      crypto.subtle.importKey("raw", pubRaw, { name: "Ed25519" }, true, ["verify"]),
+    ]);
+    pkcs8.fill(0);
+    const migrated: BrowserEd25519Identity = {
+      deviceId: saved.deviceId,
+      publicKeyRaw: pubRaw,
+      publicKeyB64: saved.publicKeyB64,
+      publicKeyB64Url: b64urlEncode(pubRaw),
+      privateKey,
+      publicKey,
+    };
+    await persistBrowserIdentity(migrated);
+    return migrated;
+  }
+  throw new Error("Persisted browser identity key not found in IndexedDB");
 }
 
 export function serializeBrowserIdentity(id: BrowserEd25519Identity): SerializedBrowserIdentity {
   return {
     deviceId: id.deviceId,
     publicKeyB64: id.publicKeyB64,
-    pkcs8B64: id.pkcs8B64,
   };
 }
 

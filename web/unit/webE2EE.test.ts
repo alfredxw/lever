@@ -14,13 +14,16 @@ import {
   encodeWebE2EEWSClose,
   encodeWireFrame,
   endorsementMessage,
+  deletePersistedBrowserIdentity,
   generateBrowserIdentity,
   generateEphemeralP256,
   openWebE2EEPayload,
+  persistBrowserIdentity,
   restoreBrowserIdentity,
   sealWebE2EEPayload,
   sealWebE2EEWireFrame,
   serializeBrowserIdentity,
+  setBrowserIdentityKeyStoreForTest,
   signEd25519,
   utf8Bytes,
   verifyEd25519,
@@ -33,19 +36,63 @@ import {
 } from "../src/cloud/crypto.ts";
 import { TerminalE2EEError, WebE2EEHostSession } from "../src/cloud/webE2EESession.ts";
 
-test("Browser Ed25519 identity round-trip & signature verification", async () => {
-  const id = await generateBrowserIdentity();
-  assert.equal(id.publicKeyRaw.byteLength, 32);
+test("Browser Ed25519 identity round-trip, non-extractability, and legacy PKCS#8 migration", async () => {
+  const backing = new Map<string, { deviceId: string; publicKeyRaw: Uint8Array; privateKey: CryptoKey; publicKey: CryptoKey }>();
+  setBrowserIdentityKeyStoreForTest({
+    async get(deviceId) {
+      return backing.get(deviceId) ?? null;
+    },
+    async put(record) {
+      backing.set(record.deviceId, record);
+      return true;
+    },
+    async delete(deviceId) {
+      backing.delete(deviceId);
+    },
+  });
+  try {
+    const id = await generateBrowserIdentity();
+    assert.equal(id.publicKeyRaw.byteLength, 32);
+    assert.equal(id.privateKey.extractable, false);
 
-  const restored = await restoreBrowserIdentity(serializeBrowserIdentity(id));
-  assert.equal(restored.deviceId, id.deviceId);
-  assert.equal(restored.publicKeyB64, id.publicKeyB64);
+    const serialized = serializeBrowserIdentity(id);
+    assert.equal(serialized.pkcs8B64, undefined);
+    assert.equal(await persistBrowserIdentity(id), true);
 
-  const msg = utf8Bytes("lever-web-e2ee-test-payload");
-  const sig = await signEd25519(restored.privateKey, msg);
-  assert.equal(sig.byteLength, 64);
-  assert.equal(await verifyEd25519(id.publicKeyRaw, msg, sig), true);
-  assert.equal(await verifyEd25519(id.publicKeyRaw, utf8Bytes("tampered"), sig), false);
+    const restored = await restoreBrowserIdentity(serialized);
+    assert.equal(restored.deviceId, id.deviceId);
+    assert.equal(restored.publicKeyB64, id.publicKeyB64);
+    assert.equal(restored.privateKey.extractable, false);
+
+    const msg = utf8Bytes("lever-web-e2ee-test-payload");
+    const sig = await signEd25519(restored.privateKey, msg);
+    assert.equal(sig.byteLength, 64);
+    assert.equal(await verifyEd25519(id.publicKeyRaw, msg, sig), true);
+    assert.equal(await verifyEd25519(id.publicKeyRaw, utf8Bytes("tampered"), sig), false);
+
+    // Legacy localStorage PKCS#8 entry migrates seamlessly into non-extractable store.
+    const legacyKp = (await crypto.subtle.generateKey(
+      { name: "Ed25519" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const legacyPub = new Uint8Array(await crypto.subtle.exportKey("raw", legacyKp.publicKey));
+    const legacyPkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", legacyKp.privateKey));
+    const migrated = await restoreBrowserIdentity({
+      deviceId: "legacy-dev-1",
+      publicKeyB64: b64Encode(legacyPub),
+      pkcs8B64: b64Encode(legacyPkcs8),
+    });
+    assert.equal(migrated.privateKey.extractable, false);
+    assert.equal(backing.has("legacy-dev-1"), true);
+    const legacySig = await signEd25519(migrated.privateKey, msg);
+    assert.equal(await verifyEd25519(legacyPub, msg, legacySig), true);
+
+    await deletePersistedBrowserIdentity(id.deviceId);
+    assert.equal(backing.has(id.deviceId), false);
+  } finally {
+    setBrowserIdentityKeyStoreForTest(null);
+  }
 });
 
 test("Local Ed25519 endorsement chain verification enforces root pinning and 7d expiry", async () => {
