@@ -284,9 +284,46 @@ func overviewSignal(e model.Event) model.Event {
 		n.Title = clipOverviewRunes(n.Title, 240)
 		n.Body = clipOverviewRunes(n.Body, 400)
 		n.Badge = clipOverviewRunes(n.Badge, 48)
-		n.Meta = nil
-		n.Payload = nil
-		n.Actions = nil
+		if len(e.ScriptNotification.Meta) > 0 {
+			limit := min(len(e.ScriptNotification.Meta), 4)
+			meta := make([]string, 0, limit)
+			for _, m := range e.ScriptNotification.Meta[:limit] {
+				if clipped := clipOverviewRunes(m, 64); clipped != "" {
+					meta = append(meta, clipped)
+				}
+			}
+			n.Meta = meta
+		} else {
+			n.Meta = nil
+		}
+		if len(e.ScriptNotification.Actions) > 0 {
+			limit := min(len(e.ScriptNotification.Actions), 6)
+			actions := make([]model.NotificationAction, 0, limit)
+			for _, a := range e.ScriptNotification.Actions[:limit] {
+				actions = append(actions, model.NotificationAction{
+					ID:    a.ID,
+					Label: clipOverviewRunes(a.Label, 48),
+					Style: a.Style,
+				})
+			}
+			n.Actions = actions
+		} else {
+			n.Actions = nil
+		}
+		if p := e.ScriptNotification.Payload; p != nil {
+			clippedPayload := &model.NotificationPayload{
+				Label:    clipOverviewRunes(p.Label, 80),
+				Editable: p.Editable,
+			}
+			// Only inline full payload text on :overview when short so clients
+			// never submit a truncated draft; longer payloads hydrate via GET /runs/{id}.
+			if len([]rune(p.Text)) <= 600 {
+				clippedPayload.Text = p.Text
+			}
+			n.Payload = clippedPayload
+		} else {
+			n.Payload = nil
+		}
 		n.Acted = nil
 		out.ScriptNotification = &n
 	}

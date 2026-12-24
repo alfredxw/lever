@@ -2341,7 +2341,8 @@ private fun RunNotificationCardView(
         if (acted != null) {
             val isMuted = acted.muted == true
             val isFollow = acted.actionId.startsWith("follow:") && isMuted
-            val isSilentDismiss = isMuted && acted.runId.isBlank() && !isFollow
+            val isAck = acted.actionId == "ack" && isMuted
+            val isSilentDismiss = isMuted && acted.runId.isBlank() && !isFollow && !isAck
             val timeStr = formatNotificationReceiptTime(acted.actedAt)
             val hadEdit = !acted.note.isNullOrBlank() ||
                 (!acted.editedText.isNullOrBlank() && acted.editedText.trim() != payload?.text?.trim())
@@ -2351,6 +2352,8 @@ private fun RunNotificationCardView(
                         append(L("已有更新，原操作已失效", "Replaced by a newer reminder"))
                     isFollow ->
                         append(acted.label)
+                    isAck ->
+                        append(if (notice.severity == "error") L("已知晓", "Acknowledged") else L("已读", "Read"))
                     isSilentDismiss ->
                         append(acted.label.ifBlank { L("已忽略", "Dismissed") })
                     acted.label.isNotBlank() ->
@@ -2360,7 +2363,7 @@ private fun RunNotificationCardView(
                 }
                 if (hadEdit) append(L("（含本地修改）", " (edited)"))
                 if (timeStr.isNotEmpty()) append(" · $timeStr")
-                if (!isFollow && !isSilentDismiss) append(L(" · 已防重发", " · Deduplicated"))
+                if (!isFollow && !isAck && !isSilentDismiss) append(L(" · 已防重发", " · Deduplicated"))
             }
             val fg = if (isMuted) colors.inkSecondary else colors.runningEmerald
             val bg = if (isMuted) colors.surfaceInset else colors.runningEmerald.copy(alpha = 0.10f)

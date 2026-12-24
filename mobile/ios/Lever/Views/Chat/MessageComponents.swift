@@ -2279,7 +2279,8 @@ private struct RunNotificationCardView: View {
             if let acted = notice.acted {
                 let isMuted = acted.muted == true
                 let isFollow = acted.actionId.hasPrefix("follow:") && isMuted
-                let isSilentDismiss = isMuted && acted.runId.isEmpty && !isFollow
+                let isAck = acted.actionId == "ack" && isMuted
+                let isSilentDismiss = isMuted && acted.runId.isEmpty && !isFollow && !isAck
                 let timeLabel = formatReceiptTime(acted.actedAt)
                 let hadEdit = (acted.note?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
                     || (acted.editedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -2289,6 +2290,9 @@ private struct RunNotificationCardView: View {
                         return acted.actionId == "follow:open"
                             ? L("已有更新，原操作已失效", "Replaced by a newer reminder")
                             : acted.label
+                    }
+                    if isAck {
+                        return notice.severity == "error" ? L("已知晓", "Acknowledged") : L("已读", "Read")
                     }
                     if isSilentDismiss {
                         return acted.label.isEmpty ? L("已忽略", "Dismissed") : acted.label
@@ -2302,7 +2306,7 @@ private struct RunNotificationCardView: View {
                         primaryReceiptText
                         + (hadEdit ? L("（含本地修改）", " (edited)") : "")
                         + (timeLabel.isEmpty ? "" : " · \(timeLabel)")
-                        + (!isFollow && !isSilentDismiss ? L(" · 已防重发", " · Deduplicated") : "")
+                        + (!isFollow && !isAck && !isSilentDismiss ? L(" · 已防重发", " · Deduplicated") : "")
                     )
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(2)

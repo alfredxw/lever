@@ -161,7 +161,7 @@ final class LeverAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         let reqCat = UNNotificationCategory(identifier: "LEVER_REQUEST", actions: [openHandle], intentIdentifiers: [])
         let failCat = UNNotificationCategory(identifier: "LEVER_FAILURE", actions: [openView], intentIdentifiers: [])
         let resCat = UNNotificationCategory(identifier: "LEVER_RESULT", actions: [openView, markRead], intentIdentifiers: [])
-        let noticeCat = UNNotificationCategory(identifier: "LEVER_NOTICE", actions: [openView], intentIdentifiers: [])
+        let noticeCat = UNNotificationCategory(identifier: "LEVER_NOTICE", actions: [openView, markRead], intentIdentifiers: [])
         let deadlineCat = UNNotificationCategory(identifier: "LEVER_DEADLINE", actions: [openWorks, snooze15, snooze60], intentIdentifiers: [])
         // Device endorsement notifications never offer lock-screen approve actions to prevent accidental trust grants.
         let deviceEndorseCat = UNNotificationCategory(identifier: "LEVER_DEVICE_ENDORSE", actions: [], intentIdentifiers: [])

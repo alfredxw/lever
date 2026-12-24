@@ -43,6 +43,37 @@ func isSilentDismissNotificationItem(chosen *model.NotificationAction, payloadMo
 	return chosen != nil && chosen.Style == "subtle" && !payloadModified && itemNote == ""
 }
 
+func allNotificationsActed(notifications []model.ScriptNotification) bool {
+	if len(notifications) == 0 {
+		return false
+	}
+	for _, n := range notifications {
+		if n.Acted == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func shouldReadSourceRunAfterDismiss(notifications []model.ScriptNotification, items []resolvedNotificationActItem) bool {
+	for _, n := range notifications {
+		if n.Acted == nil && (len(n.Actions) > 0 || n.Severity == "error") {
+			return false
+		}
+	}
+	allAck := len(items) > 0
+	for _, item := range items {
+		if item.actionID != "ack" {
+			allAck = false
+			break
+		}
+	}
+	if allAck {
+		return allNotificationsActed(notifications)
+	}
+	return true
+}
+
 func syncActiveRunNotifications(activeExec *execution, notifications []model.ScriptNotification) {
 	if activeExec == nil {
 		return
@@ -215,8 +246,10 @@ func (a *App) dismissRunNotifications(ctx context.Context, sourceRunID, commandI
 		if err := store.SaveRunSnapshot(tx, &source); err != nil {
 			return err
 		}
-		if err := readRunTx(ctx, tx, source.ID); err != nil {
-			return err
+		if shouldReadSourceRunAfterDismiss(source.Notifications, items) {
+			if err := readRunTx(ctx, tx, source.ID); err != nil {
+				return err
+			}
 		}
 		if err := emitLinkedWorkEventsTx(ctx, tx, source); err != nil {
 			return err
@@ -367,13 +400,19 @@ func (a *App) ActOnRunNotifications(ctx context.Context, sourceRunID string, inp
 				return model.NotificationActResult{}, invalid("Draft text is required for this action")
 			}
 		} else {
-			if actionID != "" && actionID != "reply" {
-				return model.NotificationActResult{}, invalid("Unknown notification action")
+			if actionID == "ack" {
+				if itemNote != "" || editedText != "" {
+					return model.NotificationActResult{}, invalid("Acknowledge cannot include reply text or edited content")
+				}
+			} else {
+				if actionID != "" && actionID != "reply" {
+					return model.NotificationActResult{}, invalid("Unknown notification action")
+				}
+				if itemNote == "" && editedText == "" {
+					return model.NotificationActResult{}, invalid("Reply text is required")
+				}
+				actionID = "reply"
 			}
-			if itemNote == "" && editedText == "" {
-				return model.NotificationActResult{}, invalid("Reply text is required")
-			}
-			actionID = "reply"
 		}
 
 		payloadModified := false
@@ -412,6 +451,16 @@ func (a *App) ActOnRunNotifications(ctx context.Context, sourceRunID string, inp
 				payloadLabel:    payloadLabel,
 				includePayload:  includePayload,
 				hasChosenAction: true,
+			})
+		} else if actionID == "ack" {
+			resolvedItems = append(resolvedItems, resolvedNotificationActItem{
+				noticeID:     noticeID,
+				actionID:     "ack",
+				label:        "",
+				muted:        true,
+				silent:       true,
+				heading:      heading,
+				payloadLabel: payloadLabel,
 			})
 		} else {
 			resolvedItems = append(resolvedItems, resolvedNotificationActItem{

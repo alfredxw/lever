@@ -417,6 +417,191 @@ func TestSubtleNotificationActionDismissesLocallyWithoutSendingMessage(t *testin
 	}
 }
 
+func TestAcknowledgePlainAndErrorNotificationsAndMidRunConvergence(t *testing.T) {
+	ctx := t.Context()
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+
+	// Part 1: Plain info + error notice acknowledgment on a completed run.
+	exec1, _ := seedWatchExecution(t, a, "notif-ack-done", "tok-notif-ack-done", "", false)
+	auth1 := "Bearer tok-notif-ack-done"
+	if _, err := a.RunNotifyCLI(ctx, auth1, RunNotifyInput{
+		Title: "走查结论",
+		Body:  "共核对 3 项小问题",
+	}); err != nil {
+		t.Fatalf("RunNotifyCLI plain #1: %v", err)
+	}
+	if _, err := a.RunNotifyCLI(ctx, auth1, RunNotifyInput{
+		Title: "告警提示",
+		Body:  "出现一次短暂超时",
+		Error: true,
+	}); err != nil {
+		t.Fatalf("RunNotifyCLI error #2: %v", err)
+	}
+
+	// Mark run completed so unreadSequence advances.
+	exec1.mu.Lock()
+	exec1.run.Status = "completed"
+	exec1.run.FinishedAt = now()
+	exec1.finished = true
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		return store.SaveRunSnapshot(tx, &exec1.run)
+	}); err != nil {
+		exec1.mu.Unlock()
+		t.Fatalf("save completed exec1: %v", err)
+	}
+	exec1.mu.Unlock()
+
+	run1, err := a.Store.ReadRun(ctx, exec1.run.ID, false)
+	if err != nil {
+		t.Fatalf("ReadRun exec1: %v", err)
+	}
+	if len(run1.Notifications) != 2 || run1.UnreadSequence <= 0 {
+		t.Fatalf("expected 2 notifications and unreadSequence > 0, got %+v", run1)
+	}
+	plainNotice, errNotice := run1.Notifications[0], run1.Notifications[1]
+
+	// Reject ack with non-empty note.
+	var appErr *Error
+	if _, err := a.ActOnRunNotifications(ctx, run1.ID, model.NotificationActInput{
+		CommandID: "cmd-ack-invalid-note",
+		Items:     []model.NotificationActItem{{NoticeID: plainNotice.ID, ActionID: "ack", Note: "extra"}},
+	}); err == nil || !errorsAs(err, &appErr) || appErr.Status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for ack with note, got %v", err)
+	}
+
+	// Ack plain notice only -> dismissed locally, NO follow-up run, session stays UNREAD because errNotice is still unacted!
+	ack1Input := model.NotificationActInput{
+		CommandID: "cmd-ack-plain-1",
+		Items:     []model.NotificationActItem{{NoticeID: plainNotice.ID, ActionID: "ack"}},
+	}
+	res1, err := a.ActOnRunNotifications(ctx, run1.ID, ack1Input)
+	if err != nil {
+		t.Fatalf("ack plain notice: %v", err)
+	}
+	if !res1.Dismissed || res1.SourceRun.Notifications[0].Acted == nil || res1.SourceRun.Notifications[0].Acted.ActionID != "ack" || !res1.SourceRun.Notifications[0].Acted.Muted {
+		t.Fatalf("unexpected ack receipt: %+v", res1)
+	}
+	// Idempotent replay succeeds.
+	if replay, err := a.ActOnRunNotifications(ctx, run1.ID, ack1Input); err != nil || !replay.Dismissed {
+		t.Fatalf("idempotent ack replay failed: %+v err=%v", replay, err)
+	}
+	conv1, err := store.Get[model.Conversation](ctx, a.Store.ReadDB(), "SELECT activity FROM sessions WHERE id=?", exec1.session.ID)
+	if err != nil {
+		t.Fatalf("read conv1: %v", err)
+	}
+	if conv1.ReadSequence >= run1.UnreadSequence {
+		t.Fatalf("partial ack must not mark session read while error notice remains unacted: read=%d unread=%d", conv1.ReadSequence, run1.UnreadSequence)
+	}
+
+	// Ack error notice -> now all notifications are acked, so run1 becomes read!
+	res2, err := a.ActOnRunNotifications(ctx, run1.ID, model.NotificationActInput{
+		CommandID: "cmd-ack-error-2",
+		Items:     []model.NotificationActItem{{NoticeID: errNotice.ID, ActionID: "ack"}},
+	})
+	if err != nil {
+		t.Fatalf("ack error notice: %v", err)
+	}
+	if !res2.Dismissed || res2.SourceRun.Notifications[1].Acted == nil || res2.SourceRun.Notifications[1].Acted.ActionID != "ack" {
+		t.Fatalf("unexpected error ack receipt: %+v", res2)
+	}
+	conv1After, err := store.Get[model.Conversation](ctx, a.Store.ReadDB(), "SELECT activity FROM sessions WHERE id=?", exec1.session.ID)
+	if err != nil {
+		t.Fatalf("read conv1 after: %v", err)
+	}
+	if conv1After.ReadSequence < run1.UnreadSequence {
+		t.Fatalf("expected session readSequence >= %d after all notices acked, got %d", run1.UnreadSequence, conv1After.ReadSequence)
+	}
+
+	// Part 2: Mid-run ack before run completion auto-converges unread on terminal commit.
+	exec2, _ := seedWatchExecution(t, a, "notif-ack-midrun", "tok-notif-ack-midrun", "", false)
+	auth2 := "Bearer tok-notif-ack-midrun"
+	if _, err := a.RunNotifyCLI(ctx, auth2, RunNotifyInput{
+		Title: "阶段汇报",
+		Body:  "走查完成，无阻断问题",
+	}); err != nil {
+		t.Fatalf("RunNotifyCLI midrun: %v", err)
+	}
+	midRun, err := a.Store.ReadRun(ctx, exec2.run.ID, false)
+	if err != nil || len(midRun.Notifications) != 1 {
+		t.Fatalf("ReadRun midrun: %+v err=%v", midRun, err)
+	}
+	if _, err := a.ActOnRunNotifications(ctx, midRun.ID, model.NotificationActInput{
+		CommandID: "cmd-ack-midrun",
+		Items:     []model.NotificationActItem{{NoticeID: midRun.Notifications[0].ID, ActionID: "ack"}},
+	}); err != nil {
+		t.Fatalf("ack midrun: %v", err)
+	}
+
+	// Complete the run and run acknowledgeActedNotificationsTx in the terminal tx.
+	exec2.mu.Lock()
+	exec2.run.Status = "completed"
+	exec2.run.FinishedAt = now()
+	exec2.finished = true
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if err := store.SaveRunSnapshot(tx, &exec2.run); err != nil {
+			return err
+		}
+		return acknowledgeActedNotificationsTx(ctx, tx, exec2.run)
+	}); err != nil {
+		exec2.mu.Unlock()
+		t.Fatalf("complete exec2: %v", err)
+	}
+	exec2.mu.Unlock()
+
+	doneMidRun, err := a.Store.ReadRun(ctx, exec2.run.ID, false)
+	if err != nil {
+		t.Fatalf("ReadRun doneMidRun: %v", err)
+	}
+	conv2, err := store.Get[model.Conversation](ctx, a.Store.ReadDB(), "SELECT activity FROM sessions WHERE id=?", exec2.session.ID)
+	if err != nil {
+		t.Fatalf("read conv2: %v", err)
+	}
+	if doneMidRun.UnreadSequence <= 0 || conv2.ReadSequence < doneMidRun.UnreadSequence {
+		t.Fatalf("expected mid-run acked notification to auto-converge read on completion: read=%d unread=%d", conv2.ReadSequence, doneMidRun.UnreadSequence)
+	}
+
+	// Part 3: Mid-run ack followed by a second unacted notification does NOT auto-mark read on finish.
+	exec3, _ := seedWatchExecution(t, a, "notif-ack-then-new", "tok-notif-ack-then-new", "", false)
+	auth3 := "Bearer tok-notif-ack-then-new"
+	if _, err := a.RunNotifyCLI(ctx, auth3, RunNotifyInput{Title: "通知 1", Body: "第一条"}); err != nil {
+		t.Fatalf("RunNotifyCLI #1: %v", err)
+	}
+	r3, _ := a.Store.ReadRun(ctx, exec3.run.ID, false)
+	if _, err := a.ActOnRunNotifications(ctx, r3.ID, model.NotificationActInput{
+		CommandID: "cmd-ack-r3-n1",
+		Items:     []model.NotificationActItem{{NoticeID: r3.Notifications[0].ID, ActionID: "ack"}},
+	}); err != nil {
+		t.Fatalf("ack r3 n1: %v", err)
+	}
+	if _, err := a.RunNotifyCLI(ctx, auth3, RunNotifyInput{Title: "通知 2", Body: "后续新增结论"}); err != nil {
+		t.Fatalf("RunNotifyCLI #2: %v", err)
+	}
+	exec3.mu.Lock()
+	exec3.run.Status = "completed"
+	exec3.run.FinishedAt = now()
+	exec3.finished = true
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if err := store.SaveRunSnapshot(tx, &exec3.run); err != nil {
+			return err
+		}
+		return acknowledgeActedNotificationsTx(ctx, tx, exec3.run)
+	}); err != nil {
+		exec3.mu.Unlock()
+		t.Fatalf("complete exec3: %v", err)
+	}
+	exec3.mu.Unlock()
+
+	doneR3, _ := a.Store.ReadRun(ctx, exec3.run.ID, false)
+	conv3, _ := store.Get[model.Conversation](ctx, a.Store.ReadDB(), "SELECT activity FROM sessions WHERE id=?", exec3.session.ID)
+	if conv3.ReadSequence >= doneR3.UnreadSequence {
+		t.Fatalf("new unacted notification before finish must remain unread: read=%d unread=%d", conv3.ReadSequence, doneR3.UnreadSequence)
+	}
+}
+
 func errorsAs(err error, target **Error) bool {
 	if err == nil {
 		return false

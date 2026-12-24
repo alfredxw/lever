@@ -183,10 +183,12 @@ test("script-notification and standard toasts render cleanly with markdown, boun
   expect(renderedText).not.toContain("###");
   expect(renderedText).not.toContain(":---");
 
-  // Verify bounded layout, table column fit, header close button, and bottom-right Open button.
+  // Verify bounded layout, table column fit, header close button, mark-read button, and bottom-right Open button.
   const closeButton = richToast.getByRole("button", { name: "关闭", exact: true });
+  const markReadButton = richToast.getByRole("button", { name: "标为已读", exact: true });
   const openButton = richToast.getByRole("button", { name: "查看", exact: true });
   await expect(closeButton).toBeVisible();
+  await expect(markReadButton).toBeVisible();
   await expect(openButton).toBeVisible();
 
   const metrics = await richToast.evaluate((el) => {
@@ -337,6 +339,302 @@ test("script-notification and standard toasts render cleanly with markdown, boun
   expect(narrowBox!.x + narrowBox!.width).toBeLessThanOrEqual(420);
   await narrowToast.getByRole("button", { name: "关闭", exact: true }).click();
   await expect(narrowToast).toHaveCount(0);
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("script-notification toast supports one-click mark-read, actions with payload & danger confirm, and cross-device auto-dismiss", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const { url, scope } = testFixture();
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  let realtimeClient: WebSocketRoute | null = null;
+  let subscribedOverview = false;
+  let nextOffset = 950_000;
+
+  await page.routeWebSocket(/\/api\/realtime/, (ws) => {
+    realtimeClient = ws;
+    const server = ws.connectToServer();
+    ws.onMessage((message) => {
+      server.send(message);
+    });
+    server.onMessage((message) => {
+      if (typeof message === "string" && message.includes('"subscribe"')) {
+        subscribedOverview = true;
+      }
+      ws.send(message);
+    });
+  });
+
+  const pushOverviewEvent = (event: Event) => {
+    if (!realtimeClient) throw new Error("realtime websocket not connected");
+    nextOffset += 1;
+    realtimeClient.send(
+      JSON.stringify({
+        push: {
+          channel: "local:overview",
+          pub: {
+            data: event,
+            offset: nextOffset,
+          },
+        },
+      }),
+    );
+  };
+
+  await page.goto(url);
+  await page.waitForURL((address) => !address.hash);
+
+  const agentRes = await page.request.post("/api/agents", {
+    data: {
+      name: "Oncall Watcher",
+      profile: {
+        provider: "codex",
+        roots: [{ id: "root", path: scope }],
+        primaryRootId: "root",
+      },
+    },
+  });
+  expect(agentRes.ok()).toBeTruthy();
+  const agent: Agent = await agentRes.json();
+
+  const topicRes = await page.request.post("/api/messages", {
+    data: {
+      commandId: crypto.randomUUID(),
+      agentId: agent.id,
+      operation: "topic",
+      text: "监控 Oncall 群",
+    },
+  });
+  expect(topicRes.ok()).toBeTruthy();
+  const topicRun: Run = await topicRes.json();
+  await waitRunStatus(page.request, topicRun.id, "completed");
+
+  subscribedOverview = false;
+  await page.reload();
+  await expect
+    .poll(() => Boolean(realtimeClient && subscribedOverview), {
+      timeout: 15_000,
+    })
+    .toBe(true);
+
+  await openSettings(page);
+
+  const actRequests: Array<{
+    runId: string;
+    items: Array<{ noticeId: string; actionId?: string; editedText?: string }>;
+  }> = [];
+
+  await page.route(/\/api\/runs\/[^/]+\/notifications\/act$/, async (route) => {
+    const reqUrl = new URL(route.request().url());
+    const match = reqUrl.pathname.match(/\/api\/runs\/([^/]+)\/notifications\/act$/);
+    const body = route.request().postDataJSON() as {
+      items: Array<{ noticeId: string; actionId?: string; editedText?: string }>;
+    };
+    actRequests.push({ runId: match?.[1] ?? "", items: body.items });
+    const isSilent = body.items.every(
+      (item) => item.actionId === "ack" || item.actionId === "ignore",
+    );
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        run: topicRun,
+        sourceRun: topicRun,
+        dismissed: isSilent,
+      }),
+    });
+  });
+
+  // 1. Plain info notification -> clicking "标为已读" sends ack and stays on Settings.
+  pushOverviewEvent({
+    sequence: nextOffset,
+    type: "script-notification",
+    agentId: agent.id,
+    chatId: topicRun.chatId,
+    sessionId: topicRun.sessionId,
+    runId: topicRun.id,
+    scriptNotification: {
+      id: "notice-plain-ack",
+      title: "走查文档核对结论",
+      body: "确认 3 项小问题，今晚对齐即可。",
+      badge: "私聊 · 测试成员",
+      meta: ["12-24 16:42"],
+      severity: "info",
+      createdAt: new Date().toISOString(),
+    },
+  });
+
+  const plainToast = page
+    .locator(
+      '[data-sonner-toast] [data-slot="script-notification-toast"][data-notice-id="notice-plain-ack"]',
+    )
+    .first();
+  await expect(plainToast).toBeVisible();
+  await plainToast.hover();
+  await plainToast.getByRole("button", { name: "标为已读", exact: true }).click();
+  await expect(plainToast).toHaveCount(0);
+  expect(actRequests.at(-1)).toEqual({
+    runId: topicRun.id,
+    items: [{ noticeId: "notice-plain-ack", actionId: "ack" }],
+  });
+  // Still on Settings (did not switch away).
+  await expect(page.locator(".topic-conversation:visible")).toHaveCount(0);
+
+  // 2. Actionable notification with payload + primary / danger / subtle actions.
+  pushOverviewEvent({
+    sequence: nextOffset,
+    type: "script-notification",
+    agentId: agent.id,
+    chatId: topicRun.chatId,
+    sessionId: topicRun.sessionId,
+    runId: topicRun.id,
+    scriptNotification: {
+      id: "notice-action-draft",
+      title: "同事询问密钥环境变量",
+      body: "本地排查确认有 3 处读取 `API_KEY`。",
+      badge: "消息巡检",
+      severity: "info",
+      inline: true,
+      payload: {
+        label: "建议回复草稿",
+        text: "查了代码，这 3 处都读 API_KEY，可以直接切换。",
+      },
+      actions: [
+        { id: "send", label: "确认代发", style: "primary" },
+        { id: "rollback", label: "立即回滚", style: "danger" },
+        { id: "ignore", label: "暂不回复", style: "subtle" },
+      ],
+      createdAt: new Date().toISOString(),
+    },
+  });
+
+  const actionToast = page
+    .locator(
+      '[data-sonner-toast] [data-slot="script-notification-toast"][data-notice-id="notice-action-draft"]',
+    )
+    .first();
+  await expect(actionToast).toBeVisible();
+  await actionToast.hover();
+  await expect(
+    actionToast.locator('[data-slot="script-notification-payload"]'),
+  ).toContainText("可以直接切换");
+  // Actionable card should NOT show a redundant "标为已读" button.
+  await expect(
+    actionToast.locator('[data-toast-action="mark-read"]'),
+  ).toHaveCount(0);
+
+  // Clicking danger action opens inline confirmation instead of firing immediately.
+  const countBeforeDanger = actRequests.length;
+  await actionToast.locator('[data-action-id="rollback"]').click();
+  const confirmBar = actionToast.locator(
+    '[data-slot="script-notification-confirm"]',
+  );
+  await expect(confirmBar).toBeVisible();
+  await expect(confirmBar).toContainText("立即回滚");
+  expect(actRequests.length).toBe(countBeforeDanger);
+
+  // Cancel returns to normal action strip, then click primary "确认代发".
+  await confirmBar.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(
+    actionToast.locator('[data-slot="script-notification-actions"]'),
+  ).toBeVisible();
+  await actionToast.locator('[data-action-id="send"]').click();
+  await expect(actionToast).toHaveCount(0);
+  expect(actRequests.at(-1)).toEqual({
+    runId: topicRun.id,
+    items: [
+      {
+        noticeId: "notice-action-draft",
+        actionId: "send",
+        editedText: "查了代码，这 3 处都读 API_KEY，可以直接切换。",
+      },
+    ],
+  });
+
+  // 3. Error notification without actions -> shows "已知晓" button and acks cleanly.
+  pushOverviewEvent({
+    sequence: nextOffset,
+    type: "script-notification",
+    agentId: agent.id,
+    chatId: topicRun.chatId,
+    sessionId: topicRun.sessionId,
+    runId: topicRun.id,
+    scriptNotification: {
+      id: "notice-error-ack",
+      title: "单次巡检拉取超时",
+      body: "稍后将自动重试。",
+      severity: "error",
+      createdAt: new Date().toISOString(),
+    },
+  });
+  const errToast = page
+    .locator(
+      '[data-sonner-toast] [data-slot="script-notification-toast"][data-notice-id="notice-error-ack"]',
+    )
+    .first();
+  await expect(errToast).toBeVisible();
+  await errToast.hover();
+  await errToast.getByRole("button", { name: "已知晓", exact: true }).click();
+  await expect(errToast).toHaveCount(0);
+  expect(actRequests.at(-1)).toEqual({
+    runId: topicRun.id,
+    items: [{ noticeId: "notice-error-ack", actionId: "ack" }],
+  });
+
+  // 4. Cross-device sync: receiving a run event with acted receipt auto-dismisses the toast.
+  pushOverviewEvent({
+    sequence: nextOffset,
+    type: "script-notification",
+    agentId: agent.id,
+    chatId: topicRun.chatId,
+    sessionId: topicRun.sessionId,
+    runId: topicRun.id,
+    scriptNotification: {
+      id: "notice-remote-acted",
+      title: "另一台设备待处理项",
+      body: "等待确认",
+      severity: "info",
+      actions: [{ id: "ok", label: "确认", style: "primary" }],
+      createdAt: new Date().toISOString(),
+    },
+  });
+  const syncedToast = page
+    .locator(
+      '[data-sonner-toast] [data-slot="script-notification-toast"][data-notice-id="notice-remote-acted"]',
+    )
+    .first();
+  await expect(syncedToast).toBeVisible();
+  pushOverviewEvent({
+    sequence: nextOffset,
+    type: "run",
+    agentId: agent.id,
+    chatId: topicRun.chatId,
+    sessionId: topicRun.sessionId,
+    runId: topicRun.id,
+    run: {
+      ...topicRun,
+      notifications: [
+        {
+          id: "notice-remote-acted",
+          title: "另一台设备待处理项",
+          body: "等待确认",
+          severity: "info",
+          createdAt: new Date().toISOString(),
+          acted: {
+            actionId: "ok",
+            label: "确认",
+            runId: "follow-run-1",
+            actedAt: new Date().toISOString(),
+          },
+        },
+      ],
+    },
+  });
+  await expect(syncedToast).toHaveCount(0);
 
   expect(pageErrors).toEqual([]);
 });

@@ -1976,6 +1976,21 @@ final class LeverStore {
     func performNotificationMarkRead(leverPayload: String) async {
         guard isPaired else { return }
         guard let notice = try? await bridge.openPush(payload: leverPayload) else { return }
+        if notice.subKind == "script_notice",
+           let sPath = spacePath,
+           let runId = notice.runId, !runId.isEmpty,
+           let noticeId = notice.noticeId, !noticeId.isEmpty {
+            let ackBody = NotificationActBody(
+                commandId: "push-ack:\(noticeId)",
+                items: [NotificationActItemBody(noticeId: noticeId, actionId: "ack", editedText: nil, note: nil)],
+                note: nil
+            )
+            let _: NotificationActResponse? = try? await bridge.request(
+                "POST",
+                path: "\(sPath)/nodes/\(notice.deviceId)/runs/\(urlEncode(runId))/notifications/act",
+                body: ackBody
+            )
+        }
         await refreshAll(silent: true)
         let records = mergedIndex(for: notice.deviceId)
         if let sid = notice.sessionId, !sid.isEmpty,

@@ -329,6 +329,51 @@ FROM runs WHERE session_id=? AND data->>'$.unreadSequence'<?`, session, seq).Sca
 	return markReadWithOptionsTx(ctx, tx, session, model.ReadRange{After: *prev, Through: seq}, false, opts)
 }
 
+// acknowledgeActedNotificationsTx marks a completed custom-notified run read
+// when the user has already acted on or acknowledged every notification emitted
+// by that run before completion (and no pending requests remain). This prevents
+// a run that was acknowledged mid-flight from reappearing unread on finish.
+func acknowledgeActedNotificationsTx(ctx context.Context, tx *sql.Tx, run model.Run) error {
+	if run.Status != "completed" || run.ID == "" || !run.CustomNotified {
+		return nil
+	}
+	// Re-read the persisted run snapshot inside this transaction so any
+	// concurrent mid-run notification receipt merged by SaveRunSnapshot is visible.
+	persisted, err := store.Get[model.Run](ctx, tx, `SELECT data FROM runs WHERE id=? AND status='completed'`, run.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !persisted.CustomNotified || !allNotificationsActed(persisted.Notifications) || persisted.UnreadSequence <= 0 {
+		return nil
+	}
+	var hasPendingReq bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM requests WHERE run_id=? AND status='pending')`, run.ID).Scan(&hasPendingReq); err != nil {
+		return err
+	}
+	if hasPendingReq {
+		return nil
+	}
+	prev := persisted.PreviousUnreadSequence
+	if prev == nil {
+		prev = new(int64)
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(data->>'$.unreadSequence'),0)
+FROM runs WHERE session_id=? AND data->>'$.unreadSequence'<?`, persisted.SessionID, persisted.UnreadSequence).Scan(prev); err != nil {
+			return err
+		}
+	}
+	readAt := parseTimestampMs(persisted.FinishedAt)
+	if readAt <= 0 {
+		readAt = time.Now().UnixMilli()
+	}
+	return markReadWithOptionsTx(ctx, tx, persisted.SessionID, model.ReadRange{After: *prev, Through: persisted.UnreadSequence}, false, readMarkOptions{
+		readAt:               readAt,
+		preserveManualUnread: true,
+	})
+}
+
 // acknowledgeDelegationReceiptsTx runs inside the parent run's terminal commit
 // transaction when a receipt turn (or synchronous delegate_wait turn) finishes
 // cleanly. Local child runs have their receipted unread ranges acknowledged and

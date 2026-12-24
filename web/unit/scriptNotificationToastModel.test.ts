@@ -2,10 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   formatNotificationPlainPreview,
+  hasPendingHydratedPayload,
+  isNoticeAckReceipt,
+  isPossiblyOverviewClippedBody,
   isRichNotificationBody,
+  partitionToastActions,
   resolveScriptNotificationDuration,
   resolveScriptNotificationSourceLabel,
+  resolveToastMarkReadMode,
   safeNotificationHref,
+  shouldDisableToastActionUntilHydrated,
+  shouldHydrateToastNotice,
 } from "../src/components/notifications/scriptNotificationToastModel.ts";
 
 test("safeNotificationHref allows safe web/contact URLs and blocks unsafe schemes", () => {
@@ -124,4 +131,84 @@ test("formatNotificationPlainPreview strips markdown tables, headings, and synta
   const clipped = formatNotificationPlainPreview(markdown, 32);
   assert.equal(clipped.endsWith("…"), true);
   assert.ok(clipped.length <= 32);
+});
+
+test("resolveToastMarkReadMode distinguishes plain info, error, acted, and actionable notices", () => {
+  assert.equal(resolveToastMarkReadMode({ severity: "info" }), "read");
+  assert.equal(resolveToastMarkReadMode({ severity: "error" }), "acknowledge");
+  assert.equal(
+    resolveToastMarkReadMode({
+      severity: "info",
+      actions: [{ id: "send", label: "发送", style: "primary" }],
+    }),
+    null,
+  );
+  assert.equal(
+    resolveToastMarkReadMode({
+      severity: "info",
+      acted: { actionId: "ack", label: "", runId: "", actedAt: "2026-12-24T00:00:00Z", muted: true },
+    }),
+    null,
+  );
+  assert.equal(isNoticeAckReceipt({ actionId: "ack", muted: true }), true);
+  assert.equal(isNoticeAckReceipt({ actionId: "ignore", muted: true }), false);
+});
+
+test("hydration helpers detect clipped overview bodies and unhydrated payloads safely", () => {
+  const shortNotice = { body: "简短通知", payload: { label: "草稿", text: "好的" } };
+  assert.equal(hasPendingHydratedPayload(shortNotice), false);
+  assert.equal(shouldHydrateToastNotice(shortNotice, "run-1"), false);
+
+  const pendingPayloadNotice = {
+    body: "摘要",
+    payload: { label: "草稿", text: "" },
+    actions: [
+      { id: "send", label: "发送", style: "primary" as const },
+      { id: "ignore", label: "暂不回复", style: "subtle" as const },
+    ],
+  };
+  assert.equal(hasPendingHydratedPayload(pendingPayloadNotice), true);
+  assert.equal(shouldHydrateToastNotice(pendingPayloadNotice, "run-1"), true);
+  assert.equal(shouldHydrateToastNotice(pendingPayloadNotice, undefined), false);
+  assert.equal(
+    shouldDisableToastActionUntilHydrated(
+      pendingPayloadNotice,
+      pendingPayloadNotice.actions[0],
+    ),
+    true,
+  );
+  assert.equal(
+    shouldDisableToastActionUntilHydrated(
+      pendingPayloadNotice,
+      pendingPayloadNotice.actions[1],
+    ),
+    false,
+  );
+
+  const clippedBody = `${"a".repeat(399)}…`;
+  assert.equal(isPossiblyOverviewClippedBody(clippedBody), true);
+  assert.equal(isPossiblyOverviewClippedBody("短文…"), false);
+  assert.equal(shouldHydrateToastNotice({ body: clippedBody }, "run-1"), true);
+});
+
+test("partitionToastActions caps inline buttons and keeps a subtle dismiss action visible", () => {
+  const actions = [
+    { id: "a1", label: "确认代发", style: "primary" as const },
+    { id: "a2", label: "仅回复收到", style: "default" as const },
+    { id: "a3", label: "回滚", style: "danger" as const },
+    { id: "a4", label: "暂不回复", style: "subtle" as const },
+  ];
+  const { visible, overflow } = partitionToastActions(actions, 3);
+  assert.deepEqual(
+    visible.map((a) => a.id),
+    ["a1", "a2", "a4"],
+  );
+  assert.deepEqual(
+    overflow.map((a) => a.id),
+    ["a3"],
+  );
+
+  const three = partitionToastActions(actions.slice(0, 3), 3);
+  assert.equal(three.visible.length, 3);
+  assert.equal(three.overflow.length, 0);
 });

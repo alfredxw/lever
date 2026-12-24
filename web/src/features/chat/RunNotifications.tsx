@@ -193,8 +193,11 @@ function RunNotificationCard({
   const isFollowReceipt = Boolean(
     acted && acted.actionId.startsWith("follow:") && acted.muted,
   );
+  const isAckReceipt = Boolean(
+    acted && acted.actionId === "ack" && acted.muted,
+  );
   const isSilentDismissReceipt = Boolean(
-    acted && acted.muted && !acted.runId && !isFollowReceipt,
+    acted && acted.muted && !acted.runId && !isFollowReceipt && !isAckReceipt,
   );
   const receiptHadLocalEdit = Boolean(
     acted &&
@@ -674,13 +677,17 @@ function RunNotificationCard({
                     ? acted.actionId === "follow:open"
                       ? t("chat.notification.newer")
                       : acted.label
-                    : isSilentDismissReceipt
-                      ? acted.label || t("chat.notification.receiptDismissed")
-                      : acted.label
-                        ? t("chat.notification.receiptActed", {
-                            label: acted.label,
-                          })
-                        : t("chat.notification.receiptReplied")}
+                    : isAckReceipt
+                      ? isError
+                        ? t("chat.notification.receiptAcknowledged")
+                        : t("chat.notification.receiptRead")
+                      : isSilentDismissReceipt
+                        ? acted.label || t("chat.notification.receiptDismissed")
+                        : acted.label
+                          ? t("chat.notification.receiptActed", {
+                              label: acted.label,
+                            })
+                          : t("chat.notification.receiptReplied")}
                   {receiptHadLocalEdit
                     ? t("chat.notification.receiptEditedSuffix")
                     : ""}
@@ -690,7 +697,7 @@ function RunNotificationCard({
                     · {receiptTime}
                   </span>
                 )}
-                {!isFollowReceipt && !isSilentDismissReceipt && (
+                {!isFollowReceipt && !isAckReceipt && !isSilentDismissReceipt && (
                   <span className="font-normal text-muted-foreground">
                     · {t("chat.notification.receiptDeduped")}
                   </span>

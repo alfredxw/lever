@@ -314,6 +314,7 @@ func TestOverviewSignalPreservesScriptNotificationAndHydratesConversation(t *tes
 	}
 
 	longBody := strings.Repeat("x", 500)
+	longDraft := strings.Repeat("d", 700)
 	hydrated, err := st.HydrateEvents(ctx, []model.Event{{
 		Type:      "script-notification",
 		Sequence:  7,
@@ -323,6 +324,10 @@ func TestOverviewSignalPreservesScriptNotificationAndHydratesConversation(t *tes
 			ID:       "n-1",
 			Title:    "Canary stalled",
 			Body:     longBody,
+			Badge:    "Canary",
+			Meta:     []string{"m1", "m2", "m3", "m4", "m5"},
+			Payload:  &model.NotificationPayload{Label: "Draft", Text: "Short reply"},
+			Actions:  []model.NotificationAction{{ID: "send", Label: "Send", Reply: "secret prompt instruction", Style: "primary"}},
 			Severity: "error",
 		},
 	}}, true)
@@ -342,6 +347,28 @@ func TestOverviewSignalPreservesScriptNotificationAndHydratesConversation(t *tes
 	}
 	if len([]rune(hydrated[0].ScriptNotification.Body)) != 500 {
 		t.Fatalf("expected original event body untouched, got len=%d", len([]rune(hydrated[0].ScriptNotification.Body)))
+	}
+	if len(sig.ScriptNotification.Meta) != 4 || sig.ScriptNotification.Meta[0] != "m1" {
+		t.Fatalf("expected overviewSignal meta capped at 4 entries, got %+v", sig.ScriptNotification.Meta)
+	}
+	if len(sig.ScriptNotification.Actions) != 1 || sig.ScriptNotification.Actions[0].ID != "send" || sig.ScriptNotification.Actions[0].Label != "Send" || sig.ScriptNotification.Actions[0].Style != "primary" || sig.ScriptNotification.Actions[0].Reply != "" {
+		t.Fatalf("expected overviewSignal actions without reply prompt, got %+v", sig.ScriptNotification.Actions)
+	}
+	if sig.ScriptNotification.Payload == nil || sig.ScriptNotification.Payload.Text != "Short reply" {
+		t.Fatalf("expected short payload preserved on overviewSignal, got %+v", sig.ScriptNotification.Payload)
+	}
+
+	// Long payload (>600 runes) keeps label as placeholder with empty text so clients hydrate before submitting.
+	longSig := overviewSignal(model.Event{
+		Type: "script-notification",
+		ScriptNotification: &model.ScriptNotification{
+			ID:      "n-long",
+			Title:   "Long draft",
+			Payload: &model.NotificationPayload{Label: "Reply draft", Text: longDraft},
+		},
+	})
+	if longSig.ScriptNotification.Payload == nil || longSig.ScriptNotification.Payload.Label != "Reply draft" || longSig.ScriptNotification.Payload.Text != "" {
+		t.Fatalf("expected long payload text omitted as hydration marker, got %+v", longSig.ScriptNotification.Payload)
 	}
 }
 

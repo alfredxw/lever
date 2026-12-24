@@ -1,10 +1,94 @@
-import type { ScriptNotification } from "../../api/types.gen.ts";
+import type {
+  NotificationAction,
+  NotificationActionReceipt,
+  ScriptNotification,
+} from "../../api/types.gen.ts";
 
 const SAFE_NOTIFICATION_URL_RE = /^(?:https?:|mailto:|tel:)/i;
 const MARKDOWN_BLOCK_OR_URL_RE =
   /(?:^|\n)\s*(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s+|```|~~~|\|.+\|)|https?:\/\//m;
 const TABLE_SEPARATOR_ROW_RE =
   /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/;
+
+export const MAX_VISIBLE_TOAST_ACTIONS = 3;
+
+export function isNoticeAckReceipt(
+  acted?: Pick<NotificationActionReceipt, "actionId" | "muted">,
+): boolean {
+  return Boolean(acted && acted.muted && acted.actionId === "ack");
+}
+
+export function hasPendingHydratedPayload(
+  notice: Pick<ScriptNotification, "payload">,
+): boolean {
+  return Boolean(notice.payload && !notice.payload.text.trim());
+}
+
+export function isPossiblyOverviewClippedBody(body?: string): boolean {
+  const trimmed = body?.trim() ?? "";
+  if (!trimmed.endsWith("…")) return false;
+  return Array.from(trimmed).length >= 395;
+}
+
+export function shouldHydrateToastNotice(
+  notice: Pick<ScriptNotification, "body" | "payload" | "acted">,
+  runId?: string,
+): boolean {
+  if (!runId || notice.acted) return false;
+  return (
+    hasPendingHydratedPayload(notice) ||
+    isPossiblyOverviewClippedBody(notice.body)
+  );
+}
+
+export function shouldDisableToastActionUntilHydrated(
+  notice: Pick<ScriptNotification, "actions" | "payload">,
+  action: Pick<NotificationAction, "id" | "style">,
+): boolean {
+  if (!hasPendingHydratedPayload(notice)) return false;
+  if (action.style === "subtle") return false;
+  return notice.actions?.[0]?.id === action.id;
+}
+
+export function resolveToastMarkReadMode(
+  notice: Pick<ScriptNotification, "actions" | "severity" | "acted">,
+): "read" | "acknowledge" | null {
+  if (notice.acted) return null;
+  if ((notice.actions?.length ?? 0) > 0) return null;
+  return notice.severity === "error" ? "acknowledge" : "read";
+}
+
+export function partitionToastActions(
+  actions: readonly NotificationAction[] | undefined,
+  maxVisible = MAX_VISIBLE_TOAST_ACTIONS,
+): { visible: NotificationAction[]; overflow: NotificationAction[] } {
+  if (!actions?.length) return { visible: [], overflow: [] };
+  if (actions.length <= maxVisible) {
+    return { visible: [...actions], overflow: [] };
+  }
+  const limit = Math.max(1, maxVisible);
+  const visible = actions.slice(0, limit);
+  const hasSubtleVisible = visible.some((a) => a.style === "subtle");
+  if (!hasSubtleVisible && limit >= 2) {
+    const subtleIdx = actions.findIndex(
+      (a, idx) => idx >= limit && a.style === "subtle",
+    );
+    if (subtleIdx !== -1) {
+      const visibleIds = new Set<string>([
+        ...actions.slice(0, limit - 1).map((a) => a.id),
+        actions[subtleIdx].id,
+      ]);
+      return {
+        visible: actions.filter((a) => visibleIds.has(a.id)),
+        overflow: actions.filter((a) => !visibleIds.has(a.id)),
+      };
+    }
+  }
+  return {
+    visible,
+    overflow: actions.slice(limit),
+  };
+}
 
 export function safeNotificationHref(href?: string): string | undefined {
   const trimmed = href?.trim();

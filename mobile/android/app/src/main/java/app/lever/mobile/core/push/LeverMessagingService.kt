@@ -18,6 +18,8 @@ import app.lever.mobile.i18n.L
 import app.lever.mobile.model.CommandIntent
 import app.lever.mobile.model.CommandReceipt
 import app.lever.mobile.model.LeverJson
+import app.lever.mobile.model.NotificationActBody
+import app.lever.mobile.model.NotificationActItemBody
 import app.lever.mobile.model.PeerIndex
 import app.lever.mobile.model.PushNotice
 import app.lever.mobile.model.ReadMark
@@ -127,7 +129,7 @@ class LeverMessagingService : FirebaseMessagingService() {
                 L("拒绝", "Deny"),
                 buildActionPi(notifId + 2, NotificationActionReceiver.ACTION_DENY, leverPayload, notifId),
             )
-        } else if (formatted.category == "LEVER_RESULT") {
+        } else if (formatted.category == "LEVER_RESULT" || formatted.category == "LEVER_NOTICE") {
             builder.addAction(
                 0,
                 L("标为已读", "Mark read"),
@@ -227,6 +229,30 @@ class NotificationActionReceiver : BroadcastReceiver() {
                         liveStore?.onBackgroundNotificationRequestAnswered(notice.deviceId, reqId)
                     }
                     ACTION_MARK_READ -> {
+                        if (notice.subKind == "script_notice") {
+                            val runId = notice.runId?.takeIf { it.isNotBlank() }
+                            val noticeId = notice.noticeId?.takeIf { it.isNotBlank() }
+                            if (runId != null && noticeId != null) {
+                                val ackBody = LeverJson.encodeToString(
+                                    NotificationActBody(
+                                        commandId = "push-ack:$noticeId",
+                                        items = listOf(
+                                            NotificationActItemBody(
+                                                noticeId = noticeId,
+                                                actionId = "ack",
+                                            ),
+                                        ),
+                                    ),
+                                )
+                                runCatching {
+                                    LeverBridge.requestVoid(
+                                        "POST",
+                                        "$nodeBase/runs/${LeverStore.enc(runId)}/notifications/act",
+                                        ackBody,
+                                    )
+                                }
+                            }
+                        }
                         val overview = runCatching {
                             LeverBridge.request<PeerIndex>("GET", "$nodeBase/overview")
                         }.getOrNull()

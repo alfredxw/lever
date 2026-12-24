@@ -780,7 +780,10 @@ func automationNotificationStateSQL(runAlias string) string {
     WHEN COALESCE(turn.data->>'$.error','')<>''
       OR EXISTS(SELECT 1 FROM requests qr WHERE qr.run_id=turn.id AND qr.status='pending') THEN 'active'
     WHEN EXISTS(SELECT 1 FROM json_each(turn.data->'$.notifications') n WHERE `+pendingNotice+`) THEN 'active'
-    WHEN EXISTS(SELECT 1 FROM json_each(turn.data->'$.notifications') n WHERE n.value->>'$.acted' IS NOT NULL)
+    WHEN EXISTS(SELECT 1 FROM json_each(turn.data->'$.notifications') n WHERE n.value->>'$.acted' IS NOT NULL AND COALESCE(n.value->>'$.acted.actionId','')<>'ack')
+      THEN 'handled'
+    WHEN json_array_length(turn.data,'$.notifications')>0
+      AND NOT EXISTS(SELECT 1 FROM json_each(turn.data->'$.notifications') n WHERE n.value->>'$.acted' IS NULL)
       THEN 'handled'
     WHEN json_array_length(turn.data,'$.notifications')>0 THEN 'active'
     WHEN `+notificationReply+` THEN 'handled'

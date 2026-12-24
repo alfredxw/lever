@@ -116,7 +116,9 @@ import {
   isRichNotificationBody,
   resolveScriptNotificationDuration,
   resolveScriptNotificationSourceLabel,
+  shouldHydrateToastNotice,
 } from "@/components/notifications/scriptNotificationToastModel";
+import { buildNotificationActItem } from "@/features/chat/runNotificationsModel";
 import {
   Empty,
   EmptyDescription,
@@ -130,11 +132,14 @@ import type {
   Chat as ChatData,
   Conversation,
   MessageQuote,
+  NotificationAction,
+  NotificationActResult,
   Overview,
   Project,
   ProviderInfo,
   Reference,
   Run,
+  ScriptNotification,
   Session,
   SessionView,
   SharedConversation,
@@ -1927,6 +1932,27 @@ export default function App({
   const originPositionsRef = useRef<MessagePositions>(new Map());
   const seenTaskReminders = useRef(new Set<string>());
   const seenScriptNotifications = useRef(new Set<string>());
+  const scriptNoticeToastsRef = useRef(
+    new Map<
+      string,
+      {
+        toastId: string;
+        hostId: HostId;
+        runId?: string;
+        sessionId?: string;
+        noticeId: string;
+        hasActions: boolean;
+        isError: boolean;
+      }
+    >(),
+  );
+  const dismissScriptNoticeToast = useCallback((toastId: string) => {
+    scriptNoticeToastsRef.current.delete(toastId);
+    toast.dismiss(toastId);
+    if (hasDesktopNotifications) {
+      void Notifications.dismiss(toastId).catch(() => undefined);
+    }
+  }, []);
   const notifyTaskReminder = useEffectEvent(
     (host: HostRuntime, notice: TaskReminderNotice) => {
       const seenKey = `${host.id}:${notice.id}`;
@@ -2207,6 +2233,41 @@ export default function App({
         if (event.type === "task-reminder" && event.taskReminder) {
           notifyTaskReminder(host, event.taskReminder);
         }
+        if (event.type === "run" && event.run?.notifications?.length) {
+          for (const entry of [...scriptNoticeToastsRef.current.values()]) {
+            if (entry.hostId !== host.id || entry.runId !== event.run.id) {
+              continue;
+            }
+            const updated = event.run.notifications.find(
+              (item) => item.id === entry.noticeId,
+            );
+            if (updated?.acted) {
+              dismissScriptNoticeToast(entry.toastId);
+            }
+          }
+        }
+        if (event.type === "conversation-read" && event.sessionId) {
+          const readSeq = event.readSequence ?? 0;
+          const conv = host.client
+            .getQueryData<Overview>(["overview"])
+            ?.conversations.find(
+              (item) =>
+                item.id === event.sessionId &&
+                (!event.nodeId || event.nodeId === item.nodeId),
+            );
+          if (conv && conv.unreadSequence > 0 && readSeq >= conv.unreadSequence) {
+            for (const entry of [...scriptNoticeToastsRef.current.values()]) {
+              if (
+                entry.hostId === host.id &&
+                entry.sessionId === event.sessionId &&
+                !entry.hasActions &&
+                !entry.isError
+              ) {
+                dismissScriptNoticeToast(entry.toastId);
+              }
+            }
+          }
+        }
         if (event.type === "script-notification" && event.scriptNotification) {
           const notice = event.scriptNotification;
           const seenKey = `${host.id}:${notice.id}`;
@@ -2229,11 +2290,13 @@ export default function App({
               : undefined);
           const topicId =
             matchedConv?.kind === "topic" ? matchedConv.id : undefined;
+          const sessionId = event.sessionId || matchedConv?.id || undefined;
+          const runId = event.runId || undefined;
           const target: NotificationTarget = {
             kind: "chat",
             chatId: event.chatId || "",
             topicId,
-            runId: event.runId || undefined,
+            runId,
             nodeId: host.isRemote ? host.id : undefined,
           };
           const agentId =
@@ -2256,22 +2319,173 @@ export default function App({
           const canOpen = Boolean(
             target.chatId && !isNoticeVisibleRef.current(target),
           );
+          const canInteract = Boolean(
+            runId &&
+              host.capabilities.online &&
+              !host.capabilities.draining &&
+              host.capabilities.canControl,
+          );
+          const canMarkRead = Boolean(
+            (canOpen || notice.severity === "error") &&
+              (canInteract || (sessionId && host.capabilities.online)),
+          );
           const toastId = `script-notify:${host.id}:${notice.id}`;
-          const richBody = isRichNotificationBody(notice.body);
+          const richBody =
+            isRichNotificationBody(notice.body) || Boolean(notice.payload);
+
+          const invalidateNoticeQueries = () => {
+            if (sessionId) {
+              void host.client.invalidateQueries({
+                queryKey: ["attention-decision-context", sessionId],
+              });
+              void host.client.invalidateQueries({
+                queryKey: ["session", sessionId],
+              });
+            }
+            if (target.chatId) {
+              void host.client.invalidateQueries({
+                queryKey: ["chat", target.chatId],
+              });
+            }
+            void host.client.invalidateQueries({ queryKey: ["overview"] });
+            void host.client.invalidateQueries({
+              queryKey: ["automation-runs"],
+            });
+            void host.client.invalidateQueries({ queryKey: ["issues"] });
+          };
+
+          const markSessionReadFallback = () => {
+            if (!sessionId) return;
+            const liveConv = host.client
+              .getQueryData<Overview>(["overview"])
+              ?.conversations.find((item) => item.id === sessionId);
+            const seq = Math.max(
+              liveConv?.unreadSequence ?? 0,
+              liveConv?.manualUnreadSequence ?? 0,
+              1,
+            );
+            markRead(host.id, sessionId, seq);
+          };
+
+          const handleToastHydrate =
+            runId &&
+            host.capabilities.online &&
+            shouldHydrateToastNotice(notice, runId)
+              ? async (): Promise<ScriptNotification | null> => {
+                  const fullRun = await host.api<Run>(
+                    `/runs/${encodeURIComponent(runId)}?toolOutput=lazy`,
+                  );
+                  return (
+                    fullRun.notifications?.find(
+                      (item) => item.id === notice.id,
+                    ) ?? null
+                  );
+                }
+              : undefined;
+
+          const handleToastAction = canInteract
+            ? async (
+                resolvedNotice: ScriptNotification,
+                action: NotificationAction,
+              ) => {
+                if (!runId) return;
+                const actItem = buildNotificationActItem({
+                  notice: resolvedNotice,
+                  actionId: action.id,
+                });
+                try {
+                  const result = await host.api<NotificationActResult>(
+                    `/runs/${encodeURIComponent(runId)}/notifications/act`,
+                    {
+                      commandId: `notif-act:${crypto.randomUUID()}`,
+                      items: [actItem],
+                    },
+                    "POST",
+                  );
+                  invalidateNoticeQueries();
+                  dismissScriptNoticeToast(toastId);
+                  if (!result?.dismissed) {
+                    toast.success(
+                      t("chat.notification.sentSingleToast", {
+                        label: action.label,
+                      }),
+                    );
+                  }
+                } catch (err: unknown) {
+                  if (err instanceof APIError && err.status === 409) {
+                    invalidateNoticeQueries();
+                    dismissScriptNoticeToast(toastId);
+                    return;
+                  }
+                  throw err;
+                }
+              }
+            : undefined;
+
+          const handleToastMarkRead = canMarkRead
+            ? async (resolvedNotice: ScriptNotification) => {
+                if (runId && canInteract) {
+                  try {
+                    await host.api<NotificationActResult>(
+                      `/runs/${encodeURIComponent(runId)}/notifications/act`,
+                      {
+                        commandId: `notif-ack:${crypto.randomUUID()}`,
+                        items: [
+                          { noticeId: resolvedNotice.id, actionId: "ack" },
+                        ],
+                      },
+                      "POST",
+                    );
+                  } catch (err: unknown) {
+                    if (err instanceof APIError && err.status === 409) {
+                      // Already acknowledged/acted on another device.
+                    } else if (
+                      err instanceof APIError &&
+                      (err.status === 400 || err.status === 404) &&
+                      sessionId
+                    ) {
+                      markSessionReadFallback();
+                    } else {
+                      throw err;
+                    }
+                  }
+                } else {
+                  markSessionReadFallback();
+                }
+                invalidateNoticeQueries();
+                dismissScriptNoticeToast(toastId);
+              }
+            : undefined;
+
+          scriptNoticeToastsRef.current.set(toastId, {
+            toastId,
+            hostId: host.id,
+            runId,
+            sessionId,
+            noticeId: notice.id,
+            hasActions: (notice.actions?.length ?? 0) > 0,
+            isError: notice.severity === "error",
+          });
+
           toast.custom(
-            (id) => (
+            () => (
               <ScriptNotificationToast
                 notice={notice}
                 sourceLabel={sourceLabel}
+                canInteract={canInteract}
+                canMarkRead={canMarkRead}
+                onHydrate={handleToastHydrate}
+                onAction={handleToastAction}
+                onMarkRead={handleToastMarkRead}
                 onOpen={
                   canOpen
                     ? () => {
-                        toast.dismiss(id);
+                        dismissScriptNoticeToast(toastId);
                         void openNotifiedConversation(target);
                       }
                     : undefined
                 }
-                onClose={() => toast.dismiss(id)}
+                onClose={() => dismissScriptNoticeToast(toastId)}
               />
             ),
             {
@@ -2280,6 +2494,8 @@ export default function App({
               className: richBody
                 ? "notification-rich-toast notification-rich-toast-wide"
                 : "notification-rich-toast",
+              onDismiss: () => scriptNoticeToastsRef.current.delete(toastId),
+              onAutoClose: () => scriptNoticeToastsRef.current.delete(toastId),
             },
           );
           if (hasDesktopNotifications && preferences.desktopNotifications) {
