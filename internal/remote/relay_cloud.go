@@ -44,11 +44,12 @@ const (
 
 // RelayConfig persists standalone zero-knowledge lever-relay settings.
 type RelayConfig struct {
-	Enabled  bool   `json:"enabled"`
-	Endpoint string `json:"endpoint"`
-	QUICPort int    `json:"quicPort,omitempty"`
-	Secret   string `json:"secret"`
-	TLSPin   string `json:"tlsPin,omitempty"`
+	Enabled   bool   `json:"enabled"`
+	Endpoint  string `json:"endpoint"`
+	QUICPort  int    `json:"quicPort,omitempty"`
+	Secret    string `json:"secret,omitempty"`
+	HasSecret bool   `json:"hasSecret,omitempty"`
+	TLSPin    string `json:"tlsPin,omitempty"`
 }
 
 // RelayStatus reports runtime state of the standalone relay connection.
@@ -73,6 +74,7 @@ type CloudConfig struct {
 	Avatar           *cloudclient.AccountAvatar `json:"avatar,omitempty"`
 	CreatedAt        time.Time                  `json:"createdAt,omitempty"`
 	AccountID        string                     `json:"accountId,omitempty"`
+	HasSession       bool                       `json:"hasSession,omitempty"`
 	AccessToken      string                     `json:"accessToken,omitempty"`
 	RefreshToken     string                     `json:"refreshToken,omitempty"`
 	AccessExpiresAt  time.Time                  `json:"accessExpiresAt,omitempty"`
@@ -432,15 +434,21 @@ func jitteredBackoff(base time.Duration) time.Duration {
 	return base + jitter
 }
 
-func (m *relayCloudManager) hostIdentity(ctx context.Context) (string, ed25519.PrivateKey, ed25519.PublicKey, error) {
-	var raw []byte
-	if err := m.host.App.Store.ReadDB().QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&raw); err != nil {
+const (
+	relaySecretVaultKey = "relay_secret"
+	cloudTokensVaultKey = "cloud_tokens"
+)
+
+type storedCloudTokens struct {
+	AccessToken  string `json:"accessToken,omitempty"`
+	RefreshToken string `json:"refreshToken,omitempty"`
+}
+
+func (m *relayCloudManager) hostIdentity(_ context.Context) (string, ed25519.PrivateKey, ed25519.PublicKey, error) {
+	priv, err := m.host.App.Store.RemotePrivateKey()
+	if err != nil {
 		return "", nil, nil, err
 	}
-	if len(raw) != ed25519.PrivateKeySize {
-		return "", nil, nil, errors.New("invalid host Ed25519 identity")
-	}
-	priv := ed25519.PrivateKey(raw)
 	return m.host.App.Store.DeviceID, priv, priv.Public().(ed25519.PublicKey), nil
 }
 
@@ -449,6 +457,27 @@ func (m *relayCloudManager) loadRelayConfig(ctx context.Context) RelayConfig {
 	var cfg RelayConfig
 	if err := m.host.App.Store.ReadDB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", relayConfigSettingKey).Scan(&raw); err == nil && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &cfg)
+	}
+	secrets := m.host.App.Store.Secrets
+	if secrets != nil {
+		if val, ok, err := secrets.Get(store.HostSecretNamespace, relaySecretVaultKey); err == nil && ok {
+			cfg.Secret = string(val)
+			clear(val)
+			cfg.HasSecret = cfg.Secret != ""
+		} else if cfg.Secret != "" {
+			// Legacy plaintext SQLite entry: migrate to vault and scrub DB.
+			if err := secrets.Set(store.HostSecretNamespace, relaySecretVaultKey, []byte(cfg.Secret)); err == nil {
+				scrub := cfg
+				scrub.Secret = ""
+				scrub.HasSecret = true
+				_ = m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+						relayConfigSettingKey, store.JSON(scrub))
+					return err
+				})
+				cfg.HasSecret = true
+			}
+		}
 	}
 	return cfg
 }
@@ -465,9 +494,23 @@ func (m *relayCloudManager) saveRelayConfig(ctx context.Context, cfg RelayConfig
 			return errors.New("invalid relay TLS SPKI pin")
 		}
 	}
+	if secrets := m.host.App.Store.Secrets; secrets != nil {
+		if cfg.Secret != "" {
+			if err := secrets.Set(store.HostSecretNamespace, relaySecretVaultKey, []byte(cfg.Secret)); err != nil {
+				return err
+			}
+		} else {
+			if err := secrets.Delete(store.HostSecretNamespace, relaySecretVaultKey); err != nil {
+				return err
+			}
+		}
+	}
+	dbCfg := cfg
+	dbCfg.HasSecret = cfg.Secret != ""
+	dbCfg.Secret = ""
 	err := m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-			relayConfigSettingKey, store.JSON(cfg))
+			relayConfigSettingKey, store.JSON(dbCfg))
 		return err
 	})
 	if err == nil {
@@ -487,6 +530,31 @@ func (m *relayCloudManager) loadCloudConfigLocked(ctx context.Context) CloudConf
 	if strings.TrimSpace(cfg.ControlPlaneURL) == "" {
 		cfg.ControlPlaneURL = defaultCloudControlPlaneURL
 	}
+	if secrets := m.host.App.Store.Secrets; secrets != nil {
+		var tok storedCloudTokens
+		if ok, err := secrets.GetJSON(store.HostSecretNamespace, cloudTokensVaultKey, &tok); err == nil && ok {
+			cfg.AccessToken = tok.AccessToken
+			cfg.RefreshToken = tok.RefreshToken
+			cfg.HasSession = cfg.AccessToken != ""
+		} else if cfg.AccessToken != "" || cfg.RefreshToken != "" {
+			// Legacy plaintext SQLite tokens: migrate to vault and scrub DB.
+			if err := secrets.SetJSON(store.HostSecretNamespace, cloudTokensVaultKey, storedCloudTokens{
+				AccessToken:  cfg.AccessToken,
+				RefreshToken: cfg.RefreshToken,
+			}); err == nil {
+				scrub := cfg
+				scrub.HasSession = cfg.AccessToken != ""
+				scrub.AccessToken = ""
+				scrub.RefreshToken = ""
+				_ = m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+						cloudConfigSettingKey, store.JSON(scrub))
+					return err
+				})
+				cfg.HasSession = cfg.AccessToken != ""
+			}
+		}
+	}
 	return cfg
 }
 
@@ -501,9 +569,27 @@ func (m *relayCloudManager) persistCloudConfigLocked(ctx context.Context, cfg Cl
 	if cfg.ControlPlaneURL == "" {
 		cfg.ControlPlaneURL = defaultCloudControlPlaneURL
 	}
+	if secrets := m.host.App.Store.Secrets; secrets != nil {
+		if cfg.AccessToken != "" || cfg.RefreshToken != "" {
+			if err := secrets.SetJSON(store.HostSecretNamespace, cloudTokensVaultKey, storedCloudTokens{
+				AccessToken:  cfg.AccessToken,
+				RefreshToken: cfg.RefreshToken,
+			}); err != nil {
+				return err
+			}
+		} else {
+			if err := secrets.Delete(store.HostSecretNamespace, cloudTokensVaultKey); err != nil {
+				return err
+			}
+		}
+	}
+	dbCfg := cfg
+	dbCfg.HasSession = cfg.AccessToken != ""
+	dbCfg.AccessToken = ""
+	dbCfg.RefreshToken = ""
 	return m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-			cloudConfigSettingKey, store.JSON(cfg))
+			cloudConfigSettingKey, store.JSON(dbCfg))
 		return err
 	})
 }

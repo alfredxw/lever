@@ -59,12 +59,38 @@ const automationRecentRuns = `,
     WHERE ar.automation_id=a.id ORDER BY ar.rowid DESC LIMIT 14
   ))`
 
+func (a *App) hydrateAutomationToken(plan *model.Automation) {
+	if plan == nil || plan.EventToken == "" || a.Store == nil || a.Store.Secrets == nil {
+		return
+	}
+	if plan.EventToken == automationEventTokenSentinel {
+		if raw, ok, err := a.Store.Secrets.Get(secretNamespaceAutomations, automationEventTokenKey(plan.ID)); err == nil && ok {
+			plan.EventToken = string(raw)
+			clear(raw)
+			return
+		}
+		plan.EventToken = ""
+	}
+}
+
 func (a *App) Automations(ctx context.Context) ([]model.Automation, error) {
-	return store.List[model.Automation](ctx, a.Store.ReadDB(), automationProjection+automationRecentRuns+automationFrom+" ORDER BY a.rowid DESC")
+	plans, err := store.List[model.Automation](ctx, a.Store.ReadDB(), automationProjection+automationRecentRuns+automationFrom+" ORDER BY a.rowid DESC")
+	if err != nil {
+		return nil, err
+	}
+	for i := range plans {
+		a.hydrateAutomationToken(&plans[i])
+	}
+	return plans, nil
 }
 
 func (a *App) Automation(ctx context.Context, id string) (model.Automation, error) {
-	return store.Get[model.Automation](ctx, a.Store.ReadDB(), automationProjection+automationRecentRuns+automationFrom+" AND a.id=?", id)
+	plan, err := store.Get[model.Automation](ctx, a.Store.ReadDB(), automationProjection+automationRecentRuns+automationFrom+" AND a.id=?", id)
+	if err != nil {
+		return model.Automation{}, err
+	}
+	a.hydrateAutomationToken(&plan)
+	return plan, nil
 }
 
 func getAutomation(ctx context.Context, q store.Queryer, id string) (model.Automation, error) {
@@ -273,6 +299,7 @@ func (a *App) SaveAutomation(ctx context.Context, id string, input model.Automat
 			if err != nil {
 				return err
 			}
+			a.hydrateAutomationToken(&old)
 		}
 		if input.WorkItem == nil {
 			tracked := !creating && old.CreatesWorkItem()
@@ -340,13 +367,26 @@ func (a *App) SaveAutomation(ctx context.Context, id string, input model.Automat
 			boundSession = ""
 		}
 		boundSessions := retainBoundSessions(old, input)
+		dbToken := ""
+		if token != "" {
+			if err := a.Store.Secrets.Set(secretNamespaceAutomations, automationEventTokenKey(id), []byte(token)); err != nil {
+				return err
+			}
+			dbToken = automationEventTokenSentinel
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO automations(id,data,state,next_at,event_token,bound_chat_id,bound_chats,bound_session_id,bound_sessions)
 VALUES(?,?,'active',NULLIF(?,0),?,NULLIF(?,''),?,NULLIF(?,''),?) ON CONFLICT(id) DO UPDATE SET
 data=excluded.data,next_at=excluded.next_at,event_token=excluded.event_token,
 bound_chat_id=excluded.bound_chat_id,bound_chats=excluded.bound_chats,
 bound_session_id=excluded.bound_session_id,bound_sessions=excluded.bound_sessions,error=''`,
-			id, store.JSON(input), nextAt, token, bound, store.JSON(boundChats), boundSession, store.JSON(boundSessions)); err != nil {
+			id, store.JSON(input), nextAt, dbToken, bound, store.JSON(boundChats), boundSession, store.JSON(boundSessions)); err != nil {
+			if old.EventToken == "" && token != "" {
+				_ = a.Store.Secrets.Delete(secretNamespaceAutomations, automationEventTokenKey(id))
+			}
 			return err
+		}
+		if token == "" && old.EventToken != "" {
+			_ = a.Store.Secrets.Delete(secretNamespaceAutomations, automationEventTokenKey(id))
 		}
 		if source != nil || old.Trigger.Source != nil {
 			if err := a.saveAutomationSource(ctx, tx, id, source, sourceChanged, &credentials); err != nil {
@@ -357,6 +397,7 @@ bound_session_id=excluded.bound_session_id,bound_sessions=excluded.bound_session
 		if err != nil {
 			return err
 		}
+		a.hydrateAutomationToken(&saved)
 		return store.Event(tx, model.Event{Type: "automations"})
 	})
 	a.finishAutomationCredentials(credentials, err)
@@ -577,6 +618,9 @@ func (a *App) ArchiveAutomation(ctx context.Context, id string) error {
 	})
 	a.finishAutomationCredentials(credentials, err)
 	if err == nil {
+		if a.Store.Secrets != nil {
+			_ = a.Store.Secrets.Delete(secretNamespaceAutomations, automationEventTokenKey(id))
+		}
 		a.wakeKeepAwake()
 	}
 	return err
@@ -602,6 +646,9 @@ func (a *App) appendAutomationEvent(ctx context.Context, id, token string, requi
 	defer a.mu.Unlock()
 	return a.Store.Write(ctx, func(tx *sql.Tx) error {
 		plan, err := getAutomation(ctx, tx, id)
+		if err == nil {
+			a.hydrateAutomationToken(&plan)
+		}
 		if requireToken {
 			if errors.Is(err, sql.ErrNoRows) || (err == nil && (plan.EventToken == "" || subtle.ConstantTimeCompare([]byte(token), []byte(plan.EventToken)) != 1)) {
 				return &Error{http.StatusUnauthorized, "Invalid automation event token"}

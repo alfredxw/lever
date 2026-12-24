@@ -17,6 +17,7 @@ import (
 	"lever/internal/app"
 	"lever/internal/pushclient"
 	p "lever/internal/remoteproto"
+	"lever/internal/store"
 )
 
 func validLiveActivityMode(mode string) bool {
@@ -274,6 +275,11 @@ func (q *peerRequest) putPush(_ http.ResponseWriter, r *http.Request) (any, erro
 		if in.NotifyFailures != nil {
 			nFail = boolToInt(*in.NotifyFailures)
 		}
+		if secrets := q.host.App.Store.Secrets; secrets != nil && len(in.Key) > 0 {
+			if err := secrets.Set(store.HostSecretNamespace, store.PushSealSecretKey(id, id, ctrl), in.Key); err != nil {
+				return err
+			}
+		}
 		res, err := tx.Exec(`INSERT INTO remote_push_devices(hub,space,controller,platform,token,apns_env,locale,seal_key,silence_when_desktop_active,notify_requests,notify_alerts,notify_results,notify_failures)
 			SELECT hub,space,controller,?,?,?,?,?,?,?,?,?,? FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=?
 			ON CONFLICT(hub,space,controller) DO UPDATE SET
@@ -284,7 +290,7 @@ func (q *peerRequest) putPush(_ http.ResponseWriter, r *http.Request) (any, erro
 			seal_key=excluded.seal_key,
 			silence_when_desktop_active=excluded.silence_when_desktop_active,
 			notify_requests=excluded.notify_requests,notify_alerts=excluded.notify_alerts,notify_results=excluded.notify_results,notify_failures=excluded.notify_failures`,
-			platform, in.Token, apnsEnv, devLocale, in.Key, sil, nReq, nAlert, nRes, nFail, id, id, ctrl)
+			platform, in.Token, apnsEnv, devLocale, []byte{}, sil, nReq, nAlert, nRes, nFail, id, id, ctrl)
 		if err != nil {
 			return err
 		}
@@ -425,6 +431,15 @@ func (q *peerRequest) patchPush(_ http.ResponseWriter, r *http.Request) (any, er
 	return state, nil
 }
 
+func (h *Host) resolvePushSealKey(hub, space, controller string, fallback []byte) []byte {
+	if secrets := h.App.Store.Secrets; secrets != nil {
+		if raw, ok, err := secrets.Get(store.HostSecretNamespace, store.PushSealSecretKey(hub, space, controller)); err == nil && ok && len(raw) > 0 {
+			return raw
+		}
+	}
+	return fallback
+}
+
 func (q *peerRequest) deletePush(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if !q.isDirectScope() {
 		return nil, &app.Error{Status: 403, Message: "push is only available for direct LAN peers"}
@@ -435,6 +450,9 @@ func (q *peerRequest) deletePush(_ http.ResponseWriter, r *http.Request) (any, e
 		return err
 	}); err != nil {
 		return nil, err
+	}
+	if secrets := q.host.App.Store.Secrets; secrets != nil {
+		_ = secrets.Delete(store.HostSecretNamespace, store.PushSealSecretKey(id, id, q.actor.device))
 	}
 	state := q.host.defaultDirectPushSettings(r.Context())
 	_, err := q.host.readDirectPushSettings(r.Context(), q.actor.device, &state)
@@ -462,6 +480,7 @@ func (q *peerRequest) testPush(_ http.ResponseWriter, r *http.Request) (any, err
 	if err != nil {
 		return nil, err
 	}
+	sealKey = q.host.resolvePushSealKey(id, id, q.actor.device, sealKey)
 	if !useCloudPush && !prov.Available(platform) {
 		if q.host.hasCloudPush(r.Context()) {
 			useCloudPush = true
@@ -501,6 +520,9 @@ func (q *peerRequest) testPush(_ http.ResponseWriter, r *http.Request) (any, err
 				_, e := tx.Exec(`DELETE FROM remote_push_devices WHERE hub=? AND space=? AND controller=? AND token=?`, id, id, q.actor.device, tok)
 				return e
 			})
+			if secrets := q.host.App.Store.Secrets; secrets != nil {
+				_ = secrets.Delete(store.HostSecretNamespace, store.PushSealSecretKey(id, id, q.actor.device))
+			}
 			return nil, &app.Error{Status: 410, Message: directPushTr(loc, "推送令牌已失效，请重新开启锁屏通知", "Push token expired. Please re-enable push notifications")}
 		}
 		return nil, &app.Error{Status: 502, Message: err.Error()}
@@ -963,6 +985,7 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	sealKey = h.resolvePushSealKey(id, id, controller, sealKey)
 
 	var notice p.PushNotice
 	valid := false
@@ -1128,6 +1151,9 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 				_, e := tx.Exec(`DELETE FROM remote_push_devices WHERE hub=? AND space=? AND controller=? AND token=?`, id, id, controller, tok)
 				return e
 			})
+			if secrets := h.App.Store.Secrets; secrets != nil {
+				_ = secrets.Delete(store.HostSecretNamespace, store.PushSealSecretKey(id, id, controller))
+			}
 			return true, nil
 		}
 		if err != nil {

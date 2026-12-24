@@ -421,9 +421,13 @@ func TestMCPOAuth21PKCEDCRAndSingleFlightRefresh(t *testing.T) {
 	if strings.Contains(rawRow, "access-token-v1") || strings.Contains(rawRow, "refresh-token-v1") {
 		t.Fatalf("OAuth token leaked into SQLite: %s", rawRow)
 	}
-	secretPath := filepath.Join(a.Store.Dir, "mcp-secrets", "oauth-demo.json")
-	if _, err := os.Stat(secretPath); err != nil {
-		t.Fatalf("expected secret file at %s: %v", secretPath, err)
+	secretPath := filepath.Join(a.Store.Dir, "secrets", "mcp.vault")
+	vaultBytes, err := os.ReadFile(secretPath)
+	if err != nil {
+		t.Fatalf("expected encrypted secret vault at %s: %v", secretPath, err)
+	}
+	if strings.Contains(string(vaultBytes), "access-token-v1") || strings.Contains(string(vaultBytes), "refresh-token-v1") {
+		t.Fatalf("plaintext OAuth token leaked into vault file")
 	}
 
 	// 4. Authenticated probe succeeds.

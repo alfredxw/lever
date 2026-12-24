@@ -992,11 +992,10 @@ func TestRedeploySSHHostWakesNonSystemdDaemon(t *testing.T) {
 		t.Fatal(err)
 	}
 	params.LANAddr = addr1
-	var key []byte
-	if err := macApp.Store.DB.QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); err != nil {
+	priv, err := macApp.Store.RemotePrivateKey()
+	if err != nil {
 		t.Fatal(err)
 	}
-	priv := ed25519.PrivateKey(key)
 	_, receipt, err := p.PairDirect(ctx, params, p.PairInput{
 		Code: params.Code, Name: "Mac", Platform: runtime.GOOS, Role: p.Controller,
 		Identity: p.Identity{ID: macApp.Store.DeviceID, PublicKey: priv.Public().(ed25519.PublicKey)},

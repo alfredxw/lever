@@ -233,6 +233,11 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		s.Close()
 		return nil, err
 	}
+	if err = a.migrateLegacySecrets(ctx); err != nil {
+		cancel()
+		s.Close()
+		return nil, err
+	}
 	if err = a.recoverPluginPackages(ctx); err != nil {
 		cancel()
 		s.Close()
@@ -255,16 +260,21 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		slog.Warn("reconcile completed delegation receipts", "error", err)
 	}
 	a.advanceReadyDependentRuns()
-	a.wg.Add(5)
+	a.wg.Add(6)
 	go a.runTaskSourceSync()
 	go a.runTaskReminders()
 	go a.runSubscriptionUpdates()
 	go a.runWorktreeTrashWorker()
 	go func() {
 		defer a.wg.Done()
+		a.runPeriodicAskSecretSweep()
+	}()
+	go func() {
+		defer a.wg.Done()
 		_ = a.PruneUnusedAvatars(a.ctx, 24*time.Hour)
 		a.cleanupTurnCaptureTemp()
 		a.cleanupLegacyMCPTempFiles()
+		a.SweepExpiredAskSecretFiles(a.ctx, askSecretFileTTL)
 		a.sweepWorktreeTrash(a.ctx)
 		a.pruneTurnDiffs(a.ctx)
 		_ = a.PruneLegacyTurnRefsOnce(a.ctx)

@@ -219,13 +219,13 @@ func (q *peerRequest) issueSSHGrant(_ http.ResponseWriter, r *http.Request) (any
 	if json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&controller) != nil || uuid.Validate(controller.ID) != nil || len(controller.PublicKey) != ed25519.PublicKeySize || controller.ID == q.actor.device || controller.ID == q.host.App.Store.DeviceID {
 		return nil, os.ErrPermission
 	}
-	var key []byte
-	if err := q.host.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); err != nil || len(key) != ed25519.PrivateKeySize {
+	priv, err := q.host.App.Store.RemotePrivateKey()
+	if err != nil {
 		return nil, os.ErrPermission
 	}
 	g := *q.actor.lan
 	g.Controller, g.Via, g.Expires = controller, q.actor.device, 0
-	return p.IssueGrant(g, ed25519.PrivateKey(key)), nil
+	return p.IssueGrant(g, priv), nil
 }
 
 type ingressKey struct{}

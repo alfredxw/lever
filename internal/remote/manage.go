@@ -81,6 +81,7 @@ type CloudManageInput struct {
 	CustomRelayURL  string                     `json:"customRelayUrl,omitempty"`
 	RelayTLSPin     string                     `json:"relayTlsPin,omitempty"`
 	Plan            string                     `json:"plan,omitempty"`
+	ReferralCode    string                     `json:"referralCode,omitempty"`
 	SuccessURL      string                     `json:"successUrl,omitempty"`
 	CancelURL       string                     `json:"cancelUrl,omitempty"`
 	ReturnURL       string                     `json:"returnUrl,omitempty"`
@@ -97,7 +98,7 @@ func (h *Host) Paired() bool {
 	_ = h.App.Store.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM remote_memberships WHERE origin<>'' OR lan=1)
 		OR EXISTS(SELECT 1 FROM remote_trusted_controllers)
 		OR EXISTS(SELECT 1 FROM remote_peers)
-		OR EXISTS(SELECT 1 FROM settings WHERE key='remote_cloud_config' AND coalesce(json_extract(value,'$.enabled'),0)=1 AND coalesce(json_extract(value,'$.accessToken'),'')<>'')
+		OR EXISTS(SELECT 1 FROM settings WHERE key='remote_cloud_config' AND coalesce(json_extract(value,'$.enabled'),0)=1 AND (coalesce(json_extract(value,'$.hasSession'),0)=1 OR coalesce(json_extract(value,'$.accessToken'),'')<>''))
 		OR EXISTS(SELECT 1 FROM settings WHERE key='remote_relay_config' AND coalesce(json_extract(value,'$.enabled'),0)=1 AND coalesce(json_extract(value,'$.endpoint'),'')<>'')`).Scan(&paired)
 	return paired
 }
@@ -260,7 +261,8 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		"cloud_update_profile", "cloud_email_change_start", "cloud_email_change_confirm",
 		"cloud_reauth_email_start", "cloud_reauth_email_verify",
 		"cloud_sessions", "cloud_revoke_session", "cloud_revoke_other_sessions",
-		"cloud_checkout", "cloud_portal":
+		"cloud_checkout", "cloud_portal",
+		"cloud_referrals", "cloud_referral_claim":
 		return h.manageRelayCloud(ctx, in)
 	case "bootstrap":
 		return h.bootstrapLocalNode(ctx, in)

@@ -97,7 +97,12 @@ func (h *Host) descriptor(ctx context.Context, m p.Membership) (p.NodeDescriptor
 	var confirm bool
 	var direct bool
 	var lanEnabled bool
-	err := h.App.Store.ReadDB().QueryRowContext(ctx, `SELECT substr(key,33,32),coalesce(x.level,'none'),coalesce(x.read_only,0),coalesce(x.confirm,0),m.origin='',m.lan FROM remote_identity,remote_memberships m LEFT JOIN remote_access x USING(hub,space) WHERE m.hub=? AND m.space=?`, m.Hub.ID, m.SpaceID).Scan(&n.PublicKey, &n.AccessLevel, &n.ReadOnlyFS, &confirm, &direct, &lanEnabled)
+	err := h.App.Store.ReadDB().QueryRowContext(ctx, `SELECT coalesce(x.level,'none'),coalesce(x.read_only,0),coalesce(x.confirm,0),m.origin='',m.lan FROM remote_memberships m LEFT JOIN remote_access x USING(hub,space) WHERE m.hub=? AND m.space=?`, m.Hub.ID, m.SpaceID).Scan(&n.AccessLevel, &n.ReadOnlyFS, &confirm, &direct, &lanEnabled)
+	if pub, pubErr := h.App.Store.RemotePublicKey(); pubErr == nil {
+		n.PublicKey = pub
+	} else if err == nil {
+		err = pubErr
+	}
 	if err == nil && lanEnabled {
 		h.mu.Lock()
 		n.LANAddrs = slices.Clone(h.lanAddrs)

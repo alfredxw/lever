@@ -868,12 +868,11 @@ func (h *Host) handleWebE2EEStream(parentCtx context.Context, inc *relay.Incomin
 		return
 	}
 
-	var hostKeyBytes []byte
-	if err := h.App.Store.DB.QueryRowContext(parentCtx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&hostKeyBytes); err != nil || len(hostKeyBytes) != ed25519.PrivateKeySize {
+	hostPriv, err := h.App.Store.RemotePrivateKey()
+	if err != nil {
 		sendHandshakeErr(http.StatusInternalServerError, "host identity unavailable")
 		return
 	}
-	hostPriv := ed25519.PrivateKey(hostKeyBytes)
 	hostPub := hostPriv.Public().(ed25519.PublicKey)
 	hostID := h.App.Store.DeviceID
 	clientTranscript := buildWebE2EEClientTranscript(hostID, ch)

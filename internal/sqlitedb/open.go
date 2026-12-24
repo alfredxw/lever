@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"lever/internal/secretstore"
 )
 
 const (
@@ -78,6 +80,9 @@ func OpenWriter(path string, opts OpenOptions) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	_ = secretstore.HardenFile(path)
+	_ = secretstore.HardenFile(path + "-wal")
+	_ = secretstore.HardenFile(path + "-shm")
 	return db, nil
 }
 
@@ -177,6 +182,10 @@ func VacuumBackup(ctx context.Context, db *sql.DB, destPath string) error {
 	if _, err := db.ExecContext(ctx, "VACUUM INTO ?", tmpPath); err != nil {
 		return err
 	}
-	_ = os.Chmod(tmpPath, 0o600)
-	return os.Rename(tmpPath, destPath)
+	_ = secretstore.HardenFile(tmpPath)
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return err
+	}
+	_ = secretstore.HardenFile(destPath)
+	return nil
 }

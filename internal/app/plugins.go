@@ -362,7 +362,7 @@ func (a *App) UpdatePlugin(ctx context.Context, id string, enabled, uninstall bo
 	}
 	if removeBotChannel {
 		for _, sid := range botChannelSecrets {
-			_ = os.Remove(a.botSecretPath(sid))
+			a.removeBotCredentials(sid)
 		}
 		err = errors.Join(err, os.RemoveAll(filepath.Join(a.Store.Dir, "bot-channels", id)))
 	}

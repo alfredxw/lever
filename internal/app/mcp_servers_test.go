@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"slices"
 	"testing"
 
@@ -133,7 +132,7 @@ func TestPlaywrightExtensionTokenNormalizedOnSaveAndResolve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(a.mcpSecretPath("playwright"), legacyBytes, 0o600); err != nil {
+	if err := a.Store.Secrets.Set(secretNamespaceMCP, "playwright", legacyBytes); err != nil {
 		t.Fatal(err)
 	}
 

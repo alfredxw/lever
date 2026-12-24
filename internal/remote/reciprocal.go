@@ -3,7 +3,6 @@ package remote
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -39,9 +38,12 @@ func (h *Host) returnGrant(ctx context.Context, controller p.Identity) (*p.Direc
 	if err != nil {
 		return nil, err
 	}
-	var key []byte
+	priv, err := h.App.Store.RemotePrivateKey()
+	if err != nil {
+		return nil, err
+	}
 	var policy int64
-	err = h.App.Store.DB.QueryRowContext(ctx, "SELECT key,policy FROM remote_identity,remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID).Scan(&key, &policy)
+	err = h.App.Store.DB.QueryRowContext(ctx, "SELECT policy FROM remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID).Scan(&policy)
 	if err != nil {
 		return nil, err
 	}
@@ -50,7 +52,7 @@ func (h *Host) returnGrant(ctx context.Context, controller p.Identity) (*p.Direc
 	return &p.DirectPairReceipt{
 		Membership: p.Membership{Hub: host, SpaceID: scope.SpaceID, SpaceKind: "personal", UserID: "local", Role: p.Controller, DeviceID: controller.ID},
 		Host:       p.Device{Identity: host, Name: name, Platform: runtime.GOOS, Role: p.Workstation, SpaceID: scope.SpaceID},
-		LANAddr:    addr, Grant: p.IssueGrant(p.Grant{HubID: host.ID, SpaceID: scope.SpaceID, Host: host, Controller: controller, UserID: "local", Policy: policy, Expires: time.Now().Unix() - 1}, ed25519.PrivateKey(key)),
+		LANAddr:    addr, Grant: p.IssueGrant(p.Grant{HubID: host.ID, SpaceID: scope.SpaceID, Host: host, Controller: controller, UserID: "local", Policy: policy, Expires: time.Now().Unix() - 1}, priv),
 	}, nil
 }
 

@@ -1,13 +1,24 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 
 	p "lever/internal/remoteproto"
+)
+
+const (
+	HostSecretNamespace = "host"
+	remoteIdentityKey   = "remote_identity"
+	RelaySecretVaultKey = "relay_secret"
+	CloudTokensVaultKey = "cloud_tokens"
 )
 
 const remoteSSHSharesDDL = `CREATE TABLE IF NOT EXISTS remote_ssh_shares(node_id TEXT PRIMARY KEY REFERENCES remote_ssh_peers(node_id) ON DELETE CASCADE, account_id TEXT NOT NULL);`
@@ -143,24 +154,203 @@ func initRemoteSchemaTx(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
+// RemotePrivateKey returns a copy of this Host's Ed25519 private key from the
+// encrypted secret store.
+func (s *Store) RemotePrivateKey() (ed25519.PrivateKey, error) {
+	if s == nil || len(s.remotePriv) != ed25519.PrivateKeySize {
+		return nil, errors.New("host identity private key unavailable")
+	}
+	return slices.Clone(s.remotePriv), nil
+}
+
+// RemotePublicKey returns a copy of this Host's Ed25519 public key.
+func (s *Store) RemotePublicKey() (ed25519.PublicKey, error) {
+	if s == nil || len(s.remotePub) != ed25519.PublicKeySize {
+		return nil, errors.New("host identity public key unavailable")
+	}
+	return slices.Clone(s.remotePub), nil
+}
+
+// PushSealSecretKey returns the vault key name for a remote push device seal key.
+func PushSealSecretKey(hub, space, controller string) string {
+	return "push-seal:" + hub + ":" + space + ":" + controller
+}
+
 func (s *Store) loadRemoteIdentity(ctx context.Context) error {
 	var id string
-	err := s.DB.QueryRowContext(ctx, "SELECT id FROM remote_identity").Scan(&id)
+	var dbKey []byte
+	err := s.DB.QueryRowContext(ctx, "SELECT id, key FROM remote_identity WHERE singleton=1").Scan(&id, &dbKey)
 	if errors.Is(err, sql.ErrNoRows) {
-		_, key, genErr := ed25519.GenerateKey(rand.Reader)
+		pub, priv, genErr := ed25519.GenerateKey(rand.Reader)
 		if genErr != nil {
 			return genErr
 		}
 		id = p.NewID()
+		if err := s.Secrets.Set(HostSecretNamespace, remoteIdentityKey, []byte(priv)); err != nil {
+			clear(priv)
+			return fmt.Errorf("persist host identity key: %w", err)
+		}
 		if err := s.Write(ctx, func(tx *sql.Tx) error {
-			_, execErr := tx.ExecContext(ctx, "INSERT INTO remote_identity VALUES(1,?,?)", id, []byte(key))
+			_, execErr := tx.ExecContext(ctx, "INSERT INTO remote_identity VALUES(1,?,?)", id, []byte(pub))
 			return execErr
 		}); err != nil {
+			_ = s.Secrets.Delete(HostSecretNamespace, remoteIdentityKey)
+			clear(priv)
 			return err
 		}
-	} else if err != nil {
+		s.DeviceID = id
+		s.remotePriv = priv
+		s.remotePub = pub
+		return s.migrateLegacySQLiteSecrets(ctx)
+	}
+	if err != nil {
 		return err
 	}
-	s.DeviceID = id
+
+	switch len(dbKey) {
+	case ed25519.PrivateKeySize:
+		// One-shot migration from legacy plaintext SQLite storage into the
+		// encrypted secret store; keep only the 32-byte public key in SQLite.
+		priv := ed25519.PrivateKey(slices.Clone(dbKey))
+		pub := ed25519.PublicKey(slices.Clone(priv[32:]))
+		if err := s.Secrets.Set(HostSecretNamespace, remoteIdentityKey, []byte(priv)); err != nil {
+			clear(priv)
+			return fmt.Errorf("migrate host identity key: %w", err)
+		}
+		verify, ok, err := s.Secrets.Get(HostSecretNamespace, remoteIdentityKey)
+		if err != nil || !ok || !bytes.Equal(verify, priv) {
+			clear(verify)
+			clear(priv)
+			return errors.New("verify migrated host identity key failed")
+		}
+		clear(verify)
+		if err := s.Write(ctx, func(tx *sql.Tx) error {
+			_, execErr := tx.ExecContext(ctx, "UPDATE remote_identity SET key=? WHERE singleton=1", []byte(pub))
+			return execErr
+		}); err != nil {
+			clear(priv)
+			return err
+		}
+		s.DeviceID = id
+		s.remotePriv = priv
+		s.remotePub = pub
+	case ed25519.PublicKeySize:
+		rawPriv, ok, err := s.Secrets.Get(HostSecretNamespace, remoteIdentityKey)
+		if err != nil {
+			return fmt.Errorf("load host identity key: %w", err)
+		}
+		if !ok || len(rawPriv) != ed25519.PrivateKeySize {
+			clear(rawPriv)
+			return errors.New("host identity private key is missing from secret store")
+		}
+		if !bytes.Equal(rawPriv[32:], dbKey) {
+			clear(rawPriv)
+			return errors.New("host identity private key does not match stored public key")
+		}
+		s.DeviceID = id
+		s.remotePriv = ed25519.PrivateKey(rawPriv)
+		s.remotePub = ed25519.PublicKey(slices.Clone(dbKey))
+	default:
+		return fmt.Errorf("unexpected remote_identity key length %d", len(dbKey))
+	}
+	return s.migrateLegacySQLiteSecrets(ctx)
+}
+
+func (s *Store) migrateLegacySQLiteSecrets(ctx context.Context) error {
+	if err := s.migrateLegacyPushSealKeys(ctx); err != nil {
+		return err
+	}
+	return s.migrateLegacyRemoteSettingSecrets(ctx)
+}
+
+func (s *Store) migrateLegacyPushSealKeys(ctx context.Context) error {
+	rows, err := s.DB.QueryContext(ctx, "SELECT hub, space, controller, seal_key FROM remote_push_devices WHERE length(seal_key) > 0")
+	if err != nil {
+		return err
+	}
+	type legacySeal struct {
+		hub, space, controller string
+		key                    []byte
+	}
+	var items []legacySeal
+	for rows.Next() {
+		var it legacySeal
+		if err := rows.Scan(&it.hub, &it.space, &it.controller, &it.key); err != nil {
+			rows.Close()
+			return err
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(items) == 0 {
+		return nil
+	}
+	for _, it := range items {
+		if err := s.Secrets.Set(HostSecretNamespace, PushSealSecretKey(it.hub, it.space, it.controller), it.key); err != nil {
+			return fmt.Errorf("migrate push seal key: %w", err)
+		}
+	}
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		for _, it := range items {
+			if _, err := tx.ExecContext(ctx, "UPDATE remote_push_devices SET seal_key=x'' WHERE hub=? AND space=? AND controller=?", it.hub, it.space, it.controller); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) migrateLegacyRemoteSettingSecrets(ctx context.Context) error {
+	// 1. Migrate standalone relay secret out of settings['remote_relay_config'].
+	var relayRaw string
+	if err := s.DB.QueryRowContext(ctx, "SELECT value FROM settings WHERE key='remote_relay_config'").Scan(&relayRaw); err == nil && relayRaw != "" {
+		var obj map[string]any
+		if json.Unmarshal([]byte(relayRaw), &obj) == nil {
+			if sec, _ := obj["secret"].(string); sec != "" {
+				if err := s.Secrets.Set(HostSecretNamespace, RelaySecretVaultKey, []byte(sec)); err != nil {
+					return fmt.Errorf("migrate relay secret: %w", err)
+				}
+				delete(obj, "secret")
+				obj["hasSecret"] = true
+				if err := s.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, "UPDATE settings SET value=? WHERE key='remote_relay_config'", JSON(obj))
+					return err
+				}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	// 2. Migrate cloud accessToken / refreshToken out of settings['remote_cloud_config'].
+	var cloudRaw string
+	if err := s.DB.QueryRowContext(ctx, "SELECT value FROM settings WHERE key='remote_cloud_config'").Scan(&cloudRaw); err == nil && cloudRaw != "" {
+		var obj map[string]any
+		if json.Unmarshal([]byte(cloudRaw), &obj) == nil {
+			acc, _ := obj["accessToken"].(string)
+			ref, _ := obj["refreshToken"].(string)
+			if acc != "" || ref != "" {
+				if err := s.Secrets.SetJSON(HostSecretNamespace, CloudTokensVaultKey, map[string]string{
+					"accessToken":  acc,
+					"refreshToken": ref,
+				}); err != nil {
+					return fmt.Errorf("migrate cloud tokens: %w", err)
+				}
+				delete(obj, "accessToken")
+				delete(obj, "refreshToken")
+				obj["hasSession"] = acc != ""
+				if err := s.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, "UPDATE settings SET value=? WHERE key='remote_cloud_config'", JSON(obj))
+					return err
+				}); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return nil
 }

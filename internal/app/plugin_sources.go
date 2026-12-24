@@ -73,41 +73,32 @@ func pluginSourceSyncDuration(interval string) time.Duration {
 	}
 }
 
-func (a *App) pluginSourceSecretPath(id string) string {
-	return filepath.Join(a.Store.Dir, "plugin-source-secrets", id+".secret")
-}
-
 func (a *App) pluginSourceCachePath(id string) string {
 	return filepath.Join(a.Store.Dir, "plugin-market-cache", id+".json")
 }
 
 func (a *App) readPluginSourceToken(id string) string {
-	if !safeLocalID(id) {
+	if !safeLocalID(id) || a.Store.Secrets == nil {
 		return ""
 	}
-	b, err := os.ReadFile(a.pluginSourceSecretPath(id))
-	if err != nil {
+	raw, ok, err := a.Store.Secrets.Get(secretNamespacePlugins, pluginSourceSecretKey(id))
+	if err != nil || !ok {
 		return ""
 	}
-	return strings.TrimSpace(string(b))
+	token := strings.TrimSpace(string(raw))
+	clear(raw)
+	return token
 }
 
 func (a *App) writePluginSourceToken(id, token string) error {
 	if !safeLocalID(id) {
 		return invalid("Invalid plugin source ID")
 	}
-	p := a.pluginSourceSecretPath(id)
 	token = strings.TrimSpace(token)
 	if token == "" {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
+		return a.Store.Secrets.Delete(secretNamespacePlugins, pluginSourceSecretKey(id))
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
-		return err
-	}
-	return os.WriteFile(p, []byte(token), 0600)
+	return a.Store.Secrets.Set(secretNamespacePlugins, pluginSourceSecretKey(id), []byte(token))
 }
 
 func (a *App) readPluginSourceCache(id string) ([]model.PluginCatalogItem, bool) {
@@ -151,7 +142,9 @@ func (a *App) removePluginSourceFiles(id string) {
 	if !safeLocalID(id) {
 		return
 	}
-	_ = os.Remove(a.pluginSourceSecretPath(id))
+	if a.Store.Secrets != nil {
+		_ = a.Store.Secrets.Delete(secretNamespacePlugins, pluginSourceSecretKey(id))
+	}
 	_ = os.Remove(a.pluginSourceCachePath(id))
 }
 

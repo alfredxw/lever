@@ -13,6 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"lever/internal/model"
+	"lever/internal/secretstore"
 )
 
 // mcpCachedSchema stores the discovered MCP tool definitions on the Lever Host
@@ -113,7 +114,7 @@ func (a *App) writeMCPToolCache(srv model.MCPServer, cwd, instructions string, t
 	if err != nil {
 		return err
 	}
-	return writePrivateSecret(a.mcpCachePath(srv, cwd), data)
+	return secretstore.WritePrivateFileAtomic(a.mcpCachePath(srv, cwd), data)
 }
 
 func (a *App) removeMCPToolCache(serverID string) {

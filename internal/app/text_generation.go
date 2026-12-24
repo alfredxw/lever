@@ -9,8 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -54,30 +52,21 @@ func defaultTextGenerationSettings() model.TextGenerationSettings {
 	}
 }
 
-func (a *App) textGenSecretsDir() string {
-	return filepath.Join(a.Store.Dir, "text-generator-secrets")
-}
-
-func (a *App) textGenSecretPath(id string) string {
-	return filepath.Join(a.textGenSecretsDir(), id+".json")
-}
-
 func (a *App) readTextGenSecret(id string) (string, error) {
 	if !textGeneratorIDRe.MatchString(id) {
 		return "", invalid("Invalid text generator ID")
 	}
-	raw, err := os.ReadFile(a.textGenSecretPath(id))
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
 	var out textGeneratorSecretFile
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", err
+	if a.Store.Secrets != nil {
+		ok, err := a.Store.Secrets.GetJSON(secretNamespaceTextGen, id, &out)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return out.APIKey, nil
+		}
 	}
-	return out.APIKey, nil
+	return "", nil
 }
 
 func (a *App) writeTextGenSecret(id, apiKey string) error {
@@ -88,45 +77,16 @@ func (a *App) writeTextGenSecret(id, apiKey string) error {
 		a.removeTextGenSecret(id)
 		return nil
 	}
-	dir := a.textGenSecretsDir()
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	data, err := json.Marshal(textGeneratorSecretFile{APIKey: apiKey})
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".textgen-secret-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, a.textGenSecretPath(id)); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return a.Store.Secrets.SetJSON(secretNamespaceTextGen, id, textGeneratorSecretFile{APIKey: apiKey})
 }
 
 func (a *App) removeTextGenSecret(id string) {
 	if !textGeneratorIDRe.MatchString(id) {
 		return
 	}
-	_ = os.Remove(a.textGenSecretPath(id))
+	if a.Store.Secrets != nil {
+		_ = a.Store.Secrets.Delete(secretNamespaceTextGen, id)
+	}
 }
 
 func (a *App) invalidateTextGenModelCache(id string) {

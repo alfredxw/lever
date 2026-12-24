@@ -222,8 +222,11 @@ func (h *Host) reload() {
 }
 func stateFor(ctx context.Context, s *store.Store, scope model.SharedScope) (p.ClientState, error) {
 	var st p.ClientState
-	var key []byte
-	if err := s.ReadDB().QueryRowContext(ctx, "SELECT origin,key FROM remote_memberships,remote_identity WHERE hub=? AND space=?", scope.HubID, scope.SpaceID).Scan(&st.Origin, &key); err != nil {
+	key, err := s.RemotePrivateKey()
+	if err != nil {
+		return st, err
+	}
+	if err := s.ReadDB().QueryRowContext(ctx, "SELECT origin FROM remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID).Scan(&st.Origin); err != nil {
 		return st, err
 	}
 	m, err := store.Get[p.Membership](ctx, s.ReadDB(), "SELECT credential FROM remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID)
@@ -469,13 +472,10 @@ type PairConfig struct {
 }
 
 func PairStore(ctx context.Context, s *store.Store, in PairConfig) (model.SharedScope, error) {
-	var key []byte
 	var scope model.SharedScope
-	if err := s.DB.QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); err != nil {
+	priv, err := s.RemotePrivateKey()
+	if err != nil {
 		return scope, err
-	}
-	if len(key) != ed25519.PrivateKeySize {
-		return scope, errors.New("invalid Host private key")
 	}
 	existing := readLocalPolicy(ctx, s.DB)
 	explicitAccess := in.Access != ""
@@ -491,7 +491,6 @@ func PairStore(ctx context.Context, s *store.Store, in PairConfig) (model.Shared
 	if in.Name == "" {
 		in.Name, _ = os.Hostname()
 	}
-	priv := ed25519.PrivateKey(key)
 	pi := p.PairInput{Code: in.Code, Name: in.Name, Platform: runtime.GOOS, Role: in.Role, Identity: p.Identity{ID: s.DeviceID, PublicKey: priv.Public().(ed25519.PublicKey)}}
 	params, direct, err := p.ParseDirectPairLink(in.Link)
 	if err != nil {
@@ -567,16 +566,12 @@ func (h *Host) Unpair(ctx context.Context, scope model.SharedScope) error {
 }
 
 func (h *Host) ensureDirectScope(ctx context.Context, enableLAN bool) (model.SharedScope, ed25519.PublicKey, error) {
-	var key []byte
 	scope := model.SharedScope{HubID: h.App.Store.DeviceID, SpaceID: h.App.Store.DeviceID}
-	if err := h.App.Store.DB.QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); err != nil {
+	pub, err := h.App.Store.RemotePublicKey()
+	if err != nil {
 		return scope, nil, err
 	}
-	if len(key) != ed25519.PrivateKeySize {
-		return scope, nil, errors.New("invalid Host private key")
-	}
 	existing := readLocalPolicy(ctx, h.App.Store.DB)
-	pub := ed25519.PrivateKey(key).Public().(ed25519.PublicKey)
 	m := p.Membership{
 		Hub:       p.Identity{ID: h.App.Store.DeviceID, PublicKey: pub},
 		SpaceID:   h.App.Store.DeviceID,
@@ -589,7 +584,7 @@ func (h *Host) ensureDirectScope(ctx context.Context, enableLAN bool) (model.Sha
 	if enableLAN {
 		lanVal = 1
 	}
-	err := h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+	err = h.App.Store.Write(ctx, func(tx *sql.Tx) error {
 		var wasPresent bool
 		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM remote_memberships WHERE hub=? AND space=?)", scope.HubID, scope.SpaceID).Scan(&wasPresent); err != nil {
 			return err

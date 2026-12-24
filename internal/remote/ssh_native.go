@@ -294,12 +294,9 @@ func (h *Host) tryUpgradeSSHPeerDirectNoSSH(ctx context.Context, nodeID, sshHost
 	if len(candidates) == 0 {
 		return "", errDirectUnreachable
 	}
-	var key []byte
-	if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); err != nil {
+	key, err := h.App.Store.RemotePrivateKey()
+	if err != nil {
 		return "", err
-	}
-	if len(key) != ed25519.PrivateKeySize {
-		return "", errors.New("invalid local identity key")
 	}
 	var membershipRaw, grant, addr, name, platform string
 	if err := h.App.Store.ReadDB().QueryRowContext(
@@ -836,14 +833,10 @@ func (h *Host) connectSSHHostDirect(
 		return zero, errDirectUnreachable
 	}
 
-	var key []byte
-	if err := h.App.Store.DB.QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); err != nil {
+	priv, err := h.App.Store.RemotePrivateKey()
+	if err != nil {
 		return zero, err
 	}
-	if len(key) != ed25519.PrivateKeySize {
-		return zero, errors.New("invalid local identity key")
-	}
-	priv := ed25519.PrivateKey(key)
 	localName, _ := os.Hostname()
 	if localName == "" {
 		localName = "Lever"
@@ -923,14 +916,10 @@ func (h *Host) connectSSHHostTunnel(
 		return tunnel.OpenStream(dctx)
 	}
 
-	var key []byte
-	if err := h.App.Store.DB.QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); err != nil {
+	priv, err := h.App.Store.RemotePrivateKey()
+	if err != nil {
 		return zero, err
 	}
-	if len(key) != ed25519.PrivateKeySize {
-		return zero, errors.New("invalid local identity key")
-	}
-	priv := ed25519.PrivateKey(key)
 	localName, _ := os.Hostname()
 	if localName == "" {
 		localName = "Lever"

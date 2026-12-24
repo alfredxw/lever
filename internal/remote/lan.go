@@ -243,14 +243,10 @@ func (h *Host) openLANListener() (net.Listener, int, error) {
 }
 
 func (h *Host) hostTLSConfig() (*tls.Config, error) {
-	var key []byte
-	if err := h.App.Store.DB.QueryRow("SELECT key FROM remote_identity").Scan(&key); err != nil {
+	priv, err := h.App.Store.RemotePrivateKey()
+	if err != nil {
 		return nil, err
 	}
-	if len(key) != ed25519.PrivateKeySize {
-		return nil, errors.New("invalid Host identity")
-	}
-	priv := ed25519.PrivateKey(key)
 	initialCert, initialRotateAt, err := issueSelfSignedCert(priv)
 	if err != nil {
 		return nil, err
@@ -481,12 +477,11 @@ func (h *Host) handleDirectPair(w http.ResponseWriter, r *http.Request, body []b
 	if len(name) > 80 {
 		name = name[:80]
 	}
-	var key []byte
-	if err := h.App.Store.DB.QueryRowContext(r.Context(), "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); err != nil || len(key) != ed25519.PrivateKeySize {
+	priv, err := h.App.Store.RemotePrivateKey()
+	if err != nil {
 		http.Error(w, "host identity unavailable", 500)
 		return
 	}
-	priv := ed25519.PrivateKey(key)
 	pub := priv.Public().(ed25519.PublicKey)
 	if err := validateReturnGrant(in.Reciprocal, in.Identity, p.Identity{ID: h.App.Store.DeviceID, PublicKey: pub}); err != nil {
 		http.Error(w, err.Error(), 400)
@@ -627,8 +622,8 @@ func (h *Host) ServeLAN(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "GET" && r.URL.Path == "/identity" {
-		var pub []byte
-		if err := h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT substr(key,33,32) FROM remote_identity WHERE singleton=1").Scan(&pub); err != nil {
+		pub, err := h.App.Store.RemotePublicKey()
+		if err != nil {
 			peerError(w, err)
 			return
 		}
@@ -690,9 +685,8 @@ func (h *Host) ServeLAN(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, sql.ErrNoRows) && isDirect {
 			var lanFlag int
 			if qerr := h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT lan FROM remote_memberships WHERE hub=? AND space=?", g.HubID, g.SpaceID).Scan(&lanFlag); errors.Is(qerr, sql.ErrNoRows) {
-				var key []byte
-				if kerr := h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); kerr == nil && len(key) == ed25519.PrivateKeySize {
-					hostID := p.Identity{ID: h.App.Store.DeviceID, PublicKey: ed25519.PrivateKey(key).Public().(ed25519.PublicKey)}
+				if pub, kerr := h.App.Store.RemotePublicKey(); kerr == nil {
+					hostID := p.Identity{ID: h.App.Store.DeviceID, PublicKey: pub}
 					if grant.Authentic(hostID, h.App.Store.DeviceID, h.App.Store.DeviceID) && p.Verify(r, g.Controller.PublicKey, body, now) && h.consumeLANNonce(r.Header.Get("X-Lever-Nonce"), now.Unix()) {
 						revoked = true
 					}

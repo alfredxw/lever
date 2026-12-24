@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"math/big"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -745,12 +744,12 @@ func (a *App) startFeishuBotRuntimeLocked(cfg feishuBotConfig) {
 		state:    "connecting",
 	}
 	f.runtimes[cfg.ID] = r
-	secret, err := os.ReadFile(a.channelSecretPath(cfg.SecretID))
+	secret, err := a.readFeishuSecret(cfg.SecretID)
 	if err != nil {
 		r.state = "credentials_missing"
 		return
 	}
-	bot := larkbot.New(cfg.AppID, string(secret), cfg.brand())
+	bot := larkbot.New(cfg.AppID, secret, cfg.brand())
 	r.bot = bot
 	r.streams = newFeishuStreamManager()
 	r.lastInfoSync = time.Now()
@@ -1205,27 +1204,31 @@ func filterFeishuMissingScopes(scopes []string, s model.FeishuBotSettings) []str
 	return out
 }
 
-func (a *App) channelSecretPath(id string) string {
-	return filepath.Join(a.Store.Dir, "channel-secrets", id)
+func (a *App) readFeishuSecret(secretID string) (string, error) {
+	if secretID == "" {
+		return "", os.ErrNotExist
+	}
+	raw, ok, err := a.Store.Secrets.Get(secretNamespaceChannels, feishuSecretKey(secretID))
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", os.ErrNotExist
+	}
+	secret := string(raw)
+	clear(raw)
+	return secret, nil
 }
 
 func (a *App) writeSecretFile(secretID, secret string) error {
-	path := a.channelSecretPath(secretID)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(path, []byte(secret), 0600); err != nil {
-		_ = os.Remove(path)
-		return err
-	}
-	return nil
+	return a.Store.Secrets.Set(secretNamespaceChannels, feishuSecretKey(secretID), []byte(secret))
 }
 
 func (a *App) removeSecretFile(secretID string) {
 	if secretID == "" {
 		return
 	}
-	if err := os.Remove(a.channelSecretPath(secretID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := a.Store.Secrets.Delete(secretNamespaceChannels, feishuSecretKey(secretID)); err != nil {
 		slog.Warn("could not remove previous Feishu credentials", "error", err)
 	}
 }
@@ -1390,14 +1393,14 @@ func (a *App) UpdateFeishuBotCredentials(ctx context.Context, botID string, inpu
 	credsChanged := appID != current.AppID || brand != current.brand() || secret != ""
 	secretToVerify := secret
 	if secretToVerify == "" {
-		raw, err := os.ReadFile(a.channelSecretPath(current.SecretID))
+		raw, err := a.readFeishuSecret(current.SecretID)
 		if err != nil {
 			if credsChanged {
 				a.mu.Unlock()
 				return model.ChannelView{}, invalid("Enter the App Secret to update credentials")
 			}
 		} else {
-			secretToVerify = string(raw)
+			secretToVerify = raw
 		}
 	}
 	a.mu.Unlock()

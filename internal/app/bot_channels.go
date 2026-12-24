@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"math/big"
@@ -328,32 +327,30 @@ func saveBotChannelBotsTx(ctx context.Context, tx *sql.Tx, pluginID string, bots
 	return err
 }
 
-func (a *App) botSecretPath(secretID string) string {
-	return filepath.Join(a.Store.Dir, "channel-secrets", secretID)
-}
-
 func (a *App) writeBotCredentials(secretID string, creds map[string]string) error {
-	dir := filepath.Join(a.Store.Dir, "channel-secrets")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	raw, err := json.Marshal(creds)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(a.botSecretPath(secretID), raw, 0600)
+	return a.Store.Secrets.SetJSON(secretNamespaceChannels, botChannelSecretKey(secretID), creds)
 }
 
 func (a *App) readBotCredentials(secretID string) (map[string]string, error) {
-	raw, err := os.ReadFile(a.botSecretPath(secretID))
+	if secretID == "" {
+		return nil, os.ErrNotExist
+	}
+	var creds map[string]string
+	ok, err := a.Store.Secrets.GetJSON(secretNamespaceChannels, botChannelSecretKey(secretID), &creds)
 	if err != nil {
 		return nil, err
 	}
-	var creds map[string]string
-	if err := json.Unmarshal(raw, &creds); err != nil {
-		return nil, err
+	if !ok {
+		return nil, os.ErrNotExist
 	}
 	return creds, nil
+}
+
+func (a *App) removeBotCredentials(secretID string) {
+	if secretID == "" || a.Store.Secrets == nil {
+		return
+	}
+	_ = a.Store.Secrets.Delete(secretNamespaceChannels, botChannelSecretKey(secretID))
 }
 
 func (a *App) startBotChannels() {
@@ -959,7 +956,7 @@ func (a *App) CreateBotChannelBot(ctx context.Context, pluginID string, in model
 		return store.Event(tx, model.Event{Type: "plugins"})
 	})
 	if err != nil {
-		_ = os.Remove(a.botSecretPath(secretID))
+		a.removeBotCredentials(secretID)
 		return model.BotChannelView{}, err
 	}
 	a.syncBotChannelPlugin(pluginID)
@@ -1026,11 +1023,11 @@ func (a *App) UpdateBotChannelCredentials(ctx context.Context, pluginID, botID s
 		return saveBotChannelBotsTx(ctx, tx, pluginID, cur)
 	})
 	if err != nil {
-		_ = os.Remove(a.botSecretPath(newSecretID))
+		a.removeBotCredentials(newSecretID)
 		return model.BotChannelView{}, err
 	}
 	if oldSecretID != "" && oldSecretID != newSecretID {
-		_ = os.Remove(a.botSecretPath(oldSecretID))
+		a.removeBotCredentials(oldSecretID)
 	}
 	a.syncBotChannelPlugin(pluginID)
 	return a.BotChannelView(ctx, pluginID)
@@ -1177,7 +1174,7 @@ func (a *App) DeleteBotChannelBot(ctx context.Context, pluginID, botID string) (
 	a.botChannels.gate.Reset(botID)
 	a.botChannels.mu.Unlock()
 	if secretID != "" {
-		_ = os.Remove(a.botSecretPath(secretID))
+		a.removeBotCredentials(secretID)
 	}
 	return a.BotChannelView(ctx, pluginID)
 }

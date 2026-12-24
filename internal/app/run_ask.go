@@ -13,6 +13,14 @@ import (
 	"unicode/utf8"
 
 	"lever/internal/model"
+	"lever/internal/secretstore"
+)
+
+const (
+	askSecretFileTTL           = 24 * time.Hour
+	askSecretSweepInterval     = time.Hour
+	askSecretFileNamePrefix    = "ask-"
+	askSecretFileNameSuffix    = ".txt"
 )
 
 const (
@@ -109,24 +117,99 @@ func redactSecretAnswer(request model.Request, answer model.Answer) (model.Answe
 
 func (a *App) writeRunAskSecretFile(sessionID, value string) (string, error) {
 	dir := filepath.Join(a.Store.Dir, "sessions", sessionID, "secrets")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
-	path := filepath.Join(dir, "ask-"+ID()+".txt")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return "", err
-	}
-	if _, err := f.WriteString(value); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(path)
+	path := filepath.Join(dir, askSecretFileNamePrefix+ID()+askSecretFileNameSuffix)
+	data := []byte(value)
+	defer clear(data)
+	if err := secretstore.WritePrivateFileExclusive(path, data); err != nil {
 		return "", err
 	}
 	return path, nil
+}
+
+func (a *App) hasActiveSessionRun(sessionID string) bool {
+	if a == nil || sessionID == "" {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, ex := range a.active {
+		if ex == nil {
+			continue
+		}
+		ex.mu.Lock()
+		match := ex.session.ID == sessionID && !ex.finished && ex.ctx.Err() == nil
+		ex.mu.Unlock()
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+// SweepExpiredAskSecretFiles removes temporary `lever ask --secret --write-file`
+// files older than maxAge whose owning session has no active run.
+func (a *App) SweepExpiredAskSecretFiles(ctx context.Context, maxAge time.Duration) int {
+	if a == nil || a.Store == nil || a.Store.Dir == "" {
+		return 0
+	}
+	if maxAge <= 0 {
+		maxAge = askSecretFileTTL
+	}
+	sessionsDir := filepath.Join(a.Store.Dir, "sessions")
+	sessions, err := os.ReadDir(sessionsDir)
+	if err != nil {
+		return 0
+	}
+	cutoff := time.Now().Add(-maxAge)
+	removed := 0
+	for _, sess := range sessions {
+		if ctx.Err() != nil {
+			break
+		}
+		if !sess.IsDir() {
+			continue
+		}
+		sessionID := sess.Name()
+		secretsDir := filepath.Join(sessionsDir, sessionID, "secrets")
+		files, err := os.ReadDir(secretsDir)
+		if err != nil {
+			continue
+		}
+		if a.hasActiveSessionRun(sessionID) {
+			continue
+		}
+		for _, entry := range files {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasPrefix(name, askSecretFileNamePrefix) || !strings.HasSuffix(name, askSecretFileNameSuffix) {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil || info.ModTime().After(cutoff) {
+				continue
+			}
+			if os.Remove(filepath.Join(secretsDir, name)) == nil {
+				removed++
+			}
+		}
+		removeDirIfEmpty(secretsDir)
+	}
+	return removed
+}
+
+func (a *App) runPeriodicAskSecretSweep() {
+	ticker := time.NewTicker(askSecretSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-ticker.C:
+			a.SweepExpiredAskSecretFiles(a.ctx, askSecretFileTTL)
+		}
+	}
 }
 
 // RunAskCLI creates a pending question request bound to the caller's active run,

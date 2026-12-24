@@ -216,11 +216,10 @@ func TestSSHTunnelEndToEnd(t *testing.T) {
 		return tunnel.OpenStream(dctx)
 	}
 
-	var key []byte
-	if err := localApp.Store.DB.QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); err != nil {
+	priv, err := localApp.Store.RemotePrivateKey()
+	if err != nil {
 		t.Fatal(err)
 	}
-	priv := ed25519.PrivateKey(key)
 	pi := p.PairInput{
 		Code:     params.Code,
 		Name:     "MacBook",

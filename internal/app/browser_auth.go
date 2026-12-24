@@ -11,14 +11,25 @@ import (
 	"time"
 
 	"lever/internal/device"
+	"lever/internal/secretstore"
+	"lever/internal/store"
 )
+
+const browserExtensionSecretKey = "browser:playwright-extension"
 
 // A cleared CLI token intentionally suppresses fallback to a saved MCP token.
 // Never copy the MCP credential or change it when editing the CLI setting.
 func (a *App) browserToken() (string, error) {
-	data, err := os.ReadFile(filepath.Join(a.Store.Dir, "playwright-extension.token"))
-	if !errors.Is(err, os.ErrNotExist) {
-		return string(data), err
+	if a.Store.Secrets != nil {
+		raw, ok, err := a.Store.Secrets.Get(store.HostSecretNamespace, browserExtensionSecretKey)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			tok := string(raw)
+			clear(raw)
+			return tok, nil
+		}
 	}
 	secrets, err := a.readMCPSecrets("playwright")
 	return normalizePlaywrightExtensionToken(secrets.Env[playwrightExtensionTokenEnv]), err
@@ -37,7 +48,7 @@ func (a *App) SetBrowserToken(raw string) error {
 	if raw != "" && (token == "" || len(token) > 16384 || strings.ContainsAny(token, "\x00\r\n\t ")) {
 		return invalid("Invalid Playwright extension token")
 	}
-	return writePrivateSecret(filepath.Join(a.Store.Dir, "playwright-extension.token"), []byte(token))
+	return a.Store.Secrets.Set(store.HostSecretNamespace, browserExtensionSecretKey, []byte(token))
 }
 
 // Only the fixed attach command receives the secret. Do not inherit project npm
@@ -113,7 +124,7 @@ func (a *App) browserStartupTabEnv(turn context.Context, dir string) []string {
 		}
 	}
 	hook := filepath.Join(a.Store.Dir, "tools", "browser-startup-tab.cjs")
-	if err := writePrivateSecret(hook, browserStartupTabHook); err != nil {
+	if err := secretstore.WritePrivateFileAtomic(hook, browserStartupTabHook); err != nil {
 		return nil
 	}
 	marker, err := os.CreateTemp(dir, ".attach-*")

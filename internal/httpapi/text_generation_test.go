@@ -87,14 +87,21 @@ func TestTextGeneratorsCRUDAndSecretIsolation(t *testing.T) {
 		t.Fatalf("unexpected created generator: %+v", created)
 	}
 
-	// Secret must live in 0600 file and NEVER in SQLite.
-	secretPath := filepath.Join(f.a.Store.Dir, "text-generator-secrets", created.ID+".json")
+	// Secret must live in encrypted 0600 vault and NEVER in SQLite or plaintext on disk.
+	secretPath := filepath.Join(f.a.Store.Dir, "secrets", "textgen.vault")
 	info, err := os.Stat(secretPath)
 	if err != nil {
-		t.Fatalf("missing secret file: %v", err)
+		t.Fatalf("missing secret vault: %v", err)
 	}
 	if perm := info.Mode().Perm(); perm != 0600 {
-		t.Fatalf("secret file perm = %o, want 0600", perm)
+		t.Fatalf("secret vault perm = %o, want 0600", perm)
+	}
+	vaultBytes, err := os.ReadFile(secretPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(vaultBytes), secret) {
+		t.Fatalf("plaintext API key leaked into encrypted vault file")
 	}
 	var rawRow string
 	if err := f.a.Store.ReadDB().QueryRow("SELECT data FROM text_generators WHERE id=?", created.ID).Scan(&rawRow); err != nil {

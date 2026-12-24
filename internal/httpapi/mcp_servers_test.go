@@ -116,13 +116,20 @@ func TestMCPServersControlPlaneCRUDProbeSecretsAndClaudeChrome(t *testing.T) {
 	if strings.Contains(rawRow, secretToken) {
 		t.Fatalf("secret leaked into SQLite row: %s", rawRow)
 	}
-	secretFile := filepath.Join(f.a.Store.Dir, "mcp-secrets", "demo-http.json")
+	secretFile := filepath.Join(f.a.Store.Dir, "secrets", "mcp.vault")
 	info, err := os.Stat(secretFile)
 	if err != nil {
-		t.Fatalf("expected private secret file at %s: %v", secretFile, err)
+		t.Fatalf("expected encrypted secret vault at %s: %v", secretFile, err)
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
-		t.Fatalf("secret file mode = %o, want 0600", info.Mode().Perm())
+		t.Fatalf("secret vault mode = %o, want 0600", info.Mode().Perm())
+	}
+	vaultBytes, err := os.ReadFile(secretFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(vaultBytes), secretToken) {
+		t.Fatalf("plaintext secret leaked into encrypted vault file")
 	}
 
 	// On-demand probe succeeds using resolved secret header.

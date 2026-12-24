@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -16,20 +17,24 @@ import (
 	"github.com/gofrs/flock"
 	"github.com/google/uuid"
 	"lever/internal/model"
+	"lever/internal/secretstore"
 	"lever/internal/sqlitedb"
 )
 
 type Store struct {
-	LiveText  LiveText
-	DeviceID  string
-	EpochID   string
-	DB        *sql.DB
-	readDB    *sql.DB
-	Dir       string
-	lock      *flock.Flock
-	publishMu sync.Mutex
-	mu        sync.Mutex
-	watchers  map[chan struct{}]struct{}
+	LiveText   LiveText
+	DeviceID   string
+	EpochID    string
+	DB         *sql.DB
+	readDB     *sql.DB
+	Dir        string
+	Secrets    *secretstore.Store
+	remotePriv ed25519.PrivateKey
+	remotePub  ed25519.PublicKey
+	lock       *flock.Flock
+	publishMu  sync.Mutex
+	mu         sync.Mutex
+	watchers   map[chan struct{}]struct{}
 }
 
 const taskSourceSyncKindColumn = "sync_kind TEXT NOT NULL DEFAULT 'both' CHECK(sync_kind IN ('issue','pr','both'))"
@@ -61,6 +66,7 @@ func OpenWithOptions(dir string, opts OpenOptions) (*Store, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
+	_ = secretstore.HardenDir(dir)
 	lock := flock.New(filepath.Join(dir, "lever.lock"))
 	locked, err := lock.TryLock()
 	if err != nil {
@@ -69,13 +75,19 @@ func OpenWithOptions(dir string, opts OpenOptions) (*Store, error) {
 	if !locked {
 		return nil, ErrInUse
 	}
-	dbPath := filepath.Join(dir, "lever.db")
-	db, err := sqlitedb.OpenWriter(dbPath, sqlitedb.OpenOptions{})
+	secrets, err := secretstore.Open(dir)
 	if err != nil {
 		_ = lock.Unlock()
 		return nil, err
 	}
-	s := &Store{DB: db, Dir: dir, lock: lock, watchers: make(map[chan struct{}]struct{})}
+	dbPath := filepath.Join(dir, "lever.db")
+	db, err := sqlitedb.OpenWriter(dbPath, sqlitedb.OpenOptions{})
+	if err != nil {
+		secrets.Close()
+		_ = lock.Unlock()
+		return nil, err
+	}
+	s := &Store{DB: db, Dir: dir, Secrets: secrets, lock: lock, watchers: make(map[chan struct{}]struct{})}
 	ctx := context.Background()
 	if err = sqlitedb.Migrate(ctx, db, storeMigrateOptions(dbPath, opts.OnMigrationProgress)); err == nil {
 		_, err = db.ExecContext(ctx, perfIndexesDDL)
@@ -201,6 +213,11 @@ func (s *Store) Close() error {
 		readErr = s.readDB.Close()
 	}
 	sqlitedb.Optimize(s.DB)
+	clear(s.remotePriv)
+	s.remotePriv = nil
+	if s.Secrets != nil {
+		s.Secrets.Close()
+	}
 	return errors.Join(readErr, s.DB.Close(), s.lock.Unlock())
 }
 

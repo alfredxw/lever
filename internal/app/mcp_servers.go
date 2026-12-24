@@ -11,7 +11,6 @@ import (
 	"maps"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -88,30 +87,21 @@ func normalizeAgentScope(raw string) (string, error) {
 	}
 }
 
-func (a *App) mcpSecretsDir() string {
-	return filepath.Join(a.Store.Dir, "mcp-secrets")
-}
-
-func (a *App) mcpSecretPath(id string) string {
-	return filepath.Join(a.mcpSecretsDir(), id+".json")
-}
-
 func (a *App) readMCPSecrets(id string) (mcpSecretsFile, error) {
 	if !mcpServerIDRe.MatchString(id) {
 		return mcpSecretsFile{}, invalid("Invalid MCP server ID")
 	}
-	raw, err := os.ReadFile(a.mcpSecretPath(id))
-	if errors.Is(err, os.ErrNotExist) {
-		return mcpSecretsFile{}, nil
-	}
-	if err != nil {
-		return mcpSecretsFile{}, err
-	}
 	var out mcpSecretsFile
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return mcpSecretsFile{}, err
+	if a.Store.Secrets != nil {
+		ok, err := a.Store.Secrets.GetJSON(secretNamespaceMCP, id, &out)
+		if err != nil {
+			return mcpSecretsFile{}, err
+		}
+		if ok {
+			return out, nil
+		}
 	}
-	return out, nil
+	return mcpSecretsFile{}, nil
 }
 
 func (a *App) writeMCPSecrets(id string, secrets mcpSecretsFile) error {
@@ -122,49 +112,16 @@ func (a *App) writeMCPSecrets(id string, secrets mcpSecretsFile) error {
 		a.removeMCPSecrets(id)
 		return nil
 	}
-	data, err := json.Marshal(secrets)
-	if err != nil {
-		return err
-	}
-	return writePrivateSecret(a.mcpSecretPath(id), data)
-}
-
-func writePrivateSecret(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".mcp-secret-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return a.Store.Secrets.SetJSON(secretNamespaceMCP, id, secrets)
 }
 
 func (a *App) removeMCPSecrets(id string) {
 	if !mcpServerIDRe.MatchString(id) {
 		return
 	}
-	_ = os.Remove(a.mcpSecretPath(id))
+	if a.Store.Secrets != nil {
+		_ = a.Store.Secrets.Delete(secretNamespaceMCP, id)
+	}
 }
 
 func normalizeMCPServerID(raw string) (string, error) {

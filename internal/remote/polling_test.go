@@ -143,11 +143,10 @@ func TestOfflineNodeProbeExponentialBackoffAndImmediateReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var localKey []byte
-	if err := a.Store.DB.QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&localKey); err != nil {
+	localPub, err := a.Store.RemotePublicKey()
+	if err != nil {
 		t.Fatal(err)
 	}
-	localPub := ed25519.PrivateKey(localKey).Public().(ed25519.PublicKey)
 	const nodeID = "offline-ssh-node"
 	peerID := p.Identity{ID: nodeID, PublicKey: pub}
 	m := p.Membership{

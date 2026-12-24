@@ -3,7 +3,6 @@ package remote
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -98,8 +97,8 @@ func (h *Host) directPeers(ctx context.Context) ([]p.ClientState, error) {
 }
 
 func (h *Host) directPeerLookup(ctx context.Context) ([]byte, []p.ClientState, error) {
-	var key []byte
-	if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT key FROM remote_identity").Scan(&key); err != nil {
+	key, err := h.App.Store.RemotePrivateKey()
+	if err != nil {
 		return nil, nil, err
 	}
 	peers, err := h.directPeers(ctx)
@@ -175,8 +174,8 @@ func (h *Host) pollNodes() {
 }
 func (h *Host) refreshNodes(ctx context.Context) bool {
 	targets := map[string]multinode.Target{}
-	var key []byte
-	if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT key FROM remote_identity").Scan(&key); err != nil || len(key) != ed25519.PrivateKeySize {
+	key, err := h.App.Store.RemotePrivateKey()
+	if err != nil {
 		return false
 	}
 	sshChanged := map[string]bool{}

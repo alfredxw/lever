@@ -306,6 +306,14 @@ func (s *Server) cliDoctor(ctx context.Context, q url.Values) (any, error) {
 			add("plugin-directory", p.ID, err == nil && fi.IsDir(), p.Directory)
 		}
 	}
+	if a.Store.Secrets != nil {
+		st := a.Store.Secrets.Status()
+		detail := st.Backend
+		if st.FallbackReason != "" {
+			detail += " (" + st.FallbackReason + ")"
+		}
+		add("secret-store", st.Backend, st.Encrypted, detail)
+	}
 	if s.Remote != nil {
 		for _, node := range s.Remote.Nodes() {
 			add("node", node.Node.NodeID, node.Node.Online, node.Route)

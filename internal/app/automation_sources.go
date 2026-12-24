@@ -160,21 +160,19 @@ func automationSecretID(ctx context.Context, q store.Queryer, id string) (string
 	return secretID, err
 }
 
-func (a *App) automationSecretPath(id string) string {
-	return filepath.Join(a.Store.Dir, "automation-secrets", id)
-}
-
 func (a *App) readAutomationSecrets(id string) (map[string]string, error) {
 	if id == "" {
 		return nil, nil
 	}
-	content, err := os.ReadFile(a.automationSecretPath(id))
+	var values map[string]string
+	ok, err := a.Store.Secrets.GetJSON(secretNamespaceAutomations, automationSourceSecretKey(id), &values)
 	if err != nil {
 		return nil, err
 	}
-	var values map[string]string
-	err = json.Unmarshal(content, &values)
-	return values, err
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return values, nil
 }
 
 func (a *App) saveAutomationSource(ctx context.Context, tx *sql.Tx, id string, secrets map[string]string, changed bool, credentials *automationCredentialChange) error {
@@ -198,11 +196,7 @@ func (a *App) saveAutomationSource(ctx context.Context, tx *sql.Tx, id string, s
 		if len(secrets) > 0 {
 			newID = ID()
 			credentials.added = newID
-			path := a.automationSecretPath(newID)
-			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-				return err
-			}
-			if err := os.WriteFile(path, []byte(store.JSON(secrets)), 0600); err != nil {
+			if err := a.Store.Secrets.SetJSON(secretNamespaceAutomations, automationSourceSecretKey(newID), secrets); err != nil {
 				return err
 			}
 		}
@@ -221,7 +215,7 @@ func (a *App) finishAutomationCredentials(change automationCredentialChange, err
 		id = change.added
 	}
 	if id != "" {
-		if err := os.Remove(a.automationSecretPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := a.Store.Secrets.Delete(secretNamespaceAutomations, automationSourceSecretKey(id)); err != nil {
 			slog.Warn("Could not remove automation credentials", "error", err)
 		}
 	}
