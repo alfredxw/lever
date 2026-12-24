@@ -324,6 +324,12 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			time.Since(lastProbeAt) >= probeInterval
 		if needProbe {
 			n.router.Probe(ctx)
+			if n.router.ConsumeHintUpgrade() {
+				// Fresh LAN endpoint hints were learned over Relay; immediately
+				// trigger a single upgrade probe while the hints are hot.
+				n.probeDirty.Store(true)
+				n.pokeWatch()
+			}
 			if n.router.RefreshShares(ctx) {
 				select {
 				case h.nodesChanged <- struct{}{}:

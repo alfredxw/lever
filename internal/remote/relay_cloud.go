@@ -1505,6 +1505,25 @@ func (m *relayCloudManager) getOrMintConnectTicket(ctx context.Context, cli *clo
 	return ct, nil
 }
 
+func (m *relayCloudManager) rememberCloudPeerLANHints(hostID string, hints []string) {
+	if hostID == "" || len(hints) == 0 || m.host == nil {
+		return
+	}
+	m.host.nodesMu.RLock()
+	n := m.host.nodes[hostID]
+	m.host.nodesMu.RUnlock()
+	if n == nil {
+		return
+	}
+	st, ok := n.router.DirectState()
+	if !ok || st.Via != nil || p.IsSSHAddr(st.LANAddr) {
+		return
+	}
+	if m.host.lanClient.RememberHostAddrs(st, hostID, hints) && n.router.Status().Route == "relay" {
+		n.wakeWatch()
+	}
+}
+
 func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID string) (net.Conn, error) {
 	var cloudErr error
 	ccfg := m.loadCloudConfig(ctx)
@@ -1518,6 +1537,9 @@ func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID s
 		} else {
 			ct, err := m.getOrMintConnectTicket(ctx, cli, targetHostID, false)
 			if err == nil {
+				if len(ct.TargetLANHints) > 0 {
+					m.rememberCloudPeerLANHints(targetHostID, ct.TargetLANHints)
+				}
 				dialCT := func(t cloudclient.ConnectTicket) (net.Conn, error) {
 					endpoint := strings.TrimRight(t.Relay.Endpoint, "/")
 					quicPort := t.Relay.QUICPort
@@ -1835,11 +1857,15 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 		m.purgeRevokedCloudDevice(ctx, staleID)
 	}
 
-	// Attempt zero-code handshake with verified online cloud hosts so they appear in remote_peers.
+	// Attempt zero-code handshake with verified online cloud hosts so they appear in remote_peers,
+	// and feed fresh LAN endpoint hints to lanclient so existing peers upgrade off Relay without mDNS.
 	if cfg.Endorsed {
 		for _, d := range verified {
 			if d.ID == cli.DeviceID || (d.Role != "workstation" && d.Role != "executor") {
 				continue
+			}
+			if len(d.LANHints) > 0 {
+				m.rememberCloudPeerLANHints(d.ID, d.LANHints)
 			}
 			go m.ensureCloudPeerPaired(m.host.ctx, cfg.AccountID, d)
 		}

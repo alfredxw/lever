@@ -573,3 +573,105 @@ func TestMobileRequestJSONRetriesOnMismatched304OrRotatedGrant(t *testing.T) {
 		t.Fatalf("rotated grant 304 retry: raw=%s err=%v requests=%d", raw, err, requests.Load())
 	}
 }
+
+func TestRecordProbeFeedsLANHintsAndUpgradesOffRelay(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+	hostIdent := p.Identity{ID: hostID, PublicKey: hostPub}
+
+	grant := p.IssueGrant(p.Grant{
+		HubID:      hostID,
+		SpaceID:    hostID,
+		UserID:     "local",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       hostIdent,
+		Policy:     1,
+		Expires:    time.Now().Add(time.Hour).Unix(),
+	}, hostPriv)
+
+	sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	leaf := x509.Certificate{
+		SerialNumber: sn,
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, &leaf, &leaf, hostPub, hostPriv)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveLANAddr := ln.Addr().String()
+	var relayDials atomic.Int32
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/host" {
+			_ = json.NewEncoder(w).Encode(p.Device{
+				Identity: hostIdent,
+				Node: &p.NodeDescriptor{
+					NodeID:                hostID,
+					PublicKey:             hostPub,
+					ProtocolVersion:       p.Version,
+					MinCompatibleProtocol: p.Version,
+					Features:              []string{p.FeaturePeer},
+					LANAddrs:              []string{liveLANAddr},
+					Online:                true,
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	})}
+	go srv.Serve(tls.NewListener(ln, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: hostPriv}},
+	}))
+	defer srv.Close()
+
+	// Start with no saved LAN address and mDNS disabled (empty discovery), forcing
+	// initial connection over Relay. The Relay /host response advertises liveLANAddr.
+	st := p.ClientState{
+		Direct:      true,
+		LANAddr:     "",
+		Key:         ctrlPriv,
+		DirectGrant: grant,
+		Membership:  p.Membership{Hub: hostIdent, SpaceID: hostID, UserID: "local", DeviceID: ctrlID, Role: p.Controller},
+	}
+	lan := &lanclient.Client{
+		LANFastFallbackTimeout:  80 * time.Millisecond,
+		RelayLANReprobeInterval: time.Hour, // Must NOT rely on timer expiry; hint update resets it immediately.
+		DiscoverAddrs: func(ctx context.Context, _ string) ([]string, error) {
+			return nil, errors.New("mdns blocked")
+		},
+		CanDialRelay: func(string) bool { return true },
+		DialCustom: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			relayDials.Add(1)
+			return (&net.Dialer{}).DialContext(ctx, "tcp", liveLANAddr)
+		},
+	}
+
+	node := New(Target{Info: p.Device{Identity: hostIdent}, LAN: &st}, lan)
+	node.Probe(t.Context())
+	if s := node.Status(); s.Route != "relay" {
+		t.Fatalf("expected initial route=relay when mDNS is blocked, got %+v", s)
+	}
+	if !node.ConsumeHintUpgrade() {
+		t.Fatal("expected ConsumeHintUpgrade=true after learning fresh LANAddrs over Relay")
+	}
+
+	// Second probe immediately upgrades to direct LAN using remembered LANAddrs (zero new relay dials).
+	beforeRelayDials := relayDials.Load()
+	node.Probe(t.Context())
+	if s := node.Status(); s.Route != "lan" {
+		t.Fatalf("expected immediate upgrade to route=lan via remembered LANAddrs, got %+v", s)
+	}
+	if relayDials.Load() != beforeRelayDials {
+		t.Fatalf("expected no additional relay dial after LAN upgrade, before=%d after=%d", beforeRelayDials, relayDials.Load())
+	}
+	if node.ConsumeHintUpgrade() {
+		t.Fatal("expected ConsumeHintUpgrade=false once hints are unchanged")
+	}
+}
+

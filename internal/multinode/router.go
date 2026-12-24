@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -75,6 +76,11 @@ type Node struct {
 	mobileOverview       mobileSnapshot
 	mobileHistory        map[string]mobileSnapshot
 	mobileHistoryLRU     []string
+	hintUpgradePending   atomic.Bool
+}
+
+func (n *Node) ConsumeHintUpgrade() bool {
+	return n.hintUpgradePending.Swap(false)
 }
 
 func New(t Target, lan *lanclient.Client) *Node { return &Node{target: t, lan: lan} }
@@ -249,10 +255,14 @@ func classifyDisconnect(err error, accessMode string) (stage, reason string) {
 func (n *Node) recordProbe(t Target, direct p.Device, directErr error, lanTime time.Duration) {
 	st := t.LAN
 	accessMode, cloudManaged := n.accessModeFor(t)
+	lanOK := directErr == nil && isValidLANDevice(direct, t.Info)
+	hintsChanged := false
+	if lanOK && st != nil && st.Via == nil && !p.IsSSHAddr(st.LANAddr) && n.lan != nil && direct.Node != nil && len(direct.Node.LANAddrs) > 0 {
+		hintsChanged = n.lan.RememberHostAddrs(*st, t.Info.ID, direct.Node.LANAddrs)
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	now := time.Now()
-	lanOK := directErr == nil && isValidLANDevice(direct, t.Info)
 	var response *p.HTTPError
 	lanRevoked := st != nil && errors.As(directErr, &response) && response.Revoked
 	if lanOK {
@@ -265,6 +275,9 @@ func (n *Node) recordProbe(t Target, direct p.Device, directErr error, lanTime t
 			route = "ssh"
 		} else if p.IsRelayAddr(n.lan.ActiveRouteAddress(*st, t.Info.ID)) {
 			route = "relay"
+		}
+		if hintsChanged && route == "relay" {
+			n.hintUpgradePending.Store(true)
 		}
 		if n.lastRoute != route {
 			n.lastRoute = route

@@ -322,6 +322,15 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			continue
 		}
 
+		if dr.st.Via == nil && !p.IsSSHAddr(dr.st.LANAddr) && len(info.Node.LANAddrs) > 0 {
+			if dr.core.lan.RememberHostAddrs(dr.st, dr.nodeID, info.Node.LANAddrs) &&
+				p.IsRelayAddr(dr.core.lan.ActiveRouteAddress(dr.st, dr.nodeID)) {
+				if upgraded, uerr := dr.core.lan.ProbeHost(ctx, dr.st, dr.nodeID); uerr == nil && upgraded.Node != nil {
+					info = upgraded
+				}
+			}
+		}
+
 		dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
 		target, err := dr.core.lan.DirectRealtimeTarget(dialCtx, dr.st, dr.nodeID)
 		dialCancel()

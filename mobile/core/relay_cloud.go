@@ -466,6 +466,22 @@ func wrapMobileRelayDialError(err error, cloudMode bool, endpoint string) error 
 	return &p.TransportError{Stage: stage, Message: message, Err: err}
 }
 
+func (c *core) rememberMobilePeerLANHints(hostID string, hints []string) bool {
+	if hostID == "" || len(hints) == 0 {
+		return false
+	}
+	acc, err := c.accounts()
+	if err != nil {
+		return false
+	}
+	for _, peer := range acc.DirectPeers() {
+		if peer.Membership.Hub.ID == hostID && peer.Via == nil && !p.IsSSHAddr(peer.LANAddr) {
+			return c.lan.RememberHostAddrs(peer, hostID, hints)
+		}
+	}
+	return false
+}
+
 func (c *core) dialRelayPeer(ctx context.Context, hostID, addr string) (net.Conn, error) {
 	target := hostID
 	if p.IsRelayAddr(addr) {
@@ -482,6 +498,9 @@ func (c *core) dialRelayPeer(ctx context.Context, hostID, addr string) (net.Conn
 		} else {
 			ct, err := c.getOrMintMobileConnectTicket(ctx, cli, target, nil)
 			if err == nil {
+				if len(ct.TargetLANHints) > 0 {
+					c.rememberMobilePeerLANHints(target, ct.TargetLANHints)
+				}
 				dialCT := func(t cloudclient.ConnectTicket) (net.Conn, error) {
 					route := mobileTicketRoute(t)
 					var tlsCfg *tls.Config
@@ -2365,6 +2384,9 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 		keepHostIDs[dev.ID] = true
 		if peer, ok := pairedPeers[dev.ID]; ok && peer.DirectGrant != "" && bytes.Equal(peer.Membership.Hub.PublicKey, dev.PublicKey) {
 			alreadyPaired++
+			if len(dev.LANHints) > 0 && peer.Via == nil && !p.IsSSHAddr(peer.LANAddr) {
+				c.lan.RememberHostAddrs(peer, dev.ID, dev.LANHints)
+			}
 			if !slices.Equal(peer.LANAddrs, dev.LANHints) || peer.CloudAccountID != cfg.AccountID {
 				hintUpdates = append(hintUpdates, dev)
 			}

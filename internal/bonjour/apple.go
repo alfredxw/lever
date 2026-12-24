@@ -113,7 +113,7 @@ static DNSServiceErrorType lever_resolve(const char *name, int milliseconds, int
         }
         int wait_ms = (int)((end - now) / 1000000ULL);
         if (wait_ms <= 0) wait_ms = 1;
-        if (reply->settled && wait_ms > 50) wait_ms = 50;
+        if (reply->settled && wait_ms > 15) wait_ms = 15;
         int rc = lever_poll_wait(dns_fd, cancel_fd, wait_ms);
         if (rc == -2) {
             error = kDNSServiceErr_Timeout;
@@ -182,7 +182,7 @@ static DNSServiceErrorType lever_getaddrinfo(const char *host, uint32_t iface, i
         }
         int wait_ms = (int)((end - now) / 1000000ULL);
         if (wait_ms <= 0) wait_ms = 1;
-        if (out->settled && wait_ms > 50) wait_ms = 50;
+        if (out->settled && wait_ms > 15) wait_ms = 15;
         int rc = lever_poll_wait(dns_fd, cancel_fd, wait_ms);
         if (rc == -2) {
             error = kDNSServiceErr_Timeout;

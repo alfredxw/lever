@@ -41,8 +41,8 @@ const (
 var (
 	lanResponseHeaderTimeout   = 6 * time.Second
 	relayResponseHeaderTimeout = 12 * time.Second
-	lanHTTP2SendPingTimeout    = 10 * time.Second
-	lanHTTP2PingTimeout        = 4 * time.Second
+	lanHTTP2SendPingTimeout    = 5 * time.Second
+	lanHTTP2PingTimeout        = 2 * time.Second
 	relayHTTP2SendPingTimeout  = 12 * time.Second
 	relayHTTP2PingTimeout      = 5 * time.Second
 	cachedLANProbeTimeout      = 2500 * time.Millisecond
@@ -202,10 +202,11 @@ func (c *Client) RememberHost(st p.ClientState, host, token string) {
 
 // RememberHostAddrs stores Hub-distributed (untrusted) LAN endpoint hints for a
 // Host so clients on mDNS-restricted networks can still upgrade directly to LAN
-// after verifying the Host's Ed25519 leaf certificate.
-func (c *Client) RememberHostAddrs(st p.ClientState, host string, addrs []string) {
+// after verifying the Host's Ed25519 leaf certificate. It returns true when the
+// stored non-empty hint set changed.
+func (c *Client) RememberHostAddrs(st p.ClientState, host string, addrs []string) bool {
 	if host == "" {
-		return
+		return false
 	}
 	clean := p.SanitizePeerAddrs(addrs)
 	key := routeKey(st, host)
@@ -213,10 +214,10 @@ func (c *Client) RememberHostAddrs(st p.ClientState, host string, addrs []string
 	defer c.mu.Unlock()
 	if len(clean) == 0 {
 		delete(c.hints, key)
-		return
+		return false
 	}
 	if slices.Equal(c.hints[key], clean) {
-		return
+		return false
 	}
 	if c.hints == nil {
 		c.hints = make(map[string][]string)
@@ -229,6 +230,7 @@ func (c *Client) RememberHostAddrs(st p.ClientState, host string, addrs []string
 		r.relayReprobeAfter = time.Time{}
 		c.routes[key] = r
 	}
+	return true
 }
 
 // Forget drops grants, hints, and transports from an explicitly detached pairing.
@@ -1071,18 +1073,27 @@ func (c *Client) ProbeHost(ctx context.Context, st p.ClientState, host string) (
 	if err := ctx.Err(); err != nil {
 		return p.Device{}, err
 	}
-	viaRelay := !p.IsSSHAddr(st.LANAddr) && !relayFallbackDisabled(ctx) && c.DialCustom != nil &&
+	noRelay := relayFallbackDisabled(ctx)
+	viaRelay := !p.IsSSHAddr(st.LANAddr) && !noRelay && c.DialCustom != nil &&
 		(p.IsRelayAddr(st.LANAddr) || (c.CanDialRelay != nil && c.CanDialRelay(host)))
+	budget := relaySetupTimeout
+	cached := probeAttemptBudgets{
+		lan:   cachedLANProbeTimeout,
+		relay: cachedRelayProbeTimeout,
+	}
+	mode := "relay"
 	if !viaRelay {
-		budget := 3500 * time.Millisecond
-		cached := probeAttemptBudgets{lan: cachedLANOnlyProbeTimeout}
+		mode = "lan"
+		budget = 3500 * time.Millisecond
+		cached = probeAttemptBudgets{lan: cachedLANOnlyProbeTimeout}
 		if st.Via != nil || p.IsSSHAddr(st.LANAddr) {
+			mode = "ssh"
 			budget = 15 * time.Second
 			cached = probeAttemptBudgets{ssh: cachedSSHProbeTimeout}
 		}
-		probe, cancel := context.WithTimeout(ctx, budget)
-		defer cancel()
-		return c.HostInfo(withProbeAttemptBudgets(WithIgnoreCooldown(probe), cached), st, host)
+		if noRelay {
+			mode += ":norelay"
+		}
 	}
 	c.mu.Lock()
 	if c.probes == nil {
@@ -1091,16 +1102,20 @@ func (c *Client) ProbeHost(ctx context.Context, st p.ClientState, host string) (
 	}
 	group := c.probes
 	c.mu.Unlock()
-	key := routeKey(st, host) + "\x00" + st.DirectGrant + "\x00" + st.LANAddr
+	viaGrant := ""
+	if st.Via != nil {
+		viaGrant = st.Via.DirectGrant
+	}
+	key := routeKey(st, host) + "\x00" + mode + "\x00" + st.DirectGrant + "\x00" + st.LANAddr + "\x00" + viaGrant
 	// A caller leaving the foreground must not cancel another caller's check.
 	result := group.DoChan(key, func() (any, error) {
-		probe, cancel := context.WithTimeout(group.ctx, relaySetupTimeout)
+		probe, cancel := context.WithTimeout(group.ctx, budget)
 		defer cancel()
-		cached := probeAttemptBudgets{
-			lan:   cachedLANProbeTimeout,
-			relay: cachedRelayProbeTimeout,
+		reqCtx := withProbeAttemptBudgets(WithIgnoreCooldown(probe), cached)
+		if noRelay {
+			reqCtx = WithDisableRelayFallback(reqCtx)
 		}
-		return c.HostInfo(withProbeAttemptBudgets(WithIgnoreCooldown(probe), cached), st, host)
+		return c.HostInfo(reqCtx, st, host)
 	})
 	select {
 	case <-ctx.Done():
