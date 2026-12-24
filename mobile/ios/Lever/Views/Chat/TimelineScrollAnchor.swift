@@ -2634,6 +2634,7 @@ where Item.ID == String {
     // MARK: - UIScrollViewDelegate
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        resignEmptyTextViewFirstResponders(in: collectionView)
         hasUserScrolled = true
         layout.clearInlineResize()
         layout.isUserInteracting = true
@@ -2863,6 +2864,22 @@ where Item.ID == String {
             return true
         }
         return false
+    }
+
+    /// Resigns any non-editable `UITextView` stuck as first responder with an empty selection
+    /// so stale responder state never interferes with scrolling or subsequent tap handling,
+    /// while preserving intentional non-empty text selections across short scrolls.
+    private func resignEmptyTextViewFirstResponders(in view: UIView) {
+        if let textView = view as? UITextView,
+           !textView.isEditable,
+           textView.isFirstResponder,
+           textView.selectedRange.length == 0 {
+            _ = textView.resignFirstResponder()
+            return
+        }
+        for subview in view.subviews {
+            resignEmptyTextViewFirstResponders(in: subview)
+        }
     }
 
     private func hasRecentInlineResizeTap() -> Bool {

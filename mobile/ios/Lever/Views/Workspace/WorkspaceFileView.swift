@@ -715,6 +715,7 @@ private struct HighlightedCodeView: View {
                     .textual.highlighterTheme(Self.theme)
                     .textual.codeBlockStyle(FullBleedCodeBlockStyle(wordWrap: wordWrap))
                     .textual.textSelection(.enabled)
+                    .hardenEmbeddedTextSelectionForScrolling()
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 Text(verbatim: text)

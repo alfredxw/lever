@@ -2555,6 +2555,7 @@ private final class EditMenuAnchorUIView: UIView, UIGestureRecognizerDelegate, U
     private weak var attachedContainer: UIView?
     private var lastSourcePoint: CGPoint = .zero
     private var menuPresented = false
+    private var touchStartScrollOffsets: [InlineTextSelectionScrollGuard.ScrollOffsetSnapshot] = []
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -2635,6 +2636,7 @@ private final class EditMenuAnchorUIView: UIView, UIGestureRecognizerDelegate, U
             container.removeGestureRecognizer(longPressGesture)
             attachedContainer = nil
         }
+        touchStartScrollOffsets.removeAll(keepingCapacity: true)
         Self.allAttached.remove(self)
     }
 
@@ -2716,9 +2718,26 @@ private final class EditMenuAnchorUIView: UIView, UIGestureRecognizerDelegate, U
         guard let touchView = touch.view, !isExcludedInteractiveView(touchView) else {
             return false
         }
+        let ancestors = InlineTextSelectionScrollGuard.enclosingScrollViews(of: self)
+        if ancestors.contains(where: InlineTextSelectionScrollGuard.isScrollViewActivelyMoving) {
+            touchStartScrollOffsets.removeAll(keepingCapacity: true)
+            return false
+        }
         let point = touch.location(in: self)
         guard bounds.contains(point) else { return false }
-        return !hasSmallerOverlappingAnchor(for: touch)
+        guard !hasSmallerOverlappingAnchor(for: touch) else { return false }
+        touchStartScrollOffsets = InlineTextSelectionScrollGuard.snapshotOffsets(of: ancestors)
+        return true
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === longPressGesture {
+            if InlineTextSelectionScrollGuard.isAnyEnclosingScrollViewMoving(of: self)
+                || InlineTextSelectionScrollGuard.hasAnySnapshotMoved(touchStartScrollOffsets) {
+                return false
+            }
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
     @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
@@ -4481,12 +4500,7 @@ private final class InlineSelectableTextViewPool {
         textView.onMoveToWindow = nil
         textView.onDidResignFirstResponder = nil
         textView.delegate = nil
-        if textView.isFirstResponder {
-            _ = textView.resignFirstResponder()
-        }
-        if textView.selectedRange.length > 0 {
-            textView.selectedRange = NSRange(location: 0, length: 0)
-        }
+        textView.prepareForPoolReuse()
         guard pool.count < maxPoolSize else {
             textView.attributedText = nil
             textView.currentContentKey = ""
@@ -4508,7 +4522,200 @@ private final class InlineSelectableTextViewPool {
     }
 }
 
-private final class InlineSelectableUITextView: UITextView {
+/// Shared scroll-safety guard for non-editable `UITextView` and `UITextInteraction` surfaces
+/// hosted inside vertical/horizontal scroll containers (`UICollectionView` / `ScrollView`).
+///
+/// UIKit's default non-editable `UITextInteraction` installs both `UITapAndAHalfRecognizer`
+/// (`allowableMovement = 60pt`, `minimumFinalPressDuration = 0.15s`) and a 2-tap
+/// `UITextTapRecognizer` (`doubleTapInUneditable:`) with no failure dependency on ancestor
+/// scroll views. Stopping scroll deceleration or performing consecutive scroll touches can
+/// trip either recognizer without any long-press, locking the finger into range-adjustment
+/// drag selection (`UITextRangeAdjustmentGestureRecognizer.shouldBeRequiredToFail(by:)`).
+/// Disabling those two non-long-press triggers and gating loupe refinement on scroll stillness
+/// eliminates accidental selection while preserving explicit long-press selection, grabber
+/// handle dragging, copy/edit menus, link taps (with zero double-tap delay), and link previews.
+@MainActor
+enum InlineTextSelectionScrollGuard {
+    struct ScrollOffsetSnapshot {
+        weak var scrollView: UIScrollView?
+        let offset: CGPoint
+    }
+
+    static func isAccidentalScrollSelectionGesture(_ gesture: UIGestureRecognizer) -> Bool {
+        if let name = gesture.name {
+            if name == "UITextInteractionNameTapAndAHalf" || name == "UITextInteractionNameDoubleTap" {
+                return true
+            }
+        }
+        if let tap = gesture as? UITapGestureRecognizer,
+           tap.numberOfTapsRequired >= 2,
+           gesture.delegate is UITextInteraction {
+            return true
+        }
+        if !(gesture is UITapGestureRecognizer),
+           !(gesture is UILongPressGestureRecognizer),
+           !(gesture is UIPanGestureRecognizer),
+           gesture.delegate is UITextInteraction {
+            return true
+        }
+        return false
+    }
+
+    static func disableAccidentalScrollSelectionGestures(in view: UIView) {
+        for interaction in view.interactions {
+            guard let textInteraction = interaction as? UITextInteraction else { continue }
+            for gesture in textInteraction.gesturesForFailureRequirements {
+                if isAccidentalScrollSelectionGesture(gesture) && gesture.isEnabled {
+                    gesture.isEnabled = false
+                }
+            }
+        }
+        for gesture in view.gestureRecognizers ?? [] {
+            if isAccidentalScrollSelectionGesture(gesture) && gesture.isEnabled {
+                gesture.isEnabled = false
+            }
+        }
+    }
+
+    static func disableAccidentalScrollSelectionGesturesRecursively(in root: UIView) {
+        if root is UITextField {
+            return
+        }
+        if let textView = root as? UITextView, textView.isEditable {
+            return
+        }
+        if root is UITextInput {
+            disableAccidentalScrollSelectionGestures(in: root)
+        }
+        for subview in root.subviews {
+            disableAccidentalScrollSelectionGesturesRecursively(in: subview)
+        }
+    }
+
+    static func enclosingScrollViews(of view: UIView) -> [UIScrollView] {
+        var result: [UIScrollView] = []
+        var current = view.superview
+        while let candidate = current {
+            if let scrollView = candidate as? UIScrollView {
+                result.append(scrollView)
+            }
+            current = candidate.superview
+        }
+        return result
+    }
+
+    static func isScrollViewActivelyMoving(_ scrollView: UIScrollView) -> Bool {
+        if scrollView.isDragging || scrollView.isDecelerating {
+            return true
+        }
+        let panState = scrollView.panGestureRecognizer.state
+        return panState == .began || panState == .changed
+    }
+
+    static func isAnyEnclosingScrollViewMoving(of view: UIView) -> Bool {
+        var current = view.superview
+        while let candidate = current {
+            if let scrollView = candidate as? UIScrollView, isScrollViewActivelyMoving(scrollView) {
+                return true
+            }
+            current = candidate.superview
+        }
+        return false
+    }
+
+    static func snapshotOffsets(of scrollViews: [UIScrollView]) -> [ScrollOffsetSnapshot] {
+        scrollViews.map { ScrollOffsetSnapshot(scrollView: $0, offset: $0.contentOffset) }
+    }
+
+    static func hasAnySnapshotMoved(_ snapshots: [ScrollOffsetSnapshot], threshold: CGFloat = 2.0) -> Bool {
+        for snap in snapshots {
+            guard let sv = snap.scrollView else { continue }
+            if abs(sv.contentOffset.x - snap.offset.x) > threshold
+                || abs(sv.contentOffset.y - snap.offset.y) > threshold {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// Zero-hit-test modifier that disables accidental `UITapAndAHalf` / double-tap selection
+/// recognizers on embedded non-editable `UITextInput` views (such as `Textual`'s
+/// `UITextInteractionView`) inside scroll containers without intercepting any touches.
+extension View {
+    func hardenEmbeddedTextSelectionForScrolling() -> some View {
+        background(EmbeddedTextSelectionHardenerView())
+    }
+}
+
+private struct EmbeddedTextSelectionHardenerView: UIViewRepresentable {
+    func makeUIView(context: Context) -> HardenerAnchorView {
+        HardenerAnchorView()
+    }
+
+    func updateUIView(_ uiView: HardenerAnchorView, context: Context) {
+        uiView.scheduleHarden()
+    }
+
+    final class HardenerAnchorView: UIView {
+        private var hardenScheduled = false
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            isOpaque = false
+            isUserInteractionEnabled = false
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            nil
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                scheduleHarden()
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if window != nil {
+                scheduleHarden()
+            }
+        }
+
+        func scheduleHarden() {
+            guard window != nil, !hardenScheduled else { return }
+            hardenScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.hardenScheduled = false
+                guard self.window != nil, let container = self.resolveScanRoot() else { return }
+                InlineTextSelectionScrollGuard.disableAccidentalScrollSelectionGesturesRecursively(in: container)
+            }
+        }
+
+        private func resolveScanRoot() -> UIView? {
+            var current = superview
+            var fallback = superview
+            while let candidate = current, !(candidate is UIWindow) {
+                if candidate is UIScrollView || candidate is UICollectionViewCell || candidate is UITableViewCell {
+                    return candidate
+                }
+                fallback = candidate
+                current = candidate.superview
+            }
+            return fallback
+        }
+    }
+}
+
+private final class InlineSelectableUITextView: UITextView, UITextInteractionDelegate {
     var linkColorProvider: UIColor = UIColor(LeverTheme.syncBlue)
     var currentContentKey: String = ""
     var lastThemeIsUserBubble: Bool?
@@ -4516,8 +4723,13 @@ private final class InlineSelectableUITextView: UITextView {
     var onMoveToWindow: (() -> Void)?
     var onDidResignFirstResponder: (() -> Void)?
 
+    private var lastTouchEventTimestamp: TimeInterval = -1
+    private var touchStartedDuringScroll = false
+    private var touchStartScrollOffsets: [InlineTextSelectionScrollGuard.ScrollOffsetSnapshot] = []
+
     override init(frame: CGRect, textContainer: NSTextContainer?) {
         super.init(frame: frame, textContainer: textContainer)
+        hardenSelectionGestures()
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: InlineSelectableUITextView, _) in
             self.applyDynamicLinkAttributes()
             self.setNeedsDisplay()
@@ -4536,6 +4748,91 @@ private final class InlineSelectableUITextView: UITextView {
         gestureRecognizers?.contains { $0.state == .began || $0.state == .changed } ?? false
     }
 
+    func hardenSelectionGestures() {
+        for interaction in interactions {
+            guard let textInteraction = interaction as? UITextInteraction else { continue }
+            if type(of: textInteraction) == UITextInteraction.self, textInteraction.delegate == nil {
+                textInteraction.delegate = self
+            }
+        }
+        InlineTextSelectionScrollGuard.disableAccidentalScrollSelectionGestures(in: self)
+        if textDragInteraction?.isEnabled == true {
+            textDragInteraction?.isEnabled = false
+        }
+    }
+
+    func clearSelectionSynchronously() {
+        let hasNonEmptyRange = selectedRange.length > 0
+            || (selectedTextRange.map { !$0.isEmpty } ?? false)
+        guard hasNonEmptyRange else { return }
+        selectedTextRange = nil
+        if selectedRange.length > 0 {
+            selectedRange = NSRange(location: 0, length: 0)
+        }
+    }
+
+    func resetTouchScrollTracking() {
+        lastTouchEventTimestamp = -1
+        touchStartedDuringScroll = false
+        touchStartScrollOffsets.removeAll(keepingCapacity: true)
+    }
+
+    func prepareForPoolReuse() {
+        if isFirstResponder {
+            _ = resignFirstResponder()
+        }
+        clearSelectionSynchronously()
+        resetTouchScrollTracking()
+        for gesture in gestureRecognizers ?? [] where gesture.state == .began || gesture.state == .changed {
+            gesture.isEnabled = false
+            gesture.isEnabled = true
+        }
+        hardenSelectionGestures()
+    }
+
+    override func addInteraction(_ interaction: any UIInteraction) {
+        super.addInteraction(interaction)
+        hardenSelectionGestures()
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        if hit != nil, let event, event.type == .touches {
+            let ancestors = InlineTextSelectionScrollGuard.enclosingScrollViews(of: self)
+            let movingNow = ancestors.contains(where: InlineTextSelectionScrollGuard.isScrollViewActivelyMoving)
+            if event.timestamp != lastTouchEventTimestamp {
+                lastTouchEventTimestamp = event.timestamp
+                touchStartedDuringScroll = movingNow
+                touchStartScrollOffsets = InlineTextSelectionScrollGuard.snapshotOffsets(of: ancestors)
+            } else if movingNow {
+                touchStartedDuringScroll = true
+            }
+        }
+        return hit
+    }
+
+    func interactionShouldBegin(_ interaction: UITextInteraction, at point: CGPoint) -> Bool {
+        let gestures = interaction.gesturesForFailureRequirements
+        if !gestures.isEmpty && gestures.allSatisfy(InlineTextSelectionScrollGuard.isAccidentalScrollSelectionGesture) {
+            return false
+        }
+        if !gestures.isEmpty && gestures.allSatisfy({ $0 is UITapGestureRecognizer }) {
+            // Non-editable tap interaction (SingleTap): only allow when clearing an active selection
+            // or resigning first responder so plain taps never build repeated-tap selection history.
+            // Link taps route via `_UITextMenuLinkInteraction` and bypass this delegate.
+            return selectedRange.length > 0 || isFirstResponder
+        }
+        if gestures.contains(where: { $0 is UILongPressGestureRecognizer }) {
+            if touchStartedDuringScroll
+                || InlineTextSelectionScrollGuard.isAnyEnclosingScrollViewMoving(of: self)
+                || InlineTextSelectionScrollGuard.hasAnySnapshotMoved(touchStartScrollOffsets) {
+                return false
+            }
+            return true
+        }
+        return !InlineTextSelectionScrollGuard.isAnyEnclosingScrollViewMoving(of: self)
+    }
+
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         if action == #selector(selectAll(_:)) {
             let total = attributedText?.length ?? 0
@@ -4548,21 +4845,32 @@ private final class InlineSelectableUITextView: UITextView {
         super.didMoveToWindow()
         if window != nil {
             applyDynamicLinkAttributes()
+            hardenSelectionGestures()
             onMoveToWindow?()
-        } else if isFirstResponder {
-            _ = resignFirstResponder()
+        } else {
+            resetTouchScrollTracking()
+            clearSelectionSynchronously()
+            if isFirstResponder {
+                _ = resignFirstResponder()
+            }
         }
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let didBecome = super.becomeFirstResponder()
+        hardenSelectionGestures()
+        return didBecome
     }
 
     override func resignFirstResponder() -> Bool {
         let didResign = super.resignFirstResponder()
+        hardenSelectionGestures()
         if didResign {
+            clearSelectionSynchronously()
             let callback = onDidResignFirstResponder
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.isFirstResponder else { return }
-                if self.selectedRange.length > 0 {
-                    self.selectedRange = NSRange(location: 0, length: 0)
-                }
+                self.clearSelectionSynchronously()
                 callback?()
             }
         }
@@ -4641,9 +4949,7 @@ private struct InlineSelectableTextView: UIViewRepresentable {
             if textView.isFirstResponder {
                 _ = textView.resignFirstResponder()
             }
-            if textView.selectedRange.length > 0 {
-                textView.selectedRange = NSRange(location: 0, length: 0)
-            }
+            textView.clearSelectionSynchronously()
             textView.attributedText = attributedText
             textView.currentContentKey = cacheKey
             coordinator.lastCacheKey = cacheKey
@@ -4844,16 +5150,35 @@ private struct InlineSelectableTextView: UIViewRepresentable {
                 hadNonEmptySelection = true
                 return
             }
-            guard hadNonEmptySelection, autoResignWhenSelectionClears else { return }
+            guard autoResignWhenSelectionClears else { return }
+            guard hadNonEmptySelection || (!autoFocusOnAppear && textView.isFirstResponder) else { return }
             hadNonEmptySelection = false
-            DispatchQueue.main.async { [weak textView] in
-                guard let inline = textView as? InlineSelectableUITextView,
+            if let inline = textView as? InlineSelectableUITextView {
+                scheduleResignIfEmpty(on: inline, attemptsRemaining: 5)
+            }
+        }
+
+        private func scheduleResignIfEmpty(on inline: InlineSelectableUITextView, attemptsRemaining: Int) {
+            let delay: TimeInterval = attemptsRemaining == 5 ? 0 : 0.08
+            let work: @MainActor () -> Void = { [weak self, weak inline] in
+                guard let self, let inline,
+                      self.autoResignWhenSelectionClears,
                       inline.isFirstResponder,
-                      inline.selectedRange.length == 0,
-                      !inline.hasActiveGesture else {
+                      inline.selectedRange.length == 0 else {
+                    return
+                }
+                if inline.hasActiveGesture {
+                    if attemptsRemaining > 1 {
+                        self.scheduleResignIfEmpty(on: inline, attemptsRemaining: attemptsRemaining - 1)
+                    }
                     return
                 }
                 _ = inline.resignFirstResponder()
+            }
+            if delay == 0 {
+                DispatchQueue.main.async(execute: work)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
             }
         }
 
@@ -5921,6 +6246,7 @@ private struct InlineSelectableFallbackBlockView: View {
                 .textual.emojiAttachmentLoader(emptyEmojiLoader)
                 .textual.highlighterTheme(theme)
                 .fixedSize(horizontal: false, vertical: true)
+                .hardenEmbeddedTextSelectionForScrolling()
                 .modifier(
                     LeverTextEditMenuModifier(
                         text: copyText,
