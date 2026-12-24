@@ -101,6 +101,44 @@ struct RemoteDesktopStatus: Decodable, Sendable {
     }
 }
 
+struct RemoteBrowserTabInfo: Codable, Sendable, Equatable, Identifiable {
+    let id: String
+    let title: String
+    let url: String
+    let active: Bool
+}
+
+struct RemoteBrowserSessionSummary: Decodable, Sendable, Equatable, Identifiable {
+    let sessionId: String?
+    let sessionName: String
+    let backend: String
+    let title: String?
+    let url: String?
+    let tabCount: Int?
+    let active: Bool?
+
+    var id: String { sessionName }
+}
+
+struct RemoteBrowserStatus: Decodable, Sendable, Equatable {
+    let enabled: Bool
+    let mode: String
+    let ready: Bool
+    let connected: Bool
+    let hasToken: Bool?
+    let os: String
+    let sessionId: String?
+    let sessionName: String?
+    let reasonCode: String?
+    let note: String?
+    let recovery: [String]?
+    let sessions: [RemoteBrowserSessionSummary]?
+
+    var canOpen: Bool {
+        enabled && (mode == "extension" || mode == "standalone" || mode == "ego-lite")
+    }
+}
+
 struct MobilePortForwardInfo: Codable, Sendable, Equatable, Identifiable {
     let id: String
     let nodeId: String
@@ -155,6 +193,10 @@ enum InitialWorkspaceDestination: Hashable, Identifiable {
 extension DeviceInfo {
     var supportsRemoteDesktop: Bool {
         !revoked && node?.accessLevel == "admin" && node?.features.contains("desktop_v1") == true
+    }
+
+    var supportsRemoteBrowser: Bool {
+        !revoked && node?.accessLevel == "admin" && node?.readOnlyFs != true && node?.features.contains("browser_v1") == true
     }
 
     var supportsHostFiles: Bool {
@@ -233,6 +275,33 @@ enum WorkspaceAPI {
 
     static func desktopStatus(device: String) async throws -> RemoteDesktopStatus {
         try await LeverBridge.shared.request("GET", path: "/api/nodes/\(device)/remote-desktop")
+    }
+
+    static func browserStatus(device: String, sessionId: String?) async throws -> RemoteBrowserStatus {
+        var path = "/api/nodes/\(device)/browser/status"
+        if let sessionId, !sessionId.isEmpty,
+           let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            path += "?sessionId=\(encoded)"
+        }
+        return try await LeverBridge.shared.request("GET", path: path)
+    }
+
+    static func ensureBrowserSession(device: String, sessionId: String?) async throws -> RemoteBrowserStatus {
+        struct EnsureBody: Encodable { let sessionId: String }
+        return try await LeverBridge.shared.request(
+            "POST",
+            path: "/api/nodes/\(device)/browser/sessions/ensure",
+            body: EnsureBody(sessionId: sessionId ?? "")
+        )
+    }
+
+    static func openChrome(device: String) async throws {
+        struct EmptyBody: Encodable {}
+        try await LeverBridge.shared.requestVoid(
+            "POST",
+            path: "/api/nodes/\(device)/automation/open-chrome",
+            body: EmptyBody()
+        )
     }
 
     static func listPortForwards() async throws -> [MobilePortForwardInfo] {

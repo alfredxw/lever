@@ -223,6 +223,8 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		A802A812778BFA6DBB3E9BEB /* WorksProjectsUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 858642969EE11DD4727198A9 /* WorksProjectsUI.swift */; };
 		3163E2B221EB08DE6633348A /* WorksSearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59E9E50275BF24E7A2F2B570 /* WorksSearchView.swift */; };
 		BA3C19F23602F91A4520DBC2 /* WorksView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB8B77069A42C77F77B2FA90 /* WorksView.swift */; };
+		4646E777900D7E8232568C57 /* RemoteBrowserClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C6DDFD01645E74586B1B0E5 /* RemoteBrowserClient.swift */; };
+		B93A3745EFA332010AE2D63F /* RemoteBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48729452F3332F7D3D9DD65F /* RemoteBrowserView.swift */; };
 		E62E36B416ECA772F53D7627 /* RemoteDesktopView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66F5041F63B2D7DE7C046D42 /* RemoteDesktopView.swift */; };
 		30276A299265320B20F03B87 /* UnifiedDiffView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 403E3A9FB1F38F6896AD2003 /* UnifiedDiffView.swift */; };
 		2476B065D494EEC08B3AB73E /* WorkspaceFileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBF29AE21838B9DABA3B5241 /* WorkspaceFileView.swift */; };
@@ -339,6 +341,8 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		858642969EE11DD4727198A9 /* WorksProjectsUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorksProjectsUI.swift"; path = "Lever/Views/Works/WorksProjectsUI.swift"; sourceTree = "<group>"; };
 		59E9E50275BF24E7A2F2B570 /* WorksSearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorksSearchView.swift"; path = "Lever/Views/Works/WorksSearchView.swift"; sourceTree = "<group>"; };
 		EB8B77069A42C77F77B2FA90 /* WorksView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorksView.swift"; path = "Lever/Views/Works/WorksView.swift"; sourceTree = "<group>"; };
+		8C6DDFD01645E74586B1B0E5 /* RemoteBrowserClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RemoteBrowserClient.swift"; path = "Lever/Views/Workspace/RemoteBrowserClient.swift"; sourceTree = "<group>"; };
+		48729452F3332F7D3D9DD65F /* RemoteBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RemoteBrowserView.swift"; path = "Lever/Views/Workspace/RemoteBrowserView.swift"; sourceTree = "<group>"; };
 		66F5041F63B2D7DE7C046D42 /* RemoteDesktopView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RemoteDesktopView.swift"; path = "Lever/Views/Workspace/RemoteDesktopView.swift"; sourceTree = "<group>"; };
 		403E3A9FB1F38F6896AD2003 /* UnifiedDiffView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "UnifiedDiffView.swift"; path = "Lever/Views/Workspace/UnifiedDiffView.swift"; sourceTree = "<group>"; };
 		DBF29AE21838B9DABA3B5241 /* WorkspaceFileView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorkspaceFileView.swift"; path = "Lever/Views/Workspace/WorkspaceFileView.swift"; sourceTree = "<group>"; };
@@ -463,6 +467,8 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				858642969EE11DD4727198A9 /* WorksProjectsUI.swift */,
 				59E9E50275BF24E7A2F2B570 /* WorksSearchView.swift */,
 				EB8B77069A42C77F77B2FA90 /* WorksView.swift */,
+				8C6DDFD01645E74586B1B0E5 /* RemoteBrowserClient.swift */,
+				48729452F3332F7D3D9DD65F /* RemoteBrowserView.swift */,
 				66F5041F63B2D7DE7C046D42 /* RemoteDesktopView.swift */,
 				403E3A9FB1F38F6896AD2003 /* UnifiedDiffView.swift */,
 				DBF29AE21838B9DABA3B5241 /* WorkspaceFileView.swift */,
@@ -658,6 +664,8 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				A802A812778BFA6DBB3E9BEB /* WorksProjectsUI.swift in Sources */,
 				3163E2B221EB08DE6633348A /* WorksSearchView.swift in Sources */,
 				BA3C19F23602F91A4520DBC2 /* WorksView.swift in Sources */,
+				4646E777900D7E8232568C57 /* RemoteBrowserClient.swift in Sources */,
+				B93A3745EFA332010AE2D63F /* RemoteBrowserView.swift in Sources */,
 				E62E36B416ECA772F53D7627 /* RemoteDesktopView.swift in Sources */,
 				30276A299265320B20F03B87 /* UnifiedDiffView.swift in Sources */,
 				2476B065D494EEC08B3AB73E /* WorkspaceFileView.swift in Sources */,

@@ -284,6 +284,7 @@ private struct DesktopCanvas: UIViewRepresentable {
 struct RemoteDesktopView: View {
     let device: DeviceInfo
     var onScreenshot: ((URL) -> Void)?
+    var onSwitchToBrowser: (() -> Void)? = nil
     @State private var receiver: DesktopReceiver
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
@@ -295,9 +296,14 @@ struct RemoteDesktopView: View {
     @State private var toolsHidden = false
     @State private var landscapeToken: UUID?
 
-    init(device: DeviceInfo, onScreenshot: ((URL) -> Void)? = nil) {
+    init(
+        device: DeviceInfo,
+        onScreenshot: ((URL) -> Void)? = nil,
+        onSwitchToBrowser: (() -> Void)? = nil
+    ) {
         self.device = device
         self.onScreenshot = onScreenshot
+        self.onSwitchToBrowser = onSwitchToBrowser
         _receiver = State(initialValue: DesktopReceiver(device: device.id))
     }
 
@@ -307,6 +313,12 @@ struct RemoteDesktopView: View {
             VStack(spacing: 0) {
                 if !wide {
                     LiquidGlassNavHeader(title: device.name, subtitle: receiver.privacy ? L("隐私屏 · ", "Privacy · ") + receiver.route : receiver.route, backSystemImage: "xmark", onBack: { dismiss() }) {
+                        if let onSwitchToBrowser {
+                            LiquidGlassIconButton(systemImage: "globe", accessibilityLabel: L("切换到浏览器", "Switch to Browser")) {
+                                receiver.close()
+                                onSwitchToBrowser()
+                            }
+                        }
                         if receiver.ready != nil { options.disabled(receiver.recovering) }
                     }
                 }
@@ -337,6 +349,12 @@ struct RemoteDesktopView: View {
                         }
                         if !toolsHidden {
                             LiquidGlassIconButton(systemImage: "xmark", accessibilityLabel: L("关闭", "Close")) { dismiss() }
+                            if let onSwitchToBrowser {
+                                LiquidGlassIconButton(systemImage: "globe", accessibilityLabel: L("切换到浏览器", "Switch to Browser")) {
+                                    receiver.close()
+                                    onSwitchToBrowser()
+                                }
+                            }
                             controls.disabled(receiver.recovering)
                             options.disabled(receiver.recovering)
                         }

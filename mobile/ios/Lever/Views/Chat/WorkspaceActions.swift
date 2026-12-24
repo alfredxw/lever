@@ -41,28 +41,73 @@ struct WorkspaceActions: View {
     var onSendTerminalReference: ((MessageReference) -> Void)? = nil
 
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("lever.remoteScreen.lastMode") private var savedScreenModeRaw = RemoteScreenMode.browser.rawValue
     @State private var desktopShortcutID: String?
+    @State private var browserShortcutID: String?
+    @State private var browserLiveActive = false
     @State private var showWorkspace = false
-    @State private var desktop = false
+    @State private var remoteScreenMode: RemoteScreenMode?
     @State private var terminal = false
     @State private var error: String?
 
-    private var desktopCandidateID: String? {
-        guard let device, device.online, device.supportsRemoteDesktop,
-              scenePhase != .background, !desktop, !showWorkspace else { return nil }
-        return device.id
+    private struct ScreenProbeKey: Equatable {
+        let deviceId: String
+        let sessionId: String
+        let canDesktop: Bool
+        let canBrowser: Bool
+    }
+
+    private var screenProbeKey: ScreenProbeKey? {
+        guard let device, device.online,
+              scenePhase != .background, remoteScreenMode == nil, !showWorkspace else { return nil }
+        let canDesktop = device.supportsRemoteDesktop
+        let canBrowser = device.supportsRemoteBrowser
+        guard canDesktop || canBrowser else { return nil }
+        return ScreenProbeKey(
+            deviceId: device.id,
+            sessionId: session ?? "",
+            canDesktop: canDesktop,
+            canBrowser: canBrowser
+        )
+    }
+
+    private var hasDesktopShortcut: Bool {
+        guard let key = screenProbeKey else { return false }
+        return desktopShortcutID == key.deviceId
+    }
+
+    private var hasBrowserShortcut: Bool {
+        guard let key = screenProbeKey else { return false }
+        return browserShortcutID == key.deviceId
+    }
+
+    private var preferredScreenMode: RemoteScreenMode {
+        if hasBrowserShortcut && !hasDesktopShortcut { return .browser }
+        if hasDesktopShortcut && !hasBrowserShortcut { return .desktop }
+        if browserLiveActive { return .browser }
+        return RemoteScreenMode(rawValue: savedScreenModeRaw) ?? .browser
     }
 
     var body: some View {
         actionButtons
-            .task(id: desktopCandidateID) {
-                guard let id = desktopCandidateID else {
+            .task(id: screenProbeKey) {
+                guard let key = screenProbeKey else {
                     desktopShortcutID = nil
+                    browserShortcutID = nil
+                    browserLiveActive = false
                     return
                 }
-                let status = try? await WorkspaceAPI.desktopStatus(device: id)
+                async let dStatus: RemoteDesktopStatus? = key.canDesktop
+                    ? (try? await WorkspaceAPI.desktopStatus(device: key.deviceId))
+                    : nil
+                async let bStatus: RemoteBrowserStatus? = key.canBrowser
+                    ? (try? await WorkspaceAPI.browserStatus(device: key.deviceId, sessionId: key.sessionId))
+                    : nil
+                let (desktopRes, browserRes) = await (dStatus, bStatus)
                 guard !Task.isCancelled else { return }
-                desktopShortcutID = status?.canOpen == true ? id : nil
+                desktopShortcutID = desktopRes?.canOpen == true ? key.deviceId : nil
+                browserShortcutID = browserRes?.canOpen == true ? key.deviceId : nil
+                browserLiveActive = browserRes?.connected == true
             }
             .sheet(isPresented: $showWorkspace) {
                 if let device {
@@ -71,12 +116,26 @@ struct WorkspaceActions: View {
                         agentId: agent,
                         agentName: agentName,
                         initialRoots: agentRoots,
-                        initialPrimaryRootId: primaryRootId
+                        initialPrimaryRootId: primaryRootId,
+                        sessionId: session,
+                        onBrowserScreenshot: onDesktopScreenshot
                     )
                 }
             }
-            .fullScreenCover(isPresented: $desktop) {
-                if let device { RemoteDesktopView(device: device, onScreenshot: onDesktopScreenshot) }
+            .fullScreenCover(isPresented: Binding(
+                get: { remoteScreenMode != nil },
+                set: { if !$0 { remoteScreenMode = nil } }
+            )) {
+                if let device, let mode = remoteScreenMode {
+                    RemoteScreenContainerView(
+                        device: device,
+                        session: session,
+                        canUseBrowser: hasBrowserShortcut || device.supportsRemoteBrowser,
+                        canUseDesktop: hasDesktopShortcut || device.supportsRemoteDesktop,
+                        initialMode: mode,
+                        onScreenshot: onDesktopScreenshot
+                    )
+                }
             }
             .fullScreenCover(isPresented: $terminal) {
                 if let device {
@@ -122,19 +181,48 @@ struct WorkspaceActions: View {
             .buttonStyle(.plain)
             .accessibilityLabel(L("远程终端", "Terminal"))
 
-            if let desktopShortcutID, desktopShortcutID == desktopCandidateID {
+            if hasDesktopShortcut || hasBrowserShortcut {
+                let iconName = (hasBrowserShortcut && !hasDesktopShortcut) ? "globe" : "display"
                 Button {
                     Haptics.light()
                     dismissKeyboard()
-                    desktop = true
+                    remoteScreenMode = preferredScreenMode
                 } label: {
-                    Image(systemName: "display")
+                    Image(systemName: iconName)
                         .font(.system(size: 15.5, weight: .medium))
                         .frame(width: 36, height: 38)
                         .contentShape(Rectangle())
+                        .overlay(alignment: .topTrailing) {
+                            if browserLiveActive {
+                                Circle()
+                                    .fill(LeverTheme.inkPrimary)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: -5, y: 7)
+                            }
+                        }
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(L("远程桌面", "Remote Desktop"))
+                .contextMenu {
+                    if hasBrowserShortcut {
+                        Button {
+                            remoteScreenMode = .browser
+                        } label: {
+                            Label(L("Mac 浏览器", "Computer Browser"), systemImage: "globe")
+                        }
+                    }
+                    if hasDesktopShortcut {
+                        Button {
+                            remoteScreenMode = .desktop
+                        } label: {
+                            Label(L("整屏远程桌面", "Full Remote Desktop"), systemImage: "display")
+                        }
+                    }
+                }
+                .accessibilityLabel(
+                    hasBrowserShortcut && !hasDesktopShortcut
+                        ? L("电脑浏览器", "Computer Browser")
+                        : L("电脑画面与浏览器", "Computer Screen & Browser")
+                )
             }
         }
         .padding(.horizontal, 4)

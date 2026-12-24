@@ -50,6 +50,8 @@ struct WorkspaceSheetView: View {
     var initialPrimaryRootId: String? = nil
     var initialTab: WorkspaceSheetTab = .files
     var initialDestination: InitialWorkspaceDestination? = nil
+    var sessionId: String? = nil
+    var onBrowserScreenshot: ((URL) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var activeTab: WorkspaceSheetTab
@@ -70,6 +72,7 @@ struct WorkspaceSheetView: View {
     // Display options
     @State private var showGitIgnored = false
     @State private var showDesktop = false
+    @State private var showBrowser = false
 
     private enum FileSearchMode: String, CaseIterable, Identifiable {
         case path
@@ -97,7 +100,9 @@ struct WorkspaceSheetView: View {
         initialRoots: [WorkspaceRoot] = [],
         initialPrimaryRootId: String? = nil,
         initialTab: WorkspaceSheetTab = .files,
-        initialDestination: InitialWorkspaceDestination? = nil
+        initialDestination: InitialWorkspaceDestination? = nil,
+        sessionId: String? = nil,
+        onBrowserScreenshot: ((URL) -> Void)? = nil
     ) {
         self.device = device
         self.agentId = agentId
@@ -106,6 +111,8 @@ struct WorkspaceSheetView: View {
         self.initialPrimaryRootId = initialPrimaryRootId
         self.initialTab = initialTab
         self.initialDestination = initialDestination
+        self.sessionId = sessionId
+        self.onBrowserScreenshot = onBrowserScreenshot
         _activeTab = State(initialValue: initialDestination != nil ? .files : initialTab)
         _roots = State(initialValue: initialRoots)
 
@@ -256,6 +263,11 @@ struct WorkspaceSheetView: View {
                             Label(L("显示忽略文件", "Show Ignored Files"), systemImage: "eye")
                         }
 
+                        if device.supportsRemoteBrowser {
+                            Button { showBrowser = true } label: {
+                                Label(L("Mac 浏览器", "Computer Browser"), systemImage: "globe")
+                            }
+                        }
                         if device.supportsRemoteDesktop {
                             Button { showDesktop = true } label: {
                                 Label(L("远程桌面", "Remote Desktop"), systemImage: "desktopcomputer")
@@ -341,7 +353,17 @@ struct WorkspaceSheetView: View {
             }
         }
         .tint(LeverTheme.inkPrimary)
-        .fullScreenCover(isPresented: $showDesktop) { RemoteDesktopView(device: device) }
+        .fullScreenCover(isPresented: $showDesktop) { RemoteDesktopView(device: device, onScreenshot: onBrowserScreenshot) }
+        .fullScreenCover(isPresented: $showBrowser) {
+            RemoteScreenContainerView(
+                device: device,
+                session: sessionId,
+                canUseBrowser: true,
+                canUseDesktop: device.supportsRemoteDesktop,
+                initialMode: .browser,
+                onScreenshot: onBrowserScreenshot
+            )
+        }
         .task {
             if roots.isEmpty {
                 await loadRoots()

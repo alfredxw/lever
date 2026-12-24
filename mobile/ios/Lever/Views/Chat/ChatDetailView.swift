@@ -2111,6 +2111,13 @@ struct ChatDetailView: View {
                 legacyChatReturnBanner(canonicalChatId: canonical.chatId, canonicalIsPrivate: canonical.isPrivate)
             }
 
+            LiveBrowserSessionBannerView(
+                device: store.devices.first { $0.id == route.deviceId },
+                sessionId: snapshot.mainSession?.id,
+                isAgentActive: snapshot.mainActiveRun != nil,
+                onScreenshot: { url in handlePickedFiles([url], removeSource: true) }
+            )
+
             if let works,
                let mainSessionId = snapshot.mainSession?.id {
                 let watches = works.sessionWatches(device: route.deviceId, sessionId: mainSessionId)

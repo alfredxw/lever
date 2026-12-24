@@ -98,6 +98,7 @@ type core struct {
 	directory    multinode.MobileDirectory
 	terminal     multinode.MobileTerminal
 	screen       multinode.MobileScreen
+	browser      multinode.MobileBrowser
 	ports        multinode.MobilePortForwarder
 	lan          lanclient.Client
 	stopWatch    context.CancelFunc
@@ -754,6 +755,7 @@ func (c *core) forget(st p.ClientState) (bool, error) {
 	c.lan.Forget(st)
 	c.terminal.Close()
 	c.screen.Close()
+	c.browser.Close()
 	c.ports.CloseAll()
 	c.directory.Clear()
 	c.mu.Lock()
@@ -1312,17 +1314,32 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 		}
 		return json.RawMessage("true"), "", c.unpair(id)
 	}
-	if method == "POST" && (path == "/native/terminal/close" || path == "/native/remote-desktop/screen/close") {
+	if method == "POST" && (path == "/native/terminal/close" || path == "/native/remote-desktop/screen/close" || path == "/native/browser/stream/close") {
 		var args struct{ Host string }
 		if err := json.Unmarshal([]byte(body), &args); err != nil {
 			return nil, "", err
 		}
 		if path == "/native/terminal/close" {
 			c.terminal.CloseHost(args.Host)
+		} else if path == "/native/browser/stream/close" {
+			c.browser.CloseHost(args.Host)
 		} else {
 			c.screen.CloseHost(args.Host)
 		}
 		return json.RawMessage("true"), "", nil
+	}
+	if method == "POST" && path == "/native/browser/stream" {
+		var args multinode.BrowserStreamRequest
+		if err := json.Unmarshal([]byte(body), &args); err != nil {
+			return nil, "", err
+		}
+		c.directory.EnsureRegistered(accounts, &c.lan, args.Node)
+		location, err := c.browser.Open(&c.directory, args)
+		if err != nil {
+			return nil, "", err
+		}
+		raw, err := json.Marshal(location)
+		return raw, "", err
 	}
 	if method == "POST" && (path == "/native/remote-desktop/screen" || path == "/native/remote-desktop/stream") {
 		var args struct{ Node string }

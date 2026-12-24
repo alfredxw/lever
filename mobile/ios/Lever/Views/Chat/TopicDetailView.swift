@@ -2056,6 +2056,13 @@ struct TopicDetailView: View {
                 topicWorkItemRibbon(works: works, task: task, stage: stage)
             }
 
+            LiveBrowserSessionBannerView(
+                device: store.devices.first { $0.id == route.deviceId },
+                sessionId: currentTopicId,
+                isAgentActive: topic?.activeRun != nil,
+                onScreenshot: { url in handlePickedFiles([url], removeSource: true) }
+            )
+
             if let evidences = topic?.evidences, !evidences.isEmpty {
                 SessionEvidenceBarView(
                     evidences: evidences,
