@@ -70,6 +70,32 @@ const runtimes: { id: RuntimeId; label: string }[] = [
         <span class="tabular-nums font-mono text-[11.5px] text-[var(--foreground)]">{release.tag}</span>
       </a>
 
+      <!-- Subtle Referral Attribution Pill (revealed only when ?ref=CODE is present) -->
+      <div
+        data-referral-banner
+        data-lang={copy.lang}
+        class="mt-3 hidden max-w-[680px] flex-wrap items-center justify-center gap-x-2.5 gap-y-1.5 rounded-full border border-[var(--surface-border-strong)] bg-[var(--background)]/92 px-3.5 py-1.5 text-[12px] text-[var(--foreground)] backdrop-blur-sm"
+      >
+        <span>
+          {isZh ? "好友邀请码" : "Referral code"}
+          {" "}
+          <code data-referral-code class="font-mono font-semibold tracking-wider"></code>
+          {" · "}
+          {isZh
+            ? "注册并绑定首台电脑，双方各得 14 天不限流量 Pro"
+            : "Both get 14 days of unmetered Pro once your first host connects"}
+        </span>
+        <a
+          data-referral-cloud-link
+          href="https://app.lever.wang"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="font-medium underline underline-offset-4 transition-colors hover:text-[var(--muted-foreground)]"
+        >
+          {isZh ? "立即登录 →" : "Sign in →"}
+        </a>
+      </div>
+
       <!-- Sculptural Display Headline -->
       <h1
         class:list={[
@@ -361,6 +387,45 @@ const runtimes: { id: RuntimeId; label: string }[] = [
   }
 
   const heroCopyBtn = document.querySelector<HTMLButtonElement>("[data-copy-hero-prompt]");
+  const referralBanner = document.querySelector<HTMLElement>("[data-referral-banner]");
+  const referralCodeEl = referralBanner?.querySelector<HTMLElement>("[data-referral-code]");
+  const referralCloudLink = referralBanner?.querySelector<HTMLAnchorElement>("[data-referral-cloud-link]");
+
+  // Persist and apply ?ref=CODE across landing actions (Cloud Web links & Agent install prompt).
+  let activeReferralCode = "";
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const rawRef = (params.get("ref") || sessionStorage.getItem("lever_site_ref") || "").trim().toUpperCase();
+    if (/^[A-Z0-9]{4,16}$/.test(rawRef)) {
+      activeReferralCode = rawRef;
+      sessionStorage.setItem("lever_site_ref", rawRef);
+    }
+  } catch {}
+
+  if (activeReferralCode) {
+    const isZhPage = referralBanner?.dataset.lang === "zh";
+    const cloudRefUrl = `https://app.lever.wang/?ref=${encodeURIComponent(activeReferralCode)}`;
+    if (referralBanner && referralCodeEl) {
+      referralCodeEl.textContent = activeReferralCode;
+      if (referralCloudLink) referralCloudLink.href = cloudRefUrl;
+      referralBanner.classList.remove("hidden");
+      referralBanner.classList.add("inline-flex");
+    }
+    for (const anchor of document.querySelectorAll<HTMLAnchorElement>('a[href^="https://app.lever.wang"]')) {
+      anchor.href = cloudRefUrl;
+    }
+    const refStep = isZhPage
+      ? `\n\n3. 安装启动后，提醒我登录 Lever Cloud 并在 7 天内填入好友邀请码 ${activeReferralCode}（或直接打开 ${cloudRefUrl} 登录），绑定首台电脑后双方各得 14 天不限流量 Pro。`
+      : `\n\n3. After launch, remind me to sign in to Lever Cloud and apply referral code ${activeReferralCode} within 7 days (or sign in via ${cloudRefUrl}) so both of us receive 14 days of unmetered Pro once this host connects.`;
+    if (heroCopyBtn && heroCopyBtn.dataset.prompt && !heroCopyBtn.dataset.prompt.includes(activeReferralCode)) {
+      heroCopyBtn.dataset.prompt = `${heroCopyBtn.dataset.prompt}${refStep}`;
+    }
+    const qsPre = document.querySelector<HTMLElement>("[data-prompt-panel] [data-prompt-text]");
+    if (qsPre && qsPre.textContent && !qsPre.textContent.includes(activeReferralCode)) {
+      qsPre.textContent = `${qsPre.textContent.trimEnd()}${refStep}`;
+    }
+  }
+
   if (heroCopyBtn) {
     let timer: number | undefined;
     heroCopyBtn.addEventListener("click", async () => {
