@@ -282,7 +282,11 @@ func (dr *directPeerRealtime) WatchChat(chatID string) {
 	}
 	dr.chatSubs = nil
 	if chatID != "" {
-		if dr.connected.Load() {
+		if dr.connected.Load() && !dr.overviewActive {
+			// When the node overview channel is inactive, reconcile once on chat
+			// subscription. When overviewSub is already live and connected, normal
+			// chat switches already receive committed overview signals and initiate
+			// their own single chat load without needing a synthetic second reset.
 			dr.reconcileChatUntilUnixNano.Store(0)
 			dr.reconcileChatOnSub.Store(true)
 		}
@@ -321,7 +325,6 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			}
 			continue
 		}
-
 		if dr.st.Via == nil && !p.IsSSHAddr(dr.st.LANAddr) && len(info.Node.LANAddrs) > 0 {
 			if dr.core.lan.RememberHostAddrs(dr.st, dr.nodeID, info.Node.LANAddrs) &&
 				p.IsRelayAddr(dr.core.lan.ActiveRouteAddress(dr.st, dr.nodeID)) {

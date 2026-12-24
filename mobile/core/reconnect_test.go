@@ -911,3 +911,156 @@ func TestMobileDropboxPinnedCursorAndLeaseRefreshOn401(t *testing.T) {
 			mintCalls.Load(), uploadCalls.Load(), gotKind.Load())
 	}
 }
+
+func TestDirectPeerRealtimeWatchChatNoSpuriousResetWhenConnected(t *testing.T) {
+	c := newCore()
+	st, priv := mobileRelayState()
+	hostID := st.Membership.Hub.ID
+
+	var subCount atomic.Int32
+	broker, err := realtime.New(realtime.Config{
+		CheckOrigin: func(*http.Request) bool { return true },
+		AuthenticateToken: func(_ context.Context, raw string) (string, error) {
+			if _, err := realtime.ParseLANToken(raw); err != nil {
+				return "", err
+			}
+			return "ctrl-1", nil
+		},
+		Authorize: func(_ context.Context, _, channel string) bool {
+			if channel == realtime.NodeChatChannel(hostID, "chat-switch") {
+				subCount.Add(1)
+			}
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, stopPeer := startTestPeer(t, hostID, "Mac", priv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/peer/v1/realtime" {
+			http.NotFound(w, r)
+			return
+		}
+		broker.ServeClient(w, r, "")
+	}))
+	defer func() {
+		stopPeer()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = broker.Close(ctx)
+		cancel()
+	}()
+
+	c.lan.SetLANAvailable(false)
+	c.lan.DialCustom = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+
+	var chatResetCount atomic.Int32
+	c.cbMu.Lock()
+	c.eventHook = func(kind, payload string) {
+		if kind == "chat_event" && strings.Contains(payload, `"type":"reset"`) {
+			chatResetCount.Add(1)
+		}
+	}
+	c.cbMu.Unlock()
+
+	raw, err := json.Marshal(multinode.Accounts{ClientState: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.secretSet(accountKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.watch(true, 1); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.watch(false, 2) }()
+
+	// Wait for the overview realtime connection to establish.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		dr := c.directRTs[hostID]
+		c.mu.Unlock()
+		if dr != nil && dr.IsConnected() {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c.mu.Lock()
+	dr := c.directRTs[hostID]
+	c.mu.Unlock()
+	if dr == nil || !dr.IsConnected() {
+		t.Fatal("realtime peer failed to connect")
+	}
+
+	// Switching to a chat while already connected with active overview must NOT
+	// emit a synthetic chat_event reset (which previously forced a 2nd full GET /chats/{id}).
+	c.watchChat(hostID, "chat-switch", "", false)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && subCount.Load() < 1 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if subCount.Load() < 1 {
+		t.Fatal("expected chat-switch subscription")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := chatResetCount.Load(); got != 0 {
+		t.Fatalf("expected 0 synthetic chat resets on normal connected chat switch, got %d", got)
+	}
+}
+
+func TestSecretGetCachesNegativeMiss(t *testing.T) {
+	c := newCore()
+	var calls atomic.Int32
+	store := map[string][]byte{}
+	c.secretGetHook = func(key string) ([]byte, error) {
+		calls.Add(1)
+		v, ok := store[key]
+		if !ok {
+			return nil, errSecretNotFound
+		}
+		return v, nil
+	}
+	c.secretSetHook = func(key string, val []byte) error {
+		store[key] = append([]byte(nil), val...)
+		return nil
+	}
+	c.secretDelHook = func(key string) error {
+		delete(store, key)
+		return nil
+	}
+
+	if _, err := c.secretGet("missing.key"); !errors.Is(err, errSecretNotFound) {
+		t.Fatalf("expected errSecretNotFound, got %v", err)
+	}
+	if _, err := c.secretGet("missing.key"); !errors.Is(err, errSecretNotFound) {
+		t.Fatalf("expected cached errSecretNotFound, got %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected negative miss to be cached (1 hook call), got %d", calls.Load())
+	}
+
+	// Writing the key invalidates the negative cache entry.
+	if err := c.secretSet("missing.key", []byte("present")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.secretGet("missing.key")
+	if err != nil || string(got) != "present" {
+		t.Fatalf("expected present after secretSet, got %q err=%v", string(got), err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected secretSet to populate positive cache without extra get call, got %d", calls.Load())
+	}
+
+	// Deleting puts the key back in negative cache.
+	if err := c.secretDelete("missing.key"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.secretGet("missing.key"); !errors.Is(err, errSecretNotFound) {
+		t.Fatalf("expected errSecretNotFound after secretDelete, got %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected secretDelete to mark negative cache without extra get call, got %d", calls.Load())
+	}
+}

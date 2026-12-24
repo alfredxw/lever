@@ -45,6 +45,7 @@ static void lever_call_discover_hook(lever_discover_hook_fn fn) {
 import "C"
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -114,6 +115,7 @@ type core struct {
 
 	secretCacheMu  sync.RWMutex
 	secretCache    map[string][]byte
+	secretMissing  map[string]bool
 	secretCacheGen uint64
 
 	cloudCfgMu          sync.Mutex
@@ -243,10 +245,11 @@ var instance = newCore()
 
 func newCore() *core {
 	c := &core{
-		watchGen:    1,
-		memStore:    map[string]string{},
-		secretCache: map[string][]byte{},
-		reqCancels:  map[uint64]context.CancelFunc{},
+		watchGen:      1,
+		memStore:      map[string]string{},
+		secretCache:   map[string][]byte{},
+		secretMissing: map[string]bool{},
+		reqCancels:    map[uint64]context.CancelFunc{},
 	}
 	c.lan.LoadGrant = c.loadGrant
 	c.lan.SaveGrant = c.saveGrant
@@ -314,30 +317,52 @@ func (c *core) secretGet(key string) ([]byte, error) {
 		c.secretCacheMu.RUnlock()
 		return out, nil
 	}
+	if c.secretMissing[key] {
+		c.secretCacheMu.RUnlock()
+		return nil, errSecretNotFound
+	}
 	gen := c.secretCacheGen
 	c.secretCacheMu.RUnlock()
 
 	var raw []byte
+	var missErr error
 	if hook != nil {
 		var err error
 		raw, err = hook(key)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, errSecretNotFound) {
+				missErr = err
+			} else {
+				return nil, err
+			}
 		}
 	} else {
 		ck := C.CString(key)
 		defer C.free(unsafe.Pointer(ck))
 		out := C.lever_call_secret_get(fn, ck)
 		if out == nil {
-			return nil, errSecretNotFound
-		}
-		val := C.GoString(out)
-		if freeFn != nil {
-			C.lever_call_free(freeFn, out)
+			missErr = errSecretNotFound
 		} else {
-			C.free(unsafe.Pointer(out))
+			val := C.GoString(out)
+			if freeFn != nil {
+				C.lever_call_free(freeFn, out)
+			} else {
+				C.free(unsafe.Pointer(out))
+			}
+			raw = []byte(val)
 		}
-		raw = []byte(val)
+	}
+
+	if missErr != nil {
+		c.secretCacheMu.Lock()
+		if c.secretCacheGen == gen {
+			if c.secretMissing == nil {
+				c.secretMissing = map[string]bool{}
+			}
+			c.secretMissing[key] = true
+		}
+		c.secretCacheMu.Unlock()
+		return nil, missErr
 	}
 
 	c.secretCacheMu.Lock()
@@ -346,6 +371,7 @@ func (c *core) secretGet(key string) ([]byte, error) {
 			c.secretCache = map[string][]byte{}
 		}
 		c.secretCache[key] = append([]byte(nil), raw...)
+		delete(c.secretMissing, key)
 	}
 	c.secretCacheMu.Unlock()
 	return raw, nil
@@ -381,6 +407,7 @@ func (c *core) secretSet(key string, val []byte) error {
 		c.secretCache = map[string][]byte{}
 	}
 	c.secretCache[key] = append([]byte(nil), val...)
+	delete(c.secretMissing, key)
 	c.secretCacheMu.Unlock()
 	return nil
 }
@@ -410,6 +437,10 @@ func (c *core) secretDelete(key string) error {
 	c.secretCacheMu.Lock()
 	c.secretCacheGen++
 	delete(c.secretCache, key)
+	if c.secretMissing == nil {
+		c.secretMissing = map[string]bool{}
+	}
+	c.secretMissing[key] = true
 	c.secretCacheMu.Unlock()
 	return nil
 }
@@ -1942,24 +1973,47 @@ func (c *core) handlePushRequest(ctx context.Context, accounts multinode.Account
 				}
 				c.pushMu.Unlock()
 			}
+			type patchRes struct {
+				ok  bool
+				s   p.PushSettings
+				err error
+			}
+			results := make([]patchRes, len(directPeers))
+			var pwg sync.WaitGroup
+			psem := make(chan struct{}, 6)
+			for i, peer := range directPeers {
+				pwg.Add(1)
+				go func(idx int, peer p.ClientState) {
+					defer pwg.Done()
+					select {
+					case psem <- struct{}{}:
+						defer func() { <-psem }()
+					case <-ctx.Done():
+						results[idx].err = ctx.Err()
+						return
+					}
+					tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					var s p.PushSettings
+					err := c.directPeerPush(tctx, peer, http.MethodPatch, "/push", []byte(body), &s)
+					results[idx] = patchRes{ok: err == nil, s: s, err: err}
+				}(i, peer)
+			}
+			pwg.Wait()
 			var merged p.PushSettings
 			var have bool
 			var firstErr error
-			for _, peer := range directPeers {
-				tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				var s p.PushSettings
-				err := c.directPeerPush(tctx, peer, http.MethodPatch, "/push", []byte(body), &s)
-				cancel()
-				if err == nil {
+			for _, res := range results {
+				if res.ok {
 					if !have {
-						merged = s
+						merged = res.s
 						have = true
 					} else {
-						merged.Available = merged.Available || s.Available
-						merged.Enabled = merged.Enabled || s.Enabled
+						merged.Available = merged.Available || res.s.Available
+						merged.Enabled = merged.Enabled || res.s.Enabled
 					}
 				} else if firstErr == nil {
-					firstErr = err
+					firstErr = res.err
 				}
 			}
 			if patchIn.LiveActivityMode != nil || patchIn.LiveActivitySilence != nil {
@@ -2079,11 +2133,24 @@ func (c *core) handlePushRequest(ctx context.Context, accounts multinode.Account
 		}
 		// Pure direct mode without explicit scope: route to primary direct peer (or all on DELETE).
 		if method == http.MethodDelete {
+			var dwg sync.WaitGroup
+			dsem := make(chan struct{}, 6)
 			for _, peer := range directPeers {
-				tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-				_ = c.directPeerPush(tctx, peer, http.MethodDelete, "/push/live-activity", []byte(body), nil)
-				cancel()
+				dwg.Add(1)
+				go func(peer p.ClientState) {
+					defer dwg.Done()
+					select {
+					case dsem <- struct{}{}:
+						defer func() { <-dsem }()
+					case <-ctx.Done():
+						return
+					}
+					tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+					defer cancel()
+					_ = c.directPeerPush(tctx, peer, http.MethodDelete, "/push/live-activity", []byte(body), nil)
+				}(peer)
 			}
+			dwg.Wait()
 			return json.RawMessage("true"), true, nil
 		}
 		var firstErr error
@@ -2433,21 +2500,26 @@ func okJSON(data any) *C.char {
 }
 
 func okRawJSON(raw json.RawMessage, source string) *C.char {
-	if len(raw) == 0 {
-		raw = json.RawMessage("null")
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		trimmed = json.RawMessage("null")
 	}
-	env := map[string]any{"ok": true, "data": raw}
+	if !json.Valid(trimmed) {
+		return errJSON(errors.New("invalid JSON payload"))
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(trimmed) + 48)
+	buf.WriteString(`{"ok":true,"data":`)
+	buf.Write(trimmed)
 	if source != "" {
-		env["source"] = source
+		buf.WriteString(`,"source":`)
+		buf.WriteString(strconv.Quote(source))
 		if source == "dropbox" {
-			env["status"] = http.StatusAccepted
+			buf.WriteString(`,"status":202`)
 		}
 	}
-	b, err := json.Marshal(env)
-	if err != nil {
-		return errJSON(err)
-	}
-	return C.CString(string(b))
+	buf.WriteByte('}')
+	return C.CString(buf.String())
 }
 
 func errJSON(err error) *C.char {
@@ -2482,6 +2554,7 @@ func LeverCore_Init(
 	instance.secretCacheMu.Lock()
 	instance.secretCacheGen++
 	clear(instance.secretCache)
+	clear(instance.secretMissing)
 	instance.secretCacheMu.Unlock()
 }
 
