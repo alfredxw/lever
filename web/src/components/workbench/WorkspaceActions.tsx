@@ -105,7 +105,13 @@ export function WorkspaceActions({
 } & NewTabActions) {
   const { t } = useTranslation();
   const { archived, onNewChat, onOpen } = newTabActions;
-  const toolVisibility = useToolbarToolVisibility(newTabActions.allowedTools);
+  const toolVisibility = useToolbarToolVisibility(
+    newTabActions.allowedTools,
+    newTabActions.pluginViews,
+  );
+  const hasConfigurableItems =
+    toolVisibility.supported.length > 0 ||
+    (newTabActions.pluginViews?.length ?? 0) > 0;
   return (
     <>
       {extraActions}
@@ -123,13 +129,16 @@ export function WorkspaceActions({
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="min-w-40">
             <NewTabMenuItems {...newTabActions} />
-            {configurableTools && toolVisibility.supported.length > 0 && (
+            {configurableTools && hasConfigurableItems && (
               <>
                 <DropdownMenuSeparator />
                 <ToolbarToolsSubmenu
                   supported={toolVisibility.supported}
                   hidden={toolVisibility.hidden}
                   onToggle={toolVisibility.toggle}
+                  pluginViews={newTabActions.pluginViews}
+                  pinnedPluginViewKeys={toolVisibility.pinnedPluginViewKeys}
+                  onTogglePluginView={toolVisibility.togglePluginView}
                 />
               </>
             )}
@@ -167,9 +176,23 @@ const SPLIT_TOOL_BUTTON_WIDTH = 28; // size="icon-sm"
 const SPLIT_TOOL_SLOT_WIDTH = SPLIT_TOOL_BUTTON_WIDTH + 1; // + 1px flex gap
 const MIN_SPLIT_TAB_AREA_WIDTH = 148; // 1 readable tab + "+" trigger
 
-function useToolbarToolVisibility(allowedTools?: readonly WorkspaceTool[]) {
+function isPluginViewSelected(
+  selected: WorkspaceTab | undefined,
+  item: PluginViewDescriptor,
+) {
+  return (
+    selected?.kind === "plugin" &&
+    selected.pluginView?.pluginId === item.pluginId &&
+    selected.pluginView?.viewId === item.view.id
+  );
+}
+
+function useToolbarToolVisibility(
+  allowedTools?: readonly WorkspaceTool[],
+  pluginViews: readonly PluginViewDescriptor[] = [],
+) {
   const {
-    preferences: { hiddenWorkspaceTools },
+    preferences: { hiddenWorkspaceTools, pinnedToolbarPluginViews },
     updatePreferences,
   } = usePreferences();
   const supported = allowedTools
@@ -185,15 +208,40 @@ function useToolbarToolVisibility(allowedTools?: readonly WorkspaceTool[]) {
         tool === kind ? !shown : hiddenWorkspaceTools.includes(tool),
       ),
     });
-  return { supported, visible, hidden, toggle };
+
+  const visiblePluginViews = pluginViews.filter((item) =>
+    pinnedToolbarPluginViews.includes(item.key),
+  );
+  const hiddenPluginViews = pluginViews.filter(
+    (item) => !pinnedToolbarPluginViews.includes(item.key),
+  );
+  const togglePluginView = (key: string, shown: boolean) =>
+    updatePreferences({
+      pinnedToolbarPluginViews: shown
+        ? Array.from(new Set([...pinnedToolbarPluginViews, key]))
+        : pinnedToolbarPluginViews.filter((item) => item !== key),
+    });
+
+  return {
+    supported,
+    visible,
+    hidden,
+    toggle,
+    visiblePluginViews,
+    hiddenPluginViews,
+    pinnedPluginViewKeys: pinnedToolbarPluginViews,
+    togglePluginView,
+  };
 }
 
 function ToolbarToolButtons({
   tools,
+  pluginViews = [],
   selected,
   onOpen,
 }: {
   tools: readonly ToolbarTool[];
+  pluginViews?: readonly PluginViewDescriptor[];
   selected?: WorkspaceTab;
   onOpen: (tab: WorkspaceTab) => void;
 }) {
@@ -218,6 +266,27 @@ function ToolbarToolButtons({
           </Button>
         );
       })}
+      {pluginViews.map((item) => (
+        <Button
+          key={item.key}
+          variant="ghost"
+          size="icon-sm"
+          aria-label={item.view.title}
+          title={item.view.title}
+          className={cn(
+            isPluginViewSelected(selected, item) && "text-foreground bg-accent",
+          )}
+          onClick={() => onOpen(pluginViewTab(item))}
+        >
+          <PluginViewIcon
+            pluginId={item.pluginId}
+            viewId={item.view.id}
+            revision={item.pluginRevision}
+            icon={item.view.icon}
+            size={15}
+          />
+        </Button>
+      ))}
     </>
   );
 }
@@ -226,10 +295,16 @@ function ToolbarToolsSubmenu({
   supported,
   hidden,
   onToggle,
+  pluginViews = [],
+  pinnedPluginViewKeys = [],
+  onTogglePluginView,
 }: {
   supported: readonly ToolbarTool[];
   hidden: readonly ToolbarTool[];
   onToggle: (kind: ToolbarTool, shown: boolean) => void;
+  pluginViews?: readonly PluginViewDescriptor[];
+  pinnedPluginViewKeys?: readonly string[];
+  onTogglePluginView?: (key: string, shown: boolean) => void;
 }) {
   const { t } = useTranslation();
   return (
@@ -237,7 +312,7 @@ function ToolbarToolsSubmenu({
       <DropdownMenuSubTrigger>
         {t("workspace.toolbarTools")}
       </DropdownMenuSubTrigger>
-      <DropdownMenuSubContent className="min-w-36">
+      <DropdownMenuSubContent className="min-w-40">
         {supported.map((kind) => {
           const Icon = tabIcons[kind];
           return (
@@ -253,6 +328,35 @@ function ToolbarToolsSubmenu({
             </DropdownMenuCheckboxItem>
           );
         })}
+        {pluginViews.length > 0 && onTogglePluginView && (
+          <>
+            {supported.length > 0 && <DropdownMenuSeparator />}
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className="text-xs text-muted-foreground">
+                {t("plugins.views.workspaceGroup")}
+              </DropdownMenuLabel>
+              {pluginViews.map((item) => (
+                <DropdownMenuCheckboxItem
+                  key={item.key}
+                  checked={pinnedPluginViewKeys.includes(item.key)}
+                  onSelect={(event) => event.preventDefault()}
+                  onCheckedChange={(shown) =>
+                    onTogglePluginView(item.key, Boolean(shown))
+                  }
+                >
+                  <PluginViewIcon
+                    pluginId={item.pluginId}
+                    viewId={item.view.id}
+                    revision={item.pluginRevision}
+                    icon={item.view.icon}
+                    size={14}
+                  />
+                  {item.view.title}
+                </DropdownMenuCheckboxItem>
+              ))}
+            </DropdownMenuGroup>
+          </>
+        )}
       </DropdownMenuSubContent>
     </DropdownMenuSub>
   );
@@ -312,12 +416,28 @@ function ToolbarTools({
   onOpen: (tab: WorkspaceTab) => void;
 }) {
   const { t } = useTranslation();
-  const { supported, visible, hidden, toggle } =
-    useToolbarToolVisibility(allowedTools);
+  const {
+    supported,
+    visible,
+    hidden,
+    toggle,
+    visiblePluginViews,
+    hiddenPluginViews,
+    pinnedPluginViewKeys,
+    togglePluginView,
+  } = useToolbarToolVisibility(allowedTools, pluginViews);
   const moreLabel = t("workspace.moreTools");
+  const selectedHiddenPluginView =
+    selected?.kind === "plugin" &&
+    hiddenPluginViews.some((item) => isPluginViewSelected(selected, item));
   return (
     <>
-      <ToolbarToolButtons tools={visible} selected={selected} onOpen={onOpen} />
+      <ToolbarToolButtons
+        tools={visible}
+        pluginViews={visiblePluginViews}
+        selected={selected}
+        onOpen={onOpen}
+      />
       {gitStatus}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
@@ -328,7 +448,7 @@ function ToolbarTools({
             title={moreLabel}
             className={cn(
               (hidden.some((kind) => kind === selected?.kind) ||
-                selected?.kind === "plugin") &&
+                selectedHiddenPluginView) &&
                 "text-foreground bg-accent",
             )}
           >
@@ -355,13 +475,13 @@ function ToolbarTools({
               <DropdownMenuSeparator />
             </>
           )}
-          {pluginViews.length > 0 && (
+          {hiddenPluginViews.length > 0 && (
             <>
               <DropdownMenuGroup>
                 <DropdownMenuLabel className="text-xs text-muted-foreground">
                   {t("plugins.views.workspaceGroup")}
                 </DropdownMenuLabel>
-                {pluginViews.map((item) => (
+                {hiddenPluginViews.map((item) => (
                   <DropdownMenuItem
                     key={item.key}
                     onSelect={() => onOpen(pluginViewTab(item))}
@@ -384,6 +504,9 @@ function ToolbarTools({
             supported={supported}
             hidden={hidden}
             onToggle={toggle}
+            pluginViews={pluginViews}
+            pinnedPluginViewKeys={pinnedPluginViewKeys}
+            onTogglePluginView={togglePluginView}
           />
         </DropdownMenuContent>
       </DropdownMenu>
@@ -413,13 +536,25 @@ export function WorkspacePanelControls({
 } & NewTabActions) {
   const { t } = useTranslation();
   const controls = useRef<HTMLDivElement>(null);
-  const { visible: configuredTools } = useToolbarToolVisibility(
+  const {
+    visible: configuredTools,
+    visiblePluginViews: configuredPluginViews,
+  } = useToolbarToolVisibility(
     newTabActions.allowedTools,
+    newTabActions.pluginViews,
   );
-  const splitToolsEnabled = visible && !compact && configuredTools.length > 0;
+  const totalConfiguredTools =
+    configuredTools.length + configuredPluginViews.length;
+  const splitToolsEnabled = visible && !compact && totalConfiguredTools > 0;
   const [splitToolCapacity, setSplitToolCapacity] = useState(0);
   const shownSplitTools = splitToolsEnabled
     ? configuredTools.slice(0, splitToolCapacity)
+    : [];
+  const shownSplitPluginViews = splitToolsEnabled
+    ? configuredPluginViews.slice(
+        0,
+        Math.max(0, splitToolCapacity - shownSplitTools.length),
+      )
     : [];
 
   useEffect(() => {
@@ -528,10 +663,11 @@ export function WorkspacePanelControls({
   );
   return (
     <div className="workspace-panel-controls" ref={controls}>
-      {shownSplitTools.length > 0 && (
+      {(shownSplitTools.length > 0 || shownSplitPluginViews.length > 0) && (
         <div className="workspace-panel-tools" data-split-tools="true">
           <ToolbarToolButtons
             tools={shownSplitTools}
+            pluginViews={shownSplitPluginViews}
             selected={selected}
             onOpen={newTabActions.onOpen}
           />

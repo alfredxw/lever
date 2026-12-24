@@ -79,6 +79,8 @@ type Preferences = {
   shortcutWhenOverrides: ShortcutWhenOverrides;
   // Tools kept in the workspace overflow menu instead of the toolbar.
   hiddenWorkspaceTools: ToolbarTool[];
+  // WorkspaceTab plugin views explicitly pinned to the workspace toolbar (`<pluginId>:<viewId>`).
+  pinnedToolbarPluginViews: string[];
   // User-defined ordering for pinned plugin primary navigation views (`<pluginId>:<viewId>`).
   pluginViewOrder: string[];
   // Plugin primary navigation views explicitly unpinned by the user.
@@ -106,6 +108,7 @@ const defaults: Preferences = {
   shortcutOverrides: {},
   shortcutWhenOverrides: {},
   hiddenWorkspaceTools: ["browser", "profile"],
+  pinnedToolbarPluginViews: [],
   pluginViewOrder: [],
   unpinnedPluginViews: [],
   browserProfiles: [],
@@ -195,6 +198,15 @@ function readPreferences(): Preferences {
             saved.hiddenWorkspaceTools.includes(tool),
           )
         : defaults.hiddenWorkspaceTools,
+      pinnedToolbarPluginViews: Array.isArray(saved?.pinnedToolbarPluginViews)
+        ? Array.from(
+            new Set(
+              (saved.pinnedToolbarPluginViews as unknown[]).filter(
+                (v): v is string => typeof v === "string" && v.length > 0,
+              ),
+            ),
+          )
+        : defaults.pinnedToolbarPluginViews,
       pluginViewOrder: Array.isArray(saved?.pluginViewOrder)
         ? Array.from(
             new Set(
