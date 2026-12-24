@@ -40,6 +40,10 @@ func (l TURNLease) Charge(size int, inbound bool) bool {
 		return false
 	}
 	h := l.host
+	if h.turnBlocked {
+		l.relay.metrics.quotaBlocked.Add(1)
+		return false
+	}
 	n := int64(size)
 	if h.maxBytes > 0 && h.turnBytes.Add(n) > h.maxBytes {
 		h.turnBytes.Add(-n)
@@ -71,6 +75,14 @@ func (r *Relay) handleTURN(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if h.turnBlocked || p.TurnBlocked {
+		r.metrics.quotaBlocked.Add(1)
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{
+			"error": "monthly free relay quota reached; direct LAN/P2P remains available or upgrade to Pro",
+			"code":  "relay_quota_turn_paused",
+		})
+		return
+	}
 	if h.turnRooms.Add(1) > 16 || (h.maxBytes > 0 && h.turnBytes.Load() >= h.maxBytes) {
 		h.turnRooms.Add(-1)
 		writeError(w, http.StatusTooManyRequests, "desktop relay quota reached")

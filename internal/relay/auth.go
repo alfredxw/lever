@@ -26,6 +26,8 @@ type TicketClaims struct {
 	Protocol     string `json:"proto,omitempty"` // "mtls-v1" | "web-e2ee-v1"
 	Plan         string `json:"plan"`
 	MaxBytes     int64  `json:"maxBytes,omitempty"`
+	RateLimitBPS int64  `json:"rateLimitBps,omitempty"`
+	TurnBlocked  bool   `json:"turnBlocked,omitempty"`
 	Reusable     bool   `json:"reuse,omitempty"`
 	IssuedAt     int64  `json:"iat"`
 	ExpiresAt    int64  `json:"exp"`
@@ -342,6 +344,8 @@ type authPrincipal struct {
 	Action       string
 	Plan         string
 	MaxBytes     int64
+	RateLimitBPS int64
+	TurnBlocked  bool
 	Reusable     bool
 	JWTID        string
 	ExpiresAt    time.Time
@@ -475,6 +479,8 @@ func (r *Relay) authenticate(ctx context.Context, action, token, deviceID, targe
 		Action:       claims.Action,
 		Plan:         claims.Plan,
 		MaxBytes:     claims.MaxBytes,
+		RateLimitBPS: claims.RateLimitBPS,
+		TurnBlocked:  claims.TurnBlocked,
 		Reusable:     claims.Reusable,
 		JWTID:        claims.JWTID,
 		ExpiresAt:    time.Unix(claims.ExpiresAt, 0).UTC(),

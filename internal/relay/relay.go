@@ -19,6 +19,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/quic-go/quic-go"
+	"golang.org/x/time/rate"
 
 	"lever/internal/pushclient"
 	"lever/internal/tunnelmux"
@@ -89,6 +90,7 @@ type hostTunnel struct {
 	session              tunnelmux.Session
 	ctrl                 *tunnelmux.ControlConn
 	maxBytes             int64
+	turnBlocked          bool
 	connected            time.Time
 	cancel               context.CancelFunc
 
@@ -1208,14 +1210,15 @@ func (r *Relay) serveHostTunnel(parent context.Context, p authPrincipal, session
 
 	key := hostKey{accountID: p.AccountID, hostID: p.DeviceID}
 	ht := &hostTunnel{
-		key:        key,
-		generation: r.genSeq.Add(1),
-		session:    session,
-		ctrl:       ctrl,
-		maxBytes:   p.MaxBytes,
-		connected:  time.Now().UTC(),
-		cancel:     cancel,
-		bridges:    map[*activeBridge]struct{}{},
+		key:         key,
+		generation:  r.genSeq.Add(1),
+		session:     session,
+		ctrl:        ctrl,
+		maxBytes:    p.MaxBytes,
+		turnBlocked: p.TurnBlocked,
+		connected:   time.Now().UTC(),
+		cancel:      cancel,
+		bridges:     map[*activeBridge]struct{}{},
 	}
 
 	r.mu.Lock()
@@ -1367,11 +1370,26 @@ func (r *Relay) bridgeClientToHost(parent context.Context, p authPrincipal, host
 		ab.close()
 	}()
 
-	// Enforce per-session byte cap when ticket specifies MaxBytes > 0.
+	// Enforce per-session byte cap and/or soft rate-limiting when ticket specifies them.
+	// When RateLimitBPS > 0:
+	//   - If MaxBytes == 0, soft rate-limiting applies immediately (stream stays connected).
+	//   - If MaxBytes > 0, full speed applies until budget reaches 0, then smoothly
+	//     transitions in-flight to soft rate-limiting instead of dropping the connection.
 	var budget atomic.Int64
 	limit := p.MaxBytes
 	if limit > 0 {
 		budget.Store(limit)
+	}
+	var softLimiter *rate.Limiter
+	if p.RateLimitBPS > 0 {
+		burst := int(p.RateLimitBPS) * 2
+		if burst < 64<<10 {
+			burst = 64 << 10
+		}
+		if burst > 4<<20 {
+			burst = 4 << 20
+		}
+		softLimiter = rate.NewLimiter(rate.Limit(p.RateLimitBPS), burst)
 	}
 
 	type copyResult struct {
@@ -1384,12 +1402,14 @@ func (r *Relay) bridgeClientToHost(parent context.Context, p authPrincipal, host
 		bufPtr := copyBufPool.Get().(*[]byte)
 		defer copyBufPool.Put(bufPtr)
 		w := &meteredWriter{
-			dst:       dst,
-			relay:     r,
-			accountID: p.AccountID,
-			inbound:   inbound,
-			enforced:  limit > 0,
-			remaining: &budget,
+			ctx:         bridgeCtx,
+			dst:         dst,
+			relay:       r,
+			accountID:   p.AccountID,
+			inbound:     inbound,
+			enforced:    limit > 0,
+			remaining:   &budget,
+			softLimiter: softLimiter,
 		}
 		_, err := io.CopyBuffer(w, src, *bufPtr)
 		done <- copyResult{dir: dir, err: err}
@@ -1450,18 +1470,55 @@ var errQuotaExceeded = errors.New("relay bandwidth quota exceeded")
 const bridgeWriteTimeout = 30 * time.Second
 
 type meteredWriter struct {
+	ctx              context.Context
 	dst              io.Writer
 	relay            *Relay
 	accountID        string
 	inbound          bool
 	enforced         bool
 	remaining        *atomic.Int64
+	softLimiter      *rate.Limiter
 	lastDeadlineBump time.Time
 }
 
+func waitRateTokens(ctx context.Context, lim *rate.Limiter, n int) error {
+	burst := lim.Burst()
+	if burst <= 0 {
+		burst = 32 << 10
+	}
+	for n > 0 {
+		chunk := n
+		if chunk > burst {
+			chunk = burst
+		}
+		if err := lim.WaitN(ctx, chunk); err != nil {
+			return err
+		}
+		n -= chunk
+	}
+	return nil
+}
+
 func (m *meteredWriter) Write(p []byte) (int, error) {
-	if m.enforced && m.remaining.Add(-int64(len(p))) < 0 {
-		return 0, errQuotaExceeded
+	throttle := false
+	if m.enforced {
+		if m.remaining.Add(-int64(len(p))) < 0 {
+			if m.softLimiter == nil {
+				return 0, errQuotaExceeded
+			}
+			throttle = true
+		}
+	} else if m.softLimiter != nil {
+		throttle = true
+	}
+	if throttle && len(p) > 0 {
+		ctx := m.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := waitRateTokens(ctx, m.softLimiter, len(p)); err != nil {
+			return 0, err
+		}
 	}
 	if conn, ok := m.dst.(net.Conn); ok {
 		now := time.Now()
