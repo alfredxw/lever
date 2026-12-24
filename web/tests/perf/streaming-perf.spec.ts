@@ -500,8 +500,7 @@ test("streaming responsiveness benchmark", async ({ page, browserName }) => {
     '.tab-panel[data-conversation][data-visible="true"]',
   );
   const composer = visiblePanel.getByRole("textbox", {
-    name: "发送消息",
-    exact: true,
+    name: /^(发送消息|回复话题)$/,
   });
   await expect(composer).toBeVisible();
   await composer.click();

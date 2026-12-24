@@ -619,6 +619,12 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
   const coldTopicEnd = await page.evaluate(() => performance.now());
 
   // Phase 5: WARM same-agent hub revisits (sessions 1..4 x 2 passes)
+  // Re-open sessions 1..4 into the default 5-tab pane window before timing,
+  // since Phases 2 and 4 open >5 tabs and trigger pane tab trimming.
+  for (let i = 1; i <= 4; i++) {
+    const sid = `a0-chat-${i}-main`;
+    await switchSession(sid, `${sid}-run-${turnsPerChat}`);
+  }
   const warmSameStart = await page.evaluate(() => performance.now());
   const warmSameAgent: number[] = [];
   await profiled("warm-same-agent", async () => {
