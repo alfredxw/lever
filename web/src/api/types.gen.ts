@@ -2967,6 +2967,20 @@ export interface BrowserLiveStatus {
   recovery?: string[];
   sessions?: BrowserLiveSession[];
 }
+export interface EgoLiteStatus {
+  installed: boolean;
+  cliAvailable: boolean;
+  version?: string;
+  appPath?: string;
+  installable?: boolean;
+  installReason?: 'unsupported_platform' | 'applications_not_writable' | 'missing_tools' | '';
+}
+export interface EgoLiteSetup {
+  phase: 'idle' | 'downloading' | 'verifying' | 'installing' | 'opening' | 'cancelling' | 'installed' | 'cancelled' | 'failed';
+  version?: string;
+  appPath?: string;
+  error?: string;
+}
 /**
  * AutomationEnvironment reports lightweight, non-sensitive host availability
  * and live readiness signals for browser and desktop automation setup guidance.
@@ -2974,6 +2988,7 @@ export interface BrowserLiveStatus {
 export interface AutomationEnvironment {
   browserTokenSaved?: boolean;
   browserCLI?: BrowserCLI;
+  egoLite?: EgoLiteStatus;
   os: string;
   arch?: string;
   npxAvailable: boolean;

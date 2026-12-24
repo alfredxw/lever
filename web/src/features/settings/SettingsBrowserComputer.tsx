@@ -26,6 +26,7 @@ import type {
   AutomationEnvironment,
   BrowserCLI,
   CuaDriverSetup,
+  EgoLiteSetup,
   MCPServer,
   Overview,
   ProviderInfo,
@@ -82,12 +83,15 @@ import {
   automationEnvironmentQuery,
   createMcpServer,
   cuaDriverSetupQuery,
+  egoLiteSetupQuery,
   isCuaSetupBusy,
+  isEgoSetupBusy,
   mcpServersQuery,
   openChromeBrowser,
   openMacPrivacySettings,
   probeMcpServer,
   runCuaDriverSetup,
+  runEgoLiteSetup,
   setMcpServerAgentScope,
   setMcpServerEnabled,
   updateMcpServer,
@@ -533,6 +537,7 @@ export function SettingsBrowserComputer({
     [servers],
   );
   const cli = env?.browserCLI;
+  const egoStatus = env?.egoLite;
   const lastMcp = cli?.lastMcp;
   const savedMode =
     lastMcp && isBrowserCapabilityMcpId(lastMcp) && findBrowserServer(servers, lastMcp)
@@ -549,6 +554,57 @@ export function SettingsBrowserComputer({
   const [cliDraft, setCliDraft] = useState<BrowserCLI["mode"] | null>(null);
   const cliMode = cliDraft ?? (cli?.enabled ? cli.mode : null);
   const cliActive = cli?.enabled && cli.mode === cliMode;
+  const egoSetupQuery = useQuery({
+    ...egoLiteSetupQuery(visible && canEditBrowserCLI && cliMode === "ego-lite", host.id),
+  });
+  const egoSetup = egoSetupQuery.data;
+  const egoSetupPhase = egoSetup?.phase ?? "idle";
+  const egoInstallBusy = isEgoSetupBusy(egoSetupPhase);
+  const prevEgoSetupPhaseRef = useRef<EgoLiteSetup["phase"] | undefined>(undefined);
+  const egoSetupMutation = useMutation({
+    mutationFn: (action: "install" | "open" | "cancel") =>
+      runEgoLiteSetup(action, queryClient),
+    onSuccess: (next, action) => {
+      queryClient.setQueryData<EgoLiteSetup>(
+        egoLiteSetupQuery(true, host.id).queryKey,
+        next,
+      );
+      if (action === "open") {
+        toast.success(t("automation.browser.egoOpenedToast"));
+      }
+    },
+    onError: (err) =>
+      toast.error(err instanceof Error ? err.message : t("common.error")),
+  });
+  useEffect(() => {
+    const prev = prevEgoSetupPhaseRef.current;
+    prevEgoSetupPhaseRef.current = egoSetupPhase;
+    if (isEgoSetupBusy(prev) && !isEgoSetupBusy(egoSetupPhase)) {
+      void queryClient.invalidateQueries({
+        queryKey: automationEnvironmentQuery(true, host.id).queryKey,
+      });
+      if (egoSetupPhase === "installed") {
+        toast.success(t("automation.browser.egoInstalledToast"));
+      }
+    }
+  }, [egoSetupPhase, host.id, queryClient, t]);
+  useEffect(() => {
+    if (
+      !visible ||
+      cliMode !== "ego-lite" ||
+      cliActive ||
+      !egoStatus?.installed ||
+      egoStatus.cliAvailable
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void queryClient.invalidateQueries({
+        queryKey: automationEnvironmentQuery(true, host.id).queryKey,
+      });
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [visible, cliMode, cliActive, egoStatus?.installed, egoStatus?.cliAvailable, host.id, queryClient]);
   const browserSwitchOn = Boolean(
     enabledBrowserServer || cli?.enabled || cliDraft || browserGuideOpen,
   );
@@ -1748,6 +1804,139 @@ export function SettingsBrowserComputer({
 
               {cliMode && (
                 <>
+                  {cliMode === "ego-lite" ? (
+                    <div className="flex flex-col gap-2 px-4 py-3">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="min-w-0 flex-1 text-xs leading-relaxed text-muted-foreground">
+                          {egoInstallBusy ? (
+                            <span className="inline-flex items-center gap-1.5 text-foreground">
+                              <RefreshCw className="size-3.5 animate-spin" />
+                              {t(`automation.browser.egoPhase.${egoSetupPhase}`)}
+                            </span>
+                          ) : cliActive ? (
+                            t("automation.browser.cliReady")
+                          ) : egoStatus?.cliAvailable ? (
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="size-1.5 shrink-0 rounded-full bg-[var(--status-positive)]" />
+                              {t("automation.browser.egoCliReady", {
+                                version: egoStatus.version ? ` v${egoStatus.version}` : "",
+                              })}
+                            </span>
+                          ) : egoStatus?.installed ? (
+                            t("automation.browser.egoOnboardingHint", {
+                              version: egoStatus.version ? ` v${egoStatus.version}` : "",
+                            })
+                          ) : egoStatus?.installable ? (
+                            <>
+                              {t("automation.browser.egoOneClickHint")}{" "}
+                              <a
+                                className="underline underline-offset-2 text-foreground"
+                                target="_blank"
+                                rel="noreferrer"
+                                href="https://lite.ego.app/"
+                              >
+                                {t("automation.browser.egoManualLink")}
+                              </a>
+                            </>
+                          ) : (
+                            <>
+                              <a
+                                className="mr-2 underline underline-offset-2 text-foreground"
+                                target="_blank"
+                                rel="noreferrer"
+                                href={
+                                  env?.os === "windows"
+                                    ? "https://cdn.ego.app/setup/windows/x64/egoliteSetup-Y7MbxKIuhzFB.exe"
+                                    : "https://lite.ego.app/"
+                                }
+                              >
+                                {t("automation.browser.installEgo")}
+                              </a>
+                              {t(
+                                env?.os === "linux"
+                                  ? "automation.browser.egoUnsupportedLinux"
+                                  : "automation.browser.egoSetup",
+                              )}
+                            </>
+                          )}
+                        </div>
+                        {!cliActive && (
+                          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                            {egoInstallBusy ? (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={!canEditBrowserCLI || egoSetupMutation.isPending}
+                                onClick={() => egoSetupMutation.mutate("cancel")}
+                              >
+                                {t("common.cancel")}
+                              </Button>
+                            ) : !egoStatus?.installed && egoStatus?.installable ? (
+                              <>
+                                <Button
+                                  size="sm"
+                                  disabled={!canEditBrowserCLI || browserBusy || egoSetupMutation.isPending}
+                                  onClick={() => egoSetupMutation.mutate("install")}
+                                >
+                                  <Download className="mr-1.5 size-3.5" />
+                                  {t("automation.browser.egoOneClickInstall")}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={!canEditBrowserCLI || browserBusy}
+                                  onClick={() => updateCLI({})}
+                                >
+                                  {saveCLI.isPending
+                                    ? t("automation.browser.cliChecking")
+                                    : t("automation.browser.cliEnable")}
+                                </Button>
+                              </>
+                            ) : egoStatus?.installed && !egoStatus?.cliAvailable ? (
+                              <>
+                                <Button
+                                  size="sm"
+                                  disabled={!canEditBrowserCLI || egoSetupMutation.isPending}
+                                  onClick={() => egoSetupMutation.mutate("open")}
+                                >
+                                  <ExternalLink className="mr-1.5 size-3.5" />
+                                  {t("automation.browser.egoOpenApp")}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={!canEditBrowserCLI || browserBusy}
+                                  onClick={() => updateCLI({})}
+                                >
+                                  {saveCLI.isPending
+                                    ? t("automation.browser.cliChecking")
+                                    : t("automation.browser.cliEnable")}
+                                </Button>
+                              </>
+                            ) : (
+                              <Button
+                                size="sm"
+                                disabled={!canEditBrowserCLI || browserBusy}
+                                onClick={() => updateCLI({})}
+                              >
+                                {saveCLI.isPending
+                                  ? t("automation.browser.cliChecking")
+                                  : t("automation.browser.cliEnable")}
+                              </Button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                      {egoSetupPhase === "failed" && egoSetup?.error && (
+                        <div className="flex items-start gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-destructive">
+                          <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                          <span className="min-w-0 flex-1 break-words">
+                            {egoSetup.error}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
                   <div className="flex flex-wrap items-center gap-3 px-4 py-3">
                     <div className="min-w-0 flex-1 text-xs leading-relaxed text-muted-foreground">
                       {cliMode === "extension" && (
@@ -1760,23 +1949,11 @@ export function SettingsBrowserComputer({
                           {t("automation.browser.playwrightExtStep1Title")}
                         </a>
                       )}
-                      {cliMode === "ego-lite" && (
-                        <a
-                          className="mr-2 underline underline-offset-2 text-foreground"
-                          target="_blank"
-                          rel="noreferrer"
-                          href="https://lite.ego.app/"
-                        >
-                          {t("automation.browser.installEgo")}
-                        </a>
-                      )}
                       {cliActive
                         ? t(cliMode === "extension" && cliTokenSaved
                             ? "automation.browser.cliAutoReady"
                             : "automation.browser.cliReady")
-                        : cliMode === "ego-lite"
-                          ? t("automation.browser.egoSetup")
-                          : t("automation.browser.cliSetup")}
+                        : t("automation.browser.cliSetup")}
                     </div>
                     {!cliActive && (
                       <Button
@@ -1792,6 +1969,7 @@ export function SettingsBrowserComputer({
                       </Button>
                     )}
                   </div>
+                  )}
                   {cliMode === "extension" && (
                     <div className="flex flex-wrap items-center gap-3 px-4 py-3">
                       <div className="min-w-0 flex-[1_1_16rem]">

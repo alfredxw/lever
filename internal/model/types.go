@@ -891,11 +891,28 @@ type BrowserLiveStatus struct {
 	Sessions    []BrowserLiveSession `json:"sessions,omitempty"`
 }
 
+type EgoLiteStatus struct {
+	Installed     bool   `json:"installed"`
+	CLIAvailable  bool   `json:"cliAvailable"`
+	Version       string `json:"version,omitempty"`
+	AppPath       string `json:"appPath,omitempty"`
+	Installable   bool   `json:"installable,omitempty"`
+	InstallReason string `json:"installReason,omitempty" tstype:"'unsupported_platform' | 'applications_not_writable' | 'missing_tools' | ''"`
+}
+
+type EgoLiteSetup struct {
+	Phase   string `json:"phase" tstype:"'idle' | 'downloading' | 'verifying' | 'installing' | 'opening' | 'cancelling' | 'installed' | 'cancelled' | 'failed'"`
+	Version string `json:"version,omitempty"`
+	AppPath string `json:"appPath,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
 // AutomationEnvironment reports lightweight, non-sensitive host availability
 // and live readiness signals for browser and desktop automation setup guidance.
 type AutomationEnvironment struct {
 	BrowserTokenSaved      bool                     `json:"browserTokenSaved,omitempty"`
 	BrowserCLI             *BrowserCLI              `json:"browserCLI,omitempty"`
+	EgoLite                *EgoLiteStatus           `json:"egoLite,omitempty"`
 	OS                     string                   `json:"os"`
 	Arch                   string                   `json:"arch,omitempty"`
 	NpxAvailable           bool                     `json:"npxAvailable"`

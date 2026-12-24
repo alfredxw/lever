@@ -169,6 +169,7 @@ func (a *App) AutomationEnvironment(ctx context.Context) model.AutomationEnviron
 	return model.AutomationEnvironment{
 		BrowserCLI:             browserCLI,
 		BrowserTokenSaved:      a.hasBrowserToken(),
+		EgoLite:                a.probeEgoLiteStatus(),
 		OS:                     cfg.goos,
 		Arch:                   cfg.goarch,
 		NpxAvailable:           npxErr == nil,

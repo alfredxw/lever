@@ -4,6 +4,7 @@ import type {
   AutomationEnvironment,
   CuaDriverSetup,
   DiscoveredMCPServer,
+  EgoLiteSetup,
   ImportDiscoveredMCPInput,
   MCPOAuthStartResult,
   MCPProbeResult,
@@ -289,6 +290,45 @@ export function verifyCuaPermissions(client: QueryClient = localQueryClient) {
     client,
     "/automation/cua/verify-permissions",
     {},
+    "POST",
+  );
+}
+
+export function isEgoSetupBusy(phase?: EgoLiteSetup["phase"]): boolean {
+  return (
+    phase === "downloading" ||
+    phase === "verifying" ||
+    phase === "installing" ||
+    phase === "opening" ||
+    phase === "cancelling"
+  );
+}
+
+export function egoLiteSetupQuery(enabled = true, hostId = "local") {
+  return queryOptions({
+    queryKey: ["ego-lite-setup", hostId] as const,
+    queryFn: ({ client, signal }) =>
+      clientApi<EgoLiteSetup>(
+        client,
+        "/automation/ego/setup",
+        undefined,
+        undefined,
+        signal,
+      ),
+    enabled,
+    refetchInterval: (query) =>
+      isEgoSetupBusy(query.state.data?.phase) ? 1000 : false,
+  });
+}
+
+export function runEgoLiteSetup(
+  action: "install" | "open" | "cancel",
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<EgoLiteSetup>(
+    client,
+    "/automation/ego/setup",
+    { action },
     "POST",
   );
 }

@@ -77,6 +77,8 @@ type App struct {
 	cliInstalls              map[string]*providerCLIInstall
 	cuaSetup                 *cuaDriverSetup
 	cuaInstaller             *cuaInstallerConfig
+	egoSetup                 *egoLiteSetupState
+	egoInstaller             *egoInstallerConfig
 	chromePreflight          *chromeDevToolsPreflightConfig
 	agyLogin                 terminal.Key
 	sharedSending            sync.Map
@@ -323,6 +325,7 @@ func (a *App) Shutdown() {
 	a.revokeSessionMCPToken("")
 	a.Terminals.Close()
 	a.browserLive.Close()
+	a.cancelEgoLiteSetup()
 	a.closeWorktreeTrashQueue()
 	a.wg.Wait()
 	a.localStats.Close()

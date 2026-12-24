@@ -1240,6 +1240,23 @@ export async function peerApi<T>(
       signal,
     );
   }
+  if (
+    pathname === "/automation/ego/setup" &&
+    (httpMethod === "GET" || httpMethod === "POST")
+  ) {
+    if (!isAdmin) {
+      if (httpMethod === "GET") return { phase: "idle" } as T;
+      throw Object.assign(new Error("Admin permission required"), {
+        status: 403,
+      });
+    }
+    return rawRequest<T>(
+      nodeSubPath(peer.nodeId, pathname),
+      httpMethod === "POST" ? body : undefined,
+      httpMethod,
+      signal,
+    );
+  }
   if (pathname === "/browser/status" && httpMethod === "GET") {
     if (!isAdmin) {
       return {

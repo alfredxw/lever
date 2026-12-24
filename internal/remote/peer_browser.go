@@ -101,3 +101,19 @@ func (q *peerRequest) openChromeBrowser(_ http.ResponseWriter, r *http.Request) 
 	return map[string]bool{"opened": true}, q.host.App.OpenChromeBrowser(r.Context())
 }
 
+func (q *peerRequest) egoLiteSetupStatus(_ http.ResponseWriter, _ *http.Request) (any, error) {
+	return q.host.App.EgoLiteSetup(), nil
+}
+
+func (q *peerRequest) runEgoLiteSetup(_ http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, &app.Error{Status: http.StatusForbidden, Message: "Device is read-only"}
+	}
+	var in struct {
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 16<<10)).Decode(&in); err != nil {
+		return nil, &app.Error{Status: http.StatusBadRequest, Message: "Invalid JSON body"}
+	}
+	return q.host.App.SetupEgoLite(r.Context(), in.Action)
+}

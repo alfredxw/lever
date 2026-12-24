@@ -337,6 +337,8 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("PUT /peer/v1/automation/browser-cli", p.AccessAdmin, "", (*peerRequest).setBrowserCLI)
 	handle("PUT /peer/v1/automation/browser-cli/token", p.AccessAdmin, "", (*peerRequest).setBrowserToken)
 	handle("POST /peer/v1/automation/open-chrome", p.AccessAdmin, "", (*peerRequest).openChromeBrowser)
+	handle("GET /peer/v1/automation/ego/setup", p.AccessAdmin, "", (*peerRequest).egoLiteSetupStatus)
+	handle("POST /peer/v1/automation/ego/setup", p.AccessAdmin, "", (*peerRequest).runEgoLiteSetup)
 	handle("GET /peer/v1/script/decisions", p.AccessAdmin, "", (*peerRequest).listScriptDecisions)
 	handle("POST /peer/v1/script/decisions/{id}/answer", p.AccessAdmin, "", (*peerRequest).answerScriptDecision)
 	handle("POST /peer/v1/script/decisions/{id}/withdraw", p.AccessAdmin, "", (*peerRequest).withdrawScriptDecision)
