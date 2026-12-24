@@ -177,6 +177,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 			HandoffMode:   "poll",
 			CodeChallenge: challenge,
 			Intent:        intent,
+			ReferralCode:  strings.TrimSpace(cin.ReferralCode),
 		})
 		if err != nil {
 			return nil, err
@@ -319,7 +320,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		authRes, err := cli.EmailVerify(ctx, email, code)
+		authRes, err := cli.EmailVerifyWithReferral(ctx, email, code, strings.TrimSpace(cin.ReferralCode))
 		if err != nil {
 			return nil, err
 		}
@@ -878,6 +879,51 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 			return nil, err
 		}
 		return map[string]any{"url": u}, nil
+
+	case "cloud_referrals":
+		cfg := m.loadCloudConfig(ctx)
+		if cfg.AccessToken == "" {
+			return nil, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		return cli.GetReferrals(ctx)
+
+	case "cloud_referral_claim":
+		code := strings.TrimSpace(cin.ReferralCode)
+		if code == "" {
+			code = strings.TrimSpace(cin.Code)
+		}
+		if code == "" {
+			return nil, errors.New("referral code is required")
+		}
+		cfg := m.loadCloudConfig(ctx)
+		if cfg.AccessToken == "" {
+			return nil, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		res, err := cli.ClaimReferral(ctx, code)
+		if err != nil {
+			return nil, err
+		}
+		if res.Entitlements != nil {
+			m.mu.Lock()
+			entCopy := *res.Entitlements
+			m.lastEntitlements = &entCopy
+			m.mu.Unlock()
+		}
+		return map[string]any{
+			"ok":           res.OK,
+			"rewarded":     res.Rewarded,
+			"referral":     res.Referral,
+			"entitlements": res.Entitlements,
+			"status":       m.CloudStatusWithOptions(ctx, false, false),
+		}, nil
 	}
 	return nil, errors.New("unsupported relay/cloud action")
 }

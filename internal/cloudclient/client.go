@@ -234,18 +234,69 @@ type Entitlements struct {
 	Plan               string     `json:"plan"`
 	Status             string     `json:"status"`
 	Provider           string     `json:"provider"`
+	PlanSource         string     `json:"planSource,omitempty"`
 	ExternalCustomerID string     `json:"externalCustomerId,omitempty"`
 	ExternalSubID      string     `json:"externalSubId,omitempty"`
 	MaxOnlineHosts     int        `json:"maxOnlineHosts"`
 	MaxDevices         int        `json:"maxDevices"`
 	MonthlyRelayBytes  int64      `json:"monthlyRelayBytes"`
+	RelayUnmetered     bool       `json:"relayUnmetered,omitempty"`
 	AllowPremiumRelay  bool       `json:"allowPremiumRelay"`
 	CurrentPeriodEnd   *time.Time `json:"currentPeriodEnd,omitempty"`
+	ReferralProUntil   *time.Time `json:"referralProUntil,omitempty"`
 	UsedBytesIn        int64      `json:"usedBytesIn"`
 	UsedBytesOut       int64      `json:"usedBytesOut"`
 	MonthKey           string     `json:"monthKey"`
 	CheckoutEnabled    bool       `json:"checkoutEnabled"`
+	MaxCheckoutEnabled bool       `json:"maxCheckoutEnabled,omitempty"`
 	PortalEnabled      bool       `json:"portalEnabled"`
+}
+
+type ReferralItem struct {
+	ID           string     `json:"id"`
+	RefereeEmail string     `json:"refereeEmail"`
+	Status       string     `json:"status"`
+	RewardDays   int        `json:"rewardDays"`
+	RewardType   string     `json:"rewardType,omitempty"`
+	CreditCents  int        `json:"creditCents,omitempty"`
+	CreatedAt    time.Time  `json:"createdAt"`
+	ActivatedAt  *time.Time `json:"activatedAt,omitempty"`
+	RewardedAt   *time.Time `json:"rewardedAt,omitempty"`
+}
+
+type ReferredByInfo struct {
+	Code          string     `json:"code"`
+	ReferrerEmail string     `json:"referrerEmail"`
+	Status        string     `json:"status"`
+	RewardDays    int        `json:"rewardDays"`
+	CreatedAt     time.Time  `json:"createdAt"`
+	RewardedAt    *time.Time `json:"rewardedAt,omitempty"`
+}
+
+type ReferralSummary struct {
+	Code                   string          `json:"code"`
+	InviteURL              string          `json:"inviteUrl"`
+	RewardDays             int             `json:"rewardDays"`
+	MaxYearlyRewards       int             `json:"maxYearlyRewards"`
+	ClaimWindowDays        int             `json:"claimWindowDays"`
+	ActivateWindowDays     int             `json:"activateWindowDays"`
+	RewardedCount          int             `json:"rewardedCount"`
+	PendingCount           int             `json:"pendingCount"`
+	TotalRewardDays        int             `json:"totalRewardDays"`
+	TotalCreditCents       int             `json:"totalCreditCents,omitempty"`
+	YearlyRewardedCount    int             `json:"yearlyRewardedCount"`
+	RemainingYearlyRewards int             `json:"remainingYearlyRewards"`
+	CanClaim               bool            `json:"canClaim"`
+	ClaimDeadline          *time.Time      `json:"claimDeadline,omitempty"`
+	ReferredBy             *ReferredByInfo `json:"referredBy,omitempty"`
+	Items                  []ReferralItem  `json:"items"`
+}
+
+type ReferralClaimResult struct {
+	OK           bool             `json:"ok"`
+	Rewarded     bool             `json:"rewarded"`
+	Referral     *ReferralSummary `json:"referral,omitempty"`
+	Entitlements *Entitlements    `json:"entitlements,omitempty"`
 }
 
 type Device struct {
@@ -347,6 +398,7 @@ type OAuthStartInput struct {
 	ReturnURL     string `json:"returnUrl,omitempty"`
 	CodeChallenge string `json:"codeChallenge,omitempty"`
 	Intent        string `json:"intent,omitempty"`
+	ReferralCode  string `json:"referralCode,omitempty"`
 }
 
 type OAuthStartResult struct {
@@ -377,6 +429,7 @@ type AppleNativeOAuthInput struct {
 	RawNonce          string
 	DisplayName       string
 	Intent            string // "", "login", "link", "reauth"
+	ReferralCode      string
 }
 
 // NewPKCE generates an RFC 7636 S256 PKCE (verifier, challenge) pair.
@@ -721,8 +774,16 @@ func (c *Client) EmailStart(ctx context.Context, email string) (challengeID stri
 }
 
 func (c *Client) EmailVerify(ctx context.Context, email, code string) (AuthResult, error) {
+	return c.EmailVerifyWithReferral(ctx, email, code, "")
+}
+
+func (c *Client) EmailVerifyWithReferral(ctx context.Context, email, code, referralCode string) (AuthResult, error) {
 	var out AuthResult
-	err := c.do(ctx, http.MethodPost, "/v1/auth/email/verify", map[string]string{"email": email, "code": code}, &out, false, false)
+	payload := map[string]string{"email": email, "code": code}
+	if rc := strings.TrimSpace(referralCode); rc != "" {
+		payload["referralCode"] = rc
+	}
+	err := c.do(ctx, http.MethodPost, "/v1/auth/email/verify", payload, &out, false, false)
 	return out, err
 }
 
@@ -789,6 +850,9 @@ func (c *Client) OAuthAppleNative(ctx context.Context, in AppleNativeOAuthInput)
 	}
 	if dn := strings.TrimSpace(in.DisplayName); dn != "" && normIntent == "login" {
 		payload["displayName"] = dn
+	}
+	if rc := strings.TrimSpace(in.ReferralCode); rc != "" && normIntent == "login" {
+		payload["referralCode"] = rc
 	}
 	err := c.do(ctx, http.MethodPost, "/v1/auth/oauth/apple/native", payload, &out, isLink || isReauth, isLink && c.canSignPoP())
 	return out, err
@@ -1119,6 +1183,20 @@ func (c *Client) CreateBillingPortal(ctx context.Context, returnURL string) (str
 	}
 	err := c.do(ctx, http.MethodPost, "/v1/billing/portal", map[string]string{"returnUrl": returnURL}, &out, true, false)
 	return out.URL, err
+}
+
+// --- Referral APIs ---
+
+func (c *Client) GetReferrals(ctx context.Context) (ReferralSummary, error) {
+	var out ReferralSummary
+	err := c.do(ctx, http.MethodGet, "/v1/referrals", nil, &out, true, false)
+	return out, err
+}
+
+func (c *Client) ClaimReferral(ctx context.Context, code string) (ReferralClaimResult, error) {
+	var out ReferralClaimResult
+	err := c.do(ctx, http.MethodPost, "/v1/referrals/claim", map[string]string{"code": strings.TrimSpace(code)}, &out, true, false)
+	return out, err
 }
 
 // --- Device & Ephemeral Web QR Login ---

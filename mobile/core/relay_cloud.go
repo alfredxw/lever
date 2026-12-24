@@ -1009,6 +1009,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			Provider        string `json:"provider"`
 			ControlPlaneURL string `json:"controlPlaneUrl,omitempty"`
 			Intent          string `json:"intent,omitempty"`
+			ReferralCode    string `json:"referralCode,omitempty"`
 		}
 		if err := json.Unmarshal([]byte(body), &in); err != nil {
 			return nil, true, err
@@ -1058,6 +1059,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			ReturnURL:     "leverdevice://oauth-callback",
 			CodeChallenge: challenge,
 			Intent:        intent,
+			ReferralCode:  strings.TrimSpace(in.ReferralCode),
 		})
 		if err != nil {
 			return nil, true, err
@@ -1145,6 +1147,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			DeviceName        string `json:"deviceName,omitempty"`
 			DisplayName       string `json:"displayName,omitempty"`
 			Intent            string `json:"intent,omitempty"`
+			ReferralCode      string `json:"referralCode,omitempty"`
 		}
 		if err := json.Unmarshal([]byte(body), &in); err != nil {
 			return nil, true, err
@@ -1181,6 +1184,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			RawNonce:          in.RawNonce,
 			DisplayName:       strings.TrimSpace(in.DisplayName),
 			Intent:            intent,
+			ReferralCode:      strings.TrimSpace(in.ReferralCode),
 		})
 		if err != nil {
 			return nil, true, err
@@ -1285,6 +1289,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			ControlPlaneURL string `json:"controlPlaneUrl,omitempty"`
 			DeviceName      string `json:"deviceName,omitempty"`
 			RelayTLSPin     string `json:"relayTlsPin,omitempty"`
+			ReferralCode    string `json:"referralCode,omitempty"`
 		}
 		if err := json.Unmarshal([]byte(body), &in); err != nil {
 			return nil, true, err
@@ -1300,7 +1305,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		if err != nil {
 			return nil, true, err
 		}
-		authRes, err := cli.EmailVerify(ctx, strings.TrimSpace(in.Email), strings.TrimSpace(in.Code))
+		authRes, err := cli.EmailVerifyWithReferral(ctx, strings.TrimSpace(in.Email), strings.TrimSpace(in.Code), strings.TrimSpace(in.ReferralCode))
 		if err != nil {
 			return nil, true, err
 		}
@@ -1895,6 +1900,94 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			return nil, true, err
 		}
 		raw, err := json.Marshal(map[string]any{"ok": true, "revoked": revoked})
+		return raw, true, err
+
+	case method == http.MethodGet && routePath == "/native/cloud/referrals":
+		cfg := c.loadMobileCloudConfig()
+		if cfg.AccessToken == "" {
+			return nil, true, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := c.mobileCloudClient(cfg)
+		if err != nil {
+			return nil, true, err
+		}
+		summary, err := cli.GetReferrals(ctx)
+		if err != nil {
+			return nil, true, err
+		}
+		raw, err := json.Marshal(summary)
+		return raw, true, err
+
+	case method == http.MethodPost && routePath == "/native/cloud/referrals/claim":
+		var in struct {
+			Code string `json:"code"`
+		}
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			return nil, true, err
+		}
+		cfg := c.loadMobileCloudConfig()
+		if cfg.AccessToken == "" {
+			return nil, true, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := c.mobileCloudClient(cfg)
+		if err != nil {
+			return nil, true, err
+		}
+		res, err := cli.ClaimReferral(ctx, strings.TrimSpace(in.Code))
+		if err != nil {
+			return nil, true, err
+		}
+		if res.Entitlements != nil {
+			cache := c.loadMobileCloudStatusCache(cfg.AccountID)
+			entCopy := *res.Entitlements
+			cache.Entitlements = &entCopy
+			c.saveMobileCloudStatusCache(cache)
+		}
+		raw, err := json.Marshal(res)
+		return raw, true, err
+
+	case method == http.MethodPost && routePath == "/native/cloud/billing/checkout":
+		var in struct {
+			Plan       string `json:"plan"`
+			SuccessURL string `json:"successUrl,omitempty"`
+			CancelURL  string `json:"cancelUrl,omitempty"`
+		}
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			return nil, true, err
+		}
+		cfg := c.loadMobileCloudConfig()
+		if cfg.AccessToken == "" {
+			return nil, true, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := c.mobileCloudClient(cfg)
+		if err != nil {
+			return nil, true, err
+		}
+		u, err := cli.CreateCheckout(ctx, strings.TrimSpace(in.Plan), strings.TrimSpace(in.SuccessURL), strings.TrimSpace(in.CancelURL))
+		if err != nil {
+			return nil, true, err
+		}
+		raw, err := json.Marshal(map[string]any{"url": u})
+		return raw, true, err
+
+	case method == http.MethodPost && routePath == "/native/cloud/billing/portal":
+		var in struct {
+			ReturnURL string `json:"returnUrl,omitempty"`
+		}
+		_ = json.Unmarshal([]byte(body), &in)
+		cfg := c.loadMobileCloudConfig()
+		if cfg.AccessToken == "" {
+			return nil, true, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := c.mobileCloudClient(cfg)
+		if err != nil {
+			return nil, true, err
+		}
+		u, err := cli.CreateBillingPortal(ctx, strings.TrimSpace(in.ReturnURL))
+		if err != nil {
+			return nil, true, err
+		}
+		raw, err := json.Marshal(map[string]any{"url": u})
 		return raw, true, err
 
 	case method == http.MethodGet && path == "/native/cloud/push/config":
