@@ -205,14 +205,14 @@ export function AddPluginSourceDialog({
         if (!open && !add.isPending) onClose();
       }}
     >
-      <DialogContent className="max-h-[86dvh] overflow-y-auto sm:max-w-[520px]">
+      <DialogContent className="max-h-[86dvh] overflow-x-hidden overflow-y-auto sm:max-w-[520px]">
         <DialogHeader>
           <DialogTitle>{t("plugins.sources.addTitle")}</DialogTitle>
           <DialogDescription>{t("plugins.sources.addHint")}</DialogDescription>
         </DialogHeader>
 
         <form
-          className="grid gap-4"
+          className="grid min-w-0 grid-cols-1 gap-4"
           onSubmit={(e) => {
             e.preventDefault();
             submit();

@@ -19,7 +19,7 @@ import {
   type PluginKindId,
 } from "./pluginGroupsModel";
 
-const kinds = {
+export const PLUGIN_KIND_META = {
   channels: { label: "plugins.kind.channels", icon: MessagesSquare },
   views: { label: "plugins.kind.views", icon: LayoutGrid },
   taskSources: { label: "plugins.kind.taskSources", icon: Rss },
@@ -34,7 +34,7 @@ const kinds = {
 
 export function pluginKindLabel(plugin: Plugin) {
   const id = pluginPrimaryKind(plugin);
-  return id === "other" ? "plugins.kind.other" : kinds[id].label;
+  return id === "other" ? "plugins.kind.other" : PLUGIN_KIND_META[id].label;
 }
 
 export function groupPlugins(
@@ -51,7 +51,7 @@ export function groupPlugins(
     entries: Plugin[];
   }[] = PLUGIN_KIND_ORDER.map((id) => ({
     id,
-    ...kinds[id],
+    ...PLUGIN_KIND_META[id],
     entries: [],
   }));
   const other: {

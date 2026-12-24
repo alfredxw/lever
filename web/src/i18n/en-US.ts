@@ -1278,6 +1278,15 @@ export const enUS = {
   "plugins.changed": "Changed",
   "plugins.sameEntries":
     "Launch commands and declared capabilities match the installed version.",
+  "plugins.review.capabilities": "Declared capabilities",
+  "plugins.review.changes": "Changes in this version",
+  "plugins.review.itemCount": "{{count}} total",
+  "plugins.review.noCapabilities":
+    "This package declares no launch commands or capabilities.",
+  "plugins.review.hosts": "Hosts",
+  "plugins.review.permissions": "Permissions",
+  "plugins.review.connectOrigins": "Connect",
+  "plugins.review.previous": "Previously",
   "plugins.pinned": "Pinned version",
   "plugins.packageVersion": "Plugin version",
   "plugins.install": "Install plugin",
