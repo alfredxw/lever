@@ -360,6 +360,14 @@ func TestQUICUnauthenticatedStream1ClosesSessionAndEnforcesLimits(t *testing.T) 
 	}
 
 	// 3. Saturated quicAuthSem rejects new unauthenticated connections promptly.
+	// Wait for the rejected connections above to finish unwinding their defer releaseAuthSlot()
+	// so a late release does not free a slot right after we fill the semaphore.
+	for deadline := time.Now().Add(2 * time.Second); len(rl.quicAuthSem) > 0 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := len(rl.quicAuthSem); got != 0 {
+		t.Fatalf("expected quicAuthSem to drain before saturation test, got %d", got)
+	}
 	filled := 0
 	for len(rl.quicAuthSem) < cap(rl.quicAuthSem) {
 		rl.quicAuthSem <- struct{}{}
