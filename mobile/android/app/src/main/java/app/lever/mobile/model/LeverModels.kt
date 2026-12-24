@@ -1850,9 +1850,78 @@ data class PushTargets(
 data class CloudEntitlements(
     val plan: String = "",
     val status: String = "",
+    val planSource: String = "",
     val monthlyRelayBytes: Long = 0,
+    val relayUnmetered: Boolean = false,
     val usedBytesIn: Long = 0,
     val usedBytesOut: Long = 0,
+    val maxDevices: Int = 0,
+    val maxOnlineHosts: Int = 0,
+    val referralProUntil: String? = null,
+    val checkoutEnabled: Boolean = false,
+    val maxCheckoutEnabled: Boolean = false,
+    val portalEnabled: Boolean = false,
+) {
+    val isUnmetered: Boolean
+        get() = relayUnmetered || (plan.isNotBlank() && monthlyRelayBytes <= 0L)
+
+    val isQuotaExceeded: Boolean
+        get() = !isUnmetered && monthlyRelayBytes > 0L && (usedBytesIn + usedBytesOut) >= monthlyRelayBytes
+}
+
+@Immutable
+@Serializable
+data class CloudReferralItem(
+    val id: String = "",
+    val refereeEmail: String = "",
+    val status: String = "",
+    val rewardDays: Int = 0,
+    val rewardType: String = "",
+    val creditCents: Int = 0,
+    val createdAt: String = "",
+    val activatedAt: String? = null,
+    val rewardedAt: String? = null,
+)
+
+@Immutable
+@Serializable
+data class CloudReferredByInfo(
+    val code: String = "",
+    val referrerEmail: String = "",
+    val status: String = "",
+    val rewardDays: Int = 0,
+    val createdAt: String = "",
+    val rewardedAt: String? = null,
+)
+
+@Immutable
+@Serializable
+data class CloudReferralSummary(
+    val code: String = "",
+    val inviteUrl: String = "",
+    val rewardDays: Int = 14,
+    val maxYearlyRewards: Int = 12,
+    val claimWindowDays: Int = 7,
+    val activateWindowDays: Int = 14,
+    val rewardedCount: Int = 0,
+    val pendingCount: Int = 0,
+    val totalRewardDays: Int = 0,
+    val totalCreditCents: Int = 0,
+    val yearlyRewardedCount: Int = 0,
+    val remainingYearlyRewards: Int = 0,
+    val canClaim: Boolean = false,
+    val claimDeadline: String? = null,
+    val referredBy: CloudReferredByInfo? = null,
+    val items: List<CloudReferralItem> = emptyList(),
+)
+
+@Immutable
+@Serializable
+data class CloudReferralClaimResult(
+    val ok: Boolean = false,
+    val rewarded: Boolean = false,
+    val referral: CloudReferralSummary? = null,
+    val entitlements: CloudEntitlements? = null,
 )
 
 @Immutable

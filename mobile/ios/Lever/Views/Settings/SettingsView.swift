@@ -741,9 +741,13 @@ private struct MeAccountIdentityCard: View {
         } else {
             parts.append(cloud.isRoot ? L("根设备", "Root") : L("已背书", "Endorsed"))
         }
-        if let ent = cloud.entitlements, let cap = ent.monthlyRelayBytes, cap > 0 {
-            let used = max(0, (ent.usedBytesIn ?? 0) + (ent.usedBytesOut ?? 0))
-            parts.append("\(Self.formatCompactBytes(used)) / \(Self.formatCompactBytes(cap))")
+        if let ent = cloud.entitlements {
+            if ent.isUnmetered {
+                parts.append(L("不限流量", "Unlimited"))
+            } else if let cap = ent.monthlyRelayBytes, cap > 0 {
+                let used = max(0, (ent.usedBytesIn ?? 0) + (ent.usedBytesOut ?? 0))
+                parts.append("\(Self.formatCompactBytes(used)) / \(Self.formatCompactBytes(cap))")
+            }
         }
         return parts.joined(separator: " · ")
     }

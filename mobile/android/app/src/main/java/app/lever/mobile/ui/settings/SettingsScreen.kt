@@ -1195,9 +1195,13 @@ private fun MeAccountIdentityCard(
                     add(if (cloud.isRoot) L("根设备", "Root") else L("已背书", "Endorsed"))
                 }
                 val ent = cloud.entitlements
-                if (ent != null && ent.monthlyRelayBytes > 0L) {
-                    val used = (ent.usedBytesIn + ent.usedBytesOut).coerceAtLeast(0L)
-                    add("${formatCloudBytesCompact(used)} / ${formatCloudBytesCompact(ent.monthlyRelayBytes)}")
+                if (ent != null) {
+                    if (ent.isUnmetered) {
+                        add(L("不限流量", "Unlimited"))
+                    } else if (ent.monthlyRelayBytes > 0L) {
+                        val used = (ent.usedBytesIn + ent.usedBytesOut).coerceAtLeast(0L)
+                        add("${formatCloudBytesCompact(used)} / ${formatCloudBytesCompact(ent.monthlyRelayBytes)}")
+                    }
                 }
             }.joinToString(" · ")
         }

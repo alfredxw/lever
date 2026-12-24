@@ -1030,9 +1030,76 @@ struct AgentCollaborationSettingsView: View {
 struct MobileCloudEntitlements: Codable, Sendable, Equatable {
     let plan: String?
     let status: String?
+    let planSource: String?
     let monthlyRelayBytes: Int64?
+    let relayUnmetered: Bool?
     let usedBytesIn: Int64?
     let usedBytesOut: Int64?
+    let maxDevices: Int?
+    let maxOnlineHosts: Int?
+    let referralProUntil: String?
+    let checkoutEnabled: Bool?
+    let maxCheckoutEnabled: Bool?
+    let portalEnabled: Bool?
+
+    var isUnmetered: Bool {
+        if relayUnmetered == true { return true }
+        if let cap = monthlyRelayBytes, cap <= 0, let p = plan, !p.isEmpty { return true }
+        return false
+    }
+
+    var isQuotaExceeded: Bool {
+        guard !isUnmetered, let cap = monthlyRelayBytes, cap > 0 else { return false }
+        let used = max(0, (usedBytesIn ?? 0) + (usedBytesOut ?? 0))
+        return used >= cap
+    }
+}
+
+struct MobileCloudReferralItem: Codable, Sendable, Identifiable, Equatable {
+    let id: String
+    let refereeEmail: String
+    let status: String
+    let rewardDays: Int
+    let rewardType: String?
+    let creditCents: Int?
+    let createdAt: String?
+    let activatedAt: String?
+    let rewardedAt: String?
+}
+
+struct MobileCloudReferredByInfo: Codable, Sendable, Equatable {
+    let code: String
+    let referrerEmail: String
+    let status: String
+    let rewardDays: Int
+    let createdAt: String?
+    let rewardedAt: String?
+}
+
+struct MobileCloudReferralSummary: Codable, Sendable, Equatable {
+    let code: String
+    let inviteUrl: String
+    let rewardDays: Int
+    let maxYearlyRewards: Int?
+    let claimWindowDays: Int?
+    let activateWindowDays: Int?
+    let rewardedCount: Int
+    let pendingCount: Int
+    let totalRewardDays: Int
+    let totalCreditCents: Int?
+    let yearlyRewardedCount: Int?
+    let remainingYearlyRewards: Int?
+    let canClaim: Bool
+    let claimDeadline: String?
+    let referredBy: MobileCloudReferredByInfo?
+    let items: [MobileCloudReferralItem]
+}
+
+struct MobileCloudReferralClaimResult: Codable, Sendable, Equatable {
+    let ok: Bool
+    let rewarded: Bool
+    let referral: MobileCloudReferralSummary?
+    let entitlements: MobileCloudEntitlements?
 }
 
 struct MobileCloudDevice: Codable, Sendable, Identifiable, Equatable {
@@ -1409,6 +1476,9 @@ struct CloudRelaySettingsView: View {
 
     @State private var cloudStatus: MobileCloudStatus?
     @State private var relayStatus: MobileRelayConfigStatus?
+    @State private var referralSummary: MobileCloudReferralSummary?
+    @State private var referralClaimInput = ""
+    @State private var isClaimingReferral = false
     @State private var isLoading = false
     @State private var isLoadingSecurity = false
     @State private var showLoginSecuritySheet = false
@@ -2352,6 +2422,10 @@ struct CloudRelaySettingsView: View {
                                 .background(LeverTheme.surfacePill)
                                 .clipShape(Capsule())
                         }
+
+                        if cloudStatus?.entitlements?.planSource == "referral" {
+                            miniTag(L("邀请获赠", "Referral"))
+                        }
                     }
 
                     if let email = cloudStatus?.email, !email.isEmpty {
@@ -2397,32 +2471,58 @@ struct CloudRelaySettingsView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            if let ent = cloudStatus?.entitlements, let cap = ent.monthlyRelayBytes, cap > 0 {
-                let used = max(0, (ent.usedBytesIn ?? 0) + (ent.usedBytesOut ?? 0))
-                let ratio = min(1.0, max(0.0, Double(used) / Double(cap)))
-
-                VStack(alignment: .leading, spacing: 6) {
+            if let ent = cloudStatus?.entitlements {
+                if ent.isUnmetered {
                     HStack {
                         Text(L("本月加密中继流量", "Monthly Encrypted Relay"))
                             .font(.system(size: 11.5))
                             .foregroundStyle(LeverTheme.inkSecondary)
                         Spacer()
-                        Text("\(Self.formatBytes(used)) / \(Self.formatBytes(cap))")
+                        let hostsText = (ent.maxOnlineHosts ?? 0) > 0
+                            ? L(" · 最多 \(ent.maxOnlineHosts!) 台宿主机", " · Up to \(ent.maxOnlineHosts!) hosts")
+                            : ""
+                        Text(L("不限流量", "Unlimited") + hostsText)
                             .font(.system(size: 11.5, weight: .medium))
-                            .monospacedDigit()
                             .foregroundStyle(LeverTheme.inkPrimary)
                     }
+                } else if let cap = ent.monthlyRelayBytes, cap > 0 {
+                    let used = max(0, (ent.usedBytesIn ?? 0) + (ent.usedBytesOut ?? 0))
+                    let ratio = min(1.0, max(0.0, Double(used) / Double(cap)))
 
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(LeverTheme.surfaceInset)
-                            Capsule()
-                                .fill(ratio >= 0.9 ? LeverTheme.approvalAmber : LeverTheme.inkPrimary)
-                                .frame(width: max(ratio > 0 ? 6 : 0, geo.size.width * ratio))
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(L("本月加密中继流量", "Monthly Encrypted Relay"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                            Spacer()
+                            Text("\(Self.formatBytes(used)) / \(Self.formatBytes(cap))")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                        }
+
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(LeverTheme.surfaceInset)
+                                Capsule()
+                                    .fill(ratio >= 0.9 ? LeverTheme.approvalAmber : LeverTheme.inkPrimary)
+                                    .frame(width: max(ratio > 0 ? 6 : 0, geo.size.width * ratio))
+                            }
+                        }
+                        .frame(height: 5)
+
+                        if ent.isQuotaExceeded {
+                            Text(L(
+                                "本月 10 GiB 免费盲中继流量已用完：文字对话、审批与终端保底可用，已暂停跨网远程桌面中继（局域网/P2P 直连不受影响）。",
+                                "Monthly 10 GiB Free relay allowance reached: chat, approvals, and terminals stay connected at fallback speed while cross-network TURN is paused (LAN/P2P direct unaffected)."
+                            ))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 2)
                         }
                     }
-                    .frame(height: 5)
                 }
             }
 
@@ -2567,6 +2667,11 @@ struct CloudRelaySettingsView: View {
                 )
                 .shadow(color: cardShadowColor, radius: 10, x: 0, y: 3)
             }
+        }
+
+        // 2.5 Bilateral Referral Card
+        if let ref = referralSummary {
+            referralCardSection(ref)
         }
 
         // 3. Low-frequency Account & Connection Entries (Login Methods & Sessions moved to tertiary sheet)
@@ -3371,8 +3476,250 @@ struct CloudRelaySettingsView: View {
                 relayFormLoaded = true
             }
         }
-        if effectiveCloudStatus?.signedIn != true {
+        if effectiveCloudStatus?.signedIn == true {
+            await loadReferrals()
+        } else {
+            referralSummary = nil
             await loadProviders()
+        }
+    }
+
+    @MainActor
+    private func loadReferrals() async {
+        if let summary: MobileCloudReferralSummary = try? await LeverBridge.shared.request("GET", path: "/native/cloud/referrals") {
+            referralSummary = summary
+        }
+    }
+
+    @MainActor
+    private func claimReferralCode() async {
+        let code = referralClaimInput.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard code.count >= 4, !isClaimingReferral else { return }
+        isClaimingReferral = true
+        errorMessage = nil
+        bannerMessage = nil
+        defer { isClaimingReferral = false }
+        do {
+            let res: MobileCloudReferralClaimResult = try await LeverBridge.shared.request(
+                "POST",
+                path: "/native/cloud/referrals/claim",
+                body: ["code": code]
+            )
+            referralClaimInput = ""
+            if let updated = res.referral {
+                referralSummary = updated
+            }
+            let days = res.referral?.rewardDays ?? 14
+            bannerMessage = res.rewarded
+                ? L("邀请码已生效，双方均已到账 \(days) 天不限流量 Pro", "Referral active — both accounts received \(days) days of Pro")
+                : L("已绑定邀请码，连接首台电脑后自动发放 Pro 体验", "Referral code applied — Pro activates once your first host connects")
+            await loadAll()
+            await store.reloadAfterCloudOrRelayChange()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func referralStatusLabel(_ status: String, days: Int) -> String {
+        switch status {
+        case "rewarded":
+            return L("已到账 +\(days) 天 Pro", "+\(days)d Pro")
+        case "pending_host":
+            return L("待绑定首台电脑", "Pending host")
+        case "expired":
+            return L("已过激活期", "Expired")
+        case "rejected":
+            return L("未通过校验", "Rejected")
+        default:
+            return status
+        }
+    }
+
+    private func referralInstallPrompt(for ref: MobileCloudReferralSummary) -> String {
+        let days = ref.rewardDays > 0 ? ref.rewardDays : 14
+        return L(
+            "帮我在这台电脑上安装并配置 Lever（https://github.com/alfredxw/lever），安装后登录 Lever Cloud 并在 7 天内填写好友邀请码 \(ref.code)（或通过 \(ref.inviteUrl) 登录），绑定首台电脑后双方各得 \(days) 天不限流量 Pro。",
+            "Install and set up Lever (https://github.com/alfredxw/lever) on this machine, then remind me to sign in to Lever Cloud and apply referral code \(ref.code) within 7 days (or via \(ref.inviteUrl)) so both of us get \(days) days of unmetered Pro once this host connects."
+        )
+    }
+
+    @ViewBuilder
+    private func referralCardSection(_ ref: MobileCloudReferralSummary) -> some View {
+        let days = ref.rewardDays > 0 ? ref.rewardDays : 14
+        VStack(alignment: .leading, spacing: 7) {
+            sectionKicker(L("邀请好友", "Invite Friends"))
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(L("邀请好友，双方各得 \(days) 天 Pro", "Invite a friend, both get \(days)d Pro"))
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                    Spacer(minLength: 4)
+                    if ref.rewardedCount > 0 {
+                        Text(L("已成功 \(ref.rewardedCount) 人 · +\(ref.totalRewardDays) 天", "\(ref.rewardedCount) joined · +\(ref.totalRewardDays)d"))
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(LeverTheme.surfacePill)
+                            .clipShape(Capsule())
+                    }
+                }
+
+                Text(L(
+                    "好友注册并绑定首台电脑后自动到账，享不限流量与 10 台在线宿主机。",
+                    "Unlocked automatically once they sign up and connect their first computer — unmetered relay and 10 online hosts."
+                ))
+                .font(.system(size: 12))
+                .foregroundStyle(LeverTheme.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
+                    Button {
+                        Haptics.light()
+                        UIPasteboard.general.string = ref.code
+                        bannerMessage = L("已复制邀请码 \(ref.code)", "Copied referral code \(ref.code)")
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(ref.code)
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 11.5))
+                        }
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .padding(.horizontal, 11)
+                        .frame(height: 36)
+                        .background(LeverTheme.surfaceInset)
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    }
+                    .buttonStyle(CloudTactileButtonStyle())
+
+                    if let url = URL(string: ref.inviteUrl) {
+                        ShareLink(
+                            item: url,
+                            message: Text(L(
+                                "用 Lever 跨端管理你的 AI 编程工作台，绑定首台电脑双方各得 \(days) 天不限流量 Pro（邀请码：\(ref.code)）",
+                                "Manage your AI coding agents from anywhere with Lever. Connect your first host and both of us get \(days) days of unmetered Pro (code: \(ref.code))"
+                            ))
+                        ) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                Text(L("分享链接", "Share"))
+                                    .font(.system(size: 12.5, weight: .medium))
+                            }
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                            .background(LeverTheme.surfaceInset)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        .buttonStyle(CloudTactileButtonStyle())
+                    }
+
+                    Button {
+                        Haptics.light()
+                        UIPasteboard.general.string = referralInstallPrompt(for: ref)
+                        bannerMessage = L("已复制带邀请码的 Agent 安装提示词", "Copied Agent install prompt with referral code")
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 12))
+                            Text(L("提示词", "Prompt"))
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 36)
+                        .background(LeverTheme.surfaceInset)
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    }
+                    .buttonStyle(CloudTactileButtonStyle())
+                }
+
+                if let rb = ref.referredBy {
+                    HStack(spacing: 6) {
+                        Text(L("已绑定邀请码 \(rb.code)", "Referred with \(rb.code)"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        Spacer()
+                        Text(referralStatusLabel(rb.status, days: rb.rewardDays > 0 ? rb.rewardDays : days))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(LeverTheme.surfaceInset)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                if ref.canClaim {
+                    HStack(spacing: 8) {
+                        TextField(L("输入好友邀请码", "Enter friend's code"), text: $referralClaimInput)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .font(.system(size: 13, design: .monospaced))
+                            .padding(.horizontal, 11)
+                            .frame(height: 36)
+                            .background(LeverTheme.surfaceInset)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .onChange(of: referralClaimInput) { _, newValue in
+                                let filtered = String(newValue.uppercased().prefix(16))
+                                if filtered != newValue {
+                                    referralClaimInput = filtered
+                                }
+                            }
+
+                        Button {
+                            Haptics.light()
+                            Task { await claimReferralCode() }
+                        } label: {
+                            Group {
+                                if isClaimingReferral {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Text(L("绑定", "Apply"))
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                }
+                            }
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .padding(.horizontal, 14)
+                            .frame(height: 36)
+                            .background(LeverTheme.surfacePill)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(CloudTactileButtonStyle())
+                        .disabled(referralClaimInput.trimmingCharacters(in: .whitespacesAndNewlines).count < 4 || isClaimingReferral)
+                    }
+                }
+
+                if !ref.items.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(ref.items.prefix(5)) { item in
+                            HStack(spacing: 8) {
+                                Text(item.refereeEmail)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(referralStatusLabel(item.status, days: item.rewardDays > 0 ? item.rewardDays : days))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .padding(14)
+            .background(LeverTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+            )
+            .shadow(color: cardShadowColor, radius: 10, x: 0, y: 3)
         }
     }
 

@@ -77,6 +77,9 @@ fun CloudRelaySheet(
 
     var cloudStatus by remember { mutableStateOf<CloudStatusResponse?>(uiState.cloudStatus) }
     var relayStatus by remember { mutableStateOf<RelayConfigStatus?>(uiState.relayConfigStatus) }
+    var referralSummary by remember { mutableStateOf<CloudReferralSummary?>(null) }
+    var referralClaimInput by remember { mutableStateOf("") }
+    var claimingReferral by remember { mutableStateOf(false) }
     var authProviders by remember { mutableStateOf<List<CloudAuthProviderInfo>>(emptyList()) }
     var isLoadingInitial by remember { mutableStateOf(uiState.cloudStatus == null) }
     var showLoginSecurityDialog by remember { mutableStateOf(false) }
@@ -225,7 +228,11 @@ fun CloudRelaySheet(
                 }
             }
         isLoadingInitial = false
-        if (cloudStatus?.signedIn != true) {
+        if (cloudStatus?.signedIn == true) {
+            runCatching { LeverBridge.request<CloudReferralSummary>("GET", "/native/cloud/referrals") }
+                .onSuccess { referralSummary = it }
+        } else {
+            referralSummary = null
             loadProviders(cpForProviders)
         }
     }
@@ -653,7 +660,10 @@ fun CloudRelaySheet(
                     } else {
                         val roleLabel = if (st.isRoot) L("根设备", "Root") else L("已背书", "Endorsed")
                         val ent = st.entitlements
-                        if (ent != null && ent.monthlyRelayBytes > 0) {
+                        if (ent != null && ent.isUnmetered) {
+                            val hostsSuffix = if (ent.maxOnlineHosts > 0) " · ${L("最多 ${ent.maxOnlineHosts} 台宿主机", "Up to ${ent.maxOnlineHosts} hosts")}" else ""
+                            "$roleLabel · ${L("不限流量", "Unlimited relay")}$hostsSuffix"
+                        } else if (ent != null && ent.monthlyRelayBytes > 0) {
                             val used = ent.usedBytesIn + ent.usedBytesOut
                             "$roleLabel · ${L("本月流量", "Monthly")} ${formatCloudBytes(used)} / ${formatCloudBytes(ent.monthlyRelayBytes)}"
                         } else {
@@ -661,6 +671,22 @@ fun CloudRelaySheet(
                         }
                     }
                     Text(subText, style = MaterialTheme.typography.bodySmall, color = colors.inkSecondary)
+
+                    if (st.entitlements?.isQuotaExceeded == true) {
+                        Text(
+                            text = L(
+                                "本月 10 GiB 免费盲中继流量已用完：文字对话、审批与终端保底可用，已暂停跨网远程桌面中继（局域网/P2P 直连不受影响）。",
+                                "Monthly 10 GiB Free relay allowance reached: chat, approvals, and terminals stay connected at fallback speed while cross-network TURN is paused (LAN/P2P direct unaffected).",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkSecondary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surfaceInset)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -850,6 +876,203 @@ fun CloudRelaySheet(
                                                     }
                                                 }
                                                 .padding(horizontal = 9.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+
+                    // Bilateral referral section
+                    val refSummary = referralSummary
+                    val refDays = refSummary?.rewardDays?.takeIf { it > 0 } ?: 14
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = L("邀请好友，双方各得 $refDays 天 Pro", "Invite friends, both get ${refDays}d Pro"),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.inkPrimary,
+                            )
+                            if (refSummary != null && refSummary.rewardedCount > 0) {
+                                Text(
+                                    text = L("已成功 ${refSummary.rewardedCount} 人 · +${refSummary.totalRewardDays} 天", "${refSummary.rewardedCount} joined · +${refSummary.totalRewardDays}d"),
+                                    fontSize = 11.sp,
+                                    color = colors.inkSecondary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(colors.surfaceInset)
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        Text(
+                            text = L(
+                                "好友注册并绑定首台电脑后自动到账，享不限流量与 10 台在线宿主机。",
+                                "Unlocked automatically once they sign up and connect their first computer — unmetered relay and 10 hosts.",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkTertiary,
+                        )
+
+                        if (refSummary != null && refSummary.code.isNotBlank()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = refSummary.code,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.inkPrimary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(colors.surfaceInset)
+                                        .iosPressClickable {
+                                            LeverHaptics.light(view)
+                                            clipboard.setText(AnnotatedString(refSummary.code))
+                                            bannerText = L("已复制邀请码 ${refSummary.code}", "Copied referral code ${refSummary.code}")
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        val shareText = L(
+                                            "用 Lever 跨端管理你的 AI 编程工作台，通过我的链接注册并绑定首台电脑，双方各得 $refDays 天不限流量 Pro：${refSummary.inviteUrl}（邀请码：${refSummary.code}）",
+                                            "Manage your AI coding agents from anywhere with Lever. Sign up via my link and connect your first computer so both of us get $refDays days of unmetered Pro: ${refSummary.inviteUrl} (code: ${refSummary.code})",
+                                        )
+                                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_TEXT, shareText)
+                                        }
+                                        runCatching {
+                                            context.startActivity(Intent.createChooser(sendIntent, L("分享邀请链接", "Share invite link")))
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text(L("分享链接", "Share"), fontSize = 12.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        LeverHaptics.light(view)
+                                        val prompt = L(
+                                            "帮我在这台电脑上安装并配置 Lever（https://github.com/alfredxw/lever），安装后登录 Lever Cloud 并在 7 天内填写好友邀请码 ${refSummary.code}（或通过 ${refSummary.inviteUrl} 登录），绑定首台电脑后双方各得 $refDays 天不限流量 Pro。",
+                                            "Install and set up Lever (https://github.com/alfredxw/lever) on this machine, then remind me to sign in to Lever Cloud and apply referral code ${refSummary.code} within 7 days (or via ${refSummary.inviteUrl}) so both of us get $refDays days of unmetered Pro once this host connects.",
+                                        )
+                                        clipboard.setText(AnnotatedString(prompt))
+                                        bannerText = L("已复制带邀请码的 Agent 安装提示词", "Copied Agent install prompt with referral code")
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text(L("复制提示词", "Copy Prompt"), fontSize = 12.sp)
+                                }
+                            }
+                        }
+
+                        refSummary?.referredBy?.let { rb ->
+                            val rbStatus = when (rb.status) {
+                                "rewarded" -> L("已到账 +${rb.rewardDays.takeIf { it > 0 } ?: refDays} 天 Pro", "+${rb.rewardDays.takeIf { it > 0 } ?: refDays}d Pro granted")
+                                "pending_host" -> L("待绑定首台电脑", "Waiting for first host")
+                                "expired" -> L("已过激活期", "Expired")
+                                else -> rb.status
+                            }
+                            Text(
+                                text = L("已绑定邀请码 ${rb.code}（$rbStatus）", "Referred with ${rb.code} ($rbStatus)"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.inkSecondary,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.surfaceInset)
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                            )
+                        }
+
+                        if (refSummary?.canClaim == true) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                OutlinedTextField(
+                                    value = referralClaimInput,
+                                    onValueChange = { referralClaimInput = it.uppercase(Locale.US).take(16) },
+                                    singleLine = true,
+                                    enabled = !claimingReferral,
+                                    placeholder = { Text(L("输入好友邀请码", "Friend's code"), fontSize = 12.5.sp) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Button(
+                                    enabled = referralClaimInput.trim().length >= 4 && !claimingReferral,
+                                    onClick = {
+                                        val code = referralClaimInput.trim()
+                                        scope.launch {
+                                            claimingReferral = true
+                                            errorText = null
+                                            bannerText = null
+                                            val body = buildJsonObject { put("code", code) }.toString()
+                                            runCatching {
+                                                LeverBridge.request<CloudReferralClaimResult>("POST", "/native/cloud/referrals/claim", body)
+                                            }.onSuccess { res ->
+                                                referralClaimInput = ""
+                                                if (res.referral != null) referralSummary = res.referral
+                                                bannerText = if (res.rewarded) {
+                                                    L("邀请码已生效，双方各得 ${res.referral?.rewardDays ?: 14} 天 Pro", "Referral active — both got ${res.referral?.rewardDays ?: 14}d Pro")
+                                                } else {
+                                                    L("已绑定邀请码，连接首台电脑后自动发放 Pro", "Code applied — Pro activates once your first host connects")
+                                                }
+                                                loadAll()
+                                                store.reloadAfterCloudOrRelayChange()
+                                            }.onFailure { err ->
+                                                errorText = err.message
+                                            }
+                                            claimingReferral = false
+                                        }
+                                    },
+                                ) {
+                                    Text(if (claimingReferral) L("提交中", "…") else L("绑定", "Apply"), fontSize = 12.5.sp)
+                                }
+                            }
+                        }
+
+                        if (refSummary != null && refSummary.items.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                refSummary.items.take(5).forEach { item ->
+                                    val statusLabel = when (item.status) {
+                                        "rewarded" -> L("已到账 +${item.rewardDays.takeIf { it > 0 } ?: refDays} 天", "+${item.rewardDays.takeIf { it > 0 } ?: refDays}d Pro")
+                                        "pending_host" -> L("待绑定电脑", "Pending host")
+                                        "expired" -> L("已过期", "Expired")
+                                        "rejected" -> L("未通过", "Rejected")
+                                        else -> item.status
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = item.refereeEmail,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.inkPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text = statusLabel,
+                                            fontSize = 11.sp,
+                                            color = colors.inkSecondary,
                                         )
                                     }
                                 }
