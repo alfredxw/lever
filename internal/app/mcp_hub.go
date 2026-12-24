@@ -330,7 +330,7 @@ func (g *mcpGateway) serveHubHTTP(w http.ResponseWriter, r *http.Request, owner 
 	})
 
 	instructions := g.buildHubInstructions(servers, cwd, readOnly)
-	hubSrv := mcp.NewServer(&mcp.Implementation{Name: model.MCPHubServerID, Version: "0.6.0"}, &mcp.ServerOptions{
+	hubSrv := mcp.NewServer(&mcp.Implementation{Name: model.MCPHubServerID, Version: "0.7.0"}, &mcp.ServerOptions{
 		Instructions: instructions,
 	})
 

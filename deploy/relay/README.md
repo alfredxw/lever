@@ -102,7 +102,7 @@ services:
 ```sh
 pnpm --dir web build
 pnpm --dir web build:cloud
-WITH_NODE=1 ./deploy/relay/build-image.sh 0.6.0
+WITH_NODE=1 ./deploy/relay/build-image.sh 0.7.0
 ```
 
 在部署目录启用 `node` profile 与 Relay 同机运行（两个容器共享网络命名空间，各自使用独立数据卷）：

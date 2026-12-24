@@ -120,7 +120,7 @@ func startNativeClient(ctx context.Context, config model.Provider, cwd string, o
 	}
 	params := object{"hooks": object{}}
 	if id == "codex" {
-		params = object{"clientInfo": object{"name": "lever", "version": "0.6.0"}, "capabilities": object{"experimentalApi": true}}
+		params = object{"clientInfo": object{"name": "lever", "version": "0.7.0"}, "capabilities": object{"experimentalApi": true}}
 	}
 	d.initial, err = d.call("initialize", params)
 	if err == nil && id == "codex" {

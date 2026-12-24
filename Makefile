@@ -1,5 +1,5 @@
 .PHONY: web cloud-web relay relay-image relay-deploy mobile-ios-core mobile-ios mobile-ios-install mobile-ios-simulator mobile-ios-testflight mobile-android-core mobile-android mobile-android-debug mobile-android-test build desktop package dev privacy install-hooks test perf generate
-VERSION ?= 0.6.0
+VERSION ?= 0.7.0
 ELECTRON_PACK_SCRIPT ?= pack:mac
 web:
 	pnpm --dir web install --frozen-lockfile

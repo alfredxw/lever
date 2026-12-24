@@ -1,6 +1,6 @@
 services:
   relay:
-    image: ${LEVER_RELAY_IMAGE:-lever-relay:0.6.0}
+    image: ${LEVER_RELAY_IMAGE:-lever-relay:0.7.0}
     restart: unless-stopped
     command: ["--listen", ":8090"]
     environment:
@@ -35,7 +35,7 @@ services:
     cap_drop: [ALL]
   node:
     profiles: ["node"]
-    image: ${LEVER_NODE_IMAGE:-lever-node:0.6.0}
+    image: ${LEVER_NODE_IMAGE:-lever-node:0.7.0}
     restart: unless-stopped
     network_mode: "service:relay"
     depends_on: [relay]
