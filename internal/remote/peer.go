@@ -77,7 +77,7 @@ func (h *Host) peerPolicy(ctx context.Context, a peerActor) (peerPolicy, error) 
 }
 
 func (h *Host) descriptor(ctx context.Context, m p.Membership) (p.NodeDescriptor, error) {
-	features := []string{p.FeatureSSHIngress, p.FeaturePeer, p.FeatureFiles, p.FeatureHostFiles, p.FeatureWorkspaceAssets, p.FeatureManage, p.FeatureTerminal, p.FeatureTerminalV2, p.FeatureTerminalV3, p.FeatureDelegate, p.FeatureGit, p.FeaturePushNotices, p.FeatureChatControls, p.FeatureHealth, p.FeatureAgentSkills, p.FeatureDelegationTargets, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureUsage, p.FeatureModelRefresh, p.FeatureSubagentModel, p.FeatureBackgroundTopicModel}
+	features := []string{p.FeatureSSHIngress, p.FeaturePeer, p.FeatureFiles, p.FeatureHostFiles, p.FeatureWorkspaceAssets, p.FeatureManage, p.FeatureRemoteBrowser, p.FeatureTerminal, p.FeatureTerminalV2, p.FeatureTerminalV3, p.FeatureDelegate, p.FeatureGit, p.FeaturePushNotices, p.FeatureChatControls, p.FeatureHealth, p.FeatureAgentSkills, p.FeatureDelegationTargets, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureUsage, p.FeatureModelRefresh, p.FeatureSubagentModel, p.FeatureBackgroundTopicModel}
 	n := p.NodeDescriptor{NodeID: h.App.Store.DeviceID, Platform: runtime.GOOS, Online: true, CanControl: m.Role.Controls(), ProtocolVersion: p.Version, MinCompatibleProtocol: p.Version}
 	n.Name, _ = os.Hostname()
 	if id := h.directScopeID(); id != "" && m.Hub.ID == id && m.SpaceID == id {
@@ -330,6 +330,13 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("POST /peer/v1/remote-desktop/close", p.AccessAdmin, "", (*peerRequest).desktopClose)
 
 	handle("GET /peer/v1/preview/connect", p.AccessWorkspace, "", (*peerRequest).connectPreview)
+	handle("GET /peer/v1/browser/status", p.AccessAdmin, "", (*peerRequest).browserStatus)
+	handle("POST /peer/v1/browser/sessions/ensure", p.AccessAdmin, "", (*peerRequest).ensureBrowserSession)
+	handle("GET /peer/v1/browser/screenshot", p.AccessAdmin, "", (*peerRequest).browserScreenshot)
+	handle("GET /peer/v1/browser/stream", p.AccessAdmin, "", (*peerRequest).browserStream)
+	handle("PUT /peer/v1/automation/browser-cli", p.AccessAdmin, "", (*peerRequest).setBrowserCLI)
+	handle("PUT /peer/v1/automation/browser-cli/token", p.AccessAdmin, "", (*peerRequest).setBrowserToken)
+	handle("POST /peer/v1/automation/open-chrome", p.AccessAdmin, "", (*peerRequest).openChromeBrowser)
 	handle("GET /peer/v1/script/decisions", p.AccessAdmin, "", (*peerRequest).listScriptDecisions)
 	handle("POST /peer/v1/script/decisions/{id}/answer", p.AccessAdmin, "", (*peerRequest).answerScriptDecision)
 	handle("POST /peer/v1/script/decisions/{id}/withdraw", p.AccessAdmin, "", (*peerRequest).withdrawScriptDecision)

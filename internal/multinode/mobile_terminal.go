@@ -18,6 +18,7 @@ import (
 
 type MobileTerminal struct{ loopbackSession }
 type MobileScreen struct{ loopbackSession }
+type MobileBrowser struct{ loopbackSession }
 
 type loopbackSession struct {
 	mu   sync.Mutex
@@ -165,6 +166,52 @@ func (m *MobileScreen) OpenStream(dir *MobileDirectory, nodeID string) (string, 
 	return m.openPeerSocket(dir, n, nodeID, "/desktop", "remote-desktop/stream", "")
 }
 
+type BrowserStreamRequest struct {
+	Node      string `json:"node"`
+	SessionID string `json:"sessionId,omitempty"`
+	TabID     string `json:"tabId,omitempty"`
+	Ensure    bool   `json:"ensure,omitempty"`
+}
+
+func canOpenBrowser(n *Node, nodeID string) bool {
+	if n == nil || nodeID == "" {
+		return false
+	}
+	st := n.Status()
+	return st.Online && !st.Revoked && !st.Draining && !st.ReadOnlyFS &&
+		st.AccessLevel.Allows(p.AccessAdmin) && st.Supports(p.FeatureRemoteBrowser)
+}
+
+// Open binds a one-time loopback WebSocket on the mobile device to the paired
+// admin host's live browser stream endpoint.
+func (m *MobileBrowser) Open(dir *MobileDirectory, args BrowserStreamRequest) (string, error) {
+	n := dir.node(args.Node)
+	if n == nil {
+		return "", errors.New("设备未配对")
+	}
+	st := n.Status()
+	if !st.Online {
+		return "", errors.New("设备离线")
+	}
+	if !st.Supports(p.FeatureRemoteBrowser) {
+		return "", errors.New("请升级电脑端 Lever 以使用远程浏览器")
+	}
+	if st.Revoked || !st.AccessLevel.Allows(p.AccessAdmin) || st.ReadOnlyFS || st.Draining {
+		return "", errors.New("远程浏览器需要可写的管理员权限")
+	}
+	values := url.Values{}
+	if s := strings.TrimSpace(args.SessionID); s != "" {
+		values.Set("sessionId", s)
+	}
+	if tab := strings.TrimSpace(args.TabID); tab != "" {
+		values.Set("tabId", tab)
+	}
+	if args.Ensure {
+		values.Set("ensure", "1")
+	}
+	return m.openPeerSocket(dir, n, args.Node, "/browser", "browser/stream", values.Encode())
+}
+
 func (m *loopbackSession) openPeerSocket(dir *MobileDirectory, n *Node, nodeID, path, route, query string) (string, error) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -189,7 +236,7 @@ func (m *loopbackSession) openPeerSocket(dir *MobileDirectory, n *Node, nodeID, 
 		valid := !claimed && r.Method == "GET" && r.URL.Path == path && r.Host == host && r.Header.Get("Origin") == origin &&
 			strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
 			subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(token)) == 1 && dir.node(nodeID) == n &&
-			(path == "/terminal" || canOpenDesktop(n, nodeID, path == "/screen"))
+			(path == "/terminal" || (path == "/browser" && canOpenBrowser(n, nodeID)) || canOpenDesktop(n, nodeID, path == "/screen"))
 		if valid {
 			claimed = true
 		}

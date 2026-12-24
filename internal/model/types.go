@@ -859,6 +859,38 @@ type BrowserCLI struct {
 	AgentIDs   []string `json:"agentIds,omitempty"`
 }
 
+type BrowserTabInfo struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	URL    string `json:"url"`
+	Active bool   `json:"active"`
+}
+
+type BrowserLiveSession struct {
+	SessionID   string `json:"sessionId,omitempty"`
+	SessionName string `json:"sessionName"`
+	Backend     string `json:"backend"`
+	Title       string `json:"title,omitempty"`
+	URL         string `json:"url,omitempty"`
+	TabCount    int    `json:"tabCount,omitempty"`
+	Active      bool   `json:"active,omitempty"`
+}
+
+type BrowserLiveStatus struct {
+	Enabled     bool                 `json:"enabled"`
+	Mode        string               `json:"mode"`
+	Ready       bool                 `json:"ready"`
+	Connected   bool                 `json:"connected"`
+	HasToken    bool                 `json:"hasToken,omitempty"`
+	OS          string               `json:"os"`
+	SessionID   string               `json:"sessionId,omitempty"`
+	SessionName string               `json:"sessionName,omitempty"`
+	ReasonCode  string               `json:"reasonCode,omitempty"`
+	Note        string               `json:"note,omitempty"`
+	Recovery    []string             `json:"recovery,omitempty"`
+	Sessions    []BrowserLiveSession `json:"sessions,omitempty"`
+}
+
 // AutomationEnvironment reports lightweight, non-sensitive host availability
 // and live readiness signals for browser and desktop automation setup guidance.
 type AutomationEnvironment struct {

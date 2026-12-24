@@ -554,6 +554,7 @@ const (
 	FeatureHealth            = "peer_health_v1"
 	FeatureChatControls      = "chat_controls_v1"
 	FeatureDesktop           = "desktop_v1"
+	FeatureRemoteBrowser     = "browser_v1"
 	FeatureTerminal          = "terminal_v1"
 	FeatureTerminalV2        = "terminal_v2"
 	FeatureTerminalV3        = "terminal_v3"

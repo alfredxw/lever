@@ -454,6 +454,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 		respond(w, true, nil)
 	})
 	mux.HandleFunc("GET /api/preview/connect", s.connectPreview)
+	s.browserLiveRoutes(mux)
 	mux.HandleFunc("GET /api/script/decisions", func(w http.ResponseWriter, r *http.Request) {
 		v, err := a.ListScriptDecisions(r.Context(), r.URL.Query().Get("status"))
 		respond(w, v, err)

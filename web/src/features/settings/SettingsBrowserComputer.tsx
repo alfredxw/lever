@@ -457,6 +457,11 @@ export function SettingsBrowserComputer({
   const queryClient = host.client;
   const canEditHost = !peer;
   const canEditAgents = !peer || peerNode?.node.accessLevel === "admin";
+  const canEditBrowserCLI =
+    canEditHost ||
+    (canEditAgents &&
+      !peerNode?.node.readOnlyFs &&
+      Boolean(peerNode?.node.features?.includes("browser_v1")));
 
   const serversQuery = useQuery({
     ...mcpServersQuery,
@@ -1679,7 +1684,7 @@ export function SettingsBrowserComputer({
             <Switch
               aria-label={t("automation.browser.enableTitle")}
               checked={browserSwitchOn}
-              disabled={!canEditHost || browserBusy || serversQuery.isPending}
+              disabled={!canEditBrowserCLI || browserBusy || serversQuery.isPending}
               onCheckedChange={(checked) =>
                 toggleBrowserMutation.mutate(checked)
               }
@@ -1706,7 +1711,7 @@ export function SettingsBrowserComputer({
                   style={{ flexWrap: "wrap" }}
                   aria-label={t("automation.browser.modeTitle")}
                   value={cliMode ? "cli-" + cliMode : effectiveBrowserMode}
-                  disabled={!canEditHost || browserBusy}
+                  disabled={!canEditBrowserCLI || browserBusy}
                   onValueChange={(value) => {
                     const option = cliOptions.find(
                       ([mode]) => "cli-" + mode === value,
@@ -1776,7 +1781,7 @@ export function SettingsBrowserComputer({
                     {!cliActive && (
                       <Button
                         size="sm"
-                        disabled={!canEditHost || browserBusy || (cliMode === "extension" && !!cliTokenDraft && !cliToken)}
+                        disabled={!canEditBrowserCLI || browserBusy || (cliMode === "extension" && !!cliTokenDraft && !cliToken)}
                         onClick={() => cliMode === "extension" && cliToken
                           ? saveCliToken.mutate("enable")
                           : updateCLI({})}
@@ -1802,7 +1807,7 @@ export function SettingsBrowserComputer({
                           {t(cliTokenSaved ? "automation.browser.cliAutoSaved" : "automation.browser.cliAutoHint")}
                         </p>
                       </div>
-                      {canEditHost && (
+                      {canEditBrowserCLI && (
                         <div className="flex min-w-0 flex-[1_1_18rem] flex-wrap items-center gap-1.5">
                           <Input
                             type="password"
@@ -1839,7 +1844,7 @@ export function SettingsBrowserComputer({
                     <AgentAssignmentDisclosure
                       requiresMcp={false}
                       scope={cli.agentScope}
-                      scopeDisabled={!canEditHost || browserBusy}
+                      scopeDisabled={!canEditBrowserCLI || browserBusy}
                       allScopeNote={t("automation.browser.cliScope")}
                       onScopeChange={(agentScope) => updateCLI({ agentScope })}
                       open={browserAgentsOpen}

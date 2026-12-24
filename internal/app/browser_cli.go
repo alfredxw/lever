@@ -152,7 +152,7 @@ func browserGuide(mode, sessionID string, command []string, automatic bool) stri
 	cmd := strings.Join(command, " ")
 	switch mode {
 	case "ego-lite":
-		return "If the task requires a browser, run `ego-browser skill` and follow the installed guide. Use a dedicated Space for this conversation."
+		return fmt.Sprintf("If the task requires a browser, run `ego-browser skill` and follow the installed guide. Use dedicated taskSpace(%q) for this conversation.", session)
 	case "agent-browser":
 		return fmt.Sprintf("If the task requires a browser, use `%s --session %s open <url>`, then snapshot -i and interact by ref. Keep --session %s on every call. If the browser binary is missing use `%s install`.", cmd, session, session, cmd)
 	}

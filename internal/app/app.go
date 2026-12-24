@@ -51,6 +51,7 @@ type App struct {
 	Version                  string // Packaged application version. Set at bootstrap.
 	Store                    *store.Store
 	Terminals                terminal.Manager
+	browserLive              *browserLiveManager
 	URL                      string
 	ctx                      context.Context
 	cancel                   context.CancelFunc
@@ -321,6 +322,7 @@ func (a *App) Shutdown() {
 	a.mcpGateway.Close()
 	a.revokeSessionMCPToken("")
 	a.Terminals.Close()
+	a.browserLive.Close()
 	a.closeWorktreeTrashQueue()
 	a.wg.Wait()
 	a.localStats.Close()

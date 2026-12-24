@@ -67,6 +67,7 @@ import {
   resolveDefaultBrowserProfileId,
 } from "./browserProfiles";
 import { trackBrowserSurface } from "./browserSurface";
+import LiveBrowserPanel from "./LiveBrowserPanel";
 import RemotePreviewPanel from "./RemotePreviewPanel";
 import "./browser.css";
 
@@ -86,9 +87,37 @@ type BrowserPanelProps = {
   onAdd?: (context: BrowserContext) => void;
 };
 
+function isLoopbackUrl(raw?: string): boolean {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw);
+    const h = u.hostname.toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+  } catch {
+    return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])/i.test(raw);
+  }
+}
+
 export default function BrowserPanel(props: BrowserPanelProps) {
   const host = useHost();
+  const preferPreview = isLoopbackUrl(props.tab.url);
+  const canUseLive = host.capabilities.browser;
+  const [surface, setSurface] = useState<"live" | "preview">(() =>
+    !preferPreview && canUseLive ? "live" : "preview",
+  );
   if (!isDesktopApp() || host.isRemote) {
+    if (canUseLive && surface === "live") {
+      return (
+        <LiveBrowserPanel
+          sessionId={props.tab.sourceConversation}
+          visible={props.visible || props.floating}
+          onLocation={props.onLocation}
+          onFocus={props.onFocus}
+          onAdd={props.onAdd}
+          onSwitchToPreview={() => setSurface("preview")}
+        />
+      );
+    }
     return (
       <RemotePreviewPanel
         initialUrl={props.tab.url ?? ""}

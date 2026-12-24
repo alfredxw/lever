@@ -120,6 +120,10 @@ export function computeHostCapabilities(
     Boolean(node.features?.includes("terminal_v1"));
   const terminalV3 =
     terminal && Boolean(node.features?.includes("terminal_v3"));
+  const remoteBrowser =
+    node.accessLevel === "admin" &&
+    !node.readOnlyFs &&
+    Boolean(node.features?.includes("browser_v1"));
   const profile = canManage;
   const automations = Boolean(
     canWorkspace && node.features?.includes("automations_v1"),
@@ -127,6 +131,7 @@ export function computeHostCapabilities(
   const allowedTools: WorkspaceTool[] = [];
   if (files) allowedTools.push("files", "diff");
   if (terminal) allowedTools.push("terminal");
+  if (remoteBrowser) allowedTools.push("browser");
   if (node.accessLevel === "admin" && node.features?.includes("desktop_v1"))
     allowedTools.push("desktop");
   if (profile) allowedTools.push("profile");
@@ -140,7 +145,7 @@ export function computeHostCapabilities(
     terminal,
     terminalV3,
     profile,
-    browser: false,
+    browser: remoteBrowser,
     notes: canWorkspace,
     plugins: false,
     automations,

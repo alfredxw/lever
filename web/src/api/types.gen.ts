@@ -2938,6 +2938,35 @@ export interface BrowserCLI {
   agentScope: 'all' | 'selected';
   agentIds?: string[];
 }
+export interface BrowserTabInfo {
+  id: string;
+  title: string;
+  url: string;
+  active: boolean;
+}
+export interface BrowserLiveSession {
+  sessionId?: string;
+  sessionName: string;
+  backend: string;
+  title?: string;
+  url?: string;
+  tabCount?: number /* int */;
+  active?: boolean;
+}
+export interface BrowserLiveStatus {
+  enabled: boolean;
+  mode: string;
+  ready: boolean;
+  connected: boolean;
+  hasToken?: boolean;
+  os: string;
+  sessionId?: string;
+  sessionName?: string;
+  reasonCode?: string;
+  note?: string;
+  recovery?: string[];
+  sessions?: BrowserLiveSession[];
+}
 /**
  * AutomationEnvironment reports lightweight, non-sensitive host availability
  * and live readiness signals for browser and desktop automation setup guidance.

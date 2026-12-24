@@ -1210,6 +1210,67 @@ export async function peerApi<T>(
       return { os: "", npxAvailable: false, cuaDriverAvailable: false } as T;
     }
   }
+  if (
+    (pathname === "/automation/browser-cli" ||
+      pathname === "/automation/browser-cli/token") &&
+    httpMethod === "PUT"
+  ) {
+    if (!isAdmin) {
+      throw Object.assign(new Error("Admin permission required"), {
+        status: 403,
+      });
+    }
+    return rawRequest<T>(
+      nodeSubPath(peer.nodeId, pathname),
+      body,
+      "PUT",
+      signal,
+    );
+  }
+  if (pathname === "/automation/open-chrome" && httpMethod === "POST") {
+    if (!isAdmin) {
+      throw Object.assign(new Error("Admin permission required"), {
+        status: 403,
+      });
+    }
+    return rawRequest<T>(
+      nodeSubPath(peer.nodeId, pathname),
+      body,
+      "POST",
+      signal,
+    );
+  }
+  if (pathname === "/browser/status" && httpMethod === "GET") {
+    if (!isAdmin) {
+      return {
+        enabled: false,
+        mode: "off",
+        ready: false,
+        connected: false,
+        os: "",
+        reasonCode: "forbidden",
+      } as T;
+    }
+    return rawRequest<T>(
+      nodeSubPath(peer.nodeId, `/browser/status${parsed.search}`),
+      undefined,
+      "GET",
+      signal,
+    );
+  }
+  if (pathname === "/browser/sessions/ensure" && httpMethod === "POST") {
+    if (!isAdmin) {
+      throw Object.assign(new Error("Admin permission required"), {
+        status: 403,
+      });
+    }
+    return rawRequest<T>(
+      nodeSubPath(peer.nodeId, "/browser/sessions/ensure"),
+      body,
+      "POST",
+      signal,
+    );
+  }
   if (pathname === "/text-generators" && httpMethod === "GET") {
     if (!isAdmin) return [] as T;
     try {
