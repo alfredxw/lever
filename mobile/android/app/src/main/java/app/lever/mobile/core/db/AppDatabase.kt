@@ -153,7 +153,9 @@ class AppDatabase(context: Context) {
     }
 
     suspend inline fun <reified T> saveKV(key: String, value: T) {
-        val bytes = LeverJson.encodeToString(value).toByteArray(Charsets.UTF_8)
+        val bytes = withContext(Dispatchers.Default) {
+            LeverJson.encodeToString(value).toByteArray(Charsets.UTF_8)
+        }
         saveRawKV(key, bytes)
     }
 
@@ -167,7 +169,9 @@ class AppDatabase(context: Context) {
 
     suspend inline fun <reified T> loadKV(key: String): T? {
         val bytes = loadRawKV(key) ?: return null
-        return runCatching { LeverJson.decodeFromString<T>(bytes.toString(Charsets.UTF_8)) }.getOrNull()
+        return withContext(Dispatchers.Default) {
+            runCatching { LeverJson.decodeFromString<T>(bytes.toString(Charsets.UTF_8)) }.getOrNull()
+        }
     }
 
     suspend fun deleteKV(key: String) = withContext(writerDispatcher) {
@@ -313,7 +317,8 @@ class AppDatabase(context: Context) {
             val rowId = db.insertWithOnConflict("records", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             if (rowId > 0) {
                 db.delete("record_search", "docid = ?", arrayOf(rowId.toString()))
-                if (rec.superseded != true && rec.kind in setOf("agent", "chat", "session", "run")) {
+                val isActiveStreamingRun = rec.kind == "run" && rec.status in setOf("starting", "running")
+                if (!isActiveStreamingRun && rec.superseded != true && rec.kind in setOf("agent", "chat", "session", "run")) {
                     val textParts = buildList {
                         rec.title?.let { add(it) }
                         rec.preview?.let { add(it) }
@@ -350,6 +355,37 @@ class AppDatabase(context: Context) {
                     }.getOrNull()?.let { out.add(it) }
                 }
             }
+            out
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun loadChatTailRecords(scope: String, runLimit: Int = 60): List<ArchiveRecord> = withContext(readerDispatcher) {
+        runCatching {
+            val out = mutableListOf<ArchiveRecord>()
+            val db = helper.readableDatabase
+            db.rawQuery(
+                "SELECT payload FROM records WHERE scope = ? AND kind != 'run' ORDER BY kind, id",
+                arrayOf(scope),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    runCatching {
+                        LeverJson.decodeFromString<ArchiveRecord>(c.getBlob(0).toString(Charsets.UTF_8))
+                    }.getOrNull()?.let { out.add(it) }
+                }
+            }
+            val runs = mutableListOf<ArchiveRecord>()
+            db.rawQuery(
+                "SELECT payload FROM records WHERE scope = ? AND kind = 'run' ORDER BY sequence DESC, updated_at DESC LIMIT ?",
+                arrayOf(scope, runLimit.coerceAtLeast(1).toString()),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    runCatching {
+                        LeverJson.decodeFromString<ArchiveRecord>(c.getBlob(0).toString(Charsets.UTF_8))
+                    }.getOrNull()?.let { runs.add(it) }
+                }
+            }
+            runs.reverse()
+            out.addAll(runs)
             out
         }.getOrDefault(emptyList())
     }

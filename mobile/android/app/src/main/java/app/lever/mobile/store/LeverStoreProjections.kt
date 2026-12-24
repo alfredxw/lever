@@ -253,9 +253,10 @@ object LeverStoreProjections {
                     }
                 }
 
+                val agentSessionById = agentSessions.associateBy { it.id }
                 val sortedTopics = topicCues.sortedWith { a, b ->
-                    val sessA = agentSessions.firstOrNull { it.id == a.id }
-                    val sessB = agentSessions.firstOrNull { it.id == b.id }
+                    val sessA = agentSessionById[a.id]
+                    val sessB = agentSessionById[b.id]
                     AgentFeedSorting.compareTopics(
                         lhsPinned = a.isPinned,
                         lhsPinnedAt = a.pinnedAt,

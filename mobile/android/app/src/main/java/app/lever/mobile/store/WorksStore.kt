@@ -453,67 +453,75 @@ class WorksStore(private val parent: LeverStore) {
         coroutineScope {
             hosts.map { host ->
                 async {
-                    if (host.node?.supportsWorks != false) {
-                        val startedMs = System.currentTimeMillis()
-                        runCatching {
-                            LeverBridge.requestWithSource<WorksSnapshot>(
-                                "GET",
-                                "/api/nodes/${LeverStore.enc(host.id)}/tasks/snapshot",
-                            )
-                        }.getOrNull()?.let { res ->
-                            synchronized(fetchedWorksByDevice) {
-                                fetchedWorksByDevice[host.id] = res.fromCache to res.value
-                            }
-                            if (!res.fromCache) {
-                                hostOnlineSinceMs.putIfAbsent(host.id, startedMs)
-                                synchronized(liveRefreshedWorks) {
-                                    liveRefreshedWorks[host.id] = startedMs to res.value
-                                }
-                                synchronized(serverWorksByDevice) {
-                                    serverWorksByDevice[host.id] = res.value
-                                }
-                                parent.db.saveKV("works:${host.id}", res.value)
-                            } else {
-                                val hadServer = synchronized(serverWorksByDevice) {
-                                    if (serverWorksByDevice[host.id] == null) {
-                                        serverWorksByDevice[host.id] = res.value
-                                        false
-                                    } else true
-                                }
-                                if (!hadServer && _state.value.worksByDevice[host.id] == null) {
-                                    parent.db.saveKV("works:${host.id}", res.value)
-                                }
-                            }
-                        }
-                    }
-                    if (host.node?.supportsAutomations != false) {
-                        runCatching {
-                            LeverBridge.requestWithSource<AutomationSnapshot>(
-                                "GET",
-                                "/api/nodes/${LeverStore.enc(host.id)}/tasks/automation-snapshot",
-                            )
-                        }.getOrNull()?.let { res ->
-                            synchronized(fetchedAutosByDevice) {
-                                fetchedAutosByDevice[host.id] = res.fromCache to res.value
-                            }
-                            if (!res.fromCache) {
-                                lastAutomationRefreshMs[host.id] = System.currentTimeMillis()
-                                synchronized(serverAutomationsByDevice) {
-                                    serverAutomationsByDevice[host.id] = res.value
-                                }
-                                parent.db.saveKV("automations:${host.id}", res.value)
-                            } else {
-                                val hadServer = synchronized(serverAutomationsByDevice) {
-                                    if (serverAutomationsByDevice[host.id] == null) {
-                                        serverAutomationsByDevice[host.id] = res.value
-                                        false
-                                    } else true
-                                }
-                                if (!hadServer && _state.value.automationsByDevice[host.id] == null) {
-                                    parent.db.saveKV("automations:${host.id}", res.value)
+                    coroutineScope {
+                        val worksTask = async {
+                            if (host.node?.supportsWorks != false) {
+                                val startedMs = System.currentTimeMillis()
+                                runCatching {
+                                    LeverBridge.requestWithSource<WorksSnapshot>(
+                                        "GET",
+                                        "/api/nodes/${LeverStore.enc(host.id)}/tasks/snapshot",
+                                    )
+                                }.getOrNull()?.let { res ->
+                                    synchronized(fetchedWorksByDevice) {
+                                        fetchedWorksByDevice[host.id] = res.fromCache to res.value
+                                    }
+                                    if (!res.fromCache) {
+                                        hostOnlineSinceMs.putIfAbsent(host.id, startedMs)
+                                        synchronized(liveRefreshedWorks) {
+                                            liveRefreshedWorks[host.id] = startedMs to res.value
+                                        }
+                                        synchronized(serverWorksByDevice) {
+                                            serverWorksByDevice[host.id] = res.value
+                                        }
+                                        parent.db.saveKV("works:${host.id}", res.value)
+                                    } else {
+                                        val hadServer = synchronized(serverWorksByDevice) {
+                                            if (serverWorksByDevice[host.id] == null) {
+                                                serverWorksByDevice[host.id] = res.value
+                                                false
+                                            } else true
+                                        }
+                                        if (!hadServer && _state.value.worksByDevice[host.id] == null) {
+                                            parent.db.saveKV("works:${host.id}", res.value)
+                                        }
+                                    }
                                 }
                             }
                         }
+                        val autoTask = async {
+                            if (host.node?.supportsAutomations != false) {
+                                runCatching {
+                                    LeverBridge.requestWithSource<AutomationSnapshot>(
+                                        "GET",
+                                        "/api/nodes/${LeverStore.enc(host.id)}/tasks/automation-snapshot",
+                                    )
+                                }.getOrNull()?.let { res ->
+                                    synchronized(fetchedAutosByDevice) {
+                                        fetchedAutosByDevice[host.id] = res.fromCache to res.value
+                                    }
+                                    if (!res.fromCache) {
+                                        lastAutomationRefreshMs[host.id] = System.currentTimeMillis()
+                                        synchronized(serverAutomationsByDevice) {
+                                            serverAutomationsByDevice[host.id] = res.value
+                                        }
+                                        parent.db.saveKV("automations:${host.id}", res.value)
+                                    } else {
+                                        val hadServer = synchronized(serverAutomationsByDevice) {
+                                            if (serverAutomationsByDevice[host.id] == null) {
+                                                serverAutomationsByDevice[host.id] = res.value
+                                                false
+                                            } else true
+                                        }
+                                        if (!hadServer && _state.value.automationsByDevice[host.id] == null) {
+                                            parent.db.saveKV("automations:${host.id}", res.value)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        worksTask.await()
+                        autoTask.await()
                     }
                 }
             }.awaitAll()

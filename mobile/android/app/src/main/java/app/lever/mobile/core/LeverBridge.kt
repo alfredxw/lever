@@ -23,6 +23,7 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -69,6 +70,15 @@ data class BinaryPayload(
 data class CoreEnvelope(
     val ok: Boolean = false,
     val data: JsonElement? = null,
+    val source: String? = null,
+    val error: String? = null,
+    val status: Int? = null,
+)
+
+@Serializable
+data class TypedEnvelope<T>(
+    val ok: Boolean = false,
+    val data: T? = null,
     val source: String? = null,
     val error: String? = null,
     val status: Int? = null,
@@ -184,7 +194,9 @@ object LeverBridge {
         val rawBody = when (body) {
             null -> ""
             is String -> body
-            is JsonElement -> LeverJson.encodeToString(JsonElement.serializer(), body)
+            is JsonElement -> withContext(Dispatchers.IO) {
+                LeverJson.encodeToString(JsonElement.serializer(), body)
+            }
             else -> throw IllegalArgumentException("Use requestSerialized for typed bodies")
         }
         return requestWithSource<T>(method, path, rawBody).value
@@ -195,7 +207,7 @@ object LeverBridge {
         path: String,
         body: Req,
     ): Resp {
-        val rawBody = LeverJson.encodeToString(body)
+        val rawBody = withContext(Dispatchers.IO) { LeverJson.encodeToString(body) }
         return requestWithSource<Resp>(method, path, rawBody).value
     }
 
@@ -205,13 +217,15 @@ object LeverBridge {
         bodyJson: String = "",
     ): RequestResult<T> {
         val raw = executeRawRequest(method, path, bodyJson)
-        return decodeEnvelope(raw)
+        return withContext(Dispatchers.IO) { decodeEnvelope(raw) }
     }
 
     suspend fun requestVoid(method: String, path: String, bodyJson: String = "") {
         val raw = executeRawRequest(method, path, bodyJson)
-        val env = parseEnvelope(raw)
-        if (!env.ok) throw envelopeError(env)
+        withContext(Dispatchers.IO) {
+            val env = parseEnvelope(raw)
+            if (!env.ok) throw envelopeError(env)
+        }
     }
 
     suspend inline fun <reified T> requestWrite(
@@ -223,21 +237,23 @@ object LeverBridge {
         replaceSlot: String? = null,
     ): CoreWriteResult<T> {
         val raw = if (allowDropbox) {
-            val payload = LeverJson.encodeToString(
-                NativeOfflineRequestPayload(
-                    method = method,
-                    path = path,
-                    body = bodyJson,
-                    allowDropbox = true,
-                    dropboxId = dropboxId,
-                    replaceSlot = replaceSlot,
-                ),
-            )
+            val payload = withContext(Dispatchers.IO) {
+                LeverJson.encodeToString(
+                    NativeOfflineRequestPayload(
+                        method = method,
+                        path = path,
+                        body = bodyJson,
+                        allowDropbox = true,
+                        dropboxId = dropboxId,
+                        replaceSlot = replaceSlot,
+                    ),
+                )
+            }
             executeRawRequest("POST", "/native/offline-request", payload)
         } else {
             executeRawRequest(method, path, bodyJson)
         }
-        return decodeWriteEnvelope(raw)
+        return withContext(Dispatchers.IO) { decodeWriteEnvelope(raw) }
     }
 
     /**
@@ -253,27 +269,32 @@ object LeverBridge {
         replaceSlot: String? = null,
     ): Boolean {
         val raw = if (allowDropbox) {
-            val payload = LeverJson.encodeToString(
-                NativeOfflineRequestPayload(
-                    method = method,
-                    path = path,
-                    body = bodyJson,
-                    allowDropbox = true,
-                    dropboxId = dropboxId,
-                    replaceSlot = replaceSlot,
-                ),
-            )
+            val payload = withContext(Dispatchers.IO) {
+                LeverJson.encodeToString(
+                    NativeOfflineRequestPayload(
+                        method = method,
+                        path = path,
+                        body = bodyJson,
+                        allowDropbox = true,
+                        dropboxId = dropboxId,
+                        replaceSlot = replaceSlot,
+                    ),
+                )
+            }
             executeRawRequest("POST", "/native/offline-request", payload)
         } else {
             executeRawRequest(method, path, bodyJson)
         }
-        val env = parseEnvelope(raw)
-        if (!env.ok) throw envelopeError(env)
-        return env.source == "dropbox"
+        return withContext(Dispatchers.IO) {
+            val env = parseEnvelope(raw)
+            if (!env.ok) throw envelopeError(env)
+            env.source == "dropbox"
+        }
     }
 
     suspend inline fun <reified Req> requestVoidTyped(method: String, path: String, body: Req) {
-        requestVoid(method, path, LeverJson.encodeToString(body))
+        val rawBody = withContext(Dispatchers.IO) { LeverJson.encodeToString(body) }
+        requestVoid(method, path, rawBody)
     }
 
     private val jniIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -422,6 +443,13 @@ object LeverBridge {
     }
 
     inline fun <reified T> decodeEnvelope(raw: String?): RequestResult<T> {
+        if (raw.isNullOrEmpty()) throw LeverCoreException.InvalidResponse()
+        if (!raw.contains("\"ok\":false") && !raw.contains("\"source\":\"dropbox\"")) {
+            val singlePass = runCatching { LeverJson.decodeFromString<TypedEnvelope<T>>(raw) }.getOrNull()
+            if (singlePass != null && singlePass.ok && singlePass.source != "dropbox" && singlePass.data != null) {
+                return RequestResult(singlePass.data, fromCache = singlePass.source == "cache")
+            }
+        }
         val env = parseEnvelope(raw)
         if (!env.ok) throw envelopeError(env)
         if (env.source == "dropbox") {
@@ -433,6 +461,13 @@ object LeverBridge {
     }
 
     inline fun <reified T> decodeWriteEnvelope(raw: String?): CoreWriteResult<T> {
+        if (raw.isNullOrEmpty()) throw LeverCoreException.InvalidResponse()
+        if (!raw.contains("\"ok\":false") && !raw.contains("\"source\":\"dropbox\"")) {
+            val singlePass = runCatching { LeverJson.decodeFromString<TypedEnvelope<T>>(raw) }.getOrNull()
+            if (singlePass != null && singlePass.ok && singlePass.source != "dropbox" && singlePass.data != null) {
+                return CoreWriteResult.Committed(singlePass.data)
+            }
+        }
         val env = parseEnvelope(raw)
         if (!env.ok) throw envelopeError(env)
         if (env.source == "dropbox") {

@@ -289,10 +289,13 @@ class LeverStore(context: Context) {
     private var controlEventsJob: Job? = null
     private var ephemeralEventsJob: Job? = null
     private var refreshJob: Job? = null
+    private var refreshEventJob: Job? = null
     private var pendingRefreshAfter: Job? = null
     private var pollJob: Job? = null
     private var lifecycleJob: Job? = null
     private var bannerJob: Job? = null
+    private var draftSaveJob: Job? = null
+    private var draftProjectionJob: Job? = null
     @Volatile
     private var isAppForeground = true
     @Volatile
@@ -302,6 +305,12 @@ class LeverStore(context: Context) {
     private var pendingPushNotice: PushNotice? = null
     private val targetedIndexSyncJobs = mutableMapOf<String, Job>()
     private val targetedIndexSyncDelayMs = mutableMapOf<String, Long>()
+    private val chatRefreshJobs = mutableMapOf<String, Job>()
+    private val chatRefreshPending = mutableSetOf<String>()
+    private val topicRefreshJobs = mutableMapOf<String, Job>()
+    private val topicRefreshPending = mutableSetOf<String>()
+    private val agentSessionsRefreshJobs = mutableMapOf<String, Job>()
+    private val agentSessionsRefreshPending = mutableSetOf<String>()
     private val failedSendCommandIds = mutableMapOf<String, String>()
     private val seenScriptNotificationIds = LinkedHashSet<String>()
     private var workspaceRevision = 0
@@ -519,8 +528,7 @@ class LeverStore(context: Context) {
                 scope.launch { resetAfterUnpair(L("设备连接已撤销", "Device pairing revoked")) }
             }
             "refresh" -> {
-                refreshAll(silent = true)
-                worksStore.refreshAll(silent = true)
+                scheduleRefreshEvent()
             }
             "node_event" -> {
                 val sig = if (event.payload.isNotBlank()) {
@@ -2020,6 +2028,21 @@ class LeverStore(context: Context) {
         }
         activeWatchedChatTarget = null
         LeverBridge.stopWatchChat()
+        refreshEventJob?.cancel()
+        refreshEventJob = null
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        draftProjectionJob?.cancel()
+        draftProjectionJob = null
+        chatRefreshJobs.values.forEach { it.cancel() }
+        chatRefreshJobs.clear()
+        chatRefreshPending.clear()
+        topicRefreshJobs.values.forEach { it.cancel() }
+        topicRefreshJobs.clear()
+        topicRefreshPending.clear()
+        agentSessionsRefreshJobs.values.forEach { it.cancel() }
+        agentSessionsRefreshJobs.clear()
+        agentSessionsRefreshPending.clear()
         indexByDevice.clear()
         liveRunsByDevice.clear()
         overviewRequestsByDevice.clear()
@@ -2152,6 +2175,8 @@ class LeverStore(context: Context) {
         val hadPendingNetChange = pendingNetworkChangeOnForeground
         pendingNetworkChangeOnForeground = false
         lifecycleJob = scope.launch {
+            refreshEventJob?.cancel()
+            refreshEventJob = null
             if (hadPendingNetChange) {
                 withContext(Dispatchers.IO) { runCatching { LeverBridge.networkChanged() } }
             } else {
@@ -2171,8 +2196,15 @@ class LeverStore(context: Context) {
 
     private suspend fun syncPushStateOnForeground() {
         if (!_state.value.isPaired) return
-        val targets = runCatching { LeverBridge.request<PushTargets>("GET", "/native/push/targets") }.getOrNull()
-        val settings = runCatching { LeverBridge.request<PushSettings>("GET", "/native/push") }.getOrNull()
+        val (targets, settings) = coroutineScope {
+            val targetsDeferred = async {
+                runCatching { LeverBridge.request<PushTargets>("GET", "/native/push/targets") }.getOrNull()
+            }
+            val settingsDeferred = async {
+                runCatching { LeverBridge.request<PushSettings>("GET", "/native/push") }.getOrNull()
+            }
+            targetsDeferred.await() to settingsDeferred.await()
+        }
         settings?.firebase?.takeIf { it.isValid }?.let {
             LeverFirebaseManager.configureAndPersist(appContext, it)
         }
@@ -2230,12 +2262,29 @@ class LeverStore(context: Context) {
             return
         }
         scope.launch {
+            refreshEventJob?.cancel()
+            refreshEventJob = null
             withContext(Dispatchers.IO) { runCatching { LeverBridge.networkChanged() } }
             if (connected && isAppForeground) {
-                // networkChanged already reset transports and restarted subscriptions.
+                // Cancel any debounced refresh emitted by networkChanged() before running one pass.
+                refreshEventJob?.cancel()
+                refreshEventJob = null
                 refreshAll(silent = true, forceReconnect = false)
                 worksStore.refreshAll(silent = true)
             }
+        }
+    }
+
+    private fun scheduleRefreshEvent(delayMs: Long = 180L) {
+        if (!isAppForeground || !_state.value.isPaired) return
+        val rev = workspaceRevision
+        refreshEventJob?.cancel()
+        refreshEventJob = scope.launch {
+            delay(delayMs)
+            if (rev != workspaceRevision || !isAppForeground || !_state.value.isPaired) return@launch
+            refreshEventJob = null
+            refreshAll(silent = true)
+            worksStore.refreshAll(silent = true)
         }
     }
 
@@ -2311,12 +2360,31 @@ class LeverStore(context: Context) {
         if (!silent && running?.isActive == true) {
             running.cancel()
         }
+        refreshEventJob?.cancel()
+        refreshEventJob = null
         val thisJob = scope.launch {
             if (!silent) _state.update { it.copy(isSyncing = true) }
             try {
                 if (forceReconnect) LeverBridge.prepareReconnect(true)
                 val cachedSpacePath = _state.value.spacePath
                 val cachedHosts = _state.value.hostDevices
+                val forceFullOverview = !silent && forceReconnect
+
+                // On warm refreshes, fan out per-host index syncs in parallel with
+                // /api/me + /devices so healthy LAN hosts render immediately without
+                // blocking behind an offline host or directory probe.
+                val warmSyncJobs = mutableMapOf<String, kotlinx.coroutines.Deferred<Boolean>>()
+                if (cachedSpacePath != null && cachedHosts.isNotEmpty()) {
+                    refreshVisibleConversation()
+                    for (host in cachedHosts) {
+                        warmSyncJobs[host.id] = scope.async {
+                            val ok = syncDeviceIndex(host.id, cachedSpacePath, forceFull = forceFullOverview)
+                            if (ok && rev == workspaceRevision) rebuildProjections()
+                            ok
+                        }
+                    }
+                }
+
                 val meResult = runCatching { LeverBridge.request<AccountInfo>("GET", "/api/me") }
                 meResult.exceptionOrNull()?.let { if (it is CancellationException) throw it }
                 if (rev != workspaceRevision) return@launch
@@ -2331,15 +2399,14 @@ class LeverStore(context: Context) {
                     meError = meResult.exceptionOrNull()
                     val isAuthErr = meError is LeverCoreException.Http && (meError.status == 401 || meError.status == 403)
                     if (isAuthErr || effectiveSpacePath == null || cachedHosts.isEmpty()) {
+                        warmSyncJobs.values.forEach { it.cancel() }
                         throw meError ?: LeverCoreException.InvalidResponse()
                     }
                 }
                 val spacePath = effectiveSpacePath ?: return@launch
 
-                // A paired, visible conversation can resolve its own host before the
-                // directory finishes checking every other device.
-                val warm = _state.value.spacePath == spacePath
-                if (warm) refreshVisibleConversation()
+                val warm = cachedSpacePath == spacePath && warmSyncJobs.isNotEmpty()
+                if (!warm && _state.value.spacePath == spacePath) refreshVisibleConversation()
                 val (fetchedDevicesRes, directList) = coroutineScope {
                     val devicesDeferred = async {
                         runCatching { LeverBridge.request<List<DeviceInfo>>("GET", "$spacePath/devices") }
@@ -2369,6 +2436,7 @@ class LeverStore(context: Context) {
                     val removedIds = oldHostIds - activeHostIds
                     if (removedIds.isNotEmpty()) {
                         for (removedId in removedIds) {
+                            warmSyncJobs.remove(removedId)?.cancel()
                             cleanupDeviceData(removedId)
                         }
                         worksStore.pruneRemovedDevices(activeHostIds)
@@ -2385,11 +2453,11 @@ class LeverStore(context: Context) {
                 if (!warm) refreshVisibleConversation()
 
                 val hosts = _state.value.hostDevices
-                val forceFullOverview = !silent && forceReconnect
                 var anyHostOk = hosts.isEmpty() && meError == null && fetchedDevices != null
                 coroutineScope {
                     hosts.map { host ->
-                        async {
+                        val existingWarm = if (cachedSpacePath == spacePath) warmSyncJobs[host.id] else null
+                        existingWarm ?: async {
                             val ok = syncDeviceIndex(host.id, spacePath, forceFull = forceFullOverview)
                             if (ok && hosts.size > 1 && rev == workspaceRevision) rebuildProjections()
                             ok
@@ -2833,8 +2901,16 @@ class LeverStore(context: Context) {
 
                 if (dbEpochChanged || records != latestPrevRows) {
                     indexByDevice[deviceId] = records
-                    if (!fromCache || latestPrevRows.isEmpty() || dbEpochChanged) {
+                    if (latestPrevRows.isEmpty() || dbEpochChanged) {
                         db.replaceScopeRecords("index:$deviceId", records)
+                    } else if (!fromCache) {
+                        val nextByKey = records.associateBy { "${it.kind}:${it.id}" }
+                        val changed = records.filter { latestByKey["${it.kind}:${it.id}"] != it }
+                        val deleted = latestPrevRows
+                            .filter { "${it.kind}:${it.id}" !in nextByKey }
+                            .map { it.kind to it.id }
+                        if (changed.isNotEmpty()) db.upsertRecords("index:$deviceId", changed)
+                        if (deleted.isNotEmpty()) db.deleteRecords("index:$deviceId", deleted)
                     } else {
                         val diff = mergeRecordsDiff(latestPrevRows, records, fromCache = true)
                         if (diff.changed.isNotEmpty()) db.upsertRecords("index:$deviceId", diff.changed)
@@ -2984,7 +3060,7 @@ class LeverStore(context: Context) {
             if (cid != null) {
                 val key = chatKey(resolvedRoute.deviceId, cid, resolvedRoute.isPrivate)
                 if (chatRecordsByKey[key].isNullOrEmpty()) {
-                    val cached = db.loadAllRecords("chat:$key")
+                    val cached = db.loadChatTailRecords("chat:$key")
                     if (cached.isNotEmpty()) {
                         chatRecordsByKey[key] = cached
                         rebuildActiveTimeline()
@@ -3016,7 +3092,7 @@ class LeverStore(context: Context) {
         scope.launch {
             val key = chatKey(route.deviceId, route.chatId, route.isPrivate)
             if (chatRecordsByKey[key].isNullOrEmpty()) {
-                val cached = db.loadAllRecords("chat:$key")
+                val cached = db.loadChatTailRecords("chat:$key")
                 if (cached.isNotEmpty()) {
                     chatRecordsByKey[key] = cached
                     rebuildActiveTimeline()
@@ -3168,16 +3244,31 @@ class LeverStore(context: Context) {
         val revision = workspaceRevision
         val space = _state.value.spacePath ?: return
         val loadKey = "agent:$deviceId:$agentId"
-        scope.launch {
-            if (showLoading) _state.update { it.copy(loadingChatKeys = it.loadingChatKeys + loadKey) }
-            runCatching {
-                val path = "$space/nodes/$deviceId/agents/${enc(agentId)}/topics?limit=30&before=0&steps=lazy&includeMain=1"
-                val resp = LeverBridge.requestWithSource<PeerAgentTopicsPage>("GET", path)
-                if (revision != workspaceRevision) return@runCatching
-                ingestAgentSessionsPage(deviceId, agentId, resp.value, fromCache = resp.fromCache, isOlderPage = false)
-            }
-            _state.update { it.copy(loadingChatKeys = it.loadingChatKeys - loadKey) }
+        if (agentSessionsRefreshJobs[loadKey]?.isActive == true) {
+            agentSessionsRefreshPending.add(loadKey)
+            return
         }
+        lateinit var job: Job
+        job = scope.launch {
+            try {
+                if (showLoading) _state.update { it.copy(loadingChatKeys = it.loadingChatKeys + loadKey) }
+                runCatching {
+                    val path = "$space/nodes/$deviceId/agents/${enc(agentId)}/topics?limit=30&before=0&steps=lazy&includeMain=1"
+                    val resp = LeverBridge.requestWithSource<PeerAgentTopicsPage>("GET", path)
+                    if (revision != workspaceRevision) return@runCatching
+                    ingestAgentSessionsPage(deviceId, agentId, resp.value, fromCache = resp.fromCache, isOlderPage = false)
+                }
+                _state.update { it.copy(loadingChatKeys = it.loadingChatKeys - loadKey) }
+            } finally {
+                if (agentSessionsRefreshJobs[loadKey] === job) {
+                    agentSessionsRefreshJobs.remove(loadKey)
+                }
+                if (agentSessionsRefreshPending.remove(loadKey) && revision == workspaceRevision) {
+                    refreshAgentSessions(deviceId, agentId, showLoading = false)
+                }
+            }
+        }
+        agentSessionsRefreshJobs[loadKey] = job
     }
 
     fun loadOlderAgentSessions(deviceId: String, agentId: String) {
@@ -3202,106 +3293,121 @@ class LeverStore(context: Context) {
         val revision = workspaceRevision
         val space = _state.value.spacePath ?: return
         val key = chatKey(deviceId, chatId, isPrivate)
-        scope.launch {
-            if (showLoading) _state.update { it.copy(loadingChatKeys = it.loadingChatKeys + key) }
-            runCatching {
-                val preAwaitRecords = chatRecordsByKey[key].orEmpty()
-                val expectedSessions = indexByDevice[deviceId].orEmpty().filter {
-                    it.kind == "session" && it.chatId == chatId && it.type == "main"
-                }
-                val afterSeq = computeDeltaAfterSequence(
-                    existing = preAwaitRecords,
-                    sessionId = null,
-                    expectedSessions = expectedSessions,
-                )
-                val afterParam = if (afterSeq > 0L) "&after=$afterSeq" else ""
-                val path = "$space/nodes/$deviceId/chats/${enc(chatId)}?limit=30&before=0&steps=lazy$afterParam"
-                val resp = LeverBridge.requestWithSource<PeerHistory>("GET", path)
-                if (revision != workspaceRevision) return@runCatching
+        if (chatRefreshJobs[key]?.isActive == true) {
+            chatRefreshPending.add(key)
+            return
+        }
+        lateinit var job: Job
+        job = scope.launch {
+            try {
+                if (showLoading) _state.update { it.copy(loadingChatKeys = it.loadingChatKeys + key) }
+                runCatching {
+                    val preAwaitRecords = chatRecordsByKey[key].orEmpty()
+                    val expectedSessions = indexByDevice[deviceId].orEmpty().filter {
+                        it.kind == "session" && it.chatId == chatId && it.type == "main"
+                    }
+                    val afterSeq = computeDeltaAfterSequence(
+                        existing = preAwaitRecords,
+                        sessionId = null,
+                        expectedSessions = expectedSessions,
+                    )
+                    val afterParam = if (afterSeq > 0L) "&after=$afterSeq" else ""
+                    val path = "$space/nodes/$deviceId/chats/${enc(chatId)}?limit=30&before=0&steps=lazy$afterParam"
+                    val resp = LeverBridge.requestWithSource<PeerHistory>("GET", path)
+                    if (revision != workspaceRevision) return@runCatching
 
-                checkAndHandleResponseEpoch(deviceId, resp.value.syncCursor, resp.fromCache)
-                val incoming = resp.value.toRecords()
-                val queuedRecords = resp.value.toQueuedRecords()
-                val latestExisting = chatRecordsByKey[key].orEmpty()
-                val diff = mergeRecordsDiff(
-                    existing = latestExisting,
-                    incoming = incoming,
-                    fromCache = resp.fromCache,
-                    isOlderPage = false,
-                )
-                var nextRecords = diff.merged
-                if (diff.changed.isNotEmpty()) {
-                    db.upsertRecords("chat:$key", diff.changed)
-                }
-                val mainSessId = incoming.firstOrNull { it.kind == "session" && it.type == "main" }?.id
-                    ?: nextRecords.firstOrNull { it.kind == "session" && it.type == "main" }?.id
-                if (!resp.fromCache) {
-                    val pruned = pruneStaleRecordsInWindow(
-                        existing = nextRecords,
+                    checkAndHandleResponseEpoch(deviceId, resp.value.syncCursor, resp.fromCache)
+                    val incoming = resp.value.toRecords()
+                    val queuedRecords = resp.value.toQueuedRecords()
+                    val latestExisting = chatRecordsByKey[key].orEmpty()
+                    val diff = mergeRecordsDiff(
+                        existing = latestExisting,
+                        incoming = incoming,
+                        fromCache = resp.fromCache,
+                        isOlderPage = false,
+                    )
+                    var nextRecords = diff.merged
+                    if (diff.changed.isNotEmpty()) {
+                        db.upsertRecords("chat:$key", diff.changed)
+                    }
+                    val mainSessId = incoming.firstOrNull { it.kind == "session" && it.type == "main" }?.id
+                        ?: nextRecords.firstOrNull { it.kind == "session" && it.type == "main" }?.id
+                    if (!resp.fromCache) {
+                        val pruned = pruneStaleRecordsInWindow(
+                            existing = nextRecords,
+                            page = resp.value,
+                            incomingRecords = incoming,
+                            queuedRecords = queuedRecords,
+                            chatId = chatId,
+                            mainSessionId = mainSessId,
+                            topicId = null,
+                        )
+                        if (pruned.deletedKeys.isNotEmpty()) {
+                            nextRecords = pruned.records
+                            db.deleteRecords("chat:$key", pruned.deletedKeys)
+                        }
+                    }
+                    chatRecordsByKey[key] = nextRecords
+                    resp.value.delegations?.let { incomingDel ->
+                        if (chatDelegationsByKey[key] != incomingDel) {
+                            chatDelegationsByKey[key] = incomingDel
+                            rebuildProjections()
+                        }
+                    }
+                    if (!resp.fromCache || queuedRunsByKey[key].isNullOrEmpty()) {
+                        queuedRunsByKey[key] = queuedRecords
+                    }
+                    if (!resp.fromCache || comparisonsByKey[key].isNullOrEmpty()) {
+                        val incomingComps = resp.value.comparisons.orEmpty()
+                        if (incomingComps.isNotEmpty() || !resp.fromCache) {
+                            val byId = LinkedHashMap<String, ComparisonRecord>()
+                            comparisonsByKey[key].orEmpty().forEach { byId[it.id] = it }
+                            incomingComps.forEach { byId[it.id] = it }
+                            comparisonsByKey[key] = byId.values.toList()
+                        }
+                    }
+
+                    val wasInitialTail = key !in loadedTailKeys
+                    if (!resp.fromCache) loadedTailKeys.add(key)
+                    val pagination = computeMainTailPagination(
                         page = resp.value,
                         incomingRecords = incoming,
-                        queuedRecords = queuedRecords,
-                        chatId = chatId,
                         mainSessionId = mainSessId,
-                        topicId = null,
+                        wasInitialTail = wasInitialTail,
+                        afterSeq = afterSeq,
+                        currentHasMore = _state.value.hasMoreMainByKey[key],
+                        currentNextBefore = nextBeforeMain[key],
+                        reachedStart = key in reachedStartMainKeys,
                     )
-                    if (pruned.deletedKeys.isNotEmpty()) {
-                        nextRecords = pruned.records
-                        db.deleteRecords("chat:$key", pruned.deletedKeys)
+                    if (pagination.nextBefore != null) nextBeforeMain[key] = pagination.nextBefore
+                    else if (!pagination.hasMore) nextBeforeMain.remove(key)
+                    if (!pagination.hasMore) reachedStartMainKeys.add(key) else if (pagination.resetReachedStart) reachedStartMainKeys.remove(key)
+                    _state.update {
+                        it.copy(hasMoreMainByKey = it.hasMoreMainByKey + (key to pagination.hasMore))
                     }
-                }
-                chatRecordsByKey[key] = nextRecords
-                resp.value.delegations?.let { incomingDel ->
-                    if (chatDelegationsByKey[key] != incomingDel) {
-                        chatDelegationsByKey[key] = incomingDel
+
+                    reconcilePendingSends(deviceId, chatId, isPrivate)
+                    if (applySettledRunsToLiveAndIndex(deviceId, key, incoming)) {
                         rebuildProjections()
+                        updateLiveProgressNotification()
+                    }
+                    if (revision != workspaceRevision) return@runCatching
+                    rebuildActiveTimeline()
+                    if (isViewingConversation(key)) {
+                        markSessionReadIfNeeded(deviceId, nextRecords.firstOrNull { it.kind == "session" && it.type == "main" })
                     }
                 }
-                if (!resp.fromCache || queuedRunsByKey[key].isNullOrEmpty()) {
-                    queuedRunsByKey[key] = queuedRecords
+                _state.update { it.copy(loadingChatKeys = it.loadingChatKeys - key) }
+            } finally {
+                if (chatRefreshJobs[key] === job) {
+                    chatRefreshJobs.remove(key)
                 }
-                if (!resp.fromCache || comparisonsByKey[key].isNullOrEmpty()) {
-                    val incomingComps = resp.value.comparisons.orEmpty()
-                    if (incomingComps.isNotEmpty() || !resp.fromCache) {
-                        val byId = LinkedHashMap<String, ComparisonRecord>()
-                        comparisonsByKey[key].orEmpty().forEach { byId[it.id] = it }
-                        incomingComps.forEach { byId[it.id] = it }
-                        comparisonsByKey[key] = byId.values.toList()
-                    }
-                }
-
-                val wasInitialTail = key !in loadedTailKeys
-                if (!resp.fromCache) loadedTailKeys.add(key)
-                val pagination = computeMainTailPagination(
-                    page = resp.value,
-                    incomingRecords = incoming,
-                    mainSessionId = mainSessId,
-                    wasInitialTail = wasInitialTail,
-                    afterSeq = afterSeq,
-                    currentHasMore = _state.value.hasMoreMainByKey[key],
-                    currentNextBefore = nextBeforeMain[key],
-                    reachedStart = key in reachedStartMainKeys,
-                )
-                if (pagination.nextBefore != null) nextBeforeMain[key] = pagination.nextBefore
-                else if (!pagination.hasMore) nextBeforeMain.remove(key)
-                if (!pagination.hasMore) reachedStartMainKeys.add(key) else if (pagination.resetReachedStart) reachedStartMainKeys.remove(key)
-                _state.update {
-                    it.copy(hasMoreMainByKey = it.hasMoreMainByKey + (key to pagination.hasMore))
-                }
-
-                reconcilePendingSends(deviceId, chatId, isPrivate)
-                if (applySettledRunsToLiveAndIndex(deviceId, key, incoming)) {
-                    rebuildProjections()
-                    updateLiveProgressNotification()
-                }
-                if (revision != workspaceRevision) return@runCatching
-                rebuildActiveTimeline()
-                if (isViewingConversation(key)) {
-                    markSessionReadIfNeeded(deviceId, nextRecords.firstOrNull { it.kind == "session" && it.type == "main" })
+                if (chatRefreshPending.remove(key) && revision == workspaceRevision) {
+                    refreshChat(deviceId, chatId, isPrivate, showLoading = false)
                 }
             }
-            _state.update { it.copy(loadingChatKeys = it.loadingChatKeys - key) }
         }
+        chatRefreshJobs[key] = job
     }
 
     fun loadOlderMain(deviceId: String, chatId: String, isPrivate: Boolean) {
@@ -3359,12 +3465,28 @@ class LeverStore(context: Context) {
     }
 
     fun refreshTopic(deviceId: String, chatId: String, isPrivate: Boolean, topicId: String, showLoading: Boolean = false) {
+        val revision = workspaceRevision
         val space = _state.value.spacePath ?: return
         val cKey = chatKey(deviceId, chatId, isPrivate)
         val tKey = "$cKey|$topicId"
-        scope.launch {
-            fetchTopicOnce(space, deviceId, chatId, isPrivate, cKey, tKey, topicId, showLoading)
+        if (topicRefreshJobs[tKey]?.isActive == true) {
+            topicRefreshPending.add(tKey)
+            return
         }
+        lateinit var job: Job
+        job = scope.launch {
+            try {
+                fetchTopicOnce(space, deviceId, chatId, isPrivate, cKey, tKey, topicId, showLoading)
+            } finally {
+                if (topicRefreshJobs[tKey] === job) {
+                    topicRefreshJobs.remove(tKey)
+                }
+                if (topicRefreshPending.remove(tKey) && revision == workspaceRevision) {
+                    refreshTopic(deviceId, chatId, isPrivate, topicId, showLoading = false)
+                }
+            }
+        }
+        topicRefreshJobs[tKey] = job
     }
 
     fun retryTopic(deviceId: String, chatId: String, isPrivate: Boolean, topicId: String) {
@@ -3686,12 +3808,26 @@ class LeverStore(context: Context) {
     }
 
     fun saveDraft(key: String, draft: ComposerDraft) {
+        val prev = _state.value.composerDrafts[key]
         val next = _state.value.composerDrafts.toMutableMap()
         if (draft.hasInput) next[key] = draft.copy(updatedAt = System.currentTimeMillis() / 1000.0)
         else next.remove(key)
         _state.update { it.copy(composerDrafts = next) }
-        scope.launch { db.saveKV("composer_drafts", next) }
-        rebuildProjections()
+        val snapshot = HashMap(next)
+        draftSaveJob?.cancel()
+        draftSaveJob = scope.launch {
+            delay(250L)
+            db.saveKV("composer_drafts", snapshot)
+        }
+        val prevPreview = prev?.takeIf { it.hasInput }?.previewText
+        val nextPreview = next[key]?.takeIf { it.hasInput }?.previewText
+        if (prevPreview != nextPreview) {
+            draftProjectionJob?.cancel()
+            draftProjectionJob = scope.launch {
+                delay(150L)
+                rebuildProjections()
+            }
+        }
     }
 
     private fun hasNativeOwner(deviceId: String): Boolean {
