@@ -15,7 +15,143 @@ import type {
 } from "./types.gen";
 import { mergeRunSnapshot } from "./runProgress.ts";
 
-const ACTIVE_STATUSES = new Set([
+export const OPTIMISTIC_RUN_PREFIX = "optimistic:";
+
+export function optimisticRunId(commandId: string): string {
+  return `${OPTIMISTIC_RUN_PREFIX}${commandId}`;
+}
+
+export function isOptimisticRunId(runId: string | undefined): boolean {
+  return Boolean(runId?.startsWith(OPTIMISTIC_RUN_PREFIX));
+}
+
+function stripMatchingOptimisticEntries(
+  entries: readonly TimelineEntry[],
+  runs: readonly Run[],
+  realRun: Run,
+): { entries: TimelineEntry[]; runs: Run[] } {
+  if (isOptimisticRunId(realRun.id)) {
+    return { entries: entries as TimelineEntry[], runs: runs as Run[] };
+  }
+  const removed = new Set<string>();
+  for (const item of runs) {
+    if (
+      isOptimisticRunId(item.id) &&
+      item.sessionId === realRun.sessionId &&
+      item.input === realRun.input
+    ) {
+      removed.add(item.id);
+    }
+  }
+  if (removed.size === 0) {
+    return { entries: entries as TimelineEntry[], runs: runs as Run[] };
+  }
+  return {
+    entries: entries.filter((entry) => !removed.has(entry.runId)),
+    runs: runs.filter((item) => !removed.has(item.id)),
+  };
+}
+
+function stripMatchingOptimisticRuns(runs: readonly Run[], realRun: Run): Run[] {
+  if (isOptimisticRunId(realRun.id)) return runs as Run[];
+  let hasMatch = false;
+  for (const item of runs) {
+    if (
+      isOptimisticRunId(item.id) &&
+      item.sessionId === realRun.sessionId &&
+      item.input === realRun.input
+    ) {
+      hasMatch = true;
+      break;
+    }
+  }
+  if (!hasMatch) return runs as Run[];
+  return runs.filter(
+    (item) =>
+      !(
+        isOptimisticRunId(item.id) &&
+        item.sessionId === realRun.sessionId &&
+        item.input === realRun.input
+      ),
+  );
+}
+
+export function removeOptimisticRunFromCaches(
+  queryClient: QueryClient,
+  target: { runId: string; chatId: string; sessionId: string },
+): void {
+  const { runId, chatId, sessionId } = target;
+  if (!isOptimisticRunId(runId)) return;
+  if (chatId) {
+    patchQueriesPreservingInvalidation<InfiniteData<ChatView>>(
+      queryClient,
+      ["chat", chatId],
+      (old) => {
+        if (!old?.pages?.length) return undefined;
+        let changed = false;
+        const pages = old.pages.map((page) => {
+          const hasRun =
+            Array.isArray(page.runs) && page.runs.some((r) => r.id === runId);
+          const hasEntry =
+            Array.isArray(page.entries) &&
+            page.entries.some((e) => e.runId === runId);
+          if (!hasRun && !hasEntry) return page;
+          changed = true;
+          return {
+            ...page,
+            runs: hasRun ? page.runs.filter((r) => r.id !== runId) : page.runs,
+            entries: hasEntry
+              ? page.entries.filter((e) => e.runId !== runId)
+              : page.entries,
+          };
+        });
+        return changed ? { ...old, pages } : undefined;
+      },
+    );
+  }
+  if (sessionId) {
+    patchQueriesPreservingInvalidation<InfiniteData<SessionRuns>>(
+      queryClient,
+      ["session", sessionId, "runs"],
+      (old) => {
+        if (!old?.pages?.length) return undefined;
+        let changed = false;
+        const pages = old.pages.map((page) => {
+          if (!Array.isArray(page.runs) || !page.runs.some((r) => r.id === runId))
+            return page;
+          changed = true;
+          return {
+            ...page,
+            runs: page.runs.filter((r) => r.id !== runId),
+          };
+        });
+        return changed ? { ...old, pages } : undefined;
+      },
+    );
+  }
+}
+
+export function seedOptimisticRunInCaches(
+  queryClient: QueryClient,
+  run: Run,
+  sourceSession?: Session,
+): void {
+  if (run.operation === "main" && run.chatId) {
+    patchQueriesPreservingInvalidation<InfiniteData<ChatView>>(
+      queryClient,
+      ["chat", run.chatId],
+      (old) => appendRunToChatHistory(old, run, sourceSession),
+    );
+  } else if (run.operation === "reply" && run.sessionId) {
+    patchQueriesPreservingInvalidation<InfiniteData<SessionRuns>>(
+      queryClient,
+      ["session", run.sessionId, "runs"],
+      (old) => appendRunToSessionRuns(old, run),
+    );
+  }
+}
+
+export const ACTIVE_STATUSES = new Set([
   "starting",
   "running",
   "waiting_user",
@@ -297,10 +433,15 @@ export function appendRunToChatHistory(
     sequence: run.sequence,
     replyCount: 0,
   };
+  const cleaned = stripMatchingOptimisticEntries(
+    nextPage0.entries,
+    nextPage0.runs,
+    run,
+  );
   nextPages[0] = {
     ...nextPage0,
-    entries: insertEntryBySequence(nextPage0.entries, entry),
-    runs: insertRunBySequence(nextPage0.runs, run),
+    entries: insertEntryBySequence(cleaned.entries, entry),
+    runs: insertRunBySequence(cleaned.runs, run),
   };
   return { ...history, pages: nextPages };
 }
@@ -408,7 +549,7 @@ export function appendRunToSessionRuns(
   const nextPages = history.pages.slice();
   nextPages[0] = {
     ...page0,
-    runs: insertRunBySequence(page0.runs, run),
+    runs: insertRunBySequence(stripMatchingOptimisticRuns(page0.runs, run), run),
   };
   return { ...history, pages: nextPages };
 }

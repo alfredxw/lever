@@ -239,7 +239,7 @@ function sameDraftSummary(
   );
 }
 
-function hasInput(draft: Draft) {
+export function hasInput(draft: Draft) {
   if (draft.editing || draft.files.length || draft.quote) return true;
   const { text, hasReference } = extractPromptText(draft.content);
   return !!(text.trim() || hasReference);

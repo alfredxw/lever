@@ -19,6 +19,7 @@ import {
   useMutation,
   useQueries,
   useQuery,
+  type InfiniteData,
 } from "@tanstack/react-query";
 import {
   ArrowUp,
@@ -45,12 +46,18 @@ import {
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { APIError, fetchLocalOverview } from "@/api/client";
-import { seedSentRunInCaches } from "@/api/sendCache";
+import {
+  optimisticRunId,
+  removeOptimisticRunFromCaches,
+  seedOptimisticRunInCaches,
+  seedSentRunInCaches,
+} from "@/api/sendCache";
 import { useHost } from "@/api/hostContext";
 import { MaxComparisonAgents } from "@/api/types.gen";
 import type {
   Agent,
   Attachment,
+  ChatView,
   Comparison,
   ComparisonInput,
   ContextResetResult,
@@ -61,6 +68,7 @@ import type {
   Selection,
   SendInput,
   Session,
+  SessionRuns,
 } from "@/api/types.gen";
 import {
   InputGroup,
@@ -97,12 +105,14 @@ import {
 import { ComposerContext, KeepConversationOpen } from "./ComposerContext";
 import {
   clearSubmission,
+  hasInput as hasDraftInput,
   recoverTopicLauncherDraft,
   readSubmission,
   saveComposerDraft,
   saveSubmission,
   useComposerDraft,
   useDraftScope,
+  type Draft,
   type DraftSelection,
 } from "./composerDraft";
 import { useComposerModel } from "./useComposerModel";
@@ -958,8 +968,112 @@ export const Composer = memo(function Composer({
       "agentIds" in input
         ? host.api<Comparison>("/comparisons", input)
         : host.api<Run>("/messages", input),
-    onSuccess: (result, { input, launchedFromTopicId, preserveDraft }) => {
+    onMutate: ({ input, preserveDraft }) => {
+      // Optimistically paint normal idle replies/messages on frame 0 so pressing
+      // Enter immediately clears the composer and renders the user's message
+      // without waiting for backend / remote-node POST /messages RTT.
+      if (
+        preserveDraft ||
+        !("operation" in input) ||
+        (input.operation !== "main" && input.operation !== "reply") ||
+        input.editRunId ||
+        input.replaceRunId ||
+        input.handoffFromSessionId ||
+        draftAgentId ||
+        input.delivery === "steer" ||
+        input.delivery === "queue" ||
+        running ||
+        !chatId ||
+        !session?.id
+      ) {
+        return undefined;
+      }
+      const previousDraft = draft;
+      const tempId = optimisticRunId(input.commandId);
+      const nextSeq = (() => {
+        let maxSeq = 0;
+        if (input.operation === "main") {
+          const cached = queryClient.getQueryData<InfiniteData<ChatView>>([
+            "chat",
+            chatId,
+          ]);
+          for (const p of cached?.pages ?? []) {
+            for (const r of p.runs ?? []) if (r.sequence > maxSeq) maxSeq = r.sequence;
+          }
+        } else {
+          for (const q of queryClient
+            .getQueryCache()
+            .findAll({ queryKey: ["session", session.id, "runs"] })) {
+            const cached = q.state.data as InfiniteData<SessionRuns> | undefined;
+            for (const p of cached?.pages ?? []) {
+              for (const r of p.runs ?? []) if (r.sequence > maxSeq) maxSeq = r.sequence;
+            }
+          }
+        }
+        return maxSeq + 1;
+      })();
+      const optimisticRun: Run = {
+        id: tempId,
+        sessionId: session.id,
+        chatId,
+        agentId,
+        sequence: nextSeq,
+        input: input.text,
+        selection: input.selection ?? selection,
+        attachments: previousDraft.files,
+        references: input.references,
+        quote: input.quote,
+        operation: input.operation,
+        handoff: false,
+        status: "starting",
+        items: [],
+        createdAt: new Date().toISOString(),
+      };
+      const clearedDraft: Draft = {
+        ...previousDraft,
+        content: textPrompt(""),
+        files: [],
+        quote: null,
+        side: undefined,
+        topic: previousDraft.topic,
+        workingCopyId: undefined,
+        comparisonAgents: undefined,
+        comparisonSelection: undefined,
+        comparisonModels: undefined,
+        comparisonSharedScope: undefined,
+        afterRunIds: undefined,
+        topicSelection: undefined,
+      };
       if (preview.file) preview.close({ restoreFocus: false });
+      notifyManager.batch(() => {
+        seedOptimisticRunInCaches(queryClient, optimisticRun, session);
+        setDraft(clearedDraft);
+      });
+      return {
+        optimistic: {
+          runId: tempId,
+          chatId,
+          sessionId: session.id,
+          previousDraft,
+        },
+      };
+    },
+    onError: (_error, _variables, context) => {
+      if (!context?.optimistic) return;
+      const { runId, chatId: optChatId, sessionId: optSessionId, previousDraft } =
+        context.optimistic;
+      notifyManager.batch(() => {
+        removeOptimisticRunFromCaches(queryClient, {
+          runId,
+          chatId: optChatId,
+          sessionId: optSessionId,
+        });
+        setDraft(previousDraft);
+      });
+    },
+    onSuccess: (result, { input, launchedFromTopicId, preserveDraft }, context) => {
+      if (preview.file) preview.close({ restoreFocus: false });
+      const baseDraft = context?.optimistic?.previousDraft ?? draft;
       const isSessionMessage =
         "operation" in input && input.operation !== "topic";
       const isHandoffTopic =
@@ -972,15 +1086,15 @@ export const Composer = memo(function Composer({
         !result.steerRunId
           ? result.selection
           : undefined;
-      const nextDraft = draft.editing
-        ? draft.editing.previous
+      const nextDraft = baseDraft.editing
+        ? baseDraft.editing.previous
         : {
-            ...draft,
+            ...baseDraft,
             content: textPrompt(""),
             files: [],
             quote: null,
             side: undefined,
-            topic: draft.topic,
+            topic: baseDraft.topic,
             workingCopyId: undefined,
             comparisonAgents: undefined,
             comparisonSelection: undefined,
@@ -989,13 +1103,20 @@ export const Composer = memo(function Composer({
             afterRunIds: undefined,
             sessionSelection: isSessionMessage
               ? queuedSelection
-              : draft.sessionSelection,
+              : baseDraft.sessionSelection,
             topicSelection: undefined,
           };
       // Seed the canonical Run returned by POST /messages synchronously in the
       // same batch as draft clearing so the new topic/message appears without
       // waiting for a second GET /chats round-trip, then reconcile in background.
       notifyManager.batch(() => {
+        if (context?.optimistic) {
+          removeOptimisticRunFromCaches(queryClient, {
+            runId: context.optimistic.runId,
+            chatId: context.optimistic.chatId,
+            sessionId: context.optimistic.sessionId,
+          });
+        }
         if (
           "operation" in input &&
           "sessionId" in result &&
@@ -1027,16 +1148,20 @@ export const Composer = memo(function Composer({
         void queryClient.invalidateQueries({ queryKey: ["overview"] });
       });
       if (preserveDraft) {
-        if (draftAgentId) saveComposerDraft(scope + result.chatId, draft);
+        if (draftAgentId) saveComposerDraft(scope + result.chatId, baseDraft);
         onSent(result, launchedFromTopicId);
         return;
       }
       clearSubmission(draftKey);
-      setDraft(
-        draftAgentId
-          ? { ...nextDraft, sessionSelection: undefined }
-          : nextDraft,
-      );
+      // If the user already started typing a follow-up while the optimistic
+      // send was in flight, preserve their new input instead of wiping it.
+      if (!context?.optimistic || !hasDraftInput(draft)) {
+        setDraft(
+          draftAgentId
+            ? { ...nextDraft, sessionSelection: undefined }
+            : nextDraft,
+        );
+      }
       if (draftAgentId) saveComposerDraft(scope + result.chatId, nextDraft);
       else if (!reply && !fixedSession) recoverTopicLauncherDraft(chatId, scope);
       if ("operation" in input && input.replaceRunId)
