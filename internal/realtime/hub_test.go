@@ -45,6 +45,40 @@ func TestBrokerPubSubRecoveryOverflowAndEphemeralLive(t *testing.T) {
 	})
 	defer client.Close()
 
+	disconnected := make(chan struct{}, 8)
+	client.OnDisconnected(func(cgo.DisconnectedEvent) {
+		select {
+		case disconnected <- struct{}{}:
+		default:
+		}
+	})
+	disconnectAndWait := func() {
+		t.Helper()
+		for {
+			select {
+			case <-disconnected:
+			default:
+				goto drained
+			}
+		}
+	drained:
+		if err := client.Disconnect(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-disconnected:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for client disconnect")
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for broker.NumClients() > 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := broker.NumClients(); got != 0 {
+			t.Fatalf("expected broker NumClients=0 after disconnect, got %d", got)
+		}
+	}
+
 	// 1. Unauthorized channel must be rejected.
 	if err := client.Connect(); err != nil {
 		t.Fatal(err)
@@ -122,10 +156,7 @@ func TestBrokerPubSubRecoveryOverflowAndEphemeralLive(t *testing.T) {
 	}
 
 	// Disconnect, publish 2 events (within HistorySize=4), reconnect -> automatic recovery!
-	if err := client.Disconnect(); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(50 * time.Millisecond)
+	disconnectAndWait()
 	if _, err := broker.Publish(chatChannel, model.Event{Type: "run", Sequence: 2, ChatID: "chat-1", RunID: "r2"}); err != nil {
 		t.Fatal(err)
 	}
@@ -155,10 +186,7 @@ func TestBrokerPubSubRecoveryOverflowAndEphemeralLive(t *testing.T) {
 	}
 
 	// 3. Overflow HistorySize=4 while disconnected -> reconnect reports WasRecovering=true, Recovered=false!
-	if err := client.Disconnect(); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(50 * time.Millisecond)
+	disconnectAndWait()
 	for seq := int64(4); seq <= 12; seq++ {
 		if _, err := broker.Publish(chatChannel, model.Event{Type: "run", Sequence: seq, ChatID: "chat-1"}); err != nil {
 			t.Fatal(err)
@@ -201,6 +229,13 @@ func TestBrokerPubSubRecoveryOverflowAndEphemeralLive(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for live subscribe")
+	}
+	subDeadline := time.Now().Add(3 * time.Second)
+	for broker.node.Hub().NumSubscribers(liveChannel) == 0 && time.Now().Before(subDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := broker.node.Hub().NumSubscribers(liveChannel); got == 0 {
+		t.Fatal("expected broker hub to register live subscriber")
 	}
 	if _, err := broker.Publish(liveChannel, model.Event{
 		Type:     "run-progress",
