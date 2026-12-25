@@ -48,6 +48,9 @@ func TestExecutableUsesSavedWindowsPath(t *testing.T) {
 	if err != nil || !strings.EqualFold(path, want) {
 		t.Fatalf("expected %q from the saved Windows PATH, got %q: %v", want, path, err)
 	}
+	if withExt, err := Executable("where.exe"); err != nil || !strings.EqualFold(withExt, want) {
+		t.Fatalf("expected %q when explicit .exe suffix is passed, got %q: %v", want, withExt, err)
+	}
 
 	for _, entry := range Command(path).Env {
 		if value, ok := strings.CutPrefix(entry, "PATH="); ok {

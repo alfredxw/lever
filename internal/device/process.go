@@ -120,28 +120,96 @@ func trimLineEnding(b []byte) []byte {
 	return b
 }
 
-func Environment() []string {
+type cachedSearchPath struct {
+	fingerprint string
+	pathValue   string
+	expiresAt   time.Time
+}
+
+type cachedExecutable struct {
+	fingerprint string
+	path        string
+	expiresAt   time.Time
+}
+
+const envCacheTTL = 15 * time.Second
+
+var (
+	envCacheMu        sync.RWMutex
+	searchPathCache   cachedSearchPath
+	executableCache   = map[string]cachedExecutable{}
+)
+
+func searchPathFingerprint(home, localAppData, rawPath string) string {
+	return rawPath + "\x00" + home + "\x00" + localAppData + "\x00" + os.Getenv("NVM_DIR")
+}
+
+func augmentedSearchPath() (pathValue, fingerprint string) {
 	home, _ := os.UserHomeDir()
-	paths := []string{filepath.Join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"}
+	localAppData := ""
 	if runtime.GOOS == "windows" {
-		localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+		localAppData = strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
 		if localAppData == "" && home != "" {
 			localAppData = filepath.Join(home, "AppData", "Local")
 		}
-		if localAppData != "" {
-			paths = append(paths, filepath.Join(localAppData, "Programs", "Cua", "cua-driver", "bin"))
-		}
+	}
+	rawPath := os.Getenv("PATH")
+	fp := searchPathFingerprint(home, localAppData, rawPath)
+	now := time.Now()
+
+	envCacheMu.RLock()
+	if searchPathCache.fingerprint == fp && now.Before(searchPathCache.expiresAt) {
+		val := searchPathCache.pathValue
+		envCacheMu.RUnlock()
+		return val, fp
+	}
+	envCacheMu.RUnlock()
+
+	paths := []string{filepath.Join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"}
+	if runtime.GOOS == "windows" && localAppData != "" {
+		paths = append(paths, filepath.Join(localAppData, "Programs", "Cua", "cua-driver", "bin"))
 	}
 	paths = append(paths, nvmBinDirs(home)...)
-	paths = append(paths, filepath.SplitList(os.Getenv("PATH"))...)
+	paths = append(paths, filepath.SplitList(rawPath)...)
 	paths = dedupePaths(paths)
-	env := []string{}
-	for _, v := range os.Environ() {
+	joined := joinSearchPath(paths)
+
+	envCacheMu.Lock()
+	searchPathCache = cachedSearchPath{
+		fingerprint: fp,
+		pathValue:   joined,
+		expiresAt:   now.Add(envCacheTTL),
+	}
+	envCacheMu.Unlock()
+	return joined, fp
+}
+
+func Environment() []string {
+	joinedPath, _ := augmentedSearchPath()
+	rawEnv := os.Environ()
+	env := make([]string, 0, len(rawEnv)+1)
+	for _, v := range rawEnv {
 		if !strings.HasPrefix(strings.ToUpper(v), "PATH=") {
 			env = append(env, v)
 		}
 	}
-	return append(env, "PATH="+joinSearchPath(paths))
+	return append(env, "PATH="+joinedPath)
+}
+
+func hasWindowsExecutableExt(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".exe", ".cmd", ".bat", ".com":
+		return true
+	default:
+		return false
+	}
+}
+
+func isResolvedExecutable(path string, st os.FileInfo, suffix string) bool {
+	if runtime.GOOS == "windows" {
+		return hasWindowsExecutableExt(path)
+	}
+	return st.Mode()&0111 != 0 || suffix != ""
 }
 
 func Executable(name string) (string, error) {
@@ -155,15 +223,32 @@ func Executable(name string) (string, error) {
 		return exec.LookPath(name)
 	}
 	// Resolve against the same PATH passed to the child, including user installs.
-	for _, e := range Environment() {
-		if strings.HasPrefix(e, "PATH=") {
-			for _, dir := range filepath.SplitList(strings.TrimPrefix(e, "PATH=")) {
-				for _, suffix := range []string{"", ".exe", ".cmd"} {
-					p := filepath.Join(dir, name+suffix)
-					if st, err := os.Stat(p); err == nil && !st.IsDir() && (st.Mode()&0111 != 0 || suffix != "") {
-						return p, nil
-					}
+	joinedPath, fp := augmentedSearchPath()
+	now := time.Now()
+	envCacheMu.RLock()
+	if hit, ok := executableCache[name]; ok && hit.fingerprint == fp && now.Before(hit.expiresAt) {
+		envCacheMu.RUnlock()
+		if st, err := os.Stat(hit.path); err == nil && !st.IsDir() && isResolvedExecutable(hit.path, st, filepath.Ext(hit.path)) {
+			return hit.path, nil
+		}
+	} else {
+		envCacheMu.RUnlock()
+	}
+	for _, dir := range filepath.SplitList(joinedPath) {
+		for _, suffix := range []string{"", ".exe", ".cmd", ".bat"} {
+			p := filepath.Join(dir, name+suffix)
+			if st, err := os.Stat(p); err == nil && !st.IsDir() && isResolvedExecutable(p, st, suffix) {
+				envCacheMu.Lock()
+				if len(executableCache) > 256 {
+					clear(executableCache)
 				}
+				executableCache[name] = cachedExecutable{
+					fingerprint: fp,
+					path:        p,
+					expiresAt:   now.Add(envCacheTTL),
+				}
+				envCacheMu.Unlock()
+				return p, nil
 			}
 		}
 	}
