@@ -3187,7 +3187,7 @@ struct RequestActionCard: View {
                 )
             }
 
-            let optionById = Dictionary(uniqueKeysWithValues: (q.options ?? []).map { ($0.id, $0) })
+            let optionById = Dictionary((q.options ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             var selectedIds = Set<String>()
             var selectedLabels: [String] = []
             var customValues: [String] = []

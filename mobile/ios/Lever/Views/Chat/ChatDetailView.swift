@@ -968,10 +968,13 @@ struct ChatDetailView: View {
 
     private var availableComparisonAgents: [ArchiveRecord] {
         let all = store.mergedIndex(for: route.deviceId).filter { $0.kind == "agent" }
-        let order = Dictionary(uniqueKeysWithValues: store.cachedFeedRows
-            .filter { $0.device.id == route.deviceId }
-            .enumerated()
-            .map { ($1.agentId, $0) })
+        let order = Dictionary(
+            store.cachedFeedRows
+                .filter { $0.device.id == route.deviceId }
+                .enumerated()
+                .map { ($1.agentId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         return all.sorted { a, b in
             let la = order[a.id] ?? Int.max
             let lb = order[b.id] ?? Int.max

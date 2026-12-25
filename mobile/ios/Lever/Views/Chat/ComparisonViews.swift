@@ -25,7 +25,7 @@ struct ComparisonComposerBar: View {
     let onClearMode: () -> Void
 
     private var agentById: [String: ArchiveRecord] {
-        Dictionary(uniqueKeysWithValues: availableAgents.map { ($0.id, $0) })
+        Dictionary(availableAgents.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     var body: some View {

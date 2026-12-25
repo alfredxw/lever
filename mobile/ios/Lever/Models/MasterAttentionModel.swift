@@ -364,7 +364,7 @@ enum MasterAttentionProjector {
         var coveredRunKeys: Set<String> = []
         var coveredSessionKeys: Set<String> = []
 
-        let deviceLookup = Dictionary(uniqueKeysWithValues: store.devices.map { ($0.id, $0) })
+        let deviceLookup = Dictionary(store.devices.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var overlayByDevice: [String: [String: (status: String, pending: Int)]] = [:]
         func overlay(for deviceId: String) -> [String: (status: String, pending: Int)] {
             if let cached = overlayByDevice[deviceId] { return cached }

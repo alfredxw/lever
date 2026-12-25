@@ -11,7 +11,7 @@ struct AfterComposerBar: View {
     let onClearMode: () -> Void
 
     private var candidateById: [String: WaitableRunCandidate] {
-        Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, $0) })
+        Dictionary(candidates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     var body: some View {

@@ -5353,7 +5353,7 @@ final class WorksStore {
         let hKey = Self.key(device, planId)
         let snapRuns = (automations[device]?.runs ?? []).filter { $0.automationId == planId }
         guard let hist = planHistory[hKey], !hist.isEmpty else { return snapRuns }
-        var map = Dictionary(uniqueKeysWithValues: hist.map { ($0.id, $0) })
+        var map = Dictionary(hist.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         for r in snapRuns {
             map[r.id] = r
         }

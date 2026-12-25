@@ -1648,7 +1648,7 @@ where Item.ID == String {
         }
 
         // Snapshot previous items by ID so unchanged visible cells stay untouched after batch update.
-        let oldByID = Dictionary(uniqueKeysWithValues: oldItems.map { ($0.id, $0) })
+        let oldByID = Dictionary(oldItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let newHeightKeys = newItems.map(heightKey(for:))
         let newEstimatedHeights = newItems.map(estimatedHeight(for:))
         let survivingHeightKeyChanged = newItems.enumerated().contains { idx, newItem in

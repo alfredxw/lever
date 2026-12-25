@@ -1746,9 +1746,9 @@ extension LeverStore {
         let runs = overviewRunsByDevice[deviceId] ?? []
         guard !runs.isEmpty else { return [] }
         let index = mergedIndex(for: deviceId)
-        let agentsById = Dictionary(uniqueKeysWithValues: index.filter { $0.kind == "agent" }.map { ($0.id, $0) })
-        let chatsById = Dictionary(uniqueKeysWithValues: index.filter { $0.kind == "chat" }.map { ($0.id, $0) })
-        let sessionsById = Dictionary(uniqueKeysWithValues: index.filter { $0.kind == "session" }.map { ($0.id, $0) })
+        let agentsById = Dictionary(index.filter { $0.kind == "agent" }.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let chatsById = Dictionary(index.filter { $0.kind == "chat" }.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let sessionsById = Dictionary(index.filter { $0.kind == "session" }.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let pausedSessions = Set(runs.filter { $0.status == "paused" }.compactMap(\.sessionId))
 
         var excludedRuns = Set<String>()

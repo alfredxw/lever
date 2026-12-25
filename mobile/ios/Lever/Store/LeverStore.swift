@@ -2364,7 +2364,7 @@ final class LeverStore {
             return
         }
         if let list: [DirectPeerEndpoint] = try? await bridge.request("GET", path: "/native/direct-peers") {
-            let next = Dictionary(uniqueKeysWithValues: list.map { ($0.nodeId, $0) })
+            let next = Dictionary(list.map { ($0.nodeId, $0) }, uniquingKeysWith: { _, latest in latest })
             if directPeerEndpoints != next {
                 directPeerEndpoints = next
             }

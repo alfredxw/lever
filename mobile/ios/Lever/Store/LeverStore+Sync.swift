@@ -1383,13 +1383,11 @@ extension LeverStore {
                     }
                 }
                 if !allAffected && overlayChanged {
-                    let prevMap = Dictionary(uniqueKeysWithValues: prevOverlaySig.map { ($0.sessionId, ($0.status, $0.pendingCount)) })
-                    let nextMap = Dictionary(uniqueKeysWithValues: nextOverlaySig.map { ($0.sessionId, ($0.status, $0.pendingCount)) })
+                    let prevBySession = Dictionary(grouping: prevOverlaySig, by: \.sessionId)
+                    let nextBySession = Dictionary(grouping: nextOverlaySig, by: \.sessionId)
                     var changedSessionIds = Set<String>()
-                    for sid in Set(prevMap.keys).union(nextMap.keys) {
-                        let p = prevMap[sid]
-                        let n = nextMap[sid]
-                        if p?.0 != n?.0 || p?.1 != n?.1 {
+                    for sid in Set(prevBySession.keys).union(nextBySession.keys) {
+                        if prevBySession[sid] != nextBySession[sid] {
                             changedSessionIds.insert(sid)
                         }
                     }
@@ -3985,7 +3983,10 @@ extension LeverStore {
             if topicCount >= maxTopics && chatCount >= maxChats { break }
         }
 
-        let policies = Dictionary(uniqueKeysWithValues: hostDevices.map { ($0.id, HistoryPrefetch($0, rttMs: deviceRttMs(for: $0))) })
+        let policies = Dictionary(
+            hostDevices.map { ($0.id, HistoryPrefetch($0, rttMs: deviceRttMs(for: $0))) },
+            uniquingKeysWith: { first, _ in first }
+        )
         var limitedBudget = 2
         let targets = (urgentTargets + normalTargets).filter { target in
             switch policies[target.deviceId] ?? .paused {
@@ -7306,7 +7307,7 @@ extension LeverStore {
 
     private func mergeComparisons(existing: [ComparisonRecord], incoming: [ComparisonRecord]) -> [ComparisonRecord] {
         guard !incoming.isEmpty else { return existing }
-        var map = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+        var map = Dictionary(existing.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         for comp in incoming {
             map[comp.id] = comp
         }
