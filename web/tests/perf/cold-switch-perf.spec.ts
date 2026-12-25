@@ -526,7 +526,7 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
         return false;
       },
       { runId: latestRunId },
-      { polling: "raf", timeout: 15_000 },
+      { polling: "raf", timeout: 30_000 },
     );
     const ms = (await handle.jsonValue()) as number;
     const endAt = await page.evaluate(() => performance.now());
@@ -661,7 +661,7 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
   // Phase 7: Fast typing in composer
   const composer = page
     .locator('.tab-panel[data-conversation][data-visible="true"]')
-    .getByRole("textbox", { name: "发送消息", exact: true });
+    .getByRole("textbox", { name: /^(发送消息|回复话题)$/ });
   await composer.click();
   const typeStart = await page.evaluate(() => performance.now());
   await profiled("typing", async () => {

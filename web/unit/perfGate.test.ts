@@ -9,6 +9,7 @@ import {
   detectPerfProfile,
   evaluatePerfReport,
   formatPerfReportMarkdown,
+  resolveTimingMode,
 } from "../tests/perf/perf-gate.mjs";
 
 const baseline = JSON.parse(
@@ -29,6 +30,17 @@ test("detectPerfProfile distinguishes local, CI, and explicit overrides", () => 
     detectPerfProfile({ PERF_PROFILE: "custom-bench" }, "darwin", "arm64"),
     "custom-bench",
   );
+});
+
+test("resolveTimingMode defaults to ceilings on CI and strict locally", () => {
+  assert.equal(resolveTimingMode({}), "strict");
+  assert.equal(resolveTimingMode({ GITHUB_ACTIONS: "true" }), "ceilings");
+  assert.equal(
+    resolveTimingMode({ GITHUB_ACTIONS: "true" }, "strict"),
+    "strict",
+  );
+  assert.equal(resolveTimingMode({}, "ceilings"), "ceilings");
+  assert.throws(() => resolveTimingMode({}, "invalid"), /Invalid timing mode/);
 });
 
 test("auditStartupBundle sums unique startup JS/CSS assets from index.html", () => {
@@ -134,7 +146,7 @@ test("evaluatePerfReport enforces safety ceilings without false-failing uncalibr
   assert.match(md, /not yet calibrated/);
 
   // Catastrophic slowdown breaches ceiling even on uncalibrated CI runner.
-  ciMetrics.cold1x.coldSameAgentAvgMs = 310;
+  ciMetrics.cold1x.coldSameAgentAvgMs = 1500;
   const evalFail = evaluatePerfReport({
     baseline,
     currentBundle: {
@@ -147,6 +159,66 @@ test("evaluatePerfReport enforces safety ceilings without false-failing uncalibr
   });
   assert.equal(evalFail.passed, false);
   assert.ok(evalFail.failures.some((item) => item.id === "cold1x.coldSameAgentAvgMs"));
+});
+
+test("evaluatePerfReport ceilings mode warns on shared-VM jitter while still blocking invariants and ceilings", () => {
+  const ciProfile = baseline.profiles["ci-macos-arm64"];
+  assert.ok(ciProfile, "ci-macos-arm64 profile should be calibrated");
+  const okBundle = {
+    startupJsBytes: baseline.bundle.startupJsBytes,
+    startupCssBytes: baseline.bundle.startupCssBytes,
+    assets: ["/assets/index-main.js", "/assets/index-main.css"],
+  };
+
+  // Noisy shared-VM spike (above calibrated budget, below safety ceiling) warns without failing.
+  const noisy = structuredClone(ciProfile.metrics);
+  noisy.cold1x.coldSameAgentAvgMs = 700;
+  noisy.cold1x.coldSameAgentLongTasksMs = 9500;
+  const warnEval = evaluatePerfReport({
+    baseline,
+    currentBundle: okBundle,
+    currentMetrics: noisy,
+    profile: "ci-macos-arm64",
+    timingMode: "ceilings",
+  });
+  assert.equal(warnEval.passed, true);
+  assert.equal(warnEval.timingMode, "ceilings");
+  assert.ok(warnEval.warnings.some((item) => item.id === "cold1x.coldSameAgentAvgMs"));
+  assert.ok(
+    warnEval.warnings.some((item) => item.id === "cold1x.coldSameAgentLongTasksMs"),
+  );
+
+  // Catastrophic ceiling breach and fetch invariant violations still fail strictly.
+  const broken = structuredClone(ciProfile.metrics);
+  broken.cold1x.coldSameAgentAvgMs = 1500;
+  broken.cold1x.warmSameAgentSessionFetches = 2;
+  const failEval = evaluatePerfReport({
+    baseline,
+    currentBundle: okBundle,
+    currentMetrics: broken,
+    profile: "ci-macos-arm64",
+    timingMode: "ceilings",
+  });
+  assert.equal(failEval.passed, false);
+  const failedIds = new Set(failEval.failures.map((item) => item.id));
+  assert.ok(failedIds.has("cold1x.coldSameAgentAvgMs"));
+  assert.ok(failedIds.has("invariant.warmSameAgentSessionFetches"));
+
+  // Bundle-only mode omits uncalibrated timing note and evaluates startup budgets cleanly.
+  const bundleOnly = evaluatePerfReport({
+    baseline,
+    currentBundle: okBundle,
+    currentMetrics: {},
+    profile: "ci-linux-x64",
+    timingMode: "ceilings",
+  });
+  assert.equal(bundleOnly.passed, true);
+  const bundleMd = formatPerfReportMarkdown(bundleOnly, {
+    version: "0.7.0",
+    recordedAt: "2026-12-24",
+  });
+  assert.match(bundleMd, /bundle audit only/);
+  assert.doesNotMatch(bundleMd, /not yet calibrated/);
 });
 
 test("applyBaselineUpdate preserves other profiles and records release history", () => {

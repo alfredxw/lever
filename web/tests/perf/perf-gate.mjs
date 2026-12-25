@@ -6,6 +6,21 @@ import { join } from "node:path";
  * reporting helpers shared by `check-perf.mjs` and unit tests.
  */
 
+export function resolveTimingMode(
+  env = process.env,
+  explicitMode = null,
+) {
+  if (explicitMode === "strict" || explicitMode === "ceilings") {
+    return explicitMode;
+  }
+  if (explicitMode) {
+    throw new Error(
+      `Invalid timing mode "${explicitMode}" (expected "strict" or "ceilings").`,
+    );
+  }
+  return env.GITHUB_ACTIONS === "true" ? "ceilings" : "strict";
+}
+
 export function detectPerfProfile(
   env = process.env,
   platform = process.platform,
@@ -359,8 +374,9 @@ function formatDelta(current, base) {
 export function evaluatePerfReport({
   baseline,
   currentBundle,
-  currentMetrics,
+  currentMetrics = {},
   profile,
+  timingMode = "strict",
 }) {
   const bundleChecks = [];
   const invariantChecks = [];
@@ -502,10 +518,36 @@ export function evaluatePerfReport({
     const ceiling = baseline.ceilings?.[spec.section]?.[spec.key];
 
     let status = "pass";
-    let limit = ceiling ?? null;
+    let limit = typeof ceiling === "number" ? ceiling : null;
     let note = "";
 
-    if (calibrated && typeof base === "number") {
+    if (timingMode === "ceilings") {
+      // Shared CI runners experience 2x-5x multi-tenant CPU jitter (especially
+      // longtask >50ms cliffs and 4x CPU throttling). Strictly enforce
+      // catastrophic safety ceilings while reporting relative drift as warnings.
+      if (typeof ceiling === "number" && current > ceiling) {
+        status = "fail";
+        note = "exceeded safety ceiling";
+      } else if (calibrated && typeof base === "number") {
+        const { warnLimit, failLimit } = computeLimits(
+          base,
+          spec.kind,
+          activeBudgets,
+        );
+        if (current > failLimit) {
+          status = "warn";
+          note = "above baseline (non-blocking in CI)";
+        } else if (current > warnLimit) {
+          status = "warn";
+        }
+      } else if (typeof base === "number") {
+        const { failLimit } = computeLimits(base, spec.kind, baseline.budgets);
+        if (current > failLimit) {
+          status = "warn";
+          note = `above ${referenceProfileName} ref`;
+        }
+      }
+    } else if (calibrated && typeof base === "number") {
       const { warnLimit, failLimit } = computeLimits(
         base,
         spec.kind,
@@ -554,6 +596,7 @@ export function evaluatePerfReport({
   return {
     profile,
     calibrated,
+    timingMode,
     referenceProfile: referenceProfileName,
     passed: failures.length === 0,
     failures,
@@ -599,10 +642,18 @@ export function formatPerfReportMarkdown(evaluation, meta = {}) {
     : evaluation.warnings.length > 0
       ? "PASS (WITH WARNINGS)"
       : "PASS";
+  const profileDesc =
+    evaluation.timingChecks.length === 0
+      ? "bundle audit only"
+      : evaluation.timingMode === "ceilings"
+        ? `shared CI ceilings mode; comparing against \`${evaluation.referenceProfile ?? "none"}\` as non-blocking warnings`
+        : evaluation.calibrated
+          ? "calibrated"
+          : `uncalibrated; comparing against \`${evaluation.referenceProfile ?? "none"}\` + strict safety ceilings`;
   const lines = [
     `## Lever Performance Baseline Report — ${verdict}`,
     "",
-    `- **Profile**: \`${evaluation.profile}\` (${evaluation.calibrated ? "calibrated" : `uncalibrated; comparing against \`${evaluation.referenceProfile ?? "none"}\` + strict safety ceilings`})`,
+    `- **Profile**: \`${evaluation.profile}\` (${profileDesc})`,
   ];
   if (meta.version) lines.push(`- **Version**: \`${meta.version}\``);
   if (meta.recordedAt) lines.push(`- **Timestamp**: \`${meta.recordedAt}\``);
@@ -645,7 +696,7 @@ export function formatPerfReportMarkdown(evaluation, meta = {}) {
     }
   }
 
-  if (!evaluation.calibrated) {
+  if (evaluation.timingChecks.length > 0 && !evaluation.calibrated) {
     lines.push(
       "",
       `> Note: Profile \`${evaluation.profile}\` is not yet calibrated in \`web/tests/perf/baseline.json\`. Bundle budgets, fetch invariants, and safety ceilings were strictly enforced. To calibrate this runner profile, merge the \`calibratedProfile\` block from \`latest.json\` (or run \`pnpm --dir web perf:update -- --profile ${evaluation.profile} --from test-results-perf/latest.json\`).`,

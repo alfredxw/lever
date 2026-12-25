@@ -35,6 +35,7 @@ jobs:
       - name: Run privacy check and build web assets
         run: |
           make privacy web
+          pnpm --dir web perf:bundle
           pnpm --dir web build:cloud
       - name: Build and test Electron desktop shell
         env:

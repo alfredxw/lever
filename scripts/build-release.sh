@@ -75,7 +75,11 @@ case "$1" in
     pnpm --dir web build
     rm -rf desktop/resources/bin
     mkdir -p desktop/resources/bin
-    GOOS=darwin GOARCH=arm64 go build -trimpath \
+    # Force arm64 CGO cross-compilation so Apple native Bonjour (internal/bonjour/apple.go)
+    # is always linked even when packaging on an Intel macOS runner.
+    CGO_ENABLED=1 \
+      CC="clang -arch arm64" \
+      GOOS=darwin GOARCH=arm64 go build -trimpath \
       -ldflags "-X lever/internal/host.DesktopVersion=$VERSION" \
       -o desktop/resources/bin/lever ./cmd/lever
     pnpm --dir desktop install --frozen-lockfile
@@ -111,11 +115,22 @@ case "$1" in
       echo 'Expected an Apple Silicon Go sidecar executable.' >&2
       exit 1
     fi
-    tray_addon="$app/Contents/Resources/app.asar.unpacked/out/main/tray_appearance_darwin.node"
-    if [[ "$(lipo -archs "$tray_addon")" != arm64 ]]; then
-      echo 'Expected an Apple Silicon macOS tray addon.' >&2
+    if ! nm -u "$app/Contents/Resources/bin/lever" | grep -q '_DNSServiceRegister'; then
+      echo 'Expected Go sidecar to link native Apple Bonjour (CGO).' >&2
       exit 1
     fi
+    darwin_addons=(
+      "$app/Contents/Resources/app.asar.unpacked/out/main/display_darwin.node"
+      "$app/Contents/Resources/app.asar.unpacked/out/main/input_darwin.node"
+      "$app/Contents/Resources/app.asar.unpacked/out/main/tray_appearance_darwin.node"
+      "$app/Contents/Resources/app.asar.unpacked/out/main/keychain_darwin.node"
+    )
+    for addon in "${darwin_addons[@]}"; do
+      if [[ "$(lipo -archs "$addon")" != arm64 ]]; then
+        echo "Expected an Apple Silicon macOS native addon: $addon" >&2
+        exit 1
+      fi
+    done
     dmg="desktop/dist/lever-$VERSION-macos-arm64.dmg"
     zip="desktop/dist/lever-$VERSION-macos-arm64.zip"
     blockmap="$zip.blockmap"
@@ -132,7 +147,9 @@ case "$1" in
       xcrun stapler staple "$dmg"
       codesign --verify --deep --strict "$app"
       codesign --verify --strict "$app/Contents/Resources/bin/lever"
-      codesign --verify --strict "$tray_addon"
+      for addon in "${darwin_addons[@]}"; do
+        codesign --verify --strict "$addon"
+      done
       xcrun stapler validate "$app"
       xcrun stapler validate "$dmg"
     fi

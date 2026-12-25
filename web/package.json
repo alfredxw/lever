@@ -12,6 +12,7 @@
     "test:unit": "node --test unit/*.test.ts",
     "test:e2e": "playwright test",
     "test:perf": "playwright test -c playwright.perf.config.ts",
+    "perf:bundle": "node tests/perf/check-perf.mjs --bundle-only",
     "perf:check": "node tests/perf/check-perf.mjs",
     "perf:update": "node tests/perf/check-perf.mjs --update-baseline"
   },

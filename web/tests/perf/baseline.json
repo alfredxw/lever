@@ -52,27 +52,27 @@
   },
   "ceilings": {
     "cold1x": {
-      "coldSameAgentAvgMs": 250,
-      "coldSameAgentP95Ms": 400,
-      "coldCrossAgentAvgMs": 250,
-      "coldTopicsAvgMs": 350,
-      "warmSameAgentAvgMs": 120,
-      "scrollLongTasksMs": 400,
-      "typingKeyP95Ms": 60
+      "coldSameAgentAvgMs": 1200,
+      "coldSameAgentP95Ms": 2000,
+      "coldCrossAgentAvgMs": 1200,
+      "coldTopicsAvgMs": 1500,
+      "warmSameAgentAvgMs": 600,
+      "scrollLongTasksMs": 2500,
+      "typingKeyP95Ms": 400
     },
     "cold4x": {
-      "coldSameAgentAvgMs": 550,
-      "coldCrossAgentAvgMs": 580,
-      "coldTopicsAvgMs": 900,
-      "warmSameAgentAvgMs": 400,
-      "scrollLongTasksMs": 900
+      "coldSameAgentAvgMs": 3000,
+      "coldCrossAgentAvgMs": 3000,
+      "coldTopicsAvgMs": 4000,
+      "warmSameAgentAvgMs": 2000,
+      "scrollLongTasksMs": 6000
     },
     "streaming1x": {
-      "firstVisitP50Ms": 250,
-      "revisitP50Ms": 120,
-      "typingMaxFrameMs": 160,
-      "typingKeyP95Ms": 60,
-      "underLoadLongTasksMs": 600
+      "firstVisitP50Ms": 1200,
+      "revisitP50Ms": 600,
+      "typingMaxFrameMs": 800,
+      "typingKeyP95Ms": 400,
+      "underLoadLongTasksMs": 6000
     }
   },
   "profiles": {

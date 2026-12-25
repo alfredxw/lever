@@ -31,6 +31,7 @@ import {
   evaluatePerfReport,
   extractAllMetrics,
   formatPerfReportMarkdown,
+  resolveTimingMode,
 } from "./perf-gate.mjs";
 
 const perfDir = dirname(fileURLToPath(import.meta.url));
@@ -42,6 +43,7 @@ const distDir = join(webDir, "dist");
 function parseArgs(argv) {
   const opts = {
     build: false,
+    bundleOnly: false,
     quick: false,
     skipCold: false,
     skipStreaming: false,
@@ -49,33 +51,50 @@ function parseArgs(argv) {
     reportOnly: false,
     from: null,
     profile: null,
+    timingMode: null,
+    retries: process.env.GITHUB_ACTIONS === "true" ? 1 : 0,
     port: process.env.LEVER_TEST_PORT || "4797",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--") continue;
     if (arg === "--build") opts.build = true;
-    else if (arg === "--quick") opts.quick = true;
+    else if (arg === "--bundle-only") {
+      opts.bundleOnly = true;
+      opts.skipCold = true;
+      opts.skipStreaming = true;
+    } else if (arg === "--quick") opts.quick = true;
     else if (arg === "--skip-cold") opts.skipCold = true;
     else if (arg === "--skip-streaming") opts.skipStreaming = true;
     else if (arg === "--update-baseline") opts.updateBaseline = true;
     else if (arg === "--report-only") opts.reportOnly = true;
     else if (arg === "--from" && argv[i + 1]) opts.from = argv[++i];
     else if (arg === "--profile" && argv[i + 1]) opts.profile = argv[++i];
-    else if (arg === "--port" && argv[i + 1]) opts.port = argv[++i];
+    else if (arg === "--timing-mode" && argv[i + 1]) {
+      opts.timingMode = argv[++i];
+    } else if (arg === "--retries" && argv[i + 1]) {
+      const parsed = Number(argv[++i]);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new Error(`Invalid --retries value: ${argv[i]}`);
+      }
+      opts.retries = parsed;
+    } else if (arg === "--port" && argv[i + 1]) opts.port = argv[++i];
     else if (arg === "-h" || arg === "--help") {
       console.log(
         [
           "Usage: node tests/perf/check-perf.mjs [options]",
-          "  --build             Rebuild web/dist before running",
-          "  --quick             Skip 4x CPU pass (faster local check)",
-          "  --skip-cold         Skip cold-switch-perf.spec.ts",
-          "  --skip-streaming    Skip streaming-perf.spec.ts",
-          "  --update-baseline   Record current run into baseline.json",
-          "  --from <file>       Evaluate/update from an existing latest.json",
-          "  --profile <name>    Override detected runner profile name",
-          "  --report-only       Print report without failing exit code",
-          "  --port <port>       Fixture server port (default 4797)",
+          "  --build                     Rebuild web/dist before running",
+          "  --bundle-only               Audit startup bundle budgets only (no browser)",
+          "  --quick                     Skip 4x CPU pass (faster local check)",
+          "  --skip-cold                 Skip cold-switch-perf.spec.ts",
+          "  --skip-streaming            Skip streaming-perf.spec.ts",
+          "  --update-baseline           Record current run into baseline.json",
+          "  --from <file>               Evaluate/update from an existing latest.json",
+          "  --profile <name>            Override detected runner profile name",
+          "  --timing-mode <mode>        Timing gate: strict (local default) or ceilings (CI default)",
+          "  --retries <n>               Playwright retries per spec (default 1 in CI, 0 locally)",
+          "  --report-only               Print report without failing exit code",
+          "  --port <port>               Fixture server port (default 4797)",
         ].join("\n"),
       );
       process.exit(0);
@@ -106,7 +125,7 @@ function runPnpm(args, extraEnv = {}) {
   });
 }
 
-function runPlaywrightSpec({ spec, outFile, port, extraEnv = {} }) {
+function runPlaywrightSpec({ spec, outFile, port, retries = 0, extraEnv = {} }) {
   const contextPath = join(outDir, "perf-context.json");
   rmSync(contextPath, { force: true });
   rmSync(outFile, { force: true });
@@ -118,6 +137,7 @@ function runPlaywrightSpec({ spec, outFile, port, extraEnv = {} }) {
       "-c",
       "playwright.perf.config.ts",
       "--project=chromium",
+      ...(retries > 0 ? [`--retries=${retries}`] : []),
       spec,
     ],
     {
@@ -138,6 +158,7 @@ function main() {
   const pkg = JSON.parse(readFileSync(join(webDir, "package.json"), "utf8"));
   const baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
   const profile = opts.profile || detectPerfProfile();
+  const timingMode = resolveTimingMode(process.env, opts.timingMode);
   const recordedAt = new Date().toISOString().slice(0, 10);
 
   mkdirSync(outDir, { recursive: true });
@@ -167,6 +188,7 @@ function main() {
         spec: "tests/perf/cold-switch-perf.spec.ts",
         outFile: join(outDir, "cold-1x.json"),
         port: opts.port,
+        retries: opts.retries,
         extraEnv: {
           PERF_CPU_THROTTLE: "1",
           PERF_API_DELAY_MS: "12",
@@ -179,6 +201,7 @@ function main() {
           spec: "tests/perf/cold-switch-perf.spec.ts",
           outFile: join(outDir, "cold-4x.json"),
           port: opts.port,
+          retries: opts.retries,
           extraEnv: {
             PERF_CPU_THROTTLE: "4",
             PERF_API_DELAY_MS: "12",
@@ -193,6 +216,7 @@ function main() {
         spec: "tests/perf/streaming-perf.spec.ts",
         outFile: join(outDir, "streaming-1x.json"),
         port: opts.port,
+        retries: opts.retries,
         extraEnv: {
           PERF_CPU_THROTTLE: "1",
         },
@@ -202,27 +226,30 @@ function main() {
     currentMetrics = extractAllMetrics(raw);
   }
 
-  const latestPayload = {
-    version: pkg.version,
-    recordedAt,
-    profile,
-    bundle: currentBundle,
-    metrics: currentMetrics,
-    calibratedProfile: {
-      [profile]: {
-        meta: {
-          version: pkg.version,
-          recordedAt,
+  if (!opts.bundleOnly) {
+    const latestPayload = {
+      version: pkg.version,
+      recordedAt,
+      profile,
+      timingMode,
+      bundle: currentBundle,
+      metrics: currentMetrics,
+      calibratedProfile: {
+        [profile]: {
+          meta: {
+            version: pkg.version,
+            recordedAt,
+          },
+          metrics: currentMetrics,
         },
-        metrics: currentMetrics,
       },
-    },
-    raw,
-  };
-  writeFileSync(
-    join(outDir, "latest.json"),
-    `${JSON.stringify(latestPayload, null, 2)}\n`,
-  );
+      raw,
+    };
+    writeFileSync(
+      join(outDir, "latest.json"),
+      `${JSON.stringify(latestPayload, null, 2)}\n`,
+    );
+  }
 
   if (opts.updateBaseline) {
     const updated = applyBaselineUpdate({
@@ -247,13 +274,16 @@ function main() {
     currentBundle,
     currentMetrics,
     profile,
+    timingMode,
   });
 
   const markdown = formatPerfReportMarkdown(evaluation, {
     version: pkg.version,
     recordedAt,
   });
-  writeFileSync(join(outDir, "report.md"), markdown);
+  if (!opts.bundleOnly) {
+    writeFileSync(join(outDir, "report.md"), markdown);
+  }
   console.log(`\n${markdown}`);
 
   if (process.env.GITHUB_STEP_SUMMARY) {
