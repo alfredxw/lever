@@ -48,15 +48,38 @@ func applyOwnerOnlyDACL(path string, isDir bool) error {
 	if err != nil {
 		return err
 	}
-	return windows.SetNamedSecurityInfo(
-		path,
-		windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		owner,
-		nil,
-		dacl,
-		nil,
-	)
+	const permissions = windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION
+	err = windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|permissions, owner, nil, dacl, nil)
+	if err != windows.ERROR_ACCESS_DENIED {
+		return err
+	}
+
+	// An owner can change the DACL without WRITE_OWNER on an inherited ACL.
+	// Check ownership and update permissions on the same object.
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(name, windows.READ_CONTROL|windows.WRITE_DAC,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	current, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	actual, _, err := current.Owner()
+	if err != nil {
+		return err
+	}
+	if actual == nil || !actual.Equals(owner) {
+		return windows.ERROR_ACCESS_DENIED
+	}
+	return windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, permissions, nil, nil, dacl, nil)
 }
 
 // HardenFile replaces the NTFS DACL on path with a protected owner-only ACL.
