@@ -763,19 +763,35 @@ class LeverCoreLogicTest {
             source = "delegation",
             updatedAt = "2026-12-12T11:00:00Z",
         )
-        val records = listOf(normalOld, normalNew, normalNewSess, feishuChat, delegationChat)
+        val localOnlyChat = ArchiveRecord(
+            kind = "chat",
+            id = "chat-local",
+            agentId = "ag-1",
+            localOnly = true,
+            updatedAt = "2026-12-12T12:00:00Z",
+        )
+        val sharedScopeChat = ArchiveRecord(
+            kind = "chat",
+            id = "chat-shared",
+            agentId = "ag-1",
+            sharedScope = SharedScopeSpec(hubId = "hub-1", spaceId = "space-1"),
+            updatedAt = "2026-12-12T13:00:00Z",
+        )
+        val records = listOf(normalOld, normalNew, normalNewSess, feishuChat, delegationChat, localOnlyChat, sharedScopeChat)
 
         assertTrue(normalOld.isNormalUserChat)
         assertTrue(normalNew.isNormalUserChat)
         assertFalse(feishuChat.isNormalUserChat)
         assertFalse(delegationChat.isNormalUserChat)
+        assertFalse(localOnlyChat.isNormalUserChat)
+        assertFalse(sharedScopeChat.isNormalUserChat)
 
-        // Inside a normal user chat: stays in the current chat
+        // Even inside a legacy normal user chat: new Topics always converge onto the canonical main chat
         assertEquals(
-            "chat-normal-old" to true,
+            "chat-normal-new" to false,
             LeverStoreProjections.resolveNewTopicDestination("dev-1", "ag-1", "chat-normal-old", true, records, emptyMap()),
         )
-        // Inside a Feishu/delegation chat: falls back to the agent's most active normal user chat
+        // Inside a Feishu/delegation chat: falls back to the agent's canonical main chat
         assertEquals(
             "chat-normal-new" to false,
             LeverStoreProjections.resolveNewTopicDestination("dev-1", "ag-1", "chat-feishu", false, records, emptyMap()),
@@ -784,11 +800,24 @@ class LeverCoreLogicTest {
             "chat-normal-new" to false,
             LeverStoreProjections.resolveNewTopicDestination("dev-1", "ag-1", "chat-del", false, records, emptyMap()),
         )
-        // When no normal user chat exists yet: falls back to null (creates fresh user chat)
+        // When no normal user chat exists yet: falls back to null (creates fresh canonical user chat)
         assertEquals(
             null to false,
-            LeverStoreProjections.resolveNewTopicDestination("dev-1", "ag-1", "chat-feishu", false, listOf(feishuChat), emptyMap()),
+            LeverStoreProjections.resolveNewTopicDestination("dev-1", "ag-1", "chat-feishu", false, listOf(feishuChat, localOnlyChat, sharedScopeChat), emptyMap()),
         )
+
+        // PeerIndex.Chat preserves channel/taskId/noteId/taskSourceId/localOnly/sharedScope from /overview
+        val decodedPeerChat = LeverJson.decodeFromString(
+            PeerIndex.Chat.serializer(),
+            """{"id":"c-peer","agentId":"ag-1","title":"Feishu","source":"user","channel":"feishu","taskId":"t-1","noteId":"n-1","taskSourceId":"ts-1","localOnly":true,"sharedScope":{"hubId":"h","spaceId":"s"}}""",
+        ).toRecord()
+        assertEquals("feishu", decodedPeerChat.channel)
+        assertEquals("t-1", decodedPeerChat.taskId)
+        assertEquals("n-1", decodedPeerChat.noteId)
+        assertEquals("ts-1", decodedPeerChat.taskSourceId)
+        assertEquals(true, decodedPeerChat.localOnly)
+        assertEquals("s", decodedPeerChat.sharedScope?.spaceId)
+        assertFalse(decodedPeerChat.isNormalUserChat)
     }
 
     @Test

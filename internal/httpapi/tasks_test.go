@@ -157,16 +157,15 @@ func TestNoteHandoverReusesChatAndRespectsOverrides(t *testing.T) {
 	// explicitly created Chat used for NoteHandover override stays secondary.
 	f.wait(f.send(firstRun.ChatID, "main", "", "seed canonical main").ID, "completed")
 	existing := f.chat(agent)
-	settings := model.NoteHandover{AgentID: other.ID, ChatID: existing.ID, OneClick: true}
-	f.request("PUT", path+"/handover", settings, 400, nil)
-	settings.AgentID = agent.ID
+	settings := model.NoteHandover{AgentID: agent.ID, ChatID: existing.ID, OneClick: true}
 	f.request("PUT", path+"/handover", settings, 200, nil)
 	var saved model.NoteHandover
 	f.request("GET", path+"/handover", nil, 200, &saved)
-	if saved != settings {
-		t.Fatalf("saved handover settings: %+v", saved)
+	expectedSaved := model.NoteHandover{AgentID: agent.ID, OneClick: true}
+	if saved != expectedSaved {
+		t.Fatalf("saved handover settings: got %+v, want %+v", saved, expectedSaved)
 	}
-	pinnedRun := dispatch(agent.ID, "Pinned", "Direct for the existing Chat")
+	pinnedRun := dispatch(agent.ID, "Pinned", "Direct for canonical main Chat")
 	f.wait(pinnedRun.ID, "completed")
 	otherRun := dispatch(other.ID, "Other Agent", "Use the selected Agent's own Chat")
 	f.wait(otherRun.ID, "completed")
@@ -175,11 +174,11 @@ func TestNoteHandoverReusesChatAndRespectsOverrides(t *testing.T) {
 	}
 
 	f.request("PUT", path+"/handover", model.NoteHandover{}, 200, nil)
-	againRun := dispatch(agent.ID, "Follow-up", "Use the dedicated Chat again")
+	againRun := dispatch(agent.ID, "Follow-up", "Use the canonical Chat again")
 	f.wait(againRun.ID, "completed")
 	f.request("POST", "/runs/"+firstRun.ID+"/stop", nil, 200, nil)
-	if pinnedRun.ChatID != existing.ID {
-		t.Fatalf("handover did not target configured Chat: %+v", pinnedRun)
+	if pinnedRun.ChatID != firstRun.ChatID {
+		t.Fatalf("handover should converge onto canonical main Chat %s, got %+v", firstRun.ChatID, pinnedRun)
 	}
 	if againRun.ChatID != firstRun.ChatID || againRun.SessionID == firstRun.SessionID {
 		t.Fatalf("handover did not reuse the note Chat with a new Topic: %+v and %+v", firstRun, againRun)

@@ -97,7 +97,9 @@ export function FeishuLeverTargetPicker({
           ) : (
             grouped.map((group) => (
               <div key={group.chatId}>
-                <div className="feishu-topic-chat-hdr">{group.chatTitle}</div>
+                {grouped.length > 1 && (
+                  <div className="feishu-topic-chat-hdr">{group.chatTitle}</div>
+                )}
                 {group.items.map((item) => {
                   const active = item.sessionId === selectedSessionId;
                   return (

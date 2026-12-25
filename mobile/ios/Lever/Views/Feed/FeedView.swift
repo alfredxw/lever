@@ -956,15 +956,21 @@ struct FeedView: View {
                 isPrivate: isPrivate,
                 topicId: topicId
             ))
-        } else {
-            let target = chatIdOverride == nil
-                ? store.defaultSendChat(deviceId: row.device.id, agentId: row.agentId)
-                : nil
+        } else if let chatIdOverride {
             onOpenChat(ChatRoute(
                 deviceId: row.device.id,
                 agentId: row.agentId,
-                chatId: chatIdOverride ?? target?.chatId ?? chatId,
-                isPrivate: isPrivateOverride ?? target?.isPrivate ?? isPrivate,
+                chatId: chatIdOverride,
+                isPrivate: isPrivate,
+                initialTopicId: nil
+            ))
+        } else {
+            let target = store.defaultSendChat(deviceId: row.device.id, agentId: row.agentId)
+            onOpenChat(ChatRoute(
+                deviceId: row.device.id,
+                agentId: row.agentId,
+                chatId: target?.chatId,
+                isPrivate: target?.isPrivate ?? false,
                 initialTopicId: nil
             ))
         }

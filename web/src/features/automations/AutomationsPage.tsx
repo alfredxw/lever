@@ -1465,9 +1465,6 @@ export default function AutomationsPage({
             defaultAgentId={
               createHost.id === defaultHostId ? defaultAgentId : undefined
             }
-            chats={(createHostOverview?.chats ?? emptyChats).filter(
-              (chat) => !chat.channel,
-            )}
             eventSources={createHostEventSources}
             hostPicker={
               creatableHosts.length > 1 ? (

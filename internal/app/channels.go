@@ -528,7 +528,11 @@ WHERE json_extract(s.data,'$.queuePaused')=1
 			}
 			if b.Binding.ChatID != "" && !hasFeishuSessionRoute(ctx, a.Store.ReadDB(), b.ID, b.Binding.ChatID+":dm") {
 				var hasMain bool
-				_ = a.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sessions WHERE chat_id=? AND kind='main')", b.Binding.LeverChatID).Scan(&hasMain)
+				_ = a.Store.ReadDB().QueryRowContext(ctx, `SELECT EXISTS(
+SELECT 1 FROM sessions s JOIN chats c ON c.id=s.chat_id
+WHERE s.chat_id=? AND s.kind='main'
+ AND (COALESCE(json_extract(c.data,'$.channel'),'')<>'' OR COALESCE(json_extract(c.data,'$.source'),'')='channel')
+)`, b.Binding.LeverChatID).Scan(&hasMain)
 				if hasMain {
 					needsMigration = true
 				}
@@ -589,7 +593,10 @@ VALUES(?,?,?,?,?,?,?)`, larkbot.ChannelID, b.ID, "chat", scopeKey, b.Binding.Lev
 					}
 					if b.Binding.ChatID != "" {
 						var mainSessID string
-						err := tx.QueryRowContext(ctx, "SELECT id FROM sessions WHERE chat_id=? AND kind='main' LIMIT 1", b.Binding.LeverChatID).Scan(&mainSessID)
+						err := tx.QueryRowContext(ctx, `SELECT s.id FROM sessions s JOIN chats c ON c.id=s.chat_id
+WHERE s.chat_id=? AND s.kind='main'
+ AND (COALESCE(json_extract(c.data,'$.channel'),'')<>'' OR COALESCE(json_extract(c.data,'$.source'),'')='channel')
+LIMIT 1`, b.Binding.LeverChatID).Scan(&mainSessID)
 						if err == nil && mainSessID != "" {
 							updatedAt := b.Binding.LastMessageAt
 							if updatedAt == "" {

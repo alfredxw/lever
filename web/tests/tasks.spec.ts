@@ -1165,11 +1165,6 @@ test("notes inherit and override Agent mentions, link execution, and filter task
     expect(response.ok()).toBeTruthy();
     fixtureAgents.push(await response.json());
   }
-  const configuredChat = await page.request.post("/api/chats", {
-    data: { agentId: fixtureAgents[0].id, title: "Release handovers" },
-  });
-  expect(configuredChat.ok()).toBeTruthy();
-  const destination: Chat = await configuredChat.json();
   await page.reload();
   await page.getByRole("button", { name: "工作", exact: true }).click();
   const sidebar = page.locator("#task-sidebar");
@@ -1329,22 +1324,10 @@ test("notes inherit and override Agent mentions, link execution, and filter task
   expect(await (await saveDefaultAgent).json()).toEqual({
     agentId: fixtureAgents[0].id,
   });
-  await settings.getByText("已有对话", { exact: true }).click();
-  await settings
-    .getByRole("button", { name: "选择对话", exact: true })
-    .click();
-  const saveSettings = page.waitForResponse(
-    (response) =>
-      response.url().endsWith("/handover") &&
-      response.request().method() === "PUT",
-  );
-  await page
-    .getByRole("option", { name: "Release handovers", exact: true })
-    .click();
-  expect(await (await saveSettings).json()).toEqual({
-    agentId: fixtureAgents[0].id,
-    chatId: destination.id,
-  });
+  await expect(settings.getByText("对话来源", { exact: true })).toHaveCount(0);
+  await expect(
+    settings.getByRole("button", { name: "选择对话", exact: true }),
+  ).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(settings).toBeHidden();
   await page.getByRole("button", { name: "文档操作" }).click();

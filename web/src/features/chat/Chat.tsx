@@ -2220,7 +2220,9 @@ function ChatContent(props: ChatProps) {
                 onDetachChat={standalone ? undefined : onDetachChat}
                 onPrefetchChat={standalone ? undefined : onPrefetchChat}
                 onNewChat={
-                  !standalone && !agent.archived ? onNewChat : undefined
+                  !defaultToMain && !standalone && !agent.archived
+                    ? onNewChat
+                    : undefined
                 }
                 onSearchMessages={standalone ? undefined : onSearchMessages}
                 showTopicFilters={hasTopics}

@@ -14,7 +14,7 @@ function context() {
   };
 }
 
-test("forward message creates topics in existing chats, supports switching chat or new chat, and navigates via toast", async ({
+test("forward message targets the chosen agent's canonical main chat for new topics or main thread and navigates via toast", async ({
   page,
 }) => {
   const { url } = context();
@@ -72,7 +72,7 @@ test("forward message creates topics in existing chats, supports switching chat 
 
   const answer = sourceRunEl.locator(".agent-message");
 
-  // 1. Forward to targetAgent (no existing chats yet) -> default "新建话题" mode, retry-safe, stays in source chat.
+  // 1. Forward to targetAgent (no existing chats yet) -> default "新建话题" mode, no target-chat picker, retry-safe, stays in source chat.
   await answer.getByRole("button", { name: "转发消息", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "转发消息", exact: true });
   await expect(
@@ -81,12 +81,18 @@ test("forward message creates topics in existing chats, supports switching chat 
   await expect(
     dialog.getByRole("radio", { name: "新建话题", exact: true }),
   ).toHaveAttribute("aria-checked", "true");
+  await expect(
+    dialog.getByRole("radio", { name: "主对话", exact: true }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByRole("button", { name: "目标对话", exact: true }),
+  ).toHaveCount(0);
 
   await dialog.getByRole("button", { name: "转发给", exact: true }).click();
   await page.getByRole("option", { name: targetAgent.name, exact: true }).click();
-  await expect(dialog).toContainText(
-    "该 Agent 暂无对话，将自动新建对话并创建话题。",
-  );
+  await expect(
+    dialog.getByRole("button", { name: "目标对话", exact: true }),
+  ).toHaveCount(0);
   await dialog
     .getByRole("textbox", { name: "留言（可选）", exact: true })
     .fill("请从维护成本的角度复核。\n保留原文上下文。");
@@ -116,8 +122,9 @@ test("forward message creates topics in existing chats, supports switching chat 
   );
   expect(targetChats1).toHaveLength(1);
   expect(targetChats1[0].title).not.toBe("转发消息");
+  const canonicalTargetChat = targetChats1[0];
   const targetView1 = (await (
-    await page.request.get(`/api/chats/${targetChats1[0].id}`)
+    await page.request.get(`/api/chats/${canonicalTargetChat.id}`)
   ).json()) as ChatView;
   expect(targetView1.sessions.filter((s) => s.kind === "topic")).toHaveLength(1);
   expect(targetView1.runs).toHaveLength(1);
@@ -129,28 +136,14 @@ test("forward message creates topics in existing chats, supports switching chat 
     text: sourceOutput,
   });
 
-  // 2. Add a second Chat for targetAgent and forward a new topic into that chosen Chat.
-  const secondTargetChatRes = await page.request.post(`/api/chats`, {
-    data: { agentId: targetAgent.id, title: "安全审计专窗" },
-  });
-  expect(secondTargetChatRes.ok()).toBeTruthy();
-  const secondTargetChat = (await secondTargetChatRes.json()) as Chat;
-
-  // Also test pre-selection when choosing the same (source) Agent, then switch to targetAgent.
+  // 2. Forwarding a second time to targetAgent opens another Topic on its canonical main Chat without showing any Target Chat picker.
   await answer.getByRole("button", { name: "转发消息", exact: true }).click();
   const dialog2 = page.getByRole("dialog", { name: "转发消息", exact: true });
   await dialog2.getByRole("button", { name: "转发给", exact: true }).click();
-  await page.getByRole("option", { name: sourceAgent.name, exact: true }).click();
+  await page.getByRole("option", { name: targetAgent.name, exact: true }).click();
   await expect(
     dialog2.getByRole("button", { name: "目标对话", exact: true }),
-  ).toContainText("来源对话");
-
-  await dialog2.getByRole("button", { name: "转发给", exact: true }).click();
-  await page.getByRole("option", { name: targetAgent.name, exact: true }).click();
-  await dialog2.getByRole("button", { name: "目标对话", exact: true }).click();
-  await page
-    .getByRole("option", { name: "安全审计专窗", exact: true })
-    .click();
+  ).toHaveCount(0);
   await dialog2
     .getByRole("textbox", { name: "留言（可选）", exact: true })
     .fill("按安全视角再核查一次。");
@@ -169,20 +162,21 @@ test("forward message creates topics in existing chats, supports switching chat 
 
   await dialog2.getByRole("button", { name: "转发", exact: true }).click();
   await expect(dialog2).not.toBeVisible();
-  await expect(page.getByText("对话：安全审计专窗")).toBeVisible();
 
-  const secondChatView = (await (
-    await page.request.get(`/api/chats/${secondTargetChat.id}`)
+  const targetView2 = (await (
+    await page.request.get(`/api/chats/${canonicalTargetChat.id}`)
   ).json()) as ChatView;
-  expect(secondChatView.sessions.filter((s) => s.kind === "topic")).toHaveLength(
-    1,
+  expect(targetView2.sessions.filter((s) => s.kind === "topic")).toHaveLength(
+    2,
   );
-  expect(secondChatView.runs[0].input).toBe("按安全视角再核查一次。");
+  expect(
+    targetView2.runs.some((run) => run.input === "按安全视角再核查一次。"),
+  ).toBe(true);
 
-  // Clicking "查看话题" in the toast opens that newly created topic directly.
+  // Clicking "查看话题" in the frontmost toast opens that newly created topic directly.
   await page
+    .locator('[data-sonner-toast][data-front="true"]')
     .getByRole("button", { name: "查看话题", exact: true })
-    .last()
     .click();
   const openedTopicRun = page.locator(".run-content:visible");
   await expect(openedTopicRun).toHaveCount(1);
@@ -191,7 +185,7 @@ test("forward message creates topics in existing chats, supports switching chat 
     openedTopicRun.locator(".user-message .message-quote"),
   ).toContainText(`回复 ${sourceAgent.name}`);
 
-  // 3. Switch to "新建对话" mode -> hides target chat picker and creates a brand-new Chat.
+  // 3. Switch to "主对话" mode -> lands directly in targetAgent's canonical main Chat (no duplicate Chat created).
   await openedTopicRun
     .getByRole("button", { name: "转发消息", exact: true })
     .first()
@@ -199,17 +193,17 @@ test("forward message creates topics in existing chats, supports switching chat 
   const dialog3 = page.getByRole("dialog", { name: "转发消息", exact: true });
   await dialog3.getByRole("button", { name: "转发给", exact: true }).click();
   await page.getByRole("option", { name: targetAgent.name, exact: true }).click();
-  await dialog3.getByRole("radio", { name: "新建对话", exact: true }).click();
+  await dialog3.getByRole("radio", { name: "主对话", exact: true }).click();
   await expect(
     dialog3.getByRole("button", { name: "目标对话", exact: true }),
   ).toHaveCount(0);
   await dialog3
     .getByRole("textbox", { name: "留言（可选）", exact: true })
-    .fill("独立对话排查边界条件。");
+    .fill("在主对话里排查边界条件。");
   await dialog3.getByRole("button", { name: "转发", exact: true }).click();
   await expect(dialog3).not.toBeVisible();
   await expect(
-    page.getByText(`已转发到 ${targetAgent.name} 的新对话`),
+    page.getByText(`已转发到 ${targetAgent.name} 的主对话`),
   ).toBeVisible();
 
   const overview3 = (await (
@@ -218,17 +212,26 @@ test("forward message creates topics in existing chats, supports switching chat 
   const targetChats3 = overview3.chats.filter(
     (chat) => chat.agentId === targetAgent.id,
   );
-  expect(targetChats3).toHaveLength(3);
+  expect(targetChats3).toHaveLength(1);
+  expect(targetChats3[0].id).toBe(canonicalTargetChat.id);
+  const targetView3 = (await (
+    await page.request.get(`/api/chats/${canonicalTargetChat.id}`)
+  ).json()) as ChatView;
   expect(
-    targetChats3.some((chat) => chat.title === "独立对话排查边界条件。"),
+    targetView3.runs.some(
+      (run) =>
+        run.operation === "main" && run.input === "在主对话里排查边界条件。",
+    ),
   ).toBe(true);
 
-  // Clicking "查看对话" opens the newly created Chat.
+  // Clicking "查看对话" in the frontmost toast opens the target Agent's canonical main Chat.
   await page
+    .locator('[data-sonner-toast][data-front="true"]')
     .getByRole("button", { name: "查看对话", exact: true })
-    .last()
     .click();
-  const openedChatRun = page.locator(".run-content:visible");
-  await expect(openedChatRun).toHaveCount(1);
-  await expect(openedChatRun).toHaveAttribute("data-status", "completed");
+  await expect(
+    page.locator(".run-content:visible", {
+      hasText: "在主对话里排查边界条件。",
+    }),
+  ).toBeVisible();
 });

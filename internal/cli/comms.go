@@ -89,7 +89,7 @@ func runChat(args []string, dataDir string, in io.Reader, out, errOut io.Writer)
 		var quote, role, editID string
 		var timeout time.Duration
 		var sel selectionFlags
-		flags.StringVar(&agentID, "agent", "", "Agent ID to start a new Chat")
+		flags.StringVar(&agentID, "agent", "", "Agent ID (targets the Agent's main Chat)")
 		flags.StringVar(&chatID, "chat", "", "Existing Chat ID")
 		flags.StringVar(&operation, "operation", "main", "Operation: main, topic, or reply")
 		flags.StringVar(&sessionID, "session", "", "Topic session ID (required when --operation reply)")

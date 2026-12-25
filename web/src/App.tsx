@@ -1704,7 +1704,6 @@ export default function App({
   const [forward, setForward] = useState<{
     hostId: HostId;
     message: MessageQuote;
-    sourceChatId?: string;
   }>();
   const [workspaceSearch, setWorkspaceSearch] = useState<{
     key: number;
@@ -2686,7 +2685,6 @@ export default function App({
     if (
       tab &&
       !tab.expandedTopicId &&
-      tab.chatMode !== "draft" &&
       (tab.chatMode !== "chat" || tab.chatId !== canonical.id)
     ) {
       updateChatHub(selected, { chatMode: "chat", chatId: canonical.id });
@@ -4178,29 +4176,19 @@ export default function App({
       canonicalChat?.id ??
       existingHub?.chatId ??
       hostOverview?.chats.find((chat) => chat.agentId === agentId)?.id;
-    const openStandaloneDraft =
-      pane === "side" && (!existingHub || paneOf(existingHub) === "main");
-    const tab: WorkspaceTab = openStandaloneDraft
-      ? {
-          id: draftChatId(agentId),
-          kind: "draft",
-          title: t("workspace.newChat"),
-        }
-      : {
-          id: hubId,
-          kind: "chats",
-          title: t("workspace.chat"),
-          chatMode: canonicalChat ? "chat" : "draft",
-          ...(preferredChatId ? { chatId: preferredChatId } : {}),
-          expandedTopicId: undefined,
-        };
+    const tab: WorkspaceTab = {
+      id: hubId,
+      kind: "chats",
+      title: t("workspace.chat"),
+      chatMode: canonicalChat ? "chat" : "draft",
+      ...(preferredChatId ? { chatId: preferredChatId } : {}),
+      expandedTopicId: undefined,
+    };
     openTab(
       tab,
       agentKey,
-      openStandaloneDraft
-        ? "side"
-        : primaryTabPane(tabs, hubId, existingHub ? undefined : pane),
-      { mode: openStandaloneDraft ? "browse" : "keep" },
+      primaryTabPane(tabs, hubId, existingHub ? undefined : pane),
+      { mode: "keep" },
     );
     choose(agentKey);
     requestAnimationFrame(() =>
@@ -4314,7 +4302,6 @@ export default function App({
         (selectedOverview
           ? preferredMainChat(selectedOverview, rawAgentId)?.id
           : undefined) ??
-        preferredAgentChat(chats, rawAgentId)?.id ??
         draftChatId(rawAgentId);
     }
     if (target.kind === "chat" && target.expandedTopicId)
@@ -5092,9 +5079,12 @@ export default function App({
       }
     }
     if (!composerKey) {
-      const preferred = hostActivity
-        ? preferredAgentChat(hostActivity.chats, target.agentId)
-        : undefined;
+      const hostOverview = overviewsByHost.get(hostId);
+      const preferred = hostOverview
+        ? preferredMainChat(hostOverview, target.agentId)
+        : hostActivity
+          ? preferredAgentChat(hostActivity.chats, target.agentId)
+          : undefined;
       composerKey =
         (preferred && openChatForReply(preferred.id)) ||
         openChatForReply(draftChatId(target.agentId));
@@ -5231,10 +5221,9 @@ export default function App({
       }
     }
 
-    const preferred = preferredAgentChat(
-      hostActivity?.chats ?? hostChats,
-      target.agentId,
-    );
+    const preferred = hostOverview
+      ? preferredMainChat(hostOverview, target.agentId)
+      : preferredAgentChat(hostActivity?.chats ?? hostChats, target.agentId);
     return preferred
       ? {
           chatId: preferred.id,
@@ -5324,37 +5313,7 @@ export default function App({
   });
   const startForward = useEventCallback(
     (hostId: HostId, message: MessageQuote) => {
-      const hostOverview = overviewsByHost.get(hostId);
-      const runChatId = hostOverview?.runs.find(
-        (item) => item.id === message.runId,
-      )?.chatId;
-      let activeChatId: string | undefined;
-      if (page === "agents" && activeTab && hostId === selectedHostId) {
-        if (activeTab.kind === "topic") {
-          activeChatId = activeTab.topic?.chatId;
-        } else if (activeTab.kind === "chat") {
-          activeChatId = activeTab.id;
-        } else if (
-          activeTab.kind === "chats" &&
-          activeTab.chatMode !== "draft"
-        ) {
-          const expanded = activeTab.expandedTopicId
-            ? hostOverview?.conversations.find(
-                (item) => item.id === activeTab.expandedTopicId,
-              )
-            : undefined;
-          activeChatId =
-            expanded?.chatId ??
-            (activeTab.chatMode === "all"
-              ? (activeTab.sendChatId ?? activeTab.chatId)
-              : activeTab.chatId);
-        }
-      }
-      setForward({
-        hostId,
-        message,
-        sourceChatId: runChatId ?? activeChatId,
-      });
+      setForward({ hostId, message });
     },
   );
   const handleForwarded = useEventCallback((result: ForwardMessageResult) => {
@@ -5393,27 +5352,23 @@ export default function App({
       const latestOverview = targetHost?.client.getQueryData<Overview>([
         "overview",
       ]);
-      const createdChat = latestOverview?.chats.find(
+      const targetChat = latestOverview?.chats.find(
         (item) => item.id === result.run.chatId,
       );
       openChat(
         targetHostId,
         result.run.chatId,
         result.agentId,
-        createdChat ? displayChatTitle(createdChat, t) : t("workspace.newChat"),
+        targetChat ? displayChatTitle(targetChat, t) : result.agentName,
       );
     };
     setForward(undefined);
     const isTopic = result.mode === "topic";
     toast(
-      t(isTopic ? "chat.forwardedTopic" : "chat.forwardedChat", {
+      t(isTopic ? "chat.forwardedTopic" : "chat.forwardedMain", {
         agent: result.agentName,
       }),
       {
-        description:
-          isTopic && result.chatTitle && !result.createdNewChat
-            ? t("chat.forwardedInChat", { chat: result.chatTitle })
-            : undefined,
         duration: 5000,
         action: {
           label: t(isTopic ? "chat.viewTopic" : "chat.viewChat"),
@@ -6606,7 +6561,8 @@ export default function App({
         ? hostChats.find(
             (item) => item.id === chatId && item.agentId === agentId,
           )
-        : undefined) ?? preferredAgentChat(hostChats, agentId);
+        : undefined) ??
+      (hostOverview ? preferredMainChat(hostOverview, agentId) : undefined);
     const draftKey = existingChat ? existingChat.id : draftChatId(agentId);
     saveComposerDraft(host.draftPrefix + draftKey, {
       content: textPrompt(text),
@@ -6641,32 +6597,29 @@ export default function App({
       if (!target || target.archived) {
         throw new Error(t("plugins.views.agentUnavailable"));
       }
-      let targetChatId =
+      const targetChatId =
         (chatId
           ? shellChats.find(
               (item) => item.id === chatId && item.agentId === agentId,
             )?.id
-          : undefined) ?? preferredAgentChat(shellChats, agentId)?.id;
-      if (!targetChatId) {
-        const created = await shellHost.api<ChatData>(
-          "/chats",
-          { agentId },
-          "POST",
-        );
-        targetChatId = created.id;
-      }
+          : undefined) ??
+        (shellOverviewData
+          ? preferredMainChat(shellOverviewData, agentId)?.id
+          : undefined);
       const run = await shellHost.api<Run>(
         "/messages",
         {
           commandId: commandId || crypto.randomUUID(),
-          chatId: targetChatId,
+          chatId: targetChatId ?? "",
+          ...(targetChatId ? {} : { agentId }),
           operation: mode === "topic" ? "topic" : "main",
+          ...(mode === "topic" ? {} : { delivery: "queue" }),
           text,
         },
         "POST",
       );
       return {
-        chatId: targetChatId,
+        chatId: run.chatId || targetChatId || "",
         runId: run.id,
         sessionId: run.sessionId,
       };
@@ -6805,6 +6758,9 @@ export default function App({
     );
     const originChatId =
       originTarget.chatId ||
+      (targetOverview
+        ? preferredMainChat(targetOverview, targetAgent.id)?.id
+        : undefined) ||
       preferredAgentChat(targetChats, targetAgent.id)?.id ||
       "";
     const mainConv = originChatId
@@ -8712,7 +8668,6 @@ export default function App({
               <ForwardMessageDialog
                 message={forward.message}
                 sourceHostId={forward.hostId}
-                sourceChatId={forward.sourceChatId}
                 overviewsByHost={overviewsByHost}
                 onClose={() => setForward(undefined)}
                 onForwarded={handleForwarded}

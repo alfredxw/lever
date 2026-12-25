@@ -302,15 +302,6 @@ type taskDestination struct {
 }
 
 func resolveTaskDestination(ctx context.Context, q store.Queryer, _ model.TaskChatMode, record model.TaskRecord, task model.TaskDispatch, delivery taskDelivery) (taskDestination, error) {
-	if record == model.TaskRecordNote {
-		chat, err := explicitNoteHandoverChat(ctx, q, task)
-		if err != nil {
-			return taskDestination{}, err
-		}
-		if chat.ID != "" {
-			return taskDestination{chat: chat, operation: "topic", source: "note"}, nil
-		}
-	}
 	chat, err := canonicalAgentMainChat(ctx, q, task.AgentID)
 	if err != nil {
 		return taskDestination{}, err

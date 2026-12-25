@@ -200,13 +200,10 @@ struct TopicDetailView: View {
     }
 
     private var newTopicDestination: (chatId: String?, isPrivate: Bool) {
-        if let rec = currentChatRecord, !rec.isNormalUserChat {
-            if let fallback = store.defaultSendChat(deviceId: route.deviceId, agentId: route.agentId) {
-                return (fallback.chatId, fallback.isPrivate)
-            }
-            return (nil, false)
+        if let canonical = store.defaultSendChat(deviceId: route.deviceId, agentId: route.agentId) {
+            return (canonical.chatId, canonical.isPrivate)
         }
-        return (currentChatId, currentIsPrivate)
+        return (nil, false)
     }
 
     private var canLaunchNewTopic: Bool {

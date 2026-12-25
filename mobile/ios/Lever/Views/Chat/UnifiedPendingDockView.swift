@@ -2381,11 +2381,12 @@ struct UnifiedPendingSheetView: View {
                         if let master = MasterAgentIdentity.findMasterRow(in: store.cachedFeedRows) {
                             LiquidGlassCapsuleButton(title: L("和 Lever 对话", "Chat with Lever"), systemImage: "message", size: .sm) {
                                 dismiss()
+                                let canonical = store.defaultSendChat(deviceId: master.device.id, agentId: master.agentId)
                                 onOpenChat(ChatRoute(
                                     deviceId: master.device.id,
                                     agentId: master.agentId,
-                                    chatId: master.latestChat?.id,
-                                    isPrivate: master.isPrivate,
+                                    chatId: canonical?.chatId,
+                                    isPrivate: canonical?.isPrivate ?? false,
                                     initialTopicId: nil
                                 ))
                             }

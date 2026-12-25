@@ -1147,9 +1147,10 @@ export function AutomationConfigView({
               </div>
               {isSessionWatch ? (
                 <div className="text-xs text-muted-foreground">
-                  {boundChat
-                    ? displayChatTitle(boundChat, t)
-                    : t("automations.sessionWatches")}
+                  {boundSession?.title ||
+                    (boundChat
+                      ? displayChatTitle(boundChat, t)
+                      : t("automations.sessionWatches"))}
                 </div>
               ) : (
                 <div className="flex flex-wrap items-center gap-2">

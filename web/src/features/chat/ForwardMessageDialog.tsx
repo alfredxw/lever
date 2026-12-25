@@ -21,16 +21,14 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
+import { Field, FieldLabel } from "@/components/ui/field";
 import { SearchableSelect } from "@/components/ui/searchable-select";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
-import { displayChatTitle } from "./conversationTitle";
 import {
   buildForwardSendInput,
-  eligibleForwardChats,
-  resolveForwardChatId,
+  resolveForwardChat,
   type ForwardDestinationMode,
 } from "./forwardModel";
 import { QuotedMessage } from "./QuotedMessage";
@@ -41,8 +39,6 @@ export type ForwardMessageResult = {
   agentId: string;
   agentName: string;
   mode: ForwardDestinationMode;
-  createdNewChat: boolean;
-  chatTitle?: string;
 };
 
 type ForwardAgentEntry = {
@@ -55,14 +51,12 @@ type ForwardAgentEntry = {
 export function ForwardMessageDialog({
   message,
   sourceHostId,
-  sourceChatId,
   overviewsByHost,
   onClose,
   onForwarded,
 }: {
   message: MessageQuote;
   sourceHostId: HostId;
-  sourceChatId?: string;
   overviewsByHost: ReadonlyMap<HostId, WorkbenchOverview>;
   onClose: () => void;
   onForwarded: (result: ForwardMessageResult) => void;
@@ -71,13 +65,10 @@ export function ForwardMessageDialog({
   const registry = useHostRegistry();
   const [selectedKey, setSelectedKey] = useState("");
   const [mode, setMode] = useState<ForwardDestinationMode>("topic");
-  const [chatId, setChatId] = useState("");
   const [note, setNote] = useState("");
   const submission = useRef<{
     hostId: HostId;
     input: SendInput;
-    createdNewChat: boolean;
-    chatTitle?: string;
   }>(undefined);
   const clearPendingSubmission = () => {
     submission.current = undefined;
@@ -131,49 +122,13 @@ export function ForwardMessageDialog({
   const targetOverview = targetHost
     ? overviewsByHost.get(targetHost.id)
     : undefined;
-  const sourceOverview = overviewsByHost.get(sourceHostId);
-  const sameHostAsSource = targetHost?.id === sourceHostId;
-  const resolvedSourceChatId = sameHostAsSource
-    ? sourceChatId ||
-      sourceOverview?.runs.find((run) => run.id === message.runId)?.chatId
-    : undefined;
-
-  const ownedChats = useMemo(
+  const targetChat = useMemo(
     () =>
-      selectedAgent && targetOverview
-        ? eligibleForwardChats(targetOverview.chats, selectedAgent.id)
-        : [],
+      selectedAgent
+        ? resolveForwardChat(targetOverview, selectedAgent.id)
+        : undefined,
     [targetOverview, selectedAgent],
   );
-  const effectiveChatId = useMemo(
-    () =>
-      selectedAgent && targetOverview
-        ? resolveForwardChatId(
-            targetOverview.chats,
-            selectedAgent.id,
-            chatId,
-            resolvedSourceChatId,
-          )
-        : "",
-    [targetOverview, selectedAgent, chatId, resolvedSourceChatId],
-  );
-  const targetChat =
-    mode === "topic" && effectiveChatId
-      ? ownedChats.find((chat) => chat.id === effectiveChatId)
-      : undefined;
-
-  const chatOptions = useMemo(() => {
-    const currentLabel = t("chat.forwardCurrentChat");
-    return ownedChats.map((chat) => {
-      const isCurrent = chat.id === resolvedSourceChatId;
-      return {
-        id: chat.id,
-        label: displayChatTitle(chat, t),
-        description: isCurrent ? currentLabel : undefined,
-        keywords: isCurrent ? [currentLabel] : undefined,
-      };
-    });
-  }, [ownedChats, resolvedSourceChatId, t]);
 
   const forward = useMutation({
     mutationFn: async (): Promise<ForwardMessageResult> => {
@@ -194,8 +149,6 @@ export function ForwardMessageDialog({
             text: note,
             quote: message,
           }),
-          createdNewChat: mode === "newChat" || !targetChat,
-          chatTitle: targetChat ? displayChatTitle(targetChat, t) : undefined,
         };
       }
       const staged = submission.current;
@@ -208,8 +161,6 @@ export function ForwardMessageDialog({
           ? `${selectedAgent.name} · ${selectedEntry.deviceName}`
           : selectedAgent.name,
         mode,
-        createdNewChat: staged.createdNewChat,
-        chatTitle: staged.chatTitle,
       };
     },
     onSuccess: (result) => {
@@ -270,7 +221,6 @@ export function ForwardMessageDialog({
             onChange={(nextKey) => {
               clearPendingSubmission();
               setSelectedKey(nextKey);
-              setChatId("");
             }}
           />
         </Field>
@@ -281,52 +231,25 @@ export function ForwardMessageDialog({
             required
             variant="segmented"
             size="sm"
+            className="w-full"
             value={mode}
             disabled={forward.isPending}
             aria-label={t("chat.forwardDestination")}
             onValueChange={(value) => {
-              if (value === "topic" || value === "newChat") {
+              if (value === "topic" || value === "main") {
                 clearPendingSubmission();
                 setMode(value);
               }
             }}
           >
-            <ToggleGroupItem value="topic">
+            <ToggleGroupItem value="topic" className="flex-1">
               {t("chat.forwardDestinationTopic")}
             </ToggleGroupItem>
-            <ToggleGroupItem value="newChat">
-              {t("chat.forwardDestinationNewChat")}
+            <ToggleGroupItem value="main" className="flex-1">
+              {t("chat.forwardDestinationMain")}
             </ToggleGroupItem>
           </ToggleGroup>
-          {mode === "topic" && selectedAgent && ownedChats.length === 0 && (
-            <FieldDescription>
-              {t("chat.forwardNoExistingChats")}
-            </FieldDescription>
-          )}
         </Field>
-        {mode === "topic" && selectedAgent && ownedChats.length > 0 && (
-          <Field>
-            <FieldLabel htmlFor="forward-chat">
-              {t("chat.forwardTargetChat")}
-            </FieldLabel>
-            <SearchableSelect
-              id="forward-chat"
-              label={t("chat.forwardTargetChat")}
-              placeholder={t("automations.selectChat")}
-              searchLabel={t("conversationSearch.searchChats")}
-              emptyLabel={t("tasks.noMatches")}
-              align="start"
-              className="w-full"
-              value={effectiveChatId || undefined}
-              disabled={forward.isPending}
-              options={chatOptions}
-              onChange={(nextChatId) => {
-                clearPendingSubmission();
-                setChatId(nextChatId);
-              }}
-            />
-          </Field>
-        )}
         <Field>
           <FieldLabel htmlFor="forward-note">
             {t("chat.forwardNote")}

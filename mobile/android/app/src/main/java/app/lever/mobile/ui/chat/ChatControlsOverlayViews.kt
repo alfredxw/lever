@@ -712,24 +712,11 @@ fun ForwardMessageSheet(
         mutableStateOf(if (def >= 0) def else 0)
     }
     var agentMenuExpanded by remember { mutableStateOf(false) }
-    var chatMenuExpanded by remember { mutableStateOf(false) }
     var toNewTopic by remember { mutableStateOf(true) }
-    var selectedChatId by remember { mutableStateOf("") }
     var noteText by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
 
     val activeChoice = choices.getOrNull(selectedIdx)
-    val eligibleChats = activeChoice?.third.orEmpty()
-    val resolvedChatId = remember(activeChoice, toNewTopic, selectedChatId, eligibleChats) {
-        if (!toNewTopic) null
-        else if (selectedChatId.isNotEmpty() && eligibleChats.any { it.id == selectedChatId }) selectedChatId
-        else if (activeChoice != null &&
-            activeChoice.first.id == sourceDeviceId &&
-            activeChoice.second.id == sourceAgentId &&
-            eligibleChats.any { it.id == sourceChatId }
-        ) sourceChatId
-        else eligibleChats.firstOrNull { it.isNormalUserChat }?.id ?: eligibleChats.firstOrNull()?.id
-    }
 
     ModalBottomSheet(
         onDismissRequest = { if (!sending) onDismiss() },
@@ -783,7 +770,6 @@ fun ForwardMessageSheet(
                                     text = { Text(itemLabel, color = colors.inkPrimary) },
                                     onClick = {
                                         selectedIdx = idx
-                                        selectedChatId = ""
                                         agentMenuExpanded = false
                                     },
                                 )
@@ -803,7 +789,7 @@ fun ForwardMessageSheet(
                         .padding(3.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    listOf(true to L("新话题", "New Topic"), false to L("新对话", "New Chat")).forEach { (flag, title) ->
+                    listOf(true to L("新话题", "New Topic"), false to L("主对话", "Main Chat")).forEach { (flag, title) ->
                         val active = toNewTopic == flag
                         Box(
                             contentAlignment = Alignment.Center,
@@ -820,39 +806,6 @@ fun ForwardMessageSheet(
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                 color = if (active) colors.inkPrimary else colors.inkSecondary,
                             )
-                        }
-                    }
-                }
-            }
-
-            if (toNewTopic && eligibleChats.size > 1) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(L("目标对话", "Target Chat"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = colors.inkSecondary)
-                    Box {
-                        val activeTitle = eligibleChats.firstOrNull { it.id == resolvedChatId }?.title
-                            ?.takeIf { it.isNotBlank() } ?: L("默认对话", "Default Chat")
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.surfaceInset)
-                                .iosPressClickable { chatMenuExpanded = true }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                        ) {
-                            Text(activeTitle, fontSize = 13.5.sp, color = colors.inkPrimary, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(18.dp))
-                        }
-                        DropdownMenu(expanded = chatMenuExpanded, onDismissRequest = { chatMenuExpanded = false }) {
-                            eligibleChats.forEach { chat ->
-                                DropdownMenuItem(
-                                    text = { Text(chat.title?.takeIf { it.isNotBlank() } ?: L("未命名对话", "Untitled Chat"), color = colors.inkPrimary) },
-                                    onClick = {
-                                        selectedChatId = chat.id
-                                        chatMenuExpanded = false
-                                    },
-                                )
-                            }
                         }
                     }
                 }
@@ -876,23 +829,28 @@ fun ForwardMessageSheet(
                     .clip(RoundedCornerShape(12.dp))
                     .background(if (activeChoice != null && !sending) colors.userBubbleBg else colors.surfaceInset)
                     .iosPressClickable(enabled = activeChoice != null && !sending) {
-                        val (dev, ag, chats) = activeChoice ?: return@iosPressClickable
+                        val (dev, ag, canonicalChat) = activeChoice ?: return@iosPressClickable
                         LeverHaptics.confirm(view)
                         sending = true
-                        val targetIsPrivate = resolvedChatId?.let { cid ->
-                            chats.firstOrNull { it.id == cid }?.isPrivate
-                        } ?: false
+                        val targetChatId = canonicalChat?.id
+                        val targetIsPrivate = canonicalChat?.isPrivate ?: false
                         val mode = if (toNewTopic) SendTargetMode.NewTopic else SendTargetMode.Main
+                        val delivery = if (toNewTopic) null else "queue"
+                        val targetName = ag.title?.takeIf { it.isNotBlank() } ?: ag.id
                         store.sendMessage(
                             deviceId = dev.id,
                             agentId = ag.id,
-                            chatId = resolvedChatId,
+                            chatId = targetChatId,
                             isPrivate = targetIsPrivate,
                             mode = mode,
                             text = noteText.trim(),
                             quote = quote,
+                            delivery = delivery,
                             onSent = { createdChatId, createdTopicId ->
-                                store.showBanner(L("已转发给 ${ag.title ?: ag.id}", "Forwarded to ${ag.title ?: ag.id}"))
+                                store.showBanner(
+                                    if (toNewTopic) L("已转发到 $targetName 的新话题", "Forwarded to a new topic for $targetName")
+                                    else L("已转发到 $targetName 的主对话", "Forwarded to $targetName's main chat"),
+                                )
                                 onDismiss()
                                 if (!createdChatId.isNullOrEmpty()) {
                                     if (toNewTopic && !createdTopicId.isNullOrEmpty()) {

@@ -182,10 +182,6 @@ export const enUS = {
   "automations.owner": "Agent",
   "automations.agentRequired":
     "Create an Agent on the Agents page to run this loop.",
-  "automations.chatSource": "Chat source",
-  "automations.chatSource.existing": "Existing Chat",
-  "automations.chatSource.dedicated": "Dedicated Chat",
-  "automations.selectChat": "Select a Chat",
   "automations.workItem": "Add each run to the board",
   "automations.agentActivity": "Agents activity",
   "automations.activityNormal": "Show activity",
@@ -825,11 +821,9 @@ export const enUS = {
   "tasks.oneClickHandoverHelp":
     "Send immediately when an Agent is available. If you need to choose one, the sidebar opens.",
   "tasks.handoverDefaultAgent": "Default Agent",
+  "tasks.handoverDefaultAgentHelp":
+    "Mentions take priority over the default Agent. Handed-over items open a new Topic in the Agent's main chat.",
   "tasks.handoverClearAgent": "Clear default",
-  "tasks.handoverChatDefault": "Default",
-  "tasks.handoverChatHelp":
-    "Mentions take priority over the default Agent. Without an existing Chat selected, handovers follow the work conversation setting.",
-  "tasks.handoverSelectChat": "Select an existing Chat to save.",
   "tasks.dispatchNote": "Note (optional)",
   "tasks.dispatchNotePlaceholder":
     "Add guidance such as plan only, relevant paths, or acceptance criteria…",
@@ -1747,7 +1741,7 @@ export const enUS = {
   "channels.archivedAgent": "This Agent is archived. Choose a receiving Agent.",
   "channels.changeAgent": "Change Agent",
   "channels.changeAgentHint":
-    "New messages go to a new Chat for the chosen Agent. Existing conversations are kept.",
+    "New messages open Topics in the chosen Agent's main chat. Existing conversations are kept.",
   "channels.pause": "Pause incoming messages",
   "channels.resume": "Resume incoming messages",
   "channels.pausedHint":
@@ -2069,7 +2063,7 @@ export const enUS = {
   "channels.bot.moreRuleOptions": "More options",
   "channels.bot.targetPickerTitle": 'Choose a Lever Topic under "{{agent}}"',
   "channels.bot.targetPickerHint": "Pinned topics ignore idle timeout; Feishu threads still branch into separate Topics",
-  "channels.bot.targetPickerSearch": "Search Chats or Topics…",
+  "channels.bot.targetPickerSearch": "Search Topics…",
   "channels.bot.targetPickerEmpty": "No sessions found for this Agent yet. Start a conversation in Lever first.",
   "channels.bot.targetPickerNoAgent": "Select a target Agent under General first.",
   "channels.bot.targetPickerMain": "Main session",
@@ -4622,22 +4616,17 @@ export const enUS = {
   "chat.cancelQuote": "Cancel quote",
   "chat.forward": "Forward message",
   "chat.forwardDescription":
-    "Start a new topic in an Agent's chat or create a new chat, with an optional note.",
+    "Forward to a new topic or the main chat of the selected Agent, with an optional note.",
   "chat.forwardAgent": "Forward to",
   "chat.chooseAgent": "Choose an Agent",
   "chat.forwardDestination": "Destination",
   "chat.forwardDestinationTopic": "New topic",
-  "chat.forwardDestinationNewChat": "New chat",
-  "chat.forwardTargetChat": "Target chat",
-  "chat.forwardCurrentChat": "Current chat",
-  "chat.forwardNoExistingChats":
-    "This Agent has no chats yet. A new chat and topic will be created automatically.",
+  "chat.forwardDestinationMain": "Main chat",
   "chat.forwardNote": "Note (optional)",
   "chat.forwardNotePlaceholder": "What would you like this Agent to do?",
   "chat.forwardSend": "Forward",
   "chat.forwardedTopic": "Forwarded to a new topic for {{agent}}",
-  "chat.forwardedChat": "Forwarded to a new chat for {{agent}}",
-  "chat.forwardedInChat": "Chat: {{chat}}",
+  "chat.forwardedMain": "Forwarded to {{agent}}'s main chat",
   "chat.viewTopic": "View topic",
   "chat.viewChat": "View chat",
   "chat.elapsed": "Elapsed {{duration}}",

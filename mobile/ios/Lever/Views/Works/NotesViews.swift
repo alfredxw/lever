@@ -1955,14 +1955,10 @@ private struct NoteHandoverSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var agentId = ""
-    @State private var chatId = ""
     @State private var oneClick = false
 
     private var agentRecords: [ArchiveRecord] {
-        works.store.mergedIndex(for: deviceId).filter { $0.kind == "agent" }
-    }
-    private var chats: [(id: String, title: String)] {
-        agentId.isEmpty ? [] : works.chats(deviceId, agentId)
+        works.store.mergedIndex(for: deviceId).filter { $0.kind == "agent" && $0.archived != true }
     }
 
     var body: some View {
@@ -1970,7 +1966,10 @@ private struct NoteHandoverSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     VStack(alignment: .leading, spacing: 8) {
-                        WorkbenchSectionHeader(title: L("默认交接 Agent", "Default Handover Agent"), subtitle: L("优先使用行内提及的 @Agent", "Inline @Agent mentions take priority"))
+                        WorkbenchSectionHeader(
+                            title: L("默认交接 Agent", "Default Handover Agent"),
+                            subtitle: L("优先使用行内提及的 @Agent，交接后在其主对话中新建话题", "Inline @Agent mentions take priority; items open a new Topic in the Agent's main chat")
+                        )
 
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
@@ -1978,22 +1977,6 @@ private struct NoteHandoverSheet: View {
                                 ForEach(agentRecords) { rec in
                                     handoverAgentChip(id: rec.id, name: rec.title ?? "Agent", rec: rec)
                                 }
-                            }
-                        }
-                    }
-
-                    if !agentId.isEmpty && !chats.isEmpty {
-                        WorkbenchCard {
-                            HStack {
-                                Text(L("投递会话", "Destination Chat"))
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(LeverTheme.inkPrimary)
-                                Spacer()
-                                Picker(L("投递会话", "Destination Chat"), selection: $chatId) {
-                                    Text(L("默认任务对话", "Default Work Chat")).tag("")
-                                    ForEach(chats, id: \.id) { Text($0.title).tag($0.id) }
-                                }
-                                .labelsHidden()
                             }
                         }
                     }
@@ -2021,7 +2004,7 @@ private struct NoteHandoverSheet: View {
                 LiquidGlassProminentButton(title: L("保存交接设置", "Save Settings"), systemImage: "checkmark", size: .md, fullWidth: true) {
                     let next = NoteHandover(
                         agentId: agentId.isEmpty ? nil : agentId,
-                        chatId: chatId.isEmpty ? nil : chatId,
+                        chatId: nil,
                         oneClick: oneClick ? true : nil
                     )
                     works.saveNoteHandover(deviceId, noteId, next)
@@ -2042,7 +2025,6 @@ private struct NoteHandoverSheet: View {
             .task {
                 let loaded = await works.loadNoteHandover(deviceId, noteId)
                 agentId = loaded.agentId ?? ""
-                chatId = loaded.chatId ?? ""
                 oneClick = loaded.oneClick ?? false
             }
         }
@@ -2055,7 +2037,6 @@ private struct NoteHandoverSheet: View {
         return Button {
             Haptics.light()
             agentId = id
-            chatId = ""
         } label: {
             HStack(spacing: 7) {
                 if let rec {

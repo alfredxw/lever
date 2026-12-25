@@ -406,20 +406,14 @@ extension LeverStore {
                     if lTime != rTime { return lTime > rTime }
                     return lhs.id < rhs.id
                 }
-                let canonicalUserChats = chats.filter { chat in
-                    (chat.source?.isEmpty ?? true || chat.source == "user")
-                        && (chat.channel?.isEmpty ?? true)
-                        && (chat.taskId?.isEmpty ?? true)
-                }
-                let canonicalMainChatId: String? = canonicalUserChats.first(where: { chat in
-                    (sessionsByChat[chat.id] ?? []).contains(where: { $0.type == "main" && $0.backgroundOnly != true })
-                })?.id ?? canonicalUserChats.first?.id
-                if let canonicalTarget = defaultSendChat(
+                let canonicalTarget = defaultSendChat(
                     deviceId: device.id,
                     agentId: aid,
                     chats: rawChats,
                     sessionsByChat: sessionsByChat
-                ) {
+                )
+                let canonicalMainChatId: String? = canonicalTarget?.chatId
+                if let canonicalTarget {
                     nextCanonicalMainChatByAgent["\(device.id):\(aid)"] = canonicalTarget
                 }
 
@@ -954,18 +948,13 @@ extension LeverStore {
                 (chat.agentId?.isEmpty == false) ? chat.agentId! : "__chat:\(chat.id)"
             }
             for (aid, agentChats) in chatsByAgent {
-                let userChats = agentChats
-                    .filter(\.isNormalUserChat)
-                    .sorted { lhs, rhs in
-                        let lt = max(LeverDate.timestamp(lhs.updatedAt), LeverDate.timestamp(lhs.createdAt))
-                        let rt = max(LeverDate.timestamp(rhs.updatedAt), LeverDate.timestamp(rhs.createdAt))
-                        if lt != rt { return lt > rt }
-                        return lhs.id < rhs.id
-                    }
-                if let canonical = userChats.first(where: { chat in
-                    (sessionsByChat[chat.id] ?? []).contains(where: { $0.type == "main" && $0.backgroundOnly != true })
-                }) ?? userChats.first {
-                    canonicalMainChatIdByAgent[aid] = canonical.id
+                if let canonical = defaultSendChat(
+                    deviceId: device.id,
+                    agentId: aid,
+                    chats: agentChats,
+                    sessionsByChat: sessionsByChat
+                ) {
+                    canonicalMainChatIdByAgent[aid] = canonical.chatId
                 }
             }
 
@@ -1372,14 +1361,12 @@ extension LeverStore {
                 sessionsByChat[cid, default: []].append(r)
             }
         }
-        let canonicalUserChats = chats.filter { chat in
-            (chat.source?.isEmpty ?? true || chat.source == "user")
-                && (chat.channel?.isEmpty ?? true)
-                && (chat.taskId?.isEmpty ?? true)
-        }
-        let canonicalMainChatId: String? = canonicalUserChats.first(where: { chat in
-            (sessionsByChat[chat.id] ?? []).contains(where: { $0.type == "main" && $0.backgroundOnly != true })
-        })?.id ?? canonicalUserChats.first?.id
+        let canonicalMainChatId: String? = defaultSendChat(
+            deviceId: deviceId,
+            agentId: agentId,
+            chats: chats,
+            sessionsByChat: sessionsByChat
+        )?.chatId
 
         let newDraftKey = newChatDraftKey(deviceId: deviceId, agentId: agentId)
         let newDraftPreview = composerDraftPreview(forKey: newDraftKey)

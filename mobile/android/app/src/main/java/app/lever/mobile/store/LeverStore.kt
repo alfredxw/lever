@@ -1748,19 +1748,16 @@ class LeverStore(context: Context) {
         }
     }
 
-    fun onlineAgentsForForward(): List<Triple<DeviceInfo, ArchiveRecord, List<ArchiveRecord>>> {
-        val result = mutableListOf<Triple<DeviceInfo, ArchiveRecord, List<ArchiveRecord>>>()
+    fun onlineAgentsForForward(): List<Triple<DeviceInfo, ArchiveRecord, ArchiveRecord?>> {
+        val result = mutableListOf<Triple<DeviceInfo, ArchiveRecord, ArchiveRecord?>>()
         for (dev in _state.value.devices) {
-            if (!dev.online || !hasNativeOwner(dev.id)) continue
+            if (!dev.online || dev.draining || !hasNativeOwner(dev.id)) continue
             val records = indexByDevice[dev.id].orEmpty()
             val agents = records
                 .filter { it.kind == "agent" && it.archived != true }
                 .sortedBy { it.title.orEmpty().lowercase() }
             for (agent in agents) {
-                val chats = records
-                    .filter { it.kind == "chat" && it.agentId == agent.id && it.channel.isNullOrEmpty() }
-                    .sortedByDescending { LeverDate.timestamp(it.updatedAt ?: it.createdAt) }
-                result.add(Triple(dev, agent, chats))
+                result.add(Triple(dev, agent, canonicalMainChat(dev.id, agent.id)))
             }
         }
         return result
@@ -3972,10 +3969,17 @@ class LeverStore(context: Context) {
         onError: (() -> Unit)? = null,
     ) {
         val space = _state.value.spacePath ?: return
+        val fallbackCanonical = if (chatId.isNullOrEmpty()) canonicalMainChat(deviceId, agentId) else null
+        val effectiveChatId = chatId?.takeIf { it.isNotEmpty() } ?: fallbackCanonical?.id
+        val effectiveIsPrivate = if (chatId.isNullOrEmpty() && fallbackCanonical != null) {
+            fallbackCanonical.isPrivate
+        } else {
+            isPrivate
+        }
         val normalizedHandoff = handoffFromSessionId?.trim()?.takeIf { it.isNotEmpty() }
-        val fingerprint = "$deviceId|${chatId.orEmpty()}|$mode|${normalizedHandoff.orEmpty()}|${text.trim()}|${attachments.joinToString(",") { it.id }}"
+        val fingerprint = "$deviceId|${effectiveChatId.orEmpty()}|$mode|${normalizedHandoff.orEmpty()}|${text.trim()}|${attachments.joinToString(",") { it.id }}"
         val cmdId = failedSendCommandIds[fingerprint] ?: UUID.randomUUID().toString().lowercase()
-        val existingChatKey = chatId?.takeIf { it.isNotEmpty() }?.let { chatKey(deviceId, it, isPrivate) }
+        val existingChatKey = effectiveChatId?.takeIf { it.isNotEmpty() }?.let { chatKey(deviceId, it, effectiveIsPrivate) }
         val existingRecords = existingChatKey?.let { chatRecordsByKey[it] }.orEmpty()
         val existingQueued = existingChatKey?.let { queuedRunsByKey[it] }.orEmpty()
         val excludedRunIds = buildSet {
@@ -3992,7 +3996,7 @@ class LeverStore(context: Context) {
         val excludedSessionIds = buildSet {
             existingRecords.forEach { if (it.kind == "session" && it.type == "topic") add(it.id) }
             indexByDevice[deviceId].orEmpty().forEach { rec ->
-                if (rec.kind == "session" && rec.type == "topic" && (chatId == null || rec.chatId == chatId)) {
+                if (rec.kind == "session" && rec.type == "topic" && (effectiveChatId == null || rec.chatId == effectiveChatId)) {
                     add(rec.id)
                 }
             }
@@ -4002,8 +4006,8 @@ class LeverStore(context: Context) {
                 localId = cmdId,
                 deviceId = deviceId,
                 agentId = agentId,
-                chatId = chatId,
-                isPrivate = isPrivate,
+                chatId = effectiveChatId,
+                isPrivate = effectiveIsPrivate,
                 mode = mode,
                 text = text.trim(),
                 attachments = attachments,
@@ -4024,17 +4028,17 @@ class LeverStore(context: Context) {
         }
         val sessionId = when (mode) {
             is SendTargetMode.TopicReply -> mode.topicId
-            SendTargetMode.Main -> _state.value.activeTimeline.mainSession?.id
+            SendTargetMode.Main -> null
             SendTargetMode.NewTopic -> null
         }
 
         val intent = CommandIntent(
-            privateFlag = if (isPrivate) true else null,
+            privateFlag = if (effectiveIsPrivate) true else null,
             id = cmdId,
             kind = "send",
             deviceId = deviceId,
-            agentId = if (chatId.isNullOrEmpty()) agentId else null,
-            chatId = chatId,
+            agentId = if (effectiveChatId.isNullOrEmpty()) agentId else null,
+            chatId = effectiveChatId,
             sessionId = sessionId,
             operation = operation,
             delivery = delivery,
@@ -4054,7 +4058,7 @@ class LeverStore(context: Context) {
                 if (failedSendCommandIds.remove(fingerprint) != null) {
                     db.saveKV("failed_send_command_ids", failedSendCommandIds.toMap())
                 }
-                val resolvedChatId = item.receipt.chatId ?: chatId
+                val resolvedChatId = item.receipt.chatId ?: effectiveChatId
                 val createdTopicId = item.receipt.sessionId?.takeIf { it.isNotEmpty() }
                 val confirmedRunId = item.receipt.runId?.takeIf { it.isNotEmpty() }
                 // Keep PendingSend visible with confirmedRunId/confirmedSessionId until the real
@@ -4069,9 +4073,13 @@ class LeverStore(context: Context) {
                     )
                 }
                 if (resolvedChatId != null) {
-                    reconcilePendingSends(deviceId, resolvedChatId, isPrivate)
+                    reconcilePendingSends(deviceId, resolvedChatId, effectiveIsPrivate)
                 }
-                if (resolvedChatId != null && _state.value.activeChatRoute?.chatId == null) {
+                if (resolvedChatId != null &&
+                    _state.value.activeChatRoute?.let {
+                        it.deviceId == deviceId && it.agentId == agentId && it.chatId == null
+                    } == true
+                ) {
                     _state.update { st ->
                         st.copy(activeChatRoute = st.activeChatRoute?.copy(chatId = resolvedChatId))
                     }
@@ -4081,9 +4089,9 @@ class LeverStore(context: Context) {
                     onSent?.invoke(resolvedChatId, createdTopicId)
                 }
                 if (mode is SendTargetMode.TopicReply && resolvedChatId != null) {
-                    refreshTopic(deviceId, resolvedChatId, isPrivate, mode.topicId)
+                    refreshTopic(deviceId, resolvedChatId, effectiveIsPrivate, mode.topicId)
                 } else if (resolvedChatId != null) {
-                    refreshChat(deviceId, resolvedChatId, isPrivate)
+                    refreshChat(deviceId, resolvedChatId, effectiveIsPrivate)
                 }
                 if (_state.value.activeChatRoute?.scope == ChatViewScope.ALL_SESSIONS) {
                     refreshAgentSessions(deviceId, agentId)

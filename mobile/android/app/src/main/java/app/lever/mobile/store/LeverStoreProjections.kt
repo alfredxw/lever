@@ -86,7 +86,11 @@ object LeverStoreProjections {
         chats: List<ArchiveRecord>,
         sessions: List<ArchiveRecord>,
     ): ArchiveRecord? {
-        val sortedChats = chats.sortedByDescending { LeverDate.timestamp(it.updatedAt ?: it.createdAt) }
+        val sortedChats = chats.sortedWith(
+            compareByDescending<ArchiveRecord> {
+                maxOf(LeverDate.timestamp(it.updatedAt), LeverDate.timestamp(it.createdAt))
+            }.thenBy { it.id },
+        )
         val userChats = sortedChats.filter { it.isNormalUserChat }
         return userChats.firstOrNull { chat ->
             sessions.any { it.chatId == chat.id && it.type == "main" && it.backgroundOnly != true }
@@ -1088,29 +1092,9 @@ object LeverStoreProjections {
         records: List<ArchiveRecord>,
         composerDrafts: Map<String, ComposerDraft>,
     ): Pair<String?, Boolean> {
-        if (currentChatId.isNotEmpty()) {
-            val currentChat = records.firstOrNull { it.kind == "chat" && it.id == currentChatId }
-            if (currentChat == null || currentChat.isNormalUserChat) {
-                return currentChatId to currentIsPrivate
-            }
-        }
         val agentChats = records.filter { it.kind == "chat" && it.agentId == agentId }
         val agentSessions = records.filter { it.kind == "session" && it.agentId == agentId }
         val canonical = findCanonicalMainChat(agentChats, agentSessions)
-        if (canonical != null) {
-            return canonical.id to canonical.isPrivate
-        }
-        val sessionsByChat = records.filter { it.kind == "session" }.groupBy { it.chatId.orEmpty() }
-        val userChats = agentChats
-            .filter { it.isNormalUserChat }
-            .sortedWith(
-                compareByDescending<ArchiveRecord> { chat ->
-                    val sessTime = sessionsByChat[chat.id].orEmpty().maxOfOrNull { it.latestSessionActivity.second } ?: 0.0
-                    val draftTime = composerDrafts["$deviceId|chat|${chat.id}"]?.takeIf { it.hasInput }?.updatedAt ?: 0.0
-                    maxOf(sessTime, draftTime, LeverDate.timestamp(chat.updatedAt), LeverDate.timestamp(chat.createdAt))
-                }.thenBy { it.id },
-            )
-        val preferred = userChats.firstOrNull { !sessionsByChat[it.id].isNullOrEmpty() } ?: userChats.firstOrNull()
-        return if (preferred != null) preferred.id to preferred.isPrivate else null to false
+        return if (canonical != null) canonical.id to canonical.isPrivate else null to false
     }
 }

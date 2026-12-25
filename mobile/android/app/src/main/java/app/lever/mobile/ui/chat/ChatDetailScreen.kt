@@ -762,8 +762,9 @@ fun ChatDetailScreen(
                 val sourceDraftKey = draftKey
                 editingSentRun = null
                 quotedMessage = null
-                val targetChatId = route.chatId ?: activeSentEdit?.chatId
-                val targetIsPrivate = route.isPrivate
+                val canonicalForNewTopic = if (newTopic && activeSentEdit == null && isLegacyChat) canonicalMainChat else null
+                val targetChatId = canonicalForNewTopic?.id ?: route.chatId ?: activeSentEdit?.chatId
+                val targetIsPrivate = canonicalForNewTopic?.isPrivate ?: route.isPrivate
                 val targetMode = when {
                     activeSentEdit != null -> SendTargetMode.Main
                     newTopic -> SendTargetMode.NewTopic
@@ -801,8 +802,9 @@ fun ChatDetailScreen(
                 val sourceDraftKey = draftKey
                 editingSentRun = null
                 quotedMessage = null
-                val targetChatId = route.chatId ?: activeSentEdit?.chatId
-                val targetIsPrivate = route.isPrivate
+                val canonicalForNewTopic = if (newTopic && activeSentEdit == null && isLegacyChat) canonicalMainChat else null
+                val targetChatId = canonicalForNewTopic?.id ?: route.chatId ?: activeSentEdit?.chatId
+                val targetIsPrivate = canonicalForNewTopic?.isPrivate ?: route.isPrivate
                 val targetMode = when {
                     activeSentEdit != null -> SendTargetMode.Main
                     newTopic -> SendTargetMode.NewTopic

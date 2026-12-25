@@ -998,6 +998,11 @@ struct DelegationSettingsSpec: Codable, Sendable, Equatable {
     }
 }
 
+struct SharedScopeSpec: Codable, Sendable, Equatable, Hashable {
+    var hubId: String? = nil
+    var spaceId: String? = nil
+}
+
 struct DelegationSenderSpec: Codable, Sendable, Equatable, Hashable {
     var deviceId: String? = nil
     var deviceName: String? = nil
@@ -1602,6 +1607,9 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var archived: Bool?
     var source: String?
     var channel: String? = nil
+    var noteId: String? = nil
+    var taskSourceId: String? = nil
+    var sharedScope: SharedScopeSpec? = nil
     var delegationSender: DelegationSenderSpec?
     var backgroundOnly: Bool?
     var parentRunId: String?
@@ -1638,7 +1646,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case backgroundTopicModel, subagentModel, delegationPolicy, delegations, acceptDelegations, allowRemoteDelegation, maxDelegationDepth, delegationWaitMode
         case localOnly, archived
         case memoryEnabled, memoryIsolateExternal, disableNativeMemory
-        case source, channel, delegationSender, backgroundOnly, parentRunId
+        case source, channel, noteId, taskSourceId, sharedScope, delegationSender, backgroundOnly, parentRunId
         case localDelegation, createdAgents, createdTopics, notifications, opening, handoffFrom, delegationReceipts, delegationAgentId, subagentId, evidences, contextResets
         case quote, autoRetryAt, autoRetryCount, autoRetryReason, clarifications, channelTurn, disableWriteTools
         case privateFlag = "private"
@@ -1662,7 +1670,12 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     /// Normal user chats have no channel, task, or non-user system source and can share
     /// a seamless topic stream without showing per-chat boundary tags.
     var isNormalUserChat: Bool {
-        guard (channel?.isEmpty ?? true), (taskId?.isEmpty ?? true) else { return false }
+        guard (channel?.isEmpty ?? true),
+              (taskId?.isEmpty ?? true),
+              (noteId?.isEmpty ?? true),
+              (taskSourceId?.isEmpty ?? true),
+              sharedScope == nil,
+              localOnly != true else { return false }
         guard let raw = source?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return true
         }
@@ -4089,6 +4102,10 @@ struct PeerIndex: Decodable {
         let source: String?
         let channel: String?
         let taskId: String?
+        let noteId: String?
+        let taskSourceId: String?
+        let localOnly: Bool?
+        let sharedScope: SharedScopeSpec?
         let delegationSender: DelegationSenderSpec?
         let createdAt, updatedAt: String?
         var record: ArchiveRecord {
@@ -4096,6 +4113,10 @@ struct PeerIndex: Decodable {
             r.source = source
             r.channel = channel
             r.taskId = taskId
+            r.noteId = noteId
+            r.taskSourceId = taskSourceId
+            r.localOnly = localOnly
+            r.sharedScope = sharedScope
             r.delegationSender = delegationSender
             return r
         }

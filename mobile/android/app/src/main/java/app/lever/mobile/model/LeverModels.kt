@@ -901,6 +901,13 @@ data class DelegationSettingsSpec(
 
 @Immutable
 @Serializable
+data class SharedScopeSpec(
+    val hubId: String? = null,
+    val spaceId: String? = null,
+)
+
+@Immutable
+@Serializable
 data class DelegationSenderSpec(
     val deviceId: String? = null,
     val deviceName: String? = null,
@@ -1519,6 +1526,9 @@ data class ArchiveRecord(
     val archived: Boolean? = null,
     val source: String? = null,
     val channel: String? = null,
+    val noteId: String? = null,
+    val taskSourceId: String? = null,
+    val sharedScope: SharedScopeSpec? = null,
     val delegationSender: DelegationSenderSpec? = null,
     val backgroundOnly: Boolean? = null,
     val parentRunId: String? = null,
@@ -1554,7 +1564,13 @@ data class ArchiveRecord(
 
     val isNormalUserChat: Boolean
         get() {
-            if (!channel.isNullOrEmpty() || !taskId.isNullOrEmpty()) return false
+            if (!channel.isNullOrEmpty() ||
+                !taskId.isNullOrEmpty() ||
+                !noteId.isNullOrEmpty() ||
+                !taskSourceId.isNullOrEmpty() ||
+                sharedScope != null ||
+                localOnly == true
+            ) return false
             val raw = source?.trim().orEmpty()
             return raw.isEmpty() || raw == "user"
         }
@@ -2234,6 +2250,12 @@ data class PeerIndex(
         val agentId: String = "",
         val title: String = "",
         val source: String? = null,
+        val channel: String? = null,
+        val taskId: String? = null,
+        val noteId: String? = null,
+        val taskSourceId: String? = null,
+        val localOnly: Boolean? = null,
+        val sharedScope: SharedScopeSpec? = null,
         val delegationSender: DelegationSenderSpec? = null,
         val createdAt: String? = null,
         val updatedAt: String? = null,
@@ -2244,6 +2266,12 @@ data class PeerIndex(
             agentId = agentId,
             title = title,
             source = source,
+            channel = channel,
+            taskId = taskId,
+            noteId = noteId,
+            taskSourceId = taskSourceId,
+            localOnly = localOnly,
+            sharedScope = sharedScope,
             delegationSender = delegationSender,
             createdAt = createdAt,
             updatedAt = updatedAt,

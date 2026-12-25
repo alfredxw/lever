@@ -1040,7 +1040,7 @@ export const Topic = memo(function Topic({
               </span>
             )}
             {summary.chatSource &&
-              (onOpenChat ? (
+              (onOpenChat && !summary.chatSource.isCurrent ? (
                 <button
                   type="button"
                   className="topic-meta-tag is-interactive"

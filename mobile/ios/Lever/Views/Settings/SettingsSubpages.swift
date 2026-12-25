@@ -655,7 +655,7 @@ struct AgentCollaborationSettingsView: View {
                     // Global Default Permission Mode
                     Section {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(L("新对话与跟随全局的 Agent 默认权限", "Default permission for new chats and global-default Agents"))
+                            Text(L("新话题与跟随全局的 Agent 默认权限", "Default permission for new topics and global-default Agents"))
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(LeverTheme.inkSecondary)
                             Picker(L("默认权限模式", "Default Permission Mode"), selection: defaultModeBinding) {

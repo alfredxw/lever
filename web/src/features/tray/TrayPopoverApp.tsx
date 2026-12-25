@@ -52,7 +52,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { preferredAgentChat } from "@/components/workbench/chatHistoryModel";
+import { preferredMainChat } from "@/components/workbench/chatHistoryModel";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import { loadSessionCursors } from "@/features/agents/useConversationReadState";
 import {
@@ -1007,8 +1007,9 @@ export function TrayPopoverApp() {
       if (!dispatchAgent) {
         throw new Error(t("tray.noAgentAvailable"));
       }
-      const chats = overviewQuery.data?.chats ?? [];
-      const existingChat = preferredAgentChat(chats, dispatchAgent.id);
+      const existingChat = overviewQuery.data
+        ? preferredMainChat(overviewQuery.data, dispatchAgent.id)
+        : undefined;
       const payload = existingChat
         ? {
             commandId: crypto.randomUUID(),

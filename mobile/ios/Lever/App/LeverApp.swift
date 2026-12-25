@@ -1081,18 +1081,19 @@ private struct RootContainerView: View {
                     if let master = MasterAgentIdentity.findMasterRow(in: store.cachedFeedRows) {
                         selectedTab = .chats
                         store.pendingMasterQuote = quote
-                        if let cid = master.latestChat?.id, !cid.isEmpty {
+                        let canonical = store.defaultSendChat(deviceId: master.device.id, agentId: master.agentId)
+                        if let cid = canonical?.chatId, !cid.isEmpty {
                             store.prepareChatForOpen(
                                 deviceId: master.device.id,
                                 chatId: cid,
-                                isPrivate: master.isPrivate
+                                isPrivate: canonical?.isPrivate ?? false
                             )
                         }
                         navPath = [.chat(ChatRoute(
                             deviceId: master.device.id,
                             agentId: master.agentId,
-                            chatId: master.latestChat?.id,
-                            isPrivate: master.isPrivate,
+                            chatId: canonical?.chatId,
+                            isPrivate: canonical?.isPrivate ?? false,
                             initialTopicId: nil
                         ))]
                     } else {

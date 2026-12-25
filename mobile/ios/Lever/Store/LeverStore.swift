@@ -1730,15 +1730,14 @@ final class LeverStore {
                         initialTopicId: topic.id
                     )
                 }
-                if let chatId = row.latestChat?.id {
-                    return ChatRoute(
-                        deviceId: row.device.id,
-                        agentId: row.agentId,
-                        chatId: chatId,
-                        isPrivate: row.isPrivate,
-                        initialTopicId: nil
-                    )
-                }
+                let canonical = defaultSendChat(deviceId: row.device.id, agentId: row.agentId)
+                return ChatRoute(
+                    deviceId: row.device.id,
+                    agentId: row.agentId,
+                    chatId: canonical?.chatId,
+                    isPrivate: canonical?.isPrivate ?? false,
+                    initialTopicId: nil
+                )
             }
         }
         if let row = rows.first(where: { $0.isRunning || $0.pendingApprovalCount > 0 })
@@ -1753,15 +1752,14 @@ final class LeverStore {
                     initialTopicId: topic.id
                 )
             }
-            if let chatId = row.latestChat?.id {
-                return ChatRoute(
-                    deviceId: row.device.id,
-                    agentId: row.agentId,
-                    chatId: chatId,
-                    isPrivate: row.isPrivate,
-                    initialTopicId: nil
-                )
-            }
+            let canonical = defaultSendChat(deviceId: row.device.id, agentId: row.agentId)
+            return ChatRoute(
+                deviceId: row.device.id,
+                agentId: row.agentId,
+                chatId: canonical?.chatId,
+                isPrivate: canonical?.isPrivate ?? false,
+                initialTopicId: nil
+            )
         }
         return nil
     }

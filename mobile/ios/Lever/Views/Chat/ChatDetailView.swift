@@ -5110,8 +5110,9 @@ struct ChatDetailView: View {
         let sourceDraftKey = activeDraftKey
         let originatedInAllTopics = isAllTopicsMode
         let sendAsNewTopic = effectiveComposeNewTopic
-        let targetChatId = effectiveSendChatId
-        let targetIsPrivate = effectiveSendChatIsPrivate
+        let canonicalForNewTopic = (sendAsNewTopic && isViewingLegacyChat) ? canonicalMainChatTarget : nil
+        let targetChatId = canonicalForNewTopic?.chatId ?? effectiveSendChatId
+        let targetIsPrivate = canonicalForNewTopic?.isPrivate ?? effectiveSendChatIsPrivate
         let targetWorkingCopyId = selectedWorkingCopyId
         if originatedInAllTopics && topicFilter == .cleared {
             topicFilter = .all

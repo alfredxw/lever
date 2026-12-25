@@ -796,12 +796,6 @@ final class WorksStore {
     func models(_ device: String, _ agentId: String) -> [ModelOption] {
         agentRecord(device, agentId)?.models ?? []
     }
-    func chats(_ device: String, _ agentId: String) -> [(id: String, title: String)] {
-        store.mergedIndex(for: device)
-            .filter { $0.kind == "chat" && $0.agentId == agentId && $0.privateFlag != true }
-            .sorted { ($0.updatedAt ?? $0.createdAt ?? "") > ($1.updatedAt ?? $1.createdAt ?? "") }
-            .map { ($0.id, ($0.title?.isEmpty == false ? $0.title! : L("未命名对话", "Untitled Chat"))) }
-    }
 
     // MARK: Lifecycle
 

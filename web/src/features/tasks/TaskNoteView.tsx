@@ -1092,7 +1092,6 @@ export function TaskNoteView({
         <NoteHandoverSettings
           note={note}
           agents={available}
-          chats={chats}
           onClose={() => setHandoverSettings(false)}
           onCloseAutoFocus={(event) => {
             event.preventDefault();

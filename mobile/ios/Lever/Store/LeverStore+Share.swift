@@ -97,8 +97,8 @@ extension LeverStore {
         let route = ChatRoute(
             deviceId: row.device.id,
             agentId: row.agentId,
-            chatId: canonical?.chatId ?? row.latestChat?.id,
-            isPrivate: canonical?.isPrivate ?? row.isPrivate,
+            chatId: canonical?.chatId,
+            isPrivate: canonical?.isPrivate ?? false,
             initialTopicId: nil
         )
         pendingNavigationRoute = route

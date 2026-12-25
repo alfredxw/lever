@@ -62,11 +62,21 @@ func (a *App) SendComparison(ctx context.Context, input model.ComparisonInput) (
 			return noteErr
 		}
 
-		chat := model.Chat{ID: ID(), AgentID: input.AgentID, Title: "New chat", Source: "user", CreatedAt: now()}
+		var chat model.Chat
+		creatingChat := false
 		if input.ChatID != "" {
 			chat, err = store.Get[model.Chat](ctx, tx, "SELECT data FROM chats WHERE id=?", input.ChatID)
 			if err != nil {
 				return err
+			}
+		} else {
+			chat, err = canonicalAgentMainChat(ctx, tx, input.AgentID)
+			if err != nil {
+				return err
+			}
+			if chat.ID == "" {
+				chat = model.Chat{ID: ID(), AgentID: input.AgentID, Title: "New chat", Source: "user", CreatedAt: now()}
+				creatingChat = true
 			}
 		}
 		if err := a.checkDesktopChat(ctx, tx, chat); err != nil {
@@ -80,7 +90,7 @@ func (a *App) SendComparison(ctx context.Context, input model.ComparisonInput) (
 			return conflict("Agent is archived")
 		}
 		sourceSession := model.Session{Scope: owner.Profile.Scope}
-		if input.SharedScope && input.ChatID != "" {
+		if input.SharedScope && !creatingChat {
 			main, err := store.Get[model.Session](ctx, tx, "SELECT data FROM sessions WHERE chat_id=? AND kind='main'", chat.ID)
 			if err == nil {
 				sourceSession = main
@@ -89,7 +99,7 @@ func (a *App) SendComparison(ctx context.Context, input model.ComparisonInput) (
 			}
 		}
 		chat.UpdatedAt = now()
-		if input.ChatID == "" {
+		if creatingChat {
 			if _, err := tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, chat.AgentID, store.JSON(chat)); err != nil {
 				return err
 			}

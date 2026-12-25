@@ -1139,8 +1139,8 @@ fun TopicDetailScreen(
                     ChatRoute(
                         deviceId = route.deviceId,
                         agentId = route.agentId,
-                        chatId = canonical?.id ?: route.chatId,
-                        isPrivate = canonical?.isPrivate ?: route.isPrivate,
+                        chatId = canonical?.id,
+                        isPrivate = canonical?.isPrivate ?: false,
                     ),
                 )
             },
@@ -1160,8 +1160,8 @@ fun TopicDetailScreen(
                     ChatRoute(
                         deviceId = route.deviceId,
                         agentId = route.agentId,
-                        chatId = canonical?.id ?: route.chatId,
-                        isPrivate = canonical?.isPrivate ?: route.isPrivate,
+                        chatId = canonical?.id,
+                        isPrivate = canonical?.isPrivate ?: false,
                         startWithNewTopic = true,
                     ),
                 )

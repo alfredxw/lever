@@ -160,3 +160,70 @@ func TestSingleMainlineChannelIsolationPinnedGuardAndSessionWatch(t *testing.T) 
 		t.Fatalf("expected channel session watch with DeliverToChannel=true, got %+v", watch)
 	}
 }
+
+func TestAgentTargetedSendAndComparisonConvergeOntoCanonicalMainChat(t *testing.T) {
+	f := newFixture(t)
+	agentA := f.agent("codex")
+	agentB := f.agent("claude")
+
+	// 1. First topic send by AgentID creates the canonical main Chat atomically.
+	var topic1 model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(),
+		AgentID:   agentA.ID,
+		Operation: "topic",
+		Text:      "First forwarded topic",
+	}, 200, &topic1)
+	f.wait(topic1.ID, "completed")
+
+	// 2. Subsequent main send by AgentID reuses that same canonical main Chat (creates its main session).
+	var main1 model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(),
+		AgentID:   agentA.ID,
+		Operation: "main",
+		Delivery:  "queue",
+		Text:      "First main turn via agentId",
+	}, 200, &main1)
+	f.wait(main1.ID, "completed")
+	if main1.ChatID != topic1.ChatID {
+		t.Fatalf("expected agentId main send to reuse canonical Chat %s, got %s", topic1.ChatID, main1.ChatID)
+	}
+
+	// 3. Second topic send by AgentID reuses the canonical main Chat with a new topic session.
+	var topic2 model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(),
+		AgentID:   agentA.ID,
+		Operation: "topic",
+		Text:      "Second forwarded topic",
+	}, 200, &topic2)
+	f.wait(topic2.ID, "completed")
+	if topic2.ChatID != topic1.ChatID || topic2.SessionID == topic1.SessionID {
+		t.Fatalf("expected second topic in canonical Chat %s with new session, got %+v", topic1.ChatID, topic2)
+	}
+
+	// 4. Comparison initiated by AgentID also reuses canonical main Chat for the initiating Agent.
+	var comp model.Comparison
+	f.request("POST", "/comparisons", model.ComparisonInput{
+		CommandID: app.ID(),
+		AgentID:   agentA.ID,
+		AgentIDs:  []string{agentA.ID, agentB.ID},
+		Text:      "Compare on canonical chat",
+	}, 200, &comp)
+	if comp.ChatID != topic1.ChatID {
+		t.Fatalf("expected comparison to reuse canonical Chat %s, got %s", topic1.ChatID, comp.ChatID)
+	}
+
+	var overview model.Overview
+	f.request("GET", "/overview", nil, 200, &overview)
+	agentAChats := 0
+	for _, c := range overview.Chats {
+		if c.AgentID == agentA.ID {
+			agentAChats++
+		}
+	}
+	if agentAChats != 1 {
+		t.Fatalf("expected exactly 1 canonical Chat for agentA, got %d", agentAChats)
+	}
+}

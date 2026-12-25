@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { useHost } from "@/api/hostContext";
-import type { Agent, Chat, NoteHandover, TaskNote } from "@/api/types.gen";
+import type { Agent, NoteHandover, TaskNote } from "@/api/types.gen";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import {
@@ -13,11 +13,8 @@ import {
   FieldLabel,
   FieldTitle,
 } from "@/components/ui/field";
-import { SearchableSelect } from "@/components/ui/searchable-select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { displayChatTitle } from "@/features/chat/conversationTitle";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { NoteHandoverSheet } from "./NoteHandoverSheet";
 import { TaskAgentSelect } from "./TaskAgentSelect";
@@ -26,17 +23,12 @@ import { noteHandoverQuery } from "./useTaskDispatch";
 type SettingsProps = {
   note: TaskNote;
   agents: Agent[];
-  chats: Chat[];
   onClose: () => void;
   onCloseAutoFocus: (event: Event) => void;
 };
 
 function handoverSignature(settings: NoteHandover) {
-  return JSON.stringify([
-    settings.agentId ?? "",
-    settings.chatId ?? "",
-    !!settings.oneClick,
-  ]);
+  return JSON.stringify([settings.agentId ?? "", !!settings.oneClick]);
 }
 
 export function NoteHandoverSettings(props: SettingsProps) {
@@ -53,7 +45,6 @@ export function NoteHandoverSettings(props: SettingsProps) {
           key={props.note.id}
           noteId={props.note.id}
           agents={props.agents}
-          chats={props.chats}
           initial={query.data}
         />
       ) : (
@@ -75,9 +66,8 @@ export function NoteHandoverSettings(props: SettingsProps) {
 function SettingsForm({
   noteId,
   agents,
-  chats,
   initial,
-}: Pick<SettingsProps, "agents" | "chats"> & {
+}: Pick<SettingsProps, "agents"> & {
   noteId: string;
   initial: NoteHandover;
 }) {
@@ -85,8 +75,6 @@ function SettingsForm({
   const host = useHost();
   const queryClient = host.client;
   const [agentId, setAgent] = useState(initial.agentId ?? "");
-  const [chatId, setChat] = useState(initial.chatId ?? "");
-  const [mode, setMode] = useState(initial.chatId ? "existing" : "dedicated");
   const [oneClick, setOneClick] = useState(initial.oneClick ?? false);
   const oneClickId = useId();
   const initialSig = handoverSignature(initial);
@@ -116,13 +104,10 @@ function SettingsForm({
     autoSave.syncSaved(initialSig);
     if (!autoSave.saving && !autoSave.pending && !autoSave.error) {
       setAgent(initial.agentId ?? "");
-      setChat(initial.chatId ?? "");
-      setMode(initial.chatId ? "existing" : "dedicated");
       setOneClick(initial.oneClick ?? false);
     }
   }, [
     initial.agentId,
-    initial.chatId,
     initial.oneClick,
     initialSig,
     autoSave.saving,
@@ -132,37 +117,18 @@ function SettingsForm({
   ]);
 
   const agent = agents.find((item) => item.id === agentId);
-  const ownedChats = chats.filter(
-    (item) => item.agentId === agent?.id && !item.channel,
-  );
-  const chat = ownedChats.find((item) => item.id === chatId);
-  const needsChat = mode === "existing" && !chat;
 
-  function apply(next: {
-    agentId: string;
-    chatId: string;
-    mode: string;
-    oneClick: boolean;
-  }) {
+  function apply(next: { agentId: string; oneClick: boolean }) {
     setAgent(next.agentId);
-    setChat(next.chatId);
-    setMode(next.mode);
     setOneClick(next.oneClick);
     const nextAgent = agents.find((item) => item.id === next.agentId);
-    const nextOwned = chats.filter(
-      (item) => item.agentId === nextAgent?.id && !item.channel,
-    );
-    const nextChat = nextOwned.find((item) => item.id === next.chatId);
-    const valid =
-      (!next.agentId || !!nextAgent) &&
-      (next.mode === "dedicated" || !!nextChat);
+    const valid = !next.agentId || !!nextAgent;
     if (!valid) {
       autoSave.cancelPending();
       return;
     }
     const payload: NoteHandover = {
       agentId: nextAgent?.id,
-      chatId: next.mode === "existing" ? nextChat?.id : undefined,
       oneClick: next.oneClick,
     };
     autoSave.schedule(payload, handoverSignature(payload), "immediate");
@@ -181,66 +147,21 @@ function SettingsForm({
               className="flex-1"
               onChange={(id) => {
                 if (agentId === id) return;
-                apply({ agentId: id, chatId: "", mode, oneClick });
+                apply({ agentId: id, oneClick });
               }}
             />
             {agentId && (
               <Button
                 type="button"
                 variant="ghost"
-                onClick={() =>
-                  apply({
-                    agentId: "",
-                    chatId: "",
-                    mode: "dedicated",
-                    oneClick,
-                  })
-                }
+                onClick={() => apply({ agentId: "", oneClick })}
               >
                 {t("tasks.handoverClearAgent")}
               </Button>
             )}
           </div>
-        </Field>
-        <Field>
-          <FieldTitle>{t("automations.chatSource")}</FieldTitle>
-          <ToggleGroup
-            type="single"
-            value={mode}
-            variant="segmented"
-            aria-label={t("automations.chatSource")}
-            onValueChange={(value) => {
-              if (value && value !== mode)
-                apply({ agentId, chatId, mode: value, oneClick });
-            }}
-          >
-            <ToggleGroupItem value="dedicated">
-              {t("tasks.handoverChatDefault")}
-            </ToggleGroupItem>
-            <ToggleGroupItem value="existing">
-              {t("automations.chatSource.existing")}
-            </ToggleGroupItem>
-          </ToggleGroup>
-          {mode === "existing" && (
-            <SearchableSelect
-              label={t("automations.selectChat")}
-              placeholder={t("automations.selectChat")}
-              searchLabel={t("conversationSearch.searchChats")}
-              emptyLabel={t("tasks.noMatches")}
-              value={chat?.id}
-              options={ownedChats.map((item) => ({
-                id: item.id,
-                label: displayChatTitle(item, t),
-              }))}
-              onChange={(nextChatId) =>
-                apply({ agentId, chatId: nextChatId, mode, oneClick })
-              }
-            />
-          )}
           <FieldDescription>
-            {t(
-              needsChat ? "tasks.handoverSelectChat" : "tasks.handoverChatHelp",
-            )}
+            {t("tasks.handoverDefaultAgentHelp")}
           </FieldDescription>
         </Field>
         <Field orientation="horizontal">
@@ -257,7 +178,7 @@ function SettingsForm({
             aria-describedby={oneClickId + "-help"}
             checked={oneClick}
             onCheckedChange={(checked) =>
-              apply({ agentId, chatId, mode, oneClick: checked })
+              apply({ agentId, oneClick: checked })
             }
           />
         </Field>

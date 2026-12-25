@@ -623,30 +623,43 @@ func TestPeerMessageQuoteForwarding(t *testing.T) {
 		t.Fatalf("expected topic session in chat-b, got %+v", topicSession)
 	}
 
-	// 2. Forward visible message into a brand-new chat atomically with agentId.
-	var newChatReceipt p.Receipt
+	// 2. Forward visible message by agentId onto the target Agent's canonical main Chat (never spawns a duplicate Chat).
+	var mainReceipt p.Receipt
 	raw = callPeer(t, h, actor, http.MethodPost, "/peer/v1/messages", map[string]any{
 		"commandId": uuid.NewString(),
 		"agentId":   "agent-b",
 		"operation": "main",
+		"delivery":  "queue",
 		"text":      "Please double check this rollout",
 		"quote": map[string]any{
 			"runId": "run-source",
 			"role":  "assistant",
 		},
 	}, http.StatusOK)
-	if err := json.Unmarshal(raw, &newChatReceipt); err != nil {
+	if err := json.Unmarshal(raw, &mainReceipt); err != nil {
 		t.Fatal(err)
 	}
-	if newChatReceipt.ChatID == "" || newChatReceipt.ChatID == "chat-b" {
-		t.Fatalf("expected a new chat id, got %+v", newChatReceipt)
+	if mainReceipt.ChatID != "chat-b" || mainReceipt.SessionID != "sess-b" {
+		t.Fatalf("expected canonical main chat-b/sess-b, got %+v", mainReceipt)
 	}
-	createdChat, err := store.Get[model.Chat](t.Context(), a.Store.DB, "SELECT data FROM chats WHERE id=?", newChatReceipt.ChatID)
-	if err != nil {
+
+	// 2b. Forward visible message by agentId as a new Topic also lands in canonical chat-b.
+	var agentTopicReceipt p.Receipt
+	raw = callPeer(t, h, actor, http.MethodPost, "/peer/v1/messages", map[string]any{
+		"commandId": uuid.NewString(),
+		"agentId":   "agent-b",
+		"operation": "topic",
+		"text":      "Spin off review",
+		"quote": map[string]any{
+			"runId": "run-source",
+			"role":  "assistant",
+		},
+	}, http.StatusOK)
+	if err := json.Unmarshal(raw, &agentTopicReceipt); err != nil {
 		t.Fatal(err)
 	}
-	if createdChat.Title != "Please double check this rollout" {
-		t.Fatalf("expected auto-seeded chat title, got %q", createdChat.Title)
+	if agentTopicReceipt.ChatID != "chat-b" || agentTopicReceipt.SessionID == "" || agentTopicReceipt.SessionID == "sess-b" {
+		t.Fatalf("expected new topic in canonical chat-b, got %+v", agentTopicReceipt)
 	}
 
 	// 3. Reject quoting a run from an unexposed agent/chat.

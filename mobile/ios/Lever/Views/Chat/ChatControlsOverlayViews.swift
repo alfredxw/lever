@@ -1168,12 +1168,11 @@ struct ForwardMessageSheetView: View {
 
     private enum DestinationMode: String, CaseIterable {
         case topic
-        case newChat
+        case main
     }
 
     @State private var selectedTargetKey: String = ""
     @State private var mode: DestinationMode = .topic
-    @State private var selectedChatId: String = ""
     @State private var noteText: String = ""
     @State private var sending = false
     @State private var errorMessage: String? = nil
@@ -1187,7 +1186,7 @@ struct ForwardMessageSheetView: View {
 
     private var availableAgents: [AgentChoice] {
         var out: [AgentChoice] = []
-        for dev in store.devices where dev.online && store.hasNativeOwner(dev.id) {
+        for dev in store.devices where dev.online && !dev.draining && store.hasNativeOwner(dev.id) {
             let agents = (store.indexByDevice[dev.id] ?? [])
                 .filter { $0.kind == "agent" && $0.archived != true }
                 .sorted { ($0.title ?? "").localizedStandardCompare($1.title ?? "") == .orderedAscending }
@@ -1200,27 +1199,6 @@ struct ForwardMessageSheetView: View {
 
     private var selectedChoice: AgentChoice? {
         availableAgents.first(where: { $0.id == selectedTargetKey }) ?? availableAgents.first
-    }
-
-    private var eligibleChats: [ArchiveRecord] {
-        guard let choice = selectedChoice else { return [] }
-        return (store.indexByDevice[choice.deviceId] ?? [])
-            .filter { $0.kind == "chat" && $0.agentId == choice.agent.id && ($0.channel?.isEmpty ?? true) }
-            .sorted { LeverDate.timestamp($0.updatedAt ?? $0.createdAt) > LeverDate.timestamp($1.updatedAt ?? $1.createdAt) }
-    }
-
-    private var resolvedChatId: String? {
-        guard mode == .topic else { return nil }
-        if !selectedChatId.isEmpty, eligibleChats.contains(where: { $0.id == selectedChatId }) {
-            return selectedChatId
-        }
-        if let choice = selectedChoice,
-           choice.deviceId == request.sourceDeviceId,
-           choice.agent.id == request.sourceAgentId,
-           eligibleChats.contains(where: { $0.id == request.sourceChatId }) {
-            return request.sourceChatId
-        }
-        return eligibleChats.first(where: { $0.isNormalUserChat })?.id ?? eligibleChats.first?.id
     }
 
     var body: some View {
@@ -1243,7 +1221,6 @@ struct ForwardMessageSheetView: View {
                                 ForEach(availableAgents) { choice in
                                     Button {
                                         selectedTargetKey = choice.id
-                                        selectedChatId = ""
                                     } label: {
                                         let label = store.devices.count > 1
                                             ? "\(choice.agent.title ?? choice.agent.id) · \(choice.deviceName)"
@@ -1283,47 +1260,9 @@ struct ForwardMessageSheetView: View {
 
                         Picker(L("转发方式", "Destination"), selection: $mode) {
                             Text(L("新话题", "New Topic")).tag(DestinationMode.topic)
-                            Text(L("新对话", "New Chat")).tag(DestinationMode.newChat)
+                            Text(L("主对话", "Main Chat")).tag(DestinationMode.main)
                         }
                         .pickerStyle(.segmented)
-                    }
-
-                    if mode == .topic && eligibleChats.count > 1 {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(L("目标对话", "Target Chat"))
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(LeverTheme.inkSecondary)
-
-                            Menu {
-                                ForEach(eligibleChats) { chat in
-                                    Button {
-                                        selectedChatId = chat.id
-                                    } label: {
-                                        let label = (chat.title?.isEmpty == false ? chat.title! : L("未命名对话", "Untitled Chat"))
-                                        if chat.id == resolvedChatId {
-                                            Label(label, systemImage: "checkmark")
-                                        } else {
-                                            Text(label)
-                                        }
-                                    }
-                                }
-                            } label: {
-                                HStack {
-                                    let activeTitle = eligibleChats.first(where: { $0.id == resolvedChatId })?.title
-                                    Text((activeTitle?.isEmpty == false ? activeTitle! : L("默认对话", "Default Chat")))
-                                        .font(.system(size: 14))
-                                        .foregroundStyle(LeverTheme.inkPrimary)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Image(systemName: "chevron.up.chevron.down")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(LeverTheme.inkTertiary)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            }
-                        }
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
@@ -1377,11 +1316,12 @@ struct ForwardMessageSheetView: View {
         guard let choice = selectedChoice, !sending else { return }
         sending = true
         errorMessage = nil
-        let targetChatId = resolvedChatId
-        let targetIsPrivate = targetChatId.flatMap { cid in
-            eligibleChats.first(where: { $0.id == cid })?.isPrivate
-        } ?? false
+        let canonical = store.defaultSendChat(deviceId: choice.deviceId, agentId: choice.agent.id)
+        let targetChatId = canonical?.chatId
+        let targetIsPrivate = canonical?.isPrivate ?? false
         let sendMode: SendTargetMode = (mode == .topic) ? .newTopic : .main
+        let delivery: String? = (mode == .main) ? "queue" : nil
+        let targetAgentName = choice.agent.title ?? choice.agent.id
         Task {
             do {
                 let receipt = try await store.sendMessage(
@@ -1391,10 +1331,15 @@ struct ForwardMessageSheetView: View {
                     isPrivate: targetIsPrivate,
                     text: noteText,
                     mode: sendMode,
-                    quote: request.quote
+                    quote: request.quote,
+                    delivery: delivery
                 )
                 Haptics.light()
-                store.showBanner(L("已转发给 \(choice.agent.title ?? choice.agent.id)", "Forwarded to \(choice.agent.title ?? choice.agent.id)"))
+                store.showBanner(
+                    mode == .topic
+                        ? L("已转发到 \(targetAgentName) 的新话题", "Forwarded to a new topic for \(targetAgentName)")
+                        : L("已转发到 \(targetAgentName) 的主对话", "Forwarded to \(targetAgentName)'s main chat")
+                )
                 dismiss()
                 if let cid = receipt.chatId, !cid.isEmpty {
                     if mode == .topic, let sid = receipt.sessionId, !sid.isEmpty {

@@ -146,18 +146,22 @@ func TestTaskDispatchChatModes(t *testing.T) {
 	// explicitly created Chat used for NoteHandover override stays secondary.
 	f.wait(f.send(wiSingleRun.ChatID, "main", "", "seed canonical main").ID, "completed")
 
-	// Explicit NoteHandover.ChatID still overrides canonical main Chat routing.
-	pinnedChat := f.chat(agentA)
+	// Legacy NoteHandover.ChatID is stripped on save and note dispatches always converge onto canonical main Chat.
+	extraChat := f.chat(agentA)
+	var savedHandover model.NoteHandover
 	f.request("PUT", "/tasks/notes/"+note.ID+"/handover", model.NoteHandover{
-		AgentID: agentA.ID, ChatID: pinnedChat.ID,
-	}, 200, nil)
+		AgentID: agentA.ID, ChatID: extraChat.ID,
+	}, 200, &savedHandover)
+	if savedHandover.ChatID != "" {
+		t.Fatalf("expected note handover ChatID to be normalized empty, got %+v", savedHandover)
+	}
 	pinnedSingleRun := dispatchNow(noteTaskIDs["Note pinned single"], model.IssueDispatchInput{
 		NoteID: note.ID, Version: note.Version, CommandID: app.ID(), AgentID: agentA.ID,
 		Title: "Note pinned single", Text: "Pinned single body",
 	})
 	f.wait(pinnedSingleRun.ID, "completed")
-	if pinnedSingleRun.ChatID != pinnedChat.ID || pinnedSingleRun.Operation != "topic" {
-		t.Fatalf("explicit note handover did not override canonical main Chat: %+v", pinnedSingleRun)
+	if pinnedSingleRun.ChatID != wiSingleRun.ChatID || pinnedSingleRun.Operation != "topic" {
+		t.Fatalf("note handover should converge onto canonical main Chat %s, got %+v", wiSingleRun.ChatID, pinnedSingleRun)
 	}
 	f.request("PUT", "/tasks/notes/"+note.ID+"/handover", model.NoteHandover{}, 200, nil)
 
@@ -246,17 +250,17 @@ func TestTaskDispatchChatModes(t *testing.T) {
 		}
 	}
 
-	// Explicit NoteHandover.ChatID still overrides routing.
+	// NoteHandover always routes onto canonical main Chat even if legacy ChatID is passed.
 	f.request("PUT", "/tasks/notes/"+note.ID+"/handover", model.NoteHandover{
-		AgentID: agentA.ID, ChatID: pinnedChat.ID,
+		AgentID: agentA.ID, ChatID: extraChat.ID,
 	}, 200, nil)
 	pinnedNewRun := dispatchNow(noteTaskIDs["Note pinned newChat"], model.IssueDispatchInput{
 		NoteID: note.ID, Version: note.Version, CommandID: app.ID(), AgentID: agentA.ID,
 		Title: "Note pinned newChat", Text: "Pinned newChat body",
 	})
 	f.wait(pinnedNewRun.ID, "completed")
-	if pinnedNewRun.ChatID != pinnedChat.ID || pinnedNewRun.Operation != "topic" {
-		t.Fatalf("explicit note handover did not override routing: %+v", pinnedNewRun)
+	if pinnedNewRun.ChatID != wiSingleRun.ChatID || pinnedNewRun.Operation != "topic" {
+		t.Fatalf("note handover should converge onto canonical main Chat %s, got %+v", wiSingleRun.ChatID, pinnedNewRun)
 	}
 }
 

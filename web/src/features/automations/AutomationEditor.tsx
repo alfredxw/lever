@@ -10,7 +10,6 @@ import type {
   AutomationInput,
   AutomationTarget,
   AutomationTrigger,
-  Chat,
   Selection,
 } from "@/api/types.gen";
 import { ErrorNotice } from "@/components/common";
@@ -64,7 +63,6 @@ export function AutomationEditor({
   plan,
   agents,
   defaultAgentId,
-  chats,
   eventSources,
   hostPicker,
   onClose,
@@ -73,7 +71,6 @@ export function AutomationEditor({
   plan?: Automation;
   agents: Agent[];
   defaultAgentId?: string;
-  chats: Chat[];
   eventSources: EventSourceOption[];
   hostPicker?: ReactNode;
   onClose: () => void;
@@ -137,7 +134,6 @@ export function AutomationEditor({
   const [advancedOpen, setAdvancedOpen] = useState(true);
 
   const agent = agents.find((item) => item.id === agentId);
-  void chats;
   const groupApplicable = !!agent;
   const copies = useWorkingCopies(agentId, groupApplicable);
   const selectedCopy = copies.data?.find((copy) => copy.id === copyId);

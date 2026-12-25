@@ -1435,6 +1435,9 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 			input.Operation = delegationDest.operation
 			origin.delegationSessionTitle = delegationDest.sessionTitle
 			newChat = chat.ID == ""
+		} else if newChat && input.SharedScope == nil {
+			chat, err = canonicalAgentMainChat(ctx, tx, input.AgentID)
+			newChat = chat.ID == ""
 		} else if !newChat {
 			chat, err = store.Get[model.Chat](ctx, tx, "SELECT data FROM chats WHERE id=?", input.ChatID)
 			if err == nil && origin.remoteDelegation != nil && input.SessionID != "" {
@@ -1786,7 +1789,7 @@ ORDER BY position DESC LIMIT 1`, sourceSession.ID).Scan(&upToRunID, &upTo)
 			}
 		}
 		if input.WorkingCopyID != "" {
-			if !create || (origin.parentRunID != "" && origin.remoteDelegation == nil) || (!newChat && input.Operation != "topic" && origin.task == nil && origin.batchTasks == nil && origin.automation == nil) {
+			if !create || (origin.parentRunID != "" && origin.remoteDelegation == nil) || (!newChat && input.Operation != "topic" && input.Operation != "main" && origin.task == nil && origin.batchTasks == nil && origin.automation == nil) {
 				return invalid("A directory group can only be selected for a new Chat, Topic or task")
 			}
 			copy, err := a.selectGroupForTarget(ctx, tx, agent, session.ProjectID, input.WorkingCopyID)

@@ -1513,21 +1513,30 @@ function WorkspaceSearchInner({
     .sort((a, b) => compareNewestTimestamp(a.timestamp, b.timestamp))
     .map(({ value, label }): ScopeOption => ({ value, label }));
   const scopeChatOptions = hostSlices
-    .flatMap((slice) =>
-      slice.overview.chats.map((chat) => {
-        const agentLabel = [
-          slice.agents.get(chat.agentId)?.name,
-          slice.deviceName,
-        ]
-          .filter(Boolean)
-          .join(" · ");
-        return {
-          value: chatScopeValue(slice.hostId, chat.id),
-          label: `${agentLabel} › ${displayChatTitle(chat, t)}`,
-          timestamp: slice.activity.chatActivity.get(chat.id),
-        };
-      }),
-    )
+    .flatMap((slice) => {
+      const chatCountsByAgent = new Map<string, number>();
+      for (const chat of slice.overview.chats) {
+        chatCountsByAgent.set(
+          chat.agentId,
+          (chatCountsByAgent.get(chat.agentId) ?? 0) + 1,
+        );
+      }
+      return slice.overview.chats
+        .filter((chat) => (chatCountsByAgent.get(chat.agentId) ?? 0) > 1)
+        .map((chat) => {
+          const agentLabel = [
+            slice.agents.get(chat.agentId)?.name,
+            slice.deviceName,
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          return {
+            value: chatScopeValue(slice.hostId, chat.id),
+            label: `${agentLabel} › ${displayChatTitle(chat, t)}`,
+            timestamp: slice.activity.chatActivity.get(chat.id),
+          };
+        });
+    })
     .sort((a, b) => compareNewestTimestamp(a.timestamp, b.timestamp))
     .map(({ value, label }): ScopeOption => ({ value, label }));
   const currentScopeLabel =

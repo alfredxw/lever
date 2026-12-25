@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Chat, MessageQuote } from "../src/api/types.gen.ts";
+import type { Chat, Conversation, MessageQuote } from "../src/api/types.gen.ts";
 import {
   buildForwardSendInput,
-  eligibleForwardChats,
-  resolveForwardChatId,
+  resolveForwardChat,
 } from "../src/features/chat/forwardModel.ts";
 
 function makeChat(overrides: Partial<Chat> & { id: string }): Chat {
@@ -18,6 +17,20 @@ function makeChat(overrides: Partial<Chat> & { id: string }): Chat {
   };
 }
 
+function makeConversation(
+  overrides: Partial<Conversation> & { id: string; chatId: string },
+): Conversation {
+  return {
+    agentId: "agent-1",
+    kind: "main",
+    title: overrides.id,
+    preview: "",
+    messageAt: "2026-12-01T08:00:00Z",
+    unreadSequence: 0,
+    ...overrides,
+  };
+}
+
 const sampleQuote: MessageQuote = {
   runId: "run-1",
   role: "assistant",
@@ -25,73 +38,59 @@ const sampleQuote: MessageQuote = {
   text: "Deployment verified.",
 };
 
-test("eligibleForwardChats keeps only non-channel chats for the selected agent", () => {
+test("resolveForwardChat always selects the chosen agent's canonical main chat", () => {
   const chats = [
-    makeChat({ id: "c-user", agentId: "agent-1", source: "user" }),
     makeChat({
       id: "c-feishu",
       agentId: "agent-1",
       source: "channel",
       channel: "feishu",
-    }),
-    makeChat({
-      id: "c-other",
-      agentId: "agent-2",
-      source: "user",
+      updatedAt: "2026-12-05T08:00:00Z",
     }),
     makeChat({
       id: "c-auto",
       agentId: "agent-1",
       source: "automation",
+      updatedAt: "2026-12-04T08:00:00Z",
     }),
-  ];
-
-  assert.deepEqual(
-    eligibleForwardChats(chats, "agent-1").map((chat) => chat.id),
-    ["c-user", "c-auto"],
-  );
-  assert.deepEqual(eligibleForwardChats(chats, ""), []);
-});
-
-test("resolveForwardChatId prioritizes explicit selection, then current chat, then preferred user chat", () => {
-  const chats = [
-    makeChat({ id: "c-auto", agentId: "agent-1", source: "automation" }),
-    makeChat({ id: "c-main", agentId: "agent-1", source: "user" }),
-    makeChat({ id: "c-current", agentId: "agent-1", source: "user" }),
     makeChat({
-      id: "c-channel",
+      id: "c-legacy",
       agentId: "agent-1",
-      source: "channel",
-      channel: "feishu",
+      source: "user",
+      updatedAt: "2026-12-03T08:00:00Z",
     }),
-    makeChat({ id: "c-agent2", agentId: "agent-2", source: "user" }),
+    makeChat({
+      id: "c-main",
+      agentId: "agent-1",
+      source: "user",
+      updatedAt: "2026-12-02T08:00:00Z",
+    }),
+    makeChat({
+      id: "c-agent2",
+      agentId: "agent-2",
+      source: "user",
+      updatedAt: "2026-12-01T08:00:00Z",
+    }),
   ];
+  const conversations = [
+    makeConversation({
+      id: "sess-main",
+      chatId: "c-main",
+      agentId: "agent-1",
+      kind: "main",
+    }),
+  ];
+  const overview = { chats, conversations };
 
-  // Explicit selection wins if valid for agent.
-  assert.equal(
-    resolveForwardChatId(chats, "agent-1", "c-auto", "c-current"),
-    "c-auto",
-  );
-  // Stale selection from another agent falls back to source chat when same agent.
-  assert.equal(
-    resolveForwardChatId(chats, "agent-1", "c-agent2", "c-current"),
-    "c-current",
-  );
-  // Source chat from a channel cannot be selected; falls back to preferred user chat.
-  assert.equal(
-    resolveForwardChatId(chats, "agent-1", "", "c-channel"),
-    "c-main",
-  );
-  // Forwarding across agents ignores source chat and picks target's preferred user chat.
-  assert.equal(
-    resolveForwardChatId(chats, "agent-2", "", "c-current"),
-    "c-agent2",
-  );
-  // Agent with no eligible chats returns empty string.
-  assert.equal(resolveForwardChatId(chats, "agent-empty", "", "c-current"), "");
+  // Prefers the direct user chat with a foreground main session over newer legacy/channel/automation chats.
+  assert.equal(resolveForwardChat(overview, "agent-1")?.id, "c-main");
+  assert.equal(resolveForwardChat(overview, "agent-2")?.id, "c-agent2");
+  // Agent with no canonical main chat returns undefined so backend creates it atomically.
+  assert.equal(resolveForwardChat(overview, "agent-empty"), undefined);
+  assert.equal(resolveForwardChat(undefined, "agent-1"), undefined);
 });
 
-test("buildForwardSendInput builds atomic payloads for existing-chat topic, auto-created topic, and new chat", () => {
+test("buildForwardSendInput builds payloads for topic and queued main chat forwarding", () => {
   assert.deepEqual(
     buildForwardSendInput({
       commandId: "cmd-1",
@@ -110,13 +109,13 @@ test("buildForwardSendInput builds atomic payloads for existing-chat topic, auto
     },
   );
 
-  // Agent without existing chats creates chat + topic atomically via agentId.
+  // Agent without an existing canonical chat sends via agentId so backend creates/reuses it atomically.
   assert.deepEqual(
     buildForwardSendInput({
       commandId: "cmd-2",
       agentId: "agent-new",
       mode: "topic",
-      chatId: "",
+      chatId: undefined,
       text: "   ",
       quote: sampleQuote,
     }),
@@ -130,22 +129,43 @@ test("buildForwardSendInput builds atomic payloads for existing-chat topic, auto
     },
   );
 
-  // Explicit newChat mode creates a new main chat and ignores any chatId.
+  // Main mode targets the canonical main chat with queue delivery so active turns never 409.
   assert.deepEqual(
     buildForwardSendInput({
       commandId: "cmd-3",
       agentId: "agent-2",
-      mode: "newChat",
+      mode: "main",
       chatId: "chat-2",
-      text: "Fresh thread",
+      text: "Check in main",
       quote: sampleQuote,
     }),
     {
       commandId: "cmd-3",
-      chatId: "",
-      agentId: "agent-2",
+      chatId: "chat-2",
       operation: "main",
-      text: "Fresh thread",
+      delivery: "queue",
+      text: "Check in main",
+      quote: sampleQuote,
+    },
+  );
+
+  // Main mode for a fresh Agent without an existing canonical chat.
+  assert.deepEqual(
+    buildForwardSendInput({
+      commandId: "cmd-4",
+      agentId: "agent-new",
+      mode: "main",
+      chatId: undefined,
+      text: "First main turn",
+      quote: sampleQuote,
+    }),
+    {
+      commandId: "cmd-4",
+      chatId: "",
+      agentId: "agent-new",
+      operation: "main",
+      delivery: "queue",
+      text: "First main turn",
       quote: sampleQuote,
     },
   );

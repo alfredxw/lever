@@ -2782,6 +2782,17 @@ func (c *core) demoSendMessage(d *demoState, body string) (json.RawMessage, stri
 				break
 			}
 		}
+		if chatID == "" {
+			chatID = "chat-" + p.NewID()
+			d.chats = append(d.chats, model.Chat{
+				ID:        chatID,
+				AgentID:   agentID,
+				Title:     "New chat",
+				Source:    "user",
+				CreatedAt: nowISO,
+				UpdatedAt: nowISO,
+			})
+		}
 	}
 	if chatID == "" && len(d.chats) > 0 {
 		chatID = d.chats[0].ID
