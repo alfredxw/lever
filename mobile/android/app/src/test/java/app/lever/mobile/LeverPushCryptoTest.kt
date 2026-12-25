@@ -60,29 +60,64 @@ class LeverPushCryptoTest {
 
     @Test
     fun formatsDetailedVsHiddenPrivacyAlerts() {
-        val notice = PushNotice(
+        val topicNotice = PushNotice(
             deviceId = "dev-1",
+            chatId = "chat-1",
+            sessionId = "topic-1",
             kind = "request",
             requestKind = "approval",
+            deviceName = "Office Mac",
             agentName = "Coder",
             sessionTitle = "Build",
             summary = "Execute command",
         )
-        val detailed = LeverPushCrypto.formatAlert(notice, PushDisplayMode.DETAILED)
-        assertEquals("Coder", detailed.title)
-        assertEquals("Build", detailed.subtitle)
-        assertEquals("Execute command", detailed.body)
-        assertEquals("LEVER_APPROVAL", detailed.category)
+        val detailedTopic = LeverPushCrypto.formatAlert(topicNotice, PushDisplayMode.DETAILED)
+        assertEquals("Coder", detailedTopic.title)
+        assertEquals("Build", detailedTopic.subtitle)
+        assertEquals("Execute command", detailedTopic.body)
+        assertEquals("LEVER_APPROVAL", detailedTopic.category)
+
+        val multiHostTopic = LeverPushCrypto.formatAlert(topicNotice, PushDisplayMode.DETAILED, showDeviceName = true)
+        assertEquals("Coder · Office Mac", multiHostTopic.title)
+        assertEquals("Build", multiHostTopic.subtitle)
+
+        // Main chat shows current user message/receipt subtitle when present, and omits subtitle when empty.
+        val mainWithPrompt = topicNotice.copy(sessionId = null, sessionTitle = "Fix push subtitle")
+        val singleHostMain = LeverPushCrypto.formatAlert(mainWithPrompt, PushDisplayMode.DETAILED, showDeviceName = false)
+        assertEquals("Coder", singleHostMain.title)
+        assertEquals("Fix push subtitle", singleHostMain.subtitle)
+        assertEquals("Execute command", singleHostMain.body)
+
+        val mainEmpty = topicNotice.copy(sessionId = null, sessionTitle = null)
+        val singleHostMainEmpty = LeverPushCrypto.formatAlert(mainEmpty, PushDisplayMode.DETAILED, showDeviceName = false)
+        assertEquals("Coder", singleHostMainEmpty.title)
+        assertEquals("", singleHostMainEmpty.subtitle)
+
+        val multiHostMain = LeverPushCrypto.formatAlert(mainWithPrompt, PushDisplayMode.DETAILED, showDeviceName = true)
+        assertEquals("Coder · Office Mac", multiHostMain.title)
+        assertEquals("Fix push subtitle", multiHostMain.subtitle)
 
         AppLocale.setPreference(null, AppLanguagePreference.ZH_CN)
         try {
-            val hiddenZh = LeverPushCrypto.formatAlert(notice, PushDisplayMode.HIDDEN)
+            val untitledTopicZh = LeverPushCrypto.formatAlert(
+                topicNotice.copy(sessionTitle = null),
+                PushDisplayMode.DETAILED,
+            )
+            assertEquals("话题", untitledTopicZh.subtitle)
+
+            val hiddenZh = LeverPushCrypto.formatAlert(topicNotice, PushDisplayMode.HIDDEN)
             assertEquals("Lever", hiddenZh.title)
             assertEquals("", hiddenZh.subtitle)
             assertEquals("有请求等待你处理", hiddenZh.body)
 
             AppLocale.setPreference(null, AppLanguagePreference.EN_US)
-            val hiddenEn = LeverPushCrypto.formatAlert(notice, PushDisplayMode.HIDDEN)
+            val untitledTopicEn = LeverPushCrypto.formatAlert(
+                topicNotice.copy(sessionTitle = ""),
+                PushDisplayMode.DETAILED,
+            )
+            assertEquals("Topic", untitledTopicEn.subtitle)
+
+            val hiddenEn = LeverPushCrypto.formatAlert(topicNotice, PushDisplayMode.HIDDEN)
             assertEquals("Lever", hiddenEn.title)
             assertEquals("", hiddenEn.subtitle)
             assertEquals("A request needs your attention", hiddenEn.body)
@@ -96,6 +131,16 @@ class LeverPushCryptoTest {
             AppLocale.setPreference(null, AppLanguagePreference.SYSTEM)
             AppLocale.updateSystemLocale(java.util.Locale.getDefault())
         }
+    }
+
+    @Test
+    fun detectsMultiplePairedHostsFromAccountsJson() {
+        val single = """{"membership":{"hub":{"id":"host-a"}}}"""
+        val duplicate = """{"membership":{"hub":{"id":"host-a"}},"peers":[{"membership":{"hub":{"id":"host-a"}}}]}"""
+        val multiple = """{"membership":{"hub":{"id":"host-a"}},"peers":[{"membership":{"hub":{"id":"host-b"}}}]}"""
+        assertEquals(false, LeverPushCrypto.hasMultiplePairedHosts(single))
+        assertEquals(false, LeverPushCrypto.hasMultiplePairedHosts(duplicate))
+        assertEquals(true, LeverPushCrypto.hasMultiplePairedHosts(multiple))
     }
 
     @Test

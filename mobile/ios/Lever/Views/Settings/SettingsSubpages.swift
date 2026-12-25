@@ -225,8 +225,8 @@ struct NotificationSettingsView: View {
                         }
                         .pickerStyle(.segmented)
                         Text(store.pushDisplayMode == .detailed
-                             ? L("本机解密后展示 Agent 名与话题标题（APNs 全程加密传输）", "Decrypted on device to show Agent name and topic title (encrypted in transit via APNs)")
-                             : L("锁屏仅展示泛化提示，不显示 Agent 名与话题标题", "Shows a generic alert on the Lock Screen without Agent or topic details"))
+                             ? L("本机解密后展示 Agent 名与话题或当前消息（APNs 全程加密传输）", "Decrypted on device to show Agent name and topic or current message (encrypted in transit via APNs)")
+                             : L("锁屏仅展示泛化提示，不显示 Agent 名与消息内容", "Shows a generic alert on the Lock Screen without Agent or message details"))
                             .font(.system(size: 12))
                             .foregroundStyle(LeverTheme.inkTertiary)
                     }

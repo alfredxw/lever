@@ -41,6 +41,7 @@ data class FormattedPushAlert(
  */
 object LeverPushCrypto {
     private const val PUSH_PREF_KEY = "push-controller-v1"
+    private const val PAIRED_ACCOUNTS_KEY = "paired-controller-v1"
     private const val DISPLAY_MODE_KEY = "push-display-mode-v1"
     private val AAD = "lever-push-v1".toByteArray(StandardCharsets.UTF_8)
 
@@ -50,6 +51,44 @@ object LeverPushCrypto {
         val token: String? = null,
         val key: String? = null, // Go marshals []byte as base64 string
     )
+
+    @Serializable
+    private data class StoredPairedHubRef(
+        val id: String? = null,
+    )
+
+    @Serializable
+    private data class StoredPairedMembershipRef(
+        val hub: StoredPairedHubRef? = null,
+    )
+
+    @Serializable
+    private data class StoredPairedPeerRef(
+        val membership: StoredPairedMembershipRef? = null,
+    )
+
+    @Serializable
+    private data class StoredPairedAccountsRef(
+        val membership: StoredPairedMembershipRef? = null,
+        val peers: List<StoredPairedPeerRef>? = null,
+    )
+
+    fun hasMultiplePairedHosts(context: Context): Boolean {
+        val raw = KeystoreSecretStore(context).get(PAIRED_ACCOUNTS_KEY) ?: return false
+        return hasMultiplePairedHosts(raw)
+    }
+
+    fun hasMultiplePairedHosts(accountsJson: String): Boolean {
+        val accounts = runCatching {
+            LeverJson.decodeFromString(StoredPairedAccountsRef.serializer(), accountsJson)
+        }.getOrNull() ?: return false
+        val hubIds = LinkedHashSet<String>()
+        accounts.membership?.hub?.id?.trim()?.takeIf { it.isNotEmpty() }?.let { hubIds.add(it) }
+        accounts.peers.orEmpty().forEach { peer ->
+            peer.membership?.hub?.id?.trim()?.takeIf { it.isNotEmpty() }?.let { hubIds.add(it) }
+        }
+        return hubIds.size > 1
+    }
 
     fun readDisplayMode(context: Context): PushDisplayMode {
         val raw = KeystoreSecretStore(context).get(DISPLAY_MODE_KEY)
@@ -80,7 +119,11 @@ object LeverPushCrypto {
         }.getOrNull()
     }
 
-    fun formatAlert(notice: PushNotice, displayMode: PushDisplayMode): FormattedPushAlert {
+    fun formatAlert(
+        notice: PushNotice,
+        displayMode: PushDisplayMode,
+        showDeviceName: Boolean = false,
+    ): FormattedPushAlert {
         val (category, fallbackBody) = when (notice.kind) {
             "request" -> (if (notice.requestKind == "question") "LEVER_REQUEST" else "LEVER_APPROVAL") to L("有请求等待你处理", "A request needs your attention")
             "failure" -> "LEVER_FAILURE" to (
@@ -120,17 +163,18 @@ object LeverPushCrypto {
 
         val agent = notice.agentName.orEmpty().trim()
         val device = notice.deviceName.orEmpty().trim()
+        val isTopic = !notice.sessionId.isNullOrBlank()
         val session = notice.sessionTitle.orEmpty().trim()
         val summary = notice.summary.orEmpty().trim()
 
         val title = when {
-            agent.isNotEmpty() -> agent
+            agent.isNotEmpty() -> if (showDeviceName && device.isNotEmpty()) "$agent · $device" else agent
             device.isNotEmpty() -> "Lever · $device"
             else -> "Lever"
         }
         val subtitle = when {
             session.isNotEmpty() -> session
-            agent.isNotEmpty() && device.isNotEmpty() -> device
+            isTopic -> L("话题", "Topic")
             else -> ""
         }
         val body = summary.ifEmpty { fallbackBody }

@@ -217,8 +217,8 @@ func TestDirectLANPushAndLiveActivity(t *testing.T) {
 	}
 	_ = json.Unmarshal(deliveries[0].body, &resultAlert)
 	openedResult, err := p.OpenPush(resultAlert.Lever, sealKey)
-	if err != nil || openedResult.Kind != "result" || openedResult.AgentName != "Coder" || openedResult.SessionTitle != "Fix Live Activity" {
-		t.Fatalf("unexpected direct result push: %+v err=%v", openedResult, err)
+	if err != nil || openedResult.Kind != "result" || openedResult.AgentName != "Coder" || openedResult.SessionID != "" || openedResult.SessionTitle != "" {
+		t.Fatalf("unexpected direct result push (main chat must omit chat title): %+v err=%v", openedResult, err)
 	}
 	var finishDoc struct {
 		Aps struct {
@@ -584,5 +584,357 @@ func TestDirectPushScriptNoticeDecoupledFromNotifyResultsAndDistinctTags(t *test
 	}
 	if len(collapseIDs) != 2 || collapseIDs[0] == "" || collapseIDs[1] == "" || collapseIDs[0] == collapseIDs[1] {
 		t.Fatalf("expected distinct non-empty APNs collapse IDs for two notices in same run, got %+v", collapseIDs)
+	}
+}
+
+func TestDirectPushSessionTitleMainVsTopicAndDeviceName(t *testing.T) {
+	if got := normalizePushDeviceName("Work-MacBook-Pro.local"); got != "Work-MacBook-Pro" {
+		t.Fatalf("expected .local stripped from hostname, got %q", got)
+	}
+	if got := normalizePushDeviceName(".local"); got != ".local" {
+		t.Fatalf("expected bare .local preserved, got %q", got)
+	}
+
+	a, err := app.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+
+	var delivered []p.PushNotice
+	sealKey := make([]byte, 32)
+	_, _ = rand.Read(sealKey)
+	apns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Lever string `json:"lever"`
+		}
+		if json.NewDecoder(r.Body).Decode(&body) == nil && body.Lever != "" {
+			if n, err := p.OpenPush(body.Lever, sealKey); err == nil {
+				delivered = append(delivered, n)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apns.Close()
+
+	h := &Host{App: a, ctx: t.Context(), pushWake: make(chan struct{}, 1)}
+	h.relayCloud = newRelayCloudManager(h)
+	h.relayCloud.cloudDeviceName = "Office Mac"
+	h.SetPushProviders(&pushclient.Providers{
+		Topic: "app.lever.mobile",
+		Apple: &apns2.Client{Host: apns.URL, HTTPClient: apns.Client()},
+	})
+
+	id := a.Store.DeviceID
+	ctrlID := "ios-phone-titles"
+	cred := p.Membership{Hub: p.Identity{ID: id}, SpaceID: id, SpaceKind: "personal", UserID: "local", DeviceID: id, Role: p.Workstation}
+	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO remote_memberships(hub,space,origin,credential,expose_all,lan,policy,epoch) VALUES(?,?,?,?,1,1,1,'e1')`,
+			id, id, "", store.JSON(cred)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO remote_access(hub,space,level,read_only,confirm) VALUES(?,?,?,0,0)`, id, id, p.AccessChat); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO remote_trusted_controllers(hub,space,controller,pub,name) VALUES(?,?,?,?,'iPhone')`,
+			id, id, ctrlID, []byte("01234567890123456789012345678901")); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO remote_push_devices(hub,space,controller,platform,token,apns_env,locale,seal_key,silence_when_desktop_active,notify_requests,notify_alerts,notify_results,notify_failures)
+			VALUES(?,?,?,'ios',?,'production','zh-CN',?,0,1,1,1,1)`, id, id, ctrlID, strings.Repeat("ef", 32), sealKey); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO agents(id,data) VALUES('agent-1',?)`, store.JSON(model.Agent{ID: "agent-1", Name: "Coder"})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO chats(id,agent_id,data) VALUES('chat-1','agent-1',?)`, store.JSON(model.Chat{ID: "chat-1", AgentID: "agent-1", Title: "Legacy Stale Chat Title"})); err != nil {
+			return err
+		}
+		// Main session with synced title matching chat.Title: must still omit SessionTitle.
+		if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data,activity) VALUES('sess-main','chat-1','main',?,?)`,
+			store.JSON(model.Session{ID: "sess-main", ChatID: "chat-1", AgentID: "agent-1", Kind: "main", Title: "Legacy Stale Chat Title"}),
+			store.JSON(model.Conversation{ID: "sess-main", ChatID: "chat-1", AgentID: "agent-1", Kind: "main", Title: "Legacy Stale Chat Title"})); err != nil {
+			return err
+		}
+		// Topic with explicit data.title.
+		if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data,activity) VALUES('topic-named','chat-1','topic',?,?)`,
+			store.JSON(model.Session{ID: "topic-named", ChatID: "chat-1", AgentID: "agent-1", Kind: "topic", Title: "Refactor Push"}),
+			store.JSON(model.Conversation{ID: "topic-named", ChatID: "chat-1", AgentID: "agent-1", Kind: "topic", Title: "Old Preview"})); err != nil {
+			return err
+		}
+		// Newly started topic whose data.title is empty while activity.title already has prompt preview.
+		if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data,activity) VALUES('topic-activity','chat-1','topic',?,?)`,
+			store.JSON(model.Session{ID: "topic-activity", ChatID: "chat-1", AgentID: "agent-1", Kind: "topic"}),
+			store.JSON(model.Conversation{ID: "topic-activity", ChatID: "chat-1", AgentID: "agent-1", Kind: "topic", Title: "Check CI failure"})); err != nil {
+			return err
+		}
+		// Completely untitled topic: must leave SessionTitle empty instead of leaking chat.Title.
+		if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data) VALUES('topic-empty','chat-1','topic',?)`,
+			store.JSON(model.Session{ID: "topic-empty", ChatID: "chat-1", AgentID: "agent-1", Kind: "topic"})); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	startSeq, _ := a.Store.LatestEventSequence(t.Context())
+	h.directNoticeSeq.Store(startSeq)
+
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		runs := []model.Run{
+			{ID: "run-main", SessionID: "sess-main", ChatID: "chat-1", AgentID: "agent-1", Input: "帮我看一下 **iOS** 推送内容", Status: "completed", CreatedAt: nowISO, FinishedAt: nowISO},
+			{ID: "run-main-steer", SessionID: "sess-main", ChatID: "chat-1", AgentID: "agent-1", Input: "initial prompt", Items: []model.Item{{ID: "u-1", Kind: "user", Message: &model.Message{ID: "u-1", Input: "改成用最新用户消息当副标题"}}}, Status: "completed", CreatedAt: nowISO, FinishedAt: nowISO},
+			{ID: "run-main-receipt-one", SessionID: "sess-main", ChatID: "chat-1", AgentID: "agent-1", Input: "[Delegation receipt] Review these results...", DelegationReceipts: []model.DelegationReceipt{{Title: "Refactor Push", Status: "completed"}}, Status: "completed", CreatedAt: nowISO, FinishedAt: nowISO},
+			{ID: "run-main-receipt-multi", SessionID: "sess-main", ChatID: "chat-1", AgentID: "agent-1", Input: "[Delegation receipt] Review these results...", DelegationReceipts: []model.DelegationReceipt{{Title: "Task A", Status: "completed"}, {Title: "Task B", Status: "completed"}}, Status: "completed", CreatedAt: nowISO, FinishedAt: nowISO},
+			{ID: "run-named", SessionID: "topic-named", ChatID: "chat-1", AgentID: "agent-1", Status: "completed", CreatedAt: nowISO, FinishedAt: nowISO},
+			{ID: "run-activity", SessionID: "topic-activity", ChatID: "chat-1", AgentID: "agent-1", Status: "completed", CreatedAt: nowISO, FinishedAt: nowISO},
+			{ID: "run-empty", SessionID: "topic-empty", ChatID: "chat-1", AgentID: "agent-1", Status: "completed", CreatedAt: nowISO, FinishedAt: nowISO},
+		}
+		for _, r := range runs {
+			rc := r
+			if err := store.InsertRun(tx, &rc, "cmd-"+r.ID, "hash-"+r.ID); err != nil {
+				return err
+			}
+		}
+		// Script notification on topic-named whose title equals topic title should not duplicate it in Summary.
+		return store.Event(tx, model.Event{
+			Type:      "script-notification",
+			ChatID:    "chat-1",
+			SessionID: "topic-named",
+			RunID:     "run-named",
+			ScriptNotification: &model.ScriptNotification{
+				ID:        "notice-dedup",
+				Title:     "Refactor Push",
+				Body:      "All checks passed",
+				Severity:  "info",
+				CreatedAt: nowISO,
+			},
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.scanDirectPushEvents(t.Context(), map[string]bool{}, map[string]int64{}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		more, err := h.deliverDirectPushNext(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !more {
+			break
+		}
+	}
+
+	byKey := map[string]p.PushNotice{}
+	for _, n := range delivered {
+		if n.DeviceName != "Office Mac" {
+			t.Fatalf("expected cloud device name 'Office Mac', got %+v", n)
+		}
+		if n.NoticeID != "" {
+			byKey[n.NoticeID] = n
+		} else {
+			byKey[n.RunID] = n
+		}
+	}
+	if got := byKey["run-main"]; got.SessionID != "" || got.SessionTitle != "帮我看一下 iOS 推送内容" {
+		t.Fatalf("main chat push must use cleaned current user message (not legacy chat title): %+v", got)
+	}
+	if got := byKey["run-main-steer"]; got.SessionID != "" || got.SessionTitle != "改成用最新用户消息当副标题" {
+		t.Fatalf("steered main chat push must use latest steered user message: %+v", got)
+	}
+	if got := byKey["run-main-receipt-one"]; got.SessionID != "" || got.SessionTitle != "Refactor Push" {
+		t.Fatalf("single receipt main chat push must use receipt task title: %+v", got)
+	}
+	if got := byKey["run-main-receipt-multi"]; got.SessionID != "" || got.SessionTitle != "Task A 等 2 项" {
+		t.Fatalf("multi receipt main chat push mismatch: %+v", got)
+	}
+	if got := byKey["run-named"]; got.SessionID != "topic-named" || got.SessionTitle != "Refactor Push" {
+		t.Fatalf("named topic push mismatch: %+v", got)
+	}
+	if got := byKey["run-activity"]; got.SessionID != "topic-activity" || got.SessionTitle != "Check CI failure" {
+		t.Fatalf("untitled topic with activity title mismatch: %+v", got)
+	}
+	if got := byKey["run-empty"]; got.SessionID != "topic-empty" || got.SessionTitle != "" {
+		t.Fatalf("empty topic must not fall back to chat title: %+v", got)
+	}
+	if got := byKey["notice-dedup"]; got.SessionTitle != "Refactor Push" || got.Summary != "All checks passed" {
+		t.Fatalf("expected duplicate topic title omitted from script_notice summary: %+v", got)
+	}
+}
+
+func TestDirectPushSuppressesAutoWakeTopicDuplicatesAndAlreadyReadRuns(t *testing.T) {
+	a, err := app.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+
+	var delivered []p.PushNotice
+	sealKey := make([]byte, 32)
+	_, _ = rand.Read(sealKey)
+	apns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Lever string `json:"lever"`
+		}
+		if json.NewDecoder(r.Body).Decode(&body) == nil && body.Lever != "" {
+			if n, err := p.OpenPush(body.Lever, sealKey); err == nil {
+				delivered = append(delivered, n)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apns.Close()
+
+	h := &Host{App: a, ctx: t.Context(), pushWake: make(chan struct{}, 1)}
+	h.SetPushProviders(&pushclient.Providers{
+		Topic: "app.lever.mobile",
+		Apple: &apns2.Client{Host: apns.URL, HTTPClient: apns.Client()},
+	})
+
+	id := a.Store.DeviceID
+	ctrlID := "ios-phone-dedup"
+	cred := p.Membership{Hub: p.Identity{ID: id}, SpaceID: id, SpaceKind: "personal", UserID: "local", DeviceID: id, Role: p.Workstation}
+	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO remote_memberships(hub,space,origin,credential,expose_all,lan,policy,epoch) VALUES(?,?,?,?,1,1,1,'e1')`,
+			id, id, "", store.JSON(cred)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO remote_access(hub,space,level,read_only,confirm) VALUES(?,?,?,0,0)`, id, id, p.AccessChat); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO remote_trusted_controllers(hub,space,controller,pub,name) VALUES(?,?,?,?,'iPhone')`,
+			id, id, ctrlID, []byte("01234567890123456789012345678901")); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO remote_push_devices(hub,space,controller,platform,token,apns_env,locale,seal_key,silence_when_desktop_active,notify_requests,notify_alerts,notify_results,notify_failures)
+			VALUES(?,?,?,'ios',?,'production','zh-CN',?,0,1,1,1,1)`, id, id, ctrlID, strings.Repeat("99", 32), sealKey); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO agents(id,data) VALUES('agent-1',?)`, store.JSON(model.Agent{ID: "agent-1", Name: "Coder"})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO chats(id,agent_id,data) VALUES('chat-1','agent-1',?)`, store.JSON(model.Chat{ID: "chat-1", AgentID: "agent-1", Title: "Main"})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data,activity) VALUES('sess-main','chat-1','main',?,?)`,
+			store.JSON(model.Session{ID: "sess-main", ChatID: "chat-1", AgentID: "agent-1", Kind: "main"}),
+			store.JSON(model.Conversation{ID: "sess-main", ChatID: "chat-1", AgentID: "agent-1", Kind: "main", UnreadSequence: 20, ReadSequence: 10})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data,activity) VALUES('topic-bg','chat-1','topic',?,?)`,
+			store.JSON(model.Session{ID: "topic-bg", ChatID: "chat-1", AgentID: "agent-1", Kind: "topic", Title: "BG Task"}),
+			store.JSON(model.Conversation{ID: "topic-bg", ChatID: "chat-1", AgentID: "agent-1", Kind: "topic", Title: "BG Task", UnreadSequence: 5})); err != nil {
+			return err
+		}
+		parentRun := model.Run{ID: "run-parent", SessionID: "sess-main", ChatID: "chat-1", AgentID: "agent-1", Status: "completed", CreatedAt: nowISO}
+		if err := store.InsertRun(tx, &parentRun, "cmd-parent", "h-parent"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO delegations(id,parent_run_id,request_key,input_hash,data) VALUES('del-1','run-parent','rk-1','ih-1',?)`,
+			store.JSON(model.Delegation{ID: "del-1", ParentSessionID: "sess-main", ParentRunID: "run-parent", AgentID: "agent-1", ChatID: "chat-1", SessionID: "topic-bg", AutoWake: true})); err != nil {
+			return err
+		}
+
+		// 1. Auto-wake background topic completed -> SUPPRESSED.
+		bgDone := model.Run{ID: "run-bg-done", SessionID: "topic-bg", ChatID: "chat-1", AgentID: "agent-1", Status: "completed", AutoWakeReceipt: true, CreatedAt: nowISO, FinishedAt: nowISO}
+		if err := store.InsertRun(tx, &bgDone, "cmd-bg-done", "h-bg-done"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO delegation_runs(id,delegation_id,parent_session_id,parent_run_id,child_run_id,request_key,input_hash,turn,auto_wake,receipt_consumed,wake_run_id,created_at)
+			VALUES('dr-1','del-1','sess-main','run-parent','run-bg-done','rk-1','ih-1',1,1,0,'',?)`, nowISO); err != nil {
+			return err
+		}
+
+		// 2. Auto-wake background topic failed -> SUPPRESSED (parent will receive receipt).
+		bgFail := model.Run{ID: "run-bg-fail", SessionID: "topic-bg", ChatID: "chat-1", AgentID: "agent-1", Status: "failed", AutoWakeReceipt: true, CreatedAt: nowISO, FinishedAt: nowISO}
+		if err := store.InsertRun(tx, &bgFail, "cmd-bg-fail", "h-bg-fail"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO delegation_runs(id,delegation_id,parent_session_id,parent_run_id,child_run_id,request_key,input_hash,turn,auto_wake,receipt_consumed,wake_run_id,created_at)
+			VALUES('dr-2','del-1','sess-main','run-parent','run-bg-fail','rk-2','ih-2',2,1,0,'',?)`, nowISO); err != nil {
+			return err
+		}
+
+		// 3. Auto-wake background topic paused by loop guardrail -> STILL DELIVERED.
+		bgPaused := model.Run{ID: "run-bg-paused", SessionID: "topic-bg", ChatID: "chat-1", AgentID: "agent-1", Status: "paused", AutoWakeReceipt: true, Guardrail: &model.RunGuardrail{Kind: "loop", TriggeredAt: nowISO}, CreatedAt: nowISO}
+		if err := store.InsertRun(tx, &bgPaused, "cmd-bg-paused", "h-bg-paused"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO delegation_runs(id,delegation_id,parent_session_id,parent_run_id,child_run_id,request_key,input_hash,turn,auto_wake,receipt_consumed,wake_run_id,created_at)
+			VALUES('dr-3','del-1','sess-main','run-parent','run-bg-paused','rk-3','ih-3',3,1,0,'',?)`, nowISO); err != nil {
+			return err
+		}
+
+		// 4. Pending approval request on auto-wake background topic -> STILL DELIVERED.
+		req := model.Request{ID: "req-bg", RunID: "run-bg-paused", ChatID: "chat-1", SessionID: "topic-bg", Kind: "approval", Status: "pending", Title: "Run test"}
+		if _, err := tx.Exec(`INSERT INTO requests(id,run_id,chat_id,status,data) VALUES(?,?,?,?,?)`, req.ID, req.RunID, req.ChatID, req.Status, store.JSON(req)); err != nil {
+			return err
+		}
+
+		// 5. QuietFailure failed run -> SUPPRESSED.
+		qfRun := model.Run{ID: "run-qf", SessionID: "topic-bg", ChatID: "chat-1", AgentID: "agent-1", Status: "failed", Quiet: true, QuietFailure: true, CreatedAt: nowISO, FinishedAt: nowISO}
+		if err := store.InsertRun(tx, &qfRun, "cmd-qf", "h-qf"); err != nil {
+			return err
+		}
+
+		// 6. Main chat receipt wake run ALREADY marked read (unreadSequence=10 <= readSequence=10) -> SUPPRESSED.
+		alreadyReadWake := model.Run{ID: "run-wake-read", SessionID: "sess-main", ChatID: "chat-1", AgentID: "agent-1", Status: "completed", UnreadSequence: 10, DelegationReceipts: []model.DelegationReceipt{{Title: "BG Task", Status: "completed"}}, CreatedAt: nowISO, FinishedAt: nowISO}
+		if err := store.InsertRun(tx, &alreadyReadWake, "cmd-wake-read", "h-wake-read"); err != nil {
+			return err
+		}
+
+		// 7. Unread main chat receipt wake run (unreadSequence=20 > readSequence=10) -> DELIVERED.
+		unreadWake := model.Run{ID: "run-wake-unread", SessionID: "sess-main", ChatID: "chat-1", AgentID: "agent-1", Status: "completed", UnreadSequence: 20, DelegationReceipts: []model.DelegationReceipt{{Title: "BG Task", Status: "completed"}}, CreatedAt: nowISO, FinishedAt: nowISO}
+		if err := store.InsertRun(tx, &unreadWake, "cmd-wake-unread", "h-wake-unread"); err != nil {
+			return err
+		}
+
+		// 8. Manual follow-up run in topic-bg (not in delegation_runs) -> DELIVERED.
+		manualTopic := model.Run{ID: "run-topic-manual", SessionID: "topic-bg", ChatID: "chat-1", AgentID: "agent-1", Status: "completed", Input: "manual check", CreatedAt: nowISO, FinishedAt: nowISO}
+		return store.InsertRun(tx, &manualTopic, "cmd-topic-manual", "h-topic-manual")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.scanDirectPushEvents(t.Context(), map[string]bool{}, map[string]int64{}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		more, err := h.deliverDirectPushNext(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !more {
+			break
+		}
+	}
+
+	gotIDs := map[string]p.PushNotice{}
+	for _, n := range delivered {
+		key := n.RunID
+		if n.RequestID != "" {
+			key = n.RequestID
+		}
+		gotIDs[key] = n
+	}
+	for _, suppressed := range []string{"run-bg-done", "run-bg-fail", "run-qf", "run-wake-read"} {
+		if n, ok := gotIDs[suppressed]; ok {
+			t.Fatalf("expected %s push to be suppressed, got %+v", suppressed, n)
+		}
+	}
+	for _, expected := range []string{"run-bg-paused", "req-bg", "run-wake-unread", "run-topic-manual"} {
+		if _, ok := gotIDs[expected]; !ok {
+			t.Fatalf("expected %s push to be delivered, got keys %+v", expected, gotIDs)
+		}
+	}
+	if n := gotIDs["run-wake-unread"]; n.SessionID != "" || n.SessionTitle != "BG Task" {
+		t.Fatalf("expected main wake push to carry receipt title 'BG Task', got %+v", n)
+	}
+	if n := gotIDs["req-bg"]; n.SessionID != "topic-bg" || n.SessionTitle != "BG Task" {
+		t.Fatalf("expected background topic approval push to carry topic title, got %+v", n)
 	}
 }

@@ -5831,6 +5831,13 @@ class LeverStore(context: Context) {
         val st = _state.value
         val activeRow = st.feedRows.firstOrNull { it.pendingApprovalCount > 0 }
             ?: st.feedRows.firstOrNull { it.isRunning }
+        val activeTopicTitle = activeRow?.let { row ->
+            (row.activeTopics.firstOrNull { it.status == "approval" || it.pendingCount > 0 }
+                ?: row.activeTopics.firstOrNull { it.status == "running" })
+                ?.title
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }
         val deepLink = activeRow?.let {
             "leverdevice://open?device=${enc(it.device.id)}&agent=${enc(it.agentId)}&chat=${enc(it.latestChat?.id.orEmpty())}"
         }
@@ -5840,7 +5847,7 @@ class LeverStore(context: Context) {
             runningCount = st.totalRunning,
             pendingApprovalCount = st.totalPending,
             primaryAgentName = activeRow?.name,
-            primaryTitle = activeRow?.latestChat?.title ?: activeRow?.cleanPreview,
+            primaryTitle = activeTopicTitle,
             deepLinkUri = deepLink,
         )
     }

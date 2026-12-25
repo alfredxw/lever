@@ -715,7 +715,7 @@ struct TrackedRunMeta: Equatable {
     let sessionId: String
     let agentId: String
     let agentName: String
-    let title: String
+    let title: String?
     let isTopic: Bool
     let startedAt: Date
 }
@@ -772,14 +772,11 @@ extension LeverStore {
             let scope = liveActivityScope(forHost: host.id)
             let index = indexByDevice[host.id] ?? []
             var agents: [String: ArchiveRecord] = [:]
-            var chats: [String: ArchiveRecord] = [:]
             var sessions: [String: ArchiveRecord] = [:]
             for rec in index {
                 switch rec.kind {
                 case "agent":
                     if agents[rec.id] == nil { agents[rec.id] = rec }
-                case "chat":
-                    if chats[rec.id] == nil { chats[rec.id] = rec }
                 case "session":
                     if sessions[rec.id] == nil { sessions[rec.id] = rec }
                 default:
@@ -797,8 +794,9 @@ extension LeverStore {
                 let runKey = "\(host.id):\(run.id)"
                 let agentName = Self.clipActivityText(agents[agentId]?.title, limit: 24) ?? "Agent"
                 let isTopic = summary.type == "topic"
-                let rawTitle = (isTopic ? summary.title : nil) ?? chats[chat]?.title ?? (isTopic ? L("话题", "Topic") : L("主对话", "Main Chat"))
-                let title = Self.clipActivityText(rawTitle, limit: 34) ?? (isTopic ? L("话题", "Topic") : L("主对话", "Main Chat"))
+                let title: String? = isTopic
+                    ? (Self.clipActivityText(summary.title, limit: 34) ?? L("话题", "Topic"))
+                    : nil
                 let startedRaw = (run.startedAt?.isEmpty == false) ? run.startedAt : run.createdAt
                 let started = LeverDate.parse(startedRaw) ?? now
                 let meta = TrackedRunMeta(

@@ -28,7 +28,8 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             }
             if let notice = verifiedNotice?.notice ?? LeverPushCrypto.decryptNotice(payload: payload) {
                 let mode = LeverPushCrypto.readDisplayMode()
-                let formatted = LeverPushCrypto.formatAlert(for: notice, displayMode: mode)
+                let showDevice = LeverPushCrypto.hasMultiplePairedHosts()
+                let formatted = LeverPushCrypto.formatAlert(for: notice, displayMode: mode, showDeviceName: showDevice)
                 content.title = formatted.title
                 content.subtitle = formatted.subtitle
                 content.body = formatted.body

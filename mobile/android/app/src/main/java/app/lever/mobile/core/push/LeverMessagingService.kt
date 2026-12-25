@@ -74,7 +74,8 @@ class LeverMessagingService : FirebaseMessagingService() {
         AppLocale.init(applicationContext)
         LiveProgressNotifier.ensureChannels(applicationContext)
         val displayMode = LeverPushCrypto.readDisplayMode(applicationContext)
-        val formatted = LeverPushCrypto.formatAlert(notice, displayMode)
+        val showDeviceName = LeverPushCrypto.hasMultiplePairedHosts(applicationContext)
+        val formatted = LeverPushCrypto.formatAlert(notice, displayMode, showDeviceName = showDeviceName)
 
         val channelId = when (notice.kind) {
             "request", "failure" -> LiveProgressNotifier.CHANNEL_APPROVALS

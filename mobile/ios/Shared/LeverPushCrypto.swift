@@ -52,6 +52,47 @@ enum LeverPushCrypto {
         let key: Data?
     }
 
+    private struct StoredPairedHubRef: Decodable {
+        let id: String?
+    }
+
+    private struct StoredPairedMembershipRef: Decodable {
+        let hub: StoredPairedHubRef?
+    }
+
+    private struct StoredPairedPeerRef: Decodable {
+        let membership: StoredPairedMembershipRef?
+    }
+
+    private struct StoredPairedAccountsRef: Decodable {
+        let membership: StoredPairedMembershipRef?
+        let peers: [StoredPairedPeerRef]?
+    }
+
+    static func hasMultiplePairedHosts() -> Bool {
+        guard let json = readKeychainString(account: pairedAccountsAccount) else {
+            return false
+        }
+        return hasMultiplePairedHosts(accountsJSON: json)
+    }
+
+    static func hasMultiplePairedHosts(accountsJSON: String) -> Bool {
+        guard let data = accountsJSON.data(using: .utf8),
+              let accounts = try? JSONDecoder().decode(StoredPairedAccountsRef.self, from: data) else {
+            return false
+        }
+        var hubIDs = Set<String>()
+        if let id = accounts.membership?.hub?.id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            hubIDs.insert(id)
+        }
+        for peer in accounts.peers ?? [] {
+            if let id = peer.membership?.hub?.id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+                hubIDs.insert(id)
+            }
+        }
+        return hubIDs.count > 1
+    }
+
     static func readDisplayMode() -> PushDisplayMode {
         guard let raw = readKeychainString(account: displayModeAccount),
               let mode = PushDisplayMode(rawValue: raw) else {
@@ -90,7 +131,11 @@ enum LeverPushCrypto {
         let categoryIdentifier: String
     }
 
-    static func formatAlert(for notice: DecryptedPushNotice, displayMode: PushDisplayMode) -> FormattedAlert {
+    static func formatAlert(
+        for notice: DecryptedPushNotice,
+        displayMode: PushDisplayMode,
+        showDeviceName: Bool = false
+    ) -> FormattedAlert {
         let category: String
         let fallbackBody: String
         switch notice.kind {
@@ -140,12 +185,13 @@ enum LeverPushCrypto {
 
         let agent = notice.agentName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let device = notice.deviceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isTopic = !(notice.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let session = notice.sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let summary = notice.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         let title: String
         if !agent.isEmpty {
-            title = agent
+            title = (showDeviceName && !device.isEmpty) ? "\(agent) · \(device)" : agent
         } else if !device.isEmpty {
             title = "Lever · \(device)"
         } else {
@@ -155,8 +201,8 @@ enum LeverPushCrypto {
         let subtitle: String
         if !session.isEmpty {
             subtitle = session
-        } else if !agent.isEmpty && !device.isEmpty {
-            subtitle = device
+        } else if isTopic {
+            subtitle = L("话题", "Topic")
         } else {
             subtitle = ""
         }

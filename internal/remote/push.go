@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"lever/internal/app"
+	"lever/internal/model"
 	"lever/internal/pushclient"
 	p "lever/internal/remoteproto"
 	"lever/internal/store"
@@ -41,6 +43,105 @@ func clipPushRunes(s string, maxLen int) string {
 		return s
 	}
 	return string(runes[:maxLen-1]) + "…"
+}
+
+func normalizePushDeviceName(name string) string {
+	name = strings.TrimSpace(name)
+	if len(name) > len(".local") && strings.EqualFold(name[len(name)-len(".local"):], ".local") {
+		name = strings.TrimSpace(name[:len(name)-len(".local")])
+	}
+	return clipPushRunes(name, 24)
+}
+
+func (h *Host) pushDeviceName() string {
+	if cloudName := strings.TrimSpace(h.cloudDeviceName()); cloudName != "" {
+		return clipPushRunes(cloudName, 24)
+	}
+	hostName, _ := os.Hostname()
+	return normalizePushDeviceName(hostName)
+}
+
+func runUserPromptSubtitle(run model.Run) string {
+	for i := len(run.Items) - 1; i >= 0; i-- {
+		if item := run.Items[i]; item.Kind == "user" && item.Message != nil {
+			if label := strings.TrimSpace(store.TitlePrompt(model.Run{
+				Input:       item.Message.Input,
+				Attachments: item.Message.Attachments,
+				References:  item.Message.References,
+				Quote:       item.Message.Quote,
+			})); label != "" {
+				return label
+			}
+		}
+	}
+	return strings.TrimSpace(store.TitlePrompt(run))
+}
+
+func delegationReceiptsPushSubtitle(receipts []model.DelegationReceipt, locale string) string {
+	if len(receipts) == 0 {
+		return ""
+	}
+	var first string
+	for _, rec := range receipts {
+		title := strings.TrimSpace(rec.Title)
+		if title == "" || strings.EqualFold(title, "New chat") {
+			continue
+		}
+		first = title
+		break
+	}
+	if first == "" {
+		return ""
+	}
+	if len(receipts) == 1 {
+		return first
+	}
+	if pushclient.IsChineseLocale(locale) {
+		return fmt.Sprintf("%s 等 %d 项", clipPushRunes(first, 36), len(receipts))
+	}
+	return fmt.Sprintf("%s +%d more", clipPushRunes(first, 36), len(receipts)-1)
+}
+
+func (h *Host) resolveMainRunPushSubtitle(ctx context.Context, sessionID, runID, locale string) string {
+	var raw string
+	if runID != "" {
+		_ = h.App.Store.DB.QueryRowContext(ctx, `SELECT data FROM runs WHERE id=?`, runID).Scan(&raw)
+	}
+	if raw == "" && sessionID != "" {
+		_ = h.App.Store.DB.QueryRowContext(ctx, `SELECT data FROM runs
+			WHERE session_id=? AND coalesce(json_extract(data,'$.superseded'),0)=0
+			ORDER BY position DESC, rowid DESC LIMIT 1`, sessionID).Scan(&raw)
+	}
+	if raw != "" {
+		var run model.Run
+		if json.Unmarshal([]byte(raw), &run) == nil {
+			if len(run.DelegationReceipts) > 0 {
+				if title := delegationReceiptsPushSubtitle(run.DelegationReceipts, locale); title != "" {
+					return clipPushRunes(title, 48)
+				}
+			} else if label := runUserPromptSubtitle(run); label != "" {
+				return clipPushRunes(label, 48)
+			}
+		}
+	}
+	if sessionID == "" {
+		return ""
+	}
+	var fallbackRaw string
+	_ = h.App.Store.DB.QueryRowContext(ctx, `SELECT data FROM runs
+		WHERE session_id=?
+		  AND coalesce(json_extract(data,'$.superseded'),0)=0
+		  AND json_array_length(COALESCE(json_extract(data,'$.delegationReceipts'),'[]')) = 0
+		ORDER BY position DESC, rowid DESC LIMIT 1`, sessionID).Scan(&fallbackRaw)
+	if fallbackRaw != "" {
+		var run model.Run
+		if json.Unmarshal([]byte(fallbackRaw), &run) == nil {
+			if label := runUserPromptSubtitle(run); label != "" {
+				return clipPushRunes(label, 48)
+			}
+		}
+	}
+	return ""
 }
 
 func (h *Host) loadInitialPushConfig() {
@@ -492,12 +593,11 @@ func (q *peerRequest) testPush(_ http.ResponseWriter, r *http.Request) (any, err
 	if loc == "" {
 		loc = reqLoc
 	}
-	hostName, _ := os.Hostname()
 	notice := p.PushNotice{
 		HubID:      id,
 		SpaceID:    id,
 		DeviceID:   id,
-		DeviceName: clipPushRunes(hostName, 24),
+		DeviceName: q.host.pushDeviceName(),
 		RunID:      p.NewID(),
 		Kind:       "test",
 		Summary:    directPushTr(loc, "端到端加密锁屏推送链路工作正常", "End-to-end encrypted push delivery is working"),
@@ -1018,14 +1118,14 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 	var notice p.PushNotice
 	valid := false
 	if expires > nowUnix && !(silenceDesktop != 0 && h.App.DesktopActiveFresh()) {
-		hostName, _ := os.Hostname()
 		notice = p.PushNotice{
 			HubID:      id,
 			SpaceID:    id,
 			DeviceID:   id,
-			DeviceName: clipPushRunes(hostName, 24),
+			DeviceName: h.pushDeviceName(),
 		}
 		var chatID, sessionID, agentID, reqType, curStatus, reqData string
+		var noticeTitle, noticeBody string
 		if kind == "request" {
 			err = h.App.Store.DB.QueryRowContext(ctx, `SELECT q.chat_id,coalesce(json_extract(q.data,'$.sessionId'),''),q.run_id,q.status,coalesce(json_extract(q.data,'$.kind'),''),q.data
 				FROM requests q JOIN peer_chats v ON v.chat_id=q.chat_id AND v.hub=? AND v.space=? WHERE q.id=?`, id, id, object).Scan(&chatID, &sessionID, &notice.RunID, &curStatus, &reqType, &reqData)
@@ -1125,31 +1225,46 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 					notice.SubKind = "script_notice"
 					notice.NoticeID = object
 					notice.RunID = nRunID
-					summary := strings.TrimSpace(nTitle)
-					if b := strings.TrimSpace(nBody); b != "" {
-						if summary != "" {
-							summary += " · " + b
-						} else {
-							summary = b
-						}
-					}
-					notice.Summary = clipPushRunes(summary, 240)
+					noticeTitle = strings.TrimSpace(nTitle)
+					noticeBody = strings.TrimSpace(nBody)
 					valid = true
 				}
 			}
 		}
 		if valid {
 			notice.ChatID = chatID
-			var chatTitle, sessTitle, sessKind, agentName string
-			_ = h.App.Store.DB.QueryRowContext(ctx, `SELECT agent_id,coalesce(json_extract(data,'$.title'),'') FROM chats WHERE id=?`, chatID).Scan(&agentID, &chatTitle)
+			var chatAgentID, sessTitle, sessActivityTitle, sessKind, agentName string
+			_ = h.App.Store.DB.QueryRowContext(ctx, `SELECT agent_id FROM chats WHERE id=?`, chatID).Scan(&chatAgentID)
+			if chatAgentID != "" {
+				agentID = chatAgentID
+			}
 			if sessionID != "" {
-				_ = h.App.Store.DB.QueryRowContext(ctx, `SELECT kind,coalesce(json_extract(data,'$.title'),'') FROM sessions WHERE id=?`, sessionID).Scan(&sessKind, &sessTitle)
+				_ = h.App.Store.DB.QueryRowContext(ctx, `SELECT kind,
+					coalesce(json_extract(data,'$.title'),''),
+					coalesce(json_extract(activity,'$.title'),'')
+					FROM sessions WHERE id=?`, sessionID).Scan(&sessKind, &sessTitle, &sessActivityTitle)
 				if sessKind == "topic" {
 					notice.SessionID = sessionID
+					sessTitle = strings.TrimSpace(sessTitle)
+					if sessTitle == "" {
+						sessTitle = strings.TrimSpace(sessActivityTitle)
+					}
+				} else {
+					sessTitle = h.resolveMainRunPushSubtitle(ctx, sessionID, notice.RunID, devLoc)
 				}
+			} else if notice.RunID != "" {
+				sessTitle = h.resolveMainRunPushSubtitle(ctx, "", notice.RunID, devLoc)
 			}
-			if sessTitle == "" {
-				sessTitle = chatTitle
+			if kind == "notice" {
+				summary := noticeTitle
+				if noticeBody != "" {
+					if summary != "" && !(sessTitle != "" && strings.EqualFold(summary, sessTitle)) {
+						summary += " · " + noticeBody
+					} else {
+						summary = noticeBody
+					}
+				}
+				notice.Summary = clipPushRunes(summary, 240)
 			}
 			if agentID != "" {
 				_ = h.App.Store.DB.QueryRowContext(ctx, `SELECT coalesce(json_extract(data,'$.name'),'') FROM agents WHERE id=?`, agentID).Scan(&agentName)
