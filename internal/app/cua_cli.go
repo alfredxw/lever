@@ -4,9 +4,11 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"lever/internal/device"
@@ -28,11 +30,57 @@ func prefersCuaCLI(s model.MCPServer) bool {
 		s.Probe != nil && s.Probe.OK
 }
 
+type cuaCLIProbeKey struct {
+	bin     string
+	size    int64
+	modNano int64
+}
+
+type cuaCLIProbeEntry struct {
+	ready     bool
+	expiresAt time.Time
+}
+
+var (
+	cuaCLIProbeMu    sync.Mutex
+	cuaCLIProbeCache = map[cuaCLIProbeKey]cuaCLIProbeEntry{}
+)
+
 // A cold daemon stays on the MCP launch path, which starts it only on demand.
 // Never start a desktop service just because a chat received a message.
 func cuaCLIReady(ctx context.Context, bin string) bool {
+	var key cuaCLIProbeKey
+	hasKey := false
+	if st, err := os.Stat(bin); err == nil && !st.IsDir() {
+		key = cuaCLIProbeKey{bin: bin, size: st.Size(), modNano: st.ModTime().UnixNano()}
+		hasKey = true
+		now := time.Now()
+		cuaCLIProbeMu.Lock()
+		if entry, ok := cuaCLIProbeCache[key]; ok && now.Before(entry.expiresAt) {
+			cuaCLIProbeMu.Unlock()
+			return entry.ready
+		}
+		cuaCLIProbeMu.Unlock()
+	}
 	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
+	ready := probeCuaCLIReady(ctx, bin)
+	if hasKey {
+		ttl := 15 * time.Second
+		if ready {
+			ttl = 60 * time.Second
+		}
+		cuaCLIProbeMu.Lock()
+		if len(cuaCLIProbeCache) > 32 {
+			clear(cuaCLIProbeCache)
+		}
+		cuaCLIProbeCache[key] = cuaCLIProbeEntry{ready: ready, expiresAt: time.Now().Add(ttl)}
+		cuaCLIProbeMu.Unlock()
+	}
+	return ready
+}
+
+func probeCuaCLIReady(ctx context.Context, bin string) bool {
 	status, err := device.Output(ctx, bin, "status")
 	if err != nil || !strings.Contains(string(status), "tool calls: open") {
 		return false

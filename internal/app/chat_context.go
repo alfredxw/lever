@@ -128,7 +128,7 @@ func runExecutionContext[Out any](ctx context.Context, owner *execution, lookup 
 
 func (a *App) checkChatExists(ctx context.Context, chatID string) error {
 	var exists int
-	err := a.Store.DB.QueryRowContext(ctx, "SELECT 1 FROM chats WHERE id=?", chatID).Scan(&exists)
+	err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT 1 FROM chats WHERE id=?", chatID).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &Error{Status: http.StatusNotFound, Message: "Chat is unavailable"}
 	}
@@ -219,7 +219,7 @@ func (a *App) ReadChatContextCLI(ctx context.Context, authHeader string, in Read
 		if req.Target == "main" {
 			return ReadContextResult{}, invalid("A Chat ID is required when target is main")
 		}
-		err := a.Store.DB.QueryRowContext(ctx, "SELECT chat_id FROM sessions WHERE id=?", req.Target).Scan(&chatID)
+		err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT chat_id FROM sessions WHERE id=?", req.Target).Scan(&chatID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ReadContextResult{}, &Error{Status: http.StatusNotFound, Message: "Conversation is unavailable"}
 		}
@@ -307,7 +307,7 @@ func (a *App) readChatContext(ctx context.Context, run model.Run, isolatedSessio
 	if !mentioned {
 		mentioned = a.noteReferencesSession(ctx, run.References, in.Target)
 	}
-	tx, err := a.Store.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := a.Store.ReadDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return out, err
 	}

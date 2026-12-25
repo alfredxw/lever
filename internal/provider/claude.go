@@ -493,6 +493,20 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 		}
 	}
 	items := map[string]model.Item{}
+	itemTextBufs := map[string]*strings.Builder{}
+	appendItemText := func(id string, item *model.Item, chunk string) {
+		if chunk == "" {
+			return
+		}
+		b := itemTextBufs[id]
+		if b == nil {
+			b = &strings.Builder{}
+			b.WriteString(item.Text)
+			itemTextBufs[id] = b
+		}
+		b.WriteString(chunk)
+		item.Text = b.String()
+	}
 	var itemOrder []string
 	toolItems := map[string]string{}
 	toolNames := map[string]string{}
@@ -1224,6 +1238,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 						continue
 					}
 					id := currentMessage + ":" + index
+					delete(itemTextBufs, id)
 					item := model.Item{ID: id, Status: "running"}
 					switch str(v["type"]) {
 					case "text":
@@ -1273,15 +1288,15 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 					delta := obj(e["delta"])
 					switch str(delta["type"]) {
 					case "text_delta":
-						item.Text += str(delta["text"])
+						appendItemText(id, &item, str(delta["text"]))
 					case "citations_delta":
 						if sources := claudeCitations([]any{delta["citation"]}); len(sources) > 0 {
 							item.Citations = appendCitation(item.Citations, utf16StringLen(item.Text), sources)
 						}
 					case "thinking_delta":
-						item.Text += str(delta["thinking"])
+						appendItemText(id, &item, str(delta["thinking"]))
 					case "input_json_delta":
-						item.Text += str(delta["partial_json"])
+						appendItemText(id, &item, str(delta["partial_json"]))
 					default:
 						continue
 					}
@@ -1290,6 +1305,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 					}
 				case "content_block_stop":
 					id := currentMessage + ":" + index
+					delete(itemTextBufs, id)
 					if item, exists := items[id]; exists {
 						if item.Kind == "text" || item.Kind == "reasoning" {
 							item.Status = "completed"

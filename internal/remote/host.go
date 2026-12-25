@@ -65,7 +65,7 @@ type Host struct {
 	cancel                    context.CancelFunc
 	wg                        sync.WaitGroup
 	mu                        sync.Mutex
-	configMu                  sync.Mutex
+	configMu                  sync.RWMutex
 	configChanged             chan struct{}
 	loginMu                   sync.Mutex
 	loginKnown                bool
@@ -210,6 +210,9 @@ func (h *Host) notifyHubPolicyAll(_ string) {
 }
 func (h *Host) reload() {
 	h.policyVersion.Add(1)
+	if h.relayCloud != nil {
+		h.relayCloud.invalidateConfigCache()
+	}
 	select {
 	case h.nodesChanged <- struct{}{}:
 	default:

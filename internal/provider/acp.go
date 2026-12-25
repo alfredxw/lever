@@ -78,6 +78,7 @@ type acpRuntime struct {
 	textEndedWithEmbed     bool
 	textID             string
 	textMessageID    string
+	textBuf          strings.Builder
 	nextMsg          int
 	err              error
 	output           *antigravityOutput
@@ -700,6 +701,7 @@ func (c *acpRuntime) resetTurnState(config model.Provider, sink Sink, assets, ru
 	c.textEndedWithEmbed = false
 	c.textID = ""
 	c.textMessageID = ""
+	c.textBuf.Reset()
 	c.nextMsg = 0
 	c.err = nil
 	if c.antigravity {
@@ -2182,6 +2184,7 @@ func (c *acpRuntime) update(update acp.SessionUpdate) error {
 			c.nextMsg++
 			c.textID = item.ID
 			c.textMessageID = messageID
+			c.textBuf.Reset()
 		} else if c.textMessageID == "" && messageID != "" {
 			c.textMessageID = messageID
 		}
@@ -2189,15 +2192,22 @@ func (c *acpRuntime) update(update acp.SessionUpdate) error {
 			c.lastTextID = item.ID
 		}
 		if text != "" {
-			if (c.textEndedWithEmbed || content.Text == nil) && item.Text != "" && !strings.HasSuffix(item.Text, "\n") && !strings.HasPrefix(text, "\n") && !strings.HasPrefix(text, "\r") {
-				item.Text += "\n\n"
+			if c.textBuf.Len() == 0 && item.Text != "" {
+				c.textBuf.WriteString(item.Text)
 			}
-			item.Text += text
+			cur := c.textBuf.String()
+			if (c.textEndedWithEmbed || content.Text == nil) && cur != "" && !strings.HasSuffix(cur, "\n") && !strings.HasPrefix(text, "\n") && !strings.HasPrefix(text, "\r") {
+				c.textBuf.WriteString("\n\n")
+			}
+			c.textBuf.WriteString(text)
+			item.Text = c.textBuf.String()
 			c.textEndedWithEmbed = false
 		}
 		if img != nil && kind == "text" {
 			item.ImageFiles = appendUniqueImageFile(item.ImageFiles, *img)
 			item.Text = appendGeneratedImageEmbeds(item.Text, []string{img.Path})
+			c.textBuf.Reset()
+			c.textBuf.WriteString(item.Text)
 			c.textEndedWithEmbed = true
 		}
 		if kind == "text" && strings.TrimSpace(item.Text) != "" {
@@ -2266,6 +2276,7 @@ func (c *acpRuntime) finishMessage() error {
 	item := c.items[c.textID]
 	c.textID = ""
 	c.textMessageID = ""
+	c.textBuf.Reset()
 	c.textEndedWithEmbed = false
 	item.Status = "completed"
 	return c.emit(item)

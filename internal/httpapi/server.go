@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/subtle"
 	"database/sql"
@@ -185,7 +187,7 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 	s.channelRoutes(api)
 	s.resourceRoutes(api)
 	s.analyticsRoutes(api)
-	mux.Handle("/api/", s.auth(s.analyticsMiddleware(api)))
+	mux.Handle("/api/", s.auth(s.gzipMiddleware(s.analyticsMiddleware(api))))
 	mux.HandleFunc("POST "+automationHook+"{id}", s.receiveAutomationEvent)
 	mux.HandleFunc("/mcp", a.MCP)
 	mux.HandleFunc("/mcp/hub", a.MCPHubGateway)
@@ -340,6 +342,202 @@ func readOptionalLimit(w http.ResponseWriter, r *http.Request, v any, limit int6
 	}
 	return nil
 }
+const gzipMinBytes = 2048
+
+var jsonBufPool = sync.Pool{
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, 4096)) },
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		gw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return gw
+	},
+}
+
+func isStreamingOrUpgradePath(r *http.Request) bool {
+	if r.Header.Get("Upgrade") != "" || r.Method == http.MethodHead {
+		return true
+	}
+	p := r.URL.Path
+	if p == "/api/events" || p == "/api/realtime" || strings.HasSuffix(p, "/events") || strings.HasSuffix(p, "/realtime") {
+		return true
+	}
+	if strings.HasSuffix(p, "/terminal") || strings.HasSuffix(p, "/shell") || strings.HasSuffix(p, "/connect") {
+		return true
+	}
+	return false
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+	decided     bool
+	compress    bool
+	buf         *bytes.Buffer
+	gz          *gzip.Writer
+}
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.status = code
+	g.wroteHeader = true
+	if !g.eligible() {
+		g.decided = true
+		g.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (g *gzipResponseWriter) eligible() bool {
+	if g.status == http.StatusNoContent || g.status == http.StatusNotModified || (g.status >= 100 && g.status < 200) {
+		return false
+	}
+	h := g.Header()
+	if h.Get("Content-Encoding") != "" {
+		return false
+	}
+	ct := h.Get("Content-Type")
+	return strings.HasPrefix(ct, "application/json")
+}
+
+func (g *gzipResponseWriter) startGzip() error {
+	g.decided = true
+	g.compress = true
+	h := g.Header()
+	h.Del("Content-Length")
+	h.Set("Content-Encoding", "gzip")
+	h.Add("Vary", "Accept-Encoding")
+	if g.status == 0 {
+		g.status = http.StatusOK
+	}
+	g.ResponseWriter.WriteHeader(g.status)
+	gw := gzipWriterPool.Get().(*gzip.Writer)
+	gw.Reset(g.ResponseWriter)
+	g.gz = gw
+	if g.buf != nil && g.buf.Len() > 0 {
+		_, err := gw.Write(g.buf.Bytes())
+		g.buf.Reset()
+		return err
+	}
+	return nil
+}
+
+func (g *gzipResponseWriter) startPlain() error {
+	g.decided = true
+	g.compress = false
+	if g.status == 0 {
+		g.status = http.StatusOK
+	}
+	g.ResponseWriter.WriteHeader(g.status)
+	if g.buf != nil && g.buf.Len() > 0 {
+		_, err := g.ResponseWriter.Write(g.buf.Bytes())
+		g.buf.Reset()
+		return err
+	}
+	return nil
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.status = http.StatusOK
+		g.wroteHeader = true
+	}
+	if !g.decided {
+		if !g.eligible() {
+			if err := g.startPlain(); err != nil {
+				return 0, err
+			}
+			return g.ResponseWriter.Write(p)
+		}
+		if g.buf == nil {
+			g.buf = jsonBufPool.Get().(*bytes.Buffer)
+			g.buf.Reset()
+		}
+		if g.buf.Len()+len(p) >= gzipMinBytes {
+			if err := g.startGzip(); err != nil {
+				return 0, err
+			}
+			return g.gz.Write(p)
+		}
+		return g.buf.Write(p)
+	}
+	if g.compress {
+		return g.gz.Write(p)
+	}
+	return g.ResponseWriter.Write(p)
+}
+
+func (g *gzipResponseWriter) Flush() {
+	if !g.decided {
+		_ = g.startPlain()
+	}
+	if g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (g *gzipResponseWriter) finish() {
+	if !g.decided && g.wroteHeader {
+		if g.buf != nil && g.buf.Len() > 0 {
+			g.Header().Set("Content-Length", strconv.Itoa(g.buf.Len()))
+		}
+		_ = g.startPlain()
+	}
+	if g.gz != nil {
+		_ = g.gz.Close()
+		g.gz.Reset(io.Discard)
+		gzipWriterPool.Put(g.gz)
+		g.gz = nil
+	}
+	if g.buf != nil {
+		if g.buf.Cap() <= 1<<20 {
+			g.buf.Reset()
+			jsonBufPool.Put(g.buf)
+		}
+		g.buf = nil
+	}
+}
+
+func (s *Server) gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") || isStreamingOrUpgradePath(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gw := &gzipResponseWriter{ResponseWriter: w}
+		defer gw.finish()
+		next.ServeHTTP(gw, r)
+	})
+}
+
+func writeJSONResponse(w http.ResponseWriter, status int, v any) {
+	buf := jsonBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 1<<20 {
+			buf.Reset()
+			jsonBufPool.Put(buf)
+		}
+	}()
+	if err := json.NewEncoder(buf).Encode(v); err != nil {
+		return
+	}
+	if status != 0 {
+		w.WriteHeader(status)
+	}
+	_, _ = w.Write(buf.Bytes())
+}
+
 func respond(w http.ResponseWriter, v any, err error) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -384,11 +582,10 @@ func respond(w http.ResponseWriter, v any, err error) {
 		} else if errors.Is(err, sql.ErrNoRows) || errors.Is(err, os.ErrNotExist) {
 			status = 404
 		}
-		w.WriteHeader(status)
-		_ = json.NewEncoder(w).Encode(body)
+		writeJSONResponse(w, status, body)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(v)
+	writeJSONResponse(w, 0, v)
 }
 
 func (s *Server) routes(mux *http.ServeMux) {

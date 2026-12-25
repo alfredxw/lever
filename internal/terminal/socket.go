@@ -247,8 +247,14 @@ func serveTerminal(parent context.Context, conn *websocket.Conn, session *Sessio
 		}
 	}()
 	go func() {
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
+		pingTicker := time.NewTicker(15 * time.Second)
+		defer pingTicker.Stop()
+		var authC <-chan time.Time
+		if allowed != nil {
+			authTicker := time.NewTicker(2 * time.Second)
+			defer authTicker.Stop()
+			authC = authTicker.C
+		}
 		for {
 			select {
 			case <-ctx.Done():
@@ -257,7 +263,13 @@ func serveTerminal(parent context.Context, conn *websocket.Conn, session *Sessio
 				cancel()
 				_ = conn.CloseNow()
 				return
-			case <-ticker.C:
+			case <-authC:
+				if !allowed(ctx) {
+					cancel()
+					_ = conn.CloseNow()
+					return
+				}
+			case <-pingTicker.C:
 				if allowed != nil && !allowed(ctx) {
 					cancel()
 					_ = conn.CloseNow()

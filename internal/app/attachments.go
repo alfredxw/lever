@@ -31,7 +31,7 @@ func (a *App) AttachmentPath(file model.Attachment) string {
 }
 
 func (a *App) Attachment(ctx context.Context, id string) (model.Attachment, error) {
-	return store.Get[model.Attachment](ctx, a.Store.DB, "SELECT data FROM attachments WHERE id=? UNION ALL SELECT data FROM draft_attachments WHERE id=?", id, id)
+	return store.Get[model.Attachment](ctx, a.Store.ReadDB(), "SELECT data FROM attachments WHERE id=? UNION ALL SELECT data FROM draft_attachments WHERE id=?", id, id)
 }
 
 func (a *App) Upload(ctx context.Context, chatID, name string, reader io.Reader) (model.Attachment, error) {

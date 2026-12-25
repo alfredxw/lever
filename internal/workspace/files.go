@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -237,7 +238,7 @@ func readFile(f *os.File, path string) (model.FileContent, error) {
 	if err != nil {
 		return result, err
 	}
-	if strings.ContainsRune(string(b), 0) {
+	if bytes.IndexByte(b, 0) >= 0 {
 		return result, ErrUnsupportedPreview
 	}
 	result.Truncated = len(b) > MaxFileBytes || st.Size() > int64(len(b))

@@ -312,11 +312,13 @@ func Event(tx *sql.Tx, event model.Event) error {
 	if event.Runtime != nil {
 		event.Runtime = nil
 	}
-	_, err := tx.Exec("INSERT INTO events(data) VALUES (?)", JSON(event))
+	res, err := tx.Exec("INSERT INTO events(data) VALUES (?)", JSON(event))
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec("DELETE FROM events WHERE sequence < (SELECT MAX(sequence)-2000 FROM events)")
+	if id, idErr := res.LastInsertId(); idErr == nil && id%100 == 0 {
+		_, err = tx.Exec("DELETE FROM events WHERE sequence < ?", id-2000)
+	}
 	return err
 }
 
@@ -616,56 +618,145 @@ func (s *Store) HydrateEvents(ctx context.Context, events []model.Event, lazyToo
 		runtime model.SessionRuntime
 		missing bool
 	}
-	runs := map[string]*model.Run{}
-	missingRuns := map[string]bool{}
-	requests := map[string]*model.Request{}
-	missingRequests := map[string]bool{}
-	conversations := map[string]*model.Conversation{}
+	runIDSet := make(map[string]struct{})
+	reqIDSet := make(map[string]struct{})
+	convIDSet := make(map[string]struct{})
+	for _, e := range events {
+		if e.RunID != "" {
+			runIDSet[e.RunID] = struct{}{}
+		}
+		if e.RequestID != "" {
+			reqIDSet[e.RequestID] = struct{}{}
+		}
+		if e.SessionID != "" && (e.Type == "session-evidences" || e.Type == "session-pr" || e.Type == "script-notification") {
+			convIDSet[e.SessionID] = struct{}{}
+		}
+	}
+
+	runs := make(map[string]*model.Run, len(runIDSet))
+	if len(runIDSet) > 0 {
+		ids := make([]string, 0, len(runIDSet))
+		for id := range runIDSet {
+			ids = append(ids, id)
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT r.id, `+RunWithOverviewFields+` FROM runs r
+LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'
+WHERE r.id IN (SELECT value FROM json_each(?))`, JSON(ids))
+		if err != nil {
+			return nil, err
+		}
+		var offloaded []*model.Run
+		for rows.Next() {
+			var id, raw string
+			if err := rows.Scan(&id, &raw); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			var v model.Run
+			if err := json.Unmarshal([]byte(raw), &v); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			runs[id] = &v
+			if v.SessionID != "" {
+				convIDSet[v.SessionID] = struct{}{}
+			}
+			if !lazyToolOutputs && hasOffloadedToolItems(&v) {
+				offloaded = append(offloaded, &v)
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return nil, err
+		}
+		if len(offloaded) > 0 {
+			if err := HydrateRunToolOutputs(ctx, tx, offloaded...); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	requests := make(map[string]*model.Request, len(reqIDSet))
+	if len(reqIDSet) > 0 {
+		ids := make([]string, 0, len(reqIDSet))
+		for id := range reqIDSet {
+			ids = append(ids, id)
+		}
+		rows, err := tx.QueryContext(ctx,
+			"SELECT id, data FROM requests WHERE id IN (SELECT value FROM json_each(?))", JSON(ids))
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, raw string
+			if err := rows.Scan(&id, &raw); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			var v model.Request
+			if err := json.Unmarshal([]byte(raw), &v); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			requests[id] = &v
+			if v.SessionID != "" {
+				convIDSet[v.SessionID] = struct{}{}
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return nil, err
+		}
+	}
+
+	conversations := make(map[string]*model.Conversation, len(convIDSet))
+	if len(convIDSet) > 0 {
+		ids := make([]string, 0, len(convIDSet))
+		for id := range convIDSet {
+			ids = append(ids, id)
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT s.id, `+strings.TrimPrefix(ConversationQuery, "SELECT ")+` WHERE s.id IN (SELECT value FROM json_each(?))`,
+			JSON(ids))
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, raw string
+			if err := rows.Scan(&id, &raw); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			var v model.Conversation
+			if err := json.Unmarshal([]byte(raw), &v); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			conversations[id] = &v
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return nil, err
+		}
+	}
+
 	runtimes := map[string]*hydratedRuntime{}
 	out := make([]model.Event, 0, len(events))
 	for _, e := range events {
 		var sessionID string
 		if e.RunID != "" {
-			if missingRuns[e.RunID] {
+			v := runs[e.RunID]
+			if v == nil {
 				continue
 			}
-			if runs[e.RunID] == nil {
-				v, err := Get[model.Run](ctx, tx, `SELECT `+RunWithOverviewFields+` FROM runs r
-LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.id=?`, e.RunID)
-				if errors.Is(err, sql.ErrNoRows) {
-					missingRuns[e.RunID] = true
-					continue
-				}
-				if err != nil {
-					return nil, err
-				}
-				if !lazyToolOutputs {
-					if err := HydrateRunToolOutputs(ctx, tx, &v); err != nil {
-						return nil, err
-					}
-				}
-				runs[e.RunID] = &v
-			}
-			e.Run = runs[e.RunID]
-			sessionID = e.Run.SessionID
+			e.Run = v
+			sessionID = v.SessionID
 		}
 		if e.RequestID != "" {
-			if missingRequests[e.RequestID] {
+			v := requests[e.RequestID]
+			if v == nil {
 				continue
 			}
-			if requests[e.RequestID] == nil {
-				v, err := Get[model.Request](ctx, tx, "SELECT data FROM requests WHERE id=?", e.RequestID)
-				if errors.Is(err, sql.ErrNoRows) {
-					missingRequests[e.RequestID] = true
-					continue
-				}
-				if err != nil {
-					return nil, err
-				}
-				requests[e.RequestID] = &v
-			}
-			e.Request = requests[e.RequestID]
-			sessionID = e.Request.SessionID
+			e.Request = v
+			sessionID = v.SessionID
 		}
 		if e.Type == "session-runtime" && e.SessionID != "" {
 			hr := runtimes[e.SessionID]
@@ -711,18 +802,8 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.id=?
 			e.SessionID = sessionID
 		}
 		if sessionID != "" {
-			if conversations[sessionID] == nil {
-				v, err := Get[model.Conversation](ctx, tx, ConversationQuery+" WHERE s.id=?", sessionID)
-				if errors.Is(err, sql.ErrNoRows) {
-					conversations[sessionID] = &model.Conversation{}
-				} else if err != nil {
-					return nil, err
-				} else {
-					conversations[sessionID] = &v
-				}
-			}
-			if conversations[sessionID].ID != "" {
-				e.Conversation = conversations[sessionID]
+			if conv := conversations[sessionID]; conv != nil && conv.ID != "" {
+				e.Conversation = conv
 			}
 		}
 		out = append(out, e)
@@ -982,13 +1063,17 @@ func unmarshalRun(raw string, lazySteps bool) (model.Run, error) {
 	lastOrdinary := -1
 	activitySteps := 0
 	for i, itemRaw := range rawItems {
-		var kindProbe struct {
-			Kind string `json:"kind"`
+		var probe struct {
+			Kind       string            `json:"kind"`
+			Phase      model.ItemPhase   `json:"phase"`
+			Text       string            `json:"text"`
+			Citations  []json.RawMessage `json:"citations"`
+			ImageFiles []json.RawMessage `json:"imageFiles"`
 		}
-		if err := json.Unmarshal(itemRaw, &kindProbe); err != nil {
+		if err := json.Unmarshal(itemRaw, &probe); err != nil {
 			return model.Run{}, err
 		}
-		kind := kindProbe.Kind
+		kind := probe.Kind
 		kinds[i] = kind
 		if kind == "user" || kind == "question" {
 			return decodeAll()
@@ -997,23 +1082,14 @@ func unmarshalRun(raw string, lazySteps bool) (model.Run, error) {
 			continue
 		}
 		if kind == "text" || kind == "reasoning" {
-			var textProbe struct {
-				Phase      model.ItemPhase   `json:"phase"`
-				Text       string            `json:"text"`
-				Citations  []json.RawMessage `json:"citations"`
-				ImageFiles []json.RawMessage `json:"imageFiles"`
-			}
-			if err := json.Unmarshal(itemRaw, &textProbe); err != nil {
-				return model.Run{}, err
-			}
-			if kind == "text" && len(textProbe.Citations) == 0 && strings.ContainsRune(textProbe.Text, '\ue200') {
+			if kind == "text" && len(probe.Citations) == 0 && strings.ContainsRune(probe.Text, '\ue200') {
 				return decodeAll()
 			}
-			if strings.TrimSpace(textProbe.Text) == "" {
+			if strings.TrimSpace(probe.Text) == "" {
 				emptyText[i] = true
 				continue
 			}
-			if kind == "text" && (run.Continued || !model.IsCollapsibleCompletedNarration(textProbe.Phase, textProbe.Text, len(textProbe.Citations) > 0, len(textProbe.ImageFiles) > 0)) {
+			if kind == "text" && (run.Continued || !model.IsCollapsibleCompletedNarration(probe.Phase, probe.Text, len(probe.Citations) > 0, len(probe.ImageFiles) > 0)) {
 				retainedText[i] = true
 			}
 		}

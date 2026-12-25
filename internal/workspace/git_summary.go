@@ -9,8 +9,23 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"lever/internal/model"
+)
+
+const gitSummaryFlightTimeout = 30 * time.Second
+
+type gitSummaryFlight struct {
+	done    chan struct{}
+	summary model.GitRootSummary
+	err     error
+}
+
+var (
+	gitSummaryFlightMu sync.Mutex
+	gitSummaryFlights  = map[string]*gitSummaryFlight{}
 )
 
 const (
@@ -27,6 +42,46 @@ func GitSummary(ctx context.Context, root model.Root) (model.GitRootSummary, err
 	if err != nil {
 		return model.GitRootSummary{}, err
 	}
+	key := repo + "\x00" + rel
+	gitSummaryFlightMu.Lock()
+	if flight, ok := gitSummaryFlights[key]; ok {
+		gitSummaryFlightMu.Unlock()
+		select {
+		case <-flight.done:
+			out := flight.summary
+			out.Root = root
+			return out, flight.err
+		case <-ctx.Done():
+			return model.GitRootSummary{}, ctx.Err()
+		}
+	}
+	flight := &gitSummaryFlight{done: make(chan struct{})}
+	gitSummaryFlights[key] = flight
+	gitSummaryFlightMu.Unlock()
+
+	go func() {
+		defer func() {
+			gitSummaryFlightMu.Lock()
+			delete(gitSummaryFlights, key)
+			gitSummaryFlightMu.Unlock()
+			close(flight.done)
+		}()
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gitSummaryFlightTimeout)
+		defer cancel()
+		flight.summary, flight.err = computeGitSummary(flightCtx, repo, rel, root)
+	}()
+
+	select {
+	case <-flight.done:
+		out := flight.summary
+		out.Root = root
+		return out, flight.err
+	case <-ctx.Done():
+		return model.GitRootSummary{}, ctx.Err()
+	}
+}
+
+func computeGitSummary(ctx context.Context, repo, rel string, root model.Root) (model.GitRootSummary, error) {
 	summary := model.GitRootSummary{Root: root}
 	out, err := gitReadOnly(ctx, repo, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--", rel)
 	if err != nil {

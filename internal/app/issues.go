@@ -296,7 +296,7 @@ func (a *App) Issue(ctx context.Context, id string) (model.Issue, error) {
 	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT source_kind FROM issues WHERE id=? AND deleted=0", id).Scan(&sourceKind); err == nil && sourceKind == string(model.IssueSourceNote) {
 		a.reconcileNoteIssues(ctx)
 	}
-	return getIssue(ctx, a.Store.DB, id, true)
+	return getIssue(ctx, a.Store.ReadDB(), id, true)
 }
 
 func getIssue(ctx context.Context, q store.Queryer, id string, includeBody bool) (model.Issue, error) {
@@ -372,9 +372,20 @@ func setIssueDoneTx(ctx context.Context, tx *sql.Tx, id string, done bool) error
 // Once complete, it drops the 5 superseded v0.3.x Works tables if present.
 func (a *App) migrateNoteIssuesOnce(ctx context.Context) error {
 	var done string
-	err := a.Store.DB.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", store.WorksNoteIssuesMigratedKey).Scan(&done)
+	err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", store.WorksNoteIssuesMigratedKey).Scan(&done)
 	if err == nil && done == "1" {
-		return a.Store.DropLegacyWorksTables(ctx)
+		// Only open a DDL write transaction when at least one legacy table
+		// actually remains, avoiding 5x DROP TABLE IF EXISTS on every boot.
+		for _, table := range []string{"task_triage", "task_deadlines", "task_queue", "work_items", "work_runs"} {
+			exists, tErr := store.TableExists(a.Store.ReadDB(), table)
+			if tErr != nil {
+				return tErr
+			}
+			if exists {
+				return a.Store.DropLegacyWorksTables(ctx)
+			}
+		}
+		return nil
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err

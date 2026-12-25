@@ -2129,7 +2129,7 @@ func (a *App) sessionDelegationSnapshot(ctx context.Context, sessionID string, n
 	}
 	var activeItems, finishedItems []snapItem
 
-	rows, err := a.Store.DB.QueryContext(ctx, `SELECT d.data, r.data, COALESCE(json_extract(ag.data,'$.name'),''), COALESCE(NULLIF(json_extract(cs.data,'$.title'),''), COALESCE(json_extract(c.data,'$.title'),'')),
+	rows, err := a.Store.ReadDB().QueryContext(ctx, `SELECT d.data, r.data, COALESCE(json_extract(ag.data,'$.name'),''), COALESCE(NULLIF(json_extract(cs.data,'$.title'),''), COALESCE(json_extract(c.data,'$.title'),'')),
 (SELECT COUNT(*) FROM requests req WHERE req.run_id=r.id AND req.status='pending'),
 COALESCE(dr.receipt_consumed, 0)
 FROM delegations d
@@ -2194,7 +2194,7 @@ ORDER BY COALESCE(json_extract(r.data,'$.createdAt'),'') DESC`, sessionID, sessi
 		rows.Close()
 	}
 
-	rRows, err := a.Store.DB.QueryContext(ctx, `SELECT dr.delegation_id, dr.device_name, dr.device_id, dr.agent_name, dr.agent_id,
+	rRows, err := a.Store.ReadDB().QueryContext(ctx, `SELECT dr.delegation_id, dr.device_name, dr.device_id, dr.agent_name, dr.agent_id,
 dr.session_id, dr.turn, dr.status, dr.working_copy_name, dr.title, dr.summary, dr.error, dr.requests, dr.created_at, dr.receipt_consumed
 FROM remote_delegation_runs dr
 WHERE ? AND dr.parent_session_id=? AND dr.turn=(SELECT MAX(x.turn) FROM remote_delegation_runs x WHERE x.delegation_id=dr.delegation_id)

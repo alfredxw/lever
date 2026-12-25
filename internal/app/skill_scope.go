@@ -287,7 +287,7 @@ func (a *App) prepareSkillPlan(ctx context.Context, scope model.Scope, profile m
 	if !caps.Skills {
 		return plan, cleanup, nil
 	}
-	dirs, err := a.skillDirectoriesForScope(ctx, a.Store.DB, scope, config)
+	dirs, err := a.skillDirectoriesForScope(ctx, a.Store.ReadDB(), scope, config)
 	if err != nil {
 		return plan, cleanup, err
 	}

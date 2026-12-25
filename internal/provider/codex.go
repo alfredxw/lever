@@ -203,7 +203,7 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 		}
 	}()
 	items := map[string]model.Item{}
-	rawText := map[string]string{}
+	rawText := map[string]*strings.Builder{}
 	outputs := map[string]*strings.Builder{}
 	agentPhase := map[string]string{}
 	citations := codexCitationIndex{}
@@ -444,8 +444,14 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 			return emit(item)
 		case "item/agentMessage/delta":
 			id := str(q["itemId"])
-			rawText[id] += str(q["delta"])
-			if agentPhase[id] != "final_answer" && isPartialCodexBrowserComplete(rawText[id]) {
+			buf := rawText[id]
+			if buf == nil {
+				buf = &strings.Builder{}
+				rawText[id] = buf
+			}
+			buf.WriteString(str(q["delta"]))
+			raw := buf.String()
+			if agentPhase[id] != "final_answer" && isPartialCodexBrowserComplete(raw) {
 				return nil
 			}
 			images.noteAnswer(id)
@@ -456,7 +462,7 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 				item.Phase = p
 			}
 			item.Status = "running"
-			item.Text, item.Citations = resolveCodexCitations(rawText[id], citations, true)
+			item.Text, item.Citations = resolveCodexCitations(raw, citations, true)
 			return emit(item)
 		case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
 			id, delta := str(q["itemId"]), str(q["delta"])
@@ -472,10 +478,16 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 			}
 			parts := reasoning[id]
 			if parts[field] == nil {
-				parts[field] = map[int]string{}
+				parts[field] = map[int]*strings.Builder{}
 			}
 			index, _ := q[indexKey].(float64)
-			parts[field][int(index)] += delta
+			idx := int(index)
+			b := parts[field][idx]
+			if b == nil {
+				b = &strings.Builder{}
+				parts[field][idx] = b
+			}
+			b.WriteString(delta)
 			text := parts.text(nil)
 			if text == "" {
 				return nil
@@ -510,9 +522,15 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 					agentPhase[id] = phase
 				}
 				if text, ok := v["text"].(string); ok {
-					rawText[id] = text
+					b := &strings.Builder{}
+					b.WriteString(text)
+					rawText[id] = b
 				}
-				raw, hasRaw := rawText[id]
+				rawBuf, hasRaw := rawText[id]
+				raw := ""
+				if rawBuf != nil {
+					raw = rawBuf.String()
+				}
 				if method == "item/completed" {
 					delete(rawText, id)
 					delete(agentPhase, id)
@@ -1085,7 +1103,7 @@ func codexCommandAction(actions []any) model.ToolAction {
 
 // Codex identifies each paragraph by index. Prefer the summary and reconcile
 // streamed paragraphs with the completed item when it carries a snapshot.
-type codexReasoning map[string]map[int]string
+type codexReasoning map[string]map[int]*strings.Builder
 
 func (r codexReasoning) text(snapshot object) string {
 	for _, field := range []string{"summary", "content"} {
@@ -1098,7 +1116,9 @@ func (r codexReasoning) text(snapshot object) string {
 		}
 		paragraphs = paragraphs[:0]
 		for _, index := range slices.Sorted(maps.Keys(r[field])) {
-			paragraphs = append(paragraphs, r[field][index])
+			if b := r[field][index]; b != nil {
+				paragraphs = append(paragraphs, b.String())
+			}
 		}
 		if text := strings.Join(paragraphs, "\n\n"); strings.TrimSpace(text) != "" {
 			return text

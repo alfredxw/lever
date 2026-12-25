@@ -1196,8 +1196,8 @@ func (q *peerRequest) apply(r *http.Request, i p.Intent) (p.Receipt, error) {
 	i.DeviceID = q.host.App.Store.DeviceID
 	i.ActorUserID = q.actor.user
 	i.OriginDeviceID = q.actor.device
-	q.host.configMu.Lock()
-	defer q.host.configMu.Unlock()
+	q.host.configMu.RLock()
+	defer q.host.configMu.RUnlock()
 	policy, err := q.host.peerPolicy(r.Context(), q.actor)
 	if err != nil {
 		return p.Receipt{}, os.ErrPermission
@@ -1332,8 +1332,8 @@ func (q *peerRequest) createComparison(w http.ResponseWriter, r *http.Request) (
 	if _, err := uuid.Parse(in.CommandID); err != nil {
 		return nil, &app.Error{Status: 400, Message: "commandId must be a UUID"}
 	}
-	q.host.configMu.Lock()
-	defer q.host.configMu.Unlock()
+	q.host.configMu.RLock()
+	defer q.host.configMu.RUnlock()
 	policy, err := q.host.peerPolicy(r.Context(), q.actor)
 	if err != nil {
 		return nil, os.ErrPermission
@@ -1378,7 +1378,7 @@ func (q *peerRequest) comparison(_ http.ResponseWriter, r *http.Request) (any, e
 		runIDs = append(runIDs, item.Run.ID)
 		visible = append(visible, item)
 	}
-	requests, err := store.List[model.Request](ctx, q.host.App.Store.DB, `SELECT data FROM requests
+	requests, err := store.List[model.Request](ctx, q.host.App.Store.ReadDB(), `SELECT data FROM requests
 		WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY rowid`, store.JSON(runIDs))
 	if err != nil {
 		return nil, err
@@ -1390,7 +1390,7 @@ func (q *peerRequest) comparison(_ http.ResponseWriter, r *http.Request) (any, e
 }
 func (q *peerRequest) receipt(_ http.ResponseWriter, r *http.Request) (any, error) {
 	scope := q.actor.scope
-	receipt, err := store.Get[p.Receipt](r.Context(), q.host.App.Store.DB, `SELECT r.receipt FROM remote_commands r JOIN peer_chats v ON v.chat_id=json_extract(r.receipt,'$.chatId') WHERE v.hub=? AND v.space=? AND r.id=? AND r.hub=? AND r.space=?`, scope.HubID, scope.SpaceID, r.PathValue("id"), q.host.App.Store.DeviceID, app.PeerCommandSpace)
+	receipt, err := store.Get[p.Receipt](r.Context(), q.host.App.Store.ReadDB(), `SELECT r.receipt FROM remote_commands r JOIN peer_chats v ON v.chat_id=json_extract(r.receipt,'$.chatId') WHERE v.hub=? AND v.space=? AND r.id=? AND r.hub=? AND r.space=?`, scope.HubID, scope.SpaceID, r.PathValue("id"), q.host.App.Store.DeviceID, app.PeerCommandSpace)
 	if errors.Is(err, sql.ErrNoRows) {
 		return q.reviewReceipt(r.Context(), r.PathValue("id"), nil)
 	}
@@ -1732,6 +1732,40 @@ func (q *peerRequest) renameChat(w http.ResponseWriter, r *http.Request) (any, e
 	}
 	return true, nil
 }
+func (q *peerRequest) verifySessions(ctx context.Context, sessionIDs []string) error {
+	if len(sessionIDs) == 0 {
+		return nil
+	}
+	unique := make([]string, 0, len(sessionIDs))
+	seen := make(map[string]struct{}, len(sessionIDs))
+	for _, id := range sessionIDs {
+		if id == "" {
+			return sql.ErrNoRows
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 1 {
+		_, err := q.target(ctx, "session", unique[0])
+		return err
+	}
+	var count int
+	err := q.host.App.Store.ReadDB().QueryRowContext(ctx,
+		`SELECT COUNT(DISTINCT s.id) FROM peer_chats v JOIN sessions s USING(chat_id)
+		 WHERE v.hub=?1 AND v.space=?2 AND s.id IN (SELECT value FROM json_each(?3))`,
+		q.actor.scope.HubID, q.actor.scope.SpaceID, store.JSON(unique),
+	).Scan(&count)
+	if err != nil {
+		return err
+	}
+	if count != len(unique) {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
 func (q *peerRequest) read(w http.ResponseWriter, r *http.Request) (any, error) {
 	var in struct {
 		Items []model.ReadMark `json:"items"`
@@ -1742,10 +1776,12 @@ func (q *peerRequest) read(w http.ResponseWriter, r *http.Request) (any, error) 
 	if len(in.Items) > 500 {
 		return nil, &app.Error{Status: 400, Message: "too many read cursors"}
 	}
-	for _, mark := range in.Items {
-		if _, e := q.target(r.Context(), "session", mark.SessionID); e != nil {
-			return nil, e
-		}
+	ids := make([]string, len(in.Items))
+	for idx, mark := range in.Items {
+		ids[idx] = mark.SessionID
+	}
+	if e := q.verifySessions(r.Context(), ids); e != nil {
+		return nil, e
 	}
 	return true, q.host.App.MarkSessionsRead(r.Context(), in.Items)
 }
@@ -1760,10 +1796,12 @@ func (q *peerRequest) cleared(w http.ResponseWriter, r *http.Request) (any, erro
 	if len(in.Items) > 500 {
 		return nil, &app.Error{Status: 400, Message: "too many cleared cursors"}
 	}
-	for _, mark := range in.Items {
-		if _, e := q.target(r.Context(), "session", mark.SessionID); e != nil {
-			return nil, e
-		}
+	ids := make([]string, len(in.Items))
+	for idx, mark := range in.Items {
+		ids[idx] = mark.SessionID
+	}
+	if e := q.verifySessions(r.Context(), ids); e != nil {
+		return nil, e
 	}
 	return true, q.host.App.MarkSessionsCleared(r.Context(), in.Items)
 }
@@ -1786,10 +1824,12 @@ func (q *peerRequest) pinned(w http.ResponseWriter, r *http.Request) (any, error
 	if len(in.Items) > 500 {
 		return nil, &app.Error{Status: 400, Message: "too many pin updates"}
 	}
-	for _, mark := range in.Items {
-		if _, e := q.target(r.Context(), "session", mark.SessionID); e != nil {
-			return nil, e
-		}
+	ids := make([]string, len(in.Items))
+	for idx, mark := range in.Items {
+		ids[idx] = mark.SessionID
+	}
+	if e := q.verifySessions(r.Context(), ids); e != nil {
+		return nil, e
 	}
 	return true, q.host.App.MarkSessionsPinned(r.Context(), in.Items)
 }

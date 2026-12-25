@@ -158,7 +158,10 @@ CREATE INDEX IF NOT EXISTS run_change_diffs_created ON run_change_diffs(created_
 const perfIndexesDDL = `CREATE INDEX IF NOT EXISTS chats_agent ON chats(agent_id);
 CREATE INDEX IF NOT EXISTS sessions_activity ON sessions(chat_id) WHERE activity IS NOT NULL;
 CREATE INDEX IF NOT EXISTS issues_session ON issues(session_id) WHERE session_id IS NOT NULL AND deleted=0;
-CREATE INDEX IF NOT EXISTS issues_origin_run ON issues(origin_run_id) WHERE origin_run_id<>'' AND deleted=0;`
+CREATE INDEX IF NOT EXISTS issues_origin_run ON issues(origin_run_id) WHERE origin_run_id<>'' AND deleted=0;
+CREATE INDEX IF NOT EXISTS issues_source_kind ON issues(source_kind) WHERE deleted=0 OR delete_reason='note_trashed';
+CREATE INDEX IF NOT EXISTS runs_session_active_status ON runs(session_id, status, sequence) WHERE status IN ('starting','running','waiting_user','cancelling','unknown','queued','steering');
+CREATE INDEX IF NOT EXISTS delegations_parent_session ON delegations(json_extract(data,'$.parentSessionId')) WHERE json_type(data,'$.parentSessionId')='text';`
 
 // Only one batch per automation can be in flight. Keep its inbox rows until
 // all recipients have accepted. Changing the source clears both together.

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"lever/internal/analytics"
@@ -28,6 +29,7 @@ import (
 const (
 	checkpointInterval    = 2 * time.Second
 	executionPollInterval = 50 * time.Millisecond
+	minItemWakeInterval   = 16 * time.Millisecond
 )
 
 var (
@@ -48,6 +50,8 @@ type execution struct {
 	runtimeCtx         context.Context
 	interrupt          context.CancelCauseFunc
 	mu                 sync.Mutex
+	commitMu           sync.Mutex
+	stateEpoch         atomic.Uint64
 	run                model.Run
 	session            model.Session
 	profile            model.Profile
@@ -71,11 +75,13 @@ type execution struct {
 	done               chan struct{}
 	persisted          chan struct{}
 	steers             chan struct{}
+	itemWake           chan struct{}
 	finished           bool
 	suspendForRestart  bool
 	dirty               bool
 	itemsChanged        bool
 	runtimeDirty        bool
+	runtimeGen          atomic.Uint64
 	runtimeEventPending bool
 	runtimeDirtyAt      time.Time
 	checkpointAt        time.Time
@@ -125,14 +131,14 @@ func (e *execution) durableWrite(fn func(*sql.Tx) error) error {
 	return e.write(ctx, fn)
 }
 
-func (e *execution) syncCheckpointsLocked(now time.Time) {
+func (e *execution) syncCheckpointsFromLocked(now time.Time, items []model.Item) {
 	if e.checkpoints == nil {
-		e.checkpoints = make(map[string]itemCheckpoint, len(e.run.Items))
+		e.checkpoints = make(map[string]itemCheckpoint, len(items))
 	}
 	e.checkpointSeq++
 	seq := e.checkpointSeq
-	seen := make(map[string]struct{}, len(e.run.Items))
-	for _, item := range e.run.Items {
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
 		seen[item.ID] = struct{}{}
 		itemSeq := int64(0)
 		if item.StreamsText() {
@@ -148,8 +154,22 @@ func (e *execution) syncCheckpointsLocked(now time.Time) {
 		}
 	}
 	e.checkpointAt = now
+}
+
+func (e *execution) syncCheckpointsLocked(now time.Time) {
+	e.syncCheckpointsFromLocked(now, e.run.Items)
 	e.dirty = false
 	e.itemsChanged = false
+}
+
+func (e *execution) signalItemWake() {
+	if e.itemWake == nil {
+		return
+	}
+	select {
+	case e.itemWake <- struct{}{}:
+	default:
+	}
 }
 
 func (e *execution) providerInput(run model.Run) provider.Input {
@@ -228,6 +248,7 @@ func (e *execution) BindTurn(id string) error {
 	if id != "" && run.Status == "starting" {
 		run.Status = "running"
 	}
+	e.stateEpoch.Add(1)
 	if err := e.write(e.ctx, func(tx *sql.Tx) error {
 		if multipleTurns {
 			if _, err := tx.Exec("DELETE FROM run_turn_diffs WHERE run_id=?", run.ID); err != nil {
@@ -236,6 +257,7 @@ func (e *execution) BindTurn(id string) error {
 		}
 		return store.SaveRunSnapshot(tx, &run)
 	}); err != nil {
+		e.dirty = true
 		return err
 	}
 	e.run.NativeTurnID, e.run.Status, e.run.TurnDiff = run.NativeTurnID, run.Status, run.TurnDiff
@@ -259,6 +281,7 @@ func (e *execution) stop(ctx context.Context, pause bool) error {
 	run := e.run
 	run.Status = "cancelling"
 	run.PauseRequested = pause
+	e.stateEpoch.Add(1)
 	if err := e.write(ctx, func(tx *sql.Tx) error {
 		if pause {
 			if err := requireLocalTurn(ctx, tx, run.ID, "Channel messages cannot be paused in Lever"); err != nil {
@@ -272,6 +295,7 @@ func (e *execution) stop(ctx context.Context, pause bool) error {
 		}
 		return store.SaveRunSnapshot(tx, &run)
 	}); err != nil {
+		e.dirty = true
 		return err
 	}
 	e.run.Status, e.run.PauseRequested, e.run.Items = run.Status, pause, run.Items
@@ -310,10 +334,12 @@ func (e *execution) suspend(ctx context.Context) error {
 	run := e.run
 	run.Status = "cancelling"
 	run.PauseRequested = pause
+	e.stateEpoch.Add(1)
 	if err := e.write(ctx, func(tx *sql.Tx) error {
 		return store.SaveRunSnapshot(tx, &run)
 	}); err != nil {
 		e.suspendForRestart = false
+		e.dirty = true
 		return err
 	}
 	e.run.Status, e.run.PauseRequested, e.run.Items = run.Status, pause, run.Items
@@ -430,7 +456,7 @@ func (e *execution) itemLocked(item model.Item) {
 		if e.run.Items[i].ID == item.ID {
 			prev := e.run.Items[i]
 			prevTerminal = prev.Status == "completed" || prev.Status == "failed"
-			changed = !reflect.DeepEqual(prev, item) || (!prevTerminal && rawInput != "")
+			changed = !sameItem(prev, item) || (!prevTerminal && rawInput != "")
 			e.run.Items[i] = item
 			found = true
 			break
@@ -443,6 +469,7 @@ func (e *execution) itemLocked(item model.Item) {
 		if tripped := e.guardrail.observeItem(item, rawInput, prevTerminal, time.Now()); tripped != nil {
 			e.tripGuardrailLocked(tripped)
 		}
+		e.signalItemWake()
 	}
 }
 
@@ -504,6 +531,7 @@ func (e *execution) UpdateRuntime(update func(*model.SessionRuntime)) error {
 	if !urgentUIChanged && !internalChanged {
 		e.session.Runtime = &next
 		e.runtimeDirty = true
+		e.runtimeGen.Add(1)
 		if uiChanged {
 			e.runtimeEventPending = true
 		}
@@ -514,6 +542,7 @@ func (e *execution) UpdateRuntime(update func(*model.SessionRuntime)) error {
 	}
 	emitEvent := uiChanged || e.runtimeEventPending
 	stateCopy := cloneSessionRuntime(&next)
+	e.runtimeGen.Add(1)
 	// A native pause acknowledgement may arrive after Stop cancels the turn.
 	err := e.durableWrite(func(tx *sql.Tx) error {
 		return persistSessionRuntimeTx(tx, e.session.ID, e.session.AgentID, e.run.ChatID, stateCopy, emitEvent)
@@ -525,6 +554,8 @@ func (e *execution) UpdateRuntime(update func(*model.SessionRuntime)) error {
 		if emitEvent {
 			e.runtimeEventPending = false
 		}
+	} else {
+		e.runtimeDirty = true
 	}
 	return err
 }
@@ -552,7 +583,7 @@ func (e *execution) Title(title string) error {
 			return nil
 		}
 	}
-	if current, err := store.Get[model.Provider](ctx, e.app.Store.DB, "SELECT data FROM providers WHERE id=?", providerConfig.ID); err == nil {
+	if current, err := store.Get[model.Provider](ctx, e.app.Store.ReadDB(), "SELECT data FROM providers WHERE id=?", providerConfig.ID); err == nil {
 		providerConfig = current
 	}
 	if !providerConfig.UsesNativeTitles() {
@@ -591,8 +622,12 @@ func (e *execution) TurnDiff(patch string) error {
 			summary.Error = parseErr.Error()
 		}
 		run.TurnDiff = summary
+		e.stateEpoch.Add(1)
 		return store.SaveRunSnapshot(tx, &run)
 	})
+	if err != nil && updated {
+		e.dirty = true
+	}
 	if err == nil && updated {
 		e.run.TurnDiff, e.run.Items = run.TurnDiff, run.Items
 		e.syncCheckpointsLocked(time.Now())
@@ -601,32 +636,47 @@ func (e *execution) TurnDiff(patch string) error {
 }
 
 func (e *execution) flush() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.commitItemsLocked(time.Now(), true)
+	return e.commitItems(time.Now(), true)
 }
 
-func (e *execution) commitItemsLocked(now time.Time, durable bool) error {
+func (e *execution) commitItems(now time.Time, durable bool) error {
+	e.commitMu.Lock()
+	defer e.commitMu.Unlock()
+
+	e.mu.Lock()
 	hasItems := e.dirty || e.itemsChanged
 	hasRuntime := e.runtimeDirty && e.session.Runtime != nil
 	if !hasItems && !hasRuntime {
+		e.mu.Unlock()
 		return nil
 	}
+	epoch := e.stateEpoch.Load()
+	wasDirty := e.dirty
+	wasItemsChanged := e.itemsChanged
 	snapshot := e.run
+	snapshot.Items = slices.Clone(e.run.Items)
 	var runtimeCopy model.SessionRuntime
 	emitRuntimeEvent := false
+	runtimeGen := e.runtimeGen.Load()
 	if hasRuntime {
 		runtimeCopy = cloneSessionRuntime(e.session.Runtime)
 		emitRuntimeEvent = e.runtimeEventPending
 	}
+	e.dirty = false
+	e.itemsChanged = false
+	e.mu.Unlock()
+
+	itemsSkipped := false
 	save := func(tx *sql.Tx) error {
 		if hasItems {
-			if err := store.SaveRunSnapshot(tx, &snapshot); err != nil {
+			if e.stateEpoch.Load() != epoch {
+				itemsSkipped = true
+			} else if err := store.SaveRunSnapshot(tx, &snapshot); err != nil {
 				return err
 			}
 		}
-		if hasRuntime {
-			if err := persistSessionRuntimeTx(tx, e.session.ID, e.session.AgentID, e.run.ChatID, runtimeCopy, emitRuntimeEvent); err != nil {
+		if hasRuntime && e.runtimeGen.Load() == runtimeGen {
+			if err := persistSessionRuntimeTx(tx, e.session.ID, e.session.AgentID, snapshot.ChatID, runtimeCopy, emitRuntimeEvent); err != nil {
 				return err
 			}
 		}
@@ -638,20 +688,32 @@ func (e *execution) commitItemsLocked(now time.Time, durable bool) error {
 	} else {
 		err = e.app.Store.Write(context.Background(), save)
 	}
-	if err == nil {
-		if hasItems {
-			e.run.Items = snapshot.Items
-			e.syncCheckpointsLocked(now)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err != nil {
+		if wasDirty {
+			e.dirty = true
 		}
-		if hasRuntime {
-			e.runtimeDirty = false
-			e.runtimeDirtyAt = time.Time{}
-			if emitRuntimeEvent {
-				e.runtimeEventPending = false
-			}
+		if wasItemsChanged {
+			e.itemsChanged = true
+		}
+		return err
+	}
+	if hasItems && !itemsSkipped && e.stateEpoch.Load() == epoch {
+		if !e.finished && !e.itemsChanged && !e.dirty {
+			e.run.Items = snapshot.Items
+		}
+		e.syncCheckpointsFromLocked(now, snapshot.Items)
+	}
+	if hasRuntime && e.runtimeGen.Load() == runtimeGen {
+		e.runtimeDirty = false
+		e.runtimeDirtyAt = time.Time{}
+		if emitRuntimeEvent {
+			e.runtimeEventPending = false
 		}
 	}
-	return err
+	return nil
 }
 
 func (e *execution) pollItems(now time.Time) error {
@@ -674,9 +736,8 @@ func (e *execution) pollItems(now time.Time) error {
 	checkpointDue := (!e.checkpointAt.IsZero() && now.Sub(e.checkpointAt) >= checkpointInterval) ||
 		(e.runtimeDirty && !e.runtimeDirtyAt.IsZero() && now.Sub(e.runtimeDirtyAt) >= checkpointInterval)
 	if e.dirty || checkpointDue {
-		err := e.commitItemsLocked(now, false)
 		e.mu.Unlock()
-		return err
+		return e.commitItems(now, false)
 	}
 	if !e.itemsChanged {
 		e.mu.Unlock()
@@ -712,9 +773,8 @@ func (e *execution) pollItems(now time.Time) error {
 		}
 	}
 	if needCheckpoint {
-		err := e.commitItemsLocked(now, false)
 		e.mu.Unlock()
-		return err
+		return e.commitItems(now, false)
 	}
 	shouldPublish := e.ctx.Err() == nil && e.run.Status == "running" && len(updates) > 0
 	if shouldPublish {
@@ -731,6 +791,10 @@ func (e *execution) pollItems(now time.Time) error {
 		}
 	}
 	return nil
+}
+
+func sameItem(a, b model.Item) bool {
+	return a.Text == b.Text && sameItemExceptText(a, b)
 }
 
 // sameItemExceptText compares all fields of model.Item except Text without
@@ -809,6 +873,7 @@ func (e *execution) Ask(ctx context.Context, r model.Request) (model.Answer, err
 	next.Items = appendTimelineQuestionItem(e.run.Items, r)
 	var deadline time.Time
 	var hasDeadline bool
+	e.stateEpoch.Add(1)
 	err := e.write(ctx, func(tx *sql.Tx) error {
 		var err error
 		deadline, hasDeadline, err = prepareQuestionDeadline(ctx, tx, &r)
@@ -826,6 +891,7 @@ WHERE run_id=? AND part='request' AND status NOT IN ('sending','cancelled')`, e.
 	})
 	if err != nil {
 		delete(e.requests, r.ID)
+		e.dirty = true
 	} else {
 		e.run.Status = next.Status
 		e.run.Items = next.Items
@@ -923,6 +989,19 @@ func (e *execution) execute() error {
 	if err := e.resolvePendingPermission(); err != nil {
 		return err
 	}
+	var baselineDone chan struct{}
+	if e.recovery == nil {
+		baselineDone = make(chan struct{})
+		go func() {
+			defer close(baselineDone)
+			e.captureChanges(false)
+		}()
+		defer func() {
+			if baselineDone != nil {
+				<-baselineDone
+			}
+		}()
+	}
 	assets := filepath.Join(e.app.Store.Dir, "sessions", e.session.ID)
 	// Keep builtin skill bundling strictly session-scoped so turn-level flags
 	// (such as quiet beforeCacheExpires /compact runs or read_only toggles) do
@@ -992,7 +1071,6 @@ func (e *execution) execute() error {
 	}
 	if err == nil {
 		if e.recovery == nil {
-			e.captureChanges(false)
 			if cancelErr := e.ctx.Err(); cancelErr != nil {
 				return cancelErr
 			}
@@ -1045,6 +1123,13 @@ func (e *execution) execute() error {
 			}
 		}
 		if err == nil {
+			if baselineDone != nil {
+				<-baselineDone
+				baselineDone = nil
+				if cancelErr := e.ctx.Err(); cancelErr != nil {
+					return cancelErr
+				}
+			}
 			if !e.unattended && e.isChannelChat() {
 				e.mu.Lock()
 				e.unattended = true
@@ -1060,6 +1145,10 @@ func (e *execution) execute() error {
 	e.mu.Unlock()
 	if permissionChange != nil {
 		<-permissionChange
+	}
+	if baselineDone != nil {
+		<-baselineDone
+		baselineDone = nil
 	}
 	e.captureChanges(true)
 	workspace.InvalidateScopePathCache(e.session.Scope)
@@ -1079,13 +1168,46 @@ func (e *execution) runEmbedded(input provider.Input) error {
 		defer close(done)
 		ticker := time.NewTicker(executionPollInterval)
 		defer ticker.Stop()
+		var lastPoll time.Time
+		var coalesceTimer *time.Timer
+		var coalesceC <-chan time.Time
+		stopCoalesce := func() {
+			if coalesceTimer != nil {
+				coalesceTimer.Stop()
+				coalesceTimer = nil
+			}
+			coalesceC = nil
+		}
+		defer stopCoalesce()
+		doPoll := func(now time.Time) bool {
+			stopCoalesce()
+			lastPoll = now
+			if err := e.pollItems(now); err != nil && !isTransientStoreError(err) {
+				e.cancel()
+				return false
+			}
+			return true
+		}
 		for {
 			select {
 			case <-stop:
 				return
+			case <-e.itemWake:
+				now := time.Now()
+				if lastPoll.IsZero() || now.Sub(lastPoll) >= minItemWakeInterval {
+					if !doPoll(now) {
+						return
+					}
+				} else if coalesceTimer == nil {
+					coalesceTimer = time.NewTimer(minItemWakeInterval - now.Sub(lastPoll))
+					coalesceC = coalesceTimer.C
+				}
+			case now := <-coalesceC:
+				if !doPoll(now) {
+					return
+				}
 			case now := <-ticker.C:
-				if err := e.pollItems(now); err != nil && !isTransientStoreError(err) {
-					e.cancel()
+				if !doPoll(now) {
 					return
 				}
 			}
@@ -1174,6 +1296,7 @@ func (e *execution) finalizeOutcome(err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.finished = true
+	e.stateEpoch.Add(1)
 	pauseRequested := e.run.PauseRequested
 	e.run.CanPause, e.run.PauseRequested = false, false
 	e.run.CanFinishWaiting = false
@@ -1247,6 +1370,7 @@ func (e *execution) persistOutcome(ctx context.Context) (bool, error) {
 	if flushRuntime {
 		runtimeCopy = cloneSessionRuntime(e.session.Runtime)
 	}
+	e.stateEpoch.Add(1)
 	err := e.write(ctx, func(tx *sql.Tx) error {
 		run := e.run
 		run.Items = slices.Clone(e.run.Items)

@@ -63,6 +63,8 @@ func OpenWriter(path string, opts OpenOptions) (*sql.DB, error) {
 		fmt.Sprintf("_pragma=busy_timeout(%d)", opts.busyTimeoutMillis()),
 		"_pragma=temp_store(MEMORY)",
 		"_pragma=synchronous(NORMAL)",
+		"_pragma=cache_size(-32000)",
+		"_pragma=journal_size_limit(67108864)",
 	}
 	if !opts.DisableForeignKeys {
 		parts = append(parts, "_pragma=foreign_keys(1)")
@@ -76,6 +78,7 @@ func OpenWriter(path string, opts OpenOptions) (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 	if _, err := db.Exec("PRAGMA journal_mode=WAL;"); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -89,7 +92,7 @@ func OpenWriter(path string, opts OpenOptions) (*sql.DB, error) {
 // OpenReader opens a concurrent read-only WAL connection pool and verifies it
 // can connect before returning.
 func OpenReader(path string, opts OpenOptions) (*sql.DB, error) {
-	query := fmt.Sprintf("mode=ro&_pragma=busy_timeout(%d)&_pragma=query_only(1)&_pragma=temp_store(MEMORY)", opts.busyTimeoutMillis())
+	query := fmt.Sprintf("mode=ro&_pragma=busy_timeout(%d)&_pragma=query_only(1)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)", opts.busyTimeoutMillis())
 	uri, err := FileURI(path, query)
 	if err != nil {
 		return nil, err
@@ -98,7 +101,9 @@ func OpenReader(path string, opts OpenOptions) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(opts.readMaxOpen())
+	readConns := opts.readMaxOpen()
+	db.SetMaxOpenConns(readConns)
+	db.SetMaxIdleConns(readConns)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -135,6 +140,7 @@ func OpenExternalReadOnly(path string, busyTimeout time.Duration) (*sql.DB, erro
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 	return db, nil
 }
 

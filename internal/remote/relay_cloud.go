@@ -208,6 +208,13 @@ type relayCloudManager struct {
 	httpClient     *http.Client
 
 	cloudCfgMu        sync.Mutex
+	cloudCfgCached    bool
+	cloudCfgRaw       string
+	cloudCfgVal       CloudConfig
+	relayCfgMu        sync.RWMutex
+	relayCfgCached    bool
+	relayCfgRaw       string
+	relayCfgVal       RelayConfig
 	cloudCliMu        sync.Mutex
 	cloudCli          *cloudclient.Client
 	cloudCliBase      string
@@ -452,10 +459,40 @@ func (m *relayCloudManager) hostIdentity(_ context.Context) (string, ed25519.Pri
 	return m.host.App.Store.DeviceID, priv, priv.Public().(ed25519.PublicKey), nil
 }
 
+func cloneCloudConfig(cfg CloudConfig) CloudConfig {
+	if len(cfg.PinnedRootPub) > 0 {
+		cfg.PinnedRootPub = append([]byte(nil), cfg.PinnedRootPub...)
+	}
+	if cfg.Avatar != nil {
+		av := *cfg.Avatar
+		cfg.Avatar = &av
+	}
+	return cfg
+}
+
+func (m *relayCloudManager) invalidateConfigCache() {
+	m.relayCfgMu.Lock()
+	m.relayCfgCached = false
+	m.relayCfgMu.Unlock()
+	m.cloudCfgMu.Lock()
+	m.cloudCfgCached = false
+	m.cloudCfgMu.Unlock()
+}
+
 func (m *relayCloudManager) loadRelayConfig(ctx context.Context) RelayConfig {
 	var raw string
+	err := m.host.App.Store.ReadDB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", relayConfigSettingKey).Scan(&raw)
+	if err == nil || errors.Is(err, sql.ErrNoRows) {
+		m.relayCfgMu.RLock()
+		if m.relayCfgCached && m.relayCfgRaw == raw {
+			cfg := m.relayCfgVal
+			m.relayCfgMu.RUnlock()
+			return cfg
+		}
+		m.relayCfgMu.RUnlock()
+	}
 	var cfg RelayConfig
-	if err := m.host.App.Store.ReadDB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", relayConfigSettingKey).Scan(&raw); err == nil && raw != "" {
+	if err == nil && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &cfg)
 	}
 	secrets := m.host.App.Store.Secrets
@@ -470,14 +507,23 @@ func (m *relayCloudManager) loadRelayConfig(ctx context.Context) RelayConfig {
 				scrub := cfg
 				scrub.Secret = ""
 				scrub.HasSecret = true
+				scrubJSON := store.JSON(scrub)
 				_ = m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
 					_, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-						relayConfigSettingKey, store.JSON(scrub))
+						relayConfigSettingKey, scrubJSON)
 					return err
 				})
+				raw = scrubJSON
 				cfg.HasSecret = true
 			}
 		}
+	}
+	if (err == nil || errors.Is(err, sql.ErrNoRows)) && ctx.Err() == nil {
+		m.relayCfgMu.Lock()
+		m.relayCfgRaw = raw
+		m.relayCfgVal = cfg
+		m.relayCfgCached = true
+		m.relayCfgMu.Unlock()
 	}
 	return cfg
 }
@@ -508,12 +554,20 @@ func (m *relayCloudManager) saveRelayConfig(ctx context.Context, cfg RelayConfig
 	dbCfg := cfg
 	dbCfg.HasSecret = cfg.Secret != ""
 	dbCfg.Secret = ""
+	dbCfgJSON := store.JSON(dbCfg)
 	err := m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-			relayConfigSettingKey, store.JSON(dbCfg))
+			relayConfigSettingKey, dbCfgJSON)
 		return err
 	})
 	if err == nil {
+		m.relayCfgMu.Lock()
+		cached := cfg
+		cached.HasSecret = cached.Secret != ""
+		m.relayCfgRaw = dbCfgJSON
+		m.relayCfgVal = cached
+		m.relayCfgCached = true
+		m.relayCfgMu.Unlock()
 		m.wake()
 		m.host.wakeDirectPush()
 		m.host.reload()
@@ -523,8 +577,12 @@ func (m *relayCloudManager) saveRelayConfig(ctx context.Context, cfg RelayConfig
 
 func (m *relayCloudManager) loadCloudConfigLocked(ctx context.Context) CloudConfig {
 	var raw string
+	err := m.host.App.Store.ReadDB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", cloudConfigSettingKey).Scan(&raw)
+	if (err == nil || errors.Is(err, sql.ErrNoRows)) && m.cloudCfgCached && m.cloudCfgRaw == raw {
+		return cloneCloudConfig(m.cloudCfgVal)
+	}
 	cfg := CloudConfig{ControlPlaneURL: defaultCloudControlPlaneURL}
-	if err := m.host.App.Store.ReadDB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", cloudConfigSettingKey).Scan(&raw); err == nil && raw != "" {
+	if err == nil && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &cfg)
 	}
 	if strings.TrimSpace(cfg.ControlPlaneURL) == "" {
@@ -546,14 +604,21 @@ func (m *relayCloudManager) loadCloudConfigLocked(ctx context.Context) CloudConf
 				scrub.HasSession = cfg.AccessToken != ""
 				scrub.AccessToken = ""
 				scrub.RefreshToken = ""
+				scrubJSON := store.JSON(scrub)
 				_ = m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
 					_, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-						cloudConfigSettingKey, store.JSON(scrub))
+						cloudConfigSettingKey, scrubJSON)
 					return err
 				})
+				raw = scrubJSON
 				cfg.HasSession = cfg.AccessToken != ""
 			}
 		}
+	}
+	if (err == nil || errors.Is(err, sql.ErrNoRows)) && ctx.Err() == nil {
+		m.cloudCfgRaw = raw
+		m.cloudCfgVal = cloneCloudConfig(cfg)
+		m.cloudCfgCached = true
 	}
 	return cfg
 }
@@ -587,11 +652,20 @@ func (m *relayCloudManager) persistCloudConfigLocked(ctx context.Context, cfg Cl
 	dbCfg.HasSession = cfg.AccessToken != ""
 	dbCfg.AccessToken = ""
 	dbCfg.RefreshToken = ""
-	return m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
+	dbCfgJSON := store.JSON(dbCfg)
+	err := m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-			cloudConfigSettingKey, store.JSON(dbCfg))
+			cloudConfigSettingKey, dbCfgJSON)
 		return err
 	})
+	if err == nil {
+		cached := cfg
+		cached.HasSession = cached.AccessToken != ""
+		m.cloudCfgRaw = dbCfgJSON
+		m.cloudCfgVal = cloneCloudConfig(cached)
+		m.cloudCfgCached = true
+	}
+	return err
 }
 
 func (m *relayCloudManager) currentCloudClient(cli *cloudclient.Client, accountID string) bool {

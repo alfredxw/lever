@@ -421,16 +421,20 @@ func (a *App) OverviewLazy(ctx context.Context, lazyToolOutputs bool) (model.Ove
 	if err != nil {
 		return o, err
 	}
-	o.Runs, err = store.List[model.Run](ctx, tx, `SELECT `+store.RunWithOverviewFields+` FROM runs r
+	o.Runs, err = store.List[model.Run](ctx, tx, `SELECT data FROM (
+SELECT r.sequence AS seq, `+store.RunWithOverviewFields+` AS data FROM runs r
 LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'
 WHERE r.status IN ('starting','running','waiting_user','cancelling','unknown','queued')
-   OR (r.status='paused' AND NOT EXISTS(
+UNION ALL
+SELECT r.sequence AS seq, `+store.RunWithOverviewFields+` AS data FROM runs r
+LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'
+WHERE r.status='paused' AND NOT EXISTS(
        SELECT 1 FROM sessions s WHERE s.id=r.session_id
          AND NOT (coalesce(json_extract(s.activity,'$.pinnedAt'),0) > 0)
          AND coalesce(json_extract(s.activity,'$.clearedSequence'),0) > 0
          AND coalesce(json_extract(s.activity,'$.clearedSequence'),0) >= coalesce(json_extract(s.activity,'$.unreadSequence'),0)
-   ))
-ORDER BY r.sequence`)
+   )
+) ORDER BY seq`)
 	if err != nil {
 		return o, err
 	}
@@ -2447,7 +2451,7 @@ func (a *App) newExecution(run model.Run, session model.Session, profile model.P
 	}
 	guardCfg, _ := guardrailSettings(a.ctx, a.Store.ReadDB())
 	unattended := run.AutomationID != "" || session.ParentRunID != "" || run.LocalDelegation || session.Channel != nil || run.Channel != nil || run.ChannelPrompt != ""
-	execution := &execution{app: a, ctx: runCtx, cancel: cancel, runtimeCtx: runtimeCtx, interrupt: interrupt, run: run, session: session, profile: profile, profileUpdatedAt: profileUpdatedAt, delegationPolicy: profile.EffectiveDelegationPolicy(defaults), delegationMaxDepth: maxDepth, delegationWaitMode: profile.EffectiveDelegationWaitMode(defaults), provider: config, recovery: recovery, requests: map[string]chan model.Answer{}, token: ID() + ID(), contextToken: ID() + ID(), done: make(chan struct{}), persisted: make(chan struct{}), steers: make(chan struct{}, 1), unattended: unattended, guardrail: newRunGuardrail(guardCfg.Enabled, currentGuardrailConfig(), time.Now())}
+	execution := &execution{app: a, ctx: runCtx, cancel: cancel, runtimeCtx: runtimeCtx, interrupt: interrupt, run: run, session: session, profile: profile, profileUpdatedAt: profileUpdatedAt, delegationPolicy: profile.EffectiveDelegationPolicy(defaults), delegationMaxDepth: maxDepth, delegationWaitMode: profile.EffectiveDelegationWaitMode(defaults), provider: config, recovery: recovery, requests: map[string]chan model.Answer{}, token: ID() + ID(), contextToken: ID() + ID(), done: make(chan struct{}), persisted: make(chan struct{}), steers: make(chan struct{}, 1), itemWake: make(chan struct{}, 1), unattended: unattended, guardrail: newRunGuardrail(guardCfg.Enabled, currentGuardrailConfig(), time.Now())}
 	execution.mainAgent = a.isMainAgentChat(session, run)
 	a.configureSubagentsLocked(execution)
 	return execution

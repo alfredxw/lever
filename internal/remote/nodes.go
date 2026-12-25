@@ -781,9 +781,54 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 										}
 										watchCursorMu.Unlock()
 									}
-									if rec.Type != "run-progress" && ev.Type != "run-progress" && ev.Type != "provider-usage" {
-										overviewDirty.Store(true)
-										n.pokeWatch()
+									if rec.Type != "run-progress" && ev.Type != "run-progress" && ev.Type != "provider-usage" && ev.Type != "session-runtime" {
+										patchedSteadyRun := false
+										if ev.Type == "run" && ev.Run != nil && ev.Run.ID != "" && !ev.Run.Superseded && ev.Run.Status == "running" {
+											h.nodesMu.Lock()
+											if n.view.Runs != nil {
+												runs := *n.view.Runs
+												for idx := range runs {
+													if runs[idx].ID == ev.Run.ID &&
+														runs[idx].Status == ev.Run.Status &&
+														runs[idx].SessionID == ev.Run.SessionID &&
+														runs[idx].ChatID == ev.Run.ChatID &&
+														runs[idx].Superseded == ev.Run.Superseded &&
+														runs[idx].Quiet == ev.Run.Quiet &&
+														runs[idx].CanPause == ev.Run.CanPause &&
+														runs[idx].CanSteer == ev.Run.CanSteer {
+														updated := slices.Clone(runs)
+														updated[idx] = *ev.Run
+														n.view.Runs = &updated
+														if ev.Conversation != nil && ev.Conversation.ID != "" {
+															for cIdx := range n.view.Conversations {
+																if n.view.Conversations[cIdx].ID == ev.Conversation.ID {
+																	cCopy := *ev.Conversation
+																	cCopy.NodeID = nodeID
+																	n.view.Conversations = slices.Clone(n.view.Conversations)
+																	n.view.Conversations[cIdx] = cCopy
+																	break
+																}
+															}
+														}
+														if ev.Sequence > n.view.Cursor {
+															n.view.Cursor = ev.Sequence
+														}
+														if n.view.SyncCursor != nil && ev.Sequence > n.view.SyncCursor.Sequence && (ev.Epoch == "" || ev.Epoch == n.view.SyncCursor.Epoch) {
+															sc := *n.view.SyncCursor
+															sc.Sequence = ev.Sequence
+															n.view.SyncCursor = &sc
+														}
+														patchedSteadyRun = true
+														break
+													}
+												}
+											}
+											h.nodesMu.Unlock()
+										}
+										if !patchedSteadyRun {
+											overviewDirty.Store(true)
+											n.pokeWatch()
+										}
 									}
 									if broker := h.getLocalRealtimeBroker(); broker != nil && nodeID != "" {
 										realtime.RouteRemoteEvent(broker, nodeID, ev)

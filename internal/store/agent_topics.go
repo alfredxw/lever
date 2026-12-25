@@ -71,54 +71,53 @@ GROUP BY session_id`, JSON(topicIDs))
 
 func (s *Store) loadTopicPreviews(ctx context.Context, tx *sql.Tx, entries []model.TimelineEntry, opts PageOptions) (map[string][]model.Run, error) {
 	previewIDs := make([]string, 0)
+	seen := make(map[string]struct{})
 	for _, item := range entries {
 		if isEntryCardKind(item.Kind, opts.IncludeMain) && item.ReplyCount > 0 && item.SessionID != "" {
-			previewIDs = append(previewIDs, item.SessionID)
+			if _, ok := seen[item.SessionID]; !ok {
+				seen[item.SessionID] = struct{}{}
+				previewIDs = append(previewIDs, item.SessionID)
+			}
 		}
 	}
 	if len(previewIDs) == 0 {
 		return nil, nil
 	}
 	previews := make(map[string][]model.Run, len(previewIDs))
-	const previewQuery = `SELECT ` + RunWithWaitingOn + ` FROM runs r
-LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'
-WHERE r.session_id=? AND r.position<? AND r.status NOT IN ('queued','steering','steered','cancelled')
-ORDER BY r.position DESC LIMIT 5`
-	stmt, err := tx.PrepareContext(ctx, previewQuery)
+	const batchPreviewQuery = `WITH ranked AS (
+  SELECT r.session_id AS sid, ` + RunWithWaitingOn + ` AS run_data,
+    ROW_NUMBER() OVER (PARTITION BY r.session_id ORDER BY r.position DESC) AS rn
+  FROM runs r
+  LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'
+  WHERE r.session_id IN (SELECT value FROM json_each(?))
+    AND r.position<?
+    AND r.status NOT IN ('queued','steering','steered','cancelled')
+)
+SELECT sid, run_data FROM ranked WHERE rn <= 5 ORDER BY sid, rn`
+	pRows, err := tx.QueryContext(ctx, batchPreviewQuery, JSON(previewIDs), int64(1)<<62)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	for _, sid := range previewIDs {
-		pRows, err := stmt.QueryContext(ctx, sid, int64(1)<<62)
+	for pRows.Next() {
+		var sid, raw string
+		if err := pRows.Scan(&sid, &raw); err != nil {
+			pRows.Close()
+			return nil, err
+		}
+		run, err := unmarshalRun(raw, opts.LazySteps)
 		if err != nil {
+			pRows.Close()
 			return nil, err
 		}
-		preview := make([]model.Run, 0, 5)
-		for pRows.Next() {
-			var raw string
-			if err := pRows.Scan(&raw); err != nil {
-				pRows.Close()
-				return nil, err
-			}
-			run, err := unmarshalRun(raw, opts.LazySteps)
-			if err != nil {
-				pRows.Close()
-				return nil, err
-			}
-			preview = append(preview, run)
-		}
-		if err := errors.Join(pRows.Err(), pRows.Close()); err != nil {
-			return nil, err
-		}
-		if len(preview) == 0 {
-			continue
-		}
-		previews[sid] = preview
+		previews[sid] = append(previews[sid], run)
+	}
+	if err := errors.Join(pRows.Err(), pRows.Close()); err != nil {
+		return nil, err
 	}
 	if !opts.LazyToolOutputs && len(previews) > 0 {
 		var offloaded []*model.Run
-		for _, preview := range previews {
+		for sid := range previews {
+			preview := previews[sid]
 			for i := range preview {
 				if hasOffloadedToolItems(&preview[i]) {
 					offloaded = append(offloaded, &preview[i])
