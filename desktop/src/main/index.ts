@@ -158,6 +158,27 @@ const hasInstanceLock = flags.noSingleInstance
 if (!hasInstanceLock) {
   app.quit();
 }
+let earlySidecarSetup: Promise<{ sidecarBinary: string; dataDir: string }> | null =
+  null;
+if (hasInstanceLock) {
+  // Start resolving the sidecar binary and data directory immediately in
+  // parallel with app.whenReady() to overlap Go process launch with Chromium init.
+  earlySidecarSetup = (async () => {
+    const sidecarBinary = resolveSidecarBinary({
+      explicit: flags.sidecar || undefined,
+      isPackaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+      appPath: app.getAppPath(),
+    });
+    const dataDir = await resolveDataDir(
+      sidecarBinary,
+      explicitDataDir || undefined,
+    );
+    return { sidecarBinary, dataDir };
+  })();
+  // Prevent unhandled rejection if app quits before boot() awaits this promise.
+  earlySidecarSetup.catch(() => {});
+}
 
 let activeLocale: DesktopLocale = "en-US";
 let logStream: WriteStream | null = null;
@@ -385,16 +406,22 @@ async function boot(): Promise<void> {
   let sidecarBinary: string;
   let dataDir: string;
   try {
-    sidecarBinary = resolveSidecarBinary({
-      explicit: flags.sidecar || undefined,
-      isPackaged: app.isPackaged,
-      resourcesPath: process.resourcesPath,
-      appPath: app.getAppPath(),
-    });
-    dataDir = await resolveDataDir(
-      sidecarBinary,
-      explicitDataDir || undefined,
-    );
+    const resolved = earlySidecarSetup
+      ? await earlySidecarSetup
+      : await (async () => {
+          const bin = resolveSidecarBinary({
+            explicit: flags.sidecar || undefined,
+            isPackaged: app.isPackaged,
+            resourcesPath: process.resourcesPath,
+            appPath: app.getAppPath(),
+          });
+          return {
+            sidecarBinary: bin,
+            dataDir: await resolveDataDir(bin, explicitDataDir || undefined),
+          };
+        })();
+    sidecarBinary = resolved.sidecarBinary;
+    dataDir = resolved.dataDir;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`lever: ${msg}\n`);
@@ -559,7 +586,6 @@ async function boot(): Promise<void> {
   }
 
   const attached = backend;
-  sharing.attach(attached.url, backendAuthHeaders(attached));
   const effectiveVersion = appVersion || attached.version;
   const dialogs = new DialogsService(
     sidecarBinary,
@@ -775,8 +801,21 @@ async function boot(): Promise<void> {
     });
   }
 
+  if (appQuitting) return;
+
+  // Create and start loading the main window BEFORE secondary services
+  // (tray/updater/menu/remote-desktop WS) so renderer HTML/JS loading overlaps
+  // with main-process peripheral initialization.
+  const openMainNow =
+    pendingSecondInstance || !tray.startInBackground(flags.background);
+  if (openMainNow) {
+    pendingSecondInstance = false;
+    ensureMainWindow();
+  }
+
   tray.start();
   updates.start();
+  sharing.attach(attached.url, backendAuthHeaders(attached));
 
   const onPowerResume = () => notifyBackendSystemResume("resume");
   const onScreenUnlock = () => notifyBackendSystemResume("unlock-screen");
@@ -790,12 +829,7 @@ async function boot(): Promise<void> {
   if (process.platform === "win32" && !app.isPackaged && flags.devOrigin) {
     listenForWindowsDevQuit(dataDir);
   }
-  if (appQuitting) return;
-
-  if (pendingSecondInstance || !tray.startInBackground(flags.background)) {
-    pendingSecondInstance = false;
-    ensureMainWindow();
-  } else {
+  if (!openMainNow) {
     tray.syncDockPolicy(false);
     writeLog("started in background tray mode");
   }

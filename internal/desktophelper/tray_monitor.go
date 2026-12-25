@@ -436,7 +436,11 @@ func (m *TrayMonitor) applyEvent(ev model.Event) (TrayStatusSummary, bool, *Tray
 		}
 	}
 	if ev.Run != nil && ev.Run.ID != "" {
-		m.runs[ev.Run.ID] = *ev.Run
+		if isActiveTrayRunStatus(ev.Run.Status) {
+			m.runs[ev.Run.ID] = *ev.Run
+		} else {
+			delete(m.runs, ev.Run.ID)
+		}
 		if ev.Run.Status == "completed" || ev.Run.Status == "failed" {
 			if m.mode == TrayStatusTextQuota || m.mode == TrayStatusTextToday {
 				m.triggerMetricsRefresh()

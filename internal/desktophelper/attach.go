@@ -8,6 +8,7 @@ import (
 	"io"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 
 	"lever/internal/host"
@@ -87,6 +88,7 @@ func RunAttach(ctx context.Context, cfg AttachConfig, stdin io.Reader, stdout io
 
 	var (
 		stateMu          sync.Mutex
+		emitTrayMu       sync.Mutex
 		mode             = cfg.TrayMode
 		dark             = cfg.TrayDark
 		zh               = cfg.TrayZh
@@ -98,6 +100,7 @@ func RunAttach(ctx context.Context, cfg AttachConfig, stdin io.Reader, stdout io
 		cachedLightPNG   string
 		cachedDarkPNG    string
 		cachedIconTmpl   bool
+		lastSentIconKey  string
 	)
 	if mode == "" {
 		mode = TrayStatusTextIcon
@@ -147,7 +150,20 @@ func RunAttach(ctx context.Context, cfg AttachConfig, stdin io.Reader, stdout io
 		return primaryB64, lightB64, darkB64, tmpl, FormatTrayTitle(curMode, s), FormatTrayTooltip(s, curZh)
 	}
 
+	iconKey := func(visual TrayIconVisual, curDark bool) string {
+		darkKey := "0"
+		if curDark {
+			darkKey = "1"
+		}
+		if visual == TrayIconIdle && runtime.GOOS == "darwin" {
+			darkKey = "t"
+		}
+		return strconv.Itoa(int(visual)) + ":" + darkKey
+	}
+
+	initialVisual := TrayVisualForSummary(summary)
 	iconPNG, iconLightPNG, iconDarkPNG, iconTmpl, title, tooltip := buildTrayPayload(summary, mode, dark, zh)
+	lastSentIconKey = iconKey(initialVisual, dark)
 	initialSummary := summary
 	emit(attachMessage{
 		Type:         "ready",
@@ -165,21 +181,31 @@ func RunAttach(ctx context.Context, cfg AttachConfig, stdin io.Reader, stdout io
 	})
 
 	emitTray := func() {
+		emitTrayMu.Lock()
+		defer emitTrayMu.Unlock()
 		stateMu.Lock()
 		s, curMode, curDark, curZh := summary, mode, dark, zh
+		nextKey := iconKey(TrayVisualForSummary(s), curDark)
+		sendIcon := nextKey != lastSentIconKey
+		if sendIcon {
+			lastSentIconKey = nextKey
+		}
 		stateMu.Unlock()
-		pngB64, lightB64, darkB64, tmpl, ttl, tip := buildTrayPayload(s, curMode, curDark, curZh)
 		cp := s
-		emit(attachMessage{
-			Type:         "tray",
-			Summary:      &cp,
-			IconPNG:      pngB64,
-			IconLightPNG: lightB64,
-			IconDarkPNG:  darkB64,
-			IconTemplate: tmpl,
-			Title:        ttl,
-			Tooltip:      tip,
-		})
+		msg := attachMessage{
+			Type:    "tray",
+			Summary: &cp,
+			Title:   FormatTrayTitle(curMode, s),
+			Tooltip: FormatTrayTooltip(s, curZh),
+		}
+		if sendIcon {
+			pngB64, lightB64, darkB64, tmpl := renderCachedIcons(TrayVisualForSummary(s), curDark)
+			msg.IconPNG = pngB64
+			msg.IconLightPNG = lightB64
+			msg.IconDarkPNG = darkB64
+			msg.IconTemplate = tmpl
+		}
+		emit(msg)
 	}
 
 	var monitor *TrayMonitor

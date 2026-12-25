@@ -201,12 +201,15 @@ export function attachDesktopBackend(
   });
 
   let closed = false;
+  // Pipe errors can arrive asynchronously after the sidecar has reported failure.
+  child.stdin?.on("error", (err) => {
+    if (!closed) opts.onLog?.(`[sidecar] stdin error: ${err.message}`);
+  });
   const close = () => {
     if (closed) return;
     closed = true;
     try {
-      child.stdin?.write('{"type":"quit"}\n');
-      child.stdin?.end();
+      if (child.stdin?.writable) child.stdin.end('{"type":"quit"}\n');
     } catch {
       // Pipe already closed.
     }

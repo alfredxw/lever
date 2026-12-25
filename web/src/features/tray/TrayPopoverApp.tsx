@@ -665,10 +665,13 @@ export function TrayPopoverApp() {
       setInitialSnapshotChecked(true);
       applyMainSnapshot(snap);
     });
-    const offTray = desktopEvents.leverTrayState.on(() => {
-      if (active) {
-        void queryClient.invalidateQueries({ queryKey: ["keep-awake-settings"] });
-      }
+    let lastKeepAwakeSig = "";
+    const offTray = desktopEvents.leverTrayState.on((nextState) => {
+      if (!active) return;
+      const sig = `${nextState?.summary?.keepAwakeMode ?? ""}|${nextState?.summary?.keepAwakeActive ?? ""}`;
+      if (sig === lastKeepAwakeSig) return;
+      lastKeepAwakeSig = sig;
+      void queryClient.invalidateQueries({ queryKey: ["keep-awake-settings"] });
     });
     const offVis = desktopEvents.leverTrayVisibility.on((ev) => {
       if (!active) return;

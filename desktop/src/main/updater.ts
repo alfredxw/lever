@@ -5,7 +5,7 @@ import {
   type ProgressInfo,
   type UpdateInfo,
 } from "electron-updater";
-import { mkdtempSync, rmdirSync } from "node:fs";
+import { mkdtemp, rmdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { UpdatePreferences, UpdateState } from "../shared/contract";
 import { formatReleaseNotes, macAppBundlePath } from "../shared/validation";
@@ -39,12 +39,12 @@ function resolveInstallParentDir(): string | null {
   return null;
 }
 
-function isInstallDirWritable(): boolean {
+async function isInstallDirWritable(): Promise<boolean> {
   const dir = resolveInstallParentDir();
   if (!dir) return false;
   try {
-    const probe = mkdtempSync(join(dir, ".lever-update-probe-"));
-    rmdirSync(probe);
+    const probe = await mkdtemp(join(dir, ".lever-update-probe-"));
+    await rmdir(probe);
     return true;
   } catch {
     return false;
@@ -71,6 +71,8 @@ export class UpdatesService {
 
   private supported: boolean;
   private disabledReason: string | undefined;
+  private writabilityChecked = false;
+  private stopped = false;
   private openPending = false;
   private checkInFlight = false;
   private installing = false;
@@ -97,16 +99,12 @@ export class UpdatesService {
     if (opts.isDev || !app.isPackaged) {
       this.supported = false;
       this.disabledReason = "dev";
-    } else if (
-      (process.platform === "darwin" || process.platform === "win32") &&
-      !isInstallDirWritable()
-    ) {
-      this.supported = false;
-      this.disabledReason = "unwritable";
+      this.writabilityChecked = true;
     } else {
       this.supported =
         process.platform === "darwin" || process.platform === "win32";
       this.disabledReason = this.supported ? undefined : "unsupported";
+      this.writabilityChecked = !this.supported;
     }
     this.loadPersisted();
   }
@@ -201,16 +199,38 @@ export class UpdatesService {
 
   start(): void {
     if (!this.supported) return;
-    this.applyUpdaterConfig();
-    this.wireListeners();
-    this.scheduleNext(FIRST_CHECK_DELAY_MS);
-    this.resumeHandler = () => {
-      this.scheduleFromTimestamps();
+    this.stopped = false;
+    const activate = () => {
+      if (this.stopped || !this.supported) return;
+      this.applyUpdaterConfig();
+      this.wireListeners();
+      this.scheduleNext(FIRST_CHECK_DELAY_MS);
+      this.resumeHandler = () => {
+        this.scheduleFromTimestamps();
+      };
+      powerMonitor.on("resume", this.resumeHandler);
     };
-    powerMonitor.on("resume", this.resumeHandler);
+    if (this.writabilityChecked) {
+      activate();
+      return;
+    }
+    // Probe install-dir writability asynchronously so cold startup never
+    // blocks the main thread on AV/Gatekeeper filesystem checks.
+    void isInstallDirWritable().then((writable) => {
+      this.writabilityChecked = true;
+      if (this.stopped) return;
+      if (!writable) {
+        this.supported = false;
+        this.disabledReason = "unwritable";
+        this.emitState();
+        return;
+      }
+      activate();
+    });
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;

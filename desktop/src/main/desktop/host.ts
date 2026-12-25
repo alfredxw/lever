@@ -425,12 +425,13 @@ export function desktopHost(binary: string, zh: () => boolean) {
         ws.terminate();
         return;
       }
-      if (active && !active.system) {
-        const caps = capabilities();
+      if (!active) return;
+      const caps = capabilities();
+      if (!active.system) {
         if (!caps.capture) end("capture");
         else if (active.control && !caps.input) end("input");
       }
-      if (policy.mode !== "off") report();
+      if (policy.mode !== "off") send({ type: "status", caps });
     }, 4000);
     ws.on("ping", () => {
       lastPing = Date.now();

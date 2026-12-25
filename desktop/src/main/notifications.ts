@@ -117,7 +117,15 @@ export class NotificationsService {
   ): void {
     if (this.active.size >= MAX_ACTIVE_NOTIFICATIONS) {
       const oldest = this.active.values().next().value;
-      if (oldest) this.active.delete(oldest);
+      if (oldest) {
+        this.active.delete(oldest);
+        for (const [key, entry] of this.activeById) {
+          if (entry === oldest) {
+            this.activeById.delete(key);
+            break;
+          }
+        }
+      }
     }
 
     const canInline =

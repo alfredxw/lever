@@ -215,6 +215,7 @@ export class TrayService {
   private flyoutLoaded = false;
   private flyoutFocusNext = false;
   private pendingFlyoutShow: { focusComposer: boolean } | null = null;
+  private cancelPendingFlyoutReveal: (() => void) | null = null;
   private suppressNextTrayClickUntil = 0;
 
   private mainWindow: BrowserWindow | null = null;
@@ -465,7 +466,17 @@ export class TrayService {
       updateVersion: this.summary.updateVersion,
     };
     this.summary = nextSummary;
-    this.visual = { ...payload, summary: nextSummary };
+    this.visual = payload.iconPng
+      ? { ...payload, summary: nextSummary }
+      : {
+          ...this.visual,
+          ...payload,
+          iconPng: this.visual.iconPng,
+          iconLightPng: this.visual.iconLightPng,
+          iconDarkPng: this.visual.iconDarkPng,
+          iconTemplate: this.visual.iconTemplate,
+          summary: nextSummary,
+        };
     this.syncNativeTray();
     if (emit) {
       this.emitState();
@@ -865,6 +876,9 @@ export class TrayService {
           visible: true,
           focusComposer: pending.focusComposer,
         });
+        if (this.attentionSnapshot) {
+          wc.send("lever:tray-snapshot", this.attentionSnapshot);
+        }
       }
     });
 
@@ -904,6 +918,9 @@ export class TrayService {
       }
       if (!wc.isDestroyed()) {
         wc.send("lever:tray-visibility", { visible: true, focusComposer });
+        if (this.attentionSnapshot) {
+          wc.send("lever:tray-snapshot", this.attentionSnapshot);
+        }
       }
     });
     win.on("hide", () => {
@@ -934,11 +951,42 @@ export class TrayService {
     const win = this.ensureFlyout();
     if (!win) return;
     this.positionFlyout(win, clickedBounds);
-    win.show();
-    win.focus();
-    if (!win.webContents.isDestroyed()) {
-      win.webContents.send("lever:tray-state", this.state());
+    const reveal = () => {
+      if (this.quitting || this.flyout !== win || win.isDestroyed()) return;
+      const wasVisible = win.isVisible();
+      this.positionFlyout(win, clickedBounds);
+      win.show();
+      win.focus();
+      if (!win.webContents.isDestroyed()) {
+        win.webContents.send("lever:tray-state", this.state());
+        if (wasVisible && this.attentionSnapshot) {
+          win.webContents.send("lever:tray-snapshot", this.attentionSnapshot);
+        }
+      }
+    };
+    this.cancelPendingFlyoutReveal?.();
+    if (this.flyoutLoaded) {
+      reveal();
+      return;
     }
+    let settled = false;
+    const cancelReveal = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(fallbackTimer);
+      win.off("ready-to-show", finishReveal);
+      if (this.cancelPendingFlyoutReveal === cancelReveal) {
+        this.cancelPendingFlyoutReveal = null;
+      }
+    };
+    const finishReveal = () => {
+      if (settled) return;
+      cancelReveal();
+      reveal();
+    };
+    const fallbackTimer = setTimeout(finishReveal, 450);
+    this.cancelPendingFlyoutReveal = cancelReveal;
+    win.once("ready-to-show", finishReveal);
   }
 
   private showContextMenu(): void {
@@ -1081,6 +1129,7 @@ export class TrayService {
     if (
       this.flyout &&
       !this.flyout.isDestroyed() &&
+      this.flyout.isVisible() &&
       !this.flyout.webContents.isDestroyed()
     ) {
       this.flyout.webContents.send("lever:tray-snapshot", snapshot);
