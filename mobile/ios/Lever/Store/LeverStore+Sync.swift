@@ -6675,93 +6675,127 @@ extension LeverStore {
         var structuralFullChat = Set<String>()
         var activityNotified = Set<String>()
 
+        // Group envelopes by resolved chat key so each chat's record array is
+        // mutated at most once per 80ms batch instead of copying per envelope.
+        var groupedOrder: [String] = []
+        var groupedByChatKey: [String: [PeerLiveProgressEnvelope]] = [:]
+        groupedByChatKey.reserveCapacity(min(batch.count, 4))
         for env in batch {
-            guard let runId = env.event.runId, let patch = env.event.progress else { continue }
+            guard env.event.runId != nil, env.event.progress != nil else { continue }
             let cKey = resolvedChatKey(deviceId: env.nodeId, chatId: env.chatId)
-            let revKey = "\(cKey)|\(runId)|\(patch.id)"
-            let rev = patch.rev ?? 0
-            let prevRev = latestProgressRevByKey[revKey] ?? 0
-            if rev > 0 && rev < prevRev {
-                continue
+            if groupedByChatKey[cKey] == nil {
+                groupedOrder.append(cKey)
             }
+            groupedByChatKey[cKey, default: []].append(env)
+        }
 
-            let updateResult: (applied: Bool, becameVisible: Bool, sessionId: String?, nextText: String)? = mutateChatRecords(forKey: cKey) { records in
-                guard let rIdx = records.firstIndex(where: { $0.kind == "run" && $0.id == runId && $0.status == "running" }),
-                      let iIdx = records[rIdx].items?.firstIndex(where: { $0.id == patch.id && $0.kind == patch.kind && $0.status == "running" }) else {
-                    return (false, false, nil, "")
+        struct AppliedItemDelta {
+            let env: PeerLiveProgressEnvelope
+            let runId: String
+            let itemId: String
+            let kind: String
+            let becameVisible: Bool
+            let sessionId: String?
+            let nextText: String
+        }
+
+        for cKey in groupedOrder {
+            guard let group = groupedByChatKey[cKey], !group.isEmpty else { continue }
+            let appliedDeltas: [AppliedItemDelta] = mutateChatRecords(forKey: cKey) { records in
+                var deltas: [AppliedItemDelta] = []
+                deltas.reserveCapacity(group.count)
+                for env in group {
+                    guard let runId = env.event.runId, let patch = env.event.progress else { continue }
+                    let revKey = "\(cKey)|\(runId)|\(patch.id)"
+                    let rev = patch.rev ?? 0
+                    let prevRev = latestProgressRevByKey[revKey] ?? 0
+                    if rev > 0 && rev < prevRev {
+                        continue
+                    }
+                    guard let rIdx = records.firstIndex(where: { $0.kind == "run" && $0.id == runId && $0.status == "running" }),
+                          let iIdx = records[rIdx].items?.firstIndex(where: { $0.id == patch.id && $0.kind == patch.kind && $0.status == "running" }) else {
+                        continue
+                    }
+                    let currentText = records[rIdx].items![iIdx].text ?? ""
+                    let nextText: String
+                    if let fullText = patch.text, !fullText.isEmpty {
+                        if rev == 0 && fullText.utf8.count < currentText.utf8.count {
+                            continue
+                        }
+                        nextText = fullText
+                    } else if let delta = patch.delta, !delta.isEmpty {
+                        let offset = patch.offset ?? 0
+                        guard offset >= 0,
+                              let splitIdx = currentText.utf16.index(
+                                  currentText.utf16.startIndex,
+                                  offsetBy: offset,
+                                  limitedBy: currentText.utf16.endIndex
+                              ),
+                              let prefix = String(currentText.utf16[..<splitIdx]) else {
+                            continue
+                        }
+                        nextText = prefix + delta
+                        if rev == 0 && nextText.utf8.count < currentText.utf8.count {
+                            continue
+                        }
+                    } else {
+                        let base = patch.base ?? ""
+                        let append = patch.append ?? ""
+                        nextText = base + append
+                        guard currentText.hasPrefix(base),
+                              nextText.hasPrefix(currentText) else {
+                            continue
+                        }
+                    }
+                    if rev > 0 {
+                        if latestProgressRevByKey.count > 256 {
+                            latestProgressRevByKey.removeAll(keepingCapacity: true)
+                        }
+                        latestProgressRevByKey[revKey] = rev
+                    }
+                    if nextText.utf8.count == currentText.utf8.count && nextText == currentText {
+                        continue
+                    }
+                    let wasVisible = currentText.hasNonWhitespace
+                    let isNowVisible = nextText.hasNonWhitespace
+                    records[rIdx].items![iIdx].text = nextText
+                    deltas.append(AppliedItemDelta(
+                        env: env,
+                        runId: runId,
+                        itemId: patch.id,
+                        kind: patch.kind,
+                        becameVisible: !wasVisible && isNowVisible,
+                        sessionId: records[rIdx].sessionId,
+                        nextText: nextText
+                    ))
                 }
-                let currentText = records[rIdx].items![iIdx].text ?? ""
-                let nextText: String
-                if let fullText = patch.text, !fullText.isEmpty {
-                    if rev == 0 && fullText.utf8.count < currentText.utf8.count {
-                        return (false, false, nil, "")
-                    }
-                    nextText = fullText
-                } else if let delta = patch.delta, !delta.isEmpty {
-                    // Checkpoint-anchored UTF-16 offset + delta: O(N) wire size.
-                    // If local text has not reached offset yet, skip without advancing
-                    // latestProgressRevByKey so the next frame applies after checkpoint.
-                    let offset = patch.offset ?? 0
-                    guard offset >= 0,
-                          let splitIdx = currentText.utf16.index(
-                              currentText.utf16.startIndex,
-                              offsetBy: offset,
-                              limitedBy: currentText.utf16.endIndex
-                          ),
-                          let prefix = String(currentText.utf16[..<splitIdx]) else {
-                        return (false, false, nil, "")
-                    }
-                    nextText = prefix + delta
-                    if rev == 0 && nextText.utf8.count < currentText.utf8.count {
-                        return (false, false, nil, "")
+                return deltas
+            } ?? []
+
+            for delta in appliedDeltas {
+                updateLiveItemTextIfPresent(runId: delta.runId, itemId: delta.itemId, text: delta.nextText)
+                if delta.kind == "text", let sid = delta.sessionId, !sid.isEmpty, delta.nextText.hasNonWhitespace {
+                    updateLiveTopicPreview(
+                        deviceId: delta.env.nodeId,
+                        sessionId: sid,
+                        itemKey: "a:\(delta.runId):\(delta.itemId)",
+                        rawText: delta.nextText,
+                        isUser: false
+                    )
+                }
+
+                if delta.becameVisible {
+                    if let sid = delta.sessionId, !sid.isEmpty {
+                        structuralDirty[cKey, default: []].insert(sid)
+                    } else {
+                        structuralFullChat.insert(cKey)
                     }
                 } else {
-                    let base = patch.base ?? ""
-                    let append = patch.append ?? ""
-                    nextText = base + append
-                    guard currentText.hasPrefix(base),
-                          nextText.hasPrefix(currentText) else {
-                        return (false, false, nil, "")
+                    timelineSnapshotTextDirtyKeys.insert(cKey)
+                    let activityKey = "\(cKey)|\(delta.sessionId ?? "")"
+                    if activityNotified.insert(activityKey).inserted {
+                        notifyLiveTextActivity(chatKey: cKey, sessionId: delta.sessionId)
                     }
-                }
-                if rev > 0 {
-                    if latestProgressRevByKey.count > 256 {
-                        latestProgressRevByKey.removeAll(keepingCapacity: true)
-                    }
-                    latestProgressRevByKey[revKey] = rev
-                }
-                if nextText.utf8.count == currentText.utf8.count && nextText == currentText {
-                    return (false, false, nil, "")
-                }
-                let wasVisible = currentText.hasNonWhitespace
-                let isNowVisible = nextText.hasNonWhitespace
-                records[rIdx].items![iIdx].text = nextText
-                return (true, !wasVisible && isNowVisible, records[rIdx].sessionId, nextText)
-            }
-
-            guard let result = updateResult, result.applied else { continue }
-            updateLiveItemTextIfPresent(runId: runId, itemId: patch.id, text: result.nextText)
-            if patch.kind == "text", let sid = result.sessionId, !sid.isEmpty, result.nextText.hasNonWhitespace {
-                updateLiveTopicPreview(
-                    deviceId: env.nodeId,
-                    sessionId: sid,
-                    itemKey: "a:\(runId):\(patch.id)",
-                    rawText: result.nextText,
-                    isUser: false
-                )
-            }
-
-            if result.becameVisible {
-                if let sid = result.sessionId, !sid.isEmpty {
-                    structuralDirty[cKey, default: []].insert(sid)
-                } else {
-                    structuralFullChat.insert(cKey)
-                }
-            } else {
-                timelineSnapshotTextDirtyKeys.insert(cKey)
-                let activityKey = "\(cKey)|\(result.sessionId ?? "")"
-                if activityNotified.insert(activityKey).inserted {
-                    notifyLiveTextActivity(chatKey: cKey, sessionId: result.sessionId)
                 }
             }
         }

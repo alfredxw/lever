@@ -17,7 +17,19 @@ internal class LiveTextProgress {
         revisions.clear()
     }
 
-    fun apply(chatKey: String, records: List<ArchiveRecord>, event: PeerLiveProgressEvent): List<ArchiveRecord>? {
+    internal data class ApplyResult(
+        val records: List<ArchiveRecord>,
+        val runId: String,
+        val itemId: String,
+        val kind: String,
+        val previousText: String,
+        val nextText: String,
+    )
+
+    fun apply(chatKey: String, records: List<ArchiveRecord>, event: PeerLiveProgressEvent): List<ArchiveRecord>? =
+        applyDetailed(chatKey, records, event)?.records
+
+    fun applyDetailed(chatKey: String, records: List<ArchiveRecord>, event: PeerLiveProgressEvent): ApplyResult? {
         val patch = event.progress ?: return null
         val runId = event.runId ?: return null
         if (runId.isBlank() || patch.id.isBlank() || patch.kind.isBlank()) return null
@@ -60,7 +72,15 @@ internal class LiveTextProgress {
         if (current == next) return null
         val updated = items.toMutableList()
         updated[itemIndex] = item.copy(text = next)
-        return records.toMutableList().also { it[index] = run.copy(items = updated) }
+        val nextRecords = records.toMutableList().also { it[index] = run.copy(items = updated) }
+        return ApplyResult(
+            records = nextRecords,
+            runId = runId,
+            itemId = patch.id,
+            kind = patch.kind,
+            previousText = current,
+            nextText = next,
+        )
     }
 
     companion object {

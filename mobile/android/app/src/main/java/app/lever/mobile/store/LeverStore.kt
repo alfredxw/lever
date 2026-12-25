@@ -30,6 +30,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -506,20 +509,57 @@ class LeverStore(context: Context) {
         scope.launch { refreshCloudSummary(cachedFirst = true, includeSecurity = false) }
     }
 
+    private sealed interface DecodedControlEvent {
+        data class Raw(val event: CoreEvent) : DecodedControlEvent
+        data class Node(val signal: PeerSignalEvent?) : DecodedControlEvent
+        data class Chat(val envelope: PeerChatStreamEnvelope) : DecodedControlEvent
+    }
+
     private fun observeCoreEvents() {
         controlEventsJob?.cancel()
         controlEventsJob = scope.launch {
-            LeverBridge.controlEvents.collect { event ->
-                handleCoreEvent(event)
-            }
+            LeverBridge.controlEvents
+                .mapNotNull { event ->
+                    when (event.kind) {
+                        "node_event" -> {
+                            val sig = if (event.payload.isNotBlank()) {
+                                runCatching { LeverJson.decodeFromString(PeerSignalEvent.serializer(), event.payload) }.getOrNull()
+                            } else {
+                                null
+                            }
+                            DecodedControlEvent.Node(sig)
+                        }
+                        "chat_event" -> {
+                            val env = runCatching {
+                                LeverJson.decodeFromString(PeerChatStreamEnvelope.serializer(), event.payload)
+                            }.getOrNull() ?: return@mapNotNull null
+                            DecodedControlEvent.Chat(env)
+                        }
+                        else -> DecodedControlEvent.Raw(event)
+                    }
+                }
+                .flowOn(Dispatchers.Default)
+                .collect { decoded ->
+                    when (decoded) {
+                        is DecodedControlEvent.Raw -> handleCoreEvent(decoded.event)
+                        is DecodedControlEvent.Node -> handleDecodedNodeEvent(decoded.signal)
+                        is DecodedControlEvent.Chat -> applyChatStreamEvent(decoded.envelope)
+                    }
+                }
         }
         ephemeralEventsJob?.cancel()
         ephemeralEventsJob = scope.launch {
-            LeverBridge.ephemeralEvents.collect { event ->
-                if (event.kind == "run_progress") {
-                    handleCoreEvent(event)
+            LeverBridge.ephemeralEvents
+                .filter { it.kind == "run_progress" }
+                .mapNotNull { event ->
+                    runCatching {
+                        LeverJson.decodeFromString(PeerLiveProgressEnvelope.serializer(), event.payload)
+                    }.getOrNull()
                 }
-            }
+                .flowOn(Dispatchers.Default)
+                .collect { env ->
+                    applyLiveTextProgress(env)
+                }
         }
     }
 
@@ -537,6 +577,24 @@ class LeverStore(context: Context) {
                 } else {
                     null
                 }
+                handleDecodedNodeEvent(sig)
+            }
+            "run_progress" -> {
+                val env = runCatching {
+                    LeverJson.decodeFromString(PeerLiveProgressEnvelope.serializer(), event.payload)
+                }.getOrNull() ?: return
+                applyLiveTextProgress(env)
+            }
+            "chat_event" -> {
+                val env = runCatching {
+                    LeverJson.decodeFromString(PeerChatStreamEnvelope.serializer(), event.payload)
+                }.getOrNull() ?: return
+                applyChatStreamEvent(env)
+            }
+        }
+    }
+
+    private fun handleDecodedNodeEvent(sig: PeerSignalEvent?) {
                 if (sig == null) {
                     refreshAll(silent = true)
                     return
@@ -698,20 +756,6 @@ class LeverStore(context: Context) {
                 } else {
                     refreshAll(silent = true)
                 }
-            }
-            "run_progress" -> {
-                val env = runCatching {
-                    LeverJson.decodeFromString(PeerLiveProgressEnvelope.serializer(), event.payload)
-                }.getOrNull() ?: return
-                applyLiveTextProgress(env)
-            }
-            "chat_event" -> {
-                val env = runCatching {
-                    LeverJson.decodeFromString(PeerChatStreamEnvelope.serializer(), event.payload)
-                }.getOrNull() ?: return
-                applyChatStreamEvent(env)
-            }
-        }
     }
 
     private fun applyRemoteReadEvent(
@@ -911,12 +955,59 @@ class LeverStore(context: Context) {
     private fun isViewingConversation(key: String, topicId: String? = null): Boolean =
         isAppForeground && _state.value.showsConversation(key, topicId)
 
+    private val liveItemTextFlows = ConcurrentHashMap<String, MutableStateFlow<String>>()
+
+    fun liveItemTextFlow(runId: String, itemId: String, fallbackText: String): StateFlow<String> {
+        val key = "$runId:$itemId"
+        val existing = liveItemTextFlows[key]
+        if (existing != null) {
+            if (fallbackText.length > existing.value.length && fallbackText.startsWith(existing.value)) {
+                existing.value = fallbackText
+            }
+            return existing.asStateFlow()
+        }
+        val created = MutableStateFlow(fallbackText)
+        val raced = liveItemTextFlows.putIfAbsent(key, created)
+        if (liveItemTextFlows.size > 128) {
+            liveItemTextFlows.keys.firstOrNull { it != key }?.let { liveItemTextFlows.remove(it) }
+        }
+        return (raced ?: created).asStateFlow()
+    }
+
+    private fun syncLiveItemTextFlows(run: ArchiveRecord) {
+        val prefix = "${run.id}:"
+        if (isTerminalRunStatus(run.status) || run.superseded == true) {
+            liveItemTextFlows.keys.removeAll { it.startsWith(prefix) }
+            return
+        }
+        run.items.orEmpty().forEach { item ->
+            if (item.id.isNotBlank()) {
+                val flow = liveItemTextFlows["${run.id}:${item.id}"] ?: return@forEach
+                val next = item.text.orEmpty()
+                if (flow.value != next) {
+                    flow.value = next
+                }
+            }
+        }
+    }
+
     private fun applyLiveTextProgress(env: PeerLiveProgressEnvelope) {
         val key = chatKey(env.nodeId, env.chatId, streamIsPrivate(env.nodeId, env.chatId))
         val records = chatRecordsByKey[key] ?: return
-        chatRecordsByKey[key] = liveProgress.apply(key, records, env.event) ?: return
-        // Coalesce timeline projection rebuilds (~50ms) so streaming stays silky smooth without
-        // re-sorting the full timeline every 16ms.
+        val applied = liveProgress.applyDetailed(key, records, env.event) ?: return
+        chatRecordsByKey[key] = applied.records
+        val flowKey = "${applied.runId}:${applied.itemId}"
+        val existingFlow = liveItemTextFlows[flowKey]
+        if (existingFlow != null) {
+            existingFlow.value = applied.nextText
+        }
+        // When an already-visible streaming text leaf is observing its dedicated
+        // StateFlow, push the delta directly to that leaf without rebuilding
+        // TimelineSnapshot or recomposing RootContainer / ComposerBar.
+        if (applied.kind == "text" && applied.previousText.isNotBlank() && applied.nextText.isNotBlank() && existingFlow != null) {
+            return
+        }
+        // Coalesce structural/fallback timeline projection rebuilds (~50ms).
         if (liveTimelineJob?.isActive == true) return
         liveTimelineJob = scope.launch {
             delay(50)
@@ -1139,6 +1230,7 @@ class LeverStore(context: Context) {
             val i = list.indexOfFirst { it.kind == "run" && it.id == rawRec.id }
             val rec = if (i >= 0) LiveTextProgress.preserveActiveRunProgress(list[i], rawRec) else rawRec
             if (i >= 0) list[i] = rec else list.add(rec)
+            syncLiveItemTextFlows(rec)
             persisted.add(rec)
             changed = true
             if (isTerminalRunStatus(rec.status) || rec.superseded == true) {
@@ -5699,6 +5791,8 @@ class LeverStore(context: Context) {
                 localReadCursors = localReadCursors,
             )
         }
+        val drawer = computeActiveDrawer(st)
+        val timeline = computeActiveTimeline(st)
         _state.update {
             it.copy(
                 feedRows = rows,
@@ -5707,18 +5801,18 @@ class LeverStore(context: Context) {
                 totalRunning = rows.count { r -> r.isRunning },
                 pendingAttentionRequests = attentionRequests,
                 masterPadSummary = masterPad,
+                activeDrawer = drawer ?: it.activeDrawer,
+                activeTimeline = timeline ?: it.activeTimeline,
             )
         }
-        rebuildActiveDrawer()
-        rebuildActiveTimeline()
     }
 
-    private fun rebuildActiveDrawer() {
-        val topicRoute = _state.value.activeTopicRoute
-        val chatRoute = _state.value.activeChatRoute
-        val deviceId = topicRoute?.deviceId ?: chatRoute?.deviceId ?: return
-        val agentId = topicRoute?.agentId ?: chatRoute?.agentId ?: return
-        val drawer = LeverStoreProjections.buildAgentDrawerData(
+    private fun computeActiveDrawer(st: LeverUiState): AgentDrawerData? {
+        val topicRoute = st.activeTopicRoute
+        val chatRoute = st.activeChatRoute
+        val deviceId = topicRoute?.deviceId ?: chatRoute?.deviceId ?: return null
+        val agentId = topicRoute?.agentId ?: chatRoute?.agentId ?: return null
+        return LeverStoreProjections.buildAgentDrawerData(
             deviceId = deviceId,
             agentId = agentId,
             indexRecords = indexByDevice[deviceId].orEmpty(),
@@ -5726,15 +5820,19 @@ class LeverStore(context: Context) {
             localClearedCursors = localClearedCursors,
             localRestoreBase = localRestoreBase,
             localPinOverrides = localPinOverrides,
-            composerDrafts = _state.value.composerDrafts,
-            topicSortPreference = _state.value.topicSortPreference,
+            composerDrafts = st.composerDrafts,
+            topicSortPreference = st.topicSortPreference,
             watchedSessions = activeWatchedSessionIdsByDevice[deviceId].orEmpty(),
         )
+    }
+
+    private fun rebuildActiveDrawer() {
+        val drawer = computeActiveDrawer(_state.value) ?: return
         _state.update { it.copy(activeDrawer = drawer) }
     }
 
-    private fun rebuildActiveTimeline() {
-        val topicRoute = _state.value.activeTopicRoute
+    private fun computeActiveTimeline(st: LeverUiState): TimelineSnapshot? {
+        val topicRoute = st.activeTopicRoute
         if (topicRoute != null) {
             val key = chatKey(topicRoute.deviceId, topicRoute.chatId, topicRoute.isPrivate)
             val tKey = "$key|${topicRoute.topicId}"
@@ -5746,7 +5844,7 @@ class LeverStore(context: Context) {
             // Overlay authoritative /overview session state on top of detail records so unpin/restore/idle updates take effect.
             val combinedRecords = if (indexForChat.isEmpty()) detailRecords else mergeChatRecords(detailRecords, indexForChat, preserveLiveStatus = false)
             val combinedQueued = (queuedRunsByKey[key].orEmpty() + queuedRunsByTopicKey[tKey].orEmpty()).distinctBy { it.id }
-            val snap = LeverStoreProjections.buildTimelineSnapshot(
+            return LeverStoreProjections.buildTimelineSnapshot(
                 deviceId = topicRoute.deviceId,
                 chatId = topicRoute.chatId,
                 agentId = topicRoute.agentId,
@@ -5758,14 +5856,12 @@ class LeverStore(context: Context) {
                 localClearedCursors = localClearedCursors,
                 localRestoreBase = localRestoreBase,
                 localPinOverrides = localPinOverrides,
-                composerDrafts = _state.value.composerDrafts,
+                composerDrafts = st.composerDrafts,
                 watchedSessions = activeWatchedSessionIdsByDevice[topicRoute.deviceId].orEmpty(),
             )
-            _state.update { it.copy(activeTimeline = snap) }
-            return
         }
 
-        val route = _state.value.activeChatRoute ?: return
+        val route = st.activeChatRoute ?: return null
         if (route.scope == ChatViewScope.ALL_SESSIONS) {
             val indexRecords = indexByDevice[route.deviceId].orEmpty()
             val agentChats = indexRecords.filter { it.kind == "chat" && it.agentId == route.agentId }
@@ -5782,7 +5878,7 @@ class LeverStore(context: Context) {
             val byChatComps = agentChats.associate { ch ->
                 ch.id to comparisonsByKey[chatKey(route.deviceId, ch.id, ch.isPrivate)].orEmpty()
             }
-            val snap = LeverStoreProjections.buildAgentSessionsSnapshot(
+            return LeverStoreProjections.buildAgentSessionsSnapshot(
                 deviceId = route.deviceId,
                 agentId = route.agentId,
                 indexRecords = indexRecords,
@@ -5794,11 +5890,9 @@ class LeverStore(context: Context) {
                 localClearedCursors = localClearedCursors,
                 localRestoreBase = localRestoreBase,
                 localPinOverrides = localPinOverrides,
-                composerDrafts = _state.value.composerDrafts,
+                composerDrafts = st.composerDrafts,
                 watchedSessions = activeWatchedSessionIdsByDevice[route.deviceId].orEmpty(),
             )
-            _state.update { it.copy(activeTimeline = snap) }
-            return
         }
 
         val key = route.chatId?.let { chatKey(route.deviceId, it, route.isPrivate) }
@@ -5809,7 +5903,7 @@ class LeverStore(context: Context) {
         }.orEmpty()
         val detailRecords = key?.let { chatRecordsByKey[it] }.orEmpty()
         val combinedRecords = if (indexSessions.isEmpty()) detailRecords else mergeChatRecords(detailRecords, indexSessions, preserveLiveStatus = false)
-        val snap = LeverStoreProjections.buildTimelineSnapshot(
+        return LeverStoreProjections.buildTimelineSnapshot(
             deviceId = route.deviceId,
             chatId = route.chatId,
             agentId = route.agentId,
@@ -5821,9 +5915,13 @@ class LeverStore(context: Context) {
             localClearedCursors = localClearedCursors,
             localRestoreBase = localRestoreBase,
             localPinOverrides = localPinOverrides,
-            composerDrafts = _state.value.composerDrafts,
+            composerDrafts = st.composerDrafts,
             watchedSessions = activeWatchedSessionIdsByDevice[route.deviceId].orEmpty(),
         )
+    }
+
+    private fun rebuildActiveTimeline() {
+        val snap = computeActiveTimeline(_state.value) ?: return
         _state.update { it.copy(activeTimeline = snap) }
     }
 

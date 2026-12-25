@@ -89,17 +89,91 @@ object MarkdownBlockParser {
     private val bulletRegex = Regex("^\\s*[-*+]\\s+(.*)$")
     private val tableSepRegex = Regex("^\\|?(\\s*:?-+:?\\s*\\|)+\\s*:?-+:?\\s*\\|?$")
 
+    /**
+     * Splits streaming Markdown at the last top-level blank line outside any
+     * fenced code block so already-finished paragraphs/code blocks can reuse
+     * [completeCache] instead of re-parsing the full document on every token.
+     */
+    fun splitStreamingStablePrefix(source: String): Pair<String, String> {
+        var inFence = false
+        var fenceChar = ' '
+        var fenceLen = 0
+        var lastSafeSplit = -1
+        var i = 0
+        val n = source.length
+        var prevLineBlank = false
+
+        while (i < n) {
+            val lineStart = i
+            var lineEnd = source.indexOf('\n', i)
+            if (lineEnd < 0) lineEnd = n
+            var trimStart = lineStart
+            while (trimStart < lineEnd && (source[trimStart] == ' ' || source[trimStart] == '\t' || source[trimStart] == '\r')) {
+                trimStart++
+            }
+            var trimEnd = lineEnd
+            while (trimEnd > trimStart && (source[trimEnd - 1] == ' ' || source[trimEnd - 1] == '\t' || source[trimEnd - 1] == '\r')) {
+                trimEnd--
+            }
+            val lineLen = trimEnd - trimStart
+            if (lineLen == 0) {
+                if (!inFence && lineStart > 0 && !prevLineBlank) {
+                    lastSafeSplit = if (lineEnd < n) lineEnd + 1 else lineEnd
+                }
+                prevLineBlank = true
+            } else {
+                prevLineBlank = false
+                val first = source[trimStart]
+                if (first == '`' || first == '~') {
+                    var run = 0
+                    while (trimStart + run < trimEnd && source[trimStart + run] == first) run++
+                    if (run >= 3) {
+                        if (!inFence) {
+                            inFence = true
+                            fenceChar = first
+                            fenceLen = run
+                        } else if (first == fenceChar && run >= fenceLen && trimStart + run == trimEnd) {
+                            inFence = false
+                        }
+                    }
+                }
+            }
+            i = if (lineEnd < n) lineEnd + 1 else n
+        }
+        if (lastSafeSplit <= 0 || lastSafeSplit >= n) {
+            return "" to source
+        }
+        return source.substring(0, lastSafeSplit) to source.substring(lastSafeSplit)
+    }
+
     fun parseCached(source: String, isStreaming: Boolean): List<MarkdownBlock> {
-        val text = if (isStreaming) StreamingMarkdownNormalizer.normalize(source.trim()) else source.trim()
-        if (text.isEmpty()) return emptyList()
+        val trimmed = source.trim()
+        if (trimmed.isEmpty()) return emptyList()
         if (!isStreaming) {
-            completeCache.get(text)?.let { return it }
+            completeCache.get(trimmed)?.let { return it }
+            val parsed = parse(trimmed)
+            completeCache.put(trimmed, parsed)
+            return parsed
         }
-        val parsed = parse(text)
-        if (!isStreaming) {
-            completeCache.put(text, parsed)
+        val (stablePrefix, activeTail) = splitStreamingStablePrefix(trimmed)
+        if (stablePrefix.isEmpty()) {
+            val normalized = StreamingMarkdownNormalizer.normalize(trimmed)
+            return if (normalized.isEmpty()) emptyList() else parse(normalized)
         }
-        return parsed
+        val prefixKey = stablePrefix.trimEnd()
+        val prefixBlocks = if (prefixKey.isEmpty()) {
+            emptyList()
+        } else {
+            completeCache.get(prefixKey) ?: parse(prefixKey).also { completeCache.put(prefixKey, it) }
+        }
+        val tailNormalized = StreamingMarkdownNormalizer.normalize(activeTail.trim())
+        if (tailNormalized.isEmpty()) return prefixBlocks
+        val tailBlocks = parse(tailNormalized)
+        if (prefixBlocks.isEmpty()) return tailBlocks
+        return ArrayList<MarkdownBlock>(prefixBlocks.size + tailBlocks.size).apply {
+            addAll(prefixBlocks)
+            addAll(tailBlocks)
+        }
     }
 
     fun parse(source: String): List<MarkdownBlock> {
@@ -256,7 +330,8 @@ fun MarkdownContentView(
 
     SelectionContainer {
         Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            blocks.forEach { block ->
+            blocks.forEachIndexed { blockIndex, block ->
+                key(blockIndex) {
                 when (block) {
                     is MarkdownBlock.Heading -> {
                         val size = when (block.level) {
@@ -360,6 +435,7 @@ fun MarkdownContentView(
                             thickness = 0.5.dp,
                         )
                     }
+                }
                 }
             }
         }

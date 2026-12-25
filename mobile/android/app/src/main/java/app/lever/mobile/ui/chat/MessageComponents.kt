@@ -609,15 +609,26 @@ fun RunTurnView(
             }
             CompositionLocalProvider(LocalChatMediaContext provides runMedia) {
                 textItems.forEach { item ->
-                    MarkdownContentView(
-                        text = item.text.orEmpty(),
-                        isStreaming = isActive,
-                        inverted = false,
-                        spaceId = spaceId,
-                        deviceId = device?.id,
-                        imageLoader = store.imagePipeline.imageLoader,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    if (isActive && item.status == "running" && item.id.isNotBlank()) {
+                        LiveStreamingMarkdownItem(
+                            store = store,
+                            runId = run.id,
+                            itemId = item.id,
+                            fallbackText = item.text.orEmpty(),
+                            spaceId = spaceId,
+                            deviceId = device?.id,
+                        )
+                    } else {
+                        MarkdownContentView(
+                            text = item.text.orEmpty(),
+                            isStreaming = isActive,
+                            inverted = false,
+                            spaceId = spaceId,
+                            deviceId = device?.id,
+                            imageLoader = store.imagePipeline.imageLoader,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
 
@@ -3131,6 +3142,29 @@ fun CollapsibleUserBubbleContent(
             }
         }
     }
+}
+
+@Composable
+private fun LiveStreamingMarkdownItem(
+    store: LeverStore,
+    runId: String,
+    itemId: String,
+    fallbackText: String,
+    spaceId: String?,
+    deviceId: String?,
+) {
+    val liveText by remember(store, runId, itemId) {
+        store.liveItemTextFlow(runId, itemId, fallbackText)
+    }.collectAsState()
+    MarkdownContentView(
+        text = liveText,
+        isStreaming = true,
+        inverted = false,
+        spaceId = spaceId,
+        deviceId = deviceId,
+        imageLoader = store.imagePipeline.imageLoader,
+        modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 @Composable
