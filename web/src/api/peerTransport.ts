@@ -18,6 +18,7 @@ import type {
   ModelInfo,
   Overview,
   PermissionInfo,
+  Project,
   ProviderCapabilities,
   ProviderInfo,
   Reference,
@@ -104,6 +105,14 @@ export function invalidatePeerComposerCache(client: QueryClient) {
   if (!cache) return;
   cache.composerMetaCache.clear();
   cache.composerMetaInflight.clear();
+}
+
+export function hasDirectoryOverview(entry: PeerNodeOverview): boolean {
+  return Boolean(
+    entry.agents?.length ||
+      entry.syncCursor?.epoch ||
+      (entry.cursor ?? 0) > 0,
+  );
 }
 
 export function shouldApplyDirectoryOverview(
@@ -207,16 +216,20 @@ function normalizeAgent(agent: Agent): Agent {
 function mergeOverviewRequests(
   queryClient: QueryClient,
   requests: Request[] | undefined,
+  scope?: { chatId?: string; sessionId?: string },
 ) {
-  if (!requests?.length) return;
+  const list = requests ?? [];
+  if (!list.length && !scope?.chatId && !scope?.sessionId) return;
   queryClient.setQueryData<Overview>(["overview"], (old) => {
     if (!old) return old;
     const byId = new Map(old.requests.map((item) => [item.id, item]));
+    const pendingInScope = new Set<string>();
     let changed = false;
-    for (const rawReq of requests) {
+    for (const rawReq of list) {
       const req = normalizeRequest(rawReq);
       const existing = byId.get(req.id);
       if (req.status === "pending") {
+        pendingInScope.add(req.id);
         if (
           !existing ||
           existing.status !== req.status ||
@@ -230,6 +243,18 @@ function mergeOverviewRequests(
       } else if (existing) {
         byId.delete(req.id);
         changed = true;
+      }
+    }
+    if (scope?.chatId || scope?.sessionId) {
+      for (const [id, item] of byId) {
+        if (pendingInScope.has(id)) continue;
+        const matchesScope = scope.sessionId
+          ? item.sessionId === scope.sessionId
+          : item.chatId === scope.chatId;
+        if (matchesScope) {
+          byId.delete(id);
+          changed = true;
+        }
       }
     }
     return changed ? { ...old, requests: [...byId.values()] } : old;
@@ -468,14 +493,23 @@ function findCachedRootRun(
   return undefined;
 }
 
+export interface PreparePeerOverviewOptions {
+  includesRuns?: boolean;
+  includesRequests?: boolean;
+  includesProjects?: boolean;
+}
+
 // Directory snapshots and live responses share normalization and routing metadata.
 export function preparePeerOverview(
   raw: PeerNodeOverview,
   node: NodeDescriptor,
   client: QueryClient,
+  options?: PreparePeerOverviewOptions,
 ): Overview {
   const cache = cacheFor(client, node.nodeId);
   const prevOverview = client.getQueryData<Overview>(["overview"]);
+  const canWorkspace =
+    node.accessLevel === "workspace" || node.accessLevel === "admin";
   const epochChanged = Boolean(
     prevOverview?.syncCursor?.epoch &&
       raw.syncCursor?.epoch &&
@@ -489,30 +523,39 @@ export function preparePeerOverview(
   );
 
   let agents: Agent[];
-  let projects = raw.projects ?? prevOverview?.projects ?? [];
+  let projects: Project[];
   let chats = raw.chats ?? [];
   let conversations = raw.conversations ?? [];
 
   if (isIncremental && prevOverview) {
     if (raw.noChanges) {
       agents = prevOverview.agents;
-      projects = raw.projects ?? prevOverview.projects;
+      projects = !canWorkspace
+        ? []
+        : raw.projects !== undefined
+          ? raw.projects
+          : prevOverview.projects;
       chats = prevOverview.chats;
       conversations = prevOverview.conversations;
     } else {
       const agentsRefreshed =
-        Boolean(raw.allAgentIds?.length) || Boolean(raw.agents?.length);
+        raw.allAgentIds !== undefined || Boolean(raw.agents?.length);
       agents = agentsRefreshed
         ? (raw.agents ?? []).map(normalizeAgent)
         : prevOverview.agents;
-      projects = agentsRefreshed
-        ? (raw.projects ?? prevOverview.projects)
-        : prevOverview.projects;
+      if (!canWorkspace) {
+        projects = [];
+      } else if (raw.projects !== undefined) {
+        projects = raw.projects;
+      } else if (agentsRefreshed && options?.includesProjects) {
+        projects = [];
+      } else {
+        projects = prevOverview.projects;
+      }
 
-      if (raw.allChatIds?.length || raw.chats?.length) {
-        const keepChats = raw.allChatIds?.length
-          ? new Set(raw.allChatIds)
-          : undefined;
+      if (raw.allChatIds !== undefined || raw.chats?.length) {
+        const keepChats =
+          raw.allChatIds !== undefined ? new Set(raw.allChatIds) : undefined;
         const chatById = new Map(
           prevOverview.chats
             .filter((c) => !keepChats || keepChats.has(c.id))
@@ -529,10 +572,11 @@ export function preparePeerOverview(
         chats = prevOverview.chats;
       }
 
-      if (raw.allConversationIds?.length || raw.conversations?.length) {
-        const keepConvs = raw.allConversationIds?.length
-          ? new Set(raw.allConversationIds)
-          : undefined;
+      if (raw.allConversationIds !== undefined || raw.conversations?.length) {
+        const keepConvs =
+          raw.allConversationIds !== undefined
+            ? new Set(raw.allConversationIds)
+            : undefined;
         const convById = new Map(
           prevOverview.conversations
             .filter((cv) => !keepConvs || keepConvs.has(cv.id))
@@ -551,33 +595,50 @@ export function preparePeerOverview(
     }
   } else {
     agents = (raw.agents ?? []).map(normalizeAgent);
+    if (!canWorkspace) {
+      projects = [];
+    } else if (raw.projects !== undefined) {
+      projects = raw.projects;
+    } else if (epochChanged || raw.reset || options?.includesProjects) {
+      projects = [];
+    } else {
+      projects = prevOverview?.projects ?? [];
+    }
   }
 
-  const runs =
+  const rawRuns =
     raw.runs !== undefined
-      ? raw.runs.map((r) =>
+      ? raw.runs
+      : options?.includesRuns || epochChanged
+        ? []
+        : undefined;
+  const runs =
+    rawRuns !== undefined
+      ? rawRuns.map((r) =>
           normalizeRun(
             r,
             prevRunsById.get(r.id) ??
               (epochChanged ? undefined : cache.cachedRuns.get(r.id)),
           ),
         )
-      : epochChanged
-        ? []
-        : (prevOverview?.runs ?? []);
+      : (prevOverview?.runs ?? []);
   cache.knownAgentIds = agents.filter((a) => !a.archived).map((a) => a.id);
   if (!cache.knownAgentIds.length) cache.knownAgentIds = agents.map((a) => a.id);
   cache.knownChatAgents = new Map(chats.map((c) => [c.id, c.agentId]));
   rememberRunsAndSessions(cache, runs);
 
-  const requests =
+  const rawRequests =
     raw.requests !== undefined
       ? raw.requests
+      : options?.includesRequests || epochChanged
+        ? []
+        : undefined;
+  const requests =
+    rawRequests !== undefined
+      ? rawRequests
           .filter((req) => req.status === "pending")
           .map(normalizeRequest)
-      : epochChanged
-        ? []
-        : (prevOverview?.requests ?? []);
+      : (prevOverview?.requests ?? []);
 
   const overview: Overview = {
     cursor: epochChanged
@@ -658,12 +719,17 @@ export async function peerApi<T>(
       signal,
     );
     if (signal?.aborted) throw signal.reason;
-    return preparePeerOverview(raw, peer.node, queryClient) as T;
+    return preparePeerOverview(raw, peer.node, queryClient, {
+      includesRuns: true,
+      includesRequests: true,
+      includesProjects: canWorkspace,
+    }) as T;
   }
 
   // 2. Chat page
   const chatMatch = pathname.match(/^\/chats\/([^/]+)$/);
   if (httpMethod === "GET" && chatMatch) {
+    const chatId = decodeURIComponent(chatMatch[1]);
     const rawPage = await rawRequest<ChatView>(
       nodeSubPath(peer.nodeId, path),
       undefined,
@@ -680,7 +746,7 @@ export async function peerApi<T>(
     };
     rememberRunsAndSessions(cache, page.runs, page.sessions);
     syncOverviewRunItems(queryClient, page.runs);
-    mergeOverviewRequests(queryClient, page.requests);
+    mergeOverviewRequests(queryClient, page.requests, { chatId });
     return page as T;
   }
 
@@ -748,7 +814,7 @@ export async function peerApi<T>(
       };
       rememberRunsAndSessions(cache, page.runs, undefined, page.session);
       syncOverviewRunItems(queryClient, page.runs);
-      mergeOverviewRequests(queryClient, page.requests);
+      mergeOverviewRequests(queryClient, page.requests, { sessionId });
       return page;
     });
     if (canCoalesceSessionInfo) {
@@ -790,7 +856,7 @@ export async function peerApi<T>(
       };
       rememberRunsAndSessions(cache, page.runs, undefined, page.session);
       syncOverviewRunItems(queryClient, page.runs);
-      mergeOverviewRequests(queryClient, page.requests);
+      mergeOverviewRequests(queryClient, page.requests, { sessionId });
     }
 
     const overview = queryClient.getQueryData<Overview>(["overview"]);
@@ -1474,23 +1540,34 @@ export async function peerApi<T>(
     }
 
     if (kind === "file" && agentId && canFiles) {
+      const searchParams = new URLSearchParams({
+        mode: "path",
+        query: params.get("query") ?? "",
+        limit: "40",
+      });
+      const sessionId = params.get("sessionId");
+      const workingCopyId = params.get("workingCopyId");
+      if (sessionId) searchParams.set("sessionId", sessionId);
+      if (workingCopyId) searchParams.set("workingCopyId", workingCopyId);
       const found = await rawRequest<FileSearch>(
         nodeSubPath(
           peer.nodeId,
-          `/agents/${encodeURIComponent(agentId)}/files/search?${new URLSearchParams({
-            mode: "path",
-            query: params.get("query") ?? "",
-          })}`,
+          `/agents/${encodeURIComponent(agentId)}/files/search?${searchParams}`,
         ),
         undefined,
         "GET",
         signal,
       ).catch((): FileSearch => ({ matches: [], truncated: false }));
+      const overview = queryClient.getQueryData<Overview>(["overview"]);
+      const agentRoots =
+        overview?.agents.find((a) => a.id === agentId)?.profile.roots ?? [];
+      const rootById = new Map(agentRoots.map((r) => [r.id, r.path]));
       const refs: Reference[] = (found.matches ?? []).map((match) => ({
         kind: "file",
-        name: match.path.split("/").at(-1) || match.path,
+        name: match.path,
         id: match.rootId,
         path: match.path,
+        description: rootById.get(match.rootId),
       }));
       return refs as T;
     }

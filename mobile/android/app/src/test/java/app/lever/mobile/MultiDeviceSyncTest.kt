@@ -933,4 +933,47 @@ class MultiDeviceSyncTest {
         )
         assertFalse(LeverStore.satisfiesExpectedSteps(withRunning, expectedCount = 1))
     }
+
+    @Test
+    fun peerIndexDistinguishesExplicitEmptyKeepSetsFromOmittedFields() {
+        val emptyKeepSetsJson = """
+            {
+              "incremental": true,
+              "agents": [],
+              "chats": [],
+              "conversations": [],
+              "runs": [],
+              "requests": [],
+              "agentGroups": {},
+              "allAgentIds": [],
+              "allChatIds": [],
+              "allConversationIds": [],
+              "cursor": 20
+            }
+        """.trimIndent()
+        val decodedEmpty = LeverJson.decodeFromString(PeerIndex.serializer(), emptyKeepSetsJson)
+        assertEquals(emptyList<String>(), decodedEmpty.allAgentIds)
+        assertEquals(emptyList<String>(), decodedEmpty.allChatIds)
+        assertEquals(emptyList<String>(), decodedEmpty.allConversationIds)
+        assertEquals(emptyList<PeerHistory.Run>(), decodedEmpty.runs)
+        assertEquals(emptyList<PeerHistory.Request>(), decodedEmpty.requests)
+        assertEquals(emptyMap<String, List<DirectoryGroup>>(), decodedEmpty.agentGroups)
+
+        val omittedAgentsJson = """
+            {
+              "incremental": true,
+              "agents": [],
+              "chats": [],
+              "conversations": [],
+              "allChatIds": [],
+              "allConversationIds": [],
+              "cursor": 21
+            }
+        """.trimIndent()
+        val decodedOmitted = LeverJson.decodeFromString(PeerIndex.serializer(), omittedAgentsJson)
+        assertNull(decodedOmitted.allAgentIds)
+        assertNull(decodedOmitted.agentGroups)
+        assertEquals(emptyList<String>(), decodedOmitted.allChatIds)
+        assertEquals(emptyList<String>(), decodedOmitted.allConversationIds)
+    }
 }

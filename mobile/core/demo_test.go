@@ -64,8 +64,8 @@ func TestDemoModeEndToEnd(t *testing.T) {
 	if len(ov.Agents) < 3 || len(ov.Chats) < 3 || len(ov.Conversations) < 5 {
 		t.Fatalf("unexpected overview counts: agents=%d chats=%d convs=%d", len(ov.Agents), len(ov.Chats), len(ov.Conversations))
 	}
-	if len(ov.Requests) != 2 {
-		t.Fatalf("expected 2 initial pending requests, got %d", len(ov.Requests))
+	if len(ov.RequestList()) != 2 {
+		t.Fatalf("expected 2 initial pending requests, got %d", len(ov.RequestList()))
 	}
 
 	// 3. Lazy chat history + full run hydration

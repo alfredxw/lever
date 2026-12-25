@@ -26,6 +26,7 @@ import {
   type HostRuntime,
 } from "@/api/hostContext";
 import {
+  hasDirectoryOverview,
   preparePeerOverview,
   shouldApplyDirectoryOverview,
 } from "@/api/peerTransport";
@@ -442,7 +443,7 @@ function RemoteNotePopoutBridge({
           canWakeSsh: entry.canWakeSsh,
         },
       });
-      if (entry.agents?.length) {
+      if (hasDirectoryOverview(entry)) {
         created.client.setQueryData(
           ["overview"],
           preparePeerOverview(entry, entry.node, created.client),
@@ -480,7 +481,7 @@ function RemoteNotePopoutBridge({
         canWakeSsh: entry.canWakeSsh,
       },
     );
-    if (entry.agents?.length) {
+    if (hasDirectoryOverview(entry)) {
       const overviewQuery = remoteHost.client
         .getQueryCache()
         .find({ queryKey: ["overview"] });

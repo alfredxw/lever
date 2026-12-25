@@ -545,20 +545,23 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 							if err != nil {
 								return nil, err
 							}
+							if out.Agents == nil {
+								out.Agents = []model.Agent{}
+							}
 							for i := range out.Agents {
 								sanitizePeerAgent(&out.Agents[i], q.policy.level)
 							}
-							out.AgentGroups = loadPeerAgentGroupsTx(ctx, tx, out.Agents)
+							out.AgentGroups = p.MapPtr(loadPeerAgentGroupsTx(ctx, tx, out.Agents))
 							if q.policy.level.Allows(p.AccessWorkspace) {
 								if projects, pErr := loadPeerProjectsTx(ctx, tx, st.Dir); pErr == nil {
-									out.Projects = projects
+									out.Projects = p.SlicePtr(projects)
 								}
 							}
 							allAgentIDs := make([]string, 0, len(out.Agents))
 							for _, a := range out.Agents {
 								allAgentIDs = append(allAgentIDs, a.ID)
 							}
-							out.AllAgentIDs = allAgentIDs
+							out.AllAgentIDs = p.SlicePtr(allAgentIDs)
 						} else {
 							out.Agents = []model.Agent{}
 						}
@@ -570,14 +573,8 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 						if convIDErr != nil {
 							return nil, convIDErr
 						}
-						if allChatIDs == nil {
-							allChatIDs = []string{}
-						}
-						if allConvIDs == nil {
-							allConvIDs = []string{}
-						}
-						out.AllChatIDs = allChatIDs
-						out.AllConversationIDs = allConvIDs
+						out.AllChatIDs = p.SlicePtr(allChatIDs)
+						out.AllConversationIDs = p.SlicePtr(allConvIDs)
 						if len(changedChats) > 0 {
 							placeholders := make([]string, 0, len(changedChats))
 							chatArgs := append([]any{}, args...)
@@ -621,22 +618,31 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 		if err != nil {
 			return nil, err
 		}
+		if out.Agents == nil {
+			out.Agents = []model.Agent{}
+		}
 		for i := range out.Agents {
 			sanitizePeerAgent(&out.Agents[i], q.policy.level)
 		}
-		out.AgentGroups = loadPeerAgentGroupsTx(ctx, tx, out.Agents)
+		out.AgentGroups = p.MapPtr(loadPeerAgentGroupsTx(ctx, tx, out.Agents))
 		if q.policy.level.Allows(p.AccessWorkspace) {
 			if projects, pErr := loadPeerProjectsTx(ctx, tx, st.Dir); pErr == nil {
-				out.Projects = projects
+				out.Projects = p.SlicePtr(projects)
 			}
 		}
 		out.Chats, err = store.List[model.Chat](ctx, tx, "SELECT "+store.ChatDisplayData+" FROM chats WHERE id IN "+visible+" ORDER BY json_extract(data,'$.updatedAt') DESC", args...)
 		if err != nil {
 			return nil, err
 		}
+		if out.Chats == nil {
+			out.Chats = []model.Chat{}
+		}
 		out.Conversations, err = store.List[model.Conversation](ctx, tx, store.ConversationQuery+" WHERE s.activity IS NOT NULL AND c.id IN "+visible, args...)
 		if err != nil {
 			return nil, err
+		}
+		if out.Conversations == nil {
+			out.Conversations = []model.Conversation{}
 		}
 		if !q.policy.level.Allows(p.AccessWorkspace) {
 			for i := range out.Conversations {
@@ -662,10 +668,7 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 		if err != nil {
 			return nil, err
 		}
-		if active == nil {
-			active = []p.Record{}
-		}
-		out.ActiveRuns = &active
+		out.ActiveRuns = p.SlicePtr(active)
 	}
 	// Desktop directories need live sessions without the per-run step counts.
 	if r.URL.Query().Get("progress") == "1" || r.URL.Query().Get("runs") == "1" {
@@ -689,17 +692,14 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 			peerRun(&runs[i], allowWorkspace)
 			runs[i].Items = nil
 		}
-		out.Runs = runs
+		out.Runs = p.SlicePtr(runs)
 	}
 	if r.URL.Query().Get("progress") == "1" || r.URL.Query().Get("requests") == "1" {
 		requests, err := store.List[model.Request](ctx, tx, "SELECT data FROM requests WHERE status='pending' AND chat_id IN "+visible+" ORDER BY rowid", args...)
 		if err != nil {
 			return nil, err
 		}
-		if requests == nil {
-			requests = []model.Request{}
-		}
-		out.Requests = requests
+		out.Requests = p.SlicePtr(requests)
 	}
 	out.Cursor = cursor.Sequence
 	out.SyncCursor = &cursor

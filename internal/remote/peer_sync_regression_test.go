@@ -110,11 +110,11 @@ func TestPeerOverviewVisibilityResetAgentOrderProjectsAndClearedPausedRuns(t *te
 	if len(ov.Agents) != 2 || ov.Agents[0].ID != agentEarly.ID || ov.Agents[1].ID != agentLate.ID {
 		t.Fatalf("expected agents ordered by createdAt [%s, %s], got %+v", agentEarly.ID, agentLate.ID, ov.Agents)
 	}
-	if len(ov.Projects) != 1 || ov.Projects[0].ID != proj.ID || len(ov.Projects[0].WorktreeSetup) != 0 {
-		t.Fatalf("expected sanitized project in workspace overview, got %+v", ov.Projects)
+	if len(ov.ProjectList()) != 1 || ov.ProjectList()[0].ID != proj.ID || len(ov.ProjectList()[0].WorktreeSetup) != 0 {
+		t.Fatalf("expected sanitized project in workspace overview, got %+v", ov.ProjectList())
 	}
-	if len(ov.Runs) != 1 || ov.Runs[0].ID != "r-paused-pinned" {
-		t.Fatalf("expected cleared unpinned paused run excluded from overview?runs=1, got %+v", ov.Runs)
+	if len(ov.RunList()) != 1 || ov.RunList()[0].ID != "r-paused-pinned" {
+		t.Fatalf("expected cleared unpinned paused run excluded from overview?runs=1, got %+v", ov.RunList())
 	}
 
 	// 2. GET /peer/v1/projects allowed under AccessWorkspace.
@@ -193,8 +193,8 @@ func TestPeerOverviewVisibilityResetAgentOrderProjectsAndClearedPausedRuns(t *te
 	if err := json.Unmarshal(chatRaw, &chatOv); err != nil {
 		t.Fatal(err)
 	}
-	if len(chatOv.Projects) != 0 {
-		t.Fatalf("AccessChat overview must not include Projects, got %+v", chatOv.Projects)
+	if chatOv.Projects != nil {
+		t.Fatalf("AccessChat overview must omit Projects, got %+v", chatOv.Projects)
 	}
 }
 
@@ -560,20 +560,43 @@ func TestMergeNodeOverviewIncrementalDeltaAndReset(t *testing.T) {
 		Node:        node,
 		Incremental: true,
 		NoChanges:   true,
-		Runs:        []model.Run{{ID: "r1", Status: "running"}},
+		Runs:        p.SlicePtr([]model.Run{{ID: "r1", Status: "running"}}),
+		Requests:    p.SlicePtr([]model.Request{{ID: "req1", Status: "pending"}}),
 		Cursor:      11,
 		SyncCursor:  &model.SyncCursor{Epoch: "ep-1", Sequence: 11},
 	})
-	if len(noChange.Agents) != 1 || len(noChange.Chats) != 2 || len(noChange.Runs) != 1 || noChange.Cursor != 11 {
+	if len(noChange.Agents) != 1 || len(noChange.Chats) != 2 || len(noChange.RunList()) != 1 || len(noChange.RequestList()) != 1 || noChange.Cursor != 11 {
 		t.Fatalf("noChanges merge unexpected: %+v", noChange)
 	}
 
+	// 1b. NoChanges with explicit empty Runs/Requests clears stale live state across JSON round-trip.
+	clearWire, err := json.Marshal(NodeOverview{
+		Node:        node,
+		Incremental: true,
+		NoChanges:   true,
+		Runs:        p.SlicePtr([]model.Run{}),
+		Requests:    p.SlicePtr([]model.Request{}),
+		Cursor:      12,
+		SyncCursor:  &model.SyncCursor{Epoch: "ep-1", Sequence: 12},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clearDelta NodeOverview
+	if err := json.Unmarshal(clearWire, &clearDelta); err != nil {
+		t.Fatal(err)
+	}
+	clearedLive := mergeNodeOverview(noChange, clearDelta)
+	if clearedLive.Runs == nil || len(clearedLive.RunList()) != 0 || clearedLive.Requests == nil || len(clearedLive.RequestList()) != 0 {
+		t.Fatalf("expected explicit empty runs/requests to clear prior live state, got runs=%+v requests=%+v", clearedLive.Runs, clearedLive.Requests)
+	}
+
 	// 2. Delta updates c1/s1, removes c2/s2 via AllChatIDs/AllConversationIDs, keeps agents untouched.
-	delta := mergeNodeOverview(noChange, NodeOverview{
+	delta := mergeNodeOverview(clearedLive, NodeOverview{
 		Node:               node,
 		Incremental:        true,
-		AllChatIDs:         []string{"c1", "c3"},
-		AllConversationIDs: []string{"s1"},
+		AllChatIDs:         p.SlicePtr([]string{"c1", "c3"}),
+		AllConversationIDs: p.SlicePtr([]string{"s1"}),
 		Chats: []model.Chat{
 			{ID: "c1", AgentID: "a1", Title: "One Updated", UpdatedAt: "2026-12-23T03:00:00Z"},
 			{ID: "c3", AgentID: "a1", Title: "Three", UpdatedAt: "2026-12-23T04:00:00Z"},
@@ -594,8 +617,42 @@ func TestMergeNodeOverviewIncrementalDeltaAndReset(t *testing.T) {
 		t.Fatalf("unexpected merged conversations: %+v", delta.Conversations)
 	}
 
+	// 2b. Deleting the last agent, project, chat, and conversation via JSON round-trip
+	// must emit explicit empty arrays and prune every cached entity to empty.
+	emptyDeltaWire, err := json.Marshal(NodeOverview{
+		Node:               node,
+		Incremental:        true,
+		Agents:             []model.Agent{},
+		Projects:           p.SlicePtr([]model.Project{}),
+		AgentGroups:        p.MapPtr(map[string][]p.Group{}),
+		AllAgentIDs:        p.SlicePtr([]string{}),
+		AllChatIDs:         p.SlicePtr([]string{}),
+		AllConversationIDs: p.SlicePtr([]string{}),
+		Chats:              []model.Chat{},
+		Conversations:      []model.Conversation{},
+		Runs:               p.SlicePtr([]model.Run{}),
+		Requests:           p.SlicePtr([]model.Request{}),
+		Cursor:             16,
+		SyncCursor:         &model.SyncCursor{Epoch: "ep-1", Sequence: 16},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var emptyDelta NodeOverview
+	if err := json.Unmarshal(emptyDeltaWire, &emptyDelta); err != nil {
+		t.Fatal(err)
+	}
+	emptied := mergeNodeOverview(delta, emptyDelta)
+	if len(emptied.Agents) != 0 || len(emptied.Chats) != 0 || len(emptied.Conversations) != 0 ||
+		emptied.Projects == nil || len(emptied.ProjectList()) != 0 ||
+		emptied.AgentGroups == nil || len(emptied.AgentGroupMap()) != 0 ||
+		emptied.Runs == nil || len(emptied.RunList()) != 0 ||
+		emptied.Requests == nil || len(emptied.RequestList()) != 0 {
+		t.Fatalf("expected empty keep-sets to prune all entities, got %+v", emptied)
+	}
+
 	// 3. Reset replaces state wholesale.
-	reset := mergeNodeOverview(delta, NodeOverview{
+	reset := mergeNodeOverview(emptied, NodeOverview{
 		Node:       node,
 		Reset:      true,
 		Agents:     []model.Agent{{ID: "a2", Name: "Beta"}},
@@ -606,4 +663,228 @@ func TestMergeNodeOverviewIncrementalDeltaAndReset(t *testing.T) {
 	if len(reset.Agents) != 1 || reset.Agents[0].ID != "a2" || len(reset.Chats) != 0 {
 		t.Fatalf("reset merge unexpected: %+v", reset)
 	}
+}
+
+func TestPeerOverviewEmptyCollectionsWireContract(t *testing.T) {
+	ctx := t.Context()
+	host, actor, rootDir := setupPeerTestHost(t, p.AccessWorkspace)
+	st := host.App.Store
+
+	projDir := filepath.Join(rootDir, "solo-proj")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canonProjDir, err := workspace.Canonical(projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	agent := model.Agent{
+		ID:        "agent-solo",
+		Name:      "Solo Agent",
+		CreatedAt: now,
+		Profile:   model.Profile{Roots: []model.Root{{ID: "r1", Path: canonProjDir}}},
+	}
+	proj := model.Project{
+		ID:        "proj-solo",
+		Name:      "Solo Project",
+		Scope:     model.Scope{Roots: []model.Root{{ID: "r1", Path: canonProjDir}}, PrimaryRootID: "r1"},
+		CreatedAt: now,
+	}
+	chat := model.Chat{ID: "c-solo", AgentID: agent.ID, Title: "Solo Chat", UpdatedAt: now}
+	sess := model.Session{ID: "s-solo", ChatID: chat.ID, AgentID: agent.ID, Kind: "main", Title: "Solo Chat"}
+	run := model.Run{ID: "r-solo", ChatID: chat.ID, SessionID: sess.ID, AgentID: agent.ID, Status: "running", CreatedAt: now}
+	req := model.Request{ID: "req-solo", RunID: run.ID, ChatID: chat.ID, SessionID: sess.ID, Status: "pending", Title: "Approve"}
+	if err := st.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec("DELETE FROM agents"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("UPDATE remote_memberships SET expose_all=1 WHERE hub=? AND space=?", actor.scope.HubID, actor.scope.SpaceID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO agents(id,data) VALUES(?,?)", agent.ID, store.JSON(agent)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO projects(id,data) VALUES(?,?)", proj.ID, store.JSON(proj)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, chat.AgentID, store.JSON(chat)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO sessions(id,chat_id,kind,data,activity) VALUES(?,?,?,?,?)", sess.ID, sess.ChatID, sess.Kind, store.JSON(sess), `{"messageAt":"`+now+`"}`); err != nil {
+			return err
+		}
+		if err := store.InsertRun(tx, &run, run.ID, run.ID); err != nil {
+			return err
+		}
+		_, err := tx.Exec("INSERT INTO requests(id,run_id,chat_id,status,data) VALUES(?,?,?,?,?)", req.ID, req.RunID, req.ChatID, req.Status, store.JSON(req))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertRawJSONKey := func(t *testing.T, body []byte, key, want string) {
+		t.Helper()
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal(body, &rawMap); err != nil {
+			t.Fatalf("decode raw map: %v", err)
+		}
+		got, ok := rawMap[key]
+		if want == "" {
+			if ok {
+				t.Fatalf("expected key %q to be omitted, got %s", key, string(got))
+			}
+			return
+		}
+		if !ok {
+			t.Fatalf("expected key %q=%s in wire JSON, but key was omitted: %s", key, want, string(body))
+		}
+		if string(bytes.TrimSpace(got)) != want {
+			t.Fatalf("wire JSON key %q = %s, want %s", key, string(got), want)
+		}
+	}
+
+	// 1. Cold full overview with active run + pending request + project + chat.
+	initialRaw := callPeer(t, host, actor, http.MethodGet, "/peer/v1/overview?runs=1&requests=1", nil, 200)
+	var prev NodeOverview
+	if err := json.Unmarshal(initialRaw, &prev); err != nil {
+		t.Fatal(err)
+	}
+	if len(prev.RunList()) != 1 || len(prev.RequestList()) != 1 || len(prev.ProjectList()) != 1 || len(prev.Chats) != 1 || len(prev.Conversations) != 1 {
+		t.Fatalf("unexpected initial overview: %+v", prev)
+	}
+
+	// 2. Finish the last run and answer the last pending request -> wire JSON MUST explicitly emit
+	// "runs":[] and "requests":[] (never omitted by Go omitempty!), and merging clears prev state.
+	run.Status = "completed"
+	req.Status = "answered"
+	if err := st.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec("UPDATE runs SET status='completed', data=? WHERE id=?", store.JSON(run), run.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("UPDATE requests SET status='answered', data=? WHERE id=?", store.JSON(req), req.ID); err != nil {
+			return err
+		}
+		return store.Event(tx, model.Event{Type: "run", ChatID: chat.ID, SessionID: sess.ID, RunID: run.ID, RunStatus: "completed"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	settledPath := fmt.Sprintf("/peer/v1/overview?runs=1&requests=1&after=%d&epoch=%s", prev.SyncCursor.Sequence, prev.SyncCursor.Epoch)
+	settledRaw := callPeer(t, host, actor, http.MethodGet, settledPath, nil, 200)
+	assertRawJSONKey(t, settledRaw, "runs", "[]")
+	assertRawJSONKey(t, settledRaw, "requests", "[]")
+	// agentsDirty is false on chat-only run completion -> allAgentIds/projects must be omitted.
+	assertRawJSONKey(t, settledRaw, "allAgentIds", "")
+	assertRawJSONKey(t, settledRaw, "projects", "")
+	var settledDelta NodeOverview
+	if err := json.Unmarshal(settledRaw, &settledDelta); err != nil {
+		t.Fatal(err)
+	}
+	afterSettle := mergeNodeOverview(prev, settledDelta)
+	if afterSettle.Runs == nil || len(afterSettle.RunList()) != 0 || afterSettle.Requests == nil || len(afterSettle.RequestList()) != 0 {
+		t.Fatalf("expected merged overview runs/requests cleared, got runs=%+v requests=%+v", afterSettle.Runs, afterSettle.Requests)
+	}
+	// Re-marshaling through NodeView (/api/nodes) must also keep explicit empty arrays.
+	nodeViewRaw, err := json.Marshal(NodeView{NodeOverview: afterSettle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRawJSONKey(t, nodeViewRaw, "runs", "[]")
+	assertRawJSONKey(t, nodeViewRaw, "requests", "[]")
+
+	// 3. Delete the last chat, conversation, and project -> incremental overview must explicitly emit
+	// "allChatIds":[], "allConversationIds":[], "projects":[], and merging must leave zero ghosts.
+	if err := st.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec("DELETE FROM requests"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM runs"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM sessions WHERE id=?", sess.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM chats WHERE id=?", chat.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM projects WHERE id=?", proj.ID); err != nil {
+			return err
+		}
+		if err := store.Event(tx, model.Event{Type: "chats", ChatID: chat.ID}); err != nil {
+			return err
+		}
+		return store.Event(tx, model.Event{Type: "projects"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deletedPath := fmt.Sprintf("/peer/v1/overview?runs=1&requests=1&after=%d&epoch=%s", afterSettle.SyncCursor.Sequence, afterSettle.SyncCursor.Epoch)
+	deletedRaw := callPeer(t, host, actor, http.MethodGet, deletedPath, nil, 200)
+	assertRawJSONKey(t, deletedRaw, "allChatIds", "[]")
+	assertRawJSONKey(t, deletedRaw, "allConversationIds", "[]")
+	assertRawJSONKey(t, deletedRaw, "projects", "[]")
+	assertRawJSONKey(t, deletedRaw, "agentGroups", "{}")
+	assertRawJSONKey(t, deletedRaw, "runs", "[]")
+	assertRawJSONKey(t, deletedRaw, "requests", "[]")
+	var deletedDelta NodeOverview
+	if err := json.Unmarshal(deletedRaw, &deletedDelta); err != nil {
+		t.Fatal(err)
+	}
+	afterDelete := mergeNodeOverview(afterSettle, deletedDelta)
+	if len(afterDelete.Chats) != 0 || len(afterDelete.Conversations) != 0 || len(afterDelete.ProjectList()) != 0 {
+		t.Fatalf("expected ghost-free empty chats/conversations/projects after last delete, got chats=%+v convs=%+v projects=%+v",
+			afterDelete.Chats, afterDelete.Conversations, afterDelete.ProjectList())
+	}
+
+	// 4. Delete the last agent -> incremental overview must explicitly emit "allAgentIds":[]
+	// and merging must clear agents to empty.
+	if err := st.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec("DELETE FROM agents WHERE id=?", agent.ID); err != nil {
+			return err
+		}
+		return store.Event(tx, model.Event{Type: "agents", AgentID: agent.ID})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	noAgentPath := fmt.Sprintf("/peer/v1/overview?runs=1&requests=1&after=%d&epoch=%s", afterDelete.SyncCursor.Sequence, afterDelete.SyncCursor.Epoch)
+	noAgentRaw := callPeer(t, host, actor, http.MethodGet, noAgentPath, nil, 200)
+	assertRawJSONKey(t, noAgentRaw, "allAgentIds", "[]")
+	var noAgentDelta NodeOverview
+	if err := json.Unmarshal(noAgentRaw, &noAgentDelta); err != nil {
+		t.Fatal(err)
+	}
+	afterAgentDelete := mergeNodeOverview(afterDelete, noAgentDelta)
+	if len(afterAgentDelete.Agents) != 0 {
+		t.Fatalf("expected 0 agents after deleting last agent, got %+v", afterAgentDelete.Agents)
+	}
+
+	// 5. Bare /peer/v1/overview (no runs=1 / requests=1) under AccessChat must omit runs, requests, and projects.
+	if _, err := st.DB.ExecContext(ctx, "UPDATE remote_access SET level='chat' WHERE hub=? AND space=?", actor.scope.HubID, actor.scope.SpaceID); err != nil {
+		t.Fatal(err)
+	}
+	bareRaw := callPeer(t, host, actor, http.MethodGet, "/peer/v1/overview", nil, 200)
+	assertRawJSONKey(t, bareRaw, "runs", "")
+	assertRawJSONKey(t, bareRaw, "requests", "")
+	assertRawJSONKey(t, bareRaw, "projects", "")
+	assertRawJSONKey(t, bareRaw, "activeRuns", "")
+
+	// 6. Legacy v0.7.0 host compatibility: omitted runs/requests on followNode's
+	// /overview?requests=1&runs=1 response normalize to explicit [] and clear stale n.view.
+	var legacyDelta NodeOverview
+	if err := json.Unmarshal([]byte(`{"node":{"nodeId":"`+prev.Node.NodeID+`"},"incremental":true,"noChanges":true,"agents":[],"chats":[],"conversations":[],"cursor":99,"syncCursor":{"epoch":"`+prev.SyncCursor.Epoch+`","sequence":99}}`), &legacyDelta); err != nil {
+		t.Fatal(err)
+	}
+	normalizeFollowedOverview(&legacyDelta, p.AccessWorkspace)
+	clearedLegacy := mergeNodeOverview(prev, legacyDelta)
+	if clearedLegacy.Runs == nil || len(clearedLegacy.RunList()) != 0 || clearedLegacy.Requests == nil || len(clearedLegacy.RequestList()) != 0 {
+		t.Fatalf("expected legacy v0.7.0 omitted runs/requests to clear n.view, got runs=%+v requests=%+v", clearedLegacy.Runs, clearedLegacy.Requests)
+	}
+	if len(clearedLegacy.ProjectList()) != 1 {
+		t.Fatalf("expected noChanges legacy delta to preserve cached projects, got %+v", clearedLegacy.ProjectList())
+	}
+	legacyNodeViewRaw, err := json.Marshal(NodeView{NodeOverview: clearedLegacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRawJSONKey(t, legacyNodeViewRaw, "runs", "[]")
+	assertRawJSONKey(t, legacyNodeViewRaw, "requests", "[]")
 }

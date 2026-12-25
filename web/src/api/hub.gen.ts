@@ -32,14 +32,17 @@ export const MaxPeerBody = 21 << 20;
 export const MaxHistoryPageSize = 40;
 /**
  * NodeOverview contains the same resource types that the local workbench uses.
+ * Optional/partial-presence collections use pointer-to-slice/map so wire JSON
+ * unambiguously distinguishes omitted (field not included in this payload) from
+ * explicit empty (`[]` / `{}`, authoritative clear).
  */
 export interface NodeOverview {
   delegationSettings?: DelegationSettings;
   permissionSettings?: PermissionSettings;
   changeActionSettings?: ChangeActionSettings;
   activeRuns?: Record[]; // Present only on a live progress request.
-  runs?: Run[]; // Live, queued, and paused runs on a progress request.
-  requests?: Request[]; // Pending approval/question requests on a progress request.
+  runs?: Run[]; // Present only when runs=1 or progress=1 is requested.
+  requests?: Request[]; // Present only when requests=1 or progress=1 is requested.
   node: NodeDescriptor;
   agents: Agent[];
   projects?: Project[];

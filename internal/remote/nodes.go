@@ -256,8 +256,34 @@ func (h *Host) refreshNodes(ctx context.Context) bool {
 	}
 	return true
 }
+// normalizeFollowedOverview fills omitted Runs/Requests/Projects from pre-fix
+// v0.7.0 peers on followNode's /overview?requests=1&runs=1 response into explicit
+// empty slices so stale live state clears in n.view and marshals as [] on /api/nodes.
+func normalizeFollowedOverview(view *NodeOverview, level p.AccessLevel) {
+	if view.Runs == nil {
+		view.Runs = p.SlicePtr([]model.Run{})
+	}
+	if view.Requests == nil {
+		view.Requests = p.SlicePtr([]model.Request{})
+	}
+	if level.Allows(p.AccessWorkspace) && view.Projects == nil {
+		if !view.Incremental || view.Reset || (!view.NoChanges && view.AllAgentIDs != nil) {
+			view.Projects = p.SlicePtr([]model.Project{})
+		}
+	}
+}
+
 func mergeNodeOverview(prev, delta NodeOverview) NodeOverview {
 	if !delta.Incremental || delta.Reset || prev.Node.NodeID == "" || prev.Node.NodeID != delta.Node.NodeID {
+		if delta.Agents == nil {
+			delta.Agents = []model.Agent{}
+		}
+		if delta.Chats == nil {
+			delta.Chats = []model.Chat{}
+		}
+		if delta.Conversations == nil {
+			delta.Conversations = []model.Conversation{}
+		}
 		delta.TagResources()
 		return delta
 	}
@@ -266,9 +292,15 @@ func mergeNodeOverview(prev, delta NodeOverview) NodeOverview {
 	merged.DelegationSettings = delta.DelegationSettings
 	merged.PermissionSettings = delta.PermissionSettings
 	merged.ChangeActionSettings = delta.ChangeActionSettings
-	merged.Runs = delta.Runs
-	merged.Requests = delta.Requests
-	merged.ActiveRuns = delta.ActiveRuns
+	if delta.Runs != nil {
+		merged.Runs = delta.Runs
+	}
+	if delta.Requests != nil {
+		merged.Requests = delta.Requests
+	}
+	if delta.ActiveRuns != nil {
+		merged.ActiveRuns = delta.ActiveRuns
+	}
 	merged.Cursor = delta.Cursor
 	merged.SyncCursor = delta.SyncCursor
 	merged.Incremental = false
@@ -278,19 +310,31 @@ func mergeNodeOverview(prev, delta NodeOverview) NodeOverview {
 	merged.AllChatIDs = nil
 	merged.AllConversationIDs = nil
 	if delta.NoChanges {
+		if delta.Projects != nil {
+			merged.Projects = delta.Projects
+		}
 		merged.TagResources()
 		return merged
 	}
-	if len(delta.AllAgentIDs) > 0 || len(delta.Agents) > 0 {
-		merged.Agents = delta.Agents
-		merged.AgentGroups = delta.AgentGroups
-		merged.Projects = delta.Projects
+	if delta.AllAgentIDs != nil || len(delta.Agents) > 0 {
+		if delta.Agents == nil {
+			merged.Agents = []model.Agent{}
+		} else {
+			merged.Agents = delta.Agents
+		}
+		if delta.AgentGroups != nil {
+			merged.AgentGroups = delta.AgentGroups
+		}
+		if delta.Projects != nil {
+			merged.Projects = delta.Projects
+		}
 	}
-	if len(delta.AllChatIDs) > 0 || len(delta.Chats) > 0 {
+	if delta.AllChatIDs != nil || len(delta.Chats) > 0 {
 		var keep map[string]struct{}
-		if len(delta.AllChatIDs) > 0 {
-			keep = make(map[string]struct{}, len(delta.AllChatIDs))
-			for _, id := range delta.AllChatIDs {
+		if delta.AllChatIDs != nil {
+			ids := *delta.AllChatIDs
+			keep = make(map[string]struct{}, len(ids))
+			for _, id := range ids {
 				keep[id] = struct{}{}
 			}
 		}
@@ -318,11 +362,12 @@ func mergeNodeOverview(prev, delta NodeOverview) NodeOverview {
 		})
 		merged.Chats = chats
 	}
-	if len(delta.AllConversationIDs) > 0 || len(delta.Conversations) > 0 {
+	if delta.AllConversationIDs != nil || len(delta.Conversations) > 0 {
 		var keep map[string]struct{}
-		if len(delta.AllConversationIDs) > 0 {
-			keep = make(map[string]struct{}, len(delta.AllConversationIDs))
-			for _, id := range delta.AllConversationIDs {
+		if delta.AllConversationIDs != nil {
+			ids := *delta.AllConversationIDs
+			keep = make(map[string]struct{}, len(ids))
+			for _, id := range ids {
 				keep[id] = struct{}{}
 			}
 		}
@@ -569,6 +614,9 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 				switch resp.StatusCode {
 				case http.StatusOK:
 					err = json.NewDecoder(resp.Body).Decode(&view)
+					if err == nil {
+						normalizeFollowedOverview(&view, status.AccessLevel)
+					}
 				case http.StatusNotModified:
 					notModified = true
 				default:

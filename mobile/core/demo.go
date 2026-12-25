@@ -1142,9 +1142,9 @@ func (d *demoState) buildOverviewLocked(withProgress bool) p.NodeOverview {
 				})
 			}
 		}
-		ov.ActiveRuns = &activeRecs
-		ov.Runs = liveRuns
-		ov.Requests = pendingReqs
+		ov.ActiveRuns = p.SlicePtr(activeRecs)
+		ov.Runs = p.SlicePtr(liveRuns)
+		ov.Requests = p.SlicePtr(pendingReqs)
 	}
 	ov.TagResources()
 	return ov

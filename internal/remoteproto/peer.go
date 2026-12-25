@@ -30,18 +30,41 @@ func (n NodeDescriptor) Supports(feature string) bool {
 // MaxHistoryPageSize is the shared upper bound for paginated peer and cached history queries.
 const MaxHistoryPageSize = 40
 
+// SlicePtr wraps s in a pointer whose target is guaranteed non-nil so encoding/json
+// always emits an explicit JSON array (`[]` when empty) instead of `null`, while
+// a nil *[]T omits the field via `,omitempty`.
+func SlicePtr[T any](s []T) *[]T {
+	if s == nil {
+		s = []T{}
+	}
+	return &s
+}
+
+// MapPtr wraps m in a pointer whose target is guaranteed non-nil so encoding/json
+// always emits an explicit JSON object (`{}` when empty) instead of `null`, while
+// a nil *map[K]V omits the field via `,omitempty`.
+func MapPtr[K comparable, V any](m map[K]V) *map[K]V {
+	if m == nil {
+		m = map[K]V{}
+	}
+	return &m
+}
+
 // NodeOverview contains the same resource types that the local workbench uses.
+// Optional/partial-presence collections use pointer-to-slice/map so wire JSON
+// unambiguously distinguishes omitted (field not included in this payload) from
+// explicit empty (`[]` / `{}`, authoritative clear).
 type NodeOverview struct {
 	DelegationSettings   *model.DelegationSettings   `json:"delegationSettings,omitempty"`
 	PermissionSettings   *model.PermissionSettings   `json:"permissionSettings,omitempty"`
 	ChangeActionSettings *model.ChangeActionSettings `json:"changeActionSettings,omitempty"`
 	ActiveRuns           *[]Record                   `json:"activeRuns,omitempty"` // Present only on a live progress request.
-	Runs                 []model.Run                 `json:"runs,omitempty"`       // Live, queued, and paused runs on a progress request.
-	Requests             []model.Request             `json:"requests,omitempty"`   // Pending approval/question requests on a progress request.
+	Runs                 *[]model.Run                `json:"runs,omitempty"`       // Present only when runs=1 or progress=1 is requested.
+	Requests             *[]model.Request            `json:"requests,omitempty"`   // Present only when requests=1 or progress=1 is requested.
 	Node                 NodeDescriptor              `json:"node"`
 	Agents               []model.Agent               `json:"agents"`
-	Projects             []model.Project             `json:"projects,omitempty"`
-	AgentGroups          map[string][]Group          `json:"agentGroups,omitempty"`
+	Projects             *[]model.Project            `json:"projects,omitempty"`
+	AgentGroups          *map[string][]Group         `json:"agentGroups,omitempty"`
 	Chats                []model.Chat                `json:"chats"`
 	Conversations        []model.Conversation        `json:"conversations"`
 	Cursor               int64                       `json:"cursor"`
@@ -49,9 +72,37 @@ type NodeOverview struct {
 	Incremental          bool                        `json:"incremental,omitempty"`
 	NoChanges            bool                        `json:"noChanges,omitempty"`
 	Reset                bool                        `json:"reset,omitempty"`
-	AllAgentIDs          []string                    `json:"allAgentIds,omitempty"`
-	AllChatIDs           []string                    `json:"allChatIds,omitempty"`
-	AllConversationIDs   []string                    `json:"allConversationIds,omitempty"`
+	AllAgentIDs          *[]string                   `json:"allAgentIds,omitempty"`
+	AllChatIDs           *[]string                   `json:"allChatIds,omitempty"`
+	AllConversationIDs   *[]string                   `json:"allConversationIds,omitempty"`
+}
+
+func (v NodeOverview) RunList() []model.Run {
+	if v.Runs == nil {
+		return nil
+	}
+	return *v.Runs
+}
+
+func (v NodeOverview) RequestList() []model.Request {
+	if v.Requests == nil {
+		return nil
+	}
+	return *v.Requests
+}
+
+func (v NodeOverview) ProjectList() []model.Project {
+	if v.Projects == nil {
+		return nil
+	}
+	return *v.Projects
+}
+
+func (v NodeOverview) AgentGroupMap() map[string][]Group {
+	if v.AgentGroups == nil {
+		return nil
+	}
+	return *v.AgentGroups
 }
 
 func (v *NodeOverview) TagResources() {
@@ -64,8 +115,11 @@ func (v *NodeOverview) TagResources() {
 	for i := range v.Conversations {
 		v.Conversations[i].NodeID = v.Node.NodeID
 	}
-	for i := range v.Requests {
-		v.Requests[i].NodeID = v.Node.NodeID
+	if v.Requests != nil {
+		reqs := *v.Requests
+		for i := range reqs {
+			reqs[i].NodeID = v.Node.NodeID
+		}
 	}
 }
 

@@ -12,6 +12,7 @@ import App from "./App";
 import { migrateDeviceDrafts } from "@/features/chat/composerDraft";
 import { clearClientNoteDrafts } from "@/features/tasks/useTaskNote";
 import {
+  hasDirectoryOverview,
   preparePeerOverview,
   shouldApplyDirectoryOverview,
 } from "@/api/peerTransport";
@@ -90,7 +91,7 @@ export function DesktopApp() {
           },
         });
         peerHostsRef.current.set(nodeId, host);
-        if (entry.agents?.length) {
+        if (hasDirectoryOverview(entry)) {
           host.client.setQueryData(
             ["overview"],
             preparePeerOverview(entry, entry.node, host.client),
@@ -137,7 +138,7 @@ export function DesktopApp() {
           canWakeSsh: entry.canWakeSsh,
         },
       );
-      if (entry.agents?.length) {
+      if (hasDirectoryOverview(entry)) {
         const cache = host.client;
         const overviewQuery = cache
           .getQueryCache()

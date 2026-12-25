@@ -150,11 +150,11 @@ func TestPeerAgentTopicsLazyStepsAndOverviewRequests(t *testing.T) {
 	if err := json.Unmarshal(raw, &ov); err != nil {
 		t.Fatal(err)
 	}
-	if len(ov.Requests) != 1 || ov.Requests[0].ID != visibleReq.ID {
-		t.Fatalf("expected only visible pending request in overview, got %+v", ov.Requests)
+	if len(ov.RequestList()) != 1 || ov.RequestList()[0].ID != visibleReq.ID {
+		t.Fatalf("expected only visible pending request in overview, got %+v", ov.RequestList())
 	}
-	if ov.Requests[0].NodeID != host.App.Store.DeviceID {
-		t.Fatalf("expected request tagged with nodeId %q, got %q", host.App.Store.DeviceID, ov.Requests[0].NodeID)
+	if ov.RequestList()[0].NodeID != host.App.Store.DeviceID {
+		t.Fatalf("expected request tagged with nodeId %q, got %q", host.App.Store.DeviceID, ov.RequestList()[0].NodeID)
 	}
 
 	var reqOnlyOv p.NodeOverview
@@ -162,16 +162,16 @@ func TestPeerAgentTopicsLazyStepsAndOverviewRequests(t *testing.T) {
 	if err := json.Unmarshal(raw, &reqOnlyOv); err != nil {
 		t.Fatal(err)
 	}
-	if len(reqOnlyOv.Requests) != 1 || reqOnlyOv.Requests[0].ID != visibleReq.ID || reqOnlyOv.Requests[0].NodeID != host.App.Store.DeviceID {
-		t.Fatalf("expected tagged pending request on ?requests=1, got %+v", reqOnlyOv.Requests)
+	if len(reqOnlyOv.RequestList()) != 1 || reqOnlyOv.RequestList()[0].ID != visibleReq.ID || reqOnlyOv.RequestList()[0].NodeID != host.App.Store.DeviceID {
+		t.Fatalf("expected tagged pending request on ?requests=1, got %+v", reqOnlyOv.RequestList())
 	}
-	if len(reqOnlyOv.Runs) != 0 {
-		t.Fatalf("expected ?requests=1 not to load full runs, got %d", len(reqOnlyOv.Runs))
+	if reqOnlyOv.Runs != nil {
+		t.Fatalf("expected ?requests=1 not to include runs, got %+v", reqOnlyOv.Runs)
 	}
 	var directory p.NodeOverview
 	raw = callPeer(t, host, actor, http.MethodGet, "/peer/v1/overview?requests=1&runs=1", nil, 200)
-	if err := json.Unmarshal(raw, &directory); err != nil || len(directory.Runs) != 1 || directory.Runs[0].ID != waiting.ID || directory.ActiveRuns != nil {
-		t.Fatalf("expected only visible live runs without step counts, got %+v (%v)", directory.Runs, err)
+	if err := json.Unmarshal(raw, &directory); err != nil || len(directory.RunList()) != 1 || directory.RunList()[0].ID != waiting.ID || directory.ActiveRuns != nil {
+		t.Fatalf("expected only visible live runs without step counts, got %+v (%v)", directory.RunList(), err)
 	}
 }
 

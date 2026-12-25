@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { QueryClient } from "@tanstack/react-query";
 import {
+  hasDirectoryOverview,
   invalidatePeerComposerCache,
   invalidatePeerSessionCache,
   peerApi,
@@ -772,5 +773,169 @@ test("peerApi GET /overview requests runs+requests with incremental cursor and c
   assert.equal(sessionRunCalls, 1);
   assert.equal(runsRes.runs[0].id, "r-anchor");
   assert.equal(sessRes.session.title, "Anchored");
+  qc.clear();
+});
+
+test("preparePeerOverview and peerApi clear finished runs, answered requests, and last deleted entities across new and legacy v0.7.0 hosts", async () => {
+  const qc = new QueryClient();
+  const peer = {
+    nodeId: "node-tristate-1",
+    node: { ...sampleNode, nodeId: "node-tristate-1", accessLevel: "admin" as const },
+    spaceId: "",
+  };
+
+  // Seed active run, pending approval, single agent, project, chat, and conversation.
+  const seeded = preparePeerOverview(
+    {
+      node: peer.node,
+      agents: [{ id: "a1", name: "Alpha", archived: false }] as never,
+      projects: [{ id: "p1", name: "SoloProj", rootPath: "/proj" }] as never,
+      chats: [{ id: "c1", agentId: "a1", title: "SoloChat", updatedAt: "2026-12-25T01:00:00Z" }] as never,
+      conversations: [
+        { id: "s1", chatId: "c1", agentId: "a1", kind: "main", title: "SoloChat", messageAt: "2026-12-25T01:00:00Z" },
+      ] as never,
+      runs: [{ id: "r1", chatId: "c1", sessionId: "s1", agentId: "a1", status: "running", items: [], attachments: [] }] as never,
+      requests: [{ id: "req1", runId: "r1", chatId: "c1", sessionId: "s1", status: "pending", questions: [] }] as never,
+      cursor: 10,
+      syncCursor: { epoch: "ep-1", sequence: 10 },
+    } as never,
+    peer.node as never,
+    qc,
+  );
+  qc.setQueryData(["overview"], seeded);
+
+  // 1. Legacy v0.7.0 host omits empty runs & requests on GET /overview?runs=1&requests=1 ->
+  // peerApi knows runs=1&requests=1 were requested and clears stale running/pending state.
+  const afterLegacyEmpty = await peerApi<{
+    runs: unknown[];
+    requests: unknown[];
+    agents: unknown[];
+    projects: unknown[];
+    chats: unknown[];
+    conversations: unknown[];
+  }>(
+    peer,
+    "/overview",
+    undefined,
+    "GET",
+    undefined,
+    async () =>
+      ({
+        node: peer.node,
+        incremental: true,
+        noChanges: true,
+        agents: [],
+        chats: [],
+        conversations: [],
+        // runs and requests intentionally omitted (v0.7.0 Go omitempty wire format)
+        cursor: 11,
+        syncCursor: { epoch: "ep-1", sequence: 11 },
+      }) as never,
+    qc,
+  );
+  assert.equal(afterLegacyEmpty.runs.length, 0);
+  assert.equal(afterLegacyEmpty.requests.length, 0);
+  assert.equal(afterLegacyEmpty.agents.length, 1);
+  assert.equal(afterLegacyEmpty.projects.length, 1);
+  assert.equal(afterLegacyEmpty.chats.length, 1);
+  qc.setQueryData(["overview"], afterLegacyEmpty);
+
+  // 2. New host emits explicit empty allAgentIds/allChatIds/allConversationIds/projects []
+  // when deleting the last entities -> zero ghosts remain.
+  const afterDeleteAll = await peerApi<{
+    agents: unknown[];
+    projects: unknown[];
+    chats: unknown[];
+    conversations: unknown[];
+    runs: unknown[];
+    requests: unknown[];
+  }>(
+    peer,
+    "/overview",
+    undefined,
+    "GET",
+    undefined,
+    async () =>
+      ({
+        node: peer.node,
+        incremental: true,
+        agents: [],
+        projects: [],
+        allAgentIds: [],
+        allChatIds: [],
+        allConversationIds: [],
+        chats: [],
+        conversations: [],
+        runs: [],
+        requests: [],
+        cursor: 12,
+        syncCursor: { epoch: "ep-1", sequence: 12 },
+      }) as never,
+    qc,
+  );
+  assert.equal(afterDeleteAll.agents.length, 0);
+  assert.equal(afterDeleteAll.projects.length, 0);
+  assert.equal(afterDeleteAll.chats.length, 0);
+  assert.equal(afterDeleteAll.conversations.length, 0);
+
+  // 3. Directory snapshot (/api/nodes) with 0 agents still counts as synced via syncCursor/cursor
+  // and clears stale runs/requests when explicit empty arrays are present.
+  const zeroAgentEntry = {
+    node: peer.node,
+    agents: [],
+    projects: [],
+    chats: [],
+    conversations: [],
+    runs: [],
+    requests: [],
+    cursor: 13,
+    syncCursor: { epoch: "ep-1", sequence: 13 },
+  };
+  assert.equal(hasDirectoryOverview(zeroAgentEntry as never), true);
+  assert.equal(
+    hasDirectoryOverview({ node: peer.node, agents: [], chats: [], conversations: [], cursor: 0 } as never),
+    false,
+  );
+  qc.setQueryData(["overview"], seeded);
+  const fromDir = preparePeerOverview(zeroAgentEntry as never, peer.node as never, qc);
+  assert.equal(fromDir.agents.length, 0);
+  assert.equal(fromDir.projects.length, 0);
+  assert.equal(fromDir.runs.length, 0);
+  assert.equal(fromDir.requests.length, 0);
+
+  // 4. Scoped chat/session page refresh returning requests: [] clears stale pending requests
+  // only for that chat/session without touching other chats.
+  qc.setQueryData(["overview"], {
+    ...seeded,
+    requests: [
+      { id: "req-c1", runId: "r1", chatId: "c1", sessionId: "s1", status: "pending", questions: [] },
+      { id: "req-c2", runId: "r2", chatId: "c2", sessionId: "s2", status: "pending", questions: [] },
+    ],
+  });
+  await peerApi(
+    peer,
+    "/chats/c1?limit=20",
+    undefined,
+    "GET",
+    undefined,
+    async () => ({ chat: { id: "c1" }, sessions: [], entries: [], runs: [], requests: [], cursor: 14 }) as never,
+    qc,
+  );
+  const afterChatRefresh = qc.getQueryData<{ requests: Array<{ id: string }> }>(["overview"]);
+  assert.deepEqual(
+    afterChatRefresh?.requests.map((r) => r.id),
+    ["req-c2"],
+  );
+  await peerApi(
+    peer,
+    "/sessions/s2/runs?before=0&limit=20",
+    undefined,
+    "GET",
+    undefined,
+    async () => ({ runs: [], requests: [], cursor: 15 }) as never,
+    qc,
+  );
+  const afterSessionRefresh = qc.getQueryData<{ requests: Array<{ id: string }> }>(["overview"]);
+  assert.deepEqual(afterSessionRefresh?.requests, []);
   qc.clear();
 });

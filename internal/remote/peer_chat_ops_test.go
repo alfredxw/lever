@@ -190,13 +190,14 @@ func TestPeerQueueAfterAndComparisons(t *testing.T) {
 	if err := json.Unmarshal(raw, &ov); err != nil {
 		t.Fatal(err)
 	}
-	if len(ov.Runs) != 2 {
-		t.Fatalf("expected 2 overview runs, got %d", len(ov.Runs))
+	runs := ov.RunList()
+	if len(runs) != 2 {
+		t.Fatalf("expected 2 overview runs, got %d", len(runs))
 	}
 	var foundQueued *model.Run
-	for i := range ov.Runs {
-		if ov.Runs[i].ID == "run-queued" {
-			foundQueued = &ov.Runs[i]
+	for i := range runs {
+		if runs[i].ID == "run-queued" {
+			foundQueued = &runs[i]
 		}
 	}
 	if foundQueued == nil || len(foundQueued.WaitingOn) != 1 || foundQueued.WaitingOn[0].RunID != "run-active" {

@@ -87,7 +87,7 @@ func TestPeerWorkingCopiesAndOverviewAgentGroups(t *testing.T) {
 	if err := json.Unmarshal(ovRec.Body.Bytes(), &ov); err != nil {
 		t.Fatalf("decode overview: %v", err)
 	}
-	groups := ov.AgentGroups[agent.ID]
+	groups := ov.AgentGroupMap()[agent.ID]
 	if len(groups) != 1 || groups[0].ID != wc.ID || groups[0].Name != "Feature Split" || groups[0].State != "ready" {
 		t.Fatalf("unexpected overview agentGroups[%s] = %+v", agent.ID, groups)
 	}
@@ -133,7 +133,10 @@ func TestPeerWorkingCopiesAndOverviewAgentGroups(t *testing.T) {
 	if !inc.Incremental || len(inc.Agents) == 0 {
 		t.Fatalf("expected incremental overview with refreshed agents after worktree delete, got %+v", inc)
 	}
-	if len(inc.AgentGroups[agent.ID]) != 0 {
-		t.Fatalf("expected cleared agentGroups after DeleteWorkingCopy, got %+v", inc.AgentGroups[agent.ID])
+	if inc.AgentGroups == nil {
+		t.Fatalf("expected explicit agentGroups map after DeleteWorkingCopy, got nil")
+	}
+	if len(inc.AgentGroupMap()[agent.ID]) != 0 {
+		t.Fatalf("expected cleared agentGroups after DeleteWorkingCopy, got %+v", inc.AgentGroupMap()[agent.ID])
 	}
 }
