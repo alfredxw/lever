@@ -7069,6 +7069,7 @@ export default function App({
           renderOrigin={renderInboxOrigin}
           onClose={dismissAttentionInbox}
           onOpenMasterSideItem={handleOpenMasterSideItem}
+          onMarkMasterRead={markConversationsRead}
           onOpenLegacyChat={(legacyChat) => {
             if (!secretaryEntry) return;
             openTab(

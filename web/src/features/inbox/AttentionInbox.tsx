@@ -159,6 +159,7 @@ import {
   useMasterPadSummary,
   type MasterSideOpenTarget,
 } from "./MasterTasksPad";
+import type { PadReadSessionMark } from "./masterTasksPadModel";
 import "./attentionInbox.css";
 
 type HistoryTab = "snoozed" | "done" | "chats";
@@ -2265,6 +2266,7 @@ export const AttentionInbox = memo(function AttentionInbox({
   onClose,
   onOpenConversation,
   onOpenMasterSideItem,
+  onMarkMasterRead,
   onOpenLegacyChat,
   onOpenWorks,
   onOpenAutomation,
@@ -2312,6 +2314,7 @@ export const AttentionInbox = memo(function AttentionInbox({
     topicId?: string;
   }) => void;
   onOpenMasterSideItem?: (target: MasterSideOpenTarget) => void;
+  onMarkMasterRead?: (hostId: HostId, items: PadReadSessionMark[]) => void;
   onOpenLegacyChat?: (chat: Chat) => void;
   onOpenWorks?: (issueId: string, hostId?: HostId) => void;
   onOpenAutomation?: (automationId: string, hostId?: HostId) => void;
@@ -4322,6 +4325,7 @@ export const AttentionInbox = memo(function AttentionInbox({
               columnSlot={padColumn}
               activeSideSessionId={activeSideSessionId}
               onOpenSideItem={onOpenMasterSideItem}
+              onMarkRead={onMarkMasterRead}
             />
           )}
         </div>

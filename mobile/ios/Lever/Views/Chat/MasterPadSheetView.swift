@@ -290,6 +290,12 @@ struct MasterPadSheetView: View {
         filteredItems.filter { $0.status == .done }
     }
 
+    private var markableUnreadDoneItems: [MasterPadItem] {
+        unreadDoneItems.filter {
+            $0.unread && !$0.sessionId.isEmpty && $0.delegatedRun?.isRemote != true
+        }
+    }
+
     private var headerCountText: String {
         var parts: [String] = []
         if summary.liveCount > 0 {
@@ -337,7 +343,9 @@ struct MasterPadSheetView: View {
                                 title: L("刚完成待看", "Completed · Unread"),
                                 count: unreadDoneItems.count,
                                 isAttention: false,
-                                items: unreadDoneItems
+                                items: unreadDoneItems,
+                                actionTitle: markableUnreadDoneItems.isEmpty ? nil : L("全部已读", "Mark all read"),
+                                onAction: markableUnreadDoneItems.isEmpty ? nil : handleMarkAllDoneRead
                             )
                         }
                     }
@@ -516,17 +524,42 @@ struct MasterPadSheetView: View {
         title: String,
         count: Int,
         isAttention: Bool,
-        items: [MasterPadItem]
+        items: [MasterPadItem],
+        actionTitle: String? = nil,
+        onAction: (() -> Void)? = nil
     ) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack {
+            HStack(spacing: 6) {
                 Text(title)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(isAttention ? LeverTheme.approvalAmber : LeverTheme.inkTertiary)
+                if actionTitle != nil {
+                    Text("\(count)")
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(isAttention ? LeverTheme.approvalAmber : LeverTheme.inkTertiary)
+                }
                 Spacer()
-                Text("\(count)")
-                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(isAttention ? LeverTheme.approvalAmber : LeverTheme.inkTertiary)
+                if let actionTitle, let onAction {
+                    Button {
+                        onAction()
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(actionTitle)
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(LeverTheme.surfaceInset, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text("\(count)")
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(isAttention ? LeverTheme.approvalAmber : LeverTheme.inkTertiary)
+                }
             }
             .padding(.horizontal, 2)
 
@@ -725,9 +758,35 @@ struct MasterPadSheetView: View {
         .padding(.top, 4)
     }
 
+    private func handleMarkAllDoneRead() {
+        let targets = markableUnreadDoneItems
+        guard !targets.isEmpty else { return }
+        Haptics.light()
+        var marksByDevice: [String: [ReadMark]] = [:]
+        var seenKeys = Set<String>()
+        for item in targets {
+            let key = "\(item.deviceId):\(item.sessionId)"
+            guard seenKeys.insert(key).inserted else { continue }
+            marksByDevice[item.deviceId, default: []].append(
+                ReadMark(sessionId: item.sessionId, sequence: max(item.unreadSequence, 1))
+            )
+        }
+        withAnimation(.easeOut(duration: 0.2)) {
+            var showedBanner = false
+            for (targetDeviceId, marks) in marksByDevice {
+                store.markSessionsRead(
+                    deviceId: targetDeviceId,
+                    marks: marks,
+                    banner: showedBanner ? nil : L("已全部标为已读", "Marked all as read")
+                )
+                showedBanner = true
+            }
+        }
+    }
+
     private func handleOpenItem(_ item: MasterPadItem) {
         Haptics.light()
-        if item.unread && !item.sessionId.isEmpty {
+        if item.unread && !item.sessionId.isEmpty && item.delegatedRun?.isRemote != true {
             store.markSessionsRead(
                 deviceId: item.deviceId,
                 marks: [ReadMark(sessionId: item.sessionId, sequence: max(item.unreadSequence, 1))]

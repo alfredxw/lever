@@ -12,6 +12,7 @@ import { useMutation } from "@tanstack/react-query";
 import {
   Bot,
   Check,
+  CheckCheck,
   CircleAlert,
   CircleHelp,
   CirclePause,
@@ -48,11 +49,15 @@ import type {
   AttentionItem,
 } from "@/features/inbox/attentionModel";
 import {
+  masterPadTouchesStorageKey,
   useMasterPadSummary,
+  useMasterPadTouches,
   type MasterSideOpenTarget,
 } from "@/features/inbox/MasterTasksPad";
 import {
+  collectMasterPadReadBatch,
   summarizeMasterSidebar,
+  type PadReadSessionMark,
   type PadTaskItem,
 } from "@/features/inbox/masterTasksPadModel";
 import { cn } from "@/lib/utils";
@@ -255,6 +260,7 @@ function MasterSidebarCardInner({
   onPreviewAttention,
   onOpenProfile,
   onOpenSideItem,
+  onMarkRead,
 }: {
   host: HostRuntime;
   entry: MasterSidebarEntry;
@@ -269,6 +275,7 @@ function MasterSidebarCardInner({
   onPreviewAttention?: () => void;
   onOpenProfile?: () => void;
   onOpenSideItem?: (target: MasterSideOpenTarget) => void;
+  onMarkRead?: (hostId: HostId, items: PadReadSessionMark[]) => void;
 }) {
   const { t, i18n } = useTranslation();
   const secretaryMatch = useMemo(
@@ -285,9 +292,17 @@ function MasterSidebarCardInner({
     pendingItems,
     readCursors,
   });
+  const { touched, touch, touchMany } = useMasterPadTouches(
+    masterPadTouchesStorageKey(entry.hostId, masterChatId),
+  );
   const summary = useMemo(
-    () => summarizeMasterSidebar(padSummary.activeItems, padSummary.doneItems),
-    [padSummary.activeItems, padSummary.doneItems],
+    () =>
+      summarizeMasterSidebar(
+        padSummary.activeItems,
+        padSummary.doneItems,
+        touched,
+      ),
+    [padSummary.activeItems, padSummary.doneItems, touched],
   );
 
   const [popoverOpen, setPopoverOpen] = useState(false);
@@ -384,6 +399,7 @@ function MasterSidebarCardInner({
     (item: PadTaskItem) => {
       closePopover();
       if (item.remoteTarget) {
+        touch(item.id);
         setRemoteTarget(item.remoteTarget);
         return;
       }
@@ -396,7 +412,7 @@ function MasterSidebarCardInner({
         topic: item.kind === "topic",
       });
     },
-    [closePopover, onOpenSideItem],
+    [closePopover, onOpenSideItem, touch],
   );
 
   const attentionDomainText = useMemo(() => {
@@ -430,6 +446,34 @@ function MasterSidebarCardInner({
     (i) => i.kind === "delegation" && i.status === "running",
   );
   const doneGroup = filteredItems.filter((i) => i.status === "done");
+  const doneReadBatch = useMemo(
+    () => collectMasterPadReadBatch(doneGroup),
+    [doneGroup],
+  );
+  const canMarkDoneRead =
+    (Boolean(onMarkRead) && doneReadBatch.sessions.length > 0) ||
+    doneReadBatch.touchIds.length > 0;
+  const handleMarkDoneRead = useCallback(() => {
+    if (!canMarkDoneRead) return;
+    if (doneReadBatch.sessions.length > 0) {
+      onMarkRead?.(entry.hostId, doneReadBatch.sessions);
+    }
+    if (doneReadBatch.touchIds.length > 0) {
+      touchMany(doneReadBatch.touchIds);
+    }
+    if (!summary.hasActive && activeFilter === "all") {
+      closePopover();
+    }
+  }, [
+    canMarkDoneRead,
+    doneReadBatch,
+    onMarkRead,
+    entry.hostId,
+    touchMany,
+    summary.hasActive,
+    activeFilter,
+    closePopover,
+  ]);
 
   const showUnreadCornerDot =
     summary.unreadDoneItems.length > 0 && !summary.hasActive;
@@ -542,6 +586,7 @@ function MasterSidebarCardInner({
     label: string,
     items: PadTaskItem[],
     isAttention = false,
+    action?: ReactNode,
   ) => {
     if (!items.length) return null;
     return (
@@ -552,8 +597,20 @@ function MasterSidebarCardInner({
             isAttention && "is-attention",
           )}
         >
-          <span>{label}</span>
-          <span className="tabular-nums">{items.length}</span>
+          {action ? (
+            <>
+              <span className="master-pop-section-heading">
+                <span>{label}</span>
+                <span className="tabular-nums">{items.length}</span>
+              </span>
+              {action}
+            </>
+          ) : (
+            <>
+              <span>{label}</span>
+              <span className="tabular-nums">{items.length}</span>
+            </>
+          )}
         </div>
         {items.map((item) => {
           const isItemSelected = Boolean(
@@ -848,6 +905,21 @@ function MasterSidebarCardInner({
                 t("masterSidebar.groupDone"),
                 doneGroup,
                 false,
+                canMarkDoneRead ? (
+                  <button
+                    type="button"
+                    className="master-pop-mark-read"
+                    title={t("masterSidebar.markAllRead")}
+                    aria-label={t("masterSidebar.markAllRead")}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      handleMarkDoneRead();
+                    }}
+                  >
+                    <CheckCheck className="size-3 shrink-0" aria-hidden="true" />
+                    <span>{t("masterSidebar.markAllRead")}</span>
+                  </button>
+                ) : undefined,
               )}
             </div>
 
@@ -888,6 +960,7 @@ export const MasterSidebarCard = memo(function MasterSidebarCard({
   onPreviewAttention,
   onOpenProfile,
   onOpenSideItem,
+  onMarkRead,
 }: {
   entry: MasterSidebarEntry;
   selected: boolean;
@@ -901,6 +974,7 @@ export const MasterSidebarCard = memo(function MasterSidebarCard({
   onPreviewAttention?: () => void;
   onOpenProfile?: () => void;
   onOpenSideItem?: (target: MasterSideOpenTarget) => void;
+  onMarkRead?: (hostId: HostId, items: PadReadSessionMark[]) => void;
 }) {
   const registry = useHostRegistry();
   const host = registry.getHost(entry.hostId);
@@ -921,6 +995,7 @@ export const MasterSidebarCard = memo(function MasterSidebarCard({
         onPreviewAttention={onPreviewAttention}
         onOpenProfile={onOpenProfile}
         onOpenSideItem={onOpenSideItem}
+        onMarkRead={onMarkRead}
       />
     </HostProvider>
   );

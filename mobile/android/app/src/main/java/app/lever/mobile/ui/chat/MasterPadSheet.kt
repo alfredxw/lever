@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DesktopWindows
+import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Layers
@@ -404,15 +405,35 @@ fun MasterPadBottomSheet(
     val waitingItems = remember(filtered) { filtered.filter { it.status == MasterPadItemStatus.WAITING } }
     val runningItems = remember(filtered) { filtered.filter { it.status == MasterPadItemStatus.RUNNING } }
     val unreadDoneItems = remember(filtered) { filtered.filter { it.status == MasterPadItemStatus.DONE } }
+    val markableUnreadDone = remember(unreadDoneItems) {
+        unreadDoneItems.filter { it.unread && it.sessionId.isNotEmpty() && it.delegatedRun?.isRemote != true }
+    }
 
     val countLabel = buildList {
         if (summary.liveCount > 0) add(L("${summary.liveCount} 运行", "${summary.liveCount} live"))
         if (summary.unreadDoneItems.isNotEmpty()) add(L("${summary.unreadDoneItems.size} 待看", "${summary.unreadDoneItems.size} unread"))
     }.joinToString(" · ")
 
+    fun handleMarkAllDoneRead() {
+        if (markableUnreadDone.isEmpty()) return
+        LeverHaptics.light(view)
+        val marksByDevice = LinkedHashMap<String, MutableList<ReadMark>>()
+        val seen = HashSet<String>()
+        for (item in markableUnreadDone) {
+            val key = "${item.deviceId}:${item.sessionId}"
+            if (!seen.add(key)) continue
+            marksByDevice.getOrPut(item.deviceId) { mutableListOf() }
+                .add(ReadMark(item.sessionId, maxOf(item.unreadSequence, 1L)))
+        }
+        for ((targetDeviceId, marks) in marksByDevice) {
+            store.markSessionsRead(targetDeviceId, marks)
+        }
+        store.showBanner(L("已全部标为已读", "Marked all as read"))
+    }
+
     fun handleOpenItem(item: MasterPadItem) {
         LeverHaptics.light(view)
-        if (item.unread && item.sessionId.isNotEmpty()) {
+        if (item.unread && item.sessionId.isNotEmpty() && item.delegatedRun?.isRemote != true) {
             store.markSessionsRead(item.deviceId, listOf(ReadMark(item.sessionId, maxOf(item.unreadSequence, 1L))))
         }
         onDismiss()
@@ -690,7 +711,13 @@ fun MasterPadBottomSheet(
 
                 if (unreadDoneItems.isNotEmpty()) {
                     item(key = "sec-unread-done") {
-                        MasterPadSectionHeader(L("刚完成待看", "Completed · Unread"), unreadDoneItems.size, isAttention = false)
+                        MasterPadSectionHeader(
+                            title = L("刚完成待看", "Completed · Unread"),
+                            count = unreadDoneItems.size,
+                            isAttention = false,
+                            actionLabel = if (markableUnreadDone.isNotEmpty()) L("全部已读", "Mark all read") else null,
+                            onAction = if (markableUnreadDone.isNotEmpty()) ({ handleMarkAllDoneRead() }) else null,
+                        )
                     }
                     items(unreadDoneItems, key = { it.id }) { item ->
                         MasterPadItemCard(
@@ -752,7 +779,13 @@ fun MasterPadBottomSheet(
 }
 
 @Composable
-private fun MasterPadSectionHeader(title: String, count: Int, isAttention: Boolean) {
+private fun MasterPadSectionHeader(
+    title: String,
+    count: Int,
+    isAttention: Boolean,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
     val colors = LeverTheme.colors
     val tint = if (isAttention) colors.approvalAmber else colors.inkTertiary
     Row(
@@ -762,8 +795,41 @@ private fun MasterPadSectionHeader(title: String, count: Int, isAttention: Boole
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(text = title, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = tint)
-        Text(text = "$count", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = tint, style = TabularNumberStyle)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Text(text = title, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = tint)
+            if (actionLabel != null && onAction != null) {
+                Text(text = "$count", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = tint, style = TabularNumberStyle)
+            }
+        }
+        if (actionLabel != null && onAction != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.5.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.surfaceInset)
+                    .iosPressClickable { onAction() }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.DoneAll,
+                    contentDescription = null,
+                    tint = colors.inkSecondary,
+                    modifier = Modifier.size(12.dp),
+                )
+                Text(
+                    text = actionLabel,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.inkSecondary,
+                )
+            }
+        } else {
+            Text(text = "$count", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = tint, style = TabularNumberStyle)
+        }
     }
 }
 

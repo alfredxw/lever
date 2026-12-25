@@ -443,7 +443,10 @@ export const AgentSidebar = memo(function AgentSidebar({
     agentKeys: string[];
   };
   onInteractingChange?: (interacting: boolean) => void;
-  markRead: (hostId: HostId, items: Conversation[]) => void;
+  markRead: (
+    hostId: HostId,
+    items: Pick<Conversation, "id" | "unreadSequence" | "manualUnreadSequence">[],
+  ) => void;
   markUnread?: (hostId: HostId, items: Conversation[]) => void;
   onSearch: MouseEventHandler<HTMLButtonElement>;
   onCreate?: () => void;
@@ -1360,6 +1363,7 @@ export const AgentSidebar = memo(function AgentSidebar({
             onPreviewAttention={onPreviewAttention}
             onOpenProfile={handleOpenMasterProfile}
             onOpenSideItem={onOpenMasterSideItem}
+            onMarkRead={markRead}
           />
         </div>
       ) : (

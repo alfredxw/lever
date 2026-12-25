@@ -246,7 +246,37 @@
   flex: none;
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 0 14px;
+}
+.master-pad-mark-read {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+  flex: none;
+  white-space: nowrap;
+  height: 22px;
+  padding: 0 6px;
+  margin-inline-end: -6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+.master-pad-mark-read:hover {
+  background: var(--control-hover);
+  color: var(--foreground);
+}
+.master-pad-mark-read:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: var(--control-focus);
+  color: var(--foreground);
 }
 .master-pad-title {
   display: inline-flex;

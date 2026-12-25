@@ -3626,10 +3626,45 @@ button.pending-mark:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 6px 6px 3px;
   font-size: 10.5px;
   font-weight: 600;
   color: var(--muted-foreground);
+}
+.master-pop-section-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.master-pop-mark-read {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  white-space: nowrap;
+  height: 20px;
+  padding: 0 6px;
+  margin-inline-end: -4px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+.master-pop-mark-read:hover {
+  background: var(--control-hover);
+  color: var(--foreground);
+}
+.master-pop-mark-read:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: var(--control-focus);
+  color: var(--foreground);
 }
 .master-pop-section-label.is-attention {
   color: var(--status-attention);

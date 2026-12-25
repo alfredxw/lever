@@ -12,6 +12,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   Bot,
   Check,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   CircleAlert,
@@ -28,7 +29,12 @@ import { AnimatePresence, motion } from "motion/react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { fetchLocalOverview } from "@/api/client";
-import { HostProvider, useHostRegistry, type HostRuntime } from "@/api/hostContext";
+import {
+  HostProvider,
+  useHostRegistry,
+  type HostId,
+  type HostRuntime,
+} from "@/api/hostContext";
 import type { Answer, Overview } from "@/api/types.gen";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
@@ -43,6 +49,7 @@ import { cn } from "@/lib/utils";
 import type { SecretaryAgentMatch, AttentionItem } from "./attentionModel";
 import {
   arrangeMasterPad,
+  collectMasterPadReadBatch,
   isMasterPadCardOpen,
   nextPadPhaseChangeAt,
   reconcileMasterPadOpenOnRowsChange,
@@ -50,6 +57,7 @@ import {
   toggleMasterPadOpen,
   type MasterPadOpenState,
   type PadClearedRow,
+  type PadReadSessionMark,
   type PadTaskDetailStatus,
   type PadTaskItem,
   type PadVisibleRow,
@@ -189,11 +197,27 @@ function readTouches(key: string): Record<string, number> {
   }
 }
 
+const padTouchListeners = new Map<string, Set<() => void>>();
+
+function notifyPadTouchListeners(storageKey: string) {
+  const listeners = padTouchListeners.get(storageKey);
+  if (!listeners) return;
+  for (const listener of listeners) listener();
+}
+
+export function masterPadTouchesStorageKey(
+  hostId: HostId,
+  masterChatId?: string,
+): string {
+  return `lever:master:padTouched:${hostId}:${masterChatId ?? "default"}`;
+}
+
 /**
  * Local "last viewed" timestamps for pad items. They restart the grace period
- * when the user leaves a result, and mark remote results as seen.
+ * when the user leaves a result, and mark remote results as seen. Shared across
+ * the sidebar popover and in-chat pad via storageKey listeners.
  */
-function usePadTouches(storageKey: string) {
+export function useMasterPadTouches(storageKey: string) {
   const [state, setState] = useState(() => ({
     key: storageKey,
     touched: readTouches(storageKey),
@@ -201,32 +225,54 @@ function usePadTouches(storageKey: string) {
   const touched =
     state.key === storageKey ? state.touched : readTouches(storageKey);
 
-  const touch = useCallback(
-    (id: string) => {
-      setState((prev) => {
-        const base = prev.key === storageKey ? prev.touched : readTouches(storageKey);
-        const now = Date.now();
-        const next: Record<string, number> = {};
-        for (const [key, value] of Object.entries(base)) {
-          if (now - value < TOUCH_RETENTION_MS) next[key] = value;
-        }
-        next[id] = now;
-        return { key: storageKey, touched: next };
-      });
+  useEffect(() => {
+    setState({ key: storageKey, touched: readTouches(storageKey) });
+    let set = padTouchListeners.get(storageKey);
+    if (!set) {
+      set = new Set();
+      padTouchListeners.set(storageKey, set);
+    }
+    const sync = () => {
+      setState({ key: storageKey, touched: readTouches(storageKey) });
+    };
+    set.add(sync);
+    return () => {
+      set?.delete(sync);
+      if (set?.size === 0) padTouchListeners.delete(storageKey);
+    };
+  }, [storageKey]);
+
+  const touchMany = useCallback(
+    (ids: readonly string[]) => {
+      if (!ids.length) return;
+      const base = readTouches(storageKey);
+      const now = Date.now();
+      const next: Record<string, number> = {};
+      for (const [key, value] of Object.entries(base)) {
+        if (now - value < TOUCH_RETENTION_MS) next[key] = value;
+      }
+      for (const id of ids) {
+        if (id) next[id] = now;
+      }
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors in restricted environments.
+      }
+      setState({ key: storageKey, touched: next });
+      notifyPadTouchListeners(storageKey);
     },
     [storageKey],
   );
 
-  useEffect(() => {
-    if (state.key !== storageKey) return;
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(state.touched));
-    } catch {
-      // Ignore storage errors in restricted environments.
-    }
-  }, [state, storageKey]);
+  const touch = useCallback(
+    (id: string) => {
+      touchMany([id]);
+    },
+    [touchMany],
+  );
 
-  return { touched, touch };
+  return { touched, touch, touchMany };
 }
 
 function PadStatus({ row }: { row: PadVisibleRow }) {
@@ -292,6 +338,7 @@ function MasterTasksFloatInner({
   columnSlot,
   activeSideSessionId,
   onOpenSideItem,
+  onMarkRead,
 }: {
   host: HostRuntime;
   masterChatId?: string;
@@ -303,6 +350,7 @@ function MasterTasksFloatInner({
   columnSlot: HTMLElement | null;
   activeSideSessionId?: string;
   onOpenSideItem?: (target: MasterSideOpenTarget) => void;
+  onMarkRead?: (hostId: HostId, items: PadReadSessionMark[]) => void;
 }) {
   const { t, i18n } = useTranslation();
   const reducedMotion = usePrefersReducedMotion();
@@ -311,8 +359,8 @@ function MasterTasksFloatInner({
   const [remoteTarget, setRemoteTarget] =
     useState<RemoteDelegationTarget | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const { touched, touch } = usePadTouches(
-    `lever:master:padTouched:${host.id}:${masterChatId ?? "default"}`,
+  const { touched, touch, touchMany } = useMasterPadTouches(
+    masterPadTouchesStorageKey(host.id, masterChatId),
   );
 
   const { visible, cleared } = useMemo(
@@ -460,7 +508,25 @@ function MasterTasksFloatInner({
       .filter(Boolean)
       .join("\n");
 
-  const unreadCount = visible.filter((row) => row.phase === "unread").length;
+  const unreadRows = visible.filter((row) => row.phase === "unread");
+  const unreadCount = unreadRows.length;
+  const unreadReadBatch = useMemo(
+    () => collectMasterPadReadBatch(unreadRows.map((row) => row.item)),
+    [unreadRows],
+  );
+  const canMarkAllRead =
+    (Boolean(onMarkRead) && unreadReadBatch.sessions.length > 0) ||
+    unreadReadBatch.touchIds.length > 0;
+  const handleMarkAllRead = () => {
+    if (!canMarkAllRead) return;
+    if (unreadReadBatch.sessions.length > 0) {
+      onMarkRead?.(host.id, unreadReadBatch.sessions);
+    }
+    if (unreadReadBatch.touchIds.length > 0) {
+      touchMany(unreadReadBatch.touchIds);
+    }
+    setNowMs(Date.now());
+  };
   const quick = { duration: reducedMotion ? 0 : 0.18, ease: [0.2, 0.8, 0.2, 1] as const };
 
   const renderRow = (row: PadVisibleRow) => {
@@ -559,6 +625,18 @@ function MasterTasksFloatInner({
           <b>{activeItems.length}</b>
           {waitingCount > 0 && <span className="master-pad-attention" aria-hidden="true" />}
         </span>
+        {canMarkAllRead && (
+          <button
+            type="button"
+            className="master-pad-mark-read"
+            title={t("masterPad.markAllRead")}
+            aria-label={t("masterPad.markAllRead")}
+            onClick={handleMarkAllRead}
+          >
+            <CheckCheck className="size-3 shrink-0" aria-hidden="true" />
+            <span>{t("masterPad.markAllRead")}</span>
+          </button>
+        )}
       </div>
       {visible.length > 0 ? (
         <ul className="master-pad-list">
@@ -716,6 +794,7 @@ export function MasterTasksFloat({
   columnSlot,
   activeSideSessionId,
   onOpenSideItem,
+  onMarkRead,
 }: {
   host?: HostRuntime;
   masterChatId?: string;
@@ -727,6 +806,7 @@ export function MasterTasksFloat({
   columnSlot: HTMLElement | null;
   activeSideSessionId?: string;
   onOpenSideItem?: (target: MasterSideOpenTarget) => void;
+  onMarkRead?: (hostId: HostId, items: PadReadSessionMark[]) => void;
 }) {
   if (!host) return null;
   return (
@@ -742,6 +822,7 @@ export function MasterTasksFloat({
         columnSlot={columnSlot}
         activeSideSessionId={activeSideSessionId}
         onOpenSideItem={onOpenSideItem}
+        onMarkRead={onMarkRead}
       />
     </HostProvider>
   );

@@ -13,6 +13,7 @@ import {
   PAD_READ_WARNING_MS,
   PAD_UNREAD_TTL_MS,
   arrangeMasterPad,
+  collectMasterPadReadBatch,
   isMasterPadCardOpen,
   nextPadPhaseChangeAt,
   reconcileMasterPadOpenOnRowsChange,
@@ -673,5 +674,104 @@ test("summarizeMasterSidebar separates active topics, subagents, unread results,
   assert.deepEqual(
     summary.avatarLeads.map((l) => l.id),
     ["deleg:d-1", "deleg:d-3"],
+  );
+});
+
+test("collectMasterPadReadBatch separates local session cursors from remote touches and respects touched state in sidebar summary", () => {
+  const overview = makeOverview({
+    conversations: [
+      makeTopic({
+        id: "t-auto-1",
+        title: "Daily sync 1",
+        unreadSequence: 14129,
+        readSequence: 0,
+        finishedAt: "2026-12-23T13:19:00Z",
+      }),
+      makeTopic({
+        id: "t-manual",
+        title: "Manual unread topic",
+        unreadSequence: 0,
+        readSequence: 0,
+        manualUnreadSequence: 1,
+        finishedAt: "2026-12-22T13:19:00Z",
+      }),
+      makeTopic({
+        id: "t-read",
+        title: "Already read topic",
+        unreadSequence: 14211,
+        readSequence: 14211,
+        finishedAt: "2026-12-24T13:17:00Z",
+      }),
+      makeTopic({
+        id: "worker-s1",
+        chatId: "worker-chat",
+        agentId: "worker-agent",
+        kind: "main",
+        title: "Local delegation session",
+        unreadSequence: 88,
+        readSequence: 10,
+        finishedAt: "2026-12-23T12:00:00Z",
+      }),
+    ],
+  });
+
+  const delegations: ChatDelegations = {
+    outgoing: {
+      "parent-1": [
+        {
+          delegationId: "d-local",
+          runId: "dr-local",
+          agentId: "worker-agent",
+          agentName: "Backend",
+          chatId: "worker-chat",
+          sessionId: "worker-s1",
+          title: "Local delegation",
+          status: "completed",
+        },
+        {
+          delegationId: "d-remote",
+          remoteRowId: "rr-9",
+          deviceId: "dev-2",
+          deviceName: "MacBook",
+          runId: "dr-remote",
+          agentId: "gpu",
+          agentName: "GPU",
+          chatId: "remote-chat",
+          sessionId: "remote-s1",
+          title: "Remote delegation",
+          status: "completed",
+        },
+      ],
+    },
+  };
+
+  const { activeItems, doneItems } = selectMasterPadItems({
+    masterChatId: "master-chat",
+    overview,
+    delegations,
+    pendingItems: [],
+  });
+
+  const before = summarizeMasterSidebar(activeItems, doneItems);
+  assert.deepEqual(
+    before.unreadDoneItems.map((i) => i.id),
+    ["topic:t-auto-1", "deleg:d-local", "topic:t-manual", "deleg:d-remote"],
+  );
+
+  const batch = collectMasterPadReadBatch(before.unreadDoneItems);
+  assert.deepEqual(batch.sessions, [
+    { id: "t-auto-1", unreadSequence: 14129 },
+    { id: "worker-s1", unreadSequence: 88 },
+    { id: "t-manual", unreadSequence: 0, manualUnreadSequence: 1 },
+  ]);
+  assert.deepEqual(batch.touchIds, ["deleg:d-remote"]);
+
+  // After touching the remote delegation, sidebar summary stops showing it as unread.
+  const afterRemoteTouch = summarizeMasterSidebar(activeItems, doneItems, {
+    "deleg:d-remote": Date.now(),
+  });
+  assert.deepEqual(
+    afterRemoteTouch.unreadDoneItems.map((i) => i.id),
+    ["topic:t-auto-1", "deleg:d-local", "topic:t-manual"],
   );
 });

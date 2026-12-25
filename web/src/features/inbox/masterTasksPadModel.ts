@@ -47,6 +47,10 @@ export interface PadTaskItem {
   readAt?: number;
   /** Finished output the user has not viewed yet. Always false while live. */
   unread: boolean;
+  /** Session unread cursor on this host (used for batch mark-read). */
+  unreadSequence?: number;
+  /** Explicit manual unread marker on this host, if any. */
+  manualUnreadSequence?: number;
   chatId: string;
   sessionId: string;
   runId?: string;
@@ -234,6 +238,8 @@ export function selectMasterPadItems({
       doneAt: done ? sortTime : 0,
       readAt: done && !unread ? (topic.readAt ?? 0) : 0,
       unread,
+      unreadSequence: topic.unreadSequence,
+      manualUnreadSequence: topic.manualUnreadSequence,
       chatId: topic.chatId,
       sessionId: topic.id,
       agentId: topic.agentId,
@@ -309,6 +315,8 @@ export function selectMasterPadItems({
       doneAt,
       readAt,
       unread,
+      unreadSequence: session?.unreadSequence,
+      manualUnreadSequence: session?.manualUnreadSequence,
       chatId: run.chatId,
       sessionId: run.sessionId,
       runId: run.runId,
@@ -381,16 +389,71 @@ export interface MasterSidebarSummary {
   hasPopoverItems: boolean;
 }
 
+export interface PadReadSessionMark {
+  id: string;
+  unreadSequence: number;
+  manualUnreadSequence?: number;
+}
+
+export interface PadReadBatch {
+  sessions: PadReadSessionMark[];
+  touchIds: string[];
+}
+
+/**
+ * Splits unread finished items into host-side session read marks and local-only
+ * remote acknowledgement IDs so one-click "Mark all read" clears both cleanly.
+ */
+export function collectMasterPadReadBatch(
+  items: readonly PadTaskItem[],
+): PadReadBatch {
+  const sessions: PadReadSessionMark[] = [];
+  const seenSessions = new Set<string>();
+  const touchIds: string[] = [];
+  const seenTouches = new Set<string>();
+
+  for (const item of items) {
+    if (!item.unread) continue;
+    if (item.remoteTarget) {
+      if (!seenTouches.has(item.id)) {
+        seenTouches.add(item.id);
+        touchIds.push(item.id);
+      }
+      continue;
+    }
+    if (!item.sessionId || seenSessions.has(item.sessionId)) continue;
+    const unreadSequence = item.unreadSequence ?? 0;
+    const manualUnreadSequence = item.manualUnreadSequence ?? 0;
+    if (unreadSequence <= 0 && manualUnreadSequence <= 0) continue;
+    seenSessions.add(item.sessionId);
+    sessions.push({
+      id: item.sessionId,
+      unreadSequence,
+      ...(manualUnreadSequence > 0 ? { manualUnreadSequence } : {}),
+    });
+  }
+
+  return { sessions, touchIds };
+}
+
 export function summarizeMasterSidebar(
   activeItems: readonly PadTaskItem[],
   doneItems: readonly PadTaskItem[],
+  touched?: Readonly<Record<string, number>>,
 ): MasterSidebarSummary {
   const activeTopics = activeItems.filter((item) => item.kind === "topic");
   const activeDelegations = activeItems.filter(
     (item) => item.kind === "delegation",
   );
   const waitingItems = activeItems.filter((item) => item.status === "waiting");
-  const unreadDoneItems = doneItems.filter((item) => item.unread);
+  const unreadDoneItems = doneItems.filter((item) => {
+    if (!item.unread) return false;
+    if (item.remoteTarget && touched) {
+      const touchedAt = touched[item.id] ?? 0;
+      if (touchedAt > 0 && touchedAt >= item.doneAt) return false;
+    }
+    return true;
+  });
   const visibleItems = [...activeItems, ...unreadDoneItems];
   const topicVisibleCount = visibleItems.filter(
     (item) => item.kind === "topic",
