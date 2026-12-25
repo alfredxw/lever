@@ -24,6 +24,7 @@ from bridge import (
     extract_message_images,
     fill_markdown_rich_text,
     install_full_push_decoder,
+    install_reaction_push_hook,
     markdown_plain_text,
     prepare_reply,
     render_normalized_markdown,
@@ -447,6 +448,105 @@ class BridgeTest(unittest.TestCase):
             self.client.api.assert_not_called()
         finally:
             decoders.push_messages = original
+
+    def test_reaction_push_hook_captures_direct_ws_and_sid_packets(self):
+        class FakeProto:
+            def __init__(self):
+                self.raw = b""
+
+            def ParseFromString(self, data):
+                self.raw = data
+
+        class FakeDecoders:
+            @staticmethod
+            def protobuf_to_dict(obj):
+                return json.loads(obj.raw.decode("utf-8"))
+
+            @staticmethod
+            def parse_ws_frame(raw):
+                return {}, {"cmd": 27, "sid": "1", "payload": raw}
+
+        class FakeGateway:
+            @staticmethod
+            def resolve_cmd(name):
+                if name == "reactions.PushReactions":
+                    return 27, FakeProto, FakeProto
+                if name == "reactions.PushReactionStatus":
+                    return 137, FakeProto, FakeProto
+                if name == "improto.PullPacketsBySidsRequest":
+                    return 6001, FakeProto, FakeProto
+                raise ValueError(name)
+
+        sid_payload = json.dumps({"userReactionStatus": [{"messageId": "99", "reactionType": "Get"}]}).encode("utf-8")
+        push_payload = json.dumps({"messageReactions": [{"messageId": "88", "reactions": [{"type": "OK"}]}]}).encode("utf-8")
+        decoders = FakeDecoders()
+        client = Mock()
+        client.api.return_value = {"packets": {"s1": {"cmd": 137, "payload": sid_payload}}}
+        archive = Mock()
+        self.assertTrue(install_reaction_push_hook(client, decoders, FakeGateway, archive))
+
+        # Direct WS frame for PushReactions (cmd 27).
+        _, packet = decoders.parse_ws_frame(push_payload)
+        self.assertEqual(packet["cmd"], 27)
+        archive.enqueue_reaction_push.assert_called_once_with(
+            {"messageReactions": [{"messageId": "88", "reactions": [{"type": "OK"}]}]}
+        )
+
+        # PullPacketsBySidsRequest response containing PushReactionStatus (cmd 137).
+        resp = client.api("improto.PullPacketsBySidsRequest", {"sids": ["s1"]})
+        self.assertIn("packets", resp)
+        archive.enqueue_reaction_status.assert_called_once_with(
+            {"userReactionStatus": [{"messageId": "99", "reactionType": "Get"}]}
+        )
+
+    def test_reaction_push_hook_decodes_real_sdk_protobufs(self):
+        try:
+            if importlib.util.find_spec("larkx.protocol") is None:
+                from larkx.proto import decoders, gateway
+            else:
+                from larkx.protocol.proto import decoders, gateway
+        except ModuleNotFoundError as error:
+            if error.name not in ("larkx", "larkx.proto", "larkx.protocol"):
+                raise
+            self.skipTest("run with a larkx SDK interpreter to exercise protobuf reaction decoding")
+        push_cls = gateway.resolve_type("reactions.PushReactions")
+        status_cls = gateway.resolve_type("reactions.PushReactionStatus")
+        push_pkt = push_cls()
+        mr = push_pkt.messageReactions.add()
+        mr.messageId = "501"
+        r = mr.reactions.add()
+        r.type = "OK"
+        r.count = 1
+        r.chatterIds.append("12")
+
+        status_pkt = status_cls()
+        st = status_pkt.userReactionStatus.add()
+        st.userId = "34"
+        st.messageId = "502"
+        st.reactionType = "Get"
+        st.isCancelled = False
+
+        original_parse = decoders.parse_ws_frame
+        try:
+            decoders.parse_ws_frame = lambda raw: ({}, {"cmd": 27, "sid": "1", "payload": raw})
+            client = Mock()
+            client.api.return_value = {"packets": {"p1": {"cmd": 137, "payload": status_pkt.SerializeToString()}}}
+            archive = Mock()
+            self.assertTrue(install_reaction_push_hook(client, decoders, gateway, archive))
+
+            decoders.parse_ws_frame(push_pkt.SerializeToString())
+            archive.enqueue_reaction_push.assert_called_once()
+            push_arg = archive.enqueue_reaction_push.call_args.args[0]
+            self.assertEqual(push_arg["messageReactions"][0]["messageId"], "501")
+            self.assertEqual(push_arg["messageReactions"][0]["reactions"][0]["type"], "OK")
+
+            client.api("improto.PullPacketsBySidsRequest", {"sids": ["p1"]})
+            archive.enqueue_reaction_status.assert_called_once()
+            status_arg = archive.enqueue_reaction_status.call_args.args[0]
+            self.assertEqual(status_arg["userReactionStatus"][0]["messageId"], "502")
+            self.assertEqual(status_arg["userReactionStatus"][0]["reactionType"], "Get")
+        finally:
+            decoders.parse_ws_frame = original_parse
 
     def test_reply_detects_markdown_and_guards_hidden_slash_prefix(self):
         plain = "检查了 local_cache_dir 和 callback_url，2 * 3 * 4 = 24，见 https://example.com。\n\n—— AI · Agent"

@@ -32,6 +32,14 @@ BACKFILL_MIN_INTERVAL_SECONDS = 120
 BACKFILL_MAX_CHATS = 40
 BACKFILL_MAX_THREADS = 20
 BACKFILL_MAX_POSITIONS = 30
+BACKFILL_REACTION_WINDOW_SECONDS = 14 * 24 * 3600
+BACKFILL_MAX_REACTION_MESSAGES = 200
+REACTION_PULL_BATCH_SIZE = 50
+REACTION_REFRESH_INTERVAL_SECONDS = 300
+REACTION_REFRESH_WINDOW_SECONDS = 72 * 3600
+REACTION_REFRESH_MAX_MESSAGES = 50
+MAX_REACTION_USERS_PER_SUMMARY = 8
+MAX_REACTION_NAME_LOOKUPS = 40
 MAX_MESSAGE_TEXT_CHARS = 8000
 MAX_LINKS_PER_MESSAGE = 24
 MAX_QUEUE_SIZE = 512
@@ -120,12 +128,29 @@ CREATE TABLE IF NOT EXISTS threads (
     last_preview TEXT NOT NULL DEFAULT '',
     my_last_reply_at INTEGER NOT NULL DEFAULT 0,
     other_last_msg_at INTEGER NOT NULL DEFAULT 0,
+    my_last_reaction_at INTEGER NOT NULL DEFAULT 0,
+    other_last_reaction_at INTEGER NOT NULL DEFAULT 0,
+    my_acked_latest_other INTEGER NOT NULL DEFAULT 0,
+    other_acked_latest_mine INTEGER NOT NULL DEFAULT 0,
+    last_reaction_at INTEGER NOT NULL DEFAULT 0,
+    last_reactions_json TEXT NOT NULL DEFAULT '[]',
     app_link TEXT NOT NULL DEFAULT '',
     updated_seq INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_threads_last_msg ON threads(last_msg_at DESC);
 CREATE INDEX IF NOT EXISTS idx_threads_seq ON threads(updated_seq);
 CREATE INDEX IF NOT EXISTS idx_threads_chat ON threads(chat_id);
+
+CREATE TABLE IF NOT EXISTS message_reactions (
+    msg_id TEXT NOT NULL,
+    reaction_type TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    user_name TEXT NOT NULL DEFAULT '',
+    is_mine INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (msg_id, reaction_type, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_message_reactions_msg ON message_reactions(msg_id);
 
 CREATE TABLE IF NOT EXISTS watched_threads (
     chat_id TEXT NOT NULL,
@@ -174,6 +199,72 @@ def _clean_label(value, maximum=80):
         return ""
     text = " ".join(value.replace("\x00", "").split())
     return text[:maximum]
+
+
+def _clean_reaction_type(value):
+    if not isinstance(value, str):
+        return ""
+    text = value.replace("\x00", "").strip()
+    return text[:64]
+
+
+def _normalize_ts(value):
+    try:
+        ts = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    if ts <= 0:
+        return 0
+    if ts >= 10**15:
+        ts //= 10**9
+    elif ts >= 10**12:
+        ts //= 10**3
+    return ts
+
+
+def _extract_reactions_from_message_reaction(mr, owner_id):
+    """Extract normalized (reaction_type, user_id, is_mine, updated_at) rows from entities.MessageReaction dict."""
+    if not isinstance(mr, dict):
+        return []
+    mr_ts = _normalize_ts(mr.get("nanoUpdateTime")) or _normalize_ts(mr.get("updateTime"))
+    rows = []
+    seen = set()
+    for item in mr.get("reactions") or ():
+        if not isinstance(item, dict):
+            continue
+        rtype = _clean_reaction_type(item.get("type") or item.get("reactionType") or "")
+        if not rtype:
+            continue
+        r_ts = _normalize_ts(item.get("nanoUpdateTime")) or mr_ts
+        nano_map = item.get("nanoUpdateTimes") if isinstance(item.get("nanoUpdateTimes"), dict) else {}
+        # Note: Feishu protobuf spells this field "udpateTimes".
+        upd_map = item.get("udpateTimes") if isinstance(item.get("udpateTimes"), dict) else {}
+        if not upd_map and isinstance(item.get("updateTimes"), dict):
+            upd_map = item.get("updateTimes")
+        ordered_users = []
+        for source in (item.get("userIds"), item.get("chatterIds"), list(nano_map.keys()), list(upd_map.keys())):
+            if isinstance(source, (list, tuple)):
+                for raw_uid in source:
+                    uid = _norm_id(raw_uid)
+                    if uid and uid not in ordered_users:
+                        ordered_users.append(uid)
+        for uid in ordered_users:
+            key = (rtype, uid)
+            if key in seen:
+                continue
+            seen.add(key)
+            user_ts = _normalize_ts(nano_map.get(uid)) or _normalize_ts(upd_map.get(uid)) or r_ts
+            rows.append((rtype, uid, int(uid == owner_id), user_ts))
+    return rows
+
+
+def _is_reaction_pull_response(resp):
+    """Return True when client.api returned a real PullReactionsResponse (including empty {})."""
+    if not isinstance(resp, dict):
+        return False
+    if "messageReactions" in resp or "selfReactionStatus" in resp:
+        return True
+    return len(resp) == 0
 
 
 def _preview(value, maximum=140):
@@ -539,6 +630,7 @@ class MessageArchive:
         self._chat_info_cache = OrderedDict()
         self._sent_ids = OrderedDict()
         self._last_prune = 0.0
+        self._last_reaction_refresh = 0.0
         self._backfill_scheduled = False
         self._closed = False
         self._queue = queue.Queue(maxsize=MAX_QUEUE_SIZE)
@@ -592,6 +684,7 @@ class MessageArchive:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=3000")
         conn.executescript(SCHEMA_SQL)
+        self._migrate_threads_reactions_locked(conn)
         self._migrate_watched_threads_locked(conn)
         conn.commit()
         try:
@@ -600,6 +693,20 @@ class MessageArchive:
             pass
         self._conn = conn
         return conn
+
+    def _migrate_threads_reactions_locked(self, conn):
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(threads)").fetchall()}
+        additions = (
+            ("my_last_reaction_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("other_last_reaction_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("my_acked_latest_other", "INTEGER NOT NULL DEFAULT 0"),
+            ("other_acked_latest_mine", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_reaction_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_reactions_json", "TEXT NOT NULL DEFAULT '[]'"),
+        )
+        for name, ddl in additions:
+            if name not in cols:
+                conn.execute(f"ALTER TABLE threads ADD COLUMN {name} {ddl}")
 
     def _migrate_watched_threads_locked(self, conn):
         if conn.execute("SELECT 1 FROM meta WHERE key='watched_threads_migrated_v1'").fetchone():
@@ -685,6 +792,7 @@ class MessageArchive:
         with self._db_lock:
             if self._conn is not None:
                 try:
+                    self._conn.execute("DELETE FROM message_reactions")
                     self._conn.execute("DELETE FROM messages")
                     self._conn.execute("DELETE FROM threads")
                     self._conn.execute("DELETE FROM watched_threads")
@@ -731,6 +839,32 @@ class MessageArchive:
             except queue.Full:
                 pass
 
+    def _enqueue_item(self, kind, payload):
+        if self._closed or not self.config.enabled:
+            return
+        try:
+            self._queue.put_nowait((kind, payload))
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait((kind, payload))
+            except queue.Full:
+                pass
+
+    def enqueue_reaction_push(self, payload):
+        if not isinstance(payload, dict):
+            return
+        self._enqueue_item("reaction_push", copy.deepcopy(payload))
+
+    def enqueue_reaction_status(self, payload):
+        if not isinstance(payload, dict):
+            return
+        self._enqueue_item("reaction_status", copy.deepcopy(payload))
+
     def schedule_backfill(self):
         if self._closed or not self.config.enabled:
             return
@@ -754,12 +888,20 @@ class MessageArchive:
             try:
                 kind, payload = self._queue.get(timeout=0.5)
             except queue.Empty:
+                try:
+                    self._maybe_refresh_open_reactions()
+                except Exception:
+                    pass
                 continue
             try:
                 if kind == "stop":
                     return
                 if kind == "push":
                     self.process_push(payload)
+                elif kind == "reaction_push":
+                    self.process_reaction_push(payload)
+                elif kind == "reaction_status":
+                    self.process_reaction_status(payload)
                 elif kind == "backfill":
                     with self._config_lock:
                         self._backfill_scheduled = False
@@ -830,19 +972,80 @@ class MessageArchive:
                         64,
                     )
             if not resolved and hasattr(self.client, "api"):
-                resp = self.client.api("contact.MGetChattersRequest", {"chatterIds": [sid]})
+                resp = self.client.api("chatters.PullChattersByIdsRequest", {"chatterIds": [sid]})
                 if isinstance(resp, dict):
                     entity = resp.get("entity") or resp
                     chatters = entity.get("chatters") if isinstance(entity, dict) else None
                     chatter = chatters.get(sid) if isinstance(chatters, dict) else None
                     if isinstance(chatter, dict):
                         resolved = _clean_label(
-                            chatter.get("alias") or chatter.get("localizedName") or chatter.get("name") or chatter.get("enName") or "",
+                            chatter.get("alias") or chatter.get("localizedName") or chatter.get("name") or chatter.get("enUsName") or chatter.get("enName") or "",
                             64,
                         )
         except Exception:
             resolved = ""
         self._cache_sender_name(sid, resolved)
+        return resolved
+
+    def _resolve_user_names(self, user_ids):
+        """Batch-resolve user IDs to display names using cache, PullChattersByIdsRequest, and get_user_info."""
+        now = self.clock()
+        resolved = {}
+        missing = []
+        for raw_uid in user_ids:
+            uid = _norm_id(raw_uid)
+            if not uid or uid in resolved:
+                continue
+            cached = self._name_cache.get(uid)
+            if cached and now - cached[0] < NAME_CACHE_TTL_SECONDS:
+                self._name_cache.move_to_end(uid)
+                resolved[uid] = cached[1]
+            else:
+                missing.append(uid)
+        if not missing:
+            return resolved
+        lookup = missing[:MAX_REACTION_NAME_LOOKUPS]
+        if hasattr(self.client, "api"):
+            for offset in range(0, len(lookup), 20):
+                batch = lookup[offset:offset + 20]
+                try:
+                    resp = self.client.api("chatters.PullChattersByIdsRequest", {"chatterIds": batch})
+                except Exception:
+                    continue
+                if not isinstance(resp, dict):
+                    continue
+                entity = resp.get("entity") or resp
+                chatters = entity.get("chatters") if isinstance(entity, dict) else None
+                if not isinstance(chatters, dict):
+                    continue
+                for uid, chatter in chatters.items():
+                    norm = _norm_id(uid)
+                    if not norm or not isinstance(chatter, dict):
+                        continue
+                    label = _clean_label(
+                        chatter.get("alias") or chatter.get("localizedName") or chatter.get("name") or chatter.get("enUsName") or chatter.get("enName") or "",
+                        64,
+                    )
+                    if label:
+                        self._cache_sender_name(norm, label)
+                        resolved[norm] = label
+        getter = getattr(self.client, "get_user_info", None)
+        for uid in lookup:
+            if uid in resolved:
+                continue
+            label = ""
+            if callable(getter):
+                try:
+                    user = getter(uid)
+                    if isinstance(user, dict):
+                        label = _clean_label(
+                            user.get("alias") or user.get("localizedName") or user.get("name") or user.get("enUsName") or user.get("enName") or "",
+                            64,
+                        )
+                except Exception:
+                    label = ""
+            self._cache_sender_name(uid, label)
+            resolved[uid] = label
         return resolved
 
     def _cache_sender_name(self, sid, name):
@@ -1175,7 +1378,294 @@ class MessageArchive:
             self._refresh_thread_locked(conn, thread_key, chat_id, chat_name, chat_type, thread_id, app_link, bump_seq)
             self._prune_locked(force=False)
             conn.commit()
+        if context_rows:
+            self.sync_reactions_for_messages([row[0] for row in context_rows])
         return True
+
+    def _pull_reactions_raw(self, msg_ids):
+        ids = list(dict.fromkeys(mid for mid in (_norm_id(x) for x in msg_ids) if mid))
+        if not ids or not hasattr(self.client, "api"):
+            return None
+        merged_by_msg = {}
+        got_valid = False
+        for offset in range(0, len(ids), REACTION_PULL_BATCH_SIZE):
+            batch = ids[offset:offset + REACTION_PULL_BATCH_SIZE]
+            try:
+                resp = self.client.api(
+                    "reactions.PullReactionsRequest",
+                    {"messageIds": batch, "fetchUsers": True, "fetchChatters": True},
+                )
+            except Exception:
+                continue
+            if not _is_reaction_pull_response(resp):
+                continue
+            got_valid = True
+            for mid in batch:
+                merged_by_msg.setdefault(mid, [])
+            for mr in resp.get("messageReactions") or ():
+                if not isinstance(mr, dict):
+                    continue
+                mid = _norm_id(mr.get("messageId"))
+                if not mid or mid not in merged_by_msg:
+                    continue
+                merged_by_msg[mid] = _extract_reactions_from_message_reaction(mr, self.owner)
+            for status in resp.get("selfReactionStatus") or ():
+                if not isinstance(status, dict):
+                    continue
+                mid = _norm_id(status.get("messageId"))
+                rtype = _clean_reaction_type(status.get("reactionType") or "")
+                if not mid or not rtype or mid not in merged_by_msg:
+                    continue
+                uid = _norm_id(status.get("userId")) or self.owner
+                is_cancelled = bool(status.get("isCancelled"))
+                existing = merged_by_msg[mid]
+                if is_cancelled:
+                    merged_by_msg[mid] = [r for r in existing if not (r[0] == rtype and r[1] == uid)]
+                elif not any(r[0] == rtype and r[1] == uid for r in existing):
+                    ts = _normalize_ts(status.get("nanoUpdateTime"))
+                    existing.append((rtype, uid, int(uid == self.owner), ts))
+        return merged_by_msg if got_valid else None
+
+    def _replace_message_reactions(self, reactions_by_msg):
+        """Persist full reaction snapshots for existing archived messages and refresh their threads."""
+        if not reactions_by_msg:
+            return 0
+        all_user_ids = []
+        for rows in reactions_by_msg.values():
+            for _, uid, _, _ in rows:
+                if uid and uid not in all_user_ids:
+                    all_user_ids.append(uid)
+        names = self._resolve_user_names(all_user_ids) if all_user_ids else {}
+
+        updated_msgs = 0
+        with self._db_lock:
+            conn = self._ensure_db_locked()
+            affected_threads = {}
+            for mid, rows in reactions_by_msg.items():
+                msg_row = conn.execute(
+                    "SELECT thread_key, chat_id, chat_name, chat_type, thread_id, app_link FROM messages WHERE msg_id=?",
+                    (mid,),
+                ).fetchone()
+                if msg_row is None:
+                    continue
+                existing_rows = conn.execute(
+                    "SELECT reaction_type, user_id, user_name, is_mine, updated_at FROM message_reactions WHERE msg_id=? ORDER BY reaction_type, user_id",
+                    (mid,),
+                ).fetchall()
+                existing_names = {r[1]: r[2] for r in existing_rows if r[2]}
+                next_rows = []
+                for rtype, uid, is_mine, ts in rows:
+                    uname = names.get(uid) or existing_names.get(uid) or ""
+                    next_rows.append((rtype, uid, uname, int(is_mine), int(ts or 0)))
+                next_rows.sort(key=lambda item: (item[0], item[1]))
+                if [(r[0], r[1], r[3], r[4]) for r in existing_rows] == [(r[0], r[1], r[3], r[4]) for r in next_rows]:
+                    # Refresh user_name if we newly resolved one, without rewriting threads unnecessarily.
+                    if existing_rows == next_rows:
+                        continue
+                conn.execute("DELETE FROM message_reactions WHERE msg_id=?", (mid,))
+                if next_rows:
+                    conn.executemany(
+                        """INSERT OR REPLACE INTO message_reactions(
+                            msg_id, reaction_type, user_id, user_name, is_mine, updated_at
+                        ) VALUES(?,?,?,?,?,?)""",
+                        [(mid, rtype, uid, uname, is_mine, ts) for rtype, uid, uname, is_mine, ts in next_rows],
+                    )
+                updated_msgs += 1
+                affected_threads[msg_row[0]] = msg_row[1:]
+            for tkey, meta_tuple in affected_threads.items():
+                self._refresh_thread_locked(conn, tkey, *meta_tuple, bump_seq=False)
+            if updated_msgs:
+                conn.commit()
+        return updated_msgs
+
+    def sync_reactions_for_messages(self, msg_ids):
+        """Pull authoritative reactions for archived message IDs via reactions.PullReactionsRequest."""
+        if self._closed or not self.config.enabled:
+            return 0
+        ids = list(dict.fromkeys(mid for mid in (_norm_id(x) for x in msg_ids) if mid))
+        if not ids:
+            return 0
+        with self._db_lock:
+            conn = self._ensure_db_locked()
+            placeholders = ",".join("?" for _ in ids)
+            present = [
+                row[0]
+                for row in conn.execute(f"SELECT msg_id FROM messages WHERE msg_id IN ({placeholders})", ids).fetchall()
+            ]
+        if not present:
+            return 0
+        pulled = self._pull_reactions_raw(present)
+        if pulled is None:
+            return 0
+        return self._replace_message_reactions(pulled)
+
+    def process_reaction_push(self, payload):
+        """Handle reactions.PushReactions (cmd 27) for already-archived messages."""
+        if self._closed or not self.config.enabled or not isinstance(payload, dict):
+            return 0
+        msg_reactions = payload.get("messageReactions") or []
+        extra_infos = payload.get("reactionExtraInfos") if isinstance(payload.get("reactionExtraInfos"), dict) else {}
+        candidate_ids = []
+        mr_by_id = {}
+        for mr in msg_reactions:
+            if not isinstance(mr, dict):
+                continue
+            mid = _norm_id(mr.get("messageId"))
+            if mid:
+                mr_by_id[mid] = mr
+                if mid not in candidate_ids:
+                    candidate_ids.append(mid)
+        for raw_mid in extra_infos.keys():
+            mid = _norm_id(raw_mid)
+            if mid and mid not in candidate_ids:
+                candidate_ids.append(mid)
+        if not candidate_ids:
+            return 0
+        with self._db_lock:
+            conn = self._ensure_db_locked()
+            placeholders = ",".join("?" for _ in candidate_ids)
+            present = [
+                row[0]
+                for row in conn.execute(
+                    f"SELECT msg_id FROM messages WHERE msg_id IN ({placeholders})",
+                    candidate_ids,
+                ).fetchall()
+            ]
+        if not present:
+            return 0
+
+        # Prefer authoritative PullReactionsRequest so partial pushes and large-group self status stay exact.
+        pulled = self._pull_reactions_raw(present)
+        if pulled is not None:
+            return self._replace_message_reactions(pulled)
+
+        # Fallback: apply PushReactions payload directly.
+        now = int(self.clock())
+        direct_replace = {}
+        delta_ops = []
+        for mid in present:
+            mr = mr_by_id.get(mid)
+            if mr is not None:
+                direct_replace[mid] = _extract_reactions_from_message_reaction(mr, self.owner)
+            elif mid in extra_infos and isinstance(extra_infos[mid], dict):
+                info = extra_infos[mid]
+                rtype = _clean_reaction_type(info.get("type") or "")
+                uid = _norm_id(info.get("reactionChatterId"))
+                if rtype and uid:
+                    delta_ops.append((mid, rtype, uid, bool(info.get("isCancelled")), now))
+
+        updated = 0
+        if direct_replace:
+            updated += self._replace_message_reactions(direct_replace)
+        if delta_ops:
+            updated += self._apply_reaction_deltas(delta_ops)
+        return updated
+
+    def process_reaction_status(self, payload):
+        """Handle reactions.PushReactionStatus (cmd 137) delta updates for already-archived messages."""
+        if self._closed or not self.config.enabled or not isinstance(payload, dict):
+            return 0
+        entries = []
+        for item in payload.get("userReactionStatus") or ():
+            if isinstance(item, dict):
+                entries.append(item)
+        with_users = payload.get("reactionStatusWithUsers")
+        if isinstance(with_users, dict) and isinstance(with_users.get("reactionStatus"), dict):
+            entries.append(with_users["reactionStatus"])
+        if not entries:
+            return 0
+        now = int(self.clock())
+        deltas = []
+        for item in entries:
+            mid = _norm_id(item.get("messageId"))
+            rtype = _clean_reaction_type(item.get("reactionType") or "")
+            uid = _norm_id(item.get("userId")) or self.owner
+            if not mid or not rtype or not uid:
+                continue
+            ts = _normalize_ts(item.get("nanoUpdateTime")) or now
+            deltas.append((mid, rtype, uid, bool(item.get("isCancelled")), ts))
+        if not deltas:
+            return 0
+        return self._apply_reaction_deltas(deltas)
+
+    def _apply_reaction_deltas(self, deltas):
+        candidate_ids = list(dict.fromkeys(d[0] for d in deltas))
+        with self._db_lock:
+            conn = self._ensure_db_locked()
+            placeholders = ",".join("?" for _ in candidate_ids)
+            msg_meta = {
+                row[0]: row[1:]
+                for row in conn.execute(
+                    f"SELECT msg_id, thread_key, chat_id, chat_name, chat_type, thread_id, app_link FROM messages WHERE msg_id IN ({placeholders})",
+                    candidate_ids,
+                ).fetchall()
+            }
+        if not msg_meta:
+            return 0
+        active_uids = [d[2] for d in deltas if d[0] in msg_meta and not d[3]]
+        names = self._resolve_user_names(active_uids) if active_uids else {}
+        updated = 0
+        with self._db_lock:
+            conn = self._ensure_db_locked()
+            affected_threads = {}
+            for mid, rtype, uid, is_cancelled, ts in deltas:
+                meta = msg_meta.get(mid)
+                if meta is None:
+                    continue
+                if is_cancelled:
+                    cur = conn.execute(
+                        "DELETE FROM message_reactions WHERE msg_id=? AND reaction_type=? AND user_id=?",
+                        (mid, rtype, uid),
+                    )
+                    if cur.rowcount:
+                        updated += 1
+                        affected_threads[meta[0]] = meta[1:]
+                else:
+                    uname = names.get(uid) or ""
+                    conn.execute(
+                        """INSERT OR REPLACE INTO message_reactions(
+                            msg_id, reaction_type, user_id, user_name, is_mine, updated_at
+                        ) VALUES(?,?,?,?,?,?)""",
+                        (mid, rtype, uid, uname, int(uid == self.owner), int(ts or 0)),
+                    )
+                    updated += 1
+                    affected_threads[meta[0]] = meta[1:]
+            for tkey, meta_tuple in affected_threads.items():
+                self._refresh_thread_locked(conn, tkey, *meta_tuple, bump_seq=False)
+            if updated:
+                conn.commit()
+        return updated
+
+    def _maybe_refresh_open_reactions(self):
+        cfg = self.config
+        if self._closed or not cfg.enabled:
+            return 0
+        now = int(self.clock())
+        if self._last_reaction_refresh and now - self._last_reaction_refresh < REACTION_REFRESH_INTERVAL_SECONDS:
+            return 0
+        self._last_reaction_refresh = now
+        since = now - min(REACTION_REFRESH_WINDOW_SECONDS, cfg.retention_days * 86400)
+        with self._db_lock:
+            if self._conn is None and not self.db_path.exists():
+                return 0
+            conn = self._ensure_db_locked()
+            rows = conn.execute(
+                """SELECT DISTINCT m.msg_id
+                   FROM threads t
+                   JOIN messages m ON m.thread_key = t.thread_key
+                   WHERE t.last_msg_at >= ?
+                     AND (
+                         (t.last_sender_is_me = 0 AND t.other_last_msg_at > t.my_last_reply_at AND t.my_acked_latest_other = 0)
+                         OR (t.last_sender_is_me = 1 AND t.my_last_reply_at > 0 AND t.other_acked_latest_mine = 0)
+                     )
+                     AND (m.msg_id = t.last_msg_id OR m.msg_id = t.last_signal_id)
+                   ORDER BY m.created_at DESC
+                   LIMIT ?""",
+                (since, REACTION_REFRESH_MAX_MESSAGES),
+            ).fetchall()
+        if not rows:
+            return 0
+        return self.sync_reactions_for_messages([row[0] for row in rows])
 
     def _next_seq_locked(self, conn):
         row = conn.execute("SELECT value FROM meta WHERE key='seq'").fetchone()
@@ -1206,7 +1696,9 @@ class MessageArchive:
         last_signal_at = 0
         last_signal_id = ""
         my_last_reply_at = 0
+        my_last_signal_at = 0
         other_last_msg_at = 0
+        other_last_signal_at = 0
         first_signal_text = ""
 
         for mid, cname, sid, sname, is_mine, text, reason, ctx_only, created_at, link in rows:
@@ -1232,12 +1724,79 @@ class MessageArchive:
             if is_mine:
                 if created_at > my_last_reply_at:
                     my_last_reply_at = created_at
+                if not ctx_only and created_at > my_last_signal_at:
+                    my_last_signal_at = created_at
             else:
                 if created_at > other_last_msg_at:
                     other_last_msg_at = created_at
+                if not ctx_only and created_at > other_last_signal_at:
+                    other_last_signal_at = created_at
+
+        if my_last_signal_at == 0:
+            my_last_signal_at = my_last_reply_at
+        if other_last_signal_at == 0:
+            other_last_signal_at = other_last_msg_at
+
+        msg_meta_by_id = {r[0]: (bool(r[4]), int(r[8] or 0)) for r in rows}
+        reaction_rows = conn.execute(
+            """SELECT r.msg_id, r.reaction_type, r.user_id, r.user_name, r.is_mine, r.updated_at
+               FROM message_reactions r
+               JOIN messages m ON m.msg_id = r.msg_id
+               WHERE m.thread_key = ?
+               ORDER BY r.updated_at ASC, r.reaction_type ASC, r.user_id ASC""",
+            (thread_key,),
+        ).fetchall()
+
+        reactions_by_msg = {}
+        my_last_reaction_at = 0
+        other_last_reaction_at = 0
+        my_acked_latest_other = 0
+        other_acked_latest_mine = 0
+        last_reaction_at = 0
+
+        for r_mid, r_type, r_uid, r_uname, r_is_mine, r_updated_at in reaction_rows:
+            reactions_by_msg.setdefault(r_mid, []).append((r_type, r_uid, r_uname, bool(r_is_mine), int(r_updated_at or 0)))
+            m_info = msg_meta_by_id.get(r_mid)
+            if m_info is None:
+                continue
+            m_is_mine, m_created_at = m_info
+            eff_ts = max(int(r_updated_at or 0), m_created_at)
+            if eff_ts > last_reaction_at:
+                last_reaction_at = eff_ts
+            # Only my reactions on others' messages count as my acknowledgement;
+            # only others' reactions on my messages count as others' acknowledgement.
+            if r_is_mine and not m_is_mine:
+                if eff_ts > my_last_reaction_at:
+                    my_last_reaction_at = eff_ts
+                if other_last_signal_at > 0 and m_created_at >= other_last_signal_at:
+                    my_acked_latest_other = 1
+            elif not r_is_mine and m_is_mine:
+                if eff_ts > other_last_reaction_at:
+                    other_last_reaction_at = eff_ts
+                if my_last_signal_at > 0 and m_created_at >= my_last_signal_at:
+                    other_acked_latest_mine = 1
 
         first = rows[0]
         last = rows[-1]
+        summary_msg_id = last[0] if reactions_by_msg.get(last[0]) else (
+            last_signal_id if last_signal_id and reactions_by_msg.get(last_signal_id) else ""
+        )
+        last_reactions_summary = []
+        if summary_msg_id:
+            grouped = OrderedDict()
+            for r_type, r_uid, r_uname, r_is_mine, _ in reactions_by_msg.get(summary_msg_id, ()):
+                entry = grouped.get(r_type)
+                if entry is None:
+                    entry = {"type": r_type, "count": 0, "users": [], "hasMine": False}
+                    grouped[r_type] = entry
+                entry["count"] += 1
+                if r_is_mine:
+                    entry["hasMine"] = True
+                label = "我" if r_is_mine else (r_uname or r_uid)
+                if label and label not in entry["users"] and len(entry["users"]) < MAX_REACTION_USERS_PER_SUMMARY:
+                    entry["users"].append(label)
+            last_reactions_summary = list(grouped.values())
+
         if chat_type == "dm" and not resolved_chat_name:
             for _, _, sid, sname, is_mine, *_ in rows:
                 if not is_mine and (sname or sid):
@@ -1264,8 +1823,10 @@ class MessageArchive:
                 thread_key, chat_id, chat_name, chat_type, thread_id, title, triggers, participants_json,
                 message_count, signal_count, first_msg_at, last_msg_at, last_msg_id,
                 last_signal_at, last_signal_id, last_sender_id, last_sender_name, last_sender_is_me,
-                last_preview, my_last_reply_at, other_last_msg_at, app_link, updated_seq
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                last_preview, my_last_reply_at, other_last_msg_at,
+                my_last_reaction_at, other_last_reaction_at, my_acked_latest_other, other_acked_latest_mine,
+                last_reaction_at, last_reactions_json, app_link, updated_seq
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(thread_key) DO UPDATE SET
                 chat_name=excluded.chat_name,
                 chat_type=excluded.chat_type,
@@ -1285,6 +1846,12 @@ class MessageArchive:
                 last_preview=excluded.last_preview,
                 my_last_reply_at=excluded.my_last_reply_at,
                 other_last_msg_at=excluded.other_last_msg_at,
+                my_last_reaction_at=excluded.my_last_reaction_at,
+                other_last_reaction_at=excluded.other_last_reaction_at,
+                my_acked_latest_other=excluded.my_acked_latest_other,
+                other_acked_latest_mine=excluded.other_acked_latest_mine,
+                last_reaction_at=excluded.last_reaction_at,
+                last_reactions_json=excluded.last_reactions_json,
                 app_link=excluded.app_link,
                 updated_seq=excluded.updated_seq""",
             (
@@ -1293,6 +1860,8 @@ class MessageArchive:
                 len(rows), signal_count, first[8], last[8], last[0],
                 last_signal_at, last_signal_id, last[2], last[3], int(last[4]),
                 _preview(last[5], 140), my_last_reply_at, other_last_msg_at,
+                my_last_reaction_at, other_last_reaction_at, my_acked_latest_other, other_acked_latest_mine,
+                last_reaction_at, json.dumps(last_reactions_summary, ensure_ascii=False),
                 resolved_link, updated_seq,
             ),
         )
@@ -1313,6 +1882,7 @@ class MessageArchive:
         ]
         if affected:
             conn.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,))
+            conn.execute("DELETE FROM message_reactions WHERE msg_id NOT IN (SELECT msg_id FROM messages)")
             for tkey in affected:
                 meta_row = conn.execute(
                     "SELECT chat_id, chat_name, chat_type, thread_id, app_link FROM threads WHERE thread_key=?",
@@ -1445,68 +2015,106 @@ class MessageArchive:
             for cid, tid, max_pos in thread_rows
             if cid and tid and cid not in cfg.excluded_chats
         ]
-        if not eligible_threads or self._closed:
-            return ingested
-
-        threads_meta, meta_err = self._fetch_thread_metadata([tid for _, tid, _ in eligible_threads])
-        if meta_err is not None and not isinstance(meta_err, ValueError):
-            return ingested
-
-        missing_threads = []
-        for cid, tid, max_pos in eligible_threads:
-            if self._closed:
-                break
-            start_pos = max(0, max_pos + 1)
-            end_pos = start_pos + BACKFILL_MAX_POSITIONS
-            if threads_meta is not None:
-                info = threads_meta.get(tid)
-                if not isinstance(info, dict) or info.get("isNoTraceRemoved"):
-                    missing_threads.append((cid, tid))
-                    continue
-                reply_count = info.get("replyCount")
-                if reply_count is not None:
-                    try:
-                        if int(reply_count) <= 0:
+        if eligible_threads and not self._closed:
+            threads_meta, meta_err = self._fetch_thread_metadata([tid for _, tid, _ in eligible_threads])
+            if meta_err is None or isinstance(meta_err, ValueError):
+                missing_threads = []
+                for cid, tid, max_pos in eligible_threads:
+                    if self._closed:
+                        break
+                    start_pos = max(0, max_pos + 1)
+                    end_pos = start_pos + BACKFILL_MAX_POSITIONS
+                    if threads_meta is not None:
+                        info = threads_meta.get(tid)
+                        if not isinstance(info, dict) or info.get("isNoTraceRemoved"):
+                            missing_threads.append((cid, tid))
                             continue
-                    except (TypeError, ValueError):
-                        pass
-                last_pos = info.get("lastMessagePosition")
-                if last_pos is not None:
+                        reply_count = info.get("replyCount")
+                        if reply_count is not None:
+                            try:
+                                if int(reply_count) <= 0:
+                                    continue
+                            except (TypeError, ValueError):
+                                pass
+                        last_pos = info.get("lastMessagePosition")
+                        if last_pos is not None:
+                            try:
+                                last_pos_int = int(last_pos)
+                            except (TypeError, ValueError):
+                                last_pos_int = None
+                            if last_pos_int is not None:
+                                if last_pos_int < start_pos:
+                                    continue
+                                end_pos = min(last_pos_int + 1, end_pos)
+                    positions = list(range(start_pos, end_pos))
+                    if not positions:
+                        continue
                     try:
-                        last_pos_int = int(last_pos)
-                    except (TypeError, ValueError):
-                        last_pos_int = None
-                    if last_pos_int is not None:
-                        if last_pos_int < start_pos:
+                        resp = self.client.api(
+                            "thread.PullThreadMessagesByPositionsRequest",
+                            {
+                                "threadId": tid,
+                                "channelId": cid,
+                                "positions": positions,
+                                "onlyVisibleMessages": True,
+                                "direction": 2,
+                            },
+                        )
+                    except Exception as err:
+                        if _is_missing_thread_error(err):
+                            missing_threads.append((cid, tid))
+                        continue
+                    items = sorted(
+                        (m for m in (resp or {}).get("messages", {}).values() if isinstance(m, dict)),
+                        key=lambda x: (int(x.get("createTime") or 0), str(x.get("id") or "")),
+                    )
+                    for raw in items:
+                        if int(raw.get("createTime") or 0) < since:
                             continue
-                        end_pos = min(last_pos_int + 1, end_pos)
-            positions = list(range(start_pos, end_pos))
-            if not positions:
-                continue
-            try:
-                resp = self.client.api(
-                    "thread.PullThreadMessagesByPositionsRequest",
-                    {
-                        "threadId": tid,
-                        "channelId": cid,
-                        "positions": positions,
-                        "onlyVisibleMessages": True,
-                        "direction": 2,
-                    },
-                )
-            except Exception as err:
-                if _is_missing_thread_error(err):
-                    missing_threads.append((cid, tid))
-                continue
-            items = sorted(
-                (m for m in (resp or {}).get("messages", {}).values() if isinstance(m, dict)),
-                key=lambda x: (int(x.get("createTime") or 0), str(x.get("id") or "")),
-            )
-            for raw in items:
-                if int(raw.get("createTime") or 0) < since:
-                    continue
-                if self.ingest_message(raw, fetch_context=False):
-                    ingested += 1
-        if missing_threads:
-            self._unwatch_threads(missing_threads)
+                        if self.ingest_message(raw, fetch_context=False):
+                            ingested += 1
+                if missing_threads:
+                    self._unwatch_threads(missing_threads)
+
+        if not self._closed:
+            self._backfill_recent_reactions(now, cfg)
         return ingested
+
+    def _backfill_recent_reactions(self, now, cfg):
+        """Sync reactions for recent archived signal messages (catches missed pushes & pre-upgrade archives)."""
+        reaction_since = now - min(BACKFILL_REACTION_WINDOW_SECONDS, cfg.retention_days * 86400)
+        with self._db_lock:
+            conn = self._ensure_db_locked()
+            # Prioritize each active thread's latest message / signal message, then recent signal messages.
+            priority_rows = conn.execute(
+                """SELECT last_msg_id, last_signal_id FROM threads
+                   WHERE last_msg_at >= ?
+                   ORDER BY last_msg_at DESC
+                   LIMIT ?""",
+                (reaction_since, BACKFILL_MAX_REACTION_MESSAGES),
+            ).fetchall()
+            recent_rows = conn.execute(
+                """SELECT msg_id FROM messages
+                   WHERE created_at >= ? AND is_context_only = 0
+                   ORDER BY created_at DESC
+                   LIMIT ?""",
+                (reaction_since, BACKFILL_MAX_REACTION_MESSAGES),
+            ).fetchall()
+        ordered_ids = []
+        seen = set()
+        for last_mid, sig_mid in priority_rows:
+            for candidate in (last_mid, sig_mid):
+                mid = _norm_id(candidate)
+                if mid and mid not in seen:
+                    seen.add(mid)
+                    ordered_ids.append(mid)
+        for (raw_mid,) in recent_rows:
+            mid = _norm_id(raw_mid)
+            if mid and mid not in seen:
+                seen.add(mid)
+                ordered_ids.append(mid)
+            if len(ordered_ids) >= BACKFILL_MAX_REACTION_MESSAGES:
+                break
+        if ordered_ids:
+            self._last_reaction_refresh = now
+            self.sync_reactions_for_messages(ordered_ids[:BACKFILL_MAX_REACTION_MESSAGES])

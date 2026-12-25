@@ -17,6 +17,7 @@ type followArchive struct {
 }
 
 func (d *followArchive) Query(_ context.Context, in model.ResourceQueryInput) (model.ResourceQueryResult, error) {
+	d.last = in
 	if in.Params["state"] == "awaiting_me" {
 		return model.ResourceQueryResult{}, nil
 	}
@@ -104,6 +105,9 @@ func TestAutomationFollowLifecycle(t *testing.T) {
 	check(err)
 	if !strings.HasSuffix(out, "FOLLOW_UP_CHANGED") || strings.Contains(out, "private message") {
 		t.Fatal(out)
+	}
+	if archive.last.Params["includeReactionActivity"] != "true" {
+		t.Fatalf("expected tracked follow-up query to include reaction activity, got %+v", archive.last.Params)
 	}
 	batch.plannedAt++
 	out, err = a.larkxPreRunCheck(ctx, batch)

@@ -503,6 +503,257 @@ class ArchiveTest(unittest.TestCase):
         restarted.run_backfill(min_interval=120)
         self.assertGreater(self.client.api.call_count, 0)
 
+    def test_reactions_clear_awaiting_me_and_waiting_on_and_handle_cancellation(self):
+        self.archive.configure({"enabled": True, "directMessages": True, "myReplies": True, "contextBefore": 0})
+        # 1. Colleague sends DM -> awaiting me.
+        self.assertTrue(self.archive.ingest_message({
+            "id": "801", "chatId": "500", "fromId": "34", "kind": 1, "position": 1,
+            "body": "字段上线前帮再确认下", "createTime": self.now,
+        }))
+        row = self._query(
+            "SELECT my_acked_latest_other, other_acked_latest_mine, last_reactions_json FROM threads WHERE thread_key='dm:500'"
+        )[0]
+        self.assertEqual((row[0], row[1], json.loads(row[2])), (0, 0, []))
+
+        # 2. Owner reacts OK via PushReactions (cmd 27) -> clears awaiting_me.
+        updated = self.archive.process_reaction_push({
+            "messageReactions": [{
+                "messageId": "801",
+                "reactions": [{
+                    "type": "OK",
+                    "count": 1,
+                    "chatterIds": ["12"],
+                    "udpateTimes": {"12": self.now + 60},
+                }],
+            }],
+        })
+        self.assertEqual(updated, 1)
+        row = self._query(
+            "SELECT my_acked_latest_other, my_last_reaction_at, last_reaction_at, last_reactions_json FROM threads WHERE thread_key='dm:500'"
+        )[0]
+        self.assertEqual(row[0], 1)
+        self.assertEqual(row[1], self.now + 60)
+        self.assertEqual(row[2], self.now + 60)
+        self.assertEqual(json.loads(row[3]), [{"type": "OK", "count": 1, "users": ["我"], "hasMine": True}])
+
+        # 3. Colleague sends a NEW DM later -> awaiting_me becomes active again.
+        self.assertTrue(self.archive.ingest_message({
+            "id": "802", "chatId": "500", "fromId": "34", "kind": 1, "position": 2,
+            "body": "另外顺便看下另一个接口", "createTime": self.now + 300,
+        }))
+        self.assertEqual(
+            self._query("SELECT my_acked_latest_other FROM threads WHERE thread_key='dm:500'")[0][0],
+            0,
+        )
+
+        # 4. Owner sends DM -> waiting_on others.
+        self.assertTrue(self.archive.ingest_message({
+            "id": "803", "chatId": "500", "fromId": "12", "kind": 1, "position": 3,
+            "body": "风神数据集麻烦加一下 sub_skill 字段", "createTime": self.now + 600,
+        }))
+        self.assertEqual(
+            self._query("SELECT last_sender_is_me, other_acked_latest_mine FROM threads WHERE thread_key='dm:500'")[0],
+            (1, 0),
+        )
+
+        # 5. Self-reaction (e.g. Lever ack reaction OnIt) on own message MUST NOT clear waiting_on.
+        self.archive.process_reaction_status({
+            "userReactionStatus": [{
+                "userId": "12", "messageId": "803", "reactionType": "OnIt",
+                "isCancelled": False, "nanoUpdateTime": (self.now + 605) * 10**9,
+            }],
+        })
+        self.assertEqual(
+            self._query("SELECT other_acked_latest_mine, my_acked_latest_other FROM threads WHERE thread_key='dm:500'")[0],
+            (0, 0),
+        )
+
+        # 6. Colleague reacts OK via PushReactionStatus (cmd 137) -> clears waiting_on.
+        self.archive.process_reaction_status({
+            "reactionStatusWithUsers": {
+                "reactionStatus": {
+                    "userId": "34", "messageId": "803", "reactionType": "OK",
+                    "isCancelled": False, "nanoUpdateTime": (self.now + 1320) * 10**9,
+                },
+            },
+        })
+        row = self._query(
+            "SELECT other_acked_latest_mine, other_last_reaction_at, last_reactions_json FROM threads WHERE thread_key='dm:500'"
+        )[0]
+        self.assertEqual(row[0], 1)
+        self.assertEqual(row[1], self.now + 1320)
+        summary_types = {item["type"]: item for item in json.loads(row[2])}
+        self.assertIn("OK", summary_types)
+        self.assertEqual(summary_types["OK"]["users"], ["张三"])
+        self.assertFalse(summary_types["OK"]["hasMine"])
+
+        # 7. Colleague cancels OK -> reverts waiting_on back to 0.
+        self.archive.process_reaction_status({
+            "userReactionStatus": [{
+                "userId": "34", "messageId": "803", "reactionType": "OK",
+                "isCancelled": True, "nanoUpdateTime": (self.now + 1330) * 10**9,
+            }],
+        })
+        self.assertEqual(
+            self._query("SELECT other_acked_latest_mine FROM threads WHERE thread_key='dm:500'")[0][0],
+            0,
+        )
+
+    def test_group_mention_with_trailing_context_acked_by_my_reaction(self):
+        self.archive.configure({"enabled": True, "mentions": True, "contextBefore": 0, "contextAfter": 1})
+        self.assertTrue(self.archive.ingest_message({
+            "id": "901", "chatId": "100", "fromId": "34", "kind": 2, "position": 10,
+            "isAtMe": True, "body": "@我 团队 Plan 表格请确认", "createTime": self.now,
+        }))
+        # Trailing context message from someone else in the same group.
+        self.assertTrue(self.archive.ingest_message({
+            "id": "902", "chatId": "100", "fromId": "56", "kind": 2, "position": 11,
+            "body": "我也填好了", "createTime": self.now + 30,
+        }))
+        # Owner + colleagues click Get on the @me signal message (901).
+        self.archive.process_reaction_push({
+            "messageReactions": [{
+                "messageId": "901",
+                "reactions": [{
+                    "type": "Get",
+                    "count": 3,
+                    "userIds": ["12", "34", "56"],
+                    "nanoUpdateTimes": {
+                        "12": (self.now + 40) * 10**9,
+                        "34": (self.now + 45) * 10**9,
+                        "56": (self.now + 50) * 10**9,
+                    },
+                }],
+            }],
+        })
+        row = self._query(
+            "SELECT my_acked_latest_other, last_reactions_json FROM threads WHERE thread_key='chat:100'"
+        )[0]
+        self.assertEqual(row[0], 1)
+        summary = json.loads(row[1])
+        self.assertEqual(len(summary), 1)
+        self.assertEqual(summary[0]["type"], "Get")
+        self.assertEqual(summary[0]["count"], 3)
+        self.assertTrue(summary[0]["hasMine"])
+        self.assertEqual(summary[0]["users"], ["我", "张三", "李四"])
+
+    def test_backfill_syncs_reactions_and_merges_self_reaction_status(self):
+        self.archive.configure({"enabled": True, "directMessages": True, "contextBefore": 0})
+        self.archive.ingest_message({
+            "id": "950", "chatId": "500", "fromId": "34", "kind": 1, "position": 5,
+            "body": "请确认一下这个需求", "createTime": self.now - 100,
+        })
+
+        def api_side_effect(method, params):
+            if method == "reactions.PullReactionsRequest":
+                # Simulate huge group / truncated chatterIds where owner only appears in selfReactionStatus.
+                return {
+                    "messageReactions": [{
+                        "messageId": "950",
+                        "reactions": [{
+                            "type": "Get",
+                            "count": 2,
+                            "chatterIds": ["56"],
+                            "udpateTimes": {"56": self.now - 60},
+                        }],
+                    }],
+                    "selfReactionStatus": [{
+                        "userId": "12",
+                        "messageId": "950",
+                        "reactionType": "Get",
+                        "isCancelled": False,
+                        "nanoUpdateTime": (self.now - 50) * 10**9,
+                    }],
+                }
+            if method == "chatters.PullChattersByIdsRequest":
+                return {
+                    "chatters": {
+                        "56": {"id": "56", "name": "朱雪彬"},
+                        "12": {"id": "12", "name": "我自己"},
+                    }
+                }
+            return {"messages": {}}
+
+        self.client.api.side_effect = api_side_effect
+        self.archive.run_backfill()
+        row = self._query(
+            "SELECT my_acked_latest_other, last_reactions_json FROM threads WHERE thread_key='dm:500'"
+        )[0]
+        self.assertEqual(row[0], 1)
+        summary = json.loads(row[1])
+        self.assertEqual(summary[0]["type"], "Get")
+        self.assertEqual(summary[0]["count"], 2)
+        self.assertTrue(summary[0]["hasMine"])
+        self.assertIn("朱雪彬", summary[0]["users"])
+        self.assertIn("我", summary[0]["users"])
+
+    def test_migration_adds_reaction_columns_and_table_to_legacy_db(self):
+        db_path = Path(self.tmp.name) / "archive.db"
+        self.archive.close()
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE messages (
+                    msg_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, chat_name TEXT NOT NULL DEFAULT '',
+                    chat_type TEXT NOT NULL DEFAULT 'group', thread_key TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '',
+                    parent_id TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0,
+                    sender_id TEXT NOT NULL DEFAULT '', sender_name TEXT NOT NULL DEFAULT '',
+                    from_bot INTEGER NOT NULL DEFAULT 0, is_mine INTEGER NOT NULL DEFAULT 0,
+                    is_at_me INTEGER NOT NULL DEFAULT 0, is_at_all INTEGER NOT NULL DEFAULT 0,
+                    msg_type INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL DEFAULT '',
+                    links_json TEXT NOT NULL DEFAULT '[]', app_link TEXT NOT NULL DEFAULT '',
+                    trigger_reason TEXT NOT NULL DEFAULT '', is_context_only INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL DEFAULT 0, captured_at INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE threads (
+                    thread_key TEXT PRIMARY KEY, chat_id TEXT NOT NULL, chat_name TEXT NOT NULL DEFAULT '',
+                    chat_type TEXT NOT NULL DEFAULT 'group', thread_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '', triggers TEXT NOT NULL DEFAULT '',
+                    participants_json TEXT NOT NULL DEFAULT '[]', message_count INTEGER NOT NULL DEFAULT 0,
+                    signal_count INTEGER NOT NULL DEFAULT 0, first_msg_at INTEGER NOT NULL DEFAULT 0,
+                    last_msg_at INTEGER NOT NULL DEFAULT 0, last_msg_id TEXT NOT NULL DEFAULT '',
+                    last_signal_at INTEGER NOT NULL DEFAULT 0, last_signal_id TEXT NOT NULL DEFAULT '',
+                    last_sender_id TEXT NOT NULL DEFAULT '', last_sender_name TEXT NOT NULL DEFAULT '',
+                    last_sender_is_me INTEGER NOT NULL DEFAULT 0, last_preview TEXT NOT NULL DEFAULT '',
+                    my_last_reply_at INTEGER NOT NULL DEFAULT 0, other_last_msg_at INTEGER NOT NULL DEFAULT 0,
+                    app_link TEXT NOT NULL DEFAULT '', updated_seq INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE watched_threads (
+                    chat_id TEXT NOT NULL, thread_id TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (chat_id, thread_id)
+                );
+                CREATE TABLE sent_messages (msg_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL DEFAULT 0);
+                INSERT INTO messages(msg_id, chat_id, chat_type, thread_key, sender_id, sender_name, text, created_at)
+                VALUES('777', '500', 'dm', 'dm:500', '34', '张三', '旧库里的消息', 1765000000);
+                INSERT INTO threads(thread_key, chat_id, chat_type, last_msg_at, last_msg_id, other_last_msg_at)
+                VALUES('dm:500', '500', 'dm', 1765000000, '777', 1765000000);
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        reopened = MessageArchive(
+            self.tmp.name, self.client, owner="12", decoders=FakeDecoder,
+            region="feishu", clock=lambda: self.now, start_worker=False,
+        )
+        self.addCleanup(reopened.close)
+        reopened.configure({"enabled": True, "contextBefore": 0})
+        updated = reopened.process_reaction_push({
+            "messageReactions": [{
+                "messageId": "777",
+                "reactions": [{"type": "OK", "count": 1, "chatterIds": ["12"], "udpateTimes": {"12": self.now}}],
+            }]
+        })
+        self.assertEqual(updated, 1)
+        self.assertEqual(
+            self._query("SELECT my_acked_latest_other FROM threads WHERE thread_key='dm:500'")[0][0],
+            1,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

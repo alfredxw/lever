@@ -77,8 +77,16 @@ AND (r.status='completed' OR (ar.status='skipped' AND ar.error=?))`, fire.plan.I
 	if len(watched) == 0 {
 		return "", nil
 	}
-	// Include our own replies and non-mention continuations only in tracked discussions.
-	query := model.ResourceQueryInput{Source: "lever.larkx/messages", Limit: 100, Params: map[string]any{"since": since, "until": params["until"]}}
+	// Include our own replies, non-mention continuations, and emoji reactions only in tracked discussions.
+	query := model.ResourceQueryInput{
+		Source: "lever.larkx/messages",
+		Limit:  100,
+		Params: map[string]any{
+			"since":                   since,
+			"until":                   params["until"],
+			"includeReactionActivity": "true",
+		},
+	}
 	for {
 		page, err := a.QueryResourceSource(ctx, query)
 		if err != nil {

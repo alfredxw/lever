@@ -61,6 +61,7 @@ import {
   SettingsRow,
 } from "@/features/settings/SettingsControls";
 import type { AutoSaveMode } from "@/lib/autoSave";
+import { FEISHU_REACTION_ICONS } from "./feishuReactions";
 import {
   buildLarkxPresetAutomation,
   formatArchiveBytes,
@@ -717,6 +718,25 @@ export function LarkxArchiveSection({
                                 {t("personal.archive.filter.waitingOn")}
                               </span>
                             )}
+                            {meta.lastReactions.slice(0, 3).map((rx) => {
+                              const icon = FEISHU_REACTION_ICONS.get(rx.type);
+                              const tooltip =
+                                rx.users.length > 0
+                                  ? `${rx.type}: ${rx.users.join(", ")}`
+                                  : rx.type;
+                              return (
+                                <span
+                                  key={rx.type}
+                                  className="plugins-pill tabular-nums"
+                                  title={tooltip}
+                                  aria-label={tooltip}
+                                >
+                                  {icon && <span aria-hidden="true">{icon}</span>}
+                                  <span>{rx.type}</span>
+                                  {rx.count > 1 && <span>{rx.count}</span>}
+                                </span>
+                              );
+                            })}
                             {relTime && (
                               <span className="ms-auto shrink-0 text-[11.5px] text-muted-foreground tabular-nums">
                                 {relTime}

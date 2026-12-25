@@ -23,6 +23,7 @@ SAFE_RETRY_METHODS = (
     "thread.PullThreadsByIDsRequest",
     "thread.PullThreadMessagesByPositionsRequest",
     "improto.PullPacketsBySidsRequest",
+    "reactions.PullReactionsRequest",
     "reactions.PutReactionRequest",
 )
 
@@ -186,6 +187,93 @@ def install_full_push_decoder(decoders, gateway):
 
     decoders.push_messages = push_messages
     return True
+
+
+def install_reaction_push_hook(client, decoders, gateway, archive):
+    """Capture reactions.PushReactions (cmd 27) and reactions.PushReactionStatus (cmd 137)
+    from both direct WebSocket frames and PullPacketsBySidsRequest responses."""
+    if archive is None:
+        return False
+    to_dict = getattr(decoders, "protobuf_to_dict", None) or getattr(gateway, "protobuf_to_dict", None)
+    if to_dict is None:
+        return False
+
+    handlers = {}
+    for type_name, enqueue_name in (
+        ("reactions.PushReactions", "enqueue_reaction_push"),
+        ("reactions.PushReactionStatus", "enqueue_reaction_status"),
+    ):
+        enqueue = getattr(archive, enqueue_name, None)
+        if not callable(enqueue):
+            continue
+        try:
+            cmd, _, resp_cls = gateway.resolve_cmd(type_name)
+            cls = resp_cls or gateway.resolve_type(type_name)
+        except Exception:
+            continue
+        if cmd and cls is not None:
+            handlers[int(cmd)] = (cls, enqueue)
+
+    if not handlers:
+        return False
+
+    pull_sids_cmd = None
+    with contextlib.suppress(Exception):
+        pull_sids_cmd = int(gateway.resolve_cmd("improto.PullPacketsBySidsRequest")[0])
+
+    def dispatch_packet(cmd, payload):
+        entry = handlers.get(cmd)
+        if entry is None or not isinstance(payload, (bytes, bytearray)) or not payload:
+            return
+        cls, enqueue = entry
+        try:
+            parsed = cls()
+            parsed.ParseFromString(bytes(payload))
+            data = to_dict(parsed)
+            if isinstance(data, dict):
+                enqueue(data)
+        except Exception:
+            pass
+
+    installed = False
+    orig_parse = getattr(decoders, "parse_ws_frame", None)
+    if callable(orig_parse):
+        def parse_ws_frame(raw):
+            frame_d, packet_d = orig_parse(raw)
+            with contextlib.suppress(Exception):
+                if isinstance(packet_d, dict) and "json" not in packet_d:
+                    cmd = int(packet_d.get("cmd") or 0)
+                    if cmd in handlers:
+                        dispatch_packet(cmd, packet_d.get("payload"))
+            return frame_d, packet_d
+
+        decoders.parse_ws_frame = parse_ws_frame
+        installed = True
+
+    orig_api = getattr(client, "api", None)
+    if callable(orig_api):
+        def api_with_reactions(type_or_cmd, *args, **kwargs):
+            resp = orig_api(type_or_cmd, *args, **kwargs)
+            with contextlib.suppress(Exception):
+                is_pull_sids = (
+                    type_or_cmd == "improto.PullPacketsBySidsRequest"
+                    or (pull_sids_cmd is not None and str(type_or_cmd) == str(pull_sids_cmd))
+                )
+                if is_pull_sids and isinstance(resp, dict):
+                    packets = resp.get("packets")
+                    if isinstance(packets, dict):
+                        for pkt in packets.values():
+                            if not isinstance(pkt, dict):
+                                continue
+                            cmd = int(pkt.get("cmd") or 0)
+                            if cmd in handlers:
+                                dispatch_packet(cmd, pkt.get("payload"))
+            return resp
+
+        client.api = api_with_reactions
+        installed = True
+
+    return installed
 
 
 TYPE_POST, TYPE_TEXT, TYPE_IMAGE = 2, 4, 5
@@ -2178,6 +2266,7 @@ def main():
         channel = Channel(client, owner, decoders, compose, gateway=gateway, media_dir=home / "media", archive=archive)
         if archive is not None:
             archive.chat_name_lookup = channel.remember_chat_name
+            install_reaction_push_hook(client, decoders, gateway, archive)
         threading.Thread(target=commands, args=(channel,), daemon=True).start()
         try:
             asyncio.run(listen(channel, region, AuthExpired))

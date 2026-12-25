@@ -163,8 +163,26 @@ test("parseLarkxThreadMeta derives reply states cleanly", () => {
     messageCount: 4,
     lastSender: "Alice",
     lastSenderIsMe: false,
+    myAckedLatestOther: false,
+    otherAckedLatestMine: false,
+    lastReactions: [],
     replyState: "awaiting_me",
   });
+
+  const ackedByMe: ResourceItem = {
+    ...awaitingItem,
+    meta: {
+      ...awaitingItem.meta,
+      myAckedLatestOther: true,
+      lastReactions: [{ type: "OK", count: 1, users: ["我"], hasMine: true }],
+    },
+  };
+  const parsedAckedByMe = parseLarkxThreadMeta(ackedByMe);
+  assert.equal(parsedAckedByMe.replyState, "none");
+  assert.equal(parsedAckedByMe.myAckedLatestOther, true);
+  assert.deepEqual(parsedAckedByMe.lastReactions, [
+    { type: "OK", count: 1, users: ["我"], hasMine: true },
+  ]);
 
   const waitingItem: ResourceItem = {
     id: "lever.larkx/messages/chat:2",
@@ -184,6 +202,17 @@ test("parseLarkxThreadMeta derives reply states cleanly", () => {
     },
   };
   assert.equal(parseLarkxThreadMeta(waitingItem).replyState, "waiting_on");
+
+  const ackedByOther: ResourceItem = {
+    ...waitingItem,
+    meta: {
+      ...waitingItem.meta,
+      otherAckedLatestMine: true,
+      lastReactions: [{ type: "OK", count: 1, users: ["王小松"], hasMine: false }],
+    },
+  };
+  assert.equal(parseLarkxThreadMeta(ackedByOther).replyState, "none");
+  assert.equal(parseLarkxThreadMeta(ackedByOther).otherAckedLatestMine, true);
 });
 
 test("formatArchiveBytes and formatRelativeUnixTime handle edge values", () => {

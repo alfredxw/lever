@@ -32,9 +32,9 @@ Common flags:
 - `--chat-type <type>`: `dm`, `group`, or `topic`.
 - `--state <state>`:
   - `all` (default)
-  - `awaiting_me` — last message is from someone else and newer than my last reply.
-  - `waiting_on` — last message is from me (useful for tracking requests waiting on others).
-  - `has_my_reply` — threads where I replied.
+  - `awaiting_me` — last message is from someone else, newer than my last reply, and I have not reacted to their latest signal message.
+  - `waiting_on` — last message is from me and nobody else has reacted to my latest message yet (useful for tracking requests waiting on others).
+  - `has_my_reply` — threads where I replied or reacted to someone else's message.
 - `--since <time>` / `--until <time>`: RFC3339, `YYYY-MM-DD`, unix seconds, or relative (`2h`, `24h`, `7d`, `2w`).
 - `--min-age <duration>`: threads quiet for at least this long (e.g. `4h`, `24h`, `3d`).
 - `--sort recent|oldest`, `--limit <1-100>`, `--offset <n>`.
@@ -65,6 +65,8 @@ lever resources read --id "lever.larkx/messages/<threadKey>"
 ```
 
 If `nextOffset` is non-zero, pass `--offset <nextOffset>` to read the next chunk.
+
+Each message in the transcript includes any emoji reactions recorded on it (`Reactions: OK (我 20:55), Get (张三 20:58)`), and query results also expose thread-level reaction metadata (`lastReactions`, `myAckedLatestOther`, `otherAckedLatestMine`, `myLastReactionAt`, `otherLastReactionAt`). When judging whether a message still needs a reply or follow-up, always check reactions: an owner acknowledgement reaction (`OK`, `Get`, `DONE`, `THUMBSUP`, etc.) means I already responded, and a colleague's reaction on my message means they acknowledged/received it rather than leaving it unread.
 
 When a user explicitly `@` references a thread in their prompt, you may also read it via `lever context ref --kind externalContext --id <id>`.
 

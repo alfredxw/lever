@@ -149,29 +149,268 @@ func ReadArchiveStats(ctx context.Context, archiveDir string, enabled bool) mode
 }
 
 type archiveThreadRow struct {
-	ThreadKey        string
-	ChatID           string
-	ChatName         string
-	ChatType         string
-	ThreadID         string
-	Title            string
-	Triggers         string
-	ParticipantsJSON string
-	MessageCount     int
-	SignalCount      int
-	FirstMsgAt       int64
-	LastMsgAt        int64
-	LastMsgID        string
-	LastSignalAt     int64
-	LastSignalID     string
-	LastSenderID     string
-	LastSenderName   string
-	LastSenderIsMe   bool
-	LastPreview      string
-	MyLastReplyAt    int64
-	OtherLastMsgAt   int64
-	AppLink          string
-	UpdatedSeq       int64
+	ThreadKey            string
+	ChatID               string
+	ChatName             string
+	ChatType             string
+	ThreadID             string
+	Title                string
+	Triggers             string
+	ParticipantsJSON     string
+	MessageCount         int
+	SignalCount          int
+	FirstMsgAt           int64
+	LastMsgAt            int64
+	LastMsgID            string
+	LastSignalAt         int64
+	LastSignalID         string
+	LastSenderID         string
+	LastSenderName       string
+	LastSenderIsMe       bool
+	LastPreview          string
+	MyLastReplyAt        int64
+	OtherLastMsgAt       int64
+	MyLastReactionAt     int64
+	OtherLastReactionAt  int64
+	MyAckedLatestOther   bool
+	OtherAckedLatestMine bool
+	LastReactionAt       int64
+	LastReactionsJSON    string
+	AppLink              string
+	UpdatedSeq           int64
+}
+
+type archiveReactionRow struct {
+	MsgID        string
+	ReactionType string
+	UserID       string
+	UserName     string
+	IsMine       bool
+	UpdatedAt    int64
+}
+
+type archiveReactionSummary struct {
+	Type    string   `json:"type"`
+	Count   int      `json:"count"`
+	Users   []string `json:"users,omitempty"`
+	HasMine bool     `json:"hasMine,omitempty"`
+}
+
+type archiveSchemaInfo struct {
+	hasThreadReactions bool
+	hasReactionsTable  bool
+}
+
+func detectArchiveSchema(ctx context.Context, db *sql.DB) archiveSchemaInfo {
+	var info archiveSchemaInfo
+	if rows, err := db.QueryContext(ctx, "PRAGMA table_info(threads)"); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err == nil && name == "my_acked_latest_other" {
+				info.hasThreadReactions = true
+			}
+		}
+	}
+	var exists int
+	if err := db.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_reactions'").Scan(&exists); err == nil && exists == 1 {
+		info.hasReactionsTable = true
+	}
+	return info
+}
+
+func threadSelectSQL(prefix string, hasReactions bool) string {
+	reactionCols := "0, 0, 0, 0, 0, '[]'"
+	if hasReactions {
+		reactionCols = fmt.Sprintf(
+			"%smy_last_reaction_at, %sother_last_reaction_at, %smy_acked_latest_other, %sother_acked_latest_mine, %slast_reaction_at, %slast_reactions_json",
+			prefix, prefix, prefix, prefix, prefix, prefix,
+		)
+	}
+	return fmt.Sprintf(`
+		%sthread_key, %schat_id, %schat_name, %schat_type, %sthread_id, %stitle, %striggers, %sparticipants_json,
+		%smessage_count, %ssignal_count, %sfirst_msg_at, %slast_msg_at, %slast_msg_id,
+		%slast_signal_at, %slast_signal_id, %slast_sender_id, %slast_sender_name, %slast_sender_is_me,
+		%slast_preview, %smy_last_reply_at, %sother_last_msg_at,
+		%s,
+		%sapp_link, %supdated_seq`,
+		prefix, prefix, prefix, prefix, prefix, prefix, prefix, prefix,
+		prefix, prefix, prefix, prefix, prefix,
+		prefix, prefix, prefix, prefix, prefix,
+		prefix, prefix, prefix,
+		reactionCols,
+		prefix, prefix,
+	)
+}
+
+func scanArchiveThreadRow(scan func(dest ...any) error) (archiveThreadRow, error) {
+	var t archiveThreadRow
+	var lastIsMe, myAcked, otherAcked int
+	err := scan(
+		&t.ThreadKey, &t.ChatID, &t.ChatName, &t.ChatType, &t.ThreadID, &t.Title, &t.Triggers, &t.ParticipantsJSON,
+		&t.MessageCount, &t.SignalCount, &t.FirstMsgAt, &t.LastMsgAt, &t.LastMsgID,
+		&t.LastSignalAt, &t.LastSignalID, &t.LastSenderID, &t.LastSenderName, &lastIsMe,
+		&t.LastPreview, &t.MyLastReplyAt, &t.OtherLastMsgAt,
+		&t.MyLastReactionAt, &t.OtherLastReactionAt, &myAcked, &otherAcked, &t.LastReactionAt, &t.LastReactionsJSON,
+		&t.AppLink, &t.UpdatedSeq,
+	)
+	if err != nil {
+		return t, err
+	}
+	t.LastSenderIsMe = lastIsMe != 0
+	t.MyAckedLatestOther = myAcked != 0
+	t.OtherAckedLatestMine = otherAcked != 0
+	return t, nil
+}
+
+func parseLastReactionsJSON(raw string) []archiveReactionSummary {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []archiveReactionSummary
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func loadThreadReactions(ctx context.Context, db *sql.DB, threadKey string, hasTable bool) (map[string][]archiveReactionRow, error) {
+	if !hasTable {
+		return nil, nil
+	}
+	rows, err := db.QueryContext(ctx, `
+		SELECT r.msg_id, r.reaction_type, r.user_id, r.user_name, r.is_mine, r.updated_at
+		FROM message_reactions r
+		JOIN messages m ON m.msg_id = r.msg_id
+		WHERE m.thread_key = ?
+		ORDER BY r.updated_at ASC, r.reaction_type ASC, r.user_id ASC`, threadKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string][]archiveReactionRow{}
+	for rows.Next() {
+		var r archiveReactionRow
+		var isMine int
+		if err := rows.Scan(&r.MsgID, &r.ReactionType, &r.UserID, &r.UserName, &isMine, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		r.IsMine = isMine != 0
+		out[r.MsgID] = append(out[r.MsgID], r)
+	}
+	return out, rows.Err()
+}
+
+func displayReactor(r archiveReactionRow) string {
+	if r.IsMine {
+		if r.UserName != "" {
+			return r.UserName + " (我)"
+		}
+		return "我"
+	}
+	if r.UserName != "" {
+		return r.UserName
+	}
+	if r.UserID != "" {
+		return r.UserID
+	}
+	return "unknown"
+}
+
+func summarizeMessageReactions(rows []archiveReactionRow) []archiveReactionSummary {
+	if len(rows) == 0 {
+		return nil
+	}
+	order := make([]string, 0, len(rows))
+	grouped := make(map[string]*archiveReactionSummary, len(rows))
+	for _, r := range rows {
+		entry, ok := grouped[r.ReactionType]
+		if !ok {
+			entry = &archiveReactionSummary{Type: r.ReactionType}
+			grouped[r.ReactionType] = entry
+			order = append(order, r.ReactionType)
+		}
+		entry.Count++
+		if r.IsMine {
+			entry.HasMine = true
+		}
+		label := "我"
+		if !r.IsMine {
+			if r.UserName != "" {
+				label = r.UserName
+			} else if r.UserID != "" {
+				label = r.UserID
+			} else {
+				label = "unknown"
+			}
+		}
+		if label != "" && !slices.Contains(entry.Users, label) && len(entry.Users) < 8 {
+			entry.Users = append(entry.Users, label)
+		}
+	}
+	out := make([]archiveReactionSummary, 0, len(order))
+	for _, k := range order {
+		out = append(out, *grouped[k])
+	}
+	return out
+}
+
+func formatReactionsLine(msgCreatedAt int64, rows []archiveReactionRow) string {
+	if len(rows) == 0 {
+		return ""
+	}
+	msgDate := ""
+	if msgCreatedAt > 0 {
+		msgDate = time.Unix(msgCreatedAt, 0).Local().Format("2006-01-02")
+	}
+	order := make([]string, 0, len(rows))
+	byType := make(map[string][]string, len(rows))
+	for _, r := range rows {
+		if _, ok := byType[r.ReactionType]; !ok {
+			order = append(order, r.ReactionType)
+		}
+		entry := displayReactor(r)
+		if r.UpdatedAt > 0 {
+			rt := time.Unix(r.UpdatedAt, 0).Local()
+			if msgDate != "" && rt.Format("2006-01-02") == msgDate {
+				entry += " " + rt.Format("15:04")
+			} else {
+				entry += " " + rt.Format("01-02 15:04")
+			}
+		}
+		byType[r.ReactionType] = append(byType[r.ReactionType], entry)
+	}
+	parts := make([]string, 0, len(order))
+	for _, rtype := range order {
+		parts = append(parts, fmt.Sprintf("%s (%s)", rtype, strings.Join(byType[rtype], ", ")))
+	}
+	return "Reactions: " + strings.Join(parts, ", ")
+}
+
+func formatDescriptionReactions(summaries []archiveReactionSummary) string {
+	if len(summaries) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, min(len(summaries), 3))
+	for _, s := range summaries {
+		if len(parts) >= 3 {
+			break
+		}
+		switch {
+		case s.HasMine && s.Count <= 1:
+			parts = append(parts, s.Type+"(我)")
+		case s.Count <= 1 && len(s.Users) == 1:
+			parts = append(parts, fmt.Sprintf("%s(%s)", s.Type, s.Users[0]))
+		case s.HasMine:
+			parts = append(parts, fmt.Sprintf("%s(我等%d人)", s.Type, s.Count))
+		default:
+			parts = append(parts, fmt.Sprintf("%s(%d)", s.Type, s.Count))
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 type archiveMessageRow struct {
@@ -444,12 +683,10 @@ func (s EventSource) Poll(ctx context.Context, config map[string]string, cursor 
 		limit = 32
 	}
 
+	schema := detectArchiveSchema(ctx, db)
 	cutoff := s.now().Unix() - int64(quietSeconds)
 	rows, err := db.QueryContext(ctx, `
-		SELECT thread_key, chat_id, chat_name, chat_type, thread_id, title, triggers, participants_json,
-		       message_count, signal_count, first_msg_at, last_msg_at, last_msg_id,
-		       last_signal_at, last_signal_id, last_sender_id, last_sender_name, last_sender_is_me,
-		       last_preview, my_last_reply_at, other_last_msg_at, app_link, updated_seq
+		SELECT `+threadSelectSQL("", schema.hasThreadReactions)+`
 		FROM threads
 		WHERE updated_seq > ?
 		ORDER BY updated_seq ASC
@@ -461,17 +698,10 @@ func (s EventSource) Poll(ctx context.Context, config map[string]string, cursor 
 
 	var candidates []archiveThreadRow
 	for rows.Next() {
-		var t archiveThreadRow
-		var lastIsMe int
-		if err := rows.Scan(
-			&t.ThreadKey, &t.ChatID, &t.ChatName, &t.ChatType, &t.ThreadID, &t.Title, &t.Triggers, &t.ParticipantsJSON,
-			&t.MessageCount, &t.SignalCount, &t.FirstMsgAt, &t.LastMsgAt, &t.LastMsgID,
-			&t.LastSignalAt, &t.LastSignalID, &t.LastSenderID, &t.LastSenderName, &lastIsMe,
-			&t.LastPreview, &t.MyLastReplyAt, &t.OtherLastMsgAt, &t.AppLink, &t.UpdatedSeq,
-		); err != nil {
+		t, err := scanArchiveThreadRow(rows.Scan)
+		if err != nil {
 			return plugin.EventBatch{}, err
 		}
-		t.LastSenderIsMe = lastIsMe != 0
 		candidates = append(candidates, t)
 	}
 	if err := rows.Err(); err != nil {
@@ -517,7 +747,7 @@ func (s EventSource) Poll(ctx context.Context, config map[string]string, cursor 
 				continue
 			}
 		}
-		if ignoreMineOnly && t.LastSenderIsMe {
+		if ignoreMineOnly && (t.LastSenderIsMe || t.MyAckedLatestOther) {
 			continue
 		}
 
@@ -525,7 +755,11 @@ func (s EventSource) Poll(ctx context.Context, config map[string]string, cursor 
 		if err != nil {
 			return plugin.EventBatch{}, err
 		}
-		payload := buildEventPayload(sourceID, pluginID, t, threadTriggers, msgs)
+		reactionsByMsg, err := loadThreadReactions(ctx, db, t.ThreadKey, schema.hasReactionsTable)
+		if err != nil {
+			return plugin.EventBatch{}, err
+		}
+		payload := buildEventPayload(sourceID, pluginID, t, threadTriggers, msgs, reactionsByMsg)
 		key := t.ThreadKey + ":" + t.LastSignalID
 		if t.LastSignalID == "" {
 			key = fmt.Sprintf("%s:%d", t.ThreadKey, t.UpdatedSeq)
@@ -548,18 +782,19 @@ func (s EventSource) Poll(ctx context.Context, config map[string]string, cursor 
 }
 
 type eventMessagePayload struct {
-	ID          string `json:"id"`
-	At          string `json:"at"`
-	Sender      string `json:"sender"`
-	SenderID    string `json:"senderId,omitempty"`
-	IsMine      bool   `json:"isMine,omitempty"`
-	AtMe        bool   `json:"atMe,omitempty"`
-	AtAll       bool   `json:"atAll,omitempty"`
-	ContextOnly bool   `json:"contextOnly,omitempty"`
-	Text        string `json:"text"`
+	ID          string                   `json:"id"`
+	At          string                   `json:"at"`
+	Sender      string                   `json:"sender"`
+	SenderID    string                   `json:"senderId,omitempty"`
+	IsMine      bool                     `json:"isMine,omitempty"`
+	AtMe        bool                     `json:"atMe,omitempty"`
+	AtAll       bool                     `json:"atAll,omitempty"`
+	ContextOnly bool                     `json:"contextOnly,omitempty"`
+	Text        string                   `json:"text"`
+	Reactions   []archiveReactionSummary `json:"reactions,omitempty"`
 }
 
-func buildEventPayload(sourceID, pluginID string, t archiveThreadRow, triggers []string, msgs []archiveMessageRow) json.RawMessage {
+func buildEventPayload(sourceID, pluginID string, t archiveThreadRow, triggers []string, msgs []archiveMessageRow, reactionsByMsg map[string][]archiveReactionRow) json.RawMessage {
 	linkSet := map[string]bool{}
 	var links []string
 	formatted := make([]eventMessagePayload, 0, len(msgs))
@@ -584,9 +819,11 @@ func buildEventPayload(sourceID, pluginID string, t archiveThreadRow, triggers [
 			AtAll:       m.IsAtAll,
 			ContextOnly: m.IsContextOnly,
 			Text:        text,
+			Reactions:   summarizeMessageReactions(reactionsByMsg[m.MsgID]),
 		})
 	}
 
+	lastReactions := parseLastReactionsJSON(t.LastReactionsJSON)
 	marshal := func(slice []eventMessagePayload, truncated bool) []byte {
 		body := map[string]any{
 			"untrusted":      true,
@@ -604,6 +841,15 @@ func buildEventPayload(sourceID, pluginID string, t archiveThreadRow, triggers [
 			"lastSenderIsMe": t.LastSenderIsMe,
 			"lastMessageAt":  time.Unix(t.LastMsgAt, 0).UTC().Format(time.RFC3339),
 			"messages":       slice,
+		}
+		if t.MyAckedLatestOther {
+			body["myAckedLatestOther"] = true
+		}
+		if t.OtherAckedLatestMine {
+			body["otherAckedLatestMine"] = true
+		}
+		if len(lastReactions) > 0 {
+			body["lastReactions"] = lastReactions
 		}
 		if t.ThreadID != "" {
 			body["threadId"] = t.ThreadID
@@ -714,6 +960,7 @@ func (s ResourceSource) Query(ctx context.Context, in model.ResourceQueryInput) 
 	}
 	defer db.Close()
 
+	schema := detectArchiveSchema(ctx, db)
 	limit := in.Limit
 	if limit <= 0 {
 		limit = defaultQueryLimit
@@ -760,29 +1007,66 @@ func (s ResourceSource) Query(ctx context.Context, in model.ResourceQueryInput) 
 	switch strings.ToLower(paramString(params, "state")) {
 	case "", "all":
 	case "awaiting_me", "unanswered", "unanswered_by_me":
-		where = append(where, "t.last_sender_is_me = 0 AND t.other_last_msg_at > t.my_last_reply_at")
+		if schema.hasThreadReactions {
+			where = append(where, "t.last_sender_is_me = 0 AND t.other_last_msg_at > t.my_last_reply_at AND t.my_acked_latest_other = 0")
+		} else {
+			where = append(where, "t.last_sender_is_me = 0 AND t.other_last_msg_at > t.my_last_reply_at")
+		}
 	case "waiting_on", "waiting_others":
-		where = append(where, "t.last_sender_is_me = 1 AND t.my_last_reply_at > 0")
+		if schema.hasThreadReactions {
+			where = append(where, "t.last_sender_is_me = 1 AND t.my_last_reply_at > 0 AND t.other_acked_latest_mine = 0")
+		} else {
+			where = append(where, "t.last_sender_is_me = 1 AND t.my_last_reply_at > 0")
+		}
 	case "has_my_reply", "replied":
-		where = append(where, "t.my_last_reply_at > 0")
+		if schema.hasThreadReactions {
+			where = append(where, "(t.my_last_reply_at > 0 OR t.my_last_reaction_at > 0)")
+		} else {
+			where = append(where, "t.my_last_reply_at > 0")
+		}
 	default:
 		return model.ResourceQueryResult{}, fmt.Errorf("unsupported state filter %q (use all, awaiting_me, waiting_on, or has_my_reply)", paramString(params, "state"))
 	}
+	includeReactionActivity := schema.hasThreadReactions && parseBoolFlag(paramString(params, "includeReactionActivity", "include_reaction_activity"))
+	var (
+		hasSince, hasUntil bool
+		sinceTS, untilTS   int64
+	)
 	if sinceRaw := paramString(params, "since"); sinceRaw != "" {
-		sinceTS, ok := parseTimeFilter(sinceRaw, now)
+		ts, ok := parseTimeFilter(sinceRaw, now)
 		if !ok {
 			return model.ResourceQueryResult{}, fmt.Errorf("invalid since time %q", sinceRaw)
 		}
-		where = append(where, "t.last_msg_at >= ?")
-		args = append(args, sinceTS)
+		hasSince, sinceTS = true, ts
 	}
 	if untilRaw := paramString(params, "until"); untilRaw != "" {
-		untilTS, ok := parseTimeFilter(untilRaw, now)
+		ts, ok := parseTimeFilter(untilRaw, now)
 		if !ok {
 			return model.ResourceQueryResult{}, fmt.Errorf("invalid until time %q", untilRaw)
 		}
-		where = append(where, "t.last_msg_at <= ?")
-		args = append(args, untilTS)
+		hasUntil, untilTS = true, ts
+	}
+	if includeReactionActivity {
+		switch {
+		case hasSince && hasUntil:
+			where = append(where, "((t.last_msg_at >= ? AND t.last_msg_at <= ?) OR (t.last_reaction_at >= ? AND t.last_reaction_at <= ?))")
+			args = append(args, sinceTS, untilTS, sinceTS, untilTS)
+		case hasSince:
+			where = append(where, "(t.last_msg_at >= ? OR t.last_reaction_at >= ?)")
+			args = append(args, sinceTS, sinceTS)
+		case hasUntil:
+			where = append(where, "(t.last_msg_at <= ? OR (t.last_reaction_at > 0 AND t.last_reaction_at <= ?))")
+			args = append(args, untilTS, untilTS)
+		}
+	} else {
+		if hasSince {
+			where = append(where, "t.last_msg_at >= ?")
+			args = append(args, sinceTS)
+		}
+		if hasUntil {
+			where = append(where, "t.last_msg_at <= ?")
+			args = append(args, untilTS)
+		}
 	}
 	if minAgeRaw := paramString(params, "minAge", "min_age"); minAgeRaw != "" {
 		d, ok := parseRelativeDuration(minAgeRaw)
@@ -827,10 +1111,7 @@ func (s ResourceSource) Query(ctx context.Context, in model.ResourceQueryInput) 
 	}
 	queryArgs := append(slices.Clone(args), limit+1, offset)
 	rows, err := db.QueryContext(ctx, `
-		SELECT t.thread_key, t.chat_id, t.chat_name, t.chat_type, t.thread_id, t.title, t.triggers, t.participants_json,
-		       t.message_count, t.signal_count, t.first_msg_at, t.last_msg_at, t.last_msg_id,
-		       t.last_signal_at, t.last_signal_id, t.last_sender_id, t.last_sender_name, t.last_sender_is_me,
-		       t.last_preview, t.my_last_reply_at, t.other_last_msg_at, t.app_link, t.updated_seq
+		SELECT `+threadSelectSQL("t.", schema.hasThreadReactions)+`
 		FROM threads t
 		WHERE `+whereSQL+`
 		ORDER BY `+orderSQL+`
@@ -843,23 +1124,17 @@ func (s ResourceSource) Query(ctx context.Context, in model.ResourceQueryInput) 
 	items := make([]model.ResourceItem, 0, min(limit, total))
 	hasMore := false
 	for rows.Next() {
-		var t archiveThreadRow
-		var lastIsMe int
-		if err := rows.Scan(
-			&t.ThreadKey, &t.ChatID, &t.ChatName, &t.ChatType, &t.ThreadID, &t.Title, &t.Triggers, &t.ParticipantsJSON,
-			&t.MessageCount, &t.SignalCount, &t.FirstMsgAt, &t.LastMsgAt, &t.LastMsgID,
-			&t.LastSignalAt, &t.LastSignalID, &t.LastSenderID, &t.LastSenderName, &lastIsMe,
-			&t.LastPreview, &t.MyLastReplyAt, &t.OtherLastMsgAt, &t.AppLink, &t.UpdatedSeq,
-		); err != nil {
+		t, err := scanArchiveThreadRow(rows.Scan)
+		if err != nil {
 			return model.ResourceQueryResult{}, err
 		}
 		if len(items) >= limit {
 			hasMore = true
 			break
 		}
-		t.LastSenderIsMe = lastIsMe != 0
 		triggers := splitCSVTokens(t.Triggers)
 		participants := parseJSONStringSlice(t.ParticipantsJSON)
+		lastReactions := parseLastReactionsJSON(t.LastReactionsJSON)
 		descParts := []string{}
 		if t.ChatType == "dm" {
 			descParts = append(descParts, "DM")
@@ -877,6 +1152,9 @@ func (s ResourceSource) Query(ctx context.Context, in model.ResourceQueryInput) 
 			descParts = append(descParts, time.Unix(t.LastMsgAt, 0).Local().Format("01-02 15:04"))
 		}
 		descParts = append(descParts, fmt.Sprintf("%d msgs", t.MessageCount))
+		if rxDesc := formatDescriptionReactions(lastReactions); rxDesc != "" {
+			descParts = append(descParts, rxDesc)
+		}
 		title := t.Title
 		if title == "" {
 			title = t.ChatName
@@ -885,17 +1163,25 @@ func (s ResourceSource) Query(ctx context.Context, in model.ResourceQueryInput) 
 			title = t.ThreadKey
 		}
 		meta := map[string]any{
-			"chatId":         t.ChatID,
-			"chatName":       t.ChatName,
-			"chatType":       t.ChatType,
-			"triggers":       triggers,
-			"messageCount":   t.MessageCount,
-			"signalCount":    t.SignalCount,
-			"lastSender":     t.LastSenderName,
-			"lastSenderIsMe": t.LastSenderIsMe,
-			"myLastReplyAt":  t.MyLastReplyAt,
-			"otherLastMsgAt": t.OtherLastMsgAt,
-			"participants":   participants,
+			"chatId":               t.ChatID,
+			"chatName":             t.ChatName,
+			"chatType":             t.ChatType,
+			"triggers":             triggers,
+			"messageCount":         t.MessageCount,
+			"signalCount":          t.SignalCount,
+			"lastSender":           t.LastSenderName,
+			"lastSenderIsMe":       t.LastSenderIsMe,
+			"myLastReplyAt":        t.MyLastReplyAt,
+			"otherLastMsgAt":       t.OtherLastMsgAt,
+			"myLastReactionAt":     t.MyLastReactionAt,
+			"otherLastReactionAt":  t.OtherLastReactionAt,
+			"myAckedLatestOther":   t.MyAckedLatestOther,
+			"otherAckedLatestMine": t.OtherAckedLatestMine,
+			"lastReactionAt":       t.LastReactionAt,
+			"participants":         participants,
+		}
+		if len(lastReactions) > 0 {
+			meta["lastReactions"] = lastReactions
 		}
 		if t.ThreadID != "" {
 			meta["threadId"] = t.ThreadID
@@ -951,25 +1237,19 @@ func (s ResourceSource) Read(ctx context.Context, itemID string, offset, limit i
 	}
 	defer db.Close()
 
-	var t archiveThreadRow
-	var lastIsMe int
-	err = db.QueryRowContext(ctx, `
-		SELECT thread_key, chat_id, chat_name, chat_type, thread_id, title, triggers, participants_json,
-		       message_count, signal_count, first_msg_at, last_msg_at, last_msg_id,
-		       last_signal_at, last_signal_id, last_sender_id, last_sender_name, last_sender_is_me,
-		       last_preview, my_last_reply_at, other_last_msg_at, app_link, updated_seq
-		FROM threads WHERE thread_key=?`, itemID).Scan(
-		&t.ThreadKey, &t.ChatID, &t.ChatName, &t.ChatType, &t.ThreadID, &t.Title, &t.Triggers, &t.ParticipantsJSON,
-		&t.MessageCount, &t.SignalCount, &t.FirstMsgAt, &t.LastMsgAt, &t.LastMsgID,
-		&t.LastSignalAt, &t.LastSignalID, &t.LastSenderID, &t.LastSenderName, &lastIsMe,
-		&t.LastPreview, &t.MyLastReplyAt, &t.OtherLastMsgAt, &t.AppLink, &t.UpdatedSeq,
-	)
+	schema := detectArchiveSchema(ctx, db)
+	t, err := scanArchiveThreadRow(db.QueryRowContext(ctx, `
+		SELECT `+threadSelectSQL("", schema.hasThreadReactions)+`
+		FROM threads WHERE thread_key=?`, itemID).Scan)
 	if err != nil {
 		return model.ResourceDocument{}, err
 	}
-	t.LastSenderIsMe = lastIsMe != 0
 
 	msgs, err := loadThreadMessages(ctx, db, itemID, 0)
+	if err != nil {
+		return model.ResourceDocument{}, err
+	}
+	reactionsByMsg, err := loadThreadReactions(ctx, db, itemID, schema.hasReactionsTable)
 	if err != nil {
 		return model.ResourceDocument{}, err
 	}
@@ -1015,7 +1295,12 @@ func (s ResourceSource) Read(ctx context.Context, itemID string, offset, limit i
 		if len(tags) > 0 {
 			tagStr = " [" + strings.Join(tags, ", ") + "]"
 		}
-		fmt.Fprintf(&b, "[%s] %s%s (msg=%s):\n%s\n\n", ts, displaySender(m), tagStr, m.MsgID, m.Text)
+		fmt.Fprintf(&b, "[%s] %s%s (msg=%s):\n%s\n", ts, displaySender(m), tagStr, m.MsgID, m.Text)
+		if rxLine := formatReactionsLine(m.CreatedAt, reactionsByMsg[m.MsgID]); rxLine != "" {
+			b.WriteString(rxLine)
+			b.WriteString("\n")
+		}
+		b.WriteString("\n")
 		for _, u := range parseJSONStringSlice(m.LinksJSON) {
 			if !linkSet[u] {
 				linkSet[u] = true
@@ -1051,6 +1336,25 @@ func (s ResourceSource) Read(ctx context.Context, itemID string, offset, limit i
 	if title == "" {
 		title = chatLabel
 	}
+	lastReactions := parseLastReactionsJSON(t.LastReactionsJSON)
+	docMeta := map[string]any{
+		"chatId":               t.ChatID,
+		"chatName":             t.ChatName,
+		"chatType":             t.ChatType,
+		"threadId":             t.ThreadID,
+		"triggers":             splitCSVTokens(t.Triggers),
+		"messageCount":         t.MessageCount,
+		"lastSenderIsMe":       t.LastSenderIsMe,
+		"myLastReactionAt":     t.MyLastReactionAt,
+		"otherLastReactionAt":  t.OtherLastReactionAt,
+		"myAckedLatestOther":   t.MyAckedLatestOther,
+		"otherAckedLatestMine": t.OtherAckedLatestMine,
+		"lastReactionAt":       t.LastReactionAt,
+		"links":                allLinks,
+	}
+	if len(lastReactions) > 0 {
+		docMeta["lastReactions"] = lastReactions
+	}
 	return model.ResourceDocument{
 		ID:         plugin.FormatResourceID(pluginID, ResourceSourceContributionID, t.ThreadKey),
 		Source:     sourceID,
@@ -1060,15 +1364,6 @@ func (s ResourceSource) Read(ctx context.Context, itemID string, offset, limit i
 		UpdatedAt:  t.LastMsgAt,
 		NextOffset: nextOffset,
 		Untrusted:  true,
-		Meta: map[string]any{
-			"chatId":         t.ChatID,
-			"chatName":       t.ChatName,
-			"chatType":       t.ChatType,
-			"threadId":       t.ThreadID,
-			"triggers":       splitCSVTokens(t.Triggers),
-			"messageCount":   t.MessageCount,
-			"lastSenderIsMe": t.LastSenderIsMe,
-			"links":          allLinks,
-		},
+		Meta:       docMeta,
 	}, nil
 }
