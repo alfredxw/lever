@@ -259,6 +259,7 @@ export function RunMessages({
     agent,
     requests: pendingRequests,
     resolvedQuestions,
+    resolvedApprovals,
     inlinePendingRequests,
     onOpenFile,
     onQuote,
@@ -458,26 +459,6 @@ export function RunMessages({
             onOpenRun={onOpenRun}
           />
           {hasPeerCollaboration && work}
-          {resolvedApprovals?.map((request) => (
-            <div
-              key={request.id}
-              id={`hub-record-${request.id}`}
-              className="flex items-center justify-between gap-2 rounded-lg border border-border/75 bg-(--panel-background) px-3 py-2 text-xs text-muted-foreground"
-            >
-              <span className="min-w-0 truncate font-medium text-foreground">
-                {request.title}
-              </span>
-              <span className="shrink-0">
-                {request.status === "answered"
-                  ? request.answer?.allow
-                    ? "已允许"
-                    : "已拒绝"
-                  : request.status === "cancelled"
-                    ? "已取消"
-                    : request.status}
-              </span>
-            </div>
-          ))}
           {unanchoredPendingRequests.map((request) => {
             const title =
               request.subagentId &&

@@ -1,10 +1,16 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useHost } from "@/api/hostContext";
 import type { Agent, Item, Request, Run, Session } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import { useProviders } from "@/features/runtime/queries";
 import { AnsweredQuestionCard } from "./AnsweredQuestionCard";
 import { ChatResponse, type OpenChatFile } from "./ChatResponse";
@@ -27,6 +33,7 @@ export type RunResponseProps = MessageActionHandlers & {
   agent?: Agent;
   requests: Request[];
   resolvedQuestions?: Request[];
+  resolvedApprovals?: Request[];
   inlinePendingRequests?: Request[];
   onOpenFile: OpenChatFile;
   userLeadingAction?: ReactNode;
@@ -73,6 +80,7 @@ export function useRunResponse({
   agent,
   requests: pendingRequests,
   resolvedQuestions,
+  resolvedApprovals,
   inlinePendingRequests,
   onOpenFile,
   onQuote,
@@ -226,7 +234,8 @@ export function useRunResponse({
   const { workParts, visibleParts } = collapseWork
     ? partitionCompletedResponseParts(parts, run.continued)
     : { workParts: [], visibleParts: parts };
-  const hasWorkParts = workParts.length > 0 || needsLazySteps;
+  const hasResolvedApprovals = (resolvedApprovals?.length ?? 0) > 0;
+  const hasWorkParts = workParts.length > 0 || needsLazySteps || hasResolvedApprovals;
   const previewEndpoint = host.apiUrl(`${runPath}/preview`);
   const renderPart = (part: Item | Item[]) =>
     Array.isArray(part) ? (
@@ -293,25 +302,107 @@ export function useRunResponse({
         runId={run.id}
         text={part.text}
         citations={part.citations}
-        fallbackItems={activeItems}
+        fallbackItems={part.text.includes("\uE200") ? activeItems : undefined}
         running={isWorking(run.status) && part.status === "running"}
         session={session}
         agentRoots={agent?.profile.roots}
         onOpenFile={onOpenFile}
       />
     );
+  const renderResolvedApproval = (request: Request) => {
+    const statusLabel = request.autoAnswered
+      ? t("chat.approvalAutoAnswered")
+      : request.status === "answered"
+        ? request.answer?.allow
+          ? t("chat.approvalAllowed")
+          : t("chat.approvalDeclined")
+        : request.status === "cancelled"
+          ? t("chat.approvalCancelled")
+          : request.status === "expired"
+            ? t("chat.approvalExpired")
+            : request.status;
+    const source = requestSource(request);
+    const detail = request.detail?.trim();
+    if (!detail) {
+      return (
+        <div
+          key={request.id}
+          id={`hub-record-${request.id}`}
+          className="flex items-center justify-between gap-2 rounded-lg border border-border/75 bg-(--panel-background) px-3 py-2 text-xs text-muted-foreground"
+        >
+          <div className="min-w-0">
+            <span className="block truncate font-medium text-foreground">
+              {request.title}
+            </span>
+            {source && (
+              <span className="block truncate text-muted-foreground">
+                {source}
+              </span>
+            )}
+          </div>
+          <span className="shrink-0">{statusLabel}</span>
+        </div>
+      );
+    }
+    return (
+      <Collapsible
+        key={request.id}
+        id={`hub-record-${request.id}`}
+        className="rounded-lg border border-border/75 bg-(--panel-background) text-xs text-muted-foreground"
+      >
+        <CollapsibleTrigger className="group/approval-row flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left transition-colors hover:bg-control-hover focus-visible:bg-control-focus focus-visible:outline-none">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <ChevronRight
+              aria-hidden="true"
+              className="size-3.5 shrink-0 transition-transform group-aria-expanded/approval-row:rotate-90 motion-reduce:transition-none"
+            />
+            <div className="min-w-0">
+              <span className="block truncate font-medium text-foreground">
+                {request.title}
+              </span>
+              {source && (
+                <span className="block truncate text-muted-foreground">
+                  {source}
+                </span>
+              )}
+            </div>
+          </div>
+          <span className="shrink-0">{statusLabel}</span>
+        </CollapsibleTrigger>
+        <CollapsibleContent className="border-t border-border/60 px-3 py-2">
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] text-foreground/85">
+            {detail}
+          </pre>
+        </CollapsibleContent>
+      </Collapsible>
+    );
+  };
   const renderWork = () => {
     if (!shouldRenderWork) return null;
-    if (workParts.length) return workParts.map(renderPart);
-    if (!needsLazySteps) return null;
-    if (fullSteps.error)
-      return (
+    let stepsNode: ReactNode = null;
+    if (workParts.length) {
+      stepsNode = workParts.map(renderPart);
+    } else if (needsLazySteps) {
+      stepsNode = fullSteps.error ? (
         <ErrorNotice
           error={fullSteps.error}
           retry={() => void fullSteps.refetch()}
         />
-      );
-    return fullSteps.isPending ? <Loading /> : null;
+      ) : fullSteps.isPending ? (
+        <Loading />
+      ) : null;
+    }
+    if (!stepsNode && !hasResolvedApprovals) return null;
+    return (
+      <>
+        {stepsNode}
+        {hasResolvedApprovals && (
+          <div className="flex flex-col gap-1.5">
+            {resolvedApprovals!.map(renderResolvedApproval)}
+          </div>
+        )}
+      </>
+    );
   };
   const work = (
     <RunWork

@@ -347,6 +347,14 @@ fun RunTurnView(
             allItems.filter { it.kind == "text" && !it.text.isNullOrBlank() }
         }
         val totalStepCount = maxOf(run.stepCount ?: 0, stepItems.size)
+        val resolvedApprovals = requests.filter { req ->
+            req.status != "pending" && !(req.type == "question" && !req.questions.isNullOrEmpty())
+        }
+        val visibleRequests = requests.filter { req ->
+            val isResolvedApproval = req.status != "pending" && !(req.type == "question" && !req.questions.isNullOrEmpty())
+            val isPendingAnchoredSubagent = req.status == "pending" && !req.subagentId.isNullOrBlank() && anchoredSubagentIds.contains(req.subagentId)
+            !isResolvedApproval && !isPendingAnchoredSubagent
+        }
         val diff = run.resolvedDiff
 
         Column(
@@ -358,18 +366,35 @@ fun RunTurnView(
             // Status / Model / Live Ticking Timing Header
             RunStatusHeader(run = run, isActive = isActive)
 
-            // Collapsible Tool & Thinking Steps (Two-stage lazy hydration)
-            if (totalStepCount > 0) {
+            // Collapsible Tool, Thinking Steps & Resolved Approvals (Two-stage lazy hydration)
+            if (totalStepCount > 0 || resolvedApprovals.isNotEmpty()) {
                 var expanded by remember(run.id) { mutableStateOf(false) }
                 val expectedSteps = run.stepCount ?: 0
                 LaunchedEffect(expanded, deferredSteps, device?.id, run.id, expectedSteps, loadedSteps?.size) {
-                    if (expanded && deferredSteps && device != null) {
+                    if (expanded && deferredSteps && device != null && expectedSteps > 0) {
                         val needsFetch = loadedSteps == null || !LeverStore.satisfiesExpectedSteps(loadedSteps, expectedSteps)
                         if (needsFetch) {
                             store.loadRunSteps(device.id, run.id, expectedSteps)
                         }
                     }
                 }
+                val summaryLabel = buildList {
+                    if (totalStepCount > 0) {
+                        add(
+                            if (isActive) {
+                                L("执行步骤 · $totalStepCount 步", "Steps · $totalStepCount")
+                            } else if (resolvedApprovals.isEmpty()) {
+                                L("已执行 $totalStepCount 个步骤", if (totalStepCount == 1) "1 step" else "$totalStepCount steps")
+                            } else {
+                                L("$totalStepCount 个步骤", if (totalStepCount == 1) "1 step" else "$totalStepCount steps")
+                            },
+                        )
+                    }
+                    if (resolvedApprovals.isNotEmpty()) {
+                        val n = resolvedApprovals.size
+                        add(L("$n 项审批", if (n == 1) "1 approval" else "$n approvals"))
+                    }
+                }.joinToString(" · ")
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -396,11 +421,7 @@ fun RunTurnView(
                                 modifier = Modifier.size(15.dp),
                             )
                             Text(
-                                text = if (isActive) {
-                                    L("执行步骤 · $totalStepCount 步", "Steps · $totalStepCount")
-                                } else {
-                                    L("已执行 $totalStepCount 个步骤", if (totalStepCount == 1) "1 step" else "$totalStepCount steps")
-                                },
+                                text = summaryLabel,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = colors.inkSecondary,
                             )
@@ -425,42 +446,141 @@ fun RunTurnView(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
-                            if (stepItems.isEmpty() && isLoadingSteps) {
-                                Text(L("正在加载步骤详情…", "Loading step details…"), style = MaterialTheme.typography.bodySmall, color = colors.inkTertiary)
-                            } else {
-                                stepItems.forEach { step ->
+                            if (totalStepCount > 0) {
+                                if (stepItems.isEmpty() && isLoadingSteps) {
+                                    Text(L("正在加载步骤详情…", "Loading step details…"), style = MaterialTheme.typography.bodySmall, color = colors.inkTertiary)
+                                } else {
+                                    stepItems.forEach { step ->
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(colors.surfaceInset)
+                                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Text(
+                                                text = listOfNotNull(step.title?.takeIf { it.isNotBlank() } ?: step.kind, step.subagent?.model).joinToString(" · "),
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = colors.inkPrimary,
+                                            )
+                                            val body = if (device != null && step.text.isNullOrEmpty() && step.detailIds?.singleOrNull() == step.id) {
+                                                key(device.id, run.id, step.id) {
+                                                    val output by produceState(initialValue = "…") {
+                                                        value = store.loadToolOutput(device.id, run.id, step.id)?.trim()
+                                                            ?: L("暂时无法加载输出", "Output unavailable")
+                                                    }
+                                                    output
+                                                }
+                                            } else step.displayText.trim()
+                                            if (body.isNotEmpty()) {
+                                                Text(
+                                                    text = body.take(400),
+                                                    fontFamily = MonoCodeFamily,
+                                                    fontSize = 11.5.sp,
+                                                    color = colors.inkSecondary,
+                                                    maxLines = 6,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            resolvedApprovals.forEach { req ->
+                                key(req.id) {
+                                    var detailExpanded by remember(req.id) { mutableStateOf(false) }
+                                    val detail = req.text?.trim().orEmpty()
+                                    val clarifications = req.clarifications.orEmpty()
+                                    val canExpandDetail = detail.length > 90 || detail.contains('\n') || clarifications.isNotEmpty()
+                                    val (outcomeLabel, dotColor) = when {
+                                        req.autoAnswered == true -> L("已超时按推荐继续", "Auto-continued") to colors.runningEmerald
+                                        req.status == "answered" && req.answer?.allow == false -> L("已拒绝", "Declined") to colors.unreadRed
+                                        req.status == "answered" -> L("已允许", "Allowed") to colors.runningEmerald
+                                        req.status == "cancelled" -> L("已取消", "Cancelled") to colors.inkTertiary
+                                        req.status == "expired" -> L("已过期", "Expired") to colors.inkTertiary
+                                        else -> req.status.orEmpty() to colors.inkTertiary
+                                    }
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(8.dp))
                                             .background(colors.surfaceInset)
+                                            .then(
+                                                if (canExpandDetail) {
+                                                    Modifier.iosPressClickable {
+                                                        LeverHaptics.light(view)
+                                                        detailExpanded = !detailExpanded
+                                                    }
+                                                } else {
+                                                    Modifier
+                                                },
+                                            )
                                             .padding(horizontal = 9.dp, vertical = 6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp),
                                     ) {
-                                        Text(
-                                            text = listOfNotNull(step.title?.takeIf { it.isNotBlank() } ?: step.kind, step.subagent?.model).joinToString(" · "),
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = colors.inkPrimary,
-                                        )
-                                        val body = if (device != null && step.text.isNullOrEmpty() && step.detailIds?.singleOrNull() == step.id) {
-                                            key(device.id, run.id, step.id) {
-                                                val output by produceState(initialValue = "…") {
-                                                    value = store.loadToolOutput(device.id, run.id, step.id)?.trim()
-                                                        ?: L("暂时无法加载输出", "Output unavailable")
-                                                }
-                                                output
-                                            }
-                                        } else step.displayText.trim()
-                                        if (body.isNotEmpty()) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(6.dp)
+                                                    .clip(CircleShape)
+                                                    .background(dotColor),
+                                            )
                                             Text(
-                                                text = body.take(400),
+                                                text = req.title?.takeIf { it.isNotBlank() } ?: L("请求审批命令", "Approval"),
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = colors.inkPrimary,
+                                                maxLines = if (detailExpanded) Int.MAX_VALUE else 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            Text(
+                                                text = outcomeLabel,
+                                                fontSize = 11.sp,
+                                                color = colors.inkTertiary,
+                                                maxLines = 1,
+                                            )
+                                            if (canExpandDetail) {
+                                                Icon(
+                                                    imageVector = if (detailExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                                    contentDescription = null,
+                                                    tint = colors.inkTertiary,
+                                                    modifier = Modifier.size(15.dp),
+                                                )
+                                            }
+                                        }
+                                        if (detail.isNotEmpty()) {
+                                            Text(
+                                                text = if (detailExpanded) detail else detail.take(240),
                                                 fontFamily = MonoCodeFamily,
-                                                fontSize = 11.5.sp,
+                                                fontSize = 11.sp,
                                                 color = colors.inkSecondary,
-                                                maxLines = 6,
+                                                maxLines = if (detailExpanded) Int.MAX_VALUE else 2,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
+                                        }
+                                        if (detailExpanded && clarifications.isNotEmpty()) {
+                                            clarifications.forEach { item ->
+                                                Text(
+                                                    text = L("追问：${item.question}", "Q: ${item.question}"),
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = colors.inkSecondary,
+                                                )
+                                                item.answer?.takeIf { it.isNotBlank() }?.let { ans ->
+                                                    Text(
+                                                        text = ans,
+                                                        fontSize = 11.sp,
+                                                        color = colors.inkTertiary,
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -623,10 +743,8 @@ fun RunTurnView(
                 )
             }
 
-            // Interactive Pending / Answered Approval & Question Cards
-            requests
-                .filterNot { it.status == "pending" && !it.subagentId.isNullOrBlank() && anchoredSubagentIds.contains(it.subagentId) }
-                .forEach { req ->
+            // Interactive Pending Approvals & Question Cards (resolved approvals fold into the work section above)
+            visibleRequests.forEach { req ->
                 InteractiveRequestCard(
                     uploadStore = store, uploadDevice = device?.id,
                     request = req,

@@ -136,28 +136,167 @@ struct RunTurnView: View, Equatable {
         req.status != "pending" && req.type == "question" && !(req.questions ?? []).isEmpty
     }
 
+    private static func isResolvedApproval(_ req: ArchiveRecord) -> Bool {
+        req.status != "pending" && !isResolvedQuestion(req)
+    }
+
     private func unanchoredResolvedQuestions(anchored: Set<String>) -> [ArchiveRecord] {
         requests.filter { !anchored.contains($0.id) && Self.isResolvedQuestion($0) }
     }
 
-    private func unanchoredTrailingRequests(anchored: Set<String>, subagentIds: Set<String>) -> [ArchiveRecord] {
+    private func foldedResolvedApprovals(anchored: Set<String>) -> [ArchiveRecord] {
+        requests.filter { !anchored.contains($0.id) && Self.isResolvedApproval($0) }
+    }
+
+    private func unanchoredPendingRequests(anchored: Set<String>, subagentIds: Set<String>) -> [ArchiveRecord] {
         requests.filter { req in
-            guard !anchored.contains(req.id) && !Self.isResolvedQuestion(req) else { return false }
-            if let subId = req.subagentId, !subId.isEmpty, req.status == "pending", subagentIds.contains(subId) {
+            guard req.status == "pending", !anchored.contains(req.id) else { return false }
+            if let subId = req.subagentId, !subId.isEmpty, subagentIds.contains(subId) {
                 return false
             }
             return true
         }
     }
 
-    private static func workSummaryLabel(toolCount: Int, textCount: Int) -> String {
-        if toolCount > 0 && textCount > 0 {
-            return L("\(toolCount) 个步骤 · \(textCount) 条输出", "\(toolCount) \(toolCount == 1 ? "step" : "steps") · \(textCount) \(textCount == 1 ? "output" : "outputs")")
-        }
+    private static func workSummaryLabel(toolCount: Int, textCount: Int, approvalCount: Int = 0) -> String {
+        var parts: [String] = []
         if toolCount > 0 {
-            return L("\(toolCount) 个执行步骤", toolCount == 1 ? "1 step" : "\(toolCount) steps")
+            if textCount == 0 && approvalCount == 0 {
+                parts.append(L("\(toolCount) 个执行步骤", toolCount == 1 ? "1 step" : "\(toolCount) steps"))
+            } else {
+                parts.append(L("\(toolCount) 个步骤", toolCount == 1 ? "1 step" : "\(toolCount) steps"))
+            }
         }
-        return L("\(textCount) 条中间输出", textCount == 1 ? "1 intermediate output" : "\(textCount) intermediate outputs")
+        if textCount > 0 {
+            if toolCount == 0 && approvalCount == 0 {
+                parts.append(L("\(textCount) 条中间输出", textCount == 1 ? "1 intermediate output" : "\(textCount) intermediate outputs"))
+            } else {
+                parts.append(L("\(textCount) 条输出", textCount == 1 ? "1 output" : "\(textCount) outputs"))
+            }
+        }
+        if approvalCount > 0 {
+            parts.append(L("\(approvalCount) 项审批", approvalCount == 1 ? "1 approval" : "\(approvalCount) approvals"))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func resolvedApprovalOutcome(_ req: ArchiveRecord) -> (label: String, color: Color) {
+        if req.autoAnswered == true {
+            return (L("已超时按推荐继续", "Auto-continued"), LeverTheme.runningEmerald)
+        }
+        switch req.status {
+        case "answered":
+            if req.answer?.allow == false {
+                return (L("已拒绝", "Declined"), LeverTheme.unreadRed)
+            }
+            return (L("已允许", "Allowed"), LeverTheme.runningEmerald)
+        case "cancelled":
+            return (L("已取消", "Cancelled"), LeverTheme.inkTertiary)
+        case "expired":
+            return (L("已过期", "Expired"), LeverTheme.inkTertiary)
+        default:
+            return (runStatusLabel(req.status), LeverTheme.inkTertiary)
+        }
+    }
+
+    @ViewBuilder
+    private func resolvedApprovalWorkRow(_ req: ArchiveRecord) -> some View {
+        let expandKey = "approval:\(req.id)"
+        let isExpanded = expandedToolIds.contains(expandKey)
+        let outcome = Self.resolvedApprovalOutcome(req)
+        let title = (req.title?.isEmpty == false) ? req.title! : L("请求审批命令", "Approval")
+        let detail = (req.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let clarifications = req.clarifications ?? []
+        let source = requestSourceLabel(for: req)
+        let canExpand = Self.canExpandDetail(detail) || detail.count > 90 || !clarifications.isEmpty
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(outcome.color)
+                    .frame(width: 6, height: 6)
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .lineLimit(isExpanded ? nil : 1)
+                Spacer(minLength: 4)
+                Text(outcome.label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .lineLimit(1)
+                if !detail.isEmpty {
+                    Button {
+                        UIPasteboard.general.string = detail
+                        Haptics.light()
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .frame(width: 22, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L("复制审批内容", "Copy approval detail"))
+                }
+                if canExpand {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isExpanded)
+                }
+            }
+            if let source, !source.isEmpty {
+                Text(source)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .lineLimit(1)
+            }
+            if !detail.isEmpty {
+                let shown = isExpanded ? detail : Self.collapsedDetailPreview(detail)
+                Text(verbatim: shown)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .lineLimit(isExpanded ? nil : 2)
+                    .textSelection(.enabled)
+            }
+            if isExpanded && !clarifications.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(clarifications) { item in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L("追问：\(item.question)", "Q: \(item.question)"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                            if let ans = item.answer, !ans.isEmpty {
+                                Text(ans)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                    .textSelection(.enabled)
+                            } else if item.status == "failed" {
+                                Text(item.error?.isEmpty == false ? item.error! : L("追问失败", "Clarification failed"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(LeverTheme.unreadRed)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(LeverTheme.surfaceInset)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard canExpand else { return }
+            Haptics.light()
+            beginInlineResize()
+            if isExpanded {
+                expandedToolIds.remove(expandKey)
+            } else {
+                expandedToolIds.insert(expandKey)
+            }
+        }
     }
 
     private func requestSourceLabel(for req: ArchiveRecord) -> String? {
@@ -621,13 +760,14 @@ struct RunTurnView: View, Equatable {
         let hasError: Bool
         let hasDiff: Bool
         let requestCount: Int
+        let resolvedApprovalCount: Int
         let notificationCount: Int
     }
 
-    private func structuralMotionKey(for breakdown: RunResponseBreakdown) -> StructuralMotionKey {
+    private func structuralMotionKey(for breakdown: RunResponseBreakdown, resolvedApprovalCount: Int) -> StructuralMotionKey {
         StructuralMotionKey(
             contentCount: breakdown.visibleContentItems.count,
-            hasWork: breakdown.hasCollapsibleWork,
+            hasWork: breakdown.hasCollapsibleWork || resolvedApprovalCount > 0,
             isWorkCollapsed: breakdown.isWorkCollapsed,
             collapsedTextCount: breakdown.collapsedTextItems.count,
             hasTiming: runTiming != nil,
@@ -638,6 +778,7 @@ struct RunTurnView: View, Equatable {
             hasError: !(run.error ?? "").isEmpty,
             hasDiff: diffSummary != nil,
             requestCount: requests.count,
+            resolvedApprovalCount: resolvedApprovalCount,
             notificationCount: (run.notifications ?? []).count
         )
     }
@@ -660,7 +801,9 @@ struct RunTurnView: View, Equatable {
         let nativeSubagentIdSet = Set(breakdown.subagentItems.map(\.id))
         let subagentsBeforeBody = !unifiedSubagents.isEmpty && !isActive && effectiveStatus != "waiting_user"
         let resolvedUnanchored = unanchoredResolvedQuestions(anchored: breakdown.anchoredQuestionIds)
-        let trailingUnanchored = unanchoredTrailingRequests(
+        let resolvedApprovals = foldedResolvedApprovals(anchored: breakdown.anchoredQuestionIds)
+        let hasCollapsibleWorkSection = breakdown.hasCollapsibleWork || !resolvedApprovals.isEmpty
+        let trailingUnanchored = unanchoredPendingRequests(
             anchored: breakdown.anchoredQuestionIds,
             subagentIds: nativeSubagentIdSet
         )
@@ -798,7 +941,7 @@ struct RunTurnView: View, Equatable {
                 )
             }
 
-            if !visibleContentItems.isEmpty || !unifiedSubagents.isEmpty || !resolvedUnanchored.isEmpty || breakdown.hasCollapsibleWork || runTiming != nil || isActive || isSendingPending || isPaused || isUnverifiable || diffSummary != nil || !(run.error ?? "").isEmpty {
+            if !visibleContentItems.isEmpty || !unifiedSubagents.isEmpty || !resolvedUnanchored.isEmpty || hasCollapsibleWorkSection || runTiming != nil || isActive || isSendingPending || isPaused || isUnverifiable || diffSummary != nil || !(run.error ?? "").isEmpty {
                 HStack(alignment: .top, spacing: 9) {
                     AgentAvatarView(
                         name: agentName,
@@ -812,7 +955,7 @@ struct RunTurnView: View, Equatable {
                     .padding(.top, 2)
 
                     VStack(alignment: .leading, spacing: 8) {
-                        if breakdown.hasCollapsibleWork {
+                        if hasCollapsibleWorkSection {
                             Button {
                                 let nextOpen = !showTools
                                 let needsLazy = nextOpen && breakdown.needsLazyStepsLoad
@@ -838,7 +981,8 @@ struct RunTurnView: View, Equatable {
                                     }
                                     Text(Self.workSummaryLabel(
                                         toolCount: breakdown.displayedToolStepCount,
-                                        textCount: breakdown.collapsedTextItems.count
+                                        textCount: breakdown.collapsedTextItems.count,
+                                        approvalCount: resolvedApprovals.count
                                     ))
                                         .font(.system(size: 12, weight: .medium))
                                         .lineLimit(1)
@@ -858,36 +1002,39 @@ struct RunTurnView: View, Equatable {
                             .buttonStyle(.plain)
 
                             if showTools {
-                                if breakdown.hasChronologicalInterleaving {
-                                    if breakdown.expandedWorkItems.isEmpty && isLoadingSteps {
-                                        loadingStepsRow
-                                    } else if breakdown.expandedWorkItems.isEmpty {
-                                        retryStepsRow
-                                    } else {
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            ForEach(breakdown.expandedWorkItems) { item in
-                                                if item.kind == "text" {
-                                                    collapsedTextRow(item)
-                                                } else {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    if breakdown.hasCollapsibleWork {
+                                        if breakdown.hasChronologicalInterleaving {
+                                            if breakdown.expandedWorkItems.isEmpty && isLoadingSteps {
+                                                loadingStepsRow
+                                            } else if breakdown.expandedWorkItems.isEmpty {
+                                                retryStepsRow
+                                            } else {
+                                                ForEach(breakdown.expandedWorkItems) { item in
+                                                    if item.kind == "text" {
+                                                        collapsedTextRow(item)
+                                                    } else {
+                                                        toolStepCard(item)
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            ForEach(breakdown.collapsedTextItems) { item in
+                                                collapsedTextRow(item)
+                                            }
+                                            if breakdown.effectiveToolItems.isEmpty && isLoadingSteps {
+                                                loadingStepsRow
+                                            } else if breakdown.effectiveToolItems.isEmpty && breakdown.displayedToolStepCount > 0 {
+                                                retryStepsRow
+                                            } else {
+                                                ForEach(breakdown.effectiveToolItems) { item in
                                                     toolStepCard(item)
                                                 }
                                             }
                                         }
                                     }
-                                } else {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        ForEach(breakdown.collapsedTextItems) { item in
-                                            collapsedTextRow(item)
-                                        }
-                                        if breakdown.effectiveToolItems.isEmpty && isLoadingSteps {
-                                            loadingStepsRow
-                                        } else if breakdown.effectiveToolItems.isEmpty && breakdown.displayedToolStepCount > 0 {
-                                            retryStepsRow
-                                        } else {
-                                            ForEach(breakdown.effectiveToolItems) { item in
-                                                toolStepCard(item)
-                                            }
-                                        }
+                                    ForEach(resolvedApprovals) { req in
+                                        resolvedApprovalWorkRow(req)
                                     }
                                 }
                             }
@@ -1438,7 +1585,7 @@ struct RunTurnView: View, Equatable {
             }
             }
         }
-        .animation(showTools ? nil : .easeOut(duration: 0.22), value: structuralMotionKey(for: breakdown))
+        .animation(showTools ? nil : .easeOut(duration: 0.22), value: structuralMotionKey(for: breakdown, resolvedApprovalCount: resolvedApprovals.count))
         .sheet(item: $localSubagentSheet) { sheet in
             SubagentDetailSheetView(
                 store: store,
