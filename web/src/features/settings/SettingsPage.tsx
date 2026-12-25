@@ -157,6 +157,7 @@ import {
   DesktopTraySettings,
   desktopTraySearchFields,
 } from "./DesktopTraySettings";
+import { TerminalShellSetting } from "./TerminalShellSetting";
 import type { DesktopUpdatesController } from "./useDesktopUpdates";
 import { UsageStatsPage } from "@/features/usage/UsageStatsPage";
 import {
@@ -232,6 +233,8 @@ const sectionGroups = [
           "sidebarAutoClearNoticeDescription",
           "maxWorkspaceTabs",
           "maxWorkspaceTabsDescription",
+          "terminalShell",
+          "terminalShellDescription",
           ...(isDesktopApp() ? desktopTraySearchFields : []),
           "notifications",
           "autoRemoveReports",
@@ -1192,6 +1195,7 @@ export function SettingsPage({
                   preference.mutate({ maxWorkspaceTabs })
                 }
               />
+              <TerminalShellSetting visible={visible} />
             </SettingsGroup>
             <DesktopTraySettings />
             <SettingsGroup title={t("settings.notifications")}>

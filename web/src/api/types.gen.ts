@@ -2437,6 +2437,23 @@ export interface KeepAwakeSettings {
   onAcPower?: boolean;
 }
 /**
+ * TerminalShellOption describes an interactive shell detected on this host.
+ */
+export interface TerminalShellOption {
+  id: string;
+  name: string;
+  path?: string;
+}
+/**
+ * TerminalSettings configures the host's default interactive terminal shell.
+ * An empty Shell selects the automatic host default.
+ */
+export interface TerminalSettings {
+  shell: string;
+  available?: TerminalShellOption[];
+  resolved?: string;
+}
+/**
  * RunGuardrail records why Lever's runtime watchdog stopped or paused a run.
  * It contains no raw tool arguments or outputs.
  */

@@ -4,6 +4,7 @@ package terminal
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -17,6 +18,8 @@ import (
 
 	"github.com/charmbracelet/x/xpty"
 	"golang.org/x/sys/unix"
+
+	"lever/internal/model"
 )
 
 func init() {
@@ -211,10 +214,92 @@ func (u *cancelableUnixPTY) Close() error {
 	return err
 }
 
-func shellCommand(dataDir string) (*exec.Cmd, []string) {
-	shell := os.Getenv("SHELL")
+func isUnixExecutable(path string) bool {
+	if !filepath.IsAbs(path) {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir() && st.Mode()&0111 != 0
+}
+
+func autoUnixShell() string {
+	if shell := strings.TrimSpace(os.Getenv("SHELL")); shell != "" {
+		if !filepath.IsAbs(shell) || isUnixExecutable(shell) {
+			return shell
+		}
+	}
+	return "/bin/sh"
+}
+
+// AvailableShells returns interactive shells detected on this Unix host.
+func AvailableShells() []model.TerminalShellOption {
+	var raw []string
+	if envShell := strings.TrimSpace(os.Getenv("SHELL")); envShell != "" {
+		raw = append(raw, envShell)
+	}
+	if data, err := os.ReadFile("/etc/shells"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			raw = append(raw, line)
+		}
+	}
+	raw = append(raw,
+		"/bin/zsh", "/opt/homebrew/bin/zsh", "/usr/local/bin/zsh",
+		"/bin/bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash",
+		"/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish",
+		"/bin/sh",
+	)
+	seen := map[string]bool{}
+	var paths []string
+	baseCounts := map[string]int{}
+	for _, candidate := range raw {
+		clean := filepath.Clean(candidate)
+		if seen[clean] || !isUnixExecutable(clean) {
+			continue
+		}
+		seen[clean] = true
+		paths = append(paths, clean)
+		baseCounts[filepath.Base(clean)]++
+	}
+	out := make([]model.TerminalShellOption, 0, len(paths))
+	for _, p := range paths {
+		base := filepath.Base(p)
+		name := base
+		if baseCounts[base] > 1 {
+			name = base + " (" + p + ")"
+		}
+		out = append(out, model.TerminalShellOption{ID: p, Name: name, Path: p})
+	}
+	return out
+}
+
+// DefaultShellLabel returns the display name of the shell chosen in automatic mode.
+func DefaultShellLabel() string {
+	return filepath.Base(autoUnixShell())
+}
+
+// ValidateShell normalizes and validates a configured Unix shell path.
+func ValidateShell(shell string) (string, error) {
+	shell = strings.TrimSpace(shell)
 	if shell == "" {
-		shell = "/bin/sh"
+		return "", nil
+	}
+	clean := filepath.Clean(shell)
+	if !isUnixExecutable(clean) {
+		return "", errors.New("Enter an absolute path to an executable shell")
+	}
+	return clean, nil
+}
+
+func shellCommand(dataDir, configured string) (*exec.Cmd, []string) {
+	shell := strings.TrimSpace(configured)
+	if shell == "" || !isUnixExecutable(filepath.Clean(shell)) {
+		shell = autoUnixShell()
+	} else {
+		shell = filepath.Clean(shell)
 	}
 	if !shellIntegrationEnabled() {
 		return exec.Command(shell, "-l"), nil

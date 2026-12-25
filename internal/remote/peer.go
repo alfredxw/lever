@@ -193,6 +193,8 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("PUT /peer/v1/settings/guardrails", p.AccessAdmin, "", (*peerRequest).saveGuardrailSettings)
 	handle("GET /peer/v1/settings/keep-awake", p.AccessChat, "", (*peerRequest).keepAwakeSettings)
 	handle("PUT /peer/v1/settings/keep-awake", p.AccessAdmin, "", (*peerRequest).saveKeepAwakeSettings)
+	handle("GET /peer/v1/settings/terminal", p.AccessChat, "", (*peerRequest).terminalSettings)
+	handle("PUT /peer/v1/settings/terminal", p.AccessAdmin, "", (*peerRequest).saveTerminalSettings)
 	handle("GET /peer/v1/settings/change-actions", p.AccessChat, "", (*peerRequest).changeActionSettings)
 	handle("PUT /peer/v1/settings/change-actions", p.AccessAdmin, "", (*peerRequest).saveChangeActionSettings)
 	handle("GET /peer/v1/settings/text-generation", p.AccessChat, "", (*peerRequest).textGenerationSettings)
@@ -1528,6 +1530,19 @@ func (q *peerRequest) saveKeepAwakeSettings(w http.ResponseWriter, r *http.Reque
 		return nil, err
 	}
 	return q.host.App.SaveKeepAwakeSettings(r.Context(), in)
+}
+func (q *peerRequest) terminalSettings(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return q.host.App.TerminalSettings(r.Context())
+}
+func (q *peerRequest) saveTerminalSettings(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
+	var in model.TerminalSettings
+	if err := peerBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	return q.host.App.SaveTerminalSettings(r.Context(), in)
 }
 func (q *peerRequest) listScriptDecisions(_ http.ResponseWriter, r *http.Request) (any, error) {
 	return q.host.App.ListScriptDecisions(r.Context(), r.URL.Query().Get("status"))

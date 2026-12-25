@@ -984,6 +984,19 @@ func (s *Server) routes(mux *http.ServeMux) {
 		v, err := a.SaveKeepAwakeSettings(r.Context(), in)
 		respond(w, v, err)
 	})
+	mux.HandleFunc("GET /api/settings/terminal", func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.TerminalSettings(r.Context())
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /api/settings/terminal", func(w http.ResponseWriter, r *http.Request) {
+		var in model.TerminalSettings
+		if err := read(w, r, &in); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.SaveTerminalSettings(r.Context(), in)
+		respond(w, v, err)
+	})
 	mux.HandleFunc("GET /api/settings/change-actions", func(w http.ResponseWriter, r *http.Request) {
 		v, err := a.ChangeActionSettings(r.Context())
 		respond(w, v, err)

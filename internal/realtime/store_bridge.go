@@ -76,6 +76,7 @@ var remoteWorksExtraEventSet = map[string]bool{
 	"auto-retry-settings":      true,
 	"guardrail-settings":       true,
 	"keep-awake-settings":      true,
+	"terminal-settings":        true,
 	"question-settings":        true,
 	"text-generators":          true,
 	"text-generation-settings": true,

@@ -97,14 +97,15 @@ func normalizeClientType(kind string) string {
 
 // Manager's zero value is ready to use.
 type Manager struct {
-	mu        sync.Mutex
-	sessions  map[Key]*Session
-	closed    bool
-	ended     map[Key]time.Time
-	dataDir   string
-	grace     time.Duration // zero uses reconnectGrace
-	shellIdle time.Duration // zero uses defaultShellIdleTTL
-	genSeq    atomic.Uint64
+	mu           sync.Mutex
+	sessions     map[Key]*Session
+	closed       bool
+	ended        map[Key]time.Time
+	dataDir      string
+	defaultShell string
+	grace        time.Duration // zero uses reconnectGrace
+	shellIdle    time.Duration // zero uses defaultShellIdleTTL
+	genSeq       atomic.Uint64
 }
 
 // SetDataDir configures the state directory for shell wrappers and cold-restore
@@ -117,6 +118,14 @@ func (m *Manager) SetDataDir(dir string) {
 	if dir != "" {
 		go prunePersistedHistory(dir)
 	}
+}
+
+// SetDefaultShell configures the host's preferred interactive shell (empty means auto).
+func (m *Manager) SetDefaultShell(shell string) {
+	shell = strings.TrimSpace(shell)
+	m.mu.Lock()
+	m.defaultShell = shell
+	m.mu.Unlock()
 }
 
 func (m *Manager) reconnectGrace() time.Duration {
@@ -199,12 +208,13 @@ func (m *Manager) AttachWithOptions(key Key, cwd string, cols, rows int, opts At
 		return nil, nil, false, nil
 	}
 	dataDir := m.dataDir
+	defaultShell := m.defaultShell
 	saved, hasSaved := loadPersistedHistory(dataDir, key)
 	launchCwd := cwd
 	if hasSaved {
 		launchCwd = resolveRestoredCwd(cwd, saved.Cwd)
 	}
-	cmd, extraEnv := shellCommand(dataDir)
+	cmd, extraEnv := shellCommand(dataDir, defaultShell)
 	s, err := m.startLocked(key, cmd, extraEnv, cwd, launchCwd, cols, rows, lease, true)
 	if err != nil {
 		return nil, nil, false, err

@@ -214,6 +214,9 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		trashQueue:               make(chan string, 64),
 	}
 	a.Terminals.SetDataDir(dir)
+	if termCfg, err := terminalSettings(ctx, s.ReadDB()); err == nil {
+		a.Terminals.SetDefaultShell(termCfg.Shell)
+	}
 	a.mcpGateway = newMCPGateway(a)
 	a.registerBuiltinChannelAdapters()
 	if err = migrateAgentPermissionPolicies(ctx, s); err != nil {

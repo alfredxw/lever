@@ -292,6 +292,21 @@ type KeepAwakeSettings struct {
 	OnACPower *bool         `json:"onAcPower,omitempty"`
 }
 
+// TerminalShellOption describes an interactive shell detected on this host.
+type TerminalShellOption struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Path string `json:"path,omitempty"`
+}
+
+// TerminalSettings configures the host's default interactive terminal shell.
+// An empty Shell selects the automatic host default.
+type TerminalSettings struct {
+	Shell     string                `json:"shell"`
+	Available []TerminalShellOption `json:"available,omitempty"`
+	Resolved  string                `json:"resolved,omitempty"`
+}
+
 // RunGuardrail records why Lever's runtime watchdog stopped or paused a run.
 // It contains no raw tool arguments or outputs.
 type RunGuardrail struct {

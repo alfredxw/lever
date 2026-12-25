@@ -1137,6 +1137,10 @@ export function connectEvents(
       invalidateOverview();
       return;
     }
+    if (event.type === "terminal-settings") {
+      void queryClient.invalidateQueries({ queryKey: ["terminal-settings"] });
+      return;
+    }
     if (event.type === "change-actions-settings") {
       void queryClient.invalidateQueries({
         queryKey: ["change-actions-settings"],

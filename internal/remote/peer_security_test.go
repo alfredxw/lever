@@ -266,6 +266,7 @@ func TestPeerReadOnlyEnforcementAcrossAdminAndWorksRoutes(t *testing.T) {
 	callPeer(t, h, actor, http.MethodGet, "/peer/v1/settings/permissions", nil, http.StatusOK)
 	callPeer(t, h, actor, http.MethodGet, "/peer/v1/settings/change-actions", nil, http.StatusOK)
 	callPeer(t, h, actor, http.MethodGet, "/peer/v1/settings/text-generation", nil, http.StatusOK)
+	callPeer(t, h, actor, http.MethodGet, "/peer/v1/settings/terminal", nil, http.StatusOK)
 	callPeer(t, h, actor, http.MethodGet, "/peer/v1/agents/agent-a/memory", nil, http.StatusOK)
 	callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/automations/"+plan.ID+"/memory", nil, http.StatusOK)
 
@@ -279,6 +280,7 @@ func TestPeerReadOnlyEnforcementAcrossAdminAndWorksRoutes(t *testing.T) {
 		{http.MethodPut, "/peer/v1/settings/permissions", map[string]any{"defaultMode": "auto"}},
 		{http.MethodPut, "/peer/v1/settings/change-actions", map[string]any{"actions": []any{}}},
 		{http.MethodPut, "/peer/v1/settings/text-generation", map[string]any{}},
+		{http.MethodPut, "/peer/v1/settings/terminal", map[string]any{"shell": ""}},
 		{http.MethodPut, "/peer/v1/agents/agent-a/memory", map[string]any{"content": "- x"}},
 		{http.MethodPost, "/peer/v1/agents/agent-a/memory/suggestions/s1", map[string]any{"action": "dismiss"}},
 		{http.MethodPost, "/peer/v1/agents/agent-a/memory/ignored/remove", map[string]any{"text": "x"}},

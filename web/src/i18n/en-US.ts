@@ -4152,6 +4152,16 @@ export const enUS = {
     "Leave blank for unlimited tabs. Counted separately for each Agent’s left and right panes; above the limit, the earliest-left tabs close first.",
   "settings.unlimitedWorkspaceTabs": "Unlimited",
   "settings.invalidMaxWorkspaceTabs": "Enter a positive whole number.",
+  "settings.terminalShell": "Default terminal shell",
+  "settings.terminalShellDescription":
+    "Shell used for new local and remote terminals on this host. Applies to newly opened terminals.",
+  "settings.terminalShellAuto": "Auto",
+  "settings.terminalShellAutoWithDefault": "Auto ({{shell}})",
+  "settings.terminalShellCustom": "Custom path…",
+  "settings.terminalShellCustomPath": "Custom shell path",
+  "settings.terminalShellCustomPathDescription":
+    "Absolute path to an executable shell on this host. Applies to newly opened terminals.",
+  "settings.terminalShellCustomPlaceholder": "e.g. C:\\Program Files\\PowerShell\\7\\pwsh.exe or /bin/zsh",
   "settings.autoSave": "Changes save automatically and apply on this device.",
   "settings.themeDescription":
     "Use a light or dark appearance, or follow your system.",

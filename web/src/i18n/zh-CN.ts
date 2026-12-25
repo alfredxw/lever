@@ -4006,6 +4006,16 @@ export const zhCN: Record<keyof typeof enUS, string> = {
     "留空表示不限。每个 Agent 的左右分栏独立计数，超限时关闭最早离开的标签页。",
   "settings.unlimitedWorkspaceTabs": "不限",
   "settings.invalidMaxWorkspaceTabs": "请输入正整数。",
+  "settings.terminalShell": "默认终端 Shell",
+  "settings.terminalShellDescription":
+    "此设备新建本地及远程终端时使用的 Shell，更改后对新开的终端生效。",
+  "settings.terminalShellAuto": "自动",
+  "settings.terminalShellAutoWithDefault": "自动（{{shell}}）",
+  "settings.terminalShellCustom": "自定义路径…",
+  "settings.terminalShellCustomPath": "自定义 Shell 路径",
+  "settings.terminalShellCustomPathDescription":
+    "填写本机可执行文件的完整路径，仅对新开的终端生效。",
+  "settings.terminalShellCustomPlaceholder": "例如 C:\\Program Files\\PowerShell\\7\\pwsh.exe 或 /bin/zsh",
   "settings.autoSave": "修改会自动保存，并在当前设备生效。",
   "settings.themeDescription": "选择浅色、深色外观，或随系统自动切换。",
   "settings.conversation": "对话",

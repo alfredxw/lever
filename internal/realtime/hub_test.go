@@ -693,7 +693,7 @@ func TestRouteRemoteEventOverviewAndWorksAllowlists(t *testing.T) {
 	worksOnly := []string{
 		"task-reminder", "work-items", "issues", "script-decision", "pr-alert",
 		"agent-memory", "mcp-servers", "plugins", "auto-retry-settings",
-		"guardrail-settings", "keep-awake-settings", "question-settings",
+		"guardrail-settings", "keep-awake-settings", "terminal-settings", "question-settings",
 		"text-generators", "text-generation-settings",
 	}
 	for _, typ := range worksOnly {

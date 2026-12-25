@@ -1331,6 +1331,29 @@ export async function peerApi<T>(
       );
     }
   }
+  // 13d. Terminal shell settings
+  if (pathname === "/settings/terminal") {
+    if (httpMethod === "GET") {
+      try {
+        return await rawRequest<T>(
+          nodeSubPath(peer.nodeId, "/settings/terminal"),
+          undefined,
+          "GET",
+          signal,
+        );
+      } catch {
+        return { shell: "", available: [] } as T;
+      }
+    }
+    if (httpMethod === "PUT" && isAdmin) {
+      return rawRequest<T>(
+        nodeSubPath(peer.nodeId, "/settings/terminal"),
+        body,
+        "PUT",
+        signal,
+      );
+    }
+  }
   if (pathname === "/mcp-servers/discover" && httpMethod === "GET") {
     return [] as T;
   }
