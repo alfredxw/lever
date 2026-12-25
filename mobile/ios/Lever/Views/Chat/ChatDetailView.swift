@@ -1581,6 +1581,9 @@ struct ChatDetailView: View {
             if activeTopic != nil {
                 wasCoveredOrHidden = true
             } else if isVisible {
+                let myAgentTopicsKey = store.agentTopicsKey(deviceId: route.deviceId, agentId: route.agentId)
+                let myChatKey = currentChatId.map { store.chatKey(deviceId: route.deviceId, chatId: $0, isPrivate: currentIsPrivate) }
+                store.flushOccludedChatSignalsIfNeeded(chatKey: myChatKey, agentTopicsKey: myAgentTopicsKey)
                 if isAllTopicsMode {
                     store.activeAgentTopicsKey = store.agentTopicsKey(deviceId: route.deviceId, agentId: route.agentId)
                     if let targetId = effectiveSendChatId {

@@ -734,6 +734,11 @@ struct MasterPadSheetView: View {
             )
         }
         if item.kind == .topic {
+            if item.isOptimistic {
+                dismiss()
+                onOpenMasterChat?()
+                return
+            }
             let route = TopicRoute(
                 deviceId: item.deviceId,
                 agentId: item.agentId,

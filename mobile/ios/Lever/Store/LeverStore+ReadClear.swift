@@ -81,6 +81,8 @@ extension LeverStore {
         clearReconcileBackoffByKey = clearReconcileBackoffByKey.filter { !$0.key.hasPrefix(prefix) }
         pinReconcileBackoffByKey = pinReconcileBackoffByKey.filter { !$0.key.hasPrefix(prefix) }
         realtimeSessionMutationsByKey = realtimeSessionMutationsByKey.filter { !$0.key.hasPrefix(prefix) }
+        localIndexOverlayMutationsByKey = localIndexOverlayMutationsByKey.filter { !$0.key.hasPrefix(prefix) }
+        localLiveRunMutationsByKey = localLiveRunMutationsByKey.filter { !$0.key.hasPrefix(prefix) }
     }
 
     @discardableResult
@@ -502,6 +504,8 @@ extension LeverStore {
         clearReconcileBackoffByKey = clearReconcileBackoffByKey.filter { !$0.key.hasPrefix(prefix) }
         pinReconcileBackoffByKey = pinReconcileBackoffByKey.filter { !$0.key.hasPrefix(prefix) }
         realtimeSessionMutationsByKey = realtimeSessionMutationsByKey.filter { !$0.key.hasPrefix(prefix) }
+        localIndexOverlayMutationsByKey = localIndexOverlayMutationsByKey.filter { !$0.key.hasPrefix(prefix) }
+        localLiveRunMutationsByKey = localLiveRunMutationsByKey.filter { !$0.key.hasPrefix(prefix) }
         let nextRead = localReadCursors.filter { !$0.key.hasPrefix(prefix) }
         if nextRead.count != localReadCursors.count {
             localReadCursors = nextRead
@@ -545,6 +549,8 @@ extension LeverStore {
         clearReconcileBackoffByKey = clearReconcileBackoffByKey.filter { keepKey($0.key) }
         pinReconcileBackoffByKey = pinReconcileBackoffByKey.filter { keepKey($0.key) }
         realtimeSessionMutationsByKey = realtimeSessionMutationsByKey.filter { keepKey($0.key) }
+        localIndexOverlayMutationsByKey = localIndexOverlayMutationsByKey.filter { keepKey($0.key) }
+        localLiveRunMutationsByKey = localLiveRunMutationsByKey.filter { keepKey($0.key) }
         let nextRead = localReadCursors.filter { keepKey($0.key) }
         if nextRead.count != localReadCursors.count {
             localReadCursors = nextRead
@@ -634,6 +640,15 @@ extension LeverStore {
         return false
     }
 
+    func mainSessionIdForChat(deviceId: String, chatId: String, isPrivate: Bool) -> String? {
+        guard !deviceId.isEmpty, !chatId.isEmpty else { return nil }
+        if let sid = (indexByDevice[deviceId] ?? []).first(where: { $0.kind == "session" && $0.chatId == chatId && $0.type == "main" })?.id {
+            return sid
+        }
+        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        return (chatRecordsByKey[key] ?? []).first(where: { $0.kind == "session" && $0.chatId == chatId && $0.type == "main" })?.id
+    }
+
     func activeSessionOverlay(for deviceId: String) -> [String: (status: String, pending: Int)] {
         var map: [String: (status: String, pending: Int)] = [:]
         func merge(sessionId: String, status: String, pending: Int, accumulatePending: Bool = true) {
@@ -693,6 +708,32 @@ extension LeverStore {
             }
             for (sid, count) in pendingBySession where count > 0 {
                 merge(sessionId: sid, status: "waiting_user", pending: count, accumulatePending: false)
+            }
+        }
+
+        // Overlay in-flight optimistic sends so navigating back to Feed or opening the Drawer
+        // immediately reflects newly sent messages/topics before the remote overview sync lands.
+        if !pendingSends.isEmpty {
+            let now = Date().timeIntervalSince1970
+            for pending in pendingSends where pending.deviceId == deviceId {
+                if let acceptedAt = pending.acceptedAt, now - acceptedAt > 60 { continue }
+                if pending.acceptedAt == nil, now - pending.createdAt > 120 { continue }
+                switch pending.mode {
+                case .topicReply(let tid):
+                    if !tid.isEmpty {
+                        merge(sessionId: tid, status: "starting", pending: 0, accumulatePending: false)
+                    }
+                case .newTopic:
+                    let sid = (pending.confirmedSessionId?.isEmpty == false) ? pending.confirmedSessionId! : pending.localId
+                    merge(sessionId: sid, status: "starting", pending: 0, accumulatePending: false)
+                case .main:
+                    if let sid = pending.confirmedSessionId, !sid.isEmpty {
+                        merge(sessionId: sid, status: "starting", pending: 0, accumulatePending: false)
+                    } else if let cid = pending.effectiveChatId, !cid.isEmpty,
+                              let mainSid = mainSessionIdForChat(deviceId: deviceId, chatId: cid, isPrivate: pending.isPrivate) {
+                        merge(sessionId: mainSid, status: "starting", pending: 0, accumulatePending: false)
+                    }
+                }
             }
         }
         return map

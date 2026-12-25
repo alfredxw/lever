@@ -59,6 +59,17 @@ struct RealtimeSessionMutation: Equatable {
     var hasClearedUpdate: Bool = false
 }
 
+struct LocalIndexOverlayMutation: Equatable {
+    var generation: UInt64 = 0
+    var record: ArchiveRecord
+}
+
+struct LocalLiveRunMutation: Equatable {
+    var generation: UInt64 = 0
+    /// Non-nil means the run became active/queued locally; nil means it settled/left the live overlay locally.
+    var run: ArchiveRecord?
+}
+
 /// In-memory per-conversation reading position cache:
 /// - `isAtBottom == true` opens directly at the bottom of the conversation.
 /// - `isAtBottom == false` restores directly to the visually topmost visible row (`anchorViewID`)
@@ -378,8 +389,10 @@ final class LeverStore {
         var createdTimestamp: TimeInterval { LeverDate.timestamp(request.createdAt ?? request.updatedAt) }
     }
 
-    func applyOverviewRequestUpdate(deviceId: String, record: ArchiveRecord) {
+    @discardableResult
+    func applyOverviewRequestUpdate(deviceId: String, record: ArchiveRecord) -> Bool {
         var list = overviewRequestsByDevice[deviceId] ?? []
+        let previous = list
         if record.status == "pending" {
             if let idx = list.firstIndex(where: { $0.id == record.id }) {
                 list[idx] = record
@@ -389,11 +402,14 @@ final class LeverStore {
         } else {
             list.removeAll { $0.id == record.id }
         }
+        guard list != previous else { return false }
         overviewRequestsByDevice[deviceId] = list
+        return true
     }
 
-    func removeOverviewRequests(deviceId: String, requestId: String? = nil, runId: String? = nil) {
-        guard var list = overviewRequestsByDevice[deviceId], !list.isEmpty else { return }
+    @discardableResult
+    func removeOverviewRequests(deviceId: String, requestId: String? = nil, runId: String? = nil) -> Bool {
+        guard var list = overviewRequestsByDevice[deviceId], !list.isEmpty else { return false }
         let before = list.count
         if let rid = runId, !rid.isEmpty {
             list.removeAll { $0.runId == rid }
@@ -402,7 +418,9 @@ final class LeverStore {
         }
         if list.count != before {
             overviewRequestsByDevice[deviceId] = list
+            return true
         }
+        return false
     }
 
     func pendingAttentionRequests(deviceIdFilter: String? = nil) -> [PendingAttentionRequestItem] {
@@ -723,6 +741,8 @@ final class LeverStore {
     @ObservationIgnored var pinReconcileBackoffByKey: [String: Date] = [:]
     @ObservationIgnored var realtimeSessionMutationSeq: UInt64 = 0
     @ObservationIgnored var realtimeSessionMutationsByKey: [String: RealtimeSessionMutation] = [:]
+    @ObservationIgnored var localIndexOverlayMutationsByKey: [String: LocalIndexOverlayMutation] = [:]
+    @ObservationIgnored var localLiveRunMutationsByKey: [String: LocalLiveRunMutation] = [:]
     @ObservationIgnored var mainChatNeedsRefreshByKey = Set<String>()
     @ObservationIgnored var failedSendCommandIds: [String: String] = [:]
     var pinnedAgentKeys: [String] = []
@@ -2581,6 +2601,8 @@ final class LeverStore {
         readReconcileBackoffByKey.removeAll()
         pinReconcileBackoffByKey.removeAll()
         realtimeSessionMutationsByKey.removeAll()
+        localIndexOverlayMutationsByKey.removeAll()
+        localLiveRunMutationsByKey.removeAll()
         mainChatNeedsRefreshByKey.removeAll()
         failedSendCommandIds.removeAll()
         coalescedRefreshFirstAt = nil

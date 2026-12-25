@@ -1561,7 +1561,8 @@ private struct AgentWeChatGroupView: View {
     }
 
     private func topicLeadingSwipeActions(_ cue: ActiveTopicCue) -> [SwipeActionItem] {
-        [
+        guard !cue.isOptimistic else { return [] }
+        return [
             SwipeActionItem(
                 id: cue.isPinned ? "unpin-topic" : "pin-topic",
                 title: cue.isPinned ? L("取消置顶", "Unpin") : L("置顶", "Pin"),
@@ -1582,6 +1583,7 @@ private struct AgentWeChatGroupView: View {
     }
 
     private func topicTrailingSwipeActions(_ cue: ActiveTopicCue) -> [SwipeActionItem] {
+        if cue.isOptimistic { return [] }
         if cue.canClear {
             return [
                 SwipeActionItem(
@@ -2099,7 +2101,11 @@ private struct AgentWeChatGroupView: View {
                                     trailingActions: topicTrailingSwipeActions(cue)
                                 ) {
                                     Button {
-                                        onOpenTopic(cue)
+                                        if cue.isOptimistic {
+                                            onOpenChat()
+                                        } else {
+                                            onOpenTopic(cue)
+                                        }
                                     } label: {
                                         HStack(spacing: 7) {
                                             if cue.status == "syncing" {
@@ -2204,57 +2210,59 @@ private struct AgentWeChatGroupView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .contextMenu {
-                                        if let watch = watchSummary?.primaryWatch, let onOpenAutomationPlan {
-                                            Button {
-                                                onOpenAutomationPlan(PlanRoute(deviceId: row.device.id, planId: watch.id))
-                                            } label: {
-                                                Label(L("查看盯盘自动化", "View Watch Automation"), systemImage: "dot.radiowaves.left.and.right")
+                                        if !cue.isOptimistic {
+                                            if let watch = watchSummary?.primaryWatch, let onOpenAutomationPlan {
+                                                Button {
+                                                    onOpenAutomationPlan(PlanRoute(deviceId: row.device.id, planId: watch.id))
+                                                } label: {
+                                                    Label(L("查看盯盘自动化", "View Watch Automation"), systemImage: "dot.radiowaves.left.and.right")
+                                                }
                                             }
-                                        }
-                                        Button {
-                                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                                                store.toggleTopicPin(
-                                                    deviceId: row.device.id,
-                                                    topicId: cue.id,
-                                                    title: cue.title
-                                                )
-                                            }
-                                        } label: {
-                                            Label(
-                                                cue.isPinned ? L("取消置顶", "Unpin") : L("置顶话题", "Pin Topic"),
-                                                systemImage: cue.isPinned ? "pin.slash" : "pin"
-                                            )
-                                        }
-                                        if let dk = cue.draftKey {
-                                            Button(role: .destructive) {
-                                                let cKey = store.chatKey(deviceId: row.device.id, chatId: cue.chatId, isPrivate: cue.isPrivate)
-                                                store.discardComposerDraft(forKey: dk, topicChatKey: cKey)
-                                            } label: {
-                                                Label(L("放弃草稿", "Discard Draft"), systemImage: "trash")
-                                            }
-                                        }
-                                        if cue.isUnread {
-                                            Button {
-                                                store.markSessionsRead(
-                                                    deviceId: row.device.id,
-                                                    marks: [ReadMark(sessionId: cue.id, sequence: max(cue.unreadSequence, 1))],
-                                                    banner: L("已将话题「\(cue.title)」标为已读", "Marked topic \"\(cue.title)\" as read")
-                                                )
-                                            } label: {
-                                                Label(L("标为已读", "Mark Read"), systemImage: "checkmark.circle")
-                                            }
-                                        }
-                                        if cue.canClear {
                                             Button {
                                                 withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                                                    store.clearSingleTopic(
+                                                    store.toggleTopicPin(
                                                         deviceId: row.device.id,
                                                         topicId: cue.id,
-                                                        unreadSequence: cue.unreadSequence
+                                                        title: cue.title
                                                     )
                                                 }
                                             } label: {
-                                                Label(L("清理话题", "Clear Topic"), systemImage: "archivebox")
+                                                Label(
+                                                    cue.isPinned ? L("取消置顶", "Unpin") : L("置顶话题", "Pin Topic"),
+                                                    systemImage: cue.isPinned ? "pin.slash" : "pin"
+                                                )
+                                            }
+                                            if let dk = cue.draftKey {
+                                                Button(role: .destructive) {
+                                                    let cKey = store.chatKey(deviceId: row.device.id, chatId: cue.chatId, isPrivate: cue.isPrivate)
+                                                    store.discardComposerDraft(forKey: dk, topicChatKey: cKey)
+                                                } label: {
+                                                    Label(L("放弃草稿", "Discard Draft"), systemImage: "trash")
+                                                }
+                                            }
+                                            if cue.isUnread {
+                                                Button {
+                                                    store.markSessionsRead(
+                                                        deviceId: row.device.id,
+                                                        marks: [ReadMark(sessionId: cue.id, sequence: max(cue.unreadSequence, 1))],
+                                                        banner: L("已将话题「\(cue.title)」标为已读", "Marked topic \"\(cue.title)\" as read")
+                                                    )
+                                                } label: {
+                                                    Label(L("标为已读", "Mark Read"), systemImage: "checkmark.circle")
+                                                }
+                                            }
+                                            if cue.canClear {
+                                                Button {
+                                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                                        store.clearSingleTopic(
+                                                            deviceId: row.device.id,
+                                                            topicId: cue.id,
+                                                            unreadSequence: cue.unreadSequence
+                                                        )
+                                                    }
+                                                } label: {
+                                                    Label(L("清理话题", "Clear Topic"), systemImage: "archivebox")
+                                                }
                                             }
                                         }
                                     }

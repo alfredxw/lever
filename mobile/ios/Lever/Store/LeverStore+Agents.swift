@@ -589,6 +589,7 @@ extension LeverStore {
         }
         indexByDevice[deviceId] = indexRecords
         db.upsertRecords(scope: "index:\(deviceId)", records: [rec])
+        recordLocalIndexOverlayMutation(deviceId: deviceId, record: rec)
         invalidateDerivedProjections(deviceId: deviceId)
 
         let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)

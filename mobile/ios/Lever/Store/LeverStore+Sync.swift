@@ -490,6 +490,8 @@ extension LeverStore {
             comparisonErrorByKey = comparisonErrorByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
             skillsByScopeKey = skillsByScopeKey.filter { !$0.key.hasPrefix(devColonPrefix) }
             realtimeSessionMutationsByKey = realtimeSessionMutationsByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
+            localIndexOverlayMutationsByKey = localIndexOverlayMutationsByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
+            localLiveRunMutationsByKey = localLiveRunMutationsByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
             pushCompletionHints.removeAll { $0.deviceId == removedId }
             var chatsToForget = Set<String>()
             for old in indexByDevice[removedId] ?? [] where old.kind == "chat" {
@@ -898,6 +900,54 @@ extension LeverStore {
         )
     }
 
+    func recordLocalIndexOverlayMutation(deviceId: String, record: ArchiveRecord) {
+        guard !deviceId.isEmpty, record.kind == "chat" || record.kind == "session" else { return }
+        realtimeSessionMutationSeq &+= 1
+        localIndexOverlayMutationsByKey["\(deviceId):\(record.kind):\(record.id)"] = LocalIndexOverlayMutation(
+            generation: realtimeSessionMutationSeq,
+            record: record
+        )
+    }
+
+    func recordLocalLiveRunMutation(deviceId: String, runId: String, run: ArchiveRecord?) {
+        guard !deviceId.isEmpty, !runId.isEmpty else { return }
+        realtimeSessionMutationSeq &+= 1
+        localLiveRunMutationsByKey["\(deviceId):\(runId)"] = LocalLiveRunMutation(
+            generation: realtimeSessionMutationSeq,
+            run: run
+        )
+    }
+
+    private func applyInFlightLocalLiveRunMutations(
+        to runs: [ArchiveRecord],
+        deviceId: String,
+        since mutationSeq: UInt64
+    ) -> [ArchiveRecord] {
+        guard realtimeSessionMutationSeq > mutationSeq, !localLiveRunMutationsByKey.isEmpty else { return runs }
+        let prefix = "\(deviceId):"
+        let recent = localLiveRunMutationsByKey.filter { $0.key.hasPrefix(prefix) && $0.value.generation > mutationSeq }
+        guard !recent.isEmpty else { return runs }
+        var out = runs
+        for (key, mut) in recent {
+            let runId = String(key.dropFirst(prefix.count))
+            if let localRun = mut.run {
+                if let idx = out.firstIndex(where: { $0.id == runId }) {
+                    let serverRun = out[idx]
+                    let serverTs = LeverDate.timestamp(serverRun.updatedAt ?? serverRun.createdAt)
+                    let localTs = LeverDate.timestamp(localRun.updatedAt ?? localRun.createdAt)
+                    if runStatusPriority(localRun.status) > runStatusPriority(serverRun.status) || localTs > serverTs {
+                        out[idx] = localRun
+                    }
+                } else {
+                    out.append(localRun)
+                }
+            } else {
+                out.removeAll { $0.id == runId }
+            }
+        }
+        return out
+    }
+
     private func applyInFlightRealtimeSessionMutations(
         to rows: [ArchiveRecord],
         deviceId: String,
@@ -906,40 +956,99 @@ extension LeverStore {
         guard realtimeSessionMutationSeq > mutationSeq else { return rows }
         let prefix = "\(deviceId):"
         let recent = realtimeSessionMutationsByKey.filter { $0.key.hasPrefix(prefix) && $0.value.generation > mutationSeq }
-        guard !recent.isEmpty else { return rows }
-        let liveById = Dictionary(
-            (indexByDevice[deviceId] ?? []).filter { $0.kind == "session" }.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        let recentOverlay = localIndexOverlayMutationsByKey.filter { $0.key.hasPrefix(prefix) && $0.value.generation > mutationSeq }
+        guard !recent.isEmpty || !recentOverlay.isEmpty else { return rows }
         var out = rows
-        for i in out.indices where out[i].kind == "session" {
-            let sid = out[i].id
-            guard let mut = recent["\(deviceId):\(sid)"] else { continue }
-            let live = liveById[sid]
-            let liveRead = max(mut.readSequence ?? 0, live?.readSequence ?? 0)
-            if liveRead > (out[i].readSequence ?? 0) {
-                out[i].readSequence = liveRead
-            }
-            let liveReadAt = max(mut.readAt ?? 0, live?.readAt ?? 0)
-            if liveReadAt > (out[i].readAt ?? 0) {
-                out[i].readAt = liveReadAt
-            }
-            if mut.hasManualUnreadUpdate {
-                let incomingReadAt = out[i].readAt ?? 0
-                let mutReadAt = mut.readAt ?? 0
-                if incomingReadAt <= mutReadAt {
-                    out[i].manualUnreadSequence = mut.manualUnreadSequence
-                }
-            }
-            if mut.hasClearedUpdate {
-                if let rtCleared = mut.clearedSequence, rtCleared > 0 {
-                    out[i].clearedSequence = max(out[i].clearedSequence ?? 0, rtCleared)
+        var needsSort = false
+
+        if !recentOverlay.isEmpty {
+            for mut in recentOverlay.values {
+                let rec = mut.record
+                if let idx = out.firstIndex(where: { $0.kind == rec.kind && $0.id == rec.id }) {
+                    var merged = out[idx]
+                    if rec.kind == "chat" {
+                        if (merged.title?.isEmpty ?? true), let t = rec.title, !t.isEmpty {
+                            merged.title = t
+                        }
+                        if LeverDate.timestamp(rec.updatedAt) > LeverDate.timestamp(merged.updatedAt) {
+                            merged.updatedAt = rec.updatedAt
+                        }
+                    } else if rec.kind == "session" {
+                        if (merged.title?.isEmpty ?? true), let t = rec.title, !t.isEmpty {
+                            merged.title = t
+                        }
+                        let localMsgTs = LeverDate.timestamp(rec.messageAt)
+                        let serverMsgTs = LeverDate.timestamp(merged.messageAt)
+                        if localMsgTs > serverMsgTs {
+                            merged.messageAt = rec.messageAt
+                            if let p = rec.preview, !p.isEmpty {
+                                merged.preview = p
+                            }
+                            if rec.backgroundOnly == false {
+                                merged.backgroundOnly = false
+                            }
+                        } else if (merged.preview?.isEmpty ?? true), let p = rec.preview, !p.isEmpty {
+                            merged.preview = p
+                        }
+                        if LeverDate.timestamp(rec.finishedAt) > LeverDate.timestamp(merged.finishedAt) {
+                            merged.finishedAt = rec.finishedAt
+                        }
+                        if let uSeq = rec.unreadSequence, uSeq > (merged.unreadSequence ?? 0) {
+                            merged.unreadSequence = uSeq
+                        }
+                        if let rc = rec.replyCount, rc > (merged.replyCount ?? 0) {
+                            merged.replyCount = rc
+                        }
+                        if let st = rec.activeStatus,
+                           blocksClearingRunStatus(st),
+                           runStatusPriority(st) > runStatusPriority(merged.activeStatus) {
+                            merged.activeStatus = st
+                        }
+                    }
+                    if merged != out[idx] {
+                        out[idx] = merged
+                    }
                 } else {
-                    out[i].clearedSequence = nil
+                    out.append(rec)
+                    needsSort = true
                 }
             }
         }
-        return out
+
+        if !recent.isEmpty {
+            let liveById = Dictionary(
+                (indexByDevice[deviceId] ?? []).filter { $0.kind == "session" }.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for i in out.indices where out[i].kind == "session" {
+                let sid = out[i].id
+                guard let mut = recent["\(deviceId):\(sid)"] else { continue }
+                let live = liveById[sid]
+                let liveRead = max(mut.readSequence ?? 0, live?.readSequence ?? 0)
+                if liveRead > (out[i].readSequence ?? 0) {
+                    out[i].readSequence = liveRead
+                }
+                let liveReadAt = max(mut.readAt ?? 0, live?.readAt ?? 0)
+                if liveReadAt > (out[i].readAt ?? 0) {
+                    out[i].readAt = liveReadAt
+                }
+                if mut.hasManualUnreadUpdate {
+                    let incomingReadAt = out[i].readAt ?? 0
+                    let mutReadAt = mut.readAt ?? 0
+                    if incomingReadAt <= mutReadAt {
+                        out[i].manualUnreadSequence = mut.manualUnreadSequence
+                    }
+                }
+                if mut.hasClearedUpdate {
+                    if let rtCleared = mut.clearedSequence, rtCleared > 0 {
+                        out[i].clearedSequence = max(out[i].clearedSequence ?? 0, rtCleared)
+                    } else {
+                        out[i].clearedSequence = nil
+                    }
+                }
+            }
+        }
+        return needsSort ? Self.sortRecordsStatic(out) : out
     }
 
     private func performDeviceIndexSync(
@@ -1090,7 +1199,8 @@ extension LeverStore {
                 }
             }
             if !fromCache {
-                if var active = index.activeRuns {
+                var active = index.activeRuns ?? []
+                if !active.isEmpty {
                     let activeIDs = Set(active.map(\.id))
                     let visibleChatIDs = Set(rows.lazy.filter { $0.kind == "chat" }.map(\.id))
                     let vanished = trackedActiveRunsByKey.values
@@ -1120,11 +1230,16 @@ extension LeverStore {
                             if active[idx].localDelegation == nil { active[idx].localDelegation = meta.1 }
                         }
                     }
-                    if liveRunsByDevice[deviceId] != active {
-                        liveRunsByDevice[deviceId] = active
-                    }
-                } else if liveRunsByDevice[deviceId]?.isEmpty != true {
-                    liveRunsByDevice[deviceId] = []
+                }
+                if !epochReset {
+                    active = applyInFlightLocalLiveRunMutations(
+                        to: active,
+                        deviceId: deviceId,
+                        since: requestStartMutationSeq
+                    )
+                }
+                if liveRunsByDevice[deviceId] != active {
+                    liveRunsByDevice[deviceId] = active
                 }
             }
             let nextOverlaySig = liveRunOverlaySignature(liveRunsByDevice[deviceId])
@@ -1203,6 +1318,12 @@ extension LeverStore {
             if !fromCache {
                 let prefix = "\(deviceId):"
                 realtimeSessionMutationsByKey = realtimeSessionMutationsByKey.filter { key, mut in
+                    !(key.hasPrefix(prefix) && mut.generation <= requestStartMutationSeq)
+                }
+                localIndexOverlayMutationsByKey = localIndexOverlayMutationsByKey.filter { key, mut in
+                    !(key.hasPrefix(prefix) && mut.generation <= requestStartMutationSeq)
+                }
+                localLiveRunMutationsByKey = localLiveRunMutationsByKey.filter { key, mut in
                     !(key.hasPrefix(prefix) && mut.generation <= requestStartMutationSeq)
                 }
             }
@@ -2190,6 +2311,8 @@ extension LeverStore {
         }
 
         var anyChanged = false
+        var anyIndexOrPendingUpdated = false
+        var anyIndexUpdated = false
         for (cid, incoming) in recordsByChatId where !cid.isEmpty {
             let isPrivate = privateByChatId[cid] ?? false
             let cKey = chatKey(deviceId: deviceId, chatId: cid, isPrivate: isPrivate)
@@ -2218,10 +2341,39 @@ extension LeverStore {
                     chatChanged = true
                 }
             }
-            reconcilePendingSends(deviceId: deviceId, chatId: cid, isPrivate: isPrivate)
+            let idxUpdated = reconcileConversationRecordsToIndexAndLiveOverlay(
+                deviceId: deviceId,
+                chatId: cid,
+                isPrivate: isPrivate,
+                from: incoming,
+                fromCache: fromCache || isOlderPage,
+                chatKey: cKey,
+                rebuildProjections: false
+            )
+            let pendingRetired = reconcilePendingSends(
+                deviceId: deviceId,
+                chatId: cid,
+                isPrivate: isPrivate,
+                rebuildFeed: false
+            )
+            if idxUpdated { anyIndexUpdated = true }
+            if idxUpdated || pendingRetired { anyIndexOrPendingUpdated = true }
             if chatChanged {
                 anyChanged = true
                 invalidateChatCache(forKey: cKey, bumpAgentTopics: false)
+            }
+        }
+        if anyIndexOrPendingUpdated {
+            invalidateDeviceProjections(
+                deviceId: deviceId,
+                invalidateTimelines: false,
+                bumpDeviceSignal: true,
+                affectedChatIds: nil,
+                agentsChanged: false,
+                rebuildFeed: true
+            )
+            if anyIndexUpdated {
+                updateLiveActivity()
             }
         }
         if anyChanged {
@@ -2580,12 +2732,40 @@ extension LeverStore {
                     chatChanged = true
                 }
             }
-            reconcilePendingSends(deviceId: parsed.deviceId, chatId: parsed.chatId, isPrivate: parsed.isPrivate)
-            reconcileSettledRunsSync(deviceId: parsed.deviceId, from: incoming, chatKey: key)
+            let indexUpdated = reconcileConversationRecordsToIndexAndLiveOverlay(
+                deviceId: parsed.deviceId,
+                chatId: parsed.chatId,
+                isPrivate: parsed.isPrivate,
+                from: incoming,
+                queuedRuns: hasNativeOwner(parsed.deviceId) ? page.queuedRuns : [],
+                authoritativeQueuedScope: (!page.fromCache && hasNativeOwner(parsed.deviceId)) ? .chat(chatId: parsed.chatId) : .none,
+                fromCache: page.fromCache,
+                chatKey: key,
+                rebuildProjections: false
+            )
+            let pendingRetired = reconcilePendingSends(
+                deviceId: parsed.deviceId,
+                chatId: parsed.chatId,
+                isPrivate: parsed.isPrivate,
+                rebuildFeed: false
+            )
             if !page.fromCache {
                 postResumeSyncedConversationKeys.insert(key)
                 mainChatNeedsRefreshByKey.remove(key)
                 clearPushCompletionHints(deviceId: parsed.deviceId, chatId: parsed.chatId, topicId: nil)
+            }
+            if indexUpdated || pendingRetired {
+                invalidateDeviceProjections(
+                    deviceId: parsed.deviceId,
+                    invalidateTimelines: false,
+                    bumpDeviceSignal: true,
+                    affectedChatIds: nil,
+                    agentsChanged: false,
+                    rebuildFeed: true
+                )
+                if indexUpdated {
+                    updateLiveActivity()
+                }
             }
             if chatChanged {
                 invalidateChatCache(forKey: key)
@@ -3214,11 +3394,39 @@ extension LeverStore {
                     topicChanged = true
                 }
             }
-            reconcilePendingSends(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
-            reconcileSettledRunsSync(deviceId: deviceId, from: incoming, chatKey: key)
+            let indexUpdated = reconcileConversationRecordsToIndexAndLiveOverlay(
+                deviceId: deviceId,
+                chatId: chatId,
+                isPrivate: isPrivate,
+                from: incoming,
+                queuedRuns: hasNativeOwner(deviceId) ? page.queuedRuns : [],
+                authoritativeQueuedScope: (!page.fromCache && hasNativeOwner(deviceId)) ? .topic(chatId: chatId, topicId: topicId) : .none,
+                fromCache: page.fromCache,
+                chatKey: key,
+                rebuildProjections: false
+            )
+            let pendingRetired = reconcilePendingSends(
+                deviceId: deviceId,
+                chatId: chatId,
+                isPrivate: isPrivate,
+                rebuildFeed: false
+            )
             if !page.fromCache {
                 postResumeSyncedConversationKeys.insert(tKey)
                 clearPushCompletionHints(deviceId: deviceId, chatId: chatId, topicId: topicId)
+            }
+            if indexUpdated || pendingRetired {
+                invalidateDeviceProjections(
+                    deviceId: deviceId,
+                    invalidateTimelines: false,
+                    bumpDeviceSignal: true,
+                    affectedChatIds: nil,
+                    agentsChanged: false,
+                    rebuildFeed: true
+                )
+                if indexUpdated {
+                    updateLiveActivity()
+                }
             }
             if topicChanged {
                 invalidateChatCache(forKey: key)
@@ -4954,6 +5162,728 @@ extension LeverStore {
         return nil
     }
 
+    enum AuthoritativeQueuedScope {
+        case none
+        case chat(chatId: String)
+        case topic(chatId: String, topicId: String)
+    }
+
+    private func isLiveRunOverlayEquivalent(_ lhs: ArchiveRecord, _ rhs: ArchiveRecord) -> Bool {
+        lhs.id == rhs.id
+            && lhs.sessionId == rhs.sessionId
+            && lhs.chatId == rhs.chatId
+            && lhs.status == rhs.status
+            && (lhs.pendingCount ?? 0) == (rhs.pendingCount ?? 0)
+            && (lhs.quiet ?? false) == (rhs.quiet ?? false)
+            && (lhs.localDelegation ?? false) == (rhs.localDelegation ?? false)
+            && (lhs.superseded ?? false) == (rhs.superseded ?? false)
+            && (lhs.canPause ?? false) == (rhs.canPause ?? false)
+            && lhs.modelQueuePosition == rhs.modelQueuePosition
+            && lhs.waitingOn == rhs.waitingOn
+    }
+
+    private func liveOverlayRunRecord(from run: ArchiveRecord, isPrivate: Bool = false) -> ArchiveRecord {
+        var copy = ArchiveRecord(
+            kind: "run",
+            id: run.id,
+            privateFlag: (isPrivate || run.isPrivate) ? true : nil,
+            agentId: run.agentId,
+            chatId: run.chatId,
+            sessionId: run.sessionId,
+            status: run.status,
+            createdAt: run.createdAt,
+            updatedAt: run.updatedAt
+        )
+        copy.startedAt = run.startedAt
+        copy.finishedAt = run.finishedAt
+        copy.pendingCount = run.pendingCount
+        copy.quiet = run.quiet
+        copy.localDelegation = run.localDelegation
+        copy.superseded = run.superseded
+        copy.canPause = run.canPause
+        copy.modelQueuePosition = run.modelQueuePosition
+        copy.waitingOn = run.waitingOn
+        copy.afterRunIds = run.afterRunIds
+        copy.sequence = run.sequence
+        copy.unreadSequence = run.unreadSequence
+        return copy
+    }
+
+    private nonisolated static func activeRunPreviewText(_ run: ArchiveRecord) -> String? {
+        let prompt = (run.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prompt.isEmpty {
+            return String(prompt.prefix(160))
+        }
+        if let first = run.attachments?.first, !first.name.isEmpty {
+            let count = run.attachments?.count ?? 1
+            return count == 1
+                ? first.name
+                : L("\(first.name) 等 \(count) 个附件", "\(first.name) and \(count - 1) more")
+        }
+        return nil
+    }
+
+    private func mergeIndexSessionRecord(
+        existing base: ArchiveRecord,
+        incoming: ArchiveRecord,
+        promoteForeground: Bool = false
+    ) -> ArchiveRecord {
+        var merged = base
+        if let v = incoming.title, !v.isEmpty { merged.title = v }
+        if let v = incoming.type, !v.isEmpty { merged.type = v }
+        if let v = incoming.agentId, !v.isEmpty, (merged.agentId?.isEmpty ?? true) { merged.agentId = v }
+        if let v = incoming.chatId, !v.isEmpty, (merged.chatId?.isEmpty ?? true) { merged.chatId = v }
+        if let v = incoming.provider, !v.isEmpty { merged.provider = v }
+        if let v = incoming.model, !v.isEmpty { merged.model = v }
+        if let v = incoming.effort, !v.isEmpty { merged.effort = v }
+        if let v = incoming.fast { merged.fast = v }
+        if let v = incoming.speed, !v.isEmpty { merged.speed = v }
+        if let v = incoming.permission, !v.isEmpty { merged.permission = v }
+        if let v = incoming.comparison { merged.comparison = v }
+        if let v = incoming.opening { merged.opening = v }
+        if let v = incoming.handoffFrom { merged.handoffFrom = v }
+        if let v = incoming.evidences { merged.evidences = v }
+        if let v = incoming.contextResets { merged.contextResets = v }
+        if let v = incoming.queuePaused { merged.queuePaused = v }
+        if promoteForeground {
+            merged.backgroundOnly = false
+        } else if let v = incoming.backgroundOnly {
+            merged.backgroundOnly = v
+        }
+        if let v = incoming.source, !v.isEmpty, (merged.source?.isEmpty ?? true) { merged.source = v }
+        if let v = incoming.taskId, !v.isEmpty, (merged.taskId?.isEmpty ?? true) { merged.taskId = v }
+        if let v = incoming.automationId, !v.isEmpty, (merged.automationId?.isEmpty ?? true) { merged.automationId = v }
+        if let v = incoming.channel, !v.isEmpty, (merged.channel?.isEmpty ?? true) { merged.channel = v }
+        if let v = incoming.delegationSender, merged.delegationSender == nil { merged.delegationSender = v }
+        if let v = incoming.parentRunId, !v.isEmpty, (merged.parentRunId?.isEmpty ?? true) { merged.parentRunId = v }
+        if let v = incoming.workingCopyId, !v.isEmpty { merged.workingCopyId = v }
+        if let v = incoming.workingCopyName, !v.isEmpty { merged.workingCopyName = v }
+        if let v = incoming.sourceRunId, !v.isEmpty, (merged.sourceRunId?.isEmpty ?? true) { merged.sourceRunId = v }
+        if let v = incoming.createdAt, !v.isEmpty, (merged.createdAt?.isEmpty ?? true) { merged.createdAt = v }
+        if let v = incoming.updatedAt, !v.isEmpty,
+           LeverDate.timestamp(v) > LeverDate.timestamp(merged.updatedAt) || (merged.updatedAt?.isEmpty ?? true) {
+            merged.updatedAt = v
+        }
+        let baseMsgTs = LeverDate.timestamp(merged.messageAt)
+        let inMsgTs = LeverDate.timestamp(incoming.messageAt)
+        if let v = incoming.messageAt, !v.isEmpty, inMsgTs > baseMsgTs {
+            merged.messageAt = v
+            if let p = incoming.preview, !p.isEmpty {
+                merged.preview = p
+            }
+        } else if (merged.preview?.isEmpty ?? true), let p = incoming.preview, !p.isEmpty {
+            merged.preview = p
+        }
+        if let v = incoming.finishedAt, !v.isEmpty,
+           LeverDate.timestamp(v) > LeverDate.timestamp(merged.finishedAt) {
+            merged.finishedAt = v
+        }
+        if let v = incoming.replyCount { merged.replyCount = max(merged.replyCount ?? 0, v) }
+        if let v = incoming.unreadSequence { merged.unreadSequence = max(merged.unreadSequence ?? 0, v) }
+        if let v = incoming.readSequence { merged.readSequence = max(merged.readSequence ?? 0, v) }
+        if let v = incoming.readAt { merged.readAt = max(merged.readAt ?? 0, v) }
+        if merged.manualUnreadSequence == nil, let v = incoming.manualUnreadSequence, v > 0 {
+            merged.manualUnreadSequence = v
+        }
+        if let v = incoming.clearedSequence { merged.clearedSequence = max(merged.clearedSequence ?? 0, v) }
+        if merged.pinnedAt == nil, let v = incoming.pinnedAt { merged.pinnedAt = v }
+        return merged
+    }
+
+    /// Immediately projects a server-confirmed `sendMessage` receipt into `indexByDevice`
+    /// and `liveRunsByDevice` so parent pages (Feed sub-list, Agent Drawer, Master Pad)
+    /// reflect new topics and running/queued turns without waiting for `/overview`.
+    @discardableResult
+    func applyConfirmedSendToIndexAndLiveOverlay(
+        deviceId: String,
+        agentId: String,
+        chatId: String?,
+        isPrivate: Bool,
+        sessionId: String?,
+        runId: String?,
+        mode: SendTargetMode,
+        text: String,
+        attachmentIds: [String]?,
+        selection: ModelSelection?,
+        delivery: String?,
+        afterRunIds: [String]?,
+        editRunId: String?,
+        replaceRunId: String?
+    ) -> Bool {
+        guard !deviceId.isEmpty else { return false }
+        let cleanChatId = (chatId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSessionId: String = {
+            if let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+                return sid
+            }
+            if case .topicReply(let tid) = mode {
+                return tid.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if case .main = mode, !cleanChatId.isEmpty {
+                return mainSessionIdForChat(deviceId: deviceId, chatId: cleanChatId, isPrivate: isPrivate) ?? ""
+            }
+            return ""
+        }()
+        let cleanRunId = (runId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanChatId.isEmpty || !cleanSessionId.isEmpty || !cleanRunId.isEmpty else { return false }
+
+        let nowISO = LeverDate.isoString(from: Date())
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let promptSummary: String = {
+            if !trimmedText.isEmpty { return trimmedText }
+            let attCount = attachmentIds?.count ?? 0
+            if attCount > 0 {
+                return attCount == 1 ? L("附件", "Attachment") : L("\(attCount) 个附件", "\(attCount) attachments")
+            }
+            return mode == .newTopic ? L("新话题", "New Topic") : ""
+        }()
+        let isSteer = delivery == "steer"
+        let isQueued = delivery == "queue" || !(afterRunIds ?? []).isEmpty
+        let initialRunStatus = isQueued ? "queued" : "starting"
+
+        var indexRecords = indexByDevice[deviceId] ?? []
+        var changedIndexRecords: [ArchiveRecord] = []
+        var needsSort = false
+
+        if !cleanChatId.isEmpty {
+            if let idx = indexRecords.firstIndex(where: { $0.kind == "chat" && $0.id == cleanChatId }) {
+                var copy = indexRecords[idx]
+                if LeverDate.timestamp(nowISO) > LeverDate.timestamp(copy.updatedAt) {
+                    copy.updatedAt = nowISO
+                }
+                if copy != indexRecords[idx] {
+                    indexRecords[idx] = copy
+                    changedIndexRecords.append(copy)
+                    recordLocalIndexOverlayMutation(deviceId: deviceId, record: copy)
+                }
+            } else {
+                var chatRec = ArchiveRecord(
+                    kind: "chat",
+                    id: cleanChatId,
+                    privateFlag: isPrivate ? true : nil,
+                    agentId: agentId.isEmpty ? nil : agentId,
+                    title: promptSummary.isEmpty ? nil : String(promptSummary.prefix(48)),
+                    createdAt: nowISO,
+                    updatedAt: nowISO
+                )
+                chatRec.source = "user"
+                indexRecords.append(chatRec)
+                changedIndexRecords.append(chatRec)
+                recordLocalIndexOverlayMutation(deviceId: deviceId, record: chatRec)
+                needsSort = true
+            }
+        }
+
+        if !cleanSessionId.isEmpty {
+            if let idx = indexRecords.firstIndex(where: { $0.kind == "session" && $0.id == cleanSessionId }) {
+                var copy = indexRecords[idx]
+                if !isSteer && runStatusPriority(initialRunStatus) > runStatusPriority(copy.activeStatus) {
+                    copy.activeStatus = initialRunStatus
+                }
+                if copy.backgroundOnly == true {
+                    copy.backgroundOnly = false
+                }
+                if LeverDate.timestamp(nowISO) > LeverDate.timestamp(copy.messageAt) {
+                    copy.messageAt = nowISO
+                }
+                if !promptSummary.isEmpty && !isQueued {
+                    copy.preview = String(promptSummary.prefix(160))
+                } else if (copy.preview?.isEmpty ?? true), !promptSummary.isEmpty {
+                    copy.preview = String(promptSummary.prefix(160))
+                }
+                if !isSteer && (editRunId?.isEmpty ?? true) && (replaceRunId?.isEmpty ?? true) {
+                    copy.replyCount = (copy.replyCount ?? 0) + 1
+                }
+                if copy != indexRecords[idx] {
+                    indexRecords[idx] = copy
+                    changedIndexRecords.append(copy)
+                    recordLocalIndexOverlayMutation(deviceId: deviceId, record: copy)
+                }
+            } else if !cleanChatId.isEmpty {
+                let sessionType: String
+                switch mode {
+                case .main: sessionType = "main"
+                case .newTopic, .topicReply: sessionType = "topic"
+                }
+                var sessRec = ArchiveRecord(
+                    kind: "session",
+                    id: cleanSessionId,
+                    privateFlag: isPrivate ? true : nil,
+                    agentId: agentId.isEmpty ? nil : agentId,
+                    chatId: cleanChatId,
+                    title: sessionType == "topic" && !promptSummary.isEmpty ? String(promptSummary.prefix(48)) : nil,
+                    type: sessionType,
+                    model: selection?.model,
+                    effort: selection?.effort,
+                    fast: selection?.fast,
+                    speed: selection?.speed,
+                    provider: selection?.provider,
+                    permission: selection?.permission,
+                    createdAt: nowISO,
+                    updatedAt: nowISO
+                )
+                sessRec.preview = promptSummary.isEmpty ? nil : String(promptSummary.prefix(160))
+                sessRec.messageAt = nowISO
+                sessRec.activeStatus = initialRunStatus
+                sessRec.replyCount = 1
+                sessRec.backgroundOnly = false
+                indexRecords.append(sessRec)
+                changedIndexRecords.append(sessRec)
+                recordLocalIndexOverlayMutation(deviceId: deviceId, record: sessRec)
+                needsSort = true
+            }
+        }
+
+        if !changedIndexRecords.isEmpty {
+            indexByDevice[deviceId] = needsSort ? sortRecords(indexRecords) : indexRecords
+            db.upsertRecords(scope: "index:\(deviceId)", records: changedIndexRecords)
+        }
+
+        var overlayChanged = false
+        if !cleanRunId.isEmpty && !isSteer, var live = liveRunsByDevice[deviceId] {
+            var runRec = ArchiveRecord(
+                kind: "run",
+                id: cleanRunId,
+                privateFlag: isPrivate ? true : nil,
+                agentId: agentId.isEmpty ? nil : agentId,
+                chatId: cleanChatId.isEmpty ? nil : cleanChatId,
+                sessionId: cleanSessionId.isEmpty ? nil : cleanSessionId,
+                status: initialRunStatus,
+                createdAt: nowISO,
+                updatedAt: nowISO
+            )
+            runRec.startedAt = isQueued ? nil : nowISO
+            runRec.afterRunIds = (afterRunIds?.isEmpty == false) ? afterRunIds : nil
+            if let idx = live.firstIndex(where: { $0.id == cleanRunId }) {
+                if !isLiveRunOverlayEquivalent(live[idx], runRec) {
+                    live[idx] = runRec
+                    overlayChanged = true
+                }
+            } else {
+                live.append(runRec)
+                overlayChanged = true
+            }
+            if overlayChanged {
+                liveRunsByDevice[deviceId] = live
+                attentionStateVersion &+= 1
+                recordLocalLiveRunMutation(deviceId: deviceId, runId: cleanRunId, run: runRec)
+            }
+        }
+
+        let changed = !changedIndexRecords.isEmpty || overlayChanged
+        if changed {
+            invalidateDeviceProjections(
+                deviceId: deviceId,
+                invalidateTimelines: false,
+                bumpDeviceSignal: true,
+                affectedChatIds: nil,
+                agentsChanged: false,
+                rebuildFeed: true
+            )
+            updateLiveActivity()
+        }
+        return changed
+    }
+
+    @discardableResult
+    func reconcileConversationRecordsToIndexAndLiveOverlay(
+        deviceId: String,
+        chatId: String?,
+        isPrivate: Bool,
+        from incoming: [ArchiveRecord],
+        queuedRuns: [ArchiveRecord] = [],
+        authoritativeQueuedScope: AuthoritativeQueuedScope = .none,
+        fromCache: Bool = false,
+        allowInsertingMissingSessions: Bool = false,
+        chatKey key: String?,
+        rebuildProjections: Bool = true
+    ) -> Bool {
+        var settledHintRunIds = Set<String>()
+        var terminalRunIds = Set<String>()
+        var removedLiveRunIds = Set<String>()
+        var latestTerminalBySession: [String: ArchiveRecord] = [:]
+        var latestRunBySession: [String: ArchiveRecord] = [:]
+        var activeRunsById: [String: ArchiveRecord] = [:]
+        var activeSessionsInIncoming = Set<String>()
+        var pausedSessionsInIncoming = Set<String>()
+        var pendingRequestSessions = Set<String>()
+        var hasAnyRunBySession = Set<String>()
+        var hasNonQuietRunBySession = Set<String>()
+        var requestsChanged = false
+
+        func absorbRunForSessionSummary(_ rec: ArchiveRecord) {
+            guard rec.superseded != true, rec.status != "cancelled", let sid = rec.sessionId, !sid.isEmpty else { return }
+            hasAnyRunBySession.insert(sid)
+            if rec.quiet != true {
+                hasNonQuietRunBySession.insert(sid)
+            }
+            if let existing = latestRunBySession[sid] {
+                let curSeq = existing.sequence ?? 0
+                let nextSeq = rec.sequence ?? 0
+                let curTs = LeverDate.timestamp(existing.finishedAt ?? existing.updatedAt ?? existing.createdAt)
+                let nextTs = LeverDate.timestamp(rec.finishedAt ?? rec.updatedAt ?? rec.createdAt)
+                if nextSeq > curSeq || (nextSeq == curSeq && nextTs >= curTs) {
+                    latestRunBySession[sid] = rec
+                }
+            } else {
+                latestRunBySession[sid] = rec
+            }
+        }
+
+        for rec in incoming {
+            if rec.kind == "request" {
+                if rec.status == "pending", let sid = rec.sessionId, !sid.isEmpty {
+                    pendingRequestSessions.insert(sid)
+                }
+                if !fromCache && applyOverviewRequestUpdate(deviceId: deviceId, record: rec) {
+                    requestsChanged = true
+                }
+            } else if rec.kind == "run" {
+                absorbRunForSessionSummary(rec)
+                let isTerminal = isTerminalRunStatus(rec.status) || rec.superseded == true
+                if isTerminal || rec.status == "paused" {
+                    settledHintRunIds.insert(rec.id)
+                }
+                if isTerminal {
+                    terminalRunIds.insert(rec.id)
+                    removedLiveRunIds.insert(rec.id)
+                    if rec.superseded != true, let sid = rec.sessionId, !sid.isEmpty {
+                        if let existing = latestTerminalBySession[sid] {
+                            let curSeq = existing.sequence ?? 0
+                            let nextSeq = rec.sequence ?? 0
+                            if nextSeq >= curSeq {
+                                latestTerminalBySession[sid] = rec
+                            }
+                        } else {
+                            latestTerminalBySession[sid] = rec
+                        }
+                    }
+                } else if rec.superseded != true {
+                    if blocksClearingRunStatus(rec.status) {
+                        if let sid = rec.sessionId, !sid.isEmpty {
+                            activeSessionsInIncoming.insert(sid)
+                        }
+                        if !fromCache {
+                            activeRunsById[rec.id] = rec
+                        }
+                    } else if rec.status == "paused" {
+                        if let sid = rec.sessionId, !sid.isEmpty {
+                            pausedSessionsInIncoming.insert(sid)
+                        }
+                        if !fromCache {
+                            activeRunsById[rec.id] = rec
+                        }
+                    } else {
+                        removedLiveRunIds.insert(rec.id)
+                    }
+                }
+            }
+        }
+
+        for qRun in queuedRuns where qRun.kind == "run" && qRun.superseded != true && qRun.status == "queued" {
+            absorbRunForSessionSummary(qRun)
+            if let sid = qRun.sessionId, !sid.isEmpty {
+                activeSessionsInIncoming.insert(sid)
+            }
+            if !fromCache {
+                activeRunsById[qRun.id] = qRun
+            }
+        }
+
+        let hintsCleared = clearPushCompletionHints(deviceId: deviceId, runIds: settledHintRunIds)
+
+        var overlayChanged = false
+        var liveMutated = false
+        if !fromCache, var live = liveRunsByDevice[deviceId] {
+            if !removedLiveRunIds.isEmpty {
+                let removed = live.filter { removedLiveRunIds.contains($0.id) }
+                if !removed.isEmpty {
+                    live.removeAll { removedLiveRunIds.contains($0.id) }
+                    for r in removed {
+                        recordLocalLiveRunMutation(deviceId: deviceId, runId: r.id, run: nil)
+                    }
+                    overlayChanged = true
+                    liveMutated = true
+                }
+            }
+            switch authoritativeQueuedScope {
+            case .none:
+                break
+            case .chat(let scopedChatId):
+                let authoritativeQueuedIds = Set(
+                    queuedRuns.filter { $0.status == "queued" && $0.superseded != true }.map(\.id)
+                )
+                let staleQueued = live.filter {
+                    $0.status == "queued"
+                        && $0.chatId == scopedChatId
+                        && !authoritativeQueuedIds.contains($0.id)
+                        && activeRunsById[$0.id] == nil
+                }
+                if !staleQueued.isEmpty {
+                    let staleIds = Set(staleQueued.map(\.id))
+                    live.removeAll { staleIds.contains($0.id) }
+                    for r in staleQueued {
+                        recordLocalLiveRunMutation(deviceId: deviceId, runId: r.id, run: nil)
+                    }
+                    overlayChanged = true
+                    liveMutated = true
+                }
+            case .topic(let scopedChatId, let scopedTopicId):
+                let authoritativeQueuedIds = Set(
+                    queuedRuns.filter { $0.status == "queued" && $0.superseded != true }.map(\.id)
+                )
+                let staleQueued = live.filter {
+                    $0.status == "queued"
+                        && $0.chatId == scopedChatId
+                        && $0.sessionId == scopedTopicId
+                        && !authoritativeQueuedIds.contains($0.id)
+                        && activeRunsById[$0.id] == nil
+                }
+                if !staleQueued.isEmpty {
+                    let staleIds = Set(staleQueued.map(\.id))
+                    live.removeAll { staleIds.contains($0.id) }
+                    for r in staleQueued {
+                        recordLocalLiveRunMutation(deviceId: deviceId, runId: r.id, run: nil)
+                    }
+                    overlayChanged = true
+                    liveMutated = true
+                }
+            }
+            for activeRun in activeRunsById.values {
+                let overlayRun = liveOverlayRunRecord(from: activeRun, isPrivate: isPrivate)
+                if let idx = live.firstIndex(where: { $0.id == overlayRun.id }) {
+                    let prev = live[idx]
+                    if !isLiveRunOverlayEquivalent(prev, overlayRun) {
+                        live[idx] = overlayRun
+                        recordLocalLiveRunMutation(deviceId: deviceId, runId: overlayRun.id, run: overlayRun)
+                        overlayChanged = true
+                        liveMutated = true
+                    } else if (prev.startedAt?.isEmpty ?? true), let startedAt = overlayRun.startedAt, !startedAt.isEmpty {
+                        live[idx].startedAt = startedAt
+                        liveMutated = true
+                    }
+                } else {
+                    live.append(overlayRun)
+                    recordLocalLiveRunMutation(deviceId: deviceId, runId: overlayRun.id, run: overlayRun)
+                    overlayChanged = true
+                    liveMutated = true
+                }
+            }
+            if liveMutated {
+                liveRunsByDevice[deviceId] = live
+                if overlayChanged {
+                    attentionStateVersion &+= 1
+                }
+            }
+        }
+
+        var remainingActiveSessions = activeSessionsInIncoming
+        for run in liveRunsByDevice[deviceId] ?? [] where run.superseded != true {
+            if let sid = run.sessionId, !sid.isEmpty, blocksClearingRunStatus(run.status) || (run.pendingCount ?? 0) > 0 {
+                remainingActiveSessions.insert(sid)
+            }
+        }
+        if let key, let cached = chatRecordsByKey[key] {
+            for rec in cached where rec.kind == "run" && rec.superseded != true && !removedLiveRunIds.contains(rec.id) {
+                if let sid = rec.sessionId, !sid.isEmpty, blocksClearingRunStatus(rec.status) {
+                    remainingActiveSessions.insert(sid)
+                }
+            }
+        }
+
+        var changedIndexRecords: [ArchiveRecord] = []
+        if !fromCache {
+            var indexRecords = indexByDevice[deviceId] ?? []
+            var needsSort = false
+
+            // 1. Upsert chats & sessions discovered in detail pages / realtime chat events.
+            for rec in incoming where rec.kind == "chat" || rec.kind == "session" {
+                if rec.kind == "chat" {
+                    guard !rec.id.isEmpty else { continue }
+                    if let idx = indexRecords.firstIndex(where: { $0.kind == "chat" && $0.id == rec.id }) {
+                        var copy = indexRecords[idx]
+                        if let t = rec.title, !t.isEmpty, copy.title != t { copy.title = t }
+                        if let u = rec.updatedAt, !u.isEmpty, LeverDate.timestamp(u) > LeverDate.timestamp(copy.updatedAt) {
+                            copy.updatedAt = u
+                        }
+                        if (copy.agentId?.isEmpty ?? true), let aid = rec.agentId, !aid.isEmpty { copy.agentId = aid }
+                        if (copy.source?.isEmpty ?? true), let src = rec.source, !src.isEmpty { copy.source = src }
+                        if (copy.taskId?.isEmpty ?? true), let tid = rec.taskId, !tid.isEmpty { copy.taskId = tid }
+                        if (copy.channel?.isEmpty ?? true), let ch = rec.channel, !ch.isEmpty { copy.channel = ch }
+                        if copy.delegationSender == nil, let ds = rec.delegationSender { copy.delegationSender = ds }
+                        if copy != indexRecords[idx] {
+                            indexRecords[idx] = copy
+                            changedIndexRecords.append(copy)
+                            recordLocalIndexOverlayMutation(deviceId: deviceId, record: copy)
+                        }
+                    } else {
+                        var copy = rec
+                        if isPrivate { copy.privateFlag = true }
+                        indexRecords.append(copy)
+                        changedIndexRecords.append(copy)
+                        recordLocalIndexOverlayMutation(deviceId: deviceId, record: copy)
+                        needsSort = true
+                    }
+                } else if rec.kind == "session" {
+                    guard !rec.id.isEmpty else { continue }
+                    if let idx = indexRecords.firstIndex(where: { $0.kind == "session" && $0.id == rec.id }) {
+                        let merged = mergeIndexSessionRecord(
+                            existing: indexRecords[idx],
+                            incoming: rec,
+                            promoteForeground: hasNonQuietRunBySession.contains(rec.id)
+                        )
+                        if merged != indexRecords[idx] {
+                            indexRecords[idx] = merged
+                            changedIndexRecords.append(merged)
+                            recordLocalIndexOverlayMutation(deviceId: deviceId, record: merged)
+                        }
+                    } else if allowInsertingMissingSessions
+                                || hasAnyRunBySession.contains(rec.id)
+                                || rec.opening != nil
+                                || !(rec.preview?.isEmpty ?? true)
+                                || !(rec.messageAt?.isEmpty ?? true) {
+                        var copy = rec
+                        if isPrivate { copy.privateFlag = true }
+                        if let latestRun = latestRunBySession[rec.id] {
+                            if copy.type == "topic", (copy.title?.isEmpty ?? true),
+                               let prompt = Self.activeRunPreviewText(latestRun) {
+                                copy.title = String(prompt.prefix(48))
+                            }
+                            if copy.preview?.isEmpty ?? true {
+                                copy.preview = Self.terminalRunPreviewText(latestRun) ?? Self.activeRunPreviewText(latestRun)
+                            }
+                            if copy.messageAt?.isEmpty ?? true {
+                                copy.messageAt = latestRun.finishedAt ?? latestRun.createdAt ?? copy.createdAt
+                            }
+                            if let uSeq = latestRun.unreadSequence, uSeq > (copy.unreadSequence ?? 0) {
+                                copy.unreadSequence = uSeq
+                            }
+                            if copy.replyCount == nil {
+                                copy.replyCount = 1
+                            }
+                            if blocksClearingRunStatus(latestRun.status) {
+                                copy.activeStatus = latestRun.status
+                            }
+                        }
+                        if hasAnyRunBySession.contains(rec.id)
+                            && !hasNonQuietRunBySession.contains(rec.id)
+                            && !pendingRequestSessions.contains(rec.id) {
+                            copy.backgroundOnly = true
+                        }
+                        indexRecords.append(copy)
+                        changedIndexRecords.append(copy)
+                        recordLocalIndexOverlayMutation(deviceId: deviceId, record: copy)
+                        needsSort = true
+                    }
+                }
+            }
+
+            // 2. Reflect newly active/queued foreground runs on indexed sessions without 2s streaming churn.
+            for activeRun in activeRunsById.values
+            where blocksClearingRunStatus(activeRun.status) && activeRun.quiet != true {
+                guard let sid = activeRun.sessionId, !sid.isEmpty,
+                      let idx = indexRecords.firstIndex(where: { $0.kind == "session" && $0.id == sid }) else {
+                    continue
+                }
+                var copy = indexRecords[idx]
+                if runStatusPriority(activeRun.status) > runStatusPriority(copy.activeStatus) {
+                    copy.activeStatus = activeRun.status
+                }
+                if copy.backgroundOnly == true {
+                    copy.backgroundOnly = false
+                }
+                if let startRaw = activeRun.createdAt ?? activeRun.startedAt, !startRaw.isEmpty,
+                   LeverDate.timestamp(startRaw) > LeverDate.timestamp(copy.messageAt) {
+                    copy.messageAt = startRaw
+                    if activeRun.status != "queued", let prompt = Self.activeRunPreviewText(activeRun), !prompt.isEmpty {
+                        copy.preview = prompt
+                    }
+                } else if (copy.preview?.isEmpty ?? true), let prompt = Self.activeRunPreviewText(activeRun), !prompt.isEmpty {
+                    copy.preview = prompt
+                }
+                if copy != indexRecords[idx] {
+                    indexRecords[idx] = copy
+                    changedIndexRecords.append(copy)
+                    recordLocalIndexOverlayMutation(deviceId: deviceId, record: copy)
+                }
+            }
+
+            // 3. Reconcile settled / paused sessions whose active runs have finished.
+            for (sid, termRun) in latestTerminalBySession where !remainingActiveSessions.contains(sid) {
+                guard let idx = indexRecords.firstIndex(where: { $0.kind == "session" && $0.id == sid }) else {
+                    continue
+                }
+                var copy = indexRecords[idx]
+                let hasPendingReq = pendingRequestSessions.contains(sid)
+                if let activeSt = copy.activeStatus, blocksClearingRunStatus(activeSt) || activeSt == "paused" {
+                    if !(activeSt == "waiting_user" && hasPendingReq) {
+                        copy.activeStatus = nil
+                    }
+                }
+                if !hasPendingReq, (copy.pendingCount ?? 0) > 0 {
+                    copy.pendingCount = nil
+                }
+                if let uSeq = termRun.unreadSequence, uSeq > (copy.unreadSequence ?? 0) {
+                    copy.unreadSequence = uSeq
+                }
+                if let fin = termRun.finishedAt, !fin.isEmpty,
+                   LeverDate.timestamp(fin) > LeverDate.timestamp(copy.finishedAt) {
+                    copy.finishedAt = fin
+                }
+                let runActivityRaw = termRun.finishedAt ?? termRun.updatedAt
+                if let raw = runActivityRaw, !raw.isEmpty,
+                   LeverDate.timestamp(raw) > LeverDate.timestamp(copy.messageAt) {
+                    copy.messageAt = raw
+                }
+                if let textPreview = Self.terminalRunPreviewText(termRun), !textPreview.isEmpty {
+                    let termTs = LeverDate.timestamp(termRun.finishedAt ?? termRun.updatedAt)
+                    if termTs >= LeverDate.timestamp(copy.messageAt) - 1.0 {
+                        copy.preview = textPreview
+                    }
+                }
+                if copy != indexRecords[idx] {
+                    indexRecords[idx] = copy
+                    changedIndexRecords.append(copy)
+                    recordLocalIndexOverlayMutation(deviceId: deviceId, record: copy)
+                }
+            }
+
+            for sid in pausedSessionsInIncoming where !remainingActiveSessions.contains(sid) {
+                guard let idx = indexRecords.firstIndex(where: { $0.kind == "session" && $0.id == sid }) else {
+                    continue
+                }
+                var copy = indexRecords[idx]
+                if let activeSt = copy.activeStatus, blocksClearingRunStatus(activeSt) {
+                    copy.activeStatus = nil
+                    indexRecords[idx] = copy
+                    changedIndexRecords.append(copy)
+                    recordLocalIndexOverlayMutation(deviceId: deviceId, record: copy)
+                }
+            }
+
+            if !changedIndexRecords.isEmpty {
+                indexByDevice[deviceId] = needsSort ? sortRecords(indexRecords) : indexRecords
+                db.upsertRecords(scope: "index:\(deviceId)", records: changedIndexRecords)
+            }
+        }
+
+        let anyChanged = !changedIndexRecords.isEmpty || overlayChanged || hintsCleared || requestsChanged
+        if anyChanged && rebuildProjections {
+            invalidateDeviceProjections(
+                deviceId: deviceId,
+                invalidateTimelines: false,
+                bumpDeviceSignal: !changedIndexRecords.isEmpty || overlayChanged || requestsChanged,
+                affectedChatIds: nil,
+                agentsChanged: false,
+                rebuildFeed: true
+            )
+            if overlayChanged || requestsChanged || !changedIndexRecords.isEmpty {
+                updateLiveActivity()
+            }
+        }
+        return anyChanged
+    }
+
     private func applySettledRunsToIndexAndLiveOverlay(
         deviceId: String,
         from incoming: [ArchiveRecord],
@@ -5111,20 +6041,6 @@ extension LeverStore {
             }
         }
         return changed
-    }
-
-    private func reconcileSettledRunsSync(
-        deviceId: String,
-        from incoming: [ArchiveRecord],
-        chatKey key: String?
-    ) {
-        let res = applySettledRunsToIndexAndLiveOverlay(deviceId: deviceId, from: incoming, chatKey: key)
-        if !res.changedIndexRecords.isEmpty {
-            db.upsertRecords(scope: "index:\(deviceId)", records: res.changedIndexRecords)
-        }
-        if !res.changedIndexRecords.isEmpty || res.overlayChanged || res.hintsCleared {
-            invalidateDeviceProjections(deviceId: deviceId, invalidateTimelines: false)
-        }
     }
 
     /// Updates `indexByDevice` with chat/session headers from a prefetched page so the Feed list,
@@ -5884,6 +6800,45 @@ extension LeverStore {
             return
         }
         if evType == "reset" || evType == "queue" || evType == "queued" || evType == "comparison" || evType == "topic-created" || evType == "session-context-reset" {
+            if evType == "topic-created", let conv = ev.conversation {
+                let rec = conv.record
+                let diff = mergeRecordsDiff(existing: chatRecordsByKey[cKey] ?? [], incoming: [rec])
+                if !diff.changed.isEmpty {
+                    chatRecordsByKey[cKey] = diff.merged
+                    db.upsertRecords(scope: "chat:\(cKey)", records: diff.changed)
+                }
+                let idxUpdated = reconcileConversationRecordsToIndexAndLiveOverlay(
+                    deviceId: env.nodeId,
+                    chatId: env.chatId,
+                    isPrivate: isPrivate,
+                    from: [rec],
+                    allowInsertingMissingSessions: true,
+                    chatKey: cKey,
+                    rebuildProjections: false
+                )
+                let pendingRetired = reconcilePendingSends(
+                    deviceId: env.nodeId,
+                    chatId: env.chatId,
+                    isPrivate: isPrivate,
+                    rebuildFeed: false
+                )
+                if idxUpdated || pendingRetired {
+                    invalidateDeviceProjections(
+                        deviceId: env.nodeId,
+                        invalidateTimelines: false,
+                        bumpDeviceSignal: true,
+                        affectedChatIds: nil,
+                        agentsChanged: false,
+                        rebuildFeed: true
+                    )
+                    if idxUpdated {
+                        updateLiveActivity()
+                    }
+                }
+                if !diff.changed.isEmpty {
+                    invalidateChatCache(forKey: cKey)
+                }
+            }
             if evType == "topic-created" || evType == "session-context-reset" {
                 scheduleTargetedIndexSync(deviceId: env.nodeId)
             }
@@ -6066,6 +7021,7 @@ extension LeverStore {
 
             let diff = mergeRecordsDiff(existing: chatRecordsByKey[cKey] ?? [], incoming: incoming)
             let prunedQueued = pruneStaleQueuedRuns(deviceId: env.nodeId, chatKey: cKey, from: incoming)
+            var indexUpdated = false
             if !diff.changed.isEmpty {
                 chatRecordsByKey[cKey] = diff.merged
                 let allActiveRuns = diff.changed.allSatisfy {
@@ -6082,10 +7038,36 @@ extension LeverStore {
                         clearLiveTopicPreview(deviceId: env.nodeId, sessionId: sid)
                     }
                 }
-                reconcileSettledRunsSync(deviceId: env.nodeId, from: diff.changed, chatKey: cKey)
+                indexUpdated = reconcileConversationRecordsToIndexAndLiveOverlay(
+                    deviceId: env.nodeId,
+                    chatId: env.chatId,
+                    isPrivate: isPrivate,
+                    from: diff.changed,
+                    allowInsertingMissingSessions: ev.conversation != nil,
+                    chatKey: cKey,
+                    rebuildProjections: false
+                )
             }
             if !diff.changed.isEmpty || prunedQueued {
-                reconcilePendingSends(deviceId: env.nodeId, chatId: env.chatId, isPrivate: isPrivate)
+                let pendingRetired = reconcilePendingSends(
+                    deviceId: env.nodeId,
+                    chatId: env.chatId,
+                    isPrivate: isPrivate,
+                    rebuildFeed: false
+                )
+                if indexUpdated || pendingRetired || prunedQueued {
+                    invalidateDeviceProjections(
+                        deviceId: env.nodeId,
+                        invalidateTimelines: false,
+                        bumpDeviceSignal: true,
+                        affectedChatIds: nil,
+                        agentsChanged: false,
+                        rebuildFeed: true
+                    )
+                    if indexUpdated {
+                        updateLiveActivity()
+                    }
+                }
                 let scopedSessionId: String? = {
                     guard !prunedQueued, ev.request == nil, ev.conversation == nil, diff.changed.count == 1,
                           let only = diff.changed.first, only.kind == "run",
@@ -6183,6 +7165,18 @@ extension LeverStore {
             overview.removeAll { $0.status == "queued" && staleRunIds.contains($0.id) }
             if overview.count != before {
                 overviewRunsByDevice[deviceId] = overview
+                changed = true
+            }
+        }
+        if var live = liveRunsByDevice[deviceId] {
+            let removed = live.filter { $0.status == "queued" && staleRunIds.contains($0.id) }
+            if !removed.isEmpty {
+                live.removeAll { $0.status == "queued" && staleRunIds.contains($0.id) }
+                liveRunsByDevice[deviceId] = live
+                for r in removed {
+                    recordLocalLiveRunMutation(deviceId: deviceId, runId: r.id, run: nil)
+                }
+                attentionStateVersion &+= 1
                 changed = true
             }
         }

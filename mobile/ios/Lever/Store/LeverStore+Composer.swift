@@ -1207,11 +1207,13 @@ extension LeverStore {
         } else {
             invalidateAgentTopicsCache(deviceId: deviceId, agentId: agentId)
         }
+        invalidatePendingSendFeedProjections(deviceId: deviceId)
         return pending
     }
 
-    func confirmPendingSend(localId: String, receipt: CommandReceipt) {
-        guard let idx = pendingSends.firstIndex(where: { $0.localId == localId }) else { return }
+    @discardableResult
+    func confirmPendingSend(localId: String, receipt: CommandReceipt, rebuildFeed: Bool = true) -> Bool {
+        guard let idx = pendingSends.firstIndex(where: { $0.localId == localId }) else { return false }
         var updated = pendingSends[idx]
         if let cid = receipt.chatId, !cid.isEmpty {
             updated.confirmedChatId = cid
@@ -1234,9 +1236,13 @@ extension LeverStore {
         pendingSends[idx] = updated
         pendingSendVersion &+= 1
         if let cid = updated.effectiveChatId {
-            reconcilePendingSends(deviceId: updated.deviceId, chatId: cid, isPrivate: updated.isPrivate)
+            reconcilePendingSends(deviceId: updated.deviceId, chatId: cid, isPrivate: updated.isPrivate, rebuildFeed: false)
             invalidateChatCache(forKey: chatKey(deviceId: updated.deviceId, chatId: cid, isPrivate: updated.isPrivate))
         }
+        if rebuildFeed {
+            invalidatePendingSendFeedProjections(deviceId: updated.deviceId)
+        }
+        return true
     }
 
     func failPendingSend(localId: String) {
@@ -1248,10 +1254,12 @@ extension LeverStore {
         } else {
             invalidateAgentTopicsCache(deviceId: removed.deviceId, agentId: removed.agentId)
         }
+        invalidatePendingSendFeedProjections(deviceId: removed.deviceId)
     }
 
-    func reconcilePendingSends(deviceId: String, chatId: String, isPrivate: Bool) {
-        guard !pendingSends.isEmpty else { return }
+    @discardableResult
+    func reconcilePendingSends(deviceId: String, chatId: String, isPrivate: Bool, rebuildFeed: Bool = true) -> Bool {
+        guard !pendingSends.isEmpty else { return false }
         let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
         let detailRecords = chatRecordsByKey[key] ?? []
         let chatQueued = queuedRunsByChatKey[key] ?? []
@@ -1434,7 +1442,11 @@ extension LeverStore {
         if removedAny {
             pendingSendVersion &+= 1
             invalidateChatCache(forKey: key)
+            if rebuildFeed {
+                invalidatePendingSendFeedProjections(deviceId: deviceId)
+            }
         }
+        return removedAny
     }
 
     // MARK: - Commands (Send / Topic / Steer / Queue / After / Compare / Approve / Stop / Resume)
@@ -1534,7 +1546,26 @@ extension LeverStore {
             throw error
         }
 
-        confirmPendingSend(localId: intentId, receipt: item.receipt)
+        let confirmedPending = confirmPendingSend(localId: intentId, receipt: item.receipt, rebuildFeed: false)
+        let promotedToIndex = applyConfirmedSendToIndexAndLiveOverlay(
+            deviceId: deviceId,
+            agentId: agentId,
+            chatId: item.receipt.chatId ?? chatId,
+            isPrivate: isPrivate,
+            sessionId: item.receipt.sessionId ?? sessionId,
+            runId: item.receipt.runId,
+            mode: mode,
+            text: trimmed,
+            attachmentIds: attachmentIds,
+            selection: selection,
+            delivery: delivery,
+            afterRunIds: afterRunIds,
+            editRunId: editRunId,
+            replaceRunId: replaceRunId
+        )
+        if confirmedPending && !promotedToIndex {
+            invalidatePendingSendFeedProjections(deviceId: deviceId)
+        }
         onAccepted?(item.receipt)
 
         if let targetChat = item.receipt.chatId ?? chatId {
@@ -1880,10 +1911,45 @@ extension LeverStore {
         )
         let _: InboxItem = try await submit(intent, space: sPath)
         Haptics.success()
+        let removedReq: Bool
         if allowRun {
-            removeOverviewRequests(deviceId: deviceId, runId: request.runId)
+            removedReq = removeOverviewRequests(deviceId: deviceId, runId: request.runId)
         } else {
-            removeOverviewRequests(deviceId: deviceId, requestId: request.id)
+            removedReq = removeOverviewRequests(deviceId: deviceId, requestId: request.id)
+        }
+        var liveUpdated = false
+        if let rid = request.runId, !rid.isEmpty, var live = liveRunsByDevice[deviceId],
+           let idx = live.firstIndex(where: { $0.id == rid }) {
+            let remainingForRun = (overviewRequestsByDevice[deviceId] ?? []).filter {
+                $0.status == "pending" && $0.runId == rid
+            }.count
+            var copy = live[idx]
+            let nextPending: Int? = remainingForRun > 0 ? remainingForRun : nil
+            if copy.pendingCount != nextPending {
+                copy.pendingCount = nextPending
+                liveUpdated = true
+            }
+            if remainingForRun == 0 && copy.status == "waiting_user" {
+                copy.status = "running"
+                liveUpdated = true
+            }
+            if liveUpdated {
+                live[idx] = copy
+                liveRunsByDevice[deviceId] = live
+                attentionStateVersion &+= 1
+                recordLocalLiveRunMutation(deviceId: deviceId, runId: rid, run: copy)
+            }
+        }
+        if removedReq || liveUpdated {
+            invalidateDeviceProjections(
+                deviceId: deviceId,
+                invalidateTimelines: false,
+                bumpDeviceSignal: true,
+                affectedChatIds: nil,
+                agentsChanged: false,
+                rebuildFeed: true
+            )
+            updateLiveActivity()
         }
         // Refresh visible conversation & overview in the background instead of
         // blocking the user behind 2-3 additional round-trips over high-RTT relays.

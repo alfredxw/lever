@@ -197,6 +197,32 @@ extension LeverStore {
         }
     }
 
+    func invalidatePendingSendFeedProjections(deviceId: String) {
+        feedProjectionRebuildTask?.cancel()
+        feedProjectionRebuildTask = nil
+        let prefix = "\(deviceId):"
+        for key in Array(drawerDataCache.keys) where key.hasPrefix(prefix) {
+            drawerDataCache.removeValue(forKey: key)
+        }
+        recentConversationsCache = nil
+        rebuildFeedProjection()
+        deviceDataSignalsById[deviceId]?.bump()
+        attentionStateVersion &+= 1
+        dataVersion &+= 1
+    }
+
+    func activePendingSends(forDevice deviceId: String, agentId: String? = nil) -> [PendingSend] {
+        guard !pendingSends.isEmpty else { return [] }
+        let now = Date().timeIntervalSince1970
+        return pendingSends.filter { pending in
+            guard pending.deviceId == deviceId else { return false }
+            if let agentId, pending.agentId != agentId { return false }
+            if let acceptedAt = pending.acceptedAt, now - acceptedAt > 60 { return false }
+            if pending.acceptedAt == nil, now - pending.createdAt > 120 { return false }
+            return true
+        }
+    }
+
     func invalidateChatCache(forKey key: String, sessionId: String? = nil, bumpAgentTopics: Bool = true) {
         timelineSnapshotCache.removeValue(forKey: key)
         timelineSnapshotTextDirtyKeys.remove(key)
@@ -444,6 +470,22 @@ extension LeverStore {
                     bestDraftTime = max(bestDraftTime, composerDraftUpdatedAt(forKey: newDraftKey) ?? 0)
                 }
 
+                let agentPending = activePendingSends(forDevice: device.id, agentId: aid)
+                var pendingReplyBySessionId: [String: PendingSend] = [:]
+                for pending in agentPending {
+                    if case .topicReply(let tid) = pending.mode, !tid.isEmpty {
+                        if let existing = pendingReplyBySessionId[tid] {
+                            if pending.createdAt >= existing.createdAt {
+                                pendingReplyBySessionId[tid] = pending
+                            }
+                        } else {
+                            pendingReplyBySessionId[tid] = pending
+                        }
+                    }
+                }
+                var allIndexedTopicSessions: [ArchiveRecord] = []
+                var seenTopicSessionIds = Set<String>()
+
                 var visibleChats: [ArchiveRecord] = []
                 for chat in chats {
                     let cDraftKey = chatDraftKey(deviceId: device.id, chatId: chat.id)
@@ -531,6 +573,8 @@ extension LeverStore {
                         }
 
                         if sess.type == "topic" {
+                            allIndexedTopicSessions.append(sess)
+                            seenTopicSessionIds.insert(sess.id)
                             if isPinned {
                                 pinnedTopicCount += 1
                             }
@@ -554,10 +598,24 @@ extension LeverStore {
                                     isUnread: unread
                                 )
                                 let cueCanClear = !state.blocked && !hasCompletionHint && !hasTopicDraft && !isPinned && !hasActiveWatch
-                                let topicActivityTime = max(sessTime, tDraftUpdatedAt)
-                                let topicTimeRaw = tDraftUpdatedAt > sessTime
-                                    ? LeverDate.isoString(from: Date(timeIntervalSince1970: tDraftUpdatedAt))
-                                    : sessTimeRaw
+                                let pendingReply = pendingReplyBySessionId[sess.id]
+                                let pendingReplyTime = pendingReply?.createdAt ?? 0
+                                let topicActivityTime = max(max(sessTime, tDraftUpdatedAt), pendingReplyTime)
+                                let topicTimeRaw: String? = {
+                                    if pendingReplyTime >= max(sessTime, tDraftUpdatedAt), let pendingReply {
+                                        return pendingReply.createdAtISO
+                                    }
+                                    if tDraftUpdatedAt > sessTime {
+                                        return LeverDate.isoString(from: Date(timeIntervalSince1970: tDraftUpdatedAt))
+                                    }
+                                    return sessTimeRaw
+                                }()
+                                let cuePreview: String = {
+                                    if let pendingReply, pendingReplyTime >= sessTime, !pendingReply.promptSummary.isEmpty {
+                                        return pendingReply.promptSummary
+                                    }
+                                    return sess.preview ?? ""
+                                }()
                                 let cue = ActiveTopicCue(
                                     id: sess.id,
                                     chatId: chat.id,
@@ -568,8 +626,8 @@ extension LeverStore {
                                     isUnread: unread,
                                     unreadSequence: uSeq,
                                     canClear: cueCanClear,
-                                    replyCount: sess.replyCount ?? 0,
-                                    preview: sess.preview ?? "",
+                                    replyCount: max(sess.replyCount ?? 0, pendingReply != nil ? (sess.replyCount ?? 0) + 1 : 0),
+                                    preview: cuePreview,
                                     updatedText: LeverDate.compact(topicTimeRaw),
                                     isPinned: isPinned,
                                     pinnedAt: pinnedAt,
@@ -629,6 +687,75 @@ extension LeverStore {
                     let isQuietBackgroundChat = isNonUserChat && hasBackgroundSession && !hasForegroundSession && !hasChatDraft
                     if !isQuietBackgroundChat {
                         visibleChats.append(chat)
+                    }
+                }
+
+                // Project in-flight local pending sends into the Agent row & sub-list so returning
+                // from a chat/topic reflects local changes immediately without waiting for `/overview`.
+                if !agentPending.isEmpty {
+                    var claimedPendingTopicSessionIds = Set<String>()
+                    for pending in agentPending {
+                        isRunning = true
+                        if pending.createdAt >= bestSessionTime {
+                            bestSessionTime = pending.createdAt
+                            bestTimeRaw = pending.createdAtISO
+                            if !pending.promptSummary.isEmpty {
+                                bestSessionPreview = pending.promptSummary
+                            }
+                        }
+                        switch pending.mode {
+                        case .main:
+                            if pending.effectiveChatId == nil
+                                || canonicalMainChatId == nil
+                                || pending.effectiveChatId == canonicalMainChatId {
+                                isMainRunning = true
+                            }
+                        case .topicReply:
+                            break
+                        case .newTopic:
+                            if let confirmedId = pending.confirmedSessionId,
+                               !confirmedId.isEmpty,
+                               seenTopicSessionIds.contains(confirmedId) {
+                                claimedPendingTopicSessionIds.insert(confirmedId)
+                                continue
+                            }
+                            if pending.confirmedSessionId == nil,
+                               let matched = allIndexedTopicSessions.first(where: {
+                                   Self.matchesUnloadedPendingTopicSession(
+                                       $0,
+                                       pending: pending,
+                                       claimedSessionIds: claimedPendingTopicSessionIds
+                                   )
+                               }) {
+                                claimedPendingTopicSessionIds.insert(matched.id)
+                                continue
+                            }
+                            let cueId = (pending.confirmedSessionId?.isEmpty == false) ? pending.confirmedSessionId! : pending.localId
+                            let cueChatId = pending.effectiveChatId ?? canonicalMainChatId ?? ""
+                            let isOptimistic = (pending.confirmedSessionId?.isEmpty ?? true) || cueChatId.isEmpty
+                            let cue = ActiveTopicCue(
+                                id: cueId,
+                                chatId: cueChatId,
+                                isPrivate: pending.isPrivate,
+                                title: String(pending.promptSummary.prefix(48)),
+                                status: "running",
+                                pendingCount: 0,
+                                isUnread: false,
+                                unreadSequence: 0,
+                                canClear: false,
+                                replyCount: 1,
+                                preview: pending.promptSummary,
+                                updatedText: LeverDate.compact(pending.createdAtISO),
+                                isPinned: false,
+                                pinnedAt: 0,
+                                draftPreview: nil,
+                                draftKey: nil,
+                                hasActiveWatch: false,
+                                isMainSession: false,
+                                isOptimistic: isOptimistic
+                            )
+                            topicCandidates.append((pending.createdAt, pending.createdAt, cue))
+                        }
                     }
                 }
 
@@ -1347,6 +1474,7 @@ extension LeverStore {
     func agentDrawerData(deviceId: String, agentId: String) -> AgentDrawerData {
         let _ = deviceDataSignal(for: deviceId).version
         let _ = draftVersion
+        let _ = pendingSendVersion
         let cacheKey = "\(deviceId):\(agentId)"
         if let hit = drawerDataCache[cacheKey] {
             return hit
@@ -1370,6 +1498,21 @@ extension LeverStore {
 
         let newDraftKey = newChatDraftKey(deviceId: deviceId, agentId: agentId)
         let newDraftPreview = composerDraftPreview(forKey: newDraftKey)
+        let agentPending = activePendingSends(forDevice: deviceId, agentId: agentId)
+        var pendingReplyBySessionId: [String: PendingSend] = [:]
+        for pending in agentPending {
+            if case .topicReply(let tid) = pending.mode, !tid.isEmpty {
+                if let existing = pendingReplyBySessionId[tid] {
+                    if pending.createdAt >= existing.createdAt {
+                        pendingReplyBySessionId[tid] = pending
+                    }
+                } else {
+                    pendingReplyBySessionId[tid] = pending
+                }
+            }
+        }
+        var allIndexedTopicSessions: [ArchiveRecord] = []
+        var seenTopicSessionIds = Set<String>()
 
         var activeTopics: [AgentDrawerTopicItem] = []
         var clearedTopics: [AgentDrawerTopicItem] = []
@@ -1471,6 +1614,8 @@ extension LeverStore {
             }
 
             for sess in topicSessions {
+                allIndexedTopicSessions.append(sess)
+                seenTopicSessionIds.insert(sess.id)
                 if sess.backgroundOnly == true {
                     chatHasBackgroundSession = true
                 }
@@ -1510,10 +1655,18 @@ extension LeverStore {
                 let cleared = isSessionCleared(deviceId: deviceId, session: sess, isActiveRun: blocked, overlay: activeOverlay)
                 let tActivity = sess.latestSessionActivity
                 let tDraftUpdatedAt = hasTopicDraft ? (composerDraftUpdatedAt(forKey: tDraftKey) ?? 0) : 0
-                let tSort = max(tActivity.timestamp, tDraftUpdatedAt)
-                let tRaw = tDraftUpdatedAt > tActivity.timestamp
-                    ? LeverDate.isoString(from: Date(timeIntervalSince1970: tDraftUpdatedAt))
-                    : tActivity.raw
+                let pendingReply = pendingReplyBySessionId[sess.id]
+                let pendingReplyTime = pendingReply?.createdAt ?? 0
+                let tSort = max(max(tActivity.timestamp, tDraftUpdatedAt), pendingReplyTime)
+                let tRaw: String? = {
+                    if pendingReplyTime >= max(tActivity.timestamp, tDraftUpdatedAt), let pendingReply {
+                        return pendingReply.createdAtISO
+                    }
+                    if tDraftUpdatedAt > tActivity.timestamp {
+                        return LeverDate.isoString(from: Date(timeIntervalSince1970: tDraftUpdatedAt))
+                    }
+                    return tActivity.raw
+                }()
                 if tSort > bestTime {
                     bestTime = tSort
                     bestTimeRaw = tRaw
@@ -1640,6 +1793,62 @@ extension LeverStore {
                 historyChats.append(chatItem)
             } else {
                 activeChats.append(chatItem)
+            }
+        }
+
+        if !agentPending.isEmpty {
+            var claimedPendingTopicSessionIds = Set<String>()
+            let chatTitleById = Dictionary(
+                chats.map { ($0.id, ($0.title?.isEmpty == false) ? $0.title! : L("主对话", "Main Chat")) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for pending in agentPending {
+                agentHasActiveSessions = true
+                guard case .newTopic = pending.mode else { continue }
+                if let confirmedId = pending.confirmedSessionId,
+                   !confirmedId.isEmpty,
+                   seenTopicSessionIds.contains(confirmedId) {
+                    claimedPendingTopicSessionIds.insert(confirmedId)
+                    continue
+                }
+                if pending.confirmedSessionId == nil,
+                   let matched = allIndexedTopicSessions.first(where: {
+                       Self.matchesUnloadedPendingTopicSession(
+                           $0,
+                           pending: pending,
+                           claimedSessionIds: claimedPendingTopicSessionIds
+                       )
+                   }) {
+                    claimedPendingTopicSessionIds.insert(matched.id)
+                    continue
+                }
+                let topicId = (pending.confirmedSessionId?.isEmpty == false) ? pending.confirmedSessionId! : pending.localId
+                let targetChatId = pending.effectiveChatId ?? canonicalMainChatId ?? ""
+                let isOptimistic = (pending.confirmedSessionId?.isEmpty ?? true) || targetChatId.isEmpty
+                activeTopics.append(AgentDrawerTopicItem(
+                    id: topicId,
+                    chatId: targetChatId,
+                    chatTitle: chatTitleById[targetChatId] ?? L("主对话", "Main Chat"),
+                    isPrivate: pending.isPrivate,
+                    title: String(pending.promptSummary.prefix(48)),
+                    preview: pending.promptSummary,
+                    status: "running",
+                    isUnread: false,
+                    isCleared: false,
+                    canClear: false,
+                    unreadSequence: 0,
+                    replyCount: 1,
+                    createdTimestamp: pending.createdAt,
+                    sortTimestamp: pending.createdAt,
+                    timeText: LeverDate.compact(pending.createdAtISO),
+                    isPinned: false,
+                    pinnedAt: 0,
+                    draftPreview: nil,
+                    draftKey: nil,
+                    sourceBadge: nil,
+                    hasActiveWatch: false,
+                    isOptimistic: isOptimistic
+                ))
             }
         }
 

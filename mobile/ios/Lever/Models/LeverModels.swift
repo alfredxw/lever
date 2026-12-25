@@ -2426,6 +2426,7 @@ struct ActiveTopicCue: Equatable, Identifiable {
     var draftKey: String? = nil
     var hasActiveWatch: Bool = false
     var isMainSession: Bool = false
+    var isOptimistic: Bool = false
 
     var hasDraft: Bool { draftKey != nil }
 }
@@ -2529,6 +2530,7 @@ struct AgentDrawerTopicItem: Identifiable, Equatable {
     var draftKey: String? = nil
     var sourceBadge: String? = nil
     var hasActiveWatch: Bool = false
+    var isOptimistic: Bool = false
 
     var hasDraft: Bool { draftKey != nil }
 }

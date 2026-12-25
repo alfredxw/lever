@@ -77,6 +77,7 @@ struct MasterPadItem: Identifiable, Equatable {
     let directApprovalRequest: ArchiveRecord?
     let isRemoteApproval: Bool
     let remoteRowId: String?
+    var isOptimistic: Bool = false
 
     var isWaiting: Bool { status == .waiting }
     var isLive: Bool { status != .done }
@@ -354,6 +355,64 @@ enum MasterPadProjector {
                 directApprovalRequest: pendingReq?.type == "approval" ? pendingReq : nil,
                 isRemoteApproval: false,
                 remoteRowId: nil
+            ))
+        }
+
+        // 1b. Optimistic local new-topic sends targeting this Master agent before overview confirms
+        let masterPending = store.activePendingSends(forDevice: deviceId, agentId: agentId)
+        var claimedMasterPendingTopicIds = Set<String>()
+        for pending in masterPending {
+            guard case .newTopic = pending.mode else { continue }
+            if let targetCid = pending.effectiveChatId, !targetCid.isEmpty, targetCid != canonical.chatId {
+                continue
+            }
+            if let confirmedId = pending.confirmedSessionId, !confirmedId.isEmpty, listedTopicSessionIds.contains(confirmedId) {
+                claimedMasterPendingTopicIds.insert(confirmedId)
+                continue
+            }
+            if pending.confirmedSessionId == nil,
+               let matched = topicRecords.first(where: {
+                   LeverStore.matchesUnloadedPendingTopicSession(
+                       $0,
+                       pending: pending,
+                       claimedSessionIds: claimedMasterPendingTopicIds
+                   )
+               }) {
+                claimedMasterPendingTopicIds.insert(matched.id)
+                continue
+            }
+            let sid = (pending.confirmedSessionId?.isEmpty == false) ? pending.confirmedSessionId! : pending.localId
+            let isOptimistic = (pending.confirmedSessionId?.isEmpty ?? true)
+            let rawTitle = String(pending.promptSummary.prefix(48))
+            items.append(MasterPadItem(
+                id: "topic:\(sid)",
+                kind: .topic,
+                title: rawTitle,
+                summary: pending.promptSummary,
+                status: .running,
+                detailStatus: .running,
+                sortTimestamp: pending.createdAt,
+                doneAt: 0,
+                unread: false,
+                unreadSequence: 0,
+                timeText: LeverDate.compact(pending.createdAtISO),
+                deviceId: deviceId,
+                chatId: canonical.chatId,
+                isPrivate: canonical.isPrivate,
+                sessionId: sid,
+                runId: pending.confirmedRunId,
+                agentId: agentId,
+                actorName: L("主助手话题", "Master Topic"),
+                agentAvatar: nil,
+                agentAvatarSpec: nil,
+                isSubagent: false,
+                subagentModel: nil,
+                remoteDeviceName: nil,
+                delegatedRun: nil,
+                directApprovalRequest: nil,
+                isRemoteApproval: false,
+                remoteRowId: nil,
+                isOptimistic: isOptimistic
             ))
         }
 

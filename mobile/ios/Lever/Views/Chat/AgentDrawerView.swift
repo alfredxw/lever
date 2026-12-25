@@ -862,6 +862,7 @@ struct AgentDrawerView: View {
     // MARK: - Swipe Actions (Feed-Aligned Left-Swipe-to-Clear)
 
     private func topicTrailingSwipeActions(_ item: AgentDrawerTopicItem) -> [SwipeActionItem] {
+        if item.isOptimistic { return [] }
         if item.canClear {
             return [
                 SwipeActionItem(
@@ -1075,7 +1076,15 @@ struct AgentDrawerView: View {
             Button {
                 Haptics.light()
                 swipeCoordinator.closeOpenRow()
-                onSelectTopic(item)
+                if item.isOptimistic {
+                    if currentTopicId != nil {
+                        onSelectMainChat()
+                    } else {
+                        onClose()
+                    }
+                } else {
+                    onSelectTopic(item)
+                }
             } label: {
                 HStack(spacing: 8) {
                     if let watchSummary {
@@ -1239,67 +1248,69 @@ struct AgentDrawerView: View {
                 .strokeBorder(isCurrent ? LeverTheme.hairlineStrong : LeverTheme.hairline, lineWidth: 0.5)
         )
         .contextMenu {
-            if let watch = watchSummary?.primaryWatch, let onOpenAutomationPlan {
+            if !item.isOptimistic {
+                if let watch = watchSummary?.primaryWatch, let onOpenAutomationPlan {
+                    Button {
+                        onClose()
+                        onOpenAutomationPlan(PlanRoute(deviceId: deviceId, planId: watch.id))
+                    } label: {
+                        Label(L("查看盯盘自动化", "View Watch Automation"), systemImage: "dot.radiowaves.left.and.right")
+                    }
+                }
+                if store.hasNativeOwner(deviceId),
+                   store.devices.first(where: { $0.id == deviceId })?.node?.readOnlyFs != true {
+                    Button {
+                        renameTarget = RenameConversationTarget(
+                            deviceId: deviceId,
+                            chatId: item.chatId,
+                            isPrivate: item.isPrivate,
+                            topicId: item.id,
+                            currentTitle: item.title
+                        )
+                    } label: {
+                        Label(L("重命名话题", "Rename Topic"), systemImage: "pencil")
+                    }
+                }
                 Button {
-                    onClose()
-                    onOpenAutomationPlan(PlanRoute(deviceId: deviceId, planId: watch.id))
-                } label: {
-                    Label(L("查看盯盘自动化", "View Watch Automation"), systemImage: "dot.radiowaves.left.and.right")
-                }
-            }
-            if store.hasNativeOwner(deviceId),
-               store.devices.first(where: { $0.id == deviceId })?.node?.readOnlyFs != true {
-                Button {
-                    renameTarget = RenameConversationTarget(
-                        deviceId: deviceId,
-                        chatId: item.chatId,
-                        isPrivate: item.isPrivate,
-                        topicId: item.id,
-                        currentTitle: item.title
-                    )
-                } label: {
-                    Label(L("重命名话题", "Rename Topic"), systemImage: "pencil")
-                }
-            }
-            Button {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                    store.toggleTopicPin(
-                        deviceId: deviceId,
-                        topicId: item.id,
-                        title: item.title
-                    )
-                }
-            } label: {
-                Label(
-                    item.isPinned ? L("取消置顶", "Unpin") : L("置顶话题", "Pin Topic"),
-                    systemImage: item.isPinned ? "pin.slash" : "pin"
-                )
-            }
-            if let dk = item.draftKey {
-                Button(role: .destructive) {
-                    let cKey = store.chatKey(deviceId: deviceId, chatId: item.chatId, isPrivate: item.isPrivate)
-                    store.discardComposerDraft(forKey: dk, topicChatKey: cKey)
-                } label: {
-                    Label(L("放弃草稿", "Discard Draft"), systemImage: "trash")
-                }
-            }
-            if clearedStyle {
-                Button {
-                    store.restoreSessions(deviceId: deviceId, sessionIds: [item.id], banner: L("已恢复话题「\(item.title)」", "Restored Topic “\(item.title)”"))
-                } label: {
-                    Label(L("恢复话题", "Restore Topic"), systemImage: "arrow.uturn.backward")
-                }
-            } else if item.canClear {
-                Button {
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                        store.clearSingleTopic(
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        store.toggleTopicPin(
                             deviceId: deviceId,
                             topicId: item.id,
-                            unreadSequence: item.unreadSequence
+                            title: item.title
                         )
                     }
                 } label: {
-                    Label(L("清理话题", "Clear Topic"), systemImage: "archivebox")
+                    Label(
+                        item.isPinned ? L("取消置顶", "Unpin") : L("置顶话题", "Pin Topic"),
+                        systemImage: item.isPinned ? "pin.slash" : "pin"
+                    )
+                }
+                if let dk = item.draftKey {
+                    Button(role: .destructive) {
+                        let cKey = store.chatKey(deviceId: deviceId, chatId: item.chatId, isPrivate: item.isPrivate)
+                        store.discardComposerDraft(forKey: dk, topicChatKey: cKey)
+                    } label: {
+                        Label(L("放弃草稿", "Discard Draft"), systemImage: "trash")
+                    }
+                }
+                if clearedStyle {
+                    Button {
+                        store.restoreSessions(deviceId: deviceId, sessionIds: [item.id], banner: L("已恢复话题「\(item.title)」", "Restored Topic “\(item.title)”"))
+                    } label: {
+                        Label(L("恢复话题", "Restore Topic"), systemImage: "arrow.uturn.backward")
+                    }
+                } else if item.canClear {
+                    Button {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                            store.clearSingleTopic(
+                                deviceId: deviceId,
+                                topicId: item.id,
+                                unreadSequence: item.unreadSequence
+                            )
+                        }
+                    } label: {
+                        Label(L("清理话题", "Clear Topic"), systemImage: "archivebox")
+                    }
                 }
             }
         }
