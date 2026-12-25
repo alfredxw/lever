@@ -10,7 +10,6 @@ import (
 
 	"lever/internal/model"
 	"lever/internal/notes"
-	"lever/internal/store"
 )
 
 // Older runs have no task snapshot. The board and Chat can identify the
@@ -75,7 +74,8 @@ func (a *App) CompleteCurrentTaskCLI(ctx context.Context, authHeader string) (ma
 	if !e.run.TaskCompletionRequested {
 		run := e.run
 		run.TaskCompletionRequested = true
-		if err := e.write(ctx, func(tx *sql.Tx) error { return store.SaveRunSnapshot(tx, &run) }); err != nil {
+		if err := e.write(ctx, func(tx *sql.Tx) error { return e.saveRunSnapshotTx(tx, &run) }); err != nil {
+			e.dirty = true
 			return nil, err
 		}
 		e.run.TaskCompletionRequested, e.run.Items = true, run.Items

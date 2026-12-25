@@ -829,7 +829,7 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 		next.Notifications = next.Notifications[len(next.Notifications)-maxRunNotifications:]
 	}
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
-		if err := store.SaveRunSnapshot(tx, &next); err != nil {
+		if err := owner.saveRunSnapshotTx(tx, &next); err != nil {
 			return err
 		}
 		return store.Event(tx, model.Event{
@@ -841,6 +841,7 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 		})
 	})
 	if err != nil {
+		owner.dirty = true
 		owner.mu.Unlock()
 		rollbackDedupe()
 		return RunNotifyResult{}, err

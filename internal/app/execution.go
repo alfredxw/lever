@@ -80,6 +80,7 @@ type execution struct {
 	suspendForRestart  bool
 	dirty               bool
 	itemsChanged        bool
+	itemsGen            uint64
 	runtimeDirty        bool
 	runtimeGen          atomic.Uint64
 	runtimeEventPending bool
@@ -157,9 +158,23 @@ func (e *execution) syncCheckpointsFromLocked(now time.Time, items []model.Item)
 }
 
 func (e *execution) syncCheckpointsLocked(now time.Time) {
+	e.stateEpoch.Add(1)
+	e.itemsGen++
 	e.syncCheckpointsFromLocked(now, e.run.Items)
 	e.dirty = false
 	e.itemsChanged = false
+}
+
+// saveRunSnapshotTx persists a direct run snapshot from a caller holding e.mu
+// and invalidates any concurrent commitItems snapshot so stale items cannot
+// overwrite newer DB or in-memory state.
+func (e *execution) saveRunSnapshotTx(tx *sql.Tx, run *model.Run) error {
+	e.stateEpoch.Add(1)
+	if err := store.SaveRunSnapshot(tx, run); err != nil {
+		e.dirty = true
+		return err
+	}
+	return nil
 }
 
 func (e *execution) signalItemWake() {
@@ -248,14 +263,13 @@ func (e *execution) BindTurn(id string) error {
 	if id != "" && run.Status == "starting" {
 		run.Status = "running"
 	}
-	e.stateEpoch.Add(1)
 	if err := e.write(e.ctx, func(tx *sql.Tx) error {
 		if multipleTurns {
 			if _, err := tx.Exec("DELETE FROM run_turn_diffs WHERE run_id=?", run.ID); err != nil {
 				return err
 			}
 		}
-		return store.SaveRunSnapshot(tx, &run)
+		return e.saveRunSnapshotTx(tx, &run)
 	}); err != nil {
 		e.dirty = true
 		return err
@@ -281,7 +295,6 @@ func (e *execution) stop(ctx context.Context, pause bool) error {
 	run := e.run
 	run.Status = "cancelling"
 	run.PauseRequested = pause
-	e.stateEpoch.Add(1)
 	if err := e.write(ctx, func(tx *sql.Tx) error {
 		if pause {
 			if err := requireLocalTurn(ctx, tx, run.ID, "Channel messages cannot be paused in Lever"); err != nil {
@@ -293,7 +306,7 @@ func (e *execution) stop(ctx context.Context, pause bool) error {
 				return err
 			}
 		}
-		return store.SaveRunSnapshot(tx, &run)
+		return e.saveRunSnapshotTx(tx, &run)
 	}); err != nil {
 		e.dirty = true
 		return err
@@ -334,9 +347,8 @@ func (e *execution) suspend(ctx context.Context) error {
 	run := e.run
 	run.Status = "cancelling"
 	run.PauseRequested = pause
-	e.stateEpoch.Add(1)
 	if err := e.write(ctx, func(tx *sql.Tx) error {
-		return store.SaveRunSnapshot(tx, &run)
+		return e.saveRunSnapshotTx(tx, &run)
 	}); err != nil {
 		e.suspendForRestart = false
 		e.dirty = true
@@ -449,6 +461,7 @@ func (e *execution) itemLocked(item model.Item) {
 	rawInput := item.ToolInput
 	item.ToolInput = ""
 	e.itemsChanged = true
+	e.itemsGen++
 	prevTerminal := false
 	changed := true
 	found := false
@@ -622,8 +635,7 @@ func (e *execution) TurnDiff(patch string) error {
 			summary.Error = parseErr.Error()
 		}
 		run.TurnDiff = summary
-		e.stateEpoch.Add(1)
-		return store.SaveRunSnapshot(tx, &run)
+		return e.saveRunSnapshotTx(tx, &run)
 	})
 	if err != nil && updated {
 		e.dirty = true
@@ -651,6 +663,7 @@ func (e *execution) commitItems(now time.Time, durable bool) error {
 		return nil
 	}
 	epoch := e.stateEpoch.Load()
+	itemsGen := e.itemsGen
 	wasDirty := e.dirty
 	wasItemsChanged := e.itemsChanged
 	snapshot := e.run
@@ -701,7 +714,7 @@ func (e *execution) commitItems(now time.Time, durable bool) error {
 		return err
 	}
 	if hasItems && !itemsSkipped && e.stateEpoch.Load() == epoch {
-		if !e.finished && !e.itemsChanged && !e.dirty {
+		if !e.finished && e.itemsGen == itemsGen && !e.itemsChanged && !e.dirty {
 			e.run.Items = snapshot.Items
 		}
 		e.syncCheckpointsFromLocked(now, snapshot.Items)
@@ -873,7 +886,6 @@ func (e *execution) Ask(ctx context.Context, r model.Request) (model.Answer, err
 	next.Items = appendTimelineQuestionItem(e.run.Items, r)
 	var deadline time.Time
 	var hasDeadline bool
-	e.stateEpoch.Add(1)
 	err := e.write(ctx, func(tx *sql.Tx) error {
 		var err error
 		deadline, hasDeadline, err = prepareQuestionDeadline(ctx, tx, &r)
@@ -887,7 +899,7 @@ func (e *execution) Ask(ctx context.Context, r model.Request) (model.Answer, err
 WHERE run_id=? AND part='request' AND status NOT IN ('sending','cancelled')`, e.run.ID); err != nil {
 			return err
 		}
-		return store.SaveRunSnapshot(tx, &next)
+		return e.saveRunSnapshotTx(tx, &next)
 	})
 	if err != nil {
 		delete(e.requests, r.ID)

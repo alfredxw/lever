@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"lever/internal/model"
-	"lever/internal/store"
 )
 
 type AgentCreateInput struct {
@@ -95,9 +94,10 @@ func (a *App) createAgentFromRun(ctx context.Context, owner *execution, input Ag
 		}
 		created = model.CreatedAgent{AgentID: saved.ID, Name: saved.Name, RequestKey: input.RequestKey, InputHash: digest}
 		next.CreatedAgents = append(next.CreatedAgents, created)
-		return store.SaveRunSnapshot(tx, &next)
+		return owner.saveRunSnapshotTx(tx, &next)
 	})
 	if err != nil {
+		owner.dirty = true
 		return model.CreatedAgent{}, err
 	}
 	owner.run.CreatedAgents, owner.run.Items = next.CreatedAgents, next.Items

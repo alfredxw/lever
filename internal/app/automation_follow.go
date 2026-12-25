@@ -134,7 +134,7 @@ func (a *App) followNotification(ctx context.Context, owner *execution, in RunNo
 			next.Notifications = append(append([]model.ScriptNotification{}, next.Notifications...), n)
 			next.CustomNotified = true
 			next.Quiet = false
-			if err := store.SaveRunSnapshot(tx, &next); err != nil {
+			if err := owner.saveRunSnapshotTx(tx, &next); err != nil {
 				return err
 			}
 			if err := store.Event(tx, model.Event{Type: "script-notification", ChatID: next.ChatID, SessionID: next.SessionID, RunID: next.ID, ScriptNotification: &n}); err != nil {
@@ -152,6 +152,9 @@ func (a *App) followNotification(ctx context.Context, owner *execution, in RunNo
 		return store.Event(tx, model.Event{Type: "automation-runs"})
 	})
 	if err != nil {
+		if open {
+			owner.dirty = true
+		}
 		return RunNotifyResult{}, err
 	}
 	if open && !result.Deduplicated {

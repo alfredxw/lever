@@ -385,7 +385,7 @@ func (e *execution) SetSteerState(state provider.SteerState) error {
 				return err
 			}
 		}
-		return store.SaveRunSnapshot(tx, &next)
+		return e.saveRunSnapshotTx(tx, &next)
 	})
 	if err == nil {
 		e.run.CanSteer, e.run.SteerPending, e.run.Items = next.CanSteer, next.SteerPending, next.Items
@@ -393,6 +393,8 @@ func (e *execution) SetSteerState(state provider.SteerState) error {
 		if e.run.CanSteer {
 			e.wakeSteer()
 		}
+	} else {
+		e.dirty = true
 	}
 	return err
 }
@@ -440,12 +442,13 @@ func (e *execution) NextSteer() (*provider.Input, error) {
 		next.Items = append(slices.Clone(e.run.Items), model.Item{ID: run.ID, Kind: "user", Status: "running", Message: run.UserMessage()})
 		// The prior delivery signal predates these new instructions.
 		next.TaskCompletionRequested = false
-		return store.SaveRunSnapshot(tx, &next)
+		return e.saveRunSnapshotTx(tx, &next)
 	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
+		e.dirty = true
 		return nil, err
 	}
 	e.run.Items, e.run.TaskCompletionRequested = next.Items, next.TaskCompletionRequested
@@ -502,11 +505,13 @@ func (e *execution) Steered(id string, deliveryErr error) error {
 		if err := store.SaveRun(tx, run); err != nil {
 			return err
 		}
-		return store.SaveRunSnapshot(tx, &next)
+		return e.saveRunSnapshotTx(tx, &next)
 	})
 	if err == nil {
 		e.run.Items = next.Items
 		e.syncCheckpointsLocked(time.Now())
+	} else {
+		e.dirty = true
 	}
 	return err
 }

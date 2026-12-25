@@ -172,8 +172,9 @@ func (e *execution) savePermissionLocked(permission string) error {
 				}
 			}
 		}
-		return store.SaveRunSnapshot(tx, &next)
+		return e.saveRunSnapshotTx(tx, &next)
 	}); err != nil {
+		e.dirty = true
 		e.cancel()
 		return err
 	}
@@ -221,8 +222,9 @@ func (a *App) SetRunApprovals(ctx context.Context, id string, allow bool) error 
 				approved = append(approved, request)
 			}
 		}
-		return store.SaveRunSnapshot(tx, &next)
+		return e.saveRunSnapshotTx(tx, &next)
 	}); err != nil {
+		e.dirty = true
 		return err
 	}
 	e.run.AllowApprovals, e.run.Items = allow, next.Items

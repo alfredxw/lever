@@ -451,9 +451,10 @@ func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, 
 		if newCount == 0 {
 			return nil
 		}
-		return store.SaveRunSnapshot(tx, &next)
+		return owner.saveRunSnapshotTx(tx, &next)
 	})
 	if err != nil {
+		owner.dirty = true
 		owner.mu.Unlock()
 		a.mu.Unlock()
 		return nil, err
