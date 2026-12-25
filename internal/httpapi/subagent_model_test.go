@@ -212,3 +212,77 @@ func TestSubagentWithNamedCollaborator(t *testing.T) {
 		}
 	}
 }
+
+func TestSubagentInheritsConversationFullAccessOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		parentProvider string
+		subProvider    string
+		subModel       string
+		wantPermission string
+	}{
+		{
+			name:           "same provider codex",
+			parentProvider: "codex",
+			subProvider:    "codex",
+			subModel:       "gpt-mini",
+			wantPermission: "full_access",
+		},
+		{
+			name:           "cross provider codex to claude",
+			parentProvider: "codex",
+			subProvider:    "claude",
+			subModel:       "claude-review",
+			wantPermission: "full_access",
+		},
+		{
+			name:           "cross provider codex to pi",
+			parentProvider: "codex",
+			subProvider:    "pi",
+			subModel:       "pi-fast",
+			wantPermission: "full_access",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			catalog, err := f.a.Catalog(t.Context(), tc.subProvider, f.root, false)
+			if err != nil || catalog == nil || len(catalog.Models) == 0 {
+				t.Fatalf("catalog for %s: %v", tc.subProvider, err)
+			}
+			subModel := catalog.Models[0].ID
+			parent := f.agent(tc.parentProvider)
+			// Agent profile default stays restrictive ("ask"), while the user
+			// overrides this conversation to Full Access.
+			parent.Profile.Permission = model.AgentPermissionAsk
+			parent.Profile.SubagentModel = &model.ModelTarget{Provider: tc.subProvider, Model: subModel}
+			f.request("PUT", "/agents/"+parent.ID, parent, 200, &parent)
+			chat := f.chat(parent)
+
+			payload, err := json.Marshal([]mcpCall{
+				{Name: "subagent_start", Arguments: map[string]any{"requestKey": "perf", "task": "profile hot path"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var run model.Run
+			f.request("POST", "/messages", model.SendInput{
+				CommandID: app.ID(),
+				ChatID:    chat.ID,
+				Operation: "main",
+				Text:      "[chat-context] " + string(payload),
+				Selection: &model.Selection{Provider: tc.parentProvider, Model: "gpt-test", Permission: "full_access"},
+			}, 200, &run)
+			f.wait(run.ID, "completed")
+
+			view, err := f.a.Store.ChatDelegations(t.Context(), chat.ID)
+			if err != nil || len(view.Outgoing[run.ID]) != 1 {
+				t.Fatalf("expected 1 managed subagent, got %+v (err=%v)", view, err)
+			}
+			child := f.wait(view.Outgoing[run.ID][0].RunID, "completed")
+			if child.Selection.Provider != tc.subProvider || child.Selection.Model != subModel || child.Selection.Permission != tc.wantPermission {
+				t.Fatalf("subagent selection = %+v, want provider=%s model=%s permission=%s",
+					child.Selection, tc.subProvider, subModel, tc.wantPermission)
+			}
+		})
+	}
+}

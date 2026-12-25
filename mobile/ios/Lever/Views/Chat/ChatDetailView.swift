@@ -1789,6 +1789,8 @@ struct ChatDetailView: View {
                 activeRun: (!effectiveComposeNewTopic && editingQueuedRun == nil) ? activeMainRun : nil,
                 isUpdatingPermission: isUpdatingPermission,
                 onSelectionChanged: { provider, model, effort, speed in
+                    let permToKeep = selectedPermission
+                        ?? ((!effectiveComposeNewTopic && provider == defs.providerId) ? defs.permission : nil)
                     store.saveComposerSelection(
                         deviceId: route.deviceId,
                         agentId: route.agentId,
@@ -1798,9 +1800,12 @@ struct ChatDetailView: View {
                         model: model,
                         effort: effort,
                         speed: speed,
-                        permission: selectedPermission,
+                        permission: permToKeep,
                         agentRecord: agentRecord
                     )
+                    if effectiveComposeNewTopic || snapshot.mainSession == nil {
+                        persistCurrentDraft(immediate: false)
+                    }
                 },
                 onSelectPermission: { permission, liveRun in
                     handlePermissionSelection(permission, liveRun: liveRun)
@@ -1886,6 +1891,8 @@ struct ChatDetailView: View {
                 activeRun: (!effectiveComposeNewTopic && editingQueuedRun == nil) ? activeMainRun : nil,
                 isUpdatingPermission: isUpdatingPermission,
                 onModelSelectionChanged: { provider, model, effort, speed in
+                    let permToKeep = selectedPermission
+                        ?? ((!effectiveComposeNewTopic && provider == defs.providerId) ? defs.permission : nil)
                     store.saveComposerSelection(
                         deviceId: route.deviceId,
                         agentId: route.agentId,
@@ -1895,9 +1902,12 @@ struct ChatDetailView: View {
                         model: model,
                         effort: effort,
                         speed: speed,
-                        permission: selectedPermission,
+                        permission: permToKeep,
                         agentRecord: agentRecord
                     )
+                    if effectiveComposeNewTopic || snapshot.mainSession == nil {
+                        persistCurrentDraft(immediate: false)
+                    }
                 },
                 onSelectPermission: { permission, liveRun in
                     handlePermissionSelection(permission, liveRun: liveRun)
@@ -3352,6 +3362,13 @@ struct ChatDetailView: View {
             }
             return composeNewTopic
         }()
+        let draftPerm = (effectiveComposeNewTopic || snapshot.mainSession == nil)
+            ? selectedPermission?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        let cleanDraftPerm = (draftPerm?.isEmpty == false) ? draftPerm : nil
+        let cleanDraftPermProvider = cleanDraftPerm != nil
+            ? (selectedProviderId ?? resolvedComposerModel.providerId)
+            : nil
         return ComposerDraft(
             text: composerText,
             composeNewTopic: savedComposeNewTopic,
@@ -3362,7 +3379,9 @@ struct ChatDetailView: View {
             afterRunIds: afterRunIds,
             comparisonAgents: comparisonAgentIds,
             comparisonSharedScope: comparisonSharedScope ? true : nil,
-            updatedAt: Date().timeIntervalSince1970
+            updatedAt: Date().timeIntervalSince1970,
+            permission: cleanDraftPerm,
+            permissionProvider: cleanDraftPermProvider
         )
     }
 
@@ -3391,6 +3410,14 @@ struct ChatDetailView: View {
             comparisonAgentIds = draft.comparisonAgents
             comparisonSharedScope = draft.comparisonSharedScope ?? false
             comparisonSelections = [:]
+            if let dp = draft.permission?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !dp.isEmpty,
+               (draft.composeNewTopic || isAllTopicsMode || chatId == nil) {
+                let currentProv = selectedProviderId ?? composerDefaults.providerId
+                if draft.permissionProvider == nil || draft.permissionProvider == currentProv {
+                    selectedPermission = dp
+                }
+            }
         } else {
             composerText = ""
             composeNewTopic = isAllTopicsMode
@@ -3675,11 +3702,15 @@ struct ChatDetailView: View {
     }
 
     private func buildSelection() -> ModelSelection? {
+        let defs = composerDefaults
         let explicitPerm = selectedPermission?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sessionPerm = (!effectiveComposeNewTopic && selectedProviderId == nil) ? composerDefaults.permission : nil
-        let perm = (explicitPerm?.isEmpty == false) ? explicitPerm : ((sessionPerm?.isEmpty == false && composerDefaults.isRemembered) ? sessionPerm : nil)
+        let sameProviderAsDefault = selectedProviderId == nil || selectedProviderId == defs.providerId
+        let sessionPerm = (!effectiveComposeNewTopic && sameProviderAsDefault) ? defs.permission : nil
+        let perm = (explicitPerm?.isEmpty == false)
+            ? explicitPerm
+            : ((sessionPerm?.isEmpty == false && defs.isRemembered) ? sessionPerm : nil)
         let hasOverride = selectedProviderId != nil || selectedModelId != nil || selectedEffort != nil || selectedSpeed != nil || perm != nil
-        guard hasOverride || composerDefaults.isRemembered else { return nil }
+        guard hasOverride || defs.isRemembered else { return nil }
         let modelState = resolvedComposerModel
         let speed = selectedSpeed ?? modelState.speed
         return ModelSelection(
@@ -3698,7 +3729,7 @@ struct ChatDetailView: View {
         let mod = selectedModelId ?? modelState.modelId ?? agentRecord?.model ?? ""
         let eff = selectedEffort ?? modelState.effort
         let spd = selectedSpeed ?? modelState.speed
-        let targetSessionId = composeNewTopic ? nil : snapshot.mainSession?.id
+        let targetSessionId = effectiveComposeNewTopic ? nil : snapshot.mainSession?.id
 
         if let liveRun, let cid = currentChatId ?? liveRun.chatId {
             isUpdatingPermission = true
@@ -3738,16 +3769,35 @@ struct ChatDetailView: View {
             }
         } else {
             selectedPermission = permission
-            store.saveSessionPermission(
-                deviceId: route.deviceId,
-                sessionId: targetSessionId,
-                baseRunSequence: latestMainRunSequence,
-                provider: prov,
-                model: mod,
-                effort: eff,
-                speed: spd,
-                permission: permission
+            if let targetSessionId {
+                store.saveSessionPermission(
+                    deviceId: route.deviceId,
+                    sessionId: targetSessionId,
+                    baseRunSequence: latestMainRunSequence,
+                    provider: prov,
+                    model: mod,
+                    effort: eff,
+                    speed: spd,
+                    permission: permission
+                )
+            } else {
+                persistCurrentDraft(immediate: true)
+            }
+            let activeNonLiveRun: ArchiveRecord? = (!effectiveComposeNewTopic && editingQueuedRun == nil) ? activeMainRun : nil
+            let matchesRunningTurn = activeNonLiveRun != nil
+                && (activeNonLiveRun?.status == "running" || activeNonLiveRun?.status == "waiting_user")
+                && activeNonLiveRun?.provider == prov
+            let cat = PermissionHelper.effectiveCatalog(
+                for: effectiveProviderCatalog,
+                fallbackProviderType: effectiveProviderId,
+                globalMode: store.effectiveGlobalPermissionMode(for: route.deviceId)
             )
+            let label = PermissionHelper.label(providerType: cat.providerType, optionId: permission, fallbackName: cat.find(permission)?.name)
+            if matchesRunningTurn {
+                store.showBanner(L("已设为「\(label)」，下条消息生效", "Permission set to “\(label)” (applies next message)"))
+            } else {
+                store.showBanner(L("已设为「\(label)」", "Permission set to “\(label)”"))
+            }
         }
     }
 
@@ -5124,6 +5174,8 @@ struct ChatDetailView: View {
             topicFilter = .all
         }
         let selection = buildSelection()
+        let savedPermission = selectedPermission
+        let savedPermissionProvider = selectedProviderId ?? resolvedComposerModel.providerId
         let savedAttachments = draftAttachments
         let savedReferences = draftReferences
         let savedAfterIds = (afterRunIds?.isEmpty == false) ? afterRunIds : nil
@@ -5163,6 +5215,9 @@ struct ChatDetailView: View {
         draftReferences = []
         quotedMessage = nil
         afterRunIds = nil
+        if sendAsNewTopic {
+            selectedPermission = nil
+        }
         store.clearComposerDraft(
             forKey: sourceDraftKey,
             isChatComposer: true,
@@ -5245,7 +5300,9 @@ struct ChatDetailView: View {
                     references: savedReferences,
                     attachments: savedAttachments.compactMap(\.persisted),
                     afterRunIds: savedAfterIds,
-                    updatedAt: Date().timeIntervalSince1970
+                    updatedAt: Date().timeIntervalSince1970,
+                    permission: sendAsNewTopic ? savedPermission : nil,
+                    permissionProvider: (sendAsNewTopic && savedPermission != nil) ? savedPermissionProvider : nil
                 )
                 store.saveComposerDraft(restoredDraft, forKey: sourceDraftKey, isChatComposer: true, immediate: true)
                 if activeDraftKey == sourceDraftKey {
@@ -5253,6 +5310,9 @@ struct ChatDetailView: View {
                     draftAttachments = savedAttachments
                     draftReferences = savedReferences
                     afterRunIds = savedAfterIds
+                    if sendAsNewTopic {
+                        selectedPermission = savedPermission
+                    }
                 }
                 inlineError = error.localizedDescription
             }

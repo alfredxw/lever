@@ -752,7 +752,8 @@ fun ChatDetailScreen(
             defaultModelId = timeline.mainModel ?: agent?.model,
             defaultEffort = timeline.mainEffort ?: agent?.effort,
             defaultSpeed = timeline.mainSpeed.ifEmpty { agent?.resolvedSpeed.orEmpty() },
-            defaultPermission = timeline.mainPermission ?: agent?.permission,
+            defaultPermission = timeline.mainPermission,
+            agentPermissionPolicy = agent?.permission,
             activeRun = timeline.mainActiveRun,
             store = store,
             onSend = { text, newTopic, attachments, references, selection ->

@@ -350,6 +350,36 @@ func delegationPermissionLimit(ctx context.Context, q store.Queryer, parent *exe
 	return mode, nil
 }
 
+// managedSubagentSelection matches the active conversation's permission for a
+// managed subagent of the same Agent, even when the Agent profile default is
+// more restrictive than the current conversation (e.g. a per-chat Full Access
+// override). Mirrors backgroundTopicSelection in topics.go.
+func managedSubagentSelection(ctx context.Context, q store.Queryer, parent *execution, sub *model.ModelTarget, scope model.Scope, maxPerm string) (model.Selection, error) {
+	parent.mu.Lock()
+	parentPerm := parent.run.Selection.Permission
+	parent.mu.Unlock()
+
+	sel := model.Selection{Provider: sub.Provider, Model: sub.Model}
+	if sub.Provider == parent.provider.ID {
+		sel.Permission = parentPerm
+		return sel, nil
+	}
+	config, err := configuredProvider(ctx, q, sub.Provider)
+	if err != nil {
+		return sel, err
+	}
+	catalog, err := cachedCatalogForProvider(ctx, q, config, scope)
+	if err != nil {
+		return sel, err
+	}
+	permission, ok := provider.CapPermission(config, catalog, "", maxPerm)
+	if !ok {
+		return sel, invalid("The subagent runtime has no permission mode within the current conversation's limit")
+	}
+	sel.Permission = permission
+	return sel, nil
+}
+
 func findDelegationRule(rules []model.DelegationRule, deviceID, agentID string) (model.DelegationRule, bool) {
 	for _, rule := range rules {
 		if rule.DeviceID == deviceID && rule.AgentID == agentID {
@@ -969,7 +999,15 @@ func (a *App) startDelegation(ctx context.Context, parent *execution, in delegat
 	depthLimit := min(parent.delegationMaxDepth, model.MaxDelegationHops)
 	var selection *model.Selection
 	if sub != nil {
-		selection = &model.Selection{Provider: sub.Provider, Model: sub.Model}
+		subScope := parent.session.Scope
+		if delegationScope != nil {
+			subScope = delegationScope.scope
+		}
+		sel, err := managedSubagentSelection(ctx, a.Store.DB, parent, sub, subScope, maxPerm)
+		if err != nil {
+			return d, err
+		}
+		selection = &sel
 		chatMode, quiet, depthLimit = model.DelegationChatModeBySender, true, 1
 	}
 	quietFailure := quiet && autoWake

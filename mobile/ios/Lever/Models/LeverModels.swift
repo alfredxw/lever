@@ -389,6 +389,8 @@ struct ComposerDraft: Codable, Sendable, Equatable {
     var comparisonAgents: [String]? = nil
     var comparisonSharedScope: Bool? = nil
     var updatedAt: TimeInterval = 0
+    var permission: String? = nil
+    var permissionProvider: String? = nil
 
     var hasInput: Bool {
         text.hasNonWhitespace
@@ -399,7 +401,7 @@ struct ComposerDraft: Codable, Sendable, Equatable {
     func shouldPersist(isChatComposer: Bool) -> Bool {
         if hasInput { return true }
         if side == true || afterRunIds != nil || comparisonAgents != nil { return true }
-        if isChatComposer && (composeNewTopic || workingCopyId != nil) { return true }
+        if isChatComposer && (composeNewTopic || workingCopyId != nil || permission != nil) { return true }
         return false
     }
 
@@ -413,6 +415,8 @@ struct ComposerDraft: Codable, Sendable, Equatable {
             && afterRunIds == other.afterRunIds
             && comparisonAgents == other.comparisonAgents
             && comparisonSharedScope == other.comparisonSharedScope
+            && permission == other.permission
+            && permissionProvider == other.permissionProvider
     }
 
     var previewText: String {

@@ -511,7 +511,7 @@ struct ModelPickerSheetView: View {
                     )
                     let baseDetail = PermissionHelper.detail(providerType: cat.providerType, option: opt)
                     let subtitle: String = {
-                        if matchingActiveRun != nil && opt.nextTurnOnly == true {
+                        if matchingActiveRun != nil && (livePermissionRun == nil || opt.nextTurnOnly == true) {
                             return baseDetail.isEmpty ? L("下条消息生效", "Applies next message") : L("\(baseDetail)（下条消息生效）", "\(baseDetail) (applies next message)")
                         }
                         return baseDetail

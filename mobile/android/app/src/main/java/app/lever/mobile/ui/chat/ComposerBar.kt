@@ -105,6 +105,7 @@ fun ComposerBar(
     defaultEffort: String?,
     defaultSpeed: String?,
     defaultPermission: String?,
+    agentPermissionPolicy: String? = null,
     activeRun: ArchiveRecord?,
     store: LeverStore,
     onSend: (
@@ -225,7 +226,9 @@ fun ComposerBar(
     }
     var selectedEffort by remember(draftKey, defaultEffort) { mutableStateOf(defaultEffort) }
     var selectedSpeed by remember(draftKey, defaultSpeed) { mutableStateOf(defaultSpeed) }
-    var selectedPermission by remember(draftKey, defaultPermission) { mutableStateOf(defaultPermission) }
+    var selectedPermission by remember(draftKey, defaultPermission) {
+        mutableStateOf(defaultPermission?.takeIf { it.isNotBlank() })
+    }
     var preferSteer by remember(draftKey, activeRun?.id) { mutableStateOf(activeRun?.canSteer == true) }
     var showModelSheet by remember { mutableStateOf(false) }
 
@@ -1147,7 +1150,7 @@ fun ComposerBar(
                                     model = selectedModelId,
                                     effort = selectedEffort,
                                     speed = selectedSpeed,
-                                    permission = selectedPermission,
+                                    permission = selectedPermission?.takeIf { it.isNotBlank() },
                                 )
                                 val sideCallback = if (sideMode) onSendSide else null
                                 val payloadText = if (sideCallback != null) effectiveText else text
@@ -1384,6 +1387,13 @@ fun ComposerBar(
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(if (picked) colors.userBubbleBg else colors.surfaceInset)
                                     .iosPressClickable {
+                                        if (p.id != selectedProviderId) {
+                                            selectedPermission = mapAndroidPermission(
+                                                permission = selectedPermission,
+                                                from = activeProvider,
+                                                to = p,
+                                            )
+                                        }
                                         selectedProviderId = p.id
                                         selectedModelId = p.models?.firstOrNull()?.id
                                         refreshError = null
@@ -1599,20 +1609,35 @@ fun ComposerBar(
                     }
                 }
 
-                // Permission options (live-mutable when activeRun.permissionMutable == true)
+                // Permission options (live-mutable when activeRun.permissionMutable == true and option is not nextTurnOnly)
                 val perms = activeProvider?.permissions.orEmpty()
                 if (perms.isNotEmpty()) {
-                    val canLiveSwitch = activeRun != null && activeRun.permissionMutable == true && !chatId.isNullOrEmpty()
+                    val effectivePermission = resolveAndroidEffectivePermission(
+                        provider = activeProvider,
+                        explicitPermission = selectedPermission,
+                        agentPolicy = agentPermissionPolicy,
+                    )
+                    val isRunningSameProvider = !(isChatComposer && composeNewTopic) &&
+                        !isLaunchingNewTopic &&
+                        activeRun != null &&
+                        (activeRun.status == "running" || activeRun.status == "waiting_user") &&
+                        activeRun.provider == selectedProviderId
+                    val canLiveRun = isRunningSameProvider && activeRun?.permissionMutable == true && !chatId.isNullOrEmpty()
                     Text(
-                        text = if (canLiveSwitch) L("审批模式（本轮实时生效）", "Approval Mode (applies live)") else L("审批模式", "Approval Mode"),
+                        text = when {
+                            canLiveRun -> L("审批模式（支持实时切换）", "Approval Mode (live switch)")
+                            isRunningSameProvider -> L("审批模式（下条消息生效）", "Approval Mode (applies next message)")
+                            else -> L("审批模式", "Approval Mode")
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.inkSecondary,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                         perms.forEach { perm ->
-                            val picked = perm.id == selectedPermission
+                            val picked = perm.id == effectivePermission
+                            val permLabel = perm.name ?: perm.id
                             Text(
-                                text = perm.name ?: perm.id,
+                                text = permLabel,
                                 fontSize = 12.5.sp,
                                 color = if (picked) colors.userBubbleInk else colors.inkPrimary,
                                 modifier = Modifier
@@ -1621,8 +1646,11 @@ fun ComposerBar(
                                     .iosPressClickable {
                                         LeverHaptics.light(view)
                                         selectedPermission = perm.id
-                                        if (canLiveSwitch && !chatId.isNullOrEmpty()) {
+                                        val canLiveOption = canLiveRun && perm.nextTurnOnly != true
+                                        if (canLiveOption && !chatId.isNullOrEmpty()) {
                                             store.setRunPermission(deviceId, chatId, isPrivate, activeRun!!.id, perm.id)
+                                        } else if (isRunningSameProvider) {
+                                            store.showBanner(L("已设为「$permLabel」，下条消息生效", "Permission set to “$permLabel” (applies next message)"))
                                         }
                                     }
                                     .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1633,4 +1661,41 @@ fun ComposerBar(
             }
         }
     }
+}
+
+private fun resolveAndroidEffectivePermission(
+    provider: ProviderCatalog?,
+    explicitPermission: String?,
+    agentPolicy: String?,
+): String? {
+    val allPerms = provider?.permissions.orEmpty() + provider?.legacyPermissions.orEmpty()
+    val trimmedExplicit = explicitPermission?.trim().orEmpty()
+    if (trimmedExplicit.isNotEmpty() && (allPerms.isEmpty() || allPerms.any { it.id == trimmedExplicit })) {
+        return trimmedExplicit
+    }
+    val trimmedPolicy = agentPolicy?.trim().orEmpty()
+    if (trimmedPolicy.isNotEmpty()) {
+        provider?.policyPermissions?.get(trimmedPolicy)?.takeIf { it.isNotBlank() }?.let { return it }
+        allPerms.firstOrNull { it.id == trimmedPolicy || it.mode == trimmedPolicy }?.let { return it.id }
+    }
+    return provider?.defaultPermission?.takeIf { it.isNotBlank() }
+}
+
+private fun mapAndroidPermission(
+    permission: String?,
+    from: ProviderCatalog?,
+    to: ProviderCatalog?,
+): String? {
+    val trimmed = permission?.trim().orEmpty()
+    if (trimmed.isEmpty() || to == null) return null
+    val sourceAll = from?.permissions.orEmpty() + from?.legacyPermissions.orEmpty()
+    val targetAll = to.permissions.orEmpty() + to.legacyPermissions.orEmpty()
+    if (targetAll.isEmpty()) return null
+    val sourceOpt = sourceAll.firstOrNull { it.id == trimmed }
+    val sourceMode = (sourceOpt?.mode ?: trimmed).trim().lowercase()
+    if (sourceMode.isNotEmpty()) {
+        to.policyPermissions?.get(sourceMode)?.takeIf { it.isNotBlank() }?.let { return it }
+        targetAll.firstOrNull { it.mode?.lowercase() == sourceMode || it.id.lowercase() == sourceMode }?.let { return it.id }
+    }
+    return null
 }

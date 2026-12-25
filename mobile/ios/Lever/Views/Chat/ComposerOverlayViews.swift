@@ -317,13 +317,13 @@ enum PermissionHelper {
                 let all = perms + legacy
                 if let m = matchOption(all, prefs: ["ask", "request_review", "default"]) { policyMap["ask"] = m.id }
                 if let m = matchOption(all, prefs: ["auto", "auto_review", "accept_edits", "auto_edit", "workspace_edit"]) { policyMap["auto"] = m.id }
-                if let m = matchOption(all, prefs: ["full_access", "bypass_permissions", "yolo", "turbo"]) { policyMap["full_access"] = m.id }
+                if let m = matchOption(all, prefs: ["full_access", "bypass_permissions", "danger_full_access", "yolo", "turbo", "unrestricted", "allow_all"]) { policyMap["full_access"] = m.id }
                 if let m = matchOption(all, prefs: ["read_only", "plan", "request_review", "ask"]) { policyMap["read_only"] = m.id }
             }
             var defPerm = catalog?.defaultPermission ?? ""
             if defPerm.isEmpty {
                 let prefs = isYOLO
-                    ? ["full_access", "bypass_permissions", "yolo", "turbo", "auto", "auto_review", "accept_edits"]
+                    ? ["full_access", "bypass_permissions", "danger_full_access", "yolo", "turbo", "unrestricted", "allow_all", "auto", "auto_review", "accept_edits"]
                     : ["auto", "auto_review", "accept_edits", "auto_edit", "workspace_edit"]
                 defPerm = matchOption(perms, prefs: prefs)?.id ?? perms.first?.id ?? ""
             }

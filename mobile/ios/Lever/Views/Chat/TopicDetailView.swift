@@ -1418,6 +1418,8 @@ struct TopicDetailView: View {
                 activeRun: (!isLaunchingNewTopic && editingQueuedRun == nil) ? activeTopicRun : nil,
                 isUpdatingPermission: isUpdatingPermission,
                 onSelectionChanged: { provider, model, effort, speed in
+                    let permToKeep = selectedPermission
+                        ?? ((!isLaunchingNewTopic && provider == defs.providerId) ? defs.permission : nil)
                     store.saveComposerSelection(
                         deviceId: route.deviceId,
                         agentId: route.agentId,
@@ -1427,9 +1429,12 @@ struct TopicDetailView: View {
                         model: model,
                         effort: effort,
                         speed: speed,
-                        permission: selectedPermission,
+                        permission: permToKeep,
                         agentRecord: agentRecord
                     )
+                    if isLaunchingNewTopic {
+                        persistCurrentDraft(immediate: false)
+                    }
                 },
                 onSelectPermission: { permission, liveRun in
                     handlePermissionSelection(permission, liveRun: liveRun)
@@ -1582,6 +1587,8 @@ struct TopicDetailView: View {
                 activeRun: (!isLaunchingNewTopic && !isSideMode && editingQueuedRun == nil) ? activeTopicRun : nil,
                 isUpdatingPermission: isUpdatingPermission,
                 onModelSelectionChanged: { provider, model, effort, speed in
+                    let permToKeep = selectedPermission
+                        ?? ((!isLaunchingNewTopic && provider == defs.providerId) ? defs.permission : nil)
                     store.saveComposerSelection(
                         deviceId: route.deviceId,
                         agentId: route.agentId,
@@ -1591,9 +1598,12 @@ struct TopicDetailView: View {
                         model: model,
                         effort: effort,
                         speed: speed,
-                        permission: selectedPermission,
+                        permission: permToKeep,
                         agentRecord: agentRecord
                     )
+                    if isLaunchingNewTopic {
+                        persistCurrentDraft(immediate: false)
+                    }
                 },
                 onSelectPermission: { permission, liveRun in
                     handlePermissionSelection(permission, liveRun: liveRun)
@@ -2202,6 +2212,12 @@ struct TopicDetailView: View {
             draftReferences = draft.references
             draftAttachments = draft.attachments.map(DraftAttachmentItem.fromPersisted)
             afterRunIds = draft.afterRunIds
+            if let dp = draft.permission?.trimmingCharacters(in: .whitespacesAndNewlines), !dp.isEmpty {
+                let currentProv = selectedProviderId ?? composerDefaults.providerId
+                if draft.permissionProvider == nil || draft.permissionProvider == currentProv {
+                    selectedPermission = dp
+                }
+            }
         } else {
             replyText = ""
             selectedWorkingCopyId = nil
@@ -2362,6 +2378,11 @@ struct TopicDetailView: View {
                 }
                 return true
             }()
+            let draftPerm = selectedPermission?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanDraftPerm = (draftPerm?.isEmpty == false) ? draftPerm : nil
+            let cleanDraftPermProvider = cleanDraftPerm != nil
+                ? (selectedProviderId ?? resolvedComposerModel.providerId)
+                : nil
             return ComposerDraft(
                 text: replyText,
                 composeNewTopic: savedComposeNewTopic,
@@ -2371,7 +2392,9 @@ struct TopicDetailView: View {
                 afterRunIds: afterRunIds,
                 comparisonAgents: existing?.comparisonAgents,
                 comparisonSharedScope: existing?.comparisonSharedScope,
-                updatedAt: Date().timeIntervalSince1970
+                updatedAt: Date().timeIntervalSince1970,
+                permission: cleanDraftPerm,
+                permissionProvider: cleanDraftPermProvider
             )
         }
         return ComposerDraft(
@@ -2890,11 +2913,15 @@ struct TopicDetailView: View {
     }
 
     private func buildSelection() -> ModelSelection? {
+        let defs = composerDefaults
         let explicitPerm = selectedPermission?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sessionPerm = (!isLaunchingNewTopic && selectedProviderId == nil) ? composerDefaults.permission : nil
-        let perm = (explicitPerm?.isEmpty == false) ? explicitPerm : ((sessionPerm?.isEmpty == false && composerDefaults.isRemembered) ? sessionPerm : nil)
+        let sameProviderAsDefault = selectedProviderId == nil || selectedProviderId == defs.providerId
+        let sessionPerm = (!isLaunchingNewTopic && sameProviderAsDefault) ? defs.permission : nil
+        let perm = (explicitPerm?.isEmpty == false)
+            ? explicitPerm
+            : ((sessionPerm?.isEmpty == false && defs.isRemembered) ? sessionPerm : nil)
         let hasOverride = selectedProviderId != nil || selectedModelId != nil || selectedEffort != nil || selectedSpeed != nil || perm != nil
-        guard hasOverride || composerDefaults.isRemembered else { return nil }
+        guard hasOverride || defs.isRemembered else { return nil }
         let modelState = resolvedComposerModel
         let speed = selectedSpeed ?? modelState.speed
         return ModelSelection(
@@ -2963,6 +2990,23 @@ struct TopicDetailView: View {
                     speed: spd,
                     permission: permission
                 )
+            } else {
+                persistCurrentDraft(immediate: true)
+            }
+            let activeNonLiveRun: ArchiveRecord? = (!isLaunchingNewTopic && editingQueuedRun == nil) ? activeTopicRun : nil
+            let matchesRunningTurn = activeNonLiveRun != nil
+                && (activeNonLiveRun?.status == "running" || activeNonLiveRun?.status == "waiting_user")
+                && activeNonLiveRun?.provider == prov
+            let cat = PermissionHelper.effectiveCatalog(
+                for: effectiveProviderCatalog,
+                fallbackProviderType: effectiveProviderId,
+                globalMode: store.effectiveGlobalPermissionMode(for: route.deviceId)
+            )
+            let label = PermissionHelper.label(providerType: cat.providerType, optionId: permission, fallbackName: cat.find(permission)?.name)
+            if matchesRunningTurn {
+                store.showBanner(L("已设为「\(label)」，下条消息生效", "Permission set to “\(label)” (applies next message)"))
+            } else {
+                store.showBanner(L("已设为「\(label)」", "Permission set to “\(label)”"))
             }
         }
     }
@@ -3757,6 +3801,8 @@ struct TopicDetailView: View {
         let sourceDraftKey = activeDraftKey
         let existingDraft = store.composerDraft(forKey: sourceDraftKey)
         let selection = buildSelection()
+        let savedPermission = selectedPermission
+        let savedPermissionProvider = selectedProviderId ?? resolvedComposerModel.providerId
         let savedAttachments = draftAttachments
         let savedReferences = draftReferences
         let savedAfterIds = (afterRunIds?.isEmpty == false) ? afterRunIds : nil
@@ -3783,6 +3829,7 @@ struct TopicDetailView: View {
         draftReferences = []
         quotedMessage = nil
         afterRunIds = nil
+        selectedPermission = nil
         store.clearComposerDraft(
             forKey: sourceDraftKey,
             isChatComposer: true,
@@ -3877,7 +3924,9 @@ struct TopicDetailView: View {
                     afterRunIds: savedAfterIds,
                     comparisonAgents: existingDraft?.comparisonAgents,
                     comparisonSharedScope: existingDraft?.comparisonSharedScope,
-                    updatedAt: Date().timeIntervalSince1970
+                    updatedAt: Date().timeIntervalSince1970,
+                    permission: savedPermission,
+                    permissionProvider: savedPermission != nil ? savedPermissionProvider : nil
                 )
                 store.saveComposerDraft(
                     restoredDraft,
@@ -3891,6 +3940,7 @@ struct TopicDetailView: View {
                     draftAttachments = savedAttachments
                     draftReferences = savedReferences
                     afterRunIds = savedAfterIds
+                    selectedPermission = savedPermission
                 }
                 inlineError = error.localizedDescription
             }

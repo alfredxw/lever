@@ -829,7 +829,8 @@ fun TopicDetailScreen(
             defaultModelId = if (isLaunchingNewTopic) agent?.model else (topic?.model ?: agent?.model),
             defaultEffort = if (isLaunchingNewTopic) agent?.effort else (topic?.effort ?: agent?.effort),
             defaultSpeed = if (isLaunchingNewTopic) agent?.resolvedSpeed else (topic?.speed ?: agent?.resolvedSpeed),
-            defaultPermission = if (isLaunchingNewTopic) agent?.permission else (topic?.permission ?: agent?.permission),
+            defaultPermission = if (isLaunchingNewTopic) null else topic?.permission,
+            agentPermissionPolicy = agent?.permission,
             activeRun = if (isLaunchingNewTopic) null else topic?.activeRun,
             store = store,
             onSend = { text, _, attachments, references, selection ->
