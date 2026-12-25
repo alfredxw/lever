@@ -41,7 +41,7 @@ import {
   deviceDraftPrefix,
 } from "@/features/chat/composerDraft";
 import type { WorkspaceTool } from "@/features/settings/Preferences";
-import { flushDirtyClientNoteDrafts } from "@/features/tasks/useTaskNote";
+import { flushDirtyClientNoteDrafts } from "@/api/noteDraftLifecycle";
 
 export const LOCAL_HOST_ID = "local" as const;
 export type HostId = typeof LOCAL_HOST_ID | (string & {});

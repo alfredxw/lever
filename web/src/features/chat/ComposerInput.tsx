@@ -1,4 +1,5 @@
 import {
+  memo,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -84,6 +85,8 @@ const movedSelections = new WeakMap<JSONContent, { from: number; to: number }>()
 export type ComposerInputHandle = {
   focus: (position?: "end") => void;
   rememberSelection: () => void;
+  getContent: () => JSONContent | null;
+  flush: () => void;
 };
 
 type Trigger = ComposerTrigger & { passive?: boolean };
@@ -96,7 +99,7 @@ type Actions = {
   runApprovals?: { allowed: boolean; toggle: () => void };
 };
 
-export function ComposerInput({
+export const ComposerInput = memo(function ComposerInput({
   agentId,
   chatId,
   draftAgentId,
@@ -707,27 +710,60 @@ export function ComposerInput({
     return false;
   }
 
-  const editor: Editor | null = useEditor({
-    extensions,
-    content: value,
-    editable: !disabled,
-    autofocus: autoFocus ? "end" : false,
-    editorProps: {
+  const initialContentRef = useRef(value);
+  const initialDisabledRef = useRef(disabled);
+  const initialAutoFocusRef = useRef(autoFocus);
+  const handlersRef = useRef({
+    handleKeyDown,
+    onFiles,
+    onPasteLargeText,
+    onChange,
+    locate,
+    compositionEvents,
+  });
+  handlersRef.current = {
+    handleKeyDown,
+    onFiles,
+    onPasteLargeText,
+    onChange,
+    locate,
+    compositionEvents,
+  };
+  const editorRef = useRef<Editor | null>(null);
+  const pendingEmitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dirtyDocRef = useRef(false);
+  const lastWasEmptyRef = useRef(empty);
+  lastWasEmptyRef.current = empty;
+
+  const emitNow = (ed: Editor | null) => {
+    if (pendingEmitTimerRef.current !== null) {
+      clearTimeout(pendingEmitTimerRef.current);
+      pendingEmitTimerRef.current = null;
+    }
+    if (!ed || !dirtyDocRef.current) return;
+    dirtyDocRef.current = false;
+    const next = ed.getJSON();
+    lastEmittedValue.current = next;
+    handlersRef.current.onChange(next);
+  };
+
+  // Memoize editorProps so TipTap's useEditor never sees changed options and
+  // avoids calling view.setProps() + view.updateState() on every keystroke.
+  const stableEditorProps = useMemo(
+    () => ({
       attributes: {
         role: "textbox",
         "aria-multiline": "true",
-        "aria-label": label,
-        "aria-autocomplete": suggestions ? "list" : "none",
-        "aria-haspopup": suggestions ? "listbox" : "false",
-        "aria-controls": menuOpen && !browser ? listId : "",
-        "aria-activedescendant":
-          menuOpen && !browser && selected ? `${listId}-${selectedIndex}` : "",
-        "aria-disabled": String(!!disabled),
         class: "prompt-editor",
         "data-slot": "input-group-control",
       },
-      handleKeyDown: (_view, event) => handleKeyDown(event),
-      handleClick: (view, _pos, event) => {
+      handleKeyDown: (_view: EditorView, event: KeyboardEvent) => {
+        if (event.key === "Enter" && !event.shiftKey) {
+          emitNow(editorRef.current);
+        }
+        return handlersRef.current.handleKeyDown(event);
+      },
+      handleClick: (view: EditorView, _pos: number, event: MouseEvent) => {
         if (event.button !== 0 || event.altKey || !view.editable) return false;
         const element =
           event.target instanceof Element
@@ -743,30 +779,54 @@ export function ComposerInput({
         window.open(link.href, link.target || "_blank", "noopener,noreferrer");
         return true;
       },
-      handleDOMEvents: compositionEvents,
-      clipboardTextSerializer: (slice) =>
+      handleDOMEvents: {
+        compositionstart: (view: EditorView, event: Event) =>
+          handlersRef.current.compositionEvents.compositionstart?.(
+            view,
+            event as CompositionEvent,
+          ) ?? false,
+        compositionend: (view: EditorView, event: Event) =>
+          handlersRef.current.compositionEvents.compositionend?.(
+            view,
+            event as CompositionEvent,
+          ) ?? false,
+        keydown: (view: EditorView, event: Event) =>
+          handlersRef.current.compositionEvents.keydown?.(
+            view,
+            event as KeyboardEvent,
+          ) ?? false,
+      },
+      clipboardTextSerializer: (slice: Slice) =>
         serializePrompt({ type: "doc", content: slice.content.toJSON() }).text,
-      handleDrop: (_view, event, _slice, moved) => {
-        if (moved || !onFiles || !hasDraggedFiles(event.dataTransfer))
+      handleDrop: (
+        _view: EditorView,
+        event: DragEvent,
+        _slice: Slice,
+        moved: boolean,
+      ) => {
+        const currentOnFiles = handlersRef.current.onFiles;
+        if (moved || !currentOnFiles || !hasDraggedFiles(event.dataTransfer))
           return false;
         event.preventDefault();
         return true;
       },
-      handlePaste: (view, event) => {
+      handlePaste: (view: EditorView, event: ClipboardEvent) => {
         const bypassAutoAttachment = consumePasteAsTextShortcut();
         const data = event.clipboardData;
         if (!data) return false;
         const text = data.getData("text/plain");
+        const currentOnFiles = handlersRef.current.onFiles;
+        const currentOnPasteLargeText = handlersRef.current.onPasteLargeText;
         if (data.files.length && !(bypassAutoAttachment && text)) {
           event.preventDefault();
-          onFiles?.(Array.from(data.files));
+          currentOnFiles?.(Array.from(data.files));
           return true;
         }
         const html = data.getData("text/html");
         if (
           !bypassAutoAttachment &&
           text &&
-          onPasteLargeText &&
+          currentOnPasteLargeText &&
           !hasLeverReferenceHtml(html)
         ) {
           const pastedBytes = utf8ByteLength(text);
@@ -802,14 +862,15 @@ export function ComposerInput({
               bypassAutoAttachment,
               wouldExceedInputLimit,
             }) === "attachment" &&
-            onPasteLargeText(text, { wouldExceedInputLimit })
+            currentOnPasteLargeText(text, { wouldExceedInputLimit })
           ) {
             event.preventDefault();
             return true;
           }
         }
+        const ed = editorRef.current;
         const inCode =
-          editor?.isActive("codeBlock") || editor?.isActive("code") || false;
+          ed?.isActive("codeBlock") || ed?.isActive("code") || false;
         if (bypassAutoAttachment && text) {
           event.preventDefault();
           insertPlainText(view, inCode, text);
@@ -834,36 +895,115 @@ export function ComposerInput({
         );
         return true;
       },
+    }),
+    [],
+  );
+
+  const editor: Editor | null = useEditor(
+    {
+      extensions,
+      content: initialContentRef.current,
+      editable: !initialDisabledRef.current,
+      autofocus: initialAutoFocusRef.current ? "end" : false,
+      editorProps: stableEditorProps,
+      onBlur: ({ editor: ed }) => {
+        pasteAsTextUntil.current = 0;
+        emitNow(ed);
+      },
+      onTransaction: ({ editor: ed, transaction }) => {
+        if (!transaction.docChanged || !dismissed.current.length) return;
+        const { doc } = ed.state;
+        dismissed.current = dismissed.current.flatMap((entry) => {
+          const mapped = transaction.mapping.mapResult(entry.start, 1);
+          if (mapped.deleted) return [];
+          return doc.textBetween(
+            mapped.pos,
+            Math.min(mapped.pos + 1, doc.content.size),
+            "",
+            "\ufffc",
+          ) === entry.prefix
+            ? [{ ...entry, start: mapped.pos }]
+            : [];
+        });
+      },
+      onUpdate: ({ editor: ed, transaction }) => {
+        dirtyDocRef.current = true;
+        handlersRef.current.locate(ed, true);
+        const doc = ed.state.doc;
+        const docText = doc.textContent;
+        let hasInlineAtom = false;
+        if (docText.length === 0) {
+          doc.descendants((node) => {
+            if (node.isAtom && !node.isText) {
+              hasInlineAtom = true;
+              return false;
+            }
+            return true;
+          });
+        }
+        const isEmpty = !hasInlineAtom && docText.trim().length === 0;
+        const immediate =
+          isEmpty !== lastWasEmptyRef.current ||
+          docText.startsWith("/") ||
+          Boolean(transaction.getMeta("paste")) ||
+          docText.length >= MAX_MESSAGE_TEXT_BYTES - 1024;
+        if (immediate) {
+          lastWasEmptyRef.current = isEmpty;
+          emitNow(ed);
+          return;
+        }
+        if (pendingEmitTimerRef.current !== null) {
+          clearTimeout(pendingEmitTimerRef.current);
+        }
+        pendingEmitTimerRef.current = setTimeout(() => {
+          pendingEmitTimerRef.current = null;
+          emitNow(editorRef.current);
+        }, 180);
+      },
+      onSelectionUpdate: ({ editor: ed, transaction }) => {
+        if (!transaction.docChanged) handlersRef.current.locate(ed, false);
+      },
     },
-    onBlur: () => {
-      pasteAsTextUntil.current = 0;
+    [],
+  );
+  editorRef.current = editor;
+
+  // Sync dynamic ARIA attributes directly onto ProseMirror's root DOM element
+  // instead of passing fresh editorProps to useEditor() on every render.
+  const ariaControls = menuOpen && !browser ? listId : "";
+  const ariaActiveDescendant =
+    menuOpen && !browser && selected ? `${listId}-${selectedIndex}` : "";
+  useEffect(() => {
+    const dom = editor?.view?.dom;
+    if (!dom) return;
+    dom.setAttribute("aria-label", label);
+    dom.setAttribute("aria-autocomplete", suggestions ? "list" : "none");
+    dom.setAttribute("aria-haspopup", suggestions ? "listbox" : "false");
+    dom.setAttribute("aria-controls", ariaControls);
+    dom.setAttribute("aria-activedescendant", ariaActiveDescendant);
+    dom.setAttribute("aria-disabled", String(!!disabled));
+  }, [
+    editor,
+    label,
+    suggestions,
+    ariaControls,
+    ariaActiveDescendant,
+    disabled,
+  ]);
+
+  useEffect(() => {
+    if (isVisible === false) {
+      emitNow(editorRef.current);
+    }
+  }, [isVisible]);
+
+  useEffect(
+    () => () => {
+      emitNow(editorRef.current);
     },
-    onTransaction: ({ editor, transaction }) => {
-      if (!transaction.docChanged || !dismissed.current.length) return;
-      const { doc } = editor.state;
-      dismissed.current = dismissed.current.flatMap((entry) => {
-        const mapped = transaction.mapping.mapResult(entry.start, 1);
-        if (mapped.deleted) return [];
-        return doc.textBetween(
-          mapped.pos,
-          Math.min(mapped.pos + 1, doc.content.size),
-          "",
-          "\ufffc",
-        ) === entry.prefix
-          ? [{ ...entry, start: mapped.pos }]
-          : [];
-      });
-    },
-    onUpdate: ({ editor }) => {
-      const next = editor.getJSON();
-      lastEmittedValue.current = next;
-      onChange(next);
-      locate(editor, true);
-    },
-    onSelectionUpdate: ({ editor, transaction }) => {
-      if (!transaction.docChanged) locate(editor, false);
-    },
-  });
+    [],
+  );
+
   useImperativeHandle(
     textbox,
     () => ({
@@ -871,9 +1011,20 @@ export function ComposerInput({
         editor?.commands.focus(position);
       },
       rememberSelection: () => {
+        emitNow(editor);
         if (!editor || !lastEmittedValue.current) return;
         const { from, to } = editor.state.selection;
         movedSelections.set(lastEmittedValue.current, { from, to });
+      },
+      getContent: () => {
+        if (!editor) return null;
+        if (dirtyDocRef.current) {
+          emitNow(editor);
+        }
+        return lastEmittedValue.current ?? editor.getJSON();
+      },
+      flush: () => {
+        emitNow(editor);
       },
     }),
     [editor],
@@ -885,6 +1036,11 @@ export function ComposerInput({
   useLayoutEffect(() => {
     if (!editor) return;
     if (value !== lastEmittedValue.current) {
+      if (pendingEmitTimerRef.current !== null) {
+        clearTimeout(pendingEmitTimerRef.current);
+        pendingEmitTimerRef.current = null;
+      }
+      dirtyDocRef.current = false;
       if (JSON.stringify(editor.getJSON()) !== JSON.stringify(value)) {
         editor.commands.setContent(value, { emitUpdate: false });
         dismissed.current = [];
@@ -1325,4 +1481,4 @@ export function ComposerInput({
       )}
     </Popover>
   );
-}
+});

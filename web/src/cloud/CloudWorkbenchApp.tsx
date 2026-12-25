@@ -42,7 +42,7 @@ import {
   clearPeerCache,
   setApiWebSocketFactory,
 } from "@/api/client";
-import { clearClientNoteDrafts } from "@/features/tasks/useTaskNote";
+import { clearClientNoteDrafts } from "@/api/noteDraftLifecycle";
 import {
   createHostRuntime,
   HostProvider,

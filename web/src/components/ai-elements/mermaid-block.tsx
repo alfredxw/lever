@@ -1,10 +1,20 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { AppWindow, Maximize2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useIsCodeFenceIncomplete } from "streamdown";
-import { ImageViewer } from "@/components/ImageViewer";
 import { canOpenPopoutForSrc, openMediaPopout } from "@/features/popout/openPopout";
+
+const ImageViewer = lazy(() =>
+  import("@/components/ImageViewer").then((m) => ({ default: m.ImageViewer })),
+);
 import { Button } from "@/components/ui/button";
 import {
   CodeBlock,
@@ -166,32 +176,36 @@ export function MermaidBlock({ code }: { code: string }) {
           />
         </button>
       </CodeBlock>
-      <Dialog
-        open={expanded}
-        onOpenChange={(open) => {
-          if (!open) setExpandedCode(undefined);
-        }}
-      >
-        <DialogContent
-          className="mermaid-diagram-dialog flex h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[calc(100%-2rem)]"
-          showCloseButton={false}
-          aria-describedby={undefined}
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            returnFocus.current?.focus({ preventScroll: true });
+      {expanded && (
+        <Dialog
+          open={expanded}
+          onOpenChange={(open) => {
+            if (!open) setExpandedCode(undefined);
           }}
         >
-          <DialogTitle className="sr-only">{diagramLabel}</DialogTitle>
-          <ImageViewer
-            src={src}
-            name={diagramLabel}
-            label={diagramLabel}
-            maxZoom={8}
-            onPopOut={popOutDiagram}
-            onClose={() => setExpandedCode(undefined)}
-          />
-        </DialogContent>
-      </Dialog>
+          <DialogContent
+            className="mermaid-diagram-dialog flex h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[calc(100%-2rem)]"
+            showCloseButton={false}
+            aria-describedby={undefined}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              returnFocus.current?.focus({ preventScroll: true });
+            }}
+          >
+            <DialogTitle className="sr-only">{diagramLabel}</DialogTitle>
+            <Suspense fallback={null}>
+              <ImageViewer
+                src={src}
+                name={diagramLabel}
+                label={diagramLabel}
+                maxZoom={8}
+                onPopOut={popOutDiagram}
+                onClose={() => setExpandedCode(undefined)}
+              />
+            </Suspense>
+          </DialogContent>
+        </Dialog>
+      )}
     </>
   );
 }

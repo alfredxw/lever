@@ -559,7 +559,9 @@ export function useConversationReadState(
 
   const prevMergedRef = useRef<Map<HostId, Record<string, number>>>(new Map());
   const mergedByHost = useMemo(() => {
+    const prevMap = prevMergedRef.current;
     const result = new Map<HostId, Record<string, number>>();
+    let allSame = prevMap.size === registry.hosts.length;
     for (const host of registry.hosts) {
       const list = registry.overviews.get(host.id)?.data?.conversations ?? [];
       const local = cursorsByHost.get(host.id) ?? EMPTY_CURSORS;
@@ -571,7 +573,7 @@ export function useConversationReadState(
           local[item.id] ?? legacy[item.chatId] ?? 0,
         );
       }
-      const prev = prevMergedRef.current.get(host.id);
+      const prev = prevMap.get(host.id);
       if (
         prev &&
         Object.keys(prev).length === Object.keys(next).length &&
@@ -579,9 +581,11 @@ export function useConversationReadState(
       ) {
         result.set(host.id, prev);
       } else {
+        allSame = false;
         result.set(host.id, next);
       }
     }
+    if (allSame) return prevMap;
     prevMergedRef.current = result;
     return result;
   }, [registry.hosts, registry.overviews, cursorsByHost, legacyLocal]);
@@ -591,13 +595,24 @@ export function useConversationReadState(
     [mergedByHost],
   );
 
-  return {
-    cursorsByHost: mergedByHost,
-    getCursors,
-    focused,
-    markRead,
-    markConversationsRead,
-    markUnread,
-    markConversationsUnread,
-  };
+  return useMemo(
+    () => ({
+      cursorsByHost: mergedByHost,
+      getCursors,
+      focused,
+      markRead,
+      markConversationsRead,
+      markUnread,
+      markConversationsUnread,
+    }),
+    [
+      mergedByHost,
+      getCursors,
+      focused,
+      markRead,
+      markConversationsRead,
+      markUnread,
+      markConversationsUnread,
+    ],
+  );
 }

@@ -145,13 +145,65 @@ const blockSyntax: Record<string, string> = {
 type InsertKind = NoteBlockType | "image" | "file";
 type MentionGroupKey = "agents" | "conversations" | "notes";
 
+type NoteOverviewRun = Pick<Overview["runs"][number], "id" | "chatId" | "sessionId" | "status">;
+type NoteOverviewSlice = {
+  agents: Overview["agents"];
+  chats: Overview["chats"];
+  conversations: Overview["conversations"];
+  runs: NoteOverviewRun[];
+  requests: Overview["requests"];
+};
+
+const noteOverviewCache = new WeakMap<Overview["agents"], {
+  chats: Overview["chats"];
+  conversations: Overview["conversations"];
+  requests: Overview["requests"];
+  result: NoteOverviewSlice;
+}>();
+
+// Project only run status metadata so 60fps streaming run.items deltas never
+// re-render the full Tiptap note editor while agents stream in the background.
 const selectNoteOverview = ({
   agents,
   chats,
   conversations,
   runs,
   requests,
-}: Overview) => ({ agents, chats, conversations, runs, requests });
+}: Overview): NoteOverviewSlice => {
+  const cached = noteOverviewCache.get(agents);
+  if (
+    cached &&
+    cached.chats === chats &&
+    cached.conversations === conversations &&
+    cached.requests === requests &&
+    cached.result.runs.length === runs.length &&
+    runs.every((run, idx) => {
+      const prev = cached.result.runs[idx];
+      return (
+        prev.id === run.id &&
+        prev.chatId === run.chatId &&
+        prev.sessionId === run.sessionId &&
+        prev.status === run.status
+      );
+    })
+  ) {
+    return cached.result;
+  }
+  const result: NoteOverviewSlice = {
+    agents,
+    chats,
+    conversations,
+    runs: runs.map((run) => ({
+      id: run.id,
+      chatId: run.chatId,
+      sessionId: run.sessionId,
+      status: run.status,
+    })),
+    requests,
+  };
+  noteOverviewCache.set(agents, { chats, conversations, requests, result });
+  return result;
+};
 
 const runningStatuses = new Set(["starting", "running", "cancelling"]);
 

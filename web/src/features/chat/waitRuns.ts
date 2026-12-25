@@ -143,6 +143,21 @@ const waitRunOverviewCache = new Map<
   }
 >();
 
+function sameWaitConversations(
+  prev: readonly Pick<Overview["conversations"][number], "id" | "kind" | "title">[],
+  next: Overview["conversations"],
+): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i];
+    const b = next[i];
+    if (a.id !== b.id || a.kind !== b.kind || a.title !== b.title) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Waiting only needs a run's identity and status. Dropping streamed items and
 // sidebar previews keeps the selection stable while replies stream.
 export function selectWaitRunOverview({
@@ -155,29 +170,34 @@ export function selectWaitRunOverview({
 }: Overview): WaitRunOverview {
   const cacheKey = deviceId ?? "";
   const cached = waitRunOverviewCache.get(cacheKey);
+  const conversationsUnchanged = Boolean(
+    cached &&
+      (cached.conversations === conversations ||
+        sameWaitConversations(cached.result.conversations, conversations)),
+  );
   if (
     cached &&
     cached.agents === agents &&
     cached.chats === chats &&
-    cached.conversations === conversations &&
+    conversationsUnchanged &&
     cached.delegationSettings === delegationSettings &&
     cached.result.runs.length === runs.length &&
     runs.every((run, index) => sameWaitRunSource(cached.result.runs[index], run))
   ) {
+    cached.conversations = conversations;
     return cached.result;
   }
   const result: WaitRunOverview = {
     agents,
     chats,
     delegationSettings,
-    conversations:
-      cached && cached.conversations === conversations
-        ? cached.result.conversations
-        : conversations.map(({ id, kind, title }) => ({
-            id,
-            kind,
-            title,
-          })),
+    conversations: conversationsUnchanged
+      ? cached!.result.conversations
+      : conversations.map(({ id, kind, title }) => ({
+          id,
+          kind,
+          title,
+        })),
     runs: runs.map((run) => ({
       id: run.id,
       sessionId: run.sessionId,

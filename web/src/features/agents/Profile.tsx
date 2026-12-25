@@ -413,6 +413,7 @@ export function Profile({
   const overviewQuery = useQuery({
     queryKey: ["overview"],
     queryFn: fetchLocalOverview,
+    staleTime: Infinity,
     select: selectProfileDefaults,
   });
   const globalPermissionMode =

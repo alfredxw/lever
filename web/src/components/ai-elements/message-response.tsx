@@ -1,8 +1,7 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState, type ComponentProps } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Streamdown,
-  defaultComponents,
   type Components,
   type MathPlugin,
   type StreamdownProps,
@@ -22,6 +21,23 @@ import { MermaidBlock } from "./mermaid-block";
 import { ResponseTable } from "./response-table";
 
 const streamdownBasePlugins = { cjk: markdownCjkPlugin };
+const streamdownControls = { code: false, table: false } as const;
+
+// Non-context inline code component matching Streamdown's default markup so
+// completed markdown blocks never re-render when StreamdownContext updates.
+function InlineCode({
+  className,
+  node: _node,
+  ...props
+}: ComponentProps<"code"> & { node?: unknown }) {
+  return (
+    <code
+      {...props}
+      className={cn("rounded bg-muted px-1.5 py-0.5 font-mono text-sm", className)}
+      data-streamdown="inline-code"
+    />
+  );
+}
 let cachedMathPlugins:
   | { cjk: typeof markdownCjkPlugin; math: MathPlugin }
   | undefined;
@@ -79,7 +95,7 @@ export const MessageResponse = memo(function MessageResponse({
           <CodeSnippet code={code} language={language} />
         );
       },
-      inlineCode: defaultComponents.code,
+      inlineCode: InlineCode,
       table: ResponseTable,
       a: ({ href, children }) => (
         <a href={href} target="_blank" rel="noreferrer noopener">
@@ -129,7 +145,7 @@ export const MessageResponse = memo(function MessageResponse({
         resolvedMode === "static" ? skipBlockSplit : undefined
       }
       className={cn("min-w-0", className)}
-      controls={{ code: false, table: false }}
+      controls={streamdownControls}
       components={components}
       remarkPlugins={remarkPlugins ?? defaultMarkdownRemarkPlugins}
       rehypePlugins={rehypePlugins}

@@ -1,4 +1,4 @@
-import { useState, type CSSProperties, type ReactNode } from "react";
+import { useRef, type CSSProperties, type ReactNode } from "react";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 
 export function WorkspaceLayout({
@@ -17,30 +17,22 @@ export function WorkspaceLayout({
   const view = maximized ? "side" : split ? "split" : "main";
   const main = maximized ? 0 : split ? ratio : 100;
   const reduceMotion = usePrefersReducedMotion();
-  const [transition, setTransition] = useState({
-    scope,
-    view,
-    ratio,
-    animated: false,
-  });
+  const prevRef = useRef({ scope, view, ratio, animated: false });
+  let animated = prevRef.current.animated;
   if (
-    transition.scope !== scope ||
-    transition.view !== view ||
-    transition.ratio !== ratio
+    prevRef.current.scope !== scope ||
+    prevRef.current.view !== view ||
+    prevRef.current.ratio !== ratio
   ) {
     // Animate panel controls, but keep resizing and Agent switches immediate.
-    setTransition({
-      scope,
-      view,
-      ratio,
-      animated: transition.scope === scope && transition.view !== view,
-    });
+    animated = prevRef.current.scope === scope && prevRef.current.view !== view;
+    prevRef.current = { scope, view, ratio, animated };
   }
   return (
     <div
       className="workspace-layout"
       data-view={view}
-      data-animated={transition.animated && !reduceMotion}
+      data-animated={animated && !reduceMotion}
       style={
         {
           "--workspace-main": `${main}fr`,

@@ -30,17 +30,14 @@ import { Button } from "@/components/ui/button";
 import type { AddToNoteTarget } from "@/features/tasks/AddToNoteDialog";
 import type { ConversationLinkAttrs } from "@/features/tasks/ConversationLinkView";
 import type { NoteClipPayload } from "@/features/tasks/noteConversationLink";
-import {
-  buildMessageClip,
-  buildSelectionClip,
-  buildSelectionQuoteContent,
-} from "./chatClip";
 import { ComposerContext } from "./ComposerContext";
 import { displayChatTitle } from "./conversationTitle";
 import {
   clampToolbarX,
   resolveSelectionToolbarActions,
 } from "./selectionQuote";
+
+const loadChatClip = () => import("./chatClip");
 
 const AddToNoteDialog = lazy(
   () => import("@/features/tasks/AddToNoteDialog"),
@@ -197,6 +194,14 @@ export function ChatClipProvider({
   const registry = useHostRegistry();
   const defaultHost = useHost();
   const composer = useContext(ComposerContext);
+  const registryRef = useRef(registry);
+  registryRef.current = registry;
+  const defaultHostRef = useRef(defaultHost);
+  defaultHostRef.current = defaultHost;
+  const composerRef = useRef(composer);
+  composerRef.current = composer;
+  const tRef = useRef(t);
+  tRef.current = t;
   const [dialogTarget, setDialogTarget] = useState<{
     hostId: HostId;
     target: AddToNoteTarget;
@@ -204,8 +209,9 @@ export function ChatClipProvider({
 
   const resolveHost = useCallback(
     (hostId?: HostId): HostRuntime =>
-      (hostId ? registry.getHost(hostId) : undefined) ?? defaultHost,
-    [defaultHost, registry],
+      (hostId ? registryRef.current.getHost(hostId) : undefined) ??
+      defaultHostRef.current,
+    [],
   );
 
   const canClipForHost = useCallback(
@@ -219,17 +225,19 @@ export function ChatClipProvider({
       const targetHost = resolveHost(hostId);
       const overview =
         targetHost.client.getQueryData<Overview>(["overview"]) ??
-        registry.overviews.get(targetHost.id)?.data;
+        registryRef.current.overviews.get(targetHost.id)?.data;
       const session = overview?.conversations.find(
         (item) => item.id === sessionId,
       );
       if (!session) return null;
       const chat = overview?.chats.find((item) => item.id === session.chatId);
       const kind = session.kind === "topic" ? "topic" : "chat";
+      const translate = tRef.current;
       const label =
         kind === "topic"
-          ? session.title || t("chat.topic")
-          : (chat && displayChatTitle(chat, t)) || t("workspace.chat");
+          ? session.title || translate("chat.topic")
+          : (chat && displayChatTitle(chat, translate)) ||
+            translate("workspace.chat");
       return {
         id: session.id,
         chatId: session.chatId,
@@ -238,28 +246,30 @@ export function ChatClipProvider({
         agentId: session.agentId || chat?.agentId || "",
       };
     },
-    [registry.overviews, resolveHost, t],
+    [resolveHost],
   );
 
   const quickBookmark = useCallback(
     (clip: NoteClipPayload, hostId?: HostId) => {
       const targetHost = resolveHost(hostId);
+      const translate = tRef.current;
       void import("@/features/tasks/useTaskNote")
         .then(({ saveClipToDefaultNote }) =>
           saveClipToDefaultNote(
             clip,
-            t("tasks.bookmarksNoteTitle"),
+            translate("tasks.bookmarksNoteTitle"),
             targetHost.client,
           ),
         )
         .then(({ note, insertedBlocks }) => {
-          const title = note.title.trim() || t("tasks.note");
-          toast.success(t("tasks.bookmarkedToNote", { title }), {
-            action: composer?.openReference
+          const title = note.title.trim() || translate("tasks.note");
+          const activeComposer = composerRef.current;
+          toast.success(translate("tasks.bookmarkedToNote", { title }), {
+            action: activeComposer?.openReference
               ? {
-                  label: t("tasks.openNote"),
+                  label: translate("tasks.openNote"),
                   onClick: () =>
-                    void composer.openReference?.(
+                    void composerRef.current?.openReference?.(
                       { kind: "note", id: note.id, name: title, path: "" },
                       {},
                       targetHost.id,
@@ -267,7 +277,7 @@ export function ChatClipProvider({
                 }
               : undefined,
             cancel: {
-              label: t("tasks.changeNote"),
+              label: translate("tasks.changeNote"),
               onClick: () =>
                 setDialogTarget({
                   hostId: targetHost.id,
@@ -282,11 +292,14 @@ export function ChatClipProvider({
         })
         .catch((error) => {
           toast.error(
-            formatClipError(error, t("tasks.notesDirectoryUnavailable")),
+            formatClipError(
+              error,
+              translate("tasks.notesDirectoryUnavailable"),
+            ),
           );
         });
     },
-    [composer, resolveHost, t],
+    [resolveHost],
   );
 
   const openAddToNote = useCallback(
@@ -312,9 +325,9 @@ export function ChatClipProvider({
     (composerKey: string, content: JSONContent[], hostId?: HostId) => {
       if (!composerKey || !content.length) return;
       const targetHost = resolveHost(hostId);
-      composer?.reply?.(composerKey, content, targetHost.id);
+      composerRef.current?.reply?.(composerKey, content, targetHost.id);
     },
-    [composer, resolveHost],
+    [resolveHost],
   );
 
   const bookmarkMessage = useCallback(
@@ -322,14 +335,16 @@ export function ChatClipProvider({
       const targetHost = resolveHost(hostId);
       const conversation = resolveConversation(sessionId, targetHost.id);
       if (!conversation) {
-        toast.info(t("composer.sourceUnavailable"));
+        toast.info(tRef.current("composer.sourceUnavailable"));
         return;
       }
-      const clip = buildMessageClip(conversation, message);
-      if (!clip) return;
-      quickBookmark(clip, targetHost.id);
+      void loadChatClip().then(({ buildMessageClip }) => {
+        const clip = buildMessageClip(conversation, message);
+        if (!clip) return;
+        quickBookmark(clip, targetHost.id);
+      });
     },
-    [quickBookmark, resolveConversation, resolveHost, t],
+    [quickBookmark, resolveConversation, resolveHost],
   );
 
   const addMessageToNote = useCallback(
@@ -342,16 +357,19 @@ export function ChatClipProvider({
       const targetHost = resolveHost(hostId);
       const conversation = resolveConversation(sessionId, targetHost.id);
       if (!conversation) {
-        toast.info(t("composer.sourceUnavailable"));
+        toast.info(tRef.current("composer.sourceUnavailable"));
         return;
       }
-      const clip = buildMessageClip(conversation, message);
-      if (!clip) return;
-      openAddToNote(clip, targetHost.id, trigger);
+      void loadChatClip().then(({ buildMessageClip }) => {
+        const clip = buildMessageClip(conversation, message);
+        if (!clip) return;
+        openAddToNote(clip, targetHost.id, trigger);
+      });
     },
-    [openAddToNote, resolveConversation, resolveHost, t],
+    [openAddToNote, resolveConversation, resolveHost],
   );
 
+  const hasComposerReply = Boolean(composer?.reply);
   const value = useMemo<ChatClipContextValue | null>(
     () => (enabled ? { bookmarkMessage, addMessageToNote } : null),
     [addMessageToNote, bookmarkMessage, enabled],
@@ -365,7 +383,7 @@ export function ChatClipProvider({
           suspended={Boolean(dialogTarget)}
           canClipForHost={canClipForHost}
           resolveConversation={resolveConversation}
-          onQuoteSelection={composer?.reply ? quoteSelection : undefined}
+          onQuoteSelection={hasComposerReply ? quoteSelection : undefined}
           onBookmark={quickBookmark}
           onAddToNote={openAddToNote}
         />
@@ -562,10 +580,14 @@ function ChatSelectionToolbar({
     };
   }, [refresh, suspended]);
 
-  const captureCurrentSelection = (): {
+  useEffect(() => {
+    if (position) void loadChatClip();
+  }, [position]);
+
+  const captureCurrentSelection = async (): Promise<{
     clip: NoteClipPayload;
     hostId?: HostId;
-  } | null => {
+  } | null> => {
     const found = getValidClipSelection();
     if (!found || !found.clipTarget) {
       setPosition(null);
@@ -580,16 +602,20 @@ function ChatSelectionToolbar({
       setPosition(null);
       return null;
     }
-    const clip = buildSelectionClip(
-      conversation,
-      found.clipTarget.messageEl,
-      found.range,
-      found.clipTarget.runId,
-      found.clipTarget.role,
-    );
+    const clonedRange = found.range.cloneRange();
+    const { messageEl, runId, role } = found.clipTarget;
+    const hostId = found.hostId;
     window.getSelection()?.removeAllRanges();
     setPosition(null);
-    return clip ? { clip, hostId: found.hostId } : null;
+    const { buildSelectionClip } = await loadChatClip();
+    const clip = buildSelectionClip(
+      conversation,
+      messageEl,
+      clonedRange,
+      runId,
+      role,
+    );
+    return clip ? { clip, hostId } : null;
   };
 
   const handleQuoteSelection = () => {
@@ -598,12 +624,16 @@ function ChatSelectionToolbar({
       setPosition(null);
       return;
     }
-    const content = buildSelectionQuoteContent(found.range);
+    const clonedRange = found.range.cloneRange();
+    const { composerKey, hostId } = found;
     window.getSelection()?.removeAllRanges();
     setPosition(null);
-    if (content.length) {
-      onQuoteSelection(found.composerKey, content, found.hostId);
-    }
+    void loadChatClip().then(({ buildSelectionQuoteContent }) => {
+      const content = buildSelectionQuoteContent(clonedRange);
+      if (content.length) {
+        onQuoteSelection(composerKey, content, hostId);
+      }
+    });
   };
 
   if (!position) return null;
@@ -646,8 +676,9 @@ function ChatSelectionToolbar({
             size="xs"
             className="h-7 gap-1.5 rounded-full px-2.5 text-[12px] font-medium"
             onClick={() => {
-              const captured = captureCurrentSelection();
-              if (captured) onBookmark(captured.clip, captured.hostId);
+              void captureCurrentSelection().then((captured) => {
+                if (captured) onBookmark(captured.clip, captured.hostId);
+              });
             }}
           >
             <Bookmark className="size-3.5" aria-hidden="true" />
@@ -660,8 +691,9 @@ function ChatSelectionToolbar({
             size="xs"
             className="h-7 gap-1.5 rounded-full px-2.5 text-[12px] font-medium"
             onClick={() => {
-              const captured = captureCurrentSelection();
-              if (captured) onAddToNote(captured.clip, captured.hostId);
+              void captureCurrentSelection().then((captured) => {
+                if (captured) onAddToNote(captured.clip, captured.hostId);
+              });
             }}
           >
             <NotebookPen className="size-3.5" aria-hidden="true" />

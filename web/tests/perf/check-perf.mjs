@@ -121,6 +121,7 @@ function runPnpm(args, extraEnv = {}) {
   execFileSync(cmd, args, {
     cwd: webDir,
     stdio: "inherit",
+    shell: process.platform === "win32",
     env: cleanFixtureEnv(extraEnv),
   });
 }

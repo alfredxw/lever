@@ -3702,11 +3702,10 @@ export const AttentionInbox = memo(function AttentionInbox({
                         {t("attentionInbox.triageBlockerHint")}
                       </span>
                     </div>
-                    <AnimatePresence initial={false} mode="popLayout">
+                    <AnimatePresence initial={false}>
                       {visibleBlockers.map((item) => (
                         <motion.div
                           key={item.id}
-                          layout={reducedMotion ? false : "position"}
                           initial={
                             reducedMotion
                               ? false
@@ -3759,7 +3758,7 @@ export const AttentionInbox = memo(function AttentionInbox({
                           </Button>
                         )}
                     </div>
-                    <AnimatePresence initial={false} mode="popLayout">
+                    <AnimatePresence initial={false}>
                       {visibleAsyncItems.map((item) => {
                         const isChecked = selectedIds.has(item.id);
                         const isRowExpanded = expandedRowId === item.id;
@@ -3781,7 +3780,6 @@ export const AttentionInbox = memo(function AttentionInbox({
                         return (
                           <motion.div
                             key={item.id}
-                            layout={reducedMotion ? false : "position"}
                             initial={
                               reducedMotion
                                 ? false

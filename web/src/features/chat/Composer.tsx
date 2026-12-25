@@ -1601,8 +1601,7 @@ export const Composer = memo(function Composer({
     (runtimeUnavailable ||
       catalog.data === null ||
       (catalog.isError && !hasModel));
-  const canSend =
-    hasContent &&
+  const canSubmitChecks =
     !unsupported &&
     !directoryError &&
     !afterError &&
@@ -1620,7 +1619,19 @@ export const Composer = memo(function Composer({
     !archived &&
     (!editingSent || !activeRun) &&
     (!running || activeRun?.status !== "unknown" || !!draft.editing);
+  const canSend = hasContent && canSubmitChecks;
   function submit(alternate = false) {
+    const liveContent = textbox.current?.getContent();
+    const livePrompt =
+      liveContent && liveContent !== draft.content
+        ? serializePrompt(liveContent)
+        : effectivePrompt;
+    const liveHasContent =
+      Boolean(livePrompt.text.trim()) ||
+      livePrompt.references.length > 0 ||
+      draft.files.length > 0 ||
+      Boolean(draft.quote);
+    const liveCanSend = liveHasContent && canSubmitChecks;
     if (
       bareContextResetCommand &&
       !sending &&
@@ -1648,13 +1659,17 @@ export const Composer = memo(function Composer({
       textbox.current?.focus();
       return;
     }
-    if (!canSend) return;
+    if (!liveCanSend) return;
     const pending = readSubmission(draftKey);
     if (launchTopic && !draft.topic) setDraft((d) => ({ ...d, topic: true }));
     if (comparisonMessage) {
       const input: ComparisonInput = replayComparison ?? {
         commandId: crypto.randomUUID(),
         ...comparisonMessage,
+        text: livePrompt.text,
+        ...(livePrompt.references.length
+          ? { references: livePrompt.references }
+          : {}),
         selections: comparisonSelections,
       };
       saveSubmission(draftKey, input);
@@ -1693,11 +1708,11 @@ export const Composer = memo(function Composer({
         ? { replaceRunId }
         : { editRunId: draft.editing?.runId }),
       ...(copyId ? { workingCopyId: copyId } : {}),
-      text: effectivePrompt.text,
+      text: livePrompt.text,
       selection: nextSelection,
       attachmentIds: draft.files.map((file) => file.id),
-      ...(effectivePrompt.references.length
-        ? { references: effectivePrompt.references }
+      ...(livePrompt.references.length
+        ? { references: livePrompt.references }
         : {}),
       ...(draft.quote ? { quote: draft.quote } : {}),
     };

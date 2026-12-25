@@ -4,7 +4,7 @@ import { useHost, useOptionalHostRegistry } from "@/api/hostContext";
 import { useResolvedApiUrl } from "@/api/mediaUrl";
 import { StarterAvatarPreset, type Agent, type Avatar } from "@/api/types.gen";
 import { initials } from "@/components/common";
-import leverIcon from "../../../../mobile/icon.png";
+import leverIcon from "@/assets/lever-avatar-ui.png";
 import { avatarColors } from "./avatarPalette";
 import {
   getLoadedAvatarIcons,

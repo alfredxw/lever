@@ -147,7 +147,25 @@ export function useHighlightedCode(value: string, language: string) {
         cancelJob = null;
         if (cancelled || done || !isPanelActive()) return;
         done = true;
-        const lines = highlighter.highlightCached(code);
+        const end = code.lastIndexOf("\n") + 1;
+        let lines: React.ReactNode[];
+        if (end > 0) {
+          const completed = highlighter.highlight(code.slice(0, end - 1));
+          const tail = code.slice(end);
+          const tailLines = highlighter.highlight(tail, completed.state).lines;
+          lines = [...completed.lines, tailLines[0]];
+          // Seed incremental streaming cache so subsequent tokens extend in O(1)
+          // per line instead of cancelling deferred jobs and flashing plain text.
+          cacheRef.current = {
+            highlighter,
+            seenCode: code,
+            text: code.slice(0, end),
+            lines: completed.lines.slice(),
+            state: completed.state,
+          };
+        } else {
+          lines = highlighter.highlightCached(code);
+        }
         if (cancelled) return;
         React.startTransition(() => {
           setDeferred({ highlighter, code, lines });

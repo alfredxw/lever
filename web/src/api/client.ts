@@ -759,11 +759,17 @@ export function connectEvents(
       refetchType: "none",
     });
     if (immediate) {
-      if (overviewRefetchTimer !== undefined) {
-        clearTimeout(overviewRefetchTimer);
-        overviewRefetchTimer = undefined;
+      // Allow a brief trailing coalesce window (120ms) when multiple runs or
+      // subagents complete back-to-back instead of aborting/re-firing full
+      // /api/overview snapshots repeatedly.
+      const now = Date.now();
+      if (now - lastOverviewRefetchAt >= 120) {
+        if (overviewRefetchTimer !== undefined) {
+          clearTimeout(overviewRefetchTimer);
+          overviewRefetchTimer = undefined;
+        }
+        lastOverviewRefetchAt = 0;
       }
-      lastOverviewRefetchAt = 0;
     }
     scheduleOverviewRefetch();
   };
@@ -2016,17 +2022,14 @@ export function connectEvents(
         q.queryKey[1]
       ) {
         const agentId = q.queryKey[1];
+        // Persisted events for idle historical chats already arrive on the
+        // overview channel; only attach per-chat / live-progress subscriptions
+        // for chats that currently have an active/live run for this agent.
         if (overview) {
           for (const run of overview.runs) {
             if (run.agentId === agentId && run.chatId) {
               activeChatIds.add(run.chatId);
             }
-          }
-        }
-        const data = q.state.data as InfiniteData<AgentTopicsView> | undefined;
-        for (const page of data?.pages ?? []) {
-          for (const chat of page.chats ?? []) {
-            if (chat.id) activeChatIds.add(chat.id);
           }
         }
       }

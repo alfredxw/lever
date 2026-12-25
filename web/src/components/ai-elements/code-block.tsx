@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { WrapText } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -15,7 +15,7 @@ import { Toggle } from "@/components/ui/toggle";
 import { useHighlightedCode } from "@/hooks/use-highlighted-code";
 
 // Shared by fenced replies, tool output, and approval details.
-export function CodeSnippet({
+export const CodeSnippet = memo(function CodeSnippet({
   code,
   language = "text",
   title,
@@ -59,4 +59,4 @@ export function CodeSnippet({
       </CodeBlockContent>
     </CodeBlock>
   );
-}
+});

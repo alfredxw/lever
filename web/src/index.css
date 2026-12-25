@@ -5300,9 +5300,7 @@ button.pending-mark:focus-visible {
       );
     }
     .composer-dock-floating .composer {
-      background-color: var(--composer-glass-bg);
-      -webkit-backdrop-filter: blur(10px);
-      backdrop-filter: blur(10px);
+      background-color: var(--composer-glass-bg-focus);
     }
     .composer-dock-floating .composer:has(.prompt-editor:focus-visible) {
       background-color: var(--composer-glass-bg-focus);
@@ -5311,32 +5309,26 @@ button.pending-mark:focus-visible {
       background-color: color-mix(
         in srgb,
         var(--foreground) 3%,
-        var(--composer-glass-bg)
+        var(--composer-glass-bg-focus)
       );
     }
     .dark .composer-dock-floating .composer.composer-topic-launcher {
       background-color: color-mix(
         in srgb,
         var(--foreground) 5%,
-        var(--composer-glass-bg)
+        var(--composer-glass-bg-focus)
       );
     }
     .composer-dock-floating .queued-messages,
     .composer-dock-floating .composer-dock-surface,
     .composer-dock-floating [data-question-panel="docked"] {
       background-color: var(--composer-tray-bg);
-      -webkit-backdrop-filter: blur(10px);
-      backdrop-filter: blur(10px);
     }
     .composer-dock-floating .composer-dock-pill {
       background-color: var(--composer-tray-bg);
-      -webkit-backdrop-filter: blur(10px);
-      backdrop-filter: blur(10px);
     }
     .timeline-scroll-latest {
       background-color: var(--composer-glass-bg-focus);
-      -webkit-backdrop-filter: blur(10px);
-      backdrop-filter: blur(10px);
     }
     .timeline-scroll-latest:hover,
     .timeline-scroll-latest:focus-visible {

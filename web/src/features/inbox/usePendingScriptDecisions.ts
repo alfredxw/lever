@@ -121,7 +121,10 @@ export function useAllPendingScriptDecisions(
           refetchInterval: 120_000,
           retry: false,
         });
-        const unsubscribe = observer.subscribe(() => {
+        let lastData = observer.getCurrentResult().data;
+        const unsubscribe = observer.subscribe((result) => {
+          if (result.data === lastData) return;
+          lastData = result.data;
           setDataVersion((v) => v + 1);
         });
         observersRef.current.set(host.id, { host, observer, unsubscribe });

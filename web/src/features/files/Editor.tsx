@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useMemo, useRef } from "react";
 import { Loading } from "@/components/common";
 import { useEventCallback } from "@/hooks/useEventCallback";
 import {
@@ -73,6 +73,19 @@ export default function FileEditor({
 }) {
   const { t } = useTranslation();
   const instance = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
+  const modelScope = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const modelPrefix = `lever-file://${modelScope}/`;
+  const modelPath = `${modelPrefix}${path.replace(/^\/+/, "")}`;
+  useEffect(
+    () => () => {
+      for (const model of monaco.editor.getModels()) {
+        if (model.uri.toString().startsWith(modelPrefix)) {
+          model.dispose();
+        }
+      }
+    },
+    [modelPrefix],
+  );
   useShortcutListener((shortcut) => {
     if (shortcut !== fileFindShortcut || !instance.current) return;
     const find = instance.current.getAction("actions.find");
@@ -97,8 +110,39 @@ export default function FileEditor({
   useEffect(() => {
     if (instance.current) reveal(instance.current);
   }, [selection, reveal]);
+  const editorAriaLabel = t("files.editor");
+  const editorOptions = useMemo<monaco.editor.IStandaloneEditorConstructionOptions>(
+    () => ({
+      ariaLabel: editorAriaLabel,
+      readOnly,
+      domReadOnly: readOnly,
+      minimap: { enabled: false },
+      fontSize: 13,
+      fontFamily: "SFMono-Regular, Consolas, monospace",
+      scrollBeyondLastLine: false,
+      renderLineHighlight: "none",
+      padding: { top: 16, bottom: 16 },
+      automaticLayout: true,
+      wordWrap: wordWrap ? "on" : "off",
+      lineNumbersMinChars: 3,
+      lineDecorationsWidth: 16,
+      overviewRulerLanes: 0,
+      hideCursorInOverviewRuler: true,
+      stickyScroll: { enabled: false },
+      contextmenu: false,
+      scrollbar: {
+        verticalScrollbarSize: 10,
+        horizontalScrollbarSize: 10,
+        verticalSliderSize: 6,
+        horizontalSliderSize: 6,
+        useShadows: false,
+      },
+    }),
+    [editorAriaLabel, readOnly, wordWrap],
+  );
   return (
     <Editor
+      path={modelPath}
       loading={<Loading className="w-full self-start" />}
       height="100%"
       language={languages[path.split(".").pop() ?? ""] ?? "plaintext"}
@@ -109,32 +153,7 @@ export default function FileEditor({
         reveal(editor);
       }}
       theme={dark ? "vs-dark" : "vs"}
-      options={{
-        ariaLabel: t("files.editor"),
-        readOnly,
-        domReadOnly: readOnly,
-        minimap: { enabled: false },
-        fontSize: 13,
-        fontFamily: "SFMono-Regular, Consolas, monospace",
-        scrollBeyondLastLine: false,
-        renderLineHighlight: "none",
-        padding: { top: 16, bottom: 16 },
-        automaticLayout: true,
-        wordWrap: wordWrap ? "on" : "off",
-        lineNumbersMinChars: 3,
-        lineDecorationsWidth: 16,
-        overviewRulerLanes: 0,
-        hideCursorInOverviewRuler: true,
-        stickyScroll: { enabled: false },
-        contextmenu: false,
-        scrollbar: {
-          verticalScrollbarSize: 10,
-          horizontalScrollbarSize: 10,
-          verticalSliderSize: 6,
-          horizontalSliderSize: 6,
-          useShadows: false,
-        },
-      }}
+      options={editorOptions}
     />
   );
 }

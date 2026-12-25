@@ -318,8 +318,15 @@ export function TaskBoard({
   );
   useEffect(() => {
     if (!hasActiveDeadlines) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
-    return () => window.clearInterval(timer);
+    const tick = () => {
+      if (document.visibilityState === "visible") setNowMs(Date.now());
+    };
+    const timer = window.setInterval(tick, 30_000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, [hasActiveDeadlines]);
 
   const noteOptions = notes.map(({ id, title }) => ({

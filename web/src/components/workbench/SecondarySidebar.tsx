@@ -31,6 +31,8 @@ type ResizeGesture = {
   pointerId: number;
   startX: number;
   startWidth: number;
+  bounds: SidebarSize;
+  latestWidth: number;
 };
 
 function readSidebarSize(element: HTMLElement): SidebarSize {
@@ -64,8 +66,7 @@ export function SecondarySidebar({
   const content = useRef<HTMLDivElement>(null);
   const gesture = useRef<ResizeGesture>(null);
   const [size, setSize] = useState<SidebarSize>();
-  const [previewWidth, setPreviewWidth] = useState<number>();
-  const resizing = previewWidth !== undefined;
+  const [resizing, setResizing] = useState(false);
 
   const finishResize = useCallback(() => {
     const drag = gesture.current;
@@ -73,7 +74,10 @@ export function SecondarySidebar({
     gesture.current = null;
     if (drag.handle.hasPointerCapture(drag.pointerId))
       drag.handle.releasePointerCapture(drag.pointerId);
-    setPreviewWidth(undefined);
+    if (content.current) {
+      content.current.style.width = "";
+    }
+    setResizing(false);
   }, []);
 
   useLayoutEffect(() => {
@@ -83,6 +87,8 @@ export function SecondarySidebar({
       return;
     }
     const measure = () => {
+      // Skip ResizeObserver layout reads while the user is actively dragging.
+      if (gesture.current) return;
       const next = readSidebarSize(element);
       if (!next.width) {
         finishResize();
@@ -124,7 +130,7 @@ export function SecondarySidebar({
 
   const widthAtPointer = (
     event: PointerEvent<HTMLDivElement>,
-    bounds = size,
+    bounds = gesture.current?.bounds ?? size,
   ) => {
     const drag = gesture.current;
     if (drag?.pointerId !== event.pointerId || !bounds) return;
@@ -168,35 +174,47 @@ export function SecondarySidebar({
                 event.button !== 0 ||
                 !event.isPrimary ||
                 gesture.current ||
-                !size
+                !size ||
+                !content.current
               )
                 return;
               event.preventDefault();
               const { currentTarget: handle, pointerId, clientX } = event;
-              const startWidth = content.current?.offsetWidth ?? size.width;
+              const bounds = readSidebarSize(content.current);
+              const startWidth = bounds.width;
               handle.setPointerCapture(pointerId);
               gesture.current = {
                 handle,
                 pointerId,
                 startX: clientX,
                 startWidth,
+                bounds,
+                latestWidth: startWidth,
               };
-              setPreviewWidth(startWidth);
+              content.current.style.width = `${startWidth}px`;
+              setResizing(true);
             }}
             onPointerMove={(event) => {
+              const drag = gesture.current;
               const next = widthAtPointer(event);
-              if (next !== undefined) setPreviewWidth(next);
+              if (drag && next !== undefined && next !== drag.latestWidth) {
+                drag.latestWidth = next;
+                if (content.current) {
+                  content.current.style.width = `${next}px`;
+                }
+                event.currentTarget.setAttribute("aria-valuenow", String(next));
+              }
             }}
             onPointerUp={(event) => {
               if (!content.current) return;
-              const next = widthAtPointer(
-                event,
-                readSidebarSize(content.current),
-              );
+              const next = widthAtPointer(event);
               if (next === undefined) return;
               const start = gesture.current?.startWidth;
               finishResize();
-              if (next !== start) saveWidth(next);
+              if (next !== start) {
+                setSize((prev) => (prev ? { ...prev, width: next } : prev));
+                saveWidth(next);
+              }
             }}
             onPointerCancel={(event) => {
               if (gesture.current?.pointerId === event.pointerId)
@@ -224,11 +242,7 @@ export function SecondarySidebar({
           />
         )}
         <div className="secondary-sidebar-clip">
-          <div
-            ref={content}
-            className="secondary-sidebar-content"
-            style={{ width: previewWidth }}
-          >
+          <div ref={content} className="secondary-sidebar-content">
             {children}
           </div>
         </div>

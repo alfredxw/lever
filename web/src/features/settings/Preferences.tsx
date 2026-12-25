@@ -1,7 +1,9 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
+  useMemo,
   useState,
   type ReactNode,
 } from "react";
@@ -270,15 +272,22 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("storage", sync);
   }, []);
 
-  function updatePreferences(patch: Partial<Preferences>) {
-    const next = { ...preferences, ...patch };
-    // Persist before updating the UI so a failed write cannot appear saved.
-    localStorage.setItem(storageKey, JSON.stringify(next));
-    setPreferences(next);
-  }
+  const updatePreferences = useCallback((patch: Partial<Preferences>) => {
+    setPreferences((current) => {
+      const next = { ...current, ...patch };
+      // Persist before updating the UI so a failed write cannot appear saved.
+      localStorage.setItem(storageKey, JSON.stringify(next));
+      return next;
+    });
+  }, []);
+
+  const contextValue = useMemo(
+    () => ({ preferences, updatePreferences }),
+    [preferences, updatePreferences],
+  );
 
   return (
-    <PreferencesContext value={{ preferences, updatePreferences }}>
+    <PreferencesContext value={contextValue}>
       {children}
     </PreferencesContext>
   );

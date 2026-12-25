@@ -1,5 +1,7 @@
 import {
   createContext,
+  lazy,
+  Suspense,
   useContext,
   useMemo,
   useRef,
@@ -7,8 +9,14 @@ import {
   type ReactNode,
 } from "react";
 import { toast } from "sonner";
-import { ImageViewer, VideoViewer } from "@/components/ImageViewer";
 import { canOpenPopoutForSrc, openMediaPopout } from "@/features/popout/openPopout";
+
+const ImageViewer = lazy(() =>
+  import("@/components/ImageViewer").then((m) => ({ default: m.ImageViewer })),
+);
+const VideoViewer = lazy(() =>
+  import("@/components/ImageViewer").then((m) => ({ default: m.VideoViewer })),
+);
 
 export type PreviewImage = {
   id: string;
@@ -111,23 +119,27 @@ export function ImagePreview() {
     : undefined;
   if (file.kind === "video") {
     return (
-      <VideoViewer
-        key={file.id}
-        src={file.src}
-        name={file.name}
-        downloadUrl={file.downloadUrl}
-        onPopOut={popOut}
-        onClose={close}
-      />
+      <Suspense fallback={null}>
+        <VideoViewer
+          key={file.id}
+          src={file.src}
+          name={file.name}
+          downloadUrl={file.downloadUrl}
+          onPopOut={popOut}
+          onClose={close}
+        />
+      </Suspense>
     );
   }
   return (
-    <ImageViewer
-      key={file.id}
-      src={file.src}
-      name={file.name}
-      onPopOut={popOut}
-      onClose={close}
-    />
+    <Suspense fallback={null}>
+      <ImageViewer
+        key={file.id}
+        src={file.src}
+        name={file.name}
+        onPopOut={popOut}
+        onClose={close}
+      />
+    </Suspense>
   );
 }

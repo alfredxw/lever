@@ -297,25 +297,32 @@ export function WorkspaceTabs({
     disabled: !visible,
   });
   const tabIds = useMemo(() => tabs.map((tab) => tab.id), [tabs]);
+  const scrollSelectedIntoView = useCallback(() => {
+    const element = scroll.current;
+    if (!element) return;
+    const active = element.querySelector<HTMLElement>(
+      ".workspace-tab.selected",
+    );
+    if (!active) return;
+    const item = active.getBoundingClientRect();
+    const viewport = element.getBoundingClientRect();
+    if (item.left < viewport.left)
+      element.scrollLeft += item.left - viewport.left;
+    else if (item.right > viewport.right)
+      element.scrollLeft += item.right - viewport.right;
+  }, []);
   useEffect(() => {
     const element = scroll.current;
     if (!element || !visible) return;
-    // The initial resize notification arrives after layout with the new selection.
-    const observer = new ResizeObserver(() => {
-      const active = element.querySelector<HTMLElement>(
-        ".workspace-tab.selected",
-      );
-      if (!active) return;
-      const item = active.getBoundingClientRect(),
-        viewport = element.getBoundingClientRect();
-      if (item.left < viewport.left)
-        element.scrollLeft += item.left - viewport.left;
-      else if (item.right > viewport.right)
-        element.scrollLeft += item.right - viewport.right;
-    });
+    const observer = new ResizeObserver(scrollSelectedIntoView);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [selected, tabs.length, visible]);
+  }, [visible, scrollSelectedIntoView]);
+  useEffect(() => {
+    if (!visible) return;
+    const frame = requestAnimationFrame(scrollSelectedIntoView);
+    return () => cancelAnimationFrame(frame);
+  }, [selected, tabs.length, visible, scrollSelectedIntoView]);
   const navigate = useCallback(
     (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
       let next: number;
@@ -626,8 +633,12 @@ const SortableTab = memo(function SortableTab({
             listeners?.onPointerDown?.(event);
             if (!drag && event.button === 0) onPrefetch?.(tab.id);
           }}
-          onPointerEnter={() => {
-            if (!drag) onPrefetch?.(tab.id);
+          onPointerEnter={(event) => {
+            if (drag || event.pointerType === "touch" || !onPrefetch) return;
+            const target = event.currentTarget;
+            window.setTimeout(() => {
+              if (target.matches(":hover")) onPrefetch(tab.id);
+            }, 70);
           }}
           onFocus={() => onPrefetch?.(tab.id)}
           onKeyDown={(event) => {

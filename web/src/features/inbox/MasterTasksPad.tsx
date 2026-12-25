@@ -89,19 +89,56 @@ export type MasterPadOverviewSlice = {
   requests: Overview["requests"];
 };
 
-const selectMasterPadOverview = (data: Overview): MasterPadOverviewSlice => ({
-  agents: data.agents,
-  conversations: data.conversations,
-  runs: data.runs.map((run) => ({
-    id: run.id,
-    sessionId: run.sessionId,
-    status: run.status,
-    createdAt: run.createdAt,
-    startedAt: run.startedAt,
-    finishedAt: run.finishedAt,
-  })),
-  requests: data.requests,
-});
+const masterPadOverviewCache = new WeakMap<
+  Overview["agents"],
+  {
+    conversations: Overview["conversations"];
+    requests: Overview["requests"];
+    result: MasterPadOverviewSlice;
+  }
+>();
+
+const selectMasterPadOverview = (data: Overview): MasterPadOverviewSlice => {
+  const cached = masterPadOverviewCache.get(data.agents);
+  if (
+    cached &&
+    cached.conversations === data.conversations &&
+    cached.requests === data.requests &&
+    cached.result.runs.length === data.runs.length &&
+    data.runs.every((run, idx) => {
+      const prev = cached.result.runs[idx];
+      return (
+        prev.id === run.id &&
+        prev.sessionId === run.sessionId &&
+        prev.status === run.status &&
+        prev.createdAt === run.createdAt &&
+        prev.startedAt === run.startedAt &&
+        prev.finishedAt === run.finishedAt
+      );
+    })
+  ) {
+    return cached.result;
+  }
+  const result: MasterPadOverviewSlice = {
+    agents: data.agents,
+    conversations: data.conversations,
+    runs: data.runs.map((run) => ({
+      id: run.id,
+      sessionId: run.sessionId,
+      status: run.status,
+      createdAt: run.createdAt,
+      startedAt: run.startedAt,
+      finishedAt: run.finishedAt,
+    })),
+    requests: data.requests,
+  };
+  masterPadOverviewCache.set(data.agents, {
+    conversations: data.conversations,
+    requests: data.requests,
+    result,
+  });
+  return result;
+};
 
 export function useMasterPadSummary({
   secretary,

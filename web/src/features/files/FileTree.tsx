@@ -118,17 +118,23 @@ export function FileTree({
     else onFile(next, created);
   };
   const prefix = path === "." ? "" : `${path}/`;
-  const directories = [
-    path,
-    ...Array.from(expanded)
-      .filter((key) => key.startsWith(`${root.id}:`))
-      .map((key) => key.slice(root.id.length + 1))
-      .filter((entry) => entry !== path && entry.startsWith(prefix)),
-  ];
+  const directories = useMemo(
+    () => [
+      path,
+      ...Array.from(expanded)
+        .filter((key) => key.startsWith(`${root.id}:`))
+        .map((key) => key.slice(root.id.length + 1))
+        .filter((entry) => entry !== path && entry.startsWith(prefix)),
+    ],
+    [path, expanded, root.id, prefix],
+  );
+  const queryConfigs = useMemo(
+    () =>
+      directories.map((directory) => fileEntriesQuery(source, root, directory)),
+    [directories, source, root],
+  );
   const { entries, pending, failures } = useQueries({
-    queries: directories.map((directory) =>
-      fileEntriesQuery(source, root, directory),
-    ),
+    queries: queryConfigs,
     combine: combineDirectories,
   });
   const { paths, gitStatus } = useMemo(() => {
@@ -352,16 +358,48 @@ export function FileTree({
     beginCreate(creation.directory, creation.target.path);
     onCreationStarted?.();
   }, [creation]);
+  const lastTreeSyncRef = useRef<{
+    model: typeof model;
+    pathsKey: string;
+    openKey: string;
+    gitKey: string;
+    revision: number;
+    entryPath?: string;
+  } | null>(null);
   useLayoutEffect(() => {
     if (busy.current) return;
+    const allPaths = draft.current ? [...paths, draft.current.path] : paths;
+    const openPaths = directories
+      .slice(1)
+      .map((directory) => directory.slice(prefix.length) + "/");
+    const pathsKey = allPaths.join("\0");
+    const openKey = openPaths.join("\0");
+    const gitKey = gitStatus.map((g) => `${g.path}:${g.status}`).join("\0");
+    const prev = lastTreeSyncRef.current;
+    if (
+      prev &&
+      prev.model === model &&
+      prev.pathsKey === pathsKey &&
+      prev.openKey === openKey &&
+      prev.gitKey === gitKey &&
+      prev.revision === revision &&
+      prev.entryPath === entryPath
+    ) {
+      return;
+    }
+    lastTreeSyncRef.current = {
+      model,
+      pathsKey,
+      openKey,
+      gitKey,
+      revision,
+      entryPath,
+    };
     syncing.current = true;
     try {
       const selection = model.getSelectedPaths();
       const focused = model.getFocusedPath();
-      const openPaths = directories
-        .slice(1)
-        .map((directory) => directory.slice(prefix.length) + "/");
-      model.resetPaths(draft.current ? [...paths, draft.current.path] : paths, {
+      model.resetPaths(allPaths, {
         initialExpandedPaths: entryPath ? undefined : openPaths,
       });
       if (entryPath)
@@ -375,7 +413,7 @@ export function FileTree({
     } finally {
       syncing.current = false;
     }
-  }, [model, paths, gitStatus, prefix, expanded, revision, entryPath]);
+  }, [model, paths, gitStatus, prefix, directories, revision, entryPath]);
   const selectedPath =
     selected?.root.id === root.id && selected.path.startsWith(prefix)
       ? selected.path.slice(prefix.length)

@@ -1,13 +1,21 @@
 import { Globe } from "lucide-react";
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 
 const LOCAL_URL_RE =
   /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):(\d{2,5})(?:\/[^\s)"'`<>[\]]*)?/gi;
+const EMPTY_URLS: string[] = [];
 
 export function extractLocalPreviewURLs(text: string): string[] {
-  if (!text) return [];
+  if (
+    !text ||
+    (!text.includes("localhost:") &&
+      !text.includes("127.0.0.1:") &&
+      !text.includes("[::1]:"))
+  ) {
+    return EMPTY_URLS;
+  }
   const seen = new Set<string>();
   const urls: string[] = [];
   for (const match of text.matchAll(LOCAL_URL_RE)) {
@@ -29,7 +37,7 @@ export function openPreviewInBrowser(url: string, agentId: string) {
   );
 }
 
-export function PortChips({
+export const PortChips = memo(function PortChips({
   text,
   agentId,
 }: {
@@ -67,4 +75,4 @@ export function PortChips({
       })}
     </div>
   );
-}
+});

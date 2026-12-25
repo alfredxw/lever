@@ -138,17 +138,33 @@ export function useHostScope(
     [activeHostIds],
   );
 
-  return {
-    hosts,
-    activeHosts,
-    activeHostIds,
-    excludedIds,
-    isFiltered: projection.isFiltered,
-    hasMultipleHosts: hosts.length > 1,
-    singleActiveHost,
-    isIncluded,
-    toggleHost,
-    selectOnly,
-    selectAll,
-  };
+  const hasMultipleHosts = hosts.length > 1;
+  return useMemo(
+    () => ({
+      hosts,
+      activeHosts,
+      activeHostIds,
+      excludedIds,
+      isFiltered: projection.isFiltered,
+      hasMultipleHosts,
+      singleActiveHost,
+      isIncluded,
+      toggleHost,
+      selectOnly,
+      selectAll,
+    }),
+    [
+      hosts,
+      activeHosts,
+      activeHostIds,
+      excludedIds,
+      projection.isFiltered,
+      hasMultipleHosts,
+      singleActiveHost,
+      isIncluded,
+      toggleHost,
+      selectOnly,
+      selectAll,
+    ],
+  );
 }

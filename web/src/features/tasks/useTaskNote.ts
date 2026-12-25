@@ -3,6 +3,7 @@ import type { Node as ProseMirrorNode, Schema } from "@tiptap/pm/model";
 import { Transform } from "@tiptap/pm/transform";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { registerNoteDraftLifecycle } from "@/api/noteDraftLifecycle";
 import { APIError, clientApi, localQueryClient } from "@/api/client";
 import type {
   BookmarkNoteSettings,
@@ -1037,6 +1038,11 @@ export function flushDirtyClientNoteDrafts(client?: QueryClient): void {
     }
   }
 }
+
+registerNoteDraftLifecycle({
+  flushDirty: flushDirtyClientNoteDrafts,
+  clearClient: clearClientNoteDrafts,
+});
 
 export function useUnsavedTaskWarning() {
   useEffect(() => {

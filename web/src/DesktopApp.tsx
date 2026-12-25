@@ -10,7 +10,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import App from "./App";
 import { migrateDeviceDrafts } from "@/features/chat/composerDraft";
-import { clearClientNoteDrafts } from "@/features/tasks/useTaskNote";
+import { clearClientNoteDrafts } from "@/api/noteDraftLifecycle";
 import {
   hasDirectoryOverview,
   preparePeerOverview,

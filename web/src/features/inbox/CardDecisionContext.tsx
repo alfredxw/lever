@@ -1,4 +1,11 @@
-import { createContext, useCallback, useContext, useMemo, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -106,6 +113,9 @@ export function useLiveSessionTurnContext(
     retry: false,
   });
 
+  const prevOverviewRunsRef = useRef<{ sessionId?: string; runs: Run[] }>({
+    runs: emptyRuns,
+  });
   const liveOverviewRuns = useQuery({
     queryKey: ["overview"],
     queryFn: fetchLocalOverview,
@@ -113,10 +123,26 @@ export function useLiveSessionTurnContext(
     enabled: enabled && !exactRunId,
     subscribed: enabled && !exactRunId,
     select: useCallback(
-      (overview: Overview) =>
-        sessionId
-          ? overview.runs.filter((run) => run.sessionId === sessionId)
-          : emptyRuns,
+      (overview: Overview) => {
+        if (!sessionId) return emptyRuns;
+        let matched: Run[] | undefined;
+        for (const run of overview.runs) {
+          if (run.sessionId !== sessionId) continue;
+          if (!matched) matched = [run];
+          else matched.push(run);
+        }
+        const next = matched ?? emptyRuns;
+        const prev = prevOverviewRunsRef.current;
+        if (
+          prev.sessionId === sessionId &&
+          prev.runs.length === next.length &&
+          next.every((run, idx) => prev.runs[idx] === run)
+        ) {
+          return prev.runs;
+        }
+        prevOverviewRunsRef.current = { sessionId, runs: next };
+        return next;
+      },
       [sessionId],
     ),
   });

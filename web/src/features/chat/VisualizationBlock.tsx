@@ -1,5 +1,5 @@
 import { Maximize2 } from "lucide-react";
-import { useContext, useLayoutEffect, useRef, useState } from "react";
+import { memo, useContext, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Block, type BlockProps } from "streamdown";
 import { hasNodeBlobFetcher } from "@/api/client";
@@ -15,7 +15,9 @@ import { fileKind } from "@/features/files/preview/fileKind";
 import { HtmlFrame } from "@/features/files/preview/HtmlFrame";
 import { chatPreviewURL, htmlPreviewTitle, htmlViewerURL } from "./chatFileLinks";
 
-export function VisualizationBlock(props: BlockProps) {
+export const VisualizationBlock = memo(function VisualizationBlock(
+  props: BlockProps,
+) {
   const host = useHost();
   const endpoint =
     useContext(ChatPreviewEndpoint) ?? host.apiUrl("/visualizations");
@@ -51,7 +53,7 @@ export function VisualizationBlock(props: BlockProps) {
     }
   }
   return <Block {...props} />;
-}
+});
 
 function VisualizationPreview({
   src,

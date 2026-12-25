@@ -1,4 +1,10 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  memo,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   Brain,
   CircleX,
@@ -122,21 +128,7 @@ function useFollowLiveScroll(followLive: boolean, signature: string) {
   return { ref, onScroll };
 }
 
-export function RunActivity({
-  items,
-  runStatus,
-  live = false,
-  autoExpandThinking = false,
-  runningSubagents = 0,
-  runningBackgroundCommands = 0,
-  backgroundCommand,
-  onFinishWaiting,
-  finishingWaiting = false,
-  modelQueuePosition,
-  thinking = false,
-  detailPath,
-  previewEndpoint,
-}: {
+type RunActivityProps = {
   items: Item[];
   runStatus: string;
   live?: boolean;
@@ -150,7 +142,33 @@ export function RunActivity({
   thinking?: boolean;
   detailPath?: string;
   previewEndpoint?: string;
-}) {
+};
+
+function sameActivityItems(a: readonly Item[], b: readonly Item[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export const RunActivity = memo(
+  function RunActivity({
+    items,
+    runStatus,
+    live = false,
+    autoExpandThinking = false,
+    runningSubagents = 0,
+    runningBackgroundCommands = 0,
+    backgroundCommand,
+    onFinishWaiting,
+    finishingWaiting = false,
+    modelQueuePosition,
+    thinking = false,
+    detailPath,
+    previewEndpoint,
+  }: RunActivityProps) {
   const { t } = useTranslation();
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const lastItem = items.at(-1);
@@ -272,7 +290,22 @@ export function RunActivity({
       )}
     </Trace>
   );
-}
+},
+(prev, next) =>
+  sameActivityItems(prev.items, next.items) &&
+  prev.runStatus === next.runStatus &&
+  prev.live === next.live &&
+  prev.autoExpandThinking === next.autoExpandThinking &&
+  prev.runningSubagents === next.runningSubagents &&
+  prev.runningBackgroundCommands === next.runningBackgroundCommands &&
+  prev.backgroundCommand === next.backgroundCommand &&
+  prev.finishingWaiting === next.finishingWaiting &&
+  prev.modelQueuePosition === next.modelQueuePosition &&
+  prev.thinking === next.thinking &&
+  prev.detailPath === next.detailPath &&
+  prev.previewEndpoint === next.previewEndpoint &&
+  prev.onFinishWaiting === next.onFinishWaiting,
+);
 
 function ActivityList({
   items,
@@ -358,7 +391,7 @@ function ActivityList({
   );
 }
 
-export function RunActivityItem({
+export const RunActivityItem = memo(function RunActivityItem({
   item,
   runStatus,
   detailPath,
@@ -447,7 +480,7 @@ export function RunActivityItem({
       )}
     </TraceCollapsible>
   );
-}
+});
 
 export function RunActivityText({
   text,

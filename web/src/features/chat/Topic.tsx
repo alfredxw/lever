@@ -1935,15 +1935,48 @@ function TopicConversationContent({
     }
     return map;
   }, [overview?.requests]);
-  const resolvedQuestionsByRun = useMemo(
-    () => groupResolvedQuestionsByRun(query.data?.pages),
-    [query.data?.pages],
-  );
+  const emptyTopicQuestionIds = useRef<ReadonlySet<string>>(new Set());
+  const prevResolvedQuestionsRef = useRef<{
+    requests: readonly (readonly Request[] | undefined)[];
+    map: Map<string, Request[]>;
+  } | null>(null);
+  const resolvedQuestionsByRun = useMemo(() => {
+    const pages = query.data?.pages;
+    const prev = prevResolvedQuestionsRef.current;
+    if (
+      prev &&
+      pages &&
+      prev.requests.length === pages.length &&
+      pages.every((page, idx) => page.requests === prev.requests[idx])
+    ) {
+      return prev.map;
+    }
+    const map = groupResolvedQuestionsByRun(pages);
+    prevResolvedQuestionsRef.current = {
+      requests: pages ? pages.map((p) => p.requests) : [],
+      map,
+    };
+    return map;
+  }, [query.data?.pages]);
+  const prevResolvedApprovalsRef = useRef<{
+    requests: readonly (readonly Request[] | undefined)[];
+    map: Map<string, Request[]>;
+  } | null>(null);
   const resolvedApprovalsByRun = useMemo(() => {
     if (!host.isRemote) return undefined;
+    const pages = query.data?.pages;
+    const prev = prevResolvedApprovalsRef.current;
+    if (
+      prev &&
+      pages &&
+      prev.requests.length === pages.length &&
+      pages.every((page, idx) => page.requests === prev.requests[idx])
+    ) {
+      return prev.map;
+    }
     const map = new Map<string, Request[]>();
     const seen = new Set<string>();
-    for (const page of query.data?.pages ?? []) {
+    for (const page of pages ?? []) {
       for (const req of page.requests ?? []) {
         if (
           req.kind !== "approval" ||
@@ -1957,12 +1990,31 @@ function TopicConversationContent({
         else map.set(req.runId, [req]);
       }
     }
+    prevResolvedApprovalsRef.current = {
+      requests: pages ? pages.map((p) => p.requests) : [],
+      map,
+    };
     return map;
-  }, [query.data?.pages]);
-  const dockedTopicQuestionIds = useMemo(
-    () => new Set(topicQuestions.map((request) => request.id)),
-    [topicQuestions],
+  }, [host.isRemote, query.data?.pages]);
+  const prevDockedTopicIdsRef = useRef<ReadonlySet<string>>(
+    emptyTopicQuestionIds.current,
   );
+  const dockedTopicQuestionIds = useMemo(() => {
+    if (topicQuestions.length === 0) {
+      prevDockedTopicIdsRef.current = emptyTopicQuestionIds.current;
+      return emptyTopicQuestionIds.current;
+    }
+    const prev = prevDockedTopicIdsRef.current;
+    if (
+      prev.size === topicQuestions.length &&
+      topicQuestions.every((request) => prev.has(request.id))
+    ) {
+      return prev;
+    }
+    const next = new Set(topicQuestions.map((request) => request.id));
+    prevDockedTopicIdsRef.current = next;
+    return next;
+  }, [topicQuestions]);
   const quote = composer?.quote;
   const edit = composer?.edit;
   const onQuote = useCallback(

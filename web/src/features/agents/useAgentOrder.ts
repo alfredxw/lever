@@ -1,4 +1,11 @@
-import { createContext, useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  createContext,
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { arrayMove } from "@dnd-kit/sortable";
 import {
@@ -21,6 +28,19 @@ import {
 import { parseStringList, toggleListKey } from "@/features/nodes/hostScopeLogic";
 
 export type AgentSort = "recent" | "name" | "manual";
+
+const collatorCache = new Map<string, Intl.Collator>();
+function getNameCollator(language: string): Intl.Collator {
+  let cached = collatorCache.get(language);
+  if (!cached) {
+    cached = new Intl.Collator(language, {
+      numeric: true,
+      sensitivity: "base",
+    });
+    collatorCache.set(language, cached);
+  }
+  return cached;
+}
 
 const AGENT_SORT_STORAGE_KEY = "lever:agent-sort";
 const AGENT_ORDER_STORAGE_KEY = "lever:agent-order";
@@ -365,10 +385,7 @@ export function useAgentOrder(
 
     const positions = new Map(manualOrder.map((id, index) => [id, index]));
     const position = (id: string) => positions.get(id) ?? manualOrder.length;
-    const collator = new Intl.Collator(i18n.language, {
-      numeric: true,
-      sensitivity: "base",
-    });
+    const collator = getNameCollator(i18n.language);
     return result.sort((a, b) => {
       if (sort === "manual") {
         return (
@@ -395,6 +412,7 @@ export function useAgentOrder(
     i18n.language,
   ]);
 
+  const prevAgentsByHostRef = useRef<Map<HostId, Agent[]>>(new Map());
   const agentsByHost = useMemo(() => {
     const map = new Map<HostId, Agent[]>();
     for (const row of rows) {
@@ -405,6 +423,22 @@ export function useAgentOrder(
       }
       list.push(row.agent);
     }
+    const prevMap = prevAgentsByHostRef.current;
+    let allSame = map.size === prevMap.size;
+    for (const [hostId, list] of map) {
+      const prev = prevMap.get(hostId);
+      if (
+        prev &&
+        prev.length === list.length &&
+        list.every((agent, idx) => prev[idx] === agent)
+      ) {
+        map.set(hostId, prev);
+      } else {
+        allSame = false;
+      }
+    }
+    if (allSame) return prevMap;
+    prevAgentsByHostRef.current = map;
     return map;
   }, [rows]);
 
@@ -413,48 +447,75 @@ export function useAgentOrder(
     [agentsByHost],
   );
 
-  function moveAgent(id: string, overId: string, visible: DirectoryRow[]) {
-    if (id === overId) return;
-    const base = visible.map((row) => row.key);
-    const from = base.indexOf(id);
-    const to = base.indexOf(overId);
-    if (from < 0 || to < 0) return;
-    const next = arrayMove(base, from, to);
-    // Reorder only the visible slots, preserving other devices and archived Agents.
-    const movable = new Set(base);
-    let index = 0;
-    const ordered = rows.map(({ key }) =>
-      movable.has(key) ? next[index++] : key,
-    );
-    const present = new Set(ordered);
-    sidebar.setSort("manual", [
-      ...ordered,
-      ...manualOrder.filter((key) => !present.has(key)),
-    ]);
-  }
+  const moveAgentRef = useRef({ rows, manualOrder, setSort: sidebar.setSort });
+  moveAgentRef.current = { rows, manualOrder, setSort: sidebar.setSort };
+  const moveAgent = useCallback(
+    (id: string, overId: string, visible: DirectoryRow[]) => {
+      if (id === overId) return;
+      const {
+        rows: currentRows,
+        manualOrder: currentManualOrder,
+        setSort,
+      } = moveAgentRef.current;
+      const base = visible.map((row) => row.key);
+      const from = base.indexOf(id);
+      const to = base.indexOf(overId);
+      if (from < 0 || to < 0) return;
+      const next = arrayMove(base, from, to);
+      // Reorder only the visible slots, preserving other devices and archived Agents.
+      const movable = new Set(base);
+      let index = 0;
+      const ordered = currentRows.map(({ key }) =>
+        movable.has(key) ? next[index++] : key,
+      );
+      const present = new Set(ordered);
+      setSort("manual", [
+        ...ordered,
+        ...currentManualOrder.filter((key) => !present.has(key)),
+      ]);
+    },
+    [],
+  );
 
-  return {
-    rows,
-    agentsForHost,
-    sort,
-    setSort: sidebar.setSort,
-    filter,
-    setFilter: sidebar.setFilter,
-    pinnedAgents,
-    pinnedSet,
-    togglePinAgent: sidebar.togglePinAgent,
-    hiddenAgents,
-    hiddenSet,
-    hideAgent: sidebar.hideAgent,
-    unhideAgent: sidebar.unhideAgent,
-    unhideAgents: sidebar.unhideAgents,
-    pinnedOnly,
-    setPinnedOnly: sidebar.setPinnedOnly,
-    groupByDevice,
-    setGroupByDevice: sidebar.setGroupByDevice,
-    collapsedDevices,
-    toggleDeviceCollapsed: sidebar.toggleDeviceCollapsed,
-    moveAgent,
-    sidebar,
-  };
+  return useMemo(
+    () => ({
+      rows,
+      agentsForHost,
+      sort,
+      setSort: sidebar.setSort,
+      filter,
+      setFilter: sidebar.setFilter,
+      pinnedAgents,
+      pinnedSet,
+      togglePinAgent: sidebar.togglePinAgent,
+      hiddenAgents,
+      hiddenSet,
+      hideAgent: sidebar.hideAgent,
+      unhideAgent: sidebar.unhideAgent,
+      unhideAgents: sidebar.unhideAgents,
+      pinnedOnly,
+      setPinnedOnly: sidebar.setPinnedOnly,
+      groupByDevice,
+      setGroupByDevice: sidebar.setGroupByDevice,
+      collapsedDevices,
+      toggleDeviceCollapsed: sidebar.toggleDeviceCollapsed,
+      moveAgent,
+      sidebar,
+    }),
+    [
+      rows,
+      agentsForHost,
+      sort,
+      filter,
+      pinnedAgents,
+      pinnedSet,
+      hiddenAgents,
+      hiddenSet,
+      pinnedOnly,
+      groupByDevice,
+      collapsedDevices,
+      moveAgent,
+      sidebar,
+    ],
+  );
 }

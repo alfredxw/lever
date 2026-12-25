@@ -511,18 +511,43 @@ export default function TerminalPane({
       term.resize(cols, rows);
       applyingSize = false;
     }
-    const resize = () => {
+    let lastSentCols = 0;
+    let lastSentRows = 0;
+    let resizeFrame = 0;
+    let cancelOutputFlush = () => {};
+    const resize = (immediate = false) => {
       if (applyingSize || !element.clientWidth || !element.clientHeight) return;
-      const size = fit.proposeDimensions();
-      if (!size) return;
-      requestedSize = {
-        cols: Math.max(2, Math.min(size.cols, 500)),
-        rows: Math.max(1, Math.min(size.rows, 300)),
+      const run = () => {
+        resizeFrame = 0;
+        if (disposed || applyingSize || !element.clientWidth || !element.clientHeight)
+          return;
+        const size = fit.proposeDimensions();
+        if (!size) return;
+        const cols = Math.max(2, Math.min(size.cols, 500));
+        const rows = Math.max(1, Math.min(size.rows, 300));
+        if (cols === requestedSize.cols && rows === requestedSize.rows && cols === lastSentCols && rows === lastSentRows) {
+          return;
+        }
+        requestedSize = { cols, rows };
+        if (writable && activeMode === "control" && (cols !== lastSentCols || rows !== lastSentRows)) {
+          lastSentCols = cols;
+          lastSentRows = rows;
+          send({ type: "resize", cols, rows });
+        }
       };
-      if (writable && activeMode === "control")
-        send({ type: "resize", ...requestedSize });
+      if (immediate) {
+        if (resizeFrame) {
+          cancelAnimationFrame(resizeFrame);
+          resizeFrame = 0;
+        }
+        run();
+        return;
+      }
+      if (!resizeFrame) {
+        resizeFrame = requestAnimationFrame(run);
+      }
     };
-    const observer = new ResizeObserver(resize);
+    const observer = new ResizeObserver(() => resize(false));
     observer.observe(element);
     const themeObserver = readOnly
       ? new MutationObserver(() => {
@@ -535,7 +560,9 @@ export default function TerminalPane({
 
     function connect() {
       if (disposed) return;
-      resize();
+      lastSentCols = 0;
+      lastSentRows = 0;
+      resize(true);
       const url = new URL(host.apiUrl(path), location.href);
       url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
       url.searchParams.set("terminalId", terminalId);
@@ -554,33 +581,95 @@ export default function TerminalPane({
       socket = connection;
       connection.binaryType = "arraybuffer";
       const active = () => !disposed && socket === connection;
+      // Batch rapid binary PTY output frames per animation frame while preserving
+      // exact ordering against control JSON frames and per-frame ack credits.
+      let queuedChunks: Uint8Array[] = [];
+      let queuedBytes = 0;
+      let queuedFrames = 0;
+      let queuedFirstOutput = false;
+      let outputFlushFrame = 0;
+      const clearQueuedOutput = () => {
+        if (outputFlushFrame) {
+          cancelAnimationFrame(outputFlushFrame);
+          outputFlushFrame = 0;
+        }
+        queuedChunks = [];
+        queuedBytes = 0;
+        queuedFrames = 0;
+        queuedFirstOutput = false;
+      };
+      cancelOutputFlush = clearQueuedOutput;
+      const flushQueuedOutput = () => {
+        if (outputFlushFrame) {
+          cancelAnimationFrame(outputFlushFrame);
+          outputFlushFrame = 0;
+        }
+        if (!active()) {
+          clearQueuedOutput();
+          return;
+        }
+        if (queuedChunks.length === 0) return;
+        const chunks = queuedChunks;
+        const frameCount = queuedFrames;
+        const isFirst = queuedFirstOutput;
+        let payload: Uint8Array;
+        if (chunks.length === 1) {
+          payload = chunks[0];
+        } else {
+          payload = new Uint8Array(queuedBytes);
+          let offset = 0;
+          for (const chunk of chunks) {
+            payload.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+        }
+        queuedChunks = [];
+        queuedBytes = 0;
+        queuedFrames = 0;
+        queuedFirstOutput = false;
+        term.write(payload, () => {
+          if (!active()) return;
+          for (let i = 0; i < frameCount; i++) {
+            send({ type: "ack" });
+          }
+          if (
+            isFirst &&
+            !useV3 &&
+            writable &&
+            activeMode === "control" &&
+            initialCommandRef.current
+          ) {
+            scheduleInitialCommand(50);
+          }
+        });
+      };
       // Control frames must run in the same xterm queue as output bytes.
-      const afterOutput = (action: () => void) =>
+      const afterOutput = (action: () => void) => {
+        flushQueuedOutput();
         term.write(new Uint8Array(), () => {
           if (active()) action();
         });
+      };
       connection.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
         if (!active()) return;
         if (data instanceof ArrayBuffer) {
           lastSeq += 1;
-          const firstOutput = !sawOutput && data.byteLength > 0;
-          if (firstOutput) sawOutput = true;
-          term.write(new Uint8Array(data), () => {
-            if (active()) {
-              send({ type: "ack" });
-              if (
-                firstOutput &&
-                !useV3 &&
-                writable &&
-                activeMode === "control" &&
-                initialCommandRef.current
-              ) {
-                scheduleInitialCommand(50);
-              }
-            }
-          });
+          const chunk = new Uint8Array(data);
+          if (!sawOutput && chunk.byteLength > 0) {
+            sawOutput = true;
+            queuedFirstOutput = true;
+          }
+          queuedChunks.push(chunk);
+          queuedBytes += chunk.byteLength;
+          queuedFrames += 1;
+          if (queuedBytes >= 65536 || queuedFrames >= 16) {
+            flushQueuedOutput();
+          } else if (!outputFlushFrame) {
+            outputFlushFrame = requestAnimationFrame(flushQueuedOutput);
+          }
           return;
         }
+        flushQueuedOutput();
         const message = JSON.parse(data) as
           | {
               type: "replay";
@@ -715,6 +804,7 @@ export default function TerminalPane({
         }
       };
       connection.onclose = (event) => {
+        clearQueuedOutput();
         if (!active() || finished) return;
         writable = false;
         term.options.disableStdin = true;
@@ -739,6 +829,8 @@ export default function TerminalPane({
       cancelAnimationFrame(frame);
       window.clearTimeout(timer);
       window.clearTimeout(initialCommandTimer);
+      if (resizeFrame) cancelAnimationFrame(resizeFrame);
+      cancelOutputFlush();
       observer.disconnect();
       themeObserver?.disconnect();
       oscDisposable.dispose();

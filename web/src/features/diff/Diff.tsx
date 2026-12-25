@@ -389,7 +389,7 @@ export default function Diff({
     queryKey: [...diffKey, "file", activePath, query.dataUpdatedAt],
     enabled: singleFile && !!activePath && canFetchDiff,
     queryFn: ({ signal }) => fetchDiff(signal, activePath!),
-    gcTime: 0,
+    gcTime: 3 * 60_000,
   });
   const patch = (singleFile ? fileQuery.data?.patch : query.data?.patch) ?? "";
   useEffect(() => {
@@ -397,9 +397,18 @@ export default function Diff({
   }, [prefs]);
   const parsed = useMemo(() => {
     try {
-      // Refreshes need new cache keys even when the file paths stay the same.
+      // Derive a deterministic cache key prefix from patch content so unchanged
+      // diffs preserve Shiki/Pierre worker highlight caches across refreshes.
+      let h1 = 2166136261;
+      let h2 = 2166136261;
+      for (let i = 0; i < patch.length; i++) {
+        const ch = patch.charCodeAt(i);
+        h1 = Math.imul(h1 ^ ch, 16777619);
+        if ((i & 7) === 0) h2 = Math.imul(h2 ^ ch, 16777619);
+      }
+      const cacheKeyPrefix = `${patch.length}:${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
       return {
-        files: parsePatchFiles(patch, crypto.randomUUID(), true).flatMap(
+        files: parsePatchFiles(patch, cacheKeyPrefix, true).flatMap(
           (p) => p.files,
         ),
         error: null,
@@ -408,6 +417,20 @@ export default function Diff({
       return { files: [], error };
     }
   }, [patch]);
+  const scrollSpyFrame = useRef(0);
+  const pendingScrollSpy = useRef<{
+    scrollTop: number;
+    getTopForItem: (key: string) => number | undefined;
+  } | null>(null);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  useEffect(
+    () => () => {
+      if (scrollSpyFrame.current) cancelAnimationFrame(scrollSpyFrame.current);
+      pendingScrollSpy.current = null;
+    },
+    [],
+  );
   const singlePath = singleFile ? activePath : undefined;
   const patches = useMemo(() => {
     const useNativePaths =
@@ -1413,7 +1436,6 @@ export default function Diff({
                   ref={viewer}
                   className="diff-scroll"
                   style={prefs.words ? undefined : hiddenWordDiffs}
-                  key={singleFile ? activePath : "all"}
                   items={items}
                   selectedLines={
                     selection &&
@@ -1437,17 +1459,28 @@ export default function Diff({
                   options={codeViewOptions}
                   onScroll={(scrollTop, instance) => {
                     if (singleFile) return;
-                    let path = visible[0]?.path;
-                    for (const file of visible) {
-                      const top = instance.getTopForItem(file.path);
-                      if (
-                        top === undefined ||
-                        top > scrollTop + diffMetrics.diffHeaderHeight
-                      )
-                        break;
-                      path = file.path;
-                    }
-                    if (path && path !== selected) setSelected(path);
+                    pendingScrollSpy.current = {
+                      scrollTop,
+                      getTopForItem: (key) => instance.getTopForItem(key),
+                    };
+                    if (scrollSpyFrame.current) return;
+                    scrollSpyFrame.current = requestAnimationFrame(() => {
+                      scrollSpyFrame.current = 0;
+                      const latest = pendingScrollSpy.current;
+                      pendingScrollSpy.current = null;
+                      if (!latest) return;
+                      let path = visible[0]?.path;
+                      for (const file of visible) {
+                        const top = latest.getTopForItem(file.path);
+                        if (
+                          top === undefined ||
+                          top > latest.scrollTop + diffMetrics.diffHeaderHeight
+                        )
+                          break;
+                        path = file.path;
+                      }
+                      if (path && path !== selectedRef.current) setSelected(path);
+                    });
                   }}
                   renderAnnotation={(annotation) =>
                     annotation.metadata ? (

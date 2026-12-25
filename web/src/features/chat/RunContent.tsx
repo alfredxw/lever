@@ -1,4 +1,4 @@
-import { memo, useState, type ReactNode } from "react";
+import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useMutation } from "@tanstack/react-query";
 import {
@@ -215,10 +215,36 @@ export function RunMessages({
       });
     },
   });
-  const output = run.items
-    .filter((item) => item.kind === "text")
-    .map((item) => stripCitationMarkers(item.text))
-    .join("\n\n");
+  const output = useMemo(
+    () =>
+      run.items
+        .filter((item) => item.kind === "text")
+        .map((item) =>
+          item.text.includes("\uE200") ? stripCitationMarkers(item.text) : item.text,
+        )
+        .join("\n\n"),
+    [run.items],
+  );
+  const canEdit = Boolean(
+    onEdit && !agent.archived && !sessionBusy && canEditSentMessage(run),
+  );
+  const handleEditUserMessage = useCallback(() => {
+    onEdit?.(run);
+  }, [onEdit, run]);
+  const handleForkAssistantMessage = useCallback(() => {
+    onFork?.(session.id, run.id);
+  }, [onFork, session.id, run.id]);
+  const assistantActionMessage = useMemo(
+    () => ({
+      runId: run.id,
+      role: "assistant" as const,
+      author: agent.name,
+      text: [output, inlineNotificationText(run.notifications)]
+        .filter(Boolean)
+        .join("\n\n"),
+    }),
+    [run.id, agent.name, output, run.notifications],
+  );
   const pendingRequests = requests.filter(
     (request) => request.runId === run.id,
   );
@@ -314,14 +340,7 @@ export function RunMessages({
                 onQuote={onQuote}
                 onForward={onForward}
                 leadingAction={createTopicAction}
-                onEdit={
-                  onEdit &&
-                  !agent.archived &&
-                  !sessionBusy &&
-                  canEditSentMessage(run)
-                    ? () => onEdit(run)
-                    : undefined
-                }
+                onEdit={canEdit ? handleEditUserMessage : undefined}
               />
             </>
           )}
@@ -628,19 +647,12 @@ export function RunMessages({
           )}
           <MessageActions
             sessionId={session.id}
-            message={{
-              runId: run.id,
-              role: "assistant",
-              author: agent.name,
-              text: [output, inlineNotificationText(run.notifications)]
-                .filter(Boolean)
-                .join("\n\n"),
-            }}
+            message={assistantActionMessage}
             timestamp={run.finishedAt}
             disabled={agent.archived}
             onQuote={onQuote}
             onForward={onForward}
-            onFork={onFork ? () => onFork(session.id, run.id) : undefined}
+            onFork={onFork ? handleForkAssistantMessage : undefined}
             forking={forkingRunId === run.id}
             leadingAction={topicAction}
             leadingActionPersistent={!!sourceTopicId}

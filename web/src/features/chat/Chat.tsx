@@ -257,6 +257,12 @@ type ChatProps = {
 };
 
 const timelineKey = (entry: TimelineEntry) => entry.comparisonId || entry.runId;
+const chatTimelineItemKey = (
+  item: { rowKind: "context-reset"; reset: ContextReset } | { rowKind: "entry"; entry: TimelineEntry },
+) =>
+  item.rowKind === "context-reset"
+    ? `context-reset:${item.reset.id}`
+    : timelineKey(item.entry);
 const emptyAgents: Agent[] = [];
 const emptyRuns: Run[] = [];
 const emptyLiveRunMeta: LiveRunMeta[] = [];
@@ -1363,15 +1369,47 @@ function ChatContent(props: ChatProps) {
     }
     return map;
   }, [overview?.requests]);
-  const resolvedQuestionsByRun = useMemo(
-    () => groupResolvedQuestionsByRun(view.data?.pages),
-    [view.data?.pages],
-  );
+  const prevResolvedQuestionsRef = useRef<{
+    requests: readonly (readonly Request[] | undefined)[];
+    map: Map<string, Request[]>;
+  } | null>(null);
+  const resolvedQuestionsByRun = useMemo(() => {
+    const pages = view.data?.pages;
+    const prev = prevResolvedQuestionsRef.current;
+    if (
+      prev &&
+      pages &&
+      prev.requests.length === pages.length &&
+      pages.every((page, idx) => page.requests === prev.requests[idx])
+    ) {
+      return prev.map;
+    }
+    const map = groupResolvedQuestionsByRun(pages);
+    prevResolvedQuestionsRef.current = {
+      requests: pages ? pages.map((p) => p.requests) : [],
+      map,
+    };
+    return map;
+  }, [view.data?.pages]);
+  const prevResolvedApprovalsRef = useRef<{
+    requests: readonly (readonly Request[] | undefined)[];
+    map: Map<string, Request[]>;
+  } | null>(null);
   const resolvedApprovalsByRun = useMemo(() => {
     if (!host.isRemote) return undefined;
+    const pages = view.data?.pages;
+    const prev = prevResolvedApprovalsRef.current;
+    if (
+      prev &&
+      pages &&
+      prev.requests.length === pages.length &&
+      pages.every((page, idx) => page.requests === prev.requests[idx])
+    ) {
+      return prev.map;
+    }
     const map = new Map<string, Request[]>();
     const seen = new Set<string>();
-    for (const page of view.data?.pages ?? []) {
+    for (const page of pages ?? []) {
       for (const req of page.requests ?? []) {
         if (
           req.kind !== "approval" ||
@@ -1385,21 +1423,34 @@ function ChatContent(props: ChatProps) {
         else map.set(req.runId, [req]);
       }
     }
+    prevResolvedApprovalsRef.current = {
+      requests: pages ? pages.map((p) => p.requests) : [],
+      map,
+    };
     return map;
-  }, [view.data?.pages]);
+  }, [host.isRemote, view.data?.pages]);
   const mainQuestions = useMemo(
     () => selectSessionQuestions(overview?.requests, main?.id, mainRuns),
     [overview?.requests, main?.id, mainRuns],
   );
-  const dockedMainQuestionIds = useMemo(
-    () =>
-      inlineTopic
-        ? undefined
-        : mainQuestions.length
-          ? new Set(mainQuestions.map((request) => request.id))
-          : emptyRequestIds,
-    [inlineTopic, mainQuestions],
-  );
+  const prevDockedMainIdsRef = useRef<ReadonlySet<string>>(emptyRequestIds);
+  const dockedMainQuestionIds = useMemo(() => {
+    if (inlineTopic) return undefined;
+    if (!mainQuestions.length) {
+      prevDockedMainIdsRef.current = emptyRequestIds;
+      return emptyRequestIds;
+    }
+    const prev = prevDockedMainIdsRef.current;
+    if (
+      prev.size === mainQuestions.length &&
+      mainQuestions.every((request) => prev.has(request.id))
+    ) {
+      return prev;
+    }
+    const next = new Set(mainQuestions.map((request) => request.id));
+    prevDockedMainIdsRef.current = next;
+    return next;
+  }, [inlineTopic, mainQuestions]);
   const findScope = useMemo(
     () => ({ kind: "chat" as const, chatId }),
     [chatId],
@@ -2366,11 +2417,7 @@ function ChatContent(props: ChatProps) {
                         ? `${tailRun.id}:${tailRun.status}:${tailRun.finishedAt ?? ""}:${tailRun.items.length}:${tailRun.items.at(-1)?.status ?? ""}:${tailRun.items.at(-1)?.text.length ?? 0}`
                         : tailEntry.runId;
                     })()}
-                    itemKey={(item) =>
-                      item.rowKind === "context-reset"
-                        ? `context-reset:${item.reset.id}`
-                        : timelineKey(item.entry)
-                    }
+                    itemKey={chatTimelineItemKey}
                     estimateItemSize={(item) => {
                       if (item.rowKind === "context-reset") return 44;
                       const entry = item.entry;

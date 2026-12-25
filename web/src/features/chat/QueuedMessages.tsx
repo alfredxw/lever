@@ -10,7 +10,7 @@ import {
   Play,
   X,
 } from "lucide-react";
-import { useId, useState } from "react";
+import { memo, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useHost } from "@/api/hostContext";
@@ -38,10 +38,12 @@ type QueuedMessagesProps = {
   onTopicCreated?: (run: Run) => void;
 };
 
-export function QueuedMessages(props: QueuedMessagesProps) {
+export const QueuedMessages = memo(function QueuedMessages(
+  props: QueuedMessagesProps,
+) {
   if (!props.runs.length) return null;
   return <QueuedMessagesTray {...props} />;
-}
+});
 
 function QueuedMessagesTray({
   runs,

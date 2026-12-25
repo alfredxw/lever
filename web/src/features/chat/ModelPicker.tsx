@@ -1,4 +1,5 @@
 import {
+  memo,
   type ReactElement,
   useEffect,
   useEffectEvent,
@@ -241,7 +242,7 @@ export type ModelPickerChangeMeta = {
   modelEfforts?: readonly string[];
 };
 
-export function ModelPicker({
+export const ModelPicker = memo(function ModelPicker({
   providers,
   catalog,
   value,
@@ -919,4 +920,4 @@ export function ModelPicker({
       )}
     </Popover>
   );
-}
+});

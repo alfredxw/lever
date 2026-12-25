@@ -11,7 +11,6 @@ import {
   AutomationsPage,
   PluginsPage,
   prefetchPrimaryPage,
-  schedulePrimaryPagePrefetch,
   SkillsPage,
   TasksPage,
 } from "@/components/workbench/primaryPages";
@@ -125,7 +124,7 @@ import {
   EmptyHeader,
   EmptyTitle,
 } from "@/components/ui/empty";
-import leverIcon from "../../desktop/build/icon.png";
+import leverIcon from "@/assets/lever-icon-ui.png";
 import type { NodeDescriptor } from "@/api/hub.gen";
 import type {
   Agent,
@@ -469,9 +468,7 @@ const noTopicIds: string[] = [];
 const noChats: Overview["chats"] = [];
 const noRequests: Overview["requests"] = [];
 const noChatTabIds = new Set<string>();
-const noPinnedIds = new Set<string>();
 const emptyReadCursors: Record<string, number> = {};
-const emptyClearedCursors: Record<string, number> = {};
 const motionEase = [0.22, 1, 0.36, 1] as const;
 const defaultMotionTransition = { duration: 0.24, ease: motionEase };
 const reducedMotionTransition = { duration: 0, ease: motionEase };
@@ -1173,15 +1170,14 @@ type RetainedPanelSlotProps = {
   render: () => ReactNode;
 };
 
-// Skip reconciling already-inactive retained conversation panels on unrelated
-// switches so switching among up to 24 retained panels stays O(1) instead of O(N).
+// Skip reconciling already-inactive retained panels on unrelated switches so
+// switching among retained tabs stays O(1) instead of O(N).
 const RetainedPanelSlot = memo(
   function RetainedPanelSlot({ render }: RetainedPanelSlotProps) {
     return render();
   },
   (prev, next) =>
-    prev.conversation &&
-    next.conversation &&
+    prev.conversation === next.conversation &&
     !prev.active &&
     !next.active &&
     prev.panelKey === next.panelKey &&
@@ -1350,10 +1346,6 @@ export default function App({
   );
   const awaitingInitialSetup =
     !isHub && (shellOverviewQuery.isPending || showPermissionSetup);
-  useEffect(() => {
-    if (!isHub && shellOverviewQuery.isSuccess && !awaitingInitialSetup)
-      return schedulePrimaryPagePrefetch();
-  }, [isHub, shellOverviewQuery.isSuccess, awaitingInitialSetup]);
   const providers = useProviders(!awaitingInitialSetup);
   const pluginsQueryResult = useQuery({
     ...pluginsQuery,
@@ -1848,7 +1840,6 @@ export default function App({
       }),
     [
       registry.hosts,
-      registry.nodeDirectory,
       overviewsByHost,
       pendingScriptDecisionsByHost,
       unifiedPendingStore.dataByHost,
@@ -1883,7 +1874,6 @@ export default function App({
     anyOverviewReady,
     unifiedPending,
     registry.hosts,
-    registry.nodeDirectory,
     overviewsByHost,
     t,
   ]);
@@ -3001,7 +2991,15 @@ export default function App({
         : activeTab?.kind === "chat" && !activeTab.expandedTopicId
           ? activeTab.id
           : undefined;
-  const [sidebarInteracting, setSidebarInteracting] = useState(false);
+  const sidebarInteractingRef = useRef(false);
+  const autoClearDueCountRef = useRef(0);
+  const [autoClearResumeSeq, setAutoClearResumeSeq] = useState(0);
+  const handleSidebarInteractingChange = useCallback((interacting: boolean) => {
+    sidebarInteractingRef.current = interacting;
+    if (!interacting && autoClearDueCountRef.current > 0) {
+      setAutoClearResumeSeq((value) => value + 1);
+    }
+  }, []);
   const [revealClearedRequest, setRevealClearedRequest] = useState<{
     nonce: number;
     agentKeys: string[];
@@ -3019,20 +3017,28 @@ export default function App({
 
   useEffect(() => {
     if (autoClearMinutes === null && !hasCardResolvedTimers) return;
-    const refresh = () => setAutoClearNowMs(Date.now());
-    refresh();
+    let lastRefreshAt = 0;
+    const refresh = (force = false) => {
+      if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (!force && now - lastRefreshAt < 25_000) return;
+      lastRefreshAt = now;
+      setAutoClearNowMs(now);
+    };
+    refresh(true);
     const intervalMs =
       autoClearMinutes === 10 || hasCardResolvedTimers ? 30_000 : 60_000;
-    const timer = window.setInterval(refresh, intervalMs);
+    const timer = window.setInterval(() => refresh(true), intervalMs);
     const onVisibility = () => {
-      if (document.visibilityState === "visible") refresh();
+      if (document.visibilityState === "visible") refresh(false);
     };
+    const onFocus = () => refresh(false);
     document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("focus", refresh);
+    window.addEventListener("focus", onFocus);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("focus", refresh);
+      window.removeEventListener("focus", onFocus);
     };
   }, [autoClearMinutes, autoClearNoticeMinutes, hasCardResolvedTimers]);
 
@@ -3334,11 +3340,12 @@ export default function App({
     sessionWatchesByHost,
   ]);
 
+  autoClearDueCountRef.current = autoClearPlan.due.length;
   useEffect(() => {
     if (
       !anyOverviewReady ||
       (autoClearMinutes === null && !hasCardResolvedTimers) ||
-      sidebarInteracting ||
+      sidebarInteractingRef.current ||
       autoClearPlan.due.length === 0
     ) {
       return;
@@ -3423,7 +3430,7 @@ export default function App({
     autoClearMinutes,
     hasCardResolvedTimers,
     page,
-    sidebarInteracting,
+    autoClearResumeSeq,
     autoClearPlan.due,
     recentState.clearConversations,
     recentState.restoreConversations,
@@ -7297,7 +7304,7 @@ export default function App({
                   sessionWatchesByHost={sessionWatchesByHost}
                   onOpenAutomation={stableOpenAutomation}
                   revealClearedRequest={revealClearedRequest}
-                  onInteractingChange={setSidebarInteracting}
+                  onInteractingChange={handleSidebarInteractingChange}
                   onShared={handleSidebarShared}
                   onSearch={handleSidebarSearch}
                   onConversation={handleSidebarConversation}
@@ -8119,38 +8126,18 @@ export default function App({
                                                     ? t.recentTopicIds
                                                     : undefined
                                                 }
-                                                openTopics={
-                                                  active
-                                                    ? visibleTopicIds
-                                                    : noTopicIds
-                                                }
+                                                openTopics={visibleTopicIds}
                                                 pinnedTopicIds={
-                                                  active
-                                                    ? panelRecent.pinnedIds
-                                                    : noPinnedIds
+                                                  panelRecent.pinnedIds
                                                 }
-                                                readCursors={
-                                                  active
-                                                    ? panelReadCursors
-                                                    : emptyReadCursors
-                                                }
+                                                readCursors={panelReadCursors}
                                                 clearedCursors={
-                                                  active
-                                                    ? panelRecent.cleared
-                                                    : emptyClearedCursors
+                                                  panelRecent.cleared
                                                 }
-                                                watchedSessionIds={
-                                                  active
-                                                    ? watchedSessionIdsByHost.get(
-                                                        panelHostId,
-                                                      )
-                                                    : undefined
-                                                }
-                                                openChatTabIds={
-                                                  active
-                                                    ? openChatTabIds
-                                                    : noChatTabIds
-                                                }
+                                                watchedSessionIds={watchedSessionIdsByHost.get(
+                                                  panelHostId,
+                                                )}
+                                                openChatTabIds={openChatTabIds}
                                                 revealKey={reveal?.key}
                                                 revealTopic={reveal?.topicId}
                                                 revealRun={reveal?.runId}
@@ -8413,6 +8400,7 @@ export default function App({
                                             />
                                           </div>
                                         ) : t.kind === "files" ||
+                                          t.kind === "diff" ||
                                           isSelected(t.id) ? (
                                           <ScopedTool
                                             hostId={panelHostId}

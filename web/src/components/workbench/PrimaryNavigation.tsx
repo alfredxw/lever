@@ -166,9 +166,12 @@ function useNavigationSizing(continuousResize: boolean) {
         ? clampWidth(requested, minimumExpanded)
         : current.original.width,
     };
-    // Preview the pointer width even where the layout will snap on release.
+    // Preview the pointer width directly via the MotionValue (no React render
+    // per pointermove pixel); only sync React state when expanded flips.
     width.set(Math.max(ICON_RAIL_WIDTH, Math.min(MAX, requested)));
-    setPreview(current.next);
+    setPreview((prev) =>
+      prev && prev.expanded === current.next.expanded ? prev : current.next,
+    );
   };
   const keyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (gesture.current) return;

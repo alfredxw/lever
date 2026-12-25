@@ -426,8 +426,13 @@ function readComposerDraftEntry(key: string) {
     cached && sameDraftSummary(cached.summary, summary)
       ? cached.summary
       : summary;
-  const saved = rawComposer ? parse<SavedDraft>(rawComposer) : null;
-  const updatedAt = stableSummary ? validUpdatedAt(saved?.updatedAt) : undefined;
+  const cachedDraft =
+    rawComposer !== null ? draftCache.get(key) : undefined;
+  const updatedAt = stableSummary
+    ? cachedDraft && cachedDraft.raw === rawComposer
+      ? cachedDraft.updatedAt
+      : validUpdatedAt(rawComposer ? parse<SavedDraft>(rawComposer)?.updatedAt : undefined)
+    : undefined;
   const entry = {
     rawComposer,
     rawSubmission,

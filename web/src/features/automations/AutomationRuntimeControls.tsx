@@ -152,6 +152,7 @@ export function useAutomationRuntime(
   const overview = useQuery({
     queryKey: ["overview"],
     queryFn: fetchLocalOverview,
+    staleTime: Infinity,
     enabled: !!agent,
     select: selectDefaultPermissionMode,
   });

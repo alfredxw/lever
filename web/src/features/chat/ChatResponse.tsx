@@ -333,7 +333,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
       ),
     };
   }, [endpoint, files]);
-  const needsRawHtml = running || markdown.includes("<");
+  const needsRawHtml = markdown.includes("<");
   const hasCitations = activeCitations.length > 0;
   const activeRehypePlugins = needsRawHtml
     ? hasCitations
@@ -342,6 +342,8 @@ export const ChatMarkdown = memo(function ChatMarkdown({
     : hasCitations
       ? rehypePlainWithCitations
       : rehypePlain;
+  const hasVisualization =
+    Boolean(endpoint) && markdown.includes("\uE200visualize\uE202");
   return (
     <ChatPreviewEndpoint.Provider value={endpoint}>
       <ChatCitationsContext.Provider value={activeCitations}>
@@ -352,7 +354,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
             running={running}
             components={components}
             rehypePlugins={activeRehypePlugins}
-            BlockComponent={endpoint ? VisualizationBlock : undefined}
+            BlockComponent={hasVisualization ? VisualizationBlock : undefined}
           />
         </InlineHtmlPreview>
       </ChatCitationsContext.Provider>
