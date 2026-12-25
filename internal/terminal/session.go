@@ -689,7 +689,7 @@ func (s *Session) ControllerType() string {
 	return s.controller.clientType
 }
 
-func (s *Session) closePTY() { s.ptyOnce.Do(func() { closePTY(s.Pty) }) }
+func (s *Session) closePTY() { s.ptyOnce.Do(func() { closePTY(s) }) }
 
 func (s *Session) beginClose() {
 	if s.expiry != nil {

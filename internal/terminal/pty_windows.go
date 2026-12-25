@@ -63,14 +63,25 @@ func ownPTY(_ xpty.Pty, cmd *exec.Cmd, _ <-chan struct{}) (func(), error) {
 
 func finishPTY(s *Session) {
 	s.stop()
-	_ = s.Pty.Close()
+	s.closePTY()
 }
 
-func closePTY(p xpty.Pty) {
-	// On cancellation the output relay may already be stopped. Break the
-	// pipes before ClosePseudoConsole, which otherwise waits for a reader.
-	pty := p.(*xpty.ConPty)
-	_ = pty.InPipe().Close()
-	_ = pty.OutPipe().Close()
-	_ = p.Close()
+func closePTY(s *Session) {
+	pty, ok := s.Pty.(*xpty.ConPty)
+	if !ok {
+		_ = s.Pty.Close()
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-s.readDone:
+			// readOutput may exit early when s.Closing is closed; drain OutPipe
+			// while ClosePseudoConsole flushes so conhost.exe cannot block.
+			_, _ = io.Copy(io.Discard, pty.OutPipe())
+		case <-done:
+		}
+	}()
+	_ = pty.Close()
+	close(done)
 }

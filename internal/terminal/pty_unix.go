@@ -340,4 +340,4 @@ func sweepProcessGroup(pgid int, within time.Duration) {
 }
 
 func finishPTY(s *Session) { s.stop() }
-func closePTY(p xpty.Pty)  { _ = p.Close() }
+func closePTY(s *Session)  { _ = s.Pty.Close() }
