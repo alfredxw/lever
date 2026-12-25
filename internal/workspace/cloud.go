@@ -12,6 +12,7 @@ var ErrCloudOnly = errors.New("file is stored only in the cloud and not download
 var (
 	isCloudOnlyInfo           = platformIsCloudOnly
 	repoMayHaveCloudOnlyFiles = platformMayHaveCloudOnlyFiles
+	cloudOnlyOverridden       bool
 )
 
 // IsCloudOnly reports whether info represents a cloud-only placeholder file or
@@ -20,15 +21,23 @@ func IsCloudOnly(info os.FileInfo) bool {
 	return isCloudOnlyInfo(info)
 }
 
+func rootMayHaveCloudOnlyFiles(dir string) bool {
+	return cloudOnlyOverridden || repoMayHaveCloudOnlyFiles(dir)
+}
+
 // SetCloudOnlyCheckForTest overrides cloud-only file detection during tests.
 func SetCloudOnlyCheckForTest(fn func(os.FileInfo) bool) func() {
 	orig := isCloudOnlyInfo
+	origOverridden := cloudOnlyOverridden
 	if fn == nil {
 		isCloudOnlyInfo = platformIsCloudOnly
+		cloudOnlyOverridden = false
 	} else {
 		isCloudOnlyInfo = fn
+		cloudOnlyOverridden = true
 	}
 	return func() {
 		isCloudOnlyInfo = orig
+		cloudOnlyOverridden = origOverridden
 	}
 }

@@ -30,9 +30,10 @@ func claimPath(root, path string) string {
 }
 
 type fileMutation struct {
-	root    string
-	claims  []fileClaim // empty reserves everything for ambiguous aliases
-	changed chan struct{}
+	root       string
+	claims     []fileClaim // empty reserves everything for ambiguous aliases
+	changed    chan struct{}
+	invalidate bool
 }
 
 func (m *fileMutation) conflicts(other *fileMutation) bool {
@@ -90,8 +91,11 @@ func reserveFiles(ctx context.Context, root string, claims ...fileClaim) (*fileM
 
 func (m *fileMutation) release() {
 	mutations.Lock()
-	defer mutations.Unlock()
 	m.removeLocked()
+	mutations.Unlock()
+	if m.invalidate {
+		InvalidatePathCache(m.root)
+	}
 }
 
 func (m *fileMutation) removeLocked() {
@@ -177,6 +181,8 @@ func beginMutation(ctx context.Context, root, path, op, destination string, peer
 		}
 		return nil, ErrFileConflict
 	}
+	entryName := filepath.Base(path)
+	m.invalidate = op != "write" || entryName == ".gitignore" || entryName == ".ignore"
 	return m, nil
 }
 

@@ -8,6 +8,7 @@ struct WorkspaceFileView: View {
     let agentId: String
     let root: WorkspaceRoot
     let filePath: String
+    var sessionId: String? = nil
     var highlightLine: Int? = nil
     var initialHTMLPreview: Bool = false
     var onOpenFile: ((String, Int?) -> Void)? = nil
@@ -77,6 +78,7 @@ struct WorkspaceFileView: View {
         agentId: String,
         root: WorkspaceRoot,
         filePath: String,
+        sessionId: String? = nil,
         highlightLine: Int? = nil,
         initialHTMLPreview: Bool = false,
         onOpenFile: ((String, Int?) -> Void)? = nil,
@@ -86,6 +88,7 @@ struct WorkspaceFileView: View {
         self.agentId = agentId
         self.root = root
         self.filePath = filePath
+        self.sessionId = sessionId
         self.highlightLine = highlightLine
         self.initialHTMLPreview = initialHTMLPreview
         self.onOpenFile = onOpenFile
@@ -307,7 +310,8 @@ struct WorkspaceFileView: View {
                                 device: device.id,
                                 agent: agentId,
                                 resource: "file",
-                                query: [("root", root.id), ("path", filePath)]
+                                query: [("root", root.id), ("path", filePath)],
+                                sessionId: sessionId
                             )
                         let loaded: WorkspaceFileContent = try await LeverBridge.shared.request("GET", path: path)
                         content = loaded
@@ -548,7 +552,8 @@ struct WorkspaceFileView: View {
                             device: device.id,
                             agent: agentId,
                             resource: "file",
-                            query: [("root", root.id), ("path", filePath)]
+                            query: [("root", root.id), ("path", filePath)],
+                            sessionId: sessionId
                         )
                     let loaded: WorkspaceFileContent = try await LeverBridge.shared.request("GET", path: path)
                     guard !Task.isCancelled else { return }
@@ -564,7 +569,8 @@ struct WorkspaceFileView: View {
                                 device: device.id,
                                 agent: agentId,
                                 resource: "files",
-                                query: [("root", root.id), ("path", filePath)]
+                                query: [("root", root.id), ("path", filePath)],
+                                sessionId: sessionId
                             )
                         if let _: [WorkspaceFileEntry] = try? await LeverBridge.shared.request("GET", path: dirPath) {
                             guard !Task.isCancelled else { return }
@@ -600,7 +606,8 @@ struct WorkspaceFileView: View {
                 device: device.id,
                 agent: agentId,
                 rootId: root.id,
-                path: filePath
+                path: filePath,
+                sessionId: sessionId
             )
         let data = try await LeverBridge.shared.fetchBinary(binaryPath)
         try Task.checkCancellation()
@@ -632,7 +639,8 @@ struct WorkspaceFileView: View {
                 device: device.id,
                 agent: agentId,
                 resource: "file",
-                query: [("root", root.id), ("path", filePath)]
+                query: [("root", root.id), ("path", filePath)],
+                sessionId: sessionId
             )
             let body = WorkspaceFileWriteRequest(
                 content: draftText,

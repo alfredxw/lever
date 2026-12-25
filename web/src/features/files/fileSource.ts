@@ -78,13 +78,25 @@ export function fileEndpoint(
   return `${fileSourceKey(source)}/${route}?${query}`;
 }
 
+export interface FileSearchOptions {
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  regex?: boolean;
+  fresh?: boolean;
+}
+
 export function fileSearchQuery(
   source: FileSource | undefined,
   roots: Root[] | undefined,
   mode: "path" | "content",
   query: string,
   root?: string,
+  options?: FileSearchOptions,
 ) {
+  const caseSensitive = mode === "content" && !!options?.caseSensitive;
+  const wholeWord = mode === "content" && !!options?.wholeWord;
+  const regex = mode === "content" && !!options?.regex;
+  const fresh = !!options?.fresh;
   return queryOptions({
     queryKey: [
       "file-search",
@@ -94,6 +106,9 @@ export function fileSearchQuery(
       mode,
       root,
       query,
+      caseSensitive,
+      wholeWord,
+      regex,
     ],
     queryFn: source
       ? ({ client, signal }) =>
@@ -103,6 +118,10 @@ export function fileSearchQuery(
               mode,
               query,
               ...(root ? { root } : {}),
+              ...(caseSensitive ? { caseSensitive: "true" } : {}),
+              ...(wholeWord ? { wholeWord: "true" } : {}),
+              ...(regex ? { regex: "true" } : {}),
+              ...(fresh ? { fresh: "true" } : {}),
             }),
             undefined,
             "GET",

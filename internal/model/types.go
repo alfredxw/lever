@@ -1975,8 +1975,10 @@ type FileMatch struct {
 }
 
 type FileSearch struct {
-	Matches   []FileMatch `json:"matches"`
-	Truncated bool        `json:"truncated"`
+	Matches         []FileMatch     `json:"matches"`
+	Truncated       bool            `json:"truncated"`
+	TruncatedReason string          `json:"truncatedReason,omitempty"`
+	CappedFiles     map[string]bool `json:"cappedFiles,omitempty"`
 }
 
 type DiffResult struct {

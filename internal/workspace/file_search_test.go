@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -79,9 +80,17 @@ func TestSearchFilesBoundsAndCancellation(t *testing.T) {
 	if err := os.WriteFile(path, []byte(strings.Repeat("find\n", 201)), 0600); err != nil {
 		t.Fatal(err)
 	}
+	other := filepath.Join(root, "z_after.txt")
+	if err := os.WriteFile(other, []byte("find me too\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	InvalidatePathCache(root)
 	result, err = SearchFiles(context.Background(), profile, "find", true)
-	if err != nil || !result.Truncated || len(result.Matches) != 200 {
-		t.Fatalf("unbounded result: %d, %v, %v", len(result.Matches), result.Truncated, err)
+	if err != nil || !result.Truncated || len(result.Matches) != defaultMaxMatchesPerFile+1 || !result.CappedFiles["root:long.txt"] {
+		t.Fatalf("per-file cap and fairness failed: len=%d truncated=%v capped=%v err=%v", len(result.Matches), result.Truncated, result.CappedFiles, err)
+	}
+	if result.Matches[len(result.Matches)-1].Path != "z_after.txt" {
+		t.Fatalf("hot file starved z_after.txt: last=%+v", result.Matches[len(result.Matches)-1])
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -90,6 +99,131 @@ func TestSearchFilesBoundsAndCancellation(t *testing.T) {
 	}
 	if _, err := SearchFiles(context.Background(), profile, "\xff", true); err == nil {
 		t.Fatal("invalid UTF-8 query accepted")
+	}
+	if _, err := SearchFilesWithOptions(context.Background(), profile, SearchOptions{Query: "[unclosed", Content: true, Regex: true}); !errors.Is(err, ErrInvalidSearch) {
+		t.Fatalf("invalid regex err = %v, want ErrInvalidSearch", err)
+	}
+}
+
+func TestSearchContentTiersAndOptions(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("src/code.go", "foo Foo foobar foo\nbar_foo foo-bar\n")
+	write(".gitignore", "dist/\n")
+	write("dist/generated.go", "foo Foo\n")
+	if out, err := exec.Command("git", "-C", root, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s: %v", out, err)
+	}
+	scope := model.Scope{Roots: []model.Root{{ID: "r", Path: root}}}
+
+	tiers := []struct {
+		name      string
+		noRG      bool
+		noGitGrep bool
+	}{
+		{"ripgrep", false, false},
+		{"git-grep", true, false},
+		{"go-scanner", true, true},
+	}
+	for _, tier := range tiers {
+		t.Run(tier.name, func(t *testing.T) {
+			testSearchHook.mu.Lock()
+			testSearchHook.disableRipgrep = tier.noRG
+			testSearchHook.disableGitGrep = tier.noGitGrep
+			testSearchHook.mu.Unlock()
+			t.Cleanup(func() {
+				testSearchHook.mu.Lock()
+				testSearchHook.disableRipgrep = false
+				testSearchHook.disableGitGrep = false
+				testSearchHook.mu.Unlock()
+			})
+
+			// Multi-match per line + case sensitivity + whole word.
+			res, err := SearchFilesWithOptions(context.Background(), scope, SearchOptions{
+				Query:         "foo",
+				Content:       true,
+				CaseSensitive: true,
+				WholeWord:     true,
+			})
+			if err != nil {
+				t.Fatalf("search failed: %v", err)
+			}
+			// Line 1: col 1 ("foo"), col 16 ("foo"); Line 2: col 9 ("foo" before "-bar").
+			if len(res.Matches) != 3 {
+				t.Fatalf("got %d matches (%+v), want 3", len(res.Matches), res.Matches)
+			}
+			if res.Matches[0].Line != 1 || res.Matches[0].Column != 1 || res.Matches[1].Line != 1 || res.Matches[1].Column != 16 || res.Matches[2].Line != 2 || res.Matches[2].Column != 9 {
+				t.Fatalf("unexpected multi-match positions: %+v", res.Matches)
+			}
+
+			// Regex search works across all tiers (falls back to Go RE2 when rg disabled).
+			rx, err := SearchFilesWithOptions(context.Background(), scope, SearchOptions{
+				Query:   `foo[a-z]+`,
+				Content: true,
+				Regex:   true,
+			})
+			if err != nil || len(rx.Matches) != 1 || rx.Matches[0].Line != 1 || rx.Matches[0].Column != 9 {
+				t.Fatalf("regex search got %+v, err=%v", rx, err)
+			}
+		})
+	}
+}
+
+func TestPathSearchUnifiedFuzzyCacheAndNonGitIgnore(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".gitignore", "build/\n*.log\n!keep.log\n")
+	write("README.md", "# root\n")
+	write("web/src/ComposerInput.tsx", "export const x = 1\n")
+	write("build/bundle.js", "ignored\n")
+	write("debug.log", "ignored\n")
+	write("keep.log", "kept\n")
+
+	scope := model.Scope{Roots: []model.Root{{ID: "r", Path: root}}}
+	// Empty path query returns shallowest files first and respects non-git .gitignore.
+	emptyRes, err := SearchFilesWithOptions(context.Background(), scope, SearchOptions{Query: "", Content: false, Limit: 20})
+	if err != nil {
+		t.Fatalf("empty path search: %v", err)
+	}
+	var paths []string
+	for _, m := range emptyRes.Matches {
+		paths = append(paths, m.Path)
+	}
+	if !slices.Contains(paths, "README.md") || !slices.Contains(paths, "keep.log") || slices.Contains(paths, "build/bundle.js") || slices.Contains(paths, "debug.log") {
+		t.Fatalf("non-git ignore mismatch: %v", paths)
+	}
+
+	// Fuzzy subsequence match works in mode=path too (same engine as @ mentions).
+	fuzzyRes, err := SearchFilesWithOptions(context.Background(), scope, SearchOptions{Query: "cmpin", Content: false})
+	if err != nil || len(fuzzyRes.Matches) != 1 || fuzzyRes.Matches[0].Path != "web/src/ComposerInput.tsx" {
+		t.Fatalf("fuzzy path search got %+v, err=%v", fuzzyRes, err)
+	}
+
+	// Mutation invalidates cached inventory immediately.
+	if _, err := CreateContext(context.Background(), root, "web/src/FreshFile.tsx", false); err != nil {
+		t.Fatalf("create file: %v", err)
+	}
+	freshRes, err := SearchFilesWithOptions(context.Background(), scope, SearchOptions{Query: "FreshFile", Content: false})
+	if err != nil || len(freshRes.Matches) != 1 || freshRes.Matches[0].Path != "web/src/FreshFile.tsx" {
+		t.Fatalf("post-create search missed new file: %+v, err=%v", freshRes, err)
 	}
 }
 

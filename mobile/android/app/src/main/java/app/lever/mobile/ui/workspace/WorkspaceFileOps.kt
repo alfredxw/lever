@@ -59,6 +59,7 @@ object WorkspaceFileOpsApi {
         parentDir: String,
         name: String,
         directory: Boolean,
+        sessionId: String? = null,
     ): Result<WorkspaceFileEntry> = runCatching {
         val relPath = joinRelPath(parentDir, name)
         val path = WorkspaceAPI.agentPath(
@@ -66,6 +67,7 @@ object WorkspaceFileOpsApi {
             agentId,
             "files",
             listOf("root" to root.id, "path" to relPath),
+            sessionId,
         )
         LeverBridge.request<WorkspaceFileEntry>(
             "POST",
@@ -80,6 +82,7 @@ object WorkspaceFileOpsApi {
         root: WorkspaceRoot,
         entry: WorkspaceFileEntry,
         newName: String,
+        sessionId: String? = null,
     ): Result<WorkspaceFileEntry> = runCatching {
         val destination = siblingRelPath(entry.path, newName)
         val path = WorkspaceAPI.agentPath(
@@ -87,6 +90,7 @@ object WorkspaceFileOpsApi {
             agentId,
             "files/operation",
             listOf("root" to root.id, "path" to entry.path),
+            sessionId,
         )
         LeverBridge.request<WorkspaceFileEntry>(
             "POST",
@@ -100,12 +104,14 @@ object WorkspaceFileOpsApi {
         agentId: String,
         root: WorkspaceRoot,
         entry: WorkspaceFileEntry,
+        sessionId: String? = null,
     ): Result<Unit> = runCatching {
         val path = WorkspaceAPI.agentPath(
             deviceId,
             agentId,
             "files/operation",
             listOf("root" to root.id, "path" to entry.path),
+            sessionId,
         )
         LeverBridge.requestVoid(
             "POST",

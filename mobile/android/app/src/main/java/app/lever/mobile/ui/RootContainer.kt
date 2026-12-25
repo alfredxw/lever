@@ -53,6 +53,7 @@ private data class WorkspaceModalState(
     val roots: List<WorkspaceRoot>,
     val primaryRootId: String? = null,
     val destination: InitialWorkspaceDestination? = null,
+    val sessionId: String? = null,
 )
 
 private data class TerminalModalState(
@@ -173,12 +174,13 @@ fun RootContainer(store: LeverStore) {
                 )
             }
             state.activeTopicRoute != null -> {
+                val topicRoute = state.activeTopicRoute!!
                 TopicDetailScreen(
-                    route = state.activeTopicRoute!!,
+                    route = topicRoute,
                     store = store,
                     state = state,
                     onOpenWorkspace = { dev, aid, roots, primaryRootId, dest ->
-                        workspaceModal = WorkspaceModalState(dev, aid, roots, primaryRootId, dest)
+                        workspaceModal = WorkspaceModalState(dev, aid, roots, primaryRootId, dest, sessionId = topicRoute.topicId)
                     },
                     onOpenTerminal = { dev, aid, sid, draftKey ->
                         terminalTarget = TerminalModalState(dev, aid, sid, draftKey)
@@ -187,12 +189,14 @@ fun RootContainer(store: LeverStore) {
                 )
             }
             state.activeChatRoute != null -> {
+                val chatRoute = state.activeChatRoute!!
+                val mainSessionId = state.activeTimeline.mainSession?.id
                 ChatDetailScreen(
-                    route = state.activeChatRoute!!,
+                    route = chatRoute,
                     store = store,
                     state = state,
                     onOpenWorkspace = { dev, aid, roots, primaryRootId, dest ->
-                        workspaceModal = WorkspaceModalState(dev, aid, roots, primaryRootId, dest)
+                        workspaceModal = WorkspaceModalState(dev, aid, roots, primaryRootId, dest, sessionId = mainSessionId)
                     },
                     onOpenTerminal = { dev, aid, sid, draftKey ->
                         terminalTarget = TerminalModalState(dev, aid, sid, draftKey)
@@ -325,6 +329,7 @@ fun RootContainer(store: LeverStore) {
             initialRoots = modal.roots,
             initialPrimaryRootId = modal.primaryRootId,
             initialDestination = modal.destination,
+            sessionId = modal.sessionId,
             store = store,
             onDismiss = { workspaceModal = null },
         )

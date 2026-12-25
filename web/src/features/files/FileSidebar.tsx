@@ -2,13 +2,16 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient, useIsFetching } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
+  CaseSensitive,
   ChevronsDownUp,
   FilePlus2,
   FolderPlus,
   Folder,
   RefreshCw,
+  Regex,
   FileCode,
   Search,
+  WholeWord,
   X,
 } from "lucide-react";
 import type { Scope, FileMatch } from "@/api/types.gen";
@@ -28,6 +31,7 @@ import {
 
 import { ToolbarButton } from "@/components/ui/toolbar-button";
 import { SearchHighlight } from "@/components/ui/search-highlight";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { relocateEntry, useEntryChanges } from "./fileOperations";
 import {
   fileReadOnly,
@@ -64,6 +68,10 @@ export function FileSidebar({
   const source = useFileSource();
   const sourceKey = fileSourceKey(source);
   const [queries, setQueries] = useState({ path: "", content: "" });
+  const [searchFlags, setSearchFlags] = useState<string[]>([]);
+  const caseSensitive = searchFlags.includes("case");
+  const wholeWord = searchFlags.includes("word");
+  const useRegex = searchFlags.includes("regex");
   const input = queries[mode];
   const searchInput = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -123,6 +131,9 @@ export function FileSidebar({
       mode,
       debounced.query,
       mode === "path" ? root?.id : undefined,
+      mode === "content"
+        ? { caseSensitive, wholeWord, regex: useRegex }
+        : undefined,
     ),
     enabled:
       !hidden &&
@@ -283,6 +294,39 @@ export function FileSidebar({
               </InputGroupAddon>
             )}
           </InputGroup>
+          {mode === "content" && (
+            <ToggleGroup
+              type="multiple"
+              size="sm"
+              spacing={1}
+              value={searchFlags}
+              onValueChange={setSearchFlags}
+              className="file-search-flags"
+              aria-label={t("files.searchOptions")}
+            >
+              <ToggleGroupItem
+                value="case"
+                aria-label={t("files.matchCase")}
+                title={t("files.matchCase")}
+              >
+                <CaseSensitive className="size-3.5" />
+              </ToggleGroupItem>
+              <ToggleGroupItem
+                value="word"
+                aria-label={t("files.matchWholeWord")}
+                title={t("files.matchWholeWord")}
+              >
+                <WholeWord className="size-3.5" />
+              </ToggleGroupItem>
+              <ToggleGroupItem
+                value="regex"
+                aria-label={t("files.useRegex")}
+                title={t("files.useRegex")}
+              >
+                <Regex className="size-3.5" />
+              </ToggleGroupItem>
+            </ToggleGroup>
+          )}
         </div>
       )}
       <div className="file-sidebar-scroll">
@@ -373,7 +417,7 @@ export function FileSidebar({
                     group.map((match) => (
                       <button
                         className="file-result-line"
-                        key={match.line}
+                        key={`${match.line}:${match.column}`}
                         onClick={() =>
                           onFile({
                             root,
@@ -388,10 +432,18 @@ export function FileSidebar({
                           <SearchHighlight
                             text={match.text}
                             query={debounced.query}
+                            caseSensitive={caseSensitive}
+                            wholeWord={wholeWord}
+                            regex={useRegex}
                           />
                         </code>
                       </button>
                     ))}
+                  {mode === "content" && query.data?.cappedFiles?.[key] && (
+                    <p className="file-result-capped">
+                      {t("files.fileMatchesLimited", { count: group.length })}
+                    </p>
+                  )}
                 </section>
               );
             })}

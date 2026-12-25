@@ -55,7 +55,19 @@ import app.lever.mobile.ui.chat.isAllowedPreviewAssetPath
 import app.lever.mobile.ui.chat.openExternalWebUrl
 import app.lever.mobile.ui.chat.openSystemUrl
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+private enum class WorkspaceSearchMode(val apiValue: String) {
+    PATH("path"),
+    CONTENT("content");
+
+    val label: String
+        get() = when (this) {
+            PATH -> L("文件名", "Filename")
+            CONTENT -> L("内容", "Content")
+        }
+}
 
 private enum class WorkspaceTab {
     FILES,
@@ -87,6 +99,7 @@ fun WorkspaceSheet(
     initialRoots: List<WorkspaceRoot>,
     initialPrimaryRootId: String? = null,
     initialDestination: InitialWorkspaceDestination? = null,
+    sessionId: String? = null,
     store: LeverStore,
     onDismiss: () -> Unit,
 ) {
@@ -179,7 +192,11 @@ fun WorkspaceSheet(
 
     // Search state
     var searchQuery by remember { mutableStateOf("") }
+    var searchMode by remember { mutableStateOf(WorkspaceSearchMode.CONTENT) }
     var searchMatches by remember { mutableStateOf<List<WorkspaceFileMatch>>(emptyList()) }
+    var searchTruncated by remember { mutableStateOf(false) }
+    var searchError by remember { mutableStateOf<String?>(null) }
+    var searchNonce by remember { mutableIntStateOf(0) }
     var searching by remember { mutableStateOf(false) }
 
     // File CRUD dialogs state
@@ -234,7 +251,7 @@ fun WorkspaceSheet(
                     add("root" to root.id)
                     if (currentDir.isNotEmpty()) add("path" to currentDir)
                 }
-                LeverBridge.request<List<WorkspaceFileEntry>>("GET", WorkspaceAPI.agentPath(device.id, agentId, "files", q))
+                LeverBridge.request<List<WorkspaceFileEntry>>("GET", WorkspaceAPI.agentPath(device.id, agentId, "files", q, sessionId))
             }.onSuccess { list ->
                 entries = list.sortedWith(compareByDescending<WorkspaceFileEntry> { it.directory }.thenBy { it.name.lowercase() })
             }.onFailure { err ->
@@ -243,7 +260,7 @@ fun WorkspaceSheet(
             loadingEntries = false
         } else if (activeTab == WorkspaceTab.CHANGES) {
             runCatching {
-                val path = WorkspaceAPI.agentPath(device.id, agentId, "diff", listOf("root" to root.id, "mode" to "working"))
+                val path = WorkspaceAPI.agentPath(device.id, agentId, "diff", listOf("root" to root.id, "mode" to "working"), sessionId)
                 LeverBridge.request<WorkspaceDiffResult>("GET", path)
             }.onSuccess { gitDiff = it }
         } else if (activeTab == WorkspaceTab.COMMITS) {
@@ -251,11 +268,49 @@ fun WorkspaceSheet(
             selectedCommit = null
             commitDiffFiles = emptyList()
             runCatching {
-                val path = WorkspaceAPI.agentPath(device.id, agentId, "commits", listOf("root" to root.id))
+                val path = WorkspaceAPI.agentPath(device.id, agentId, "commits", listOf("root" to root.id), sessionId)
                 LeverBridge.request<List<WorkspaceGitCommit>>("GET", path)
             }.onSuccess { commits = it }
             loadingCommits = false
         }
+    }
+
+    LaunchedEffect(activeTab, selectedRoot?.id, searchQuery, searchMode, sessionId, searchNonce) {
+        if (activeTab != WorkspaceTab.SEARCH) return@LaunchedEffect
+        val root = selectedRoot ?: return@LaunchedEffect
+        val trimmed = searchQuery.trim()
+        if (trimmed.isEmpty()) {
+            searchMatches = emptyList()
+            searchTruncated = false
+            searchError = null
+            searching = false
+            return@LaunchedEffect
+        }
+        searching = true
+        searchError = null
+        delay(220)
+        runCatching {
+            val p = WorkspaceAPI.agentPath(
+                device.id,
+                agentId,
+                "files/search",
+                listOf(
+                    "root" to root.id,
+                    "query" to trimmed,
+                    "mode" to searchMode.apiValue,
+                ),
+                sessionId,
+            )
+            LeverBridge.request<WorkspaceFileSearch>("GET", p)
+        }.onSuccess { res ->
+            searchMatches = res.matches.orEmpty()
+            searchTruncated = res.truncated == true
+        }.onFailure { err ->
+            searchMatches = emptyList()
+            searchTruncated = false
+            searchError = err.message ?: L("搜索失败", "Search failed")
+        }
+        searching = false
     }
 
     fun openLinkedUrl(fromRoot: WorkspaceRoot, fromPath: String, rawUrl: String) {
@@ -370,6 +425,7 @@ fun WorkspaceSheet(
                     entry = activeFile.entry,
                     roots = roots,
                     primaryRootId = selectedRoot?.id ?: primaryRootId,
+                    sessionId = sessionId,
                     highlightLine = activeFile.highlightLine,
                     initialHtmlPreview = activeFile.preferHtmlPreview,
                     store = store,
@@ -835,6 +891,7 @@ fun WorkspaceSheet(
                                                     agentId,
                                                     "diff",
                                                     listOf("root" to root.id, "mode" to "working", "path" to file.path),
+                                                    sessionId,
                                                 )
                                                 LeverBridge.request<WorkspaceDiffResult>("GET", p)
                                             }.onSuccess { selectedDiffPatch = it.patch }
@@ -896,6 +953,7 @@ fun WorkspaceSheet(
                                                             "head" to activeCommit.hash,
                                                             "path" to file.path,
                                                         ),
+                                                        sessionId,
                                                     )
                                                     LeverBridge.request<WorkspaceDiffResult>("GET", p)
                                                 }.onSuccess { selectedDiffPatch = it.patch }
@@ -938,6 +996,7 @@ fun WorkspaceSheet(
                                                             agentId,
                                                             "diff",
                                                             listOf("root" to root.id, "mode" to "committed", "head" to commit.hash),
+                                                            sessionId,
                                                         )
                                                         LeverBridge.request<WorkspaceDiffResult>("GET", p)
                                                     }.onSuccess { commitDiffFiles = it.files.orEmpty() }
@@ -981,64 +1040,117 @@ fun WorkspaceSheet(
                             OutlinedTextField(
                                 value = searchQuery,
                                 onValueChange = { searchQuery = it },
-                                placeholder = { Text(L("在工作区搜索代码…", "Search code in workspace…"), color = colors.inkTertiary) },
+                                placeholder = {
+                                    Text(
+                                        if (searchMode == WorkspaceSearchMode.PATH) {
+                                            L("搜索文件名或路径…", "Search filename or path…")
+                                        } else {
+                                            L("在工作区搜索代码…", "Search code in workspace…")
+                                        },
+                                        color = colors.inkTertiary,
+                                    )
+                                },
                                 singleLine = true,
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.weight(1f),
                             )
                             TextButton(
                                 enabled = searchQuery.isNotBlank() && !searching,
-                                onClick = {
-                                    val root = selectedRoot ?: return@TextButton
-                                    searching = true
-                                    scope.launch {
-                                        runCatching {
-                                            val p = WorkspaceAPI.agentPath(
-                                                device.id,
-                                                agentId,
-                                                "search",
-                                                listOf("root" to root.id, "q" to searchQuery.trim()),
-                                            )
-                                            LeverBridge.request<WorkspaceFileSearch>("GET", p)
-                                        }.onSuccess { searchMatches = it.matches.orEmpty() }
-                                        searching = false
-                                    }
-                                },
+                                onClick = { searchNonce++ },
                             ) {
                                 Text(L("搜索", "Search"), color = colors.inkPrimary)
                             }
                         }
 
-                        LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            contentPadding = PaddingValues(bottom = 28.dp),
-                            modifier = Modifier.weight(1f),
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(bottom = 8.dp),
                         ) {
-                            items(searchMatches) { m ->
-                                Column(
+                            WorkspaceSearchMode.entries.forEach { mode ->
+                                val selected = searchMode == mode
+                                Text(
+                                    text = mode.label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) colors.inkPrimary else colors.inkSecondary,
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(colors.surface)
-                                        .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
-                                        .iosPressClickable {
-                                            selectedRoot?.let { r ->
-                                                fileStack = listOf(
-                                                    OpenedFileTarget(
-                                                        root = r,
-                                                        entry = WorkspaceFileEntry(
-                                                            name = m.path.substringAfterLast('/'),
-                                                            path = m.path,
-                                                        ),
-                                                        highlightLine = m.line.takeIf { it > 0 },
-                                                    ),
-                                                )
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(if (selected) colors.surfaceInset else Color.Transparent)
+                                        .border(0.5.dp, if (selected) colors.hairline else Color.Transparent, RoundedCornerShape(999.dp))
+                                        .iosPressClickable { searchMode = mode }
+                                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+
+                        when {
+                            searchError != null -> {
+                                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    Text(searchError!!, color = colors.inkSecondary, textAlign = TextAlign.Center)
+                                }
+                            }
+                            searching && searchMatches.isEmpty() -> {
+                                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = colors.inkSecondary)
+                                }
+                            }
+                            searchQuery.isNotBlank() && searchMatches.isEmpty() -> {
+                                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    Text(L("没有找到匹配内容", "No matches found"), color = colors.inkTertiary)
+                                }
+                            }
+                            else -> {
+                                LazyColumn(
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    contentPadding = PaddingValues(bottom = 28.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    items(searchMatches, key = { "${it.rootId}:${it.path}:${it.line}:${it.column}" }) { m ->
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(colors.surface)
+                                                .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
+                                                .iosPressClickable {
+                                                    val targetRoot = roots.firstOrNull { it.id == m.rootId } ?: selectedRoot
+                                                    targetRoot?.let { r ->
+                                                        fileStack = listOf(
+                                                            OpenedFileTarget(
+                                                                root = r,
+                                                                entry = WorkspaceFileEntry(
+                                                                    name = m.path.substringAfterLast('/'),
+                                                                    path = m.path,
+                                                                ),
+                                                                highlightLine = m.line.takeIf { it > 0 },
+                                                            ),
+                                                        )
+                                                    }
+                                                }
+                                                .padding(10.dp),
+                                        ) {
+                                            Text(
+                                                if (m.line > 0) "${m.path}:${m.line}" else m.path,
+                                                fontFamily = MonoCodeFamily,
+                                                fontSize = 11.5.sp,
+                                                color = colors.inkSecondary,
+                                            )
+                                            if (m.text.isNotBlank()) {
+                                                Text(m.text.trim(), fontFamily = MonoCodeFamily, fontSize = 12.sp, color = colors.inkPrimary, maxLines = 2)
                                             }
                                         }
-                                        .padding(10.dp),
-                                ) {
-                                    Text("${m.path}:${m.line}", fontFamily = MonoCodeFamily, fontSize = 11.5.sp, color = colors.inkSecondary)
-                                    Text(m.text.trim(), fontFamily = MonoCodeFamily, fontSize = 12.sp, color = colors.inkPrimary, maxLines = 2)
+                                    }
+                                    if (searchTruncated) {
+                                        item(key = "search-truncated") {
+                                            Text(
+                                                L("结果已达到上限，请缩小搜索范围。", "Results are limited. Narrow your search to see more."),
+                                                fontSize = 12.sp,
+                                                color = colors.inkTertiary,
+                                                textAlign = TextAlign.Center,
+                                                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1057,7 +1169,7 @@ fun WorkspaceSheet(
             onCreate = { name, isDir ->
                 fileOpBusy = true
                 scope.launch {
-                    WorkspaceFileOpsApi.createEntry(device.id, agentId, activeRoot, currentDir, name, isDir)
+                    WorkspaceFileOpsApi.createEntry(device.id, agentId, activeRoot, currentDir, name, isDir, sessionId)
                         .onSuccess { created ->
                             showCreateEntry = false
                             dirReloadToken++
@@ -1084,7 +1196,7 @@ fun WorkspaceSheet(
                 onRename = { newName ->
                     fileOpBusy = true
                     scope.launch {
-                        WorkspaceFileOpsApi.renameEntry(device.id, agentId, activeRoot, entry, newName)
+                        WorkspaceFileOpsApi.renameEntry(device.id, agentId, activeRoot, entry, newName, sessionId)
                             .onSuccess {
                                 renamingEntry = null
                                 dirReloadToken++
@@ -1109,7 +1221,7 @@ fun WorkspaceSheet(
                 onConfirm = {
                     fileOpBusy = true
                     scope.launch {
-                        WorkspaceFileOpsApi.deleteEntry(device.id, agentId, activeRoot, entry)
+                        WorkspaceFileOpsApi.deleteEntry(device.id, agentId, activeRoot, entry, sessionId)
                             .onSuccess {
                                 deletingEntry = null
                                 dirReloadToken++
@@ -1134,6 +1246,7 @@ private fun WorkspaceFileReaderPane(
     entry: WorkspaceFileEntry,
     roots: List<WorkspaceRoot>,
     primaryRootId: String?,
+    sessionId: String? = null,
     highlightLine: Int? = null,
     initialHtmlPreview: Boolean = false,
     store: LeverStore,
@@ -1174,7 +1287,7 @@ private fun WorkspaceFileReaderPane(
             val reqPath = if (isHost) {
                 WorkspaceAPI.hostFilePath(device.id, entry.path)
             } else {
-                WorkspaceAPI.agentPath(device.id, agentId, "file", listOf("root" to root.id, "path" to entry.path))
+                WorkspaceAPI.agentPath(device.id, agentId, "file", listOf("root" to root.id, "path" to entry.path), sessionId)
             }
             val fc = LeverBridge.request<WorkspaceFileContent>("GET", reqPath)
             fileContent = fc
@@ -1184,7 +1297,7 @@ private fun WorkspaceFileReaderPane(
                 val dirPath = if (isHost) {
                     WorkspaceAPI.hostFilesPath(device.id, entry.path)
                 } else {
-                    WorkspaceAPI.agentPath(device.id, agentId, "files", listOf("root" to root.id, "path" to entry.path))
+                    WorkspaceAPI.agentPath(device.id, agentId, "files", listOf("root" to root.id, "path" to entry.path), sessionId)
                 }
                 val isDir = runCatching {
                     LeverBridge.request<List<WorkspaceFileEntry>>("GET", dirPath)
@@ -1274,7 +1387,7 @@ private fun WorkspaceFileReaderPane(
                         saving = true
                         scope.launch {
                             runCatching {
-                                val p = WorkspaceAPI.agentPath(device.id, agentId, "file", listOf("root" to root.id, "path" to entry.path))
+                                val p = WorkspaceAPI.agentPath(device.id, agentId, "file", listOf("root" to root.id, "path" to entry.path), sessionId)
                                 LeverBridge.requestVoidTyped("PUT", p, WorkspaceFileWriteRequest(editBuffer, fc.version, root.path))
                             }.onSuccess {
                                 fileContent = fc.copy(content = editBuffer)
@@ -1298,7 +1411,7 @@ private fun WorkspaceFileReaderPane(
             val rawPath = if (isHost) {
                 WorkspaceAPI.rawHostFileBinaryPath(device.id, entry.path)
             } else {
-                WorkspaceAPI.rawFileBinaryPath(device.id, agentId, root.id, entry.path)
+                WorkspaceAPI.rawFileBinaryPath(device.id, agentId, root.id, entry.path, sessionId)
             }
             val media = remember(rawPath) { LeverMedia.rawPath(rawPath) }
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1425,7 +1538,7 @@ private fun WorkspaceFileReaderPane(
                                 } else if (isHost) {
                                     WorkspaceAPI.rawHostFileBinaryPath(device.id, assetRel)
                                 } else {
-                                    WorkspaceAPI.rawFileBinaryPath(device.id, agentId, root.id, assetRel)
+                                    WorkspaceAPI.rawFileBinaryPath(device.id, agentId, root.id, assetRel, sessionId)
                                 }
                             },
                             modifier = Modifier

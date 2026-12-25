@@ -91,6 +91,7 @@ struct WorkspaceSheetView: View {
         let query: String
         let mode: FileSearchMode
         let rootId: String
+        let sessionId: String
     }
 
     init(
@@ -201,6 +202,7 @@ struct WorkspaceSheetView: View {
                         device: device,
                         agentId: agentId,
                         roots: roots,
+                        sessionId: sessionId,
                         onOpenDiff: { root, files, index, mode, commitHash in
                             navPath.append(.diff(root: root, files: files, selectedIndex: index, mode: mode, commitHash: commitHash))
                         }
@@ -214,6 +216,7 @@ struct WorkspaceSheetView: View {
                             agentId: agentId,
                             root: root,
                             directoryPath: ".",
+                            sessionId: sessionId,
                             isReadOnly: isReadOnly,
                             showGitIgnored: showGitIgnored,
                             isRootLevel: true,
@@ -293,6 +296,7 @@ struct WorkspaceSheetView: View {
                         agentId: agentId,
                         root: root,
                         directoryPath: path,
+                        sessionId: sessionId,
                         isReadOnly: isReadOnly || root.isHost,
                         showGitIgnored: showGitIgnored,
                         isRootLevel: false,
@@ -322,6 +326,7 @@ struct WorkspaceSheetView: View {
                         agentId: agentId,
                         root: root,
                         filePath: path,
+                        sessionId: sessionId,
                         highlightLine: line,
                         initialHTMLPreview: preferHTML,
                         onOpenFile: { nextPath, nextLine in
@@ -345,6 +350,7 @@ struct WorkspaceSheetView: View {
                         initialIndex: selectedIndex,
                         diffMode: mode,
                         commitHash: commitHash,
+                        sessionId: sessionId,
                         onOpenFile: { path in
                             navPath.append(.file(root: root, path: path, highlightLine: nil, preferHTMLPreview: false))
                         }
@@ -371,9 +377,10 @@ struct WorkspaceSheetView: View {
                 selectedRootId = initialPrimaryRootId ?? roots.first?.id
             }
         }
-        .task(id: SearchKey(query: trimmedSearch, mode: searchMode, rootId: selectedRoot?.id ?? "")) {
+        .task(id: SearchKey(query: trimmedSearch, mode: searchMode, rootId: selectedRoot?.id ?? "", sessionId: sessionId ?? "")) {
             guard activeTab == .files, !trimmedSearch.isEmpty, let root = selectedRoot else {
                 searchMatches = []
+                searchTruncated = false
                 searchError = nil
                 isSearching = false
                 return
@@ -390,7 +397,8 @@ struct WorkspaceSheetView: View {
                         ("root", root.id),
                         ("query", trimmedSearch),
                         ("mode", searchMode.apiValue),
-                    ]
+                    ],
+                    sessionId: sessionId
                 )
                 let res: WorkspaceFileSearch = try await LeverBridge.shared.request("GET", path: path)
                 guard !Task.isCancelled else { return }
@@ -663,6 +671,13 @@ struct WorkspaceSheetView: View {
                                 .background(LeverTheme.surface)
                         }
                     }
+                    if searchTruncated {
+                        Text(L("结果已达到上限，请缩小搜索范围。", "Results are limited. Narrow your search to see more."))
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                    }
                 }
             }
             .scrollDismissesKeyboard(.interactively)
@@ -804,6 +819,7 @@ private struct WorkspaceDirectoryView: View {
     let agentId: String
     let root: WorkspaceRoot
     let directoryPath: String
+    var sessionId: String? = nil
     let isReadOnly: Bool
     let showGitIgnored: Bool
     let isRootLevel: Bool
@@ -1138,7 +1154,8 @@ private struct WorkspaceDirectoryView: View {
                     device: device.id,
                     agent: agentId,
                     resource: "files",
-                    query: [("root", root.id), ("path", directoryPath)]
+                    query: [("root", root.id), ("path", directoryPath)],
+                    sessionId: sessionId
                 )
             let list: [WorkspaceFileEntry] = try await LeverBridge.shared.request("GET", path: path)
             guard !Task.isCancelled else { return }
@@ -1181,7 +1198,8 @@ private struct WorkspaceDirectoryView: View {
                 device: device.id,
                 agent: agentId,
                 resource: "files",
-                query: [("root", root.id), ("path", targetPath)]
+                query: [("root", root.id), ("path", targetPath)],
+                sessionId: sessionId
             )
             let created: WorkspaceFileEntry = try await LeverBridge.shared.request(
                 "POST",
@@ -1209,7 +1227,8 @@ private struct WorkspaceDirectoryView: View {
                 device: device.id,
                 agent: agentId,
                 resource: "files/operation",
-                query: [("root", root.id), ("path", entry.path)]
+                query: [("root", root.id), ("path", entry.path)],
+                sessionId: sessionId
             )
             let _: WorkspaceFileEntry = try await LeverBridge.shared.request(
                 "POST",
@@ -1230,7 +1249,8 @@ private struct WorkspaceDirectoryView: View {
                 device: device.id,
                 agent: agentId,
                 resource: "files/operation",
-                query: [("root", root.id), ("path", entry.path)]
+                query: [("root", root.id), ("path", entry.path)],
+                sessionId: sessionId
             )
             let _: WorkspaceFileEntry = try await LeverBridge.shared.request(
                 "POST",
@@ -1251,6 +1271,7 @@ private struct WorkspaceGitChangesView: View {
     let device: DeviceInfo
     let agentId: String
     let roots: [WorkspaceRoot]
+    var sessionId: String? = nil
     let onOpenDiff: (WorkspaceRoot, [WorkspaceDiffFile], Int, WorkspaceDiffScopeMode, String?) -> Void
 
     private struct RepoChanges: Identifiable {
@@ -1517,7 +1538,7 @@ private struct WorkspaceGitChangesView: View {
         if !silent { isLoading = true }
         errorMessage = nil
         do {
-            let summaryPath = WorkspaceAPI.agentPath(device: device.id, agent: agentId, resource: "git-summary")
+            let summaryPath = WorkspaceAPI.agentPath(device: device.id, agent: agentId, resource: "git-summary", sessionId: sessionId)
             let summaries: [WorkspaceGitSummary] = try await LeverBridge.shared.request("GET", path: summaryPath)
             var loaded: [RepoChanges] = []
             for s in summaries {
@@ -1528,7 +1549,8 @@ private struct WorkspaceGitChangesView: View {
                         device: device.id,
                         agent: agentId,
                         resource: "commits",
-                        query: [("root", s.root.id)]
+                        query: [("root", s.root.id)],
+                        sessionId: sessionId
                     )
                     commits = (try? await LeverBridge.shared.request("GET", path: commitsPath)) ?? []
                     let head = selectedCommitByRoot[s.root.id] ?? commits.first?.hash ?? "HEAD"
@@ -1538,7 +1560,8 @@ private struct WorkspaceGitChangesView: View {
                     device: device.id,
                     agent: agentId,
                     resource: "diff",
-                    query: query
+                    query: query,
+                    sessionId: sessionId
                 )
                 let diff: WorkspaceDiffResult = try await LeverBridge.shared.request("GET", path: diffPath)
                 var files = diff.files ?? []
@@ -1571,6 +1594,7 @@ private struct WorkspaceWorkingDiffView: View {
     let files: [WorkspaceDiffFile]
     let diffMode: WorkspaceDiffScopeMode
     let commitHash: String?
+    let sessionId: String?
     let onOpenFile: (String) -> Void
 
     @State private var currentIndex: Int
@@ -1588,6 +1612,7 @@ private struct WorkspaceWorkingDiffView: View {
         initialIndex: Int,
         diffMode: WorkspaceDiffScopeMode = .working,
         commitHash: String? = nil,
+        sessionId: String? = nil,
         onOpenFile: @escaping (String) -> Void
     ) {
         self.device = device
@@ -1596,6 +1621,7 @@ private struct WorkspaceWorkingDiffView: View {
         self.files = files
         self.diffMode = diffMode
         self.commitHash = commitHash
+        self.sessionId = sessionId
         self.onOpenFile = onOpenFile
         _currentIndex = State(initialValue: max(0, min(initialIndex, max(0, files.count - 1))))
     }
@@ -1691,7 +1717,8 @@ private struct WorkspaceWorkingDiffView: View {
                     device: device.id,
                     agent: agentId,
                     resource: "diff",
-                    query: query
+                    query: query,
+                    sessionId: sessionId
                 )
                 let result: WorkspaceDiffResult = try await LeverBridge.shared.request("GET", path: path)
                 if !Task.isCancelled { patch = result.patch }

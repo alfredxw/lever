@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"lever/internal/app"
 	"lever/internal/model"
@@ -630,9 +629,9 @@ func servePeerAsset(w http.ResponseWriter, r *http.Request, root, rel, dataDir, 
 
 func (q *peerRequest) searchFiles(_ http.ResponseWriter, r *http.Request) (any, error) {
 	query := r.URL.Query()
-	term, mode := query.Get("query"), query.Get("mode")
-	if len(term) > 1024 || !utf8.ValidString(term) || (mode != "content" && mode != "path") {
-		return nil, &app.Error{Status: 400, Message: "Invalid file search"}
+	opts, err := workspace.ParseSearchQuery(query)
+	if err != nil {
+		return nil, &app.Error{Status: 400, Message: err.Error()}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
@@ -652,7 +651,21 @@ func (q *peerRequest) searchFiles(_ http.ResponseWriter, r *http.Request) (any, 
 	if err != nil {
 		return nil, err
 	}
-	return workspace.PeerSearchFiles(ctx, scope, term, mode == "content", dataDir)
+	opts.DataDir = dataDir
+	opts.CancelKey = strings.Join([]string{
+		"peer",
+		q.actor.device,
+		r.PathValue("id"),
+		query.Get("sessionId"),
+		query.Get("workingCopyId"),
+		query.Get("root"),
+		query.Get("mode"),
+	}, "\x00")
+	res, err := workspace.PeerSearchFilesWithOptions(ctx, scope, opts)
+	if errors.Is(err, workspace.ErrInvalidSearch) {
+		return nil, &app.Error{Status: 400, Message: err.Error()}
+	}
+	return res, err
 }
 
 func (q *peerRequest) changeFile(w http.ResponseWriter, r *http.Request) (any, error) {

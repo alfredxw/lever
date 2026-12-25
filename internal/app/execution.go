@@ -1062,6 +1062,7 @@ func (e *execution) execute() error {
 		<-permissionChange
 	}
 	e.captureChanges(true)
+	workspace.InvalidateScopePathCache(e.session.Scope)
 	return err
 }
 

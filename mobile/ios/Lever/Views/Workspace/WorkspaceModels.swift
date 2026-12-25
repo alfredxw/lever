@@ -51,6 +51,8 @@ struct WorkspaceFileMatch: Codable, Sendable, Equatable, Hashable, Identifiable 
 struct WorkspaceFileSearch: Codable, Sendable, Equatable {
     let matches: [WorkspaceFileMatch]?
     let truncated: Bool?
+    let truncatedReason: String?
+    let cappedFiles: [String: Bool]?
 }
 
 struct WorkspaceGitSummary: Codable, Sendable, Equatable, Identifiable {
@@ -211,22 +213,28 @@ enum WorkspaceAPI {
         device: String,
         agent: String,
         resource: String,
-        query: [(String, String)] = []
+        query: [(String, String)] = [],
+        sessionId: String? = nil
     ) -> String {
         var comps = URLComponents()
         comps.path = "/api/nodes/\(device)/agents/\(agent)/\(resource)"
-        if !query.isEmpty {
-            comps.queryItems = query.map { URLQueryItem(name: $0.0, value: $0.1) }
+        var items = query.map { URLQueryItem(name: $0.0, value: $0.1) }
+        if let sid = sessionId, !sid.isEmpty, !query.contains(where: { $0.0 == "sessionId" }) {
+            items.append(URLQueryItem(name: "sessionId", value: sid))
+        }
+        if !items.isEmpty {
+            comps.queryItems = items
         }
         return comps.string ?? "/api/nodes/\(device)/agents/\(agent)/\(resource)"
     }
 
-    static func rawFileBinaryPath(device: String, agent: String, rootId: String, path: String) -> String {
+    static func rawFileBinaryPath(device: String, agent: String, rootId: String, path: String, sessionId: String? = nil) -> String {
         agentPath(
             device: device,
             agent: agent,
             resource: "file",
-            query: [("root", rootId), ("path", path), ("raw", "true")]
+            query: [("root", rootId), ("path", path), ("raw", "true")],
+            sessionId: sessionId
         )
     }
 

@@ -8652,6 +8652,17 @@ button.topic-work-title:focus-visible {
 }
 .file-search-input {
   padding: 0 4px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.file-search-flags {
+  padding-left: 2px;
+}
+.file-search-flags [data-slot="toggle-group-item"] {
+  height: 24px;
+  min-width: 26px;
+  padding: 0 6px;
 }
 .file-sidebar-scroll {
   flex: 1;
@@ -8852,6 +8863,12 @@ button.topic-work-title:focus-visible {
 }
 .file-search-group {
   margin-bottom: 8px;
+}
+.file-result-capped {
+  margin: 2px 0 4px;
+  padding: 2px 8px 2px 34px;
+  font-size: 11px;
+  color: var(--muted-foreground);
 }
 .file-result-path {
   width: 100%;

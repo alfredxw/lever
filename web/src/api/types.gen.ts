@@ -3951,6 +3951,8 @@ export interface FileMatch {
 export interface FileSearch {
   matches: FileMatch[];
   truncated: boolean;
+  truncatedReason?: string;
+  cappedFiles?: { [key: string]: boolean};
 }
 export interface DiffResult {
   repository: string;

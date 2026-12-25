@@ -5059,12 +5059,18 @@ export const enUS = {
   "files.searchPlaceholder": "Search file contents…",
   "files.clearSearch": "Clear search",
   "files.searchHint": "Find text across this Agent’s working directories.",
+  "files.searchOptions": "Search options",
+  "files.matchCase": "Match case",
+  "files.matchWholeWord": "Match whole word",
+  "files.useRegex": "Use regular expression",
   "files.searchScope":
-    "Case-insensitive text search · Respects Git ignore rules · Files up to 2 MiB",
+    "Respects Git ignore rules · Text files up to 2 MiB",
   "files.searching": "Searching…",
   "files.noResults": "No matches found.",
-  "files.results": "{{count}} matching lines in {{files}} files",
+  "files.results": "{{count}} matches in {{files}} files",
   "files.filtered": "{{count}} matching files",
+  "files.fileMatchesLimited":
+    "Showing first {{count}} matches · open file to see all",
   "files.resultsLimited":
     "Results are limited. Narrow your search to find more.",
   "files.showDirectory": "Show file explorer",

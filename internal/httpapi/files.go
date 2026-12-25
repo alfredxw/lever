@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"lever/internal/app"
 	"lever/internal/model"
@@ -21,8 +20,9 @@ import (
 func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeResolver, protected string) {
 	mux.HandleFunc("GET "+base+"/files/search", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		if len(q.Get("query")) > 1024 || !utf8.ValidString(q.Get("query")) || (q.Get("mode") != "content" && q.Get("mode") != "path") {
-			respond(w, nil, &app.Error{Status: 400, Message: "Expected a query up to 1024 bytes and content or path mode"})
+		opts, err := workspace.ParseSearchQuery(q)
+		if err != nil {
+			respond(w, nil, &app.Error{Status: 400, Message: err.Error()})
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -41,7 +41,19 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 			}
 			dirs.Roots = []model.Root{{ID: id, Path: path}}
 		}
-		v, err := workspace.SearchFiles(ctx, dirs, q.Get("query"), q.Get("mode") == "content")
+		opts.CancelKey = strings.Join([]string{
+			"local",
+			base,
+			r.PathValue("id"),
+			q.Get("sessionId"),
+			q.Get("workingCopyId"),
+			q.Get("root"),
+			q.Get("mode"),
+		}, "\x00")
+		v, err := workspace.SearchFilesWithOptions(ctx, dirs, opts)
+		if errors.Is(err, workspace.ErrInvalidSearch) {
+			err = &app.Error{Status: 400, Message: err.Error()}
+		}
 		respond(w, v, err)
 	})
 	mux.HandleFunc("GET "+base+"/files", func(w http.ResponseWriter, r *http.Request) {

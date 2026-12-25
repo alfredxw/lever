@@ -49,6 +49,8 @@ data class WorkspaceFileMatch(
 data class WorkspaceFileSearch(
     val matches: List<WorkspaceFileMatch>? = null,
     val truncated: Boolean? = null,
+    val truncatedReason: String? = null,
+    val cappedFiles: Map<String, Boolean>? = null,
 )
 
 @Immutable
@@ -174,15 +176,33 @@ sealed interface InitialWorkspaceDestination {
 object WorkspaceAPI {
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
-    fun agentPath(device: String, agent: String, resource: String, query: List<Pair<String, String>> = emptyList()): String {
+    fun agentPath(
+        device: String,
+        agent: String,
+        resource: String,
+        query: List<Pair<String, String>> = emptyList(),
+        sessionId: String? = null,
+    ): String {
         val base = "/api/nodes/${enc(device)}/agents/${enc(agent)}/$resource"
-        if (query.isEmpty()) return base
-        val qs = query.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" }
+        val items = buildList {
+            addAll(query)
+            if (!sessionId.isNullOrBlank() && query.none { it.first == "sessionId" }) {
+                add("sessionId" to sessionId)
+            }
+        }
+        if (items.isEmpty()) return base
+        val qs = items.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" }
         return "$base?$qs"
     }
 
-    fun rawFileBinaryPath(device: String, agent: String, rootId: String, path: String): String =
-        agentPath(device, agent, "file", listOf("root" to rootId, "path" to path, "raw" to "true"))
+    fun rawFileBinaryPath(
+        device: String,
+        agent: String,
+        rootId: String,
+        path: String,
+        sessionId: String? = null,
+    ): String =
+        agentPath(device, agent, "file", listOf("root" to rootId, "path" to path, "raw" to "true"), sessionId)
 
     fun hostFilePath(device: String, path: String): String =
         "/api/nodes/${enc(device)}/host-file?path=${enc(path)}"
