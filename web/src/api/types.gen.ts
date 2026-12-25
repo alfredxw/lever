@@ -3380,6 +3380,7 @@ export interface Run {
   memoryReviewCeiling?: number /* int64 */;
   quiet?: boolean;
   quietFailure?: boolean;
+  autoWakeReceipt?: boolean; // Child run auto-wakes its parent conversation with a receipt; suppress duplicate terminal alerts.
   notifyPromoted?: boolean; // Explicit request for a generic completion alert.
   customNotified?: boolean; // Run emitted a custom lever run notify alert; skip redundant generic completion alert.
   localDelegation?: boolean;

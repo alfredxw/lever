@@ -181,3 +181,77 @@ VALUES('ar-follow',?,'Follow','schedule',?,'run-source','completed',1,0)`, plan.
 	}
 	return nil
 }
+
+func TestCompletingAutomationIssueMarksSessionRead(t *testing.T) {
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	ctx := t.Context()
+	seedTestAgent(t, a.Store, "ag-issue-read", "Issue Agent", "codex", t.TempDir())
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		chat := model.Chat{ID: "chat-ir", AgentID: "ag-issue-read", Title: "Master", CreatedAt: now()}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, chat.AgentID, store.JSON(chat)); err != nil {
+			return err
+		}
+		session := model.Session{ID: "sess-ir", ChatID: chat.ID, AgentID: chat.AgentID, Kind: "topic", Title: "Daily sync", CreatedAt: now()}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO sessions(id,chat_id,kind,data) VALUES(?,?,?,?)", session.ID, chat.ID, session.Kind, store.JSON(session)); err != nil {
+			return err
+		}
+		plan := model.Automation{ID: "auto-ir", Name: "Daily sync", Enabled: true}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO automations(id,data,state) VALUES(?,?,?)", plan.ID, store.JSON(plan), "active"); err != nil {
+			return err
+		}
+		run := model.Run{
+			ID:           "run-ir",
+			SessionID:    session.ID,
+			ChatID:       chat.ID,
+			AgentID:      chat.AgentID,
+			AutomationID: plan.ID,
+			Status:       "running",
+			Input:        "sync repos",
+			CreatedAt:    now(),
+		}
+		if err := store.InsertRun(tx, &run, "cmd-ir", "hash-ir"); err != nil {
+			return err
+		}
+		run.Status = "completed"
+		run.FinishedAt = now()
+		run.Items = []model.Item{{ID: "txt-1", Kind: "text", Text: "Synced 3 repos", Status: "completed"}}
+		if err := store.SaveRun(tx, run); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO automation_runs(id,automation_id,name,trigger,created_at,run_id,status,work_item,done)
+VALUES('ar-ir',?,'Daily sync','schedule',?,'run-ir','completed',1,0)`, plan.ID, now()); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO issues(id,source_kind,automation_id,origin_run_id,title,status,assignee_agent_id,session_id,created_at,updated_at)
+VALUES('ar-ir','automation',?,'run-ir','Daily sync','in_review',?,?,?,?)`, plan.ID, chat.AgentID, session.ID, now(), now())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := store.Get[model.Conversation](ctx, a.Store.ReadDB(), "SELECT activity FROM sessions WHERE id='sess-ir'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.UnreadSequence <= 0 || before.ReadSequence >= before.UnreadSequence {
+		t.Fatalf("expected unread automation topic before issue completion, got %+v", before)
+	}
+
+	doneStatus := model.IssueStatusDone
+	if _, err := a.UpdateIssue(ctx, "ar-ir", model.IssueUpdate{Status: &doneStatus}); err != nil {
+		t.Fatalf("UpdateIssue(done): %v", err)
+	}
+
+	after, err := store.Get[model.Conversation](ctx, a.Store.ReadDB(), "SELECT activity FROM sessions WHERE id='sess-ir'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ReadSequence < after.UnreadSequence {
+		t.Fatalf("expected automation topic readSequence >= unreadSequence after completing board issue, got read=%d unread=%d", after.ReadSequence, after.UnreadSequence)
+	}
+}

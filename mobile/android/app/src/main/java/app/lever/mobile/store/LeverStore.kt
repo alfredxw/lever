@@ -282,6 +282,7 @@ class LeverStore(context: Context) {
     private val pinReconcileBackoffMs = mutableMapOf<String, Long>()
     private val realtimeSessionTouchSeq = mutableMapOf<String, Long>()
     private val sessionReadTouchSeq = mutableMapOf<String, Long>()
+    private val bidirectionalMainReadSyncedSeq = mutableMapOf<String, Long>()
     private val sessionManualTouchSeq = mutableMapOf<String, Long>()
     private val sessionClearTouchSeq = mutableMapOf<String, Long>()
     private val pendingSends = mutableListOf<PendingSend>()
@@ -1888,6 +1889,7 @@ class LeverStore(context: Context) {
         deviceIndexSyncMutex.remove(deviceId)
         realtimeSessionTouchSeq.remove(deviceId)
         sessionReadTouchSeq.keys.removeAll { it.startsWith(colonPrefix) }
+        bidirectionalMainReadSyncedSeq.keys.removeAll { it.startsWith(colonPrefix) }
         sessionManualTouchSeq.keys.removeAll { it.startsWith(colonPrefix) }
         sessionClearTouchSeq.keys.removeAll { it.startsWith(colonPrefix) }
 
@@ -2067,6 +2069,7 @@ class LeverStore(context: Context) {
         pinReconcileBackoffMs.clear()
         realtimeSessionTouchSeq.clear()
         sessionReadTouchSeq.clear()
+        bidirectionalMainReadSyncedSeq.clear()
         sessionManualTouchSeq.clear()
         sessionClearTouchSeq.clear()
         failedSendCommandIds.clear()
@@ -4496,11 +4499,33 @@ class LeverStore(context: Context) {
         val readSeq = LeverStoreProjections.effectiveReadSequence(deviceId, sid, serverRead, localReadCursors)
         val manualUnread = indexSess?.manualUnreadSequence ?: session.manualUnreadSequence ?: 0L
         val isManualUnread = manualUnread > 0L && manualUnread >= unreadSeq
-        if (unreadSeq <= readSeq && !isManualUnread) return
+        if (unreadSeq <= readSeq && !isManualUnread) {
+            val isTopic = (session.type ?: indexSess?.type) == "topic"
+            val chatId = (session.chatId ?: indexSess?.chatId).orEmpty()
+            if (isTopic && unreadSeq > 0L && chatId.isNotEmpty()) {
+                val mainSess = indexByDevice[deviceId]?.firstOrNull {
+                    it.kind == "session" && it.chatId == chatId && it.type == "main"
+                }
+                val mainUnread = mainSess?.unreadSequence ?: 0L
+                val mainRead = if (mainSess != null) {
+                    LeverStoreProjections.effectiveReadSequence(deviceId, mainSess.id, mainSess.readSequence ?: 0L, localReadCursors)
+                } else {
+                    0L
+                }
+                if (mainUnread > mainRead) {
+                    val syncKey = "$deviceId:$sid"
+                    if (bidirectionalMainReadSyncedSeq[syncKey] != mainUnread) {
+                        bidirectionalMainReadSyncedSeq[syncKey] = mainUnread
+                        markSessionsRead(deviceId, listOf(ReadMark(sid, unreadSeq)), forceSync = true)
+                    }
+                }
+            }
+            return
+        }
         markSessionsRead(deviceId, listOf(ReadMark(sid, maxOf(unreadSeq, 1L))))
     }
 
-    fun markSessionsRead(deviceId: String, marks: List<ReadMark>) {
+    fun markSessionsRead(deviceId: String, marks: List<ReadMark>, forceSync: Boolean = false) {
         if (marks.isEmpty() || !_state.value.isPaired) return
         val currentRecords = indexByDevice[deviceId]
         val sessionsById = currentRecords?.asSequence()
@@ -4521,7 +4546,7 @@ class LeverStore(context: Context) {
             val manualUnread = sess?.manualUnreadSequence ?: 0L
             val isManualUnread = manualUnread > 0L && manualUnread >= unreadSeq
             val targetSeq = maxOf(m.sequence, unreadSeq, 1L)
-            val needsSync = isManualUnread || (m.sequence > current)
+            val needsSync = isManualUnread || (m.sequence > current) || forceSync
             if (!needsSync) continue
 
             toSend.add(ReadMark(m.sessionId, targetSeq))

@@ -893,6 +893,7 @@ func (a *App) MarkSessionsRead(ctx context.Context, items []model.ReadMark) erro
 		if err != nil {
 			return err
 		}
+		readAt := time.Now().UnixMilli()
 		for _, item := range items {
 			if item.Unread {
 				if err := markManualUnreadTx(ctx, tx, item.SessionID); err != nil {
@@ -901,6 +902,9 @@ func (a *App) MarkSessionsRead(ctx context.Context, items []model.ReadMark) erro
 				continue
 			}
 			if err := markReadTx(ctx, tx, item.SessionID, model.ReadRange{Through: item.Sequence}, keep); err != nil {
+				return err
+			}
+			if err := acknowledgeParentReceiptsForReadSessionTx(ctx, tx, item.SessionID, item.Sequence, readAt); err != nil {
 				return err
 			}
 		}
@@ -1152,6 +1156,7 @@ type sendOrigin struct {
 	delegationSessionTitle string
 	delegationQuiet        bool
 	delegationQuietFailure bool
+	autoWakeReceipt        bool
 	localDelegation        bool
 	topicWork              *topicWork
 	delegationStart        *delegationStartConfig
@@ -1187,6 +1192,7 @@ func (o sendOrigin) isZero() bool {
 		o.delegationSessionTitle == "" &&
 		!o.delegationQuiet &&
 		!o.delegationQuietFailure &&
+		!o.autoWakeReceipt &&
 		!o.localDelegation && !o.subagent && o.topicWork == nil &&
 		o.delegationStart == nil && o.delegationRecord == nil &&
 		o.delegationWake == nil &&
@@ -2056,6 +2062,7 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 		run = model.Run{ID: ID(), SessionID: session.ID, ChatID: chat.ID, AgentID: agent.ID, Input: input.Text, Selection: selection, Attachments: files, References: input.References, Quote: quote, Status: "queued", Items: []model.Item{}, CreatedAt: now(), Delivery: input.Delivery, Operation: input.Operation, AfterRunIDs: afterRunIDs}
 		run.Quiet = input.Quiet || origin.idleCompaction || origin.delegationQuiet
 		run.QuietFailure = origin.delegationQuietFailure
+		run.AutoWakeReceipt = origin.autoWakeReceipt
 		run.LocalDelegation = origin.localDelegation
 		run.DisableWriteTools = origin.disableWriteTools
 		run.MaxPermissionMode = provider.NormalizedPermissionMode(origin.maxPermissionMode)
@@ -2084,6 +2091,7 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 		case sourceRun != nil && (editing.ID == "" || editing.SessionID == session.ID):
 			run.AutomationID, run.Quiet = sourceRun.AutomationID, sourceRun.Quiet
 			run.QuietFailure = sourceRun.QuietFailure
+			run.AutoWakeReceipt = sourceRun.AutoWakeReceipt
 			run.LocalDelegation = sourceRun.LocalDelegation
 			run.DisableWriteTools = run.DisableWriteTools || sourceRun.DisableWriteTools
 			if run.MaxPermissionMode == "" {

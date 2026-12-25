@@ -26,6 +26,7 @@ struct TopicDetailView: View {
     @State private var drawerController = RightEdgeDrawerController()
     @State private var pendingSwitchTask: Task<Void, Never>? = nil
     @State private var deferredMarkReadTask: Task<Void, Never>? = nil
+    @State private var lastBidirectionalMainReadKey: String = ""
     @State private var isVisible = false
     @State private var isLaunchingNewTopic = false
     @State private var replyText = ""
@@ -2905,10 +2906,24 @@ struct TopicDetailView: View {
 
     private func markTopicRead() {
         guard isVisible, scenePhase == .active else { return }
-        guard let topic, topic.isUnread else { return }
+        guard let topic else { return }
+        if topic.isUnread {
+            store.markSessionsRead(
+                deviceId: route.deviceId,
+                marks: [ReadMark(sessionId: currentTopicId, sequence: max(topic.unreadSequence, 1))]
+            )
+            return
+        }
+        guard topic.unreadSequence > 0 else { return }
+        let mainUnreadSeq = store.unreadMainSequence(deviceId: route.deviceId, chatId: currentChatId)
+        guard mainUnreadSeq > 0 else { return }
+        let syncKey = "\(currentTopicId):\(mainUnreadSeq)"
+        guard lastBidirectionalMainReadKey != syncKey else { return }
+        lastBidirectionalMainReadKey = syncKey
         store.markSessionsRead(
             deviceId: route.deviceId,
-            marks: [ReadMark(sessionId: currentTopicId, sequence: max(topic.unreadSequence, 1))]
+            marks: [ReadMark(sessionId: currentTopicId, sequence: topic.unreadSequence)],
+            forceSync: true
         )
     }
 

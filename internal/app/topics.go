@@ -468,7 +468,12 @@ func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, 
 	for _, d := range dispatches {
 		origin := sendOrigin{}
 		if d.work != nil {
-			origin = sendOrigin{parentRunID: d.work.delegation.ParentRunID, localDelegation: true, topicWork: d.work}
+			origin = sendOrigin{
+				parentRunID:     d.work.delegation.ParentRunID,
+				localDelegation: true,
+				autoWakeReceipt: d.work.delegation.AutoWake,
+				topicWork:       d.work,
+			}
 		}
 		_, err := a.sendLocked(ctx, model.SendInput{
 			CommandID: "auto-topic-" + d.sessionID,

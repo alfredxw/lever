@@ -55,9 +55,24 @@ type TrackedRunMeta = Pick<
   | "agentId"
   | "quiet"
   | "quietFailure"
+  | "autoWakeReceipt"
   | "customNotified"
   | "superseded"
+  | "unreadSequence"
 >;
+
+function isConversationRunAlreadyRead(
+  conv: Pick<Conversation, "readSequence" | "readAhead"> | undefined,
+  unreadSequence: number | undefined,
+): boolean {
+  if (!conv || !unreadSequence || unreadSequence <= 0) return false;
+  if ((conv.readSequence ?? 0) >= unreadSequence) return true;
+  return Boolean(
+    conv.readAhead?.some(
+      (range) => range.after < unreadSequence && unreadSequence <= range.through,
+    ),
+  );
+}
 
 export type OverviewNotificationSnapshot = Pick<
   Overview,
@@ -155,8 +170,14 @@ export function createAgentNotificationTracker(options: {
       if (!conversation) return;
       if (
         !run.superseded &&
-        ((!run.quiet && !run.customNotified && run.status === "completed") ||
-          (!run.quietFailure && run.status === "failed") ||
+        ((!run.quiet &&
+          !run.customNotified &&
+          !run.autoWakeReceipt &&
+          run.status === "completed" &&
+          !isConversationRunAlreadyRead(conversation, run.unreadSequence)) ||
+          (!run.quietFailure &&
+            !run.autoWakeReceipt &&
+            run.status === "failed") ||
           (run.quiet && run.status === "unknown"))
       ) {
         const id = run.status === "unknown" ? run.id + ":unknown" : run.id;
@@ -194,11 +215,15 @@ export function createAgentNotificationTracker(options: {
       if (prevRun?.superseded) return;
       if (
         status === "completed" &&
-        (prevRun?.quiet || prevRun?.customNotified || conv?.backgroundOnly)
+        (prevRun?.quiet ||
+          prevRun?.customNotified ||
+          prevRun?.autoWakeReceipt ||
+          conv?.backgroundOnly ||
+          isConversationRunAlreadyRead(conv, prevRun?.unreadSequence))
       ) {
         return;
       }
-      if (status === "failed" && prevRun?.quietFailure) return;
+      if (status === "failed" && (prevRun?.quietFailure || prevRun?.autoWakeReceipt)) return;
       if (status === "unknown" && !prevRun?.quiet) return;
 
       const agentId = conv?.agentId ?? event.agentId ?? prevRun?.agentId;

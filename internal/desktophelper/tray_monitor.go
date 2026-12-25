@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -477,10 +478,13 @@ func (m *TrayMonitor) extractNoticeLocked(ev model.Event) *TrayNotice {
 		}
 	case ev.Type == "run" && ev.Run != nil && !ev.Run.Superseded:
 		r := ev.Run
+		alreadyRead := r.UnreadSequence > 0 && (conv.ReadSequence >= r.UnreadSequence || slices.ContainsFunc(conv.ReadAhead, func(rg model.ReadRange) bool {
+			return rg.After < r.UnreadSequence && r.UnreadSequence <= rg.Through
+		}))
 		switch {
-		case !r.Quiet && r.Status == "completed":
+		case !r.Quiet && !r.CustomNotified && !r.AutoWakeReceipt && !alreadyRead && r.Status == "completed":
 			id, runID, kind = r.ID, r.ID, "completed"
-		case !r.QuietFailure && r.Status == "failed":
+		case !r.QuietFailure && !r.AutoWakeReceipt && r.Status == "failed":
 			id, runID, kind = r.ID, r.ID, "failed"
 		case r.Quiet && r.Status == "unknown":
 			id, runID, kind = r.ID+":unknown", r.ID, "unknown"

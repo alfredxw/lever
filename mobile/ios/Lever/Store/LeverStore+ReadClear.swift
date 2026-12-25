@@ -1032,7 +1032,22 @@ extension LeverStore {
         }
     }
 
-    func markSessionsRead(deviceId: String, marks: [ReadMark], banner: String? = nil) {
+    func unreadMainSequence(deviceId: String, chatId: String) -> Int64 {
+        guard !deviceId.isEmpty, !chatId.isEmpty else { return 0 }
+        for rec in mergedIndex(for: deviceId)
+        where rec.kind == "session" && rec.chatId == chatId && rec.type == "main" {
+            let unreadSeq = rec.unreadSequence ?? 0
+            let serverRead = rec.readSequence ?? 0
+            let key = "\(deviceId):\(rec.id)"
+            let effectiveRead = max(serverRead, localReadCursors[key] ?? 0)
+            if unreadSeq > effectiveRead {
+                return unreadSeq
+            }
+        }
+        return 0
+    }
+
+    func markSessionsRead(deviceId: String, marks: [ReadMark], banner: String? = nil, forceSync: Bool = false) {
         var sessionById: [String: ArchiveRecord] = [:]
         var serverReadBySession: [String: Int64] = [:]
         var chatIdBySession: [String: String] = [:]
@@ -1060,7 +1075,7 @@ extension LeverStore {
                 localReadCursors[key] ?? 0
             )
             let targetSeq = max(mark.sequence, hasManualUnread ? max(unreadSeq, 1) : 0)
-            guard targetSeq > 0, (targetSeq > current || hasManualUnread) else { return nil }
+            guard targetSeq > 0, (targetSeq > current || hasManualUnread || forceSync) else { return nil }
             return ReadMark(sessionId: mark.sessionId, sequence: targetSeq)
         }
         guard !filtered.isEmpty else { return }

@@ -2063,28 +2063,49 @@ function TopicConversationContent({
   const topicManualUnreadSequence =
     overview?.conversations.find((item) => item.id === session.id)
       ?.manualUnreadSequence ?? 0;
+  const mainConversation = overview?.conversations.find(
+    (item) => item.chatId === session.chatId && item.kind === "main",
+  );
+  const mainUnreadSequence =
+    mainConversation &&
+    mainConversation.unreadSequence > (mainConversation.readSequence ?? 0)
+      ? mainConversation.unreadSequence
+      : 0;
   const topicEntryKey = visible && enabled ? session.id : "";
   const lastAcknowledgedTopicEntryRef = useRef("");
+  const lastBidirectionalMainReadRef = useRef("");
   useEffect(() => {
     if (!topicEntryKey) {
       lastAcknowledgedTopicEntryRef.current = "";
+      lastBidirectionalMainReadRef.current = "";
       return;
     }
-    if (lastAcknowledgedTopicEntryRef.current === topicEntryKey) return;
-    lastAcknowledgedTopicEntryRef.current = topicEntryKey;
     const isUnread =
       unreadSequence > lastReadCursor ||
       (topicManualUnreadSequence > 0 &&
         topicManualUnreadSequence >= unreadSequence);
-    if (!isUnread) return;
-    const ack = Math.max(unreadSequence, lastReadCursor, 1);
-    onRead(session.id, ack);
+    if (lastAcknowledgedTopicEntryRef.current !== topicEntryKey) {
+      lastAcknowledgedTopicEntryRef.current = topicEntryKey;
+      if (isUnread) {
+        const ack = Math.max(unreadSequence, lastReadCursor, 1);
+        onRead(session.id, ack);
+        return;
+      }
+    }
+    if (mainUnreadSequence > 0 && unreadSequence > 0) {
+      const syncKey = `${session.id}:${mainUnreadSequence}`;
+      if (lastBidirectionalMainReadRef.current !== syncKey) {
+        lastBidirectionalMainReadRef.current = syncKey;
+        onRead(session.id, Math.max(unreadSequence, lastReadCursor, 1));
+      }
+    }
   }, [
     topicEntryKey,
     session.id,
     unreadSequence,
     lastReadCursor,
     topicManualUnreadSequence,
+    mainUnreadSequence,
     onRead,
   ]);
   useRevealEntry(

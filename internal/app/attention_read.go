@@ -288,14 +288,18 @@ func parseTimestampMs(raw string) int64 {
 // Explicit manual unread markers and unrelated turns on the same session stay
 // intact, and unconfirmed ("unknown") child runs remain unread for inspection.
 func acknowledgeDelegatedChildRunTx(ctx context.Context, tx *sql.Tx, childRunID string, readAt int64) error {
-	if childRunID == "" {
+	return acknowledgeRunRangeTx(ctx, tx, childRunID, readAt)
+}
+
+func acknowledgeRunRangeTx(ctx context.Context, tx *sql.Tx, runID string, readAt int64) error {
+	if runID == "" {
 		return nil
 	}
 	var session string
 	var seq int64
 	var prev *int64
 	err := tx.QueryRowContext(ctx, `SELECT session_id,COALESCE(data->>'$.unreadSequence',0),data->>'$.previousUnreadSequence'
-FROM runs WHERE id=? AND status NOT IN ('running','waiting_user','starting','queued','cancelling','unknown')`, childRunID).Scan(&session, &seq, &prev)
+FROM runs WHERE id=? AND status NOT IN ('running','waiting_user','starting','queued','cancelling','unknown')`, runID).Scan(&session, &seq, &prev)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -306,9 +310,9 @@ FROM runs WHERE id=? AND status NOT IN ('running','waiting_user','starting','que
 		return nil
 	}
 	opts := readMarkOptions{readAt: readAt, preserveManualUnread: true}
-	// Acknowledge any non-pending (e.g. expired) requests owned by this child
-	// run so its unread interval is contiguous without crossing into prior runs.
-	reqs, err := store.List[model.Request](ctx, tx, `SELECT data FROM requests WHERE run_id=? AND status<>'pending'`, childRunID)
+	// Acknowledge any non-pending (e.g. expired) requests owned by this run
+	// so its unread interval is contiguous without crossing into prior runs.
+	reqs, err := store.List[model.Request](ctx, tx, `SELECT data FROM requests WHERE run_id=? AND status<>'pending'`, runID)
 	if err != nil {
 		return err
 	}
@@ -327,6 +331,94 @@ FROM runs WHERE session_id=? AND data->>'$.unreadSequence'<?`, session, seq).Sca
 		}
 	}
 	return markReadWithOptionsTx(ctx, tx, session, model.ReadRange{After: *prev, Through: seq}, false, opts)
+}
+
+// maybeAcknowledgeWakeRunFromChildReadsTx marks a pure receipt-summary wake run
+// as read once every local child run it summarized has been directly read by
+// the user (and no remote receipts remain unverified). Synchronous user turns
+// that merely called delegate_wait have no DelegationReceipts and are untouched.
+func maybeAcknowledgeWakeRunFromChildReadsTx(ctx context.Context, tx *sql.Tx, wakeRunID string, readAt int64) error {
+	if wakeRunID == "" {
+		return nil
+	}
+	var isCompletedReceiptWake bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+  SELECT 1 FROM runs
+  WHERE id=? AND status='completed'
+    AND json_array_length(COALESCE(json_extract(data,'$.delegationReceipts'),'[]')) > 0
+)`, wakeRunID).Scan(&isCompletedReceiptWake); err != nil || !isCompletedReceiptWake {
+		return err
+	}
+	var localTotal, localUnread, remoteTotal int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN child_read_by_user=0 THEN 1 ELSE 0 END), 0)
+FROM delegation_runs WHERE wake_run_id=?`, wakeRunID).Scan(&localTotal, &localUnread); err != nil {
+		return err
+	}
+	if localTotal == 0 || localUnread > 0 {
+		return nil
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM remote_delegation_runs WHERE wake_run_id=?`, wakeRunID).Scan(&remoteTotal); err != nil {
+		return err
+	}
+	if remoteTotal > 0 {
+		return nil
+	}
+	return acknowledgeRunRangeTx(ctx, tx, wakeRunID, readAt)
+}
+
+// acknowledgeParentReceiptsForReadSessionTx records explicit user reads on any
+// completed delegated child runs in sessionID through throughSeq, and clears
+// the corresponding main-chat receipt wake run(s) once all of their summarized
+// child runs have been read by the user.
+func acknowledgeParentReceiptsForReadSessionTx(ctx context.Context, tx *sql.Tx, sessionID string, throughSeq int64, readAt int64) error {
+	if sessionID == "" || throughSeq <= 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT dr.id, dr.wake_run_id
+FROM delegation_runs dr
+JOIN runs c ON c.id=dr.child_run_id
+WHERE c.session_id=?
+  AND c.status NOT IN ('running','waiting_user','starting','queued','cancelling','unknown')
+  AND COALESCE(CAST(c.data->>'$.unreadSequence' AS INTEGER), 0) <= ?
+  AND dr.child_read_by_user=0`, sessionID, throughSeq)
+	if err != nil {
+		return err
+	}
+	var drIDs []string
+	var wakeIDs []string
+	seenWake := map[string]bool{}
+	for rows.Next() {
+		var drID, wakeID string
+		if err := rows.Scan(&drID, &wakeID); err != nil {
+			rows.Close()
+			return err
+		}
+		drIDs = append(drIDs, drID)
+		if wakeID != "" && !seenWake[wakeID] {
+			seenWake[wakeID] = true
+			wakeIDs = append(wakeIDs, wakeID)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(drIDs) == 0 {
+		return nil
+	}
+	for _, drID := range drIDs {
+		if _, err := tx.ExecContext(ctx, `UPDATE delegation_runs SET child_read_by_user=1 WHERE id=?`, drID); err != nil {
+			return err
+		}
+	}
+	for _, wakeID := range wakeIDs {
+		if err := maybeAcknowledgeWakeRunFromChildReadsTx(ctx, tx, wakeID, readAt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // acknowledgeActedNotificationsTx marks a completed custom-notified run read
@@ -432,6 +524,9 @@ func acknowledgeDelegationReceiptsTx(ctx context.Context, tx *sql.Tx, wakeRun mo
 		if err := acknowledgeDelegatedChildRunTx(ctx, tx, childRunID, readAt); err != nil {
 			return err
 		}
+	}
+	if err := maybeAcknowledgeWakeRunFromChildReadsTx(ctx, tx, wakeRun.ID, readAt); err != nil {
+		return err
 	}
 	if wakeRun.ChatID != "" {
 		if err := store.Event(tx, model.Event{Type: "delegations", ChatID: wakeRun.ChatID}); err != nil {

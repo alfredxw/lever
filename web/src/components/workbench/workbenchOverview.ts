@@ -29,6 +29,7 @@ function projectWorkbenchRun(run: Overview["runs"][number]) {
     nativeTurnId: run.status === "paused" ? run.nativeTurnId : undefined,
     quiet: run.quiet,
     quietFailure: run.quietFailure,
+    autoWakeReceipt: run.autoWakeReceipt,
     localDelegation: run.localDelegation,
     operation: run.operation,
     createdAt: run.createdAt,
@@ -70,6 +71,7 @@ function sameWorkbenchRun(
       (run.status === "paused" ? run.nativeTurnId : undefined) &&
     prev.quiet === run.quiet &&
     prev.quietFailure === run.quietFailure &&
+    prev.autoWakeReceipt === run.autoWakeReceipt &&
     prev.localDelegation === run.localDelegation &&
     prev.operation === run.operation &&
     prev.createdAt === run.createdAt &&

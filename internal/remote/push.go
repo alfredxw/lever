@@ -863,7 +863,35 @@ func (h *Host) scanDirectPushEvents(ctx context.Context, seenPendingReqs map[str
 		AND (
 			(r.status IN ('completed','failed','interrupted')
 			 AND NOT (r.status='completed' AND (coalesce(json_extract(r.data,'$.quiet'),0)=1 OR coalesce(json_extract(r.data,'$.customNotified'),0)=1))
+			 AND NOT (r.status='failed' AND coalesce(json_extract(r.data,'$.quietFailure'),0)=1)
 			 AND NOT (r.status='failed' AND coalesce(json_extract(r.data,'$.guardrail.kind'),'')='stall' AND coalesce(json_extract(r.data,'$.autoRetryAt'),'')<>'')
+			 AND NOT EXISTS (
+				SELECT 1 FROM delegation_runs dr
+				JOIN sessions ps ON ps.id=dr.parent_session_id
+				JOIN chats pc ON pc.id=ps.chat_id
+				JOIN agents pa ON pa.id=pc.agent_id
+				WHERE dr.child_run_id=r.id
+				  AND dr.auto_wake=1
+				  AND (dr.receipt_consumed=0 OR dr.wake_run_id<>'')
+				  AND coalesce(json_extract(pa.data,'$.archived'),0)=0
+			 )
+			 AND NOT (
+				r.status='completed'
+				AND coalesce(CAST(json_extract(r.data,'$.unreadSequence') AS INTEGER),0) > 0
+				AND EXISTS (
+					SELECT 1 FROM sessions s
+					WHERE s.id=r.session_id
+					  AND s.activity IS NOT NULL
+					  AND (
+						coalesce(CAST(json_extract(s.activity,'$.readSequence') AS INTEGER),0) >= CAST(json_extract(r.data,'$.unreadSequence') AS INTEGER)
+						OR EXISTS (
+							SELECT 1 FROM json_each(CASE WHEN json_type(s.activity,'$.readAhead')='array' THEN json_extract(s.activity,'$.readAhead') ELSE '[]' END) ra
+							WHERE CAST(json_extract(ra.value,'$.after') AS INTEGER) < CAST(json_extract(r.data,'$.unreadSequence') AS INTEGER)
+							  AND CAST(json_extract(ra.value,'$.through') AS INTEGER) >= CAST(json_extract(r.data,'$.unreadSequence') AS INTEGER)
+						)
+					  )
+				)
+			 )
 			 AND coalesce(json_extract(r.data,'$.finishedAt'),'') >= ?)
 			OR (r.status='paused' AND coalesce(json_extract(r.data,'$.guardrail.triggeredAt'),'') >= ?)
 		)`, id, id, cutoffISO, cutoffISO)

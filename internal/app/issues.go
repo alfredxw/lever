@@ -1366,6 +1366,15 @@ UPDATE issues SET
 
 		if current.SourceKind == model.IssueSourceAutomation && ((status == model.IssueStatusDone) != current.Done || patch.Action == "return_to_todo") {
 			_, _ = tx.ExecContext(ctx, "UPDATE automation_runs SET done=? WHERE id=?", boolInt(status == model.IssueStatusDone), id)
+			if status == model.IssueStatusDone && !current.Done {
+				var originRunID string
+				_ = tx.QueryRowContext(ctx, "SELECT COALESCE(run_id,'') FROM automation_runs WHERE id=?", id).Scan(&originRunID)
+				if originRunID != "" {
+					if err := readRunTx(ctx, tx, originRunID); err != nil {
+						return err
+					}
+				}
+			}
 			_ = store.Event(tx, model.Event{Type: "automation-runs"})
 		}
 		if current.SourceKind == model.IssueSourceNote && current.NoteID != "" && ((status == model.IssueStatusDone) != current.Done || patch.Action == "return_to_todo") {

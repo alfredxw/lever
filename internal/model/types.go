@@ -1352,7 +1352,8 @@ type Run struct {
 	MemoryReviewCeiling     int64          `json:"memoryReviewCeiling,omitempty"`
 	Quiet                   bool           `json:"quiet,omitempty"`
 	QuietFailure            bool           `json:"quietFailure,omitempty"`
-	NotifyPromoted          bool           `json:"notifyPromoted,omitempty"` // Explicit request for a generic completion alert.
+	AutoWakeReceipt         bool           `json:"autoWakeReceipt,omitempty"` // Child run auto-wakes its parent conversation with a receipt; suppress duplicate terminal alerts.
+	NotifyPromoted          bool           `json:"notifyPromoted,omitempty"`  // Explicit request for a generic completion alert.
 	CustomNotified          bool           `json:"customNotified,omitempty"` // Run emitted a custom lever run notify alert; skip redundant generic completion alert.
 	LocalDelegation         bool           `json:"localDelegation,omitempty"`
 	DisableWriteTools       bool           `json:"disableWriteTools,omitempty"`

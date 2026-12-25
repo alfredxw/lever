@@ -381,12 +381,22 @@ export function useConversationReadState(
           item.manualUnreadSequence ?? liveConv?.manualUnreadSequence ?? 0;
         const hasManualUnread =
           manualSeq > 0 && manualSeq >= item.unreadSequence;
+        const hasUnreadMainForTopic =
+          liveConv?.kind === "topic" &&
+          Boolean(
+            overviewConvs?.some(
+              (conv) =>
+                conv.chatId === liveConv.chatId &&
+                conv.kind === "main" &&
+                conv.unreadSequence > (conv.readSequence ?? 0),
+            ),
+          );
         const targetSeq = Math.max(item.unreadSequence, hasManualUnread ? 1 : 0);
         if (targetSeq > 0) {
           syncItems.push({
             sessionId: item.id,
             sequence: targetSeq,
-            force: hasManualUnread,
+            force: hasManualUnread || hasUnreadMainForTopic,
           });
         }
         if (item.unreadSequence > (currentCursors[item.id] ?? 0) || hasManualUnread) {

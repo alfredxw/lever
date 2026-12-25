@@ -27,7 +27,9 @@ import (
 // for canonical main-chat Topic bindings.
 // Version 20 converges legacy non-shared Topics onto each Agent's canonical
 // direct user main Chat and backfills per-session source/channel attribution.
-const CurrentSchemaVersion = 20
+// Version 21 adds delegation_runs.child_read_by_user and a wake_run_id index
+// for bidirectional read synchronization between background Topics and main Chat receipts.
+const CurrentSchemaVersion = 21
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -39,7 +41,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v20",
+		FreshName:    "init_v21",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -123,6 +125,11 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 				Version: 20,
 				Name:    "converge_topics_to_canonical_main_chat",
 				Up:      migrateConvergeTopicsToCanonicalMainChat,
+			},
+			{
+				Version: 21,
+				Name:    "delegation_child_read_by_user",
+				Up:      migrateDelegationChildReadByUser,
 			},
 		},
 		OnProgress: onProgress,
@@ -273,6 +280,20 @@ func migrateAutomationBoundSessions(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+func migrateDelegationChildReadByUser(ctx context.Context, tx *sql.Tx) error {
+	var hasCol bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('delegation_runs') WHERE name='child_read_by_user')").Scan(&hasCol); err != nil {
+		return err
+	}
+	if !hasCol {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE delegation_runs ADD COLUMN child_read_by_user INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS delegation_runs_wake_run ON delegation_runs(wake_run_id) WHERE wake_run_id<>''")
+	return err
 }
 
 func initFreshStore(ctx context.Context, tx *sql.Tx) error {
@@ -776,11 +797,13 @@ CREATE TABLE delegation_runs(
   auto_wake INTEGER NOT NULL DEFAULT 1,
   receipt_consumed INTEGER NOT NULL DEFAULT 0,
   wake_run_id TEXT NOT NULL DEFAULT '',
+  child_read_by_user INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   UNIQUE(parent_run_id, request_key)
 );
 CREATE INDEX delegation_runs_parent_session ON delegation_runs(parent_session_id, created_at);
 CREATE INDEX delegation_runs_delegation ON delegation_runs(delegation_id, turn);
+CREATE INDEX delegation_runs_wake_run ON delegation_runs(wake_run_id) WHERE wake_run_id<>'';
 CREATE TABLE events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
 `
 
@@ -952,11 +975,13 @@ CREATE TABLE IF NOT EXISTS delegation_runs(
   auto_wake INTEGER NOT NULL DEFAULT 1,
   receipt_consumed INTEGER NOT NULL DEFAULT 0,
   wake_run_id TEXT NOT NULL DEFAULT '',
+  child_read_by_user INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   UNIQUE(parent_run_id, request_key)
 );
 CREATE INDEX IF NOT EXISTS delegation_runs_parent_session ON delegation_runs(parent_session_id, created_at);
 CREATE INDEX IF NOT EXISTS delegation_runs_delegation ON delegation_runs(delegation_id, turn);
+CREATE INDEX IF NOT EXISTS delegation_runs_wake_run ON delegation_runs(wake_run_id) WHERE wake_run_id<>'';
 CREATE TABLE IF NOT EXISTS events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
 UPDATE agents SET data = CASE
   WHEN json_extract(data, '$.avatar') = '' THEN json_remove(data, '$.avatar')

@@ -1069,6 +1069,7 @@ func (a *App) startDelegation(ctx context.Context, parent *execution, in delegat
 		delegationSessionTitle: sessionTitle,
 		delegationQuiet:        quiet,
 		delegationQuietFailure: quietFailure,
+		autoWakeReceipt:        autoWake,
 		localDelegation:        true,
 		delegationStart:        startCfg,
 		delegationRecord:       hook,
@@ -1208,6 +1209,7 @@ func (a *App) delegateReply(ctx context.Context, parent *execution, in delegateR
 		delegationRecord:       hook,
 		delegationQuiet:        quiet,
 		delegationQuietFailure: quietFailure,
+		autoWakeReceipt:        autoWake,
 	})
 	if err != nil {
 		return d, err

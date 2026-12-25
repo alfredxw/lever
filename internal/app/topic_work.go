@@ -85,7 +85,13 @@ func (a *App) replyTopic(ctx context.Context, owner *execution, in delegateReply
 	run, err := a.sendLocked(ctx, model.SendInput{
 		CommandID: "topic-reply:" + hash([]string{parentRunID, in.RequestKey}),
 		ChatID:    d.ChatID, SessionID: d.SessionID, Operation: "reply", Delivery: "queue", Text: in.Message,
-	}, sendOrigin{parentRunID: parentRunID, localDelegation: true, maxPermissionMode: ceiling, topicWork: &work})
+	}, sendOrigin{
+		parentRunID:       parentRunID,
+		localDelegation:   true,
+		autoWakeReceipt:   d.AutoWake,
+		maxPermissionMode: ceiling,
+		topicWork:         &work,
+	})
 	if err != nil {
 		return d, err
 	}

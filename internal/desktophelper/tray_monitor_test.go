@@ -202,3 +202,48 @@ func TestTrayMonitorSerializesAttentionSummaryAndKeepAwakeUnderRace(t *testing.T
 		t.Fatalf("expected updated keep-awake state in summary, got %+v", lastSummary)
 	}
 }
+
+func TestTrayMonitorSuppressesAutoWakeAndAlreadyReadNotices(t *testing.T) {
+	m := NewTrayMonitor("http://127.0.0.1:1", "", TrayStatusTextQuota, nil, nil)
+	m.agents["a1"] = "Coder"
+
+	topicConv := model.Conversation{ID: "t1", ChatID: "c1", AgentID: "a1", Kind: "topic", UnreadSequence: 10}
+	if _, _, notice := m.applyEvent(model.Event{
+		Type:         "run",
+		Conversation: &topicConv,
+		Run:          &model.Run{ID: "r-bg-ok", SessionID: "t1", ChatID: "c1", AgentID: "a1", Status: "completed", AutoWakeReceipt: true},
+	}); notice != nil {
+		t.Fatalf("expected autoWakeReceipt completed notice suppressed, got %+v", notice)
+	}
+	if _, _, notice := m.applyEvent(model.Event{
+		Type:         "run",
+		Conversation: &topicConv,
+		Run:          &model.Run{ID: "r-bg-fail", SessionID: "t1", ChatID: "c1", AgentID: "a1", Status: "failed", AutoWakeReceipt: true},
+	}); notice != nil {
+		t.Fatalf("expected autoWakeReceipt failed notice suppressed, got %+v", notice)
+	}
+	if _, _, notice := m.applyEvent(model.Event{
+		Type:         "request",
+		Conversation: &topicConv,
+		Request:      &model.Request{ID: "req-bg", RunID: "r-bg-ok", ChatID: "c1", SessionID: "t1", Kind: "approval", Status: "pending"},
+	}); notice == nil || notice.Kind != "approval" {
+		t.Fatalf("expected pending approval on auto-wake topic to emit notice, got %+v", notice)
+	}
+
+	readMain := model.Conversation{ID: "m1", ChatID: "c1", AgentID: "a1", Kind: "main", UnreadSequence: 20, ReadSequence: 20}
+	if _, _, notice := m.applyEvent(model.Event{
+		Type:         "run",
+		Conversation: &readMain,
+		Run:          &model.Run{ID: "r-wake-read", SessionID: "m1", ChatID: "c1", AgentID: "a1", Status: "completed", UnreadSequence: 20},
+	}); notice != nil {
+		t.Fatalf("expected already-read main wake run suppressed, got %+v", notice)
+	}
+	unreadMain := model.Conversation{ID: "m1", ChatID: "c1", AgentID: "a1", Kind: "main", UnreadSequence: 30, ReadSequence: 20}
+	if _, _, notice := m.applyEvent(model.Event{
+		Type:         "run",
+		Conversation: &unreadMain,
+		Run:          &model.Run{ID: "r-wake-unread", SessionID: "m1", ChatID: "c1", AgentID: "a1", Status: "completed", UnreadSequence: 30},
+	}); notice == nil || notice.ID != "r-wake-unread" {
+		t.Fatalf("expected unread main wake run to emit notice, got %+v", notice)
+	}
+}

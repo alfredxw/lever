@@ -375,3 +375,148 @@ func TestIndependentAgentMainChatCoordinationAndReceipts(t *testing.T) {
 	}
 	t.Fatal("independent Agent main chat did not receive automatic background Topic receipt")
 }
+
+func TestBidirectionalTopicAndMainReceiptReadSync(t *testing.T) {
+	f := newFixture(t)
+	f.startLocalCLI()
+	agent := f.agent("pi")
+	agent.Name = "Bidirectional"
+	f.request("PUT", "/agents/"+agent.ID, agent, 200, &agent)
+	chat := f.chat(agent)
+
+	loadConv := func(sessionID string) model.Conversation {
+		t.Helper()
+		var ov model.Overview
+		f.request("GET", "/overview", nil, 200, &ov)
+		for _, c := range ov.Conversations {
+			if c.ID == sessionID {
+				return c
+			}
+		}
+		t.Fatalf("missing conversation %s in overview", sessionID)
+		return model.Conversation{}
+	}
+	isUnread := func(c model.Conversation) bool {
+		return c.UnreadSequence > 0 && c.ReadSequence < c.UnreadSequence
+	}
+	markRead := func(sessionID string, seq int64) {
+		t.Helper()
+		f.request("POST", "/sessions/read", map[string]any{
+			"items": []model.ReadMark{{SessionID: sessionID, Sequence: seq}},
+		}, 200, nil)
+	}
+	callCLI := func(token string, out any, args ...string) {
+		t.Helper()
+		t.Setenv("LEVER_AGENT_URL", f.s.URL+"/agent-cli")
+		t.Setenv("LEVER_EXECUTION_TOKEN", token)
+		var stdout, stderr bytes.Buffer
+		if _, err := cli.RunWithInput(args, f.a.Store.Dir, strings.NewReader(""), &stdout, &stderr); err != nil {
+			t.Fatalf("cli %v failed: %v stderr=%s", args, err, stderr.String())
+		}
+		if out != nil {
+			if err := json.Unmarshal(stdout.Bytes(), out); err != nil {
+				t.Fatalf("unmarshal %s: %v", stdout.String(), err)
+			}
+		}
+	}
+	waitForWakeRun := func(exclude map[string]bool) model.Run {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			var page model.ChatView
+			f.request("GET", "/chats/"+chat.ID, nil, 200, &page)
+			for _, r := range page.Runs {
+				if len(r.DelegationReceipts) > 0 && !exclude[r.ID] {
+					return f.wait(r.ID, "completed")
+				}
+			}
+		}
+		t.Fatal("timed out waiting for main chat receipt wake run")
+		return model.Run{}
+	}
+
+	// Case 1: Main chat receipt finishes first (auto-reading topics), then user opens
+	// both topics one by one -> partial read keeps main unread, full read clears main.
+	parent1 := f.wait(f.send(chat.ID, "main", "", "[pi-question]").ID, "waiting_user")
+	rawTok, err := os.ReadFile(filepath.Join(f.root, "pi-execution-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok1 := strings.TrimSpace(string(rawTok))
+	var topics1 []app.TopicCreateResult
+	callCLI(tok1, &topics1, "topic", "create", "--json", `[{"title":"Topic One","brief":"work 1","requestKey":"t1","autoRun":true},{"title":"Topic Two","brief":"work 2","requestKey":"t2","autoRun":true}]`)
+	var links model.ChatDelegations
+	f.request("GET", "/chats/"+chat.ID+"/delegations", nil, 200, &links)
+	if len(links.Outgoing[parent1.ID]) != 2 {
+		t.Fatalf("expected 2 background topic runs: %+v", links.Outgoing[parent1.ID])
+	}
+	for _, child := range links.Outgoing[parent1.ID] {
+		doneChild := f.wait(child.RunID, "completed")
+		if !doneChild.AutoWakeReceipt {
+			t.Fatalf("expected background topic run %s to set AutoWakeReceipt=true", doneChild.ID)
+		}
+	}
+	f.continueMainAgentQuestion(parent1.ID)
+	// Mark parent1 read so only the receipt wake run is unread on main.
+	mainAfterParent1 := loadConv(parent1.SessionID)
+	markRead(parent1.SessionID, mainAfterParent1.UnreadSequence)
+
+	wake1 := waitForWakeRun(map[string]bool{})
+	if !isUnread(loadConv(parent1.SessionID)) {
+		t.Fatalf("expected main chat unread after wake1 %s completed", wake1.ID)
+	}
+	// Direction 1 already auto-read both topics.
+	t1Conv := loadConv(topics1[0].SessionID)
+	t2Conv := loadConv(topics1[1].SessionID)
+	if isUnread(t1Conv) || isUnread(t2Conv) {
+		t.Fatalf("expected both topics auto-read by wake1: t1=%+v t2=%+v", t1Conv, t2Conv)
+	}
+
+	// Reading only Topic One must keep main chat wake1 unread (partial receipt).
+	markRead(topics1[0].SessionID, t1Conv.UnreadSequence)
+	if !isUnread(loadConv(parent1.SessionID)) {
+		t.Fatalf("expected main chat still unread after reading only 1 of 2 receipted topics")
+	}
+
+	// Reading Topic Two completes all receipts summarized by wake1 -> main chat becomes read!
+	markRead(topics1[1].SessionID, t2Conv.UnreadSequence)
+	if mainAfterBoth := loadConv(parent1.SessionID); isUnread(mainAfterBoth) {
+		t.Fatalf("expected main chat receipt wake1 auto-read after both topics read by user: %+v", mainAfterBoth)
+	}
+
+	// Case 2: User reads background topic BEFORE main chat receipt wake completes ->
+	// when main chat wake run finishes, it auto-acknowledges itself immediately.
+	parent2 := f.wait(f.send(chat.ID, "main", "", "[pi-question]").ID, "waiting_user")
+	rawTok, err = os.ReadFile(filepath.Join(f.root, "pi-execution-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok2 := strings.TrimSpace(string(rawTok))
+	var topics2 []app.TopicCreateResult
+	callCLI(tok2, &topics2, "topic", "create", "--json", `[{"title":"Topic Early","brief":"early work","requestKey":"t3","autoRun":true}]`)
+	f.request("GET", "/chats/"+chat.ID+"/delegations", nil, 200, &links)
+	if len(links.Outgoing[parent2.ID]) != 1 {
+		t.Fatalf("expected 1 background topic run for parent2: %+v", links.Outgoing[parent2.ID])
+	}
+	f.wait(links.Outgoing[parent2.ID][0].RunID, "completed")
+	// User reads Topic Early while parent2 is still waiting (before wake2 runs).
+	earlyConv := loadConv(topics2[0].SessionID)
+	if !isUnread(earlyConv) {
+		t.Fatalf("expected Topic Early unread before user reads it: %+v", earlyConv)
+	}
+	markRead(topics2[0].SessionID, earlyConv.UnreadSequence)
+
+	f.continueMainAgentQuestion(parent2.ID)
+	mainAfterParent2 := loadConv(parent2.SessionID)
+	markRead(parent2.SessionID, mainAfterParent2.UnreadSequence)
+
+	wake2 := waitForWakeRun(map[string]bool{wake1.ID: true})
+	if mainAfterWake2 := loadConv(parent2.SessionID); isUnread(mainAfterWake2) {
+		t.Fatalf("expected wake2 %s to auto-read itself because user already read Topic Early: %+v", wake2.ID, mainAfterWake2)
+	}
+
+	// Manual user reply in Topic Early must NOT set AutoWakeReceipt.
+	manual := f.wait(f.send(chat.ID, "reply", topics2[0].SessionID, "manual follow-up").ID, "completed")
+	if manual.AutoWakeReceipt {
+		t.Fatalf("expected manual topic reply to have AutoWakeReceipt=false")
+	}
+}
