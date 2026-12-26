@@ -112,4 +112,4 @@ my-plugin/
 
 1. 本地安装：打开 Lever **插件 → 安装插件 → 本地目录** 选择插件目录。
 2. 迭代调试：修改静态页面后在左侧菜单右键点击「刷新视图」立即生效；修改 `lever-plugin.json` 后在插件详情页点击「重新读取清单」。
-3. 完整参考见仓库示例 [examples/plugins/workbench-desk/](../../../examples/plugins/workbench-desk/)。
+3. 完整参考见仓库示例 [examples/plugins/api-studio/](../../../examples/plugins/api-studio/)。

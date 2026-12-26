@@ -4,14 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"lever/internal/device"
 	"lever/internal/model"
 	"lever/internal/workspace"
 )
@@ -260,15 +262,12 @@ func TestManifestForwardCompatAndCombinedContributions(t *testing.T) {
 	}
 }
 
-func TestExampleWorkbenchDeskPlugin(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("python3 executable script test")
-	}
+func TestExampleAPIStudioPlugin(t *testing.T) {
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("failed to locate test file")
 	}
-	dir, err := workspace.Canonical(filepath.Join(filepath.Dir(file), "..", "..", "examples", "plugins", "workbench-desk"))
+	dir, err := workspace.Canonical(filepath.Join(filepath.Dir(file), "..", "..", "examples", "plugins", "api-studio"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,9 +278,26 @@ func TestExampleWorkbenchDeskPlugin(t *testing.T) {
 	if err := Validate(manifest); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
-	if len(manifest.Contributes.Views) == 0 || manifest.Contributes.Views[0].Backend == nil {
-		t.Fatalf("expected view with backend in workbench-desk manifest: %+v", manifest.Contributes.Views)
+	if len(manifest.Contributes.Views) != 2 || manifest.Contributes.Views[0].Backend == nil {
+		t.Fatalf("expected 2 views with backend in api-studio manifest: %+v", manifest.Contributes.Views)
 	}
+	if _, err := ReadViewIconSVG(dir, manifest.Contributes.Views[0].Icon); err != nil {
+		t.Fatalf("ReadViewIconSVG: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/ok":
+			_, _ = w.Write([]byte(`{"ok":true,"header":"` + r.Header.Get("X-Test") + `"}`))
+		case "/fail":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"boom"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
 
 	runner := StdioViewAction{
 		Directory: dir,
@@ -292,28 +308,104 @@ func TestExampleWorkbenchDeskPlugin(t *testing.T) {
 		DataDir:   t.TempDir(),
 		CacheDir:  t.TempDir(),
 	}
-	res, err := runner.Invoke(context.Background(), "echo", model.PluginViewActionRequest{
-		Params: json.RawMessage(`{"ok":true}`),
+
+	okParams, _ := json.Marshal(map[string]any{
+		"method":  "GET",
+		"url":     srv.URL + "/ok",
+		"headers": []map[string]any{{"enabled": true, "key": "X-Test", "value": "lever"}},
 	})
+	res, err := runner.Invoke(context.Background(), "send_request", model.PluginViewActionRequest{Params: okParams})
 	if err != nil {
-		t.Fatalf("echo failed: %v", err)
+		t.Fatalf("send_request /ok failed: %v", err)
 	}
-	var echoResp struct {
-		Params struct {
-			OK bool `json:"ok"`
-		} `json:"params"`
+	var okResp struct {
+		Status int    `json:"status"`
+		IsJSON bool   `json:"isJson"`
+		Body   string `json:"body"`
 	}
-	if err := json.Unmarshal(res.Data, &echoResp); err != nil || !echoResp.Params.OK {
-		t.Fatalf("unexpected echo response: %s (%v)", string(res.Data), err)
+	if err := json.Unmarshal(res.Data, &okResp); err != nil || okResp.Status != 200 || !okResp.IsJSON || !strings.Contains(okResp.Body, `"lever"`) {
+		t.Fatalf("unexpected /ok response: %s (%v)", string(res.Data), err)
+	}
+
+	failParams, _ := json.Marshal(map[string]any{"method": "POST", "url": srv.URL + "/fail", "body": `{"a":1}`})
+	res, err = runner.Invoke(context.Background(), "send_request", model.PluginViewActionRequest{Params: failParams})
+	if err != nil {
+		t.Fatalf("send_request /fail failed: %v", err)
+	}
+	var failResp struct {
+		Status int    `json:"status"`
+		Body   string `json:"body"`
+	}
+	if err := json.Unmarshal(res.Data, &failResp); err != nil || failResp.Status != 500 || !strings.Contains(failResp.Body, "boom") {
+		t.Fatalf("unexpected /fail response: %s (%v)", string(res.Data), err)
+	}
+
+	// Non-HTTP URLs must be rejected cleanly.
+	_, err = runner.Invoke(context.Background(), "send_request", model.PluginViewActionRequest{
+		Params: json.RawMessage(`{"method":"GET","url":"file:///etc/passwd"}`),
+	})
+	var actErr *ViewActionError
+	if !errors.As(err, &actErr) || actErr.Code != "bad_request" || actErr.Status != 400 {
+		t.Fatalf("expected bad_request 400 for file URL, got %v", err)
+	}
+
+	// Discover .http files in workspace scope.
+	scopeDir := t.TempDir()
+	httpFile := "@baseUrl = http://127.0.0.1:9999\n\n### Create Order\nPOST {{baseUrl}}/orders\nAuthorization: Bearer top-secret\nContent-Type: application/json\n\n{\"sku\":\"pro\"}\n"
+	if err := os.WriteFile(filepath.Join(scopeDir, "dev.http"), []byte(httpFile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	discParams, _ := json.Marshal(map[string]any{"scopePaths": []string{scopeDir}})
+	discRes, err := runner.Invoke(context.Background(), "discover_http_files", model.PluginViewActionRequest{Params: discParams})
+	if err != nil {
+		t.Fatalf("discover_http_files failed: %v", err)
+	}
+	var discData struct {
+		Variables map[string]string `json:"variables"`
+		Requests  []struct {
+			Name    string `json:"name"`
+			Method  string `json:"method"`
+			URL     string `json:"url"`
+			Headers []struct {
+				Key    string `json:"key"`
+				Secret bool   `json:"secret"`
+			} `json:"headers"`
+		} `json:"requests"`
+	}
+	if err := json.Unmarshal(discRes.Data, &discData); err != nil || len(discData.Requests) != 1 || discData.Variables["baseUrl"] != "http://127.0.0.1:9999" {
+		t.Fatalf("unexpected discover_http_files response: %s (%v)", string(discRes.Data), err)
+	}
+	if discData.Requests[0].Method != "POST" || discData.Requests[0].Name != "Create Order" || len(discData.Requests[0].Headers) != 2 || !discData.Requests[0].Headers[0].Secret {
+		t.Fatalf("unexpected parsed .http request: %+v", discData.Requests[0])
+	}
+
+	// Batch smoke check returns individual statuses.
+	batchParams, _ := json.Marshal(map[string]any{
+		"items": []map[string]any{
+			{"id": "ok", "method": "GET", "url": srv.URL + "/ok"},
+			{"id": "fail", "method": "POST", "url": srv.URL + "/fail"},
+		},
+	})
+	batchRes, err := runner.Invoke(context.Background(), "batch_check", model.PluginViewActionRequest{Params: batchParams})
+	if err != nil {
+		t.Fatalf("batch_check failed: %v", err)
+	}
+	var batchData struct {
+		Results []struct {
+			ID     string `json:"id"`
+			Status int    `json:"status"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(batchRes.Data, &batchData); err != nil || len(batchData.Results) != 2 || batchData.Results[0].Status != 200 || batchData.Results[1].Status != 500 {
+		t.Fatalf("unexpected batch_check response: %s (%v)", string(batchRes.Data), err)
 	}
 
 	_, err = runner.Invoke(context.Background(), "unknown_action_probe", model.PluginViewActionRequest{})
-	var actErr *ViewActionError
 	if !errors.As(err, &actErr) || actErr.Code != "unknown_action" || actErr.Status != 400 {
 		t.Fatalf("expected unknown_action 400 ViewActionError, got %v", err)
 	}
 
-	cmd := exec.CommandContext(context.Background(), filepath.Join(dir, "bin", "handler"))
+	cmd := device.Command(filepath.Join(dir, "bin", "handler"))
 	cmd.Stdin = strings.NewReader("{bad json")
 	out, err := cmd.Output()
 	if err != nil {

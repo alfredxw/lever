@@ -1,0 +1,46 @@
+{
+  "manifestVersion": 1,
+  "id": "example.api-studio",
+  "name": "API Studio",
+  "version": "1.0.0",
+  "description": "内置 HTTP 接口调试与联调工作台：支持无 CORS 本机请求、自动发现工作区 .http 文件、环境变量与一键脱敏发给 Agent 排查。",
+  "contributes": {
+    "views": [
+      {
+        "id": "studio",
+        "title": "API Studio",
+        "surface": "primary",
+        "icon": "ui/icon.svg",
+        "entry": "ui/index.html",
+        "backend": {
+          "driver": "action-stdio-v1",
+          "command": "bin/handler",
+          "timeoutSeconds": 60
+        },
+        "permissions": [
+          "storage:plugin",
+          "agents:read",
+          "chat:compose",
+          "ui:navigate"
+        ]
+      },
+      {
+        "id": "runner",
+        "title": "API 调试",
+        "surface": "workspaceTab",
+        "icon": "code",
+        "entry": "ui/index.html",
+        "backend": {
+          "driver": "action-stdio-v1",
+          "command": "bin/handler",
+          "timeoutSeconds": 60
+        },
+        "permissions": [
+          "storage:plugin",
+          "agents:read",
+          "chat:compose"
+        ]
+      }
+    ]
+  }
+}

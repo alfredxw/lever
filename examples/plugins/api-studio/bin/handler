@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+"""API Studio action-stdio-v1 backend (Python 3 stdlib only)."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import re
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+MAX_BODY_BYTES = 1024 * 1024  # 1 MiB cap to stay safely under 4 MiB stdout ceiling
+MAX_HTTP_FILES = 32
+MAX_HTTP_FILE_BYTES = 128 * 1024
+MAX_SCAN_DEPTH = 3
+MAX_BATCH_ITEMS = 32
+ALLOWED_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+IGNORED_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".lever",
+    ".venv",
+    "venv",
+    "node_modules",
+    "vendor",
+    "dist",
+    "build",
+    "target",
+    "__pycache__",
+    ".next",
+    ".nuxt",
+    "output",
+}
+
+VAR_DECL_RE = re.compile(r"^@([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.*)$")
+REQ_LINE_RE = re.compile(
+    r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)(?:\s+HTTP/\d(?:\.\d)?)?\s*$"
+)
+HEADER_LINE_RE = re.compile(r"^([A-Za-z0-9-]+)\s*:\s*(.*)$")
+SECRET_HEADER_NAMES = {
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+    "x-secret-key",
+}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def emit_error(code: str, message: str, status: int = 400) -> None:
+    print(
+        json.dumps(
+            {"error": {"code": code, "message": message, "status": status}},
+            ensure_ascii=False,
+        )
+    )
+
+
+def emit_data(data: Any) -> None:
+    print(json.dumps({"data": data}, ensure_ascii=False))
+
+
+def is_secret_header(name: str) -> bool:
+    low = name.strip().lower()
+    if low in SECRET_HEADER_NAMES:
+        return True
+    return any(tok in low for tok in ("token", "secret", "apikey", "api-key", "auth"))
+
+
+def normalize_headers(raw_headers: Any) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    if isinstance(raw_headers, dict):
+        for k, v in raw_headers.items():
+            key = str(k).strip()
+            if key and "\r" not in key and "\n" not in key:
+                val = str(v).replace("\r", "").replace("\n", "")
+                out.append((key, val))
+    elif isinstance(raw_headers, list):
+        for item in raw_headers:
+            if not isinstance(item, dict):
+                continue
+            if item.get("enabled") is False:
+                continue
+            key = str(item.get("key", "")).strip()
+            if not key or "\r" in key or "\n" in key:
+                continue
+            val = str(item.get("value", "")).replace("\r", "").replace("\n", "")
+            out.append((key, val))
+    return out
+
+
+def validate_url(raw_url: str) -> str:
+    url = raw_url.strip()
+    if not url:
+        raise ValueError("Request URL is required")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError("Only http:// and https:// URLs are supported")
+    if not parsed.netloc:
+        raise ValueError("Request URL must include a host")
+    return url
+
+
+def execute_http_request(params: dict[str, Any], default_timeout: float = 15.0) -> dict[str, Any]:
+    method = str(params.get("method", "GET")).strip().upper()
+    if method not in ALLOWED_METHODS:
+        raise ValueError(f"Unsupported HTTP method: {method}")
+
+    url = validate_url(str(params.get("url", "")))
+    headers = normalize_headers(params.get("headers"))
+    body_text = params.get("body", "")
+    if body_text is None:
+        body_text = ""
+    if not isinstance(body_text, str):
+        body_text = json.dumps(body_text, ensure_ascii=False)
+
+    timeout = default_timeout
+    raw_timeout = params.get("timeoutSeconds")
+    if isinstance(raw_timeout, (int, float)) and raw_timeout > 0:
+        timeout = max(1.0, min(60.0, float(raw_timeout)))
+
+    follow_redirects = params.get("followRedirects", True) is not False
+    verify_tls = params.get("verifyTls", True) is not False
+
+    data: bytes | None = None
+    if method not in ("GET", "HEAD") and body_text != "":
+        data = body_text.encode("utf-8")
+
+    req = urllib.request.Request(url=url, data=data, method=method)
+    has_ua = False
+    for k, v in headers:
+        if k.lower() == "user-agent":
+            has_ua = True
+        req.add_header(k, v)
+    if not has_ua:
+        req.add_header("User-Agent", "Lever-API-Studio/1.0")
+
+    handlers: list[Any] = []
+    if not follow_redirects:
+        handlers.append(_NoRedirect())
+    if not verify_tls:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+
+    opener = urllib.request.build_opener(*handlers)
+
+    started = time.perf_counter()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return _format_response(resp.status, resp.reason or "", resp.headers, resp, started, url)
+    except urllib.error.HTTPError as err:
+        try:
+            return _format_response(err.code, err.reason or "", err.headers, err, started, url)
+        finally:
+            try:
+                err.close()
+            except Exception:
+                pass
+    except urllib.error.URLError as err:
+        elapsed_ms = int(round((time.perf_counter() - started) * 1000))
+        reason = err.reason
+        msg = str(reason) if reason is not None else str(err)
+        return {
+            "url": url,
+            "method": method,
+            "status": 0,
+            "statusText": "Network Error",
+            "latencyMs": elapsed_ms,
+            "sizeBytes": 0,
+            "truncated": False,
+            "headers": [],
+            "body": "",
+            "contentType": "",
+            "isJson": False,
+            "networkError": msg,
+        }
+    except TimeoutError:
+        elapsed_ms = int(round((time.perf_counter() - started) * 1000))
+        return {
+            "url": url,
+            "method": method,
+            "status": 0,
+            "statusText": "Timeout",
+            "latencyMs": elapsed_ms,
+            "sizeBytes": 0,
+            "truncated": False,
+            "headers": [],
+            "body": "",
+            "contentType": "",
+            "isJson": False,
+            "networkError": f"Request timed out after {timeout:.0f}s",
+        }
+
+
+def _format_response(
+    status: int,
+    reason: str,
+    raw_headers: Any,
+    stream: Any,
+    started: float,
+    url: str,
+) -> dict[str, Any]:
+    raw_bytes = stream.read(MAX_BODY_BYTES + 1) if stream is not None else b""
+    truncated = len(raw_bytes) > MAX_BODY_BYTES
+    if truncated:
+        raw_bytes = raw_bytes[:MAX_BODY_BYTES]
+    elapsed_ms = int(round((time.perf_counter() - started) * 1000))
+
+    header_list: list[dict[str, str]] = []
+    content_type = ""
+    if raw_headers is not None:
+        for k, v in raw_headers.items():
+            header_list.append({"key": str(k), "value": str(v)})
+            if str(k).lower() == "content-type" and not content_type:
+                content_type = str(v)
+
+    charset = "utf-8"
+    if "charset=" in content_type.lower():
+        part = content_type.lower().split("charset=", 1)[1].split(";", 1)[0].strip().strip('"')
+        if part:
+            charset = part
+    try:
+        body_str = raw_bytes.decode(charset, errors="replace")
+    except LookupError:
+        body_str = raw_bytes.decode("utf-8", errors="replace")
+
+    is_json = False
+    trimmed = body_str.lstrip()
+    if "json" in content_type.lower() or (trimmed.startswith(("{", "[")) and len(body_str) <= MAX_BODY_BYTES):
+        try:
+            json.loads(body_str)
+            is_json = True
+        except Exception:
+            is_json = False
+
+    return {
+        "url": url,
+        "status": int(status),
+        "statusText": str(reason or ""),
+        "latencyMs": elapsed_ms,
+        "sizeBytes": len(raw_bytes),
+        "truncated": truncated,
+        "headers": header_list,
+        "body": body_str,
+        "contentType": content_type,
+        "isJson": is_json,
+        "networkError": "",
+    }
+
+
+def parse_http_file(content: str, rel_path: str, scope_path: str) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    variables: dict[str, str] = {}
+    requests: list[dict[str, Any]] = []
+
+    blocks: list[tuple[str, list[str]]] = []
+    current_name = ""
+    current_lines: list[str] = []
+
+    for raw_line in content.splitlines():
+        line = raw_line.rstrip("\r")
+        if line.startswith("###"):
+            if current_lines:
+                blocks.append((current_name, current_lines))
+                current_lines = []
+            current_name = line[3:].strip()
+            continue
+        current_lines.append(line)
+    if current_lines:
+        blocks.append((current_name, current_lines))
+
+    for idx, (block_name, lines) in enumerate(blocks):
+        method = ""
+        url = ""
+        headers: list[dict[str, Any]] = []
+        body_lines: list[str] = []
+        stage = "prelude"  # prelude -> headers -> body
+        comment_name = block_name
+
+        for line in lines:
+            stripped = line.strip()
+            if stage == "prelude":
+                if not stripped:
+                    continue
+                if stripped.startswith("#") or stripped.startswith("//"):
+                    if not comment_name:
+                        comment_name = stripped.lstrip("#/").strip()
+                    continue
+                var_match = VAR_DECL_RE.match(stripped)
+                if var_match:
+                    variables[var_match.group(1)] = var_match.group(2).strip()
+                    continue
+                req_match = REQ_LINE_RE.match(stripped)
+                if req_match:
+                    method = req_match.group(1)
+                    url = req_match.group(2)
+                    stage = "headers"
+                    continue
+                # Support shorthand URL-only lines (defaults to GET)
+                if stripped.startswith(("http://", "https://", "{{")):
+                    method = "GET"
+                    url = stripped.split()[0]
+                    stage = "headers"
+                    continue
+            elif stage == "headers":
+                if not stripped:
+                    stage = "body"
+                    continue
+                if stripped.startswith("#") or stripped.startswith("//"):
+                    continue
+                hdr_match = HEADER_LINE_RE.match(line)
+                if hdr_match:
+                    key = hdr_match.group(1).strip()
+                    val = hdr_match.group(2).strip()
+                    headers.append(
+                        {
+                            "enabled": True,
+                            "key": key,
+                            "value": val,
+                            "secret": is_secret_header(key),
+                        }
+                    )
+                else:
+                    stage = "body"
+                    body_lines.append(line)
+            else:
+                body_lines.append(line)
+
+        if not method or not url:
+            continue
+
+        body = "\n".join(body_lines).strip()
+        display_name = comment_name or url.replace("{{baseUrl}}", "") or f"Request {idx + 1}"
+        requests.append(
+            {
+                "id": f"httpfile:{scope_path}:{rel_path}:{idx}",
+                "source": "httpfile",
+                "filePath": rel_path,
+                "scopePath": scope_path,
+                "name": display_name[:80],
+                "method": method,
+                "url": url,
+                "headers": headers,
+                "params": [],
+                "body": body,
+            }
+        )
+
+    return requests, variables
+
+
+def discover_http_files(scope_paths: list[str]) -> dict[str, Any]:
+    files: list[dict[str, Any]] = []
+    requests: list[dict[str, Any]] = []
+    variables: dict[str, str] = {}
+    seen_dirs: set[str] = set()
+
+    for raw_scope in scope_paths:
+        scope = str(raw_scope or "").strip()
+        if not scope or not os.path.isdir(scope):
+            continue
+        real_scope = os.path.realpath(scope)
+        if real_scope in seen_dirs:
+            continue
+        seen_dirs.add(real_scope)
+
+        for root, dirs, filenames in os.walk(real_scope):
+            rel_root = os.path.relpath(root, real_scope)
+            depth = 0 if rel_root == "." else rel_root.count(os.sep) + 1
+            if depth >= MAX_SCAN_DEPTH:
+                dirs[:] = []
+            else:
+                dirs[:] = sorted(
+                    d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".")
+                )
+
+            for fname in sorted(filenames):
+                if len(files) >= MAX_HTTP_FILES:
+                    break
+                low = fname.lower()
+                if not (low.endswith(".http") or low.endswith(".rest")):
+                    continue
+                full_path = os.path.join(root, fname)
+                try:
+                    st = os.stat(full_path)
+                    if st.st_size > MAX_HTTP_FILE_BYTES:
+                        continue
+                    with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
+                        content = fh.read()
+                except OSError:
+                    continue
+
+                rel_path = os.path.relpath(full_path, real_scope).replace("\\", "/")
+                parsed_reqs, parsed_vars = parse_http_file(content, rel_path, scope)
+                variables.update(parsed_vars)
+                requests.extend(parsed_reqs)
+                files.append(
+                    {
+                        "scopePath": scope,
+                        "path": rel_path,
+                        "count": len(parsed_reqs),
+                    }
+                )
+            if len(files) >= MAX_HTTP_FILES:
+                break
+
+    return {"files": files, "requests": requests, "variables": variables}
+
+
+def run_batch_check(params: dict[str, Any]) -> dict[str, Any]:
+    raw_items = params.get("items")
+    if not isinstance(raw_items, list):
+        raise ValueError("items must be an array")
+    items = [it for it in raw_items[:MAX_BATCH_ITEMS] if isinstance(it, dict)]
+
+    def _run_one(item: dict[str, Any]) -> dict[str, Any]:
+        item_id = str(item.get("id", ""))
+        try:
+            res = execute_http_request(item, default_timeout=10.0)
+            return {
+                "id": item_id,
+                "status": res["status"],
+                "statusText": res["statusText"],
+                "latencyMs": res["latencyMs"],
+                "sizeBytes": res["sizeBytes"],
+                "networkError": res["networkError"],
+            }
+        except ValueError as err:
+            return {
+                "id": item_id,
+                "status": 0,
+                "statusText": "Invalid Request",
+                "latencyMs": 0,
+                "sizeBytes": 0,
+                "networkError": str(err),
+            }
+
+    results: list[dict[str, Any]] = []
+    if items:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(_run_one, items))
+    return {"results": results}
+
+
+def main() -> None:
+    try:
+        req = json.load(sys.stdin)
+    except Exception:
+        emit_error("invalid_json", "Request body must be valid JSON", 400)
+        return
+
+    if not isinstance(req, dict):
+        emit_error("invalid_request", "Request payload must be a JSON object", 400)
+        return
+
+    action = str(req.get("action", "")).strip()
+    params = req.get("params")
+    if not isinstance(params, dict):
+        params = {}
+    ctx = req.get("context")
+    if not isinstance(ctx, dict):
+        ctx = {}
+
+    try:
+        if action == "send_request":
+            emit_data(execute_http_request(params))
+        elif action == "discover_http_files":
+            raw_scopes = params.get("scopePaths")
+            if not isinstance(raw_scopes, list) or not raw_scopes:
+                raw_scopes = ctx.get("scopePaths") if isinstance(ctx.get("scopePaths"), list) else []
+            emit_data(discover_http_files([str(s) for s in raw_scopes]))
+        elif action == "batch_check":
+            emit_data(run_batch_check(params))
+        else:
+            emit_error("unknown_action", f"Unsupported action: {action}", 400)
+    except ValueError as err:
+        emit_error("bad_request", str(err), 400)
+    except Exception as err:
+        emit_error("internal_error", str(err), 500)
+
+
+if __name__ == "__main__":
+    main()

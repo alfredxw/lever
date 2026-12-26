@@ -1,26 +1,26 @@
 {
   "schemaVersion": 1,
   "name": "Lever Official",
-  "updatedAt": "2026-12-23T00:00:00Z",
+  "updatedAt": "2026-12-25T00:00:00Z",
   "plugins": [
     {
-      "id": "example.workbench-desk",
-      "name": "Workbench Desk",
+      "id": "example.api-studio",
+      "name": "API Studio",
       "version": "1.0.0",
-      "description": "Official example plugin demonstrating a primary sidebar view, workspace tab, action-stdio-v1 local backend, plugin KV storage, and chat composer integration.",
+      "description": "Built-in HTTP API debugger and Agent handoff workbench: zero-CORS local requests, workspace .http file discovery, environments, smoke checks, and automatic secret redaction when sending traces to an Agent.",
       "author": "Lever",
-      "homepage": "https://github.com/alfredxw/lever/tree/main/examples/plugins/workbench-desk",
-      "tags": ["example", "views", "workbench"],
+      "homepage": "https://github.com/alfredxw/lever/tree/main/examples/plugins/api-studio",
+      "tags": ["api", "http", "debug", "views", "official"],
       "capabilities": ["views"],
       "primaryKind": "views",
       "repoUrl": "https://github.com/alfredxw/lever.git",
-      "path": "examples/plugins/workbench-desk",
+      "path": "examples/plugins/api-studio",
       "ref": "main",
-      "updatedAt": "2026-11-29",
+      "updatedAt": "2026-12-25",
       "featured": true,
       "permissions": ["storage:plugin", "agents:read", "chat:compose", "ui:navigate"],
       "hasLocalExec": true,
-      "readmeSummary": "Demonstrates a primary navigation view, an Agent workspace tab, a local stdio backend handler, and plugin-scoped persistent storage."
+      "readmeSummary": "Test localhost and staging HTTP APIs without CORS limits, auto-discover workspace .http files, run batch smoke checks, and hand off sanitized request/response traces straight to an Agent."
     }
   ]
 }

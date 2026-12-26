@@ -72,7 +72,7 @@ test("Plugin Marketplace supports browsing official items, adding custom source,
     await expect(
       plugins.getByRole("heading", { name: "插件市场", exact: true }),
     ).toBeVisible();
-    await expect(plugins.getByText("Workbench Desk")).toBeVisible();
+    await expect(plugins.getByText("API Studio")).toBeVisible();
 
     // Add custom source via smart single-input dialog.
     await plugins
@@ -94,7 +94,7 @@ test("Plugin Marketplace supports browsing official items, adding custom source,
 
     // Filter to custom source and open in-canvas detail page.
     await plugins.getByRole("button", { name: /Team Internal Index/ }).click();
-    await expect(plugins.getByText("Workbench Desk")).toBeHidden();
+    await expect(plugins.getByText("API Studio")).toBeHidden();
     await plugins.getByRole("button", { name: "Release Radar" }).click();
     await expect(
       plugins.getByRole("heading", { name: "Release Radar" }),

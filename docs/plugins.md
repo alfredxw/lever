@@ -224,20 +224,19 @@ Lever 使用 ACP v1 和 `github.com/coder/acp-go-sdk`。支持 `session/resume` 
 ```json
 {
   "manifestVersion": 1,
-  "id": "example.workbench-desk",
-  "name": "Workbench Desk",
+  "id": "example.api-studio",
+  "name": "API Studio",
   "version": "1.0.0",
   "contributes": {
     "views": [
       {
-        "id": "desk",
-        "title": "工作台示例",
+        "id": "studio",
+        "title": "API Studio",
         "surface": "primary",
         "icon": "ui/icon.svg",
-        "entry": "ui/desk.html",
-        "backend": { "driver": "action-stdio-v1", "command": "bin/handler" },
-        "permissions": ["storage:plugin", "agents:read", "chat:compose", "ui:navigate"],
-        "connectOrigins": ["https://api.github.com"]
+        "entry": "ui/index.html",
+        "backend": { "driver": "action-stdio-v1", "command": "bin/handler", "timeoutSeconds": 60 },
+        "permissions": ["storage:plugin", "agents:read", "chat:compose", "ui:navigate"]
       }
     ]
   }
@@ -285,7 +284,7 @@ Lever 使用 ACP v1 和 `github.com/coder/acp-go-sdk`。支持 `session/resume` 
 - **`<ForgeStatus>` 字段**：`number`、`url`、`title`、`branch`、`baseBranch`、`headSha`、`state`（`open | draft | merged | closed`）、`mergeable`、`hasConflicts`、`mergeStatus`、`approved`、`updatedAt`、`failedLogExcerpt`、`checks`（含 `name`、`status`、`url`、`summary`、`jobId` 及可选 `operations: [{ id, label, description }]`）与 `unresolvedComments`（`id`、`author`、`path`、`line`、`body`、`url`、`commitSha`、`createdAt`）。
 - **错误映射**：退出码非零时，stderr（或 stdout）返回 `{ "error": { "code", "message", "status", "retryAt", "permanent" } }` 会映射为结构化 `gitforge.APIError`（支持限流退避与永久错误自动暂停巡检）。更新插件时若移除正在被 PR Watch 使用的贡献或更改其 `driver` 会阻止升级，变更 `hosts`/`command`/`kind` 时不自动静默更新而需人工预览确认。
 
-完整参考插件见 [examples/plugins/workbench-desk/](../examples/plugins/workbench-desk/)，Agent 生成模板见 [.agents/skills/lever-plugin-view/SKILL.md](../.agents/skills/lever-plugin-view/SKILL.md)。
+完整参考插件见 [examples/plugins/api-studio/](../examples/plugins/api-studio/)，Agent 生成模板见 [.agents/skills/lever-plugin-view/SKILL.md](../.agents/skills/lever-plugin-view/SKILL.md)。
 
 ## 插件源与插件市场
 
@@ -305,14 +304,14 @@ Lever 使用 ACP v1 和 `github.com/coder/acp-go-sdk`。支持 `session/resume` 
   "name": "Team Plugin Index",
   "plugins": [
     {
-      "id": "example.desk",
-      "name": "Workbench Desk",
+      "id": "example.api-studio",
+      "name": "API Studio",
       "version": "1.0.0",
-      "description": "团队工作台插件",
+      "description": "内置 HTTP 接口调试与联调工作台",
       "author": "Team",
       "capabilities": ["views"],
       "repoUrl": "https://git.example.com/team/lever-plugins.git",
-      "path": "desk",
+      "path": "api-studio",
       "ref": "main"
     }
   ]
