@@ -419,6 +419,22 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "tasks.board.convert": "转为可编辑画板",
   "tasks.board.previewError": "无法生成画板预览图",
   "tasks.importFile": "导入 Markdown 或 PDF",
+  "tasks.importNote": "导入笔记",
+  "tasks.importUnsupportedType":
+    "仅支持导入 Markdown (.md)、PDF 或笔记压缩包 (.zip)",
+  "tasks.notesEmptyTitle": "暂无笔记",
+  "tasks.notesEmptyDescription":
+    "记录想法与待办、关联会话，或直接交给 Agent 执行。",
+  "tasks.noActiveNotes": "暂无活跃笔记",
+  "tasks.notesImportHint": "支持拖入 Markdown、PDF 或笔记压缩包",
+  "tasks.notesDropTitle": "松开以导入笔记",
+  "tasks.notesDropDescription": "支持 Markdown (.md)、PDF 或笔记压缩包 (.zip)",
+  "tasks.notesEmptyOfflineDescription":
+    "当前设备已离线，恢复连接后可查看或新建笔记。",
+  "tasks.notesEmptyReadOnlyDescription":
+    "当前设备为只读模式，无法新建或导入笔记。",
+  "tasks.viewArchivedCount": "查看已归档 · {{count}}",
+  "tasks.viewDeletedCount": "查看最近删除 · {{count}}",
   "tasks.exportMarkdown": "导出 Markdown",
   "tasks.printPDF": "打印 / 存为 PDF",
   "tasks.assetMissing": "附件缺失：{{name}}",

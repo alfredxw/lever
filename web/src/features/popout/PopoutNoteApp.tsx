@@ -32,7 +32,6 @@ import {
 } from "@/api/peerTransport";
 import type { Overview, TaskExecution } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
-import { Button } from "@/components/ui/button";
 import { ToolbarButton } from "@/components/ui/toolbar-button";
 import { HtmlPreviewHost } from "@/features/chat/HtmlPreview";
 import {
@@ -52,7 +51,10 @@ import {
   type BoardTask,
 } from "@/features/tasks/taskBoardModel";
 import { TaskLabelDialog } from "@/features/tasks/TaskLabelDialog";
-import { TaskNoteList } from "@/features/tasks/TaskNoteList";
+import {
+  TaskNoteList,
+  type NoteArchiveGroupReveal,
+} from "@/features/tasks/TaskNoteList";
 import { TaskNotePane } from "@/features/tasks/TaskNotePane";
 import { useTaskActivity } from "@/features/tasks/taskWorkflow";
 import {
@@ -92,6 +94,7 @@ function PopoutNoteWorkspace({
   const registry = useHostRegistry();
   const [noteId, setNoteId] = useState(initialNoteId);
   const [listOpen, setListOpen] = useState(false);
+  const [revealGroup, setRevealGroup] = useState<NoteArchiveGroupReveal>();
   const [creating, setCreating] = useState(false);
   const createTrigger = useRef<HTMLButtonElement>(null);
   const openAuxKeys = useOpenAuxiliaryKeys(true);
@@ -313,33 +316,21 @@ function PopoutNoteWorkspace({
                 executions={executions}
                 workflows={workflows}
                 issuesById={issuesById}
+                canCreate={online && !readOnly}
+                readOnlyReason={
+                  !online ? "offline" : readOnly ? "readOnly" : undefined
+                }
+                createTriggerRef={createTrigger}
+                onCreateNote={() => setCreating(true)}
+                onRevealGroup={(state) => {
+                  setListOpen(true);
+                  setRevealGroup({ state, nonce: Date.now() });
+                }}
                 onOpenNote={switchNote}
                 onOpenPromotedIssue={handleOpenPromotedIssue}
                 onOpenConversation={handleOpenConversation}
                 onOpenChat={(exec) => handleOpenChat(exec)}
                 onOpenRun={(run) => handleOpenRun(run)}
-                empty={
-                  <div className="task-notes-empty">
-                    {online && !readOnly ? (
-                      <Button
-                        ref={createTrigger}
-                        variant="outline"
-                        onClick={() => setCreating(true)}
-                      >
-                        <Plus data-icon="inline-start" />
-                        {t("tasks.newNote")}
-                      </Button>
-                    ) : (
-                      <p className="text-xs text-muted-foreground">
-                        {t(
-                          !online
-                            ? "hub.device.status.offline"
-                            : "hub.devices.readOnly",
-                        )}
-                      </p>
-                    )}
-                  </div>
-                }
               />
               {failedActivity && (
                 <ErrorNotice
@@ -372,6 +363,8 @@ function PopoutNoteWorkspace({
                       projects={projects}
                       currentId={activeId}
                       readOnly={readOnly}
+                      loading={notes.isPending}
+                      revealGroup={revealGroup}
                       onOpen={switchNote}
                     />
                   </div>

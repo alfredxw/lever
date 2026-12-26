@@ -102,12 +102,19 @@ function openNoteMenu(event: KeyboardEvent<HTMLButtonElement>) {
   );
 }
 
+export type NoteArchiveGroupReveal = {
+  state: "archived" | "deleted";
+  nonce: number;
+};
+
 export function TaskNoteList({
   notes,
   projects = [],
   currentId,
   scopeKey,
   readOnly = false,
+  loading = false,
+  revealGroup,
   onOpen,
   onAssignedToProject,
 }: {
@@ -116,14 +123,17 @@ export function TaskNoteList({
   currentId?: string;
   scopeKey?: string;
   readOnly?: boolean;
+  loading?: boolean;
+  revealGroup?: NoteArchiveGroupReveal;
   onOpen: (id: string) => void;
   onAssignedToProject?: (project: Project, noteId: string) => void;
 }) {
   const { t } = useTranslation();
   const host = useHost();
   const drafts = useTaskDraftSummaries();
-  const list = useRef<HTMLUListElement>(null);
+  const container = useRef<HTMLDivElement>(null);
   const [archiveOpen, setArchiveOpen] = useState(false);
+  const [deletedOpen, setDeletedOpen] = useState(false);
   const [deleting, setDeleting] = useState<{
     note: TaskNoteSummary;
     title: string;
@@ -135,6 +145,18 @@ export function TaskNoteList({
   useEffect(() => {
     if (archiveSelection) setArchiveOpen(true);
   }, [archiveSelection]);
+  useEffect(() => {
+    if (!revealGroup) return;
+    if (revealGroup.state === "archived") setArchiveOpen(true);
+    else setDeletedOpen(true);
+    requestAnimationFrame(() => {
+      container.current
+        ?.querySelector<HTMLElement>(
+          `[data-note-group="${revealGroup.state}"]`,
+        )
+        ?.scrollIntoView({ block: "nearest" });
+    });
+  }, [revealGroup]);
 
   const bookmarkNote = useQuery({ ...bookmarkNoteQuery, retry: false });
   const bookmarkNoteId = bookmarkNote.data?.noteId ?? "";
@@ -314,67 +336,95 @@ export function TaskNoteList({
     pinnedNoteIds,
     noteOrder,
   );
+  const archivedNotes = notes.filter((note) => note.state === "archived");
+  const deletedNotes = notes.filter((note) => note.state === "deleted");
+  const hasUtilityGroups = archivedNotes.length > 0 || deletedNotes.length > 0;
 
   return (
     <>
-      <ul className="task-nav-children" ref={list}>
-        <TaskSidebarItems
-          scope={scopeKey ? `notes:${scopeKey}` : "notes"}
-          items={activeNotes}
-          preserveInputOrder
-          onReorder={
-            readOnly
-              ? undefined
-              : (activeId, overId, visibleIds) => {
-                  const next = reorderTieredItems({
-                    visibleIds,
-                    activeId,
-                    overId,
-                    pinnedIds: pinnedNoteIds,
-                    customOrder: noteOrder,
-                  });
-                  if (!next.changed) return;
-                  saveOrganization.mutate({
-                    ...organization,
-                    pinnedNoteIds: next.pinnedIds,
-                    noteOrder: next.customOrder,
-                  });
-                }
-          }
-        >
-          {row}
-        </TaskSidebarItems>
-        {noteGroups.map(({ state, label, icon: Icon }) => {
-          const items = notes.filter((note) => note.state === state);
-          if (!items.length) return null;
-          return (
-            <li key={state}>
-              <Collapsible
-                open={state === "archived" ? archiveOpen : undefined}
-                onOpenChange={state === "archived" ? setArchiveOpen : undefined}
-              >
-                <CollapsibleTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    className="sidebar-nav-item task-nav-child task-nav-parent"
-                  >
-                    <Icon data-icon="inline-start" />
-                    {t(label)}
-                    <ChevronRight className="task-nav-chevron" />
-                  </Button>
-                </CollapsibleTrigger>
-                <CollapsibleContent>
-                  <ul className="task-nav-children">
-                    {items.map((note) => (
-                      <li key={note.id}>{row(note)}</li>
-                    ))}
-                  </ul>
-                </CollapsibleContent>
-              </Collapsible>
-            </li>
-          );
-        })}
-      </ul>
+      <div className="task-note-list" ref={container}>
+        {activeNotes.length > 0 ? (
+          <ul className="task-nav-children">
+            <TaskSidebarItems
+              scope={scopeKey ? `notes:${scopeKey}` : "notes"}
+              items={activeNotes}
+              preserveInputOrder
+              onReorder={
+                readOnly
+                  ? undefined
+                  : (activeId, overId, visibleIds) => {
+                      const next = reorderTieredItems({
+                        visibleIds,
+                        activeId,
+                        overId,
+                        pinnedIds: pinnedNoteIds,
+                        customOrder: noteOrder,
+                      });
+                      if (!next.changed) return;
+                      saveOrganization.mutate({
+                        ...organization,
+                        pinnedNoteIds: next.pinnedIds,
+                        noteOrder: next.customOrder,
+                      });
+                    }
+              }
+            >
+              {row}
+            </TaskSidebarItems>
+          </ul>
+        ) : !loading ? (
+          <p className="task-note-list-empty">
+            {t(
+              hasUtilityGroups ? "tasks.noActiveNotes" : "tasks.notesEmptyTitle",
+            )}
+          </p>
+        ) : null}
+        {hasUtilityGroups && (
+          <div className="task-sidebar-utility-footer">
+            {noteGroups.map(({ state, label, icon: Icon }) => {
+              const items = state === "archived" ? archivedNotes : deletedNotes;
+              if (!items.length) return null;
+              const open = state === "archived" ? archiveOpen : deletedOpen;
+              const setOpen =
+                state === "archived" ? setArchiveOpen : setDeletedOpen;
+              return (
+                <Collapsible key={state} open={open} onOpenChange={setOpen}>
+                  <CollapsibleTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      data-note-group={state}
+                      className="sidebar-nav-item task-sidebar-utility-trigger"
+                    >
+                      <Icon
+                        className="task-nav-child-icon"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{t(label)}</span>
+                      <span
+                        className="task-sidebar-utility-count tabular-nums"
+                        aria-hidden="true"
+                      >
+                        {items.length}
+                      </span>
+                      <ChevronRight
+                        className="task-sidebar-utility-chevron"
+                        aria-hidden="true"
+                      />
+                    </Button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent>
+                    <ul className="task-nav-children task-sidebar-utility-list">
+                      {items.map((note) => (
+                        <li key={note.id}>{row(note)}</li>
+                      ))}
+                    </ul>
+                  </CollapsibleContent>
+                </Collapsible>
+              );
+            })}
+          </div>
+        )}
+      </div>
       {deleting && (
         <Dialog
           open
@@ -388,8 +438,8 @@ export function TaskNoteList({
               event.preventDefault();
               const target = deleting.trigger?.isConnected
                 ? deleting.trigger
-                : list.current?.querySelector<HTMLButtonElement>(
-                    '[aria-current="page"], .task-nav-parent',
+                : container.current?.querySelector<HTMLButtonElement>(
+                    '[aria-current="page"], .task-nav-parent, .task-sidebar-utility-trigger',
                   );
               target?.focus({ preventScroll: true });
             }}
@@ -755,12 +805,14 @@ export function MultiHostNoteArchiveFooter({
   currentHostId,
   currentNoteId,
   showHostBadge = false,
+  revealGroup,
   onOpen,
 }: {
   entries: readonly MultiHostNoteEntry[];
   currentHostId?: HostId;
   currentNoteId?: string;
   showHostBadge?: boolean;
+  revealGroup?: NoteArchiveGroupReveal;
   onOpen: (hostId: HostId, noteId: string) => void;
 }) {
   const { t } = useTranslation();
@@ -779,6 +831,18 @@ export function MultiHostNoteArchiveFooter({
   useEffect(() => {
     if (activeArchivedKey) setArchiveOpen(true);
   }, [activeArchivedKey]);
+  useEffect(() => {
+    if (!revealGroup) return;
+    if (revealGroup.state === "archived") setArchiveOpen(true);
+    else setDeletedOpen(true);
+    requestAnimationFrame(() => {
+      footerRef.current
+        ?.querySelector<HTMLElement>(
+          `[data-note-group="${revealGroup.state}"]`,
+        )
+        ?.scrollIntoView({ block: "nearest" });
+    });
+  }, [revealGroup]);
 
   if (!archived.length && !deleted.length && !deleting) return null;
 
@@ -794,6 +858,7 @@ export function MultiHostNoteArchiveFooter({
             <CollapsibleTrigger asChild>
               <Button
                 variant="ghost"
+                data-note-group={state}
                 className="sidebar-nav-item task-sidebar-utility-trigger"
               >
                 <Icon className="task-nav-child-icon" aria-hidden="true" />

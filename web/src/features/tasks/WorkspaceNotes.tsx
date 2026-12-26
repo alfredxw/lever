@@ -4,7 +4,6 @@ import { PanelRightClose, PanelRightOpen, Plus } from "lucide-react";
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
 import { useHost } from "@/api/hostContext";
-import { Button } from "@/components/ui/button";
 import { ToolbarButton } from "@/components/ui/toolbar-button";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ErrorNotice } from "@/components/common";
@@ -17,7 +16,10 @@ import {
   selectedTaskNoteKey,
 } from "./noteQueries";
 import { TaskNotePane } from "./TaskNotePane";
-import { TaskNoteList } from "./TaskNoteList";
+import {
+  TaskNoteList,
+  type NoteArchiveGroupReveal,
+} from "./TaskNoteList";
 import { TaskLabelDialog } from "./TaskLabelDialog";
 import { useTaskActivity } from "./taskWorkflow";
 import {
@@ -48,6 +50,7 @@ export default function WorkspaceNotes(
   const compact = useCompactPanel(panel);
   const [wideList, setWideList] = useState(true);
   const [compactList, setCompactList] = useState(false);
+  const [revealGroup, setRevealGroup] = useState<NoteArchiveGroupReveal>();
   const showList = compact ? compactList : wideList;
   const [selected, setSelected] = useState(() =>
     readSelectedTaskNoteId(host.id),
@@ -74,6 +77,11 @@ export default function WorkspaceNotes(
       listToggle.current?.focus({ preventScroll: true });
     }
   }
+  function handleRevealGroup(state: NoteArchiveGroupReveal["state"]) {
+    if (compact) setCompactList(true);
+    else setWideList(true);
+    setRevealGroup({ state, nonce: Date.now() });
+  }
   const failedActivity = runQuery.error
     ? runQuery
     : workflowQuery.error
@@ -99,6 +107,9 @@ export default function WorkspaceNotes(
             notes={notes}
             executions={executions}
             workflows={workflows}
+            createTriggerRef={createTrigger}
+            onCreateNote={() => setCreating(true)}
+            onRevealGroup={handleRevealGroup}
             toolbarAction={
               <ToolbarButton
                 ref={createTrigger}
@@ -108,19 +119,6 @@ export default function WorkspaceNotes(
               >
                 <Plus />
               </ToolbarButton>
-            }
-            empty={
-              <div className="task-notes-empty">
-                <Button
-                  ref={createTrigger}
-                  variant="outline"
-                  aria-haspopup="dialog"
-                  onClick={() => setCreating(true)}
-                >
-                  <Plus />
-                  {t("tasks.newNote")}
-                </Button>
-              </div>
             }
           />
           {failedActivity && (
@@ -150,6 +148,8 @@ export default function WorkspaceNotes(
               <TaskNoteList
                 notes={notes.data ?? []}
                 currentId={id}
+                loading={notes.isPending}
+                revealGroup={revealGroup}
                 onOpen={selectNote}
               />
             </div>

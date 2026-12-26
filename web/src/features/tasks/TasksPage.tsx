@@ -142,6 +142,7 @@ import {
   MultiHostActiveNotes,
   MultiHostNoteArchiveFooter,
   type MultiHostNoteEntry,
+  type NoteArchiveGroupReveal,
 } from "./TaskNoteList";
 import type { TaskReveal } from "./TaskNoteView";
 import type { ConversationLinkAttrs } from "./ConversationLinkView";
@@ -342,6 +343,7 @@ function ActiveNoteHostPane({
   onOpenConversation,
   onOpenRun,
   onCreateNote,
+  onRevealGroup,
 }: {
   host: HostRuntime;
   visible: boolean;
@@ -368,6 +370,7 @@ function ActiveNoteHostPane({
   ) => void;
   onOpenRun: OpenRun;
   onCreateNote: (trigger: HTMLButtonElement) => void;
+  onRevealGroup: (state: NoteArchiveGroupReveal["state"]) => void;
 }) {
   const { t } = useTranslation();
   const online = !host.isRemote || host.capabilities.online;
@@ -415,27 +418,12 @@ function ActiveNoteHostPane({
         onRevealed={onRevealed}
         onOpenChat={onOpenChat}
         onOpenRun={onOpenRun}
-        empty={
-          <div className="task-notes-empty">
-            {online && !readOnly ? (
-              <Button
-                variant="outline"
-                onClick={(event) => onCreateNote(event.currentTarget)}
-              >
-                <Plus data-icon="inline-start" />
-                {t("tasks.newNote")}
-              </Button>
-            ) : (
-              <p className="text-xs text-muted-foreground">
-                {t(
-                  !online
-                    ? "hub.device.status.offline"
-                    : "hub.devices.readOnly",
-                )}
-              </p>
-            )}
-          </div>
+        canCreate={online && !readOnly}
+        readOnlyReason={
+          !online ? "offline" : readOnly ? "readOnly" : undefined
         }
+        onCreateNote={onCreateNote}
+        onRevealGroup={onRevealGroup}
       />
     </>
   );
@@ -668,6 +656,8 @@ export default function TasksPage({
   const [sourceRef, setSourceRef] = useState<ScopedRef>();
   const [searchStep, setSearchStep] = useState(0);
   const [reveal, setReveal] = useState<TaskReveal>();
+  const [noteArchiveReveal, setNoteArchiveReveal] =
+    useState<NoteArchiveGroupReveal>();
 
   // Keep createBoardHostId pointed at an online active host.
   const onlineActiveHosts = useMemo(
@@ -2997,6 +2987,7 @@ export default function TasksPage({
               currentHostId={section === "note" ? activeNoteHost.id : undefined}
               currentNoteId={section === "note" ? activeNoteId : undefined}
               showHostBadge={showHostBadge}
+              revealGroup={noteArchiveReveal}
               onOpen={(hostId, noteId) => openNote(hostId, noteId)}
             />
           </nav>
@@ -3424,6 +3415,10 @@ export default function TasksPage({
                 onCreateNote={(trigger) => {
                   createTrigger.current = trigger;
                   setCreating({ kind: "note", hostId: activeNoteHost.id });
+                }}
+                onRevealGroup={(state) => {
+                  setSidebar(true);
+                  setNoteArchiveReveal({ state, nonce: Date.now() });
                 }}
               />
             </HostProvider>

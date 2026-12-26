@@ -430,6 +430,24 @@ export const enUS = {
   "tasks.board.convert": "Convert to editable whiteboard",
   "tasks.board.previewError": "Could not render the whiteboard preview",
   "tasks.importFile": "Import Markdown or PDF",
+  "tasks.importNote": "Import note",
+  "tasks.importUnsupportedType":
+    "Only Markdown (.md), PDF, or note .zip bundles can be imported",
+  "tasks.notesEmptyTitle": "No notes yet",
+  "tasks.notesEmptyDescription":
+    "Capture notes and to-dos, link conversations, or hand off tasks directly to an Agent.",
+  "tasks.noActiveNotes": "No active notes",
+  "tasks.notesImportHint":
+    "Drop Markdown, PDF, or note .zip bundles here to import",
+  "tasks.notesDropTitle": "Drop to import note",
+  "tasks.notesDropDescription":
+    "Supports Markdown (.md), PDF, or note .zip bundles",
+  "tasks.notesEmptyOfflineDescription":
+    "This device is offline. Reconnect to view or create notes.",
+  "tasks.notesEmptyReadOnlyDescription":
+    "This device is read-only. Creating or importing notes is unavailable.",
+  "tasks.viewArchivedCount": "View Archived · {{count}}",
+  "tasks.viewDeletedCount": "View Recently Deleted · {{count}}",
   "tasks.exportMarkdown": "Export Markdown",
   "tasks.printPDF": "Print / Save as PDF",
   "tasks.assetMissing": "Missing attachment: {{name}}",
