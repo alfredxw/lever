@@ -30,8 +30,13 @@ import {
   type SidebarAutoClearNoticeHours,
 } from "@/features/agents/autoClear";
 
-export const chatFontSizes = [13, 14, 16, 18] as const;
-export const chatWidths = ["comfortable", "wide", "full"] as const;
+import {
+  chatFontSizes,
+  chatWidths,
+  resolveChatContentWidth,
+} from "./chatTypography";
+
+export { chatFontSizes, chatWidths, resolveChatContentWidth };
 export const sendShortcuts = ["enter", "mod-enter"] as const;
 export const followUpBehaviors = ["queue", "steer"] as const;
 export const agentSidebarLayouts = ["single", "two-line"] as const;
@@ -254,9 +259,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     );
     document.documentElement.style.setProperty(
       "--chat-content-width",
-      { comfortable: "850px", wide: "1100px", full: "none" }[
-        preferences.chatWidth
-      ],
+      resolveChatContentWidth(preferences.chatWidth, preferences.chatFontSize),
     );
   }, [preferences.chatFontSize, preferences.chatWidth]);
 

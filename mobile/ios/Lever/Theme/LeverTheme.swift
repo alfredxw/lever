@@ -189,6 +189,37 @@ enum LeverTheme {
             blue: Double(value & 0xFF) / 255.0
         )
     }
+
+    /// Dense integer type scale aligned with Web/Desktop (`web/src/index.css`).
+    /// Prefer these semantic tokens over ad-hoc fractional sizes in new views.
+    enum Typography {
+        static let microSize: CGFloat = 11
+        static let captionSize: CGFloat = 12
+        static let controlSize: CGFloat = 13
+        static let bodySize: CGFloat = 14
+        static let readingSize: CGFloat = 15
+        static let titleSize: CGFloat = 17
+        static let pageTitleSize: CGFloat = 22
+
+        static func micro(_ weight: Font.Weight = .regular) -> Font {
+            .system(size: microSize, weight: weight)
+        }
+        static func caption(_ weight: Font.Weight = .regular) -> Font {
+            .system(size: captionSize, weight: weight)
+        }
+        static func control(_ weight: Font.Weight = .medium) -> Font {
+            .system(size: controlSize, weight: weight)
+        }
+        static func body(_ weight: Font.Weight = .regular) -> Font {
+            .system(size: bodySize, weight: weight)
+        }
+        static func reading(_ weight: Font.Weight = .regular) -> Font {
+            .system(size: readingSize, weight: weight)
+        }
+        static func mono(_ size: CGFloat = captionSize, weight: Font.Weight = .regular) -> Font {
+            .system(size: size, weight: weight, design: .monospaced)
+        }
+    }
 }
 
 // MARK: - 1:1 Desktop Agent Avatar Palette (web/src/features/agents/avatarPalette.ts)

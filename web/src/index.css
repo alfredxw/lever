@@ -2,14 +2,27 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist/wght-italic.css";
+
+@font-face {
+  font-family: "Geist Fallback";
+  src: local("Arial");
+  size-adjust: 102.7%;
+  ascent-override: 98.34%;
+  descent-override: 28.24%;
+  line-gap-override: 0%;
+}
 
 @custom-variant dark (&:is(.dark *));
 
 @theme {
   --font-sans:
-    "Geist Variable", -apple-system, BlinkMacSystemFont, "Segoe UI",
-    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC",
-    sans-serif;
+    "Geist Variable", "Geist Fallback", -apple-system, BlinkMacSystemFont,
+    "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
+    "Noto Sans SC", sans-serif;
+  --font-mono:
+    ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas,
+    monospace;
 }
 
 @theme inline {
@@ -48,7 +61,11 @@
   --color-control-hover: var(--control-hover);
   --color-control-selected: var(--control-selected);
   --color-control-focus: var(--control-focus);
+  --text-micro: 0.6875rem;
+  --text-caption: 0.75rem;
   --text-control: 0.8125rem;
+  --text-body: 0.875rem;
+  --text-reading: 0.9375rem;
   --radius-sm: calc(var(--radius) * 0.5);
   --radius-md: calc(var(--radius) * 0.75);
   --radius-lg: var(--radius);
@@ -493,13 +510,13 @@ button:focus-visible,
   flex-wrap: wrap;
 }
 .trust-top-headline {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--foreground);
   white-space: nowrap;
 }
 .trust-top-meta {
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--muted-foreground);
   white-space: nowrap;
   overflow: hidden;
@@ -514,7 +531,7 @@ button:focus-visible,
   border: 1px solid var(--surface-border);
   background: var(--background);
   color: var(--foreground);
-  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 550;
   letter-spacing: 0.04em;
@@ -599,7 +616,7 @@ button:focus-visible,
     height: 17px;
     padding: 0 5px;
     border: 0;
-    font-size: 10.5px;
+    font-size: 11px;
   }
 }
 
@@ -666,7 +683,7 @@ button:focus-visible,
   box-shadow: 0 1px 2px oklch(0 0 0 / 4%);
 }
 .trust-kind-tag {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 550;
   padding: 1px 6px;
   border-radius: 5px;
@@ -687,7 +704,7 @@ button:focus-visible,
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   min-width: 0;
 }
 .trust-dlg-bridge-line {
@@ -706,7 +723,7 @@ button:focus-visible,
   border-radius: 6px;
   border: 1px solid color-mix(in srgb, var(--foreground) 14%, transparent);
   background: var(--background);
-  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.06em;
@@ -771,7 +788,7 @@ button:focus-visible,
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 25px;
   font-weight: 650;
   font-variant-numeric: tabular-nums;
@@ -801,7 +818,7 @@ button:focus-visible,
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--muted-foreground);
 }
 .cloud-web-pending-step[data-state="done"] {
@@ -818,7 +835,7 @@ button:focus-visible,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 10.5px;
+  font-size: 11px;
   flex-shrink: 0;
   border: 1px solid color-mix(in srgb, var(--foreground) 16%, transparent);
   color: var(--muted-foreground);
@@ -1049,7 +1066,7 @@ button:focus-visible,
     min-width: 18px;
     padding: 0 5px;
     border-radius: 999px;
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 600;
     line-height: 1;
     font-variant-numeric: tabular-nums;
@@ -1394,7 +1411,7 @@ button:focus-visible,
   gap: 1px;
 }
 .navigation-account-name {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 550;
   color: var(--foreground);
   white-space: nowrap;
@@ -1410,7 +1427,7 @@ button:focus-visible,
 }
 .navigation-account-sub {
   display: none;
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 1.2;
   color: var(--muted-foreground);
   white-space: nowrap;
@@ -1479,7 +1496,7 @@ button:focus-visible,
   .navigation-account-trigger .cloud-nav-avatar {
     width: 24px;
     height: 24px;
-    font-size: 11.5px;
+    font-size: 12px;
   }
   .navigation-account-sub {
     display: block;
@@ -1597,7 +1614,7 @@ button:focus-visible,
   color: var(--foreground);
 }
 .account-pop-email-sub {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 450;
   color: var(--muted-foreground);
 }
@@ -1620,7 +1637,7 @@ button:focus-visible,
   height: 18px;
   padding: 0 6px;
   border-radius: 5px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 550;
   background: var(--control-hover);
   color: var(--foreground);
@@ -1642,7 +1659,7 @@ button:focus-visible,
   margin-top: 9px;
   padding: 8px 9px;
   border-radius: 8px;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.48;
   display: flex;
   flex-direction: column;
@@ -1661,7 +1678,7 @@ button:focus-visible,
   height: 24px;
   padding: 0 8px;
   border-radius: 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 550;
   background: var(--popover);
   color: var(--foreground);
@@ -1685,7 +1702,7 @@ button:focus-visible,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   font-variant-numeric: tabular-nums;
 }
@@ -1722,7 +1739,7 @@ button:focus-visible,
   max-width: 100%;
   padding: 2px 6px;
   border-radius: 5px;
-  font-size: 10.5px;
+  font-size: 11px;
   background: var(--popover);
   border: 1px solid color-mix(in srgb, var(--foreground) 6%, transparent);
   color: var(--muted-foreground);
@@ -1755,7 +1772,7 @@ button:focus-visible,
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 480;
   color: var(--foreground);
   text-align: left;
@@ -1792,8 +1809,8 @@ button:focus-visible,
 .cloud-pop-plan-tag {
   height: 17px;
   padding: 0 5.5px;
-  font-size: 9.5px;
-  letter-spacing: 0.03em;
+  font-size: 10px;
+  letter-spacing: 0.06em;
 }
 .cloud-pop-conn-status {
   display: inline-flex;
@@ -1842,9 +1859,10 @@ button:focus-visible,
   border-radius: 4px;
   border: 1px solid var(--surface-border);
   background: var(--panel-background);
-  font-family: var(--font-sans);
-  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   color: var(--muted-foreground);
   white-space: nowrap;
 }
@@ -2549,7 +2567,7 @@ button:focus-visible,
 }
 .agent-cleared-time {
   flex-shrink: 0;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--muted-foreground);
   opacity: 0.85;
 }
@@ -2564,7 +2582,7 @@ button:focus-visible,
   height: 25px;
   justify-content: flex-start;
   padding-inline: 8px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .agent-cleared-muted-bar {
@@ -3628,7 +3646,7 @@ button.pending-mark:focus-visible {
   justify-content: space-between;
   gap: 8px;
   padding: 6px 6px 3px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--muted-foreground);
 }
@@ -3648,7 +3666,7 @@ button.pending-mark:focus-visible {
   padding: 0 6px;
   margin-inline-end: -4px;
   border-radius: 5px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--muted-foreground);
   cursor: pointer;
@@ -3739,7 +3757,7 @@ button.pending-mark:focus-visible {
   align-items: center;
   gap: 4px;
   min-width: 0;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--muted-foreground);
 }
 .master-pop-status {
@@ -3767,7 +3785,7 @@ button.pending-mark:focus-visible {
   flex: none;
   padding: 0 6.5px;
   border-radius: 5px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   background: var(--primary);
   color: var(--primary-foreground);
@@ -4261,7 +4279,7 @@ button.pending-mark:focus-visible {
   padding: 10px;
   background: var(--background);
   color: var(--foreground);
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
   white-space: pre-wrap;
@@ -4342,7 +4360,9 @@ button.pending-mark:focus-visible {
 .new-chat-input h2 {
   font-size: var(--page-title-size);
   font-weight: 600;
+  line-height: 1.3;
   letter-spacing: -0.025em;
+  text-wrap: balance;
   color: var(--foreground);
 }
 .welcome p {
@@ -4450,7 +4470,7 @@ button.pending-mark:focus-visible {
 [data-sonner-toaster]
   .notification-surface[data-sonner-toast][data-styled="true"]
   [data-description] {
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.5;
   color: var(--muted-foreground);
   max-height: 120px;
@@ -4612,7 +4632,7 @@ button.pending-mark:focus-visible {
 .chat-composer-wrap,
 .topic-composer-wrap {
   width: 100%;
-  max-width: var(--chat-content-width, 850px);
+  max-width: var(--chat-content-width, 732px);
   margin: 0 auto;
 }
 .conversation > [data-index] {
@@ -4768,7 +4788,7 @@ button.pending-mark:focus-visible {
   flex-direction: column;
   gap: 16px;
   min-width: 0;
-  line-height: 1.8;
+  line-height: 1.7;
   overflow-wrap: anywhere;
 }
 .message-body a,
@@ -4858,11 +4878,100 @@ button.pending-mark:focus-visible {
     transition: none;
   }
 }
-/* Center wide tables across the pane while prose and small tables retain the
-   reading column. Container units follow each Chat/Topic pane, not the window. */
+/* Center wide tables and wide code blocks across the pane while prose retains
+   the reading column. Container units follow each Chat/Topic pane, not window. */
 .chat-response {
   display: flex;
   flex-direction: column;
+}
+/* Unified Markdown prose hierarchy (Chat replies, file/Skill previews, prompts) */
+.lever-markdown :is(
+    [data-streamdown="heading-1"],
+    [data-streamdown="heading-2"],
+    [data-streamdown="heading-3"],
+    [data-streamdown="heading-4"],
+    [data-streamdown="heading-5"],
+    [data-streamdown="heading-6"]
+  ) {
+  font-weight: 600;
+  color: var(--foreground);
+  text-wrap: balance;
+}
+.lever-markdown [data-streamdown="heading-1"] {
+  font-size: 1.45em;
+  line-height: 1.25;
+  letter-spacing: -0.025em;
+  margin-top: 1.5em;
+  margin-bottom: 0.4em;
+}
+.lever-markdown [data-streamdown="heading-2"] {
+  font-size: 1.25em;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  margin-top: 1.35em;
+  margin-bottom: 0.35em;
+}
+.lever-markdown [data-streamdown="heading-3"] {
+  font-size: 1.125em;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  margin-top: 1.2em;
+  margin-bottom: 0.3em;
+}
+.lever-markdown [data-streamdown="heading-4"] {
+  font-size: 1em;
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+  margin-top: 1.1em;
+  margin-bottom: 0.25em;
+}
+.lever-markdown :is([data-streamdown="heading-5"], [data-streamdown="heading-6"]) {
+  font-size: 0.925em;
+  line-height: 1.45;
+  letter-spacing: -0.005em;
+  margin-top: 1em;
+  margin-bottom: 0.2em;
+}
+/* Flex-column containers (.chat-response and .file-markdown > div) do not
+   collapse vertical margins, and Streamdown's space-y-4 already adds 1rem
+   below the preceding sibling. Trim heading top margins so total spacing
+   stays crisp (~22-28px above, ~4-6px below) instead of doubling to 40px. */
+:is(.chat-response, .file-markdown > .lever-markdown)
+  > [data-streamdown="heading-1"]:not(:first-child) {
+  margin-top: 0.7em;
+}
+:is(.chat-response, .file-markdown > .lever-markdown)
+  > [data-streamdown="heading-2"]:not(:first-child) {
+  margin-top: 0.55em;
+}
+:is(.chat-response, .file-markdown > .lever-markdown)
+  > [data-streamdown="heading-3"]:not(:first-child) {
+  margin-top: 0.45em;
+}
+:is(.chat-response, .file-markdown > .lever-markdown)
+  > :is(
+    [data-streamdown="heading-4"],
+    [data-streamdown="heading-5"],
+    [data-streamdown="heading-6"]
+  ):not(:first-child) {
+  margin-top: 0.3em;
+}
+.lever-markdown > :first-child {
+  margin-top: 0;
+}
+.file-markdown > .lever-markdown [data-streamdown="heading-1"] {
+  font-size: 1.6em;
+}
+.file-markdown > .lever-markdown [data-streamdown="heading-2"] {
+  font-size: 1.32em;
+}
+.file-markdown > .lever-markdown [data-streamdown="heading-3"] {
+  font-size: 1.15em;
+}
+/* Keep orphan-word prevention to settled paragraphs so streaming text never
+   re-wraps earlier lines as tokens arrive. */
+.lever-markdown:not(.is-streaming) :is(p, li, blockquote) {
+  text-wrap: pretty;
 }
 .katex {
   font-size: 1.12em;
@@ -4939,6 +5048,16 @@ button.pending-mark:focus-visible {
   align-self: center;
   width: min(
     max(100%, var(--table-pref-width, 100%)),
+    calc(100cqw - 2 * var(--conversation-gutter))
+  );
+}
+.conversation
+  > .run-content
+  .chat-response
+  > [data-slot="code-block"][data-wide="true"] {
+  align-self: center;
+  width: min(
+    max(100%, var(--code-pref-width, 100%)),
     calc(100cqw - 2 * var(--conversation-gutter))
   );
 }
@@ -5044,7 +5163,6 @@ button.pending-mark:focus-visible {
   text-wrap: balance;
 }
 .response-table [data-streamdown="inline-code"] {
-  font-size: 0.92em;
   overflow-wrap: break-word;
 }
 .response-table-preview thead {
@@ -5207,7 +5325,7 @@ button.pending-mark:focus-visible {
     max(
       var(--conversation-gutter),
       calc(
-        (100% - var(--chat-content-width, 850px)) / 2 +
+        (100% - var(--chat-content-width, 732px)) / 2 +
           var(--conversation-gutter)
       )
     )
@@ -5364,7 +5482,7 @@ button.pending-mark:focus-visible {
 }
 .chat-active-strip.is-filters-only .chat-active-strip-grid {
   max-width: calc(
-    var(--chat-content-width, 850px) - 2 * var(--conversation-gutter) + 24px
+    var(--chat-content-width, 732px) - 2 * var(--conversation-gutter) + 24px
   );
   margin: 0 auto;
 }
@@ -5396,7 +5514,7 @@ button.pending-mark:focus-visible {
   padding: 0 8px;
   border-radius: var(--radius-md);
   border: 1px solid transparent;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   white-space: nowrap;
   flex-shrink: 0;
@@ -5472,7 +5590,7 @@ button.pending-mark:focus-visible {
   min-width: 0;
 }
 .chat-scope-trigger-count {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 400;
   color: color-mix(in srgb, var(--foreground) 45%, transparent);
   flex-shrink: 0;
@@ -5498,7 +5616,7 @@ button.pending-mark:focus-visible {
   min-width: 0;
   border: none;
   background: transparent;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--foreground);
   outline: none;
 }
@@ -5527,7 +5645,7 @@ button.pending-mark:focus-visible {
   background: var(--control-focus);
 }
 .chat-scope-agent-tag {
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 16px;
   padding: 0 5px;
   border-radius: var(--radius-sm);
@@ -5555,7 +5673,7 @@ button.pending-mark:focus-visible {
   padding: 6px 8px;
   margin-top: 2px;
   border-radius: var(--radius-lg);
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   text-align: left;
   transition: background-color 100ms ease, color 100ms ease;
@@ -5579,7 +5697,7 @@ button.pending-mark:focus-visible {
   color: var(--muted-foreground);
 }
 .chat-scope-section-label {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--muted-foreground);
   padding: 6px 8px 3px;
@@ -5651,7 +5769,7 @@ button.pending-mark:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--muted-foreground);
   flex-shrink: 0;
 }
@@ -5706,7 +5824,7 @@ button.pending-mark:focus-visible {
   color: var(--foreground);
 }
 .chat-scope-kbd {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 10px;
   line-height: 15px;
   padding: 0 4px;
@@ -5819,7 +5937,7 @@ button.pending-mark:focus-visible {
   border-radius: var(--radius-md);
   border: 1px solid var(--surface-border);
   background: var(--background);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--muted-foreground);
   white-space: nowrap;
@@ -5926,7 +6044,7 @@ button.pending-mark:focus-visible {
   border-radius: var(--radius-md);
   border: 1px solid var(--surface-border);
   background: transparent;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--muted-foreground);
   white-space: nowrap;
@@ -5952,7 +6070,7 @@ button.pending-mark:focus-visible {
   color: var(--foreground);
 }
 .chat-facet-chip-count {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 400;
   color: color-mix(in srgb, var(--foreground) 45%, transparent);
 }
@@ -6019,7 +6137,7 @@ button.pending-mark:focus-visible {
   display: none;
 }
 .chat-topic-filter-count {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 400;
   color: color-mix(in srgb, var(--foreground) 45%, transparent);
 }
@@ -6251,7 +6369,7 @@ button.pending-mark:focus-visible {
   border: 1px solid color-mix(in srgb, var(--foreground) 12%, transparent);
   background: var(--background);
   color: color-mix(in srgb, var(--foreground) 84%, transparent);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   letter-spacing: -0.005em;
   line-height: 1;
@@ -6507,7 +6625,7 @@ button.pending-mark:focus-visible {
   align-items: center;
   flex-wrap: wrap;
   gap: 3px 8px;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.4;
   color: var(--muted-foreground);
 }
@@ -6603,7 +6721,7 @@ button.pending-mark:focus-visible {
 .topic-cleared-badge {
   display: inline-flex;
   align-items: center;
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 1;
   height: 18px;
   padding: 0 6.5px;
@@ -6734,7 +6852,7 @@ button.pending-mark:focus-visible {
   line-clamp: 2;
   overflow: hidden;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 20px;
   color: var(--muted-foreground);
   overflow-wrap: anywhere;
@@ -7048,7 +7166,7 @@ button.topic-work-title:focus-visible {
   padding: 1px 5px;
   border-radius: 5px;
   color: var(--muted-foreground);
-  font-size: 11.5px;
+  font-size: 12px;
   white-space: nowrap;
 }
 .topic-promote-trigger {
@@ -7169,7 +7287,7 @@ button.topic-work-title:focus-visible {
   gap: 8px;
   padding: 5px 10px;
   border-radius: var(--radius-md);
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--muted-foreground);
   text-align: left;
   transition: background-color 140ms ease, color 140ms ease;
@@ -7217,7 +7335,7 @@ button.topic-work-title:focus-visible {
   flex-direction: column;
   gap: 6px;
   padding: 0 10px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 .profile-save-dot {
   width: 6px;
@@ -7373,7 +7491,7 @@ button.topic-work-title:focus-visible {
   border: 1px solid var(--surface-border);
   border-radius: var(--radius-md);
   background: var(--panel-background);
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--foreground);
 }
 .profile-runtime-chip > svg {
@@ -7382,7 +7500,7 @@ button.topic-work-title:focus-visible {
   flex-shrink: 0;
 }
 .profile-runtime-hint {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .profile-identity-actions {
@@ -7466,7 +7584,7 @@ button.topic-work-title:focus-visible {
   padding: 12px 16px;
 }
 .profile-panel > :not(:first-child) {
-  border-top: 1px solid var(--surface-border);
+  border-top: 1px solid color-mix(in srgb, var(--foreground) 6%, transparent);
 }
 .profile-panel-foot {
   display: flex;
@@ -7525,14 +7643,14 @@ button.topic-work-title:focus-visible {
   max-width: 260px;
   height: 30px;
   background: var(--control-background);
-  font-size: 12.5px;
+  font-size: 13px;
 }
 .profile-shared-cluster {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .profile-avatar-stack {
@@ -7555,7 +7673,7 @@ button.topic-work-title:focus-visible {
   width: 100%;
   padding: 6px 8px;
   border-radius: var(--radius-md);
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--foreground);
   text-align: left;
   transition: background-color 130ms ease, color 130ms ease;
@@ -7619,7 +7737,7 @@ button.topic-work-title:focus-visible {
   padding: 1px 6px;
   border-radius: var(--radius-sm);
   background: var(--control-hover);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--muted-foreground);
 }
@@ -7652,7 +7770,7 @@ button.topic-work-title:focus-visible {
   gap: 8px;
   width: 100%;
   padding: 10px 16px;
-  font-size: 12.5px;
+  font-size: 13px;
   text-align: left;
   transition: background-color 130ms ease;
 }
@@ -7694,7 +7812,7 @@ button.topic-work-title:focus-visible {
   border: 1px solid color-mix(in srgb, var(--foreground) 16%, transparent);
   border-radius: var(--radius-md);
   background: var(--control-background);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--foreground);
   white-space: nowrap;
@@ -7715,7 +7833,7 @@ button.topic-work-title:focus-visible {
   flex-shrink: 0;
   margin-left: auto;
   padding-left: 8px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--muted-foreground);
   opacity: 0.78;
 }
@@ -7739,7 +7857,7 @@ button.topic-work-title:focus-visible {
   background: var(--control-background);
 }
 .profile-skills-search [data-slot="input-group-control"] {
-  font-size: 12.5px;
+  font-size: 13px;
 }
 .profile-skills-sources {
   padding: 10px 16px;
@@ -7787,7 +7905,7 @@ button.topic-work-title:focus-visible {
 }
 .profile-skill-name {
   overflow: hidden;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--foreground);
   text-overflow: ellipsis;
@@ -7858,7 +7976,7 @@ button.topic-work-title:focus-visible {
   align-items: center;
   gap: 9px;
   padding: 8px 12px;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 .profile-collab-row + .profile-collab-row {
   border-top: 1px solid var(--surface-border);
@@ -7925,7 +8043,9 @@ button.topic-work-title:focus-visible {
   margin-bottom: 4px;
   font-size: var(--page-title-size);
   font-weight: 600;
+  line-height: 1.3;
   letter-spacing: -0.025em;
+  text-wrap: balance;
 }
 .profile-grid {
   display: grid;
@@ -8026,7 +8146,7 @@ button.topic-work-title:focus-visible {
 }
 .profile-path-row [data-slot="input-group-control"] {
   min-width: 0;
-  font-family: SFMono-Regular, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
 }
 .profile-card [data-slot="field-group"].profile-path-list {
@@ -8122,8 +8242,9 @@ button.topic-work-title:focus-visible {
 .agent-create-header [data-slot="dialog-title"] {
   font-size: var(--page-title-size);
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.35;
   letter-spacing: -0.025em;
+  text-wrap: balance;
 }
 .agent-create-body {
   overflow-y: auto;
@@ -8338,8 +8459,9 @@ button.topic-work-title:focus-visible {
 .settings-category > h2 {
   font-size: var(--page-title-size);
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.35;
   letter-spacing: -0.025em;
+  text-wrap: balance;
 }
 .settings-section {
   display: flex;
@@ -8350,21 +8472,29 @@ button.topic-work-title:focus-visible {
 .settings-section h3 {
   font-size: 14px;
   font-weight: 600;
+  text-wrap: balance;
 }
 .settings-group {
-  gap: 0;
-  padding: 0 20px;
+  gap: 2px;
+  padding: 6px 8px;
 }
 .settings-row[data-slot="field"] {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 24px;
-  min-height: 64px;
-  padding: 14px 0;
+  min-height: 58px;
+  padding: 12px 12px;
+  border-radius: var(--radius-lg);
+  transition: background-color 120ms ease;
 }
-.settings-group > .settings-row + .settings-row {
-  border-top: 1px solid var(--surface-border);
+.settings-row[data-slot="field"]:hover {
+  background: color-mix(in srgb, var(--foreground) 3%, transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-row[data-slot="field"] {
+    transition: none;
+  }
 }
 .settings-row > [data-slot="field-content"] {
   width: auto;
@@ -8424,7 +8554,7 @@ button.topic-work-title:focus-visible {
   border-radius: var(--segment-radius);
   background: transparent;
   color: var(--muted-foreground);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -8514,8 +8644,9 @@ button.topic-work-title:focus-visible {
   padding: 4px 8px;
   border: 1px solid var(--border);
   border-radius: 6px;
-  font-family: var(--font-sans);
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   background: var(--background);
 }
@@ -8534,11 +8665,13 @@ button.topic-work-title:focus-visible {
 }
 .settings-preview > p {
   font-size: var(--chat-font-size, 14px);
-  line-height: 1.8;
+  line-height: 1.7;
+  text-wrap: pretty;
 }
 .settings-preview > code {
   color: var(--muted-foreground);
-  font-size: var(--chat-font-size, 14px);
+  font-family: var(--font-mono);
+  font-size: calc(var(--chat-font-size, 14px) * 0.875);
 }
 @container field-group (max-width: 440px) {
   .settings-row[data-slot="field"] {
@@ -8557,7 +8690,10 @@ button.topic-work-title:focus-visible {
 }
 @container settings (max-width: 720px) {
   .settings-group {
-    padding-inline: 16px;
+    padding-inline: 6px;
+  }
+  .settings-row[data-slot="field"] {
+    padding-inline: 10px;
   }
 }
 /* Files keeps navigation secondary to the source and its current path. */
@@ -8794,17 +8930,22 @@ button.topic-work-title:focus-visible {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  line-height: 1.7;
   padding: 28px clamp(20px, 5%, 64px) 48px;
 }
 .file-markdown > div {
   display: flex;
   flex-direction: column;
-  max-width: 800px;
+  max-width: min(74ch, 760px);
   margin-inline: auto;
 }
 .file-markdown > div > .response-table-block {
   align-self: center;
   width: min(max(100%, var(--table-pref-width, 100%)), 100cqw);
+}
+.file-markdown > div > [data-slot="code-block"][data-wide="true"] {
+  align-self: center;
+  width: min(max(100%, var(--code-pref-width, 100%)), 100cqw);
 }
 .file-markdown a[href] {
   text-decoration: underline;
@@ -8894,6 +9035,7 @@ button.topic-work-title:focus-visible {
 .doc-review-block:first-child:has(> :is(h1, h2, h3, h4, h5, h6)) {
   margin-top: 0;
 }
+.lever-markdown .doc-review-block > :is(h1, h2, h3, h4, h5, h6),
 .doc-review-block > :is(h1, h2, h3, h4, h5, h6) {
   margin-top: 0;
   margin-bottom: 0;
@@ -9753,7 +9895,7 @@ button.topic-work-title:focus-visible {
   color: var(--muted-foreground);
 }
 .turn-changes-repo-name {
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
   line-height: 18px;
   color: var(--foreground);
@@ -9813,7 +9955,7 @@ button.topic-work-title:focus-visible {
   gap: 4px;
 }
 .turn-changes-repo-stat-col .diff-stats {
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 18px;
 }
 .turn-changes-diff-bar {
@@ -9959,7 +10101,7 @@ button.topic-work-title:focus-visible {
   height: 28px;
   padding: 0 8px 0 4px;
   gap: 4px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 400;
   color: var(--muted-foreground);
   white-space: nowrap;
@@ -9996,7 +10138,7 @@ button.topic-work-title:focus-visible {
   max-width: 148px;
   padding-inline: 9px;
   gap: 5px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   color: color-mix(in srgb, var(--foreground) 78%, transparent);
   white-space: nowrap;
@@ -10078,7 +10220,7 @@ button.topic-work-title:focus-visible {
   border-radius: 5px;
   background: var(--control-hover);
   color: var(--muted-foreground);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
@@ -10123,7 +10265,7 @@ button.topic-work-title:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--muted-foreground);
   background: color-mix(in srgb, var(--foreground) 3%, transparent);
@@ -10151,7 +10293,7 @@ button.topic-work-title:focus-visible {
   border-radius: var(--radius-xs, 4px);
   background: var(--muted);
   color: var(--foreground);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   line-height: 18px;
   transition: background-color 120ms ease;
@@ -10356,7 +10498,7 @@ button.topic-work-title:focus-visible {
   padding: 0 8px;
   border: 1px dashed color-mix(in srgb, var(--foreground) 18%, transparent);
   border-radius: 999px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   white-space: nowrap;
   transition: background-color 120ms ease, color 120ms ease, border-style 120ms ease;
@@ -10486,7 +10628,7 @@ button.topic-work-title:focus-visible {
   gap: 5px;
   padding: 0 8px;
   border-radius: 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--muted-foreground);
   cursor: pointer;
@@ -10589,7 +10731,7 @@ button.topic-work-title:focus-visible {
   justify-content: space-between;
   gap: 8px;
   padding: 8px 11px 8px 13px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: color-mix(in srgb, var(--foreground) 68%, transparent);
   cursor: pointer;
@@ -10646,7 +10788,7 @@ button.topic-work-title:focus-visible {
   background: var(--foreground);
 }
 .git-status-commit-time {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--muted-foreground);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;

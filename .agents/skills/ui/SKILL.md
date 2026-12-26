@@ -11,26 +11,27 @@ description: 设计、实现或评审 Lever Web UI 时，用工作台的字体�
 
 Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining.
 
-界面沿用 `--font-sans` 的 Geist Variable 和系统字体回退。按文字角色搭配字号、字重和行高，再用真实的中英文内容看断行。下表是 Lever 默认设置下的常用搭配。 [主题与排版](../../../web/src/index.css) · [Carbon 产品排版](https://carbondesignsystem.com/elements/typography/overview/)
+界面沿用 `--font-sans` 的 Geist Variable（含真斜体与度量校准回退 `"Geist Fallback"`）和 `--font-mono` 统一等宽字体栈。密集工作台使用整数像素的细粒度字号阶梯，**不要发明 `10.5px / 11.5px / 12.5px / 13.5px` 等半像素字号**，也不要把可读文字压到 `10px` 以下。按文字角色搭配字号、字重、字距和行高，再用真实的中英文内容看断行。 [主题与排版](../../../web/src/index.css) · [Carbon 产品排版](https://carbondesignsystem.com/elements/typography/overview/)
 
-| 文字角色 | 用法 |
-| --- | --- |
-| 设置分类、Profile 标题 | `--page-title-size`（默认 22 px），字重 600。设置分类标题行高 1.4。 |
-| 分组标题、字段名 | 设置页两者同为 14 px，分组标题用 600，字段名用 500。 |
-| 正文 | 默认 14 px、常规字重。聊天正文跟随用户的 `--chat-font-size`，消息段落沿用 1.8 行高。 |
-| 按钮、侧栏标题 | `--text-control`（默认 13 px）。常规按钮字重 500，紧凑的侧栏标题用 600。 |
-| 辅助说明、时间 | 通常用 12 px。多行字段说明可沿用设置页的 1.6 行高。 |
+| 文字角色 | Token / 字号 | 用法 |
+| --- | --- | --- |
+| 设置分类、Profile 大标题 | `--page-title-size`（22 px） | 字重 600，行高 1.3–1.35，字距 `-0.025em`，启用 `text-wrap: balance`。 |
+| 长回复阅读正文 | `--text-reading`（15 px）或 `--chat-font-size`（13 / 14 / 15 / 16 / 18 px） | 行高 1.7；Markdown 标题用相对 `em` 等比缩放且上松下紧，静态段落启用 `text-wrap: pretty`（流式输出中禁用以免跳行）。 |
+| 分组标题、字段名、UI 正文 | `--text-body`（14 px） | 设置页分组标题用 600，字段名用 500，正文用 400。 |
+| 按钮、控件、侧栏与工具主行 | `--text-control`（13 px） | 常规按钮字重 500，紧凑侧栏标题用 600，工具调用主行用 13 px 方便扫读。 |
+| 辅助说明、时间、文件名 | `--text-caption`（12 px） | 多行字段说明行高 1.6 并启用 `text-wrap: pretty`。 |
+| 紧凑标签、快捷键、徽标 | `--text-micro`（11 px） | 全大写英文微标签补正字距（如 `0.06em`），中文标签不加 `uppercase`。 |
 
-代码和命令用等宽字体。需要纵向比较数值或显示实时耗时时，在原字体上用 `tabular-nums`，使每位数字等宽。
+代码、命令和快捷键统一使用 `var(--font-mono)`，不要散落手写字体栈。行内代码统一按 `0.875em` 随正文等比缩放，避免等宽字形视觉大于周围正文。需要纵向比较数值或显示实时耗时时，在原字体上用 `tabular-nums`，使每位数字等宽。
 
 ## 间距与对齐
 
-- 让距离表达归属。以设置页为例，字段名到说明相隔 4 px，行内独立操作相隔 8 px，设置组之间留 24 px，类别之间留 32 px。同级内容用父容器的 `gap` 统一节奏。 [设置分组与字段](../../../web/src/features/settings/SettingsControls.tsx) · [Carbon 间距示例](https://carbondesignsystem.com/elements/spacing/overview/)
+- 让距离表达归属，优先用留白而不是每行一条细线。以设置页为例，字段名到说明相隔 4 px，行内独立操作相隔 8 px，同组设置行靠舒适行距与轻悬停高亮区分（去机械逐行分割线），设置组之间留 24 px，类别之间留 32 px。同级内容用父容器的 `gap` 统一节奏。 [设置分组与字段](../../../web/src/features/settings/SettingsControls.tsx) · [Carbon 间距示例](https://carbondesignsystem.com/elements/spacing/overview/)
 - 侧栏的搜索、筛选和列表共用 `--sidebar-gutter`（12 px）。设置和 Profile 用 `--page-gutter`（16–36 px）对齐标题与面板外缘，面板内的字段名和操作再各自对齐成列。 [工作台样式](../../../web/src/index.css) · [Carbon 网格与对齐线](https://carbondesignsystem.com/elements/2x-grid/overview/)
 
 ## 色彩与表面
 
-- 浅深主题都用中性画布承托内容。一级导航位于 `--canvas-background` 上，主内容使用 `--background`。相关设置共享一个 `panel-surface`，组内用细分隔线划行。菜单和弹窗分别复用 `floating-surface`、`dialog-surface` 的底色、圆角与阴影。 [主题与表面样式](../../../web/src/index.css)
+- 浅深主题都用中性画布承托内容。一级导航位于 `--canvas-background` 上，主内容使用 `--background`。相关设置共享一个 `panel-surface`，组内优先靠留白与悬停行高亮分层，只在结构边界保留细分隔线。菜单和弹窗分别复用 `floating-surface`、`dialog-surface` 的底色、圆角与阴影。 [主题与表面样式](../../../web/src/index.css)
 - 正文和关键值用 `--foreground`，说明和时间用 `--muted-foreground`。同组操作中，把实心主按钮留给推进当前任务的动作。彩色用于识别状态或 Agent，例如用 `--status-attention` 点缀「等待审批」，保留可读的状态文字。
 - 中性控件用 `--control-hover`、`--control-selected`、`--control-focus` 区分悬停、选中和键盘焦点。按钮沿用共享组件无外圈的焦点样式，通过底色或文字变化提示当前位置。 [Button 变体](../../../web/src/components/ui/button.tsx) · [Radix 状态色阶](https://www.radix-ui.com/colors/docs/palette-composition/understanding-the-scale)
 
@@ -38,7 +39,7 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 
 - 一级菜单下复用贯穿内容区全高、可折叠的 `SecondarySidebar`。标题、折叠入口和新增操作在栏头，搜索与筛选在下方。详情标题放在所属面板内。 [共享二级侧栏](../../../web/src/components/workbench/SecondarySidebar.tsx) · [Agents 侧栏](../../../web/src/features/agents/AgentSidebar.tsx)
 - 按面板实际可用宽度重排。以「聊天字号」为例，宽栏内名称和说明在左，字号选项在右。字段组变窄时，`SettingsRow` 把整组选项移到说明下方并允许换行，保留原有字号和点击区域。 [设置页](../../../web/src/features/settings/SettingsPage.tsx) · [设置行](../../../web/src/features/settings/SettingsControls.tsx)
-- 长文沿用阅读栏宽。聊天消息与输入区共用 `--chat-content-width` 和左右留白，响应用户的宽度偏好。文件和 diff 视图则把可用宽度留给代码。 [阅读偏好](../../../web/src/features/settings/Preferences.tsx) · [会话布局](../../../web/src/index.css)
+- 长文沿用随字号联动的阅读栏宽。聊天消息与输入区共用 `--chat-content-width`（`comfortable` 按字号等比缩放约 `50em` 正文栏宽）和左右留白，宽表格、可视化和宽代码块可居中突破栏宽展开；Markdown 文档预览沿用 `min(74ch, 760px)`，代码文件和 diff 视图则把可用宽度留给代码。 [阅读偏好](../../../web/src/features/settings/Preferences.tsx) · [会话布局](../../../web/src/index.css)
 
 ## 交互与组件
 

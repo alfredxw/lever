@@ -33,7 +33,10 @@ function InlineCode({
   return (
     <code
       {...props}
-      className={cn("rounded bg-muted px-1.5 py-0.5 font-mono text-sm", className)}
+      className={cn(
+        "rounded bg-muted px-[0.38em] py-[0.12em] font-mono text-[0.875em]",
+        className,
+      )}
       data-streamdown="inline-code"
     />
   );
@@ -144,7 +147,7 @@ export const MessageResponse = memo(function MessageResponse({
       parseMarkdownIntoBlocksFn={
         resolvedMode === "static" ? skipBlockSplit : undefined
       }
-      className={cn("min-w-0", className)}
+      className={cn("lever-markdown min-w-0", running && "is-streaming", className)}
       controls={streamdownControls}
       components={components}
       remarkPlugins={remarkPlugins ?? defaultMarkdownRemarkPlugins}

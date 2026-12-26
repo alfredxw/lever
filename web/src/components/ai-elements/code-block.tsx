@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useMemo, useState, type CSSProperties } from "react";
 import { WrapText } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -12,6 +12,7 @@ import {
   CodeBlockTitle,
 } from "@/components/ui/code-block";
 import { Toggle } from "@/components/ui/toggle";
+import { resolveWideCodeWidthPx } from "@/features/settings/chatTypography";
 import { useHighlightedCode } from "@/hooks/use-highlighted-code";
 
 // Shared by fenced replies, tool output, and approval details.
@@ -29,8 +30,25 @@ export const CodeSnippet = memo(function CodeSnippet({
   const { t } = useTranslation();
   const [wrap, setWrap] = useState(false);
   const lines = useHighlightedCode(code, language);
+  const wideWidthPx = useMemo(
+    () => resolveWideCodeWidthPx(code, wrap),
+    [code, wrap],
+  );
+  const wide = wideWidthPx !== undefined;
+  const blockStyle = useMemo<CSSProperties | undefined>(
+    () =>
+      wideWidthPx !== undefined
+        ? ({ "--code-pref-width": `${wideWidthPx}px` } as CSSProperties)
+        : undefined,
+    [wideWidthPx],
+  );
   return (
-    <CodeBlock size="sm" variant={failed ? "destructive" : "default"}>
+    <CodeBlock
+      size="sm"
+      variant={failed ? "destructive" : "default"}
+      data-wide={wide ? "true" : undefined}
+      style={blockStyle}
+    >
       <CodeBlockHeader>
         <CodeBlockTitle>{title ?? language}</CodeBlockTitle>
         <CodeBlockActions>

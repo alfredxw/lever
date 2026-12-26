@@ -668,17 +668,18 @@ private struct UsageHostPillsView: View {
             ForEach(hosts) { host in
                 HStack(spacing: 4) {
                     Image(systemName: host.platform.lowercased() == "darwin" ? "laptopcomputer" : "desktopcomputer")
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(LeverTheme.inkSecondary)
 
                     Text(host.name)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(LeverTheme.Typography.micro(.medium))
                         .foregroundStyle(LeverTheme.inkSecondary)
                         .lineLimit(1)
 
                     if host.route?.lowercased() == "ssh" {
                         Text("SSH")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
+                            .tracking(0.6)
                             .foregroundStyle(LeverTheme.inkTertiary)
                     }
                 }
