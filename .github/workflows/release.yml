@@ -257,10 +257,10 @@ jobs:
     name: Source checks
     uses: ./.github/workflows/checks.yml
 
-  perf:
-    name: Performance baseline
+  perf-prepare:
+    name: Performance baseline (prepare)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     defaults:
       run:
         shell: bash
@@ -275,19 +275,136 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "24"
-      - name: Install pinned pnpm
-        run: npm install --global "$(node -p "require('./web/package.json').packageManager")"
-      - name: Build web assets
-        run: make web
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+          cache: true
+          cache_dependency_path: web/pnpm-lock.yaml
+      - name: Build web bundle and Go fixture binaries once
+        run: |
+          mkdir -p output/perf-bin
+          pnpm --dir web install --frozen-lockfile
+          go build -o output/perf-bin/fakeruntime ./internal/testutil/fakeruntime &
+          fake_pid=$!
+          pnpm --dir web exec tsc -b &
+          tsc_pid=$!
+          pnpm --dir web exec vite build
+          go build -o output/perf-bin/lever ./cmd/lever
+          wait "$fake_pid"
+          wait "$tsc_pid"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-bundle
+          path: |
+            web/dist
+            output/perf-bin/lever
+            output/perf-bin/fakeruntime
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+
+  perf-suite:
+    name: Performance baseline (${{ matrix.suite }})
+    needs: [perf-prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [cold1x, cold4x, streaming1x]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+          cache: true
+          cache_dependency_path: web/pnpm-lock.yaml
+      - name: Download prepared web bundle and fixture binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: perf-bundle
+          path: .
+      - name: Install web test dependencies
+        run: |
+          chmod +x output/perf-bin/lever output/perf-bin/fakeruntime
+          pnpm --dir web install --frozen-lockfile
+      - name: Resolve Playwright version
+        id: pw
+        run: echo "version=$(node -p "require('./web/node_modules/@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Restore Playwright Chromium cache
+        id: pw_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-linux-${{ hashFiles('web/pnpm-lock.yaml') }}
-          restore-keys: playwright-linux-
-      - name: Install Playwright Chromium
-        run: pnpm --dir web exec playwright install --with-deps chromium
-      - name: Run release performance baseline check
-        run: pnpm --dir web perf:check
+          key: playwright-linux-shell-v1-${{ steps.pw.outputs.version }}
+      - name: Install Playwright Chromium shell
+        if: steps.pw_cache.outputs.cache-hit != 'true'
+        run: pnpm --dir web exec playwright install --only-shell chromium
+      - name: Save Playwright Chromium cache
+        if: matrix.suite == 'cold1x' && steps.pw_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.pw_cache.outputs.cache-primary-key }}
+      - name: Install missing Chromium system dependencies
+        run: |
+          browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
+          test -n "$browser"
+          if ldd "$browser" | grep -q '=> not found'; then
+            pnpm --dir web exec playwright install-deps chromium
+          fi
+      - name: Run ${{ matrix.suite }} benchmark
+        env:
+          LEVER_TEST_BIN: ${{ github.workspace }}/output/perf-bin/lever
+          LEVER_TEST_FAKERUNTIME_BIN: ${{ github.workspace }}/output/perf-bin/fakeruntime
+        run: pnpm --dir web perf:check -- --only "${{ matrix.suite }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: perf-suite-${{ matrix.suite }}
+          path: |
+            web/test-results-perf/suite-${{ matrix.suite }}.json
+            web/test-results-perf/artifacts
+          retention-days: 1
+
+  perf:
+    name: Performance baseline
+    needs: [perf-prepare, perf-suite]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Download web bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: perf-bundle
+          path: .
+      - name: Download perf suite outputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: perf-suite-*
+          path: web/test-results-perf
+          merge-multiple: true
+      - name: Evaluate merged performance baseline gate
+        run: |
+          node web/tests/perf/check-perf.mjs --merge \
+            test-results-perf/suite-cold1x.json,test-results-perf/suite-cold4x.json,test-results-perf/suite-streaming1x.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
