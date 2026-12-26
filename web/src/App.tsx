@@ -9245,6 +9245,20 @@ const ScopedTool = memo(function ScopedTool({
             initialDirectoryOpen={!tab.file}
             initialPreview={externalFile ? true : undefined}
             active={active}
+            review={{
+              scopeKey: `${hostId}:${scopedAgent.id}:${sessionId ?? ""}:${workingCopyId ?? ""}`,
+              canSubmit: !scopedAgent.archived,
+              onSubmit: (content) =>
+                onFeedback(
+                  hostId,
+                  {
+                    agentId: scopedAgent.id,
+                    sessionId,
+                    chatId: tab.reviewChatId,
+                  },
+                  content,
+                ),
+            }}
           />
         ) : (
           <Diff

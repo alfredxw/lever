@@ -4,10 +4,12 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
+import type { JSONContent } from "@tiptap/core";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -38,6 +40,25 @@ import { useCompactPanel } from "@/hooks/useCompactPanel";
 import { Button } from "@/components/ui/button";
 import { ErrorNotice, Loading } from "@/components/common";
 import { MarkdownPreview } from "./MarkdownPreview";
+import { MarkdownReviewLayer } from "./MarkdownReviewLayer";
+import {
+  buildDocReviewContent,
+  buildDocReviewMarkdown,
+  docDisplayPath,
+  docFileKey,
+  formatDocLineRange,
+  isDocCommentOutdated,
+  loadDocReviewComments,
+  resolveCommentFileSelection,
+  saveDocReviewComments,
+  sortDocComments,
+  type DocComment,
+  type DocCommentKind,
+} from "./docReview";
+import {
+  ReviewSummaryControls,
+  type ReviewSummaryItem,
+} from "@/components/workbench/ReviewControls";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   ariaShortcut,
@@ -84,6 +105,7 @@ import {
   FileSourceContext,
   fileReadOnly,
   fileSourceKey,
+  hostFileSource,
   isSkillEntry,
   useFileSource,
   type FileSource,
@@ -146,6 +168,12 @@ const parentDirectory = (selection: FileSelection): DirectorySelection => ({
       : selection.path.split("/").slice(0, -1).join("/") || ".",
 });
 
+export type FilesReviewProps = {
+  scopeKey: string;
+  canSubmit: boolean;
+  onSubmit: (content: JSONContent[]) => Promise<void>;
+};
+
 export function Files({
   source,
   scope,
@@ -157,6 +185,7 @@ export function Files({
   detail,
   workspaceRoots,
   onOpenExternalFile,
+  review,
 }: {
   source: FileSource;
   scope: Scope;
@@ -174,6 +203,7 @@ export function Files({
   };
   workspaceRoots?: Root[];
   onOpenExternalFile?: (file: ExternalFileSelection) => void;
+  review?: FilesReviewProps;
 }) {
   const { t } = useTranslation();
   const host = source.kind === "host";
@@ -204,6 +234,148 @@ export function Files({
   const showSidebar = !host && sidebarView !== "closed";
   const [wordWrap, setWordWrap] = useState(() => savedPreference("wrap", true));
   const [preview, setPreview] = useFilePreviewMode(initialPreview);
+  const reviewScopeKey = review?.scopeKey;
+  const [docComments, setDocComments] = useState<DocComment[]>(() =>
+    reviewScopeKey ? loadDocReviewComments(reviewScopeKey) : [],
+  );
+  const [submittingReview, setSubmittingReview] = useState(false);
+  const [focusComment, setFocusComment] = useState<{
+    id: string;
+    fileKey: string;
+  }>();
+  const [currentOutdatedIds, setCurrentOutdatedIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const handleOutdatedChange = useCallback((next: ReadonlySet<string>) => {
+    setCurrentOutdatedIds((previous) => {
+      if (
+        previous.size === next.size &&
+        [...previous].every((id) => next.has(id))
+      ) {
+        return previous;
+      }
+      return next;
+    });
+  }, []);
+  const handleFocusHandled = useCallback(() => setFocusComment(undefined), []);
+  useEffect(() => {
+    setDocComments(reviewScopeKey ? loadDocReviewComments(reviewScopeKey) : []);
+    setFocusComment(undefined);
+    setCurrentOutdatedIds(new Set());
+  }, [reviewScopeKey]);
+  const updateDocComments = useCallback(
+    (updater: (previous: DocComment[]) => DocComment[]) => {
+      if (!reviewScopeKey) return;
+      setDocComments((previous) => {
+        const next = updater(previous);
+        saveDocReviewComments(reviewScopeKey, next);
+        return next;
+      });
+    },
+    [reviewScopeKey],
+  );
+  const addDocComment = useCallback(
+    (comment: DocComment) => {
+      updateDocComments((previous) => [...previous, comment]);
+    },
+    [updateDocComments],
+  );
+  const editDocComment = useCallback(
+    (id: string, kind: DocCommentKind, body: string) => {
+      updateDocComments((previous) =>
+        previous.map((item) =>
+          item.id === id ? { ...item, kind, body } : item,
+        ),
+      );
+    },
+    [updateDocComments],
+  );
+  const deleteDocComment = useCallback(
+    (id: string) => {
+      updateDocComments((previous) => previous.filter((item) => item.id !== id));
+    },
+    [updateDocComments],
+  );
+  const currentFileKey = file ? docFileKey(source, file) : undefined;
+  const sortedDocComments = useMemo(
+    () => sortDocComments(docComments, currentFileKey),
+    [docComments, currentFileKey],
+  );
+  const clearDocComments = useCallback(() => {
+    const removed = docComments;
+    if (removed.length === 0) return;
+    updateDocComments(() => []);
+    toast(t("diff.commentsCleared", { count: removed.length }), {
+      action: {
+        label: t("diff.undoSubmit"),
+        onClick: () =>
+          updateDocComments((previous) => [
+            ...removed,
+            ...previous.filter(
+              (item) => !removed.some((old) => old.id === item.id),
+            ),
+          ]),
+      },
+    });
+  }, [docComments, t, updateDocComments]);
+  const docReviewLabels = useCallback(
+    (count: number) => ({
+      header: t("files.reviewHeader", { count }),
+      removeTag: t("files.reviewKindRemove"),
+      removeDefaultBody: t("files.reviewRemoveDefault"),
+      outdatedLabel: t("diff.commentOutdated"),
+    }),
+    [t],
+  );
+  const copyDocReview = useCallback(() => {
+    if (sortedDocComments.length === 0) return;
+    const markdown = buildDocReviewMarkdown(
+      sortedDocComments,
+      docReviewLabels(sortedDocComments.length),
+      currentOutdatedIds,
+    );
+    void copyTextToClipboard(markdown).then(
+      () => toast.success(t("diff.reviewCopied")),
+      (error) => toast.error(String(error)),
+    );
+  }, [sortedDocComments, docReviewLabels, currentOutdatedIds, t]);
+  const submitDocReview = useCallback(async () => {
+    if (!review || !review.canSubmit || sortedDocComments.length === 0) return;
+    const submitted = [...sortedDocComments];
+    const content = buildDocReviewContent(
+      submitted,
+      docReviewLabels(submitted.length),
+      currentOutdatedIds,
+    );
+    setSubmittingReview(true);
+    try {
+      await review.onSubmit(content);
+      updateDocComments(() => []);
+      toast.success(t("files.reviewLoaded", { count: submitted.length }), {
+        action: {
+          label: t("diff.undoSubmit"),
+          onClick: () =>
+            updateDocComments((previous) => [
+              ...submitted,
+              ...previous.filter(
+                (item) => !submitted.some((old) => old.id === item.id),
+              ),
+            ]),
+        },
+      });
+    } catch {
+      // onSubmit already reports error toast.
+    } finally {
+      setSubmittingReview(false);
+    }
+  }, [
+    review,
+    sortedDocComments,
+    docReviewLabels,
+    currentOutdatedIds,
+    updateDocComments,
+    t,
+  ]);
   useEntryChanges((change) => {
     setFile((current) => relocateEntry(current, change));
     setDirectory((current) => relocateEntry(current, change));
@@ -248,6 +420,79 @@ export function Files({
       <Folders />
     </ToolbarButton>
   );
+  const jumpToDocComment = useCallback(
+    (id: string) => {
+      const comment = docComments.find((item) => item.id === id);
+      if (!comment) return;
+      setPreview(true);
+      if (comment.fileKey !== currentFileKey) {
+        if (comment.isHost && onOpenExternalFile) {
+          const target = hostFileSelection(comment.path);
+          if (target) {
+            onOpenExternalFile({ ...target, source: hostFileSource });
+          }
+        } else {
+          const next = resolveCommentFileSelection(
+            comment,
+            workspaceRoots?.length ? workspaceRoots : scope.roots,
+            scope.roots[0],
+          );
+          if (next) selectFile(next);
+        }
+      }
+      setFocusComment({ id: comment.id, fileKey: comment.fileKey });
+    },
+    [
+      docComments,
+      currentFileKey,
+      onOpenExternalFile,
+      workspaceRoots,
+      scope.roots,
+      setPreview,
+    ],
+  );
+  const docSummaryItems = useMemo<ReviewSummaryItem[]>(
+    () =>
+      sortedDocComments.map((comment) => {
+        const range = formatDocLineRange(comment.startLine, comment.endLine);
+        const meta = comment.section ? `${range} · ${comment.section}` : range;
+        return {
+          id: comment.id,
+          group: comment.path,
+          meta,
+          badge:
+            comment.kind === "remove" ? t("files.reviewKindRemove") : undefined,
+          badgeTone: comment.kind === "remove" ? "destructive" : undefined,
+          outdated: currentOutdatedIds.has(comment.id),
+          body:
+            comment.body.trim() ||
+            comment.quote ||
+            t("files.reviewRemoveDefault"),
+        };
+      }),
+    [sortedDocComments, currentOutdatedIds, t],
+  );
+  const reviewControls =
+    review && !detail && docSummaryItems.length > 0 ? (
+      <ReviewSummaryControls
+        items={docSummaryItems}
+        countLabel={t("files.reviewComments", {
+          count: docSummaryItems.length,
+        })}
+        submitLabel={t("diff.submitReview", { count: docSummaryItems.length })}
+        copyLabel={t("diff.copyReview")}
+        clearLabel={t("diff.clearComments")}
+        outdatedLabel={t("diff.commentOutdated")}
+        deleteLabel={t("diff.deleteComment")}
+        submitting={submittingReview}
+        canSubmit={review.canSubmit}
+        onJump={jumpToDocComment}
+        onDelete={deleteDocComment}
+        onClearAll={clearDocComments}
+        onCopy={copyDocReview}
+        onSubmit={() => void submitDocReview()}
+      />
+    ) : null;
   const documentHeader: DocumentHeader | undefined =
     detail && ((document) => detail.header(treeToggle, document));
   const navigation = !host && !detail && (
@@ -312,6 +557,23 @@ export function Files({
               onFile={selectFile}
               onDirectoryDetected={revealDirectory}
               onOpenExternalFile={onOpenExternalFile}
+              docReview={
+                review && !detail
+                  ? {
+                      comments: docComments,
+                      focusCommentId:
+                        focusComment && focusComment.fileKey === currentFileKey
+                          ? focusComment.id
+                          : undefined,
+                      controls: reviewControls,
+                      onFocusHandled: handleFocusHandled,
+                      onOutdatedChange: handleOutdatedChange,
+                      onAddComment: addDocComment,
+                      onEditComment: editDocComment,
+                      onDeleteComment: deleteDocComment,
+                    }
+                  : undefined
+              }
             />
           ) : (
             <>
@@ -326,6 +588,7 @@ export function Files({
                   }
                   onFile={selectFile}
                 >
+                  {reviewControls}
                   {navigation}
                 </FileToolbar>
               )}
@@ -363,6 +626,7 @@ function FilePreview({
   onFile,
   onDirectoryDetected,
   onOpenExternalFile,
+  docReview,
 }: {
   file: FileSelection;
   dark: boolean;
@@ -377,6 +641,16 @@ function FilePreview({
   onFile: (file: FileSelection, created?: boolean) => void;
   onDirectoryDetected?: (directory: DirectorySelection) => void;
   onOpenExternalFile?: (file: ExternalFileSelection) => void;
+  docReview?: {
+    comments: readonly DocComment[];
+    focusCommentId?: string;
+    controls: ReactNode;
+    onFocusHandled: () => void;
+    onOutdatedChange: (ids: ReadonlySet<string>) => void;
+    onAddComment: (comment: DocComment) => void;
+    onEditComment: (id: string, kind: DocCommentKind, body: string) => void;
+    onDeleteComment: (id: string) => void;
+  };
 }) {
   const { t } = useTranslation();
   const hostRuntime = useHost();
@@ -492,6 +766,39 @@ function FilePreview({
     }
   };
   const fullPath = (host ? data?.path : undefined) || absoluteFilePath(file);
+  const activeFileKey = docFileKey(source, file);
+  const activeDisplayPath = docDisplayPath(source, file);
+  const fileComments = useMemo(
+    () =>
+      docReview
+        ? docReview.comments.filter((item) => item.fileKey === activeFileKey)
+        : [],
+    [docReview, activeFileKey],
+  );
+  const fileOutdatedIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!docReview || kind !== "markdown" || text === undefined) return ids;
+    for (const comment of fileComments) {
+      if (isDocCommentOutdated(comment, text)) ids.add(comment.id);
+    }
+    return ids;
+  }, [docReview, kind, text, fileComments]);
+  const onOutdatedChange = docReview?.onOutdatedChange;
+  useEffect(() => {
+    onOutdatedChange?.(fileOutdatedIds);
+  }, [onOutdatedChange, fileOutdatedIds]);
+  const frontmatterMatch =
+    kind === "markdown" && isSkillEntry(source, path)
+      ? /^\uFEFF?---[ \t]*\r?\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(
+          text ?? "",
+        )
+      : null;
+  const markdownText = frontmatterMatch
+    ? (text ?? "").slice(frontmatterMatch[0].length)
+    : (text ?? "");
+  const markdownLineOffset = frontmatterMatch
+    ? frontmatterMatch[0].split(/\r?\n/).length - 1
+    : 0;
   const canOpenNative = native && !hostRuntime.isRemote && !fullPath.startsWith("~");
   const readOnly = isDirectory
     ? fileReadOnly(source)
@@ -569,6 +876,7 @@ function FilePreview({
         onFile={onFile}
       >
         {status}
+        {docReview?.controls}
         {(canPopOutHtml || canPopOutVideo) && (
           <ToolbarButton
             label={t("popout.openInNewWindow")}
@@ -785,20 +1093,41 @@ function FilePreview({
                   className="file-markdown"
                   aria-label={t("files.preview")}
                 >
-                  <MarkdownPreview
-                    file={file}
-                    text={
-                      isSkillEntry(source, path)
-                        ? (text ?? "").replace(
-                            /^\uFEFF?---[ \t]*\r?\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/,
-                            "",
-                          )
-                        : (text ?? "")
-                    }
-                    workspaceRoots={workspaceRoots}
-                    onFile={onFile}
-                    onOpenExternalFile={onOpenExternalFile}
-                  />
+                  {docReview ? (
+                    <MarkdownReviewLayer
+                      fileKey={activeFileKey}
+                      path={activeDisplayPath}
+                      rootId={host ? undefined : root.id}
+                      rootPath={host ? undefined : root.path}
+                      isHost={host}
+                      sourceText={text ?? ""}
+                      comments={fileComments}
+                      outdatedIds={fileOutdatedIds}
+                      focusCommentId={docReview.focusCommentId}
+                      onFocusHandled={docReview.onFocusHandled}
+                      onAddComment={docReview.onAddComment}
+                      onEditComment={docReview.onEditComment}
+                      onDeleteComment={docReview.onDeleteComment}
+                    >
+                      <MarkdownPreview
+                        file={file}
+                        text={markdownText}
+                        lineOffset={markdownLineOffset}
+                        workspaceRoots={workspaceRoots}
+                        onFile={onFile}
+                        onOpenExternalFile={onOpenExternalFile}
+                      />
+                    </MarkdownReviewLayer>
+                  ) : (
+                    <MarkdownPreview
+                      file={file}
+                      text={markdownText}
+                      lineOffset={markdownLineOffset}
+                      workspaceRoots={workspaceRoots}
+                      onFile={onFile}
+                      onOpenExternalFile={onOpenExternalFile}
+                    />
+                  )}
                 </article>
               )}
               {showPreview && kind === "html" && !draft && !data.truncated ? (

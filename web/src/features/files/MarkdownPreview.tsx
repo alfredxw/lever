@@ -1,7 +1,14 @@
-import { useMemo, useState, type ImgHTMLAttributes } from "react";
+import {
+  useMemo,
+  useState,
+  type ComponentPropsWithoutRef,
+  type ComponentType,
+  type ImgHTMLAttributes,
+} from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
+  defaultComponents,
   defaultRehypePlugins,
   type Components,
   type StreamdownProps,
@@ -12,8 +19,11 @@ import type { Root } from "@/api/types.gen";
 import { CodeSnippet } from "@/components/ai-elements/code-block";
 import { MermaidBlock } from "@/components/ai-elements/mermaid-block";
 import { MessageResponse } from "@/components/ai-elements/message-response";
+import { ResponseTable } from "@/components/ai-elements/response-table";
 import { Button } from "@/components/ui/button";
 import { chatFileTarget } from "@/features/chat/chatFileLinks";
+import { cn } from "@/lib/utils";
+import { DocReviewBlock, useDocReviewContext } from "./MarkdownReviewLayer";
 import { fileURL } from "./fileDrafts";
 import {
   absoluteFilePath,
@@ -40,7 +50,24 @@ type MarkdownNode = {
   tagName?: string;
   properties?: Record<string, unknown>;
   children?: MarkdownNode[];
+  position?: {
+    start?: { line?: number };
+    end?: { line?: number };
+  };
 };
+
+function blockSourceLines(
+  node: MarkdownNode | undefined,
+  lineOffset: number,
+): { startLine?: number; endLine?: number } {
+  const start = node?.position?.start?.line;
+  if (!start || start <= 0) return {};
+  const end = node?.position?.end?.line ?? start;
+  return {
+    startLine: start + lineOffset,
+    endLine: Math.max(start, end) + lineOffset,
+  };
+}
 
 const urlProperty: Record<string, string | undefined> = {
   a: "href",
@@ -119,12 +146,14 @@ function documentDirectory(root: Root, path: string) {
 export function MarkdownPreview({
   file: { root, path },
   text,
+  lineOffset = 0,
   workspaceRoots,
   onFile,
   onOpenExternalFile,
 }: {
   file: FileSelection;
   text: string;
+  lineOffset?: number;
   workspaceRoots?: Root[];
   onFile: (file: FileSelection) => void;
   onOpenExternalFile?: (file: ExternalFileSelection) => void;
@@ -134,6 +163,7 @@ export function MarkdownPreview({
       root={root}
       path={path}
       text={text}
+      lineOffset={lineOffset}
       workspaceRoots={workspaceRoots}
       onFile={onFile}
       onOpenExternalFile={onOpenExternalFile}
@@ -146,6 +176,7 @@ function MarkdownDocument({
   root,
   path,
   text,
+  lineOffset = 0,
   workspaceRoots,
   onFile,
   onOpenExternalFile,
@@ -154,6 +185,7 @@ function MarkdownDocument({
   root: Root;
   path: string;
   text: string;
+  lineOffset?: number;
   workspaceRoots?: Root[];
   onFile: (file: FileSelection) => void;
   onOpenExternalFile?: (file: ExternalFileSelection) => void;
@@ -161,6 +193,7 @@ function MarkdownDocument({
 }) {
   const hostRuntime = useHost();
   const fileSource = useFileSource();
+  const reviewEnabled = Boolean(useDocReviewContext());
   const components = useMemo<Components>(() => {
     const hostImageURL = (imagePath: string, fragment = "") =>
       hostRuntime.apiUrl(
@@ -249,8 +282,74 @@ function MarkdownDocument({
       return null;
     };
 
+    const wrapBlock = <Tag extends "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote">(
+      tag: Tag,
+    ) => {
+      const Base = defaultComponents[tag] as ComponentType<
+        ComponentPropsWithoutRef<Tag> & { node?: MarkdownNode }
+      >;
+      return ({
+        node,
+        ...props
+      }: ComponentPropsWithoutRef<Tag> & { node?: MarkdownNode }) => {
+        const range = blockSourceLines(node, lineOffset);
+        return (
+          <DocReviewBlock startLine={range.startLine} endLine={range.endLine}>
+            <Base {...(props as ComponentPropsWithoutRef<Tag>)} node={node} />
+          </DocReviewBlock>
+        );
+      };
+    };
+
+    const reviewBlockComponents: Components = reviewEnabled
+      ? {
+          h1: wrapBlock("h1"),
+          h2: wrapBlock("h2"),
+          h3: wrapBlock("h3"),
+          h4: wrapBlock("h4"),
+          h5: wrapBlock("h5"),
+          h6: wrapBlock("h6"),
+          blockquote: wrapBlock("blockquote"),
+          li: ({
+            node,
+            className,
+            children,
+            ...props
+          }: ComponentPropsWithoutRef<"li"> & { node?: MarkdownNode }) => {
+            const range = blockSourceLines(node, lineOffset);
+            return (
+              <DocReviewBlock
+                as="li"
+                startLine={range.startLine}
+                endLine={range.endLine}
+                className={cn("py-1 [&>p]:inline", className)}
+                data-streamdown="list-item"
+                {...(props as ComponentPropsWithoutRef<"div">)}
+              >
+                {children}
+              </DocReviewBlock>
+            );
+          },
+          table: ({
+            node,
+            ...props
+          }: ComponentPropsWithoutRef<"table"> & { node?: MarkdownNode }) => {
+            const range = blockSourceLines(node, lineOffset);
+            return (
+              <DocReviewBlock
+                startLine={range.startLine}
+                endLine={range.endLine}
+              >
+                <ResponseTable {...props} />
+              </DocReviewBlock>
+            );
+          },
+        }
+      : {};
+
     return {
-      code: ({ children, className }) => {
+      ...reviewBlockComponents,
+      code: ({ children, className, node }) => {
         const code = String(children ?? "");
         const language = className?.replace(/^language-/, "") || "text";
         if (allowCarousel && language.toLowerCase() === "carousel") {
@@ -271,14 +370,30 @@ function MarkdownDocument({
             );
           }
         }
-        return language.toLowerCase() === "mermaid" ? (
-          <MermaidBlock code={code} />
-        ) : (
-          <CodeSnippet code={code} language={language} />
+        const block =
+          language.toLowerCase() === "mermaid" ? (
+            <MermaidBlock code={code} />
+          ) : (
+            <CodeSnippet code={code} language={language} />
+          );
+        if (!reviewEnabled) return block;
+        const range = blockSourceLines(node as MarkdownNode | undefined, lineOffset);
+        return (
+          <DocReviewBlock startLine={range.startLine} endLine={range.endLine}>
+            {block}
+          </DocReviewBlock>
         );
       },
       // Preserve HTML paragraph attributes, including image alignment.
-      p: ({ node: _node, ...props }) => <p {...props} />,
+      p: ({ node, ...props }) => {
+        if (!reviewEnabled) return <p {...props} />;
+        const range = blockSourceLines(node as MarkdownNode | undefined, lineOffset);
+        return (
+          <DocReviewBlock startLine={range.startLine} endLine={range.endLine}>
+            <p {...props} />
+          </DocReviewBlock>
+        );
+      },
       img: ({ src, alt, node: _node, ...props }) => {
         const source = imageURL(src);
         return source ? (
@@ -342,6 +457,8 @@ function MarkdownDocument({
     fileSource,
     root,
     path,
+    lineOffset,
+    reviewEnabled,
     workspaceRoots,
     onFile,
     onOpenExternalFile,

@@ -8877,6 +8877,131 @@ button.topic-work-title:focus-visible {
   padding: 6px 12px;
   border-top: 1px solid var(--border);
 }
+.doc-review-surface {
+  position: relative;
+}
+.doc-review-block {
+  position: relative;
+  padding: 4px 32px 4px 12px;
+  margin-inline: -12px;
+  border-radius: var(--radius-md);
+  border-left: 2px solid transparent;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.doc-review-block:has(> :is(h1, h2, h3, h4, h5, h6)) {
+  margin-top: 1.25rem;
+}
+.doc-review-block:first-child:has(> :is(h1, h2, h3, h4, h5, h6)) {
+  margin-top: 0;
+}
+.doc-review-block > :is(h1, h2, h3, h4, h5, h6) {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+.doc-review-block:hover {
+  background: color-mix(in srgb, var(--foreground) 3%, transparent);
+}
+.doc-review-block.is-annotated {
+  border-left-color: var(--status-attention);
+  background: color-mix(in srgb, var(--status-attention) 6%, transparent);
+}
+.doc-review-block.has-remove {
+  border-left-color: var(--destructive);
+  background: color-mix(in srgb, var(--destructive) 6%, transparent);
+}
+.doc-annotation-card {
+  background: var(--background);
+}
+.dark .doc-annotation-card {
+  background: var(--card);
+}
+.doc-review-block.doc-review-flash,
+.doc-annotation-card.doc-review-flash {
+  background: color-mix(in srgb, var(--status-attention) 16%, transparent);
+}
+.doc-review-gutter-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted-foreground);
+  opacity: 0;
+  transition:
+    opacity 120ms ease,
+    background-color 120ms ease,
+    color 120ms ease;
+}
+.doc-review-block:is(:hover, :focus-within, .is-composing)
+  > .doc-review-gutter-btn {
+  opacity: 1;
+}
+.doc-review-gutter-btn:hover {
+  background: var(--control-hover);
+  color: var(--foreground);
+}
+.doc-review-gutter-btn:focus-visible {
+  background: var(--control-focus);
+  color: var(--foreground);
+}
+.doc-annotation-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  font-family: var(--font-sans);
+  font-style: normal;
+  font-weight: 400;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: normal;
+}
+.doc-annotation-quote {
+  padding-left: 8px;
+  border-left: 2px solid var(--border);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.doc-review-badge-remove {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--destructive) 12%, transparent);
+  color: var(--destructive);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 16px;
+}
+.doc-selection-toolbar {
+  position: fixed;
+  z-index: 60;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+}
+::highlight(lever-doc-comment) {
+  background-color: color-mix(in srgb, var(--status-attention) 22%, transparent);
+  color: inherit;
+}
+::highlight(lever-doc-remove) {
+  background-color: color-mix(in srgb, var(--destructive) 20%, transparent);
+  color: inherit;
+  text-decoration: line-through;
+}
 .file-search-summary,
 .file-search-footnote {
   padding: 4px 8px 12px;
