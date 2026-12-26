@@ -157,6 +157,8 @@ final class LiveActivityCoordinator {
     private var startRetryAfter = Date.distantPast
     private var retryAfterById: [String: Date] = [:]
     private var observersStarted = false
+    private var protectedDataObserver: NSObjectProtocol? = nil
+    private var pendingStartToken: Data? = nil
 
     private(set) var diagnostics = LiveActivityDiagnostics()
     var onDiagnosticsChanged: ((LiveActivityDiagnostics) -> Void)?
@@ -279,6 +281,20 @@ final class LiveActivityCoordinator {
         observersStarted = true
 
         LeverBridge.shared.start()
+
+        if protectedDataObserver == nil {
+            protectedDataObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, let token = self.pendingStartToken else { return }
+                    self.pendingStartToken = nil
+                    await self.registerStartTokenWithRetry(token)
+                }
+            }
+        }
 
         activityUpdatesTask = Task { [weak self] in
             for await activity in Live.activityUpdates {
@@ -616,9 +632,21 @@ final class LiveActivityCoordinator {
             publishDiagnostics()
             return
         }
+        // Defer Keychain reads when launched Before First Unlock (BFU) so we wait
+        // for `protectedDataDidBecomeAvailableNotification` instead of probing a locked keychain.
+        if !UIApplication.shared.isProtectedDataAvailable {
+            pendingStartToken = token
+            return
+        }
         await withBackgroundTask(name: "lever.la.start-token") {
-            let status = try? await LeverBridge.shared.status()
-            guard status?.paired == true else { return }
+            let status: CoreStatus
+            do {
+                status = try await LeverBridge.shared.status()
+            } catch {
+                self.pendingStartToken = token
+                return
+            }
+            guard status.paired else { return }
             let delays: [UInt64] = [0, 2_000_000_000, 5_000_000_000]
             let limit = max(1, min(maxAttempts, delays.count))
             var lastErr: Error?

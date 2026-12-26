@@ -879,6 +879,8 @@ private struct RootContainerView: View {
                             .tint(LeverTheme.inkSecondary)
                     }
                 }
+            } else if let storageError = store.credentialStorageError {
+                CredentialStorageRecoveryView(store: store, errorMessage: storageError)
             } else if !store.isPaired {
                 PairingView(store: store)
             } else {
@@ -1669,5 +1671,84 @@ struct LeverBrandMark: View {
                 RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
                     .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5)
             )
+    }
+}
+
+private struct CredentialStorageRecoveryView: View {
+    @Bindable var store: LeverStore
+    let errorMessage: String
+    @State private var showResetConfirm = false
+
+    var body: some View {
+        ZStack {
+            LeverTheme.canvas.ignoresSafeArea()
+            VStack(spacing: 20) {
+                LeverBrandMark(size: 58)
+
+                VStack(spacing: 8) {
+                    Text(L("无法读取系统钥匙串凭证", "Unable to Access Keychain Credentials"))
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .multilineTextAlignment(.center)
+                    Text(errorMessage)
+                        .font(.system(size: 14))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .multilineTextAlignment(.center)
+                    Text(
+                        L(
+                            "为保护已配对的电脑与设备身份，Lever 不会在钥匙串暂不可用时覆盖原有配对信息。请先解锁设备后重试。",
+                            "To protect your paired computers and device identity, Lever will not overwrite existing credentials while secure storage is unavailable. Unlock your device and retry."
+                        )
+                    )
+                    .font(.system(size: 13))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 28)
+
+                LiquidGlassGroup(spacing: 12) {
+                    VStack(spacing: 10) {
+                        LiquidGlassProminentButton(
+                            title: L("重试读取", "Retry"),
+                            systemImage: "arrow.clockwise",
+                            size: .md,
+                            isLoading: store.isRetryingCredentialStorage,
+                            fullWidth: true
+                        ) {
+                            Task { await store.retryCredentialStorageBootstrap() }
+                        }
+
+                        LiquidGlassCapsuleButton(
+                            title: L("重置本地凭证并重新配对", "Reset Local Credentials"),
+                            systemImage: "trash",
+                            size: .md,
+                            role: .destructive,
+                            fullWidth: true
+                        ) {
+                            showResetConfirm = true
+                        }
+                        .disabled(store.isRetryingCredentialStorage)
+                    }
+                    .padding(.horizontal, 28)
+                }
+            }
+            .frame(maxWidth: 420)
+        }
+        .alert(
+            L("重置本地凭证？", "Reset Local Credentials?"),
+            isPresented: $showResetConfirm
+        ) {
+            Button(L("取消", "Cancel"), role: .cancel) {}
+            Button(L("确认重置", "Reset"), role: .destructive) {
+                Task { await store.resetCorruptedLocalCredentials() }
+            }
+        } message: {
+            Text(
+                L(
+                    "仅当重试仍无法恢复时使用。将清除本机保存的配对记录与本地缓存，之后需要重新配对电脑或重新登录 Lever Cloud。",
+                    "Use only if retrying cannot recover access. This clears local pairings and caches on this device, and you will need to pair or sign in again."
+                )
+            )
+        }
     }
 }

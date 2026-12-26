@@ -145,7 +145,11 @@ object LeverBridge {
         LeverCoreNative.nativeSetPlatform("android", AndroidMulticastDiscoveryHelper.defaultDeviceName())
         LeverCoreNative.nativeInit(
             object : LeverCoreCallbacks {
-                override fun onSecretGet(key: String): String? = store.get(key)
+                override fun onSecretGet(key: String): NativeSecretReadResult = when (val res = store.read(key)) {
+                    is SecretReadResult.Found -> NativeSecretReadResult(NativeSecretReadResult.STATUS_OK, res.value)
+                    SecretReadResult.NotFound -> NativeSecretReadResult(NativeSecretReadResult.STATUS_NOT_FOUND, null)
+                    is SecretReadResult.Unavailable -> NativeSecretReadResult(NativeSecretReadResult.STATUS_TRANSIENT_ERROR, null)
+                }
                 override fun onSecretSet(key: String, value: String): Boolean = store.set(key, value)
                 override fun onSecretDelete(key: String): Boolean = store.delete(key)
                 override fun onEvent(kind: String, payload: String) {
@@ -408,6 +412,10 @@ object LeverBridge {
 
     suspend fun prepareReconnect(forceRestart: Boolean = false) = withContext(Dispatchers.IO) {
         LeverCoreNative.nativePrepareReconnect(forceRestart)
+    }
+
+    suspend fun clearSecretCache() = withContext(Dispatchers.IO) {
+        LeverCoreNative.nativeClearSecretCache()
     }
 
     suspend fun registerPushToken(token: String) = withContext(Dispatchers.IO) {

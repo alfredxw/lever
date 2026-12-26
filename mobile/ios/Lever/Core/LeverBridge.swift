@@ -110,11 +110,20 @@ final class LeverBridge: @unchecked Sendable {
         lock.unlock()
         guard !already else { return }
 
-        let getFn: lever_secret_get_fn = { keyPtr in
-            guard let keyPtr else { return nil }
+        let getFn: lever_secret_get_fn = { keyPtr, outValPtr in
+            outValPtr?.pointee = nil
+            guard let keyPtr else { return LEVER_SECRET_TRANSIENT_ERR }
             let key = String(cString: keyPtr)
-            guard let value = KeychainStore.shared.get(key) else { return nil }
-            return strdup(value)
+            switch KeychainStore.shared.read(key) {
+            case .found(let value):
+                guard let dup = strdup(value) else { return LEVER_SECRET_TRANSIENT_ERR }
+                outValPtr?.pointee = dup
+                return LEVER_SECRET_OK
+            case .notFound:
+                return LEVER_SECRET_NOT_FOUND
+            case .unavailable:
+                return LEVER_SECRET_TRANSIENT_ERR
+            }
         }
         let setFn: lever_secret_set_fn = { keyPtr, valPtr in
             guard let keyPtr, let valPtr else { return -1 }
@@ -423,6 +432,12 @@ final class LeverBridge: @unchecked Sendable {
     func prepareReconnect(forceRestart: Bool = false) async {
         await runLifecycle {
             LeverCore_PrepareReconnect(forceRestart ? 1 : 0)
+        }
+    }
+
+    func clearSecretCache() async {
+        await runLifecycle {
+            LeverCore_ClearSecretCache()
         }
     }
 

@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -507,5 +508,159 @@ func TestJoinMobileCloudInviteRefusesOverwriteWhenSignedIn(t *testing.T) {
 	after := c.loadMobileCloudConfig()
 	if after.AccountID != "acc-A" || after.AccessToken != "tok-alice" || !bytes.Equal(after.PinnedRootPub, rootPubA) {
 		t.Fatalf("existing cloud account config was modified: %+v", after)
+	}
+}
+
+// TestSecretUnavailableFailsClosedAndRecoversOnUnlock verifies that transient
+// Keychain/Keystore unavailability (e.g. iOS BFU errSecInteractionNotAllowed or
+// Android Keystore HAL hiccup) is never cached as missing, never reported as
+// unpaired, never triggers identity/credential overwrite, and recovers cleanly
+// once the store becomes readable again.
+func TestSecretUnavailableFailsClosedAndRecoversOnUnlock(t *testing.T) {
+	c := newCore()
+	_, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hostPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	hostID := p.NewID()
+	ctrlID := p.NewID()
+
+	var accounts multinode.Accounts
+	if err := accounts.UpsertDirectPeer(p.ClientState{
+		Direct: true,
+		Membership: p.Membership{
+			Role:     p.Controller,
+			DeviceID: ctrlID,
+			UserID:   "local",
+			SpaceID:  hostID,
+			Hub:      p.Identity{ID: hostID, PublicKey: hostPub},
+		},
+		Key:          ctrlPriv,
+		DirectGrant:  "grant-original",
+		LANAddr:      "127.0.0.1:4778",
+		HostName:     "Work Mac",
+		HostPlatform: "darwin",
+	}); err != nil {
+		t.Fatalf("seed accounts: %v", err)
+	}
+	rawAccounts, _ := json.Marshal(accounts)
+	rawCloud, _ := json.Marshal(mobileCloudConfig{
+		Enabled:         true,
+		ControlPlaneURL: "https://api.lever.wang",
+		AccountID:       "acc-1",
+		AccessToken:     "tok-real",
+		RefreshToken:    "ref-real",
+		Registered:      true,
+		Endorsed:        true,
+	})
+	rawGrants, _ := json.Marshal(map[string]string{"direct:" + hostID: "saved-grant"})
+	rawPush, _ := json.Marshal(pushPreference{
+		DeviceID: ctrlID,
+		Token:    "apns-tok",
+		Key:      bytes.Repeat([]byte{0x42}, 32),
+	})
+
+	var locked atomic.Bool
+	locked.Store(true)
+	var mu sync.Mutex
+	backing := map[string][]byte{
+		accountKey:           rawAccounts,
+		mobileCloudConfigKey: rawCloud,
+		grantsKey:            rawGrants,
+		pushKey:              rawPush,
+	}
+	var setCalls atomic.Int32
+
+	c.cbMu.Lock()
+	c.secretGetHook = func(key string) ([]byte, error) {
+		if locked.Load() {
+			return nil, errSecretUnavailable
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		val, ok := backing[key]
+		if !ok {
+			return nil, errSecretNotFound
+		}
+		return append([]byte(nil), val...), nil
+	}
+	c.secretSetHook = func(key string, val []byte) error {
+		setCalls.Add(1)
+		if locked.Load() {
+			return errors.New("keychain locked")
+		}
+		mu.Lock()
+		backing[key] = append([]byte(nil), val...)
+		mu.Unlock()
+		return nil
+	}
+	c.secretDelHook = func(key string) error {
+		mu.Lock()
+		delete(backing, key)
+		mu.Unlock()
+		return nil
+	}
+	c.cbMu.Unlock()
+
+	// 1. While locked (BFU / Keystore unavailable), statusPayload must fail closed
+	// with HTTP 503 instead of reporting {"paired": false}.
+	if payload, err := c.statusPayload(); err == nil {
+		t.Fatalf("expected 503 error while storage unavailable, got payload=%+v", payload)
+	} else {
+		var he *p.HTTPError
+		if !errors.As(err, &he) || he.Status != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 HTTPError, got %T %v", err, err)
+		}
+	}
+
+	// 2. Write / identity / demo flows must all fail closed and never mint a new
+	// identity or overwrite existing credentials.
+	if _, err := c.loadOrCreateMobileIdentity(); !errors.Is(err, errSecretUnavailable) {
+		t.Fatalf("expected errSecretUnavailable from loadOrCreateMobileIdentity, got %v", err)
+	}
+	if err := c.pair("leverdevice://pair?addr=127.0.0.1:4778&code=123456", "iPhone"); !errors.Is(err, errSecretUnavailable) {
+		t.Fatalf("expected errSecretUnavailable from pair, got %v", err)
+	}
+	if _, err := c.patchMobileCloudConfig(func(cfg *mobileCloudConfig) bool {
+		cfg.DisplayName = "ShouldNotWrite"
+		return true
+	}); !errors.Is(err, errSecretUnavailable) {
+		t.Fatalf("expected errSecretUnavailable from patchMobileCloudConfig, got %v", err)
+	}
+	if err := c.enterDemoMode(); !errors.Is(err, errSecretUnavailable) {
+		t.Fatalf("expected errSecretUnavailable from enterDemoMode, got %v", err)
+	}
+	if setCalls.Load() != 0 {
+		t.Fatalf("expected zero secretSet calls while storage unavailable, got %d", setCalls.Load())
+	}
+
+	// 3. Once the device unlocks, statusPayload immediately recovers paired=true
+	// without restarting the process and preserves the original controller identity.
+	locked.Store(false)
+	payload, err := c.statusPayload()
+	if err != nil {
+		t.Fatalf("expected statusPayload recovery after unlock, got err=%v", err)
+	}
+	if paired, _ := payload["paired"].(bool); !paired {
+		t.Fatalf("expected paired=true after unlock, got %+v", payload)
+	}
+	if gotDev, _ := payload["deviceId"].(string); gotDev != ctrlID {
+		t.Fatalf("expected original deviceId %q, got %q", ctrlID, gotDev)
+	}
+	if id, err := c.loadOrCreateMobileIdentity(); err != nil || id.ID != ctrlID || !bytes.Equal(id.PrivateKey, ctrlPriv) {
+		t.Fatalf("expected original identity after unlock, got id=%q err=%v", id.ID, err)
+	}
+
+	// 4. Clearing the cache after native reset drops the cached positive entry
+	// so statusPayload cleanly reports paired=false on definite NOT_FOUND.
+	mu.Lock()
+	clear(backing)
+	mu.Unlock()
+	c.clearSecretCache()
+
+	afterReset, err := c.statusPayload()
+	if err != nil {
+		t.Fatalf("expected clean unpaired status after reset, got err=%v", err)
+	}
+	if paired, _ := afterReset["paired"].(bool); paired {
+		t.Fatalf("expected paired=false after reset, got %+v", afterReset)
 	}
 }

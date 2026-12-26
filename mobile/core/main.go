@@ -16,15 +16,20 @@ typedef struct {
     int64_t length;
 } lever_binary_result;
 
-typedef char* (*lever_secret_get_fn)(const char* key);
+#define LEVER_SECRET_OK              0
+#define LEVER_SECRET_NOT_FOUND       1
+#define LEVER_SECRET_TRANSIENT_ERR  -1
+
+typedef int   (*lever_secret_get_fn)(const char* key, char** out_value);
 typedef int   (*lever_secret_set_fn)(const char* key, const char* value);
 typedef int   (*lever_secret_del_fn)(const char* key);
 typedef void  (*lever_event_fn)(const char* kind, const char* payload);
 typedef void  (*lever_free_fn)(char* ptr);
 typedef void  (*lever_discover_hook_fn)(void);
 
-static char* lever_call_secret_get(lever_secret_get_fn fn, const char* key) {
-    return fn ? fn(key) : NULL;
+static int lever_call_secret_get(lever_secret_get_fn fn, const char* key, char** out_value) {
+    if (out_value) *out_value = NULL;
+    return fn ? fn(key, out_value) : LEVER_SECRET_TRANSIENT_ERR;
 }
 static int lever_call_secret_set(lever_secret_set_fn fn, const char* key, const char* val) {
     return fn ? fn(key, val) : -1;
@@ -78,7 +83,10 @@ const (
 	pushKey    = "push-controller-v1"
 )
 
-var errSecretNotFound = errors.New("secret not found")
+var (
+	errSecretNotFound    = errors.New("secret not found")
+	errSecretUnavailable = errors.New("secret store temporarily unavailable")
+)
 
 type pushPreference struct {
 	DeviceID               string `json:"deviceId"`
@@ -115,7 +123,6 @@ type core struct {
 
 	secretCacheMu  sync.RWMutex
 	secretCache    map[string][]byte
-	secretMissing  map[string]bool
 	secretCacheGen uint64
 
 	cloudCfgMu          sync.Mutex
@@ -245,11 +252,10 @@ var instance = newCore()
 
 func newCore() *core {
 	c := &core{
-		watchGen:      1,
-		memStore:      map[string]string{},
-		secretCache:   map[string][]byte{},
-		secretMissing: map[string]bool{},
-		reqCancels:    map[uint64]context.CancelFunc{},
+		watchGen:    1,
+		memStore:    map[string]string{},
+		secretCache: map[string][]byte{},
+		reqCancels:  map[uint64]context.CancelFunc{},
 	}
 	c.lan.LoadGrant = c.loadGrant
 	c.lan.SaveGrant = c.saveGrant
@@ -317,52 +323,41 @@ func (c *core) secretGet(key string) ([]byte, error) {
 		c.secretCacheMu.RUnlock()
 		return out, nil
 	}
-	if c.secretMissing[key] {
-		c.secretCacheMu.RUnlock()
-		return nil, errSecretNotFound
-	}
 	gen := c.secretCacheGen
 	c.secretCacheMu.RUnlock()
 
 	var raw []byte
-	var missErr error
 	if hook != nil {
 		var err error
 		raw, err = hook(key)
 		if err != nil {
-			if errors.Is(err, errSecretNotFound) {
-				missErr = err
-			} else {
-				return nil, err
-			}
+			return nil, err
 		}
 	} else {
 		ck := C.CString(key)
 		defer C.free(unsafe.Pointer(ck))
-		out := C.lever_call_secret_get(fn, ck)
-		if out == nil {
-			missErr = errSecretNotFound
-		} else {
-			val := C.GoString(out)
-			if freeFn != nil {
-				C.lever_call_free(freeFn, out)
-			} else {
-				C.free(unsafe.Pointer(out))
-			}
-			raw = []byte(val)
+		var out *C.char
+		rc := C.lever_call_secret_get(fn, ck, &out)
+		if out != nil {
+			defer func() {
+				if freeFn != nil {
+					C.lever_call_free(freeFn, out)
+				} else {
+					C.free(unsafe.Pointer(out))
+				}
+			}()
 		}
-	}
-
-	if missErr != nil {
-		c.secretCacheMu.Lock()
-		if c.secretCacheGen == gen {
-			if c.secretMissing == nil {
-				c.secretMissing = map[string]bool{}
+		switch rc {
+		case C.LEVER_SECRET_OK:
+			if out == nil {
+				return nil, errSecretUnavailable
 			}
-			c.secretMissing[key] = true
+			raw = []byte(C.GoString(out))
+		case C.LEVER_SECRET_NOT_FOUND:
+			return nil, errSecretNotFound
+		default:
+			return nil, errSecretUnavailable
 		}
-		c.secretCacheMu.Unlock()
-		return nil, missErr
 	}
 
 	c.secretCacheMu.Lock()
@@ -371,7 +366,6 @@ func (c *core) secretGet(key string) ([]byte, error) {
 			c.secretCache = map[string][]byte{}
 		}
 		c.secretCache[key] = append([]byte(nil), raw...)
-		delete(c.secretMissing, key)
 	}
 	c.secretCacheMu.Unlock()
 	return raw, nil
@@ -407,7 +401,6 @@ func (c *core) secretSet(key string, val []byte) error {
 		c.secretCache = map[string][]byte{}
 	}
 	c.secretCache[key] = append([]byte(nil), val...)
-	delete(c.secretMissing, key)
 	c.secretCacheMu.Unlock()
 	return nil
 }
@@ -437,12 +430,49 @@ func (c *core) secretDelete(key string) error {
 	c.secretCacheMu.Lock()
 	c.secretCacheGen++
 	delete(c.secretCache, key)
-	if c.secretMissing == nil {
-		c.secretMissing = map[string]bool{}
-	}
-	c.secretMissing[key] = true
 	c.secretCacheMu.Unlock()
 	return nil
+}
+
+func (c *core) clearSecretCache() {
+	c.secretCacheMu.Lock()
+	c.secretCacheGen++
+	clear(c.secretCache)
+	c.secretCacheMu.Unlock()
+
+	c.cloudCfgMu.Lock()
+	c.cloudLeases = nil
+	c.cloudCfgMu.Unlock()
+
+	c.cloudCliMu.Lock()
+	c.cloudCli = nil
+	c.cloudCliBase = ""
+	c.cloudCliDevID = ""
+	c.cloudCliAccountID = ""
+	c.cloudCliMu.Unlock()
+
+	c.cloudStateMu.Lock()
+	c.cloudSessionExpired = false
+	c.cloudStateMu.Unlock()
+
+	c.terminal.Close()
+	c.screen.Close()
+	c.browser.Close()
+	c.ports.CloseAll()
+	c.directory.Clear()
+	c.mu.Lock()
+	if c.stopWatch != nil {
+		c.stopWatch()
+		c.stopWatch = nil
+	}
+	c.watchStopped = false
+	c.closeRealtimeLocked()
+	if c.demo != nil {
+		c.demo.close()
+		c.demo = nil
+	}
+	c.mu.Unlock()
+	c.stopChatWatchStream()
 }
 
 func (c *core) emit(kind, payload string) {
@@ -478,11 +508,25 @@ func (c *core) accounts() (multinode.Accounts, error) {
 	return a, nil
 }
 
-func (c *core) savedGrants() map[string]string {
+func (c *core) savedGrantsErr() (map[string]string, error) {
 	out := map[string]string{}
 	raw, err := c.secretGet(grantsKey)
-	if err == nil {
-		_ = json.Unmarshal(raw, &out)
+	if err != nil {
+		if errors.Is(err, errSecretNotFound) {
+			return out, nil
+		}
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *core) savedGrants() map[string]string {
+	out, err := c.savedGrantsErr()
+	if err != nil {
+		return map[string]string{}
 	}
 	return out
 }
@@ -500,7 +544,10 @@ func (c *core) saveGrant(key, token string) {
 	if err != nil || !a.OwnsRouteKey(key) {
 		return
 	}
-	grants := c.savedGrants()
+	grants, err := c.savedGrantsErr()
+	if err != nil {
+		return
+	}
 	grants[key] = token
 	raw, _ := json.Marshal(grants)
 	_ = c.secretSet(grantsKey, raw)
@@ -2277,11 +2324,25 @@ func (c *core) handlePushRequest(ctx context.Context, accounts multinode.Account
 	return nil, false, nil
 }
 
-func (c *core) pushPreference() pushPreference {
+func (c *core) pushPreferenceErr() (pushPreference, error) {
 	var pref pushPreference
 	raw, err := c.secretGet(pushKey)
-	if err == nil {
-		_ = json.Unmarshal(raw, &pref)
+	if err != nil {
+		if errors.Is(err, errSecretNotFound) {
+			return pref, nil
+		}
+		return pref, err
+	}
+	if err := json.Unmarshal(raw, &pref); err != nil {
+		return pushPreference{}, err
+	}
+	return pref, nil
+}
+
+func (c *core) pushPreference() pushPreference {
+	pref, err := c.pushPreferenceErr()
+	if err != nil {
+		return pushPreference{}
 	}
 	return pref
 }
@@ -2313,7 +2374,11 @@ func (c *core) registerPushToken(token, environment string) error {
 		c.pushMu.Unlock()
 		return accErr
 	}
-	pref := c.pushPreference()
+	pref, prefErr := c.pushPreferenceErr()
+	if prefErr != nil {
+		c.pushMu.Unlock()
+		return prefErr
+	}
 	prefChanged := false
 	if pref.DeviceID != devID || len(pref.Key) != 32 {
 		pref.DeviceID = devID
@@ -2554,8 +2619,12 @@ func LeverCore_Init(
 	instance.secretCacheMu.Lock()
 	instance.secretCacheGen++
 	clear(instance.secretCache)
-	clear(instance.secretMissing)
 	instance.secretCacheMu.Unlock()
+}
+
+//export LeverCore_ClearSecretCache
+func LeverCore_ClearSecretCache() {
+	instance.clearSecretCache()
 }
 
 //export LeverCore_SetPlatform
@@ -2743,17 +2812,35 @@ func LeverCore_Free(ptr *C.char) {
 	}
 }
 
-//export LeverCore_Status
-func LeverCore_Status() *C.char {
-	st, err := instance.accounts()
+func (c *core) statusPayload() (map[string]any, error) {
+	st, err := c.accounts()
 	if err != nil {
-		if instance.isDemoMode() {
-			return okJSON(instance.ensureDemo().demoStatusPayload())
+		if errors.Is(err, errSecretNotFound) {
+			demoActive, demoErr := c.demoModeState()
+			if demoErr != nil {
+				return nil, &p.HTTPError{
+					Status: http.StatusServiceUnavailable,
+					Message: c.tr(
+						"系统安全存储暂不可用，请解锁设备后重试",
+						"Secure credential storage is temporarily unavailable. Unlock your device and retry.",
+					),
+				}
+			}
+			if demoActive {
+				return c.ensureDemo().demoStatusPayload(), nil
+			}
+			return map[string]any{"paired": false}, nil
 		}
-		return okJSON(map[string]any{"paired": false})
+		return nil, &p.HTTPError{
+			Status: http.StatusServiceUnavailable,
+			Message: c.tr(
+				"系统安全存储暂不可用，请解锁设备后重试",
+				"Secure credential storage is temporarily unavailable. Unlock your device and retry.",
+			),
+		}
 	}
-	pref := instance.pushPreference()
-	return okJSON(map[string]any{
+	pref := c.pushPreference()
+	return map[string]any{
 		"paired":         true,
 		"directPeerIds":  st.DirectIDs(),
 		"lanOnlyPeerIds": st.LANOnlyIDs(),
@@ -2767,7 +2854,16 @@ func LeverCore_Status() *C.char {
 		"deviceId":       st.Membership.DeviceID,
 		"userId":         st.Membership.UserID,
 		"pushEnabled":    pref.DeviceID == st.Membership.DeviceID && pref.Token != "",
-	})
+	}, nil
+}
+
+//export LeverCore_Status
+func LeverCore_Status() *C.char {
+	payload, err := instance.statusPayload()
+	if err != nil {
+		return errJSON(err)
+	}
+	return okJSON(payload)
 }
 
 //export LeverCore_ValidPairLink

@@ -1010,12 +1010,16 @@ func TestDirectPeerRealtimeWatchChatNoSpuriousResetWhenConnected(t *testing.T) {
 	}
 }
 
-func TestSecretGetCachesNegativeMiss(t *testing.T) {
+func TestSecretGetCachesPositiveHitsWithoutNegativeCachePoisoning(t *testing.T) {
 	c := newCore()
 	var calls atomic.Int32
 	store := map[string][]byte{}
+	transientErr := false
 	c.secretGetHook = func(key string) ([]byte, error) {
 		calls.Add(1)
+		if transientErr {
+			return nil, errSecretUnavailable
+		}
 		v, ok := store[key]
 		if !ok {
 			return nil, errSecretNotFound
@@ -1031,17 +1035,18 @@ func TestSecretGetCachesNegativeMiss(t *testing.T) {
 		return nil
 	}
 
+	// Definite misses are delegated to the native store without Go-side negative caching.
 	if _, err := c.secretGet("missing.key"); !errors.Is(err, errSecretNotFound) {
 		t.Fatalf("expected errSecretNotFound, got %v", err)
 	}
 	if _, err := c.secretGet("missing.key"); !errors.Is(err, errSecretNotFound) {
-		t.Fatalf("expected cached errSecretNotFound, got %v", err)
+		t.Fatalf("expected errSecretNotFound on second read, got %v", err)
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("expected negative miss to be cached (1 hook call), got %d", calls.Load())
+	if calls.Load() != 2 {
+		t.Fatalf("expected missing reads to bypass Go negative cache (2 calls), got %d", calls.Load())
 	}
 
-	// Writing the key invalidates the negative cache entry.
+	// Writing the key populates positive cache so subsequent reads avoid extra calls.
 	if err := c.secretSet("missing.key", []byte("present")); err != nil {
 		t.Fatal(err)
 	}
@@ -1049,18 +1054,22 @@ func TestSecretGetCachesNegativeMiss(t *testing.T) {
 	if err != nil || string(got) != "present" {
 		t.Fatalf("expected present after secretSet, got %q err=%v", string(got), err)
 	}
-	if calls.Load() != 1 {
+	if calls.Load() != 2 {
 		t.Fatalf("expected secretSet to populate positive cache without extra get call, got %d", calls.Load())
 	}
 
-	// Deleting puts the key back in negative cache.
+	// Deleting evicts positive cache; transient errors afterward are never cached.
 	if err := c.secretDelete("missing.key"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.secretGet("missing.key"); !errors.Is(err, errSecretNotFound) {
-		t.Fatalf("expected errSecretNotFound after secretDelete, got %v", err)
+	transientErr = true
+	if _, err := c.secretGet("missing.key"); !errors.Is(err, errSecretUnavailable) {
+		t.Fatalf("expected errSecretUnavailable while locked, got %v", err)
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("expected secretDelete to mark negative cache without extra get call, got %d", calls.Load())
+	transientErr = false
+	store["missing.key"] = []byte("restored")
+	got, err = c.secretGet("missing.key")
+	if err != nil || string(got) != "restored" {
+		t.Fatalf("expected restored value after unlock, got %q err=%v", string(got), err)
 	}
 }

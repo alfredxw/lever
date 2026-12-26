@@ -19,6 +19,9 @@ static jmethodID g_mid_event = NULL;
 static jmethodID g_mid_discover_hook = NULL;
 static jclass g_binary_cls = NULL;
 static jmethodID g_mid_binary_ctor = NULL;
+static jclass g_secret_res_cls = NULL;
+static jfieldID g_fid_secret_status = NULL;
+static jfieldID g_fid_secret_value = NULL;
 
 static JNIEnv* attach_env(int* did_attach) {
     *did_attach = 0;
@@ -196,37 +199,63 @@ static char* jni_get_string_utf8(JNIEnv* env, jstring jstr) {
     return out;
 }
 
-static char* jni_secret_get(const char* key) {
-    if (!key) return NULL;
+static int jni_secret_get(const char* key, char** out_value) {
+    if (out_value) *out_value = NULL;
+    if (!key) return LEVER_SECRET_TRANSIENT_ERR;
     pthread_mutex_lock(&g_cb_lock);
     jobject cb = g_callback_obj;
     jmethodID mid = g_mid_secret_get;
     pthread_mutex_unlock(&g_cb_lock);
-    if (!cb || !mid) return NULL;
+    if (!cb || !mid || !g_fid_secret_status || !g_fid_secret_value) {
+        return LEVER_SECRET_TRANSIENT_ERR;
+    }
 
     int attached = 0;
     JNIEnv* env = attach_env(&attached);
-    if (!env) return NULL;
+    if (!env) return LEVER_SECRET_TRANSIENT_ERR;
 
-    char* result = NULL;
+    int rc = LEVER_SECRET_TRANSIENT_ERR;
     jstring jkey = jni_new_string_utf8(env, key);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
     } else if (jkey) {
-        jstring jval = (jstring)(*env)->CallObjectMethod(env, cb, mid, jkey);
+        jobject jres = (*env)->CallObjectMethod(env, cb, mid, jkey);
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
-        } else if (jval) {
-            result = jni_get_string_utf8(env, jval);
+        } else if (jres) {
+            jint st = (*env)->GetIntField(env, jres, g_fid_secret_status);
             if ((*env)->ExceptionCheck(env)) {
                 (*env)->ExceptionClear(env);
+            } else if (st == LEVER_SECRET_OK) {
+                jstring jval = (jstring)(*env)->GetObjectField(env, jres, g_fid_secret_value);
+                if ((*env)->ExceptionCheck(env)) {
+                    (*env)->ExceptionClear(env);
+                } else if (jval) {
+                    char* utf8 = jni_get_string_utf8(env, jval);
+                    if ((*env)->ExceptionCheck(env)) {
+                        (*env)->ExceptionClear(env);
+                        free(utf8);
+                    } else if (utf8) {
+                        if (out_value) {
+                            *out_value = utf8;
+                        } else {
+                            free(utf8);
+                        }
+                        rc = LEVER_SECRET_OK;
+                    }
+                    (*env)->DeleteLocalRef(env, jval);
+                }
+            } else if (st == LEVER_SECRET_NOT_FOUND) {
+                rc = LEVER_SECRET_NOT_FOUND;
+            } else {
+                rc = LEVER_SECRET_TRANSIENT_ERR;
             }
-            (*env)->DeleteLocalRef(env, jval);
+            (*env)->DeleteLocalRef(env, jres);
         }
     }
     if (jkey) (*env)->DeleteLocalRef(env, jkey);
     detach_env(attached);
-    return result;
+    return rc;
 }
 
 static int jni_secret_set(const char* key, const char* val) {
@@ -364,6 +393,13 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
         );
         (*env)->DeleteLocalRef(env, localCls);
     }
+    jclass secretResCls = (*env)->FindClass(env, "app/lever/mobile/core/NativeSecretReadResult");
+    if (secretResCls) {
+        g_secret_res_cls = (jclass)(*env)->NewGlobalRef(env, secretResCls);
+        g_fid_secret_status = (*env)->GetFieldID(env, g_secret_res_cls, "status", "I");
+        g_fid_secret_value = (*env)->GetFieldID(env, g_secret_res_cls, "value", "Ljava/lang/String;");
+        (*env)->DeleteLocalRef(env, secretResCls);
+    }
     return JNI_VERSION_1_6;
 }
 
@@ -376,7 +412,7 @@ JNIEXPORT void JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativeInit(
     if (!callback) return;
 
     jclass cls = (*env)->GetObjectClass(env, callback);
-    jmethodID mGet = (*env)->GetMethodID(env, cls, "onSecretGet", "(Ljava/lang/String;)Ljava/lang/String;");
+    jmethodID mGet = (*env)->GetMethodID(env, cls, "onSecretGet", "(Ljava/lang/String;)Lapp/lever/mobile/core/NativeSecretReadResult;");
     jmethodID mSet = (*env)->GetMethodID(env, cls, "onSecretSet", "(Ljava/lang/String;Ljava/lang/String;)Z");
     jmethodID mDel = (*env)->GetMethodID(env, cls, "onSecretDelete", "(Ljava/lang/String;)Z");
     jmethodID mEvt = (*env)->GetMethodID(env, cls, "onEvent", "(Ljava/lang/String;Ljava/lang/String;)V");
@@ -600,6 +636,15 @@ JNIEXPORT void JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativePrepareR
     (void)env;
     (void)thiz;
     LeverCore_PrepareReconnect(forceRestart ? 1 : 0);
+}
+
+JNIEXPORT void JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativeClearSecretCache(
+    JNIEnv* env,
+    jobject thiz
+) {
+    (void)env;
+    (void)thiz;
+    LeverCore_ClearSecretCache();
 }
 
 JNIEXPORT jstring JNICALL Java_app_lever_mobile_core_LeverCoreNative_nativeRegisterPushToken(

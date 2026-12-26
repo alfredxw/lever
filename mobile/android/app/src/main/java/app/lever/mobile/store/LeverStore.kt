@@ -88,6 +88,8 @@ data class PendingAttentionRequestItem(
 data class LeverUiState(
     val bootstrapped: Boolean = false,
     val coreStatus: CoreStatus = CoreStatus(),
+    val credentialStorageError: String? = null,
+    val retryingCredentialStorage: Boolean = false,
     val account: AccountInfo? = null,
     val devices: List<DeviceInfo> = emptyList(),
     val directPeers: List<DirectPeerEndpoint> = emptyList(),
@@ -440,8 +442,26 @@ class LeverStore(context: Context) {
             LiveProgressNotifier.ensureChannels(appContext)
             db.prepare()
             hydrateFromDatabase()
-            val status = runCatching { LeverBridge.status() }.getOrDefault(CoreStatus())
-            _state.update { it.copy(bootstrapped = true, coreStatus = status) }
+            val statusResult = runCatching { LeverBridge.status() }
+            val status = statusResult.getOrElse { err ->
+                _state.update {
+                    it.copy(
+                        bootstrapped = true,
+                        credentialStorageError = err.message?.takeIf { msg -> msg.isNotBlank() }
+                            ?: L("系统安全存储暂不可用，请解锁设备后重试", "Secure credential storage is temporarily unavailable. Unlock your device and retry."),
+                        retryingCredentialStorage = false,
+                    )
+                }
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    bootstrapped = true,
+                    coreStatus = status,
+                    credentialStorageError = null,
+                    retryingCredentialStorage = false,
+                )
+            }
             if (status.paired) {
                 if (isAppForeground) {
                     runCatching { LeverBridge.setWatch(true) }
@@ -453,6 +473,33 @@ class LeverStore(context: Context) {
                 worksStore.bootstrap()
             }
             consumeDeferredLaunchNavigation()
+        }
+    }
+
+    fun retryCredentialStorageBootstrap() {
+        if (_state.value.retryingCredentialStorage) return
+        _state.update { it.copy(retryingCredentialStorage = true) }
+        bootstrap()
+    }
+
+    fun resetCorruptedLocalCredentials() {
+        if (_state.value.retryingCredentialStorage) return
+        _state.update { it.copy(retryingCredentialStorage = true) }
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                LeverBridge.getSecretStore()?.resetAll()
+            }
+            runCatching { LeverBridge.clearSecretCache() }
+            worksStore.clearAll()
+            db.clearAll()
+            _state.update {
+                it.copy(
+                    coreStatus = CoreStatus(),
+                    credentialStorageError = null,
+                    retryingCredentialStorage = false,
+                )
+            }
+            bootstrap()
         }
     }
 
@@ -2261,6 +2308,10 @@ class LeverStore(context: Context) {
         isAppForeground = true
         lifecycleJob?.cancel()
         lifecycleJob = null
+        if (_state.value.credentialStorageError != null) {
+            retryCredentialStorageBootstrap()
+            return
+        }
         if (!_state.value.isPaired) return
         val bgDuration = if (backgroundedAtMs > 0L) System.currentTimeMillis() - backgroundedAtMs else 0L
         backgroundedAtMs = 0L

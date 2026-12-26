@@ -21,8 +21,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.lever.mobile.i18n.L
 import app.lever.mobile.model.*
 import app.lever.mobile.store.LeverStore
 import app.lever.mobile.theme.LeverHaptics
@@ -127,6 +129,14 @@ fun RootContainer(store: LeverStore) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp, color = colors.inkPrimary)
                 }
+            }
+            state.credentialStorageError != null -> {
+                CredentialStorageRecoveryView(
+                    errorMessage = state.credentialStorageError!!,
+                    retrying = state.retryingCredentialStorage,
+                    onRetry = { store.retryCredentialStorageBootstrap() },
+                    onReset = { store.resetCorruptedLocalCredentials() },
+                )
             }
             !state.isPaired || showAddPairing -> {
                 PairingScreen(
@@ -447,5 +457,121 @@ private fun MonochromeTabBar(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CredentialStorageRecoveryView(
+    errorMessage: String,
+    retrying: Boolean,
+    onRetry: () -> Unit,
+    onReset: () -> Unit,
+) {
+    val colors = LeverTheme.colors
+    var showResetConfirm by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.canvas)
+            .padding(horizontal = 28.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier.widthIn(max = 420.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Lock,
+                contentDescription = null,
+                tint = colors.inkPrimary,
+                modifier = Modifier.size(40.dp),
+            )
+            Text(
+                text = L("无法读取系统安全凭证", "Unable to Access Secure Credentials"),
+                color = colors.inkPrimary,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = errorMessage,
+                color = colors.inkSecondary,
+                fontSize = 14.sp,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = L(
+                    "为保护已配对的电脑与设备身份，Lever 不会在系统安全存储暂不可用时覆盖原有配对信息。请先解锁设备后重试。",
+                    "To protect your paired computers and device identity, Lever will not overwrite existing credentials while secure storage is unavailable. Unlock your device and retry.",
+                ),
+                color = colors.inkTertiary,
+                fontSize = 13.sp,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = onRetry,
+                enabled = !retrying,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.inkPrimary,
+                    contentColor = colors.canvas,
+                ),
+            ) {
+                if (retrying) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.canvas,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(L("重试读取", "Retry"))
+            }
+            OutlinedButton(
+                onClick = { showResetConfirm = true },
+                enabled = !retrying,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = colors.unreadRed,
+                ),
+            ) {
+                Text(L("重置本地凭证并重新配对", "Reset Local Credentials"))
+            }
+        }
+    }
+
+    if (showResetConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirm = false },
+            title = { Text(L("重置本地凭证？", "Reset Local Credentials?")) },
+            text = {
+                Text(
+                    L(
+                        "仅当重试仍无法恢复时使用。将清除本机保存的配对记录与本地缓存，之后需要重新配对电脑或重新登录 Lever Cloud。",
+                        "Use only if retrying cannot recover access. This clears local pairings and caches on this device, and you will need to pair or sign in again.",
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showResetConfirm = false
+                        onReset()
+                    },
+                ) {
+                    Text(L("确认重置", "Reset"), color = colors.unreadRed)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetConfirm = false }) {
+                    Text(L("取消", "Cancel"))
+                }
+            },
+        )
     }
 }

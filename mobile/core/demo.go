@@ -932,12 +932,25 @@ index 4a9e331..71c8024 100644
 	}
 }
 
-func (c *core) isDemoMode() bool {
+func (c *core) demoModeState() (bool, error) {
 	if _, err := c.accounts(); err == nil {
-		return false
+		return false, nil
+	} else if !errors.Is(err, errSecretNotFound) {
+		return false, err
 	}
 	raw, err := c.secretGet(demoKey)
-	return err == nil && strings.TrimSpace(string(raw)) != ""
+	if err != nil {
+		if errors.Is(err, errSecretNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return strings.TrimSpace(string(raw)) != "", nil
+}
+
+func (c *core) isDemoMode() bool {
+	active, err := c.demoModeState()
+	return err == nil && active
 }
 
 func (c *core) ensureDemo() *demoState {
@@ -954,6 +967,8 @@ func (c *core) enterDemoMode() error {
 	defer c.accountMu.Unlock()
 	if _, err := c.accounts(); err == nil {
 		return errors.New(c.tr("当前已配对真实设备，请先在设置中解除配对后再进入演示模式", "A real device is already paired. Unpair it in Settings before entering Demo Mode"))
+	} else if !errors.Is(err, errSecretNotFound) {
+		return err
 	}
 	if err := c.secretSet(demoKey, []byte("1")); err != nil {
 		return err

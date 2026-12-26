@@ -1,6 +1,15 @@
 import Foundation
 import Security
 
+/// Tri-state secret lookup distinguishing definite missing entries from
+/// transient OS Keychain unavailability (such as `errSecInteractionNotAllowed`
+/// before first device unlock).
+enum SecretReadResult: Equatable, Sendable {
+    case found(String)
+    case notFound
+    case unavailable(OSStatus)
+}
+
 /// Thread-safe iOS Keychain store scoped to Lever's private application keychain.
 final class KeychainStore: @unchecked Sendable {
     static let shared = KeychainStore()
@@ -23,12 +32,15 @@ final class KeychainStore: @unchecked Sendable {
 
     private init() {}
 
-    func get(_ key: String) -> String? {
+    func read(_ key: String) -> SecretReadResult {
         lock.lock()
         defer { lock.unlock() }
 
         if let cached = cache[key] {
-            return cached
+            if let value = cached {
+                return .found(value)
+            }
+            return .notFound
         }
 
         let query: [CFString: Any] = [
@@ -41,21 +53,33 @@ final class KeychainStore: @unchecked Sendable {
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecSuccess, let data = result as? Data {
-            let value = String(data: data, encoding: .utf8)
+            guard let value = String(data: data, encoding: .utf8) else {
+                return .unavailable(errSecDecode)
+            }
             cache[key] = value
-            return value
+            return .found(value)
         }
         if status == errSecItemNotFound {
             cache[key] = .some(nil)
-            return nil
+            return .notFound
         }
         #if targetEnvironment(simulator)
         if status == errSecMissingEntitlement {
-            let value = loadSimFallback()[key]
-            cache[key] = value
-            return value
+            if let value = loadSimFallback()[key] {
+                cache[key] = value
+                return .found(value)
+            }
+            cache[key] = .some(nil)
+            return .notFound
         }
         #endif
+        return .unavailable(status)
+    }
+
+    func get(_ key: String) -> String? {
+        if case .found(let value) = read(key) {
+            return value
+        }
         return nil
     }
 
@@ -126,6 +150,31 @@ final class KeychainStore: @unchecked Sendable {
                 return true
             }
             return false
+        }
+        #endif
+        return false
+    }
+
+    /// Explicitly wipes all Lever keychain credentials in this service namespace.
+    /// Must only be invoked after explicit user confirmation on credential recovery.
+    @discardableResult
+    func resetAll() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        cache.removeAll()
+        if status == errSecSuccess || status == errSecItemNotFound {
+            return true
+        }
+        #if targetEnvironment(simulator)
+        if status == errSecMissingEntitlement {
+            try? FileManager.default.removeItem(at: simFallbackURL)
+            return true
         }
         #endif
         return false

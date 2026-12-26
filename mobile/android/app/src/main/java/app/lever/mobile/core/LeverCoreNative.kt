@@ -15,9 +15,21 @@ class NativeBinaryResult(
     val data: ByteArray?,
 )
 
+/** Tri-state secret lookup result returned across JNI. Kept by ProGuard. */
+class NativeSecretReadResult(
+    val status: Int,
+    val value: String?,
+) {
+    companion object {
+        const val STATUS_OK = 0
+        const val STATUS_NOT_FOUND = 1
+        const val STATUS_TRANSIENT_ERROR = -1
+    }
+}
+
 /** Invoked by libLeverCoreJNI.so from Go goroutines. Kept by ProGuard. */
 interface LeverCoreCallbacks {
-    fun onSecretGet(key: String): String?
+    fun onSecretGet(key: String): NativeSecretReadResult
     fun onSecretSet(key: String, value: String): Boolean
     fun onSecretDelete(key: String): Boolean
     fun onEvent(kind: String, payload: String)
@@ -52,6 +64,7 @@ object LeverCoreNative {
     external fun nativeSetLANAvailable(available: Boolean)
     external fun nativeNetworkChanged()
     external fun nativePrepareReconnect(forceRestart: Boolean)
+    external fun nativeClearSecretCache()
     external fun nativeRegisterPushToken(token: String): String?
     external fun nativeDisablePush(): String?
     external fun nativeOpenPush(payload: String): String?

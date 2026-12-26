@@ -163,6 +163,9 @@ final class LeverStore {
         paired: false, direct: nil, hostName: nil, hostPlatform: nil,
         origin: nil, hubId: nil, spaceId: nil, deviceId: nil, userId: nil, pushEnabled: nil
     )
+    var credentialStorageError: String? = nil
+    var isRetryingCredentialStorage: Bool = false
+    @ObservationIgnored private var protectedDataObserver: NSObjectProtocol? = nil
     var account: AccountInfo?
     var devices: [DeviceInfo] = [] {
         didSet { attentionStateVersion &+= 1 }
@@ -1410,8 +1413,45 @@ final class LeverStore {
 
     // MARK: - Lifecycle
 
+    private func installProtectedDataObserverIfNeeded() {
+        guard protectedDataObserver == nil else { return }
+        protectedDataObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.credentialStorageError != nil else { return }
+                await self.retryCredentialStorageBootstrap()
+            }
+        }
+    }
+
+    func retryCredentialStorageBootstrap() async {
+        guard !isRetryingCredentialStorage else { return }
+        isRetryingCredentialStorage = true
+        defer { isRetryingCredentialStorage = false }
+        await bootstrap()
+    }
+
+    func resetCorruptedLocalCredentials() async {
+        guard !isRetryingCredentialStorage else { return }
+        isRetryingCredentialStorage = true
+        defer { isRetryingCredentialStorage = false }
+        KeychainStore.shared.resetAll()
+        await bridge.clearSecretCache()
+        db.clearAll()
+        credentialStorageError = nil
+        coreStatus = CoreStatus(
+            paired: false, direct: nil, hostName: nil, hostPlatform: nil,
+            origin: nil, hubId: nil, spaceId: nil, deviceId: nil, userId: nil, pushEnabled: nil
+        )
+        await bootstrap()
+    }
+
     func bootstrap() async {
         bridge.start()
+        installProtectedDataObserverIfNeeded()
         startEventListener()
 
         let currentLocaleTag = AppLocalization.shared.languageTag
@@ -1428,18 +1468,31 @@ final class LeverStore {
                 return error
             }
         }()
-        async let statusTask: CoreStatus = {
+        async let statusTask: Result<CoreStatus, Error> = {
             do {
-                return try await bridge.status()
+                return .success(try await bridge.status())
             } catch {
-                return CoreStatus(
-                    paired: false, direct: nil, hostName: nil, hostPlatform: nil,
-                    origin: nil, hubId: nil, spaceId: nil, deviceId: nil, userId: nil, pushEnabled: nil
-                )
+                return .failure(error)
             }
         }()
 
-        let fetchedStatus = await statusTask
+        let statusResult = await statusTask
+        let fetchedStatus: CoreStatus
+        switch statusResult {
+        case .success(let st):
+            credentialStorageError = nil
+            fetchedStatus = st
+        case .failure(let err):
+            if let dbErr = await dbPrepTask {
+                errorMessage = L(
+                    "本地缓存不可用：\(dbErr.localizedDescription)",
+                    "Local cache unavailable: \(dbErr.localizedDescription)"
+                )
+            }
+            credentialStorageError = err.localizedDescription
+            isBootstrapping = false
+            return
+        }
         coreStatus = fetchedStatus
 
         // Kick off peer/relay WebSocket handshake and direct-peer metadata lookup immediately
@@ -1558,6 +1611,12 @@ final class LeverStore {
             backgroundedAt = nil
             let effectiveNetworkChanged = networkChanged || pendingNetworkChangeOnForeground
             pendingNetworkChangeOnForeground = false
+            if credentialStorageError != nil {
+                Task { @MainActor [weak self] in
+                    await self?.retryCredentialStorageBootstrap()
+                }
+                return
+            }
             guard isPaired else {
                 if effectiveNetworkChanged {
                     Task { await bridge.networkChanged() }

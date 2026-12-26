@@ -2,6 +2,7 @@
 -keep class app.lever.mobile.core.LeverCoreNative { *; }
 -keep class app.lever.mobile.core.LeverCoreCallbacks { *; }
 -keep class app.lever.mobile.core.NativeBinaryResult { *; }
+-keep class app.lever.mobile.core.NativeSecretReadResult { *; }
 
 # Keep WebView @JavascriptInterface bridges
 -keepclassmembers class * {

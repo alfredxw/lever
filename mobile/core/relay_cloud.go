@@ -112,12 +112,16 @@ func (c *core) loadOrCreateMobileIdentity() (mobileDeviceIdentity, error) {
 	// Reuse existing controller keypair if already paired so device IDs stay unified.
 	if acc, err := c.accounts(); err == nil && acc.Membership.DeviceID != "" && len(acc.Key) == ed25519.PrivateKeySize {
 		return mobileDeviceIdentity{ID: acc.Membership.DeviceID, PrivateKey: acc.Key}, nil
+	} else if err != nil && !errors.Is(err, errSecretNotFound) {
+		return mobileDeviceIdentity{}, err
 	}
 	if raw, err := c.secretGet(mobileIdentityKey); err == nil {
 		var id mobileDeviceIdentity
 		if json.Unmarshal(raw, &id) == nil && id.ID != "" && len(id.PrivateKey) == ed25519.PrivateKeySize {
 			return id, nil
 		}
+	} else if !errors.Is(err, errSecretNotFound) {
+		return mobileDeviceIdentity{}, err
 	}
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -147,13 +151,28 @@ func (c *core) saveMobileRelayConfig(cfg mobileRelayConfig) error {
 	return c.secretSet(mobileRelayConfigKey, raw)
 }
 
-func (c *core) loadMobileCloudConfigLocked() mobileCloudConfig {
+func (c *core) loadMobileCloudConfigLockedErr() (mobileCloudConfig, error) {
 	cfg := mobileCloudConfig{ControlPlaneURL: defaultMobileCloudOrigin}
-	if raw, err := c.secretGet(mobileCloudConfigKey); err == nil {
-		_ = json.Unmarshal(raw, &cfg)
+	raw, err := c.secretGet(mobileCloudConfigKey)
+	if err != nil {
+		if errors.Is(err, errSecretNotFound) {
+			return cfg, nil
+		}
+		return cfg, err
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return cfg, err
 	}
 	if strings.TrimSpace(cfg.ControlPlaneURL) == "" {
 		cfg.ControlPlaneURL = defaultMobileCloudOrigin
+	}
+	return cfg, nil
+}
+
+func (c *core) loadMobileCloudConfigLocked() mobileCloudConfig {
+	cfg, err := c.loadMobileCloudConfigLockedErr()
+	if err != nil {
+		return mobileCloudConfig{ControlPlaneURL: defaultMobileCloudOrigin}
 	}
 	return cfg
 }
@@ -199,7 +218,10 @@ func (c *core) saveMobileCloudConfig(cfg mobileCloudConfig) error {
 func (c *core) patchMobileCloudConfig(mutate func(*mobileCloudConfig) bool) (mobileCloudConfig, error) {
 	c.cloudCfgMu.Lock()
 	defer c.cloudCfgMu.Unlock()
-	cur := c.loadMobileCloudConfigLocked()
+	cur, err := c.loadMobileCloudConfigLockedErr()
+	if err != nil {
+		return cur, err
+	}
 	if !mutate(&cur) {
 		return cur, nil
 	}
@@ -307,8 +329,8 @@ func (c *core) mobileCloudClient(cfg mobileCloudConfig) (*cloudclient.Client, er
 		OnTokensRefreshed: func(acc cloudclient.Account, toks cloudclient.SessionTokens) {
 			c.cloudCfgMu.Lock()
 			defer c.cloudCfgMu.Unlock()
-			cur := c.loadMobileCloudConfigLocked()
-			if cur.AccessToken == "" || !c.currentCloudClient(cli, cur.AccountID) {
+			cur, err := c.loadMobileCloudConfigLockedErr()
+			if err != nil || cur.AccessToken == "" || !c.currentCloudClient(cli, cur.AccountID) {
 				return
 			}
 			if cur.AccountID != "" && acc.ID != "" && acc.ID != cur.AccountID {
@@ -2457,6 +2479,9 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 	c.accountMu.Lock()
 	existingAccounts, existingErr := c.accounts()
 	c.accountMu.Unlock()
+	if existingErr != nil && !errors.Is(existingErr, errSecretNotFound) {
+		return 0, existingErr
+	}
 	pairedPeers := make(map[string]p.ClientState)
 	if existingErr == nil {
 		for _, peer := range existingAccounts.DirectPeers() {
@@ -2557,6 +2582,10 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 	c.accountMu.Lock()
 	accounts, accErr := c.accounts()
 	if accErr != nil {
+		if !errors.Is(accErr, errSecretNotFound) {
+			c.accountMu.Unlock()
+			return 0, accErr
+		}
 		accounts = multinode.Accounts{}
 	}
 	for _, dev := range hintUpdates {
