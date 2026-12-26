@@ -47,11 +47,23 @@ build_relay_arch() {
   local check_health="$2"
   local image="lever-relay:$VERSION"
   local node_image="lever-node:$VERSION"
-  REQUIRE_WEB=1 WITH_NODE=1 RELAY_ARCH="$arch" bash deploy/relay/build-image.sh "$VERSION"
+  local relay_bin="$package_dir/lever-relay-linux-$arch"
+  REQUIRE_WEB=1 WITH_NODE=1 RELAY_ARCH="$arch" RELAY_BIN_OUT="$relay_bin" \
+    bash deploy/relay/build-image.sh "$VERSION"
   [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" == "linux/$arch" ]]
   [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$node_image")" == "linux/$arch" ]]
-  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags='-s -w' -o "$package_dir/lever-relay-linux-$arch" ./cmd/lever-relay
-  docker save "$image" "$node_image" | gzip -n > "$package_dir/lever-relay-$VERSION-linux-$arch.tar.gz"
+  test -s "$relay_bin"
+
+  local compressor=(gzip -n)
+  if command -v pigz >/dev/null 2>&1; then
+    compressor=(pigz -n)
+  fi
+
+  # Compress image archive and run read-only container health check concurrently.
+  (docker save "$image" "$node_image" | "${compressor[@]}" > "$package_dir/lever-relay-$VERSION-linux-$arch.tar.gz") &
+  local save_pid=$!
+
+  local health_status=0
   if [[ "$check_health" == true ]]; then
     local container endpoint
     container=$(docker run --rm -d -p 127.0.0.1::8090 -e LEVER_RELAY_WEB_DIR=/srv/web "$image" --listen :8090)
@@ -60,9 +72,16 @@ build_relay_arch() {
        ! curl --fail --silent --show-error --retry 3 --retry-delay 1 "http://$endpoint/" | grep -qi "<!doctype html>"; then
       docker logs "$container" >&2 || true
       docker stop "$container" >/dev/null || true
-      return 1
+      health_status=1
+    else
+      docker stop "$container" >/dev/null
     fi
-    docker stop "$container" >/dev/null
+  fi
+
+  local save_status=0
+  wait "$save_pid" || save_status=$?
+  if (( health_status != 0 || save_status != 0 )); then
+    return 1
   fi
 }
 
