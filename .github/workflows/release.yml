@@ -29,10 +29,84 @@ env:
   SIGN_RELEASE: ${{ github.ref_type == 'tag' || inputs.sign }}
 
 jobs:
+  web-assets:
+    name: Build shared web assets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Check package versions
+        id: version
+        run: |
+          version=$(node -p "require('./desktop/package.json').version")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          [[ "$version" == "$(node -p "require('./web/package.json').version")" ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+          cache: true
+          cache_dependency_path: web/pnpm-lock.yaml
+      - name: Run privacy check and build desktop + Cloud web assets
+        run: |
+          make privacy
+          pnpm --dir web install --frozen-lockfile
+          log_dir=$(mktemp -d)
+          trap 'rm -rf "$log_dir"' EXIT
+          pids=()
+          titles=()
+          start() {
+            titles+=("$1")
+            shift
+            "$@" > "$log_dir/${#pids[@]}.log" 2>&1 &
+            pids+=($!)
+          }
+          start "Web typecheck" pnpm --dir web exec tsc -b
+          start "Web desktop bundle & perf budget" bash -euo pipefail -c 'pnpm --dir web exec vite build && pnpm --dir web perf:bundle'
+          start "Web cloud bundle" pnpm --dir web exec vite build --mode cloud
+          failed=0
+          for i in "${!pids[@]}"; do
+            status=0
+            wait "${pids[$i]}" || status=$?
+            echo "::group::${titles[$i]} (exit $status)"
+            cat "$log_dir/$i.log"
+            echo "::endgroup::"
+            if (( status != 0 )); then
+              echo "::error::${titles[$i]} failed with exit code $status"
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-assets
+          path: |
+            web/dist
+            web/dist-cloud
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+
   build:
     name: Package ${{ matrix.target }}
+    needs: [web-assets]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.web-assets.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -59,23 +133,48 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: "!startsWith(matrix.target, 'relay-')"
         with:
           node-version: "24"
-      - name: Check package versions
-        run: |
-          version=$(node -p "require('./desktop/package.json').version")
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
-          [[ "$version" == "$(node -p "require('./web/package.json').version")" ]]
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            [[ "$GITHUB_REF_NAME" == "v$version" ]]
-          fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-      - name: Install pinned pnpm
-        run: npm install --global "$(node -p "require('./web/package.json').packageManager")"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: matrix.target == 'macos' || matrix.target == 'windows'
+        with:
+          package_json_file: desktop/package.json
+          cache: true
+          cache_dependency_path: desktop/pnpm-lock.yaml
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: matrix.target == 'android'
+        with:
+          package_json_file: web/package.json
+      - name: Download shared web assets
+        if: matrix.target != 'android'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-assets
+          path: web
+      - name: Cache Electron & electron-builder downloads (macOS)
+        if: matrix.target == 'macos'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: electron-packaging-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/pnpm-lock.yaml') }}
+          restore-keys: electron-packaging-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache Electron & electron-builder downloads (Windows)
+        if: matrix.target == 'windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: electron-packaging-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/pnpm-lock.yaml') }}
+          restore-keys: electron-packaging-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Package macOS Apple Silicon
         if: matrix.target == 'macos'
         env:
+          SKIP_WEB_BUILD: "1"
           MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
           MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
           APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
@@ -85,6 +184,8 @@ jobs:
 
       - name: Package Windows x64
         if: matrix.target == 'windows'
+        env:
+          SKIP_WEB_BUILD: "1"
         run: bash scripts/build-release.sh windows
       - name: Check Windows install and uninstall
         if: matrix.target == 'windows'
@@ -140,11 +241,6 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: bash scripts/build-release.sh android
 
-      - name: Build desktop and Cloud web assets
-        if: startsWith(matrix.target, 'relay-')
-        run: |
-          make privacy web
-          pnpm --dir web build:cloud
       - name: Package Relay Linux image (${{ matrix.target }})
         if: startsWith(matrix.target, 'relay-')
         run: bash scripts/build-release.sh "${{ matrix.target }}"

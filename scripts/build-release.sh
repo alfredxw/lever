@@ -71,8 +71,12 @@ case "$1" in
     check_mobile_note_bundles
     ;;
   macos)
-    pnpm --dir web install --frozen-lockfile
-    pnpm --dir web build
+    if [[ "${SKIP_WEB_BUILD:-0}" == "1" ]]; then
+      test -s web/dist/index.html
+    else
+      pnpm --dir web install --frozen-lockfile
+      pnpm --dir web build
+    fi
     rm -rf desktop/resources/bin
     mkdir -p desktop/resources/bin
     # Force arm64 CGO cross-compilation so Apple native Bonjour (internal/bonjour/apple.go)
@@ -157,8 +161,12 @@ case "$1" in
     cp "$dmg" "$zip" "$blockmap" "$manifest" "$package_dir/"
     ;;
   windows)
-    pnpm --dir web install --frozen-lockfile
-    pnpm --dir web build
+    if [[ "${SKIP_WEB_BUILD:-0}" == "1" ]]; then
+      test -s web/dist/index.html
+    else
+      pnpm --dir web install --frozen-lockfile
+      pnpm --dir web build
+    fi
     rm -rf desktop/resources/bin
     mkdir -p desktop/resources/bin
     GOOS=windows GOARCH=amd64 go build -trimpath \
