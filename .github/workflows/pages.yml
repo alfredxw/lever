@@ -41,11 +41,21 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Install pinned pnpm
-        run: npm install --global "$(node -p "require('./site/package.json').packageManager")"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: site/package.json
+          cache: true
+          cache_dependency_path: site/pnpm-lock.yaml
 
       - name: Install site dependencies
         run: pnpm --dir site install --frozen-lockfile
+
+      - name: Cache Astro build metadata
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: site/node_modules/.astro
+          key: astro-site-${{ runner.os }}-${{ hashFiles('site/pnpm-lock.yaml', 'site/src/**', 'docs/images/**') }}
+          restore-keys: astro-site-${{ runner.os }}-
 
       - name: Resolve latest GitHub release tag
         id: release
