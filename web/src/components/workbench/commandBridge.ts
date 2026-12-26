@@ -31,6 +31,8 @@ export type ComposerCommandSnapshot = {
   directories: readonly ComposerDirectoryChoice[];
   comparisonMode: boolean;
   canCompare: boolean;
+  canSaveDraft: boolean;
+  canRecallDraft: boolean;
   archived: boolean;
   sending: boolean;
   empty: boolean;
@@ -50,6 +52,8 @@ export type ComposerCommandHandle = {
   setPermission: (permission: string) => void;
   setDirectory: (workingCopyId: string | undefined) => void;
   toggleComparison: () => void;
+  saveDraft: () => void;
+  openDrafts: () => void;
   stopRun: () => void;
   focusInput: () => void;
 };

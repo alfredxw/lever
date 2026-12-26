@@ -2,6 +2,7 @@ import { queryOptions, type QueryClient } from "@tanstack/react-query";
 import { clientApi, getClientPeer, localQueryClient } from "@/api/client";
 import type {
   BookmarkNoteSettings,
+  DraftNoteSettings,
   TaskNote,
   TaskNotesDirectory,
   TaskNoteSummary,
@@ -37,6 +38,7 @@ export function readSelectedTaskNoteId(
 export const taskNotePath = (id: string) => "/tasks/notes/" + id;
 export const taskNotesDirectoryPath = "/tasks/notes-directory";
 export const bookmarkNotePath = "/tasks/notes/bookmark";
+export const draftNotePath = "/tasks/notes/draft";
 
 export const bookmarkNoteQuery = queryOptions({
   queryKey: ["task-bookmark-note"],
@@ -44,6 +46,18 @@ export const bookmarkNoteQuery = queryOptions({
     clientApi<BookmarkNoteSettings>(
       client,
       bookmarkNotePath,
+      undefined,
+      "GET",
+      signal,
+    ),
+});
+
+export const draftNoteQuery = queryOptions({
+  queryKey: ["task-draft-note"],
+  queryFn: ({ client, signal }) =>
+    clientApi<DraftNoteSettings>(
+      client,
+      draftNotePath,
       undefined,
       "GET",
       signal,

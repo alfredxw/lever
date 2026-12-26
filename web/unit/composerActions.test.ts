@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  actionOptions,
   extractSideCommand,
   isSettledHistoryStatus,
   runtimeOptions,
@@ -118,4 +119,42 @@ test("isSettledHistoryStatus excludes active and pre-execution statuses", () => 
   ]) {
     assert.equal(isSettledHistoryStatus(activeOrPending), false, activeOrPending);
   }
+});
+
+test("actionOptions places contextual draft actions cleanly without crowding", () => {
+  const t = ((key: string) => key) as unknown as Parameters<typeof actionOptions>[0];
+  const baseCommands = [
+    { id: "command:model", name: "/model", description: "Choose model", command: "model" as const },
+  ];
+
+  // With typed content: Save as draft appears near top; recall stays at bottom if drafts exist.
+  const saving = actionOptions(t, baseCommands, [], [], "", undefined, {
+    canSave: true,
+    canRecall: true,
+    draftCount: 2,
+  });
+  assert.equal(saving[0]?.id, "attach");
+  assert.equal(saving[1]?.id, "saveDraft");
+  assert.equal(saving[saving.length - 1]?.id, "drafts");
+  assert.equal(saving[saving.length - 1]?.description, "2");
+
+  // Empty composer with existing drafts: Recall draft surfaces right after attach.
+  const recalling = actionOptions(t, baseCommands, [], [], "", undefined, {
+    canSave: false,
+    canRecall: true,
+    draftCount: 3,
+  });
+  assert.equal(recalling[0]?.id, "attach");
+  assert.equal(recalling[1]?.id, "drafts");
+  assert.equal(recalling[1]?.description, "3");
+
+  // Empty composer with zero drafts: Recall stays unobtrusive at the bottom.
+  const emptyZero = actionOptions(t, baseCommands, [], [], "", undefined, {
+    canSave: false,
+    canRecall: true,
+    draftCount: 0,
+  });
+  assert.equal(emptyZero[0]?.id, "attach");
+  assert.notEqual(emptyZero[1]?.id, "drafts");
+  assert.equal(emptyZero[emptyZero.length - 1]?.id, "drafts");
 });

@@ -3,6 +3,10 @@ import type { JSONContent } from "@tiptap/core";
 import type { HostId } from "@/api/hostContext";
 import type { MessageQuote, Reference, Run } from "@/api/types.gen";
 import type { ReferenceScope } from "@/features/files/fileSource";
+import type {
+  NoteDraftAsset,
+  SourceNoteDraftRef,
+} from "@/features/tasks/noteInputDrafts";
 
 type OpenReference = (
   reference: Reference,
@@ -17,13 +21,28 @@ export type ComposerInsertion = {
   | { kind: "reference"; reference: Reference; prefillText?: string }
   | { kind: "files"; files: File[]; prefillText?: string }
   | { kind: "reply"; content: JSONContent[] }
+  | {
+      kind: "draft";
+      content: JSONContent[];
+      sourceNoteDraft?: SourceNoteDraftRef;
+      assets?: readonly NoteDraftAsset[];
+    }
   | { kind: "quickAction"; text: string; mode: "fill" | "send" }
   | { kind: "quote"; quote: MessageQuote }
   | { kind: "edit"; run: Run }
 );
 
+export type SendNoteDraftToComposerPayload = {
+  content: JSONContent[];
+  sourceSessionId?: string;
+  sourceNoteDraft?: SourceNoteDraftRef;
+  assets?: readonly NoteDraftAsset[];
+  hostId?: HostId;
+};
+
 export const ComposerContext = createContext<{
   addToChat?: (reference: Reference) => void;
+  sendNoteToComposer?: (payload: SendNoteDraftToComposerPayload) => void;
   openReference?: OpenReference;
   openFileReference?: OpenReference;
   openRuntimeSettings: (providerId?: string) => void;

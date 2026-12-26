@@ -16,6 +16,7 @@ import {
   FileText,
   Folder,
   FolderOutput,
+  NotebookPen,
   Pin,
   PinOff,
   RotateCcw,
@@ -64,7 +65,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { canOpenNotePopout, openNotePopout } from "@/features/popout/openPopout";
 import { TaskSidebarItems, type TaskDragTrigger } from "./TaskSidebar";
-import { bookmarkNoteQuery } from "./noteQueries";
+import { bookmarkNoteQuery, draftNoteQuery } from "./noteQueries";
 import {
   emptyWorksOrganization,
   reorderTieredItems,
@@ -76,6 +77,7 @@ import {
 import {
   renameTaskNote,
   setBookmarkNote,
+  setDraftNote,
   setTaskNoteProject,
   setTaskNoteState,
   useTaskDraftSummaries,
@@ -160,6 +162,8 @@ export function TaskNoteList({
 
   const bookmarkNote = useQuery({ ...bookmarkNoteQuery, retry: false });
   const bookmarkNoteId = bookmarkNote.data?.noteId ?? "";
+  const draftNote = useQuery({ ...draftNoteQuery, retry: false });
+  const draftNoteId = draftNote.data?.noteId ?? "";
   const orgQuery = useQuery({ ...worksOrganizationQuery, retry: false });
   const organization = orgQuery.data ?? emptyWorksOrganization;
   const pinnedNoteIds = organization.pinnedNoteIds ?? [];
@@ -175,6 +179,22 @@ export function TaskNoteList({
           : requested
             ? t("tasks.defaultBookmarkNoteSet")
             : t("tasks.defaultBookmarkNoteCleared"),
+      );
+    },
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const toggleDraftNote = useMutation({
+    mutationFn: (noteId: string) => setDraftNote(noteId, host.client),
+    onSuccess: (saved, requested) => {
+      toast.success(
+        saved.noteId
+          ? t("tasks.defaultDraftNoteSet")
+          : requested
+            ? t("tasks.defaultDraftNoteSet")
+            : t("tasks.defaultDraftNoteCleared"),
       );
     },
     onError: (error) => {
@@ -282,6 +302,7 @@ export function TaskNoteList({
         current={currentId === note.id}
         isPinned={note.state === "active" && pinnedNoteSet.has(note.id)}
         isDefaultBookmark={note.state === "active" && bookmarkNoteId === note.id}
+        isDefaultDraft={note.state === "active" && draftNoteId === note.id}
         hasCustomOrder={noteOrder.length > 0}
         pending={move.isPending || moveProject.isPending || readOnly}
         unsaved={!!draft?.error}
@@ -314,6 +335,9 @@ export function TaskNoteList({
         onResetOrder={resetNoteOrder}
         onToggleDefaultBookmark={() =>
           toggleBookmarkNote.mutate(bookmarkNoteId === note.id ? "" : note.id)
+        }
+        onToggleDefaultDraft={() =>
+          toggleDraftNote.mutate(draftNoteId === note.id ? "" : note.id)
         }
         onMove={(state) => move.mutate({ note, state })}
         onDelete={(trigger) => {
@@ -584,6 +608,8 @@ function MultiHostNoteEntryRow({
   const drafts = useTaskDraftSummaries();
   const bookmarkNote = useQuery({ ...bookmarkNoteQuery, retry: false });
   const bookmarkNoteId = bookmarkNote.data?.noteId ?? "";
+  const draftNote = useQuery({ ...draftNoteQuery, retry: false });
+  const draftNoteId = draftNote.data?.noteId ?? "";
   const orgQuery = useQuery({ ...worksOrganizationQuery, retry: false });
   const organization = orgQuery.data ?? entry.organization ?? emptyWorksOrganization;
   const pinnedNoteIds = organization.pinnedNoteIds ?? [];
@@ -600,6 +626,22 @@ function MultiHostNoteEntryRow({
           : requested
             ? t("tasks.defaultBookmarkNoteSet")
             : t("tasks.defaultBookmarkNoteCleared"),
+      );
+    },
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : String(error));
+    },
+  });
+
+  const toggleDraftNote = useMutation({
+    mutationFn: (noteId: string) => setDraftNote(noteId, host.client),
+    onSuccess: (saved, requested) => {
+      toast.success(
+        saved.noteId
+          ? t("tasks.defaultDraftNoteSet")
+          : requested
+            ? t("tasks.defaultDraftNoteSet")
+            : t("tasks.defaultDraftNoteCleared"),
       );
     },
     onError: (error) => {
@@ -672,6 +714,9 @@ function MultiHostNoteEntryRow({
       isDefaultBookmark={
         entry.note.state === "active" && bookmarkNoteId === entry.note.id
       }
+      isDefaultDraft={
+        entry.note.state === "active" && draftNoteId === entry.note.id
+      }
       hasCustomOrder={noteOrder.length > 0}
       pending={move.isPending || moveProject.isPending || entry.readOnly}
       unsaved={!!draft?.error}
@@ -722,6 +767,11 @@ function MultiHostNoteEntryRow({
       onToggleDefaultBookmark={() =>
         toggleBookmarkNote.mutate(
           bookmarkNoteId === entry.note.id ? "" : entry.note.id,
+        )
+      }
+      onToggleDefaultDraft={() =>
+        toggleDraftNote.mutate(
+          draftNoteId === entry.note.id ? "" : entry.note.id,
         )
       }
       onMove={(state) => move.mutate(state)}
@@ -917,6 +967,7 @@ function TaskNoteRow({
   current,
   isPinned,
   isDefaultBookmark,
+  isDefaultDraft,
   hasCustomOrder,
   pending,
   unsaved,
@@ -927,6 +978,7 @@ function TaskNoteRow({
   onTogglePin,
   onResetOrder,
   onToggleDefaultBookmark,
+  onToggleDefaultDraft,
   onMove,
   onDelete,
 }: {
@@ -938,6 +990,7 @@ function TaskNoteRow({
   current: boolean;
   isPinned: boolean;
   isDefaultBookmark: boolean;
+  isDefaultDraft: boolean;
   hasCustomOrder: boolean;
   pending: boolean;
   unsaved: boolean;
@@ -948,6 +1001,7 @@ function TaskNoteRow({
   onTogglePin: () => void;
   onResetOrder: () => void;
   onToggleDefaultBookmark: () => void;
+  onToggleDefaultDraft: () => void;
   onMove: (state: TaskNoteState) => void;
   onDelete: (trigger: HTMLButtonElement | null) => void;
 }) {
@@ -1079,6 +1133,7 @@ function TaskNoteRow({
                   isDefaultBookmark
                     ? t("tasks.defaultBookmarkNoteBadge")
                     : undefined,
+                  isDefaultDraft ? t("tasks.defaultDraftNoteBadge") : undefined,
                 ]
                   .filter(Boolean)
                   .join(" · ")}
@@ -1090,6 +1145,11 @@ function TaskNoteRow({
                   />
                 ) : isDefaultBookmark ? (
                   <Bookmark
+                    className="task-nav-child-icon"
+                    aria-hidden="true"
+                  />
+                ) : isDefaultDraft ? (
+                  <NotebookPen
                     className="task-nav-child-icon"
                     aria-hidden="true"
                   />
@@ -1179,6 +1239,15 @@ function TaskNoteRow({
                     )}
                   </DropdownMenuItem>
                 )}
+                {note.state === "active" && (
+                  <DropdownMenuItem onSelect={onToggleDefaultDraft}>
+                    {t(
+                      isDefaultDraft
+                        ? "tasks.unsetDefaultDraftNote"
+                        : "tasks.setDefaultDraftNote",
+                    )}
+                  </DropdownMenuItem>
+                )}
                 {note.state === "active" && hasCustomOrder && (
                   <DropdownMenuItem onSelect={onResetOrder}>
                     {t("tasks.resetNoteOrder")}
@@ -1262,6 +1331,15 @@ function TaskNoteRow({
                 isDefaultBookmark
                   ? "tasks.unsetDefaultBookmarkNote"
                   : "tasks.setDefaultBookmarkNote",
+              )}
+            </ContextMenu.Item>
+          )}
+          {note.state === "active" && (
+            <ContextMenu.Item onSelect={onToggleDefaultDraft}>
+              {t(
+                isDefaultDraft
+                  ? "tasks.unsetDefaultDraftNote"
+                  : "tasks.setDefaultDraftNote",
               )}
             </ContextMenu.Item>
           )}

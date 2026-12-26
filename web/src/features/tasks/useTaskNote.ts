@@ -7,6 +7,8 @@ import { registerNoteDraftLifecycle } from "@/api/noteDraftLifecycle";
 import { APIError, clientApi, localQueryClient } from "@/api/client";
 import type {
   BookmarkNoteSettings,
+  DraftNoteSettings,
+  MessageQuote,
   TaskNote,
   TaskNoteState,
   TaskNoteSummary,
@@ -15,6 +17,8 @@ import i18n from "@/i18n";
 import {
   bookmarkNotePath,
   bookmarkNoteQuery,
+  draftNotePath,
+  draftNoteQuery,
   taskNotePath,
   taskNoteQuery,
   taskNotesQuery,
@@ -31,6 +35,13 @@ import {
   withSessionLink,
   type NoteClipPayload,
 } from "./noteConversationLink";
+import {
+  buildNoteInputDraftBlocks,
+  prependDraftEntryToDoc,
+  removeDraftEntryFromDoc,
+  type NoteDraftAsset,
+  type NoteDraftOrigin,
+} from "./noteInputDrafts";
 import {
   markdownToNoteDoc,
   noteDocToMarkdown,
@@ -437,6 +448,157 @@ export async function setBookmarkNote(
   );
   client.setQueryData(bookmarkNoteQuery.queryKey, saved);
   return saved;
+}
+
+export async function setDraftNote(
+  noteId: string,
+  client: QueryClient = localQueryClient,
+): Promise<DraftNoteSettings> {
+  const saved = await clientApi<DraftNoteSettings>(
+    client,
+    draftNotePath,
+    { noteId },
+    "PUT",
+  );
+  client.setQueryData(draftNoteQuery.queryKey, saved);
+  return saved;
+}
+
+export async function resolveOrCreateDefaultDraftNote(
+  defaultTitle: string,
+  client: QueryClient = localQueryClient,
+): Promise<{ noteId: string; created: boolean }> {
+  const [setting, notes] = await Promise.all([
+    client.fetchQuery({ ...draftNoteQuery, staleTime: 0 }),
+    client.fetchQuery({ ...taskNotesQuery, staleTime: 0 }),
+  ]);
+  const target = setting.noteId
+    ? notes.find(
+        (item) =>
+          item.id === setting.noteId &&
+          item.state === "active" &&
+          !item.conflict,
+      )
+    : undefined;
+  if (target) {
+    return { noteId: target.id, created: false };
+  }
+  const created = await createTaskNote(
+    {
+      id: crypto.randomUUID(),
+      title: defaultTitle.trim(),
+      markdown: "",
+    },
+    client,
+  );
+  await setDraftNote(created.id, client);
+  return { noteId: created.id, created: true };
+}
+
+export async function saveInputDraftToDefaultNote(
+  input: {
+    content: JSONContent;
+    quote?: MessageQuote | null;
+    assets?: readonly NoteDraftAsset[];
+    origin?: NoteDraftOrigin;
+    noteId?: string;
+  },
+  defaultTitle: string,
+  client: QueryClient = localQueryClient,
+): Promise<{ note: TaskNote; insertedBlocks: JSONContent[]; created: boolean }> {
+  const insertedBlocks = buildNoteInputDraftBlocks(input);
+  if (!insertedBlocks.length) {
+    throw new Error("Draft content is empty");
+  }
+  const linkSessionId = input.origin?.conversation?.id;
+  if (input.noteId) {
+    const saved = await mutateTaskNoteMarkdown(
+      input.noteId,
+      (doc) => prependDraftEntryToDoc(doc, insertedBlocks),
+      linkSessionId,
+      client,
+    );
+    return { note: saved!, insertedBlocks, created: false };
+  }
+  const [setting, notes] = await Promise.all([
+    client.fetchQuery({ ...draftNoteQuery, staleTime: 0 }),
+    client.fetchQuery({ ...taskNotesQuery, staleTime: 0 }),
+  ]);
+  const target = setting.noteId
+    ? notes.find(
+        (item) =>
+          item.id === setting.noteId &&
+          item.state === "active" &&
+          !item.conflict,
+      )
+    : undefined;
+  if (target) {
+    const saved = await mutateTaskNoteMarkdown(
+      target.id,
+      (doc) => prependDraftEntryToDoc(doc, insertedBlocks),
+      linkSessionId,
+      client,
+    );
+    return { note: saved!, insertedBlocks, created: false };
+  }
+  const created = await createTaskNote(
+    {
+      id: crypto.randomUUID(),
+      title: defaultTitle.trim(),
+      markdown: noteDocToMarkdown({ type: "doc", content: insertedBlocks }),
+    },
+    client,
+  );
+  if (linkSessionId) {
+    client.setQueryData<TaskNoteSummary[]>(
+      taskNotesQuery.queryKey,
+      (list) =>
+        list?.map((item) =>
+          item.id === created.id
+            ? withSessionLink({ ...item, updatedAt: Date.now() }, linkSessionId)
+            : item,
+        ),
+    );
+  }
+  await setDraftNote(created.id, client);
+  void client.invalidateQueries({ queryKey: taskNotesQuery.queryKey });
+  return { note: created, insertedBlocks, created: true };
+}
+
+export async function removeInputDraftFromNote(
+  noteId: string,
+  blocks: readonly JSONContent[],
+  client: QueryClient = localQueryClient,
+): Promise<boolean> {
+  if (!noteId || !blocks.length) return false;
+  let removed = false;
+  await mutateTaskNoteMarkdown(
+    noteId,
+    (doc) => {
+      const next = removeDraftEntryFromDoc(doc, blocks);
+      if (!next.removed) return null;
+      removed = true;
+      return next.doc;
+    },
+    undefined,
+    client,
+  );
+  return removed;
+}
+
+export async function restoreInputDraftToNote(
+  noteId: string,
+  blocks: readonly JSONContent[],
+  linkSessionId?: string,
+  client: QueryClient = localQueryClient,
+): Promise<TaskNote | null> {
+  if (!noteId || !blocks.length) return null;
+  return mutateTaskNoteMarkdown(
+    noteId,
+    (doc) => prependDraftEntryToDoc(doc, blocks),
+    linkSessionId,
+    client,
+  );
 }
 
 export async function appendConversationToNote(

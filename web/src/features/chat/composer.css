@@ -463,6 +463,51 @@ button.inline-reference > span {
   color: var(--muted-foreground);
   font-variant-numeric: tabular-nums;
 }
+.suggestion-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--muted-foreground);
+}
+.composer-suggestion-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 8px;
+}
+.composer-suggestion-row[data-selected="true"] {
+  background: var(--accent);
+}
+.composer-suggestion-row > .composer-suggestion {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+}
+.composer-suggestion-row > .composer-suggestion[aria-selected="true"] {
+  background: transparent;
+}
+.composer-suggestion-row > .composer-suggestion-delete {
+  flex-shrink: 0;
+  margin-inline-end: 4px;
+  color: var(--muted-foreground);
+  opacity: 0;
+}
+.composer-suggestion-row:hover > .composer-suggestion-delete,
+.composer-suggestion-row[data-selected="true"] > .composer-suggestion-delete,
+.composer-suggestion-row > .composer-suggestion-delete:focus-visible {
+  opacity: 1;
+}
+.composer-suggestion-row > .composer-suggestion-delete:hover {
+  color: var(--destructive);
+}
+@media (hover: none) {
+  .composer-suggestion-row > .composer-suggestion-delete {
+    opacity: 1;
+  }
+}
 .composer-suggestion > .suggestion-enter {
   opacity: 0;
   width: 13px;

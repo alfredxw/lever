@@ -6,6 +6,7 @@ import { TextSelection, type Selection } from "@tiptap/pm/state";
 import {
   Braces,
   ChevronDown,
+  CornerUpRight,
   GripVertical,
   Presentation,
   Heading1,
@@ -169,11 +170,13 @@ export function NoteBlockMenu({
   target,
   open,
   onOpenChange,
+  onSendToComposer,
 }: {
   editor: Editor;
   target: NoteBlockTarget;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onSendToComposer?: (position: number) => void;
 }) {
   const { t } = useTranslation();
   const original = useRef<{
@@ -472,6 +475,21 @@ export function NoteBlockMenu({
           </DropdownMenuSubContent>
         </DropdownMenuSub>
         <DropdownMenuSeparator />
+        {onSendToComposer && (
+          <>
+            <DropdownMenuItem
+              onSelect={() => {
+                original.current = undefined;
+                preserveSelection.current = false;
+                onSendToComposer(position);
+              }}
+            >
+              <CornerUpRight aria-hidden="true" />
+              {t("tasks.blockAction.sendToComposer")}
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+          </>
+        )}
         {["addBelow", "copy", "cut", "indent", "outdent", "delete"].map(
           (key) => (
             <DropdownMenuItem

@@ -14,11 +14,12 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { clientApi } from "@/api/client";
+import { clientApi, fetchLocalOverview } from "@/api/client";
 import { Dialogs } from "@/api/desktop";
 import { useHost } from "@/api/hostContext";
 import type {
   NativeCommand,
+  Overview,
   Reference,
   RemoteAgentTarget,
   SessionGoal,
@@ -74,6 +75,24 @@ import { useComposerShortcuts } from "@/features/settings/Preferences";
 import { isDesktop, isMac } from "@/features/settings/shortcuts";
 import { buildTerminalChatContext } from "@/features/terminal/terminalReference";
 import { fetchTerminalSnapshot } from "@/features/terminal/terminalSession";
+import {
+  draftNoteQuery,
+  taskNoteQuery,
+  taskNotesQuery,
+} from "@/features/tasks/noteQueries";
+import {
+  noteBlocksToComposerContent,
+  parseNoteInputDraftsFromMarkdown,
+  sortNoteInputDrafts,
+  type NoteDraftAsset,
+  type ParsedNoteInputDraft,
+  type SourceNoteDraftRef,
+} from "@/features/tasks/noteInputDrafts";
+import {
+  removeInputDraftFromNote,
+  restoreInputDraftToNote,
+  useTaskDraftSummaries,
+} from "@/features/tasks/useTaskNote";
 import { ComposerContext, ReferenceScopeContext } from "./ComposerContext";
 
 const extensions = [...promptExtensions, ReferenceNode];
@@ -96,6 +115,7 @@ type Actions = {
   browser: ComposerBrowser | null;
   navigate: (browser: ComposerBrowser | null) => void;
   attach: () => void;
+  saveDraft?: () => void;
   runApprovals?: { allowed: boolean; toggle: () => void };
 };
 
@@ -123,12 +143,19 @@ export const ComposerInput = memo(function ComposerInput({
   canStartSide,
   sideActive,
   canResetContext,
+  canSaveDraft,
+  canReadDrafts,
+  canWriteDrafts,
+  hasExtraDraftContent,
   collaboratorIds,
   remoteCollaborators,
   value,
   empty,
   onChange,
   onCommand,
+  onSaveDraft,
+  onTrackSourceNoteDraft,
+  onRestoreDraftAssets,
   textbox,
   onSubmit,
   onFiles,
@@ -163,12 +190,19 @@ export const ComposerInput = memo(function ComposerInput({
   canStartSide?: boolean;
   sideActive?: boolean;
   canResetContext?: boolean;
+  canSaveDraft?: boolean;
+  canReadDrafts?: boolean;
+  canWriteDrafts?: boolean;
+  hasExtraDraftContent?: boolean;
   collaboratorIds?: string[];
   remoteCollaborators?: RemoteAgentTarget[];
   value: JSONContent;
   empty: boolean;
   onChange: (content: JSONContent) => void;
   onCommand: (command: ComposerCommand) => void;
+  onSaveDraft?: (content?: JSONContent) => void;
+  onTrackSourceNoteDraft?: (source?: SourceNoteDraftRef) => void;
+  onRestoreDraftAssets?: (assets: readonly NoteDraftAsset[]) => void;
   textbox: RefObject<ComposerInputHandle | null>;
   onSubmit: (alternate: boolean) => void;
   onFiles?: (files: File[]) => void;
@@ -218,6 +252,114 @@ export const ComposerInput = memo(function ComposerInput({
     collaboratorIds,
     remoteCollaborators,
   );
+  const draftFeatureEnabled =
+    Boolean(canReadDrafts) && !disabled && isVisible !== false;
+  const draftSettingQuery = useQuery({
+    ...draftNoteQuery,
+    enabled: draftFeatureEnabled,
+    staleTime: Infinity,
+    retry: false,
+  });
+  const configuredDraftNoteId = draftSettingQuery.data?.noteId ?? "";
+  const draftNotesListQuery = useQuery({
+    ...taskNotesQuery,
+    enabled: draftFeatureEnabled && Boolean(configuredDraftNoteId),
+    retry: false,
+  });
+  const activeDraftNoteId = useMemo(() => {
+    if (!configuredDraftNoteId) return "";
+    const list = draftNotesListQuery.data;
+    if (!list) return configuredDraftNoteId;
+    const found = list.find(
+      (item) =>
+        item.id === configuredDraftNoteId &&
+        item.state === "active" &&
+        !item.conflict,
+    );
+    return found?.id ?? "";
+  }, [configuredDraftNoteId, draftNotesListQuery.data]);
+  const draftNoteQueryResult = useQuery({
+    ...taskNoteQuery(activeDraftNoteId),
+    enabled: draftFeatureEnabled && Boolean(activeDraftNoteId),
+    retry: false,
+  });
+  const liveNoteDrafts = useTaskDraftSummaries(host.client);
+  const liveDraftNoteMarkdown = activeDraftNoteId
+    ? (liveNoteDrafts.get(activeDraftNoteId)?.note.markdown ??
+      draftNoteQueryResult.data?.markdown)
+    : undefined;
+  const draftOverview = useQuery({
+    queryKey: ["overview"],
+    queryFn: fetchLocalOverview,
+    staleTime: Infinity,
+    enabled: kind === "draft",
+    subscribed: kind === "draft",
+  });
+  const parsedNoteDrafts = useMemo(() => {
+    if (!activeDraftNoteId || !liveDraftNoteMarkdown) return [];
+    const entries = parseNoteInputDraftsFromMarkdown(liveDraftNoteMarkdown);
+    if (!entries.length) return [];
+    const overviewData =
+      draftOverview.data ?? host.client.getQueryData<Overview>(["overview"]);
+    const sessionAgentIds = new Map<string, string>();
+    for (const conv of overviewData?.conversations ?? []) {
+      sessionAgentIds.set(conv.id, conv.agentId);
+    }
+    return sortNoteInputDrafts(entries, {
+      sessionId,
+      agentId: agentId ?? draftAgentId,
+      sessionAgentIds,
+    });
+  }, [
+    activeDraftNoteId,
+    agentId,
+    draftAgentId,
+    draftOverview.data,
+    host.client,
+    liveDraftNoteMarkdown,
+    sessionId,
+  ]);
+  const draftTriggerCanSave = useMemo(() => {
+    if (!canWriteDrafts) return false;
+    if (browser) return Boolean(canSaveDraft);
+    if (!trigger) return Boolean(canSaveDraft);
+    if (hasExtraDraftContent) return true;
+    const serialized = serializePrompt(value);
+    if (serialized.references.length > 0) return true;
+    const triggerToken = `${trigger.prefix}${trigger.query}`;
+    const trimmed = serialized.text.trim();
+    if (!trimmed) return false;
+    if (trimmed === triggerToken) return false;
+    if (trimmed.endsWith(triggerToken)) {
+      return trimmed.slice(0, trimmed.length - triggerToken.length).trim().length > 0;
+    }
+    return true;
+  }, [browser, canSaveDraft, canWriteDrafts, hasExtraDraftContent, trigger, value]);
+  const draftOptions: Option[] = useMemo(() => {
+    if (kind !== "draft") return [];
+    const search = query.trim().toLowerCase();
+    const tokens = search ? search.split(/\s+/).filter(Boolean) : [];
+    const filtered = tokens.length
+      ? parsedNoteDrafts.filter((entry) => {
+          const hay = entry.searchText.toLowerCase();
+          return tokens.every((token) => hay.includes(token));
+        })
+      : parsedNoteDrafts;
+    return filtered.map((entry) => {
+      const isCurrentSession = Boolean(sessionId && entry.sessionId === sessionId);
+      const sourceLabel = isCurrentSession
+        ? ""
+        : entry.sessionLabel || entry.agentLabel || "";
+      return {
+        id: entry.id,
+        name: entry.preview,
+        description: sourceLabel,
+        badge: isCurrentSession ? t("composer.draftCurrentChat") : undefined,
+        timestampLabel: entry.timestampLabel,
+        draftEntry: entry,
+      };
+    });
+  }, [kind, parsedNoteDrafts, query, sessionId, t]);
   const searchKey = JSON.stringify([
     chatId,
     sessionId,
@@ -270,6 +412,7 @@ export const ComposerInput = memo(function ComposerInput({
           ...(useAgentProfiles ? [] : ["model"]),
           ...(canStartComparison || useAgentProfiles ? ["compare"] : []),
           ...(canStartAfter || waitingForRuns ? ["after"] : []),
+          ...(canWriteDrafts || canReadDrafts ? ["draft"] : []),
         ] as ComposerCommand[]
       ).map((command) => ({
         id: `command:${command}`,
@@ -281,7 +424,13 @@ export const ComposerInput = memo(function ComposerInput({
               ? t("after.cancel")
               : command === "side" && sideActive
                 ? t("side.cancel")
-                : t(`composer.command.${command}`),
+                : command === "draft"
+                  ? t(
+                      draftTriggerCanSave
+                        ? "composer.command.draftSave"
+                        : "composer.command.draftRecall",
+                    )
+                  : t(`composer.command.${command}`),
         command,
       }))
     : [];
@@ -375,9 +524,11 @@ export const ComposerInput = memo(function ComposerInput({
   const lookups =
     kind === "mention"
       ? [lookup, ...mentions.queries]
-      : commandList
-        ? [lookup]
-        : [];
+      : kind === "draft"
+        ? [draftSettingQuery, draftNoteQueryResult]
+        : commandList
+          ? [lookup]
+          : [];
   const loading = filesPending || lookups.some((item) => item.isLoading);
   const failed = lookups.filter((item) => item.isError);
   function sections() {
@@ -393,7 +544,21 @@ export const ComposerInput = memo(function ComposerInput({
               references,
               query,
               actions?.runApprovals?.allowed,
+              canWriteDrafts || canReadDrafts
+                ? {
+                    canSave: Boolean(canSaveDraft),
+                    canRecall: Boolean(canReadDrafts),
+                    draftCount: parsedNoteDrafts.length,
+                  }
+                : undefined,
             ),
+          },
+        ];
+      case "draft":
+        return [
+          {
+            label: t("composer.draftsGroup"),
+            options: draftOptions,
           },
         ];
       case "goal":
@@ -1055,6 +1220,49 @@ export const ComposerInput = memo(function ComposerInput({
     }
   }, [editor, value, isVisible]);
 
+  function applyDraftContent(
+    blocks: JSONContent[],
+    sourceNoteDraft?: SourceNoteDraftRef,
+    assets?: readonly NoteDraftAsset[],
+  ) {
+    if (!editor || editor.isDestroyed) return;
+    const doc = editor.state.doc;
+    const isEmpty =
+      doc.childCount === 1 &&
+      doc.firstChild?.type.name === "paragraph" &&
+      doc.firstChild.content.size === 0;
+    const endsWithEmptyParagraph =
+      !isEmpty &&
+      doc.lastChild?.type.name === "paragraph" &&
+      doc.lastChild.content.size === 0;
+    const chain = editor.chain().command(({ tr }) => {
+      closeHistory(tr);
+      return true;
+    });
+    if (isEmpty) {
+      chain.insertContentAt({ from: 0, to: doc.content.size }, blocks);
+    } else if (endsWithEmptyParagraph && doc.lastChild) {
+      chain.insertContentAt(
+        {
+          from: doc.content.size - doc.lastChild.nodeSize,
+          to: doc.content.size,
+        },
+        blocks,
+      );
+    } else {
+      chain.insertContentAt(doc.content.size, blocks);
+    }
+    chain.focus("end").run();
+    editor.view.dispatch(closeHistory(editor.state.tr));
+    emitNow(editor);
+    if (sourceNoteDraft) {
+      onTrackSourceNoteDraft?.(sourceNoteDraft);
+    }
+    if (assets?.length) {
+      onRestoreDraftAssets?.(assets);
+    }
+  }
+
   useEffect(() => {
     if (isVisible === false) return;
     const key = reply ? sessionId! : chatId;
@@ -1067,6 +1275,7 @@ export const ComposerInput = memo(function ComposerInput({
       disabled ||
       !insertion ||
       (insertion.kind !== "reply" &&
+        insertion.kind !== "draft" &&
         insertion.kind !== "reference" &&
         !(insertion.kind === "quickAction" && insertion.mode === "fill")) ||
       inserted.current === insertion.id
@@ -1074,6 +1283,15 @@ export const ComposerInput = memo(function ComposerInput({
       return;
     inserted.current = insertion.id;
     const doc = editor.state.doc;
+    if (insertion.kind === "draft") {
+      applyDraftContent(
+        insertion.content,
+        insertion.sourceNoteDraft,
+        insertion.assets,
+      );
+      composer.inserted(key, insertion.id, host.id);
+      return;
+    }
     if (insertion.kind === "quickAction" && insertion.mode === "fill") {
       const nodes = textPrompt(insertion.text).content ?? [];
       const isEmpty =
@@ -1140,14 +1358,63 @@ export const ComposerInput = memo(function ComposerInput({
     composer.inserted(key, insertion.id, host.id);
   }, [editor, disabled, isVisible, composer, host.id, chatId, sessionId, reply, onCommand]);
 
+  function handleDeleteDraft(entry: ParsedNoteInputDraft) {
+    if (!activeDraftNoteId || !canWriteDrafts) return;
+    void removeInputDraftFromNote(activeDraftNoteId, entry.rawBlocks, host.client)
+      .then((removed) => {
+        if (!removed) return;
+        toast.success(t("composer.draftDeleted"), {
+          action: {
+            label: t("tasks.undo"),
+            onClick: () => {
+              void restoreInputDraftToNote(
+                activeDraftNoteId,
+                entry.rawBlocks,
+                entry.sessionId,
+                host.client,
+              ).catch((err) =>
+                toast.error(err instanceof Error ? err.message : String(err)),
+              );
+            },
+          },
+        });
+      })
+      .catch((error) => {
+        toast.error(error instanceof Error ? error.message : String(error));
+      });
+  }
+
   function choose(option: Option) {
     if (!editor || disabled) return;
+    if (option.draftEntry) {
+      const entry = option.draftEntry;
+      dismiss(false);
+      const allowedAgentIds = new Set(collaboratorIds ?? []);
+      const blocks = noteBlocksToComposerContent(entry.bodyBlocks, {
+        allowedAgentIds,
+      });
+      applyDraftContent(
+        blocks,
+        activeDraftNoteId
+          ? { noteId: activeDraftNoteId, blocks: entry.rawBlocks }
+          : undefined,
+        entry.assets.filter((asset) => asset.image),
+      );
+      return;
+    }
     if (option.action) {
-      if (option.action === "attach" || option.action === "runApprovals") {
+      if (
+        option.action === "attach" ||
+        option.action === "runApprovals" ||
+        option.action === "saveDraft"
+      ) {
         dismiss();
         editor.commands.focus();
         if (option.action === "attach") actions?.attach();
-        else actions?.runApprovals?.toggle();
+        else if (option.action === "saveDraft") {
+          emitNow(editor);
+          actions?.saveDraft?.();
+        } else actions?.runApprovals?.toggle();
       } else {
         setHighlight(null);
         actions?.navigate({ page: option.action, query: "" });
@@ -1155,6 +1422,18 @@ export const ComposerInput = memo(function ComposerInput({
       return;
     }
     if (browser && option.command) {
+      if (option.command === "draft") {
+        if (draftTriggerCanSave) {
+          dismiss(false);
+          emitNow(editor);
+          onSaveDraft?.(editor.getJSON());
+          editor.commands.focus();
+        } else {
+          setHighlight(null);
+          actions?.navigate({ page: "draft", query: "" });
+        }
+        return;
+      }
       dismiss(false);
       // Opening the model or Agent picker hands keyboard focus to that picker.
       if (
@@ -1295,7 +1574,17 @@ export const ComposerInput = memo(function ComposerInput({
     } else if (!browser) chain.deleteRange(range);
     chain.run();
     editor.view.dispatch(closeHistory(editor.state.tr));
+    emitNow(editor);
     dismiss(false);
+    if (option.command === "draft") {
+      if (draftTriggerCanSave) {
+        onSaveDraft?.(editor.getJSON());
+      } else {
+        setHighlight(null);
+        actions?.navigate({ page: "draft", query: "" });
+      }
+      return;
+    }
     if (option.command) onCommand(option.command);
   }
 
@@ -1304,7 +1593,9 @@ export const ComposerInput = memo(function ComposerInput({
       ? "composer.mentions"
       : kind === "goal"
         ? "composer.goalManage"
-        : "composer.searchActions",
+        : kind === "draft"
+          ? "composer.searchDrafts"
+          : "composer.searchActions",
   );
   return (
     <Popover
@@ -1404,7 +1695,9 @@ export const ComposerInput = memo(function ComposerInput({
               ? "composer.mentions"
               : kind === "command"
                 ? "composer.command"
-                : "composer.actions",
+                : kind === "draft"
+                  ? "composer.draftsGroup"
+                  : "composer.actions",
           )}
           aria-busy={loading}
           ref={menu}
@@ -1436,6 +1729,12 @@ export const ComposerInput = memo(function ComposerInput({
                       selected={index === selectedIndex}
                       onHighlight={() => highlightOption(index)}
                       onChoose={() => choose(option)}
+                      onDelete={
+                        option.draftEntry && canWriteDrafts
+                          ? () => handleDeleteDraft(option.draftEntry!)
+                          : undefined
+                      }
+                      deleteLabel={t("composer.deleteDraft")}
                     />
                   );
                 })}
@@ -1460,7 +1759,15 @@ export const ComposerInput = memo(function ComposerInput({
             </div>
           ) : !visible.length ? (
             <Empty className="suggestion-state" role="status">
-              {t(kind === "mention" ? "composer.noMentions" : "composer.empty")}
+              {t(
+                kind === "mention"
+                  ? "composer.noMentions"
+                  : kind === "draft"
+                    ? query.trim()
+                      ? "composer.noMatchingDrafts"
+                      : "composer.noSavedDrafts"
+                    : "composer.empty",
+              )}
             </Empty>
           ) : null}
         </div>

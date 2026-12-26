@@ -427,6 +427,32 @@ export function buildWorkbenchCommands(
       });
     }
     commands.push({
+      id: "saveInputDraft",
+      title: t("composer.saveDraftToNote"),
+      group: groups.composer,
+      keywords: "draft stash save note prompt 草稿 暂存 笔记",
+      icon: "note",
+      disabled: !snap.canSaveDraft || snap.sending || snap.archived,
+      disabledReason: snap.archived
+        ? t("common.archived")
+        : snap.empty
+          ? t("composer.draftEmptyHint")
+          : t("composer.notesReadOnlyHint"),
+      run: () => composer.saveDraft(),
+    });
+    if (snap.canRecallDraft) {
+      commands.push({
+        id: "recallInputDraft",
+        title: t("composer.recallDraftFromNote"),
+        group: groups.composer,
+        keywords: "draft load recall restore note prompt 草稿 调出 恢复 笔记",
+        icon: "note",
+        disabled: snap.sending || snap.archived,
+        disabledReason: snap.archived ? t("common.archived") : t("commands.busy"),
+        run: () => composer.openDrafts(),
+      });
+    }
+    commands.push({
       id: "stopRun",
       title: snap.running ? snap.interruptLabel : t("settings.shortcut.stopRun"),
       group: groups.composer,

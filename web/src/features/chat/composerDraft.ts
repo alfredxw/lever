@@ -19,6 +19,7 @@ import type {
 } from "@/api/types.gen";
 import type { EffortSource } from "@/features/runtime/effortMapping";
 import type { PermissionSource } from "@/features/runtime/permissionMapping";
+import type { SourceNoteDraftRef } from "@/features/tasks/noteInputDrafts";
 import { referenceText, textPrompt } from "./prompt.ts";
 
 export type DraftSelection = Selection & {
@@ -42,6 +43,7 @@ export type Draft = {
   files: Attachment[];
   quote: MessageQuote | null;
   workingCopyId?: string;
+  sourceNoteDraft?: SourceNoteDraftRef;
   editing?: { runId: string; previous: Draft; sent?: boolean };
 };
 
@@ -325,6 +327,7 @@ function restoreDraft(
     topicSelection: saved?.topicSelection,
     files: saved?.files ?? [],
     quote: saved?.quote === undefined ? (pending?.quote ?? null) : saved.quote,
+    sourceNoteDraft: saved?.sourceNoteDraft,
   };
   // Old composers also saved implicit selections in their empty drafts.
   if (saved?.selection && (pending || hasInput(draft))) {
@@ -802,6 +805,7 @@ export function transferComposerDraft(
   saveComposerDraft(toKey, {
     ...to,
     content: from.content,
+    sourceNoteDraft: from.sourceNoteDraft,
     replyOriginId,
     topic: replyOriginId ? true : from.topic,
   });

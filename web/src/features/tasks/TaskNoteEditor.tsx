@@ -1,4 +1,5 @@
 import {
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -47,6 +48,7 @@ import {
   searchComposerOptions,
 } from "@/features/chat/composerSearch";
 import { displayChatTitle } from "@/features/chat/conversationTitle";
+import { ComposerContext } from "@/features/chat/ComposerContext";
 import { formatMessageTime } from "@/features/chat/messageTime";
 import { textPrompt } from "@/features/chat/prompt";
 import { useLocalDayKey } from "@/hooks/useLocalDayKey";
@@ -69,6 +71,12 @@ import {
   noteBlockTarget,
   type NoteBlockTarget,
 } from "./NoteBlockMenu";
+import { movableBlock } from "./noteBlockMove";
+import { draftNoteQuery } from "./noteQueries";
+import {
+  findDraftSectionForTopBlockIndex,
+  noteBlocksToComposerContent,
+} from "./noteInputDrafts";
 import { noteImage, uploadNoteAsset } from "./noteAsset";
 import {
   appendTaskBlocks,
@@ -315,6 +323,13 @@ export function TaskNoteEditor({
   const { t, i18n } = useTranslation();
   useLocalDayKey();
   const host = useHost();
+  const composer = useContext(ComposerContext);
+  const draftNoteSetting = useQuery({
+    ...draftNoteQuery,
+    enabled: visible,
+    staleTime: Infinity,
+    retry: false,
+  });
   const id = useId();
   const [suggestion, setSuggestion] = useState<SuggestionQuery>();
   const suggestionRef = useRef<SuggestionQuery>(undefined);
@@ -1404,6 +1419,45 @@ export function TaskNoteEditor({
                 setBlockMenuOpen(open);
                 if (!open) setHoveredBlock(undefined);
               }}
+              onSendToComposer={
+                composer?.sendNoteToComposer
+                  ? (pos) => {
+                      const doc = editor.state.doc;
+                      const isDefaultDraftNote =
+                        draftNoteSetting.data?.noteId === note.id;
+                      if (isDefaultDraftNote) {
+                        const topIndex = doc.resolve(pos).index(0);
+                        const section = findDraftSectionForTopBlockIndex(
+                          doc.toJSON(),
+                          topIndex,
+                        );
+                        if (section) {
+                          composer.sendNoteToComposer?.({
+                            content: noteBlocksToComposerContent(
+                              section.bodyBlocks,
+                            ),
+                            sourceSessionId: section.sessionId,
+                            sourceNoteDraft: {
+                              noteId: note.id,
+                              blocks: section.rawBlocks,
+                            },
+                            assets: section.assets.filter((item) => item.image),
+                            hostId: host.id,
+                          });
+                          return;
+                        }
+                      }
+                      const block = movableBlock(doc, pos);
+                      if (!block) return;
+                      composer.sendNoteToComposer?.({
+                        content: noteBlocksToComposerContent([
+                          block.node.toJSON() as JSONContent,
+                        ]),
+                        hostId: host.id,
+                      });
+                    }
+                  : undefined
+              }
             />
           )}
         {editor && root.current && table && !suggestion && (

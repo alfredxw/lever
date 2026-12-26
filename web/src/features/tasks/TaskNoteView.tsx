@@ -24,6 +24,7 @@ import {
   Ellipsis,
   Folder,
   List,
+  NotebookPen,
   Paperclip,
   Pin,
   PinOff,
@@ -99,7 +100,7 @@ import {
   type TaskDispatchOptions,
   useTaskDispatch,
 } from "./useTaskDispatch";
-import { bookmarkNoteQuery } from "./noteQueries";
+import { bookmarkNoteQuery, draftNoteQuery } from "./noteQueries";
 import {
   emptyWorksOrganization,
   saveWorksOrganization,
@@ -112,6 +113,7 @@ import {
   recoverTaskNote,
   saveTaskNote,
   setBookmarkNote,
+  setDraftNote,
   TaskNoteConflict,
 } from "./useTaskNote";
 
@@ -189,6 +191,13 @@ export function TaskNoteView({
   });
   const isDefaultBookmark =
     note.state === "active" && bookmarkNote.data?.noteId === note.id;
+  const draftNote = useQuery({
+    ...draftNoteQuery,
+    enabled: visible,
+    retry: false,
+  });
+  const isDefaultDraft =
+    note.state === "active" && draftNote.data?.noteId === note.id;
   const worksOrg = useQuery({
     ...worksOrganizationQuery,
     enabled: visible,
@@ -921,6 +930,32 @@ export function TaskNoteView({
                   isDefaultBookmark
                     ? "tasks.unsetDefaultBookmarkNote"
                     : "tasks.setDefaultBookmarkNote",
+                )}
+              </DropdownMenuItem>
+            )}
+            {note.state === "active" && (
+              <DropdownMenuItem
+                onSelect={() => {
+                  void setDraftNote(isDefaultDraft ? "" : note.id, host.client)
+                    .then((saved) =>
+                      toast.success(
+                        saved.noteId
+                          ? t("tasks.defaultDraftNoteSet")
+                          : t("tasks.defaultDraftNoteCleared"),
+                      ),
+                    )
+                    .catch((error) =>
+                      toast.error(
+                        error instanceof Error ? error.message : String(error),
+                      ),
+                    );
+                }}
+              >
+                <NotebookPen />
+                {t(
+                  isDefaultDraft
+                    ? "tasks.unsetDefaultDraftNote"
+                    : "tasks.setDefaultDraftNote",
                 )}
               </DropdownMenuItem>
             )}

@@ -1,5 +1,6 @@
 import type { TFunction } from "i18next";
 import type { NativeCommand, Reference } from "@/api/types.gen";
+import type { ParsedNoteInputDraft } from "@/features/tasks/noteInputDrafts";
 import { searchComposerOptions } from "./composerSearch.ts";
 
 export type ComposerCommand =
@@ -10,8 +11,9 @@ export type ComposerCommand =
   | "clear"
   | "model"
   | "compare"
-  | "after";
-export type ComposerPage = "actions" | "command" | "mention" | "goal";
+  | "after"
+  | "draft";
+export type ComposerPage = "actions" | "command" | "mention" | "goal" | "draft";
 export type ComposerBrowser = { page: ComposerPage; query: string };
 export type ComposerTerminalTarget = {
   agentId: string;
@@ -24,11 +26,21 @@ export type ComposerOption = {
   name: string;
   description: string;
   timestamp?: string;
+  timestampLabel?: string;
+  badge?: string;
   reference?: Reference;
   terminalTarget?: ComposerTerminalTarget;
+  draftEntry?: ParsedNoteInputDraft;
   command?: ComposerCommand;
   native?: boolean;
-  action?: "attach" | "runApprovals" | "command" | "mention" | "goal";
+  action?:
+    | "attach"
+    | "runApprovals"
+    | "command"
+    | "mention"
+    | "goal"
+    | "saveDraft"
+    | "draft";
 };
 
 export type SideCommandMatch = {
@@ -103,6 +115,7 @@ const reserved = new Set([
   "model",
   "compare",
   "after",
+  "draft",
   "clear",
   "effort",
   "fast",
@@ -157,6 +170,12 @@ export function runtimeOptions(
     });
 }
 
+export type ComposerDraftActionState = {
+  canSave: boolean;
+  canRecall: boolean;
+  draftCount: number;
+};
+
 export function actionOptions(
   t: TFunction,
   commands: ComposerOption[],
@@ -164,6 +183,7 @@ export function actionOptions(
   skills: ComposerOption[],
   query: string,
   runApprovals?: boolean,
+  draftState?: ComposerDraftActionState,
 ): ComposerOption[] {
   const candidates = [...commands, ...native];
   const featured = [
@@ -194,6 +214,24 @@ export function actionOptions(
       action: "runApprovals",
     });
   }
+  const showDraftRecallAtTop =
+    !draftState?.canSave &&
+    Boolean(draftState?.canRecall && draftState.draftCount > 0);
+  if (draftState?.canSave) {
+    options.push({
+      id: "saveDraft",
+      name: t("composer.saveDraft"),
+      description: "/draft",
+      action: "saveDraft",
+    });
+  } else if (showDraftRecallAtTop) {
+    options.push({
+      id: "drafts",
+      name: t("composer.recallDraft"),
+      description: String(draftState!.draftCount),
+      action: "draft",
+    });
+  }
   options.push(
     ...featured,
     ...(query ? remaining : remaining.slice(0, 3)),
@@ -211,6 +249,15 @@ export function actionOptions(
       action: "mention",
     },
   );
+  if (draftState?.canRecall && !showDraftRecallAtTop) {
+    options.push({
+      id: "drafts",
+      name: t("composer.recallDraft"),
+      description:
+        draftState.draftCount > 0 ? String(draftState.draftCount) : "",
+      action: "draft",
+    });
+  }
   return searchComposerOptions(options, query);
 }
 

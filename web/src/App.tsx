@@ -178,6 +178,7 @@ import {
   ComposerContext,
   KeepConversationOpen,
   type ComposerInsertion,
+  type SendNoteDraftToComposerPayload,
 } from "@/features/chat/ComposerContext";
 import {
   conversationDraftKey,
@@ -6395,9 +6396,90 @@ export default function App({
     }
     return scoped;
   }, [composerInsertions, shellHost.id]);
+  const sendNoteToComposer = useEventCallback(
+    (payload: SendNoteDraftToComposerPayload) => {
+      const targetHostId = payload.hostId ?? selectedHostId;
+      const targetHost = registry.getHost(targetHostId);
+      const data =
+        targetHost?.client.getQueryData<Overview>(["overview"]) ??
+        overviewsByHost.get(targetHostId);
+
+      if (page === "agents" && targetHostId === selectedHostId && selected) {
+        const targetComposer = composerTarget();
+        if (targetComposer) {
+          insertIntoComposer(targetHostId, {
+            id: crypto.randomUUID(),
+            composer: targetComposer,
+            kind: "draft",
+            content: payload.content,
+            sourceNoteDraft: payload.sourceNoteDraft,
+            assets: payload.assets,
+          });
+          return;
+        }
+      }
+
+      if (payload.sourceSessionId && data) {
+        const conv = data.conversations.find(
+          (item) => item.id === payload.sourceSessionId,
+        );
+        if (conv) {
+          void openFeedbackComposer(targetHostId, {
+            agentId: conv.agentId,
+            sessionId: conv.id,
+          })
+            .then((composerKey) => {
+              setPage("agents");
+              insertIntoComposer(targetHostId, {
+                id: crypto.randomUUID(),
+                composer: composerKey,
+                kind: "draft",
+                content: payload.content,
+                sourceNoteDraft: payload.sourceNoteDraft,
+                assets: payload.assets,
+              });
+            })
+            .catch(() => {
+              toast.info(t("composer.sourceUnavailable"));
+            });
+          return;
+        }
+      }
+
+      const selectedRawAgentId = selected
+        ? parseAgentAddress(selected).agentId
+        : "";
+      const fallbackAgent =
+        (targetHostId === selectedHostId &&
+          data?.agents.find(
+            (item) => !item.archived && item.id === selectedRawAgentId,
+          )) ||
+        data?.agents.find((item) => !item.archived);
+      if (!fallbackAgent) {
+        toast.info(t("composer.sourceUnavailable"));
+        return;
+      }
+      void openFeedbackComposer(targetHostId, { agentId: fallbackAgent.id })
+        .then((composerKey) => {
+          setPage("agents");
+          insertIntoComposer(targetHostId, {
+            id: crypto.randomUUID(),
+            composer: composerKey,
+            kind: "draft",
+            content: payload.content,
+            sourceNoteDraft: payload.sourceNoteDraft,
+            assets: payload.assets,
+          });
+        })
+        .catch(() => {
+          toast.info(t("composer.sourceUnavailable"));
+        });
+    },
+  );
   const composer = useMemo<NonNullable<ContextType<typeof ComposerContext>>>(
     () => ({
       addToChat: addReference,
+      sendNoteToComposer,
       openReference: (ref, scope, hostId = shellHost.id) =>
         openReference(hostId, ref, scope),
       openFileReference: openFileReference
@@ -6420,6 +6502,7 @@ export default function App({
     }),
     [
       addReference,
+      sendNoteToComposer,
       composerInsertions,
       openReference,
       openFileReference,

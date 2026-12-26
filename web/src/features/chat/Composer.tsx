@@ -45,14 +45,19 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { APIError, fetchLocalOverview } from "@/api/client";
+import {
+  APIError,
+  clientApiUrl,
+  fetchApiBlob,
+  fetchLocalOverview,
+} from "@/api/client";
 import {
   optimisticRunId,
   removeOptimisticRunFromCaches,
   seedOptimisticRunInCaches,
   seedSentRunInCaches,
 } from "@/api/sendCache";
-import { useHost } from "@/api/hostContext";
+import { canWriteHostNotes, useHost } from "@/api/hostContext";
 import { MaxComparisonAgents } from "@/api/types.gen";
 import type {
   Agent,
@@ -186,6 +191,18 @@ import {
 } from "@/features/worktrees/queries";
 import { primaryDirectory } from "@/features/worktrees/scope";
 import { canPauseReply, interruptReply, recoverRun } from "./runControls";
+import { displayChatTitle } from "./conversationTitle";
+import { noteAssetURL, uploadNoteAsset } from "@/features/tasks/noteAsset";
+import type {
+  NoteDraftAsset,
+  NoteDraftOrigin,
+  SourceNoteDraftRef,
+} from "@/features/tasks/noteInputDrafts";
+import {
+  removeInputDraftFromNote,
+  resolveOrCreateDefaultDraftNote,
+  saveInputDraftToDefaultNote,
+} from "@/features/tasks/useTaskNote";
 
 const MotionInputGroupButton = motion.create(InputGroupButton);
 
@@ -1034,6 +1051,7 @@ export const Composer = memo(function Composer({
         content: textPrompt(""),
         files: [],
         quote: null,
+        sourceNoteDraft: undefined,
         side: undefined,
         topic: previousDraft.topic,
         workingCopyId: undefined,
@@ -1093,6 +1111,7 @@ export const Composer = memo(function Composer({
             content: textPrompt(""),
             files: [],
             quote: null,
+            sourceNoteDraft: undefined,
             side: undefined,
             topic: baseDraft.topic,
             workingCopyId: undefined,
@@ -1153,6 +1172,20 @@ export const Composer = memo(function Composer({
         return;
       }
       clearSubmission(draftKey);
+      if (
+        !baseDraft.editing &&
+        baseDraft.sourceNoteDraft &&
+        canWriteHostNotes(host)
+      ) {
+        const consumed = baseDraft.sourceNoteDraft;
+        void removeInputDraftFromNote(
+          consumed.noteId,
+          consumed.blocks,
+          host.client,
+        ).catch(() => {
+          // Conservative best-effort cleanup: never fail an already sent turn.
+        });
+      }
       // If the user already started typing a follow-up while the optimistic
       // send was in flight, preserve their new input instead of wiping it.
       if (!context?.optimistic || !hasDraftInput(draft)) {
@@ -1494,6 +1527,208 @@ export const Composer = memo(function Composer({
   })();
   const hasContent =
     !effectivePromptEmpty || draft.files.length > 0 || !!draft.quote;
+  const canReadNotesDraft = Boolean(
+    host.capabilities.notes && !archived && !sending,
+  );
+  const canWriteNotesDraft = Boolean(
+    canWriteHostNotes(host) && !archived && !draft.editing && !sending && !uploading,
+  );
+  const hasSavableDraftContent = Boolean(
+    !effectivePromptEmpty ||
+      draft.quote ||
+      draft.files.some(isSupportedImageAttachment),
+  );
+  const canSaveDraft = canWriteNotesDraft && hasSavableDraftContent;
+  const bareDraftCommand = Boolean(
+    canReadNotesDraft &&
+      !draft.files.length &&
+      !draft.quote &&
+      !prompt.references.length &&
+      prompt.text.trim().toLowerCase() === "/draft",
+  );
+  const savingDraftRef = useRef(false);
+  const saveCurrentDraftToNotes = useEventCallback(
+    async (contentOverride?: JSONContent) => {
+      if (savingDraftRef.current || !canWriteNotesDraft) return;
+      const liveContent =
+        contentOverride ?? textbox.current?.getContent() ?? draft.content;
+      const livePrompt = serializePrompt(liveContent);
+      const liveTextEmpty =
+        !livePrompt.text.trim() && !livePrompt.references.length;
+      const imageFiles = draft.files.filter(isSupportedImageAttachment);
+      const nonImageFiles = draft.files.filter(
+        (file) => !isSupportedImageAttachment(file),
+      );
+      if (liveTextEmpty && !draft.quote && !imageFiles.length) return;
+
+      savingDraftRef.current = true;
+      const previousDraft: Draft = { ...draft, content: liveContent };
+      try {
+        const overviewData = host.client.getQueryData<Overview>(["overview"]);
+        const origin: NoteDraftOrigin = { date: new Date() };
+        const originSession =
+          scopeSession ??
+          overviewData?.conversations.find((item) => item.id === session?.id);
+        if (originSession && !draftAgentId) {
+          const originChatId = originSession.chatId || chatId;
+          const originChat = overviewData?.chats.find(
+            (item) => item.id === originChatId,
+          );
+          const kind = originSession.kind === "topic" ? "topic" : "chat";
+          const label =
+            kind === "topic"
+              ? originSession.title || t("chat.topic")
+              : (originChat && displayChatTitle(originChat, t)) ||
+                t("workspace.chat");
+          origin.conversation = {
+            id: originSession.id,
+            chatId: originChatId,
+            kind,
+            label,
+            agentId: originSession.agentId || agentId,
+          };
+        } else {
+          const currentAgent =
+            agents.find((item) => item.id === agentId) ??
+            overviewData?.agents.find((item) => item.id === agentId);
+          if (currentAgent) {
+            origin.agent = { id: currentAgent.id, name: currentAgent.name };
+          }
+        }
+
+        const defaultTitle = t("tasks.draftsNoteTitle");
+        let targetNoteId: string | undefined;
+        const uploadedAssets: NoteDraftAsset[] = [];
+        const failedImages: Attachment[] = [];
+
+        if (imageFiles.length > 0) {
+          const ensured = await resolveOrCreateDefaultDraftNote(
+            defaultTitle,
+            host.client,
+          );
+          targetNoteId = ensured.noteId;
+          for (const image of imageFiles) {
+            try {
+              const url = clientApiUrl(host.client, `/attachments/${image.id}`);
+              const { blob, contentType } = await fetchApiBlob(url);
+              const file = new File([blob], image.name, {
+                type:
+                  image.mediaType || contentType || blob.type || "image/png",
+              });
+              const savedAsset = await uploadNoteAsset(
+                targetNoteId,
+                file,
+                host.client,
+              );
+              uploadedAssets.push(savedAsset);
+            } catch {
+              failedImages.push(image);
+            }
+          }
+        }
+
+        const remainingFiles = [...failedImages, ...nonImageFiles];
+        if (liveTextEmpty && !draft.quote && uploadedAssets.length === 0) {
+          toast.error(t("composer.draftSaveFailed"));
+          return;
+        }
+
+        const { note, insertedBlocks } = await saveInputDraftToDefaultNote(
+          {
+            content: liveContent,
+            quote: draft.quote,
+            assets: uploadedAssets,
+            origin,
+            noteId: targetNoteId,
+          },
+          defaultTitle,
+          host.client,
+        );
+
+        setDraft((current) => ({
+          ...current,
+          content: textPrompt(""),
+          quote: null,
+          sourceNoteDraft: undefined,
+          files: remainingFiles,
+        }));
+        textbox.current?.focus();
+
+        const title = note.title.trim() || defaultTitle;
+        const message =
+          remainingFiles.length > 0
+            ? t("composer.savedDraftKeptAttachments", {
+                title,
+                count: remainingFiles.length,
+              })
+            : t("composer.savedDraftToNote", { title });
+        toast.success(message, {
+          duration: 8_000,
+          action: {
+            label: t("tasks.undo"),
+            onClick: () => {
+              setDraft(previousDraft);
+              requestAnimationFrame(() => textbox.current?.focus("end"));
+              void removeInputDraftFromNote(
+                note.id,
+                insertedBlocks,
+                host.client,
+              ).catch(() => {});
+            },
+          },
+          cancel: composer?.openReference
+            ? {
+                label: t("tasks.openNote"),
+                onClick: () =>
+                  void composer.openReference?.(
+                    { kind: "note", id: note.id, name: title, path: "" },
+                    {},
+                    host.id,
+                  ),
+              }
+            : undefined,
+        });
+      } catch (error) {
+        const message =
+          error instanceof APIError && error.code === "task_notes_unavailable"
+            ? t("tasks.notesDirectoryUnavailable")
+            : error instanceof Error
+              ? error.message
+              : String(error);
+        toast.error(message);
+      } finally {
+        savingDraftRef.current = false;
+      }
+    },
+  );
+  const handleTrackSourceNoteDraft = useEventCallback(
+    (sourceNoteDraft?: SourceNoteDraftRef) => {
+      setDraft((current) => ({ ...current, sourceNoteDraft }));
+    },
+  );
+  const handleRestoreDraftAssets = useEventCallback(
+    (assets: readonly NoteDraftAsset[]) => {
+      const images = assets.filter((item) => item.image && item.path);
+      if (!images.length || sending || archived) return;
+      void Promise.all(
+        images.map(async (asset) => {
+          const url = noteAssetURL(asset.path, asset.name, host.client);
+          if (!url) return null;
+          try {
+            const { blob, contentType } = await fetchApiBlob(url);
+            return new File([blob], asset.name || "image.png", {
+              type: contentType || blob.type || "image/png",
+            });
+          } catch {
+            return null;
+          }
+        }),
+      ).then((files) => {
+        const valid = files.filter((file): file is File => file !== null);
+        if (valid.length) void intake(valid);
+      });
+    },
+  );
   const canResume = Boolean(
     resumableRun &&
       !running &&
@@ -1646,6 +1881,11 @@ export const Composer = memo(function Composer({
       setDraft((d) => ({ ...d, content: textPrompt("") }));
       resetContext.mutate(mode);
       textbox.current?.focus();
+      return;
+    }
+    if (bareDraftCommand && !sending && !uploading) {
+      setDraft((d) => ({ ...d, content: textPrompt("") }));
+      setActionMenu({ page: "draft", query: "" });
       return;
     }
     if (bareSideCommand && !sending && !uploading) {
@@ -2107,6 +2347,12 @@ export const Composer = memo(function Composer({
           afterRunIds: preselected,
         }));
       }
+    } else if (command === "draft") {
+      if (canSaveDraft) {
+        void saveCurrentDraftToNotes();
+      } else if (canReadNotesDraft) {
+        setActionMenu({ page: "draft", query: "" });
+      }
     } else if (!editingSent && !topicLauncher && !fixedSession) {
       setDraft((d) => ({
         ...d,
@@ -2187,6 +2433,8 @@ export const Composer = memo(function Composer({
         directories,
         comparisonMode: Boolean(comparisonAgents),
         canCompare: Boolean(comparisonAgents || canStartComparison),
+        canSaveDraft,
+        canRecallDraft: canReadNotesDraft,
         archived: Boolean(archived),
         sending,
         empty: effectivePromptEmpty,
@@ -2247,6 +2495,16 @@ export const Composer = memo(function Composer({
       chooseCommand("compare");
       textbox.current?.focus();
     },
+    saveDraft: () => {
+      if (!canSaveDraft) return;
+      void saveCurrentDraftToNotes();
+    },
+    openDrafts: () => {
+      if (!canReadNotesDraft) return;
+      setModelOpen(false);
+      setPermissionOpen(false);
+      setActionMenu({ page: "draft", query: "" });
+    },
     stopRun: () => {
       if (
         !running ||
@@ -2279,6 +2537,8 @@ export const Composer = memo(function Composer({
       setDirectory: (workingCopyId) =>
         commandHandleRef.current.setDirectory(workingCopyId),
       toggleComparison: () => commandHandleRef.current.toggleComparison(),
+      saveDraft: () => commandHandleRef.current.saveDraft(),
+      openDrafts: () => commandHandleRef.current.openDrafts(),
       stopRun: () => commandHandleRef.current.stopRun(),
       focusInput: () => commandHandleRef.current.focusInput(),
     });
@@ -2317,12 +2577,16 @@ export const Composer = memo(function Composer({
       allow: !approvalRun.allowApprovals,
     });
   });
+  const handleSaveDraftClick = useEventCallback(() => {
+    void saveCurrentDraftToNotes();
+  });
   const inputActions = useMemo(
     () => ({
       id: actionsId,
       browser: actionMenu,
       navigate: setActionMenu,
       attach: handleAttachFileClick,
+      saveDraft: canSaveDraft ? handleSaveDraftClick : undefined,
       runApprovals:
         approvalRun && !changeRunPermission.isPending
           ? {
@@ -2335,8 +2599,10 @@ export const Composer = memo(function Composer({
       actionsId,
       actionMenu,
       approvalRun,
+      canSaveDraft,
       changeRunPermission.isPending,
       handleAttachFileClick,
+      handleSaveDraftClick,
       handleToggleRunApprovals,
     ],
   );
@@ -2712,9 +2978,20 @@ export const Composer = memo(function Composer({
           canStartSide={canStartSide}
           sideActive={sideMode}
           canResetContext={canResetContext}
+          canSaveDraft={canSaveDraft}
+          canReadDrafts={canReadNotesDraft}
+          canWriteDrafts={canWriteNotesDraft}
+          hasExtraDraftContent={Boolean(
+            draft.quote || draft.files.some(isSupportedImageAttachment),
+          )}
           collaboratorIds={collaboratorIds}
           remoteCollaborators={remoteCollaborators}
           onCommand={chooseCommand}
+          onSaveDraft={(content) => {
+            void saveCurrentDraftToNotes(content);
+          }}
+          onTrackSourceNoteDraft={handleTrackSourceNoteDraft}
+          onRestoreDraftAssets={handleRestoreDraftAssets}
           label={t(
             sideMode
               ? "side.title"
