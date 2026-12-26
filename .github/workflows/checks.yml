@@ -12,8 +12,75 @@ concurrency:
   cancel-in-progress: ${{ github.workflow == 'Checks' && github.event_name == 'workflow_dispatch' }}
 
 jobs:
-  core:
-    name: Core checks
+  web-desktop:
+    name: Web, desktop & static checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+          cache: true
+          cache_dependency_path: |
+            web/pnpm-lock.yaml
+            desktop/pnpm-lock.yaml
+      - name: Run privacy check and install JS dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: |
+          make privacy
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir desktop install --frozen-lockfile
+      - name: Build and test web, desktop, and Python plugins in parallel
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: |
+          log_dir=$(mktemp -d)
+          trap 'rm -rf "$log_dir"' EXIT
+          pids=()
+          titles=()
+
+          start() {
+            local title=$1
+            shift
+            titles+=("$title")
+            "$@" > "$log_dir/${#pids[@]}.log" 2>&1 &
+            pids+=($!)
+          }
+
+          # Run TypeScript checking once while Vite builds both targets and unit suites run in parallel.
+          start "Web typecheck" pnpm --dir web exec tsc -b
+          start "Web desktop bundle & perf budget" bash -euo pipefail -c 'pnpm --dir web exec vite build && pnpm --dir web perf:bundle'
+          start "Web cloud bundle" pnpm --dir web exec vite build --mode cloud
+          start "Web unit tests" pnpm --dir web test:unit
+          start "Electron desktop build & unit tests" bash -euo pipefail -c 'pnpm --dir desktop build && pnpm --dir desktop test:unit'
+          start "Python plugin unit tests" python3 -B -m unittest discover -s internal/plugin/builtin/larkx
+
+          failed=0
+          for i in "${!pids[@]}"; do
+            status=0
+            wait "${pids[$i]}" || status=$?
+            echo "::group::${titles[$i]} (exit $status)"
+            cat "$log_dir/$i.log"
+            echo "::endgroup::"
+            if (( status != 0 )); then
+              echo "::error::${titles[$i]} failed with exit code $status"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  go-core:
+    name: Go core tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -27,45 +94,36 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      - name: Cache Go -race build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          node-version: "24"
-      - name: Install pinned pnpm
-        run: npm install --global "$(node -p "require('./web/package.json').packageManager")"
-      - name: Run privacy check and build web assets
+          path: ~/.cache/go-build
+          key: go-build-race-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-build-race-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Run core Go tests
         run: |
-          make privacy web
-          pnpm --dir web perf:bundle
-          pnpm --dir web build:cloud
-      - name: Build and test Electron desktop shell
-        env:
-          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-        run: |
-          pnpm --dir desktop install --frozen-lockfile
-          pnpm --dir desktop build
-          pnpm --dir desktop test:unit
-      - name: Run core tests
-        run: |
-          python3 -B -m unittest discover -s internal/plugin/builtin/larkx
-          pnpm --dir web test:unit
-          all_packages=$(go list ./internal/... ./cmd/...)
+          all_packages=$(go list -tags dev ./internal/... ./cmd/...)
           packages=()
           while IFS= read -r pkg; do
-            if [[ -n "$pkg" && "$pkg" != "lever/internal/httpapi" ]]; then
-              packages+=("$pkg")
-            fi
+            case "$pkg" in
+              ""|lever/internal/httpapi|lever/internal/app|lever/internal/remote)
+                ;;
+              *)
+                packages+=("$pkg")
+                ;;
+            esac
           done <<< "$all_packages"
           test "${#packages[@]}" -gt 0
-          go test -race -timeout 12m "${packages[@]}"
+          go test -tags dev -race -timeout 12m "${packages[@]}"
 
-  httpapi:
-    name: HTTP API tests (${{ matrix.shard }}/4)
+  go-app:
+    name: Go app tests (${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2]
     defaults:
       run:
         shell: bash
@@ -77,8 +135,76 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - name: Run HTTP API tests shard ${{ matrix.shard }}/4
+      - name: Restore Go -race build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-race-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-build-race-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Run internal/app tests shard ${{ matrix.shard }}/2
         env:
-          SHARD_WORKERS: "2"
-          SHARD_CHUNK_SIZE: "12"
-        run: bash scripts/go-test-shard.sh ./internal/httpapi "${{ matrix.shard }}" 4 -tags dev -race -timeout 12m
+          SHARD_WORKERS: "4"
+          SHARD_CHUNK_SIZE: "6"
+        run: bash scripts/go-test-shard.sh ./internal/app "${{ matrix.shard }}" 2 -tags dev -race -timeout 12m
+
+  go-remote:
+    name: Go remote tests (${{ matrix.shard }}/2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Restore Go -race build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-race-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-build-race-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Run internal/remote tests shard ${{ matrix.shard }}/2
+        env:
+          SHARD_WORKERS: "4"
+          SHARD_CHUNK_SIZE: "6"
+        run: bash scripts/go-test-shard.sh ./internal/remote "${{ matrix.shard }}" 2 -tags dev -race -timeout 12m
+
+  httpapi:
+    name: HTTP API tests (${{ matrix.shard }}/8)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Restore Go -race build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-race-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-build-race-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Run HTTP API tests shard ${{ matrix.shard }}/8
+        env:
+          SHARD_WORKERS: "4"
+          SHARD_CHUNK_SIZE: "3"
+        run: bash scripts/go-test-shard.sh ./internal/httpapi "${{ matrix.shard }}" 8 -tags dev -race -timeout 12m
