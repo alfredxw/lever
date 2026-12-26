@@ -1532,6 +1532,7 @@ export interface WorksSnapshot {
   reminderSettings: TaskReminderSettings;
   dispatchSettings: TaskDispatchSettings;
   bookmarkNoteId?: string;
+  draftNoteId?: string;
   organization: WorksOrganizationSettings;
   triageSnapshot?: TaskTriageSnapshot;
   notesError?: string;
@@ -1542,6 +1543,9 @@ export interface NoteHandover {
   oneClick?: boolean;
 }
 export interface BookmarkNoteSettings {
+  noteId?: string;
+}
+export interface DraftNoteSettings {
   noteId?: string;
 }
 export interface TaskNotesDirectory {

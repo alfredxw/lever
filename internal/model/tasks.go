@@ -90,6 +90,7 @@ type WorksSnapshot struct {
 	ReminderSettings TaskReminderSettings      `json:"reminderSettings"`
 	DispatchSettings TaskDispatchSettings      `json:"dispatchSettings"`
 	BookmarkNoteID   string                    `json:"bookmarkNoteId,omitempty"`
+	DraftNoteID      string                    `json:"draftNoteId,omitempty"`
 	Organization     WorksOrganizationSettings `json:"organization"`
 	TriageSnapshot   *TaskTriageSnapshot       `json:"triageSnapshot,omitempty"`
 	NotesError       string                    `json:"notesError,omitempty"`
@@ -102,6 +103,10 @@ type NoteHandover struct {
 }
 
 type BookmarkNoteSettings struct {
+	NoteID string `json:"noteId,omitempty"`
+}
+
+type DraftNoteSettings struct {
 	NoteID string `json:"noteId,omitempty"`
 }
 

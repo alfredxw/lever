@@ -68,6 +68,7 @@ var (
 	}{
 		{"POST", regexp.MustCompile(`^/tasks/notes$`)},
 		{"PUT", regexp.MustCompile(`^/tasks/notes/bookmark$`)},
+		{"PUT", regexp.MustCompile(`^/tasks/notes/draft$`)},
 		{"PUT", regexp.MustCompile(`^/tasks/organization$`)},
 		{"PUT PATCH", regexp.MustCompile(`^/tasks/notes/` + mailboxID + `$`)},
 		{"PATCH", regexp.MustCompile(`^/tasks/notes/` + mailboxID + `/tasks/` + mailboxID + `$`)},
@@ -113,6 +114,8 @@ func MailboxReplaceSlot(method, path string, body []byte) string {
 		return "org"
 	case method == "PUT" && clean == "/tasks/notes/bookmark":
 		return "bookmark"
+	case method == "PUT" && clean == "/tasks/notes/draft":
+		return "draft"
 	case method == "POST" && clean == "/tasks/notes":
 		// Never coalesce note creation: replacing an earlier create advances its
 		// dropbox timestamp and could reorder creation after a queued PUT edit.

@@ -88,6 +88,7 @@ type demoState struct {
 	sources      []model.TaskSource
 	reminders    model.TaskReminderSettings
 	bookmarkNote string
+	draftNote    string
 	worksOrg     model.WorksOrganizationSettings
 	automations  []model.Automation
 	autoRuns     []model.AutomationRun
@@ -1564,6 +1565,7 @@ func (d *demoState) buildWorksSnapshotLocked() model.WorksSnapshot {
 		Sources:          slices.Clone(d.sources),
 		ReminderSettings: d.reminders,
 		BookmarkNoteID:   d.bookmarkNote,
+		DraftNoteID:      d.draftNote,
 		Organization:     d.worksOrg,
 	}
 }
@@ -3159,6 +3161,23 @@ func (c *core) demoWorksRequest(d *demoState, method, sub string, q url.Values, 
 		d.mu.Lock()
 		d.bookmarkNote = strings.TrimSpace(in.NoteID)
 		res := model.BookmarkNoteSettings{NoteID: d.bookmarkNote}
+		d.mu.Unlock()
+		return marshal(res)
+
+	case method == http.MethodGet && sub == "/tasks/notes/draft":
+		d.mu.Lock()
+		res := model.DraftNoteSettings{NoteID: d.draftNote}
+		d.mu.Unlock()
+		return marshal(res)
+
+	case method == http.MethodPut && sub == "/tasks/notes/draft":
+		var in model.DraftNoteSettings
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			return nil, "", err
+		}
+		d.mu.Lock()
+		d.draftNote = strings.TrimSpace(in.NoteID)
+		res := model.DraftNoteSettings{NoteID: d.draftNote}
 		d.mu.Unlock()
 		return marshal(res)
 
