@@ -89,6 +89,8 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "skills.unifiedHint": "同名技能会一起启停，从下一轮生效。",
   "skills.showMore": "展开其余 {{count}} 个",
   "skills.collapseList": "收起",
+  "skills.manualOnly": "仅手动调用",
+  "skills.diagnosticBadge": "格式警告",
   "nav.tasks": "工作",
   "nav.automations": "自动化",
   "automations.tracking": "跟进中",

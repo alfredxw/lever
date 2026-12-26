@@ -535,6 +535,12 @@ LIMIT 1`,
 			sCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			refs, err := h.App.Suggestions(sCtx, chatID, resolvedAgent, sessionID, "", "slash", runtimeID, "")
 			cancel()
+			if err != nil {
+				// Cold provider CLI probes can exceed 3s; fall back immediately to
+				// the Host SkillIndex + cached catalog commands so mobile/Cloud
+				// never render an empty Skills list while the probe finishes warming.
+				refs, err = h.App.FastSkillSuggestions(ctx, chatID, resolvedAgent, sessionID, "", "slash", runtimeID)
+			}
 			if err == nil {
 				for _, ref := range refs {
 					desc, _ := clipped(ref.Description, 180)

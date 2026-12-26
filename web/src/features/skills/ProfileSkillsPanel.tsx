@@ -436,6 +436,23 @@ export function ProfileSkillsPanel({
                       >
                         {t(`skills.originShort.${item.origin}`)}
                       </Badge>
+                      {item.disableModelInvocation && (
+                        <Badge
+                          variant="outline"
+                          className="h-[18px] px-1.5 text-[10px] text-muted-foreground"
+                        >
+                          {t("skills.manualOnly")}
+                        </Badge>
+                      )}
+                      {item.diagnosticMessage && (
+                        <Badge
+                          variant="outline"
+                          className="h-[18px] px-1.5 text-[10px] text-(--status-attention)"
+                          title={item.diagnosticMessage}
+                        >
+                          {t("skills.diagnosticBadge")}
+                        </Badge>
+                      )}
                       {item.unavailable && (
                         <span className="truncate text-[10.5px] text-muted-foreground">
                           {t("skills.unavailable")}

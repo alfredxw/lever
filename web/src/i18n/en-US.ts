@@ -97,6 +97,8 @@ export const enUS = {
     "Matching skill names toggle together from the next turn.",
   "skills.showMore": "Show {{count}} more",
   "skills.collapseList": "Show less",
+  "skills.manualOnly": "Manual only",
+  "skills.diagnosticBadge": "Format warning",
   "automations.tracking": "Following",
   "automations.waitingForUpdate": "Waiting",
   "automations.resolvedFollow": "Resolved automatically",

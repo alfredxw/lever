@@ -121,7 +121,7 @@ data class LeverUiState(
     val loadingRunStepsKeys: Set<String> = emptySet(),
     val providersByDevice: Map<String, List<ProviderCatalog>> = emptyMap(),
     val starredModelsByDevice: Map<String, Map<String, List<String>>> = emptyMap(),
-    val skillsByDevice: Map<String, List<MessageReference>> = emptyMap(),
+    val skillsByScopeKey: Map<String, List<MessageReference>> = emptyMap(),
     val composerDrafts: Map<String, ComposerDraft> = emptyMap(),
     val usageByDevice: Map<String, DeviceUsageOverview> = emptyMap(),
     val usageLoadingDevices: Set<String> = emptySet(),
@@ -2077,7 +2077,7 @@ class LeverStore(context: Context) {
                 loadingRunStepsKeys = st.loadingRunStepsKeys.filterNot { it.startsWith(colonPrefix) }.toSet(),
                 providersByDevice = st.providersByDevice - deviceId,
                 starredModelsByDevice = st.starredModelsByDevice - deviceId,
-                skillsByDevice = st.skillsByDevice - deviceId,
+                skillsByScopeKey = st.skillsByScopeKey.filterKeys { !it.startsWith(pipePrefix) },
                 composerDrafts = nextDrafts,
                 usageByDevice = nextUsage,
                 usageLoadingDevices = st.usageLoadingDevices - deviceId,
@@ -2247,7 +2247,7 @@ class LeverStore(context: Context) {
                 loadingRunStepsKeys = emptySet(),
                 providersByDevice = emptyMap(),
                 starredModelsByDevice = emptyMap(),
-                skillsByDevice = emptyMap(),
+                skillsByScopeKey = emptyMap(),
                 composerDrafts = emptyMap(),
                 usageByDevice = emptyMap(),
                 usageLoadingDevices = emptySet(),
@@ -3890,6 +3890,8 @@ class LeverStore(context: Context) {
         val revision = workspaceRevision
         val space = _state.value.spacePath ?: return
         if (agentId.isBlank()) return
+        val exactKey = composerScopeKey(deviceId, agentId, providerId)
+        val fallbackKey = composerScopeKey(deviceId, agentId, null)
         val q = if (!providerId.isNullOrBlank()) "?provider=${enc(providerId)}" else ""
         runCatching {
             val meta = LeverBridge.request<ComposerMeta>(
@@ -3898,6 +3900,11 @@ class LeverStore(context: Context) {
             )
             if (revision != workspaceRevision) return
             _state.update {
+                val nextSkills = it.skillsByScopeKey.toMutableMap()
+                nextSkills[exactKey] = meta.skills
+                if (providerId.isNullOrBlank() || fallbackKey !in nextSkills) {
+                    nextSkills[fallbackKey] = meta.skills
+                }
                 it.copy(
                     providersByDevice = if (meta.providers.isNotEmpty()) {
                         it.providersByDevice + (deviceId to meta.providers)
@@ -3905,10 +3912,24 @@ class LeverStore(context: Context) {
                         it.providersByDevice
                     },
                     starredModelsByDevice = it.starredModelsByDevice + (deviceId to meta.starredModels),
-                    skillsByDevice = it.skillsByDevice + (deviceId to meta.skills),
+                    skillsByScopeKey = nextSkills,
                 )
             }
         }
+    }
+
+    fun composerScopeKey(deviceId: String, agentId: String, providerId: String? = null): String =
+        "$deviceId|$agentId|${providerId.orEmpty()}"
+
+    fun composerSkills(
+        state: LeverUiState,
+        deviceId: String,
+        agentId: String,
+        providerId: String? = null,
+    ): List<MessageReference> {
+        val exact = composerScopeKey(deviceId, agentId, providerId)
+        state.skillsByScopeKey[exact]?.let { if (it.isNotEmpty()) return it }
+        return state.skillsByScopeKey[composerScopeKey(deviceId, agentId, null)].orEmpty()
     }
 
     suspend fun refreshComposerModels(
@@ -3935,7 +3956,14 @@ class LeverStore(context: Context) {
                 "GET",
                 "$space/nodes/${enc(deviceId)}/agents/${enc(agentId)}/composer$qs",
             )
+            val exactKey = composerScopeKey(deviceId, agentId, providerId)
+            val fallbackKey = composerScopeKey(deviceId, agentId, null)
             _state.update {
+                val nextSkills = it.skillsByScopeKey.toMutableMap()
+                nextSkills[exactKey] = meta.skills
+                if (providerId.isNullOrBlank() || fallbackKey !in nextSkills) {
+                    nextSkills[fallbackKey] = meta.skills
+                }
                 it.copy(
                     providersByDevice = if (meta.providers.isNotEmpty()) {
                         it.providersByDevice + (deviceId to meta.providers)
@@ -3943,7 +3971,7 @@ class LeverStore(context: Context) {
                         it.providersByDevice
                     },
                     starredModelsByDevice = it.starredModelsByDevice + (deviceId to meta.starredModels),
-                    skillsByDevice = it.skillsByDevice + (deviceId to meta.skills),
+                    skillsByScopeKey = nextSkills,
                 )
             }
             meta

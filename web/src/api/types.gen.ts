@@ -1422,6 +1422,11 @@ export interface SharedConversations {
 }
 
 //////////
+// source: skills.go
+
+export const DisabledSkillPathPrefix = "path:";
+
+//////////
 // source: speed.go
 
 export const SpeedStandard = "";
@@ -2313,6 +2318,10 @@ export interface MemoryAutoUpdateAction {
   line?: string;
   ignore?: boolean;
 }
+export interface SkillDiagnostic {
+  code: string;
+  message: string;
+}
 export interface Skill {
   id: string;
   path: string;
@@ -2328,6 +2337,9 @@ export interface Skill {
   updateAvailable?: boolean;
   localModified?: boolean;
   fileCount?: number /* int */;
+  disableModelInvocation?: boolean;
+  userInvocable?: boolean;
+  diagnostics?: SkillDiagnostic[];
 }
 export interface UpdateSettings {
   mode: 'auto' | 'notify' | 'manual';

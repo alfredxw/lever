@@ -239,8 +239,16 @@ struct AgentSkillsPickerView: View {
                                     .font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(LeverTheme.inkPrimary)
                                     .lineLimit(1)
-                                if let src = skill.source, !src.isEmpty {
+                                if let src = skill.localizedSourceLabel, !src.isEmpty {
                                     Text(src)
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(LeverTheme.surfaceInset))
+                                }
+                                if skill.disableModelInvocation == true {
+                                    Text(L("仅手动", "Manual"))
                                         .font(.system(size: 10, weight: .medium))
                                         .foregroundStyle(LeverTheme.inkTertiary)
                                         .padding(.horizontal, 6)

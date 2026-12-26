@@ -20,6 +20,8 @@ export interface UnifiedProfileSkill {
   description?: string;
   attachedPath?: string;
   unavailable?: boolean;
+  disableModelInvocation?: boolean;
+  diagnosticMessage?: string;
 }
 
 export interface ProjectOwnedSnapshot {
@@ -56,6 +58,10 @@ export function mergeProfileSkills({
       const existing = byKey.get(key);
       // Prefer scope origin over user origin when duplicate names exist.
       if (!existing || (existing.origin === "user" && origin === "scope")) {
+        const diag = (skill.diagnostics ?? [])
+          .filter((d) => d.code !== "name_collision")
+          .map((d) => d.message)
+          .join("\n");
         byKey.set(key, {
           key,
           name: skill.name,
@@ -63,6 +69,8 @@ export function mergeProfileSkills({
           enabled: !disabledSet.has(key),
           path: skill.path,
           description: skill.description,
+          disableModelInvocation: skill.disableModelInvocation || undefined,
+          diagnosticMessage: diag || undefined,
         });
       }
     }
@@ -73,6 +81,10 @@ export function mergeProfileSkills({
     const name = match?.name ?? baseName(path);
     const key = name.toLowerCase();
     const existing = byKey.get(key);
+    const matchDiag = (match?.diagnostics ?? [])
+      .filter((d) => d.code !== "name_collision")
+      .map((d) => d.message)
+      .join("\n");
     byKey.set(key, {
       key,
       name: existing?.name ?? name,
@@ -82,6 +94,9 @@ export function mergeProfileSkills({
       description: match?.description ?? existing?.description,
       attachedPath: path,
       unavailable: match ? !match.available : false,
+      disableModelInvocation:
+        match?.disableModelInvocation || existing?.disableModelInvocation || undefined,
+      diagnosticMessage: matchDiag || existing?.diagnosticMessage || undefined,
     });
   }
 

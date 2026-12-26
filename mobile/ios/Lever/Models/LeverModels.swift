@@ -1106,6 +1106,8 @@ struct AdminSkillChoice: Codable, Sendable, Equatable, Hashable, Identifiable {
     var disabled: Bool? = nil
     var autoLoaded: Bool? = nil
     var source: String? = nil
+    var originKind: String? = nil
+    var disableModelInvocation: Bool? = nil
 
     var selectionKey: String {
         if let path, !path.isEmpty { return path }
@@ -1115,6 +1117,23 @@ struct AdminSkillChoice: Codable, Sendable, Equatable, Hashable, Identifiable {
     var displayTitle: String {
         if let title, !title.isEmpty { return title }
         return name
+    }
+
+    var localizedSourceLabel: String? {
+        switch originKind {
+        case "managed":
+            return L("托管", "Managed")
+        case "subscribed":
+            return (source?.isEmpty == false) ? source : L("订阅", "Subscribed")
+        case "scope":
+            return (source?.isEmpty == false) ? source : L("项目", "Project")
+        case "user":
+            return (source?.isEmpty == false) ? source : L("全局", "Global")
+        case "external":
+            return (source?.isEmpty == false) ? source : L("外部", "External")
+        default:
+            return (source?.isEmpty == false) ? source : nil
+        }
     }
 }
 

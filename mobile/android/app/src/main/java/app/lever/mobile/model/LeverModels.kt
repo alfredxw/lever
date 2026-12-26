@@ -1143,6 +1143,8 @@ data class InstalledSkillInfo(
     val disabled: Boolean? = null,
     val autoLoaded: Boolean? = null,
     val source: String? = null,
+    val originKind: String? = null,
+    val disableModelInvocation: Boolean? = null,
 )
 
 @Immutable

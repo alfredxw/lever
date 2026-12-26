@@ -824,7 +824,12 @@ fun TopicDetailScreen(
                 )
             },
             providers = state.providersByDevice[route.deviceId].orEmpty(),
-            skills = state.skillsByDevice[route.deviceId].orEmpty(),
+            skills = store.composerSkills(
+                state,
+                route.deviceId,
+                route.agentId,
+                if (isLaunchingNewTopic) agent?.provider else (topic?.provider ?: agent?.provider),
+            ),
             defaultProviderId = if (isLaunchingNewTopic) agent?.provider else (topic?.provider ?: agent?.provider),
             defaultModelId = if (isLaunchingNewTopic) agent?.model else (topic?.model ?: agent?.model),
             defaultEffort = if (isLaunchingNewTopic) agent?.effort else (topic?.effort ?: agent?.effort),

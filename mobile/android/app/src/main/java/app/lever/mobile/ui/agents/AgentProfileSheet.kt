@@ -810,11 +810,20 @@ fun AgentProfileSheet(
                     Text(L("已安装技能 (${installedSkills.size})", "Installed Skills (${installedSkills.size})"), style = MaterialTheme.typography.labelMedium, color = colors.inkSecondary)
                     installedSkills.forEach { skill ->
                         val isAuto = skill.autoLoaded == true
+                        val isDisabled = disabledSkillNames.any { it.equals(skill.name, ignoreCase = true) }
                         val checked = if (isAuto) {
-                            disabledSkillNames.none { it.equals(skill.name, ignoreCase = true) }
+                            !isDisabled
                         } else {
                             val p = skill.path.orEmpty()
-                            p.isNotEmpty() && p in selectedSkillPaths
+                            p.isNotEmpty() && p in selectedSkillPaths && !isDisabled
+                        }
+                        val originLabel = when (skill.originKind) {
+                            "managed" -> L("托管", "Managed")
+                            "subscribed" -> skill.source?.takeIf { it.isNotBlank() } ?: L("订阅", "Subscribed")
+                            "scope" -> skill.source?.takeIf { it.isNotBlank() } ?: L("项目", "Project")
+                            "user" -> skill.source?.takeIf { it.isNotBlank() } ?: L("全局", "Global")
+                            "external" -> skill.source?.takeIf { it.isNotBlank() } ?: L("外部", "External")
+                            else -> if (isAuto) L("自动加载", "Auto") else skill.source?.takeIf { it.isNotBlank() }
                         }
                         Row(
                             modifier = Modifier
@@ -829,7 +838,12 @@ fun AgentProfileSheet(
                                     } else {
                                         val p = skill.path.orEmpty()
                                         if (p.isNotEmpty()) {
-                                            selectedSkillPaths = if (checked) selectedSkillPaths - p else selectedSkillPaths + p
+                                            if (checked) {
+                                                selectedSkillPaths = selectedSkillPaths - p
+                                            } else {
+                                                selectedSkillPaths = selectedSkillPaths + p
+                                                disabledSkillNames = disabledSkillNames.filterNot { it.equals(skill.name, ignoreCase = true) }.toSet()
+                                            }
                                         }
                                     }
                                 }
@@ -851,9 +865,20 @@ fun AgentProfileSheet(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    if (isAuto) {
+                                    if (!originLabel.isNullOrBlank()) {
                                         Text(
-                                            L("自动加载", "Auto"),
+                                            originLabel,
+                                            fontSize = 10.sp,
+                                            color = colors.inkTertiary,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(colors.surfaceInset)
+                                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                                        )
+                                    }
+                                    if (skill.disableModelInvocation == true) {
+                                        Text(
+                                            L("仅手动", "Manual"),
                                             fontSize = 10.sp,
                                             color = colors.inkTertiary,
                                             modifier = Modifier

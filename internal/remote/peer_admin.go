@@ -300,73 +300,97 @@ func (q *peerRequest) adminInfo(w http.ResponseWriter, r *http.Request) (any, er
 			return nil, err
 		}
 		type choice struct {
-			ID          string `json:"id"`
-			Name        string `json:"name"`
-			Title       string `json:"title,omitempty"`
-			Description string `json:"description"`
-			Path        string `json:"path,omitempty"`
-			Selected    bool   `json:"selected,omitempty"`
-			Disabled    bool   `json:"disabled,omitempty"`
-			AutoLoaded  bool   `json:"autoLoaded,omitempty"`
-			Source      string `json:"source,omitempty"`
+			ID                     string                  `json:"id"`
+			Name                   string                  `json:"name"`
+			Title                  string                  `json:"title,omitempty"`
+			Description            string                  `json:"description"`
+			Path                   string                  `json:"path,omitempty"`
+			Selected               bool                    `json:"selected,omitempty"`
+			Disabled               bool                    `json:"disabled,omitempty"`
+			AutoLoaded             bool                    `json:"autoLoaded,omitempty"`
+			Source                 string                  `json:"source,omitempty"`
+			OriginKind             string                  `json:"originKind,omitempty"`
+			DisableModelInvocation bool                    `json:"disableModelInvocation,omitempty"`
+			Diagnostics            []model.SkillDiagnostic `json:"diagnostics,omitempty"`
 		}
 		out := []choice{}
 		seenIDs := map[string]bool{}
-		isDisabled := func(name string) bool {
+		isDisabled := func(s model.Skill) bool {
 			if agentObj == nil {
 				return false
 			}
-			return slices.ContainsFunc(agentObj.Profile.DisabledSkills, func(n string) bool {
-				return strings.EqualFold(n, name)
-			})
+			return model.SkillMatchesDisabled(agentObj.Profile.DisabledSkills, s.Name, filepath.Base(s.Path), s.Path)
 		}
 		for _, s := range items {
 			if !s.Available {
 				continue
 			}
 			seenIDs[s.ID] = true
-			auto := !s.Managed && s.Origin != nil
-			src := ""
-			if s.Managed {
-				src = "托管技能"
-			} else if s.Origin != nil {
-				src = filepath.Base(s.Origin.Directory)
+			// Managed skills (<dataDir>/skills), subscribed packs, and user/scope
+			// discovery roots are all auto-loaded by skillDirectoriesForScope.
+			auto := s.Managed || s.SubscriptionID != "" || s.Origin != nil
+			originKind, src := "external", ""
+			switch {
+			case s.Managed:
+				originKind, src = "managed", "Lever"
+			case s.SubscriptionID != "":
+				originKind = "subscribed"
+				src = s.SubscriptionName
+				if src == "" && s.Origin != nil {
+					src = filepath.Base(s.Origin.Directory)
+				}
+			case s.Origin != nil && s.Origin.ScopePath != "":
+				originKind, src = "scope", filepath.Base(s.Origin.ScopePath)
+			case s.Origin != nil:
+				originKind, src = "user", filepath.Base(s.Origin.Directory)
+			default:
+				src = filepath.Base(filepath.Dir(s.Path))
 			}
 			selected := slices.Contains(s.AgentIDs, agentID)
 			if agentObj != nil && slices.Contains(agentObj.Profile.Skills, s.Path) {
 				selected = true
 			}
 			out = append(out, choice{
-				ID:          s.ID,
-				Name:        s.Name,
-				Title:       s.Title,
-				Description: s.Description,
-				Path:        s.Path,
-				Selected:    selected,
-				Disabled:    isDisabled(s.Name),
-				AutoLoaded:  auto,
-				Source:      src,
+				ID:                     s.ID,
+				Name:                   s.Name,
+				Title:                  s.Title,
+				Description:            s.Description,
+				Path:                   s.Path,
+				Selected:               selected,
+				Disabled:               isDisabled(s),
+				AutoLoaded:             auto,
+				Source:                 src,
+				OriginKind:             originKind,
+				DisableModelInvocation: s.DisableModelInvocation,
+				Diagnostics:            s.Diagnostics,
 			})
 		}
 		if agentObj != nil && len(agentObj.Profile.Roots) > 0 {
 			if sources, sErr := a.SkillSources(ctx, agentObj.Profile.Scope, agentObj.Profile.Provider); sErr == nil {
 				for _, group := range sources {
 					label := filepath.Base(group.Path)
+					originKind := "user"
+					if group.ScopeRootID != "" {
+						originKind = "scope"
+					}
 					for _, s := range group.Skills {
 						if !s.Available || seenIDs[s.ID] {
 							continue
 						}
 						seenIDs[s.ID] = true
 						out = append(out, choice{
-							ID:          s.ID,
-							Name:        s.Name,
-							Title:       s.Title,
-							Description: s.Description,
-							Path:        s.Path,
-							Selected:    false,
-							Disabled:    isDisabled(s.Name),
-							AutoLoaded:  true,
-							Source:      label,
+							ID:                     s.ID,
+							Name:                   s.Name,
+							Title:                  s.Title,
+							Description:            s.Description,
+							Path:                   s.Path,
+							Selected:               false,
+							Disabled:               isDisabled(s),
+							AutoLoaded:             true,
+							Source:                 label,
+							OriginKind:             originKind,
+							DisableModelInvocation: s.DisableModelInvocation,
+							Diagnostics:            s.Diagnostics,
 						})
 					}
 				}
@@ -704,6 +728,17 @@ func (q *peerRequest) validatePeerAgentSkills(ctx context.Context, saved, next *
 	for _, s := range skills {
 		if s.Available {
 			available[s.Path] = true
+		}
+	}
+	if len(next.Profile.Roots) > 0 && next.Profile.Provider != "" {
+		if sources, sErr := q.host.App.SkillSources(ctx, next.Profile.Scope, next.Profile.Provider); sErr == nil {
+			for _, group := range sources {
+				for _, s := range group.Skills {
+					if s.Available {
+						available[s.Path] = true
+					}
+				}
+			}
 		}
 	}
 	for _, path := range next.Profile.Skills {

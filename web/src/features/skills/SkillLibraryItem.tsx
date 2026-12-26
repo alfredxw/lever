@@ -52,6 +52,9 @@ export function SkillLibraryItem({
       : t(`skills.originName.${group.kind}`);
   const path = displayPath(skill.path, homeDir);
   const shortPath = libraryPath(skill, homeDir);
+  const parseDiagnostics = (skill.diagnostics ?? []).filter(
+    (d) => d.code !== "name_collision",
+  );
   return (
     <div
       className={list ? "skills-list-row" : "skill-card"}
@@ -94,6 +97,11 @@ export function SkillLibraryItem({
             {t("skills.fileCount", { count: skill.fileCount })}
           </span>
         )}
+        {skill.disableModelInvocation && (
+          <span className="skills-pill">
+            {t("skills.manualOnly")}
+          </span>
+        )}
         {skill.updateAvailable && (
           <button
             type="button"
@@ -121,6 +129,16 @@ export function SkillLibraryItem({
           >
             <TriangleAlert />
             {t("skills.duplicateBadge")}
+          </span>
+        )}
+        {parseDiagnostics.length > 0 && (
+          <span
+            className="skills-pill"
+            data-tone="attention"
+            title={parseDiagnostics.map((d) => d.message).join("\n")}
+          >
+            <TriangleAlert />
+            {t("skills.diagnosticBadge")}
           </span>
         )}
       </div>

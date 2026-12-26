@@ -66,6 +66,24 @@ import {
 import { nodeApi } from "./nodes";
 
 type Choice = { id: string; name: string; available?: boolean; path?: string };
+type NodeSkillChoice = Choice & {
+  title?: string;
+  description?: string;
+  selected?: boolean;
+  disabled?: boolean;
+  autoLoaded?: boolean;
+  source?: string;
+  originKind?: string;
+  disableModelInvocation?: boolean;
+};
+
+const SKILL_ORIGIN_LABEL: Record<string, string> = {
+  managed: "托管",
+  subscribed: "订阅",
+  scope: "项目",
+  user: "用户",
+  external: "外部",
+};
 type ProjectChoice = {
   id: string;
   name: string;
@@ -316,17 +334,69 @@ export function NodeAgentForm({
   });
 
   const [skillIDs, setSkillIDs] = useState<string[]>();
+  const [disabledSkillNames, setDisabledSkillNames] = useState<string[]>();
   const skills = useQuery({
     queryKey: ["node", id, "skills", agent?.id ?? ""],
     enabled: node.features.includes("agent_skills_v1"),
     queryFn: () =>
-      nodeApi<(Choice & { selected?: boolean })[]>(
+      nodeApi<NodeSkillChoice[]>(
         id,
         "/skills" + (agent ? "?agent=" + encodeURIComponent(agent.id) : ""),
       ),
   });
-  const selectedSkills =
-    skillIDs ?? skills.data?.filter((s) => s.selected).map((s) => s.id) ?? [];
+  const selectedSkillIDs = useMemo(
+    () =>
+      skillIDs ??
+      skills.data?.filter((s) => !s.autoLoaded && s.selected).map((s) => s.id) ??
+      [],
+    [skillIDs, skills.data],
+  );
+  const effectiveDisabledSkills = useMemo(
+    () =>
+      disabledSkillNames ??
+      agent?.profile.disabledSkills ??
+      skills.data?.filter((s) => s.disabled).map((s) => s.name) ??
+      [],
+    [disabledSkillNames, agent?.profile.disabledSkills, skills.data],
+  );
+  const isNodeSkillEnabled = (skill: NodeSkillChoice) => {
+    const isOff = effectiveDisabledSkills.some(
+      (n) => n.toLowerCase() === skill.name.toLowerCase(),
+    );
+    if (skill.autoLoaded) return !isOff;
+    return selectedSkillIDs.includes(skill.id) && !isOff;
+  };
+  const toggleNodeSkill = (skill: NodeSkillChoice, checked: boolean) => {
+    if (skill.autoLoaded) {
+      const next = effectiveDisabledSkills.filter(
+        (n) => n.toLowerCase() !== skill.name.toLowerCase(),
+      );
+      setDisabledSkillNames(checked ? next : [...next, skill.name]);
+      return;
+    }
+    if (checked) {
+      if (!selectedSkillIDs.includes(skill.id)) {
+        setSkillIDs([...selectedSkillIDs, skill.id]);
+      }
+      if (
+        effectiveDisabledSkills.some(
+          (n) => n.toLowerCase() === skill.name.toLowerCase(),
+        )
+      ) {
+        setDisabledSkillNames(
+          effectiveDisabledSkills.filter(
+            (n) => n.toLowerCase() !== skill.name.toLowerCase(),
+          ),
+        );
+      }
+    } else {
+      setSkillIDs(selectedSkillIDs.filter((sid) => sid !== skill.id));
+    }
+  };
+  const enabledSkillCount = useMemo(
+    () => (skills.data ?? []).filter(isNodeSkillEnabled).length,
+    [skills.data, selectedSkillIDs, effectiveDisabledSkills],
+  );
 
   const availableProviders = useMemo(
     () =>
@@ -465,7 +535,12 @@ export function NodeAgentForm({
         const byId = new Map(
           (skills.data ?? []).map((s) => [s.id, s.path ?? ""]),
         );
-        profile.skills = skillIDs.map((sid) => byId.get(sid) ?? sid);
+        profile.skills = skillIDs
+          .map((sid) => byId.get(sid) ?? sid)
+          .filter(Boolean);
+      }
+      if (disabledSkillNames !== undefined) {
+        profile.disabledSkills = disabledSkillNames;
       }
       if (projectId) {
         profile.projectId = projectId;
@@ -1260,7 +1335,7 @@ export function NodeAgentForm({
         <CreateAgentOptions
           open={moreOptions}
           onOpenChange={setMoreOptions}
-          summary={`技能（${selectedSkills.length}/${skills.data.length}）`}
+          summary={`技能（${enabledSkillCount}/${skills.data.length}）`}
         >
           <section className="profile-section">
             <div className="profile-section-head">
@@ -1270,24 +1345,49 @@ export function NodeAgentForm({
             </div>
             <div className="profile-panel panel-surface">
               <div className="profile-panel-block grid gap-2 sm:grid-cols-2">
-                {skills.data.map((skill) => (
-                  <label
-                    key={skill.id}
-                    className="flex cursor-pointer items-center gap-2 rounded-lg border border-(--surface-border) bg-background px-3 py-2 text-[13px]"
-                  >
-                    <Checkbox
-                      checked={selectedSkills.includes(skill.id)}
-                      onCheckedChange={(checked) =>
-                        setSkillIDs(
-                          checked === true
-                            ? [...selectedSkills, skill.id]
-                            : selectedSkills.filter((sid) => sid !== skill.id),
-                        )
-                      }
-                    />
-                    <span className="truncate">{skill.name}</span>
-                  </label>
-                ))}
+                {skills.data.map((skill) => {
+                  const enabled = isNodeSkillEnabled(skill);
+                  const originLabel =
+                    (skill.originKind && SKILL_ORIGIN_LABEL[skill.originKind]) ||
+                    skill.source ||
+                    (skill.autoLoaded ? "自动" : "附加");
+                  return (
+                    <div
+                      key={skill.id}
+                      className={cn(
+                        "flex items-center justify-between gap-2 rounded-lg border border-(--surface-border) bg-background px-3 py-2 text-[13px]",
+                        !enabled && "opacity-60",
+                      )}
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className="truncate font-mono text-[12.5px]"
+                          title={
+                            [skill.title || skill.name, skill.description]
+                              .filter(Boolean)
+                              .join(" · ")
+                          }
+                        >
+                          {skill.name}
+                        </span>
+                        <Badge
+                          variant={skill.autoLoaded ? "secondary" : "outline"}
+                          className="h-[18px] shrink-0 px-1.5 text-[10px]"
+                        >
+                          {originLabel}
+                        </Badge>
+                      </div>
+                      <Switch
+                        size="sm"
+                        checked={enabled}
+                        aria-label={`启停技能 ${skill.name}`}
+                        onCheckedChange={(checked) =>
+                          toggleNodeSkill(skill, checked)
+                        }
+                      />
+                    </div>
+                  );
+                })}
               </div>
             </div>
           </section>

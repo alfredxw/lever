@@ -747,7 +747,7 @@ fun ChatDetailScreen(
             onResetContext = { mode -> performContextReset(mode) },
             startWithNewTopicSignal = startWithNewTopicSignal,
             providers = state.providersByDevice[route.deviceId].orEmpty(),
-            skills = state.skillsByDevice[route.deviceId].orEmpty(),
+            skills = store.composerSkills(state, route.deviceId, route.agentId, timeline.mainProvider ?: agent?.provider),
             defaultProviderId = timeline.mainProvider ?: agent?.provider,
             defaultModelId = timeline.mainModel ?: agent?.model,
             defaultEffort = timeline.mainEffort ?: agent?.effort,

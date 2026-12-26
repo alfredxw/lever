@@ -32,7 +32,6 @@ export const skillsQuery = queryOptions({
   queryKey: ["skills"],
   queryFn: ({ client, signal }) =>
     clientApi<Skill[]>(client, "/skills", undefined, "GET", signal),
-  refetchOnWindowFocus: true,
 });
 
 export const skillSubscriptionsQuery = queryOptions({
@@ -45,7 +44,6 @@ export const skillSubscriptionsQuery = queryOptions({
       "GET",
       signal,
     ),
-  refetchOnWindowFocus: true,
 });
 
 export const skillUpdateSettingsQuery = queryOptions({
