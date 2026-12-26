@@ -211,14 +211,26 @@ jobs:
         if: matrix.target == 'android'
         with:
           packages: "platforms;android-36 build-tools;36.0.0 ndk;27.3.13750724"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5
         if: matrix.target == 'android'
         with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-android-${{ hashFiles('go.sum', 'mobile/android/app/build.gradle.kts') }}
-          restore-keys: gradle-android-
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          cache-cleanup: on-success
+      - name: Cache Android Go c-shared build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.target == 'android'
+        with:
+          path: ~/.cache/go-build
+          key: go-build-android-arm64-v1-${{ hashFiles('go.sum') }}
+          restore-keys: go-build-android-arm64-v1-
+      - name: Cache Android web asset pnpm store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.target == 'android'
+        with:
+          path: ~/.local/share/pnpm/store
+          key: pnpm-store-android-web-v1-${{ hashFiles('web/pnpm-lock.yaml') }}
+          restore-keys: pnpm-store-android-web-v1-
       - name: Build Android APK
         if: matrix.target == 'android'
         run: |
