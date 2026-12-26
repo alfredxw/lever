@@ -302,6 +302,7 @@ func Command(path string, args ...string) *exec.Cmd {
 			path = node
 		}
 	}
+	path, args = resolveShebang(path, args)
 	cmd := exec.Command(path, args...)
 	cmd.Env = Environment()
 	if len(extraEnv) > 0 || len(dropEnv) > 0 || prependPath != "" {

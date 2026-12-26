@@ -1,6 +1,7 @@
 package device
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -65,6 +66,92 @@ func HideWindow(cmd *exec.Cmd) {
 }
 
 func configure(cmd *exec.Cmd) { HideWindow(cmd) }
+
+// resolveShebang enables extensionless #! scripts (such as #!/usr/bin/env python3)
+// in cross-platform plugin packages to execute natively on Windows.
+func resolveShebang(path string, args []string) (string, []string) {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".exe", ".com", ".bat", ".cmd", ".ps1":
+		return path, args
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return path, args
+	}
+	var head [256]byte
+	n, _ := f.Read(head[:])
+	_ = f.Close()
+	line := string(head[:n])
+	if !strings.HasPrefix(line, "#!") {
+		return path, args
+	}
+	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
+		line = line[:idx]
+	}
+	fields := strings.Fields(strings.TrimSpace(line[2:]))
+	if len(fields) == 0 {
+		return path, args
+	}
+	interp := fields[0]
+	interpArgs := fields[1:]
+	if strings.EqualFold(filepath.Base(interp), "env") {
+		for len(interpArgs) > 0 && strings.HasPrefix(interpArgs[0], "-") {
+			interpArgs = interpArgs[1:]
+		}
+		if len(interpArgs) == 0 {
+			return path, args
+		}
+		interp = interpArgs[0]
+		interpArgs = interpArgs[1:]
+	} else {
+		interp = filepath.Base(interp)
+	}
+	resolved, extra := lookupWindowsInterpreter(interp)
+	if resolved == "" {
+		return path, args
+	}
+	outArgs := make([]string, 0, len(extra)+len(interpArgs)+1+len(args))
+	outArgs = append(outArgs, extra...)
+	outArgs = append(outArgs, interpArgs...)
+	outArgs = append(outArgs, path)
+	outArgs = append(outArgs, args...)
+	return resolved, outArgs
+}
+
+func isWindowsStoreStub(exe string) bool {
+	return strings.Contains(strings.ToLower(exe), `\microsoft\windowsapps\`)
+}
+
+func lookupWindowsInterpreter(name string) (string, []string) {
+	if strings.EqualFold(name, "python3") {
+		var fallback string
+		for _, candidate := range []struct {
+			bin  string
+			args []string
+		}{
+			{bin: "python3"},
+			{bin: "python"},
+			{bin: "py", args: []string{"-3"}},
+		} {
+			exe, err := Executable(candidate.bin)
+			if err != nil || exe == "" {
+				continue
+			}
+			if !isWindowsStoreStub(exe) {
+				return exe, candidate.args
+			}
+			if fallback == "" {
+				fallback = exe
+			}
+		}
+		return fallback, nil
+	}
+	exe, err := Executable(name)
+	if err != nil {
+		return "", nil
+	}
+	return exe, nil
+}
 func ownProcess(cmd *exec.Cmd) (func() error, func(), error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {

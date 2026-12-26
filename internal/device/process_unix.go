@@ -13,6 +13,10 @@ func joinSearchPath(paths []string) string {
 	return strings.Join(paths, string(os.PathListSeparator))
 }
 
+func resolveShebang(path string, args []string) (string, []string) {
+	return path, args
+}
+
 func HideWindow(*exec.Cmd) {}
 
 func configure(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
