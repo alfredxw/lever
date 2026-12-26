@@ -1,5 +1,8 @@
 import { execFileSync, spawn } from "node:child_process";
 import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
   writeFileSync,
@@ -49,21 +52,30 @@ writeFileSync(
   "---\nname: pinned-review\ndescription: Agent review skill\n---\nOriginal skill.\n",
 );
 const extension = process.platform === "win32" ? ".exe" : "";
-execFileSync(
-  "go",
-  [
-    "build",
-    "-o",
-    join(bin, `codex${extension}`),
-    "./internal/testutil/fakeruntime",
-  ],
-  { cwd: repo },
-);
-linkSync(join(bin, `codex${extension}`), join(bin, `claude${extension}`));
-linkSync(join(bin, `codex${extension}`), join(bin, `agy${extension}`));
-linkSync(join(bin, `codex${extension}`), join(bin, `traex${extension}`));
-linkSync(join(bin, `codex${extension}`), join(bin, `pi${extension}`));
-linkSync(join(bin, `codex${extension}`), join(bin, `dsh${extension}`));
+const fakeruntimeTarget = join(bin, `codex${extension}`);
+if (
+  process.env.LEVER_TEST_FAKERUNTIME_BIN &&
+  existsSync(process.env.LEVER_TEST_FAKERUNTIME_BIN)
+) {
+  copyFileSync(process.env.LEVER_TEST_FAKERUNTIME_BIN, fakeruntimeTarget);
+  if (process.platform !== "win32") chmodSync(fakeruntimeTarget, 0o755);
+} else {
+  execFileSync(
+    "go",
+    [
+      "build",
+      "-o",
+      fakeruntimeTarget,
+      "./internal/testutil/fakeruntime",
+    ],
+    { cwd: repo },
+  );
+}
+linkSync(fakeruntimeTarget, join(bin, `claude${extension}`));
+linkSync(fakeruntimeTarget, join(bin, `agy${extension}`));
+linkSync(fakeruntimeTarget, join(bin, `traex${extension}`));
+linkSync(fakeruntimeTarget, join(bin, `pi${extension}`));
+linkSync(fakeruntimeTarget, join(bin, `dsh${extension}`));
 const pluginDirectory = join(temp, "sample-plugin");
 mkdirSync(pluginDirectory);
 writeFileSync(
@@ -87,11 +99,17 @@ writeFileSync(
   }),
 );
 
-execFileSync(
-  "go",
-  ["build", "-o", join(bin, `lever${extension}`), "./cmd/lever"],
-  { cwd: repo },
-);
+const leverBinary =
+  process.env.LEVER_TEST_BIN && existsSync(process.env.LEVER_TEST_BIN)
+    ? resolve(process.env.LEVER_TEST_BIN)
+    : join(bin, `lever${extension}`);
+if (leverBinary === join(bin, `lever${extension}`)) {
+  execFileSync(
+    "go",
+    ["build", "-o", leverBinary, "./cmd/lever"],
+    { cwd: repo },
+  );
+}
 writeFileSync(
   join(scope, "hello.go"),
   'package hello\n\nfunc Greeting() string { return "hello" }\n',
@@ -129,7 +147,7 @@ if (gitSshShim) {
   );
 }
 const child = spawn(
-  join(bin, `lever${extension}`),
+  leverBinary,
   [
     "--data-dir",
     join(temp, "data"),
