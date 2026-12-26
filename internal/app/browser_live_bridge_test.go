@@ -217,17 +217,25 @@ module.exports = {
 		t.Fatalf("unexpected screenshot: len=%d err=%v", len(png), err)
 	}
 
-	// Close viewer and stop manager; verify mock browser.close() was NEVER invoked.
-	_ = ws.Close(websocket.StatusNormalClosure, "done")
-	a.browserLive.Close()
-
-	waitUntil(t, 3*time.Second, func() bool {
+	// Wait for all viewer commands to reach the bridge before disconnecting,
+	// since close intentionally tears down the bridge without draining queued input.
+	waitUntil(t, 5*time.Second, func() bool {
 		raw, _ := os.ReadFile(actionLog)
 		text := string(raw)
 		return strings.Contains(text, `"op":"click"`) &&
 			strings.Contains(text, `"text":"中文测试密码"`) &&
 			strings.Contains(text, `"url":"https://internal.example.com/dashboard"`)
 	}, "bridge actions persisted")
+
+	// Close viewer and stop manager; wait for graceful screencast stop and
+	// verify mock browser.close() was NEVER invoked.
+	_ = ws.Close(websocket.StatusNormalClosure, "done")
+	a.browserLive.Close()
+
+	waitUntil(t, 5*time.Second, func() bool {
+		raw, _ := os.ReadFile(actionLog)
+		return strings.Contains(string(raw), `"op":"screencast.stop"`)
+	}, "bridge screencast stopped")
 
 	rawLog, err := os.ReadFile(actionLog)
 	if err != nil {
