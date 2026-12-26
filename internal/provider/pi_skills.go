@@ -45,9 +45,45 @@ func listPiReferences(ctx context.Context, path string, config model.Provider, c
 }
 
 func piSkillArguments(ctx context.Context, path string, config model.Provider, cwd string, plan SkillPlan) ([]string, error) {
-	var args []string
+	noSkills := slices.Contains(config.Args, "--no-skills") || slices.Contains(config.Args, "-ns")
+	if len(plan.Disabled) == 0 {
+		var args []string
+		roots := plan.Roots
+		if noSkills {
+			roots = nil
+		}
+		if len(plan.Bundled) > 0 {
+			roots = append(slices.Clone(roots), filepath.Join(plan.Assets, "skills"))
+		}
+		for _, root := range roots {
+			if info, err := os.Stat(root); err == nil && info.IsDir() {
+				args = append(args, "--skill", root)
+			}
+		}
+		return args, nil
+	}
+	// When Host SkillIndex pre-computed the exact enabled skill paths, pass them
+	// directly under --no-skills to avoid spawning an extra throwaway Pi process.
+	if plan.EnabledPaths != nil {
+		args := []string{"--no-skills"}
+		if noSkills {
+			for _, bundled := range plan.Bundled {
+				p := filepath.Join(plan.Assets, "skills", filepath.Base(bundled), model.SkillEntry)
+				if slices.Contains(plan.EnabledPaths, p) {
+					args = append(args, "--skill", p)
+				}
+			}
+			return args, nil
+		}
+		for _, p := range plan.EnabledPaths {
+			args = append(args, "--skill", p)
+		}
+		return args, nil
+	}
+	// Fallback for direct callers that did not pre-populate EnabledPaths.
+	var probeArgs []string
 	roots := plan.Roots
-	if slices.Contains(config.Args, "--no-skills") || slices.Contains(config.Args, "-ns") {
+	if noSkills {
 		roots = nil
 	}
 	if len(plan.Bundled) > 0 {
@@ -55,19 +91,16 @@ func piSkillArguments(ctx context.Context, path string, config model.Provider, c
 	}
 	for _, root := range roots {
 		if info, err := os.Stat(root); err == nil && info.IsDir() {
-			args = append(args, "--skill", root)
+			probeArgs = append(probeArgs, "--skill", root)
 		}
 	}
-	if len(plan.Disabled) == 0 {
-		return args, nil
-	}
-	refs, err := listPiReferences(ctx, path, config, cwd, args)
+	refs, err := listPiReferences(ctx, path, config, cwd, probeArgs)
 	if err != nil {
 		return nil, err
 	}
-	args = []string{"--no-skills"}
+	args := []string{"--no-skills"}
 	for _, ref := range refs {
-		if ref.Kind != "skill" || model.SkillDisabled(plan.Disabled, ref.Name) || model.SkillDisabled(plan.Disabled, filepath.Base(filepath.Dir(ref.Path))) {
+		if ref.Kind != "skill" || model.SkillMatchesDisabled(plan.Disabled, ref.Name, filepath.Base(filepath.Dir(ref.Path)), filepath.Dir(ref.Path)) {
 			continue
 		}
 		if !filepath.IsAbs(ref.Path) {

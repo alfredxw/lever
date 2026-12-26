@@ -20,7 +20,12 @@ import (
 )
 
 func skillReferenceDisabled(ref model.Reference, disabled []string) bool {
-	return model.SkillDisabled(disabled, ref.Name) || (ref.Path != "" && model.SkillDisabled(disabled, filepath.Base(filepath.Dir(ref.Path))))
+	dir, base := "", ""
+	if ref.Path != "" {
+		dir = filepath.Dir(ref.Path)
+		base = filepath.Base(dir)
+	}
+	return model.SkillMatchesDisabled(disabled, ref.Name, base, dir)
 }
 
 func validateSkillReferences(references []model.Reference, disabled []string) error {
@@ -33,8 +38,9 @@ func validateSkillReferences(references []model.Reference, disabled []string) er
 		}
 		blocked := skillReferenceDisabled(ref, disabled)
 		if !blocked && filepath.Base(ref.Path) == model.SkillEntry && skillDirectoryAvailable(filepath.Dir(ref.Path)) {
-			name, _, _ := skillMetadata(filepath.Dir(ref.Path))
-			blocked = model.SkillDisabled(disabled, name)
+			dir := filepath.Dir(ref.Path)
+			name, _, _ := skillMetadata(dir)
+			blocked = model.SkillMatchesDisabled(disabled, name, filepath.Base(dir), dir)
 		}
 		if blocked {
 			return invalid(fmt.Sprintf("Skill %q is disabled for this Agent. Remove its reference or enable it in Profile.", ref.Name))
@@ -90,7 +96,7 @@ func (a *App) prepareSkillReferences(ctx context.Context, q store.Queryer, refer
 			}
 			bound[i].Path = filepath.Join(skill.Path, model.SkillEntry)
 		case shared && (foreign || !provider.Capabilities(target.Type).Skills):
-			entry, err := os.Lstat(ref.Path)
+			entry, err := os.Stat(ref.Path)
 			if !filepath.IsAbs(ref.Path) || filepath.Base(ref.Path) != model.SkillEntry || err != nil || !entry.Mode().IsRegular() {
 				return nil, invalid(fmt.Sprintf("Skill %q needs an available SKILL.md to be shared across runtimes", ref.Name))
 			}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"lever/internal/model"
 	"lever/internal/provider"
 )
 
@@ -37,5 +38,85 @@ func TestSkillContextReplacesOversizedAndEmptyCatalogs(t *testing.T) {
 	}
 	if data, err = os.ReadFile(filepath.Join(plan.AntigravityCatalogRoot, ".agents", "skills.json")); err != nil || string(data) != `{"exclude":["dotted.name"]}` {
 		t.Fatalf("native exact-name mask: %s, %v", data, err)
+	}
+}
+
+func TestPrepareSkillPlanExcludesDisableModelInvocationFromContextAndDeduplicatesByPriority(t *testing.T) {
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	// Create a managed skill named "deploy" AND a higher-priority repo skill named "deploy",
+	// plus a managed skill with disable-model-invocation: true.
+	managedDeploy, err := a.CreateSkill("deploy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(managedDeploy.Path, model.SkillEntry), []byte("---\nname: deploy\ndescription: Managed deploy\n---\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manualSkill, err := a.CreateSkill("manual-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(manualSkill.Path, model.SkillEntry), []byte("---\nname: manual-only\ndescription: Run only via slash\ndisable-model-invocation: true\n---\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	repoRoot := t.TempDir()
+	repoDeploy := filepath.Join(repoRoot, ".agents", "skills", "deploy")
+	if err := os.MkdirAll(repoDeploy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDeploy, model.SkillEntry), []byte("---\nname: deploy\ndescription: Repo override deploy\n---\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	scope := model.Scope{PrimaryRootID: "root", Roots: []model.Root{{ID: "root", Path: repoRoot}}}
+	cfg := model.Provider{ID: "dsh", Type: "acp", PluginID: "lever.dsh"}
+	assets := t.TempDir()
+	plan, cleanup, err := a.prepareSkillPlan(t.Context(), scope, model.Profile{Provider: cfg.ID, Scope: scope}, cfg, assets, builtinSkillsNone)
+	defer cleanup()
+	if err != nil {
+		t.Fatalf("prepareSkillPlan failed: %v", err)
+	}
+	if plan.Fingerprint == "" {
+		t.Fatal("expected non-empty skill snapshot fingerprint")
+	}
+	raw, err := os.ReadFile(filepath.Join(skillContextDirectory(assets), "index.json"))
+	if err != nil {
+		t.Fatalf("missing index.json: %v", err)
+	}
+	var entries []skillCatalogEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatal(err)
+	}
+	var deployEntries []skillCatalogEntry
+	for _, entry := range entries {
+		if entry.Name == "manual-only" {
+			t.Fatalf("disable-model-invocation skill leaked into SkillContext catalog: %s", raw)
+		}
+		if entry.Name == "deploy" {
+			deployEntries = append(deployEntries, entry)
+		}
+	}
+	if len(deployEntries) != 1 || deployEntries[0].Description != "Repo override deploy" {
+		t.Fatalf("expected repo deploy skill to win deduplication, got %+v", deployEntries)
+	}
+	// Verify manual-only still remains selectable via explicit directory suggestions.
+	refs, err := a.directorySkillReferences(t.Context(), scope, cfg, model.Profile{Provider: cfg.ID, Scope: scope})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundManual := false
+	for _, ref := range refs {
+		if ref.Name == "manual-only" {
+			foundManual = true
+		}
+	}
+	if !foundManual {
+		t.Fatalf("disable-model-invocation skill missing from explicit slash suggestions: %+v", refs)
 	}
 }

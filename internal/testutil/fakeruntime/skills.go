@@ -8,10 +8,14 @@ import (
 	"strings"
 )
 
-var disabledCodexSkill = regexp.MustCompile(`\{name=("(?:[^"\\]|\\.)*"),enabled=false\}`)
+var (
+	disabledCodexSkill     = regexp.MustCompile(`\{name=("(?:[^"\\]|\\.)*"),enabled=false\}`)
+	disabledCodexSkillPath = regexp.MustCompile(`\{path=("(?:[^"\\]|\\.)*"),enabled=false\}`)
+)
 
-func fixtureCodexDisabled() map[string]bool {
-	disabled := map[string]bool{}
+func fixtureCodexDisabled() (map[string]bool, map[string]bool) {
+	disabledNames := map[string]bool{}
+	disabledPaths := map[string]bool{}
 	for _, arg := range os.Args {
 		if !strings.HasPrefix(arg, "skills.config=") {
 			continue
@@ -19,11 +23,17 @@ func fixtureCodexDisabled() map[string]bool {
 		for _, names := range disabledCodexSkill.FindAllStringSubmatch(arg, -1) {
 			var name string
 			if json.Unmarshal([]byte(names[1]), &name) == nil {
-				disabled[name] = true
+				disabledNames[name] = true
+			}
+		}
+		for _, paths := range disabledCodexSkillPath.FindAllStringSubmatch(arg, -1) {
+			var p string
+			if json.Unmarshal([]byte(paths[1]), &p) == nil {
+				disabledPaths[filepath.Clean(filepath.FromSlash(p))] = true
 			}
 		}
 	}
-	return disabled
+	return disabledNames, disabledPaths
 }
 
 func fixtureSkills(root string) []object {
@@ -52,7 +62,7 @@ func fixtureSkills(root string) []object {
 	return out
 }
 
-func fixtureCodexSkills(cwd string, roots []any, disabled map[string]bool) []object {
+func fixtureCodexSkills(cwd string, roots []any, disabledNames, disabledPaths map[string]bool) []object {
 	skills := []object{
 		{"name": "fixture-review", "description": "Review the selected files", "path": filepath.Join(cwd, ".agents", "skills", "fixture-review", "SKILL.md")},
 		{"name": "a-related-skill", "description": "Alternative to fixture-review", "path": filepath.Join(cwd, ".agents", "skills", "a-related-skill", "SKILL.md")},
@@ -61,7 +71,8 @@ func fixtureCodexSkills(cwd string, roots []any, disabled map[string]bool) []obj
 		skills = append(skills, fixtureSkills(str(root))...)
 	}
 	for _, skill := range skills {
-		skill["enabled"] = !disabled[str(skill["name"])]
+		p := filepath.Clean(str(skill["path"]))
+		skill["enabled"] = !disabledNames[str(skill["name"])] && !disabledPaths[p]
 	}
 	return append(skills, object{"name": "disabled-skill", "enabled": false})
 }

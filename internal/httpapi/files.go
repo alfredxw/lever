@@ -17,7 +17,7 @@ import (
 	"lever/internal/workspace"
 )
 
-func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeResolver, protected string) {
+func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeResolver, protected string, onWrite func(context.Context, string)) {
 	mux.HandleFunc("GET "+base+"/files/search", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		opts, err := workspace.ParseSearchQuery(q)
@@ -93,6 +93,9 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 			err = &app.Error{Status: 400, Message: err.Error()}
 		case errors.Is(err, os.ErrPermission):
 			err = &app.Error{Status: 403, Message: err.Error()}
+		}
+		if err == nil && onWrite != nil {
+			onWrite(r.Context(), root)
 		}
 		respond(w, v, err)
 	})
@@ -176,6 +179,9 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 		case errors.Is(err, os.ErrPermission):
 			err = &app.Error{Status: 403, Message: err.Error()}
 		}
+		if err == nil && onWrite != nil {
+			onWrite(r.Context(), root)
+		}
 		respond(w, v, err)
 	})
 	mux.HandleFunc("POST "+base+"/files/operation", func(w http.ResponseWriter, r *http.Request) {
@@ -213,6 +219,9 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 			err = &app.Error{Status: 403, Message: err.Error()}
 		case errors.Is(err, os.ErrNotExist):
 			err = &app.Error{Status: 404, Message: err.Error()}
+		}
+		if err == nil && onWrite != nil {
+			onWrite(r.Context(), root)
 		}
 		respond(w, entry, err)
 	})

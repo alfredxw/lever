@@ -397,6 +397,9 @@ func (a *App) saveProviderLocked(ctx context.Context, input ProviderInput, creat
 			slog.Warn("initialize starter Agent after connecting runtime", "error", starterErr)
 		}
 	}
+	if err == nil {
+		a.skillIdx().invalidateSuggestions()
+	}
 	if err == nil && (envChanged || chromeChanged) {
 		if envChanged {
 			a.invalidateProviderCatalogsLocked(config.ID, false)
@@ -474,6 +477,7 @@ func (a *App) DeleteProvider(ctx context.Context, id string) error {
 		return store.Event(tx, model.Event{Type: "providers"})
 	})
 	if err == nil {
+		a.skillIdx().invalidateSuggestions()
 		a.cancelProviderSetupLocked(id)
 		a.invalidateProviderCatalogsLocked(id, false)
 		a.invalidateProviderUsageLocked(id, true)

@@ -137,7 +137,7 @@ func (s *Server) skillRoutes(mux *http.ServeMux, a *app.App) {
 	s.fileRoutes(mux, "/api/skills/{id}", func(r *http.Request, write bool) (model.Scope, func(), error) {
 		dirs, err := a.SkillScope(r.Context(), r.PathValue("id"), write, skillReferenceScope(r))
 		return dirs, func() {}, err
-	}, model.SkillEntry)
+	}, model.SkillEntry, a.OnSkillFilesChanged)
 }
 
 func skillRemovalRoutes(mux *http.ServeMux, path string, remove func(context.Context, string, bool) (model.SkillRemovalResult, error)) {

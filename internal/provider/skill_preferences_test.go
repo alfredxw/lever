@@ -1,7 +1,10 @@
 package provider
 
 import (
+	"context"
+	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"lever/internal/model"
@@ -39,5 +42,66 @@ func TestTraeSkillArgumentsPreserveConnectionRules(t *testing.T) {
 	args := []string{"acp", "serve", "-c", `skills={config=[{name="other",enabled=false}]}`}
 	if !slices.Equal(traeSkillArguments(args, plan), args) || !slices.Equal(traeSkillArguments(args, SkillPlan{}), args) {
 		t.Fatal("a custom policy or an unchanged connection was rewritten")
+	}
+}
+
+func TestClaudeSkillArgumentsIncludesPermissionsDenyAndPreservesExisting(t *testing.T) {
+	settings := object{
+		"permissions": object{
+			"disableBypassPermissionsMode": "disable",
+			"deny":                         []any{"Bash(rm -rf *)"},
+		},
+	}
+	args := claudeSkillArguments(model.Scope{}, SkillPlan{Disabled: []string{"plugin:review", "path:/tmp/a"}}, settings)
+	if len(args) < 2 || args[0] != "--settings" {
+		t.Fatalf("unexpected claude args: %v", args)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(args[1]), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	overrides := obj(parsed["skillOverrides"])
+	if overrides["plugin:review"] != "off" || overrides["path:/tmp/a"] != nil {
+		t.Fatalf("unexpected skillOverrides: %v", overrides)
+	}
+	perms := obj(parsed["permissions"])
+	if perms["disableBypassPermissionsMode"] != "disable" {
+		t.Fatalf("existing permissions key was lost: %v", perms)
+	}
+	deny := arr(perms["deny"])
+	for _, want := range []string{"Bash(rm -rf *)", "Skill(plugin:review)", "Skill(plugin:review *)"} {
+		if !slices.ContainsFunc(deny, func(v any) bool { return v == want }) {
+			t.Fatalf("missing deny rule %q in %v", want, deny)
+		}
+	}
+}
+
+func TestCodexSkillArgumentsSupportsPathSelectors(t *testing.T) {
+	args := codexSkillArguments(SkillPlan{
+		Disabled:      []string{"legacy-name", "path:/tmp/user/dup"},
+		DisabledPaths: []string{"/tmp/other/dup/SKILL.md"},
+	})
+	if len(args) != 2 || args[0] != "-c" {
+		t.Fatalf("unexpected codex args: %v", args)
+	}
+	for _, want := range []string{`{path="/tmp/other/dup/SKILL.md",enabled=false}`, `{path="/tmp/user/dup/SKILL.md",enabled=false}`, `{name="legacy-name",enabled=false}`} {
+		if !strings.Contains(args[1], want) {
+			t.Fatalf("missing %s in %s", want, args[1])
+		}
+	}
+}
+
+func TestPiSkillArgumentsUsesPrecomputedEnabledPathsWithoutSpawning(t *testing.T) {
+	plan := SkillPlan{
+		Disabled:     []string{"blocked"},
+		EnabledPaths: []string{"/skills/alpha/SKILL.md", "/skills/beta/SKILL.md"},
+	}
+	args, err := piSkillArguments(context.Background(), "/nonexistent/pi-binary", model.Provider{ID: "pi", Type: "pi"}, t.TempDir(), plan)
+	if err != nil {
+		t.Fatalf("expected zero subprocess spawn when EnabledPaths is populated, got err: %v", err)
+	}
+	want := []string{"--no-skills", "--skill", "/skills/alpha/SKILL.md", "--skill", "/skills/beta/SKILL.md"}
+	if !slices.Equal(args, want) {
+		t.Fatalf("got %v, want %v", args, want)
 	}
 }

@@ -5,11 +5,11 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
 
-	"go.yaml.in/yaml/v3"
 	"lever/internal/model"
 	"lever/internal/provider"
 )
@@ -70,7 +70,13 @@ func (a *App) prepareAntigravitySkillReferences(ctx context.Context, in *provide
 			return err
 		}
 		size := total
-		if err := copySkillPackage(skill.Path, stage, &size); err != nil || !renameAntigravitySkill(stage, name) {
+		if err := copySkillPackage(skill.Path, stage, &size); err != nil {
+			slog.Warn("failed to stage skill reference; falling back to path reference", "skill", skill.Name, "path", skill.Path, "error", err)
+			_ = os.RemoveAll(stage)
+			continue
+		}
+		if !renameAntigravitySkill(stage, name) {
+			slog.Warn("failed to rewrite skill frontmatter; falling back to path reference", "skill", skill.Name, "path", skill.Path)
 			_ = os.RemoveAll(stage)
 			continue
 		}
@@ -163,17 +169,9 @@ func renameAntigravitySkill(dir, name string) bool {
 	if err != nil {
 		return false
 	}
-	match := skillFrontmatter.FindSubmatchIndex(data)
-	var header map[string]yaml.Node
-	if match == nil || yaml.Unmarshal(data[match[2]:match[3]], &header) != nil || header == nil {
+	rewritten, ok := rewriteSkillFrontmatterName(data, name)
+	if !ok {
 		return false
 	}
-	header["name"] = yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name}
-	fields, err := yaml.Marshal(header)
-	if err != nil {
-		return false
-	}
-	entry := append([]byte("---\n"), fields...)
-	entry = append(entry, "---\n"...)
-	return os.WriteFile(path, append(entry, data[match[1]:]...), 0600) == nil
+	return os.WriteFile(path, rewritten, 0600) == nil
 }

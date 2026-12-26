@@ -441,6 +441,7 @@ type commonLaunchSpec struct {
 	DelegationAllowWait bool
 	DisableWriteTools   bool
 	SkillDisabled       []string
+	SkillFingerprint    string
 }
 
 func newCommonLaunchSpec(in Input, executablePath, cwd string) commonLaunchSpec {
@@ -459,6 +460,7 @@ func newCommonLaunchSpec(in Input, executablePath, cwd string) commonLaunchSpec 
 		DelegationAllowWait: in.DelegationAllowWait,
 		DisableWriteTools:   in.DisableWriteTools,
 		SkillDisabled:       sortedStrings(in.Skills.Disabled),
+		SkillFingerprint:    in.Skills.Fingerprint,
 	}
 }
 

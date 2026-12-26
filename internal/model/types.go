@@ -68,21 +68,29 @@ type MemoryAutoUpdateAction struct {
 	Ignore bool   `json:"ignore,omitempty"`
 }
 
+type SkillDiagnostic struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
 type Skill struct {
-	ID               string       `json:"id"`
-	Path             string       `json:"path"`
-	Name             string       `json:"name"`
-	Title            string       `json:"title,omitempty"`
-	Description      string       `json:"description"`
-	Managed          bool         `json:"managed"`
-	Available        bool         `json:"available"`
-	AgentIDs         []string     `json:"agentIds"`
-	Origin           *SkillOrigin `json:"origin,omitempty"`
-	SubscriptionID   string       `json:"subscriptionId,omitempty"`
-	SubscriptionName string       `json:"subscriptionName,omitempty"`
-	UpdateAvailable  bool         `json:"updateAvailable,omitempty"`
-	LocalModified    bool         `json:"localModified,omitempty"`
-	FileCount        int          `json:"fileCount,omitempty"`
+	ID                     string            `json:"id"`
+	Path                   string            `json:"path"`
+	Name                   string            `json:"name"`
+	Title                  string            `json:"title,omitempty"`
+	Description            string            `json:"description"`
+	Managed                bool              `json:"managed"`
+	Available              bool              `json:"available"`
+	AgentIDs               []string          `json:"agentIds"`
+	Origin                 *SkillOrigin      `json:"origin,omitempty"`
+	SubscriptionID         string            `json:"subscriptionId,omitempty"`
+	SubscriptionName       string            `json:"subscriptionName,omitempty"`
+	UpdateAvailable        bool              `json:"updateAvailable,omitempty"`
+	LocalModified          bool              `json:"localModified,omitempty"`
+	FileCount              int               `json:"fileCount,omitempty"`
+	DisableModelInvocation bool              `json:"disableModelInvocation,omitempty"`
+	UserInvocable          *bool             `json:"userInvocable,omitempty"`
+	Diagnostics            []SkillDiagnostic `json:"diagnostics,omitempty"`
 }
 
 type UpdateSettings struct {

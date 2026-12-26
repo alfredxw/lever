@@ -1661,7 +1661,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	})
 	s.workingCopyRoutes(mux, a)
 	s.projectRoutes(mux, a)
-	s.fileRoutes(mux, "/api/agents/{id}", agentFileScope(a), "")
+	s.fileRoutes(mux, "/api/agents/{id}", agentFileScope(a), "", nil)
 	s.hostFileRoute(mux, a)
 	s.skillRoutes(mux, a)
 	mux.HandleFunc("GET /api/agents/{id}/git-roots", func(w http.ResponseWriter, r *http.Request) {

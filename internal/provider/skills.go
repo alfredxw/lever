@@ -18,6 +18,9 @@ type SkillPlan struct {
 	Roots                  []string
 	Bundled                []string
 	Disabled               []string
+	DisabledPaths          []string          `json:",omitempty"`
+	EnabledPaths           []string          `json:",omitempty"`
+	Fingerprint            string            `json:",omitempty"`
 	NativeSkills           []string          `json:",omitempty"`
 	Context                string            `json:",omitempty"`
 	Changed                bool              `json:",omitempty"`
@@ -94,12 +97,38 @@ func SkillReferenceDirectories(config model.Provider, cwd, stateDir string) (use
 }
 
 func codexSkillArguments(plan SkillPlan) []string {
-	if len(plan.Disabled) == 0 {
+	if len(plan.Disabled) == 0 && len(plan.DisabledPaths) == 0 {
 		return nil
 	}
-	entries := make([]string, 0, len(plan.Disabled))
-	for _, name := range plan.Disabled {
-		entries = append(entries, "{name="+strconv.Quote(name)+",enabled=false}")
+	entries := make([]string, 0, len(plan.Disabled)+len(plan.DisabledPaths))
+	seenPaths := make(map[string]bool, len(plan.DisabledPaths))
+	for _, p := range plan.DisabledPaths {
+		clean := filepath.Clean(p)
+		if filepath.Base(clean) != model.SkillEntry {
+			clean = filepath.Join(clean, model.SkillEntry)
+		}
+		if seenPaths[clean] {
+			continue
+		}
+		seenPaths[clean] = true
+		entries = append(entries, "{path="+strconv.Quote(filepath.ToSlash(clean))+",enabled=false}")
+	}
+	for _, rule := range plan.Disabled {
+		if rawPath, isPath := model.ParseDisabledSkillPath(rule); isPath {
+			clean := rawPath
+			if filepath.Base(clean) != model.SkillEntry {
+				clean = filepath.Join(clean, model.SkillEntry)
+			}
+			if !seenPaths[clean] {
+				seenPaths[clean] = true
+				entries = append(entries, "{path="+strconv.Quote(filepath.ToSlash(clean))+",enabled=false}")
+			}
+			continue
+		}
+		entries = append(entries, "{name="+strconv.Quote(rule)+",enabled=false}")
+	}
+	if len(entries) == 0 {
+		return nil
 	}
 	return []string{"-c", "skills.config=[" + strings.Join(entries, ",") + "]"}
 }
@@ -159,10 +188,45 @@ func codexSkillRoots(call func(string, object) (object, error), plan SkillPlan) 
 func claudeSkillArguments(scope model.Scope, plan SkillPlan, settings object) []string {
 	if len(plan.Disabled) > 0 {
 		overrides := object{}
-		for _, name := range plan.Disabled {
-			overrides[name] = "off"
+		var denyRules []string
+		for _, rule := range plan.Disabled {
+			if _, isPath := model.ParseDisabledSkillPath(rule); isPath {
+				continue
+			}
+			overrides[rule] = "off"
+			denyRules = append(denyRules, "Skill("+rule+")", "Skill("+rule+" *)")
 		}
-		settings["skillOverrides"] = overrides
+		if len(overrides) > 0 {
+			settings["skillOverrides"] = overrides
+		}
+		if len(denyRules) > 0 {
+			perms := object{}
+			if existing, ok := settings["permissions"].(object); ok {
+				for k, v := range existing {
+					perms[k] = v
+				}
+			} else if existingMap, ok := settings["permissions"].(map[string]any); ok {
+				for k, v := range existingMap {
+					perms[k] = v
+				}
+			}
+			var mergedDeny []any
+			seen := map[string]bool{}
+			for _, raw := range arr(perms["deny"]) {
+				if s, ok := raw.(string); ok && s != "" && !seen[s] {
+					seen[s] = true
+					mergedDeny = append(mergedDeny, s)
+				}
+			}
+			for _, rule := range denyRules {
+				if !seen[rule] {
+					seen[rule] = true
+					mergedDeny = append(mergedDeny, rule)
+				}
+			}
+			perms["deny"] = mergedDeny
+			settings["permissions"] = perms
+		}
 	}
 	args := []string{"--settings", pretty(settings)}
 	if len(plan.Bundled) > 0 {
@@ -220,11 +284,13 @@ func verifySkillPolicy(plan SkillPlan, skills []model.Reference) error {
 		if skill.Kind != "skill" {
 			continue
 		}
-		// Claude plugin commands have their own namespace and are managed
-		// by the runtime. A same-name plugin must not prevent a turn.
-		if slices.ContainsFunc(plan.Disabled, func(name string) bool {
-			return strings.EqualFold(name, skill.Name)
-		}) {
+		dir := ""
+		base := ""
+		if skill.Path != "" {
+			dir = filepath.Dir(skill.Path)
+			base = filepath.Base(dir)
+		}
+		if model.SkillMatchesDisabled(plan.Disabled, skill.Name, base, dir) {
 			return fmt.Errorf("the runtime still exposes disabled Skill %q; update the runtime to apply this Agent's Skills settings", skill.Name)
 		}
 	}
@@ -309,7 +375,15 @@ func nativeSkills(ctx context.Context, config model.Provider, scope model.Scope,
 		return nil, err
 	}
 	skills = slices.DeleteFunc(skills, func(skill model.Reference) bool {
-		return skill.Kind == "skill" && model.SkillDisabled(plan.Disabled, skill.Name)
+		if skill.Kind != "skill" {
+			return false
+		}
+		dir, base := "", ""
+		if skill.Path != "" {
+			dir = filepath.Dir(skill.Path)
+			base = filepath.Base(dir)
+		}
+		return model.SkillMatchesDisabled(plan.Disabled, skill.Name, base, dir)
 	})
 	slices.SortStableFunc(skills, func(a, b model.Reference) int {
 		return strings.Compare(a.Name, b.Name)

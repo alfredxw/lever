@@ -74,8 +74,7 @@ func discoverSkillsInTree(root string) ([]string, error) {
 		if !entry.IsDir() {
 			return nil
 		}
-		info, err := os.Lstat(filepath.Join(path, model.SkillEntry))
-		if err == nil && info.Mode().IsRegular() {
+		if _, _, err := skillEntryStat(path); err == nil {
 			rel, err := filepath.Rel(root, path)
 			if err != nil {
 				return err
@@ -208,7 +207,7 @@ func (a *App) hydrateSkillSubscription(rec skillSubscriptionRecord, removed remo
 		}
 		dto.SkillCount++
 		if expected, ok := rec.SyncedHashes[rel]; ok && expected != "" {
-			if cur, err := skillDirHash(skillDir); err == nil && cur != expected {
+			if cur, err := a.cachedSkillDirHash(skillDir); err == nil && cur != expected {
 				dto.ModifiedCount++
 			}
 		}
@@ -329,6 +328,7 @@ func (a *App) CreateSkillSubscription(ctx context.Context, input model.SkillSubs
 		_ = os.RemoveAll(destRoot)
 		return model.SkillSubscription{}, err
 	}
+	a.skillIdx().invalidateAll()
 	a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	return a.hydrateSkillSubscription(rec, nil), nil
 }
@@ -419,7 +419,6 @@ func (a *App) CheckSkillSubscription(ctx context.Context, id string) (model.Skil
 	if err != nil {
 		return model.SkillSubscription{}, err
 	}
-	a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	return a.skillSubscriptionDetails(ctx, rec)
 }
 
@@ -570,6 +569,7 @@ func (a *App) SyncSkillSubscription(ctx context.Context, id string) (model.Skill
 	if err != nil {
 		return model.SkillSubscriptionSyncResult{}, err
 	}
+	a.skillIdx().invalidateAll()
 	a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	result.Subscription = a.hydrateSkillSubscription(rec, removed)
 	return result, nil
@@ -690,6 +690,7 @@ func (a *App) ResolveSkillUpdate(ctx context.Context, skillID, strategy string) 
 	if err != nil {
 		return model.Skill{}, err
 	}
+	a.skillIdx().invalidateAll()
 	a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	if forkedSkill != nil {
 		return *forkedSkill, nil
@@ -799,7 +800,7 @@ func (a *App) subscribedSkillDirectories(ctx context.Context, removed removedSki
 			}
 			modified := false
 			if expected, ok := rec.SyncedHashes[rel]; ok && expected != "" {
-				if cur, err := skillDirHash(canonSkill); err == nil && cur != expected {
+				if cur, err := a.cachedSkillDirHash(canonSkill); err == nil && cur != expected {
 					modified = true
 				}
 			}

@@ -1,19 +1,16 @@
 package app
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
-	"go.yaml.in/yaml/v3"
 	"lever/internal/model"
 	"lever/internal/provider"
 	"lever/internal/store"
@@ -29,7 +26,11 @@ func normalizeDisabledSkills(names []string) ([]string, error) {
 	normalized := make([]string, 0, len(names))
 	for _, name := range names {
 		name = strings.TrimSpace(name)
-		if name == "" || len(name) > 256 || strings.ContainsAny(name, "\x00\r\n") {
+		maxLen := 256
+		if strings.HasPrefix(name, model.DisabledSkillPathPrefix) {
+			maxLen = 1024
+		}
+		if name == "" || len(name) > maxLen || strings.ContainsAny(name, "\x00\r\n") {
 			return nil, invalid("Invalid disabled skill name")
 		}
 		if !slices.ContainsFunc(normalized, func(other string) bool { return strings.EqualFold(other, name) }) {
@@ -122,6 +123,9 @@ func (a *App) SaveAgentSkillPreferences(ctx context.Context, id, version string,
 		}
 		return store.Event(tx, model.Event{Type: "agent-skills"})
 	})
+	if err == nil {
+		a.skillIdx().invalidateSuggestions()
+	}
 	return agent, err
 }
 
@@ -238,72 +242,6 @@ func (a *App) librarySkillDirectories(ctx context.Context, scope model.Scope) ([
 	return dirs, ctx.Err()
 }
 
-func skillDirectoryAvailable(path string) bool {
-	// A saved directory is canonical. If replaced with a symlink, require
-	// the new destination to be selected explicitly.
-	current, err := workspace.Canonical(path)
-	if err != nil || current != path {
-		return false
-	}
-	entry, err := os.Lstat(filepath.Join(path, model.SkillEntry))
-	return err == nil && entry.Mode().IsRegular()
-}
-
-func skillMetadata(dir string) (name, description, title string) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return "", "", ""
-	}
-	defer root.Close()
-	file, err := root.Open(model.SkillEntry)
-	if err != nil {
-		return "", "", ""
-	}
-	defer file.Close()
-	lines := bufio.NewScanner(io.LimitReader(file, 64<<10))
-	if !lines.Scan() {
-		return "", "", ""
-	}
-	line := strings.TrimPrefix(lines.Text(), "\uFEFF")
-	if strings.TrimRight(line, " \t") != "---" {
-		return "", "", skillDocumentTitle(line, lines)
-	}
-	var header strings.Builder
-	for lines.Scan() {
-		line = strings.TrimRight(lines.Text(), " \t")
-		if line == "---" || line == "..." {
-			var fields struct{ Name, Description string }
-			if yaml.Unmarshal([]byte(header.String()), &fields) == nil {
-				name, description = strings.TrimSpace(fields.Name), strings.TrimSpace(fields.Description)
-			}
-			return name, description, skillDocumentTitle("", lines)
-		}
-		header.WriteString(lines.Text())
-		header.WriteByte('\n')
-	}
-	return "", "", ""
-}
-
-func skillDocumentTitle(line string, lines *bufio.Scanner) string {
-	for strings.TrimSpace(line) == "" && lines.Scan() {
-		line = lines.Text()
-	}
-	if heading, ok := strings.CutPrefix(line, "# "); ok {
-		return strings.TrimSpace(heading)
-	}
-	return ""
-}
-
-func withSkillMetadata(skill model.Skill) model.Skill {
-	name, description, title := skillMetadata(skill.Path)
-	if name != "" {
-		skill.Name = name
-	}
-	skill.Description = description
-	skill.Title = title
-	return skill
-}
-
 func describeSkill(skill model.Skill) model.Skill {
 	skill.Available = skillDirectoryAvailable(skill.Path)
 	if skill.Available {
@@ -375,8 +313,9 @@ func (a *App) Skills(ctx context.Context) ([]model.Skill, error) {
 	}
 	skills := make([]model.Skill, 0, len(entries))
 	for _, skill := range entries {
-		skills = append(skills, describeSkill(skill))
+		skills = append(skills, a.describeSkillCached(skill))
 	}
+	annotateSkillNameCollisions(skills)
 	slices.SortFunc(skills, func(a, b model.Skill) int {
 		if a.Managed != b.Managed {
 			if a.Managed {
@@ -460,8 +399,9 @@ func (a *App) CreateSkillWithOptions(name, description, template string) (model.
 		}
 		return model.Skill{}, err
 	}
+	a.skillIdx().invalidateAll()
 	a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
-	skill := describeSkill(skillAt(path, true))
+	skill := a.describeSkillCached(skillAt(path, true))
 	return skill, nil
 }
 
@@ -496,6 +436,7 @@ func (a *App) AddSkillDirectory(ctx context.Context, directory string) (model.Sk
 		return store.Event(tx, model.Event{Type: "skills"})
 	})
 	if err == nil {
+		a.skillIdx().invalidateAll()
 		a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	}
 	return skill, err

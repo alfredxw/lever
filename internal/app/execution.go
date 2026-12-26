@@ -1819,7 +1819,11 @@ func skillPackagesMatch(target string, sources []string) bool {
 }
 
 func skillPackageMatch(source, target string, total *int64) bool {
-	srcRoot, err := os.OpenRoot(source)
+	sourceCanon, err := workspace.Canonical(source)
+	if err != nil {
+		return false
+	}
+	srcRoot, err := os.OpenRoot(sourceCanon)
 	if err != nil {
 		return false
 	}
@@ -1829,9 +1833,6 @@ func skillPackageMatch(source, target string, total *int64) bool {
 		if walkErr != nil {
 			return walkErr
 		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return errors.New("symlink")
-		}
 		if d.IsDir() {
 			if d.Name() == ".git" {
 				return fs.SkipDir
@@ -1839,9 +1840,12 @@ func skillPackageMatch(source, target string, total *int64) bool {
 			expected[path] = skillFileMeta{dir: true}
 			return nil
 		}
-		info, err := d.Info()
-		if err != nil || !info.Mode().IsRegular() {
-			return errors.New("not regular")
+		_, info, skip, err := resolveSafeBundleEntry(sourceCanon, srcRoot, path, d)
+		if err != nil {
+			return err
+		}
+		if skip {
+			return nil
 		}
 		*total += info.Size()
 		if *total > 32<<20 {
@@ -1902,7 +1906,11 @@ func copySkillPackages(dir string, sources []string) error {
 }
 
 func copySkillPackage(source, target string, total *int64) error {
-	root, err := os.OpenRoot(source)
+	sourceCanon, err := workspace.Canonical(source)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(sourceCanon)
 	if err != nil {
 		return err
 	}
@@ -1911,9 +1919,6 @@ func copySkillPackage(source, target string, total *int64) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return errors.New("skill bundles must not contain symlinks")
-		}
 		dest := filepath.Join(target, filepath.FromSlash(path))
 		if d.IsDir() {
 			if d.Name() == ".git" {
@@ -1921,18 +1926,23 @@ func copySkillPackage(source, target string, total *int64) error {
 			}
 			return os.MkdirAll(dest, 0700)
 		}
-		info, err := d.Info()
+		openPath, info, skip, err := resolveSafeBundleEntry(sourceCanon, root, path, d)
 		if err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() {
-			return errors.New("skill bundles must contain regular files")
+		if skip {
+			return nil
 		}
 		*total += info.Size()
 		if *total > 32<<20 {
 			return errors.New("selected skills exceed 32 MiB")
 		}
-		in, err := root.Open(path)
+		var in *os.File
+		if d.Type()&os.ModeSymlink != 0 {
+			in, err = os.Open(openPath)
+		} else {
+			in, err = root.Open(openPath)
+		}
 		if err != nil {
 			return err
 		}

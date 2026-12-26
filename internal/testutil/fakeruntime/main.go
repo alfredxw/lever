@@ -275,7 +275,7 @@ func main() {
 	approved := 0
 	var extraRoots []any
 	catalogModel := os.Getenv("LEVER_FIXTURE_CODEX_CATALOG_MODEL")
-	disabledSkills := fixtureCodexDisabled()
+	disabledSkillNames, disabledSkillPaths := fixtureCodexDisabled()
 	complete := func(text string) {
 		send(object{"method": "item/started", "params": object{"threadId": native, "turnId": turn, "item": object{"id": "answer", "type": "agentMessage", "text": ""}}})
 		send(object{"method": "item/agentMessage/delta", "params": object{"threadId": native, "turnId": turn, "itemId": "answer", "delta": text}})
@@ -424,7 +424,7 @@ func main() {
 			}})
 		case "skills/list":
 			cwds, _ := p["cwds"].([]any)
-			skills := fixtureCodexSkills(str(cwds[0]), extraRoots, disabledSkills)
+			skills := fixtureCodexSkills(str(cwds[0]), extraRoots, disabledSkillNames, disabledSkillPaths)
 			send(object{"id": frame["id"], "result": object{"data": []object{{"skills": skills}}}})
 		case "model/list":
 			if os.Getenv("LEVER_FIXTURE_CODEX_CATALOG_ERROR") == "1" {
@@ -724,7 +724,7 @@ func main() {
 					}
 				}
 				cwd, _ := os.Getwd()
-				available := fixtureVisibleSkills(fixtureCodexSkills(cwd, extraRoots, disabledSkills))
+				available := fixtureVisibleSkills(fixtureCodexSkills(cwd, extraRoots, disabledSkillNames, disabledSkillPaths))
 				b, _ := json.Marshal(object{"native": native, "pid": os.Getpid(), "model": p["model"], "effort": p["effort"], "tier": p["serviceTier"], "images": images, "input": input, "skills": skills, "approval": approval, "sandbox": sandbox, "reviewer": reviewer, "instructions": prompt, "cwd": cwd, "availableSkills": available})
 				complete("wire:" + string(b))
 			case strings.HasPrefix(commands, "[chat-context]"):

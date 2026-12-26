@@ -68,6 +68,8 @@ type App struct {
 	trashClosed              bool
 	scopeUsers               map[string]int
 	initializing             map[string]bool // Physical checkouts leased for setup.
+	skills                   *skillIndex
+	skillIndexOnce           sync.Once
 	catalogs                 map[catalogKey]*catalogEntry
 	catalogWarmCooldown      map[catalogWarmKey]time.Time
 	usages                   map[usageKey]*usageEntry
@@ -194,6 +196,7 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 	ctx = provider.WithStateDir(ctx, dir)
 	a := &App{
 		Store: s, ctx: ctx, cancel: cancel, active: map[string]*execution{},
+		skills:       newSkillIndex(),
 		localStats:   localstats.NewService(s.ReadDB(), dir),
 		taskAdapters: builtin.TaskSourceAdapters(), taskSyncWake: make(chan struct{}, 1), taskReminderWake: make(chan struct{}, 1),
 		keepAwakeWake: make(chan struct{}, 1), preRunActive: map[string]bool{}, sessionNotifyKeys: map[string]map[string]time.Time{},
