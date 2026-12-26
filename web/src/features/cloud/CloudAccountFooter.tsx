@@ -420,7 +420,7 @@ export function CloudAccountFooter({
                 {t("cloudNav.e2eeBadge")}
               </span>
             </div>
-            <p className="mt-1 text-[11.5px] leading-relaxed text-muted-foreground">
+            <p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">
               {t("cloudNav.signInDesc")}
             </p>
           </div>

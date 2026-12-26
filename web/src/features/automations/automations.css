@@ -52,9 +52,7 @@
 }
 
 .automations-page .mono {
-  font-family:
-    "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
-    monospace;
+  font-family: var(--font-mono);
 }
 
 /* ── Sidebar ── */
@@ -99,7 +97,7 @@
   align-items: center;
   justify-content: flex-start;
   gap: 8px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   line-height: 1.35;
 }
@@ -183,7 +181,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.35;
 }
 
@@ -219,7 +217,7 @@
 
 .automation-no-matches {
   margin: 12px 8px;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 /* ── Sparklines ── */
@@ -537,7 +535,7 @@
   flex: 0 0 auto;
   padding: 0 10px;
   border-radius: 6px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--muted-foreground);
   gap: 6px;
@@ -560,7 +558,7 @@
 }
 
 .automation-plan-tab-count {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   padding: 0 5px;
   height: 16px;
@@ -625,7 +623,7 @@
   gap: 5px;
   max-width: 100%;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--auto-fg-secondary);
   cursor: pointer;
@@ -667,7 +665,7 @@
 .automation-summary-action {
   margin-left: auto;
   color: var(--muted-foreground);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .automation-alert-stack {
@@ -868,7 +866,7 @@
 }
 
 .automation-target-scope-static {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   padding: 0 6px;
 }
@@ -958,10 +956,8 @@
   background: var(--auto-input-bg);
   border: 1px solid var(--auto-border);
   padding: 7px 10px;
-  font-family:
-    "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
-    monospace;
-  font-size: 11.5px;
+  font-family: var(--font-mono);
+  font-size: 12px;
   color: var(--foreground);
   overflow-wrap: anywhere;
   user-select: text;
@@ -1016,7 +1012,7 @@
 .automation-runtime-controls[data-compact] .model-trigger {
   height: 24px;
   padding: 0 7px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .automation-permission-trigger {
@@ -1046,7 +1042,7 @@
 
 .automation-ask-warning[data-compact] {
   padding: 5px 8px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .automation-ask-switch-btn {
@@ -1087,7 +1083,7 @@
   border-radius: 999px;
   border: 1px solid var(--auto-border);
   background: transparent;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   display: inline-flex;
   align-items: center;
@@ -1264,7 +1260,7 @@ button.automation-run-title:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   min-width: 0;
 }
@@ -1272,13 +1268,13 @@ button.automation-run-title:focus-visible {
 .automation-run-silent-summary {
   flex: 1;
   min-width: 80px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 
 .automation-run-time {
   margin-left: auto;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   white-space: nowrap;
   flex: none;
@@ -1295,7 +1291,7 @@ button.automation-run-title:focus-visible {
   align-items: center;
   gap: 5px;
   max-width: 100%;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   padding: 2px 8px;
   border-radius: 5px;
@@ -1308,17 +1304,15 @@ button.automation-run-title:focus-visible {
   border-radius: 6px;
   background: var(--auto-sig-danger-bg);
   color: var(--auto-sig-danger);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.5;
-  font-family:
-    "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
-    monospace;
+  font-family: var(--font-mono);
   overflow-wrap: anywhere;
 }
 
 .automation-run-summary {
   margin: 7px 0 0;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--auto-fg-secondary);
   line-height: 1.56;
   display: -webkit-box;
@@ -1336,7 +1330,7 @@ button.automation-run-title:focus-visible {
   flex-wrap: wrap;
   align-items: center;
   gap: 7px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 
@@ -1366,7 +1360,7 @@ button.automation-run-title:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--auto-fg-secondary);
 }
@@ -1491,7 +1485,7 @@ button.automation-run-title:focus-visible {
 }
 
 .automation-wi-title {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 550;
   color: var(--foreground);
   line-height: 1.4;
@@ -1499,7 +1493,7 @@ button.automation-run-title:focus-visible {
 
 .automation-wi-desc {
   margin-top: 2px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   line-height: 1.45;
 }
@@ -1552,7 +1546,7 @@ button.automation-run-title:focus-visible {
 }
 
 .automation-reader-meta {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   margin-top: 1px;
 }
@@ -1688,7 +1682,7 @@ button.automation-run-title:focus-visible {
   gap: 6px;
   cursor: pointer;
   list-style: none;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--muted-foreground);
 }
@@ -1717,9 +1711,7 @@ button.automation-run-title:focus-visible {
   padding: 9px 11px;
   border-top: 1px solid var(--auto-border-soft);
   background: var(--auto-input-bg);
-  font-family:
-    "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
-    monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1.5;
   color: var(--auto-fg-secondary);
@@ -1818,7 +1810,7 @@ button.automation-run-title:focus-visible {
 }
 
 .automation-kpi-s {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   margin-top: 2px;
 }
@@ -1856,7 +1848,7 @@ button.automation-run-title:focus-visible {
   padding: 10px 10px;
   border-bottom: 1px solid var(--auto-border-soft);
   vertical-align: middle;
-  font-size: 12.5px;
+  font-size: 13px;
   overflow: hidden;
 }
 

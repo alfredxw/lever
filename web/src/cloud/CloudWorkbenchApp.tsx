@@ -1215,7 +1215,7 @@ function CloudLoginView({
                     })}
                   </p>
                 )}
-                <div className="flex items-center gap-3 text-[11.5px] text-muted-foreground">
+                <div className="flex items-center gap-3 text-[12px] text-muted-foreground">
                   <span className="h-px flex-1 bg-border" />
                   <span>{t("cloudWeb.orUseEmailCode")}</span>
                   <span className="h-px flex-1 bg-border" />
@@ -1348,7 +1348,7 @@ function CloudLoginView({
             <div className="text-[13px] font-medium">
               {t("cloudWeb.ephemeralTitle")}
             </div>
-            <div className="text-[11.5px] text-muted-foreground">
+            <div className="text-[12px] text-muted-foreground">
               {ephemeral
                 ? t("cloudWeb.ephemeralOnDesc")
                 : t("cloudWeb.ephemeralOffDesc")}
@@ -1361,7 +1361,7 @@ function CloudLoginView({
           <div className="mt-3 flex flex-col gap-2">
             <button
               type="button"
-              className="self-start text-[11.5px] text-muted-foreground transition-colors hover:text-foreground"
+              className="self-start text-[12px] text-muted-foreground transition-colors hover:text-foreground"
               onClick={() => setShowAdvanced((v) => !v)}
             >
               {showAdvanced
@@ -1410,7 +1410,7 @@ function CloudLoginView({
         )}
       </div>
 
-      <div className="mt-4 flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+      <div className="mt-4 flex items-center gap-1.5 text-[12px] text-muted-foreground">
         <Lock className="size-3.5" aria-hidden="true" />
         <span>{t("cloudWeb.cryptoFootnote")}</span>
       </div>
@@ -3560,7 +3560,7 @@ function AuthenticatedCloudWorkbench({
                             ) && (
                               <Badge
                                 variant="secondary"
-                                className="text-[10.5px] font-normal"
+                                className="text-[11px] font-normal"
                               >
                                 {t("cloudAccount.defaultNameBadge")}
                               </Badge>
@@ -3568,7 +3568,7 @@ function AuthenticatedCloudWorkbench({
                             {entitlements?.plan && (
                               <Badge
                                 variant="outline"
-                                className="text-[10.5px] uppercase"
+                                className="text-[11px] uppercase tracking-[0.06em]"
                               >
                                 {entitlements.plan}
                               </Badge>
@@ -4797,7 +4797,7 @@ function AuthenticatedCloudWorkbench({
                   </div>
                   {selfSafetyCode && (
                     <div className="cloud-web-pending-codebox">
-                      <span className="text-[11.5px] font-medium text-muted-foreground">
+                      <span className="text-[12px] font-medium text-muted-foreground">
                         {t("cloudWeb.emptyPendingCodeLabel")}
                       </span>
                       <div className="cloud-web-pending-digits">
@@ -4814,7 +4814,7 @@ function AuthenticatedCloudWorkbench({
                           {selfSafetyCode.slice(-4)}
                         </span>
                       </div>
-                      <span className="text-[11.5px] text-muted-foreground">
+                      <span className="text-[12px] text-muted-foreground">
                         {persisted.deviceName}
                         {cloudMeQuery.data?.account.email
                           ? ` · ${cloudMeQuery.data.account.email}`

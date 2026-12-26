@@ -1315,7 +1315,7 @@ export const Topic = memo(function Topic({
                       aria-hidden="true"
                     />
                   ) : (
-                    <span className="shrink-0 text-[10.5px] opacity-75">
+                    <span className="shrink-0 text-[11px] opacity-75">
                       · {delegStatus}
                     </span>
                   )}

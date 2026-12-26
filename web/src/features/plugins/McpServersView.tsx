@@ -1606,7 +1606,7 @@ export function McpServersView({
                             type="button"
                             size="xs"
                             variant="outline"
-                            className="relative z-10 h-6 px-2 text-[11.5px]"
+                            className="relative z-10 h-6 px-2 text-[12px]"
                             disabled={importingKey !== null}
                             onClick={() => importMutation.mutate(item)}
                           >
@@ -1670,7 +1670,7 @@ export function McpServersView({
                             type="button"
                             size="xs"
                             variant="outline"
-                            className="relative z-10 h-6 px-2 text-[11.5px]"
+                            className="relative z-10 h-6 px-2 text-[12px]"
                             disabled={addingPresetId !== null}
                             onClick={() => addPresetMutation.mutate(preset)}
                           >

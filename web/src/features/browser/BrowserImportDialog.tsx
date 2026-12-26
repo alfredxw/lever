@@ -667,7 +667,7 @@ export function BrowserImportDialog({
                             key={domain}
                             type="button"
                             onClick={() => toggleDomain(domain)}
-                            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-[11.5px] text-foreground transition-colors outline-none hover:bg-[var(--control-hover)] focus-visible:bg-[var(--control-focus)]"
+                            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-[12px] text-foreground transition-colors outline-none hover:bg-[var(--control-hover)] focus-visible:bg-[var(--control-focus)]"
                             title={t("browser.import.removeDomain", { domain })}
                           >
                             <span>{domain}</span>

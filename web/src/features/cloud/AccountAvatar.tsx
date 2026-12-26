@@ -11,7 +11,7 @@ import {
 export type AccountAvatarSize = "xs" | "sm" | "md" | "lg" | "xl";
 
 const SIZE_CLASSES: Record<AccountAvatarSize, string> = {
-  xs: "size-[21px] text-[10.5px]",
+  xs: "size-[21px] text-[11px]",
   sm: "size-7 text-[12px]",
   md: "size-[34px] text-[14px]",
   lg: "size-[52px] text-[20px]",

@@ -779,7 +779,7 @@ export function McpServerDialog({
     return (
       <section className="panel-surface flex flex-col gap-2.5 rounded-xl p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[12.5px] font-semibold text-foreground">
+          <span className="text-[13px] font-semibold text-foreground">
             {t("automation.agentScope.title")}
           </span>
           <ToggleGroup
@@ -830,7 +830,7 @@ export function McpServerDialog({
                       <div className="truncate text-[13px] font-medium">
                         {agent.name}
                       </div>
-                      <div className="truncate text-[11.5px] text-muted-foreground">
+                      <div className="truncate text-[12px] text-muted-foreground">
                         {runtime?.name ?? agent.profile.provider}
                         {!mcpSupported && ` · ${t("mcp.runtimeUnsupported")}`}
                       </div>
@@ -1156,12 +1156,12 @@ export function McpServerDialog({
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       {editingSlug && !isEditing ? (
                         <div className="flex items-center gap-1.5">
-                          <span className="text-[11.5px] text-muted-foreground">
+                          <span className="text-[12px] text-muted-foreground">
                             ID:
                           </span>
                           <Input
                             id={`${baseId}-id`}
-                            className="h-6 w-44 rounded-md bg-background px-2 font-mono text-[11.5px]"
+                            className="h-6 w-44 rounded-md bg-background px-2 font-mono text-[12px]"
                             value={idTouched ? serverId : effectiveId}
                             maxLength={64}
                             disabled={busy}
@@ -1184,14 +1184,14 @@ export function McpServerDialog({
                             type="button"
                             variant="ghost"
                             size="xs"
-                            className="h-6 px-2 text-[11.5px]"
+                            className="h-6 px-2 text-[12px]"
                             onClick={() => setEditingSlug(false)}
                           >
                             {t("mcp.assign.finish")}
                           </Button>
                         </div>
                       ) : isEditing ? (
-                        <span className="inline-flex items-center gap-1 text-[11.5px] text-muted-foreground">
+                        <span className="inline-flex items-center gap-1 text-[12px] text-muted-foreground">
                           <span>ID:</span>
                           <code className="font-mono text-foreground/80">
                             {editing?.id}
@@ -1202,7 +1202,7 @@ export function McpServerDialog({
                           type="button"
                           variant="ghost"
                           size="xs"
-                          className="-ml-1.5 h-6 gap-1 px-1.5 text-[11.5px] font-normal text-muted-foreground hover:text-foreground"
+                          className="-ml-1.5 h-6 gap-1 px-1.5 text-[12px] font-normal text-muted-foreground hover:text-foreground"
                           title={t("mcp.form.editId")}
                           onClick={() => {
                             if (!idTouched) setServerId(effectiveId);
@@ -1227,7 +1227,7 @@ export function McpServerDialog({
                         type="button"
                         variant="ghost"
                         size="xs"
-                        className="-mr-1.5 h-6 px-1.5 text-[11.5px] font-normal text-muted-foreground hover:text-foreground"
+                        className="-mr-1.5 h-6 px-1.5 text-[12px] font-normal text-muted-foreground hover:text-foreground"
                         onClick={() => setShowDesc((prev) => !prev)}
                       >
                         {!showDesc && <Plus className="size-3" />}
@@ -1297,7 +1297,7 @@ export function McpServerDialog({
                   {/* Card 2: Connection (Transport + URL or Single-Line Command) */}
                   <section className="panel-surface flex flex-col gap-3 rounded-xl p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[12.5px] font-semibold text-foreground">
+                      <span className="text-[13px] font-semibold text-foreground">
                         {t("mcp.form.connection")}
                       </span>
                       <ToggleGroup
@@ -1416,7 +1416,7 @@ export function McpServerDialog({
                                 type="button"
                                 variant="ghost"
                                 size="xs"
-                                className="-ml-1.5 h-6 px-1.5 text-[11.5px] font-normal text-muted-foreground hover:text-foreground"
+                                className="-ml-1.5 h-6 px-1.5 text-[12px] font-normal text-muted-foreground hover:text-foreground"
                                 onClick={() =>
                                   setShowOAuthAdvanced((prev) => !prev)
                                 }
@@ -1429,7 +1429,7 @@ export function McpServerDialog({
                                 <div className="flex flex-col gap-1">
                                   <Label
                                     htmlFor={`${baseId}-oauth-client`}
-                                    className="text-[11.5px] text-muted-foreground"
+                                    className="text-[12px] text-muted-foreground"
                                   >
                                     {t("mcp.form.oauthClientId")}
                                   </Label>
@@ -1447,7 +1447,7 @@ export function McpServerDialog({
                                 <div className="flex flex-col gap-1">
                                   <Label
                                     htmlFor={`${baseId}-oauth-port`}
-                                    className="text-[11.5px] text-muted-foreground"
+                                    className="text-[12px] text-muted-foreground"
                                   >
                                     {t("mcp.form.oauthCallbackPort")}
                                   </Label>
@@ -1466,7 +1466,7 @@ export function McpServerDialog({
                                 <div className="flex flex-col gap-1 sm:col-span-2">
                                   <Label
                                     htmlFor={`${baseId}-oauth-scopes`}
-                                    className="text-[11.5px] text-muted-foreground"
+                                    className="text-[12px] text-muted-foreground"
                                   >
                                     {t("mcp.form.oauthScopes")}
                                   </Label>
@@ -1485,7 +1485,7 @@ export function McpServerDialog({
                                 <div className="flex flex-col gap-1 sm:col-span-2">
                                   <Label
                                     htmlFor={`${baseId}-oauth-resource`}
-                                    className="text-[11.5px] text-muted-foreground"
+                                    className="text-[12px] text-muted-foreground"
                                   >
                                     {t("mcp.form.oauthResource")}
                                   </Label>
@@ -1620,7 +1620,7 @@ export function McpServerDialog({
                   <section className="panel-surface flex flex-col gap-2.5 rounded-xl p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[12.5px] font-semibold text-foreground">
+                        <span className="text-[13px] font-semibold text-foreground">
                           {t(
                             isRemoteMcpTransport(transport)
                               ? "mcp.form.headers"

@@ -472,7 +472,7 @@ function SubagentInspectorPane({
       <div className="scrollbar-thin flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
         {/* Title & Single Quiet Meta Row */}
         <div>
-          <h3 className="text-[14.5px] leading-snug font-semibold wrap-break-word text-foreground">
+          <h3 className="text-[15px] leading-snug font-semibold wrap-break-word text-foreground">
             {selected.title}
           </h3>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
@@ -536,10 +536,10 @@ function SubagentInspectorPane({
         {/* Live Progress */}
         {liveProgress && (
           <div className="flex flex-col gap-1.5">
-            <span className="text-[11.5px] font-medium text-muted-foreground">
+            <span className="text-[12px] font-medium text-muted-foreground">
               {t("chat.subagentProgress")}
             </span>
-            <p className="text-[12.5px] leading-relaxed whitespace-pre-wrap wrap-break-word text-foreground/85">
+            <p className="text-[13px] leading-relaxed whitespace-pre-wrap wrap-break-word text-foreground/85">
               {liveProgress}
             </p>
           </div>
@@ -548,12 +548,12 @@ function SubagentInspectorPane({
         {/* Collapsible Prompt */}
         {effectivePrompt && (
           <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between gap-2 text-[11.5px] font-medium text-muted-foreground">
+            <div className="flex items-center justify-between gap-2 text-[12px] font-medium text-muted-foreground">
               <span>{t("chat.subagentTask")}</span>
               {effectivePrompt.length > 100 && (
                 <button
                   type="button"
-                  className="rounded px-1 text-[11.5px] text-muted-foreground transition-colors hover:bg-control-hover hover:text-foreground"
+                  className="rounded px-1 text-[12px] text-muted-foreground transition-colors hover:bg-control-hover hover:text-foreground"
                   onClick={() => setPromptExpanded((v) => !v)}
                 >
                   {t(promptExpanded ? "actions.collapse" : "actions.expand", {
@@ -562,7 +562,7 @@ function SubagentInspectorPane({
                 </button>
               )}
             </div>
-            <div className="text-[12.5px] leading-relaxed text-muted-foreground">
+            <div className="text-[13px] leading-relaxed text-muted-foreground">
               <div
                 className={cn(
                   "whitespace-pre-wrap wrap-break-word",
@@ -587,7 +587,7 @@ function SubagentInspectorPane({
               />
             ) : managedStepItems.length > 0 ? (
               <>
-                <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
+                <div className="flex items-center justify-between text-[12px] font-medium text-muted-foreground">
                   <span>{t("chat.subagentSteps")}</span>
                   <span className="tabular-nums">{managedStepItems.length}</span>
                 </div>
@@ -606,7 +606,7 @@ function SubagentInspectorPane({
                           <Check className="size-3 text-muted-foreground/70" />
                         )}
                       </span>
-                      <span className="min-w-0 font-mono text-[11.5px] wrap-break-word">
+                      <span className="min-w-0 font-mono text-[12px] wrap-break-word">
                         {step.title || step.kind}
                       </span>
                     </div>
@@ -622,7 +622,7 @@ function SubagentInspectorPane({
           selected.imageFiles?.length ||
           managedImages?.length) && (
           <div className="flex flex-col gap-1.5">
-            <span className="text-[11.5px] font-medium text-muted-foreground">
+            <span className="text-[12px] font-medium text-muted-foreground">
               {t(
                 selected.status === "failed"
                   ? "chat.subagentError"

@@ -183,7 +183,7 @@ export function ProfileMcpServers({
                 className={
                   sub.mono
                     ? "mt-0.5 truncate font-mono text-[11px] text-muted-foreground"
-                    : "mt-0.5 truncate text-[11.5px] text-muted-foreground"
+                    : "mt-0.5 truncate text-[12px] text-muted-foreground"
                 }
               >
                 {sub.text}
@@ -239,7 +239,7 @@ export function ProfileMcpServers({
             </span>
           </div>
           {footprint.rawTokens > 0 && (
-            <span className="font-mono text-[11.5px] text-muted-foreground tabular-nums">
+            <span className="font-mono text-[12px] text-muted-foreground tabular-nums">
               {footprint.savedTokens > 0
                 ? t("mcp.profile.totalTokensFolded", {
                     initial: formatTokenCount(footprint.initialTokens),

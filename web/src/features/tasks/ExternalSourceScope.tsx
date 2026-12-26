@@ -1144,7 +1144,7 @@ function ParsedBadgeStrip({
           </span>
         )}
         {parsed.code && (
-          <Badge variant="secondary" className="h-5 font-mono text-[10.5px]">
+          <Badge variant="secondary" className="h-5 font-mono text-[11px]">
             {parsed.code}
           </Badge>
         )}

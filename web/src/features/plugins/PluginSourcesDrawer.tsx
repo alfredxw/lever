@@ -173,7 +173,7 @@ export function PluginSourcesDrawer({
           </span>
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[13.5px] font-semibold text-foreground">
+              <span className="text-[14px] font-semibold text-foreground">
                 {displayName}
               </span>
               <span className="plugin-origin-pill">
@@ -196,7 +196,7 @@ export function PluginSourcesDrawer({
               {source.spec}
               {source.ref ? ` · ${source.ref}` : ""}
             </p>
-            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-muted-foreground tabular-nums">
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-muted-foreground tabular-nums">
               <span className="inline-flex items-center gap-1.5">
                 <span
                   className="plugins-status-dot"

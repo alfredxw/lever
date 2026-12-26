@@ -228,7 +228,7 @@
 .provider-inst-heading h3 span {
   margin-inline-start: 4px;
   color: var(--muted-foreground);
-  font-size: 11.5px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 .provider-inst-heading [data-slot="button"] {
@@ -247,7 +247,7 @@
   border-color: var(--surface-border);
   background: var(--card);
   color: var(--muted-foreground);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
 }
 
@@ -347,7 +347,7 @@
 .provider-instance-copy p,
 .provider-instance-config code {
   margin-top: 3px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 .provider-instance-status {
@@ -355,7 +355,7 @@
   border-radius: 999px;
   background: var(--control-selected);
   color: var(--muted-foreground);
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 18px;
 }
 .provider-instance-status:is([data-tone="detected"], [data-tone="ready"]) {

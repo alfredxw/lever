@@ -276,7 +276,7 @@ export function AnsweredQuestionCard({
                                     {optLabel}
                                   </span>
                                   {showRecBadge && (
-                                    <span className="rounded bg-muted px-1.5 py-0.5 text-[10.5px] leading-none font-medium text-muted-foreground">
+                                    <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] leading-none font-medium text-muted-foreground">
                                       {t("chat.questionRecommended")}
                                     </span>
                                   )}

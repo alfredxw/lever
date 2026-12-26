@@ -189,13 +189,13 @@ export function ExternalMcpImportStrip({ visible }: { visible: boolean }) {
             <Plug className="size-3.5" />
           </span>
           <div className="min-w-0">
-            <p className="truncate text-[12.5px] font-medium text-foreground">
+            <p className="truncate text-[13px] font-medium text-foreground">
               {t("onboarding.mcp.stripTitle", {
                 count: unacknowledged.length,
                 sources: sourceSummary,
               })}
             </p>
-            <p className="truncate text-[11.5px] text-muted-foreground">
+            <p className="truncate text-[12px] text-muted-foreground">
               {t("onboarding.mcp.stripDesc")}
             </p>
           </div>
@@ -263,20 +263,20 @@ export function ExternalMcpImportStrip({ visible }: { visible: boolean }) {
                       </span>
                       <Badge
                         variant="outline"
-                        className="h-4.5 px-1.5 text-[10.5px] font-normal text-muted-foreground"
+                        className="h-4.5 px-1.5 text-[11px] font-normal text-muted-foreground"
                       >
                         {item.transport}
                       </Badge>
                       <Badge
                         variant="outline"
-                        className="h-4.5 px-1.5 text-[10.5px] font-normal text-muted-foreground"
+                        className="h-4.5 px-1.5 text-[11px] font-normal text-muted-foreground"
                       >
                         {item.sourceLabel}
                       </Badge>
                       {secretCount > 0 && (
                         <Badge
                           variant="outline"
-                          className="h-4.5 gap-1 px-1.5 text-[10.5px] font-normal text-muted-foreground"
+                          className="h-4.5 gap-1 px-1.5 text-[11px] font-normal text-muted-foreground"
                           title={t("mcp.discoveredSecretsTitle")}
                         >
                           <KeyRound className="size-2.5" aria-hidden="true" />
@@ -300,10 +300,10 @@ export function ExternalMcpImportStrip({ visible }: { visible: boolean }) {
 
           <div className="flex items-center justify-between gap-3 rounded-xl border border-(--surface-border) bg-(--panel-background) px-3 py-2.5">
             <div className="min-w-0">
-              <p className="text-[12.5px] font-medium text-foreground">
+              <p className="text-[13px] font-medium text-foreground">
                 {t("onboarding.mcp.applyAllTitle")}
               </p>
-              <p className="text-[11.5px] text-muted-foreground">
+              <p className="text-[12px] text-muted-foreground">
                 {t("onboarding.mcp.applyAllDesc")}
               </p>
             </div>

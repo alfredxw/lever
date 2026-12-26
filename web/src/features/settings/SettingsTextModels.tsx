@@ -555,7 +555,7 @@ export function SettingsTextModels({
             aria-hidden="true"
           />
           <div className="flex min-w-0 flex-col gap-0.5">
-            <div className="flex flex-wrap items-center gap-2 text-[13.5px] font-semibold">
+            <div className="flex flex-wrap items-center gap-2 text-[14px] font-semibold">
               {settings.default.mode === "auto" ? (
                 <>
                   <span>{t("textModels.strip.autoTitle")}</span>
@@ -615,7 +615,7 @@ export function SettingsTextModels({
               ) : (
                 <>
                   {t("textModels.strip.activeSubPrefix")}{" "}
-                  <span className="font-mono text-[11.5px]">
+                  <span className="font-mono text-[12px]">
                     {activeDefaultModel}
                   </span>{" "}
                   · {t("textModels.strip.activeSubSuffix")}
@@ -830,7 +830,7 @@ export function SettingsTextModels({
               className="flex w-full items-center justify-between gap-4 px-5 py-3.5 text-left transition-colors hover:bg-control-hover focus-visible:bg-control-focus focus-visible:outline-none"
             >
               <span className="flex min-w-0 flex-col gap-0.5">
-                <span className="text-[13.5px] font-medium text-foreground">
+                <span className="text-[14px] font-medium text-foreground">
                   {t("textModels.overrides.triggerTitle")}
                 </span>
                 <span className="truncate text-xs text-muted-foreground">
@@ -920,7 +920,7 @@ export function SettingsTextModels({
                       {generatorBadgeShort(generator)}
                     </span>
                     <div className="flex min-w-0 flex-col gap-0.5">
-                      <div className="flex flex-wrap items-center gap-1.5 text-[13.5px] font-medium">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[14px] font-medium">
                         <span
                           className={cn(
                             "size-[7px] shrink-0 rounded-full",
@@ -932,7 +932,7 @@ export function SettingsTextModels({
                         {isDefault && (
                           <Badge
                             variant="secondary"
-                            className="h-[18px] px-1.5 text-[10.5px] font-medium"
+                            className="h-[18px] px-1.5 text-[11px] font-medium"
                           >
                             {t("textModels.badge.default")}
                           </Badge>
@@ -940,14 +940,14 @@ export function SettingsTextModels({
                         {isProbeErr && (
                           <Badge
                             variant="outline"
-                            className="h-[18px] border-destructive/30 bg-destructive/10 px-1.5 text-[10.5px] font-medium text-destructive"
+                            className="h-[18px] border-destructive/30 bg-destructive/10 px-1.5 text-[11px] font-medium text-destructive"
                           >
                             {t("textModels.status.errorShort")}
                           </Badge>
                         )}
                         <Badge
                           variant="outline"
-                          className="h-[18px] px-1.5 text-[10.5px] font-normal text-muted-foreground"
+                          className="h-[18px] px-1.5 text-[11px] font-normal text-muted-foreground"
                         >
                           {generator.hasApiKey
                             ? t("textModels.badge.hasKey")
@@ -957,7 +957,7 @@ export function SettingsTextModels({
                       <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                         {generator.defaultModel && (
                           <>
-                            <span className="truncate font-mono text-[11.5px]">
+                            <span className="truncate font-mono text-[12px]">
                               {generator.defaultModel}
                             </span>
                             <span aria-hidden="true">·</span>

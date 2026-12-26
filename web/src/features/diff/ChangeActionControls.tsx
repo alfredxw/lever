@@ -307,7 +307,7 @@ export function ChangeActionPanelSection({
                       actionId={action.id}
                       className="size-3.5 shrink-0 text-muted-foreground"
                     />
-                    <span className="truncate text-[12.5px] font-medium text-foreground">
+                    <span className="truncate text-[13px] font-medium text-foreground">
                       {action.label}
                     </span>
                     {hasMixedScopes && action.scope === "scoped" && (
@@ -371,7 +371,7 @@ export function ChangeActionPanelSection({
                               {t(`changeActions.mode.${optKey}`)}
                             </span>
                             {option === action.mode && (
-                              <span className="text-[10.5px] text-muted-foreground">
+                              <span className="text-[11px] text-muted-foreground">
                                 {t("changeActions.defaultTag")}
                               </span>
                             )}

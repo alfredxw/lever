@@ -363,7 +363,7 @@ export function SSHHostConnectDialog({
                 测试连接
               </Button>
             </div>
-            <p className="text-[11.5px] text-muted-foreground">
+            <p className="text-[12px] text-muted-foreground">
               直接复用你本机的 <code className="font-mono">~/.ssh/config</code>
               、SSH 密钥或 Kerberos 凭证。
             </p>
@@ -385,7 +385,7 @@ export function SSHHostConnectDialog({
                     : "首次部署"}
                 </Badge>
               </div>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted-foreground">
                 <span>主目录：{probe.home || "~"}</span>
                 <span>
                   后台保活：{probe.systemdUser ? "systemd --user" : "后台常驻进程"}
@@ -407,7 +407,7 @@ export function SSHHostConnectDialog({
                     <Badge
                       key={rt}
                       variant="secondary"
-                      className="font-mono text-[10.5px]"
+                      className="font-mono text-[11px]"
                     >
                       {rt}
                     </Badge>
@@ -419,34 +419,34 @@ export function SSHHostConnectDialog({
                   网络探测：
                 </span>
                 {probe.recommendedTransport && (
-                  <Badge variant="secondary" className="text-[10.5px]">
+                  <Badge variant="secondary" className="text-[11px]">
                     推荐 {TRANSPORT_LABEL[probe.recommendedTransport]}
                   </Badge>
                 )}
                 {probe.remoteCloudReachable && (
-                  <Badge variant="outline" className="text-[10.5px]">
+                  <Badge variant="outline" className="text-[11px]">
                     Cloud 可达
                   </Badge>
                 )}
                 {probe.remoteRelayReachable && (
-                  <Badge variant="outline" className="text-[10.5px]">
+                  <Badge variant="outline" className="text-[11px]">
                     独立中继可达
                   </Badge>
                 )}
                 {((probe.remoteLanIps?.length ?? 0) > 0 ||
                   probe.directCandidateHost) && (
-                  <Badge variant="outline" className="font-mono text-[10.5px]">
+                  <Badge variant="outline" className="font-mono text-[11px]">
                     {probe.directCandidateHost || probe.remoteLanIps?.[0]}
                   </Badge>
                 )}
                 {probe.remoteProxyDetected && (
-                  <Badge variant="outline" className="text-[10.5px]">
+                  <Badge variant="outline" className="text-[11px]">
                     经代理出站
                   </Badge>
                 )}
               </div>
               {needsDeploy && !probe.binaryAvailable && (
-                <p className="rounded-md bg-destructive/10 px-2.5 py-1.5 text-[11.5px] text-destructive">
+                <p className="rounded-md bg-destructive/10 px-2.5 py-1.5 text-[12px] text-destructive">
                   {probe.binaryUnavailable ||
                     `未找到 ${probe.os}/${probe.arch} 对应的 Lever 二进制文件`}
                 </p>
@@ -511,7 +511,7 @@ export function SSHHostConnectDialog({
                 仅 SSH
               </ToggleGroupItem>
             </ToggleGroup>
-            <p className="text-[11.5px] text-muted-foreground">
+            <p className="text-[12px] text-muted-foreground">
               {transportDescription(transport, probe, cloudReady, relayReady)}
             </p>
           </div>
@@ -544,7 +544,7 @@ export function SSHHostConnectDialog({
                 仅对话
               </ToggleGroupItem>
             </ToggleGroup>
-            <p className="text-[11.5px] text-muted-foreground">
+            <p className="text-[12px] text-muted-foreground">
               {ACCESS_HINT[access]}
             </p>
           </div>
@@ -914,7 +914,7 @@ export function SSHDeviceControls({
             <span className="font-medium text-foreground">
               {isSSHTunnel ? "SSH 隧道连接" : "Lever 原生连接（SSH 运维）"}
             </span>
-            <Badge variant="outline" className="text-[10.5px]">
+            <Badge variant="outline" className="text-[11px]">
               {TRANSPORT_LABEL[transport]}
             </Badge>
           </div>
@@ -959,7 +959,7 @@ export function SSHDeviceControls({
 
         <div className="flex flex-col gap-1.5 pt-0.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11.5px] font-medium text-muted-foreground">
+            <span className="text-[12px] font-medium text-muted-foreground">
               通信方式
             </span>
             {isSSHTunnel && (
@@ -1030,7 +1030,7 @@ export function SSHDeviceControls({
           />
         )}
         {lastError && (
-          <p className="rounded-md bg-destructive/10 px-2.5 py-1.5 text-[11.5px] text-destructive">
+          <p className="rounded-md bg-destructive/10 px-2.5 py-1.5 text-[12px] text-destructive">
             {lastError}
           </p>
         )}

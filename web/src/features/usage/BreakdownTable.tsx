@@ -457,7 +457,7 @@ export function BreakdownTable({
                             className="usage-series-dot"
                             style={{ backgroundColor: color }}
                           />
-                          <span className="font-mono text-[12.5px]">
+                          <span className="font-mono text-[13px]">
                             {m.model}
                           </span>
                           <span className="text-[11px] font-normal text-muted-foreground">
@@ -1125,7 +1125,7 @@ export function BreakdownTable({
                   className={
                     detail.monoTitle
                       ? "pr-7 font-mono text-[15px]"
-                      : "pr-7 text-[15.5px]"
+                      : "pr-7 text-[15px]"
                   }
                 >
                   {detail.title}

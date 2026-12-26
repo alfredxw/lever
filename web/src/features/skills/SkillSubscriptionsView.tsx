@@ -279,7 +279,7 @@ export function SkillSubscriptionsView({
                             <h3
                               ref={sub.id === focusId ? focusedSource : undefined}
                               tabIndex={-1}
-                              className="text-[13.5px] font-semibold text-foreground"
+                              className="text-[14px] font-semibold text-foreground"
                             >
                               {sub.name}
                             </h3>

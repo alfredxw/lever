@@ -1751,7 +1751,7 @@ export function SettingsBrowserComputer({
             <>
               <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
                 <div className="min-w-0 flex-[1_1_18rem]">
-                  <div className="text-[13.5px] font-medium">
+                  <div className="text-[14px] font-medium">
                     {t("automation.browser.modeTitle")}
                   </div>
                   <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
@@ -2100,7 +2100,7 @@ export function SettingsBrowserComputer({
                       }
                     />
 
-                    <p className="text-[11.5px] leading-relaxed text-muted-foreground">
+                    <p className="text-[12px] leading-relaxed text-muted-foreground">
                       {t("automation.browser.chromeBudgetNote")}
                     </p>
                   </>
@@ -2170,7 +2170,7 @@ export function SettingsBrowserComputer({
                             <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
                               {t("automation.browser.playwrightExtStep1Desc")}
                             </p>
-                            <div className="mt-2 flex flex-wrap items-center gap-3 text-[11.5px] text-muted-foreground">
+                            <div className="mt-2 flex flex-wrap items-center gap-3 text-[12px] text-muted-foreground">
                               <a
                                 href={PLAYWRIGHT_EXTENSION_STORE_URL}
                                 target="_blank"
@@ -2560,13 +2560,13 @@ export function SettingsBrowserComputer({
               />
 
               {claudeNativeChromeProviders.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-2 bg-muted/30 px-4 py-2 text-[11.5px] text-muted-foreground">
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-muted/30 px-4 py-2 text-[12px] text-muted-foreground">
                   <span>{t("automation.browser.claudeNativeChromeNotice")}</span>
                   <Button
                     type="button"
                     size="xs"
                     variant="ghost"
-                    className="h-6 px-1.5 text-[11.5px] text-foreground/80 hover:text-foreground"
+                    className="h-6 px-1.5 text-[12px] text-foreground/80 hover:text-foreground"
                     onClick={() => onOpenProviders("lever.claude")}
                   >
                     {t("automation.viewRuntimeConnections")}
@@ -2887,7 +2887,7 @@ export function SettingsBrowserComputer({
                             env &&
                             !env.cuaDriverInstallable &&
                             env.cuaDriverInstallReason && (
-                              <div className="mt-2 flex items-start gap-1.5 rounded-md border border-border bg-[var(--panel-background)] px-2.5 py-2 text-[11.5px] leading-relaxed text-muted-foreground">
+                              <div className="mt-2 flex items-start gap-1.5 rounded-md border border-border bg-[var(--panel-background)] px-2.5 py-2 text-[12px] leading-relaxed text-muted-foreground">
                                 <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-[var(--status-attention)]" />
                                 <span>
                                   {t(
@@ -2936,7 +2936,7 @@ export function SettingsBrowserComputer({
                               <CollapsibleTrigger asChild>
                                 <button
                                   type="button"
-                                  className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11.5px] text-muted-foreground transition-colors outline-none hover:bg-[var(--control-hover)] hover:text-foreground focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
+                                  className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[12px] text-muted-foreground transition-colors outline-none hover:bg-[var(--control-hover)] hover:text-foreground focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
                                 >
                                   {showCuaLog ? (
                                     <ChevronDown
@@ -2976,7 +2976,7 @@ export function SettingsBrowserComputer({
                                 <CollapsibleTrigger asChild>
                                   <button
                                     type="button"
-                                    className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11.5px] text-muted-foreground transition-colors outline-none hover:bg-[var(--control-hover)] hover:text-foreground focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
+                                    className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[12px] text-muted-foreground transition-colors outline-none hover:bg-[var(--control-hover)] hover:text-foreground focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
                                   >
                                     {showCuaManual ? (
                                       <ChevronDown
@@ -2998,7 +2998,7 @@ export function SettingsBrowserComputer({
                                 </CollapsibleTrigger>
                                 <CollapsibleContent>
                                   <div className="mt-1.5 flex flex-col gap-1.5">
-                                    <p className="text-[11.5px] leading-relaxed text-muted-foreground">
+                                    <p className="text-[12px] leading-relaxed text-muted-foreground">
                                       {t(
                                         "automation.computer.manualCommandHint",
                                       )}
@@ -3021,7 +3021,7 @@ export function SettingsBrowserComputer({
                                         <Copy className="size-3" />
                                       </Button>
                                     </div>
-                                    <div className="flex flex-wrap items-center gap-3 text-[11.5px] text-muted-foreground">
+                                    <div className="flex flex-wrap items-center gap-3 text-[12px] text-muted-foreground">
                                       <a
                                         href={CUA_DRIVER_RELEASES_URL}
                                         target="_blank"
@@ -3155,11 +3155,11 @@ export function SettingsBrowserComputer({
               {/* Independent Optional Option: Attach to existing logged-in browser */}
               <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5 text-[13.5px] font-medium">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[14px] font-medium">
                     <span>
                       {t("automation.computer.existingProfileTitle")}
                     </span>
-                    <span className="inline-flex h-[18px] items-center rounded-full border border-[var(--surface-border)] bg-background px-1.5 text-[10.5px] font-medium text-muted-foreground">
+                    <span className="inline-flex h-[18px] items-center rounded-full border border-[var(--surface-border)] bg-background px-1.5 text-[11px] font-medium text-muted-foreground">
                       {t("automation.stepper.optionalBadge")}
                     </span>
                   </div>
@@ -3391,7 +3391,7 @@ function AgentAssignmentDisclosure({
     <div className="flex flex-col">
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
         <div className="min-w-0 flex-1">
-          <div className="text-[13.5px] font-medium">
+          <div className="text-[14px] font-medium">
             {t("automation.agentScope.title")}
           </div>
           <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
@@ -3429,7 +3429,7 @@ function AgentAssignmentDisclosure({
           <CollapsibleTrigger asChild>
             <button
               type="button"
-              className="flex w-full items-center justify-between gap-3 border-t border-border/70 px-4 py-2 text-left text-[12.5px] transition-colors outline-none hover:bg-[var(--control-hover)] focus-visible:bg-[var(--control-focus)]"
+              className="flex w-full items-center justify-between gap-3 border-t border-border/70 px-4 py-2 text-left text-[13px] transition-colors outline-none hover:bg-[var(--control-hover)] focus-visible:bg-[var(--control-focus)]"
             >
               <span className="flex min-w-0 items-center gap-2">
                 {assignedAgents.length > 0 ? (
@@ -3478,7 +3478,7 @@ function AgentAssignmentDisclosure({
                     type="button"
                     size="xs"
                     variant="ghost"
-                    className="h-6 px-2 text-[11.5px]"
+                    className="h-6 px-2 text-[12px]"
                     disabled={batchPending || allEligibleChecked}
                     onClick={() => onBatchToggle(true)}
                   >
@@ -3488,7 +3488,7 @@ function AgentAssignmentDisclosure({
                     type="button"
                     size="xs"
                     variant="ghost"
-                    className="h-6 px-2 text-[11.5px]"
+                    className="h-6 px-2 text-[12px]"
                     disabled={batchPending || assignedAgents.length === 0}
                     onClick={() => onBatchToggle(false)}
                   >

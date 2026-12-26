@@ -1017,7 +1017,7 @@ export function FeishuChannel({
                                 patchSettings({ agentId })
                               }
                             />
-                            <span className="truncate font-mono text-[11.5px] text-muted-foreground">
+                            <span className="truncate font-mono text-[12px] text-muted-foreground">
                               {agent
                                 ? primaryWorkspaceForAgent(agent) || "~"
                                 : t("channels.bot.agentUnbound")}
@@ -2838,7 +2838,7 @@ function BotModelCell({
         </Button>
       )}
 
-      <span className="truncate text-[11.5px] text-muted-foreground">
+      <span className="truncate text-[12px] text-muted-foreground">
         {selection
           ? t("channels.bot.modelOverrideDesc", { model: overrideLabel })
           : t("channels.bot.modelInheritDesc", { model: defaultLabel })}

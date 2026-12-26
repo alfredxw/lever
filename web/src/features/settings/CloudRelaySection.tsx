@@ -303,7 +303,7 @@ export function CloudReachabilityStrip({
             <Cloud className="size-4 text-foreground/85" />
           </span>
           <div className="min-w-0">
-            <div className="text-[13.5px] font-medium text-foreground">
+            <div className="text-[14px] font-medium text-foreground">
               尚未登录 Lever Cloud
             </div>
             <p className="mt-0.5 text-xs text-muted-foreground">
@@ -364,7 +364,7 @@ export function CloudReachabilityStrip({
                 aria-hidden="true"
               />
               <span className="font-medium text-foreground">{pill.label}</span>
-              <span className="font-mono text-[11.5px] tabular-nums">
+              <span className="font-mono text-[12px] tabular-nums">
                 {pill.detail}
               </span>
             </span>

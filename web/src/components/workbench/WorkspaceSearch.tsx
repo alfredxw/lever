@@ -1644,7 +1644,7 @@ function WorkspaceSearchInner({
               </span>
               {!initialSubViewId && (
                 <span className="hidden shrink-0 items-center gap-1 sm:inline-flex">
-                  <kbd className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded border bg-background px-1 font-sans text-[10.5px] text-muted-foreground">
+                  <kbd className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded border bg-background px-1 font-sans text-[11px] text-muted-foreground">
                     Backspace
                   </kbd>
                   <span>{t("commands.back")}</span>
@@ -1834,7 +1834,7 @@ function WorkspaceSearchInner({
                                   </time>
                                 )}
                                 {shortcut && (
-                                  <kbd className="inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded border bg-background px-1 font-sans text-[10.5px] font-medium text-muted-foreground">
+                                  <kbd className="inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded border bg-background px-1 font-sans text-[11px] font-medium text-muted-foreground">
                                     {shortcut}
                                   </kbd>
                                 )}
@@ -1919,13 +1919,13 @@ function WorkspaceSearchInner({
                 aria-hidden
               >
                 <span className="inline-flex items-center gap-1">
-                  <kbd className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded border bg-background px-1 font-sans text-[10.5px] text-muted-foreground">
+                  <kbd className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded border bg-background px-1 font-sans text-[11px] text-muted-foreground">
                     ↑↓
                   </kbd>
                   <span>{t("conversationSearch.shortcutSelect")}</span>
                 </span>
                 <span className="inline-flex items-center gap-1">
-                  <kbd className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded border bg-background px-1 font-sans text-[10.5px] text-muted-foreground">
+                  <kbd className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded border bg-background px-1 font-sans text-[11px] text-muted-foreground">
                     ↵
                   </kbd>
                   <span>
@@ -1936,7 +1936,7 @@ function WorkspaceSearchInner({
                 </span>
                 {hasCommands && !activeSubView && effectiveType !== "command" && (
                   <span className="inline-flex items-center gap-1">
-                    <kbd className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded border bg-background px-1 font-sans text-[10.5px] text-muted-foreground">
+                    <kbd className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded border bg-background px-1 font-sans text-[11px] text-muted-foreground">
                       &gt;
                     </kbd>
                     <span>{t("commands.prefixHintShort")}</span>
@@ -1944,7 +1944,7 @@ function WorkspaceSearchInner({
                 )}
                 {activeSubView && !initialSubViewId && (
                   <span className="inline-flex items-center gap-1">
-                    <kbd className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded border bg-background px-1 font-sans text-[10.5px] text-muted-foreground">
+                    <kbd className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded border bg-background px-1 font-sans text-[11px] text-muted-foreground">
                       Esc
                     </kbd>
                     <span>{t("commands.back")}</span>

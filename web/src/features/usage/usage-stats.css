@@ -231,7 +231,7 @@
 }
 
 .usage-pop-group-count {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   line-height: 1;
   padding: 2px 6px;
@@ -260,7 +260,7 @@
 }
 
 .usage-pop-provider--grouped .usage-pop-provider-name {
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 .usage-pop-provider-title {
@@ -313,7 +313,7 @@
   height: 18px;
   padding: 0 6px;
   border-radius: 4px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   line-height: 1;
   color: var(--muted-foreground);
@@ -333,14 +333,14 @@
 }
 
 .usage-host-pill-route {
-  font-size: 9.5px;
+  font-size: 10px;
   opacity: 0.72;
   font-weight: 500;
   flex-shrink: 0;
 }
 
 .usage-host-pill-current {
-  font-size: 9.5px;
+  font-size: 10px;
   font-weight: 600;
   color: var(--status-positive);
   flex-shrink: 0;
@@ -417,7 +417,7 @@
 }
 
 .usage-host-issue-desc {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   line-height: 1.45;
 }
@@ -445,7 +445,7 @@
 }
 
 .usage-host-issue-warn {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--status-attention);
   line-height: 1.4;
 }
@@ -801,7 +801,7 @@
 
 .usage-series-sub {
   padding-left: 14px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 
@@ -835,7 +835,7 @@
 }
 
 .usage-hint {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 
@@ -852,7 +852,7 @@
   justify-content: center;
   border-radius: var(--radius-xl);
   border: 1px dashed var(--surface-border);
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--muted-foreground);
 }
 
@@ -1090,7 +1090,7 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 
@@ -1127,7 +1127,7 @@
   display: grid;
   grid-template-rows: repeat(7, 20px);
   gap: 4px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   text-align: right;
 }
@@ -1199,7 +1199,7 @@
   display: grid;
   grid-template-columns: repeat(24, minmax(0, 1fr));
   gap: 4px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--muted-foreground);
 }
 
@@ -1344,7 +1344,7 @@
   align-items: center;
   gap: 6px;
   margin-top: 2px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   font-weight: 400;
 }
@@ -1438,7 +1438,7 @@
 
 .usage-limit-card-sub {
   margin-top: 3px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
 }
 
@@ -1550,7 +1550,7 @@
 
 .usage-source-path {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground);
   margin-left: 6px;
 }

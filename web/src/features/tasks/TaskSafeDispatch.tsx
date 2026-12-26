@@ -562,7 +562,7 @@ export function TaskPendingDispatchTray() {
                 </code>
               )}
               {notePreview && (
-                <span className="truncate text-[11.5px] text-muted-foreground">
+                <span className="truncate text-[12px] text-muted-foreground">
                   {notePreview}
                 </span>
               )}

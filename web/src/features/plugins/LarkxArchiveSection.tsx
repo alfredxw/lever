@@ -738,7 +738,7 @@ export function LarkxArchiveSection({
                               );
                             })}
                             {relTime && (
-                              <span className="ms-auto shrink-0 text-[11.5px] text-muted-foreground tabular-nums">
+                              <span className="ms-auto shrink-0 text-[12px] text-muted-foreground tabular-nums">
                                 {relTime}
                               </span>
                             )}
@@ -838,7 +838,7 @@ export function LarkxArchiveSection({
               <p className="larkx-use-card-desc">
                 {t("personal.archive.useMentionDesc")}
               </p>
-              <span className="mt-auto pt-1 text-[11.5px] text-muted-foreground">
+              <span className="mt-auto pt-1 text-[12px] text-muted-foreground">
                 {t("personal.archive.useMentionTip")}
               </span>
             </div>
@@ -956,7 +956,7 @@ export function LarkxArchiveSection({
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[13.5px] font-medium text-foreground">
+                          <span className="text-[14px] font-medium text-foreground">
                             {existing?.name ||
                               t(`personal.archive.preset.${preset}.title`)}
                           </span>
@@ -985,7 +985,7 @@ export function LarkxArchiveSection({
                         <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
                           {t(`personal.archive.preset.${preset}.desc`)}
                         </p>
-                        <p className="mt-1 text-[11.5px] text-muted-foreground tabular-nums">
+                        <p className="mt-1 text-[12px] text-muted-foreground tabular-nums">
                           {existing
                             ? [triggerLabel(existing, t), statusText]
                                 .filter(Boolean)
@@ -1065,10 +1065,10 @@ export function LarkxArchiveSection({
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate text-[13.5px] font-medium text-foreground">
+                          <span className="truncate text-[14px] font-medium text-foreground">
                             {plan.name || plan.id}
                           </span>
-                          <Badge variant="outline" className="h-5 px-1.5 text-[10.5px]">
+                          <Badge variant="outline" className="h-5 px-1.5 text-[11px]">
                             {t("personal.archive.autoCustom")}
                           </Badge>
                           <span className="plugins-pill" data-tone={statusTone}>
@@ -1087,7 +1087,7 @@ export function LarkxArchiveSection({
                             </span>
                           )}
                         </div>
-                        <p className="mt-1 text-[11.5px] text-muted-foreground tabular-nums">
+                        <p className="mt-1 text-[12px] text-muted-foreground tabular-nums">
                           {[
                             triggerLabel(plan, t),
                             nextLabel(plan, t, i18n.language, nowMs),
@@ -1235,7 +1235,7 @@ export function LarkxArchiveSection({
                                     <span className="max-w-36 truncate">
                                       {chatNames[id]}
                                     </span>
-                                    <span className="font-mono text-[10.5px] text-muted-foreground">
+                                    <span className="font-mono text-[11px] text-muted-foreground">
                                       {id}
                                     </span>
                                   </>

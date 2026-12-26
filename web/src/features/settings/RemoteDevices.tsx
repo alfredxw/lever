@@ -1055,7 +1055,7 @@ export function RemoteDevices({
                     />
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5 text-[13.5px] font-medium">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[14px] font-medium">
                       <span
                         className={`size-[7px] shrink-0 rounded-full ${
                           isPendingEndorse || d.draining
@@ -1103,7 +1103,7 @@ export function RemoteDevices({
                             }
                             aria-label="复制本机设备 ID"
                             title={`复制完整设备 ID：${ownDeviceId}`}
-                            className="inline-flex h-[22px] items-center gap-1.5 rounded-md bg-control-hover px-1.5 font-mono text-[11.5px] text-muted-foreground transition-colors hover:bg-control-selected hover:text-foreground focus-visible:bg-control-focus focus-visible:text-foreground"
+                            className="inline-flex h-[22px] items-center gap-1.5 rounded-md bg-control-hover px-1.5 font-mono text-[12px] text-muted-foreground transition-colors hover:bg-control-selected hover:text-foreground focus-visible:bg-control-focus focus-visible:text-foreground"
                           >
                             <span>{shortDeviceId(ownDeviceId)}</span>
                             <Copy className="size-3" aria-hidden="true" />
@@ -1297,10 +1297,10 @@ export function RemoteDevices({
             {effectivePolicy.accessLevel === "admin" && (
               <div className="mb-3.5 flex flex-col gap-2.5 rounded-[9px] border border-[var(--surface-border)] bg-background p-3.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[12.5px] font-medium text-foreground">
+                  <span className="text-[13px] font-medium text-foreground">
                     远程创建 Agent 允许目录
                   </span>
-                  <span className="text-[11.5px] text-muted-foreground">
+                  <span className="text-[12px] text-muted-foreground">
                     仅「管理」档位生效
                   </span>
                 </div>
@@ -1313,7 +1313,7 @@ export function RemoteDevices({
                     browseRoots.data!.map((r) => (
                       <span
                         key={r.id}
-                        className="inline-flex h-[26px] items-center gap-1.5 rounded-[7px] border border-[var(--surface-border)] bg-[var(--panel-background)] pr-1.5 pl-2.5 font-mono text-[11.5px] text-foreground"
+                        className="inline-flex h-[26px] items-center gap-1.5 rounded-[7px] border border-[var(--surface-border)] bg-[var(--panel-background)] pr-1.5 pl-2.5 font-mono text-[12px] text-foreground"
                       >
                         <span className="max-w-[280px] truncate">{r.path}</span>
                         <button
@@ -1427,7 +1427,7 @@ export function RemoteDevices({
                   )}
                   {hiddenAgents.length > 0 && (
                     <div className="flex flex-col gap-2 rounded-[9px] border border-[var(--surface-border)] bg-background p-3">
-                      <span className="text-[11.5px] font-medium text-muted-foreground">
+                      <span className="text-[12px] font-medium text-muted-foreground">
                         已排除的 Agent（开启以恢复开放）
                       </span>
                       {hiddenAgents.map((a) => (
@@ -1476,7 +1476,7 @@ export function RemoteDevices({
                               {a.name}
                             </div>
                             {a.profile.provider && (
-                              <div className="text-[11.5px] text-muted-foreground">
+                              <div className="text-[12px] text-muted-foreground">
                                 {a.profile.provider}
                               </div>
                             )}
@@ -1904,7 +1904,7 @@ function DirectPeerJoinForm({
         <Input
           aria-label="配对码"
           placeholder="配对码，如 ABCDE-123456"
-          className="font-mono text-xs uppercase"
+          className="font-mono text-xs uppercase tracking-[0.06em]"
           value={code}
           onChange={(e) => {
             setCode(e.target.value);
@@ -2420,7 +2420,7 @@ function DeviceManageDialog({
                 <button
                   type="button"
                   onClick={() => void copyId()}
-                  className="inline-flex h-[22px] items-center gap-1.5 rounded-md bg-control-hover px-2 font-mono text-[11.5px] text-foreground transition-colors hover:bg-control-selected"
+                  className="inline-flex h-[22px] items-center gap-1.5 rounded-md bg-control-hover px-2 font-mono text-[12px] text-foreground transition-colors hover:bg-control-selected"
                 >
                   <span>{shortDeviceId(displayId)}</span>
                   <Copy className="size-3 text-muted-foreground" />

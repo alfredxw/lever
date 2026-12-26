@@ -1734,7 +1734,7 @@ export function Profile({
                 </label>
                 {target.profile.description && (
                   <span
-                    className="hidden min-w-0 max-w-52 truncate text-[11.5px] text-muted-foreground sm:inline"
+                    className="hidden min-w-0 max-w-52 truncate text-[12px] text-muted-foreground sm:inline"
                     title={target.profile.description}
                   >
                     {target.profile.description}
@@ -1770,7 +1770,7 @@ export function Profile({
       )}
       {remoteSelectionTargets.length > 0 && (
         <div className="flex flex-col gap-1.5">
-          <span className="text-[11.5px] font-medium text-muted-foreground">
+          <span className="text-[12px] font-medium text-muted-foreground">
             {t("profile.delegationRemoteGroup")}
           </span>
           <div className="profile-sub-list">
@@ -1835,7 +1835,7 @@ export function Profile({
                   </label>
                   {target.description && (
                     <span
-                      className="hidden min-w-0 max-w-44 truncate text-[11.5px] text-muted-foreground sm:inline"
+                      className="hidden min-w-0 max-w-44 truncate text-[12px] text-muted-foreground sm:inline"
                       title={target.description}
                     >
                       {target.description}
@@ -1931,7 +1931,7 @@ export function Profile({
               }
               onBlur={creating ? undefined : () => autoSave.flush()}
             />
-            <div className="flex items-center justify-between text-[11.5px] text-muted-foreground">
+            <div className="flex items-center justify-between text-[12px] text-muted-foreground">
               <span>{t("profile.instructionsInjected")}</span>
               <span className="tabular-nums">
                 {t("profile.charCount", { count: instructionChars })}
@@ -3031,7 +3031,7 @@ export function Profile({
                             </span>
                           </div>
                         ) : (
-                          <span className="text-[11.5px] text-muted-foreground">
+                          <span className="text-[12px] text-muted-foreground">
                             {t("profile.independentHint")}
                           </span>
                         )}
@@ -3499,7 +3499,7 @@ export function Profile({
                           />
                           <span>{t("profile.worktreeDisclosure")}</span>
                         </span>
-                        <span className="text-[11.5px] text-muted-foreground tabular-nums">
+                        <span className="text-[12px] text-muted-foreground tabular-nums">
                           {wtLoadedCounts
                             ? t("profile.worktreeSummaryFull", {
                                 groups: wtGroupsSummaryQuery.data.length,

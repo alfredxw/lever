@@ -647,7 +647,7 @@ export function FeishuAddBotDialog({
                     </ToggleGroup>
                   </div>
                   {config.dmAccess === "admin" && (
-                    <p className="text-[11.5px] leading-relaxed text-muted-foreground">
+                    <p className="text-[12px] leading-relaxed text-muted-foreground">
                       {t(
                         mode === "qr"
                           ? "channels.bot.dmAccessAdminQrHint"

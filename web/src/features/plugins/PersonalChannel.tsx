@@ -737,7 +737,7 @@ export function PersonalChannel({
                         title={t("personal.scan")}
                       />
                     </div>
-                    <span className="text-[11.5px] text-muted-foreground">
+                    <span className="text-[12px] text-muted-foreground">
                       {t("personal.state.pairing")}
                     </span>
                   </div>
@@ -1926,7 +1926,7 @@ function PersonalSettings({
                   <span className="text-muted-foreground">
                     {t("personal.last")}
                   </span>
-                  <code className="rounded border border-border/60 bg-background px-1.5 py-0.5 font-mono text-[11.5px] text-foreground">
+                  <code className="rounded border border-border/60 bg-background px-1.5 py-0.5 font-mono text-[12px] text-foreground">
                     {last.command}
                   </code>
                   <span className="font-medium text-foreground">

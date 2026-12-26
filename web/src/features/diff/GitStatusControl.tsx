@@ -422,7 +422,7 @@ export function GitStatusControl({
                         additions={activeRepo.additions}
                         deletions={activeRepo.deletions}
                         formatted
-                        className="text-[11.5px] font-medium"
+                        className="text-[12px] font-medium"
                       />
                     ) : (
                       <span className="text-[11px] text-muted-foreground">

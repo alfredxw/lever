@@ -535,7 +535,7 @@ export function PluginMarketView({
               <>
                 <div className="h-px bg-border/60" />
                 <div>
-                  <div className="mb-1.5 text-[11.5px] font-medium text-foreground">
+                  <div className="mb-1.5 text-[12px] font-medium text-foreground">
                     {t("plugins.market.permissions")}
                   </div>
                   <div className="flex flex-wrap gap-1">
@@ -942,7 +942,7 @@ export function PluginMarketView({
                         {item.description}
                       </p>
                     )}
-                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-muted-foreground tabular-nums">
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-muted-foreground tabular-nums">
                       {item.author && <span>{item.author}</span>}
                       {(item.capabilities ?? []).length > 0 && (
                         <>

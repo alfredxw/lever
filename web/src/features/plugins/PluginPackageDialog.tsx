@@ -236,7 +236,7 @@ function MetaChipRow({ label, items }: { label: string; items: string[] }) {
         <code
           key={value}
           title={value}
-          className="max-w-full truncate rounded border border-border/70 bg-muted/35 px-1.5 py-0.5 font-mono text-[10.5px] leading-tight text-foreground/85"
+          className="max-w-full truncate rounded border border-border/70 bg-muted/35 px-1.5 py-0.5 font-mono text-[11px] leading-tight text-foreground/85"
         >
           {value}
         </code>
@@ -303,7 +303,7 @@ function DiffBadge({ kind }: { kind: "added" | "changed" | "removed" }) {
   return (
     <span
       className={cn(
-        "inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[10.5px] font-medium whitespace-nowrap",
+        "inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap",
         kind === "added" &&
           "bg-[color-mix(in_srgb,var(--status-positive)_12%,transparent)] text-[var(--status-positive)]",
         kind === "changed" &&
@@ -388,7 +388,7 @@ function PackageReview({
               </div>
               <div
                 title={preview.manifest.id}
-                className="mt-0.5 truncate font-mono text-[11.5px] text-muted-foreground"
+                className="mt-0.5 truncate font-mono text-[12px] text-muted-foreground"
               >
                 {preview.manifest.id}
               </div>
@@ -404,7 +404,7 @@ function PackageReview({
           )}
         </div>
 
-        <div className="flex flex-col gap-1.5 border-t border-border/60 bg-background/60 px-3.5 py-2 text-[11.5px] text-muted-foreground">
+        <div className="flex flex-col gap-1.5 border-t border-border/60 bg-background/60 px-3.5 py-2 text-[12px] text-muted-foreground">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
             <span className="flex min-w-0 flex-1 items-center gap-1.5">
               <FolderGit2
@@ -420,13 +420,13 @@ function PackageReview({
             </span>
             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               {source.ref && (
-                <span className="inline-flex items-center gap-1 rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-[10.5px] text-foreground/80 whitespace-nowrap">
+                <span className="inline-flex items-center gap-1 rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-foreground/80 whitespace-nowrap">
                   <GitBranch className="size-2.5 shrink-0" aria-hidden="true" />
                   {source.ref}
                 </span>
               )}
               {source.path && (
-                <span className="inline-flex items-center gap-1 rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-[10.5px] text-foreground/80 whitespace-nowrap">
+                <span className="inline-flex items-center gap-1 rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-foreground/80 whitespace-nowrap">
                   <Folder className="size-2.5 shrink-0" aria-hidden="true" />
                   {source.path}
                 </span>
@@ -506,7 +506,7 @@ function PackageReview({
                         {entry.subBadge && (
                           <Badge
                             variant="secondary"
-                            className="h-[18px] px-1.5 text-[10.5px] font-normal"
+                            className="h-[18px] px-1.5 text-[11px] font-normal"
                           >
                             {entry.subBadge}
                           </Badge>
@@ -529,7 +529,7 @@ function PackageReview({
                         <span className="mr-1.5 font-medium">
                           {t("plugins.review.previous")}:
                         </span>
-                        <del className="break-words font-mono text-[10.5px]">
+                        <del className="break-words font-mono text-[11px]">
                           {prev.signature}
                         </del>
                       </div>
@@ -584,7 +584,7 @@ function PackageReview({
                             {item.subBadge && (
                               <Badge
                                 variant="secondary"
-                                className="h-[18px] px-1.5 text-[10.5px] font-normal"
+                                className="h-[18px] px-1.5 text-[11px] font-normal"
                               >
                                 {item.subBadge}
                               </Badge>

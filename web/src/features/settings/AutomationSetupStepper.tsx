@@ -72,7 +72,7 @@ export function SetupStepGlyph({
     return (
       <span
         aria-hidden="true"
-        className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--destructive)_12%,transparent)] text-[10.5px] font-semibold text-destructive tabular-nums"
+        className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--destructive)_12%,transparent)] text-[11px] font-semibold text-destructive tabular-nums"
       >
         {index}
       </span>
@@ -82,7 +82,7 @@ export function SetupStepGlyph({
     return (
       <span
         aria-hidden="true"
-        className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--status-attention)_12%,transparent)] text-[10.5px] font-semibold text-[var(--status-attention)] shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--status-attention)_26%,transparent)] tabular-nums"
+        className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--status-attention)_12%,transparent)] text-[11px] font-semibold text-[var(--status-attention)] shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--status-attention)_26%,transparent)] tabular-nums"
       >
         {index}
       </span>
@@ -91,7 +91,7 @@ export function SetupStepGlyph({
   return (
     <span
       aria-hidden="true"
-      className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--foreground)_6%,transparent)] text-[10.5px] font-semibold text-muted-foreground tabular-nums"
+      className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--foreground)_6%,transparent)] text-[11px] font-semibold text-muted-foreground tabular-nums"
     >
       {index}
     </span>
@@ -274,7 +274,7 @@ export function MacHostAppHelp({
   const matchesBundle = Boolean(path && path.endsWith(`/${hostApp}.app`));
 
   return (
-    <div className="mt-2.5 flex flex-col gap-2 rounded-[7px] border border-[var(--surface-border)] bg-[color-mix(in_srgb,var(--foreground)_2.6%,var(--background))] px-3 py-2.5 text-[11.5px] leading-[1.55] text-muted-foreground">
+    <div className="mt-2.5 flex flex-col gap-2 rounded-[7px] border border-[var(--surface-border)] bg-[color-mix(in_srgb,var(--foreground)_2.6%,var(--background))] px-3 py-2.5 text-[12px] leading-[1.55] text-muted-foreground">
       <p className="text-pretty">
         {matchesBundle
           ? t("automation.readiness.addHostApp", { hostApp })
@@ -841,7 +841,7 @@ export function CuaPermissionsSublist({
             <div className="min-w-0">
               <div
                 className={cn(
-                  "text-[12.5px] font-medium leading-snug",
+                  "text-[13px] font-medium leading-snug",
                   status === "ok"
                     ? "text-foreground/80"
                     : status === "waiting"
@@ -851,7 +851,7 @@ export function CuaPermissionsSublist({
               >
                 {t(`automation.readiness.item.${item.id}.title`)}
               </div>
-              <div className="text-[11.5px] leading-relaxed text-muted-foreground">
+              <div className="text-[12px] leading-relaxed text-muted-foreground">
                 {t(`automation.readiness.item.${item.id}.purpose`)}
               </div>
             </div>

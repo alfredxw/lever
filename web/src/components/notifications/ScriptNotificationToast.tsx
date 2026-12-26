@@ -41,12 +41,12 @@ const notificationMarkdownComponents: Components = {
     </h3>
   ),
   h2: ({ children }) => (
-    <h3 className="mt-2.5 mb-1 first:mt-0 text-[12.5px] font-semibold leading-snug tracking-[-0.01em] text-popover-foreground">
+    <h3 className="mt-2.5 mb-1 first:mt-0 text-[13px] font-semibold leading-snug tracking-[-0.01em] text-popover-foreground">
       {children}
     </h3>
   ),
   h3: ({ children }) => (
-    <h4 className="mt-2.5 mb-1 first:mt-0 text-[12.5px] font-semibold leading-snug tracking-[-0.01em] text-popover-foreground">
+    <h4 className="mt-2.5 mb-1 first:mt-0 text-[13px] font-semibold leading-snug tracking-[-0.01em] text-popover-foreground">
       {children}
     </h4>
   ),
@@ -66,7 +66,7 @@ const notificationMarkdownComponents: Components = {
     </h6>
   ),
   p: ({ children }) => (
-    <p className="my-1.5 first:mt-0 last:mb-0 whitespace-pre-line break-words text-[12.5px] leading-[1.55] text-muted-foreground">
+    <p className="my-1.5 first:mt-0 last:mb-0 whitespace-pre-line break-words text-[13px] leading-[1.55] text-muted-foreground">
       {children}
     </p>
   ),
@@ -76,12 +76,12 @@ const notificationMarkdownComponents: Components = {
     </strong>
   ),
   ul: ({ children }) => (
-    <ul className="my-1.5 first:mt-0 last:mb-0 list-disc space-y-1 pl-4 text-[12.5px] leading-[1.5] text-muted-foreground">
+    <ul className="my-1.5 first:mt-0 last:mb-0 list-disc space-y-1 pl-4 text-[13px] leading-[1.5] text-muted-foreground">
       {children}
     </ul>
   ),
   ol: ({ children }) => (
-    <ol className="my-1.5 first:mt-0 last:mb-0 list-decimal space-y-1 pl-4 text-[12.5px] leading-[1.5] text-muted-foreground">
+    <ol className="my-1.5 first:mt-0 last:mb-0 list-decimal space-y-1 pl-4 text-[13px] leading-[1.5] text-muted-foreground">
       {children}
     </ol>
   ),
@@ -95,12 +95,12 @@ const notificationMarkdownComponents: Components = {
   ),
   hr: () => <hr className="my-2 border-border/60" />,
   inlineCode: ({ children }) => (
-    <code className="rounded bg-muted px-1 py-px font-mono text-[11.5px] text-popover-foreground break-words">
+    <code className="rounded bg-muted px-1 py-px font-mono text-[12px] text-popover-foreground break-words">
       {children}
     </code>
   ),
   code: ({ children }) => (
-    <pre className="my-1.5 first:mt-0 last:mb-0 max-h-36 overflow-auto rounded-md border border-border/60 bg-muted/60 px-2.5 py-2 font-mono text-[11.5px] leading-[1.45] text-popover-foreground">
+    <pre className="my-1.5 first:mt-0 last:mb-0 max-h-36 overflow-auto rounded-md border border-border/60 bg-muted/60 px-2.5 py-2 font-mono text-[12px] leading-[1.45] text-popover-foreground">
       <code>{String(children ?? "").replace(/\n$/, "")}</code>
     </pre>
   ),
@@ -122,7 +122,7 @@ const notificationMarkdownComponents: Components = {
     </th>
   ),
   td: ({ children }) => (
-    <td className="px-2 py-1.5 align-top text-muted-foreground break-words [&_code]:wrap-anywhere [&_code]:text-[10.5px]">
+    <td className="px-2 py-1.5 align-top text-muted-foreground break-words [&_code]:wrap-anywhere [&_code]:text-[11px]">
       {children}
     </td>
   ),
@@ -398,7 +398,7 @@ export function ScriptNotificationToast({
               ))}
             </div>
           )}
-          <div className="text-[13.5px] font-semibold leading-[1.4] tracking-[-0.01em] text-popover-foreground break-words">
+          <div className="text-[14px] font-semibold leading-[1.4] tracking-[-0.01em] text-popover-foreground break-words">
             {currentNotice.title}
           </div>
         </div>
@@ -474,7 +474,7 @@ export function ScriptNotificationToast({
       {errorMessage && (
         <div
           role="alert"
-          className="border-t border-destructive/25 bg-destructive/10 px-3.5 py-1.5 text-[11.5px] leading-snug text-destructive"
+          className="border-t border-destructive/25 bg-destructive/10 px-3.5 py-1.5 text-[12px] leading-snug text-destructive"
         >
           {errorMessage}
         </div>
@@ -623,7 +623,7 @@ export function ScriptNotificationToast({
           onPointerDown={stopSwipeCapture}
           className="flex items-center justify-between gap-2 border-t border-border/50 bg-muted/25 px-3.5 py-2"
         >
-          <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted-foreground">
+          <span className="min-w-0 flex-1 truncate text-[12px] text-muted-foreground">
             {sourceLabel ?? ""}
           </span>
           <div className="flex shrink-0 items-center gap-1.5">

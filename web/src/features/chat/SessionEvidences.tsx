@@ -430,7 +430,7 @@ function EvidenceDetailBody({
           )}
           {item.repo && <span className="truncate">{item.repo}</span>}
           {shortSha && (
-            <span className="font-mono text-[10.5px] tabular-nums">
+            <span className="font-mono text-[11px] tabular-nums">
               @{shortSha}
             </span>
           )}
@@ -455,7 +455,7 @@ function EvidenceDetailBody({
 
       {item.url && (
         <div
-          className="truncate font-mono text-[10.5px] text-muted-foreground"
+          className="truncate font-mono text-[11px] text-muted-foreground"
           title={item.url}
         >
           {item.url}
@@ -463,7 +463,7 @@ function EvidenceDetailBody({
       )}
 
       {item.summary && (
-        <div className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted/50 px-2.5 py-2 text-[11.5px] leading-relaxed text-foreground">
+        <div className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted/50 px-2.5 py-2 text-[12px] leading-relaxed text-foreground">
           {item.summary}
         </div>
       )}
@@ -511,7 +511,7 @@ function EvidenceDetailBody({
               {item.source}
             </span>
           ) : null}
-          <span className="font-mono text-[10.5px] opacity-80">{item.key}</span>
+          <span className="font-mono text-[11px] opacity-80">{item.key}</span>
         </span>
         {!readOnly && (
           <Button

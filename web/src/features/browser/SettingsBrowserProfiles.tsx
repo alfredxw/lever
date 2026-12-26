@@ -268,7 +268,7 @@ export function SettingsBrowserProfiles() {
                         {isDefault && (
                           <Badge
                             variant="outline"
-                            className="h-5 px-2 text-[10.5px] font-medium text-muted-foreground"
+                            className="h-5 px-2 text-[11px] font-medium text-muted-foreground"
                           >
                             {t("browser.profileDefault")}
                           </Badge>

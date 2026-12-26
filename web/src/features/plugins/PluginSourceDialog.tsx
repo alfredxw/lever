@@ -325,7 +325,7 @@ export function AddPluginSourceDialog({
                     disabled={add.isPending}
                     onChange={(e) => setToken(e.target.value)}
                   />
-                  <p className="text-[11.5px] text-muted-foreground">
+                  <p className="text-[12px] text-muted-foreground">
                     {t("plugins.sources.tokenWriteOnlyHint")}
                   </p>
                 </Field>
@@ -344,7 +344,7 @@ export function AddPluginSourceDialog({
                     disabled={add.isPending}
                     onChange={(e) => setPublicKey(e.target.value)}
                   />
-                  <p className="text-[11.5px] text-muted-foreground">
+                  <p className="text-[12px] text-muted-foreground">
                     {t("plugins.sources.publicKeyHint")}
                   </p>
                 </Field>
@@ -444,7 +444,7 @@ export function PluginSourceTokenDialog({
               disabled={save.isPending}
               onChange={(e) => setToken(e.target.value)}
             />
-            <p className="text-[11.5px] text-muted-foreground">
+            <p className="text-[12px] text-muted-foreground">
               {source.hasToken
                 ? t("plugins.sources.tokenClearHint")
                 : t("plugins.sources.tokenWriteOnlyHint")}

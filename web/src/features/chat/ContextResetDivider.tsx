@@ -40,7 +40,7 @@ export function ContextResetDivider({
             <button
               type="button"
               aria-expanded={expanded}
-              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] text-muted-foreground transition-colors hover:bg-control-hover hover:text-foreground"
+              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] text-muted-foreground transition-colors hover:bg-control-hover hover:text-foreground"
               onClick={() => setExpanded((prev) => !prev)}
             >
               <span>{label}</span>
@@ -52,7 +52,7 @@ export function ContextResetDivider({
               </span>
             </button>
           ) : (
-            <span className="px-2 py-0.5 text-[11.5px] text-muted-foreground">
+            <span className="px-2 py-0.5 text-[12px] text-muted-foreground">
               {label}
             </span>
           )}
@@ -61,7 +61,7 @@ export function ContextResetDivider({
               type="button"
               disabled={undoing}
               className={cn(
-                "rounded-full bg-control-hover px-2 py-0.5 text-[11.5px] font-medium text-foreground transition-colors hover:bg-control-selected",
+                "rounded-full bg-control-hover px-2 py-0.5 text-[12px] font-medium text-foreground transition-colors hover:bg-control-selected",
                 undoing && "opacity-50",
               )}
               onClick={() => onUndo(reset.id)}
@@ -75,7 +75,7 @@ export function ContextResetDivider({
 
       {expanded && hasDetails && (
         <div className="w-full max-w-xl rounded-xl border border-(--surface-border) bg-(--panel-background) px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
-          <div className="flex items-center justify-between gap-2 text-[11.5px]">
+          <div className="flex items-center justify-between gap-2 text-[12px]">
             <span className="font-semibold text-foreground">
               {t("context.resetCarryoverHeading")}
             </span>

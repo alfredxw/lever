@@ -98,7 +98,7 @@ export function CloudReferralCard({
             <Gift className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
             <span>{t("cloudReferral.title", { days: rewardDays })}</span>
             {summary && (summary.rewardedCount > 0 || summary.pendingCount > 0) && (
-              <Badge variant="secondary" className="h-[19px] px-1.5 text-[10.5px] font-medium tabular-nums">
+              <Badge variant="secondary" className="h-[19px] px-1.5 text-[11px] font-medium tabular-nums">
                 {t("cloudReferral.earnedSummary", {
                   count: summary.rewardedCount,
                   days: summary.totalRewardDays,
@@ -168,7 +168,7 @@ export function CloudReferralCard({
                 email: summary.referredBy.referrerEmail,
               })}
             </span>
-            <Badge variant="secondary" className="text-[10.5px] font-medium">
+            <Badge variant="secondary" className="text-[11px] font-medium">
               {statusLabel(summary.referredBy.status, summary.referredBy.rewardDays)}
             </Badge>
           </div>
@@ -195,7 +195,7 @@ export function CloudReferralCard({
             >
               {isClaiming ? t("cloudReferral.claiming") : t("cloudReferral.claimBtn")}
             </Button>
-            <span className="text-[11.5px] text-muted-foreground">
+            <span className="text-[12px] text-muted-foreground">
               {t("cloudReferral.claimHint", { days: summary.claimWindowDays })}
             </span>
           </form>
@@ -231,7 +231,7 @@ export function CloudReferralCard({
                     </span>
                     <Badge
                       variant={item.status === "rewarded" ? "secondary" : "outline"}
-                      className="shrink-0 text-[10.5px] font-medium tabular-nums"
+                      className="shrink-0 text-[11px] font-medium tabular-nums"
                     >
                       {statusLabel(item.status, item.rewardDays)}
                     </Badge>

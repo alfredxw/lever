@@ -499,7 +499,7 @@ export function AgentMemoryCard({
           {canLoad ? (
             <div className="flex flex-col gap-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-[12.5px]">
+                <div className="flex items-center gap-2 text-[13px]">
                   <span className="font-mono font-medium text-foreground">
                     {t("profile.memoryFileLabel")}
                   </span>
@@ -686,7 +686,7 @@ export function AgentMemoryCard({
         {canLoad && pendingSuggestions.length > 0 && (
           <div className="profile-panel-block">
             <div className="flex flex-col gap-2">
-              <span className="text-[12.5px] font-medium text-foreground tabular-nums">
+              <span className="text-[13px] font-medium text-foreground tabular-nums">
                 {t("profile.memoryPendingTitle", {
                   count: pendingSuggestions.length,
                 })}
@@ -703,7 +703,7 @@ export function AgentMemoryCard({
                   return (
                     <li
                       key={sug.id}
-                      className="flex flex-col gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-2 text-[12.5px]"
+                      className="flex flex-col gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-2 text-[13px]"
                     >
                       <div className="flex items-start gap-2">
                         <span
@@ -739,7 +739,7 @@ export function AgentMemoryCard({
                                   setEditingSuggestionText("");
                                 }
                               }}
-                              className="h-7 text-[12.5px]"
+                              className="h-7 text-[13px]"
                               autoFocus
                             />
                           ) : (
@@ -750,7 +750,7 @@ export function AgentMemoryCard({
                             </p>
                           )}
                           {(sug.reason || canJump) && (
-                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-muted-foreground">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-muted-foreground">
                               {sug.reason && (
                                 <span className="break-words">{sug.reason}</span>
                               )}
@@ -882,18 +882,18 @@ export function AgentMemoryCard({
           <div className="profile-panel-block">
             <div className="flex flex-col gap-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
+                <div className="flex flex-wrap items-center gap-2 text-[13px]">
                   <span className="font-medium text-foreground">
                     {t("profile.memoryAutoUpdateTitle")}
                   </span>
-                  <span className="font-mono text-[11.5px] tabular-nums text-muted-foreground">
+                  <span className="font-mono text-[12px] tabular-nums text-muted-foreground">
                     {t("profile.memoryAutoUpdateStats", {
                       added: lastAutoUpdate.addedLines?.length ?? 0,
                       removed: lastAutoUpdate.removedLines?.length ?? 0,
                     })}
                   </span>
                   {lastAutoUpdate.updatedAt && (
-                    <span className="text-[11.5px] text-muted-foreground">
+                    <span className="text-[12px] text-muted-foreground">
                       {formatShortTimestamp(
                         lastAutoUpdate.updatedAt,
                         i18n.language,
@@ -994,7 +994,7 @@ export function AgentMemoryCard({
               <button
                 type="button"
                 aria-expanded={ignoredOpen}
-                className="flex w-full items-center justify-between gap-2 text-left text-[12.5px] text-muted-foreground outline-none hover:text-foreground focus:outline-none focus-visible:text-foreground focus-visible:outline-none"
+                className="flex w-full items-center justify-between gap-2 text-left text-[13px] text-muted-foreground outline-none hover:text-foreground focus:outline-none focus-visible:text-foreground focus-visible:outline-none"
                 onClick={() => setIgnoredOpen((open) => !open)}
               >
                 <span className="inline-flex items-center gap-1.5 font-medium tabular-nums">
@@ -1010,7 +1010,7 @@ export function AgentMemoryCard({
               </button>
               {ignoredOpen && (
                 <div className="flex flex-col gap-1.5">
-                  <p className="text-[11.5px] text-muted-foreground">
+                  <p className="text-[12px] text-muted-foreground">
                     {t("profile.memoryIgnoredHint")}
                   </p>
                   <ul className="flex flex-col gap-1">
@@ -1120,7 +1120,7 @@ export function AgentMemoryCard({
                 </span>
               </div>
             </div>
-            <DialogDescription className="text-[12.5px]">
+            <DialogDescription className="text-[13px]">
               {t("profile.memoryEditorNote")}
             </DialogDescription>
           </DialogHeader>

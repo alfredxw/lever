@@ -649,7 +649,7 @@ function TurnMultiChangeCard({
                   <span className="min-w-0 flex-1 truncate">
                     {t("changeActions.scopeAll")}
                   </span>
-                  <span className="text-[11.5px] text-muted-foreground tabular-nums">
+                  <span className="text-[12px] text-muted-foreground tabular-nums">
                     {t("changeActions.scopeAllCount", {
                       count: changes.length,
                     })}
@@ -667,7 +667,7 @@ function TurnMultiChangeCard({
                       <span className="min-w-0 flex-1 truncate">
                         {t("changeActions.scopeOnly", { name })}
                       </span>
-                      <span className="text-[11.5px] text-muted-foreground tabular-nums">
+                      <span className="text-[12px] text-muted-foreground tabular-nums">
                         {t("diff.repoFilesCount", {
                           count: change.files.length,
                         })}

@@ -644,13 +644,13 @@ export default function CloudAdminPage({
     return (
       <div className="grid grid-cols-1 overflow-hidden rounded-lg border border-(--surface-border) bg-card sm:grid-cols-2 lg:grid-cols-4">
         <div className="flex flex-col gap-0.5 border-b border-(--surface-border) px-4 py-3.5 sm:border-r lg:border-b-0">
-          <span className="text-[11.5px] font-medium text-muted-foreground">
+          <span className="text-[12px] font-medium text-muted-foreground">
             {t("cloudAdmin.kpiTotalUsers")}
           </span>
           <span className="text-[22px] font-semibold tracking-tight tabular-nums">
             {summary.totalUsers}
           </span>
-          <span className="text-[11.5px] text-muted-foreground tabular-nums">
+          <span className="text-[12px] text-muted-foreground tabular-nums">
             {t("cloudAdmin.kpiTotalUsersSub", {
               free: Math.max(0, summary.totalUsers - summary.proUsers),
               pro: summary.proUsers,
@@ -659,7 +659,7 @@ export default function CloudAdminPage({
         </div>
 
         <div className="flex flex-col gap-0.5 border-b border-(--surface-border) px-4 py-3.5 lg:border-r lg:border-b-0">
-          <span className="text-[11.5px] font-medium text-muted-foreground">
+          <span className="text-[12px] font-medium text-muted-foreground">
             {t("cloudAdmin.kpiProRatio")}
           </span>
           <div className="flex items-baseline gap-2">
@@ -673,7 +673,7 @@ export default function CloudAdminPage({
               {proPct}%
             </Badge>
           </div>
-          <span className="text-[11.5px] text-muted-foreground tabular-nums">
+          <span className="text-[12px] text-muted-foreground tabular-nums">
             {t("cloudAdmin.kpiProSub", {
               stripe: summary.stripeProUsers,
               manual: summary.manualProUsers,
@@ -682,13 +682,13 @@ export default function CloudAdminPage({
         </div>
 
         <div className="flex flex-col gap-0.5 border-b border-(--surface-border) px-4 py-3.5 sm:border-r sm:border-b-0">
-          <span className="text-[11.5px] font-medium text-muted-foreground">
+          <span className="text-[12px] font-medium text-muted-foreground">
             {t("cloudAdmin.kpiOnlineHosts")}
           </span>
           <span className="text-[22px] font-semibold tracking-tight tabular-nums">
             {summary.onlineHosts}
           </span>
-          <span className="text-[11.5px] text-muted-foreground">
+          <span className="text-[12px] text-muted-foreground">
             {t("cloudAdmin.kpiOnlineHostsSub", {
               relay: primaryRelay?.id ?? "tokyo-1",
             })}
@@ -696,13 +696,13 @@ export default function CloudAdminPage({
         </div>
 
         <div className="flex flex-col gap-0.5 px-4 py-3.5">
-          <span className="text-[11.5px] font-medium text-muted-foreground">
+          <span className="text-[12px] font-medium text-muted-foreground">
             {t("cloudAdmin.kpiMonthlyTraffic", { month: monthKey })}
           </span>
           <span className="text-[22px] font-semibold tracking-tight tabular-nums">
             {formatCloudBytes(summary.totalUsedBytes)}
           </span>
-          <span className="text-[11.5px] text-muted-foreground tabular-nums">
+          <span className="text-[12px] text-muted-foreground tabular-nums">
             {t("cloudAdmin.kpiMonthlyTrafficSub", {
               count: summary.highTrafficUsers,
             })}
@@ -839,7 +839,7 @@ export default function CloudAdminPage({
           </div>
         </div>
 
-        <div className="flex flex-col gap-1.5 border-t border-(--surface-border) px-3 py-2.5 text-[11.5px] text-muted-foreground">
+        <div className="flex flex-col gap-1.5 border-t border-(--surface-border) px-3 py-2.5 text-[12px] text-muted-foreground">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 truncate">
               <span
@@ -908,7 +908,7 @@ export default function CloudAdminPage({
                         value={searchInput}
                         onChange={(e) => setSearchInput(e.target.value)}
                         placeholder={t("cloudAdmin.searchPlaceholder")}
-                        className="h-8 pl-8 text-[12.5px]"
+                        className="h-8 pl-8 text-[13px]"
                       />
                     </div>
 
@@ -973,7 +973,7 @@ export default function CloudAdminPage({
 
                 {/* Contextual Batch Action Bar */}
                 {selectedIds.size > 0 && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-primary px-3.5 py-2 text-[12.5px] text-primary-foreground">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-primary px-3.5 py-2 text-[13px] text-primary-foreground">
                     <div className="flex items-center gap-2.5">
                       <strong className="tabular-nums">
                         {t("cloudAdmin.batchSelected", {
@@ -1024,7 +1024,7 @@ export default function CloudAdminPage({
                   <div className="overflow-x-auto">
                     <table className="w-full border-collapse text-left text-[13px]">
                       <thead>
-                        <tr className="h-9 border-b border-(--surface-border) bg-(--panel-background) text-[11.5px] font-medium text-muted-foreground">
+                        <tr className="h-9 border-b border-(--surface-border) bg-(--panel-background) text-[12px] font-medium text-muted-foreground">
                           <th className="w-10 px-3 text-center">
                             <Checkbox
                               checked={allPageSelected}
@@ -1251,7 +1251,7 @@ export default function CloudAdminPage({
                                   {u.monthlyRelayBytes > 0 && <UsageBar pct={pct} />}
                                 </td>
                                 <td className="whitespace-nowrap px-3 py-2.5 tabular-nums">
-                                  <div className="text-[12.5px]">
+                                  <div className="text-[13px]">
                                     <strong className="font-semibold">
                                       {u.onlineHosts}
                                     </strong>
@@ -1411,7 +1411,7 @@ export default function CloudAdminPage({
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.2fr_1fr]">
                   <div className="panel-surface overflow-hidden">
                     <div className="flex items-center justify-between border-b border-(--surface-border) px-4 py-3">
-                      <h3 className="text-[13.5px] font-semibold">
+                      <h3 className="text-[14px] font-semibold">
                         {t("cloudAdmin.overviewTopUsers")}
                       </h3>
                       <Button
@@ -1466,7 +1466,7 @@ export default function CloudAdminPage({
                     {referralsOverviewQuery.data && (
                       <div className="panel-surface px-4 py-3">
                         <div className="flex items-center justify-between gap-2">
-                          <h3 className="text-[13.5px] font-semibold">
+                          <h3 className="text-[14px] font-semibold">
                             {t("cloudAdmin.referralsTitle")}
                           </h3>
                           <Badge variant="secondary" className="text-[11px] tabular-nums">
@@ -1486,7 +1486,7 @@ export default function CloudAdminPage({
                     )}
                     <div className="panel-surface overflow-hidden">
                       <div className="flex items-center justify-between border-b border-(--surface-border) px-4 py-3">
-                        <h3 className="text-[13.5px] font-semibold">
+                        <h3 className="text-[14px] font-semibold">
                           {t("cloudAdmin.overviewExpiring", {
                             count: overviewQuery.data?.expiringGrants.length ?? 0,
                           })}
@@ -1531,7 +1531,7 @@ export default function CloudAdminPage({
 
                     <div className="panel-surface overflow-hidden">
                       <div className="flex items-center justify-between border-b border-(--surface-border) px-4 py-3">
-                        <h3 className="text-[13.5px] font-semibold">
+                        <h3 className="text-[14px] font-semibold">
                           {t("cloudAdmin.overviewNearQuota", {
                             count: overviewQuery.data?.overQuotaUsers.length ?? 0,
                           })}
@@ -1722,7 +1722,7 @@ export default function CloudAdminPage({
                 <div className="overflow-x-auto">
                   <table className="w-full border-collapse text-left text-[13px]">
                     <thead>
-                      <tr className="h-9 border-b border-(--surface-border) bg-(--panel-background) text-[11.5px] font-medium text-muted-foreground">
+                      <tr className="h-9 border-b border-(--surface-border) bg-(--panel-background) text-[12px] font-medium text-muted-foreground">
                         <th className="px-3.5 font-medium">
                           {t("cloudAdmin.auditColTime")}
                         </th>
@@ -1770,7 +1770,7 @@ export default function CloudAdminPage({
                             <td className="px-3.5 py-2.5 font-medium">
                               {l.targetEmail}
                             </td>
-                            <td className="px-3.5 py-2.5 text-[12.5px]">
+                            <td className="px-3.5 py-2.5 text-[13px]">
                               {l.summary}
                             </td>
                             <td className="px-3.5 py-2.5 text-xs text-muted-foreground">
@@ -1890,7 +1890,7 @@ export default function CloudAdminPage({
                     <UsageBar pct={userUsagePct(drawerUser)} />
                   )}
                   <div className="flex items-center justify-between pt-0.5">
-                    <span className="text-[11.5px] text-muted-foreground tabular-nums">
+                    <span className="text-[12px] text-muted-foreground tabular-nums">
                       {drawerUser.onlineHosts}/{drawerUser.maxOnlineHosts}{" "}
                       {t("cloudAdmin.hostsUnit")} · {drawerUser.deviceCount}/
                       {drawerUser.maxDevices > 0
@@ -1998,7 +1998,7 @@ export default function CloudAdminPage({
                   {draftOverrideOn && (
                     <div className="grid grid-cols-3 gap-2">
                       <div className="flex flex-col gap-1">
-                        <label className="text-[11.5px] text-muted-foreground">
+                        <label className="text-[12px] text-muted-foreground">
                           {t("cloudAdmin.fieldRelayGiB")}
                         </label>
                         <Input
@@ -2013,7 +2013,7 @@ export default function CloudAdminPage({
                         />
                       </div>
                       <div className="flex flex-col gap-1">
-                        <label className="text-[11.5px] text-muted-foreground">
+                        <label className="text-[12px] text-muted-foreground">
                           {t("cloudAdmin.fieldOnlineHosts")}
                         </label>
                         <Input
@@ -2030,7 +2030,7 @@ export default function CloudAdminPage({
                         />
                       </div>
                       <div className="flex flex-col gap-1">
-                        <label className="text-[11.5px] text-muted-foreground">
+                        <label className="text-[12px] text-muted-foreground">
                           {t("cloudAdmin.fieldMaxDevices")}
                         </label>
                         <Input
@@ -2056,7 +2056,7 @@ export default function CloudAdminPage({
                     {t("cloudAdmin.drawerReasonLabel")}
                   </label>
                   <Input
-                    className="h-8 text-[12.5px]"
+                    className="h-8 text-[13px]"
                     placeholder={t("cloudAdmin.drawerReasonPlaceholder")}
                     value={draftReason}
                     onChange={(e) => setDraftReason(e.target.value)}
@@ -2177,7 +2177,7 @@ export default function CloudAdminPage({
               <div className="flex shrink-0 items-center justify-between gap-2 border-t border-(--surface-border) bg-(--panel-background) px-4 py-3">
                 <div>
                   {drawerIsStripe ? (
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] font-medium text-(--status-attention)">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] font-medium text-(--status-attention)">
                       <Checkbox
                         checked={draftStripeConfirmed}
                         onCheckedChange={(v) =>
@@ -2187,7 +2187,7 @@ export default function CloudAdminPage({
                       <span>{t("cloudAdmin.confirmStripeLabel")}</span>
                     </label>
                   ) : (
-                    <span className="text-[11.5px] text-muted-foreground">
+                    <span className="text-[12px] text-muted-foreground">
                       {t("cloudAdmin.saveInstantHint")}
                     </span>
                   )}

@@ -111,7 +111,7 @@ export function RemoteWorkbenchBanner({
         <span className="truncate font-medium text-foreground">
           {node.name}
         </span>
-        <Badge variant="outline" className="h-4.5 px-1.5 text-[10.5px]">
+        <Badge variant="outline" className="h-4.5 px-1.5 text-[11px]">
           {routeLabel}
         </Badge>
         {accessLabel && (

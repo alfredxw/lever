@@ -252,7 +252,7 @@ function RunNotificationCard({
             {meta.map((entry, idx) => (
               <span
                 key={`${entry}-${idx}`}
-                className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground tabular-nums"
+                className="inline-flex items-center gap-1.5 text-[12px] text-muted-foreground tabular-nums"
               >
                 {idx > 0 && (
                   <span className="text-border" aria-hidden>
@@ -459,7 +459,7 @@ function RunNotificationCard({
                       t("chat.notification.payloadDefaultLabel")}
                   </span>
                   {payloadModified && (
-                    <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold leading-none text-amber-700 dark:text-amber-400">
+                    <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-semibold leading-none text-amber-700 dark:text-amber-400">
                       {t("chat.notification.editedBadge")}
                     </span>
                   )}
@@ -473,7 +473,7 @@ function RunNotificationCard({
                             type="button"
                             variant="ghost"
                             size="xs"
-                            className="h-5 px-1.5 text-[11.5px] text-muted-foreground"
+                            className="h-5 px-1.5 text-[12px] text-muted-foreground"
                             disabled={busy}
                             onClick={onResetPayload}
                           >
@@ -484,7 +484,7 @@ function RunNotificationCard({
                           type="button"
                           variant="ghost"
                           size="xs"
-                          className="h-5 bg-(--control-selected) px-1.5 text-[11.5px] text-foreground"
+                          className="h-5 bg-(--control-selected) px-1.5 text-[12px] text-foreground"
                           disabled={busy}
                           onClick={onFinishPayloadEdit}
                         >
@@ -497,7 +497,7 @@ function RunNotificationCard({
                         type="button"
                         variant="ghost"
                         size="xs"
-                        className="h-5 px-1.5 text-[11.5px] text-muted-foreground"
+                        className="h-5 px-1.5 text-[12px] text-muted-foreground"
                         disabled={busy}
                         onClick={onOpenPayloadEdit}
                       >
@@ -651,7 +651,7 @@ function RunNotificationCard({
                   type="button"
                   variant="ghost"
                   size="xs"
-                  className="h-5 shrink-0 px-1.5 text-[11.5px] text-muted-foreground"
+                  className="h-5 shrink-0 px-1.5 text-[12px] text-muted-foreground"
                   disabled={busy}
                   onClick={() => onToggleNote(true)}
                 >
@@ -762,7 +762,7 @@ function RunNotificationCard({
                 )}
               </div>
               {!canInteract && readOnlyHint && (
-                <span className="inline-flex items-center gap-1 text-[11.5px] text-muted-foreground">
+                <span className="inline-flex items-center gap-1 text-[12px] text-muted-foreground">
                   <Lock className="size-3 shrink-0" aria-hidden />
                   <span>{readOnlyHint}</span>
                 </span>
@@ -1142,7 +1142,7 @@ export function RunNotifications({
                 {stagedEntries.map(({ notice, choice }) => (
                   <span
                     key={notice.id}
-                    className="max-w-[220px] truncate rounded-full bg-muted px-2 py-0.5 text-[11.5px] text-foreground/85"
+                    className="max-w-[220px] truncate rounded-full bg-muted px-2 py-0.5 text-[12px] text-foreground/85"
                   >
                     {notice.badge?.trim()
                       ? `${notice.badge.trim()} · ${choice.label}`

@@ -393,7 +393,7 @@ export function TaskDispatchPanel({
                         <AgentAvatar agent={item} size="sm" />
                         <span className="min-w-0 flex-1 text-left">
                           <span className="flex items-center gap-1.5">
-                            <span className="truncate text-[12.5px] font-medium text-foreground">
+                            <span className="truncate text-[13px] font-medium text-foreground">
                               {item.name}
                             </span>
                             {item.profile.provider && (
@@ -450,7 +450,7 @@ export function TaskDispatchPanel({
                 type="button"
                 variant="ghost"
                 size="xs"
-                className="h-6 px-1.5 text-[11.5px] text-muted-foreground"
+                className="h-6 px-1.5 text-[12px] text-muted-foreground"
                 onClick={() => {
                   if (onOpenGlobalDefaults) onOpenGlobalDefaults();
                   else setLocalGlobalOpen(true);
@@ -478,7 +478,7 @@ export function TaskDispatchPanel({
                 </ToggleGroupItem>
               ))}
             </ToggleGroup>
-            <p className="text-[11.5px] text-muted-foreground">
+            <p className="text-[12px] text-muted-foreground">
               {t(`tasks.dispatchMode.${mode}Desc`)}
             </p>
           </div>

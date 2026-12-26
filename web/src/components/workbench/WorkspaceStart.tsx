@@ -270,7 +270,7 @@ export function WorkspaceStart({
                 role="status"
                 className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--status-attention)/30 bg-(--status-attention)/[0.07] px-3 py-2"
               >
-                <div className="flex min-w-0 items-center gap-2 text-[12.5px] text-foreground">
+                <div className="flex min-w-0 items-center gap-2 text-[13px] text-foreground">
                   <span
                     className="size-[7px] shrink-0 rounded-full bg-(--status-attention)"
                     aria-hidden="true"
@@ -426,7 +426,7 @@ export function WorkspaceStart({
                     <History className="size-3.5" aria-hidden="true" />
                     {t("onboarding.sharedSessions.title")}
                   </h3>
-                  <span className="text-[11.5px] text-muted-foreground">
+                  <span className="text-[12px] text-muted-foreground">
                     {t("onboarding.sharedSessions.hint")}
                   </span>
                 </div>

@@ -354,7 +354,7 @@ export function SessionPRStatusSection({
       <div className="border-t border-border px-3 py-2">
         <button
           type="button"
-          className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground transition-colors hover:text-foreground focus-visible:text-foreground focus-visible:outline-none"
+          className="inline-flex items-center gap-1.5 text-[12px] text-muted-foreground transition-colors hover:text-foreground focus-visible:text-foreground focus-visible:outline-none"
           disabled={!canControl}
           onClick={() => setShowUrlForm(true)}
         >
@@ -431,7 +431,7 @@ export function SessionPRStatusSection({
             )}
             {shortSha && (
               <span
-                className="shrink-0 font-mono text-[10.5px] text-muted-foreground tabular-nums"
+                className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums"
                 title={binding.headSha}
               >
                 @{shortSha}
@@ -441,7 +441,7 @@ export function SessionPRStatusSection({
           <div className="flex shrink-0 items-center gap-1">
             <span
               className={cn(
-                "rounded-full px-2 py-0.5 text-[10.5px] font-medium tabular-nums",
+                "rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums",
                 badge.tone === "positive" &&
                   "bg-(--status-positive)/12 text-(--status-positive)",
                 badge.tone === "danger" &&
@@ -477,7 +477,7 @@ export function SessionPRStatusSection({
 
         {binding.title && (
           <div
-            className="truncate text-[11.5px] text-muted-foreground"
+            className="truncate text-[12px] text-muted-foreground"
             title={binding.title}
           >
             {binding.title}
@@ -517,7 +517,7 @@ export function SessionPRStatusSection({
                   key={`${check.name}:${check.jobId ?? ""}`}
                   className="space-y-1"
                 >
-                  <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                  <div className="flex items-center justify-between gap-2 text-[12px]">
                     <span className="flex min-w-0 items-center gap-1.5">
                       <CheckIcon status={check.status} />
                       {safeCheckUrl ? (
@@ -539,7 +539,7 @@ export function SessionPRStatusSection({
                         </span>
                       )}
                     </span>
-                    <span className="shrink-0 text-[10.5px] text-muted-foreground">
+                    <span className="shrink-0 text-[11px] text-muted-foreground">
                       {t(`chat.evidence.status.${check.status}`, {
                         defaultValue: check.status,
                       })}
@@ -559,7 +559,7 @@ export function SessionPRStatusSection({
                             type="button"
                             variant="outline"
                             size="xs"
-                            className="h-5 px-1.5 text-[10.5px]"
+                            className="h-5 px-1.5 text-[11px]"
                             title={op.description || op.label}
                             disabled={busy}
                             onClick={() =>
@@ -631,7 +631,7 @@ export function SessionPRStatusSection({
             <Button
               type="button"
               size="xs"
-              className="h-7 w-full justify-center gap-1.5 text-[11.5px]"
+              className="h-7 w-full justify-center gap-1.5 text-[12px]"
               disabled={busy}
               onClick={() => sendFixMutation.mutate()}
             >
@@ -719,7 +719,7 @@ export function SessionPRStatusSection({
             </span>
           )}
           <span
-            className="truncate text-[11.5px] font-medium text-foreground"
+            className="truncate text-[12px] font-medium text-foreground"
             title={data?.detectedRepo}
           >
             {data?.detectedRepo ||
@@ -748,7 +748,7 @@ export function SessionPRStatusSection({
           type="button"
           size="xs"
           variant="outline"
-          className="h-7 w-full justify-center gap-1.5 text-[11.5px]"
+          className="h-7 w-full justify-center gap-1.5 text-[12px]"
           disabled={busy}
           onClick={() => bindMutation.mutate({ enabled: true })}
         >

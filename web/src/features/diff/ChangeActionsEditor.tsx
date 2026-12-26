@@ -194,7 +194,7 @@ function ActionDraftForm({
             </ToggleGroupItem>
           ))}
         </ToggleGroup>
-        <p className="text-[11.5px] leading-snug text-muted-foreground">
+        <p className="text-[12px] leading-snug text-muted-foreground">
           {t(`changeActions.mode.${changeActionModeKey(draft.mode)}Desc`)}
         </p>
       </Field>
@@ -232,7 +232,7 @@ function ActionDraftForm({
       </Field>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="change-action-vars">
-          <span className="text-[11.5px] text-muted-foreground">
+          <span className="text-[12px] text-muted-foreground">
             {t("changeActions.insertVar")}
           </span>
           {["{{repo}}", "{{branch}}", "{{path}}"].map((token) => (
@@ -399,7 +399,7 @@ function SortableActionRow({
                     className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
                   />
                   <span className="min-w-0 flex-1">
-                    <span className="block text-[12.5px] font-medium text-foreground">
+                    <span className="block text-[13px] font-medium text-foreground">
                       {t(`changeActions.mode.${key}`)}
                     </span>
                     <span className="block text-[11px] leading-snug text-muted-foreground">

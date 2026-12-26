@@ -353,12 +353,12 @@ export function QuickConnectCard({
 
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-              <span className="text-[13.5px] font-semibold text-foreground">
+              <span className="text-[14px] font-semibold text-foreground">
                 {option.pluginId === "lever.acp"
                   ? t("onboarding.runtime.acpName")
                   : option.name}
               </span>
-              <span className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5 text-[12px] text-muted-foreground">
                 <span
                   className={cn("size-[7px] shrink-0 rounded-full", dotClass)}
                   aria-hidden="true"
@@ -541,7 +541,7 @@ export function QuickConnectCard({
         {manualOpen && !busy && !failed && manualCmd && (
           <div className="flex flex-col gap-2 rounded-lg border border-(--surface-border) bg-background p-2.5">
             <div className="flex items-center gap-2 rounded-md border border-(--surface-border) bg-(--panel-background) px-2.5 py-1.5">
-              <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[11.5px] whitespace-nowrap text-foreground">
+              <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[12px] whitespace-nowrap text-foreground">
                 {manualCmd}
               </code>
               <Button
@@ -558,7 +558,7 @@ export function QuickConnectCard({
                 {t("common.copy")}
               </Button>
             </div>
-            <div className="flex items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
+            <div className="flex items-center justify-between gap-2 text-[12px] text-muted-foreground">
               <span>{t("onboarding.quickConnect.manualHint")}</span>
               {guideUrl && (
                 <a

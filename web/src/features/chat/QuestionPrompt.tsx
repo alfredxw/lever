@@ -661,7 +661,7 @@ export function QuestionPrompt({
                               <span>{option.label}</span>
                               {option.recommended &&
                                 !optionHasRecommendationText(option.label) && (
-                                  <span className="rounded bg-muted px-1.5 py-0.5 text-[10.5px] leading-none font-medium text-muted-foreground">
+                                  <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] leading-none font-medium text-muted-foreground">
                                     {t("chat.questionRecommended")}
                                   </span>
                                 )}
@@ -677,7 +677,7 @@ export function QuestionPrompt({
                             <span className="flex h-5 shrink-0 items-center">
                               <kbd
                                 aria-hidden="true"
-                                className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded border border-border/80 bg-background px-1 font-sans text-[10.5px] text-muted-foreground tabular-nums"
+                                className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded border border-border/80 bg-background px-1 font-sans text-[11px] text-muted-foreground tabular-nums"
                               >
                                 {index + 1}
                               </kbd>

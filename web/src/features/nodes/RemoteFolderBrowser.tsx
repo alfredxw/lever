@@ -251,7 +251,7 @@ export function RemoteFolderBrowser({
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5 text-xs">
           <button
             type="button"
-            className="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted"
+            className="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[12px] font-medium text-foreground transition-colors hover:bg-muted"
             onClick={() => {
               setRelPath("");
               setFilter("");
@@ -268,7 +268,7 @@ export function RemoteFolderBrowser({
                 <ChevronRight className="size-3 shrink-0 text-muted-foreground" />
                 <button
                   type="button"
-                  className={`rounded px-1.5 py-0.5 font-mono text-[11.5px] transition-colors hover:bg-muted ${
+                  className={`rounded px-1.5 py-0.5 font-mono text-[12px] transition-colors hover:bg-muted ${
                     isLast
                       ? "font-medium text-foreground"
                       : "text-muted-foreground"
@@ -426,7 +426,7 @@ export function RemoteFolderBrowser({
       </div>
 
       {/* Selected absolute path readout */}
-      <div className="flex items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
+      <div className="flex items-center justify-between gap-2 text-[12px] text-muted-foreground">
         <span className="shrink-0">当前路径：</span>
         <code className="min-w-0 flex-1 truncate rounded bg-muted px-2 py-0.5 font-mono text-foreground">
           {currentAbsPath}

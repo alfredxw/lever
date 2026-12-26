@@ -918,7 +918,7 @@ export function AccountSettingsSection({
               {entitlements?.plan && (
                 <Badge
                   variant="secondary"
-                  className="h-[19px] px-1.5 text-[10.5px] uppercase"
+                  className="h-[19px] px-1.5 text-[11px] uppercase tracking-[0.06em]"
                 >
                   {entitlements.plan}
                 </Badge>
@@ -1082,7 +1082,7 @@ export function AccountSettingsSection({
                   {planTierBadge && (
                     <Badge
                       variant="secondary"
-                      className="h-[19px] px-1.5 text-[10.5px] font-medium"
+                      className="h-[19px] px-1.5 text-[11px] font-medium"
                     >
                       {planTierBadge}
                     </Badge>
@@ -1152,7 +1152,7 @@ export function AccountSettingsSection({
 
             <div className="account-quota-grid">
               <div className="account-quota-metric">
-                <span className="text-[11.5px] font-medium text-muted-foreground">
+                <span className="text-[12px] font-medium text-muted-foreground">
                   {t("cloudAccount.quotaRelayTraffic")}
                 </span>
                 {unmeteredRelay ? (
@@ -1185,7 +1185,7 @@ export function AccountSettingsSection({
               </div>
 
               <div className="account-quota-metric">
-                <span className="text-[11.5px] font-medium text-muted-foreground">
+                <span className="text-[12px] font-medium text-muted-foreground">
                   {t("cloudAccount.quotaHostsLabel")}
                 </span>
                 <div className="flex items-baseline gap-1 text-[15px] font-semibold tracking-tight text-foreground tabular-nums">
@@ -1205,7 +1205,7 @@ export function AccountSettingsSection({
               </div>
 
               <div className="account-quota-metric">
-                <span className="text-[11.5px] font-medium text-muted-foreground">
+                <span className="text-[12px] font-medium text-muted-foreground">
                   {t("cloudAccount.quotaDevicesLabel")}
                 </span>
                 <div className="flex items-baseline gap-1 text-[15px] font-semibold tracking-tight text-foreground tabular-nums">
@@ -1349,7 +1349,7 @@ export function AccountSettingsSection({
                             {hasEmailIdentity && (
                               <Badge
                                 variant="secondary"
-                                className="h-[19px] px-1.5 text-[10.5px] font-medium"
+                                className="h-[19px] px-1.5 text-[11px] font-medium"
                               >
                                 {t("cloudAccount.primaryEmailBadge")}
                               </Badge>
@@ -1405,7 +1405,7 @@ export function AccountSettingsSection({
                                 {linked && (
                                   <Badge
                                     variant="secondary"
-                                    className="h-[19px] bg-[color-mix(in_srgb,var(--status-positive)_12%,transparent)] px-1.5 text-[10.5px] font-medium text-[var(--status-positive)]"
+                                    className="h-[19px] bg-[color-mix(in_srgb,var(--status-positive)_12%,transparent)] px-1.5 text-[11px] font-medium text-[var(--status-positive)]"
                                   >
                                     {t("cloudAccount.linkedBadge")}
                                   </Badge>
@@ -1582,7 +1582,7 @@ export function AccountSettingsSection({
                                   {s.current && (
                                     <Badge
                                       variant="secondary"
-                                      className="h-[19px] px-1.5 text-[10.5px]"
+                                      className="h-[19px] px-1.5 text-[11px]"
                                     >
                                       {t("cloudAccount.currentSessionBadge")}
                                     </Badge>
@@ -1590,7 +1590,7 @@ export function AccountSettingsSection({
                                   {s.ephemeral && (
                                     <Badge
                                       variant="outline"
-                                      className="h-[19px] px-1.5 text-[10.5px]"
+                                      className="h-[19px] px-1.5 text-[11px]"
                                     >
                                       {t("cloudAccount.ephemeralSessionBadge")}
                                     </Badge>

@@ -2156,7 +2156,7 @@ export default function TasksPage({
                                             />
                                           )}
                                           {showHostBadge && (
-                                            <span className="shrink-0 font-normal text-[10.5px] text-muted-foreground">
+                                            <span className="shrink-0 font-normal text-[11px] text-muted-foreground">
                                               {hostName}
                                             </span>
                                           )}
