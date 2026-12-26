@@ -999,13 +999,17 @@ fun WorksScreen(
                                     items(allActiveNotes.take(3), key = { "ov-note-${it.first}:${it.third.id}" }) { (devId, devName, note) ->
                                         val isPinned = worksStore.isNotePinned(devId, note.id)
                                         val isBookmark = worksStore.isBookmarkNote(devId, note.id)
+                                        val isDraft = worksStore.isDraftNote(devId, note.id)
                                         var ovNoteMenu by remember(devId, note.id) { mutableStateOf(false) }
                                         val subtitle = when {
                                             isPinned && !note.project.isNullOrBlank() -> L("已置顶 · ${note.project}", "Pinned · ${note.project}")
                                             isPinned && isBookmark -> L("已置顶 · 默认收藏", "Pinned · Default Bookmark")
+                                            isPinned && isDraft -> L("已置顶 · 默认草稿", "Pinned · Drafts")
                                             isPinned -> L("已置顶 · 自由笔记", "Pinned · Free Note")
                                             isBookmark && !note.project.isNullOrBlank() -> L("默认收藏 · ${note.project}", "Default Bookmark · ${note.project}")
                                             isBookmark -> L("默认收藏", "Default Bookmark")
+                                            isDraft && !note.project.isNullOrBlank() -> L("默认草稿 · ${note.project}", "Drafts · ${note.project}")
+                                            isDraft -> L("默认草稿", "Drafts")
                                             else -> note.project?.takeIf { it.isNotBlank() } ?: L("自由笔记", "Free Note")
                                         }
                                         Row(
@@ -1080,6 +1084,13 @@ fun WorksScreen(
                                                         onClick = {
                                                             ovNoteMenu = false
                                                             worksStore.setBookmarkNote(devId, if (isBookmark) "" else note.id)
+                                                        },
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = { Text(if (isDraft) L("取消默认草稿笔记", "Unset Default Drafts") else L("设为默认草稿笔记", "Set as Default Drafts"), color = colors.inkPrimary) },
+                                                        onClick = {
+                                                            ovNoteMenu = false
+                                                            worksStore.setDraftNote(devId, if (isDraft) "" else note.id)
                                                         },
                                                     )
                                                 }
@@ -1894,6 +1905,7 @@ fun WorksScreen(
                                 val isActiveNote = note.state != "archived" && note.state != "deleted"
                                 val isPinned = isActiveNote && worksStore.isNotePinned(devId, note.id)
                                 val isBookmark = isActiveNote && worksStore.isBookmarkNote(devId, note.id)
+                                val isDraft = isActiveNote && worksStore.isDraftNote(devId, note.id)
                                 val sameHostNoteTierIds = if (isActiveNote) {
                                     allNotes
                                         .filter { it.first == devId && worksStore.isNotePinned(devId, it.third.id) == isPinned }
@@ -1945,6 +1957,9 @@ fun WorksScreen(
                                             if (isBookmark) {
                                                 Text(L("默认收藏", "Default Bookmark"), fontSize = 11.sp, color = colors.inkSecondary)
                                             }
+                                            if (isDraft) {
+                                                Text(L("默认草稿", "Drafts"), fontSize = 11.sp, color = colors.inkSecondary)
+                                            }
                                             note.project?.takeIf { it.isNotBlank() }?.let { proj ->
                                                 Text(proj, fontSize = 11.5.sp, color = colors.inkSecondary)
                                             }
@@ -1986,6 +2001,13 @@ fun WorksScreen(
                                                     onClick = {
                                                         noteMenuExpanded = false
                                                         worksStore.setBookmarkNote(devId, if (isBookmark) "" else note.id)
+                                                    },
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text(if (isDraft) L("取消默认草稿笔记", "Unset Default Drafts") else L("设为默认草稿笔记", "Set as Default Drafts"), color = colors.inkPrimary) },
+                                                    onClick = {
+                                                        noteMenuExpanded = false
+                                                        worksStore.setDraftNote(devId, if (isDraft) "" else note.id)
                                                     },
                                                 )
                                                 if (noteTierIdx > 0) {

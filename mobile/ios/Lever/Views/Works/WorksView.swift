@@ -1582,17 +1582,22 @@ struct WorksView: View {
         let proj = (works.drafts[key]?.project ?? entry.note.project)?.trimmedFast ?? ""
         let isPinned = works.isNotePinned(entry.device, noteId: entry.note.id)
         let isBookmark = works.isBookmarkNote(entry.device, noteId: entry.note.id)
+        let isDraft = works.isDraftNote(entry.device, noteId: entry.note.id)
         let canManage = works.canEditNotes(entry.device)
         let preview = works.noteFirstPreviewLine(entry.device, entry.note.id, excludingTitle: shownTitle)
-        let iconName = isPinned ? "pin.fill" : (isBookmark ? "bookmark.fill" : "doc.text")
+        let iconName = isPinned ? "pin.fill" : (isBookmark ? "bookmark.fill" : (isDraft ? "note.text" : "doc.text"))
         let subtitle: String = {
             if isPinned {
                 if !proj.isEmpty { return L("已置顶 · \(proj)", "Pinned · \(proj)") }
                 if isBookmark { return L("已置顶 · 默认收藏", "Pinned · Default Bookmark") }
+                if isDraft { return L("已置顶 · 默认草稿", "Pinned · Drafts") }
                 return L("已置顶 · 自由笔记", "Pinned · Free Note")
             }
             if isBookmark {
                 return proj.isEmpty ? L("默认收藏", "Default Bookmark") : L("默认收藏 · \(proj)", "Default Bookmark · \(proj)")
+            }
+            if isDraft {
+                return proj.isEmpty ? L("默认草稿", "Drafts") : L("默认草稿 · \(proj)", "Drafts · \(proj)")
             }
             return proj.isEmpty ? L("自由笔记", "Free Note") : proj
         }()
@@ -1655,6 +1660,14 @@ struct WorksView: View {
                     Label(
                         isBookmark ? L("取消默认收藏笔记", "Unset Default Bookmark") : L("设为默认收藏笔记", "Set as Default Bookmark"),
                         systemImage: isBookmark ? "bookmark.slash" : "bookmark"
+                    )
+                }
+                Button {
+                    works.setDraftNote(entry.device, noteId: isDraft ? "" : entry.note.id)
+                } label: {
+                    Label(
+                        isDraft ? L("取消默认草稿笔记", "Unset Default Drafts") : L("设为默认草稿笔记", "Set as Default Drafts"),
+                        systemImage: "note.text"
                     )
                 }
             }

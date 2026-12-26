@@ -942,6 +942,10 @@ struct ComposerPlusMenu: View {
     var onResetContext: (() -> Void)? = nil
     var onStartAfter: (() -> Void)? = nil
     var onStartCompare: (() -> Void)? = nil
+    var canSaveDraft: Bool = false
+    var draftCount: Int = 0
+    var onSaveDraft: (() -> Void)? = nil
+    var onOpenDrafts: (() -> Void)? = nil
 
     var body: some View {
         Menu {
@@ -959,6 +963,22 @@ struct ComposerPlusMenu: View {
                 Label(L("添加文件", "Add Files"), systemImage: "doc.badge.plus")
             }
 
+            if canSaveDraft, let onSaveDraft {
+                Button {
+                    Haptics.light()
+                    onSaveDraft()
+                } label: {
+                    Label(L("存为草稿 (/draft)", "Save as Draft (/draft)"), systemImage: "note.text.badge.plus")
+                }
+            } else if draftCount > 0, let onOpenDrafts {
+                Button {
+                    Haptics.light()
+                    onOpenDrafts()
+                } label: {
+                    Label(L("调出草稿 (\(draftCount))", "Recall Draft (\(draftCount))"), systemImage: "note.text")
+                }
+            }
+
             Divider()
 
             Button {
@@ -973,6 +993,18 @@ struct ComposerPlusMenu: View {
                 onInsertSlash()
             } label: {
                 Label(L("命令/技能", "Commands & Skills"), systemImage: "sparkles")
+            }
+
+            if let onOpenDrafts, (canSaveDraft || draftCount == 0) {
+                Button {
+                    Haptics.light()
+                    onOpenDrafts()
+                } label: {
+                    Label(
+                        draftCount > 0 ? L("调出草稿 (\(draftCount))", "Recall Draft (\(draftCount))") : L("调出草稿", "Recall Draft"),
+                        systemImage: "note.text"
+                    )
+                }
             }
 
             if onToggleNewTopic != nil || onToggleSide != nil || onResetContext != nil || onStartAfter != nil || onStartCompare != nil {
@@ -1233,6 +1265,7 @@ struct ComposerTrailingActionControls: View {
     let onSendQueue: () -> Void
     let onInterruptActive: (ArchiveRecord) -> Void
     let onRecoverResumable: (ArchiveRecord) -> Void
+    var onSaveDraft: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 6) {
@@ -1387,7 +1420,133 @@ struct ComposerTrailingActionControls: View {
                 .buttonStyle(.plain)
                 .disabled(!canSend)
                 .accessibilityLabel(isWaitingAfter ? L("等待前置完成后发送", "Send after upstream runs") : L("发送消息", "Send message"))
+                .contextMenu {
+                    if canSend, let onSaveDraft {
+                        Button {
+                            Haptics.light()
+                            onSaveDraft()
+                        } label: {
+                            Label(L("存为草稿到笔记", "Save Draft to Notes"), systemImage: "note.text.badge.plus")
+                        }
+                    }
+                }
             }
+        }
+    }
+}
+
+// MARK: - Note-Backed Input Drafts Picker Sheet
+
+struct ComposerDraftsSheet: View {
+    @Bindable var works: WorksStore
+    let deviceId: String
+    let sessionId: String?
+    let agentId: String
+    let onRecall: (WorksStore.NoteInputDraftItem, String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var searchText = ""
+
+    private var activeNoteId: String? {
+        works.activeDraftNoteId(for: deviceId)
+    }
+
+    private var allItems: [WorksStore.NoteInputDraftItem] {
+        works.parsedInputDrafts(for: deviceId, sessionId: sessionId, agentId: agentId)
+    }
+
+    private var filteredItems: [WorksStore.NoteInputDraftItem] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return allItems }
+        let tokens = q.split(whereSeparator: \.isWhitespace).map(String.init)
+        return allItems.filter { item in
+            let hay = item.searchText.lowercased()
+            return tokens.allSatisfy { hay.contains($0) }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if filteredItems.isEmpty {
+                    ContentUnavailableView {
+                        Label(
+                            searchText.isEmpty ? L("暂无已存草稿", "No Saved Drafts") : L("没有匹配的草稿", "No Matching Drafts"),
+                            systemImage: "note.text"
+                        )
+                    } description: {
+                        Text(
+                            searchText.isEmpty
+                                ? L("输入内容后，可通过左下角「+」、输入 /draft 或长按发送按钮将内容暂存到笔记。", "Type in the composer and use +, /draft, or long-press Send to park unfinished ideas in Notes.")
+                                : L("换个关键词试试。", "Try a different keyword.")
+                        )
+                    }
+                } else {
+                    List {
+                        ForEach(filteredItems) { item in
+                            Button {
+                                Haptics.light()
+                                onRecall(item, activeNoteId ?? "")
+                                dismiss()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.preview)
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                        .lineLimit(2)
+
+                                    HStack(spacing: 6) {
+                                        if let sid = sessionId, !sid.isEmpty, item.sessionId == sid {
+                                            Text(L("当前对话", "This Chat"))
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundStyle(LeverTheme.inkSecondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(LeverTheme.surfaceInset, in: Capsule())
+                                        } else if let label = item.sessionLabel ?? item.agentLabel, !label.isEmpty {
+                                            Text(label)
+                                                .lineLimit(1)
+                                        }
+                                        if let ts = item.timestampLabel, !ts.isEmpty {
+                                            Text(ts)
+                                                .monospacedDigit()
+                                        }
+                                    }
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                if works.canEditNotes(deviceId), let noteId = activeNoteId {
+                                    Button(role: .destructive) {
+                                        Haptics.light()
+                                        Task {
+                                            _ = await works.removeInputDraft(deviceId, noteId: noteId, rawSection: item.rawSection)
+                                        }
+                                    } label: {
+                                        Label(L("删除", "Delete"), systemImage: "trash")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                }
+            }
+            .navigationTitle(L("笔记草稿", "Note Drafts"))
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $searchText, prompt: L("搜索已存草稿…", "Search saved drafts…"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("关闭", "Close")) {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .task {
+            await works.loadDraftNoteIfNeeded(deviceId)
         }
     }
 }

@@ -82,6 +82,8 @@ struct TopicDetailView: View {
     @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var showFileImporter = false
     @State private var showMentionSheet = false
+    @State private var showDraftsSheet = false
+    @State private var sourceNoteDraft: (noteId: String, rawSection: String)? = nil
     @State private var suggestionDismissed = false
 
     @State private var inputFocused = false
@@ -1382,6 +1384,22 @@ struct TopicDetailView: View {
             .presentationDragIndicator(.visible)
             .presentationContentInteraction(.scrolls)
         }
+        .sheet(isPresented: $showDraftsSheet) {
+            if let works {
+                ComposerDraftsSheet(
+                    works: works,
+                    deviceId: route.deviceId,
+                    sessionId: isLaunchingNewTopic ? nil : currentTopicId,
+                    agentId: route.agentId,
+                    onRecall: { item, noteId in
+                        recallInputDraft(item, noteId: noteId)
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationContentInteraction(.scrolls)
+            }
+        }
         .sheet(isPresented: $showWaitRunPicker) {
             WaitRunPickerSheet(
                 deviceId: route.deviceId,
@@ -2613,6 +2631,13 @@ struct TopicDetailView: View {
                         } : nil,
                         onStartAfter: editingQueuedRun == nil ? {
                             startAfterMode()
+                        } : nil,
+                        canSaveDraft: canSaveInputDraft,
+                        draftCount: works?.parsedInputDrafts(for: route.deviceId, sessionId: isLaunchingNewTopic ? nil : currentTopicId, agentId: route.agentId).count ?? 0,
+                        onSaveDraft: canSaveInputDraft ? { saveComposerInputDraft() } : nil,
+                        onOpenDrafts: works != nil ? {
+                            dismissComposerKeyboard()
+                            showDraftsSheet = true
                         } : nil
                     )
 
@@ -2661,7 +2686,8 @@ struct TopicDetailView: View {
                         },
                         onRecoverResumable: { resumable in
                             handleRunAction(runId: resumable.id, kind: resumable.status == "paused" ? "resume" : "retry")
-                        }
+                        },
+                        onSaveDraft: canSaveInputDraft ? { saveComposerInputDraft() } : nil
                     )
                 }
             }
@@ -3962,7 +3988,68 @@ struct TopicDetailView: View {
         }
     }
 
+    private var canSaveInputDraft: Bool {
+        guard let works, works.canEditNotes(route.deviceId), editingQueuedRun == nil, editingSentRun == nil else {
+            return false
+        }
+        return !effectiveReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func saveComposerInputDraft() {
+        guard let works, canSaveInputDraft else { return }
+        let textToSave = effectiveReplyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !textToSave.isEmpty else { return }
+        let sid = isLaunchingNewTopic ? nil : currentTopicId
+        let topicTitle = isLaunchingNewTopic ? nil : store.sessionRecord(deviceId: route.deviceId, sessionId: currentTopicId)?.title
+        let currentAgentName = agentName
+        let keptAttachments = draftAttachments.count
+        replyText = ""
+        sourceNoteDraft = nil
+        persistCurrentDraft(immediate: true)
+        Task {
+            if let saved = await works.saveInputDraft(
+                route.deviceId,
+                text: textToSave,
+                sessionId: sid,
+                sessionLabel: topicTitle,
+                agentId: route.agentId,
+                agentName: currentAgentName
+            ) {
+                store.showBanner(
+                    keptAttachments > 0
+                        ? L("已存为草稿到「\(saved.title)」，\(keptAttachments) 个附件保留在输入框", "Saved draft to “\(saved.title)” (\(keptAttachments) attachment(s) kept)")
+                        : L("已存为草稿到「\(saved.title)」", "Saved draft to “\(saved.title)”")
+                )
+            }
+        }
+    }
+
+    private func recallInputDraft(_ item: WorksStore.NoteInputDraftItem, noteId: String) {
+        let existing = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if existing.isEmpty {
+            replyText = item.bodyMarkdown
+        } else {
+            replyText = replyText.hasSuffix("\n")
+                ? replyText + item.bodyMarkdown
+                : replyText + "\n" + item.bodyMarkdown
+        }
+        if !noteId.isEmpty {
+            sourceNoteDraft = (noteId, item.rawSection)
+        }
+        persistCurrentDraft(immediate: true)
+        inputFocused = true
+    }
+
     private func sendReply(deliveryOverride: String? = nil) {
+        if replyText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/draft",
+           draftAttachments.isEmpty, quotedMessage == nil, works != nil {
+            Haptics.light()
+            replyText = ""
+            persistCurrentDraft(immediate: true)
+            dismissComposerKeyboard()
+            showDraftsSheet = true
+            return
+        }
         if isLaunchingNewTopic && editingQueuedRun == nil {
             sendNewTopic()
             return
@@ -4207,6 +4294,8 @@ struct TopicDetailView: View {
         }
 
         replyText = ""
+        let consumedNoteDraft = sourceNoteDraft
+        sourceNoteDraft = nil
         draftAttachments = []
         draftReferences = []
         quotedMessage = nil
@@ -4242,6 +4331,9 @@ struct TopicDetailView: View {
                     afterRunIds: savedAfterIds,
                     commandId: pendingId
                 )
+                if let consumed = consumedNoteDraft, let works {
+                    _ = await works.removeInputDraft(route.deviceId, noteId: consumed.noteId, rawSection: consumed.rawSection)
+                }
             } catch {
                 Haptics.error()
                 let restoredDraft = ComposerDraft(

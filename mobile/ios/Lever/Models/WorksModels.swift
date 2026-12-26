@@ -349,11 +349,12 @@ struct WorksSnapshot: Codable, Sendable, Equatable {
     var sources: [TaskSource]
     var reminderSettings: TaskReminderSettings
     var bookmarkNoteId: String? = nil
+    var draftNoteId: String? = nil
     var organization: WorksOrganizationSettings? = nil
     var notesError: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case projects, issues, notes, views, sources, reminderSettings, bookmarkNoteId, organization, notesError
+        case projects, issues, notes, views, sources, reminderSettings, bookmarkNoteId, draftNoteId, organization, notesError
     }
 
     init(
@@ -364,6 +365,7 @@ struct WorksSnapshot: Codable, Sendable, Equatable {
         sources: [TaskSource] = [],
         reminderSettings: TaskReminderSettings = TaskReminderSettings(defaultRemindOffsets: [30], allDayReminderTime: "09:00"),
         bookmarkNoteId: String? = nil,
+        draftNoteId: String? = nil,
         organization: WorksOrganizationSettings? = nil,
         notesError: String? = nil
     ) {
@@ -374,6 +376,7 @@ struct WorksSnapshot: Codable, Sendable, Equatable {
         self.sources = sources
         self.reminderSettings = reminderSettings
         self.bookmarkNoteId = bookmarkNoteId
+        self.draftNoteId = draftNoteId
         self.organization = organization
         self.notesError = notesError
     }
@@ -388,6 +391,7 @@ struct WorksSnapshot: Codable, Sendable, Equatable {
         reminderSettings = try c.decodeIfPresent(TaskReminderSettings.self, forKey: .reminderSettings)
             ?? TaskReminderSettings(defaultRemindOffsets: [30], allDayReminderTime: "09:00")
         bookmarkNoteId = try c.decodeIfPresent(String.self, forKey: .bookmarkNoteId)
+        draftNoteId = try c.decodeIfPresent(String.self, forKey: .draftNoteId)
         organization = try c.decodeIfPresent(WorksOrganizationSettings.self, forKey: .organization)
         notesError = try c.decodeIfPresent(String.self, forKey: .notesError)
     }

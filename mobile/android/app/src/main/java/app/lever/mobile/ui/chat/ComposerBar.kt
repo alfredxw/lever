@@ -5,8 +5,10 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -37,6 +39,7 @@ import androidx.compose.ui.unit.sp
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.*
 import app.lever.mobile.store.LeverStore
+import app.lever.mobile.store.WorksStore
 import app.lever.mobile.theme.LeverHaptics
 import app.lever.mobile.theme.LeverTheme
 import app.lever.mobile.theme.MonoCodeFamily
@@ -63,7 +66,7 @@ private data class PendingUploadItem(
     val error: String? = null,
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ComposerBar(
     deviceId: String,
@@ -231,6 +234,12 @@ fun ComposerBar(
     }
     var preferSteer by remember(draftKey, activeRun?.id) { mutableStateOf(activeRun?.canSteer == true) }
     var showModelSheet by remember { mutableStateOf(false) }
+    var showDraftsSheet by remember { mutableStateOf(false) }
+    var showSendContextMenu by remember { mutableStateOf(false) }
+    var draftSheetItems by remember { mutableStateOf<List<WorksStore.NoteInputDraftItem>>(emptyList()) }
+    var draftSheetNoteId by remember { mutableStateOf<String?>(null) }
+    var draftSearchQuery by remember { mutableStateOf("") }
+    var sourceNoteDraft by remember(draftKey) { mutableStateOf<Pair<String, String>?>(null) }
 
     fun persistDraftNow(
         nextText: String = text,
@@ -459,13 +468,72 @@ fun ComposerBar(
         null
     }
 
+    val bareDraftCommand = attachments.isEmpty() &&
+        references.isEmpty() &&
+        quotedMessage == null &&
+        editingSentRun == null &&
+        trimmedCommand.equals("/draft", ignoreCase = true)
+
+    fun openDraftsSheet() {
+        showDraftsSheet = true
+        draftSearchQuery = ""
+        scope.launch {
+            val (noteId, items) = store.worksStore.loadInputDrafts(
+                deviceId = deviceId,
+                sessionId = if (isChatComposer) null else draftKey.substringAfterLast(':').takeIf { it.isNotBlank() },
+                agentId = agentId,
+            )
+            draftSheetNoteId = noteId
+            draftSheetItems = items
+        }
+    }
+
+    fun saveCurrentInputDraft(explicitText: String? = null) {
+        val toSave = (explicitText ?: effectiveText).trim()
+        if (toSave.isEmpty() || editingSentRun != null) return
+        val keptAtts = attachments.size
+        text = ""
+        sourceNoteDraft = null
+        persistDraftNow(nextText = "")
+        scope.launch {
+            val saved = store.worksStore.saveInputDraft(
+                deviceId = deviceId,
+                text = toSave,
+                agentId = agentId,
+            )
+            if (saved != null) {
+                LeverHaptics.confirm(view)
+                val title = saved.second
+                store.showBanner(
+                    if (keptAtts > 0) {
+                        L("已存为草稿到「$title」，$keptAtts 个附件保留在输入框", "Saved draft to “$title” ($keptAtts attachment(s) kept)")
+                    } else {
+                        L("已存为草稿到「$title」", "Saved draft to “$title”")
+                    },
+                )
+            } else {
+                store.showBanner(L("保存草稿失败", "Failed to save draft"))
+            }
+        }
+    }
+
     // Quick slash/skill autocomplete bar when typing `/` or `$`
     val lastWord = remember(text) { text.substringAfterLast(' ').substringAfterLast('\n') }
-    val suggestions = remember(lastWord, activeProvider, skills, canSideNow, sideMode, canResetContextNow) {
+    val suggestions = remember(lastWord, activeProvider, skills, canSideNow, sideMode, canResetContextNow, editingSentRun) {
         when {
             lastWord.startsWith("/") -> {
                 val query = lastWord.drop(1)
                 val builtIn = buildList {
+                    if (editingSentRun == null && ("draft".contains(query, ignoreCase = true) || query.isEmpty())) {
+                        val beforeTrigger = text.dropLast(lastWord.length).trim()
+                        add(
+                            "/draft" to if (beforeTrigger.isNotEmpty()) {
+                                L("将当前输入存为草稿", "Save current input as draft")
+                            } else {
+                                L("从笔记调出草稿", "Recall draft from Notes")
+                            },
+                        )
+                    }
                     if (canResetContextNow) {
                         if ("new".contains(query, ignoreCase = true)) {
                             add("/new" to L("整理上一段对话并重置上下文", "Summarize & reset context"))
@@ -487,6 +555,7 @@ fun ComposerBar(
                 val native = activeProvider?.commands.orEmpty()
                     .filter {
                         !it.name.equals("side", ignoreCase = true) &&
+                            !it.name.equals("draft", ignoreCase = true) &&
                             (!canResetContextNow || (!it.name.equals("new", ignoreCase = true) && !it.name.equals("clear", ignoreCase = true))) &&
                             it.name.contains(query, ignoreCase = true)
                     }
@@ -529,7 +598,17 @@ fun ComposerBar(
                             .background(colors.surface)
                             .border(0.5.dp, colors.hairlineStrong, RoundedCornerShape(10.dp))
                             .iosPressClickable {
-                                if ((token == "/new" || token == "/clear") && canResetContextNow && !resetContextBusy) {
+                                if (token == "/draft" && editingSentRun == null) {
+                                    LeverHaptics.light(view)
+                                    val stripped = text.dropLast(lastWord.length).trim()
+                                    if (stripped.isNotEmpty()) {
+                                        saveCurrentInputDraft(stripped)
+                                    } else {
+                                        text = ""
+                                        persistDraftNow(nextText = "")
+                                        openDraftsSheet()
+                                    }
+                                } else if ((token == "/new" || token == "/clear") && canResetContextNow && !resetContextBusy) {
                                     LeverHaptics.light(view)
                                     val stripped = text.dropLast(lastWord.length).trim()
                                     text = stripped
@@ -1106,7 +1185,7 @@ fun ComposerBar(
 
                 Spacer(Modifier.width(8.dp))
 
-                val canSend = (bareResetMode != null || bareSideCommand || effectiveText.trim().isNotEmpty() || attachments.isNotEmpty() || references.isNotEmpty() || quotedMessage != null) && !hasActiveUpload && !resetContextBusy
+                val canSend = (bareDraftCommand || bareResetMode != null || bareSideCommand || effectiveText.trim().isNotEmpty() || attachments.isNotEmpty() || references.isNotEmpty() || quotedMessage != null) && !hasActiveUpload && !resetContextBusy
                 if (!canSend && !hasActiveUpload && !sideMode && activeRun != null && onStopActiveRun != null) {
                     Box(
                         contentAlignment = Alignment.Center,
@@ -1122,74 +1201,251 @@ fun ComposerBar(
                         Icon(Icons.Outlined.Stop, contentDescription = L("停止", "Stop"), tint = androidx.compose.ui.graphics.Color.White, modifier = Modifier.size(18.dp))
                     }
                 } else {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(if (canSend) colors.userBubbleBg else colors.surfaceInset)
-                            .iosPressClickable(enabled = canSend) {
-                                if (bareResetMode != null) {
-                                    LeverHaptics.light(view)
-                                    text = ""
-                                    store.saveDraft(draftKey, ComposerDraft(composeNewTopic = composeNewTopic))
-                                    onResetContext?.invoke(bareResetMode)
-                                    return@iosPressClickable
-                                }
-                                if (bareSideCommand) {
-                                    LeverHaptics.light(view)
-                                    sideModeEnabled = true
-                                    text = ""
-                                    persistDraftNow(nextText = "", nextSide = true)
-                                    runCatching { focusRequester.requestFocus() }
-                                    return@iosPressClickable
-                                }
-                                LeverHaptics.confirm(view)
-                                val sel = ModelSelection(
-                                    provider = selectedProviderId,
-                                    model = selectedModelId,
-                                    effort = selectedEffort,
-                                    speed = selectedSpeed,
-                                    permission = selectedPermission?.takeIf { it.isNotBlank() },
+                    Box {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(if (canSend) colors.userBubbleBg else colors.surfaceInset)
+                                .combinedClickable(
+                                    enabled = canSend || editingSentRun == null,
+                                    onLongClick = {
+                                        if (editingSentRun == null) {
+                                            LeverHaptics.light(view)
+                                            showSendContextMenu = true
+                                        }
+                                    },
+                                    onClick = {
+                                        if (!canSend) return@combinedClickable
+                                        if (bareDraftCommand) {
+                                            LeverHaptics.light(view)
+                                            text = ""
+                                            persistDraftNow(nextText = "")
+                                            openDraftsSheet()
+                                            return@combinedClickable
+                                        }
+                                        if (bareResetMode != null) {
+                                            LeverHaptics.light(view)
+                                            text = ""
+                                            store.saveDraft(draftKey, ComposerDraft(composeNewTopic = composeNewTopic))
+                                            onResetContext?.invoke(bareResetMode)
+                                            return@combinedClickable
+                                        }
+                                        if (bareSideCommand) {
+                                            LeverHaptics.light(view)
+                                            sideModeEnabled = true
+                                            text = ""
+                                            persistDraftNow(nextText = "", nextSide = true)
+                                            runCatching { focusRequester.requestFocus() }
+                                            return@combinedClickable
+                                        }
+                                        LeverHaptics.confirm(view)
+                                        val sel = ModelSelection(
+                                            provider = selectedProviderId,
+                                            model = selectedModelId,
+                                            effort = selectedEffort,
+                                            speed = selectedSpeed,
+                                            permission = selectedPermission?.takeIf { it.isNotBlank() },
+                                        )
+                                        val sideCallback = if (sideMode) onSendSide else null
+                                        val payloadText = if (sideCallback != null) effectiveText else text
+                                        val payloadAtts = attachments
+                                        val payloadRefs = references
+                                        val consumedDraft = sourceNoteDraft
+                                        text = ""
+                                        sourceNoteDraft = null
+                                        sideModeEnabled = false
+                                        attachments = emptyList()
+                                        references = emptyList()
+                                        store.saveDraft(draftKey, ComposerDraft(composeNewTopic = composeNewTopic))
+                                        if (consumedDraft != null) {
+                                            scope.launch {
+                                                store.worksStore.removeInputDraft(deviceId, consumedDraft.first, consumedDraft.second)
+                                            }
+                                        }
+                                        if (sideCallback != null) {
+                                            sideCallback.invoke(payloadText, payloadAtts, payloadRefs, sel)
+                                            return@combinedClickable
+                                        }
+                                        val useFollowUp = activeRun != null &&
+                                            !(isChatComposer && composeNewTopic) &&
+                                            !isLaunchingNewTopic &&
+                                            editingSentRun == null
+                                        if (onSendWithDelivery != null) {
+                                            val delivery = when {
+                                                !useFollowUp -> null
+                                                activeRun?.canSteer == true && preferSteer -> "steer"
+                                                else -> "queue"
+                                            }
+                                            val steerId = if (delivery == "steer") activeRun?.id else null
+                                            onSendWithDelivery(payloadText, composeNewTopic, payloadAtts, payloadRefs, sel, delivery, steerId)
+                                        } else {
+                                            onSend(payloadText, composeNewTopic, payloadAtts, payloadRefs, sel)
+                                        }
+                                    },
+                                ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.ArrowUpward,
+                                contentDescription = L("发送", "Send"),
+                                tint = if (canSend) colors.userBubbleInk else colors.inkTertiary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showSendContextMenu,
+                            onDismissRequest = { showSendContextMenu = false },
+                            containerColor = colors.surface,
+                        ) {
+                            if (effectiveText.trim().isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text(L("存为草稿到笔记", "Save Draft to Notes"), color = colors.inkPrimary) },
+                                    onClick = {
+                                        showSendContextMenu = false
+                                        saveCurrentInputDraft()
+                                    },
                                 )
-                                val sideCallback = if (sideMode) onSendSide else null
-                                val payloadText = if (sideCallback != null) effectiveText else text
-                                val payloadAtts = attachments
-                                val payloadRefs = references
-                                text = ""
-                                sideModeEnabled = false
-                                attachments = emptyList()
-                                references = emptyList()
-                                store.saveDraft(draftKey, ComposerDraft(composeNewTopic = composeNewTopic))
-                                if (sideCallback != null) {
-                                    sideCallback.invoke(payloadText, payloadAtts, payloadRefs, sel)
-                                    return@iosPressClickable
-                                }
-                                val useFollowUp = activeRun != null &&
-                                    !(isChatComposer && composeNewTopic) &&
-                                    !isLaunchingNewTopic &&
-                                    editingSentRun == null
-                                if (onSendWithDelivery != null) {
-                                    val delivery = when {
-                                        !useFollowUp -> null
-                                        activeRun?.canSteer == true && preferSteer -> "steer"
-                                        else -> "queue"
-                                    }
-                                    val steerId = if (delivery == "steer") activeRun?.id else null
-                                    onSendWithDelivery(payloadText, composeNewTopic, payloadAtts, payloadRefs, sel, delivery, steerId)
-                                } else {
-                                    onSend(payloadText, composeNewTopic, payloadAtts, payloadRefs, sel)
-                                }
-                            },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.ArrowUpward,
-                            contentDescription = L("发送", "Send"),
-                            tint = if (canSend) colors.userBubbleInk else colors.inkTertiary,
-                            modifier = Modifier.size(18.dp),
-                        )
+                            }
+                            DropdownMenuItem(
+                                text = { Text(L("调出笔记草稿…", "Recall Note Draft…"), color = colors.inkPrimary) },
+                                onClick = {
+                                    showSendContextMenu = false
+                                    openDraftsSheet()
+                                },
+                            )
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    if (showDraftsSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showDraftsSheet = false },
+            containerColor = colors.surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = L("笔记草稿", "Note Drafts"),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.inkPrimary,
+                )
+                OutlinedTextField(
+                    value = draftSearchQuery,
+                    onValueChange = { draftSearchQuery = it },
+                    placeholder = { Text(L("搜索已存草稿…", "Search saved drafts…")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                val qTokens = draftSearchQuery.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                val filtered = if (qTokens.isEmpty()) {
+                    draftSheetItems
+                } else {
+                    draftSheetItems.filter { item ->
+                        val hay = item.searchText.lowercase()
+                        qTokens.all { hay.contains(it) }
+                    }
+                }
+                if (filtered.isEmpty()) {
+                    Text(
+                        text = if (qTokens.isEmpty()) {
+                            L("暂无已存草稿。输入内容后输入 /draft 或长按发送按钮可保存到笔记。", "No saved drafts yet. Type /draft or long-press Send to save input to Notes.")
+                        } else {
+                            L("没有匹配的草稿。", "No matching drafts.")
+                        },
+                        fontSize = 13.sp,
+                        color = colors.inkTertiary,
+                        modifier = Modifier.padding(vertical = 20.dp),
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        filtered.forEach { item ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(colors.surfaceInset)
+                                    .iosPressClickable {
+                                        LeverHaptics.light(view)
+                                        val nextText = if (text.isBlank()) {
+                                            item.bodyMarkdown
+                                        } else if (text.endsWith("\n")) {
+                                            text + item.bodyMarkdown
+                                        } else {
+                                            text + "\n" + item.bodyMarkdown
+                                        }
+                                        text = nextText
+                                        if (!draftSheetNoteId.isNullOrBlank()) {
+                                            sourceNoteDraft = draftSheetNoteId!! to item.rawSection
+                                        }
+                                        persistDraftNow(nextText = nextText)
+                                        showDraftsSheet = false
+                                        runCatching { focusRequester.requestFocus() }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(
+                                        text = item.preview,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.inkPrimary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val meta = listOfNotNull(
+                                        item.sessionLabel?.takeIf { it.isNotBlank() } ?: item.agentLabel?.takeIf { it.isNotBlank() },
+                                        item.timestampLabel?.takeIf { it.isNotBlank() },
+                                    ).joinToString(" · ")
+                                    if (meta.isNotEmpty()) {
+                                        Text(
+                                            text = meta,
+                                            fontSize = 11.5.sp,
+                                            color = colors.inkTertiary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val nid = draftSheetNoteId ?: return@IconButton
+                                        LeverHaptics.light(view)
+                                        draftSheetItems = draftSheetItems.filterNot { it.id == item.id }
+                                        scope.launch {
+                                            store.worksStore.removeInputDraft(deviceId, nid, item.rawSection)
+                                        }
+                                    },
+                                    modifier = Modifier.size(28.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.DeleteOutline,
+                                        contentDescription = L("删除草稿", "Delete draft"),
+                                        tint = colors.inkTertiary,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
             }
         }
     }

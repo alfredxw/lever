@@ -43,6 +43,9 @@ import kotlinx.serialization.json.put
 import java.io.File
 import java.net.URLDecoder
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 @Immutable
@@ -1821,6 +1824,9 @@ class WorksStore(private val parent: LeverStore) {
     fun isBookmarkNote(deviceId: String, noteId: String): Boolean =
         _state.value.worksByDevice[deviceId]?.bookmarkNoteId == noteId
 
+    fun isDraftNote(deviceId: String, noteId: String): Boolean =
+        _state.value.worksByDevice[deviceId]?.draftNoteId == noteId
+
     private fun persistOrganization(deviceId: String, next: WorksOrganizationSettings, banner: String? = null) {
         if (next.isEmpty) localOrgFallback.remove(deviceId) else localOrgFallback[deviceId] = next
         _state.update { s ->
@@ -1993,6 +1999,133 @@ class WorksStore(private val parent: LeverStore) {
         )
     }
 
+    fun setDraftNote(deviceId: String, noteId: String, showBanner: Boolean = true) {
+        val clean = noteId.trim()
+        _state.update { s ->
+            val snap = s.worksByDevice[deviceId] ?: return@update s
+            s.copy(worksByDevice = s.worksByDevice + (deviceId to snap.copy(draftNoteId = clean.ifEmpty { null })))
+        }
+        val payload = if (clean.isEmpty()) buildJsonObject {} else buildJsonObject { put("noteId", clean) }
+        queueOrSendChange(
+            deviceId,
+            "PUT",
+            "/tasks/notes/draft",
+            payload,
+            successBanner = if (!showBanner) null else if (clean.isEmpty()) L("已取消默认草稿笔记", "Cleared default draft note") else L("已设为默认草稿笔记", "Set as default draft note"),
+        )
+    }
+
+    // MARK: - Composer Input Drafts (Backed by Default Draft Note)
+
+    @Immutable
+    data class NoteInputDraftItem(
+        val id: String,
+        val index: Int,
+        val rawSection: String,
+        val bodyMarkdown: String,
+        val preview: String,
+        val searchText: String,
+        val sessionId: String? = null,
+        val sessionLabel: String? = null,
+        val agentId: String? = null,
+        val agentLabel: String? = null,
+        val timestampLabel: String? = null,
+    )
+
+    fun activeDraftNoteId(deviceId: String): String? {
+        val snap = _state.value.worksByDevice[deviceId] ?: return null
+        val id = snap.draftNoteId?.trim().orEmpty()
+        if (id.isEmpty()) return null
+        val summary = snap.notes.firstOrNull { it.id == id }
+        if (summary != null && (summary.state != "active" || !summary.conflict.isNullOrBlank())) {
+            return null
+        }
+        return id
+    }
+
+    suspend fun loadInputDrafts(
+        deviceId: String,
+        sessionId: String? = null,
+        agentId: String? = null,
+    ): Pair<String?, List<NoteInputDraftItem>> {
+        val noteId = activeDraftNoteId(deviceId) ?: return null to emptyList()
+        val note = loadNote(deviceId, noteId) ?: return noteId to emptyList()
+        val items = parseInputDraftMarkdown(note.markdown)
+        if (items.isEmpty()) return noteId to emptyList()
+        val sorted = items.sortedWith(
+            compareBy<NoteInputDraftItem>(
+                { item ->
+                    when {
+                        !sessionId.isNullOrBlank() && item.sessionId == sessionId -> 0
+                        !agentId.isNullOrBlank() && item.agentId == agentId -> 1
+                        else -> 2
+                    }
+                },
+                { it.index },
+            ),
+        )
+        return noteId to sorted
+    }
+
+    suspend fun saveInputDraft(
+        deviceId: String,
+        text: String,
+        sessionId: String? = null,
+        sessionLabel: String? = null,
+        agentId: String? = null,
+        agentName: String? = null,
+    ): Triple<String, String, String>? {
+        val cleaned = text.replace("\r\n", "\n").replace("\r", "\n").trim()
+        if (cleaned.isEmpty()) return null
+        val escapedBody = cleaned.lines().joinToString("\n") { line ->
+            if (line.trim() == "---") "\\---" else line
+        }
+        val ts = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+        val footer = when {
+            !sessionId.isNullOrBlank() -> {
+                val safeLabel = (sessionLabel?.trim()?.takeIf { it.isNotEmpty() } ?: L("对话", "Chat"))
+                    .replace("[", "(").replace("]", ")")
+                "[@$safeLabel](lever-session:${sessionId.trim()}) · $ts"
+            }
+            !agentId.isNullOrBlank() && !agentName.isNullOrBlank() -> {
+                val safeName = agentName.trim().replace("[", "(").replace("]", ")")
+                "[@$safeName](lever-agent:${agentId.trim()}) · $ts"
+            }
+            else -> ts
+        }
+        val section = "$escapedBody\n\n$footer"
+        val existingId = activeDraftNoteId(deviceId)
+        if (existingId != null) {
+            val base = loadNote(deviceId, existingId)
+                ?: TaskNote(
+                    id = existingId,
+                    title = _state.value.worksByDevice[deviceId]?.notes?.firstOrNull { it.id == existingId }?.title ?: L("输入草稿", "Drafts"),
+                    state = "active",
+                    markdown = "",
+                )
+            val currentMd = base.markdown.trim()
+            val nextMd = if (currentMd.isEmpty()) section else "$section\n\n---\n\n$currentMd"
+            val saved = saveNote(deviceId, base, base.title, base.project, nextMd)
+            return if (saved.isSuccess) Triple(existingId, base.title.ifBlank { L("输入草稿", "Drafts") }, section) else null
+        }
+        val defaultTitle = L("输入草稿", "Drafts")
+        val created = createNote(deviceId, defaultTitle, project = null, markdown = section).getOrNull() ?: return null
+        setDraftNote(deviceId, created.id, showBanner = false)
+        return Triple(created.id, created.title.ifBlank { defaultTitle }, section)
+    }
+
+    suspend fun removeInputDraft(deviceId: String, noteId: String, rawSection: String): Boolean {
+        if (noteId.isBlank()) return false
+        val base = loadNote(deviceId, noteId) ?: return false
+        val sections = splitTopLevelMarkdownSections(base.markdown)
+        val targetNorm = normalizeDraftSection(rawSection)
+        val idx = sections.indexOfFirst { normalizeDraftSection(it) == targetNorm }
+        if (idx < 0) return false
+        val next = sections.toMutableList().apply { removeAt(idx) }
+        val nextMd = next.joinToString("\n\n---\n\n")
+        return saveNote(deviceId, base, base.title, base.project, nextMd).isSuccess
+    }
+
     // MARK: - Offline Outbox & Relay Encrypted Dropbox Sync
 
     private fun queueOrSendChange(
@@ -2078,7 +2211,7 @@ class WorksStore(private val parent: LeverStore) {
         val count = outboxMutex.withLock {
             if (change.noteId != null) {
                 outboxChanges.removeAll { it.deviceId == change.deviceId && it.noteId == change.noteId }
-            } else if (change.method == "PUT" && (change.path == "/tasks/organization" || change.path == "/tasks/notes/bookmark" || change.path.startsWith("/tasks/views/"))) {
+            } else if (change.method == "PUT" && (change.path == "/tasks/organization" || change.path == "/tasks/notes/bookmark" || change.path == "/tasks/notes/draft" || change.path.startsWith("/tasks/views/"))) {
                 outboxChanges.removeAll { it.deviceId == change.deviceId && it.method == change.method && it.path == change.path }
             }
             outboxChanges.add(change)
@@ -2093,7 +2226,7 @@ class WorksStore(private val parent: LeverStore) {
         val count = outboxMutex.withLock {
             if (stamped.noteId != null) {
                 outboxChanges.removeAll { it.deviceId == stamped.deviceId && it.noteId == stamped.noteId }
-            } else if (stamped.method == "PUT" && (stamped.path == "/tasks/organization" || stamped.path == "/tasks/notes/bookmark" || stamped.path.startsWith("/tasks/views/"))) {
+            } else if (stamped.method == "PUT" && (stamped.path == "/tasks/organization" || stamped.path == "/tasks/notes/bookmark" || stamped.path == "/tasks/notes/draft" || stamped.path.startsWith("/tasks/views/"))) {
                 outboxChanges.removeAll { it.deviceId == stamped.deviceId && it.method == stamped.method && it.path == stamped.path }
             }
             outboxChanges.add(stamped)
@@ -2444,6 +2577,10 @@ class WorksStore(private val parent: LeverStore) {
                 val target = change.body?.jsonObject?.get("noteId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 return (snapshot.bookmarkNoteId ?: "") == target
             }
+            if (change.method == "PUT" && change.path == "/tasks/notes/draft") {
+                val target = change.body?.jsonObject?.get("noteId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                return (snapshot.draftNoteId ?: "") == target
+            }
             if (change.method == "PUT" && change.path == "/tasks/organization" && change.body != null) {
                 val submitted = runCatching {
                     LeverJson.decodeFromJsonElement(WorksOrganizationSettings.serializer(), change.body)
@@ -2572,6 +2709,7 @@ class WorksStore(private val parent: LeverStore) {
             var notes = raw.notes.toMutableList()
             var views = raw.views.toMutableList()
             var bookmarkNoteId = raw.bookmarkNoteId
+            var draftNoteId = raw.draftNoteId
             var organization = raw.organization
 
             // 1. Offline-created note summaries
@@ -2678,6 +2816,10 @@ class WorksStore(private val parent: LeverStore) {
                         val noteId = bodyObj["noteId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                         bookmarkNoteId = noteId.ifEmpty { null }
                     }
+                    ch.method == "PUT" && ch.path == "/tasks/notes/draft" && bodyObj != null -> {
+                        val noteId = bodyObj["noteId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        draftNoteId = noteId.ifEmpty { null }
+                    }
                     ch.method == "PUT" && ch.path.startsWith("/tasks/views/") && bodyObj != null -> {
                         val parsedView = runCatching {
                             LeverJson.decodeFromJsonElement<TaskView>(bodyObj)
@@ -2716,8 +2858,115 @@ class WorksStore(private val parent: LeverStore) {
                 notes = notes,
                 views = views,
                 bookmarkNoteId = bookmarkNoteId,
+                draftNoteId = draftNoteId,
                 organization = organization,
             )
+        }
+
+        private val draftSessionFooterRe = Regex("""^\[@?([^\]]*)]\(lever-session:([^)\s?]+)[^)]*\)\s*·\s*(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)$""")
+        private val draftAgentFooterRe = Regex("""^\[@?([^\]]*)]\(lever-agent:([^)\s]+)\)\s*·\s*(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)$""")
+        private val draftTimeOnlyFooterRe = Regex("""^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})$""")
+
+        internal fun normalizeDraftSection(raw: String): String =
+            raw.replace("\r\n", "\n").replace("\r", "\n").trim()
+
+        internal fun splitTopLevelMarkdownSections(markdown: String): List<String> {
+            val lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            val sections = mutableListOf<String>()
+            val current = mutableListOf<String>()
+            var inFence = false
+            var fenceMarker = '`'
+            var fenceLen = 0
+            for (line in lines) {
+                val trimmed = line.trim()
+                if (!inFence) {
+                    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+                        val ch = trimmed.first()
+                        val count = trimmed.takeWhile { it == ch }.length
+                        if (count >= 3) {
+                            inFence = true
+                            fenceMarker = ch
+                            fenceLen = count
+                        }
+                    } else if (trimmed == "---" || trimmed == "***" || trimmed == "___") {
+                        val joined = current.joinToString("\n").trim()
+                        if (joined.isNotEmpty()) sections.add(joined)
+                        current.clear()
+                        continue
+                    }
+                } else {
+                    if (trimmed.length >= fenceLen && trimmed.all { it == fenceMarker }) {
+                        inFence = false
+                    }
+                }
+                current.add(line)
+            }
+            val trailing = current.joinToString("\n").trim()
+            if (trailing.isNotEmpty()) sections.add(trailing)
+            return sections
+        }
+
+        internal fun parseInputDraftMarkdown(markdown: String): List<NoteInputDraftItem> {
+            val sections = splitTopLevelMarkdownSections(markdown)
+            val out = mutableListOf<NoteInputDraftItem>()
+            sections.forEachIndexed { idx, section ->
+                val lines = section.split("\n").toMutableList()
+                while (lines.isNotEmpty() && lines.last().isBlank()) lines.removeAt(lines.lastIndex)
+                if (lines.isEmpty()) return@forEachIndexed
+
+                var sessionId: String? = null
+                var sessionLabel: String? = null
+                var agentId: String? = null
+                var agentLabel: String? = null
+                var timestampLabel: String? = null
+
+                if (lines.size > 1) {
+                    val last = lines.last().trim()
+                    val sm = draftSessionFooterRe.matchEntire(last)
+                    val am = if (sm == null) draftAgentFooterRe.matchEntire(last) else null
+                    val tm = if (sm == null && am == null) draftTimeOnlyFooterRe.matchEntire(last) else null
+                    when {
+                        sm != null -> {
+                            sessionLabel = sm.groupValues[1].trim()
+                            sessionId = sm.groupValues[2].trim()
+                            timestampLabel = sm.groupValues[3]
+                            lines.removeAt(lines.lastIndex)
+                        }
+                        am != null -> {
+                            agentLabel = am.groupValues[1].trim()
+                            agentId = am.groupValues[2].trim()
+                            timestampLabel = am.groupValues[3]
+                            lines.removeAt(lines.lastIndex)
+                        }
+                        tm != null -> {
+                            timestampLabel = tm.groupValues[1]
+                            lines.removeAt(lines.lastIndex)
+                        }
+                    }
+                }
+                while (lines.isNotEmpty() && lines.last().isBlank()) lines.removeAt(lines.lastIndex)
+                val body = lines.joinToString("\n") { if (it.trim() == "\\---") "---" else it }.trim()
+                if (body.isEmpty()) return@forEachIndexed
+                val firstLine = body.lines().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: body
+                val preview = if (firstLine.length <= 120) firstLine else firstLine.take(119) + "…"
+                val searchText = listOfNotNull(body, sessionLabel, agentLabel, timestampLabel).joinToString("\n")
+                out.add(
+                    NoteInputDraftItem(
+                        id = "draft:$idx:${section.hashCode()}",
+                        index = idx,
+                        rawSection = section,
+                        bodyMarkdown = body,
+                        preview = preview,
+                        searchText = searchText,
+                        sessionId = sessionId,
+                        sessionLabel = sessionLabel,
+                        agentId = agentId,
+                        agentLabel = agentLabel,
+                        timestampLabel = timestampLabel,
+                    ),
+                )
+            }
+            return out
         }
 
         internal fun applyOptimisticAutomationsOverlay(

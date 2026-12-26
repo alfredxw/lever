@@ -506,7 +506,8 @@ struct NotesListView: View {
         let canManage = works.canEditNotes(entry.device)
         let isPinned = entry.note.state == "active" && works.isNotePinned(entry.device, noteId: entry.note.id)
         let isBookmark = entry.note.state == "active" && works.isBookmarkNote(entry.device, noteId: entry.note.id)
-        let iconName = isPinned ? "pin.fill" : (isBookmark ? "bookmark.fill" : "doc.text")
+        let isDraft = entry.note.state == "active" && works.isDraftNote(entry.device, noteId: entry.note.id)
+        let iconName = isPinned ? "pin.fill" : (isBookmark ? "bookmark.fill" : (isDraft ? "note.text" : "doc.text"))
         let folderName: String? = {
             guard let dir = entry.note.directory?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty else {
                 return nil
@@ -565,6 +566,7 @@ struct NotesListView: View {
                     let hasFooter = stats.total > 0
                         || isPinned
                         || isBookmark
+                        || isDraft
                         || (shownProject?.isEmpty == false)
                         || folderName != nil
                         || (devices.count > 1 && works.device(entry.device) != nil)
@@ -577,6 +579,10 @@ struct NotesListView: View {
 
                             if isBookmark {
                                 Text(L("默认收藏", "Default Bookmark"))
+                            }
+
+                            if isDraft {
+                                Text(L("默认草稿", "Drafts"))
                             }
 
                             if stats.total > 0 {
@@ -644,6 +650,14 @@ struct NotesListView: View {
                         Label(
                             isBookmark ? L("取消默认收藏笔记", "Unset Default Bookmark") : L("设为默认收藏笔记", "Set as Default Bookmark"),
                             systemImage: isBookmark ? "bookmark.slash" : "bookmark"
+                        )
+                    }
+                    Button {
+                        works.setDraftNote(entry.device, noteId: isDraft ? "" : entry.note.id)
+                    } label: {
+                        Label(
+                            isDraft ? L("取消默认草稿笔记", "Unset Default Drafts") : L("设为默认草稿笔记", "Set as Default Drafts"),
+                            systemImage: "note.text"
                         )
                     }
                 }
@@ -1355,6 +1369,7 @@ struct NoteEditorView: View {
     private var noteOverflowMenu: some View {
         let isPinned = currentState == "active" && works.isNotePinned(deviceId, noteId: noteId)
         let isBookmark = currentState == "active" && works.isBookmarkNote(deviceId, noteId: noteId)
+        let isDraft = currentState == "active" && works.isDraftNote(deviceId, noteId: noteId)
         let icon = Image(systemName: "ellipsis")
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(LeverTheme.inkPrimary)
@@ -1378,6 +1393,14 @@ struct NoteEditorView: View {
                         Label(
                             isBookmark ? L("取消默认收藏笔记", "Unset Default Bookmark") : L("设为默认收藏笔记", "Set as Default Bookmark"),
                             systemImage: isBookmark ? "bookmark.slash" : "bookmark"
+                        )
+                    }
+                    Button {
+                        works.setDraftNote(deviceId, noteId: isDraft ? "" : noteId)
+                    } label: {
+                        Label(
+                            isDraft ? L("取消默认草稿笔记", "Unset Default Drafts") : L("设为默认草稿笔记", "Set as Default Drafts"),
+                            systemImage: "note.text"
                         )
                     }
                 }

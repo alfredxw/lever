@@ -187,6 +187,8 @@ struct ChatDetailView: View {
     @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var showFileImporter = false
     @State private var showMentionSheet = false
+    @State private var showDraftsSheet = false
+    @State private var sourceNoteDraft: (noteId: String, rawSection: String)? = nil
     @State private var suggestionDismissed = false
     @State private var isSending = false
     @State private var inlineError: String?
@@ -1679,6 +1681,22 @@ struct ChatDetailView: View {
             .presentationDragIndicator(.visible)
             .presentationContentInteraction(.scrolls)
         }
+        .sheet(isPresented: $showDraftsSheet) {
+            if let works {
+                ComposerDraftsSheet(
+                    works: works,
+                    deviceId: route.deviceId,
+                    sessionId: snapshot.mainSession?.id,
+                    agentId: route.agentId,
+                    onRecall: { item, noteId in
+                        recallInputDraft(item, noteId: noteId)
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationContentInteraction(.scrolls)
+            }
+        }
         .sheet(isPresented: $showWaitRunPicker) {
             WaitRunPickerSheet(
                 deviceId: route.deviceId,
@@ -2859,7 +2877,14 @@ struct ChatDetailView: View {
                         onToggleSide: (canStartSide || isSideMode) ? { toggleSideMode(focusInline: true) } : nil,
                         onResetContext: canResetContext ? { performContextReset(mode: "summary") } : nil,
                         onStartAfter: editingQueuedRun == nil ? { startAfterMode() } : nil,
-                        onStartCompare: (editingQueuedRun == nil && !isSideMode) ? { startCompareMode() } : nil
+                        onStartCompare: (editingQueuedRun == nil && !isSideMode) ? { startCompareMode() } : nil,
+                        canSaveDraft: canSaveInputDraft,
+                        draftCount: works?.parsedInputDrafts(for: route.deviceId, sessionId: snapshot.mainSession?.id, agentId: route.agentId).count ?? 0,
+                        onSaveDraft: canSaveInputDraft ? { saveComposerInputDraft() } : nil,
+                        onOpenDrafts: works != nil ? {
+                            dismissComposerKeyboard()
+                            showDraftsSheet = true
+                        } : nil
                     )
 
                     if !isComparing && !isAllTopicsMode && !isSideMode {
@@ -2914,7 +2939,8 @@ struct ChatDetailView: View {
                         onRecoverResumable: { resumable in
                             guard let cid = currentChatId else { return }
                             handleRunAction(chatId: cid, runId: resumable.id, kind: resumable.status == "paused" ? "resume" : "retry")
-                        }
+                        },
+                        onSaveDraft: canSaveInputDraft ? { saveComposerInputDraft() } : nil
                     )
                 }
             }
@@ -4883,7 +4909,70 @@ struct ChatDetailView: View {
         return result
     }
 
+    private var canSaveInputDraft: Bool {
+        guard let works, works.canEditNotes(route.deviceId), editingQueuedRun == nil, editingSentRun == nil else {
+            return false
+        }
+        return !effectiveComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func saveComposerInputDraft() {
+        guard let works, canSaveInputDraft else { return }
+        let textToSave = effectiveComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !textToSave.isEmpty else { return }
+        let sid = snapshot.mainSession?.id
+        let chatLabel = currentChatId.flatMap { cid in
+            store.mergedIndex(for: route.deviceId).first(where: { $0.kind == "chat" && $0.id == cid })?.title
+        } ?? agentName
+        let currentAgentName = agentName
+        let keptAttachments = draftAttachments.count
+        composerText = ""
+        sourceNoteDraft = nil
+        persistCurrentDraft(immediate: true)
+        Task {
+            if let saved = await works.saveInputDraft(
+                route.deviceId,
+                text: textToSave,
+                sessionId: sid,
+                sessionLabel: chatLabel,
+                agentId: route.agentId,
+                agentName: currentAgentName
+            ) {
+                store.showBanner(
+                    keptAttachments > 0
+                        ? L("已存为草稿到「\(saved.title)」，\(keptAttachments) 个附件保留在输入框", "Saved draft to “\(saved.title)” (\(keptAttachments) attachment(s) kept)")
+                        : L("已存为草稿到「\(saved.title)」", "Saved draft to “\(saved.title)”")
+                )
+            }
+        }
+    }
+
+    private func recallInputDraft(_ item: WorksStore.NoteInputDraftItem, noteId: String) {
+        let existing = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if existing.isEmpty {
+            composerText = item.bodyMarkdown
+        } else {
+            composerText = composerText.hasSuffix("\n")
+                ? composerText + item.bodyMarkdown
+                : composerText + "\n" + item.bodyMarkdown
+        }
+        if !noteId.isEmpty {
+            sourceNoteDraft = (noteId, item.rawSection)
+        }
+        persistCurrentDraft(immediate: true)
+        inputFocused = true
+    }
+
     private func submitMessage(deliveryOverride: String? = nil) {
+        if composerText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/draft",
+           draftAttachments.isEmpty, quotedMessage == nil, works != nil {
+            Haptics.light()
+            composerText = ""
+            persistCurrentDraft(immediate: true)
+            dismissComposerKeyboard()
+            showDraftsSheet = true
+            return
+        }
         if let resetMode = bareContextResetMode, !isSending, !isResettingContext {
             if activeMainRun != nil || !snapshot.mainQueuedRuns.isEmpty {
                 store.showBanner(L("当前有任务在运行，待完成后可整理上下文", "Wait for the active turn to finish before resetting context"))
@@ -5210,7 +5299,9 @@ struct ChatDetailView: View {
             pendingId = pending.localId
         }
 
+        let consumedNoteDraft = sourceNoteDraft
         composerText = ""
+        sourceNoteDraft = nil
         draftAttachments = []
         draftReferences = []
         quotedMessage = nil
@@ -5251,6 +5342,11 @@ struct ChatDetailView: View {
                     afterRunIds: savedAfterIds,
                     commandId: pendingId,
                     onAccepted: { acceptedReceipt in
+                        if let consumed = consumedNoteDraft, let works {
+                            Task {
+                                _ = await works.removeInputDraft(route.deviceId, noteId: consumed.noteId, rawSection: consumed.rawSection)
+                            }
+                        }
                         if targetChatId == nil, let createdChatId = acceptedReceipt.chatId {
                             if !sendAsNewTopic || targetWorkingCopyId != nil {
                                 let createdKey = store.chatDraftKey(deviceId: route.deviceId, chatId: createdChatId)

@@ -275,6 +275,7 @@ data class WorksSnapshot(
     val sources: List<TaskSource> = emptyList(),
     val reminderSettings: TaskReminderSettings = TaskReminderSettings(),
     val bookmarkNoteId: String? = null,
+    val draftNoteId: String? = null,
     val organization: WorksOrganizationSettings = WorksOrganizationSettings(),
     val notesError: String? = null,
 )

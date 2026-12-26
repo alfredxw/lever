@@ -1194,6 +1194,9 @@ final class WorksStore {
             } else if change.method == "PUT", change.path == "/tasks/notes/bookmark", let body = change.body {
                 let noteId = body["noteId"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 out.bookmarkNoteId = noteId.isEmpty ? nil : noteId
+            } else if change.method == "PUT", change.path == "/tasks/notes/draft", let body = change.body {
+                let noteId = body["noteId"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                out.draftNoteId = noteId.isEmpty ? nil : noteId
             } else if change.method == "PUT", change.path == "/tasks/organization", let body = change.body {
                 out.organization = Self.decodeOrganization(from: body)
             }
@@ -2546,6 +2549,10 @@ final class WorksStore {
             let target = change.body?["noteId"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return (snapshot.bookmarkNoteId ?? "") == target
         }
+        if change.method == "PUT", change.path == "/tasks/notes/draft" {
+            let target = change.body?["noteId"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (snapshot.draftNoteId ?? "") == target
+        }
         if change.method == "PUT", change.path == "/tasks/organization", let body = change.body {
             return snapshot.organization == Self.decodeOrganization(from: body)
         }
@@ -2671,6 +2678,15 @@ final class WorksStore {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if var raw = serverWorks[change.deviceId] ?? works[change.deviceId] {
                 raw.bookmarkNoteId = noteId.isEmpty ? nil : noteId
+                commitWorks(raw, for: change.deviceId, persist: true)
+            }
+            return
+        }
+        if change.method == "PUT", change.path == "/tasks/notes/draft" {
+            let noteId = (result?["noteId"]?.string ?? change.body?["noteId"]?.string ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if var raw = serverWorks[change.deviceId] ?? works[change.deviceId] {
+                raw.draftNoteId = noteId.isEmpty ? nil : noteId
                 commitWorks(raw, for: change.deviceId, persist: true)
             }
             return
@@ -4474,6 +4490,10 @@ final class WorksStore {
         works[device]?.bookmarkNoteId == noteId
     }
 
+    func isDraftNote(_ device: String, noteId: String) -> Bool {
+        works[device]?.draftNoteId == noteId
+    }
+
     private func persistOrganization(_ next: WorksOrganizationSettings, for device: String) {
         saveLocalOrganizationFallback(next, for: device)
         if var snap = works[device] {
@@ -4666,6 +4686,296 @@ final class WorksStore {
                 ? L("已取消默认收藏笔记", "Cleared default bookmark note")
                 : L("已设为默认收藏笔记", "Set as default bookmark note")
         )
+    }
+
+    func setDraftNote(_ device: String, noteId: String, showBanner: Bool = true) {
+        guard canEditNotes(device) else {
+            if showBanner {
+                store.showBanner(L("当前设备为只读权限，无法修改默认草稿笔记", "This device is read-only; cannot update default draft note"))
+            }
+            return
+        }
+        Haptics.light()
+        let clean = noteId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if var snap = works[device] {
+            snap.draftNoteId = clean.isEmpty ? nil : clean
+            works[device] = snap
+        }
+        let body: JSONValue = clean.isEmpty ? .object([:]) : .object(["noteId": .string(clean)])
+        queue(device, "PUT", "/tasks/notes/draft", body: body)
+        if showBanner {
+            store.showBanner(
+                clean.isEmpty
+                    ? L("已取消默认草稿笔记", "Cleared default draft note")
+                    : L("已设为默认草稿笔记", "Set as default draft note")
+            )
+        }
+    }
+
+    // MARK: - Composer Input Drafts (Backed by Default Draft Note)
+
+    struct NoteInputDraftItem: Identifiable, Equatable {
+        let id: String
+        let index: Int
+        let rawSection: String
+        let bodyMarkdown: String
+        let preview: String
+        let searchText: String
+        let sessionId: String?
+        let sessionLabel: String?
+        let agentId: String?
+        let agentLabel: String?
+        let timestampLabel: String?
+    }
+
+    func activeDraftNoteId(for device: String) -> String? {
+        guard let id = works[device]?.draftNoteId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+            return nil
+        }
+        if let summary = works[device]?.notes.first(where: { $0.id == id }) {
+            guard summary.state == "active", summary.conflict == nil else { return nil }
+        }
+        return id
+    }
+
+    func draftNoteMarkdown(for device: String) -> String? {
+        guard let noteId = activeDraftNoteId(for: device) else { return nil }
+        let key = Self.key(device, noteId)
+        if let draft = drafts[key] { return draft.markdown }
+        return notes[key]?.markdown
+    }
+
+    func loadDraftNoteIfNeeded(_ device: String) async {
+        guard let noteId = activeDraftNoteId(for: device) else { return }
+        let key = Self.key(device, noteId)
+        if drafts[key] != nil || notes[key] != nil { return }
+        _ = await note(device, noteId)
+    }
+
+    func parsedInputDrafts(
+        for device: String,
+        sessionId: String? = nil,
+        agentId: String? = nil
+    ) -> [NoteInputDraftItem] {
+        guard let md = draftNoteMarkdown(for: device), !md.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return []
+        }
+        let items = Self.parseInputDraftMarkdown(md)
+        guard !items.isEmpty else { return [] }
+        let sessionAgentMap: [String: String] = Dictionary(
+            uniqueKeysWithValues: store.mergedIndex(for: device)
+                .filter { $0.kind == "session" && !($0.agentId ?? "").isEmpty }
+                .map { ($0.id, $0.agentId ?? "") }
+        )
+        func rank(_ item: NoteInputDraftItem) -> Int {
+            if let sessionId, !sessionId.isEmpty, item.sessionId == sessionId { return 0 }
+            let itemAgent = item.agentId ?? item.sessionId.flatMap { sessionAgentMap[$0] }
+            if let agentId, !agentId.isEmpty, itemAgent == agentId { return 1 }
+            return 2
+        }
+        return items.sorted { lhs, rhs in
+            let rl = rank(lhs), rr = rank(rhs)
+            return rl != rr ? rl < rr : lhs.index < rhs.index
+        }
+    }
+
+    @discardableResult
+    func saveInputDraft(
+        _ device: String,
+        text: String,
+        sessionId: String? = nil,
+        sessionLabel: String? = nil,
+        agentId: String? = nil,
+        agentName: String? = nil
+    ) async -> (noteId: String, title: String, rawSection: String)? {
+        guard canEditNotes(device) else {
+            store.showBanner(L("当前设备为只读权限，无法保存草稿到笔记", "This device is read-only; cannot save draft to Notes"))
+            return nil
+        }
+        let cleaned = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+
+        let escapedBody = cleaned
+            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map { line -> String in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                return trimmed == "---" ? "\\---" : String(line)
+            }
+            .joined(separator: "\n")
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        let ts = formatter.string(from: Date())
+        let footer: String
+        if let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            let label = (sessionLabel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? L("对话", "Chat")
+            let safeLabel = label.replacingOccurrences(of: "[", with: "(").replacingOccurrences(of: "]", with: ")")
+            footer = "[@\(safeLabel)](lever-session:\(sid)) · \(ts)"
+        } else if let aid = agentId?.trimmingCharacters(in: .whitespacesAndNewlines), !aid.isEmpty,
+                  let aname = agentName?.trimmingCharacters(in: .whitespacesAndNewlines), !aname.isEmpty {
+            let safeName = aname.replacingOccurrences(of: "[", with: "(").replacingOccurrences(of: "]", with: ")")
+            footer = "[@\(safeName)](lever-agent:\(aid)) · \(ts)"
+        } else {
+            footer = ts
+        }
+        let section = "\(escapedBody)\n\n\(footer)"
+
+        if let existingId = activeDraftNoteId(for: device) {
+            let loaded = await note(device, existingId)
+            let key = Self.key(device, existingId)
+            let base = loaded ?? notes[key] ?? TaskNote(
+                id: existingId,
+                title: works[device]?.notes.first(where: { $0.id == existingId })?.title ?? L("输入草稿", "Drafts"),
+                project: nil,
+                state: "active",
+                version: "",
+                path: "",
+                markdown: ""
+            )
+            let currentMd = (drafts[key]?.markdown ?? base.markdown).trimmingCharacters(in: .whitespacesAndNewlines)
+            let nextMd = currentMd.isEmpty ? section : "\(section)\n\n---\n\n\(currentMd)"
+            editNote(device, base: base, title: drafts[key]?.title ?? base.title, markdown: nextMd, immediate: true)
+            return (existingId, drafts[key]?.title ?? base.title, section)
+        }
+
+        let defaultTitle = L("输入草稿", "Drafts")
+        let created = createNote(device, title: defaultTitle)
+        editNote(device, base: created, title: created.title, markdown: section, immediate: true)
+        setDraftNote(device, noteId: created.id, showBanner: false)
+        return (created.id, created.title, section)
+    }
+
+    @discardableResult
+    func removeInputDraft(_ device: String, noteId: String, rawSection: String) async -> Bool {
+        guard canEditNotes(device), !noteId.isEmpty else { return false }
+        let loaded = await note(device, noteId)
+        let key = Self.key(device, noteId)
+        guard let base = loaded ?? notes[key] else { return false }
+        let currentMd = drafts[key]?.markdown ?? base.markdown
+        let sections = Self.splitTopLevelMarkdownSections(currentMd)
+        let targetNorm = Self.normalizeDraftSection(rawSection)
+        guard let idx = sections.firstIndex(where: { Self.normalizeDraftSection($0) == targetNorm }) else {
+            return false
+        }
+        var nextSections = sections
+        nextSections.remove(at: idx)
+        let nextMd = nextSections.joined(separator: "\n\n---\n\n")
+        editNote(device, base: base, title: drafts[key]?.title ?? base.title, markdown: nextMd, immediate: true)
+        return true
+    }
+
+    private static func normalizeDraftSection(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func splitTopLevelMarkdownSections(_ markdown: String) -> [String] {
+        let lines = markdown
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map(String.init)
+        var sections: [String] = []
+        var current: [String] = []
+        var inFence = false
+        var fenceMarker: Character = "`"
+        var fenceLen = 0
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if !inFence {
+                if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                    let ch = trimmed.first!
+                    let count = trimmed.prefix { $0 == ch }.count
+                    if count >= 3 {
+                        inFence = true
+                        fenceMarker = ch
+                        fenceLen = count
+                    }
+                } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                    let joined = current.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !joined.isEmpty { sections.append(joined) }
+                    current = []
+                    continue
+                }
+            } else {
+                if trimmed.count >= fenceLen && trimmed.allSatisfy({ $0 == fenceMarker }) {
+                    inFence = false
+                }
+            }
+            current.append(line)
+        }
+        let trailing = current.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trailing.isEmpty { sections.append(trailing) }
+        return sections
+    }
+
+    private static func parseInputDraftMarkdown(_ markdown: String) -> [NoteInputDraftItem] {
+        let sessionRegex = try? NSRegularExpression(pattern: #"^\[@?([^\]]*)\]\(lever-session:([^)\s?]+)[^)]*\)\s*·\s*(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)$"#)
+        let agentRegex = try? NSRegularExpression(pattern: #"^\[@?([^\]]*)\]\(lever-agent:([^)\s]+)\)\s*·\s*(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)$"#)
+        let timeOnlyRegex = try? NSRegularExpression(pattern: #"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})$"#)
+
+        let sections = splitTopLevelMarkdownSections(markdown)
+        var out: [NoteInputDraftItem] = []
+        for (idx, section) in sections.enumerated() {
+            var lines = section.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+            while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
+            guard !lines.isEmpty else { continue }
+
+            var sessionId: String? = nil
+            var sessionLabel: String? = nil
+            var agentId: String? = nil
+            var agentLabel: String? = nil
+            var timestampLabel: String? = nil
+
+            if lines.count > 1, let lastLine = lines.last?.trimmingCharacters(in: .whitespaces) {
+                let ns = lastLine as NSString
+                let range = NSRange(location: 0, length: ns.length)
+                if let m = sessionRegex?.firstMatch(in: lastLine, range: range), m.numberOfRanges >= 4 {
+                    sessionLabel = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                    sessionId = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+                    timestampLabel = ns.substring(with: m.range(at: 3))
+                    lines.removeLast()
+                } else if let m = agentRegex?.firstMatch(in: lastLine, range: range), m.numberOfRanges >= 4 {
+                    agentLabel = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                    agentId = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+                    timestampLabel = ns.substring(with: m.range(at: 3))
+                    lines.removeLast()
+                } else if let m = timeOnlyRegex?.firstMatch(in: lastLine, range: range), m.numberOfRanges >= 2 {
+                    timestampLabel = ns.substring(with: m.range(at: 1))
+                    lines.removeLast()
+                }
+            }
+            while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
+            let body = lines
+                .map { $0.trimmingCharacters(in: .whitespaces) == "\\---" ? "---" : $0 }
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+
+            let firstLine = body
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .first { !$0.isEmpty } ?? body
+            let preview = firstLine.count <= 120 ? firstLine : String(firstLine.prefix(119)) + "…"
+            let searchText = [body, sessionLabel, agentLabel, timestampLabel].compactMap { $0 }.joined(separator: "\n")
+            out.append(NoteInputDraftItem(
+                id: "draft:\(idx):\(section.hashValue)",
+                index: idx,
+                rawSection: section,
+                bodyMarkdown: body,
+                preview: preview,
+                searchText: searchText,
+                sessionId: sessionId,
+                sessionLabel: sessionLabel,
+                agentId: agentId,
+                agentLabel: agentLabel,
+                timestampLabel: timestampLabel
+            ))
+        }
+        return out
     }
 
     func projects(on device: String) -> [WorksProject] {

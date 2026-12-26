@@ -6117,6 +6117,7 @@ class LeverStore(context: Context) {
             "task-note",
             "note-handover",
             "task-bookmark-note",
+            "task-draft-note",
             "works-organization",
             "task-views",
             "task-reminder-settings",
