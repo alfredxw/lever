@@ -105,8 +105,27 @@ case "$1" in
     fi
 
     rm -rf desktop/dist
-    pnpm --dir desktop pack:mac
     app=desktop/dist/mac-arm64/Lever.app
+    dmg="desktop/dist/lever-$VERSION-macos-arm64.dmg"
+    zip="desktop/dist/lever-$VERSION-macos-arm64.zip"
+    blockmap="$zip.blockmap"
+    manifest="desktop/dist/latest-mac.yml"
+    darwin_addons=(
+      "$app/Contents/Resources/app.asar.unpacked/out/main/display_darwin.node"
+      "$app/Contents/Resources/app.asar.unpacked/out/main/input_darwin.node"
+      "$app/Contents/Resources/app.asar.unpacked/out/main/tray_appearance_darwin.node"
+      "$app/Contents/Resources/app.asar.unpacked/out/main/keychain_darwin.node"
+    )
+
+    if [[ "$SIGN_RELEASE" == true ]]; then
+      # Sign and package DMG first without electron-builder's separate .app notarization pass.
+      # Apple's notary service recursively notarizes both the DMG and embedded Lever.app in one pass.
+      LEVER_MAC_ARCH=arm64 pnpm --dir desktop build
+      pnpm --dir desktop exec electron-builder --mac dmg --arm64 --publish never -c.mac.notarize=false
+    else
+      pnpm --dir desktop pack:mac
+    fi
+
     if [[ "$(lipo -archs "$app/Contents/MacOS/Lever")" != arm64 ]]; then
       echo 'Expected an Apple Silicon Electron executable.' >&2
       exit 1
@@ -119,32 +138,44 @@ case "$1" in
       echo 'Expected Go sidecar to link native Apple Bonjour (CGO).' >&2
       exit 1
     fi
-    darwin_addons=(
-      "$app/Contents/Resources/app.asar.unpacked/out/main/display_darwin.node"
-      "$app/Contents/Resources/app.asar.unpacked/out/main/input_darwin.node"
-      "$app/Contents/Resources/app.asar.unpacked/out/main/tray_appearance_darwin.node"
-      "$app/Contents/Resources/app.asar.unpacked/out/main/keychain_darwin.node"
-    )
     for addon in "${darwin_addons[@]}"; do
       if [[ "$(lipo -archs "$addon")" != arm64 ]]; then
         echo "Expected an Apple Silicon macOS native addon: $addon" >&2
         exit 1
       fi
     done
-    dmg="desktop/dist/lever-$VERSION-macos-arm64.dmg"
-    zip="desktop/dist/lever-$VERSION-macos-arm64.zip"
-    blockmap="$zip.blockmap"
-    manifest="desktop/dist/latest-mac.yml"
-    for f in "$dmg" "$zip" "$blockmap" "$manifest"; do
-      test -s "$f"
-    done
+
     if [[ "$SIGN_RELEASE" == true ]]; then
+      test -s "$dmg"
       xcrun notarytool submit "$dmg" \
         --key "$APPLE_API_KEY" \
         --key-id "$APPLE_API_KEY_ID" \
         --issuer "$APPLE_API_ISSUER" \
         --wait
       xcrun stapler staple "$dmg"
+      xcrun stapler staple "$app"
+      # Build auto-update ZIP, blockmap, and latest-mac.yml directly from the signed & stapled .app.
+      pnpm --dir desktop exec electron-builder --mac zip --arm64 --prepackaged "$PWD/$app" --publish never -c.mac.notarize=false
+      # Append the post-stapled DMG entry to latest-mac.yml so the manifest stays complete and hash-accurate.
+      node - "$manifest" "$dmg" <<'EOF'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const [manifestPath, dmgPath] = process.argv.slice(2);
+const dmgName = path.basename(dmgPath);
+const dmgBytes = fs.readFileSync(dmgPath);
+const sha512 = crypto.createHash("sha512").update(dmgBytes).digest("base64");
+const size = dmgBytes.length;
+const text = fs.readFileSync(manifestPath, "utf8");
+if (!text.includes(`url: ${dmgName}`)) {
+  const entry = `  - url: ${dmgName}\n    sha512: ${sha512}\n    size: ${size}\n`;
+  const idx = text.indexOf("\npath: ");
+  if (idx === -1) {
+    throw new Error(`Unexpected latest-mac.yml layout in ${manifestPath}`);
+  }
+  fs.writeFileSync(manifestPath, text.slice(0, idx + 1) + entry + text.slice(idx + 1));
+}
+EOF
       codesign --verify --deep --strict "$app"
       codesign --verify --strict "$app/Contents/Resources/bin/lever"
       for addon in "${darwin_addons[@]}"; do
@@ -153,6 +184,10 @@ case "$1" in
       xcrun stapler validate "$app"
       xcrun stapler validate "$dmg"
     fi
+
+    for f in "$dmg" "$zip" "$blockmap" "$manifest"; do
+      test -s "$f"
+    done
     hdiutil verify "$dmg"
     cp "$dmg" "$zip" "$blockmap" "$manifest" "$package_dir/"
     ;;
