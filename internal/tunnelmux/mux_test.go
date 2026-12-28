@@ -217,3 +217,147 @@ func TestControlConnReadFrameLimitRejectsOversizedAndAvoidsEagerAlloc(t *testing
 		t.Fatalf("ReadFrame eagerly allocated %d bytes for an empty 4MiB length prefix", delta)
 	}
 }
+
+func TestQUICStreamConnCloseUnblocksConcurrentReadAndWrite(t *testing.T) {
+	tlsCfg := testTLSConfig(t)
+	ln, err := ListenQUICProtos("127.0.0.1:0", tlsCfg, []string{"lever-test/1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	holdServerStreams := make(chan struct{})
+	defer close(holdServerStreams)
+
+	halfCloseReqCh := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept(t.Context())
+		if err != nil {
+			return
+		}
+		sess := NewQUICSession(conn)
+		defer sess.Close()
+		for i := 0; i < 3; i++ {
+			st, err := sess.Accept()
+			if err != nil {
+				return
+			}
+			switch i {
+			case 0:
+				// Verify CloseWrite half-close delivers request cleanly while allowing reply.
+				go func(c net.Conn) {
+					defer c.Close()
+					req, rerr := io.ReadAll(c)
+					if rerr != nil {
+						return
+					}
+					halfCloseReqCh <- string(req)
+					_, _ = c.Write([]byte("half-close-resp"))
+				}(st)
+			case 1, 2:
+				// Hold streams open without reading or writing to simulate a stalled peer
+				// while keeping the underlying *quic.Conn` alive.
+				go func(c net.Conn) {
+					defer c.Close()
+					<-holdServerStreams
+				}(st)
+			}
+		}
+		<-holdServerStreams
+	}()
+
+	conn, err := DialQUICProto(t.Context(), ln.Addr().String(), tlsCfg, "lever-test/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := NewQUICSession(conn)
+	defer sess.Close()
+
+	// 1. CloseWrite() must preserve TCP-style send-only half-close semantics.
+	hcSt, err := sess.OpenStream(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc, ok := hcSt.(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatal("expected quicStreamConn to implement CloseWrite()")
+	}
+	if _, err := hcSt.Write([]byte("half-close-req")); err != nil {
+		t.Fatal(err)
+	}
+	if err := hc.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	resp, err := io.ReadAll(hcSt)
+	_ = hcSt.Close()
+	if err != nil {
+		t.Fatalf("read after CloseWrite: %v", err)
+	}
+	if string(resp) != "half-close-resp" {
+		t.Fatalf("got reply %q, want half-close-resp", string(resp))
+	}
+	select {
+	case gotReq := <-halfCloseReqCh:
+		if gotReq != "half-close-req" {
+			t.Fatalf("server got %q, want half-close-req", gotReq)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server to observe half-close EOF")
+	}
+
+	// 2. Close() must immediately unblock a concurrent Read with no deadline while
+	//    the underlying QUIC session remains open.
+	readSt, err := sess.OpenStream(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSt.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	readDone := make(chan error, 1)
+	go func() {
+		var buf [16]byte
+		_, rerr := readSt.Read(buf[:])
+		readDone <- rerr
+	}()
+	time.Sleep(30 * time.Millisecond)
+	start := time.Now()
+	_ = readSt.Close()
+	select {
+	case rerr := <-readDone:
+		if rerr == nil {
+			t.Fatal("expected blocked Read to return error after Close()")
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("blocked Read took %v to unblock after Close()", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("quicStreamConn.Close() failed to unblock concurrent Read()")
+	}
+
+	// 3. Close() must immediately unblock a concurrent Write stalled on stream flow control.
+	writeSt, err := sess.OpenStream(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigPayload := make([]byte, 3<<20) // > InitialStreamReceiveWindow (1 MiB)
+	writeDone := make(chan error, 1)
+	go func() {
+		_, werr := writeSt.Write(bigPayload)
+		writeDone <- werr
+	}()
+	time.Sleep(50 * time.Millisecond)
+	start = time.Now()
+	_ = writeSt.Close()
+	select {
+	case werr := <-writeDone:
+		if werr == nil {
+			t.Fatal("expected stalled Write to return error after Close()")
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("stalled Write took %v to unblock after Close()", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("quicStreamConn.Close() failed to unblock concurrent Write()")
+	}
+}

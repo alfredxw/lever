@@ -402,6 +402,15 @@ object LeverBridge {
         watchChat("", "", "")
     }
 
+    /**
+     * Invalidates any still-queued watchChat job on chatWatchDispatcher without
+     * issuing a network Unsubscribe frame (used right before setWatch(false) on
+     * background transitions so we don't write onto a potentially dead socket).
+     */
+    fun cancelPendingChatWatch() {
+        chatWatchGen.incrementAndGet()
+    }
+
     fun setLANAvailable(available: Boolean) {
         LeverCoreNative.nativeSetLANAvailable(available)
     }

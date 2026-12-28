@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	cgo "github.com/centrifugal/centrifuge-go"
 	"lever/internal/multinode"
 	"lever/internal/realtime"
 	p "lever/internal/remoteproto"
@@ -1071,5 +1072,322 @@ func TestSecretGetCachesPositiveHitsWithoutNegativeCachePoisoning(t *testing.T) 
 	got, err = c.secretGet("missing.key")
 	if err != nil || string(got) != "restored" {
 		t.Fatalf("expected restored value after unlock, got %q err=%v", string(got), err)
+	}
+}
+
+// stallingTestConn wraps a real net.Conn and, once blackhole is enabled, blocks
+// all Read and Write calls until Close() or an expired deadline interrupts them
+// (simulating a NAT-dropped/blackholed cellular or Wi-Fi socket).
+type stallingTestConn struct {
+	net.Conn
+	blackhole *atomic.Bool
+
+	mu           sync.Mutex
+	closed       bool
+	readDeadline time.Time
+	writeDead    time.Time
+	wakeCh       chan struct{}
+}
+
+func newStallingTestConn(inner net.Conn, blackhole *atomic.Bool) *stallingTestConn {
+	return &stallingTestConn{
+		Conn:      inner,
+		blackhole: blackhole,
+		wakeCh:    make(chan struct{}),
+	}
+}
+
+func (s *stallingTestConn) signalLocked() {
+	close(s.wakeCh)
+	s.wakeCh = make(chan struct{})
+}
+
+func (s *stallingTestConn) waitBlackhole(isRead bool) error {
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return net.ErrClosed
+		}
+		var dl time.Time
+		if isRead {
+			dl = s.readDeadline
+		} else {
+			dl = s.writeDead
+		}
+		wake := s.wakeCh
+		s.mu.Unlock()
+
+		if !s.blackhole.Load() {
+			return nil
+		}
+		if !dl.IsZero() {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return context.DeadlineExceeded
+			}
+			timer := time.NewTimer(rem)
+			select {
+			case <-wake:
+				timer.Stop()
+			case <-timer.C:
+				return context.DeadlineExceeded
+			}
+			continue
+		}
+		<-wake
+	}
+}
+
+func (s *stallingTestConn) Read(p []byte) (int, error) {
+	if s.blackhole.Load() {
+		if err := s.waitBlackhole(true); err != nil {
+			return 0, err
+		}
+	}
+	n, err := s.Conn.Read(p)
+	if err == nil && s.blackhole.Load() {
+		if werr := s.waitBlackhole(true); werr != nil {
+			return 0, werr
+		}
+	}
+	return n, err
+}
+
+func (s *stallingTestConn) Write(p []byte) (int, error) {
+	if s.blackhole.Load() {
+		if err := s.waitBlackhole(false); err != nil {
+			return 0, err
+		}
+	}
+	return s.Conn.Write(p)
+}
+
+func (s *stallingTestConn) SetDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.readDeadline = t
+	s.writeDead = t
+	s.signalLocked()
+	s.mu.Unlock()
+	return s.Conn.SetDeadline(t)
+}
+
+func (s *stallingTestConn) SetReadDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.readDeadline = t
+	s.signalLocked()
+	s.mu.Unlock()
+	return s.Conn.SetReadDeadline(t)
+}
+
+func (s *stallingTestConn) SetWriteDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.writeDead = t
+	s.signalLocked()
+	s.mu.Unlock()
+	return s.Conn.SetWriteDeadline(t)
+}
+
+func (s *stallingTestConn) Close() error {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		s.signalLocked()
+	}
+	s.mu.Unlock()
+	return s.Conn.Close()
+}
+
+func TestWatchFalseAndReconnectUnblockUnderBlackholedSocketAndSuppressStaleEvents(t *testing.T) {
+	c := newCore()
+	st, priv := mobileRelayState()
+	hostID := st.Membership.Hub.ID
+
+	broker, err := realtime.New(realtime.Config{
+		CheckOrigin: func(*http.Request) bool { return true },
+		AuthenticateToken: func(_ context.Context, raw string) (string, error) {
+			if _, err := realtime.ParseLANToken(raw); err != nil {
+				return "", err
+			}
+			return "ctrl-1", nil
+		},
+		Authorize: func(_ context.Context, _, _ string) bool { return true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, stopPeer := startTestPeer(t, hostID, "Mac", priv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/peer/v1/realtime" {
+			http.NotFound(w, r)
+			return
+		}
+		broker.ServeClient(w, r, "")
+	}))
+	defer func() {
+		stopPeer()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = broker.Close(ctx)
+		cancel()
+	}()
+
+	// Each phase assigns a fresh blackhole flag to newly dialed sockets so
+	// blackholing an established socket never blocks subsequent ProbeHost or
+	// reconnect dials in the next phase.
+	var (
+		phaseMu     sync.Mutex
+		phaseBH     = new(atomic.Bool)
+		phaseConns  []*stallingTestConn
+		dialCount   atomic.Int32
+	)
+	newPhase := func() *atomic.Bool {
+		bh := new(atomic.Bool)
+		phaseMu.Lock()
+		phaseBH = bh
+		phaseConns = nil
+		phaseMu.Unlock()
+		return bh
+	}
+	c.lan.SetLANAvailable(false)
+	c.lan.DialCustom = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		rawConn, derr := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		if derr != nil {
+			return nil, derr
+		}
+		dialCount.Add(1)
+		phaseMu.Lock()
+		bh := phaseBH
+		sc := newStallingTestConn(rawConn, bh)
+		phaseConns = append(phaseConns, sc)
+		phaseMu.Unlock()
+		return sc, nil
+	}
+
+	var (
+		recordStale atomic.Bool
+		staleEvents atomic.Int32
+	)
+	c.cbMu.Lock()
+	c.eventHook = func(kind, _ string) {
+		if recordStale.Load() {
+			staleEvents.Add(1)
+		}
+	}
+	c.cbMu.Unlock()
+
+	raw, err := json.Marshal(multinode.Accounts{ClientState: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.secretSet(accountKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	bh1 := newPhase()
+	if err := c.watch(true, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	waitConnected := func() *directPeerRealtime {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			c.mu.Lock()
+			dr := c.directRTs[hostID]
+			c.mu.Unlock()
+			if dr != nil && dr.IsConnected() {
+				return dr
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal("realtime peer failed to connect")
+		return nil
+	}
+
+	dr1 := waitConnected()
+	phaseMu.Lock()
+	conns1 := append([]*stallingTestConn(nil), phaseConns...)
+	phaseMu.Unlock()
+	if len(conns1) == 0 {
+		t.Fatal("expected at least one dialed socket in phase 1")
+	}
+	// Last socket in phase 1 is the Centrifuge WebSocket (after initial /host probe).
+	wsConn1 := conns1[len(conns1)-1]
+
+	// Evict phase-1 HTTP probe socket before blackholing phase 1 so tls.closeNotify
+	// on the idle probe socket does not add a 5s shutdown delay in the test.
+	c.lan.ResetIdle()
+
+	// 1. Blackhole phase-1 sockets, kick off an in-flight Subscribe write (acquiring
+	//    centrifuge-go's t.mu with WriteTimeout=12s), then call watch(false).
+	bh1.Store(true)
+	go dr1.WatchChat("chat-blackhole")
+	time.Sleep(40 * time.Millisecond)
+
+	start := time.Now()
+	if err := c.watch(false, 2); err != nil {
+		t.Fatalf("watch(false): %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("watch(false) blocked for %v under blackholed socket (expected non-blocking detach)", elapsed)
+	}
+
+	// Detached directPeerRealtime must suppress all late callbacks immediately.
+	recordStale.Store(true)
+	_, _ = broker.Publish(realtime.NodeOverviewChannel(hostID), map[string]any{"type": "run"})
+	dr1.onOverviewSubscribed(cgo.SubscribedEvent{WasRecovering: true, Recovered: false})
+	dr1.onChatSubscribed("chat-blackhole", cgo.SubscribedEvent{WasRecovering: true, Recovered: false})
+	time.Sleep(80 * time.Millisecond)
+	if got := staleEvents.Load(); got != 0 {
+		t.Fatalf("expected 0 stale events emitted by detached realtime peer, got %d", got)
+	}
+	recordStale.Store(false)
+
+	// Confirm the stalled WS socket was actively closed by async teardown (no leaked goroutine).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		wsConn1.mu.Lock()
+		closed := wsConn1.closed
+		wsConn1.mu.Unlock()
+		if closed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	wsConn1.mu.Lock()
+	wasClosed := wsConn1.closed
+	wsConn1.mu.Unlock()
+	if !wasClosed {
+		t.Fatal("expected async realtime teardown to abort and close the stalled WebSocket")
+	}
+
+	// 2. Resume watch(true), blackhole the new socket, and verify dr.Reconnect()
+	//    (used for Relay -> LAN upgrades) preempts detachClient and recovers quickly.
+	bh2 := newPhase()
+	if err := c.watch(true, 3); err != nil {
+		t.Fatalf("watch(true) resume: %v", err)
+	}
+	defer func() { _ = c.watch(false, 4) }()
+
+	dr2 := waitConnected()
+	dialsBeforeReconnect := dialCount.Load()
+	// Prepare phase 3 (non-blackholed) and evict idle phase-2 HTTP probe socket
+	// before blackholing phase 2's active WebSocket.
+	_ = newPhase()
+	c.lan.ResetIdle()
+	bh2.Store(true)
+	go dr2.WatchChat("chat-upgrade")
+	time.Sleep(40 * time.Millisecond)
+
+	start = time.Now()
+	dr2.Reconnect()
+	// Reconnect must tear down the blackholed socket via tracker.abort() and
+	// re-establish a live connection well under centrifuge-go's 12s WriteTimeout.
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if dialCount.Load() > dialsBeforeReconnect && dr2.IsConnected() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if dialCount.Load() <= dialsBeforeReconnect || !dr2.IsConnected() {
+		t.Fatalf("dr.Reconnect() failed to preempt blackholed socket and reconnect within %v (dials=%d->%d connected=%v)", time.Since(start), dialsBeforeReconnect, dialCount.Load(), dr2.IsConnected())
 	}
 }

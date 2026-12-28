@@ -461,17 +461,18 @@ func (c *core) clearSecretCache() {
 	c.ports.CloseAll()
 	c.directory.Clear()
 	c.mu.Lock()
+	teardowns := c.detachRealtimeLocked()
 	if c.stopWatch != nil {
 		c.stopWatch()
 		c.stopWatch = nil
 	}
 	c.watchStopped = false
-	c.closeRealtimeLocked()
 	if c.demo != nil {
 		c.demo.close()
 		c.demo = nil
 	}
 	c.mu.Unlock()
+	closeRealtimeAsync(teardowns)
 	c.stopChatWatchStream()
 }
 
@@ -731,11 +732,27 @@ func (c *core) rememberDirectAddr(st p.ClientState, host, addr string) {
 	_ = c.secretSet(accountKey, raw)
 }
 
-func (c *core) closeRealtimeLocked() {
+func (c *core) detachRealtimeLocked() []realtimeTeardown {
 	c.watchCtx = nil
+	if len(c.directRTs) == 0 {
+		return nil
+	}
+	teardowns := make([]realtimeTeardown, 0, len(c.directRTs))
 	for id, dr := range c.directRTs {
-		dr.Close()
+		if td, ok := dr.detach(); ok {
+			teardowns = append(teardowns, td)
+		}
 		delete(c.directRTs, id)
+	}
+	return teardowns
+}
+
+func closeRealtimeAsync(teardowns []realtimeTeardown) {
+	for _, td := range teardowns {
+		td.cancelContext()
+		if td.tracker != nil || td.client != nil {
+			go td.abortAndClose()
+		}
 	}
 }
 
@@ -747,15 +764,17 @@ func (c *core) restartWatchIfActive() bool {
 	}
 	gen := c.watchGen
 	var seq uint64
+	var teardowns []realtimeTeardown
 	if active {
 		c.watchSeq++
 		seq = c.watchSeq
+		teardowns = c.detachRealtimeLocked()
 		c.stopWatch()
 		c.stopWatch = nil
 		c.watchStopped = true
-		c.closeRealtimeLocked()
 	}
 	c.mu.Unlock()
+	closeRealtimeAsync(teardowns)
 	if active {
 		_ = c.watchInternal(true, gen, seq, true)
 	}
@@ -837,13 +856,14 @@ func (c *core) forget(st p.ClientState) (bool, error) {
 	c.ports.CloseAll()
 	c.directory.Clear()
 	c.mu.Lock()
+	teardowns := c.detachRealtimeLocked()
 	if c.stopWatch != nil {
 		c.stopWatch()
 		c.stopWatch = nil
 	}
 	c.watchStopped = false
-	c.closeRealtimeLocked()
 	c.mu.Unlock()
+	closeRealtimeAsync(teardowns)
 	c.stopChatWatchStream()
 	if remaining {
 		raw, err := json.Marshal(a)
@@ -975,13 +995,14 @@ func (c *core) pair(link, deviceName string) error {
 	c.lan.NetworkChanged()
 	c.directory.Clear()
 	c.mu.Lock()
+	teardowns := c.detachRealtimeLocked()
 	if c.stopWatch != nil {
 		c.stopWatch()
 		c.stopWatch = nil
 	}
 	c.watchStopped = false
-	c.closeRealtimeLocked()
 	c.mu.Unlock()
+	closeRealtimeAsync(teardowns)
 	c.stopChatWatchStream()
 	return nil
 }
@@ -1559,13 +1580,14 @@ func (c *core) watchInternal(active bool, gen, expectedSeq uint64, isRestart boo
 		c.terminal.Close()
 		c.screen.Close()
 		c.ports.CloseForBackground()
+		teardowns := c.detachRealtimeLocked()
 		if c.stopWatch != nil {
 			c.stopWatch()
 			c.stopWatch = nil
 			c.watchStopped = true
 		}
-		c.closeRealtimeLocked()
 		c.mu.Unlock()
+		closeRealtimeAsync(teardowns)
 		c.stopChatWatchStream()
 		return nil
 	}
@@ -1631,7 +1653,7 @@ func (c *core) reconcileRealtimeRoutes() {
 	// Shared SSH nodes are discovered after watch() starts. Keep them out
 	// of persisted direct accounts and scope subscriptions to this gateway.
 	shared := c.directory.SharedPeers()
-	var retired []*directPeerRealtime
+	var retired []realtimeTeardown
 	c.mu.Lock()
 	if ctx := c.watchCtx; ctx != nil {
 		for id, dr := range c.directRTs {
@@ -1640,7 +1662,9 @@ func (c *core) reconcileRealtimeRoutes() {
 			}
 			st, ok := shared[id]
 			if !ok || st.DirectGrant != dr.st.DirectGrant || st.Via.DirectGrant != dr.st.Via.DirectGrant {
-				retired = append(retired, dr)
+				if td, ok := dr.detach(); ok {
+					retired = append(retired, td)
+				}
 				delete(c.directRTs, id)
 			}
 		}
@@ -1659,9 +1683,7 @@ func (c *core) reconcileRealtimeRoutes() {
 		directs[id] = dr
 	}
 	c.mu.Unlock()
-	for _, dr := range retired {
-		dr.Close()
-	}
+	closeRealtimeAsync(retired)
 
 	if len(directs) == 0 {
 		return

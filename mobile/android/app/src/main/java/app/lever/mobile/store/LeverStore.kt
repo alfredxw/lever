@@ -2387,7 +2387,7 @@ class LeverStore(context: Context) {
         pollJob = null
         activeWatchedChatTarget = null
         if (!_state.value.isPaired) return
-        LeverBridge.stopWatchChat()
+        LeverBridge.cancelPendingChatWatch()
         lifecycleJob = scope.launch {
             runCatching { LeverBridge.setWatch(false) }
         }

@@ -533,3 +533,164 @@ func TestQUICAuthenticatedStream1Offline503KeepsSessionUsableForStream2(t *testi
 		t.Fatalf("expected matching-kind mailbox put to supersede only mailbox item, got %d items", len(items))
 	}
 }
+
+func TestPooledQUICConnCloseUnblocksReadWithoutClosingPool(t *testing.T) {
+	ResetTransportHints()
+	defer ResetTransportHints()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	getCert, _, err := SelfSignedTLS(filepath.Join(t.TempDir(), "relay-tls.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secret = "valid-secret-pooled-close-012345"
+	rl, err := New(Config{
+		Mode:   ModeStandalone,
+		Secret: secret,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rl.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer rl.Shutdown(context.Background())
+
+	go func() {
+		_ = rl.ServeQUIC(ctx, "127.0.0.1:0", &tls.Config{
+			MinVersion:     tls.VersionTLS13,
+			GetCertificate: getCert,
+		})
+	}()
+	var quicPort int
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		if quicPort = int(rl.quicPort.Load()); quicPort > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if quicPort == 0 {
+		t.Fatal("QUIC listener did not start")
+	}
+
+	insecureTLS := &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true}
+	endpoint := "https://127.0.0.1:1"
+	hostID := uuid.NewString()
+	clientID := uuid.NewString()
+
+	hc, err := DialHost(ctx, DialOptions{
+		Endpoint:  endpoint,
+		QUICPort:  quicPort,
+		Ticket:    secret,
+		DeviceID:  hostID,
+		TLSConfig: insecureTLS,
+	})
+	if err != nil {
+		t.Fatalf("DialHost: %v", err)
+	}
+	defer hc.Close()
+	go hc.RunControlLoop(ctx, nil)
+
+	holdFirst := make(chan struct{})
+	defer close(holdFirst)
+	go func() {
+		for idx := 0; ; idx++ {
+			inc, err := hc.AcceptStream()
+			if err != nil {
+				return
+			}
+			if idx == 0 {
+				// Simulate a silent/stalled host stream that never sends a reply or FIN.
+				go func(c net.Conn) {
+					defer c.Close()
+					<-holdFirst
+				}(inc.Conn)
+				continue
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 32)
+				if n, err := c.Read(buf); err == nil {
+					_, _ = c.Write(buf[:n])
+				}
+			}(inc.Conn)
+		}
+	}()
+
+	qconn, err := dialRelayQUIC(ctx, DialOptions{Endpoint: endpoint, QUICPort: quicPort, TLSConfig: insecureTLS}, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dialRelayQUIC: %v", err)
+	}
+	sess := tunnelmux.NewQUICSession(qconn)
+	defer sess.Close()
+
+	ps := &pooledQUICSession{session: sess}
+	if !ps.acquire() {
+		t.Fatal("failed to acquire pooled QUIC session")
+	}
+	rawSt1, err := openConnectStreamQUIC(ctx, sess, DialOptions{
+		Endpoint:     endpoint,
+		QUICPort:     quicPort,
+		Ticket:       secret,
+		DeviceID:     clientID,
+		TargetHostID: hostID,
+		Protocol:     ProtocolMTLS,
+	}, false)
+	if err != nil {
+		t.Fatalf("open stream 1: %v", err)
+	}
+	st1 := &pooledQUICConn{Conn: rawSt1, ps: ps}
+
+	readDone := make(chan error, 1)
+	go func() {
+		var buf [32]byte
+		_, rerr := st1.Read(buf[:])
+		readDone <- rerr
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	start := time.Now()
+	_ = st1.Close()
+	select {
+	case rerr := <-readDone:
+		if rerr == nil {
+			t.Fatal("expected blocked Read on pooledQUICConn to return error after Close()")
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("pooledQUICConn.Close() took %v to unblock Read()", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pooledQUICConn.Close() hung blocked Read() until QUIC idle timeout")
+	}
+
+	// Underlying pooled QUIC session must remain alive and reusable for subsequent streams.
+	if !ps.acquire() {
+		t.Fatal("pooled QUIC session was unexpectedly retired")
+	}
+	rawSt2, err := openConnectStreamQUIC(ctx, sess, DialOptions{
+		Endpoint:     endpoint,
+		QUICPort:     quicPort,
+		Ticket:       secret,
+		DeviceID:     clientID,
+		TargetHostID: hostID,
+		Protocol:     ProtocolMTLS,
+	}, false)
+	if err != nil {
+		t.Fatalf("open stream 2 on same pooled QUIC session: %v", err)
+	}
+	st2 := &pooledQUICConn{Conn: rawSt2, ps: ps}
+	defer st2.Close()
+
+	if _, err := st2.Write([]byte("pool-still-alive")); err != nil {
+		t.Fatalf("write st2: %v", err)
+	}
+	buf := make([]byte, len("pool-still-alive"))
+	if _, err := io.ReadFull(st2, buf); err != nil {
+		t.Fatalf("read st2: %v", err)
+	}
+	if string(buf) != "pool-still-alive" {
+		t.Fatalf("st2 got %q, want pool-still-alive", string(buf))
+	}
+}

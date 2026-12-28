@@ -192,6 +192,22 @@ type quicStreamConn struct {
 func (c *quicStreamConn) LocalAddr() net.Addr  { return c.local }
 func (c *quicStreamConn) RemoteAddr() net.Addr { return c.remote }
 
+// Close satisfies net.Conn.Close by closing both directions of the QUIC stream
+// and immediately unblocking any concurrent Read or Write. Outbound bytes
+// already accepted by Write are still flushed with FIN via Stream.Close;
+// callers needing a send-only half-close should call CloseWrite.
+func (c *quicStreamConn) Close() error {
+	_ = c.Stream.SetWriteDeadline(time.Now())
+	c.Stream.CancelRead(0)
+	return c.Stream.Close()
+}
+
+// CloseWrite closes only the send direction of the QUIC stream (sending FIN)
+// while keeping the receive direction open to drain the peer's response.
+func (c *quicStreamConn) CloseWrite() error {
+	return c.Stream.Close()
+}
+
 // --- Control Stream (Length-Prefixed JSON over Stream #1) ---
 
 // ControlConn frames JSON control messages over a dedicated stream inside the

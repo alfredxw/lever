@@ -215,9 +215,6 @@ func (ab *activeBridge) close() {
 			}
 			_ = c.SetDeadline(now)
 			_ = c.Close()
-			if cr, ok := c.(interface{ CancelRead(quic.StreamErrorCode) }); ok {
-				cr.CancelRead(0)
-			}
 		}
 	})
 }
@@ -1173,10 +1170,15 @@ func (r *Relay) handleQUICConn(parent context.Context, conn *quic.Conn, heldAuth
 
 func (r *Relay) rejectQUICStream(st net.Conn, ctrl *tunnelmux.ControlConn, status int, msg string) {
 	_ = ctrl.WriteFrame(QUICReply{OK: false, Status: status, Error: msg})
-	_ = ctrl.Close()
+	if hc, ok := st.(interface{ CloseWrite() error }); ok {
+		_ = hc.CloseWrite()
+	} else {
+		_ = ctrl.Close()
+	}
 	_ = st.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
 	var drain [1]byte
 	_, _ = st.Read(drain[:])
+	_ = st.Close()
 }
 
 func (r *Relay) handleQUICConnectStream(ctx context.Context, st net.Conn, ctrl *tunnelmux.ControlConn, hs QUICHandshake) {

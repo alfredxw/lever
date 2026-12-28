@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,7 +23,154 @@ const (
 	resumeChatReconcileLimit = 15 * time.Second
 )
 
-func subscribeNodeOverviewPair(client *cgo.Client, c *core, nodeID string, onOverviewSub func(cgo.SubscribedEvent)) []*cgo.Subscription {
+// realtimeConnTracker tracks in-flight dials and raw net.Conns owned by a
+// single centrifuge-go client so teardown can preempt a stalled writeData
+// (WriteTimeout=12s), WriteControl (1s), TLS closeNotify (5s), or handshake
+// without waiting for transport mutexes.
+type realtimeConnTracker struct {
+	mu         sync.Mutex
+	aborted    bool
+	nextID     uint64
+	conns      map[uint64]*trackedRealtimeConn
+	dialCancel map[uint64]context.CancelFunc
+}
+
+func newRealtimeConnTracker() *realtimeConnTracker {
+	return &realtimeConnTracker{
+		conns:      make(map[uint64]*trackedRealtimeConn),
+		dialCancel: make(map[uint64]context.CancelFunc),
+	}
+}
+
+func (t *realtimeConnTracker) wrapDial(base func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	if base == nil {
+		base = (&net.Dialer{}).DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dctx, cancel := context.WithCancel(ctx)
+		t.mu.Lock()
+		if t.aborted {
+			t.mu.Unlock()
+			cancel()
+			return nil, context.Canceled
+		}
+		t.nextID++
+		dialID := t.nextID
+		t.dialCancel[dialID] = cancel
+		t.mu.Unlock()
+
+		conn, err := base(dctx, network, addr)
+
+		t.mu.Lock()
+		delete(t.dialCancel, dialID)
+		aborted := t.aborted
+		var tracked *trackedRealtimeConn
+		if err == nil && !aborted {
+			t.nextID++
+			connID := t.nextID
+			tracked = &trackedRealtimeConn{Conn: conn, tracker: t, id: connID}
+			t.conns[connID] = tracked
+		}
+		t.mu.Unlock()
+		cancel()
+
+		if err != nil {
+			return nil, err
+		}
+		if aborted {
+			_ = conn.SetDeadline(time.Now())
+			_ = conn.Close()
+			return nil, context.Canceled
+		}
+		return tracked, nil
+	}
+}
+
+func (t *realtimeConnTracker) untrack(id uint64) {
+	t.mu.Lock()
+	delete(t.conns, id)
+	t.mu.Unlock()
+}
+
+func (t *realtimeConnTracker) abort() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.aborted {
+		t.mu.Unlock()
+		return
+	}
+	t.aborted = true
+	cancels := make([]context.CancelFunc, 0, len(t.dialCancel))
+	for _, fn := range t.dialCancel {
+		cancels = append(cancels, fn)
+	}
+	clear(t.dialCancel)
+	conns := make([]*trackedRealtimeConn, 0, len(t.conns))
+	for _, tc := range t.conns {
+		conns = append(conns, tc)
+	}
+	clear(t.conns)
+	t.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	now := time.Now()
+	for _, tc := range conns {
+		tc.abort(now)
+	}
+}
+
+type trackedRealtimeConn struct {
+	net.Conn
+	tracker *realtimeConnTracker
+	id      uint64
+	once    sync.Once
+}
+
+func (c *trackedRealtimeConn) abort(now time.Time) {
+	_ = c.Conn.SetDeadline(now)
+	_ = c.Close()
+}
+
+func (c *trackedRealtimeConn) Close() error {
+	var err error
+	c.once.Do(func() {
+		c.tracker.untrack(c.id)
+		err = c.Conn.Close()
+	})
+	return err
+}
+
+type realtimeTeardown struct {
+	cancel  context.CancelFunc
+	tracker *realtimeConnTracker
+	client  *cgo.Client
+}
+
+func (td realtimeTeardown) cancelContext() {
+	if td.cancel != nil {
+		td.cancel()
+	}
+}
+
+func (td realtimeTeardown) abortAndClose() {
+	if td.tracker != nil {
+		td.tracker.abort()
+	}
+	if td.client != nil {
+		td.client.Close()
+	}
+}
+
+func (td realtimeTeardown) run() {
+	td.cancelContext()
+	td.abortAndClose()
+}
+
+func subscribeNodeOverviewPair(client *cgo.Client, c *core, nodeID string, isClosed func() bool, onOverviewSub func(cgo.SubscribedEvent)) []*cgo.Subscription {
 	var created []*cgo.Subscription
 	overviewCh := realtime.NodeOverviewChannel(nodeID)
 	for _, ch := range []string{overviewCh, realtime.NodeWorksChannel(nodeID)} {
@@ -35,11 +183,17 @@ func subscribeNodeOverviewPair(client *cgo.Client, c *core, nodeID string, onOve
 			continue
 		}
 		sub.OnPublication(func(e cgo.PublicationEvent) {
+			if isClosed != nil && isClosed() {
+				return
+			}
 			if len(e.Data) > 0 {
 				c.emit("node_event", string(e.Data))
 			}
 		})
 		sub.OnSubscribed(func(e cgo.SubscribedEvent) {
+			if isClosed != nil && isClosed() {
+				return
+			}
 			if isOverview && onOverviewSub != nil {
 				onOverviewSub(e)
 				return
@@ -54,13 +208,16 @@ func subscribeNodeOverviewPair(client *cgo.Client, c *core, nodeID string, onOve
 	return created
 }
 
-func subscribeChatPair(client *cgo.Client, c *core, nodeID, chatID string, onChatSub func(cgo.SubscribedEvent)) []*cgo.Subscription {
+func subscribeChatPair(client *cgo.Client, c *core, nodeID, chatID string, isClosed func() bool, onChatSub func(cgo.SubscribedEvent)) []*cgo.Subscription {
 	var created []*cgo.Subscription
 	if chatSub, err := client.NewSubscription(realtime.NodeChatChannel(nodeID, chatID), cgo.SubscriptionConfig{
 		Positioned:  true,
 		Recoverable: true,
 	}); err == nil {
 		chatSub.OnPublication(func(e cgo.PublicationEvent) {
+			if isClosed != nil && isClosed() {
+				return
+			}
 			if len(e.Data) == 0 {
 				return
 			}
@@ -76,6 +233,9 @@ func subscribeChatPair(client *cgo.Client, c *core, nodeID, chatID string, onCha
 			c.emit("chat_event", `{"nodeId":`+strconv.Quote(nodeID)+`,"chatId":`+strconv.Quote(chatID)+`,"event":`+string(e.Data)+`}`)
 		})
 		chatSub.OnSubscribed(func(e cgo.SubscribedEvent) {
+			if isClosed != nil && isClosed() {
+				return
+			}
 			if onChatSub != nil {
 				onChatSub(e)
 				return
@@ -90,6 +250,9 @@ func subscribeChatPair(client *cgo.Client, c *core, nodeID, chatID string, onCha
 
 	if liveSub, err := client.NewSubscription(realtime.NodeLiveChannel(nodeID, chatID)); err == nil {
 		liveSub.OnPublication(func(e cgo.PublicationEvent) {
+			if isClosed != nil && isClosed() {
+				return
+			}
 			if len(e.Data) > 0 {
 				c.emit("run_progress", `{"nodeId":`+strconv.Quote(nodeID)+`,"chatId":`+strconv.Quote(chatID)+`,"event":`+string(e.Data)+`}`)
 			}
@@ -116,16 +279,22 @@ type directPeerRealtime struct {
 	reconcileChatOnSub         atomic.Bool
 	reconcileChatUntilUnixNano atomic.Int64
 	startedAtUnixNano          atomic.Int64
+	closed                     atomic.Bool
 
 	mu             sync.Mutex
-	closed         bool
+	subMu          sync.Mutex
 	client         *cgo.Client
+	tracker        *realtimeConnTracker
 	overviewActive bool
 	overviewSubs   []*cgo.Subscription
 	chatID         string
 	chatSubs       []*cgo.Subscription
 	cancel         context.CancelFunc
 	reconnect      chan struct{}
+}
+
+func (dr *directPeerRealtime) isClosed() bool {
+	return dr == nil || dr.closed.Load()
 }
 
 func newDirectPeerRealtime(c *core, st p.ClientState, nodeID string) *directPeerRealtime {
@@ -155,6 +324,9 @@ func (dr *directPeerRealtime) enableResumeReconcile() {
 }
 
 func (dr *directPeerRealtime) onOverviewSubscribed(e cgo.SubscribedEvent) {
+	if dr.isClosed() {
+		return
+	}
 	if e.WasRecovering && !e.Recovered {
 		dr.reconcileFullRefreshOnSub.Store(false)
 		dr.reconcileOverviewOnSub.Store(false)
@@ -172,10 +344,13 @@ func (dr *directPeerRealtime) onOverviewSubscribed(e cgo.SubscribedEvent) {
 }
 
 func (dr *directPeerRealtime) onChatSubscribed(chatID string, e cgo.SubscribedEvent) {
+	if dr.isClosed() {
+		return
+	}
 	dr.mu.Lock()
 	current := dr.chatID
 	dr.mu.Unlock()
-	if current != chatID {
+	if current != chatID || dr.isClosed() {
 		return
 	}
 	if e.WasRecovering && !e.Recovered {
@@ -201,33 +376,61 @@ func (dr *directPeerRealtime) IsViaRelay() bool {
 }
 
 func (dr *directPeerRealtime) SetOverviewActive(active bool) {
+	dr.subMu.Lock()
+	defer dr.subMu.Unlock()
+
 	dr.mu.Lock()
-	defer dr.mu.Unlock()
-	if dr.closed || dr.overviewActive == active {
+	if dr.closed.Load() || dr.overviewActive == active {
+		dr.mu.Unlock()
 		return
 	}
 	dr.overviewActive = active
-	if dr.client == nil {
+	client := dr.client
+	var oldSubs []*cgo.Subscription
+	needSubscribe := false
+	if client != nil {
+		if active {
+			needSubscribe = len(dr.overviewSubs) == 0
+		} else {
+			oldSubs = dr.overviewSubs
+			dr.overviewSubs = nil
+		}
+	}
+	dr.mu.Unlock()
+
+	if client == nil {
 		return
 	}
 	if active {
-		if len(dr.overviewSubs) == 0 {
-			dr.overviewSubs = subscribeNodeOverviewPair(dr.client, dr.core, dr.nodeID, dr.onOverviewSubscribed)
+		if !needSubscribe {
+			return
+		}
+		subs := subscribeNodeOverviewPair(client, dr.core, dr.nodeID, dr.isClosed, dr.onOverviewSubscribed)
+		dr.mu.Lock()
+		keep := !dr.closed.Load() && dr.client == client && dr.overviewActive
+		if keep {
+			dr.overviewSubs = subs
+		}
+		dr.mu.Unlock()
+		if !keep {
+			for _, s := range subs {
+				_ = s.Unsubscribe()
+				_ = client.RemoveSubscription(s)
+			}
 		}
 		return
 	}
-	for _, s := range dr.overviewSubs {
+	for _, s := range oldSubs {
 		_ = s.Unsubscribe()
-		_ = dr.client.RemoveSubscription(s)
+		_ = client.RemoveSubscription(s)
 	}
-	dr.overviewSubs = nil
 }
 
 func (dr *directPeerRealtime) Start(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
 	dr.startedAtUnixNano.Store(time.Now().UnixNano())
 	dr.mu.Lock()
-	if dr.closed {
+	if dr.closed.Load() {
 		dr.mu.Unlock()
 		cancel()
 		return
@@ -244,55 +447,85 @@ func (dr *directPeerRealtime) Reconnect() {
 	}
 }
 
-func (dr *directPeerRealtime) Close() {
+// detach synchronously seals dr against further callbacks and claims its active
+// cancel/tracker/client handles for lock-free teardown outside core.mu.
+func (dr *directPeerRealtime) detach() (realtimeTeardown, bool) {
+	if dr == nil {
+		return realtimeTeardown{}, false
+	}
 	dr.mu.Lock()
-	if dr.closed {
+	if dr.closed.Swap(true) {
 		dr.mu.Unlock()
-		return
+		return realtimeTeardown{}, false
 	}
 	dr.connected.Store(false)
-	dr.closed = true
-	cancel := dr.cancel
-	client := dr.client
+	td := realtimeTeardown{
+		cancel:  dr.cancel,
+		tracker: dr.tracker,
+		client:  dr.client,
+	}
+	dr.cancel = nil
+	dr.tracker = nil
 	dr.client = nil
 	dr.overviewSubs = nil
 	dr.chatSubs = nil
 	dr.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if client != nil {
-		client.Close()
+	return td, true
+}
+
+func (dr *directPeerRealtime) Close() {
+	if td, ok := dr.detach(); ok {
+		td.run()
 	}
 }
 
 func (dr *directPeerRealtime) WatchChat(chatID string) {
+	dr.subMu.Lock()
+	defer dr.subMu.Unlock()
+
 	dr.mu.Lock()
-	defer dr.mu.Unlock()
-	if dr.closed || dr.chatID == chatID {
+	if dr.closed.Load() || dr.chatID == chatID {
+		dr.mu.Unlock()
 		return
 	}
 	dr.chatID = chatID
-	if dr.client == nil {
+	client := dr.client
+	oldSubs := dr.chatSubs
+	dr.chatSubs = nil
+	if client != nil && chatID != "" && dr.connected.Load() && !dr.overviewActive {
+		// When the node overview channel is inactive, reconcile once on chat
+		// subscription. When overviewSub is already live and connected, normal
+		// chat switches already receive committed overview signals and initiate
+		// their own single chat load without needing a synthetic second reset.
+		dr.reconcileChatUntilUnixNano.Store(0)
+		dr.reconcileChatOnSub.Store(true)
+	}
+	dr.mu.Unlock()
+
+	if client == nil {
 		return
 	}
-	for _, s := range dr.chatSubs {
+	for _, s := range oldSubs {
 		_ = s.Unsubscribe()
-		_ = dr.client.RemoveSubscription(s)
+		_ = client.RemoveSubscription(s)
 	}
-	dr.chatSubs = nil
-	if chatID != "" {
-		if dr.connected.Load() && !dr.overviewActive {
-			// When the node overview channel is inactive, reconcile once on chat
-			// subscription. When overviewSub is already live and connected, normal
-			// chat switches already receive committed overview signals and initiate
-			// their own single chat load without needing a synthetic second reset.
-			dr.reconcileChatUntilUnixNano.Store(0)
-			dr.reconcileChatOnSub.Store(true)
+	if chatID == "" || dr.isClosed() {
+		return
+	}
+	subs := subscribeChatPair(client, dr.core, dr.nodeID, chatID, dr.isClosed, func(e cgo.SubscribedEvent) {
+		dr.onChatSubscribed(chatID, e)
+	})
+	dr.mu.Lock()
+	keep := !dr.closed.Load() && dr.client == client && dr.chatID == chatID
+	if keep {
+		dr.chatSubs = subs
+	}
+	dr.mu.Unlock()
+	if !keep {
+		for _, s := range subs {
+			_ = s.Unsubscribe()
+			_ = client.RemoveSubscription(s)
 		}
-		dr.chatSubs = subscribeChatPair(dr.client, dr.core, dr.nodeID, chatID, func(e cgo.SubscribedEvent) {
-			dr.onChatSubscribed(chatID, e)
-		})
 	}
 }
 
@@ -356,11 +589,12 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 		}
 
 		currentGrant := target.Grant
+		tracker := newRealtimeConnTracker()
 
 		var errCount atomic.Int32
 		client := cgo.NewJsonClient(target.URL, cgo.Config{
 			TLSConfig:          target.TLSConfig,
-			NetDialContext:     target.DialContext,
+			NetDialContext:     tracker.wrapDial(target.DialContext),
 			Proxy:              target.Proxy,
 			HandshakeTimeout:   10 * time.Second,
 			ReadTimeout:        12 * time.Second,
@@ -374,6 +608,9 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			},
 		})
 		client.OnConnecting(func(e cgo.ConnectingEvent) {
+			if dr.isClosed() {
+				return
+			}
 			if e.Code == realtime.DisconnectInvalidated.Code {
 				needsFullRefresh.Store(true)
 			}
@@ -382,15 +619,22 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			}
 		})
 		client.OnConnected(func(_ cgo.ConnectedEvent) {
+			if dr.isClosed() {
+				return
+			}
 			errCount.Store(0)
 			if !dr.connected.Swap(true) {
 				go dr.core.reconcileRealtimeRoutes()
 			}
 			if needsFullRefresh.Swap(false) {
 				dr.mu.Lock()
+				closed := dr.closed.Load()
 				overviewActive := dr.overviewActive
 				hasActiveChat := dr.chatID != ""
 				dr.mu.Unlock()
+				if closed {
+					return
+				}
 				if overviewActive {
 					dr.reconcileOverviewOnSub.Store(false)
 					dr.reconcileFullRefreshOnSub.Store(true)
@@ -406,6 +650,9 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			}
 		})
 		client.OnError(func(_ cgo.ErrorEvent) {
+			if dr.isClosed() {
+				return
+			}
 			// Fail over pinned LAN targets quickly so Host IP changes or Wi-Fi
 			// departure switch to Relay in ~2-4s, while giving Relay sockets
 			// enough in-place retries to preserve Centrifuge stream recovery
@@ -420,6 +667,9 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			}
 		})
 		client.OnDisconnected(func(_ cgo.DisconnectedEvent) {
+			if dr.isClosed() {
+				return
+			}
 			// centrifuge-go emits OnDisconnected only on terminal disconnect
 			// (e.g. DisconnectInvalidToken=3500 or server DisconnectUser=3503); re-probe
 			// HostInfo immediately to detect revocation or recover.
@@ -431,53 +681,78 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			}
 		})
 
+		dr.subMu.Lock()
 		dr.mu.Lock()
-		if dr.closed {
+		if dr.closed.Load() {
 			dr.mu.Unlock()
+			dr.subMu.Unlock()
+			tracker.abort()
 			client.Close()
 			return
 		}
 		dr.client = client
-		if dr.overviewActive {
-			dr.overviewSubs = subscribeNodeOverviewPair(client, dr.core, dr.nodeID, dr.onOverviewSubscribed)
+		dr.tracker = tracker
+		overviewActive := dr.overviewActive
+		chatID := dr.chatID
+		dr.mu.Unlock()
+
+		var initOverviewSubs, initChatSubs []*cgo.Subscription
+		if overviewActive {
+			initOverviewSubs = subscribeNodeOverviewPair(client, dr.core, dr.nodeID, dr.isClosed, dr.onOverviewSubscribed)
 		}
-		if dr.chatID != "" {
-			chatID := dr.chatID
-			dr.chatSubs = subscribeChatPair(client, dr.core, dr.nodeID, chatID, func(e cgo.SubscribedEvent) {
+		if chatID != "" {
+			initChatSubs = subscribeChatPair(client, dr.core, dr.nodeID, chatID, dr.isClosed, func(e cgo.SubscribedEvent) {
 				dr.onChatSubscribed(chatID, e)
 			})
 		}
+		dr.mu.Lock()
+		if dr.closed.Load() || dr.client != client {
+			dr.mu.Unlock()
+			dr.subMu.Unlock()
+			tracker.abort()
+			client.Close()
+			return
+		}
+		dr.overviewSubs = initOverviewSubs
+		dr.chatSubs = initChatSubs
 		dr.mu.Unlock()
+		dr.subMu.Unlock()
 
 		_ = client.Connect()
 		delay = time.Second
 
 		select {
 		case <-ctx.Done():
-			dr.detachClient(client)
+			dr.detachClient(client, tracker)
 			return
 		case <-cycleCh:
 			needsFullRefresh.Store(true)
-			dr.detachClient(client)
+			dr.detachClient(client, tracker)
 		case <-dr.reconnect:
 			needsFullRefresh.Store(true)
-			dr.detachClient(client)
+			dr.detachClient(client, tracker)
 			delay = time.Second
 		}
 	}
 }
 
-func (dr *directPeerRealtime) detachClient(client *cgo.Client) {
+func (dr *directPeerRealtime) detachClient(client *cgo.Client, tracker *realtimeConnTracker) {
 	changed := dr.connected.Swap(false)
 	dr.mu.Lock()
-	if dr.client == client {
+	owned := dr.client == client
+	if owned {
 		dr.client = nil
+		dr.tracker = nil
 		dr.overviewSubs = nil
 		dr.chatSubs = nil
 	}
+	closed := dr.closed.Load()
 	dr.mu.Unlock()
-	client.Close()
-	if changed {
+	if owned {
+		tracker.abort()
+		client.Close()
+	}
+	if changed && !closed {
 		go dr.core.reconcileRealtimeRoutes()
 	}
 }
