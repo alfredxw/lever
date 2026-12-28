@@ -1673,30 +1673,50 @@ extension LeverStore {
         scheduleTargetedIndexSync(deviceId: deviceId)
     }
 
+    func fetchComparisonScopeInfo(
+        deviceId: String,
+        agentId: String,
+        chatId: String?
+    ) async -> ComparisonScopeInfo {
+        guard let sPath = spacePath, hasNativeOwner(deviceId) else {
+            return ComparisonScopeInfo(hasGitRepo: false, dirty: false, headShort: nil, hasSetup: false)
+        }
+        let query = (chatId?.isEmpty == false) ? "?chatId=\(urlEncode(chatId!))" : ""
+        do {
+            return try await bridge.request(
+                "GET",
+                path: "\(sPath)/nodes/\(deviceId)/agents/\(urlEncode(agentId))/comparison-info\(query)"
+            )
+        } catch {
+            return ComparisonScopeInfo(hasGitRepo: false, dirty: false, headShort: nil, hasSetup: false)
+        }
+    }
+
     func createComparison(
         deviceId: String,
         agentId: String,
         chatId: String?,
         isPrivate: Bool,
-        agentIds: [String],
+        contenders: [ComparisonContenderPayload],
+        mode: String,
         sharedScope: Bool,
-        selections: [String: ComparisonSelectionPayload]?,
         text: String,
         attachmentIds: [String]?,
         references: [MessageReference]?
     ) async throws -> ComparisonRecord {
         guard let sPath = spacePath else { throw LeverCoreError.message(L("尚未连接工作区", "Workspace not connected")) }
-        guard hasNativeOwner(deviceId) else { throw LeverCoreError.message(L("当前设备暂不支持多 Agent 对比", "Multi-agent comparison is not supported on this device")) }
+        guard hasNativeOwner(deviceId) else { throw LeverCoreError.message(L("当前设备暂不支持多模型对比", "Comparison is not supported on this device")) }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasAttachments = !(attachmentIds ?? []).isEmpty
         guard !trimmed.isEmpty || hasAttachments else { throw LeverCoreError.message(L("请输入消息内容或添加附件", "Enter a message or add an attachment")) }
-        guard agentIds.count >= 2 else { throw LeverCoreError.message(L("请至少选择 2 个 Agent 进行对比", "Select at least 2 Agents to compare")) }
+        guard contenders.count >= 2 else { throw LeverCoreError.message(L("请至少选择 2 个方案进行对比", "Select at least 2 contenders to compare")) }
 
+        let contenderSig = contenders.map { "\($0.agentId):\($0.selection.provider):\($0.selection.model)" }
         let fingerprint = comparisonRetryFingerprint(
             deviceId: deviceId,
             agentId: agentId,
             chatId: chatId,
-            agentIds: agentIds,
+            agentIds: [mode] + contenderSig,
             text: trimmed,
             attachmentIds: attachmentIds
         )
@@ -1705,9 +1725,11 @@ extension LeverStore {
             commandId: cmdId,
             chatId: chatId ?? "",
             agentId: (chatId == nil || chatId?.isEmpty == true) ? agentId : nil,
-            agentIds: agentIds,
-            sharedScope: sharedScope ? true : nil,
-            selections: selections?.isEmpty == false ? selections : nil,
+            agentIds: nil,
+            contenders: contenders,
+            mode: mode,
+            sharedScope: (mode == "chat" && sharedScope) ? true : nil,
+            selections: nil,
             text: trimmed,
             attachmentIds: (attachmentIds?.isEmpty == false) ? attachmentIds : nil,
             references: (references?.isEmpty == false) ? references : nil
@@ -1729,17 +1751,69 @@ extension LeverStore {
             throw error
         }
         Haptics.success()
+        upsertCachedComparison(deviceId: deviceId, isPrivate: isPrivate, comparison: created)
         let key = chatKey(deviceId: deviceId, chatId: created.chatId, isPrivate: isPrivate)
-        var existing = comparisonsByChatKey[key] ?? []
-        if !existing.contains(where: { $0.id == created.id }) {
-            existing.append(created)
-            comparisonsByChatKey[key] = existing.sorted { $0.sequence < $1.sequence }
-            invalidateChatCache(forKey: key)
-        }
         await refreshChatByKey(key)
         await loadComparisonResults(deviceId: deviceId, comparisonId: created.id)
         scheduleTargetedIndexSync(deviceId: deviceId)
         return created
+    }
+
+    func preflightAdoptComparison(
+        deviceId: String,
+        comparisonId: String,
+        sessionId: String
+    ) async throws -> ComparisonAdoptPreflight {
+        guard let sPath = spacePath else { throw LeverCoreError.message(L("尚未连接工作区", "Workspace not connected")) }
+        return try await bridge.request(
+            "GET",
+            path: "\(sPath)/nodes/\(deviceId)/comparisons/\(urlEncode(comparisonId))/adopt-preflight?sessionId=\(urlEncode(sessionId))"
+        )
+    }
+
+    func adoptComparison(
+        deviceId: String,
+        comparisonId: String,
+        chatId: String,
+        isPrivate: Bool,
+        sessionId: String,
+        strategy: String? = nil
+    ) async throws -> ComparisonRecord {
+        guard let sPath = spacePath else { throw LeverCoreError.message(L("尚未连接工作区", "Workspace not connected")) }
+        let updated: ComparisonRecord = try await bridge.request(
+            "POST",
+            path: "\(sPath)/nodes/\(deviceId)/comparisons/\(urlEncode(comparisonId))/adopt",
+            body: ComparisonAdoptBody(sessionId: sessionId, strategy: strategy)
+        )
+        Haptics.success()
+        upsertCachedComparison(deviceId: deviceId, isPrivate: isPrivate, comparison: updated)
+        let key = chatKey(deviceId: deviceId, chatId: updated.chatId.isEmpty ? chatId : updated.chatId, isPrivate: isPrivate)
+        await loadComparisonResults(deviceId: deviceId, comparisonId: comparisonId, silent: true)
+        await refreshChatByKey(key)
+        scheduleTargetedIndexSync(deviceId: deviceId)
+        return updated
+    }
+
+    func discardComparison(
+        deviceId: String,
+        comparisonId: String,
+        chatId: String,
+        isPrivate: Bool
+    ) async throws -> ComparisonRecord {
+        guard let sPath = spacePath else { throw LeverCoreError.message(L("尚未连接工作区", "Workspace not connected")) }
+        struct EmptyDiscardBody: Encodable {}
+        let updated: ComparisonRecord = try await bridge.request(
+            "POST",
+            path: "\(sPath)/nodes/\(deviceId)/comparisons/\(urlEncode(comparisonId))/discard",
+            body: EmptyDiscardBody()
+        )
+        Haptics.success()
+        upsertCachedComparison(deviceId: deviceId, isPrivate: isPrivate, comparison: updated)
+        let key = chatKey(deviceId: deviceId, chatId: updated.chatId.isEmpty ? chatId : updated.chatId, isPrivate: isPrivate)
+        await loadComparisonResults(deviceId: deviceId, comparisonId: comparisonId, silent: true)
+        await refreshChatByKey(key)
+        scheduleTargetedIndexSync(deviceId: deviceId)
+        return updated
     }
 
     // MARK: - /after Waitable Runs Helpers (Desktop waitRuns.ts Parity)

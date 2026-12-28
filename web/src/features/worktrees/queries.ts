@@ -70,7 +70,12 @@ export function useWorkingCopyOptions(
 }
 
 export function availableGroup(copy?: WorkingCopy) {
-  return copy?.state === "ready" && !copy.archived && !copy.error;
+  return (
+    copy?.state === "ready" &&
+    !copy.archived &&
+    !copy.error &&
+    !copy.comparisonId
+  );
 }
 
 export function checkoutName(

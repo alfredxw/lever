@@ -549,18 +549,26 @@ fun ChatDetailScreen(
                                 )
                             }
                             is TimelineEntry.ComparisonCard -> {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(colors.surface)
-                                        .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
-                                        .padding(12.dp),
-                                ) {
-                                    Text(L("多模型对比 (${entry.comparison.sessionIds.size})", "Multi-Model Comparison (${entry.comparison.sessionIds.size})"), style = MaterialTheme.typography.labelMedium, color = colors.inkSecondary)
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(entry.comparison.message.input, style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary, maxLines = 3)
-                                }
+                                ComparisonTimelineCard(
+                                    comparison = entry.comparison,
+                                    deviceId = route.deviceId,
+                                    isPrivate = route.isPrivate,
+                                    canMutate = canMutatePeer && agent?.archived != true,
+                                    store = store,
+                                    state = state,
+                                    onOpenTopic = { topicId, targetAgentId, targetChatId ->
+                                        LeverHaptics.light(view)
+                                        store.openTopic(
+                                            TopicRoute(
+                                                deviceId = route.deviceId,
+                                                agentId = targetAgentId,
+                                                chatId = targetChatId,
+                                                isPrivate = route.isPrivate,
+                                                topicId = topicId,
+                                            ),
+                                        )
+                                    },
+                                )
                             }
                             is TimelineEntry.ContextResetDivider -> {
                                 val latestResetId = timeline.mainSession?.contextResets?.lastOrNull()?.id

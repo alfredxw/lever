@@ -114,6 +114,8 @@ data class LeverUiState(
     val activeDrawer: AgentDrawerData = AgentDrawerData(),
     val loadingChatKeys: Set<String> = emptySet(),
     val loadingOlderKeys: Set<String> = emptySet(),
+    val comparisonResultsByKey: Map<String, List<ComparisonResultItem>> = emptyMap(),
+    val loadingComparisonKeys: Set<String> = emptySet(),
     val topicErrorByKey: Map<String, String> = emptyMap(),
     val hasMoreMainByKey: Map<String, Boolean> = emptyMap(),
     val hasMoreTopicByKey: Map<String, Boolean> = emptyMap(),
@@ -1438,6 +1440,101 @@ class LeverStore(context: Context) {
             "$space/nodes/$deviceId/sessions/${enc(sessionId)}/evidences?key=${enc(evidenceKey)}",
         )
         applySessionEvidencesInPlace(deviceId, chatId, isPrivate, sessionId, updated)
+        updated
+    }
+
+    fun comparisonKey(deviceId: String, comparisonId: String): String = "$deviceId:$comparisonId"
+
+    suspend fun loadComparisonResults(deviceId: String, comparisonId: String, silent: Boolean = false) {
+        val space = _state.value.spacePath ?: return
+        val key = comparisonKey(deviceId, comparisonId)
+        if (!silent) {
+            _state.update { it.copy(loadingComparisonKeys = it.loadingComparisonKeys + key) }
+        }
+        try {
+            val resp = LeverBridge.request<PeerComparisonResponse>(
+                "GET",
+                "$space/nodes/$deviceId/comparisons/${enc(comparisonId)}?steps=lazy",
+            )
+            val reqsByRun = resp.requests.orEmpty().map { it.toRecord() }.groupBy { it.runId.orEmpty() }
+            val items = resp.results.map { entry ->
+                val runRec = entry.run.toRecord()
+                ComparisonResultItem(
+                    session = entry.session.toRecord(),
+                    run = runRec,
+                    requests = reqsByRun[runRec.id].orEmpty(),
+                    workingCopyState = entry.workingCopyState,
+                    workingCopyError = entry.workingCopyError,
+                )
+            }
+            _state.update {
+                it.copy(
+                    comparisonResultsByKey = it.comparisonResultsByKey + (key to items),
+                    loadingComparisonKeys = it.loadingComparisonKeys - key,
+                )
+            }
+        } catch (_: Throwable) {
+            _state.update { it.copy(loadingComparisonKeys = it.loadingComparisonKeys - key) }
+        }
+    }
+
+    suspend fun preflightAdoptComparison(
+        deviceId: String,
+        comparisonId: String,
+        sessionId: String,
+    ): Result<ComparisonAdoptPreflight> = runCatching {
+        val space = _state.value.spacePath ?: error(L("当前未连接空间", "Not connected to a space"))
+        LeverBridge.request<ComparisonAdoptPreflight>(
+            "GET",
+            "$space/nodes/$deviceId/comparisons/${enc(comparisonId)}/adopt-preflight?sessionId=${enc(sessionId)}",
+        )
+    }
+
+    private fun applyComparisonDecisionInPlace(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Boolean,
+        updated: ComparisonRecord,
+    ) {
+        val key = chatKey(deviceId, updated.chatId.ifEmpty { chatId }, isPrivate)
+        val existing = comparisonsByKey[key].orEmpty().filterNot { it.id == updated.id }
+        comparisonsByKey[key] = (existing + updated).sortedBy { it.sequence }
+        rebuildActiveTimeline()
+    }
+
+    suspend fun adoptComparison(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Boolean,
+        comparisonId: String,
+        sessionId: String,
+        strategy: String? = null,
+    ): Result<ComparisonRecord> = runCatching {
+        val space = _state.value.spacePath ?: error(L("当前未连接空间", "Not connected to a space"))
+        val updated = LeverBridge.requestTyped<ComparisonAdoptBody, ComparisonRecord>(
+            "POST",
+            "$space/nodes/$deviceId/comparisons/${enc(comparisonId)}/adopt",
+            ComparisonAdoptBody(sessionId = sessionId, strategy = strategy),
+        )
+        applyComparisonDecisionInPlace(deviceId, chatId, isPrivate, updated)
+        loadComparisonResults(deviceId, comparisonId, silent = true)
+        updated
+    }
+
+    suspend fun discardComparison(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Boolean,
+        comparisonId: String,
+    ): Result<ComparisonRecord> = runCatching {
+        val space = _state.value.spacePath ?: error(L("当前未连接空间", "Not connected to a space"))
+        val updated = LeverBridge.request<ComparisonRecord>(
+            "POST",
+            "$space/nodes/$deviceId/comparisons/${enc(comparisonId)}/discard",
+            "{}",
+        )
+        applyComparisonDecisionInPlace(deviceId, chatId, isPrivate, updated)
+        loadComparisonResults(deviceId, comparisonId, silent = true)
         updated
     }
 

@@ -1774,6 +1774,18 @@ export async function peerApi<T>(
     });
   }
 
+  if (httpMethod === "GET" && /^\/agents\/[^/]+\/comparison-info$/.test(pathname)) {
+    if (!peer.node.online) {
+      return { hasGitRepo: false, dirty: false, hasSetup: false } as T;
+    }
+    return rawRequest<T>(
+      nodeSubPath(peer.nodeId, path),
+      undefined,
+      "GET",
+      signal,
+    ).catch(() => ({ hasGitRepo: false, dirty: false, hasSetup: false }) as T);
+  }
+
   // 18. Default pass-through to /api/nodes/{nodeId}{path}
   return rawRequest<T>(nodeSubPath(peer.nodeId, path), body, httpMethod, signal);
 }

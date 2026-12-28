@@ -58,13 +58,18 @@ import {
   seedSentRunInCaches,
 } from "@/api/sendCache";
 import { canWriteHostNotes, useHost } from "@/api/hostContext";
-import { MaxComparisonAgents } from "@/api/types.gen";
+import {
+  MaxComparisonAgents,
+  MaxIsolatedComparisonContenders,
+} from "@/api/types.gen";
 import type {
   Agent,
   Attachment,
   ChatView,
   Comparison,
+  ComparisonContender,
   ComparisonInput,
+  ComparisonScopeInfo,
   ContextResetResult,
   Overview,
   Profile,
@@ -81,6 +86,7 @@ import {
   InputGroupButton,
 } from "@/components/ui/input-group";
 import { Toggle } from "@/components/ui/toggle";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { ErrorNotice } from "@/components/common";
 import { cn } from "@/lib/utils";
 import { Attachments, type PendingAttachmentUpload } from "./Attachments";
@@ -111,13 +117,17 @@ import { ComposerContext, KeepConversationOpen } from "./ComposerContext";
 import {
   clearSubmission,
   hasInput as hasDraftInput,
+  readSavedComparisonMode,
   recoverTopicLauncherDraft,
   readSubmission,
+  saveComparisonMode,
   saveComposerDraft,
   saveSubmission,
   useComposerDraft,
   useDraftScope,
+  type ComparisonModeChoice,
   type Draft,
+  type DraftComparisonSlot,
   type DraftSelection,
 } from "./composerDraft";
 import { useComposerModel } from "./useComposerModel";
@@ -137,7 +147,10 @@ import {
 import { QuotedMessage } from "./QuotedMessage";
 import { QueuedMessages } from "./QueuedMessages";
 import { hasDifferentModelSettings, steerModelHint } from "./steer";
-import { ComparisonPicker } from "./ComparisonPicker";
+import {
+  buildInitialComparisonSlots,
+  ComparisonPicker,
+} from "./ComparisonPicker";
 import { WaitRunPicker } from "./WaitRunPicker";
 import {
   defaultWaitRunIds,
@@ -414,14 +427,14 @@ export const Composer = memo(function Composer({
   const inlineSide = Boolean(
     canStartSide &&
       !draft.side &&
-      !draft.comparisonAgents &&
+      !draft.comparisonSlots &&
       sidePrefix.matched &&
       (sidePrefix.hasDelimiter ||
         draft.files.length > 0 ||
         Boolean(draft.quote)),
   );
   const sideMode = Boolean(
-    canStartSide && !draft.comparisonAgents && (draft.side || inlineSide),
+    canStartSide && !draft.comparisonSlots && (draft.side || inlineSide),
   );
   const effectivePrompt =
     sideMode && sidePrefix.matched
@@ -441,11 +454,56 @@ export const Composer = memo(function Composer({
         : "main";
   const selectionField =
     topicMode && !draft.editing ? "topicSelection" : "sessionSelection";
-  const comparisonAgents =
+  const comparisonSlots =
     topicMode && !sideMode && !draft.editing
-      ? draft.comparisonAgents
+      ? draft.comparisonSlots
       : undefined;
-  const shareScope = Boolean(comparisonAgents && draft.comparisonSharedScope);
+  const comparisonAgents = comparisonSlots
+    ? Array.from(new Set(comparisonSlots.map((slot) => slot.agentId)))
+    : undefined;
+  const comparisonScopeInfoQuery = useQuery({
+    queryKey: [
+      "comparison-scope-info",
+      host.id,
+      agentId,
+      draftAgentId ? "" : chatId,
+    ],
+    queryFn: ({ signal }) => {
+      const q = !draftAgentId && chatId
+        ? `?chatId=${encodeURIComponent(chatId)}`
+        : "";
+      return host.api<ComparisonScopeInfo>(
+        `/agents/${encodeURIComponent(agentId)}/comparison-info${q}`,
+        undefined,
+        "GET",
+        signal,
+      );
+    },
+    enabled: Boolean(comparisonSlots && host.capabilities.online && host.capabilities.canControl),
+    staleTime: 10_000,
+    retry: false,
+  });
+  const comparisonScopeInfo = comparisonScopeInfoQuery.data;
+  const canUseIsolatedWorktrees = Boolean(
+    comparisonScopeInfo?.hasGitRepo && host.capabilities.canControl,
+  );
+  const comparisonMode: ComparisonModeChoice = (() => {
+    if (!comparisonSlots) return "chat";
+    if (!canUseIsolatedWorktrees) return "chat";
+    if (draft.comparisonMode) return draft.comparisonMode;
+    const saved = readSavedComparisonMode();
+    if (saved) return saved;
+    return comparisonScopeInfo?.hasSetup ? "chat" : "worktree";
+  })();
+  const comparisonMaxSlots =
+    comparisonMode === "worktree"
+      ? MaxIsolatedComparisonContenders
+      : MaxComparisonAgents;
+  const shareScope = Boolean(
+    comparisonSlots &&
+      comparisonMode === "chat" &&
+      draft.comparisonSharedScope,
+  );
   const replaceRunId = draft.editing?.sent ? draft.editing.runId : undefined;
   const editingSent = !!replaceRunId;
   const [modelOpen, setModelOpen] = useState(false);
@@ -711,10 +769,43 @@ export const Composer = memo(function Composer({
       },
     }));
   }
-  const comparisonMessage = comparisonAgents && {
+  const comparisonOwnerSelection = draft.comparisonSelection ?? selection;
+  const inputProvider = (
+    comparisonSlots ? comparisonOwnerSelection : selection
+  ).provider;
+  const pendingComparison =
+    pending && ("contenders" in pending || "agentIds" in pending)
+      ? (pending as ComparisonInput)
+      : undefined;
+  const comparisonLookup = useComparisonModels(
+    agents,
+    comparisonSlots,
+    agentId,
+    comparisonOwnerSelection,
+    providers,
+    {
+      submitted:
+        comparisonSlots && pendingComparison?.contenders?.length === comparisonSlots.length
+          ? pendingComparison.contenders
+          : undefined,
+      sharedCwd:
+        shareScope || comparisonMode === "worktree" ? cwd : undefined,
+    },
+  );
+  const resolvedComparisonSlots = comparisonLookup.slots;
+  const comparisonContenders: ComparisonContender[] | undefined =
+    comparisonSlots &&
+    resolvedComparisonSlots.length === comparisonSlots.length &&
+    resolvedComparisonSlots.every((item) => item.available && item.selection)
+      ? resolvedComparisonSlots.map((item) => ({
+          agentId: item.agent.id,
+          selection: item.selection!,
+        }))
+      : undefined;
+  const comparisonMessage = comparisonSlots && {
     chatId: draftAgentId ? "" : chatId,
     ...(draftAgentId ? { agentId: draftAgentId } : {}),
-    agentIds: comparisonAgents,
+    mode: comparisonMode,
     ...(shareScope ? { sharedScope: true } : {}),
     text: prompt.text,
     attachmentIds: draft.files.map((file) => file.id),
@@ -724,47 +815,28 @@ export const Composer = memo(function Composer({
   // A retry reuses exactly what was sent, including pre-upgrade commands.
   const replayComparison =
     comparisonMessage &&
-    pending &&
-    "agentIds" in pending &&
+    pendingComparison &&
+    pendingComparison.contenders?.length === comparisonSlots?.length &&
     JSON.stringify({
-      ...pending,
+      ...pendingComparison,
       commandId: undefined,
+      contenders: undefined,
+      agentIds: undefined,
       selections: undefined,
     }) === JSON.stringify(comparisonMessage) &&
-    Object.entries(draft.comparisonModels ?? {}).every(([id, choice]) => {
-      const saved = pending.selections?.[id];
+    (comparisonSlots ?? []).every((slot, index) => {
+      const saved = pendingComparison.contenders?.[index];
+      const choice = slot.selection;
+      if (!saved || saved.agentId !== slot.agentId) return false;
+      if (!choice) return true;
       return (
-        saved &&
-        saved.provider === choice.provider &&
-        saved.permission === choice.permission &&
-        !hasDifferentModelSettings(saved, choice)
+        saved.selection.provider === choice.provider &&
+        saved.selection.permission === choice.permission &&
+        !hasDifferentModelSettings(saved.selection, choice)
       );
     })
-      ? pending
+      ? pendingComparison
       : undefined;
-  const comparisonOwnerSelection = draft.comparisonSelection ?? selection;
-  const inputProvider = (
-    comparisonAgents ? comparisonOwnerSelection : selection
-  ).provider;
-  const participants = useComparisonModels(
-    agents,
-    comparisonAgents,
-    agentId,
-    comparisonOwnerSelection,
-    providers,
-    {
-      overrides: draft.comparisonModels,
-      submitted: replayComparison?.selections,
-      sharedCwd: shareScope ? cwd : undefined,
-    },
-  );
-  const comparisonSelections = Object.fromEntries(
-    participants.flatMap(({ agent, available, selection }) =>
-      available && selection && comparisonAgents?.includes(agent.id)
-        ? [[agent.id, selection] as const]
-        : [],
-    ),
-  );
   const canStartComparison =
     !reply &&
     !fixedSession &&
@@ -772,8 +844,9 @@ export const Composer = memo(function Composer({
     !draft.editing &&
     !mapped.pending &&
     !archived &&
-    !comparisonAgents &&
-    agents.filter((agent) => !agent.archived).length >= 2;
+    !comparisonSlots &&
+    (agents.filter((agent) => !agent.archived).length >= 2 ||
+      (providers?.some((item) => item.available) ?? !runtimeUnavailable));
   const overview = useQuery({
     queryKey: ["overview"],
     queryFn: fetchLocalOverview,
@@ -938,10 +1011,9 @@ export const Composer = memo(function Composer({
   };
   const referenceError =
     hasLeverReferences &&
-    (comparisonAgents
-      ? participants.some(
-          ({ agent, capabilities }) =>
-            comparisonAgents.includes(agent.id) && capabilities?.mcp === false,
+    (comparisonSlots
+      ? resolvedComparisonSlots.some(
+          ({ capabilities }) => capabilities?.mcp === false,
         )
       : capabilities?.mcp === false)
       ? t("composer.unsupportedReferences")
@@ -1062,6 +1134,8 @@ export const Composer = memo(function Composer({
         side: undefined,
         topic: previousDraft.topic,
         workingCopyId: undefined,
+        comparisonSlots: undefined,
+        comparisonMode: undefined,
         comparisonAgents: undefined,
         comparisonSelection: undefined,
         comparisonModels: undefined,
@@ -1122,6 +1196,8 @@ export const Composer = memo(function Composer({
             side: undefined,
             topic: baseDraft.topic,
             workingCopyId: undefined,
+            comparisonSlots: undefined,
+            comparisonMode: undefined,
             comparisonAgents: undefined,
             comparisonSelection: undefined,
             comparisonModels: undefined,
@@ -1452,15 +1528,15 @@ export const Composer = memo(function Composer({
         : action.label,
     );
   const editLabel = editingSent ? "chat.resendEdit" : "queue.save";
-  const sendLabel = comparisonAgents
-    ? t("comparison.send", { count: comparisonAgents.length })
+  const sendLabel = comparisonSlots
+    ? t("comparison.send", { count: comparisonSlots.length })
     : !draft.editing && afterRunIds?.length
       ? t("after.send", { count: afterRunIds.length })
       : !draft.editing && defaultAction
         ? actionLabel(defaultAction)
         : t(draft.editing ? editLabel : "chat.send");
   const sendButtonText =
-    draft.editing || comparisonAgents
+    draft.editing || comparisonSlots
       ? sendLabel
       : afterRunIds !== undefined
         ? t("after.sendShort")
@@ -1470,7 +1546,7 @@ export const Composer = memo(function Composer({
     !effectivePrompt.text.trim() && !effectivePrompt.references.length;
   const bareSideCommand = Boolean(
     canStartSide &&
-      !draft.comparisonAgents &&
+      !draft.comparisonSlots &&
       sidePrefix.matched &&
       effectivePromptEmpty &&
       !draft.files.length &&
@@ -1523,7 +1599,7 @@ export const Composer = memo(function Composer({
       draft.files.length > 0 ||
       draft.quote ||
       prompt.references.length > 0 ||
-      draft.comparisonAgents
+      draft.comparisonSlots
     ) {
       return null;
     }
@@ -1777,23 +1853,30 @@ export const Composer = memo(function Composer({
       ? t("composer.modelUnsupportedImages")
       : "";
   const singleRootParticipant =
-    comparisonAgents && !replayComparison
-      ? participants.find(
+    comparisonSlots && !replayComparison
+      ? resolvedComparisonSlots.find(
           ({ agent, selection, capabilities }) =>
             selection &&
-            comparisonAgents.includes(agent.id) &&
             capabilities?.multiRoot === false &&
             !capabilities.directoryContext &&
-            (shareScope ? currentScope : agent.profile).roots.length > 1,
+            (shareScope || comparisonMode === "worktree"
+              ? currentScope
+              : agent.profile
+            ).roots.length > 1,
         )
       : undefined;
+  const comparisonLimitError =
+    comparisonSlots && comparisonSlots.length > comparisonMaxSlots
+      ? t("comparison.maxIsolated", { max: comparisonMaxSlots })
+      : "";
   const unsupported =
     referenceError ||
+    comparisonLimitError ||
     (singleRootParticipant &&
       t("comparison.unsupportedRoots", {
         name: singleRootParticipant.agent.name,
       })) ||
-    (comparisonAgents
+    (comparisonSlots
       ? ""
       : modelError ||
         permissionError ||
@@ -1826,7 +1909,10 @@ export const Composer = memo(function Composer({
   const directoryError =
     copyId && !copyAvailable && !copies.isPending
       ? t("worktrees.unavailable")
-      : staleFiles && (!comparisonAgents || (shareScope && !replayComparison))
+      : staleFiles &&
+          (!comparisonSlots ||
+            ((shareScope || comparisonMode === "worktree") &&
+              !replayComparison))
         ? t("worktrees.references")
         : "";
   const hasModel =
@@ -1849,11 +1935,10 @@ export const Composer = memo(function Composer({
     !afterError &&
     (afterRunIds === undefined || afterRunIds.length > 0) &&
     (!copyId || copyAvailable) &&
-    (comparisonAgents
-      ? comparisonAgents.length >= 2 &&
-        comparisonAgents.length <= MaxComparisonAgents &&
-        (!!replayComparison ||
-          comparisonAgents.every((id) => comparisonSelections[id]))
+    (comparisonSlots
+      ? comparisonSlots.length >= 2 &&
+        comparisonSlots.length <= comparisonMaxSlots &&
+        (!!replayComparison || Boolean(comparisonContenders))
       : hasModel) &&
     !sending &&
     !changeRunPermission.isPending &&
@@ -1900,6 +1985,8 @@ export const Composer = memo(function Composer({
         ...d,
         content: textPrompt(""),
         side: true,
+        comparisonSlots: undefined,
+        comparisonMode: undefined,
         comparisonAgents: undefined,
         comparisonModels: undefined,
       }));
@@ -1917,12 +2004,19 @@ export const Composer = memo(function Composer({
         ...(livePrompt.references.length
           ? { references: livePrompt.references }
           : {}),
-        selections: comparisonSelections,
+        contenders: comparisonContenders ?? [],
       };
       saveSubmission(draftKey, input);
       // Freeze resolved defaults too, so a later edit or retry starts from what was sent.
-      if (!replayComparison)
-        setDraft((d) => ({ ...d, comparisonModels: input.selections }));
+      if (!replayComparison && input.contenders?.length) {
+        setDraft((d) => ({
+          ...d,
+          comparisonSlots: (d.comparisonSlots ?? []).map((slot, index) => ({
+            ...slot,
+            selection: input.contenders?.[index]?.selection ?? slot.selection,
+          })),
+        }));
+      }
       send.mutate({ input });
       return;
     }
@@ -2308,6 +2402,8 @@ export const Composer = memo(function Composer({
         setDraft((d) => ({
           ...d,
           side: true,
+          comparisonSlots: undefined,
+          comparisonMode: undefined,
           comparisonAgents: undefined,
           comparisonModels: undefined,
         }));
@@ -2319,23 +2415,33 @@ export const Composer = memo(function Composer({
         resetContext.mutate(command === "new" ? "summary" : "clear");
       }
     } else if (command === "compare") {
-      if (comparisonAgents) {
+      if (comparisonSlots) {
         setDraft((d) => ({
           ...d,
+          comparisonSlots: undefined,
+          comparisonMode: undefined,
           comparisonAgents: undefined,
           comparisonModels: undefined,
         }));
       } else if (canStartComparison) {
+        const ownerSel = {
+          ...selection,
+          permission: nativePermission || undefined,
+        };
         setDraft((d) => ({
           ...d,
           topic: true,
           side: undefined,
           afterRunIds: undefined,
-          comparisonSelection: {
-            ...selection,
-            permission: nativePermission || undefined,
-          },
-          comparisonAgents: runtimeUnavailable ? [] : [agentId],
+          comparisonSelection: ownerSel,
+          comparisonSlots: buildInitialComparisonSlots(
+            agentId,
+            ownerSel,
+            providers,
+            runtimeUnavailable,
+          ),
+          comparisonMode: readSavedComparisonMode(),
+          comparisonAgents: undefined,
           comparisonModels: undefined,
           comparisonSharedScope: undefined,
         }));
@@ -2349,6 +2455,8 @@ export const Composer = memo(function Composer({
         setDraft((d) => ({
           ...d,
           topic: reply || fixedSession || d.editing || topicLauncher ? d.topic : true,
+          comparisonSlots: undefined,
+          comparisonMode: undefined,
           comparisonAgents: undefined,
           comparisonModels: undefined,
           afterRunIds: preselected,
@@ -2365,6 +2473,8 @@ export const Composer = memo(function Composer({
         ...d,
         topic: command === "topic",
         side: undefined,
+        comparisonSlots: undefined,
+        comparisonMode: undefined,
         comparisonAgents: undefined,
         comparisonModels: undefined,
       }));
@@ -2848,33 +2958,47 @@ export const Composer = memo(function Composer({
             )}
           </InputGroupAddon>
         )}
-        {comparisonAgents && (
+        {comparisonSlots && (
           <InputGroupAddon align="block-start">
             <ComparisonPicker
-              participants={participants}
-              selected={comparisonAgents}
+              slots={resolvedComparisonSlots}
+              agentOptions={comparisonLookup.agentOptions}
+              ownerId={agentId}
+              maxSlots={comparisonMaxSlots}
               disabled={sending}
               providers={providers}
+              dirtyBaseHead={
+                comparisonMode === "worktree" && comparisonScopeInfo?.dirty
+                  ? comparisonScopeInfo.headShort || "HEAD"
+                  : undefined
+              }
               onReturnToComposer={() => textbox.current?.focus()}
-              onModelChange={(id, choice) =>
+              onSlotModelChange={(slotId, choice) =>
                 setDraft((d) => ({
                   ...d,
-                  comparisonModels: {
-                    ...replayComparison?.selections,
-                    ...d.comparisonModels,
-                    [id]: choice,
-                  },
+                  comparisonSlots: (d.comparisonSlots ?? []).map((slot) =>
+                    slot.id === slotId ? { ...slot, selection: choice } : slot,
+                  ),
                 }))
               }
-              onChange={(comparisonAgents) =>
+              onAddSlot={(targetAgentId, choice) =>
                 setDraft((d) => ({
                   ...d,
-                  comparisonAgents,
-                  comparisonModels: Object.fromEntries(
-                    Object.entries({
-                      ...replayComparison?.selections,
-                      ...d.comparisonModels,
-                    }).filter(([id]) => comparisonAgents.includes(id)),
+                  comparisonSlots: [
+                    ...(d.comparisonSlots ?? []),
+                    {
+                      id: crypto.randomUUID(),
+                      agentId: targetAgentId,
+                      selection: choice,
+                    } satisfies DraftComparisonSlot,
+                  ],
+                }))
+              }
+              onRemoveSlot={(slotId) =>
+                setDraft((d) => ({
+                  ...d,
+                  comparisonSlots: (d.comparisonSlots ?? []).filter(
+                    (slot) => slot.id !== slotId,
                   ),
                 }))
               }
@@ -3194,7 +3318,7 @@ export const Composer = memo(function Composer({
                     </AnimatePresence>
                   </MotionInputGroupButton>
                 )}
-                {comparisonAgents && (
+                {comparisonSlots && (
                   <>
                     <InputGroupButton
                       variant="ghost"
@@ -3211,29 +3335,61 @@ export const Composer = memo(function Composer({
                     >
                       <Columns2 />
                     </InputGroupButton>
-                    <Toggle
-                      variant="outline"
-                      className="min-w-0 text-muted-foreground aria-pressed:text-foreground"
-                      aria-label={t("comparison.sharedScope")}
-                      title={[
-                        t("comparison.sharedScope"),
-                        primaryDirectory(session ?? profile),
-                      ].join("\n")}
-                      pressed={shareScope}
-                      disabled={sending}
-                      onPressedChange={(comparisonSharedScope) =>
-                        setDraft((d) => ({ ...d, comparisonSharedScope }))
-                      }
-                    >
-                      {shareScope ? (
-                        <Folder data-icon="inline-start" />
-                      ) : (
-                        <Folders data-icon="inline-start" />
+                    {canUseIsolatedWorktrees && (
+                      <ToggleGroup
+                        type="single"
+                        variant="segmented"
+                        size="sm"
+                        value={comparisonMode}
+                        disabled={sending}
+                        aria-label={t("comparison.mode")}
+                        onValueChange={(value) => {
+                          if (value !== "chat" && value !== "worktree") return;
+                          saveComparisonMode(value);
+                          setDraft((d) => ({
+                            ...d,
+                            comparisonMode: value,
+                          }));
+                        }}
+                      >
+                        <ToggleGroupItem value="chat">
+                          {t("comparison.modeChat")}
+                        </ToggleGroupItem>
+                        <ToggleGroupItem
+                          value="worktree"
+                          title={t("comparison.modeWorktreeHint")}
+                        >
+                          <GitBranch data-icon="inline-start" />
+                          {t("comparison.modeWorktree")}
+                        </ToggleGroupItem>
+                      </ToggleGroup>
+                    )}
+                    {comparisonMode === "chat" &&
+                      (comparisonAgents?.length ?? 0) > 1 && (
+                        <Toggle
+                          variant="outline"
+                          className="min-w-0 text-muted-foreground aria-pressed:text-foreground"
+                          aria-label={t("comparison.sharedScope")}
+                          title={[
+                            t("comparison.sharedScope"),
+                            primaryDirectory(session ?? profile),
+                          ].join("\n")}
+                          pressed={shareScope}
+                          disabled={sending}
+                          onPressedChange={(comparisonSharedScope) =>
+                            setDraft((d) => ({ ...d, comparisonSharedScope }))
+                          }
+                        >
+                          {shareScope ? (
+                            <Folder data-icon="inline-start" />
+                          ) : (
+                            <Folders data-icon="inline-start" />
+                          )}
+                          <span className="composer-action-detail truncate">
+                            {t("comparison.sharedScope")}
+                          </span>
+                        </Toggle>
                       )}
-                      <span className="composer-action-detail truncate">
-                        {t("comparison.sharedScope")}
-                      </span>
-                    </Toggle>
                   </>
                 )}
                 {afterRunIds !== undefined && (

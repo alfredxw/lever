@@ -62,7 +62,8 @@ struct ChatDetailView: View {
             _draftReferences = State(initialValue: draft.references)
             _draftAttachments = State(initialValue: draft.attachments.map(DraftAttachmentItem.fromPersisted))
             _afterRunIds = State(initialValue: draft.afterRunIds)
-            _comparisonAgentIds = State(initialValue: draft.comparisonAgents)
+            _comparisonSlots = State(initialValue: draft.effectiveComparisonSlots)
+            _comparisonMode = State(initialValue: draft.comparisonMode ?? ComparisonModePreference.saved() ?? "worktree")
             _comparisonSharedScope = State(initialValue: draft.comparisonSharedScope ?? false)
         } else {
             _composeNewTopic = State(initialValue: route.startWithNewTopic)
@@ -165,11 +166,12 @@ struct ChatDetailView: View {
     @State private var draftReferences: [MessageReference] = []
     @State private var afterRunIds: [String]? = nil
     @State private var showWaitRunPicker = false
-    @State private var comparisonAgentIds: [String]? = nil
+    @State private var comparisonSlots: [ComparisonDraftSlot]? = nil
+    @State private var comparisonMode: String = ComparisonModePreference.saved() ?? "worktree"
+    @State private var comparisonScopeInfo: ComparisonScopeInfo? = nil
     @State private var comparisonSharedScope = false
-    @State private var comparisonSelections: [String: ComparisonAgentSelection] = [:]
     @State private var showComparisonAgentPicker = false
-    @State private var comparisonModelPickerAgentId: String? = nil
+    @State private var comparisonModelPickerSlotId: String? = nil
     @State private var editingQueuedRun: ArchiveRecord? = nil
     @State private var editingSentRun: ArchiveRecord? = nil
     @State private var quotedMessage: MessageQuote? = nil
@@ -884,7 +886,16 @@ struct ChatDetailView: View {
     }
 
     private var isComparing: Bool {
-        comparisonAgentIds != nil && editingQueuedRun == nil
+        comparisonSlots != nil && editingQueuedRun == nil
+    }
+
+    private var effectiveComparisonMode: String {
+        guard comparisonScopeInfo?.hasGitRepo == true else { return "chat" }
+        return comparisonMode
+    }
+
+    private var comparisonMaxSlots: Int {
+        effectiveComparisonMode == "worktree" ? 4 : 16
     }
 
     private var canStartSide: Bool {
@@ -1656,9 +1667,8 @@ struct ChatDetailView: View {
             persistCurrentDraft(immediate: false)
         }
         .onChange(of: composeNewTopic) { _, newValue in
-            if !newValue && comparisonAgentIds != nil {
-                comparisonAgentIds = nil
-                comparisonSelections = [:]
+            if !newValue && comparisonSlots != nil {
+                comparisonSlots = nil
             }
             persistCurrentDraft(immediate: false)
         }
@@ -1674,7 +1684,23 @@ struct ChatDetailView: View {
         .onChange(of: sideModeEnabled) { _, _ in
             persistCurrentDraft(immediate: false)
         }
-        .onChange(of: comparisonAgentIds) { _, _ in
+        .onChange(of: comparisonSlots) { _, newValue in
+            persistCurrentDraft(immediate: false)
+            if newValue != nil {
+                Task {
+                    let info = await store.fetchComparisonScopeInfo(
+                        deviceId: route.deviceId,
+                        agentId: route.agentId,
+                        chatId: currentChatId
+                    )
+                    comparisonScopeInfo = info
+                    if ComparisonModePreference.saved() == nil {
+                        comparisonMode = (info.hasGitRepo && !info.hasSetup) ? "worktree" : "chat"
+                    }
+                }
+            }
+        }
+        .onChange(of: comparisonMode) { _, _ in
             persistCurrentDraft(immediate: false)
         }
         .onChange(of: comparisonSharedScope) { _, _ in
@@ -1755,25 +1781,28 @@ struct ChatDetailView: View {
         .sheet(isPresented: $showComparisonAgentPicker) {
             ComparisonAgentPickerSheet(
                 deviceId: route.deviceId,
+                ownerAgentId: route.agentId,
                 store: store,
                 agents: availableComparisonAgents,
-                selectedAgentIds: Binding(
-                    get: { comparisonAgentIds ?? [] },
-                    set: { comparisonAgentIds = $0 }
+                maxSlots: comparisonMaxSlots,
+                slots: Binding(
+                    get: { comparisonSlots ?? [] },
+                    set: { comparisonSlots = $0 }
                 )
             )
         }
         .sheet(isPresented: Binding(
-            get: { comparisonModelPickerAgentId != nil },
-            set: { if !$0 { comparisonModelPickerAgentId = nil } }
+            get: { comparisonModelPickerSlotId != nil },
+            set: { if !$0 { comparisonModelPickerSlotId = nil } }
         ), onDismiss: restoreComposerFocusAfterModelPicker) {
-            if let aid = comparisonModelPickerAgentId {
-                let targetAgent = store.agentRecord(deviceId: route.deviceId, agentId: aid)
-                let currentSel = comparisonSelections[aid]
+            if let slotId = comparisonModelPickerSlotId,
+               let slotIndex = comparisonSlots?.firstIndex(where: { $0.id == slotId }),
+               let slot = comparisonSlots?[slotIndex] {
+                let targetAgent = store.agentRecord(deviceId: route.deviceId, agentId: slot.agentId)
                 ModelPickerSheetView(
                     store: store,
                     deviceId: route.deviceId,
-                    agentId: aid,
+                    agentId: slot.agentId,
                     defaultProviderId: targetAgent?.provider,
                     defaultModelId: targetAgent?.model,
                     defaultEffort: targetAgent?.effort,
@@ -1781,45 +1810,40 @@ struct ChatDetailView: View {
                     defaultBadgeText: L("默认", "Default"),
                     fallbackAgent: targetAgent,
                     selectedProviderId: Binding(
-                        get: { comparisonSelections[aid]?.providerId },
+                        get: { comparisonSlots?.first(where: { $0.id == slotId })?.providerId },
                         set: { val in
-                            var s = comparisonSelections[aid] ?? ComparisonAgentSelection()
-                            s.providerId = val
-                            comparisonSelections[aid] = s
+                            guard let idx = comparisonSlots?.firstIndex(where: { $0.id == slotId }) else { return }
+                            comparisonSlots?[idx].providerId = val
                         }
                     ),
                     selectedModelId: Binding(
-                        get: { comparisonSelections[aid]?.modelId },
+                        get: { comparisonSlots?.first(where: { $0.id == slotId })?.modelId },
                         set: { val in
-                            var s = comparisonSelections[aid] ?? ComparisonAgentSelection()
-                            s.modelId = val
-                            comparisonSelections[aid] = s
+                            guard let idx = comparisonSlots?.firstIndex(where: { $0.id == slotId }) else { return }
+                            comparisonSlots?[idx].modelId = val
                         }
                     ),
                     selectedEffort: Binding(
-                        get: { comparisonSelections[aid]?.effort },
+                        get: { comparisonSlots?.first(where: { $0.id == slotId })?.effort },
                         set: { val in
-                            var s = comparisonSelections[aid] ?? ComparisonAgentSelection()
-                            s.effort = val
-                            comparisonSelections[aid] = s
+                            guard let idx = comparisonSlots?.firstIndex(where: { $0.id == slotId }) else { return }
+                            comparisonSlots?[idx].effort = val
                         }
                     ),
                     selectedSpeed: Binding(
-                        get: { comparisonSelections[aid]?.speed ?? currentSel?.speed },
+                        get: { comparisonSlots?.first(where: { $0.id == slotId })?.speed },
                         set: { val in
-                            var s = comparisonSelections[aid] ?? ComparisonAgentSelection()
-                            s.speed = val
-                            comparisonSelections[aid] = s
+                            guard let idx = comparisonSlots?.firstIndex(where: { $0.id == slotId }) else { return }
+                            comparisonSlots?[idx].speed = val
                         }
                     ),
                     showPermissionControl: true,
                     agentPermissionPolicy: targetAgent?.permission,
                     selectedPermission: Binding(
-                        get: { comparisonSelections[aid]?.permission },
+                        get: { comparisonSlots?.first(where: { $0.id == slotId })?.permission },
                         set: { val in
-                            var s = comparisonSelections[aid] ?? ComparisonAgentSelection()
-                            s.permission = val
-                            comparisonSelections[aid] = s
+                            guard let idx = comparisonSlots?.firstIndex(where: { $0.id == slotId }) else { return }
+                            comparisonSlots?[idx].permission = val
                         }
                     )
                 )
@@ -2786,28 +2810,30 @@ struct ChatDetailView: View {
                         }
                     )
                     .transition(.opacity)
-                } else if let compIds = comparisonAgentIds {
+                } else if let slots = comparisonSlots {
                     ComparisonComposerBar(
                         deviceId: route.deviceId,
+                        ownerAgentId: route.agentId,
                         store: store,
-                        selectedAgentIds: compIds,
+                        slots: slots,
                         availableAgents: availableComparisonAgents,
-                        selections: comparisonSelections,
+                        canUseWorktrees: comparisonScopeInfo?.hasGitRepo == true,
+                        scopeInfo: comparisonScopeInfo,
+                        maxSlots: comparisonMaxSlots,
+                        mode: $comparisonMode,
                         sharedScope: $comparisonSharedScope,
-                        onOpenAgentPicker: {
+                        onOpenSlotPicker: {
                             dismissComposerKeyboard()
                             showComparisonAgentPicker = true
                         },
-                        onPickModelForAgent: { aid in
-                            openComparisonModelPicker(for: aid)
+                        onPickModelForSlot: { sid in
+                            openComparisonModelPicker(for: sid)
                         },
-                        onRemoveAgent: { aid in
-                            comparisonAgentIds?.removeAll { $0 == aid }
-                            comparisonSelections.removeValue(forKey: aid)
+                        onRemoveSlot: { sid in
+                            comparisonSlots?.removeAll { $0.id == sid }
                         },
                         onClearMode: {
-                            comparisonAgentIds = nil
-                            comparisonSelections = [:]
+                            comparisonSlots = nil
                             comparisonSharedScope = false
                         }
                     )
@@ -2956,7 +2982,7 @@ struct ChatDetailView: View {
                     let hasUploadedFiles = draftAttachments.contains { $0.uploaded != nil }
                     let hasEffectiveText = !effectiveComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     let hasPayload = bareContextResetMode != nil || bareSideCommand || hasEffectiveText || hasUploadedFiles || quotedMessage != nil
-                    let comparisonReady = !isComparing || (comparisonAgentIds?.count ?? 0) >= 2
+                    let comparisonReady = !isComparing || ((comparisonSlots?.count ?? 0) >= 2 && (comparisonSlots?.count ?? 0) <= comparisonMaxSlots)
                     let canSend = !isSending && !isResettingContext && !hasUploading && hasPayload && comparisonReady
                     ComposerTrailingActionControls(
                         isSending: isSending,
@@ -3249,13 +3275,13 @@ struct ChatDetailView: View {
         showModelPicker = true
     }
 
-    private func openComparisonModelPicker(for agentId: String) {
+    private func openComparisonModelPicker(for slotId: String) {
         let shouldRestore = inputFocused || composerController.isFocused
         restoreFocusAfterModelPicker = shouldRestore
         if shouldRestore {
             isModelPickerTransitioning = true
         }
-        comparisonModelPickerAgentId = agentId
+        comparisonModelPickerSlotId = slotId
     }
 
     private func restoreComposerFocusAfterModelPicker() {
@@ -3267,7 +3293,7 @@ struct ChatDetailView: View {
             }
             return
         }
-        guard isVisible, !drawerController.isOpen, !showExpandedComposer, !showModelPicker, comparisonModelPickerAgentId == nil else {
+        guard isVisible, !drawerController.isOpen, !showExpandedComposer, !showModelPicker, comparisonModelPickerSlotId == nil else {
             isModelPickerTransitioning = false
             inputFocused = composerController.isFocused
             return
@@ -3447,7 +3473,9 @@ struct ChatDetailView: View {
             references: draftReferences,
             attachments: draftAttachments.compactMap(\.persisted),
             afterRunIds: afterRunIds,
-            comparisonAgents: comparisonAgentIds,
+            comparisonSlots: comparisonSlots,
+            comparisonMode: comparisonSlots != nil ? comparisonMode : nil,
+            comparisonAgents: nil,
             comparisonSharedScope: comparisonSharedScope ? true : nil,
             updatedAt: Date().timeIntervalSince1970,
             permission: cleanDraftPerm,
@@ -3477,9 +3505,9 @@ struct ChatDetailView: View {
             draftReferences = draft.references
             draftAttachments = draft.attachments.map(DraftAttachmentItem.fromPersisted)
             afterRunIds = draft.afterRunIds
-            comparisonAgentIds = draft.comparisonAgents
+            comparisonSlots = draft.effectiveComparisonSlots
+            comparisonMode = draft.comparisonMode ?? ComparisonModePreference.saved() ?? "worktree"
             comparisonSharedScope = draft.comparisonSharedScope ?? false
-            comparisonSelections = [:]
             if let dp = draft.permission?.trimmingCharacters(in: .whitespacesAndNewlines),
                !dp.isEmpty,
                (draft.composeNewTopic || isAllTopicsMode || chatId == nil) {
@@ -3496,9 +3524,8 @@ struct ChatDetailView: View {
             draftReferences = []
             draftAttachments = []
             afterRunIds = nil
-            comparisonAgentIds = nil
+            comparisonSlots = nil
             comparisonSharedScope = false
-            comparisonSelections = [:]
         }
         suggestionDismissed = false
     }
@@ -3912,8 +3939,7 @@ struct ChatDetailView: View {
     }
 
     private func startAfterMode() {
-        comparisonAgentIds = nil
-        comparisonSelections = [:]
+        comparisonSlots = nil
         comparisonSharedScope = false
         if afterRunIds == nil {
             let defaults = store.defaultWaitRunIds(from: waitableRunCandidates)
@@ -3927,15 +3953,46 @@ struct ChatDetailView: View {
         afterRunIds = nil
         sideModeEnabled = false
         composeNewTopic = true
-        if comparisonAgentIds == nil {
-            var initial = [route.agentId]
-            if let second = availableComparisonAgents.first(where: { $0.id != route.agentId }) {
-                initial.append(second.id)
+        if comparisonSlots == nil {
+            let providers = store.providerCatalogs(deviceId: route.deviceId, fallbackAgent: agentRecord)
+            let firstProvider = selectedProviderId ?? composerDefaults.providerId ?? agentRecord?.provider
+            var initial: [ComparisonDraftSlot] = [
+                ComparisonDraftSlot(
+                    id: UUID().uuidString.lowercased(),
+                    agentId: route.agentId,
+                    providerId: firstProvider,
+                    modelId: selectedModelId,
+                    effort: selectedEffort,
+                    speed: selectedSpeed,
+                    permission: selectedPermission
+                )
+            ]
+            if let second = providers.first(where: { $0.id != firstProvider }) {
+                initial.append(ComparisonDraftSlot(
+                    id: UUID().uuidString.lowercased(),
+                    agentId: route.agentId,
+                    providerId: second.id
+                ))
+            } else if let fallbackProv = providers.first?.id ?? firstProvider {
+                initial.append(ComparisonDraftSlot(
+                    id: UUID().uuidString.lowercased(),
+                    agentId: route.agentId,
+                    providerId: fallbackProv
+                ))
             }
-            comparisonAgentIds = initial
+            comparisonSlots = initial
+            Task {
+                let info = await store.fetchComparisonScopeInfo(
+                    deviceId: route.deviceId,
+                    agentId: route.agentId,
+                    chatId: currentChatId
+                )
+                comparisonScopeInfo = info
+                if ComparisonModePreference.saved() == nil {
+                    comparisonMode = (info.hasGitRepo && !info.hasSetup) ? "worktree" : "chat"
+                }
+            }
         }
-        dismissComposerKeyboard()
-        showComparisonAgentPicker = true
     }
 
     private func cancelSideMode(focusInline: Bool = true) {
@@ -3959,8 +4016,7 @@ struct ChatDetailView: View {
         } else if canStartSide {
             Haptics.light()
             sideModeEnabled = true
-            comparisonAgentIds = nil
-            comparisonSelections = [:]
+            comparisonSlots = nil
             comparisonSharedScope = false
             persistCurrentDraft(immediate: true)
             if focusInline {
@@ -4861,8 +4917,7 @@ struct ChatDetailView: View {
         }
         editingQueuedRun = run
         sideModeEnabled = false
-        comparisonAgentIds = nil
-        comparisonSelections = [:]
+        comparisonSlots = nil
         comparisonSharedScope = false
         composerText = run.text ?? ""
         composeNewTopic = run.operation == "topic"
@@ -4900,7 +4955,8 @@ struct ChatDetailView: View {
             draftReferences = prev.references
             draftAttachments = prev.attachments.map(DraftAttachmentItem.fromPersisted)
             afterRunIds = prev.afterRunIds
-            comparisonAgentIds = prev.comparisonAgents
+            comparisonSlots = prev.effectiveComparisonSlots
+            comparisonMode = prev.comparisonMode ?? ComparisonModePreference.saved() ?? "worktree"
             comparisonSharedScope = prev.comparisonSharedScope ?? false
         } else {
             restoreDraft(forChatId: currentChatId)
@@ -4921,34 +4977,36 @@ struct ChatDetailView: View {
         }
     }
 
-    private func buildComparisonSelections(for agentIds: [String]) -> [String: ComparisonSelectionPayload] {
-        var result: [String: ComparisonSelectionPayload] = [:]
-        for aid in agentIds {
-            let agent = store.agentRecord(deviceId: route.deviceId, agentId: aid)
-            let ov = comparisonSelections[aid]
+    private func buildComparisonContenders(for slots: [ComparisonDraftSlot]) -> [ComparisonContenderPayload] {
+        var result: [ComparisonContenderPayload] = []
+        for slot in slots {
+            let agent = store.agentRecord(deviceId: route.deviceId, agentId: slot.agentId)
             let providers = store.providerCatalogs(deviceId: route.deviceId, fallbackAgent: agent)
             let resolved = ResolvedComposerModel.resolve(
                 providers: providers,
                 fallbackAgent: agent,
-                selectedProviderId: ov?.providerId,
-                selectedModelId: ov?.modelId,
-                selectedEffort: ov?.effort,
-                selectedSpeed: ov?.speed,
+                selectedProviderId: slot.providerId,
+                selectedModelId: slot.modelId,
+                selectedEffort: slot.effort,
+                selectedSpeed: slot.speed,
                 defaultProviderId: agent?.provider,
                 defaultModelId: agent?.model,
                 defaultEffort: agent?.effort,
                 defaultSpeed: agent?.resolvedSpeed ?? ""
             )
             guard let providerId = resolved.providerId, !providerId.isEmpty else { continue }
-            result[aid] = ComparisonSelectionPayload(
-                provider: providerId,
-                model: resolved.modelId ?? "",
-                effort: resolved.effort ?? "",
-                fast: resolved.speed == "fast",
-                speed: resolved.speed.isEmpty ? nil : resolved.speed,
-                permission: (ov?.permission?.isEmpty == false) ? ov?.permission : nil,
-                modelName: resolved.modelName.isEmpty ? nil : resolved.modelName
-            )
+            result.append(ComparisonContenderPayload(
+                agentId: slot.agentId,
+                selection: ComparisonSelectionPayload(
+                    provider: providerId,
+                    model: resolved.modelId ?? "",
+                    effort: resolved.effort ?? "",
+                    fast: resolved.speed == "fast",
+                    speed: resolved.speed.isEmpty ? nil : resolved.speed,
+                    permission: (slot.permission?.isEmpty == false) ? slot.permission : nil,
+                    modelName: resolved.modelName.isEmpty ? nil : resolved.modelName
+                )
+            ))
         }
         return result
     }
@@ -5080,10 +5138,19 @@ struct ChatDetailView: View {
             return
         }
 
-        // 1. `/compare` multi-agent comparison submission
-        if let compAgents = comparisonAgentIds, editingQueuedRun == nil {
-            guard compAgents.count >= 2 else {
-                inlineError = L("请至少选择 2 个 Agent 进行对比", "Select at least 2 Agents to compare")
+        // 1. `/compare` multi-model / multi-agent comparison submission
+        if let compSlots = comparisonSlots, editingQueuedRun == nil {
+            guard compSlots.count >= 2 else {
+                inlineError = L("请至少选择 2 个方案进行对比", "Select at least 2 contenders to compare")
+                return
+            }
+            guard compSlots.count <= comparisonMaxSlots else {
+                inlineError = L("隔离实作最多同时对比 \(comparisonMaxSlots) 个方案", "Isolated mode supports up to \(comparisonMaxSlots) contenders")
+                return
+            }
+            let contenders = buildComparisonContenders(for: compSlots)
+            guard contenders.count == compSlots.count else {
+                inlineError = L("部分方案的模型暂不可用", "One or more selected models are unavailable")
                 return
             }
             Haptics.light()
@@ -5095,14 +5162,12 @@ struct ChatDetailView: View {
             let savedReferences = draftReferences
             let resolvedRefs = ComposerMediaHelper.resolveReferences(in: text, references: savedReferences)
             let savedSharedScope = comparisonSharedScope
-            let savedSelections = comparisonSelections
-            let selectionPayloads = buildComparisonSelections(for: compAgents)
+            let savedMode = effectiveComparisonMode
 
             composerText = ""
             draftAttachments = []
             draftReferences = []
-            comparisonAgentIds = nil
-            comparisonSelections = [:]
+            comparisonSlots = nil
             comparisonSharedScope = false
             store.clearComposerDraft(
                 forKey: sourceDraftKey,
@@ -5122,9 +5187,9 @@ struct ChatDetailView: View {
                         agentId: route.agentId,
                         chatId: targetChatId,
                         isPrivate: targetIsPrivate,
-                        agentIds: compAgents,
+                        contenders: contenders,
+                        mode: savedMode,
                         sharedScope: savedSharedScope,
-                        selections: selectionPayloads.count == compAgents.count ? selectionPayloads : nil,
                         text: text,
                         attachmentIds: uploadedIds.isEmpty ? nil : uploadedIds,
                         references: resolvedRefs.isEmpty ? nil : resolvedRefs
@@ -5146,9 +5211,8 @@ struct ChatDetailView: View {
                     composerText = rawText
                     draftAttachments = savedAttachments
                     draftReferences = savedReferences
-                    comparisonAgentIds = compAgents
+                    comparisonSlots = compSlots
                     comparisonSharedScope = savedSharedScope
-                    comparisonSelections = savedSelections
                     inlineError = error.localizedDescription
                 }
             }
@@ -5194,7 +5258,8 @@ struct ChatDetailView: View {
                         draftReferences = prev.references
                         draftAttachments = prev.attachments.map(DraftAttachmentItem.fromPersisted)
                         afterRunIds = prev.afterRunIds
-                        comparisonAgentIds = prev.comparisonAgents
+                        comparisonSlots = prev.effectiveComparisonSlots
+                        comparisonMode = prev.comparisonMode ?? ComparisonModePreference.saved() ?? "worktree"
                         comparisonSharedScope = prev.comparisonSharedScope ?? false
                     } else {
                         restoreDraft(forChatId: currentChatId)

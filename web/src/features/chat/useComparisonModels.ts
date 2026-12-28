@@ -1,9 +1,12 @@
-import { useQueries } from "@tanstack/react-query";
+import { useQueries, type UseQueryResult } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import type {
   Agent,
+  Catalog,
+  ComparisonContender,
   ComparisonSelection,
+  ProviderCapabilities,
   ProviderInfo,
   Selection,
 } from "@/api/types.gen";
@@ -14,6 +17,7 @@ import {
 } from "@/features/runtime/runtimePreferences";
 import { primaryDirectory } from "@/features/worktrees/scope";
 import { selectionSpeed, speedDisplayLabel } from "@/features/runtime/speed";
+import type { DraftComparisonSlot } from "./composerDraft";
 import { modelSelection, selectedModel } from "./useComposerModel";
 
 export function comparisonModelLabel(
@@ -41,39 +45,59 @@ export function comparisonModelLabel(
     .join(" · ");
 }
 
+export type ResolvedComparisonSlot = {
+  slot: DraftComparisonSlot;
+  agent: Agent;
+  available: boolean;
+  selection?: ComparisonSelection;
+  label: string;
+  choice: Selection;
+  catalog?: UseQueryResult<Catalog | null, Error>;
+  cwd: string;
+  selectionForProvider: (provider: string, previous?: Selection) => Selection;
+  capabilities?: ProviderCapabilities;
+};
+
+export type ResolvedComparisonAgent = {
+  agent: Agent;
+  available: boolean;
+  label: string;
+  defaultSelection: Selection;
+};
+
 export function useComparisonModels(
   agents: Agent[],
-  selected: string[] | undefined,
+  slots: DraftComparisonSlot[] | undefined,
   ownerId: string,
   ownerSelection: Selection,
   providers?: ProviderInfo[],
   options: {
-    overrides?: Record<string, Selection>;
-    submitted?: Record<string, ComparisonSelection>;
+    submitted?: ComparisonContender[];
     sharedCwd?: string;
   } = {},
 ) {
   const { t } = useTranslation();
-  const participants = selected ? agents : [];
+  const active = Boolean(slots);
   const preferences = useAgentRuntimePreferences(
-    participants.map((agent) => agent.id),
+    active ? agents.map((agent) => agent.id) : [],
   );
+  const prefByAgent = new Map(
+    agents.map((agent, index) => [agent.id, preferences[index]] as const),
+  );
+  const agentById = new Map(agents.map((agent) => [agent.id, agent] as const));
   const catalogs = new Map<
     string,
     ReturnType<typeof modelsQuery> & { enabled: boolean }
   >();
-  const candidates = participants.map((agent, index) => {
-    const preference = preferences[index];
+
+  const makeSelectorForAgent = (agent: Agent) => {
+    const preference = prefByAgent.get(agent.id);
     const profileSelection = agentProfileSelection(agent.profile);
-    const provider = agent.profile.provider;
-    const saved = options.submitted?.[agent.id];
-    function selectionForProvider(
-      provider: string,
-      previous?: Selection,
-    ): Selection {
+    return (provider: string, previous?: Selection): Selection => {
       if (previous) return previous;
-      if (agent.id === ownerId && provider === ownerSelection.provider)
+      if (agent.id === ownerId && provider === ownerSelection.provider) {
         return ownerSelection;
+      }
       if (provider === agent.profile.provider) return profileSelection;
       return {
         provider,
@@ -82,29 +106,40 @@ export function useComparisonModels(
         fast: false,
         ...preference?.models[provider],
       };
-    }
+    };
+  };
+
+  const slotCandidates = (slots ?? []).flatMap((slot, index) => {
+    const agent = agentById.get(slot.agentId);
+    if (!agent) return [];
+    const selectionForProvider = makeSelectorForAgent(agent);
+    const saved = options.submitted?.[index]?.selection;
     const choice =
       saved ??
-      options.overrides?.[agent.id] ??
-      (agent.id === ownerId ? ownerSelection : selectionForProvider(provider));
+      slot.selection ??
+      (agent.id === ownerId
+        ? ownerSelection
+        : selectionForProvider(agent.profile.provider));
     const runtime = providers?.find((item) => item.id === choice.provider);
     const cwd = options.sharedCwd ?? primaryDirectory(agent.profile);
     const key = JSON.stringify([choice.provider, cwd]);
-    if (selected?.includes(agent.id)) {
+    if (!catalogs.has(key)) {
       catalogs.set(key, {
         ...modelsQuery(choice.provider, cwd),
         enabled: !!runtime?.available && !saved,
       });
     }
-    return { agent, choice, runtime, key, saved, cwd, selectionForProvider };
+    return [{ slot, agent, choice, runtime, key, saved, cwd, selectionForProvider }];
   });
-  // Agents sharing a runtime and directory share its catalog discovery.
-  const results = useQueries({ queries: [...catalogs.values()] });
+
+  // Slots sharing a runtime and directory share a single catalog query.
+  const queryResults = useQueries({ queries: [...catalogs.values()] });
   const byKey = new Map(
-    [...catalogs.keys()].map((key, index) => [key, results[index]]),
+    [...catalogs.keys()].map((key, index) => [key, queryResults[index]]),
   );
-  return candidates.map(
-    ({ agent, choice, runtime, key, saved, cwd, selectionForProvider }) => {
+
+  const resolvedSlots: ResolvedComparisonSlot[] = slotCandidates.map(
+    ({ slot, agent, choice, runtime, key, saved, cwd, selectionForProvider }) => {
       const query = byKey.get(key);
       const model = selectedModel(choice, query?.data);
       let selection = saved;
@@ -134,12 +169,15 @@ export function useComparisonModels(
       else if (
         !available ||
         (query && !query.isPending && !query.data?.provisional)
-      )
+      ) {
         label += ` · ${t("comparison.agentUnavailable")}`;
-      else if (query) label += ` · ${t("common.loading")}`;
-      else if (choice.model && choice.effort)
+      } else if (query) {
+        label += ` · ${t("common.loading")}`;
+      } else if (choice.model && choice.effort) {
         label = comparisonModelLabel(t, runtimeName, choice);
+      }
       return {
+        slot,
         agent,
         available,
         selection,
@@ -152,4 +190,25 @@ export function useComparisonModels(
       };
     },
   );
+
+  const agentOptions: ResolvedComparisonAgent[] = active
+    ? agents.map((agent) => {
+        const selector = makeSelectorForAgent(agent);
+        const defaultSelection =
+          agent.id === ownerId
+            ? ownerSelection
+            : selector(agent.profile.provider);
+        const runtime = providers?.find(
+          (item) => item.id === defaultSelection.provider,
+        );
+        const available = !agent.archived && !!runtime?.available;
+        const runtimeName = runtime?.name ?? defaultSelection.provider;
+        const label = [runtimeName, defaultSelection.model]
+          .filter(Boolean)
+          .join(" · ");
+        return { agent, available, label, defaultSelection };
+      })
+    : [];
+
+  return { slots: resolvedSlots, agentOptions, makeSelectorForAgent };
 }

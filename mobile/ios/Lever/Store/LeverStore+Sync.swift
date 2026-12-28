@@ -7386,7 +7386,9 @@ extension LeverStore {
                 return ComparisonResultItem(
                     session: entry.session.record,
                     run: runRec,
-                    requests: reqsByRun[runRec.id] ?? []
+                    requests: reqsByRun[runRec.id] ?? [],
+                    workingCopyState: entry.workingCopyState,
+                    workingCopyError: entry.workingCopyError
                 )
             }
             await prewarmMarkdownNow(from: items.map(\.run), timeout: .milliseconds(200))
@@ -7407,12 +7409,19 @@ extension LeverStore {
             let cached = comparisonResultsByKey[key]
             let needsRefresh = cached == nil || cached!.contains { item in
                 let st = item.run.status
-                return isActiveRunStatus(st) || st == "queued" || st == "unverifiable" || st == "paused" || item.requests.contains { $0.status == "pending" }
+                return item.workingCopyState == "preparing" || isActiveRunStatus(st) || st == "queued" || st == "unverifiable" || st == "paused" || item.requests.contains { $0.status == "pending" }
             }
             guard needsRefresh else { continue }
             Task { [weak self] in
                 await self?.loadComparisonResults(deviceId: deviceId, comparisonId: comp.id, silent: cached != nil)
             }
         }
+    }
+
+    func upsertCachedComparison(deviceId: String, isPrivate: Bool, comparison: ComparisonRecord) {
+        let key = chatKey(deviceId: deviceId, chatId: comparison.chatId, isPrivate: isPrivate)
+        let merged = mergeComparisons(existing: comparisonsByChatKey[key] ?? [], incoming: [comparison])
+        comparisonsByChatKey[key] = merged
+        invalidateChatCache(forKey: key)
     }
 }

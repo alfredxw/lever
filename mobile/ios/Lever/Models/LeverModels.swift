@@ -386,11 +386,23 @@ struct ComposerDraft: Codable, Sendable, Equatable {
     var references: [MessageReference] = []
     var attachments: [PersistedDraftAttachment] = []
     var afterRunIds: [String]? = nil
+    var comparisonSlots: [ComparisonDraftSlot]? = nil
+    var comparisonMode: String? = nil
     var comparisonAgents: [String]? = nil
     var comparisonSharedScope: Bool? = nil
     var updatedAt: TimeInterval = 0
     var permission: String? = nil
     var permissionProvider: String? = nil
+
+    var effectiveComparisonSlots: [ComparisonDraftSlot]? {
+        if let slots = comparisonSlots { return slots }
+        if let agents = comparisonAgents {
+            return agents.enumerated().map { idx, aid in
+                ComparisonDraftSlot(id: "legacy-\(idx)-\(aid)", agentId: aid)
+            }
+        }
+        return nil
+    }
 
     var hasInput: Bool {
         text.hasNonWhitespace
@@ -400,7 +412,7 @@ struct ComposerDraft: Codable, Sendable, Equatable {
 
     func shouldPersist(isChatComposer: Bool) -> Bool {
         if hasInput { return true }
-        if side == true || afterRunIds != nil || comparisonAgents != nil { return true }
+        if side == true || afterRunIds != nil || comparisonSlots != nil || comparisonAgents != nil { return true }
         if isChatComposer && (composeNewTopic || workingCopyId != nil || permission != nil) { return true }
         return false
     }
@@ -413,6 +425,8 @@ struct ComposerDraft: Codable, Sendable, Equatable {
             && references == other.references
             && attachments == other.attachments
             && afterRunIds == other.afterRunIds
+            && comparisonSlots == other.comparisonSlots
+            && comparisonMode == other.comparisonMode
             && comparisonAgents == other.comparisonAgents
             && comparisonSharedScope == other.comparisonSharedScope
             && permission == other.permission
@@ -791,6 +805,16 @@ struct ComparisonOrigin: Codable, Sendable, Equatable, Hashable {
     let id: String
     let chatId: String
     let modelName: String?
+    let slotIndex: Int?
+    let isolated: Bool?
+}
+
+struct ComparisonDecision: Codable, Sendable, Equatable, Hashable {
+    let status: String
+    let winnerSessionId: String?
+    let strategy: String?
+    let decidedAt: String?
+    let cleanedWorktrees: Int?
 }
 
 struct ComparisonRecord: Codable, Sendable, Equatable, Identifiable {
@@ -799,9 +823,11 @@ struct ComparisonRecord: Codable, Sendable, Equatable, Identifiable {
     let sequence: Int64
     let sessionIds: [String]
     let message: RunItemMessage
+    let mode: String?
+    let decision: ComparisonDecision?
 }
 
-struct ComparisonSelectionPayload: Encodable, Sendable, Equatable {
+struct ComparisonSelectionPayload: Codable, Sendable, Equatable {
     var provider: String
     var model: String
     var effort: String
@@ -811,11 +837,28 @@ struct ComparisonSelectionPayload: Encodable, Sendable, Equatable {
     var modelName: String?
 }
 
+struct ComparisonContenderPayload: Codable, Sendable, Equatable {
+    var agentId: String
+    var selection: ComparisonSelectionPayload
+}
+
+struct ComparisonDraftSlot: Codable, Sendable, Equatable, Identifiable {
+    var id: String
+    var agentId: String
+    var providerId: String?
+    var modelId: String?
+    var effort: String?
+    var speed: String?
+    var permission: String?
+}
+
 struct ComparisonCreateBody: Encodable, Sendable {
     var commandId: String
     var chatId: String
     var agentId: String?
-    var agentIds: [String]
+    var agentIds: [String]?
+    var contenders: [ComparisonContenderPayload]?
+    var mode: String?
     var sharedScope: Bool?
     var selections: [String: ComparisonSelectionPayload]?
     var text: String
@@ -823,10 +866,37 @@ struct ComparisonCreateBody: Encodable, Sendable {
     var references: [MessageReference]?
 }
 
+struct ComparisonAdoptPreflight: Decodable, Sendable, Equatable {
+    let comparisonId: String
+    let sessionId: String
+    let canApplyToBase: Bool
+    let applyBlocker: String?
+    let canKeepWorktree: Bool
+    let keepBlocker: String?
+    let recommendedAction: String
+    let hasChanges: Bool
+    let filesChanged: Int?
+    let fastForward: Bool?
+}
+
+struct ComparisonAdoptBody: Encodable, Sendable {
+    var sessionId: String
+    var strategy: String?
+}
+
+struct ComparisonScopeInfo: Decodable, Sendable, Equatable {
+    let hasGitRepo: Bool
+    let dirty: Bool
+    let headShort: String?
+    let hasSetup: Bool
+}
+
 struct ComparisonResultItem: Equatable, Identifiable {
     let session: ArchiveRecord
     let run: ArchiveRecord
     let requests: [ArchiveRecord]
+    let workingCopyState: String?
+    let workingCopyError: String?
 
     var id: String { session.id }
 }
@@ -4533,6 +4603,8 @@ struct PeerComparisonResponse: Decodable {
     struct Item: Decodable {
         let session: PeerIndex.Session
         let run: PeerHistory.Run
+        let workingCopyState: String?
+        let workingCopyError: String?
     }
     let results: [Item]
     let requests: [PeerHistory.Request]?

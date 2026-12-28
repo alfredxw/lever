@@ -741,6 +741,18 @@ data class ComparisonOrigin(
     val id: String,
     val chatId: String = "",
     val modelName: String? = null,
+    val slotIndex: Int? = null,
+    val isolated: Boolean? = null,
+)
+
+@Immutable
+@Serializable
+data class ComparisonDecision(
+    val status: String = "",
+    val winnerSessionId: String? = null,
+    val strategy: String? = null,
+    val decidedAt: String? = null,
+    val cleanedWorktrees: Int? = null,
 )
 
 @Immutable
@@ -751,7 +763,62 @@ data class ComparisonRecord(
     val sequence: Long = 0L,
     val sessionIds: List<String> = emptyList(),
     val message: RunItemMessage = RunItemMessage(),
+    val mode: String? = null,
+    val decision: ComparisonDecision? = null,
 )
+
+@Immutable
+@Serializable
+data class ComparisonAdoptPreflight(
+    val comparisonId: String = "",
+    val sessionId: String = "",
+    val canApplyToBase: Boolean = false,
+    val applyBlocker: String? = null,
+    val canKeepWorktree: Boolean = false,
+    val keepBlocker: String? = null,
+    val recommendedAction: String = "",
+    val hasChanges: Boolean = false,
+    val filesChanged: Int? = null,
+    val fastForward: Boolean? = null,
+)
+
+@Serializable
+data class ComparisonAdoptBody(
+    val sessionId: String,
+    val strategy: String? = null,
+)
+
+@Immutable
+@Serializable
+data class ComparisonScopeInfo(
+    val hasGitRepo: Boolean = false,
+    val dirty: Boolean = false,
+    val headShort: String? = null,
+    val hasSetup: Boolean = false,
+)
+
+@Immutable
+data class ComparisonResultItem(
+    val session: ArchiveRecord,
+    val run: ArchiveRecord,
+    val requests: List<ArchiveRecord> = emptyList(),
+    val workingCopyState: String? = null,
+    val workingCopyError: String? = null,
+)
+
+@Serializable
+data class PeerComparisonResponse(
+    val results: List<Item> = emptyList(),
+    val requests: List<PeerHistory.Request>? = null,
+) {
+    @Serializable
+    data class Item(
+        val session: PeerIndex.Session,
+        val run: PeerHistory.Run,
+        val workingCopyState: String? = null,
+        val workingCopyError: String? = null,
+    )
+}
 
 @Immutable
 @Serializable

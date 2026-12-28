@@ -774,11 +774,29 @@ export interface PersonalChannelReceipt {
 // source: comparisons.go
 
 export const MaxComparisonAgents = 16;
+export const MaxIsolatedComparisonContenders = 4;
+export const ComparisonModeChat = "chat";
+export const ComparisonModeWorktree = "worktree";
+export const ComparisonDecisionAdopted = "adopted";
+export const ComparisonDecisionDiscarded = "discarded";
+export const ComparisonAdoptApplyToBase = "apply_to_base";
+export const ComparisonAdoptKeepWorktree = "keep_worktree";
+export const ComparisonAdoptTopic = "adopt_topic";
+/**
+ * ComparisonContender identifies one model/runtime slot in a comparison.
+ * Multiple contenders may share the same AgentID with different runtimes or models.
+ */
+export interface ComparisonContender {
+  agentId: string;
+  selection: ComparisonSelection;
+}
 export interface ComparisonInput {
   commandId: string;
   chatId: string;
   agentId?: string;
-  agentIds: string[];
+  agentIds?: string[];
+  contenders?: ComparisonContender[];
+  mode?: string;
   sharedScope?: boolean;
   selections?: { [key: string]: ComparisonSelection};
   text: string;
@@ -792,6 +810,13 @@ export interface ComparisonInput {
 export interface ComparisonSelection extends Selection {
   modelName?: string;
 }
+export interface ComparisonDecision {
+  status: string;
+  winnerSessionId?: string;
+  strategy?: string;
+  decidedAt: string;
+  cleanedWorktrees?: number /* int */;
+}
 /**
  * A comparison uses its first accepted run's position in the source Chat.
  * Each participant keeps an ordinary Topic session and its own transcript.
@@ -802,16 +827,45 @@ export interface Comparison {
   sequence: number /* int64 */;
   sessionIds: string[];
   message: Message;
+  mode?: string;
+  baseCommits?: { [key: string]: string};
+  decision?: ComparisonDecision;
 }
 export interface ComparisonOrigin {
   id: string;
   chatId: string;
   modelName?: string;
+  slotIndex?: number /* int */;
+  isolated?: boolean;
 }
 export interface ComparisonResult {
   session: Session;
   run: Run;
   requests?: Request[];
+  workingCopyState?: string;
+  workingCopyError?: string;
+}
+export interface ComparisonAdoptPreflight {
+  comparisonId: string;
+  sessionId: string;
+  canApplyToBase: boolean;
+  applyBlocker?: string;
+  canKeepWorktree: boolean;
+  keepBlocker?: string;
+  recommendedAction: string;
+  hasChanges: boolean;
+  filesChanged?: number /* int */;
+  fastForward?: boolean;
+}
+export interface ComparisonAdoptInput {
+  sessionId: string;
+  strategy?: string;
+}
+export interface ComparisonScopeInfo {
+  hasGitRepo: boolean;
+  dirty: boolean;
+  headShort?: string;
+  hasSetup: boolean;
 }
 
 //////////
@@ -4288,6 +4342,7 @@ export interface DirectoryGroup {
   name: string;
   archived: boolean;
   worktreeIds: string[];
+  comparisonId?: string;
 }
 /**
  * WorkingCopy is the directory group resolved against the current Scope.

@@ -1,31 +1,48 @@
 import SwiftUI
 
-// MARK: - Per-Agent Selection Override for `/compare`
+// MARK: - Remembered Comparison Mode
 
-struct ComparisonAgentSelection: Equatable {
-    var providerId: String?
-    var modelId: String?
-    var effort: String?
-    var speed: String?
-    var permission: String?
+enum ComparisonModePreference {
+    private static let key = "lever:comparison-mode"
+
+    static func saved() -> String? {
+        guard let raw = UserDefaults.standard.string(forKey: key),
+              raw == "chat" || raw == "worktree" else {
+            return nil
+        }
+        return raw
+    }
+
+    static func save(_ mode: String) {
+        guard mode == "chat" || mode == "worktree" else { return }
+        UserDefaults.standard.set(mode, forKey: key)
+    }
 }
 
 // MARK: - Inline Composer Bar for `/compare` (Desktop ComparisonPicker.tsx Parity)
 
 struct ComparisonComposerBar: View {
     let deviceId: String
+    let ownerAgentId: String
     let store: LeverStore
-    let selectedAgentIds: [String]
+    let slots: [ComparisonDraftSlot]
     let availableAgents: [ArchiveRecord]
-    let selections: [String: ComparisonAgentSelection]
+    let canUseWorktrees: Bool
+    let scopeInfo: ComparisonScopeInfo?
+    let maxSlots: Int
+    @Binding var mode: String
     @Binding var sharedScope: Bool
-    let onOpenAgentPicker: () -> Void
-    let onPickModelForAgent: (String) -> Void
-    let onRemoveAgent: (String) -> Void
+    let onOpenSlotPicker: () -> Void
+    let onPickModelForSlot: (String) -> Void
+    let onRemoveSlot: (String) -> Void
     let onClearMode: () -> Void
 
     private var agentById: [String: ArchiveRecord] {
         Dictionary(availableAgents.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private var mixedAgents: Bool {
+        Set(slots.map(\.agentId)).count > 1
     }
 
     var body: some View {
@@ -35,27 +52,37 @@ struct ComparisonComposerBar: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(LeverTheme.inkSecondary)
 
-                Text(L("多 Agent 对比", "Compare Agents"))
+                Text(L("多模型对比", "Compare"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(LeverTheme.inkPrimary)
 
-                Button {
-                    Haptics.light()
-                    sharedScope.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: sharedScope ? "checkmark.circle.fill" : "folder")
-                            .font(.system(size: 10.5))
-                        Text(L("共用当前目录", "Shared workspace"))
-                            .font(.system(size: 11, weight: .medium))
+                if canUseWorktrees {
+                    HStack(spacing: 2) {
+                        modeChip(title: L("纯对话", "Chat"), value: "chat", icon: nil)
+                        modeChip(title: L("隔离实作", "Worktree"), value: "worktree", icon: "arrow.triangle.branch")
                     }
-                    .padding(.horizontal, 7.5)
-                    .padding(.vertical, 3.5)
-                    .background(sharedScope ? LeverTheme.inkPrimary : LeverTheme.glassControlFill)
-                    .foregroundStyle(sharedScope ? LeverTheme.surface : LeverTheme.inkSecondary)
+                    .padding(2)
+                    .background(LeverTheme.glassControlFill)
                     .clipShape(Capsule())
+                } else if mixedAgents {
+                    Button {
+                        Haptics.light()
+                        sharedScope.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: sharedScope ? "checkmark.circle.fill" : "folder")
+                                .font(.system(size: 10.5))
+                            Text(L("共用当前目录", "Shared scope"))
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 3.5)
+                        .background(sharedScope ? LeverTheme.inkPrimary : LeverTheme.glassControlFill)
+                        .foregroundStyle(sharedScope ? LeverTheme.surface : LeverTheme.inkSecondary)
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
 
                 Spacer(minLength: 4)
 
@@ -68,37 +95,43 @@ struct ComparisonComposerBar: View {
                         .foregroundStyle(LeverTheme.inkTertiary)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(L("退出多 Agent 对比", "Exit Agent comparison"))
+                .accessibilityLabel(L("退出对比", "Exit comparison"))
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    ForEach(selectedAgentIds, id: \.self) { aid in
-                        let agent = agentById[aid]
-                        let label = resolvedModelLabel(for: aid, agent: agent)
+                    ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
+                        let agent = agentById[slot.agentId]
+                        let label = resolvedModelLabel(for: slot, agent: agent)
                         HStack(spacing: 4) {
                             Button {
                                 Haptics.light()
-                                onPickModelForAgent(aid)
+                                onPickModelForSlot(slot.id)
                             } label: {
                                 HStack(spacing: 5) {
-                                    AgentAvatarView(
-                                        name: agent?.title ?? aid,
-                                        avatar: agent?.avatar,
-                                        avatarSpec: agent?.avatarSpec,
-                                        deviceId: deviceId,
-                                        store: store,
-                                        seed: "\(deviceId):\(aid)",
-                                        size: 18
-                                    )
-                                    Text(agent?.title ?? aid)
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(LeverTheme.inkPrimary)
-                                        .lineLimit(1)
+                                    if mixedAgents {
+                                        AgentAvatarView(
+                                            name: agent?.title ?? slot.agentId,
+                                            avatar: agent?.avatar,
+                                            avatarSpec: agent?.avatarSpec,
+                                            deviceId: deviceId,
+                                            store: store,
+                                            seed: "\(deviceId):\(slot.agentId)",
+                                            size: 18
+                                        )
+                                        Text(agent?.title ?? slot.agentId)
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .foregroundStyle(LeverTheme.inkPrimary)
+                                            .lineLimit(1)
+                                    } else {
+                                        Text("#\(index + 1)")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(LeverTheme.inkSecondary)
+                                    }
                                     if !label.isEmpty {
                                         Text(label)
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(LeverTheme.inkTertiary)
+                                            .font(.system(size: 11.5, weight: mixedAgents ? .regular : .medium))
+                                            .foregroundStyle(mixedAgents ? LeverTheme.inkTertiary : LeverTheme.inkPrimary)
                                             .lineLimit(1)
                                     }
                                     Image(systemName: "chevron.down")
@@ -110,7 +143,7 @@ struct ComparisonComposerBar: View {
 
                             Button {
                                 Haptics.light()
-                                onRemoveAgent(aid)
+                                onRemoveSlot(slot.id)
                             } label: {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 8.5, weight: .bold))
@@ -119,35 +152,46 @@ struct ComparisonComposerBar: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        .padding(.leading, 4)
+                        .padding(.leading, mixedAgents ? 4 : 8)
                         .padding(.trailing, 6)
                         .padding(.vertical, 3.5)
                         .background(LeverTheme.glassControlFill)
                         .clipShape(Capsule())
                     }
 
-                    Button {
-                        Haptics.light()
-                        onOpenAgentPicker()
-                    } label: {
-                        HStack(spacing: 3.5) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 10, weight: .bold))
-                            Text(L("添加 Agent", "Add Agent"))
-                                .font(.system(size: 11.5, weight: .semibold))
+                    if slots.count < maxSlots {
+                        Button {
+                            Haptics.light()
+                            onOpenSlotPicker()
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text(L("添加模型", "Add"))
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 4.5)
+                            .background(LeverTheme.glassControlFill)
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .clipShape(Capsule())
                         }
-                        .padding(.horizontal, 8.5)
-                        .padding(.vertical, 4.5)
-                        .background(LeverTheme.glassControlFill)
-                        .foregroundStyle(LeverTheme.inkPrimary)
-                        .clipShape(Capsule())
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
 
-            if selectedAgentIds.count < 2 {
-                Text(L("至少选择 2 个 Agent 进行对比", "Select at least 2 Agents to compare"))
+            if mode == "worktree", scopeInfo?.dirty == true {
+                let head = scopeInfo?.headShort ?? "HEAD"
+                Text(L("将基于当前 HEAD (\(head)) 启动隔离 Worktree，不影响当前未提交改动", "Starts from HEAD (\(head)) in isolated worktrees without touching local edits"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+            } else if slots.count < 2 {
+                Text(L("至少选择 2 个方案进行对比", "Select at least 2 contenders to compare"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(LeverTheme.approvalAmber)
+            } else if slots.count > maxSlots {
+                Text(L("隔离实作最多同时对比 \(maxSlots) 个方案", "Isolated mode supports up to \(maxSlots) contenders"))
                     .font(.system(size: 11))
                     .foregroundStyle(LeverTheme.approvalAmber)
             }
@@ -155,99 +199,172 @@ struct ComparisonComposerBar: View {
         .padding(.bottom, 2)
     }
 
-    private func resolvedModelLabel(for agentId: String, agent: ArchiveRecord?) -> String {
-        let ov = selections[agentId]
+    @ViewBuilder
+    private func modeChip(title: String, value: String, icon: String?) -> some View {
+        let selected = mode == value
+        Button {
+            Haptics.light()
+            mode = value
+            ComparisonModePreference.save(value)
+        } label: {
+            HStack(spacing: 3) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+                Text(title)
+                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
+            }
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 3)
+            .background(selected ? LeverTheme.inkPrimary : Color.clear)
+            .foregroundStyle(selected ? LeverTheme.surface : LeverTheme.inkSecondary)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func resolvedModelLabel(for slot: ComparisonDraftSlot, agent: ArchiveRecord?) -> String {
         let providers = store.providerCatalogs(deviceId: deviceId, fallbackAgent: agent)
         let resolved = ResolvedComposerModel.resolve(
             providers: providers,
             fallbackAgent: agent,
-            selectedProviderId: ov?.providerId,
-            selectedModelId: ov?.modelId,
-            selectedEffort: ov?.effort,
-            selectedSpeed: ov?.speed,
+            selectedProviderId: slot.providerId,
+            selectedModelId: slot.modelId,
+            selectedEffort: slot.effort,
+            selectedSpeed: slot.speed,
             defaultProviderId: agent?.provider,
             defaultModelId: agent?.model,
             defaultEffort: agent?.effort,
             defaultSpeed: agent?.resolvedSpeed ?? ""
         )
-        return resolved.modelName.isEmpty ? "" : compactModelDisplayName(resolved.modelName)
+        let provName = providers.first(where: { $0.id == resolved.providerId })?.name ?? resolved.providerId ?? ""
+        let model = resolved.modelName.isEmpty ? "" : compactModelDisplayName(resolved.modelName)
+        return [provName, model].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 
-// MARK: - Comparison Agent Picker Sheet
+// MARK: - Comparison Contender Picker Sheet
 
 struct ComparisonAgentPickerSheet: View {
     let deviceId: String
+    let ownerAgentId: String
     let store: LeverStore
     let agents: [ArchiveRecord]
-    @Binding var selectedAgentIds: [String]
+    let maxSlots: Int
+    @Binding var slots: [ComparisonDraftSlot]
     @Environment(\.dismiss) private var dismiss
 
-    private let maxAgents = 16
-    private var selectedSet: Set<String> { Set(selectedAgentIds) }
+    private var ownerAgent: ArchiveRecord? {
+        agents.first(where: { $0.id == ownerAgentId })
+    }
+
+    private var availableProviders: [ProviderCatalog] {
+        store.providerCatalogs(deviceId: deviceId, fallbackAgent: ownerAgent)
+    }
+
+    private var otherAgents: [ArchiveRecord] {
+        agents.filter { $0.id != ownerAgentId }
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    ForEach(agents) { agent in
-                        let checked = selectedSet.contains(agent.id)
-                        let disabled = !checked && selectedAgentIds.count >= maxAgents
-                        Button {
-                            Haptics.light()
-                            if checked {
-                                selectedAgentIds.removeAll { $0 == agent.id }
-                            } else if selectedAgentIds.count < maxAgents {
-                                selectedAgentIds.append(agent.id)
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                                    .font(.system(size: 19))
-                                    .foregroundStyle(checked ? LeverTheme.inkPrimary : LeverTheme.inkTertiary)
-
-                                AgentAvatarView(
-                                    name: agent.title ?? agent.id,
-                                    avatar: agent.avatar,
-                                    avatarSpec: agent.avatarSpec,
-                                    deviceId: deviceId,
-                                    store: store,
-                                    seed: "\(deviceId):\(agent.id)",
-                                    size: 30
-                                )
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(agent.title ?? agent.id)
+                if !availableProviders.isEmpty {
+                    Section {
+                        ForEach(availableProviders, id: \.id) { provider in
+                            let disabled = slots.count >= maxSlots
+                            Button {
+                                Haptics.light()
+                                guard slots.count < maxSlots else { return }
+                                slots.append(ComparisonDraftSlot(
+                                    id: UUID().uuidString.lowercased(),
+                                    agentId: ownerAgentId,
+                                    providerId: provider.id
+                                ))
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.system(size: 18))
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                    Text(provider.name)
                                         .font(.system(size: 14.5, weight: .medium))
                                         .foregroundStyle(LeverTheme.inkPrimary)
-                                        .lineLimit(1)
-                                    let modelText = [agent.provider, agent.model.map(compactModelDisplayName)]
-                                        .compactMap { $0 }
-                                        .filter { !$0.isEmpty }
-                                        .joined(separator: " · ")
-                                    if !modelText.isEmpty {
-                                        Text(modelText)
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(LeverTheme.inkTertiary)
-                                            .lineLimit(1)
-                                    }
+                                    Spacer()
                                 }
-                                Spacer(minLength: 4)
+                                .opacity(disabled ? 0.45 : 1)
+                                .contentShape(Rectangle())
                             }
-                            .opacity(disabled ? 0.45 : 1)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            .disabled(disabled)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(disabled)
+                    } header: {
+                        Text(L("当前 Agent 再加模型（已选 \(slots.count)/\(maxSlots)）", "Add model on current Agent (\(slots.count)/\(maxSlots))"))
                     }
-                } header: {
-                    Text(L("已选 \(selectedAgentIds.count) 个 Agent（至少 2 个，最多 \(maxAgents) 个）", "\(selectedAgentIds.count) selected (min 2, max \(maxAgents))"))
+                }
+
+                if !otherAgents.isEmpty {
+                    Section {
+                        ForEach(otherAgents) { agent in
+                            let disabled = slots.count >= maxSlots
+                            Button {
+                                Haptics.light()
+                                guard slots.count < maxSlots else { return }
+                                slots.append(ComparisonDraftSlot(
+                                    id: UUID().uuidString.lowercased(),
+                                    agentId: agent.id
+                                ))
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "plus.circle")
+                                        .font(.system(size: 18))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+
+                                    AgentAvatarView(
+                                        name: agent.title ?? agent.id,
+                                        avatar: agent.avatar,
+                                        avatarSpec: agent.avatarSpec,
+                                        deviceId: deviceId,
+                                        store: store,
+                                        seed: "\(deviceId):\(agent.id)",
+                                        size: 30
+                                    )
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(agent.title ?? agent.id)
+                                            .font(.system(size: 14.5, weight: .medium))
+                                            .foregroundStyle(LeverTheme.inkPrimary)
+                                            .lineLimit(1)
+                                        let modelText = [agent.provider, agent.model.map(compactModelDisplayName)]
+                                            .compactMap { $0 }
+                                            .filter { !$0.isEmpty }
+                                            .joined(separator: " · ")
+                                        if !modelText.isEmpty {
+                                            Text(modelText)
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(LeverTheme.inkTertiary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer(minLength: 4)
+                                }
+                                .opacity(disabled ? 0.45 : 1)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(disabled)
+                        }
+                    } header: {
+                        Text(L("其他 Agent", "Other Agents"))
+                    }
                 }
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(LeverTheme.canvas)
-            .navigationTitle(L("选择对比 Agent", "Compare Agents"))
+            .navigationTitle(L("添加对比方案", "Add Contender"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -263,7 +380,7 @@ struct ComparisonAgentPickerSheet: View {
     }
 }
 
-// MARK: - Comparison Timeline Card (Desktop ComparisonMessage.tsx Parity)
+// MARK: - Comparison Timeline Card (Outcome-First Verdict & Adoption)
 
 struct ComparisonCardView: View {
     let comparison: ComparisonRecord
@@ -277,6 +394,8 @@ struct ComparisonCardView: View {
     let onRunAction: (String, String, String) -> Void
 
     @State private var selectedSessionId: String?
+    @State private var isMutatingDecision = false
+    @State private var blockedPreflight: ComparisonAdoptPreflight? = nil
 
     private var results: [ComparisonResultItem] {
         store.comparisonResults(deviceId: deviceId, comparisonId: comparison.id)
@@ -290,8 +409,19 @@ struct ComparisonCardView: View {
         store.comparisonError(deviceId: deviceId, comparisonId: comparison.id)
     }
 
+    private var isWorktreeMode: Bool {
+        comparison.mode == "worktree"
+    }
+
+    private var decision: ComparisonDecision? {
+        comparison.decision
+    }
+
     private var activeResult: ComparisonResultItem? {
         if let sid = selectedSessionId, let match = results.first(where: { $0.session.id == sid }) {
+            return match
+        }
+        if let win = decision?.winnerSessionId, let match = results.first(where: { $0.session.id == win }) {
             return match
         }
         return results.first
@@ -301,8 +431,17 @@ struct ComparisonCardView: View {
         results.filter { $0.run.status == "completed" }.count
     }
 
+    private var mixedAgents: Bool {
+        Set(results.compactMap(\.session.agentId)).count > 1
+    }
+
     private var device: DeviceInfo? {
         store.devices.first { $0.id == deviceId }
+    }
+
+    private var canControl: Bool {
+        guard let device else { return false }
+        return device.online && store.hasNativeOwner(deviceId)
     }
 
     var body: some View {
@@ -326,29 +465,29 @@ struct ComparisonCardView: View {
                                     enableTextMenu: false
                                 )
                             }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(LeverTheme.userBubbleBg)
-                                .clipShape(
-                                    UnevenRoundedRectangle(
-                                        topLeadingRadius: 17,
-                                        bottomLeadingRadius: 17,
-                                        bottomTrailingRadius: 5,
-                                        topTrailingRadius: 17,
-                                        style: .continuous
-                                    )
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(LeverTheme.userBubbleBg)
+                            .clipShape(
+                                UnevenRoundedRectangle(
+                                    topLeadingRadius: 17,
+                                    bottomLeadingRadius: 17,
+                                    bottomTrailingRadius: 5,
+                                    topTrailingRadius: 17,
+                                    style: .continuous
                                 )
-                                .overlay(
-                                    UnevenRoundedRectangle(
-                                        topLeadingRadius: 17,
-                                        bottomLeadingRadius: 17,
-                                        bottomTrailingRadius: 5,
-                                        topTrailingRadius: 17,
-                                        style: .continuous
-                                    )
-                                    .strokeBorder(LeverTheme.userBubbleBorder, lineWidth: 0.5)
+                            )
+                            .overlay(
+                                UnevenRoundedRectangle(
+                                    topLeadingRadius: 17,
+                                    bottomLeadingRadius: 17,
+                                    bottomTrailingRadius: 5,
+                                    topTrailingRadius: 17,
+                                    style: .continuous
                                 )
-                                .leverTextEditMenu(text: userText, isUserBubble: true)
+                                .strokeBorder(LeverTheme.userBubbleBorder, lineWidth: 0.5)
+                            )
+                            .leverTextEditMenu(text: userText, isUserBubble: true)
                         }
                     }
                 }
@@ -357,18 +496,43 @@ struct ComparisonCardView: View {
             // Comparison Panel
             VStack(alignment: .leading, spacing: 0) {
                 // Toolbar
-                HStack(spacing: 8) {
-                    Image(systemName: "square.split.2x1")
-                        .font(.system(size: 12.5, weight: .semibold))
+                HStack(spacing: 6) {
+                    Image(systemName: isWorktreeMode ? "arrow.triangle.branch" : "square.split.2x1")
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(LeverTheme.inkPrimary)
-                    Text(L("多 Agent 对比", "Compare Agents"))
+                    Text(isWorktreeMode ? L("隔离实作对比", "Isolated Compare") : L("回复对比", "Compare"))
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(LeverTheme.inkPrimary)
-                    Spacer()
-                    Text(L("已完成 \(completedCount)/\(max(comparison.sessionIds.count, results.count))", "\(completedCount)/\(max(comparison.sessionIds.count, results.count)) completed"))
+                        .lineLimit(1)
+                    if let dec = decision {
+                        Text(decisionLabel(dec))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(dec.status == "adopted" ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(LeverTheme.surfaceInset)
+                            .clipShape(Capsule())
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Text("\(completedCount)/\(max(comparison.sessionIds.count, results.count))")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(LeverTheme.inkTertiary)
                         .monospacedDigit()
+                    if isWorktreeMode, decision == nil, canControl {
+                        Button {
+                            Haptics.light()
+                            performDiscard()
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                                .frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isMutatingDecision)
+                        .accessibilityLabel(L("放弃并清理", "Discard and clean"))
+                    }
                     if isLoading {
                         ProgressView()
                             .scaleEffect(0.62)
@@ -418,28 +582,48 @@ struct ComparisonCardView: View {
                     }
                     .padding(13)
                 } else {
-                    // Horizontal Agent Tab Bar
+                    // Horizontal Contender Tab Bar
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            ForEach(results) { item in
+                            ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
                                 let isSelected = item.session.id == activeResult?.session.id
                                 let agent = item.session.agentId.flatMap { store.agentRecord(deviceId: deviceId, agentId: $0) }
-                                let name = agent?.title ?? item.session.agentId ?? "Agent"
+                                let isWinner = decision?.status == "adopted" && decision?.winnerSessionId == item.session.id
+                                let isEliminated = decision != nil && !isWinner
+                                let tabTitle: String = {
+                                    if mixedAgents {
+                                        return agent?.title ?? item.session.agentId ?? "Agent"
+                                    }
+                                    let slot = (item.session.comparison?.slotIndex ?? index) + 1
+                                    let model = item.session.comparison?.modelName
+                                        ?? item.run.model
+                                        ?? item.run.provider
+                                        ?? ""
+                                    let shortModel = model.isEmpty ? "" : compactModelDisplayName(model)
+                                    return shortModel.isEmpty ? "#\(slot)" : "#\(slot) \(shortModel)"
+                                }()
                                 Button {
                                     Haptics.light()
                                     selectedSessionId = item.session.id
                                 } label: {
-                                    HStack(spacing: 6) {
-                                        AgentAvatarView(
-                                            name: name,
-                                            avatar: agent?.avatar,
-                                            avatarSpec: agent?.avatarSpec,
-                                            deviceId: deviceId,
-                                            store: store,
-                                            seed: "\(deviceId):\(item.session.agentId ?? "")",
-                                            size: 18
-                                        )
-                                        Text(name)
+                                    HStack(spacing: 5) {
+                                        if mixedAgents {
+                                            AgentAvatarView(
+                                                name: agent?.title ?? item.session.agentId ?? "Agent",
+                                                avatar: agent?.avatar,
+                                                avatarSpec: agent?.avatarSpec,
+                                                deviceId: deviceId,
+                                                store: store,
+                                                seed: "\(deviceId):\(item.session.agentId ?? "")",
+                                                size: 18
+                                            )
+                                        }
+                                        if isWinner {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(isSelected ? LeverTheme.surface : LeverTheme.runningEmerald)
+                                        }
+                                        Text(tabTitle)
                                             .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
                                             .foregroundStyle(isSelected ? LeverTheme.surface : LeverTheme.inkPrimary)
                                             .lineLimit(1)
@@ -448,6 +632,7 @@ struct ComparisonCardView: View {
                                     .padding(.horizontal, 9)
                                     .padding(.vertical, 6)
                                     .background(isSelected ? LeverTheme.inkPrimary : LeverTheme.surfaceInset)
+                                    .opacity(isEliminated && !isSelected ? 0.55 : 1)
                                     .clipShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
@@ -471,6 +656,13 @@ struct ComparisonCardView: View {
                             return ""
                         }()
                         let needsReview = item.run.status == "waiting_user" || item.run.status == "unknown" || !item.requests.isEmpty
+                        let canAdopt = decision == nil
+                            && canControl
+                            && !isActiveRunStatus(item.run.status)
+                            && item.run.status != "queued"
+                            && item.run.status != "waiting_user"
+                            && item.run.status != "failed"
+                            && (!isWorktreeMode || item.workingCopyState == "ready")
 
                         Rectangle().fill(LeverTheme.hairline).frame(height: 0.5)
 
@@ -489,11 +681,60 @@ struct ComparisonCardView: View {
                                                 .lineLimit(1)
                                         }
                                     }
-                                    Text(runStatusLabel(item.run.status))
+                                    Text(item.workingCopyState == "preparing"
+                                        ? L("正在准备独立 Worktree…", "Preparing isolated worktree…")
+                                        : runStatusLabel(item.run.status))
                                         .font(.system(size: 11.5, weight: .medium))
                                         .foregroundStyle(statusTextColor(item.run.status))
                                 }
                                 Spacer(minLength: 6)
+
+                                if canAdopt {
+                                    HStack(spacing: 4) {
+                                        Button {
+                                            Haptics.light()
+                                            performPrimaryAdopt(sessionId: item.session.id)
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "checkmark")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                Text(isMutatingDecision ? L("采纳中…", "Adopting…") : L("采纳", "Adopt"))
+                                                    .font(.system(size: 12, weight: .semibold))
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5.5)
+                                            .background(LeverTheme.inkPrimary)
+                                            .foregroundStyle(LeverTheme.surface)
+                                            .clipShape(Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(isMutatingDecision)
+
+                                        if isWorktreeMode {
+                                            Menu {
+                                                Button {
+                                                    performAdopt(sessionId: item.session.id, strategy: "apply_to_base")
+                                                } label: {
+                                                    Label(L("合入当前目录并清理全部 Worktree", "Apply to current directory & clean all"), systemImage: "checkmark.circle")
+                                                }
+                                                Button {
+                                                    performAdopt(sessionId: item.session.id, strategy: "keep_worktree")
+                                                } label: {
+                                                    Label(L("保留胜出 Worktree 继续并清理其余", "Keep winner worktree & clean others"), systemImage: "arrow.triangle.branch")
+                                                }
+                                            } label: {
+                                                Image(systemName: "chevron.down")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                                    .frame(width: 24, height: 24)
+                                                    .background(LeverTheme.surfaceInset)
+                                                    .clipShape(Circle())
+                                            }
+                                            .disabled(isMutatingDecision)
+                                        }
+                                    }
+                                }
+
                                 Button {
                                     Haptics.light()
                                     onOpenTopic(TopicRoute(
@@ -505,12 +746,12 @@ struct ComparisonCardView: View {
                                     ))
                                 } label: {
                                     HStack(spacing: 4) {
-                                        Text(needsReview ? L("去审批", "Review") : L("打开话题", "Open Topic"))
+                                        Text(needsReview ? L("去审批", "Review") : L("话题", "Topic"))
                                             .font(.system(size: 12, weight: .semibold))
                                         Image(systemName: "arrow.up.right")
                                             .font(.system(size: 10, weight: .semibold))
                                     }
-                                    .padding(.horizontal, 10)
+                                    .padding(.horizontal, 9)
                                     .padding(.vertical, 5.5)
                                     .background(needsReview ? LeverTheme.approvalAmberSoft : LeverTheme.surfaceInset)
                                     .foregroundStyle(needsReview ? LeverTheme.approvalAmber : LeverTheme.inkPrimary)
@@ -518,6 +759,9 @@ struct ComparisonCardView: View {
                                 }
                                 .buttonStyle(.plain)
                             }
+
+                            // Outcome signals strip (diff stat + evidences + worktree error)
+                            outcomeSignalsStrip(for: item)
 
                             RunTurnView(
                                 run: item.run,
@@ -588,6 +832,188 @@ struct ComparisonCardView: View {
         .task(id: comparison.id) {
             if results.isEmpty {
                 await store.loadComparisonResults(deviceId: deviceId, comparisonId: comparison.id)
+            }
+        }
+        .alert(
+            L("当前目录暂无法直接合入", "Cannot Apply Directly"),
+            isPresented: Binding(
+                get: { blockedPreflight != nil },
+                set: { if !$0 { blockedPreflight = nil } }
+            )
+        ) {
+            if let pf = blockedPreflight {
+                Button(L("保留胜出 Worktree 继续并清理其余", "Keep Winner Worktree")) {
+                    performAdopt(sessionId: pf.sessionId, strategy: "keep_worktree")
+                }
+            }
+            Button(L("取消", "Cancel"), role: .cancel) {
+                blockedPreflight = nil
+            }
+        } message: {
+            Text(blockedPreflight?.applyBlocker ?? "")
+        }
+    }
+
+    @ViewBuilder
+    private func outcomeSignalsStrip(for item: ComparisonResultItem) -> some View {
+        let diff = item.run.diff
+        let hasDiff = (diff?.files ?? 0) > 0 || (diff?.additions ?? 0) > 0 || (diff?.deletions ?? 0) > 0
+        let evidences = item.session.evidences ?? []
+        let hasErr = item.workingCopyState == "error" && !(item.workingCopyError ?? "").isEmpty
+        if hasDiff || !evidences.isEmpty || hasErr {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if hasErr, let err = item.workingCopyError {
+                        Text(err)
+                            .font(.system(size: 11))
+                            .foregroundStyle(LeverTheme.unreadRed)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(LeverTheme.unreadRed.opacity(0.1))
+                            .clipShape(Capsule())
+                    }
+                    if hasDiff, let diff {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 10))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                            Text(L("\(diff.files ?? 0) 个文件", "\(diff.files ?? 0) files"))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                            if (diff.additions ?? 0) > 0 || (diff.deletions ?? 0) > 0 {
+                                Text("+\(diff.additions ?? 0)/-\(diff.deletions ?? 0)")
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(LeverTheme.surfaceInset)
+                        .clipShape(Capsule())
+                    }
+                    ForEach(evidences.prefix(3), id: \.key) { ev in
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(evidenceColor(ev.status))
+                                .frame(width: 5.5, height: 5.5)
+                            Text(ev.label)
+                                .font(.system(size: 11))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(LeverTheme.surfaceInset)
+                        .clipShape(Capsule())
+                    }
+                }
+            }
+        }
+    }
+
+    private func evidenceColor(_ status: String?) -> Color {
+        switch status {
+        case "passed": return LeverTheme.runningEmerald
+        case "failed": return LeverTheme.unreadRed
+        case "running", "pending": return LeverTheme.approvalAmberDot
+        default: return LeverTheme.inkTertiary
+        }
+    }
+
+    private func decisionLabel(_ dec: ComparisonDecision) -> String {
+        if dec.status == "discarded" {
+            return L("已放弃并清理", "Discarded")
+        }
+        if dec.strategy == "apply_to_base" {
+            return L("已合入当前目录", "Applied")
+        }
+        if dec.strategy == "keep_worktree" {
+            return L("已采纳（保留 Worktree）", "Kept Worktree")
+        }
+        return L("已采纳", "Adopted")
+    }
+
+    private func performPrimaryAdopt(sessionId: String) {
+        guard !isMutatingDecision else { return }
+        if !isWorktreeMode {
+            performAdopt(sessionId: sessionId, strategy: "adopt_topic")
+            return
+        }
+        isMutatingDecision = true
+        Task {
+            defer { isMutatingDecision = false }
+            do {
+                let pf = try await store.preflightAdoptComparison(
+                    deviceId: deviceId,
+                    comparisonId: comparison.id,
+                    sessionId: sessionId
+                )
+                if pf.canApplyToBase {
+                    let updated = try await store.adoptComparison(
+                        deviceId: deviceId,
+                        comparisonId: comparison.id,
+                        chatId: comparison.chatId,
+                        isPrivate: isPrivate,
+                        sessionId: sessionId,
+                        strategy: "apply_to_base"
+                    )
+                    store.showBanner(L("已合入当前目录并清理 \(updated.decision?.cleanedWorktrees ?? 0) 个 Worktree", "Applied to directory & cleaned \(updated.decision?.cleanedWorktrees ?? 0) worktrees"))
+                } else {
+                    blockedPreflight = pf
+                }
+            } catch {
+                Haptics.error()
+                store.showBanner(error.localizedDescription)
+            }
+        }
+    }
+
+    private func performAdopt(sessionId: String, strategy: String) {
+        guard !isMutatingDecision else { return }
+        isMutatingDecision = true
+        Task {
+            defer { isMutatingDecision = false }
+            do {
+                let updated = try await store.adoptComparison(
+                    deviceId: deviceId,
+                    comparisonId: comparison.id,
+                    chatId: comparison.chatId,
+                    isPrivate: isPrivate,
+                    sessionId: sessionId,
+                    strategy: strategy
+                )
+                let cleaned = updated.decision?.cleanedWorktrees ?? 0
+                if updated.decision?.strategy == "apply_to_base" {
+                    store.showBanner(L("已合入当前目录并清理 \(cleaned) 个 Worktree", "Applied & cleaned \(cleaned) worktrees"))
+                } else if updated.decision?.strategy == "keep_worktree" {
+                    store.showBanner(L("已保留胜出 Worktree 并清理 \(cleaned) 个淘汰 Worktree", "Kept winner worktree & cleaned \(cleaned)"))
+                } else {
+                    store.showBanner(L("已采纳该方案", "Adopted candidate"))
+                }
+            } catch {
+                Haptics.error()
+                store.showBanner(error.localizedDescription)
+            }
+        }
+    }
+
+    private func performDiscard() {
+        guard !isMutatingDecision else { return }
+        isMutatingDecision = true
+        Task {
+            defer { isMutatingDecision = false }
+            do {
+                let updated = try await store.discardComparison(
+                    deviceId: deviceId,
+                    comparisonId: comparison.id,
+                    chatId: comparison.chatId,
+                    isPrivate: isPrivate
+                )
+                let cleaned = updated.decision?.cleanedWorktrees ?? 0
+                store.showBanner(L("已清理 \(cleaned) 个临时 Worktree", "Cleaned \(cleaned) temporary worktrees"))
+            } catch {
+                Haptics.error()
+                store.showBanner(error.localizedDescription)
             }
         }
     }

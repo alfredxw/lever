@@ -27,12 +27,41 @@ export type DraftSelection = Selection & {
   effortSource?: EffortSource;
 };
 
+export type DraftComparisonSlot = {
+  id: string;
+  agentId: string;
+  selection?: Selection;
+};
+
+export type ComparisonModeChoice = "chat" | "worktree";
+
+const comparisonModeStorageKey = "lever:comparison-mode";
+
+export function readSavedComparisonMode(): ComparisonModeChoice | undefined {
+  try {
+    const raw = localStorage.getItem(comparisonModeStorageKey);
+    return raw === "chat" || raw === "worktree" ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function saveComparisonMode(mode: ComparisonModeChoice) {
+  try {
+    localStorage.setItem(comparisonModeStorageKey, mode);
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
 export type Draft = {
   content: JSONContent;
   // Only set while the All view is holding a reply from an expanded topic.
   replyOriginId?: string;
   topic: boolean;
   side?: boolean;
+  comparisonSlots?: DraftComparisonSlot[];
+  comparisonMode?: ComparisonModeChoice;
   comparisonAgents?: string[];
   comparisonSelection?: Selection;
   comparisonModels?: Record<string, Selection>;
@@ -285,14 +314,50 @@ export function draftUpdatedAtIso(updatedAt?: number): string | undefined {
   return valid !== undefined ? new Date(valid).toISOString() : undefined;
 }
 
+function restoreComparisonSlots(
+  saved: SavedDraft | null,
+  comparison?: ComparisonInput,
+): DraftComparisonSlot[] | undefined {
+  if (saved?.content) {
+    if (saved.comparisonSlots) return saved.comparisonSlots;
+    if (saved.comparisonAgents) {
+      return saved.comparisonAgents.map((agentId, index) => ({
+        id: `legacy-${index}-${agentId}`,
+        agentId,
+        selection: saved.comparisonModels?.[agentId],
+      }));
+    }
+    return undefined;
+  }
+  if (comparison?.contenders?.length) {
+    return comparison.contenders.map((contender, index) => ({
+      id: `pending-${index}-${contender.agentId}`,
+      agentId: contender.agentId,
+      selection: contender.selection,
+    }));
+  }
+  if (comparison?.agentIds?.length) {
+    return comparison.agentIds.map((agentId, index) => ({
+      id: `pending-${index}-${agentId}`,
+      agentId,
+      selection: comparison.selections?.[agentId],
+    }));
+  }
+  return undefined;
+}
+
 function restoreDraft(
   saved: SavedDraft | null,
   pending?: SendInput | ComparisonInput | null,
   legacyText = "",
   defaultTopic = defaultComposerTopic,
 ): Draft {
-  const comparison = pending && "agentIds" in pending ? pending : undefined;
+  const comparison =
+    pending && ("contenders" in pending || "agentIds" in pending)
+      ? pending
+      : undefined;
   const send = pending && "operation" in pending ? pending : undefined;
+  const comparisonSlots = restoreComparisonSlots(saved, comparison);
   const draft: Draft = {
     replyOriginId: saved?.replyOriginId,
     editing: saved?.editing && {
@@ -302,11 +367,15 @@ function restoreDraft(
     workingCopyId: saved?.content
       ? saved.workingCopyId
       : (saved?.workingCopyId ?? send?.workingCopyId),
-    comparisonAgents: saved?.content
-      ? saved.comparisonAgents
-      : comparison?.agentIds,
+    comparisonSlots,
+    comparisonMode: saved?.content
+      ? saved.comparisonMode
+      : comparison?.mode === "worktree" || comparison?.mode === "chat"
+        ? comparison.mode
+        : undefined,
+    comparisonAgents: undefined,
     comparisonSelection: saved?.comparisonSelection,
-    comparisonModels: saved?.comparisonModels,
+    comparisonModels: undefined,
     comparisonSharedScope: saved?.content
       ? saved.comparisonSharedScope
       : comparison?.sharedScope,
@@ -779,6 +848,7 @@ function canMovePrompt(draft: Draft) {
     !draft.files.length &&
     !draft.quote &&
     !draft.side &&
+    !draft.comparisonSlots &&
     !draft.comparisonAgents &&
     !draft.afterRunIds &&
     !draft.workingCopyId
