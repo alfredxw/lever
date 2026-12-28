@@ -4038,6 +4038,14 @@ button.pending-mark:focus-visible {
   gap: 1px;
   color: var(--muted-foreground);
 }
+.master-tab-actions-slot {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.master-tab-actions-slot:empty {
+  display: none;
+}
 .tab-leading {
   flex-shrink: 0;
   width: 0;

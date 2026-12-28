@@ -371,6 +371,7 @@ function MasterTasksFloatInner({
   doneItems,
   waitingCount,
   compact,
+  compactTrigger = false,
   active = true,
   columnSlot,
   activeSideSessionId,
@@ -383,6 +384,7 @@ function MasterTasksFloatInner({
   doneItems: PadTaskItem[];
   waitingCount: number;
   compact: boolean;
+  compactTrigger?: boolean;
   active?: boolean;
   columnSlot: HTMLElement | null;
   activeSideSessionId?: string;
@@ -714,24 +716,31 @@ function MasterTasksFloatInner({
       <span className="master-pad-unread" aria-hidden="true" />
     ) : null;
 
-  const trigger = (active: boolean, onClick?: () => void) => (
-    <button
-      type="button"
-      className="master-topbar-ghost-btn master-pad-trigger"
-      data-active={active || undefined}
-      aria-pressed={onClick ? active : undefined}
-      aria-label={t(active ? "masterPad.collapse" : "masterPad.expand")}
-      title={t(active ? "masterPad.collapse" : "masterPad.expand")}
-      onClick={onClick}
-    >
-      <Layers className="size-3.5" aria-hidden="true" />
-      <span className="tabular-nums">
-        {t("masterPad.button")}
-        {activeItems.length > 0 ? ` ${activeItems.length}` : ""}
-      </span>
-      {!active && triggerDot}
-    </button>
-  );
+  const trigger = (active: boolean, onClick?: () => void) => {
+    const label = t(active ? "masterPad.collapse" : "masterPad.expand");
+    return (
+      <button
+        type="button"
+        className="master-tab-action-btn master-pad-trigger"
+        data-active={active || undefined}
+        aria-pressed={onClick ? active : undefined}
+        aria-label={label}
+        title={label}
+        onClick={onClick}
+      >
+        <Layers className="size-3.5 shrink-0" aria-hidden="true" />
+        {!compactTrigger ? (
+          <span className="tabular-nums">
+            {t("masterPad.button")}
+            {activeItems.length > 0 ? ` ${activeItems.length}` : ""}
+          </span>
+        ) : activeItems.length > 0 ? (
+          <span className="tabular-nums">{activeItems.length}</span>
+        ) : null}
+        {!active && triggerDot}
+      </button>
+    );
+  };
 
   const cardOpen = isMasterPadCardOpen(openState, hasRows);
   const showCard = !compact && cardOpen;
@@ -827,6 +836,7 @@ export function MasterTasksFloat({
   doneItems,
   waitingCount,
   compact,
+  compactTrigger = false,
   active = true,
   columnSlot,
   activeSideSessionId,
@@ -839,6 +849,7 @@ export function MasterTasksFloat({
   doneItems: PadTaskItem[];
   waitingCount: number;
   compact: boolean;
+  compactTrigger?: boolean;
   active?: boolean;
   columnSlot: HTMLElement | null;
   activeSideSessionId?: string;
@@ -855,6 +866,7 @@ export function MasterTasksFloat({
         doneItems={doneItems}
         waitingCount={waitingCount}
         compact={compact}
+        compactTrigger={compactTrigger}
         active={active}
         columnSlot={columnSlot}
         activeSideSessionId={activeSideSessionId}

@@ -1671,6 +1671,21 @@ export default function App({
     setRemoteDevicesTarget((count) => count + 1);
     setPage("settings");
   }, [setPage]);
+  const handleOpenRemoteDevices = useCallback(() => {
+    if (hub) hub.onPageChange("devices");
+    else openRemoteDevicesSettings();
+  }, [hub, openRemoteDevicesSettings]);
+  const [masterTabActionsSlot, setMasterTabActionsSlot] =
+    useState<HTMLDivElement | null>(null);
+  const attachMasterTabActionsSlot = useCallback(
+    (el: HTMLDivElement | null) => {
+      setMasterTabActionsSlot((prev) => {
+        if (el) return el;
+        return prev?.isConnected ? prev : null;
+      });
+    },
+    [],
+  );
   const openAccountSettings = useCallback(() => {
     setProviderTarget(undefined);
     setAccountSettingsTarget((count) => count + 1);
@@ -1822,6 +1837,8 @@ export default function App({
             hostId: host.id,
             overview: overviewsByHost.get(host.id),
             node: host.isRemote ? host.node : undefined,
+            route: host.isRemote ? host.route : undefined,
+            reconnecting: host.isRemote ? host.reconnecting : undefined,
             nodeDiagnostics: host.isRemote ? host.diagnostics : undefined,
             isRemote: host.isRemote,
             scriptDecisions: pendingScriptDecisionsByHost.get(host.id),
@@ -7112,6 +7129,12 @@ export default function App({
           offlineHosts={unifiedPending.offlineHosts}
           onReconnectHost={registry.reconnectPeer}
           onWakeHostSSH={registry.wakeSSH}
+          onOpenRemoteDevices={handleOpenRemoteDevices}
+          embedded={!standaloneInbox}
+          headerActionsSlot={
+            activeInbox && !standaloneInbox ? masterTabActionsSlot : null
+          }
+          compactHeader={masterSplit}
           activeSessionKeys={unifiedPending.activeSessionKeys}
           domainCounts={unifiedPending.domainCounts}
           secretary={secretaryMatch}
@@ -7453,6 +7476,11 @@ export default function App({
                     {((sideTab ? ["main", "side"] : ["main"]) as Pane[]).map(
                       (pane) => {
                         const currentTab = pane === "main" ? mainTab : sideTab;
+                        const isMasterTabInPane =
+                          !standaloneInbox &&
+                          Boolean(secretaryEntry) &&
+                          selected === secretaryEntry?.key &&
+                          currentTab?.id === inboxTabId;
                         return (
                           <HostProvider key={pane} host={selectedHost}>
                             <WorkspaceTabs
@@ -7487,6 +7515,15 @@ export default function App({
                                       !split && pane === "main"
                                         ? gitStatus
                                         : undefined
+                                    }
+                                    extraActions={
+                                      isMasterTabInPane ? (
+                                        <div
+                                          key={`master-slot:${pane}`}
+                                          ref={attachMasterTabActionsSlot}
+                                          className="master-tab-actions-slot"
+                                        />
+                                      ) : undefined
                                     }
                                     archived={agent.archived}
                                     canOpenDiff={canOpenDiff}

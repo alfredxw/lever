@@ -188,12 +188,13 @@ test("Master floating decision stack hovers cleanly above composer, unfurls flat
   await expect(expandedWrap).toContainText(issue1.title);
   await expect(expandedWrap).toContainText(issue2.title);
 
-  // Expanded deck stays cleanly below the top bar and cleanly above the live composer.
-  const topbarBox = await inboxPage.locator(".attention-inbox-topbar").boundingBox();
+  // Expanded deck stays cleanly below the single workspace tab strip (no second Master topbar) and above the live composer.
+  await expect(inboxPage.locator(".attention-inbox-topbar")).toHaveCount(0);
+  const tabStripBox = await page.locator('.tab-strip[data-pane="main"]').boundingBox();
   const expandedBox = await expandedWrap.boundingBox();
-  expect(topbarBox).not.toBeNull();
+  expect(tabStripBox).not.toBeNull();
   expect(expandedBox).not.toBeNull();
-  expect(expandedBox!.y).toBeGreaterThanOrEqual(topbarBox!.y + topbarBox!.height - 1);
+  expect(expandedBox!.y).toBeGreaterThanOrEqual(tabStripBox!.y + tabStripBox!.height - 1);
   expect(expandedBox!.y + expandedBox!.height).toBeLessThanOrEqual(composerBox!.y + 2);
 
   // Resolve the blocking script card directly inside the expanded triage view!
@@ -237,8 +238,8 @@ test("Master floating decision stack hovers cleanly above composer, unfurls flat
     composerBoxAfterQuote!.y + 2,
   );
 
-  // Open History & Snoozed slide-over drawer -> shows resolved script approval!
-  await inboxPage.getByRole("button", { name: /延后.*已处理/ }).click();
+  // Open History & Snoozed slide-over drawer from the compact tab-strip button -> shows resolved script approval!
+  await page.locator('.tab-strip[data-pane="main"]').getByRole("button", { name: /延后.*已处理/ }).click();
   const drawer = inboxPage.locator(".master-side-drawer");
   await expect(drawer).toBeVisible();
   await drawer.getByRole("radio", { name: /已处理/ }).click();

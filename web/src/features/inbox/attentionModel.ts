@@ -162,11 +162,13 @@ export interface ResolvedAttentionEntry {
 export interface OfflineHostAttentionInfo {
   hostId: string;
   name: string;
+  platform?: string;
   lastSyncedAt?: string;
   lastSeenAt?: string;
   accessMode?: string;
   route?: string;
   lastRoute?: string;
+  reconnecting?: boolean;
   canWakeSsh?: boolean;
   disconnectStage?: string;
   disconnectReason?: string;
@@ -177,6 +179,8 @@ export interface AttentionHostSource {
   hostId: string;
   overview?: WorkbenchOverview | Overview;
   node?: NodeDescriptor;
+  route?: string;
+  reconnecting?: boolean;
   nodeDiagnostics?: {
     lastSyncedAt?: string;
     lastSeenAt?: string;
@@ -1170,10 +1174,13 @@ export function selectUnifiedAttentionItems(params: {
       offlineHosts.push({
         hostId: host.hostId,
         name: host.node.name || host.hostId,
+        platform: host.node.platform,
         lastSyncedAt: host.nodeDiagnostics?.lastSyncedAt,
         lastSeenAt: host.nodeDiagnostics?.lastSeenAt,
         accessMode: host.nodeDiagnostics?.accessMode,
+        route: host.route,
         lastRoute: host.nodeDiagnostics?.lastRoute,
+        reconnecting: host.reconnecting,
         canWakeSsh: host.nodeDiagnostics?.canWakeSsh,
         disconnectStage: host.nodeDiagnostics?.disconnectStage,
         disconnectReason: host.nodeDiagnostics?.disconnectReason,

@@ -8,6 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { useMutation } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
 import {
@@ -32,19 +33,18 @@ import {
   Lock,
   MessageSquare,
   Play,
-  RefreshCw,
   RotateCcw,
   SendHorizontal,
   Sparkles,
   SquareKanban,
   Terminal,
-  WifiOff,
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import translations from "@/i18n";
 import type { MasterChatStatus } from "@/components/workbench/chatHistoryModel";
+import { MasterOfflineHostsPopover } from "./MasterOfflineHostsPopover";
 import { MasterStatus } from "./MasterStatus";
 import {
   HostProvider,
@@ -2234,6 +2234,10 @@ export const AttentionInbox = memo(function AttentionInbox({
   offlineHosts = [],
   onReconnectHost,
   onWakeHostSSH,
+  onOpenRemoteDevices,
+  embedded = false,
+  headerActionsSlot = null,
+  compactHeader = false,
   activeSessionKeys,
   domainCounts,
   secretary,
@@ -2276,6 +2280,10 @@ export const AttentionInbox = memo(function AttentionInbox({
   offlineHosts?: readonly OfflineHostAttentionInfo[];
   onReconnectHost?: (nodeId: string) => void | Promise<void>;
   onWakeHostSSH?: (nodeId: string) => void | Promise<void>;
+  onOpenRemoteDevices?: () => void;
+  embedded?: boolean;
+  headerActionsSlot?: HTMLElement | null;
+  compactHeader?: boolean;
   activeSessionKeys?: ReadonlySet<string>;
   domainCounts?: AttentionDomainCounts;
   secretary?: SecretaryAgentMatch;
@@ -3472,18 +3480,38 @@ export const AttentionInbox = memo(function AttentionInbox({
     : { duration: 0.16, ease: SMOOTH_EASE };
 
   const headerStatusText = !hasPending
-    ? offlineHosts.length > 0
-      ? t("attentionInbox.headerStatusOffline", {
-          count: offlineHosts.length,
-          defaultValue: "已连接主机已清空 · {{count}} 台远端离线",
-        })
-      : t("attentionInbox.headerStatusClear")
+    ? ""
     : counts.agent > 0
       ? t("attentionInbox.headerStatusBlockers", {
           blockers: counts.agent,
           total: counts.total,
         })
       : t("attentionInbox.headerStatusPending", { count: counts.total });
+
+  const compactPendingLabel =
+    counts.agent > 0
+      ? counts.total > counts.agent
+        ? `${counts.agent}/${counts.total}`
+        : `${counts.agent}`
+      : `${counts.total}`;
+
+  const handleFocusHostPending = useCallback(
+    (hostId: string) => {
+      const idx = effectivePendingItems.findIndex(
+        (item) => item.hostId === hostId,
+      );
+      if (idx < 0) return;
+      setDomainFilter("all");
+      setDockIndex(idx);
+      setActiveRefId(effectivePendingItems[idx].id);
+      setDeckMode(
+        overlayDeck || effectivePendingItems.length > 1
+          ? "expanded"
+          : "focused",
+      );
+    },
+    [effectivePendingItems, overlayDeck],
+  );
 
   const railSummaryLabel =
     counts.agent > 0
@@ -4236,6 +4264,98 @@ export const AttentionInbox = memo(function AttentionInbox({
     !snoozedItems.some((item) => replyDraftKey(item) === key),
   );
 
+  const compactHeaderControls = compactHeader || compactPad;
+  const historyTooltip =
+    totalHistoryCount > 0
+      ? t("attentionInbox.historyButton", {
+          snoozed: snoozedItems.length,
+          done: resolved.length,
+        })
+      : t("attentionInbox.historyButtonShort");
+
+  const headerControls = (
+    <>
+      {masterStatus && <MasterStatus status={masterStatus} />}
+      {hasPending && (
+        <button
+          type="button"
+          className="master-header-status"
+          data-clickable="true"
+          data-tone={counts.agent > 0 ? "attention" : undefined}
+          aria-expanded={isExpanded}
+          aria-label={headerStatusText}
+          title={headerStatusText}
+          onClick={() => {
+            setDeckMode((prev) =>
+              prev === "expanded"
+                ? "focused"
+                : counts.total > 1 || overlayDeck
+                  ? "expanded"
+                  : "focused",
+            );
+          }}
+        >
+          {counts.agent > 0 && (
+            <span className="decision-live-dot" aria-hidden="true" />
+          )}
+          <span className="truncate tabular-nums">
+            {compactHeaderControls ? compactPendingLabel : headerStatusText}
+          </span>
+        </button>
+      )}
+      {offlineHosts.length > 0 && (
+        <MasterOfflineHostsPopover
+          offlineHosts={offlineHosts}
+          nowMs={nowMs}
+          zh={zh}
+          onReconnectHost={onReconnectHost}
+          onWakeHostSSH={onWakeHostSSH}
+          onFocusHostPending={handleFocusHostPending}
+          onOpenRemoteDevices={onOpenRemoteDevices}
+        />
+      )}
+      <button
+        type="button"
+        className="master-tab-action-btn"
+        data-active={historyOpen || undefined}
+        aria-label={historyTooltip}
+        title={historyTooltip}
+        onClick={() => {
+          setOriginTarget(undefined);
+          setHistoryTab(
+            snoozedItems.length > 0 || resolved.length === 0
+              ? legacyMasterChats.length > 0 && snoozedItems.length === 0
+                ? "chats"
+                : "snoozed"
+              : "done",
+          );
+          setHistoryOpen((prev) => !prev);
+        }}
+      >
+        <History className="size-3.5 shrink-0" aria-hidden="true" />
+        {snoozedItems.length > 0 && (
+          <span className="tabular-nums">{snoozedItems.length}</span>
+        )}
+      </button>
+      {hasMasterPad && (
+        <MasterTasksFloat
+          host={padSummary.host}
+          masterChatId={masterChatId}
+          activeItems={padSummary.activeItems}
+          doneItems={padSummary.doneItems}
+          waitingCount={padSummary.waitingCount}
+          compact={compactPad}
+          compactTrigger={compactHeaderControls}
+          active={active}
+          columnSlot={padColumn}
+          activeSideSessionId={activeSideSessionId}
+          onOpenSideItem={onOpenMasterSideItem}
+          onMarkRead={onMarkMasterRead}
+        />
+      )}
+    </>
+  );
+
   return (
     <DecisionContextActiveProvider value={active}>
     <section
@@ -4244,181 +4364,40 @@ export const AttentionInbox = memo(function AttentionInbox({
       data-deck-mode={hasPending ? deckMode : "clear"}
       aria-label={t("attentionInbox.title")}
     >
-      <header className="attention-inbox-topbar">
-        <div className="attention-inbox-topbar-left">
-          <h2 className="attention-inbox-heading">
-            {secretary ? (
-              <AgentAvatar agent={secretary.agent} size="sm" />
-            ) : (
-              <Inbox className="size-4" aria-hidden="true" />
-            )}
-            <span className="truncate" title={secretary?.agent.name}>
-              {secretary?.agent.name || t("attentionInbox.title")}
-            </span>
-          </h2>
-          {masterStatus && <MasterStatus status={masterStatus} />}
-          {(hasPending || !masterStatus) && (
-            <button
-              type="button"
-              className="master-header-status"
-              data-clickable={hasPending || undefined}
-              data-tone={counts.agent > 0 ? "attention" : undefined}
-              aria-expanded={isExpanded}
-              disabled={!hasPending}
-              onClick={() => {
-                if (!hasPending) return;
-                setDeckMode((prev) =>
-                  prev === "expanded"
-                    ? "focused"
-                    : counts.total > 1 || overlayDeck
-                      ? "expanded"
-                      : "focused",
-                );
-              }}
-            >
-              {counts.agent > 0 && (
-                <span className="decision-live-dot" aria-hidden="true" />
-              )}
-              <span className="truncate tabular-nums">{headerStatusText}</span>
-            </button>
-          )}
-        </div>
-
-        <div className="attention-inbox-topbar-right">
-          <button
-            type="button"
-            className="master-topbar-ghost-btn"
-            data-active={historyOpen || undefined}
-            onClick={() => {
-              setOriginTarget(undefined);
-              setHistoryTab(
-                snoozedItems.length > 0 || resolved.length === 0
-                  ? legacyMasterChats.length > 0 && snoozedItems.length === 0
-                    ? "chats"
-                    : "snoozed"
-                  : "done",
-              );
-              setHistoryOpen((prev) => !prev);
-            }}
+      {embedded ? (
+        headerActionsSlot &&
+        createPortal(
+          <div
+            className="master-tab-actions"
+            data-compact={compactHeaderControls ? "true" : undefined}
           >
-            <History className="size-3.5" />
-            <span className="master-history-label tabular-nums">
-              {totalHistoryCount > 0
-                ? t("attentionInbox.historyButton", {
-                    snoozed: snoozedItems.length,
-                    done: resolved.length,
-                  })
-                : t("attentionInbox.historyButtonShort")}
-            </span>
-          </button>
-          {hasMasterPad && (
-            <MasterTasksFloat
-              host={padSummary.host}
-              masterChatId={masterChatId}
-              activeItems={padSummary.activeItems}
-              doneItems={padSummary.doneItems}
-              waitingCount={padSummary.waitingCount}
-              compact={compactPad}
-              active={active}
-              columnSlot={padColumn}
-              activeSideSessionId={activeSideSessionId}
-              onOpenSideItem={onOpenMasterSideItem}
-              onMarkRead={onMarkMasterRead}
-            />
-          )}
-        </div>
-      </header>
-      {offlineHosts.length > 0 && (
-        <div
-          className="attention-offline-strip"
-          role="status"
-          aria-live="polite"
-        >
-          <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-            <WifiOff className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="tabular-nums">
-              {t("attentionInbox.offlineHostsBanner", {
-                count: offlineHosts.length,
-                defaultValue: "{{count}} 台远端主机离线（状态未计入清零）",
-              })}
-            </span>
-          </span>
-          {offlineHosts.map((oh) => {
-            const syncIso = oh.lastSyncedAt || oh.lastSeenAt;
-            const syncMs = syncIso ? Date.parse(syncIso) : 0;
-            const syncAge =
-              syncMs > 0 ? formatWaitDuration(syncMs, nowMs, zh) : "";
-            const stage = (oh.disconnectStage ?? "").trim().toLowerCase();
-            const stageHint =
-              stage === "ssh_unreachable"
-                ? t("attentionInbox.offlineReasonSsh", {
-                    defaultValue: "SSH 隧道已断开",
-                  })
-                : stage === "host_offline"
-                  ? t("attentionInbox.offlineReasonHostOffline", {
-                      defaultValue: "远端节点未启动",
-                    })
-                  : "";
-            const showWake =
-              Boolean(oh.canWakeSsh) &&
-              oh.accessMode !== "ssh" &&
-              Boolean(onWakeHostSSH);
-            const chipTitle = oh.disconnectReason || stageHint || undefined;
-            return (
-              <span
-                key={oh.hostId}
-                className="attention-offline-chip"
-                title={chipTitle}
-              >
-                <span className="font-medium">{oh.name}</span>
-                {stageHint && (
-                  <span className="text-muted-foreground">· {stageHint}</span>
-                )}
-                {syncAge && (
-                  <span className="text-muted-foreground tabular-nums">
-                    {t("attentionInbox.lastSyncedAge", {
-                      age: syncAge,
-                      defaultValue: "最后同步 {{age}}",
-                    })}
-                  </span>
-                )}
-                {oh.cachedPendingCount > 0 && (
-                  <span className="text-muted-foreground tabular-nums">
-                    ·{" "}
-                    {t("attentionInbox.offlineCachedCount", {
-                      count: oh.cachedPendingCount,
-                      defaultValue: "{{count}} 条离线缓存",
-                    })}
-                  </span>
-                )}
-                {showWake && onWakeHostSSH && (
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-0.5 rounded px-1 text-[11px] font-medium text-foreground underline-offset-2 hover:underline focus-visible:bg-control-focus focus-visible:underline focus-visible:outline-none"
-                    onClick={() => void onWakeHostSSH(oh.hostId)}
-                  >
-                    <Terminal className="size-2.5" />
-                    <span>
-                      {t("common.wake", { defaultValue: "唤醒" })}
-                    </span>
-                  </button>
-                )}
-                {onReconnectHost && (
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-0.5 rounded px-1 text-[11px] font-medium text-foreground underline-offset-2 hover:underline focus-visible:bg-control-focus focus-visible:underline focus-visible:outline-none"
-                    onClick={() => void onReconnectHost(oh.hostId)}
-                  >
-                    <RefreshCw className="size-2.5" />
-                    <span>
-                      {t("common.reconnect", { defaultValue: "重连" })}
-                    </span>
-                  </button>
-                )}
+            {headerControls}
+            <span className="tab-action-divider" aria-hidden="true" />
+          </div>,
+          headerActionsSlot,
+        )
+      ) : (
+        <header className="attention-inbox-topbar">
+          <div className="attention-inbox-topbar-left">
+            <h2 className="attention-inbox-heading">
+              {secretary ? (
+                <AgentAvatar agent={secretary.agent} size="sm" />
+              ) : (
+                <Inbox className="size-4" aria-hidden="true" />
+              )}
+              <span className="truncate" title={secretary?.agent.name}>
+                {secretary?.agent.name || t("attentionInbox.title")}
               </span>
-            );
-          })}
-        </div>
+            </h2>
+          </div>
+
+          <div
+            className="attention-inbox-topbar-right"
+            data-compact={compactHeaderControls ? "true" : undefined}
+          >
+            {headerControls}
+          </div>
+        </header>
       )}
       {orphanDrafts.length > 0 && (
         <div className="max-h-36 overflow-auto border-b px-4 py-2">

@@ -14,7 +14,7 @@
   background: #0e0e0e;
 }
 
-/* ── Minimalist Master Top Bar ── */
+/* ── Standalone Inbox Fallback Top Bar (only when rendered outside WorkspaceTabs) ── */
 .attention-inbox-topbar {
   position: relative;
   z-index: 26;
@@ -22,14 +22,12 @@
   flex: none;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  min-height: 46px;
-  padding: 6px 16px;
+  gap: 8px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 12px;
   border-block-end: 1px solid var(--surface-border);
-  background: var(--background);
-}
-.dark .agents-frame .attention-inbox-topbar {
-  background: #0e0e0e;
+  background: var(--sidebar);
 }
 .agents-frame:has(> .sidebar-toggle[aria-expanded="false"])
   .workbench > .attention-inbox-page .attention-inbox-topbar-left {
@@ -40,7 +38,7 @@
 .attention-inbox-topbar-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -50,21 +48,39 @@
   align-items: center;
   gap: 7px;
   margin: 0;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: -0.015em;
   color: var(--foreground);
   white-space: nowrap;
 }
 
+/* ── Master Controls Embedded Inside Workspace Tab Strip ── */
+.master-tab-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+.master-tab-actions .master-chat-status {
+  max-width: 140px;
+  padding-inline: 4px;
+}
+.master-tab-actions[data-compact="true"] .master-chat-status .truncate,
+.attention-inbox-topbar-right[data-compact="true"] .master-chat-status .truncate {
+  display: none;
+}
+
 .master-header-status {
   min-width: 0;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  max-width: 260px;
+  gap: 5px;
+  max-width: 220px;
   height: 24px;
-  padding: 0 9px;
+  padding: 0 8px;
+  margin-inline-end: 2px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 500;
@@ -76,22 +92,64 @@
 }
 .master-header-status[data-clickable="true"] {
   background: var(--control-hover);
+  color: var(--foreground);
   cursor: pointer;
 }
 .master-header-status[data-clickable="true"]:hover {
   background: var(--control-selected);
   color: var(--foreground);
 }
+.master-header-status:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: var(--control-focus);
+  color: var(--foreground);
+}
 .master-header-status[data-tone="attention"] {
   background: color-mix(in srgb, var(--status-attention) 13%, transparent);
   color: var(--status-attention);
 }
-.master-header-status[data-tone="attention"]:hover {
-  background: color-mix(in srgb, var(--status-attention) 19%, transparent);
+.master-header-status[data-tone="attention"]:hover,
+.master-header-status[data-tone="attention"]:focus-visible {
+  background: color-mix(in srgb, var(--status-attention) 20%, transparent);
   color: var(--status-attention);
 }
 .master-header-status:disabled {
   cursor: default;
+}
+
+.master-tab-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 7px;
+  border-radius: var(--radius);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  background: transparent;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 130ms ease,
+    color 130ms ease;
+}
+.master-tab-action-btn:hover {
+  background: var(--control-hover);
+  color: var(--foreground);
+}
+.master-tab-action-btn[data-active="true"] {
+  background: var(--control-selected);
+  color: var(--foreground);
+}
+.master-tab-action-btn:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: var(--control-focus);
+  color: var(--foreground);
 }
 
 /* ── Single-Column Master Stage + V2 Adaptive Tasks Column ── */
@@ -121,37 +179,6 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-}
-
-.master-topbar-ghost-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 7px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--muted-foreground);
-  background: transparent;
-  white-space: nowrap;
-  transition:
-    background-color 130ms ease,
-    color 130ms ease;
-}
-.master-topbar-ghost-btn:hover {
-  background: var(--control-hover);
-  color: var(--foreground);
-}
-.master-topbar-ghost-btn[data-active="true"] {
-  background: var(--control-selected);
-  color: var(--foreground);
-}
-.master-topbar-ghost-btn:focus-visible {
-  outline: none;
-  box-shadow: none;
-  background: var(--control-focus);
-  color: var(--foreground);
 }
 
 /* ── "在办" floating card (top-right of Master's chat column) ── */
@@ -974,17 +1001,6 @@
     var(--surface-border)
   );
 }
-.decision-card[data-blocker="true"]::before {
-  content: "";
-  position: absolute;
-  top: 14px;
-  bottom: 14px;
-  inset-inline-start: 0;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: var(--status-attention);
-  opacity: 0.85;
-}
 
 .decision-card[data-active-ref="true"] {
   border-color: color-mix(in srgb, var(--foreground) 28%, transparent);
@@ -1001,27 +1017,215 @@
   opacity: 0.88;
 }
 
-.attention-offline-strip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 14px;
-  border-bottom: 1px solid var(--surface-border);
-  background: var(--panel-background);
-  font-size: 12px;
-  color: var(--muted-foreground);
+/* ── Offline Devices Diagnostic Popover ── */
+.master-offline-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--status-attention);
 }
-.attention-offline-chip {
+.master-offline-popover {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  max-height: min(420px, 70dvh);
+}
+.master-offline-pop-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--surface-border);
+}
+.master-offline-pop-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px dashed var(--surface-border);
-  background: var(--background);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+}
+.master-offline-pop-title b {
+  font-weight: 600;
   color: var(--foreground);
+}
+.master-offline-toggle-hidden {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 6px;
+  margin-inline-end: -4px;
+  border-radius: 5px;
   font-size: 11px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+.master-offline-toggle-hidden:hover {
+  background: var(--control-hover);
+  color: var(--foreground);
+}
+.master-offline-toggle-hidden:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: var(--control-focus);
+  color: var(--foreground);
+}
+.master-offline-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.master-offline-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  transition: background-color 120ms ease;
+}
+.master-offline-item:hover {
+  background: var(--control-hover);
+}
+.master-offline-item.is-muted {
+  opacity: 0.72;
+}
+.master-offline-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.master-offline-item-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--foreground);
+  min-width: 0;
+}
+.master-offline-route {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.master-offline-sync {
+  margin-inline-start: auto;
+  flex: none;
+  font-size: 11px;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+.master-offline-diagnosis {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+  text-wrap: pretty;
+}
+.master-offline-cached-link {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--status-attention) 12%, transparent);
+  color: var(--status-attention);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.master-offline-cached-link:hover,
+.master-offline-cached-link:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: color-mix(in srgb, var(--status-attention) 19%, transparent);
+}
+.master-offline-item-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+.master-offline-mute-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+.master-offline-mute-btn:hover {
+  background: var(--control-hover);
+  color: var(--foreground);
+}
+.master-offline-mute-btn:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: var(--control-focus);
+  color: var(--foreground);
+}
+.master-offline-pop-foot {
+  flex: none;
+  padding: 6px;
+  border-top: 1px solid var(--surface-border);
+}
+.master-offline-manage-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+.master-offline-manage-btn:hover {
+  background: var(--control-hover);
+  color: var(--foreground);
+}
+.master-offline-manage-btn:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: var(--control-focus);
+  color: var(--foreground);
 }
 .attention-pr-log {
   margin: 0;

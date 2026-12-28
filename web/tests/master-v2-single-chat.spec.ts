@@ -63,9 +63,15 @@ test("Master single-chat + floating tasks pad + native Files/Browser split pane 
   const inboxPage = page.locator(".attention-inbox-page");
   await expect(inboxPage).toBeVisible();
 
-  // The top-bar 在办 trigger is permanently visible even at 0 tasks (with no
+  // Embedded Master merges its controls directly into the single 36px tab strip
+  // (no redundant second topbar or standalone offline-host banner row).
+  await expect(inboxPage.locator(".attention-inbox-topbar")).toHaveCount(0);
+  await expect(inboxPage.locator(".attention-offline-strip")).toHaveCount(0);
+
+  // The tab-strip 在办 trigger is permanently visible even at 0 tasks (with no
   // count or attention dot), and the floating card stays collapsed until clicked.
-  const padTrigger = inboxPage.locator(".master-pad-trigger");
+  const tabStrip = page.locator('.tab-strip[data-pane="main"]');
+  const padTrigger = tabStrip.locator(".master-pad-trigger");
   const padCard = inboxPage.locator(".master-pad-float .master-pad-card");
   await expect(padTrigger).toBeVisible();
   await expect(padTrigger).not.toContainText("0");
