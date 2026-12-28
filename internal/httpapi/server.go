@@ -1462,6 +1462,10 @@ func (s *Server) routes(mux *http.ServeMux) {
 		v, err := a.Send(r.Context(), in)
 		respond(w, v, err)
 	})
+	mux.HandleFunc("GET /api/agents/{id}/comparison-info", func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.ComparisonScopeInfo(r.Context(), r.PathValue("id"), r.URL.Query().Get("chatId"))
+		respond(w, v, err)
+	})
 	mux.HandleFunc("POST /api/comparisons", func(w http.ResponseWriter, r *http.Request) {
 		var in model.ComparisonInput
 		if err := read(w, r, &in); err != nil {
@@ -1475,7 +1479,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 		q := r.URL.Query()
 		lazyTools := q.Get("toolOutput") == "lazy"
 		lazySteps := q.Get("steps") == "lazy"
-		v, err := a.Store.ComparisonResultsLazy(r.Context(), r.PathValue("id"), lazyTools || lazySteps)
+		v, err := a.ComparisonResultsLazy(r.Context(), r.PathValue("id"), lazyTools || lazySteps)
 		if lazyTools {
 			for i := range v {
 				deferRunToolOutput(&v[i].Run)
@@ -1486,6 +1490,23 @@ func (s *Server) routes(mux *http.ServeMux) {
 				v[i].Run.DeferCompletedSteps()
 			}
 		}
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /api/comparisons/{id}/adopt-preflight", func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.PreflightAdoptComparison(r.Context(), r.PathValue("id"), r.URL.Query().Get("sessionId"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/comparisons/{id}/adopt", func(w http.ResponseWriter, r *http.Request) {
+		var in model.ComparisonAdoptInput
+		if err := read(w, r, &in); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.AdoptComparison(r.Context(), r.PathValue("id"), in)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/comparisons/{id}/discard", func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.DiscardComparison(r.Context(), r.PathValue("id"))
 		respond(w, v, err)
 	})
 	mux.HandleFunc("GET /api/runs/{id}", func(w http.ResponseWriter, r *http.Request) {

@@ -167,6 +167,7 @@ type App struct {
 	prWatchWake              chan struct{}
 	prPollActive             map[string]struct{}
 	forgeClient              gitforge.Client
+	comparisonCancels        sync.Map
 }
 
 // SetVisibilityChangeHook registers a callback notified when an Agent's remote

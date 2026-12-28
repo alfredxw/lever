@@ -248,8 +248,12 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("GET /peer/v1/delegations/remote/{id}/runs", p.AccessChat, "remote_delegation", (*peerRequest).remoteDelegationRuns)
 	handle("GET /peer/v1/events", p.AccessChat, "", (*peerRequest).events)
 	handle("POST /peer/v1/messages", p.AccessChat, "", (*peerRequest).message)
+	handle("GET /peer/v1/agents/{id}/comparison-info", p.AccessChat, "agent", (*peerRequest).comparisonScopeInfo)
 	handle("POST /peer/v1/comparisons", p.AccessChat, "", (*peerRequest).createComparison)
 	handle("GET /peer/v1/comparisons/{id}", p.AccessChat, "comparison", (*peerRequest).comparison)
+	handle("GET /peer/v1/comparisons/{id}/adopt-preflight", p.AccessChat, "comparison", (*peerRequest).comparisonAdoptPreflight)
+	handle("POST /peer/v1/comparisons/{id}/adopt", p.AccessWorkspace, "comparison", (*peerRequest).adoptComparison)
+	handle("POST /peer/v1/comparisons/{id}/discard", p.AccessWorkspace, "comparison", (*peerRequest).discardComparison)
 	handle("GET /peer/v1/commands/{id}", p.AccessChat, "", (*peerRequest).receipt)
 	handle("POST /peer/v1/runs/{id}/queue", p.AccessChat, "run", (*peerRequest).queueAction)
 	handle("POST /peer/v1/runs/{id}/cancel-retry", p.AccessChat, "run", (*peerRequest).cancelAutoRetry)
@@ -1355,6 +1359,9 @@ func (q *peerRequest) createComparison(w http.ResponseWriter, r *http.Request) (
 	if len(in.AttachmentIDs) > 0 && !policy.level.Allows(p.AccessWorkspace) {
 		return nil, os.ErrPermission
 	}
+	if strings.EqualFold(strings.TrimSpace(in.Mode), model.ComparisonModeWorktree) && !policy.level.Allows(p.AccessWorkspace) {
+		return nil, os.ErrPermission
+	}
 	kind, id := "chat", in.ChatID
 	if id == "" {
 		kind, id = "agent", in.AgentID
@@ -1362,19 +1369,39 @@ func (q *peerRequest) createComparison(w http.ResponseWriter, r *http.Request) (
 	if _, err := q.target(r.Context(), kind, id); err != nil {
 		return nil, err
 	}
+	checkedAgents := map[string]bool{}
 	for _, agentID := range in.AgentIDs {
+		if checkedAgents[agentID] {
+			continue
+		}
+		checkedAgents[agentID] = true
 		if _, err := q.target(r.Context(), "agent", agentID); err != nil {
 			return nil, err
 		}
 	}
+	for _, contender := range in.Contenders {
+		if checkedAgents[contender.AgentID] {
+			continue
+		}
+		checkedAgents[contender.AgentID] = true
+		if _, err := q.target(r.Context(), "agent", contender.AgentID); err != nil {
+			return nil, err
+		}
+	}
 	return q.host.App.SendComparison(r.Context(), in)
+}
+func (q *peerRequest) comparisonScopeInfo(_ http.ResponseWriter, r *http.Request) (any, error) {
+	if !q.policy.level.Allows(p.AccessWorkspace) {
+		return model.ComparisonScopeInfo{}, nil
+	}
+	return q.host.App.ComparisonScopeInfo(r.Context(), r.PathValue("id"), r.URL.Query().Get("chatId"))
 }
 func (q *peerRequest) comparison(_ http.ResponseWriter, r *http.Request) (any, error) {
 	ctx := r.Context()
 	id := r.PathValue("id")
 	allowWorkspace := q.policy.level.Allows(p.AccessWorkspace)
 	lazySteps := r.URL.Query().Get("steps") == "lazy"
-	results, err := q.host.App.Store.ComparisonResultsLazy(ctx, id, lazySteps)
+	results, err := q.host.App.ComparisonResultsLazy(ctx, id, lazySteps)
 	if err != nil {
 		return nil, err
 	}
@@ -1401,6 +1428,22 @@ func (q *peerRequest) comparison(_ http.ResponseWriter, r *http.Request) (any, e
 		requests = []model.Request{}
 	}
 	return p.PeerComparison{Results: visible, Requests: requests}, nil
+}
+func (q *peerRequest) comparisonAdoptPreflight(_ http.ResponseWriter, r *http.Request) (any, error) {
+	if !q.policy.level.Allows(p.AccessWorkspace) {
+		return nil, os.ErrPermission
+	}
+	return q.host.App.PreflightAdoptComparison(r.Context(), r.PathValue("id"), r.URL.Query().Get("sessionId"))
+}
+func (q *peerRequest) adoptComparison(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in model.ComparisonAdoptInput
+	if err := peerBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	return q.host.App.AdoptComparison(r.Context(), r.PathValue("id"), in)
+}
+func (q *peerRequest) discardComparison(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return q.host.App.DiscardComparison(r.Context(), r.PathValue("id"))
 }
 func (q *peerRequest) receipt(_ http.ResponseWriter, r *http.Request) (any, error) {
 	scope := q.actor.scope
@@ -2160,7 +2203,7 @@ func loadPeerAgentGroupsTx(ctx context.Context, tx store.Queryer, agents []model
 		}
 		var ready []p.Group
 		for _, g := range groups {
-			if g.Archived || len(g.WorktreeIDs) == 0 {
+			if g.Archived || g.ComparisonID != "" || len(g.WorktreeIDs) == 0 {
 				continue
 			}
 			ok := true

@@ -106,6 +106,11 @@ func (a *App) advanceQueueLocked(sessionID string) error {
 		if active > 0 {
 			return nil
 		}
+		if session.WorkingCopyID != "" && session.Comparison != nil && session.Comparison.Isolated {
+			if preparing, perr := a.isComparisonWorkingCopyPreparing(ctx, tx, session.WorkingCopyID); perr == nil && preparing {
+				return nil
+			}
+		}
 		if err := a.checkSessionScope(session); err != nil {
 			return err
 		}
