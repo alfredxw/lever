@@ -1025,7 +1025,7 @@ struct AgentCollaborationSettingsView: View {
     }
 }
 
-// MARK: - 5. Lever Cloud 与独立盲中继
+// MARK: - 5. Lever Cloud 与自建中继
 
 struct MobileCloudEntitlements: Codable, Sendable, Equatable {
     let plan: String?
@@ -1112,9 +1112,21 @@ struct MobileCloudDevice: Codable, Sendable, Identifiable, Equatable {
     let createdAt: String?
     let isRoot: Bool
     let online: Bool
+    let relayNodeId: String?
+    let relayRegion: String?
     let revokedAt: String?
     let verifiedEndorsed: Bool?
     let current: Bool?
+
+    var relayDisplayLabel: String? {
+        if let id = relayNodeId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            return id
+        }
+        if let region = relayRegion?.trimmingCharacters(in: .whitespacesAndNewlines), !region.isEmpty {
+            return region
+        }
+        return nil
+    }
 
     var isWebPlatform: Bool {
         let p = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -2059,7 +2071,7 @@ struct CloudRelaySettingsView: View {
 
             utilityRow(
                 icon: "server.rack",
-                title: L("独立盲中继（自部署）", "Standalone Blind Relay"),
+                title: L("自建中继", "Self-hosted Relay"),
                 subtitle: L("无需账号 · 自建 lever-relay", "Accountless self-hosted lever-relay"),
                 statusText: isStandaloneRelayActive ? L("已启用", "On") : L("未启用", "Off"),
                 statusActive: isStandaloneRelayActive
@@ -2514,7 +2526,7 @@ struct CloudRelaySettingsView: View {
 
                         if ent.isQuotaExceeded {
                             Text(L(
-                                "本月 10 GiB 免费盲中继流量已用完：文字对话、审批与终端保底可用，已暂停跨网远程桌面中继（局域网/P2P 直连不受影响）。",
+                                "本月 10 GiB 免费云端中继流量已用完：文字对话、审批与终端保底可用，已暂停跨网远程桌面中继（局域网/P2P 直连不受影响）。",
                                 "Monthly 10 GiB Free relay allowance reached: chat, approvals, and terminals stay connected at fallback speed while cross-network TURN is paused (LAN/P2P direct unaffected)."
                             ))
                             .font(.system(size: 11.5))
@@ -2605,7 +2617,15 @@ struct CloudRelaySettingsView: View {
                                     }
                                 }
 
-                                Text("\(dev.platform) · \(dev.role) · \((dev.verifiedEndorsed == true) ? L("已背书", "Endorsed") : L("待背书", "Pending"))")
+                                let cloudDevMetaParts: [String] = {
+                                    var parts = [dev.platform, dev.role]
+                                    if dev.online, let relayLabel = dev.relayDisplayLabel {
+                                        parts.append(relayLabel)
+                                    }
+                                    parts.append((dev.verifiedEndorsed == true) ? L("已背书", "Endorsed") : L("待背书", "Pending"))
+                                    return parts
+                                }()
+                                Text(cloudDevMetaParts.joined(separator: " · "))
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(LeverTheme.inkTertiary)
                                     .lineLimit(1)
@@ -2696,7 +2716,7 @@ struct CloudRelaySettingsView: View {
 
                 utilityRow(
                     icon: "server.rack",
-                    title: L("独立盲中继（自部署）", "Standalone Blind Relay"),
+                    title: L("自建中继", "Self-hosted Relay"),
                     subtitle: L("无需账号 · 自建 lever-relay", "Accountless self-hosted lever-relay"),
                     statusText: isStandaloneRelayActive ? L("已启用", "On") : L("未启用", "Off"),
                     statusActive: isStandaloneRelayActive
@@ -2784,7 +2804,7 @@ struct CloudRelaySettingsView: View {
         .disabled(isBusy)
     }
 
-    // MARK: - Standalone Blind Relay Sheet
+    // MARK: - Self-hosted Relay Sheet
 
     private var standaloneRelaySheet: some View {
         NavigationStack {
@@ -2799,7 +2819,7 @@ struct CloudRelaySettingsView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         Toggle(isOn: $relayEnabled.animation(.snappy(duration: 0.22))) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(L("启用独立盲中继", "Enable Standalone Blind Relay"))
+                                Text(L("启用自建中继", "Enable Self-hosted Relay"))
                                     .font(.system(size: 15, weight: .semibold))
                                     .foregroundStyle(LeverTheme.inkPrimary)
                                 Text(L("无需账号或数据库，直连你自部署的无状态 lever-relay 节点", "Connect directly to your self-hosted stateless lever-relay without an account"))
@@ -2866,7 +2886,7 @@ struct CloudRelaySettingsView: View {
                                 }
                             }
                         } else {
-                            Text(L("当前未启用独立盲中继。开启后可填写自建 lever-relay 地址与密钥，所有流量仍在设备间端到端加密。", "Standalone blind relay is off. Turn it on to configure your self-hosted lever-relay endpoint and secret; all traffic remains E2EE."))
+                            Text(L("当前未启用自建中继。开启后可填写自建 lever-relay 地址与密钥，所有流量仍在设备间端到端加密。", "Self-hosted relay is off. Turn it on to configure your self-hosted lever-relay endpoint and secret; all traffic remains E2EE."))
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(LeverTheme.inkSecondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2896,7 +2916,7 @@ struct CloudRelaySettingsView: View {
                                             .controlSize(.small)
                                             .tint(canSubmit ? LeverTheme.surface : LeverTheme.inkTertiary)
                                     }
-                                    Text(relayEnabled ? L("保存并启用盲中继", "Save & Enable Relay") : L("确认关闭独立盲中继", "Disable Standalone Relay"))
+                                    Text(relayEnabled ? L("保存并启用自建中继", "Save & Enable Relay") : L("确认关闭自建中继", "Disable Self-hosted Relay"))
                                         .font(.system(size: 14.5, weight: .semibold))
                                 }
                                 .frame(maxWidth: .infinity)
@@ -2923,7 +2943,7 @@ struct CloudRelaySettingsView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .background(LeverTheme.canvas.ignoresSafeArea())
-            .navigationTitle(L("独立盲中继（自部署）", "Standalone Blind Relay"))
+            .navigationTitle(L("自建中继", "Self-hosted Relay"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -4901,7 +4921,7 @@ struct CloudRelaySettingsView: View {
                 )
             )
             relaySecret = ""
-            bannerMessage = relayEnabled ? L("独立盲中继配置已生效", "Standalone relay saved") : L("已关闭独立盲中继", "Standalone relay disabled")
+            bannerMessage = relayEnabled ? L("自建中继配置已生效", "Self-hosted relay saved") : L("已关闭自建中继", "Self-hosted relay disabled")
             Haptics.success()
             await loadAll()
             await store.reloadAfterCloudOrRelayChange()

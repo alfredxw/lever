@@ -28,11 +28,23 @@ struct DirectPeerEndpoint: Codable, Sendable, Equatable, Identifiable {
     var cloudManaged: Bool? = nil
     var accessMode: String? = nil
     var route: String? = nil
+    var relayNodeId: String? = nil
+    var relayRegion: String? = nil
     var lastRoute: String? = nil
     var disconnectStage: String? = nil
     var disconnectReason: String? = nil
 
     var id: String { nodeId }
+
+    var relayDisplayLabel: String? {
+        if let id = relayNodeId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            return id
+        }
+        if let region = relayRegion?.trimmingCharacters(in: .whitespacesAndNewlines), !region.isEmpty {
+            return region
+        }
+        return nil
+    }
 
     var savedAddresses: [String] {
         var out: [String] = []
@@ -87,6 +99,8 @@ struct DeviceInfo: Codable, Sendable, Equatable, Identifiable {
     let version: Int64
     var route: String? = nil
     var rttMs: Int64? = nil
+    var relayNodeId: String? = nil
+    var relayRegion: String? = nil
     var accessMode: String? = nil
     var cloudManaged: Bool? = nil
     var lastRoute: String? = nil
@@ -95,6 +109,16 @@ struct DeviceInfo: Codable, Sendable, Equatable, Identifiable {
 
     var isDesktopActive: Bool {
         online && desktopActive == true
+    }
+
+    var relayDisplayLabel: String? {
+        if let id = relayNodeId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            return id
+        }
+        if let region = relayRegion?.trimmingCharacters(in: .whitespacesAndNewlines), !region.isEmpty {
+            return region
+        }
+        return nil
     }
 
     /// Compares all UI/projection-relevant device fields while ignoring heartbeat timestamps
@@ -111,6 +135,8 @@ struct DeviceInfo: Codable, Sendable, Equatable, Identifiable {
             && draining == other.draining
             && revoked == other.revoked
             && route == other.route
+            && relayNodeId == other.relayNodeId
+            && relayRegion == other.relayRegion
             && accessMode == other.accessMode
             && cloudManaged == other.cloudManaged
             && disconnectStage == other.disconnectStage

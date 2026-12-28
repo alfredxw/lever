@@ -251,17 +251,28 @@ fun SettingsScreen(
                             val level = dev.node?.accessLevel ?: "chat"
                             val statusText = if (dev.online) L("在线", "Online") else state.conciseOfflineLabel(dev)
                             val route = dev.route?.trim().orEmpty()
+                            val relayNode = if (dev.accessMode == "standalone_relay") {
+                                null
+                            } else {
+                                dev.relayDisplayLabel
+                                    ?: directEp?.relayDisplayLabel
+                                    ?: state.cloudStatus?.devices?.firstOrNull { it.id == dev.id }?.relayDisplayLabel
+                            }
                             val routeText = if (dev.online && route.isNotEmpty()) {
                                 val label = when (route) {
                                     "lan" -> L("局域网", "LAN")
-                                    "relay" -> L("云端中继", "Relay")
+                                    "relay" -> if (!relayNode.isNullOrBlank()) {
+                                        L("中继 $relayNode", "Relay $relayNode")
+                                    } else {
+                                        L("云端中继", "Relay")
+                                    }
                                     "ssh" -> "SSH"
                                     else -> route.uppercase()
                                 }
                                 val rtt = dev.rttMs?.takeIf { it > 0L }?.let { " ${it}ms" }.orEmpty()
                                 " · $label$rtt"
                             } else if (!dev.online && state.isCloudOrRelayPeer(dev)) {
-                                if (dev.accessMode == "standalone_relay") " · ${L("独立中继", "Relay")}" else " · Lever Cloud"
+                                if (dev.accessMode == "standalone_relay") " · ${L("自建中继", "Self-hosted Relay")}" else " · Lever Cloud"
                             } else {
                                 ""
                             }
@@ -303,7 +314,7 @@ fun SettingsScreen(
                     text = if (state.isDemoMode) {
                         L("当前为本地离线演示模式 (Demo)", "Local offline demo mode (Demo)")
                     } else {
-                        L("已通过 Lever Cloud / 盲中继或局域网直连", "Connected via Lever Cloud, Blind Relay, or Direct LAN")
+                        L("已通过 Lever Cloud / 自建中继或局域网直连", "Connected via Lever Cloud, Self-hosted Relay, or Direct LAN")
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.inkSecondary,
@@ -678,7 +689,18 @@ fun SettingsScreen(
             ?: (peer.disconnectStage?.takeIf { it.isNotBlank() } ?: if (isCloudOrRelay) "relay_unreachable" else "lan_unreachable")
         val isStandaloneRelay = peer.accessMode == "standalone_relay" || liveDev?.accessMode == "standalone_relay"
         val isRemoteServer = liveDev?.role == "executor" || liveDev?.platform?.equals("linux", ignoreCase = true) == true
-        val relayLabel = if (isStandaloneRelay) L("独立中继", "Standalone Relay") else L("云端中继", "Cloud Relay")
+        val relayNode = if (isStandaloneRelay) {
+            null
+        } else {
+            liveDev?.relayDisplayLabel
+                ?: peer.relayDisplayLabel
+                ?: state.cloudStatus?.devices?.firstOrNull { it.id == peer.nodeId }?.relayDisplayLabel
+        }
+        val relayLabel = when {
+            isStandaloneRelay -> L("自建中继", "Self-hosted Relay")
+            !relayNode.isNullOrBlank() -> L("云端中继 ($relayNode)", "Cloud Relay ($relayNode)")
+            else -> L("云端中继", "Cloud Relay")
+        }
         val diagnosisText = when {
             liveDev?.online == true -> L("当前已在线，可点按立即刷新连接状态。", "Connected. Tap below to refresh the connection.")
             stage == "local_offline" -> L("本机无可用网络，请检查 Wi-Fi 或移动数据后重试。", "No internet on this phone. Check Wi-Fi or mobile data and retry.")
@@ -686,7 +708,7 @@ fun SettingsScreen(
             stage == "cloud_unreachable" -> L("本机无法连接 Lever Cloud 控制面，请检查网络后重试。", "Cannot reach Lever Cloud control plane. Check network and retry.")
             stage == "relay_timeout" -> L("等待目标节点响应超时。请检查两端网络，确认节点在线并运行 Lever 后重试。", "Timed out waiting for the host. Check both connections and make sure Lever is running, then retry.")
             stage == "relay_unreachable" -> if (isStandaloneRelay) {
-                L("本机 ↔ 独立中继连接中断，请检查网络或中继服务状态后重试。", "Phone ↔ Standalone Relay disconnected. Check network or relay server and retry.")
+                L("本机 ↔ 自建中继连接中断，请检查网络或中继服务状态后重试。", "Phone ↔ Self-hosted Relay disconnected. Check network or relay server and retry.")
             } else {
                 L("本机 ↔ 云端中继连接中断，请检查当前网络/代理后点击立即重连。", "Phone ↔ Cloud Relay disconnected. Check network/proxy and retry.")
             }
@@ -1208,7 +1230,7 @@ private fun MeAccountIdentityCard(
     }
 
     val signedOutSubtitle = if (relay?.enabled == true) {
-        L("已启用独立盲中继 · 点击管理", "Standalone Relay On · Manage")
+        L("已启用自建中继 · 点击管理", "Self-hosted Relay On · Manage")
     } else {
         L("跨网端到端直连名下电脑与推送", "Zero-QR E2EE discovery & encrypted push")
     }

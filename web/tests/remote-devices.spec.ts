@@ -263,7 +263,7 @@ test("unified Me popover anchors Settings at bottom and decouples Account from R
   await expect(page.getByText("敏感操作二次验证")).toHaveCount(0);
   await expect(page.getByText("会话与设备说明")).toHaveCount(0);
   // Structured 3-column quota card.
-  await expect(page.getByText("本月盲中继流量")).toBeVisible();
+  await expect(page.getByText("本月云端中继流量")).toBeVisible();
   await expect(page.getByText("已登记设备")).toBeVisible();
   await expect(page.getByText("同时在线宿主机")).toBeVisible();
 

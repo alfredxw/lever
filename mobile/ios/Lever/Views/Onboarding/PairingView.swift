@@ -225,7 +225,7 @@ struct PairingView: View {
                         }
                         .buttonStyle(.plain)
 
-                        Text(L("支持 Lever Cloud 跨网自动发现与加密推送、自部署独立盲中继（lever-relay）及局域网直连", "Supports Lever Cloud cross-network discovery & push, self-hosted blind relay, and LAN direct pairing"))
+                        Text(L("支持 Lever Cloud 跨网自动发现与加密推送、自建中继（lever-relay）及局域网直连", "Supports Lever Cloud cross-network discovery & push, self-hosted relay, and LAN direct pairing"))
                             .font(.system(size: 12))
                             .foregroundStyle(LeverTheme.inkSecondary)
                             .multilineTextAlignment(.center)
@@ -289,7 +289,7 @@ struct PairingView: View {
                     )
 
                     VStack(alignment: .leading, spacing: 8) {
-                        Label(L("端到端加密 · 优先局域网直连，跨网自动走盲中继", "End-to-end encrypted · LAN direct with automatic blind relay"), systemImage: "lock.shield")
+                        Label(L("端到端加密 · 优先局域网直连，跨网自动走加密中继", "End-to-end encrypted · LAN direct with automatic encrypted relay"), systemImage: "lock.shield")
                         Label(L("桌面端「设置 → 远程与设备」登录同一账号或获取配对二维码", "Sign in or show a pairing QR code in Lever Desktop: Settings → Remote & Devices"), systemImage: "laptopcomputer")
                     }
                     .font(.system(size: 12.5))

@@ -108,7 +108,7 @@ export function RelayQuickSetup({
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>
-              {pairing ? "手机扫码接入" : "通过 SSH 部署独立中继"}
+              {pairing ? "手机扫码接入" : "通过 SSH 部署自建中继"}
             </DialogTitle>
             <DialogDescription className="break-all">
               {pairing

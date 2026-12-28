@@ -3018,7 +3018,7 @@ func (c *core) enrollAndPair(ctx context.Context, accounts *multinode.Accounts, 
 	}
 	old := c.loadMobileRelayConfig()
 	if old.Enabled && (old.Endpoint != cfg.Endpoint || old.TLSPin != cfg.TLSPin) {
-		return nil, errors.New("正在使用其他独立中继。如需切换，请先在设置中关闭原中继")
+		return nil, errors.New("正在使用其他自建中继。如需切换，请先在设置中关闭原中继")
 	}
 	id, err := c.loadOrCreateMobileIdentity()
 	if err != nil {

@@ -563,6 +563,8 @@ type directPeerSummary struct {
 	CloudManaged     bool     `json:"cloudManaged,omitempty"`
 	AccessMode       string   `json:"accessMode,omitempty"`
 	Route            string   `json:"route,omitempty"`
+	RelayNodeID      string   `json:"relayNodeId,omitempty"`
+	RelayRegion      string   `json:"relayRegion,omitempty"`
 	LastRoute        string   `json:"lastRoute,omitempty"`
 	DisconnectStage  string   `json:"disconnectStage,omitempty"`
 	DisconnectReason string   `json:"disconnectReason,omitempty"`
@@ -604,6 +606,9 @@ func (c *core) listDirectPeers(accounts multinode.Accounts) []directPeerSummary 
 			item.DisconnectStage = status.DisconnectStage
 			item.DisconnectReason = status.DisconnectReason
 		}
+		if item.CloudManaged || item.AccessMode == multinode.AccessModeCloud {
+			item.RelayNodeID, item.RelayRegion = c.knownCloudRelayForHost(st.Membership.Hub.ID)
+		}
 		out = append(out, item)
 	}
 	return out
@@ -624,6 +629,9 @@ func (c *core) reconnectAnyPeer(ctx context.Context, hostID string) (p.Device, e
 	dev, ok := c.directory.ProbeOne(ctx, accounts, &c.lan, hostID)
 	if !ok {
 		return p.Device{}, errors.New(c.tr("未找到对应的已配对设备", "Paired device not found"))
+	}
+	if dev.CloudManaged || dev.AccessMode == multinode.AccessModeCloud {
+		dev.RelayNodeID, dev.RelayRegion = c.knownCloudRelayForHost(hostID)
 	}
 	c.mu.Lock()
 	dr := c.directRTs[hostID]
@@ -1525,6 +1533,11 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 	st, path, _ := accounts.Resolve(method, path, body)
 	if method == "GET" && (path == accounts.SpacePath()+"/devices" || path == "/api/devices") {
 		devices := c.directory.Refresh(ctx, accounts, &c.lan)
+		for i := range devices {
+			if devices[i].CloudManaged || devices[i].AccessMode == multinode.AccessModeCloud {
+				devices[i].RelayNodeID, devices[i].RelayRegion = c.knownCloudRelayForHost(devices[i].ID)
+			}
+		}
 		devices = append(devices, p.Device{
 			Identity: p.Identity{ID: accounts.Membership.DeviceID},
 			SpaceID:  accounts.Membership.SpaceID,

@@ -155,6 +155,8 @@ export interface Device extends Identity {
   version: number /* int64 */;
   route?: string;
   rttMs?: number /* int64 */;
+  relayNodeId?: string;
+  relayRegion?: string;
   accessMode?: string; // "cloud" | "standalone_relay" | "lan_only" | "ssh"
   cloudManaged?: boolean;
   lastRoute?: string;
@@ -343,6 +345,7 @@ export interface Record {
   private?: boolean;
   kind: string;
   id: string;
+  commandId?: string;
   agentId?: string;
   chatId?: string;
   sessionId?: string;

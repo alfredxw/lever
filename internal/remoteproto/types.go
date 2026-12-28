@@ -70,6 +70,8 @@ type Device struct {
 	Version          int64  `json:"version"`
 	Route            string `json:"route,omitempty"`
 	RTT              int64  `json:"rttMs,omitempty"`
+	RelayNodeID      string `json:"relayNodeId,omitempty"`
+	RelayRegion      string `json:"relayRegion,omitempty"`
 	AccessMode       string `json:"accessMode,omitempty"` // "cloud" | "standalone_relay" | "lan_only" | "ssh"
 	CloudManaged     bool   `json:"cloudManaged,omitempty"`
 	LastRoute        string `json:"lastRoute,omitempty"`

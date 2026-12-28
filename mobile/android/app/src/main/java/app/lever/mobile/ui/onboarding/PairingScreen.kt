@@ -162,8 +162,8 @@ fun PairingScreen(
         }
         if (LeverStore.isLegacyHubPairLink(trimmed)) {
             errorText = L(
-                "当前版本已下线 Lever Hub，请改用 Lever Cloud、独立盲中继或局域网直连配对",
-                "Lever Hub is no longer supported. Use Lever Cloud, Standalone Blind Relay, or LAN direct pairing instead.",
+                "当前版本已下线 Lever Hub，请改用 Lever Cloud、自建中继或局域网直连配对",
+                "Lever Hub is no longer supported. Use Lever Cloud, Self-hosted Relay, or LAN direct pairing instead.",
             )
             return
         }
@@ -328,7 +328,7 @@ fun PairingScreen(
             Spacer(Modifier.height(10.dp))
 
             Text(
-                text = L("支持 Lever Cloud 跨网自动发现与加密推送、自部署独立盲中继（lever-relay）及局域网直连", "Supports Lever Cloud cross-network discovery & push, self-hosted blind relay, and LAN direct pairing"),
+                text = L("支持 Lever Cloud 跨网自动发现与加密推送、自建中继（lever-relay）及局域网直连", "Supports Lever Cloud cross-network discovery & push, self-hosted relay, and LAN direct pairing"),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.inkSecondary,
                 textAlign = TextAlign.Center,

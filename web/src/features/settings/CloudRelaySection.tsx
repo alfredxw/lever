@@ -197,7 +197,7 @@ export function useCloudRelayController(visible = true) {
     },
     onSuccess: () => {
       setRelaySecret("");
-      toast.success("独立盲中继配置已保存");
+      toast.success("自建中继配置已保存");
       invalidateAll();
     },
     onError: (err) => {
@@ -210,7 +210,7 @@ export function useCloudRelayController(visible = true) {
       api<RelayStatus>("/remote", { action: "relay_disconnect" }),
     onSuccess: () => {
       setRelayExpanded(false);
-      toast.success("已断开独立盲中继");
+      toast.success("已断开自建中继");
       invalidateAll();
     },
     onError: (err) => {
@@ -1236,7 +1236,7 @@ export function StandaloneRelayBlock({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 flex-1 basis-52">
           <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium">
-            <span>独立盲中继（自部署 lever-relay）</span>
+            <span>自建中继（lever-relay）</span>
             {relay?.enabled && (
               <Badge
                 variant="secondary"
@@ -1275,7 +1275,7 @@ export function StandaloneRelayBlock({
                 setRelayExpanded(checked);
               }
             }}
-            aria-label="启用自部署盲中继"
+            aria-label="启用自建中继"
           />
         </div>
       </div>

@@ -494,7 +494,7 @@ export function SettingsPage({
   onOpenArchivedAgent?: (agent: Agent) => void;
   onOpenChat?: (chatId: string, agentId: string, title: string) => void;
 }) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const providers = useProviders();
   const { preferences, updatePreferences } = usePreferences();
   const shortcuts = useComposerShortcuts();
@@ -739,7 +739,10 @@ export function SettingsPage({
                 "Lever Cloud",
                 "Relay",
                 "lever-relay",
-                "盲中继",
+                "云端中继",
+                "自建中继",
+                "加密中继",
+                "端到端加密",
                 "SSH",
                 "局域网",
                 "配对",

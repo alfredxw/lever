@@ -28,7 +28,7 @@ func (h *Host) deployRelay(ctx context.Context, target, address string) (RelaySt
 	}
 	initial := h.relayCloud.loadRelayConfig(ctx)
 	if initial.Enabled {
-		return empty, errors.New("请先断开当前独立中继")
+		return empty, errors.New("请先断开当前自建中继")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
@@ -114,7 +114,7 @@ func (h *Host) relayInvitation(ctx context.Context) (LANTicketResult, error) {
 	defer h.configMu.Unlock()
 	cfg := h.relayCloud.loadRelayConfig(ctx)
 	if !cfg.Enabled {
-		return LANTicketResult{}, errors.New("请先启用独立中继")
+		return LANTicketResult{}, errors.New("请先启用自建中继")
 	}
 	var tc *tls.Config
 	if cfg.TLSPin != "" {

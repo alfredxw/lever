@@ -171,7 +171,7 @@ struct SettingsView: View {
                                 Text(hostSubtitle(host))
                                     .font(.system(size: 12))
                                     .foregroundStyle(host.online ? LeverTheme.inkTertiary : LeverTheme.approvalAmber)
-                                    .lineLimit(1)
+                                    .lineLimit(2)
                             }
 
                             Spacer()
@@ -628,10 +628,10 @@ struct SettingsView: View {
                 .filter { !$0.isEmpty }
         )
         if activeRoutes.contains("relay") && activeRoutes.contains("lan") {
-            return L("局域网 + 盲中继", "LAN + Blind Relay")
+            return L("局域网 + 中继", "LAN + Relay")
         }
         if activeRoutes.contains("relay") {
-            return L("盲中继", "Blind Relay")
+            return L("加密中继", "Encrypted Relay")
         }
         if activeRoutes.contains("lan") {
             return L("局域网直连", "LAN Direct")
@@ -640,19 +640,34 @@ struct SettingsView: View {
             return "Lever Cloud"
         }
         if store.relayConfigStatus?.enabled == true || store.hostDevices.contains(where: { $0.accessMode == "standalone_relay" }) {
-            return L("独立盲中继", "Standalone Relay")
+            return L("自建中继", "Self-hosted Relay")
         }
         return L("局域网直连", "LAN Direct")
     }
 
-    private func routeBadgeText(route: String?, rttMs: Int64?) -> String? {
+    private func resolvedRelayLabel(for host: DeviceInfo) -> String? {
+        if let label = host.relayDisplayLabel {
+            return label
+        }
+        if let label = store.directPeerEndpoints[host.id]?.relayDisplayLabel {
+            return label
+        }
+        return store.cloudStatus?.devices?.first(where: { $0.id == host.id })?.relayDisplayLabel
+    }
+
+    private func routeBadgeText(route: String?, rttMs: Int64?, relayLabel: String? = nil) -> String? {
         guard let raw = route?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
         let label: String
         switch raw {
         case "lan": label = L("局域网", "LAN")
-        case "relay": label = L("云端中继", "Relay")
+        case "relay":
+            if let node = relayLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !node.isEmpty {
+                label = L("中继 \(node)", "Relay \(node)")
+            } else {
+                label = L("云端中继", "Relay")
+            }
         case "ssh": label = "SSH"
         default: label = L("远程", "Remote")
         }
@@ -671,11 +686,12 @@ struct SettingsView: View {
         } else {
             presence = L("后台或已锁屏", "Background or Locked")
         }
+        let relayLabel = host.accessMode == "standalone_relay" ? nil : resolvedRelayLabel(for: host)
         var parts = [host.platform]
-        if host.online, let routeText = routeBadgeText(route: host.route, rttMs: store.deviceRttMs(for: host)) {
+        if host.online, let routeText = routeBadgeText(route: host.route, rttMs: store.deviceRttMs(for: host), relayLabel: relayLabel) {
             parts.append(routeText)
         } else if !host.online && store.isCloudOrRelayPeer(host) {
-            parts.append(host.accessMode == "standalone_relay" ? L("独立中继", "Relay") : "Lever Cloud")
+            parts.append(host.accessMode == "standalone_relay" ? L("自建中继", "Self-hosted Relay") : "Lever Cloud")
         }
         parts.append(presence)
         if !store.isCloudOrRelayPeer(host), let lanAddr = store.directPeerEndpoints[host.id]?.lanAddr, !lanAddr.isEmpty {
@@ -754,7 +770,7 @@ private struct MeAccountIdentityCard: View {
 
     private var signedOutSubtitle: String {
         if relay?.enabled == true {
-            return L("已启用独立盲中继 · 点击管理", "Standalone Relay On · Manage")
+            return L("已启用自建中继 · 点击管理", "Self-hosted Relay On · Manage")
         }
         return L("跨网端到端直连名下电脑与推送", "Zero-QR E2EE discovery & encrypted push")
     }
@@ -982,15 +998,32 @@ struct DirectReconnectSheet: View {
         }
     }
 
+    private var relayNodeLabel: String? {
+        if liveDevice.accessMode == "standalone_relay" {
+            return nil
+        }
+        if let label = liveDevice.relayDisplayLabel {
+            return label
+        }
+        if let label = store.directPeerEndpoints[liveDevice.id]?.relayDisplayLabel {
+            return label
+        }
+        return store.cloudStatus?.devices?.first(where: { $0.id == liveDevice.id })?.relayDisplayLabel
+    }
+
     private var diagnosisTitle: String {
         if liveDevice.online {
             if liveDevice.route == "lan" {
                 return L("已通过局域网直连", "Connected via LAN Direct")
             }
             if liveDevice.route == "relay" {
-                return liveDevice.accessMode == "standalone_relay"
-                    ? L("已通过独立盲中继连接", "Connected via Standalone Relay")
-                    : L("已通过 Lever Cloud 中继连接", "Connected via Lever Cloud Relay")
+                if liveDevice.accessMode == "standalone_relay" {
+                    return L("已通过自建中继连接", "Connected via Self-hosted Relay")
+                }
+                if let node = relayNodeLabel {
+                    return L("已通过 Lever Cloud 中继连接（\(node)）", "Connected via Lever Cloud Relay (\(node))")
+                }
+                return L("已通过 Lever Cloud 中继连接", "Connected via Lever Cloud Relay")
             }
             return L("当前在线", "Connected")
         }
@@ -1000,7 +1033,7 @@ struct DirectReconnectSheet: View {
     private var diagnosisDetail: String {
         if liveDevice.online {
             return isCloudOrRelay
-                ? L("同局域网时会自动升级直连，跨网时自动经加密盲中继转发。", "Automatically upgrades to LAN direct on the same Wi-Fi, and relays end-to-end encrypted across networks.")
+                ? L("同局域网时会自动升级直连，跨网时自动经端到端加密中继转发。", "Automatically upgrades to LAN direct on the same Wi-Fi, and relays end-to-end encrypted across networks.")
                 : L("当前已与电脑保持局域网直连。", "Currently connected directly over LAN.")
         }
         switch disconnectStage {
@@ -1014,7 +1047,7 @@ struct DirectReconnectSheet: View {
             return L("等待电脑响应超时。请检查手机和电脑的网络，确认电脑已唤醒并运行 Lever 后重试。", "Timed out waiting for the computer. Check both devices’ connections and make sure the computer is awake and running Lever, then retry.")
         case "relay_unreachable":
             return liveDevice.accessMode == "standalone_relay"
-                ? L("手机无法连接到独立中继服务器（本机 ↔ 中继中断），请检查网络或中继状态后重试。", "Cannot reach the Standalone Relay server. Check your network or relay server and retry.")
+                ? L("手机无法连接到自建中继服务器（本机 ↔ 中继中断），请检查网络或中继状态后重试。", "Cannot reach the self-hosted relay server. Check your network or relay server and retry.")
                 : L("手机无法连接到云端中继节点（本机 ↔ Relay 中断），请检查当前网络、VPN 或代理设置后重试。", "Cannot reach the Cloud Relay server (Phone ↔ Relay disconnected). Check your network, VPN, or proxy and retry.")
         case "host_offline":
             if liveDevice.role == "executor" || liveDevice.platform.lowercased() == "linux" {
@@ -1235,7 +1268,9 @@ struct DirectReconnectSheet: View {
             chainConnector(state: phoneToRelayState)
             chainNode(
                 icon: "icloud",
-                label: liveDevice.accessMode == "standalone_relay" ? L("盲中继", "Relay") : L("云端中继", "Cloud Relay"),
+                label: liveDevice.accessMode == "standalone_relay"
+                    ? L("自建中继", "Self-hosted Relay")
+                    : (relayNodeLabel ?? L("云端中继", "Cloud Relay")),
                 state: phoneToRelayState
             )
             chainConnector(state: relayToHostState)

@@ -500,7 +500,7 @@ func PairStore(ctx context.Context, s *store.Store, in PairConfig) (model.Shared
 		return scope, err
 	}
 	if !direct {
-		return scope, errors.New("unsupported pairing link: use Lever Cloud, Blind Relay, or direct LAN pairing")
+		return scope, errors.New("unsupported pairing link: use Lever Cloud, Self-hosted Relay, or direct LAN pairing")
 	}
 	if in.NoControl || in.Role == p.Executor {
 		return scope, errors.New("direct pairing requires a controller or workstation")

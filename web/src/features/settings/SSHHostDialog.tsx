@@ -116,7 +116,7 @@ const ACCESS_HINT: Record<SSHAccess, string> = {
 
 const TRANSPORT_LABEL: Record<ResolvedSSHTransport, string> = {
   cloud: "Lever Cloud",
-  relay: "独立中继",
+  relay: "自建中继",
   direct: "内网直连",
   ssh: "SSH 隧道",
 };
@@ -130,7 +130,7 @@ function transportDescription(
   switch (mode) {
     case "auto":
       if (probe?.transportReason) return probe.transportReason;
-      return "SSH 仅用于初次部署与引导；完成后自动优先走 Lever Cloud / 独立中继或内网直连，端口受限时自动回退 SSH 隧道。";
+      return "SSH 仅用于初次部署与引导；完成后自动优先走 Lever Cloud / 自建中继或内网直连，端口受限时自动回退 SSH 隧道。";
     case "cloud":
       if (!localCloudReady) {
         return "需先在本机登录并背书 Lever Cloud 后才能自动接入云端通道。";
@@ -141,12 +141,12 @@ function transportDescription(
       return "通过 SSH 完成一次性零扫码注册与背书；后续走 Lever 原生加密通道，手机和所有设备可直接连接，不再依赖 SSH。";
     case "relay":
       if (!localRelayReady) {
-        return "需先在本机配置并启用独立中继后才能自动接入。";
+        return "需先在本机配置并启用自建中继后才能自动接入。";
       }
       if (probe && !probe.remoteRelayReachable) {
-        return "探测显示远端暂不可达当前独立中继，请确认中继地址和远端出网策略。";
+        return "探测显示远端暂不可达当前自建中继，请确认中继地址和远端出网策略。";
       }
-      return "通过 SSH 一次性签发中继接入凭证；后续由远端主动连上你的独立中继，摆脱 SSH 断连。";
+      return "通过 SSH 一次性签发中继接入凭证；后续由远端主动连上你的自建中继，摆脱 SSH 断连。";
     case "direct":
       return "开启远端内网 TLS 1.3 监听并直连配对（零云端、零外网），脱离 SSH 与 Kerberos 过期断连；需办公网或 VPN 放行节点端口。";
     case "ssh":
@@ -430,7 +430,7 @@ export function SSHHostConnectDialog({
                 )}
                 {probe.remoteRelayReachable && (
                   <Badge variant="outline" className="text-[11px]">
-                    独立中继可达
+                    自建中继可达
                   </Badge>
                 )}
                 {((probe.remoteLanIps?.length ?? 0) > 0 ||
@@ -498,7 +498,7 @@ export function SSHHostConnectDialog({
                 className="flex-1"
                 disabled={busy || (!cloudReady && !relayReady)}
               >
-                {cloudReady ? "Cloud" : relayReady ? "独立中继" : "云端/中继"}
+                {cloudReady ? "Cloud" : relayReady ? "自建中继" : "云端/中继"}
               </ToggleGroupItem>
               <ToggleGroupItem
                 value="direct"
@@ -892,7 +892,7 @@ export function SSHDeviceControls({
       ? "直连"
       : route === "relay"
         ? transport === "relay"
-          ? "独立中继"
+          ? "自建中继"
           : "云端中继"
         : route === "ssh"
           ? "SSH 隧道"
@@ -1006,7 +1006,7 @@ export function SSHDeviceControls({
               {localCloudReady || transport === "cloud"
                 ? "Cloud"
                 : localRelayReady || transport === "relay"
-                  ? "独立中继"
+                  ? "自建中继"
                   : "云端/中继"}
             </ToggleGroupItem>
             <ToggleGroupItem

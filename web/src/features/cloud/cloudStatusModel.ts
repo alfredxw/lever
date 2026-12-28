@@ -75,6 +75,8 @@ export interface CloudDeviceView {
   isRoot: boolean;
   online: boolean;
   draining?: boolean;
+  relayNodeId?: string;
+  relayRegion?: string;
   revokedAt?: string;
   verifiedEndorsed: boolean;
   current: boolean;

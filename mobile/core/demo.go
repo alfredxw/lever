@@ -428,12 +428,12 @@ func newDemoState(zh bool) *demoState {
 					Text: tr("Lever 移动端遵循黑白灰阶主视觉，只用局部色彩标示状态与 Agent 头像：\n\n"+
 						"- **黑白灰主基调**：Light / Dark 双主题自适应，阅读长回复不刺眼。\n"+
 						"- **状态色点缀**：翡翠绿表示在线/运行中，琥珀黄提示待审批，红色标示未读与异常。\n"+
-						"- **零配置体验**：登录 Lever Cloud 即可跨网端到端直连名下电脑，也支持局域网扫码直连与自部署盲中继。\n\n"+
+						"- **零配置体验**：登录 Lever Cloud 即可跨网端到端直连名下电脑，也支持局域网扫码直连与自建中继。\n\n"+
 						"```mermaid\nflowchart LR\n  Phone[\"iPhone / Android\"] -->|Cloud / QR| Pair[\"E2EE Direct & Relay\"]\n  Pair --> Chat[\"Chats & Approvals\"]\n  Pair --> Works[\"Tasks & Notes\"]\n  Pair --> Auto[\"Automations\"]\n```",
 						"Lever Mobile uses a neutral monochrome palette with selective color accents for status indicators and Agent avatars:\n\n"+
 							"- **Neutral canvas**: Adaptive Light and Dark themes keep long conversations comfortable to read.\n"+
 							"- **Status accents**: Emerald for online/running, amber for pending approvals, and red for unread or errors.\n"+
-							"- **Zero-config access**: Sign in to Lever Cloud for cross-network E2EE access, or connect via LAN QR pairing and self-hosted Blind Relay.\n\n"+
+							"- **Zero-config access**: Sign in to Lever Cloud for cross-network E2EE access, or connect via LAN QR pairing and self-hosted relay.\n\n"+
 							"```mermaid\nflowchart LR\n  Phone[\"iPhone / Android\"] -->|Cloud / QR| Pair[\"E2EE Direct & Relay\"]\n  Pair --> Chat[\"Chats & Approvals\"]\n  Pair --> Works[\"Tasks & Notes\"]\n  Pair --> Auto[\"Automations\"]\n```"),
 				},
 			},
@@ -633,19 +633,19 @@ func newDemoState(zh bool) *demoState {
 		},
 		{
 			ID:      "note-demo-arch",
-			Title:   tr("LAN 直连与盲中继切换设计备忘", "LAN Direct & Blind Relay Failover Notes"),
+			Title:   tr("LAN 直连与加密中继切换设计备忘", "LAN Direct & Encrypted Relay Failover Notes"),
 			Project: "Lever Core",
 			State:   model.TaskNoteActive,
 			Version: "v1",
 			Path:    "sync-notes.md",
-			Markdown: tr("# LAN 直连与盲中继切换设计备忘\n\n"+
+			Markdown: tr("# LAN 直连与加密中继切换设计备忘\n\n"+
 				"1. **同 Wi-Fi 优先局域网直连**：基于 Bonjour 发现 + Ed25519 公钥钉扎，低延迟直连本机。\n"+
-				"2. **外出自动切换盲中继**：离开局域网后通过 Lever Cloud 或自部署 `lever-relay` 自动建立端到端加密通道，并保留离线缓存与推送通知。\n"+
-				"3. **零知识端到端密钥隔离**：中继节点只转发密文，聊天正文与审批命令仅保留在用户自己的设备上。",
-				"# LAN Direct & Blind Relay Failover Notes\n\n"+
+				"2. **外出自动切换加密中继**：离开局域网后通过 Lever Cloud 或自建 `lever-relay` 自动建立端到端加密通道，并保留离线缓存与推送通知。\n"+
+				"3. **端到端密钥隔离**：中继节点只转发密文，聊天正文与审批命令仅保留在用户自己的设备上。",
+				"# LAN Direct & Encrypted Relay Failover Notes\n\n"+
 					"1. **LAN-first on the same Wi-Fi**: Bonjour discovery + Ed25519 key pinning for low-latency direct access.\n"+
-					"2. **Seamless Blind Relay failover away from home**: Automatically routes through Lever Cloud or self-hosted `lever-relay` with offline cache and encrypted push alerts.\n"+
-					"3. **Zero-knowledge E2EE isolation**: Relays only forward ciphertext; prompts and approvals stay strictly on your own devices."),
+					"2. **Seamless encrypted relay failover away from home**: Automatically routes through Lever Cloud or self-hosted `lever-relay` with offline cache and encrypted push alerts.\n"+
+					"3. **End-to-end key isolation**: Relays only forward ciphertext; prompts and approvals stay strictly on your own devices."),
 		},
 	}
 

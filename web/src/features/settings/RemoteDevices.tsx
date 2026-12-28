@@ -739,7 +739,7 @@ export function RemoteDevices({
       pills.push({
         id: "relay",
         online: relay.online,
-        label: "盲中继",
+        label: "自建中继",
         detail: (relay.endpoint || "已启用").replace(/^https?:\/\//, ""),
       });
     }
@@ -760,9 +760,9 @@ export function RemoteDevices({
     parts.push(
       relay?.enabled
         ? relay.online
-          ? "独立盲中继在线"
-          : "独立盲中继连接中"
-        : "独立盲中继未启用",
+          ? "自建中继在线"
+          : "自建中继连接中"
+        : "自建中继未启用",
     );
     return parts.join(" · ");
   }, [cloud?.signedIn, cloud?.preferredRegion, cloud?.relayId, relay]);
@@ -967,7 +967,7 @@ export function RemoteDevices({
               d.sshTransport === "relay" ||
               d.accessMode === "standalone_relay"
             ) {
-              channelLabels.push("独立中继");
+              channelLabels.push("自建中继");
             } else if (d.sshTransport === "direct") {
               channelLabels.push("内网直连");
             } else if (
@@ -1002,6 +1002,10 @@ export function RemoteDevices({
                 return cloud.relayId;
               }
               if (!d.isSelf && d.online && d.route) {
+                const cloudRelayLabel =
+                  d.cloudDevice?.relayNodeId?.trim() ||
+                  d.cloudDevice?.relayRegion?.trim() ||
+                  "";
                 const routeName =
                   d.route === "lan"
                     ? d.sshTransport === "direct"
@@ -1010,10 +1014,24 @@ export function RemoteDevices({
                     : d.route === "relay"
                       ? d.accessMode === "standalone_relay" ||
                         d.sshTransport === "relay"
-                        ? "独立中继"
-                        : "云端中继"
+                        ? "自建中继"
+                        : cloudRelayLabel
+                          ? `云端中继 (${cloudRelayLabel})`
+                          : "云端中继"
                       : d.route.toUpperCase();
                 return `${routeName}${d.rttMs && d.rttMs > 0 ? ` ${d.rttMs}ms` : ""}`;
+              }
+              if (
+                !d.isSelf &&
+                d.online &&
+                d.viaCloud &&
+                (d.cloudDevice?.relayNodeId || d.cloudDevice?.relayRegion)
+              ) {
+                return (
+                  d.cloudDevice?.relayNodeId?.trim() ||
+                  d.cloudDevice?.relayRegion?.trim() ||
+                  ""
+                );
               }
               if (!d.isSelf && !d.online && d.disconnectStage) {
                 return formatDisconnectSummary({
@@ -1138,7 +1156,7 @@ export function RemoteDevices({
                                   tr === "cloud"
                                     ? "Lever Cloud"
                                     : tr === "relay"
-                                      ? "独立中继"
+                                      ? "自建中继"
                                       : tr === "direct"
                                         ? "内网直连"
                                         : "SSH 隧道";
@@ -2249,7 +2267,7 @@ function DeviceManageDialog({
     !device.viaSSH &&
     (device.sshTransport === "relay" ||
       device.accessMode === "standalone_relay")
-      ? "独立中继"
+      ? "自建中继"
       : null,
     !device.viaSSH && device.sshTransport === "direct" ? "内网直连" : null,
     !device.viaSSH &&

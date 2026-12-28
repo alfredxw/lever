@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -81,6 +83,51 @@ func (c *core) forgetMobileLease(host string) {
 
 func (l *mobileLease) usable() bool {
 	return l.Reusable && l.Ticket != "" && time.Until(l.ExpiresAt) > 15*time.Second
+}
+
+// knownCloudRelayForHost returns the best-known Cloud Relay node ID and region
+// for hostID, preferring the active connect-ticket lease and falling back to
+// the cached Cloud device directory.
+func (c *core) knownCloudRelayForHost(hostID string) (relayNodeID, relayRegion string) {
+	if hostID == "" {
+		return "", ""
+	}
+	c.cloudCfgMu.Lock()
+	cfg := c.loadMobileCloudConfigLocked()
+	var leaseRelayID, leaseRegion, customURL string
+	if cfg.Enabled && cfg.AccountID != "" {
+		cache := c.mobileLeasesLocked()
+		if cache.Account == cfg.AccountID {
+			if slot := cache.Hosts[hostID]; slot != nil {
+				customURL = strings.TrimSpace(slot.CustomRelayURL)
+				leaseRelayID = strings.TrimSpace(slot.Relay.ID)
+				leaseRegion = strings.TrimSpace(slot.Relay.Region)
+			}
+		}
+	}
+	c.cloudCfgMu.Unlock()
+	if customURL != "" {
+		if u, err := url.Parse(customURL); err == nil && u.Host != "" {
+			return u.Host, ""
+		}
+	}
+	if leaseRelayID != "" || leaseRegion != "" {
+		return leaseRelayID, leaseRegion
+	}
+	if cfg.AccountID != "" {
+		statusCache := c.loadMobileCloudStatusCache(cfg.AccountID)
+		for _, dev := range statusCache.Devices {
+			if dev.ID == hostID {
+				if custom := strings.TrimSpace(dev.CustomRelayURL); custom != "" {
+					if u, err := url.Parse(custom); err == nil && u.Host != "" {
+						return u.Host, ""
+					}
+				}
+				return strings.TrimSpace(dev.RelayNodeID), strings.TrimSpace(dev.RelayRegion)
+			}
+		}
+	}
+	return "", ""
 }
 
 type failedRelayDial struct {

@@ -28,7 +28,7 @@ const ROUTE_DISPLAY_LABEL: Record<string, string> = {
   lan: "局域网直连",
   lan_only: "内网直连",
   relay: "云端中继",
-  standalone_relay: "独立中继",
+  standalone_relay: "自建中继",
   cloud: "云端中继",
   cloud_lan: "云端 / 局域网",
 };
@@ -48,11 +48,11 @@ export function resolveRouteDisplayLabel(opts: {
   }
   if (route === "relay") {
     return mode === "relay" || mode === "standalone_relay"
-      ? "独立中继"
+      ? "自建中继"
       : "云端中继";
   }
   if (mode === "cloud" || mode === "cloud_lan") return "云端中继";
-  if (mode === "relay" || mode === "standalone_relay") return "独立中继";
+  if (mode === "relay" || mode === "standalone_relay") return "自建中继";
   if (mode === "lan" || mode === "lan_only") return "内网直连";
   if (last && ROUTE_DISPLAY_LABEL[last]) return ROUTE_DISPLAY_LABEL[last];
   return "远程连接";
@@ -93,7 +93,7 @@ export function formatDisconnectSummary(opts: {
       return {
         headline:
           mode === "standalone_relay"
-            ? "本机与独立中继连接断开"
+            ? "本机与自建中继连接断开"
             : "本机与云端中继连接断开",
         detail: reason || undefined,
       };

@@ -497,7 +497,7 @@ fun CloudRelaySheet(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
-                text = L("Lever Cloud 与独立盲中继", "Lever Cloud & Blind Relay"),
+                text = L("Lever Cloud 与自建中继", "Lever Cloud & Self-hosted Relay"),
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.inkPrimary,
             )
@@ -675,7 +675,7 @@ fun CloudRelaySheet(
                     if (st.entitlements?.isQuotaExceeded == true) {
                         Text(
                             text = L(
-                                "本月 10 GiB 免费盲中继流量已用完：文字对话、审批与终端保底可用，已暂停跨网远程桌面中继（局域网/P2P 直连不受影响）。",
+                                "本月 10 GiB 免费云端中继流量已用完：文字对话、审批与终端保底可用，已暂停跨网远程桌面中继（局域网/P2P 直连不受影响）。",
                                 "Monthly 10 GiB Free relay allowance reached: chat, approvals, and terminals stay connected at fallback speed while cross-network TURN is paused (LAN/P2P direct unaffected).",
                             ),
                             style = MaterialTheme.typography.bodySmall,
@@ -816,8 +816,16 @@ fun CloudRelaySheet(
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = colors.inkPrimary,
                                         )
+                                        val metaParts = buildList {
+                                            add(dev.platform)
+                                            add(dev.role)
+                                            if (dev.online) {
+                                                dev.relayDisplayLabel?.let { add(it) }
+                                            }
+                                            add(if (dev.verifiedEndorsed) L("已背书", "Endorsed") else L("待背书", "Pending"))
+                                        }
                                         Text(
-                                            text = "${dev.platform} · ${dev.role} · ${if (dev.verifiedEndorsed) L("已背书", "Endorsed") else L("待背书", "Pending")}",
+                                            text = metaParts.joinToString(" · "),
                                             style = MaterialTheme.typography.bodySmall,
                                             color = colors.inkTertiary,
                                         )
@@ -1520,7 +1528,7 @@ fun CloudRelaySheet(
                 }
             }
 
-            // 2. Standalone Self-Hosted Blind Relay Card
+            // 2. Self-Hosted Relay Card
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1536,7 +1544,7 @@ fun CloudRelaySheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(L("独立盲中继（自部署 lever-relay）", "Standalone Blind Relay"), style = MaterialTheme.typography.titleSmall, color = colors.inkPrimary)
+                        Text(L("自建中继（lever-relay）", "Self-hosted Relay"), style = MaterialTheme.typography.titleSmall, color = colors.inkPrimary)
                         Text(L("无需账号与数据库，端到端加密转发", "Zero-account stateless E2EE relay"), style = MaterialTheme.typography.bodySmall, color = colors.inkTertiary)
                     }
                     Switch(
@@ -1611,7 +1619,7 @@ fun CloudRelaySheet(
                             runCatching { LeverBridge.requestVoid("PUT", "/native/relay/config", body) }
                                 .onSuccess {
                                     relaySecret = ""
-                                    bannerText = if (relayEnabled) L("独立盲中继配置已保存", "Standalone relay saved") else L("已关闭独立盲中继", "Standalone relay disabled")
+                                    bannerText = if (relayEnabled) L("自建中继配置已保存", "Self-hosted relay saved") else L("已关闭自建中继", "Self-hosted relay disabled")
                                     LeverHaptics.confirm(view)
                                     loadAll()
                                     store.reloadAfterCloudOrRelayChange()
@@ -1622,7 +1630,7 @@ fun CloudRelaySheet(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(if (relayEnabled) L("保存并应用盲中继", "Save & Apply Relay") else L("保存关闭状态", "Save Disabled State"))
+                    Text(if (relayEnabled) L("保存并应用自建中继", "Save & Apply Relay") else L("保存关闭状态", "Save Disabled State"))
                 }
             }
         }

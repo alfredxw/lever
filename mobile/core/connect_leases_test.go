@@ -217,3 +217,47 @@ func TestMobileLeaseRouteChangeAfterRestart(t *testing.T) {
 		})
 	}
 }
+
+func TestKnownCloudRelayForHost(t *testing.T) {
+	c := newCore()
+	leaseCloud(t, c, func(n int32) cloudclient.ConnectTicket {
+		ct := testLease("t-1", time.Hour)
+		if n == 1 {
+			ct.CustomRelayURL = ""
+		}
+		ct.Relay = cloudclient.RelayNode{ID: "cn-shanghai-1", Region: "cn-shanghai", Endpoint: "https://relay.denova-ai.com"}
+		return ct
+	})
+	cfg := c.loadMobileCloudConfig()
+	c.saveMobileCloudStatusCache(mobileCloudStatusCache{
+		AccountID: cfg.AccountID,
+		Devices: []mobileCloudDeviceView{
+			{Device: cloudclient.Device{ID: "host-cached", RelayNodeID: "tokyo-1", RelayRegion: "asia-northeast1"}},
+			{Device: cloudclient.Device{ID: "host-live", RelayNodeID: "tokyo-1", RelayRegion: "asia-northeast1"}},
+		},
+	})
+
+	// Before minting a connect lease, falls back to cached Cloud device directory.
+	id, region := c.knownCloudRelayForHost("host-cached")
+	if id != "tokyo-1" || region != "asia-northeast1" {
+		t.Fatalf("cached fallback = (%q, %q), want (tokyo-1, asia-northeast1)", id, region)
+	}
+
+	// After minting a connect lease, prefers the live lease relay over stale device cache.
+	if _, err := c.getOrMintMobileConnectTicket(t.Context(), leaseClient(t, c), "host-live", nil); err != nil {
+		t.Fatal(err)
+	}
+	id, region = c.knownCloudRelayForHost("host-live")
+	if id != "cn-shanghai-1" || region != "cn-shanghai" {
+		t.Fatalf("live lease = (%q, %q), want (cn-shanghai-1, cn-shanghai)", id, region)
+	}
+
+	// CustomRelayURL surfaces its hostname when configured.
+	if _, err := c.getOrMintMobileConnectTicket(t.Context(), leaseClient(t, c), "host-custom", nil); err != nil {
+		t.Fatal(err)
+	}
+	id, region = c.knownCloudRelayForHost("host-custom")
+	if id != "custom.example.org" || region != "" {
+		t.Fatalf("custom relay lease = (%q, %q), want (custom.example.org, \"\")", id, region)
+	}
+}

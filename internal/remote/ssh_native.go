@@ -183,7 +183,7 @@ func recommendSSHTransport(probe SSHProbeResult) (transport, reason string) {
 	case probe.LocalCloudReady && probe.RemoteCloudReachable:
 		return SSHTransportCloud, "远端可连接 Lever Cloud，推荐脱离 SSH，直接走 Lever 原生云端/直连通道"
 	case probe.LocalRelayReady && probe.RemoteRelayReachable:
-		return SSHTransportRelay, "远端可连接你的独立中继，推荐脱离 SSH，走中继原生通道"
+		return SSHTransportRelay, "远端可连接你的自建中继，推荐脱离 SSH，走中继原生通道"
 	case len(probe.RemoteLANIPs) > 0 || probe.DirectCandidateHost != "":
 		return SSHTransportDirect, "自动模式将优先验证内网 Lever 直连（脱离 SSH），端口受限时自动回退 SSH 隧道"
 	default:
@@ -394,7 +394,7 @@ func runRemoteRelayEnrollSSH(ctx context.Context, sshHost, remoteBin, endpoint, 
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return classifySSHError(stderr.String(), fmt.Errorf("远端接入独立中继失败: %s", firstLine(stderr.String()+"\n"+stdout.String(), err)))
+		return classifySSHError(stderr.String(), fmt.Errorf("远端接入自建中继失败: %s", firstLine(stderr.String()+"\n"+stdout.String(), err)))
 	}
 	return nil
 }
@@ -421,7 +421,7 @@ func runRemoteRelaySetSSH(ctx context.Context, sshHost, remoteBin string, cfg Re
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return classifySSHError(stderr.String(), fmt.Errorf("远端配置独立中继失败: %s", firstLine(stderr.String()+"\n"+stdout.String(), err)))
+		return classifySSHError(stderr.String(), fmt.Errorf("远端配置自建中继失败: %s", firstLine(stderr.String()+"\n"+stdout.String(), err)))
 	}
 	return nil
 }
@@ -650,11 +650,11 @@ func (h *Host) enrollSSHHostRelay(
 ) (p.DirectPairReceipt, error) {
 	var zero p.DirectPairReceipt
 	if h.relayCloud == nil {
-		return zero, errors.New("独立中继未初始化")
+		return zero, errors.New("自建中继未初始化")
 	}
 	rcfg := h.relayCloud.loadRelayConfig(ctx)
 	if !rcfg.Enabled || strings.TrimSpace(rcfg.Endpoint) == "" || strings.TrimSpace(rcfg.Secret) == "" {
-		return zero, errors.New("本机尚未启用独立中继，请先在「设置 → 远程访问」配置独立中继")
+		return zero, errors.New("本机尚未启用自建中继，请先在「设置 → 远程访问」配置自建中继")
 	}
 	params, direct, err := p.ParseDirectPairLink(boot.Ticket.Link)
 	if err != nil || !direct || len(params.HostPub) != ed25519.PublicKeySize {
@@ -698,7 +698,7 @@ func (h *Host) enrollSSHHostRelay(
 		}
 	}
 	if lastErr != nil {
-		return zero, fmt.Errorf("远端节点已配置独立中继，但暂未连上中继服务器: %w", lastErr)
+		return zero, fmt.Errorf("远端节点已配置自建中继，但暂未连上中继服务器: %w", lastErr)
 	}
 	if receipt.LANAddr == "" || isLoopbackPeerAddr(receipt.LANAddr) || p.IsSSHAddr(receipt.LANAddr) {
 		receipt.LANAddr = p.RelayAddrPrefix + boot.NodeID

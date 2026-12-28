@@ -3241,8 +3241,10 @@ function AuthenticatedCloudWorkbench({
                             </Badge>
                           )
                         ) : null;
+                      const cloudRelayTag =
+                        d.relayNodeId?.trim() || d.relayRegion?.trim() || "";
                       const baseDescription = `${d.platform} · ${d.role}${
-                        d.relayRegion ? ` · ${d.relayRegion}` : ""
+                        cloudRelayTag ? ` · ${cloudRelayTag}` : ""
                       }`;
                       const description =
                         tunnel?.status === "error" && tunnel.error

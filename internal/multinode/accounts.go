@@ -34,7 +34,7 @@ func (a *Accounts) PairWithDiscover(ctx context.Context, link, name, platform st
 		return err
 	}
 	if !direct {
-		return errors.New("unsupported pairing link: use Lever Cloud, Blind Relay, or direct LAN pairing")
+		return errors.New("unsupported pairing link: use Lever Cloud, Self-hosted Relay, or direct LAN pairing")
 	}
 	key := a.Key
 	id := a.Membership.DeviceID

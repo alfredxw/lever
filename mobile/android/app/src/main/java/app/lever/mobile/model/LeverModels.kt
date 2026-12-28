@@ -60,10 +60,16 @@ data class DirectPeerEndpoint(
     val cloudManaged: Boolean? = null,
     val accessMode: String? = null,
     val route: String? = null,
+    val relayNodeId: String? = null,
+    val relayRegion: String? = null,
     val lastRoute: String? = null,
     val disconnectStage: String? = null,
     val disconnectReason: String? = null,
 ) {
+    val relayDisplayLabel: String?
+        get() = relayNodeId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: relayRegion?.trim()?.takeIf { it.isNotEmpty() }
+
     val savedAddresses: List<String>
         get() {
             val out = mutableListOf<String>()
@@ -153,6 +159,8 @@ data class DeviceInfo(
     val version: Long = 0L,
     val route: String? = null,
     val rttMs: Long? = null,
+    val relayNodeId: String? = null,
+    val relayRegion: String? = null,
     val accessMode: String? = null,
     val cloudManaged: Boolean? = null,
     val lastRoute: String? = null,
@@ -162,23 +170,9 @@ data class DeviceInfo(
 ) {
     val isDesktopActive: Boolean get() = online && desktopActive == true
     val supportsHostFiles: Boolean get() = node?.supportsHostFiles == true
-
-    fun isProjectionEqual(other: DeviceInfo): Boolean =
-        id == other.id &&
-            spaceId == other.spaceId &&
-            name == other.name &&
-            role == other.role &&
-            platform == other.platform &&
-            online == other.online &&
-            desktopActive == other.desktopActive &&
-            draining == other.draining &&
-            revoked == other.revoked &&
-            route == other.route &&
-            accessMode == other.accessMode &&
-            cloudManaged == other.cloudManaged &&
-            disconnectStage == other.disconnectStage &&
-            disconnectReason == other.disconnectReason &&
-            node == other.node
+    val relayDisplayLabel: String?
+        get() = relayNodeId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: relayRegion?.trim()?.takeIf { it.isNotEmpty() }
 }
 
 // MARK: - Archive Wire Contract
@@ -2022,10 +2016,16 @@ data class CloudDeviceView(
     val role: String = "",
     val isRoot: Boolean = false,
     val online: Boolean = false,
+    val relayNodeId: String? = null,
+    val relayRegion: String? = null,
     val revokedAt: String? = null,
     val verifiedEndorsed: Boolean = false,
     val current: Boolean = false,
-)
+) {
+    val relayDisplayLabel: String?
+        get() = relayNodeId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: relayRegion?.trim()?.takeIf { it.isNotEmpty() }
+}
 
 @Immutable
 @Serializable
