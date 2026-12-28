@@ -4,6 +4,7 @@ import { absoluteFilePath, type FileSelection } from "./filePaths";
 import type { FileSource } from "./fileSource";
 
 export type DocCommentKind = "comment" | "remove";
+export type DocQuoteScope = "block" | "selection";
 
 export type DocComment = {
   id: string;
@@ -16,6 +17,7 @@ export type DocComment = {
   endLine: number;
   section?: string;
   quote: string;
+  quoteScope?: DocQuoteScope;
   kind: DocCommentKind;
   body: string;
   createdAt: number;
@@ -31,6 +33,7 @@ export type DocDraftAnchor = {
   endLine: number;
   section?: string;
   quote: string;
+  quoteScope?: DocQuoteScope;
   initialKind?: DocCommentKind;
 };
 

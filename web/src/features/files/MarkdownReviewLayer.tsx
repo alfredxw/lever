@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { MessageSquarePlus, Pencil, Trash2 } from "lucide-react";
+import { Pencil, Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -25,6 +25,7 @@ import {
   type DocComment,
   type DocCommentKind,
   type DocDraftAnchor,
+  type DocQuoteScope,
 } from "./docReview";
 
 export type DocReviewRuntime = {
@@ -37,8 +38,14 @@ export type DocReviewRuntime = {
     endLine: number,
     quote?: string,
     initialKind?: DocCommentKind,
+    quoteScope?: DocQuoteScope,
   ) => void;
-  onQuickRemove: (startLine: number, endLine: number, quote: string) => void;
+  onQuickRemove: (
+    startLine: number,
+    endLine: number,
+    quote: string,
+    quoteScope?: DocQuoteScope,
+  ) => void;
   onSaveDraft: (
     anchor: DocDraftAnchor,
     kind: DocCommentKind,
@@ -81,6 +88,25 @@ function readBlockRange(el: HTMLElement): { start: number; end: number } | null 
   const end = Number(el.dataset.sourceEnd || el.dataset.sourceStart);
   if (!Number.isFinite(start) || start <= 0) return null;
   return { start, end: Number.isFinite(end) && end >= start ? end : start };
+}
+
+function readBlockContentText(container: HTMLElement): string {
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      if (parent?.closest(".doc-annotation-slot, .doc-review-gutter-btn")) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  let combined = "";
+  let current = walker.nextNode() as Text | null;
+  while (current) {
+    combined += current.nodeValue ?? "";
+    current = walker.nextNode() as Text | null;
+  }
+  return combined.replace(/\s+/g, " ").trim();
 }
 
 function findQuoteRangeInElement(
@@ -259,12 +285,14 @@ function DocBlockAnnotations({
       {comments.map((comment) => {
         const rangeLabel = formatDocLineRange(comment.startLine, comment.endLine);
         const outdated = runtime.outdatedIds.has(comment.id);
+        const visibleQuote =
+          comment.quoteScope === "selection" ? comment.quote : undefined;
         if (runtime.editingId === comment.id) {
           return (
             <DocCommentFormWithKind
               key={comment.id}
               anchorLabel={rangeLabel}
-              quote={comment.quote}
+              quote={visibleQuote}
               initialKind={comment.kind}
               initialBody={comment.body}
               submitLabel={t("common.save")}
@@ -317,9 +345,9 @@ function DocBlockAnnotations({
                 </Button>
               </div>
             </div>
-            {comment.quote && (
-              <div className="doc-annotation-quote" title={comment.quote}>
-                {comment.quote}
+            {visibleQuote && (
+              <div className="doc-annotation-quote" title={visibleQuote}>
+                {visibleQuote}
               </div>
             )}
             <p className="diff-annotation-body">
@@ -333,7 +361,7 @@ function DocBlockAnnotations({
         <DocCommentFormWithKind
           key={`draft:${draft.fileKey}:${draft.startLine}:${draft.endLine}:${draft.quote}`}
           anchorLabel={formatDocLineRange(draft.startLine, draft.endLine)}
-          quote={draft.quote}
+          quote={draft.quoteScope === "selection" ? draft.quote : undefined}
           initialKind={draft.initialKind}
           submitLabel={t("diff.saveComment")}
           onSubmit={(kind, body) => runtime.onSaveDraft(draft, kind, body)}
@@ -402,7 +430,7 @@ export function DocReviewBlock({
         runtime.onStartBlockDraft(startLine, end);
       }}
     >
-      <MessageSquarePlus size={14} aria-hidden="true" />
+      <Plus size={14} aria-hidden="true" />
     </button>
   );
 
@@ -457,6 +485,7 @@ type SelectionPopup = {
   startLine: number;
   endLine: number;
   quote: string;
+  quoteScope: DocQuoteScope;
 };
 
 export function MarkdownReviewLayer({
@@ -508,6 +537,9 @@ export function MarkdownReviewLayer({
       endLine: number,
       explicitQuote?: string,
       initialKind: DocCommentKind = "comment",
+      quoteScope: DocQuoteScope = explicitQuote !== undefined
+        ? "selection"
+        : "block",
     ) => {
       const quote =
         explicitQuote !== undefined
@@ -525,6 +557,7 @@ export function MarkdownReviewLayer({
         endLine,
         section: findNearestHeading(sourceText, startLine),
         quote,
+        quoteScope,
         initialKind,
       });
     },
@@ -532,7 +565,12 @@ export function MarkdownReviewLayer({
   );
 
   const quickRemove = useCallback(
-    (startLine: number, endLine: number, quote: string) => {
+    (
+      startLine: number,
+      endLine: number,
+      quote: string,
+      quoteScope: DocQuoteScope = "selection",
+    ) => {
       setPopup(null);
       setDraft(undefined);
       onAddComment({
@@ -546,6 +584,7 @@ export function MarkdownReviewLayer({
         endLine,
         section: findNearestHeading(sourceText, startLine),
         quote: clipDocQuote(quote),
+        quoteScope,
         kind: "remove",
         body: "",
         createdAt: Date.now(),
@@ -567,6 +606,7 @@ export function MarkdownReviewLayer({
         endLine: anchor.endLine,
         section: anchor.section,
         quote: anchor.quote,
+        quoteScope: anchor.quoteScope,
         kind,
         body,
         createdAt: Date.now(),
@@ -672,12 +712,23 @@ export function MarkdownReviewLayer({
         setPopup(null);
         return;
       }
+      const compactSelected = selectedText.replace(/\s+/g, " ").trim();
+      const isWholeSingleBlock =
+        startBlock === endBlock &&
+        (() => {
+          const blockText = readBlockContentText(startBlock);
+          return (
+            blockText.length > 0 &&
+            compactSelected.length >= blockText.length * 0.9
+          );
+        })();
       setPopup({
         x: clampToolbarX(rect.left + rect.width / 2, 92, window.innerWidth),
         y: Math.max(12, rect.top - 42),
         startLine: Math.min(startRange.start, endRange.start),
         endLine: Math.max(startRange.end, endRange.end),
         quote: selectedText,
+        quoteScope: isWholeSingleBlock ? "block" : "selection",
       });
     };
 
@@ -730,13 +781,18 @@ export function MarkdownReviewLayer({
     };
 
     for (const comment of comments) {
-      if (outdatedIds.has(comment.id) || !comment.quote) continue;
+      if (
+        outdatedIds.has(comment.id) ||
+        !comment.quote ||
+        comment.quoteScope === "block"
+      )
+        continue;
       const found = findRange(comment.startLine, comment.endLine, comment.quote);
       if (!found) continue;
       if (comment.kind === "remove") removeRanges.push(found);
       else commentRanges.push(found);
     }
-    if (draft?.quote) {
+    if (draft?.quote && draft.quoteScope !== "block") {
       const found = findRange(draft.startLine, draft.endLine, draft.quote);
       if (found) commentRanges.push(found);
     }
@@ -818,10 +874,11 @@ export function MarkdownReviewLayer({
                   popup.endLine,
                   popup.quote,
                   "comment",
+                  popup.quoteScope,
                 );
               }}
             >
-              <MessageSquarePlus className="size-3.5" />
+              <Plus className="size-3.5" aria-hidden="true" />
               {t("files.addComment")}
             </Button>
             <Button
@@ -831,7 +888,12 @@ export function MarkdownReviewLayer({
               className="h-7 gap-1.5 px-2.5 text-xs text-destructive hover:text-destructive"
               onClick={() => {
                 window.getSelection()?.removeAllRanges();
-                quickRemove(popup.startLine, popup.endLine, popup.quote);
+                quickRemove(
+                  popup.startLine,
+                  popup.endLine,
+                  popup.quote,
+                  popup.quoteScope,
+                );
               }}
             >
               <Trash2 className="size-3.5" />

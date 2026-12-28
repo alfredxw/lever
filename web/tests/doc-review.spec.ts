@@ -85,14 +85,50 @@ test("supports Markdown inline comments, selection mark-remove, cross-file summa
       .filter({ hasText: "本地缓存 15 分钟" });
     await expect(cacheBlock).toBeVisible();
     await cacheBlock.hover();
-    await cacheBlock.locator(".doc-review-gutter-btn").click();
+    const gutterBtn = cacheBlock.locator(".doc-review-gutter-btn");
+    // Unobtrusive hover: block background stays transparent and trigger uses plain '+' icon
+    await expect
+      .poll(() =>
+        gutterBtn.evaluate((el) => Number(getComputedStyle(el).opacity)),
+      )
+      .toBeCloseTo(0.6, 2);
+    const hoverState = await cacheBlock.evaluate((el) => {
+      const btn = el.querySelector<HTMLButtonElement>(".doc-review-gutter-btn");
+      const svg = btn?.querySelector("svg");
+      return {
+        blockBg: getComputedStyle(el).backgroundColor,
+        svgClass: svg?.getAttribute("class") ?? "",
+      };
+    });
+    expect(hoverState.blockBg).toBe("rgba(0, 0, 0, 0)");
+    expect(hoverState.svgClass).toContain("lucide-plus");
+
+    await gutterBtn.hover();
+    await expect
+      .poll(() =>
+        gutterBtn.evaluate((el) => Number(getComputedStyle(el).opacity)),
+      )
+      .toBe(1);
+    await gutterBtn.click();
 
     const editor = cacheBlock.locator(".diff-annotation-editor textarea");
     await expect(editor).toBeVisible();
     await expect(editor).toBeFocused();
+    // Block-level comment omits raw markdown quote and avoids tinted outer box / left rail
+    await expect(cacheBlock.locator(".doc-annotation-quote")).toHaveCount(0);
+    const composingBlockStyle = await cacheBlock.evaluate((el) => {
+      const s = getComputedStyle(el);
+      return {
+        bg: s.backgroundColor,
+        borderLeftWidth: s.borderLeftWidth,
+      };
+    });
+    expect(composingBlockStyle.bg).toBe("rgba(0, 0, 0, 0)");
+    expect(composingBlockStyle.borderLeftWidth).toBe("0px");
     await editor.fill("手动点击检查更新时应明确说明会绕过 15 分钟缓存");
     await editor.press("ControlOrMeta+Enter");
     await expect(editor).toHaveCount(0);
+    await expect(cacheBlock.locator(".doc-annotation-quote")).toHaveCount(0);
     await expect(cacheBlock.locator(".diff-annotation-body")).toHaveText(
       "手动点击检查更新时应明确说明会绕过 15 分钟缓存",
     );
@@ -123,10 +159,18 @@ test("supports Markdown inline comments, selection mark-remove, cross-file summa
     await silentLi.dispatchEvent("mouseup");
     const selectionToolbar = page.locator(".doc-selection-toolbar");
     await expect(selectionToolbar).toBeVisible();
+    await expect(
+      selectionToolbar
+        .getByRole("button", { name: "添加批注", exact: true })
+        .locator("svg"),
+    ).toHaveClass(/lucide-plus/);
     await selectionToolbar
       .getByRole("button", { name: "标记删除", exact: true })
       .click();
     await expect(silentLi.locator(".doc-review-badge-remove")).toHaveText("删除");
+    await expect(silentLi.locator(".doc-annotation-quote")).toHaveText(
+      "静默后台自动升级",
+    );
 
     // 3. Switch to docs/notes.md and add a 3rd comment (cross-file review accumulation)
     await tree.getByRole("treeitem", { name: "docs", exact: true }).click();
