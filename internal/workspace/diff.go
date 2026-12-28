@@ -162,11 +162,21 @@ func copyUserIndex(ctx context.Context, repo, dst string) error {
 	if isCloudOnlyInfo(info) {
 		return ErrCloudOnlyIndex
 	}
-	content, err := os.ReadFile(indexPath)
+	src, err := os.Open(indexPath)
 	if err != nil {
 		return err
 	}
-	if err = os.WriteFile(dst, content, 0600); err != nil {
+	defer src.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, 64<<10)
+	if _, err := io.CopyBuffer(out, src, buf); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
 		return err
 	}
 	// Git uses the index timestamp to detect same-size edits made within

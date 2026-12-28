@@ -2240,7 +2240,10 @@ func claudeContent(in Input) ([]object, error) {
 			if budgetUsed+encodedLen > claudeMaxTurnEncodedBytes {
 				continue
 			}
-			data, err := os.ReadFile(file.Path)
+			data, err := readBoundedFile(file.Path, claudeMaxInlineImageBytes)
+			if errors.Is(err, errFileTooLarge) {
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -2256,7 +2259,7 @@ func claudeContent(in Input) ([]object, error) {
 			if budgetUsed+encodedLen > claudeMaxTurnEncodedBytes {
 				continue
 			}
-			data, err := os.ReadFile(file.Path)
+			data, err := readBoundedFile(file.Path, claudeMaxInlinePDFBytes)
 			if err != nil {
 				continue
 			}

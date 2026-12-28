@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -350,15 +351,28 @@ func regularFilesEqual(a, b string) bool {
 	if err != nil || !stB.Mode().IsRegular() || stB.Size() != stA.Size() {
 		return false
 	}
-	dataA, err := os.ReadFile(a)
-	if err != nil {
+	dataA, okA := readBoundedRegularFile(a, maxEnvCompareBytes)
+	if !okA {
 		return false
 	}
-	dataB, err := os.ReadFile(b)
-	if err != nil {
+	dataB, okB := readBoundedRegularFile(b, maxEnvCompareBytes)
+	if !okB {
 		return false
 	}
 	return bytes.Equal(dataA, dataB)
+}
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || int64(len(data)) > maxBytes {
+		return nil, false
+	}
+	return data, true
 }
 
 func findUniqueIgnoredEnvFiles(ctx context.Context, sourceRoot, worktreePath string) []string {

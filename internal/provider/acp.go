@@ -1322,7 +1322,7 @@ func acpPromptWithLeadingCommand(in Input, caps model.ProviderCapabilities, adve
 			if file.Image() && !caps.Images {
 				return nil, errors.New("This ACP runtime does not accept images")
 			}
-			data, err := os.ReadFile(file.Path)
+			data, err := readBoundedFile(file.Path, maxInlineMediaBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -1390,7 +1390,12 @@ func acpResource(path, name, mediaType string, caps model.ProviderCapabilities) 
 		block.ResourceLink.MimeType = &mediaType
 		return block, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := readBoundedFile(path, maxEmbeddedACPFileBytes)
+	if errors.Is(err, errFileTooLarge) {
+		block := acp.ResourceLinkBlock(name, uri)
+		block.ResourceLink.MimeType = &mediaType
+		return block, nil
+	}
 	if err != nil {
 		return acp.ContentBlock{}, err
 	}

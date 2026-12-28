@@ -425,7 +425,7 @@ func piPrompt(in Input) (object, error) {
 		if !file.Image() {
 			continue
 		}
-		data, err := os.ReadFile(file.Path)
+		data, err := readBoundedFile(file.Path, maxInlineMediaBytes)
 		if err != nil {
 			return nil, err
 		}
