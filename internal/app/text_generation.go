@@ -413,6 +413,10 @@ func clearTextGenReferencesTx(ctx context.Context, tx *sql.Tx, generatorID strin
 		settings.Title = nil
 		changed = true
 	}
+	if settings.Recap != nil && settings.Recap.Mode == "generator" && settings.Recap.GeneratorID == generatorID {
+		settings.Recap = nil
+		changed = true
+	}
 	if !changed {
 		return nil
 	}
@@ -715,6 +719,14 @@ func (a *App) SaveTextGenerationSettings(ctx context.Context, input model.TextGe
 			}
 			titleRoute = &norm
 		}
+		var recapRoute *model.TextModelRoute
+		if input.Recap != nil {
+			norm, err := normalizeTextModelRoute(ctx, tx, *input.Recap)
+			if err != nil {
+				return err
+			}
+			recapRoute = &norm
+		}
 		priority := strings.ToLower(strings.TrimSpace(input.NativeTitlePriority))
 		if priority == "" {
 			priority = "generator_first"
@@ -725,6 +737,7 @@ func (a *App) SaveTextGenerationSettings(ctx context.Context, input model.TextGe
 		saved = model.TextGenerationSettings{
 			Default:             defRoute,
 			Title:               titleRoute,
+			Recap:               recapRoute,
 			NativeTitlePriority: priority,
 			FallbackToRuntime:   input.FallbackToRuntime,
 		}

@@ -1331,7 +1331,27 @@ func (s *Server) routes(mux *http.ServeMux) {
 				v.Root.DeferCompletedSteps()
 			}
 		}
+		if err == nil {
+			if recap, recapErr := a.SessionRecap(r.Context(), r.PathValue("id")); recapErr == nil {
+				v.Recap = recap
+			}
+		}
 		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /api/sessions/{id}/recap", func(w http.ResponseWriter, r *http.Request) {
+		recap, err := a.SessionRecap(r.Context(), r.PathValue("id"))
+		respond(w, map[string]any{"recap": recap}, err)
+	})
+	mux.HandleFunc("POST /api/sessions/{id}/recap/ensure", func(w http.ResponseWriter, r *http.Request) {
+		res, err := a.EnsureSessionRecap(r.Context(), r.PathValue("id"))
+		respond(w, res, err)
+	})
+	mux.HandleFunc("POST /api/sessions/{id}/recap/dismiss", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.DismissSessionRecap(r.Context(), r.PathValue("id")); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		respond(w, map[string]bool{"ok": true}, nil)
 	})
 	mux.HandleFunc("GET /api/sessions/{id}/runs", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
