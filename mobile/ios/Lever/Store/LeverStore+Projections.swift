@@ -1470,6 +1470,99 @@ extension LeverStore {
         return ranked.prefix(100).map(\.hit)
     }
 
+    /// Queries online paired Host nodes via `/peer/v1/search/messages` so global
+    /// search also reaches older turns and unopened topics not yet cached locally.
+    func searchRemoteMessages(query: String, deviceId: String? = nil) async -> [GlobalSearchHit] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let sPath = spacePath else { return [] }
+        let targets = hostDevices.filter { dev in
+            !dev.revoked && dev.online && (deviceId == nil || dev.id == deviceId)
+        }
+        guard !targets.isEmpty else { return [] }
+        let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+        let bridgeRef = bridge
+
+        let rawByDevice: [(DeviceInfo, [RemoteMessageMatch])] = await withTaskGroup(
+            of: (DeviceInfo, [RemoteMessageMatch]).self
+        ) { group in
+            for dev in targets {
+                group.addTask {
+                    let items: [RemoteMessageMatch] = (try? await bridgeRef.request(
+                        "GET",
+                        path: "\(sPath)/nodes/\(dev.id)/search/messages?query=\(encoded)&limit=40"
+                    )) ?? []
+                    return (dev, items)
+                }
+            }
+            var collected: [(DeviceInfo, [RemoteMessageMatch])] = []
+            for await pair in group {
+                collected.append(pair)
+            }
+            return collected
+        }
+        guard !Task.isCancelled else { return [] }
+
+        let feedRowByKey = Dictionary(
+            cachedFeedRows.map { ("\($0.device.id):\($0.agentId)", $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var ranked: [(timestamp: TimeInterval, hit: GlobalSearchHit)] = []
+        for (dev, items) in rawByDevice {
+            guard !items.isEmpty else { continue }
+            let ownerRecords = mergedIndex(for: dev.id)
+            let byKindId = Dictionary(ownerRecords.map { ("\($0.kind):\($0.id)", $0) }, uniquingKeysWith: { _, new in new })
+            for m in items {
+                guard !m.runId.isEmpty, !m.chatId.isEmpty else { continue }
+                let chat = byKindId["chat:\(m.chatId)"]
+                let session = m.topicId.flatMap { $0.isEmpty ? nil : byKindId["session:\($0)"] }
+                let rawAgentID = (m.agentId?.isEmpty == false ? m.agentId : nil) ?? chat?.agentId ?? session?.agentId
+                guard let agentID = rawAgentID, !agentID.isEmpty else { continue }
+                let row = feedRowByKey["\(dev.id):\(agentID)"]
+                let agentRec = byKindId["agent:\(agentID)"]
+                let agentName = row?.name ?? agentRec?.title ?? agentID
+                let title = [session?.title, chat?.title, agentName]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty } ?? L("对话消息", "Message")
+                let cleanSub = m.text
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let ts = LeverDate.timestamp(m.createdAt)
+                ranked.append((
+                    timestamp: ts,
+                    hit: GlobalSearchHit(
+                        id: "\(dev.id):run:\(m.runId)",
+                        kind: .message,
+                        deviceId: dev.id,
+                        deviceName: dev.name.isEmpty ? (m.nodeName ?? dev.id) : dev.name,
+                        agentId: agentID,
+                        agentName: agentName,
+                        avatar: row?.avatar ?? agentRec?.avatar,
+                        avatarSpec: row?.avatarSpec ?? agentRec?.avatarSpec,
+                        chatId: m.chatId,
+                        topicId: m.topicId?.isEmpty == false ? m.topicId : nil,
+                        isPrivate: chat?.isPrivate ?? row?.isPrivate ?? false,
+                        title: title,
+                        subtitle: String(cleanSub.prefix(160)),
+                        timeText: LeverDate.compact(m.createdAt)
+                    )
+                ))
+            }
+        }
+        ranked.sort { $0.timestamp > $1.timestamp }
+        return ranked.map(\.hit)
+    }
+
+    func mergeGlobalSearchHits(local: [GlobalSearchHit], remote: [GlobalSearchHit]) -> [GlobalSearchHit] {
+        guard !remote.isEmpty else { return local }
+        guard !local.isEmpty else { return Array(remote.prefix(100)) }
+        var seen = Set(local.map(\.id))
+        var merged = local
+        for hit in remote where seen.insert(hit.id).inserted {
+            merged.append(hit)
+        }
+        return Array(merged.prefix(100))
+    }
+
     /// Memoized O(1) drawer projection for right-edge swipe drawer (zero stutter while dragging!).
     func agentDrawerData(deviceId: String, agentId: String) -> AgentDrawerData {
         let _ = deviceDataSignal(for: deviceId).version

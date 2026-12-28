@@ -39,6 +39,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
@@ -5568,6 +5569,91 @@ class LeverStore(context: Context) {
             )
             .take(100)
             .map { it.hit }
+    }
+
+    /**
+     * Queries online paired Host nodes via `/peer/v1/search/messages` so global
+     * search also reaches older messages and unopened topics not yet cached on phone.
+     */
+    suspend fun searchRemoteMessages(query: String): List<GlobalSearchHit> {
+        val q = query.trim()
+        if (q.isEmpty()) return emptyList()
+        val spacePath = _state.value.spacePath ?: return emptyList()
+        val onlineHosts = _state.value.hostDevices.filter { it.online }
+        if (onlineHosts.isEmpty()) return emptyList()
+
+        val encoded = URLEncoder.encode(q, "UTF-8").replace("+", "%20")
+        val feedRowByKey = _state.value.feedRows.associateBy { "${it.device.id}:${it.agentId}" }
+
+        data class RankedRemote(val ts: Double, val hit: GlobalSearchHit)
+        val merged = coroutineScope {
+            onlineHosts.map { dev ->
+                async {
+                    val items: List<RemoteMessageMatch> = withTimeoutOrNull(2500L) {
+                        runCatching {
+                            LeverBridge.request<List<RemoteMessageMatch>>(
+                                "GET",
+                                "$spacePath/nodes/${dev.id}/search/messages?query=$encoded&limit=40",
+                            )
+                        }.getOrDefault(emptyList())
+                    }.orEmpty()
+                    val devIndex = indexByDevice[dev.id].orEmpty()
+                    val chatsById = devIndex.filter { it.kind == "chat" }.associateBy { it.id }
+                    val sessionsById = devIndex.filter { it.kind == "session" }.associateBy { it.id }
+                    items.mapNotNull { m ->
+                        if (m.runId.isEmpty() || m.chatId.isEmpty()) return@mapNotNull null
+                        val chat = chatsById[m.chatId]
+                        val topic = m.topicId?.takeIf { it.isNotEmpty() }?.let { sessionsById[it] }
+                        val aid = m.agentId.ifEmpty { chat?.agentId ?: topic?.agentId.orEmpty() }
+                        if (aid.isEmpty()) return@mapNotNull null
+                        val agent = agentRecord(dev.id, aid)
+                        val feedRow = feedRowByKey["${dev.id}:$aid"]
+                        val agentName = agent?.title ?: feedRow?.name ?: aid
+                        val title = topic?.title?.takeIf { it.isNotBlank() }
+                            ?: chat?.title?.takeIf { it.isNotBlank() }
+                            ?: agentName
+                        val ts = LeverDate.timestamp(m.createdAt)
+                        RankedRemote(
+                            ts = ts,
+                            hit = GlobalSearchHit(
+                                id = "run:${dev.id}:${m.runId}",
+                                kind = GlobalSearchHit.Kind.MESSAGE,
+                                deviceId = dev.id,
+                                deviceName = dev.name.ifEmpty { m.nodeName },
+                                agentId = aid,
+                                agentName = agentName,
+                                avatar = agent?.avatar ?: feedRow?.avatar,
+                                avatarSpec = agent?.avatarSpec ?: feedRow?.avatarSpec,
+                                chatId = m.chatId,
+                                topicId = m.topicId?.takeIf { it.isNotEmpty() },
+                                isPrivate = chat?.isPrivate ?: feedRow?.isPrivate ?: false,
+                                title = title,
+                                subtitle = stripMarkdownPreview(m.text).take(140),
+                                timeText = LeverDate.compact(m.createdAt),
+                            ),
+                        )
+                    }
+                }
+            }.awaitAll().flatten()
+        }
+        return merged.sortedByDescending { it.ts }.map { it.hit }
+    }
+
+    fun mergeGlobalSearchHits(
+        local: List<GlobalSearchHit>,
+        remote: List<GlobalSearchHit>,
+    ): List<GlobalSearchHit> {
+        if (remote.isEmpty()) return local
+        if (local.isEmpty()) return remote.take(100)
+        val seen = local.mapTo(HashSet(local.size + remote.size)) { it.id }
+        val combined = ArrayList<GlobalSearchHit>(local.size + remote.size)
+        combined.addAll(local)
+        for (hit in remote) {
+            if (seen.add(hit.id)) {
+                combined.add(hit)
+            }
+        }
+        return combined.take(100)
     }
 
     // MARK: - Deep Link & Push Navigation

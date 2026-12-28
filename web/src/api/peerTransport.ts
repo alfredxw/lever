@@ -1699,7 +1699,13 @@ export async function peerApi<T>(
     ).catch(() => [] as T);
   }
   if (httpMethod === "GET" && pathname === "/search/conversation") {
-    return { matches: [] } as T;
+    if (!peer.node.online) return [] as T;
+    return rawRequest<T>(
+      nodeSubPath(peer.nodeId, path),
+      undefined,
+      "GET",
+      signal,
+    ).catch(() => [] as T);
   }
   if (
     httpMethod === "GET" &&

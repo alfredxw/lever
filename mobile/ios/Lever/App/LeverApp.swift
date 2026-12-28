@@ -944,6 +944,7 @@ private struct RootContainerView: View {
 
                         SearchOverlayHost(
                             store: store,
+                            works: works,
                             presentation: searchPresentation,
                             onOpenChat: { chatRoute in
                                 if chatRoute.scope == .allTopics {
@@ -968,6 +969,9 @@ private struct RootContainerView: View {
                                     topicId: topicRoute.topicId
                                 )
                                 navPath = [.topic(topicRoute)]
+                            },
+                            onOpenNote: { noteRoute in
+                                navPath = [.note(noteRoute)]
                             }
                         )
 

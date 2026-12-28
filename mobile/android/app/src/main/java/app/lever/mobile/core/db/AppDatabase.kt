@@ -124,6 +124,59 @@ class AppDatabase(context: Context) {
                 db.execSQL("DROP INDEX IF EXISTS idx_outbox_pending")
                 db.execSQL("DROP TABLE IF EXISTS outbox")
             }
+            if (oldVersion < 3) {
+                rebuildFtsIndexes(db)
+            }
+        }
+
+        private fun rebuildFtsIndexes(db: SQLiteDatabase) {
+            db.delete("record_search", null, null)
+            db.rawQuery("SELECT rowid, payload FROM records", null).use { c ->
+                while (c.moveToNext()) {
+                    val rowId = c.getLong(0)
+                    val rec = runCatching {
+                        LeverJson.decodeFromString<ArchiveRecord>(c.getBlob(1).toString(Charsets.UTF_8))
+                    }.getOrNull() ?: continue
+                    val isActiveStreamingRun = rec.kind == "run" && rec.status in setOf("starting", "running")
+                    if (!isActiveStreamingRun && rec.superseded != true && rec.kind in setOf("agent", "chat", "session", "run")) {
+                        val textParts = buildList {
+                            rec.title?.let { add(it) }
+                            rec.preview?.let { add(it) }
+                            rec.text?.let { add(it) }
+                            rec.items.orEmpty().forEach { item ->
+                                if (item.kind == "text" || item.kind == "user") {
+                                    item.text?.let { add(it) }
+                                }
+                            }
+                        }
+                        val terms = searchTerms(textParts.joinToString(" "))
+                        if (terms.isNotBlank()) {
+                            val ftsCv = ContentValues().apply {
+                                put("docid", rowId)
+                                put("terms", terms)
+                            }
+                            db.insert("record_search", null, ftsCv)
+                        }
+                    }
+                }
+            }
+            db.delete("note_search", null, null)
+            db.rawQuery("SELECT rowid, title, project, plain_text FROM note_docs", null).use { c ->
+                while (c.moveToNext()) {
+                    val rowId = c.getLong(0)
+                    val title = c.getString(1).orEmpty()
+                    val project = c.getString(2).orEmpty()
+                    val plainText = c.getString(3).orEmpty()
+                    val terms = searchTerms(listOf(title, project, plainText).joinToString(" "))
+                    if (terms.isNotBlank()) {
+                        val ftsCv = ContentValues().apply {
+                            put("docid", rowId)
+                            put("terms", terms)
+                        }
+                        db.insert("note_search", null, ftsCv)
+                    }
+                }
+            }
         }
     }
 
@@ -521,17 +574,25 @@ class AppDatabase(context: Context) {
     companion object {
         private const val TAG = "LeverAppDatabase"
         private const val DB_NAME = "lever_mobile_v2.sqlite"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
 
-        /** Separate CJK ideographs so unicode61 matches phrases inside unspaced Chinese text. */
+        private fun isCjkCodePoint(cp: Int): Boolean =
+            Character.isIdeographic(cp) ||
+                (cp in 0x3040..0x309F) || // Hiragana
+                (cp in 0x30A0..0x30FF) || // Katakana
+                (cp in 0xAC00..0xD7AF) || // Hangul Syllables
+                (cp in 0x1100..0x11FF) || // Hangul Jamo
+                (cp in 0x3130..0x318F)    // Hangul Compatibility Jamo
+
+        /** Separate CJK characters so unicode61 matches phrases inside unspaced CJK text. */
         fun searchTerms(text: String): String {
             if (text.isEmpty()) return ""
             val sb = StringBuilder(text.length * 2)
             var i = 0
             while (i < text.length) {
                 val cp = text.codePointAt(i)
-                if (Character.isIdeographic(cp)) {
-                    if (sb.isEmpty() || sb[sb.length - 1] != ' ') sb.append(' ')
+                if (isCjkCodePoint(cp)) {
+                    if (sb.isNotEmpty() && sb[sb.length - 1] != ' ') sb.append(' ')
                     sb.appendCodePoint(cp).append(' ')
                 } else {
                     sb.appendCodePoint(cp)
@@ -541,15 +602,62 @@ class AppDatabase(context: Context) {
             return sb.toString()
         }
 
+        /**
+         * Builds an FTS4-compatible MATCH expression:
+         * - Latin/digit runs use bare lowercase prefix syntax (`token*`), because
+         *   SQLite FTS4 ignores `*` after double-quoted phrases (`"token"*`).
+         * - CJK runs emit quoted space-separated character phrases (`"权 限"`).
+         */
         fun buildFtsQuery(query: String): String? {
-            val tokens = query.trim()
+            val rawTokens = query.trim()
                 .split(Regex("\\s+"))
                 .filter { it.isNotEmpty() }
                 .take(12)
-                .map { searchTerms(it.take(100)).trim().replace(Regex("\\s+"), " ").replace("\"", "") }
-                .filter { it.isNotEmpty() }
-            if (tokens.isEmpty()) return null
-            return tokens.joinToString(" ") { "\"$it\"*" }
+            if (rawTokens.isEmpty()) return null
+
+            val clauses = mutableListOf<String>()
+            for (raw in rawTokens) {
+                val clipped = raw.take(100)
+                val wordBuf = StringBuilder()
+                val cjkChars = mutableListOf<String>()
+
+                fun flushWord() {
+                    if (wordBuf.isEmpty()) return
+                    clauses.add("${wordBuf.toString().lowercase()}*")
+                    wordBuf.setLength(0)
+                }
+
+                fun flushCjk() {
+                    if (cjkChars.isEmpty()) return
+                    clauses.add("\"${cjkChars.joinToString(" ")}\"")
+                    cjkChars.clear()
+                }
+
+                var i = 0
+                while (i < clipped.length) {
+                    val cp = clipped.codePointAt(i)
+                    when {
+                        isCjkCodePoint(cp) -> {
+                            flushWord()
+                            cjkChars.add(String(Character.toChars(cp)))
+                        }
+                        Character.isLetterOrDigit(cp) -> {
+                            flushCjk()
+                            wordBuf.appendCodePoint(cp)
+                        }
+                        else -> {
+                            flushWord()
+                            flushCjk()
+                        }
+                    }
+                    i += Character.charCount(cp)
+                }
+                flushWord()
+                flushCjk()
+            }
+            val unique = clauses.distinct()
+            if (unique.isEmpty()) return null
+            return unique.joinToString(" ")
         }
     }
 }

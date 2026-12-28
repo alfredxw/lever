@@ -2625,6 +2625,17 @@ struct AgentDrawerData: Equatable {
     }
 }
 
+struct RemoteMessageMatch: Decodable, Sendable {
+    let nodeId: String?
+    let nodeName: String?
+    let agentId: String?
+    let chatId: String
+    let topicId: String?
+    let runId: String
+    let createdAt: String?
+    let text: String
+}
+
 struct GlobalSearchHit: Identifiable, Equatable {
     enum Kind: Equatable, Hashable {
         case agent

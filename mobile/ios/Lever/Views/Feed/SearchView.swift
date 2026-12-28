@@ -109,19 +109,23 @@ final class SearchPresentationState {
 /// Isolated host view so `RootContainerView` and `TabView` never re-evaluate when Search opens/closes.
 struct SearchOverlayHost: View {
     let store: LeverStore
+    let works: WorksStore?
     var presentation: SearchPresentationState
     let onOpenChat: (ChatRoute) -> Void
     let onOpenTopic: (TopicRoute) -> Void
+    let onOpenNote: (NoteRoute) -> Void
 
     var body: some View {
         if presentation.isMounted {
             SearchView(
                 store: store,
+                works: works,
                 presentation: presentation,
                 initialDeviceId: presentation.initialDeviceId,
                 sessionToken: presentation.sessionToken,
                 onOpenChat: onOpenChat,
-                onOpenTopic: onOpenTopic
+                onOpenTopic: onOpenTopic,
+                onOpenNote: onOpenNote
             )
             .id(presentation.sessionToken)
             .zIndex(10)
@@ -134,19 +138,23 @@ struct SearchOverlayHost: View {
 /// - Glides smoothly up from FeedView's exact search-bar position in lockstep with keyboard presentation
 /// - Default empty-query state presents recent Topics & Chats chronologically across all Agents
 ///   with a compact inline filter (`全部` / `话题` / `对话`) and optional multi-device switcher
-/// - Non-empty query runs local FTS5 full-text search across Agents, Chats, Topics, and Messages
+/// - Non-empty query runs local FTS5 full-text search across Agents, Chats, Topics, Messages, and Notes,
+///   and progressively merges full-history matches from online paired Host nodes
 struct SearchView: View {
     @Bindable var store: LeverStore
+    let works: WorksStore?
     var presentation: SearchPresentationState
     let initialDeviceId: String?
     let sessionToken: Int
     let onOpenChat: (ChatRoute) -> Void
     let onOpenTopic: (TopicRoute) -> Void
+    let onOpenNote: (NoteRoute) -> Void
 
     @State private var searchText = ""
     @State private var selectedDeviceId: String?
     @State private var recentFilter: RecentFilter = .all
     @State private var searchHits: [GlobalSearchHit] = []
+    @State private var ftsNoteKeys: Set<String> = []
     @State private var completedSearchQuery = ""
     @State private var isSearching = false
     @State private var expandedHeaderHeight: CGFloat
@@ -185,18 +193,22 @@ struct SearchView: View {
 
     init(
         store: LeverStore,
+        works: WorksStore? = nil,
         presentation: SearchPresentationState,
         initialDeviceId: String?,
         sessionToken: Int,
         onOpenChat: @escaping (ChatRoute) -> Void,
-        onOpenTopic: @escaping (TopicRoute) -> Void
+        onOpenTopic: @escaping (TopicRoute) -> Void,
+        onOpenNote: @escaping (NoteRoute) -> Void = { _ in }
     ) {
         self.store = store
+        self.works = works
         self.presentation = presentation
         self.initialDeviceId = initialDeviceId
         self.sessionToken = sessionToken
         self.onOpenChat = onOpenChat
         self.onOpenTopic = onOpenTopic
+        self.onOpenNote = onOpenNote
         _selectedDeviceId = State(initialValue: initialDeviceId)
         _expandedHeaderHeight = State(initialValue: 58)
     }
@@ -238,6 +250,47 @@ struct SearchView: View {
         return searchHits.filter { $0.deviceId == deviceId }
     }
 
+    private struct NoteHitEntry: Identifiable, Equatable {
+        let id: String
+        let deviceId: String
+        let deviceName: String
+        let note: TaskNoteSummary
+        let snippet: String?
+    }
+
+    private var filteredNoteHits: [NoteHitEntry] {
+        guard let works, !trimmedQuery.isEmpty else { return [] }
+        let lower = trimmedQuery.lowercased()
+        let hosts: [DeviceInfo] = if let deviceId = activeSelectedDeviceId {
+            store.hostDevices.filter { $0.id == deviceId }
+        } else {
+            store.hostDevices
+        }
+        var results: [(updatedAt: Int64, entry: NoteHitEntry)] = []
+        for dev in hosts {
+            for note in works.works[dev.id]?.notes ?? [] {
+                if note.state == "deleted" { continue }
+                let key = WorksStore.key(dev.id, note.id)
+                let matched = ftsNoteKeys.contains(key) || works.matchesNoteSearch(dev.id, note, term: lower)
+                if !matched { continue }
+                let snippet = works.noteBodySnippet(dev.id, note.id, matching: lower)
+                    ?? works.noteFirstPreviewLine(dev.id, note.id, excludingTitle: note.title)
+                results.append((
+                    updatedAt: works.noteUpdatedAt(dev.id, note),
+                    entry: NoteHitEntry(
+                        id: key,
+                        deviceId: dev.id,
+                        deviceName: dev.name,
+                        note: note,
+                        snippet: snippet
+                    )
+                ))
+            }
+        }
+        results.sort { $0.updatedAt > $1.updatedAt }
+        return Array(results.prefix(20).map(\.entry))
+    }
+
     var body: some View {
         let isExpanded = presentation.isExpanded
         let travel = presentation.searchBarTravel
@@ -260,18 +313,31 @@ struct SearchView: View {
             .task(id: SearchTaskKey(query: trimmedQuery, revision: trimmedQuery.isEmpty ? 0 : store.dataVersion)) {
                 guard !trimmedQuery.isEmpty else {
                     if !searchHits.isEmpty { searchHits = [] }
+                    if !ftsNoteKeys.isEmpty { ftsNoteKeys = [] }
                     if !completedSearchQuery.isEmpty { completedSearchQuery = "" }
                     if isSearching { isSearching = false }
                     return
                 }
                 isSearching = true
                 do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
-                let hits = await store.globalSearch(query: trimmedQuery)
-                if !Task.isCancelled {
-                    searchHits = hits
-                    completedSearchQuery = trimmedQuery
+                let deviceIds = store.hostDevices.map(\.id)
+                async let localTask = store.globalSearch(query: trimmedQuery)
+                async let noteKeysTask: Set<String> = works?.searchNoteKeys(term: trimmedQuery, devices: deviceIds) ?? []
+                let (localHits, noteKeys) = await (localTask, noteKeysTask)
+                guard !Task.isCancelled else { return }
+                searchHits = localHits
+                ftsNoteKeys = noteKeys
+                completedSearchQuery = trimmedQuery
+                if !localHits.isEmpty || !noteKeys.isEmpty {
                     isSearching = false
                 }
+                // Progressively merge full-history matches from online paired Host nodes.
+                let remoteHits = await store.searchRemoteMessages(query: trimmedQuery)
+                guard !Task.isCancelled else { return }
+                if !remoteHits.isEmpty {
+                    searchHits = store.mergeGlobalSearchHits(local: localHits, remote: remoteHits)
+                }
+                isSearching = false
             }
     }
 
@@ -730,13 +796,15 @@ struct SearchView: View {
     @ViewBuilder
     private var searchResultsSection: some View {
         let hits = filteredSearchHits
+        let notes = filteredNoteHits
         let lastHitId = hits.last?.id
-        if hits.isEmpty && (isSearching || completedSearchQuery != trimmedQuery) {
+        let lastNoteId = notes.last?.id
+        if hits.isEmpty && notes.isEmpty && (isSearching || completedSearchQuery != trimmedQuery) {
             ProgressView()
                 .tint(LeverTheme.inkTertiary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 64)
-        } else if hits.isEmpty {
+        } else if hits.isEmpty && notes.isEmpty {
             VStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 28, weight: .light))
@@ -764,44 +832,123 @@ struct SearchView: View {
             .padding(.vertical, 64)
             .padding(.horizontal, 24)
         } else {
-            HStack {
-                Text(L("搜索结果 (\(hits.count))", "Results (\(hits.count))"))
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(LeverTheme.inkTertiary)
-                Spacer()
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 8)
-
-            Rectangle()
-                .fill(LeverTheme.hairline)
-                .frame(height: 0.5)
-
-            ForEach(hits) { hit in
-                SearchHitRow(
-                    hit: hit,
-                    query: trimmedQuery,
-                    showDeviceBadge: showDeviceBadge,
-                    store: store,
-                    onTap: {
-                        openSearchHit(hit)
-                    }
-                )
-                .equatable()
-
-                if hit.id != lastHitId {
-                    Rectangle()
-                        .fill(LeverTheme.hairline)
-                        .frame(height: 0.5)
-                        .padding(.leading, 68)
-                        .background(LeverTheme.surface)
+            if !notes.isEmpty {
+                HStack {
+                    Text(L("工作笔记 (\(notes.count))", "Notes (\(notes.count))"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                    Spacer()
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+
+                Rectangle()
+                    .fill(LeverTheme.hairline)
+                    .frame(height: 0.5)
+
+                ForEach(notes) { entry in
+                    Button {
+                        Haptics.light()
+                        presentation.requestResign()
+                        onOpenNote(NoteRoute(deviceId: entry.deviceId, noteId: entry.note.id))
+                    } label: {
+                        HStack(spacing: 12) {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(LeverTheme.surfaceInset)
+                                .frame(width: 40, height: 40)
+                                .overlay(
+                                    Image(systemName: "doc.text")
+                                        .font(.system(size: 16, weight: .medium))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                )
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(entry.note.title.isEmpty ? L("未命名笔记", "Untitled Note") : entry.note.title)
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                        .lineLimit(1)
+                                    Text(L("笔记", "Note"))
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                    Spacer(minLength: 4)
+                                }
+                                let meta = [entry.note.project, showDeviceBadge ? entry.deviceName : nil]
+                                    .compactMap { $0?.isEmpty == false ? $0 : nil }
+                                    .joined(separator: " · ")
+                                let sub = entry.snippet ?? meta
+                                if !sub.isEmpty {
+                                    Text(sub)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(LeverTheme.surface)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if entry.id != lastNoteId {
+                        Rectangle()
+                            .fill(LeverTheme.hairline)
+                            .frame(height: 0.5)
+                            .padding(.leading, 68)
+                            .background(LeverTheme.surface)
+                    }
+                }
+
+                Rectangle()
+                    .fill(LeverTheme.hairline)
+                    .frame(height: 0.5)
             }
 
-            Rectangle()
-                .fill(LeverTheme.hairline)
-                .frame(height: 0.5)
+            if !hits.isEmpty {
+                HStack {
+                    Text(notes.isEmpty ? L("搜索结果 (\(hits.count))", "Results (\(hits.count))") : L("对话与消息 (\(hits.count))", "Chats & Messages (\(hits.count))"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, notes.isEmpty ? 10 : 14)
+                .padding(.bottom, 8)
+
+                Rectangle()
+                    .fill(LeverTheme.hairline)
+                    .frame(height: 0.5)
+
+                ForEach(hits) { hit in
+                    SearchHitRow(
+                        hit: hit,
+                        query: trimmedQuery,
+                        showDeviceBadge: showDeviceBadge,
+                        store: store,
+                        onTap: {
+                            openSearchHit(hit)
+                        }
+                    )
+                    .equatable()
+
+                    if hit.id != lastHitId {
+                        Rectangle()
+                            .fill(LeverTheme.hairline)
+                            .frame(height: 0.5)
+                            .padding(.leading, 68)
+                            .background(LeverTheme.surface)
+                    }
+                }
+
+                Rectangle()
+                    .fill(LeverTheme.hairline)
+                    .frame(height: 0.5)
+            }
         }
     }
 

@@ -119,9 +119,9 @@ class LeverCoreLogicTest {
     @Test
     fun cjkFtsQuerySeparatesIdeographs() {
         val terms = AppDatabase.searchTerms("重构安卓app")
-        assertTrue(terms.contains(" 重 ") && terms.contains(" 安 ") && terms.contains("app"))
+        assertTrue(terms.contains("重 构") && terms.contains("安 卓") && terms.contains("app"))
         val q = AppDatabase.buildFtsQuery("安卓 体验")
-        assertEquals("\"安 卓\"* \"体 验\"*", q)
+        assertEquals("\"安 卓\" \"体 验\"", q)
     }
 
     @Test

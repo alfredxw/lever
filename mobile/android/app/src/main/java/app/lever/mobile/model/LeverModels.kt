@@ -3099,6 +3099,18 @@ data class AgentDrawerData(
     val hasActiveSessions: Boolean = false,
 )
 
+@Serializable
+data class RemoteMessageMatch(
+    val nodeId: String = "",
+    val nodeName: String = "",
+    val agentId: String = "",
+    val chatId: String = "",
+    val topicId: String? = null,
+    val runId: String = "",
+    val createdAt: String = "",
+    val text: String = "",
+)
+
 @Immutable
 data class GlobalSearchHit(
     val id: String,

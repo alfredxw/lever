@@ -61,7 +61,8 @@ fun GlobalSearchSheet(
         }
         searching = true
         delay(120L)
-        hits = store.searchGlobal(trimmed)
+        val localHits = store.searchGlobal(trimmed)
+        hits = localHits
         val ftsKeys = withContext(Dispatchers.IO) {
             runCatching { store.db.searchNotes(trimmed).toSet() }.getOrDefault(emptySet())
         }
@@ -80,6 +81,10 @@ fun GlobalSearchSheet(
                 }
             }
         }.sortedByDescending { it.note.updatedAt ?: 0L }.take(20)
+        val remoteHits = store.searchRemoteMessages(trimmed)
+        if (remoteHits.isNotEmpty()) {
+            hits = store.mergeGlobalSearchHits(localHits, remoteHits)
+        }
         searching = false
     }
 

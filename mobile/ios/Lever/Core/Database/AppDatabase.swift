@@ -126,6 +126,27 @@ final class AppDatabase: Sendable {
                 ON records(scope, kind, session_id, sequence DESC);
                 """)
         }
+        migrator.registerMigration("search-cjk-v2") { db in
+            try db.execute(sql: "DELETE FROM record_search")
+            let rows = try Row.fetchCursor(db, sql: "SELECT rowid, payload FROM records")
+            let decoder = JSONDecoder()
+            while let row = try rows.next() {
+                guard let record = try? decoder.decode(ArchiveRecord.self, from: row["payload"] as Data) else { continue }
+                try index(db, record: record, rowID: row["rowid"])
+            }
+            try db.execute(sql: "DELETE FROM note_search")
+            let noteRows = try Row.fetchCursor(db, sql: "SELECT rowid, title, project, plain_text FROM note_docs")
+            while let row = try noteRows.next() {
+                let rowID: Int64 = row["rowid"]
+                let title: String = row["title"] ?? ""
+                let project: String = row["project"] ?? ""
+                let plainText: String = row["plain_text"] ?? ""
+                let terms = searchTerms([title, project, plainText].joined(separator: " "))
+                if !terms.isEmpty {
+                    try db.execute(sql: "INSERT INTO note_search(rowid, terms) VALUES(?, ?)", arguments: [rowID, terms])
+                }
+            }
+        }
         try migrator.migrate(pool)
         try LegacyCacheMigrator.migrate(legacy, into: pool)
         return pool
@@ -463,11 +484,7 @@ final class AppDatabase: Sendable {
     }
 
     func searchNotes(_ query: String, devices: [String]? = nil) async -> [(deviceId: String, noteId: String)] {
-        let words = query.split(whereSeparator: \.isWhitespace).prefix(12).map {
-            Self.searchTerms(String($0.prefix(100))).replacingOccurrences(of: "\"", with: "\"\"")
-        }
-        guard !words.isEmpty else { return [] }
-        let pattern = words.map { "\"\($0)\"*" }.joined(separator: " AND ")
+        guard let pattern = Self.buildFtsQuery(query) else { return [] }
         return await read([]) { db in
             if let devices, !devices.isEmpty {
                 let placeholders = devices.map { _ in "?" }.joined(separator: ",")
@@ -525,38 +542,59 @@ final class AppDatabase: Sendable {
         try db.execute(sql: "INSERT INTO record_search(rowid,terms) VALUES(?,?)", arguments: [rowID,terms])
     }
 
-    // unicode61 groups adjacent Han characters. Separate them so FTS phrase
-    // prefix queries also match words in an unspaced Chinese sentence.
+    private static func isCjkScalar(_ scalar: UnicodeScalar) -> Bool {
+        if scalar.properties.isIdeographic { return true }
+        let v = scalar.value
+        return (0x3040...0x309F).contains(v) // Hiragana
+            || (0x30A0...0x30FF).contains(v) // Katakana
+            || (0xAC00...0xD7AF).contains(v) // Hangul Syllables
+            || (0x1100...0x11FF).contains(v) // Hangul Jamo
+            || (0x3130...0x318F).contains(v) // Hangul Compatibility Jamo
+    }
+
+    // unicode61 groups adjacent CJK characters. Separate Han, Kana, and Hangul
+    // scalars so FTS5 phrase prefix queries match words inside unspaced text.
     static func searchTerms(_ text: String) -> String {
-        var hasIdeograph = false
-        for scalar in text.unicodeScalars where scalar.properties.isIdeographic {
-            hasIdeograph = true
+        var hasCjk = false
+        for scalar in text.unicodeScalars where isCjkScalar(scalar) {
+            hasCjk = true
             break
         }
-        guard hasIdeograph else { return text }
+        guard hasCjk else { return text }
         var scalars = String.UnicodeScalarView()
-        scalars.reserveCapacity(text.utf8.count)
+        scalars.reserveCapacity(text.utf8.count * 2)
         let space: UnicodeScalar = " "
+        var prevSpace = true
         for scalar in text.unicodeScalars {
-            if scalar.properties.isIdeographic {
-                scalars.append(space)
+            if isCjkScalar(scalar) {
+                if !prevSpace { scalars.append(space) }
                 scalars.append(scalar)
                 scalars.append(space)
+                prevSpace = true
             } else {
                 scalars.append(scalar)
+                prevSpace = CharacterSet.whitespacesAndNewlines.contains(scalar)
             }
         }
-        return String(scalars)
+        return String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func buildFtsQuery(_ query: String) -> String? {
+        let words = query.split(whereSeparator: \.isWhitespace).prefix(12).compactMap { raw -> String? in
+            let normalized = searchTerms(String(raw.prefix(100)))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalized.isEmpty else { return nil }
+            let escaped = normalized.replacingOccurrences(of: "\"", with: "\"\"")
+            return "\"\(escaped)\"*"
+        }
+        guard !words.isEmpty else { return nil }
+        return words.joined(separator: " AND ")
     }
 
     struct Match: Sendable { let scope: String; let record: ArchiveRecord }
 
     func search(_ query: String) async -> [Match] {
-        let words = query.split(whereSeparator: \.isWhitespace).prefix(12).map {
-            Self.searchTerms(String($0.prefix(100))).replacingOccurrences(of: "\"", with: "\"\"")
-        }
-        guard !words.isEmpty else { return [] }
-        let pattern = words.map { "\"\($0)\"*" }.joined(separator: " AND ")
+        guard let pattern = Self.buildFtsQuery(query) else { return [] }
         return await read([]) { db in
             let rows = try Row.fetchAll(db, sql: """
                 SELECT r.scope,r.payload FROM record_search JOIN records r ON r.rowid=record_search.rowid
