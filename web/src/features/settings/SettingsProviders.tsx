@@ -15,7 +15,6 @@ import type {
   Provider,
   ProviderCandidate,
   ProviderContribution,
-  ProviderInfo,
 } from "@/api/types.gen";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";

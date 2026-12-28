@@ -456,13 +456,6 @@ export const shortcutSpecMap: Record<WorkspaceShortcut, ShortcutCommandSpec> =
     shortcutCatalog.map((spec) => [spec.id, spec]),
   ) as Record<WorkspaceShortcut, ShortcutCommandSpec>;
 
-export const tabShortcuts = [
-  "closeTab",
-  "reopenTab",
-  "previousTab",
-  "nextTab",
-] as const satisfies readonly WorkspaceShortcut[];
-
 export function availableShortcutsForEnv(
   env: ShortcutEnv,
 ): WorkspaceShortcut[] {

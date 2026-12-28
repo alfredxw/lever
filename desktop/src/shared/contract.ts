@@ -279,7 +279,6 @@ export interface TrayState {
   openAtLogin: boolean;
   openAtLoginSupported: boolean;
   openAtLoginError?: string;
-  keepAwake: boolean;
   globalShortcutError?: string;
   summary: TrayStatusSummary;
 }
@@ -366,12 +365,9 @@ export const ALLOWED_METHODS = new Set<string>([
   "Updates.State",
   "Updates.TakeOpenRequest",
   "Tray.GetSnapshot",
-  "Tray.HidePanel",
   "Tray.OpenTarget",
   "Tray.PublishSnapshot",
-  "Tray.Quit",
   "Tray.SetDesktopNotifications",
-  "Tray.SetKeepAwake",
   "Tray.SetOpenAtLogin",
   "Tray.SetPreferences",
   "Tray.ShowMainWindow",

@@ -290,7 +290,7 @@ test("effectiveChannelReplyMode and summarizeRouteOverrides handle defaults and 
     "lever",
   );
 
-  const none = summarizeRouteOverrides({}, true, true, true, mockT);
+  const none = summarizeRouteOverrides({}, true, true, mockT);
   assert.equal(none.count, 0);
   assert.equal(none.summary, "personal.routeOverrides.allDefault");
 
@@ -303,7 +303,6 @@ test("effectiveChannelReplyMode and summarizeRouteOverrides handle defaults and 
       prompt: "Translate only.",
       contextLimit: 0,
     },
-    true,
     true,
     true,
     mockT,
@@ -324,7 +323,6 @@ test("effectiveChannelReplyMode and summarizeRouteOverrides handle defaults and 
     },
     false,
     true,
-    false,
     mockT,
     "Done",
   );

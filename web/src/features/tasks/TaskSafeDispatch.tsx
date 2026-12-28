@@ -32,7 +32,7 @@ import {
   type TaskDispatchTarget,
 } from "./useTaskDispatch";
 
-export { resolveConfidentTaskTarget, type ConfidentDispatchReason };
+export { resolveConfidentTaskTarget };
 
 export const UNDO_DISPATCH_WINDOW_MS = 5_000;
 

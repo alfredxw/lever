@@ -83,18 +83,6 @@ export function prefetchPrimaryPage(page: BuiltinPrimaryPage) {
   if (page !== "agents" && page !== "settings") pages[page].prefetch();
 }
 
-export function schedulePrimaryPagePrefetch() {
-  const prefetch = () => {
-    for (const page of Object.values(pages)) page.prefetch();
-  };
-  if (typeof window.requestIdleCallback === "function") {
-    const id = window.requestIdleCallback(prefetch, { timeout: 1500 });
-    return () => window.cancelIdleCallback(id);
-  }
-  const id = window.setTimeout(prefetch, 500);
-  return () => window.clearTimeout(id);
-}
-
 function PrimaryPageLoading({ page }: { page: DeferredPage }) {
   const { t } = useTranslation();
   return (

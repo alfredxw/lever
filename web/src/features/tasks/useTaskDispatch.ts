@@ -4,7 +4,6 @@ import { useTranslation } from "react-i18next";
 import { clientApi } from "@/api/client";
 import { useHost, useHostRegistry, type HostId } from "@/api/hostContext";
 import type {
-  Agent,
   ExternalTaskDispatch,
   IssueDispatchInput,
   IssueDispatchResult,
@@ -42,15 +41,6 @@ function stripPermission({
   speed,
 }: Selection): Selection {
   return { provider, model, effort, fast, ...(speed ? { speed } : {}) };
-}
-
-export async function resolveTaskSelection(
-  _agent: Agent | undefined,
-  _cwd: string,
-  explicit?: Selection,
-): Promise<Selection | undefined> {
-  if (explicit) return stripPermission(explicit);
-  return undefined;
 }
 
 import { taskDispatchAgent } from "./noteDocumentCore";

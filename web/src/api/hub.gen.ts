@@ -392,19 +392,6 @@ export interface Record {
   expiresAt?: string;
   autoAnswered?: boolean;
 }
-export interface Change extends Record {
-  deleted?: boolean;
-}
-export interface ArchiveCursor {
-  epoch: string;
-  version: number /* int64 */;
-  stream: string;
-}
-export interface ArchivePage {
-  cursor: ArchiveCursor;
-  full: boolean;
-  changes: Change[];
-}
 /**
  * Sealed end-to-end with the phone's push key before crossing APNs/FCM or a
  * push relay. Never includes raw prompts, commands, or message bodies.
@@ -481,62 +468,6 @@ export interface LiveRunItem {
   pending?: number /* int */;
   startedAt?: number /* int64 */;
   finishedAt?: number /* int64 */;
-}
-/**
- * PushNoticeEvent is a lightweight, privacy-filtered notification emitted by a
- * Host over the tunnel control stream when a push-worthy event occurs.
- */
-export interface PushNoticeEvent {
-  eventId: string;
-  eventSeq?: number /* int64 */;
-  kind: string; // "request" | "result" | "failure"
-  subKind?: string; // "approval" | "question" | "completed" | "failed" | "interrupted" | "guardrail_loop_paused" | "guardrail_loop_stopped" | "guardrail_stall" | "script_notice"
-  chatId: string;
-  sessionId?: string;
-  runId?: string;
-  requestId?: string;
-  agentId?: string;
-  agentName?: string;
-  sessionTitle?: string;
-  title?: string;
-  allowOptionId?: string;
-  denyOptionId?: string;
-  createdAt?: number /* int64 */;
-}
-export interface Frame {
-  features?: string[];
-  tunnelId?: string;
-  node?: NodeDescriptor;
-  controllerId?: string;
-  delegation?: boolean;
-  digest?: string;
-  receipt?: Receipt;
-  completed?: boolean;
-  policy?: number /* int64 */;
-  rpcId?: string;
-  sessionId?: string;
-  runId?: string;
-  idle?: boolean;
-  desktopActive?: boolean;
-  type: string;
-  protocol?: number /* int */;
-  spaceId: string;
-  deviceId: string;
-  epoch?: string;
-  base?: number /* int64 */;
-  version?: number /* int64 */;
-  ackSeq?: number /* int64 */;
-  full?: boolean;
-  changes?: Change[];
-  readMarks?: ReadMark[];
-  clearMarks?: ClearMark[];
-  liveRuns?: LiveRunItem[];
-  pushNotices?: PushNoticeEvent[];
-}
-export interface ChatRef {
-  deviceId: string;
-  chatId: string;
-  sessionId?: string;
 }
 export interface DelegationOrigin {
   deviceId: string;
@@ -627,7 +558,6 @@ export const FeatureDelegate = "delegation_v1";
 export const FeatureManage = "agent_manage_v1";
 export const FeatureGit = "git_v1";
 export const FeaturePeer = "peer_v1";
-export const FeatureTunnel = "tunnel_v1";
 export const FeatureFiles = "fs_v1";
 export const FeatureHostFiles = "host_files_v1";
 export const FeatureWorks = "works_v1";
@@ -635,12 +565,11 @@ export const FeatureAutomations = "automations_v1";
 export const FeatureMailbox = "mailbox_v1";
 export const FeatureLiveRuns = "live_runs_v1";
 export const FeaturePushNotices = "push_notices_v1";
-export const FeatureClearSync = "clear_sync_v1";
 export const FeatureUsage = "usage_v1";
 export const FeatureBackgroundTopicModel = "background_topic_model_v1";
 export const FeatureSubagentModel = "subagent_model_v1";
 export const FeatureModelRefresh = "model_refresh_v1";
-export type Feature = typeof FeatureWorkspaceAssets | typeof FeatureSSHGateway | typeof FeatureSSHIngress | typeof FeatureNativeBootstrap | typeof FeatureAgentSkills | typeof FeatureHealth | typeof FeatureChatControls | typeof FeatureDesktop | typeof FeatureRemoteBrowser | typeof FeatureTerminal | typeof FeatureTerminalV2 | typeof FeatureTerminalV3 | typeof FeatureDelegationTargets | typeof FeatureDelegate | typeof FeatureManage | typeof FeatureGit | typeof FeaturePeer | typeof FeatureTunnel | typeof FeatureFiles | typeof FeatureHostFiles | typeof FeatureWorks | typeof FeatureAutomations | typeof FeatureMailbox | typeof FeatureLiveRuns | typeof FeaturePushNotices | typeof FeatureClearSync | typeof FeatureUsage | typeof FeatureBackgroundTopicModel | typeof FeatureSubagentModel | typeof FeatureModelRefresh;
+export type Feature = typeof FeatureWorkspaceAssets | typeof FeatureSSHGateway | typeof FeatureSSHIngress | typeof FeatureNativeBootstrap | typeof FeatureAgentSkills | typeof FeatureHealth | typeof FeatureChatControls | typeof FeatureDesktop | typeof FeatureRemoteBrowser | typeof FeatureTerminal | typeof FeatureTerminalV2 | typeof FeatureTerminalV3 | typeof FeatureDelegationTargets | typeof FeatureDelegate | typeof FeatureManage | typeof FeatureGit | typeof FeaturePeer | typeof FeatureFiles | typeof FeatureHostFiles | typeof FeatureWorks | typeof FeatureAutomations | typeof FeatureMailbox | typeof FeatureLiveRuns | typeof FeaturePushNotices | typeof FeatureUsage | typeof FeatureBackgroundTopicModel | typeof FeatureSubagentModel | typeof FeatureModelRefresh;
 export interface BrowseRootInfo {
   id: string;
   name: string;

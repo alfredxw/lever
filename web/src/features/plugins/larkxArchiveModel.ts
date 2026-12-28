@@ -378,12 +378,10 @@ export function summarizeRouteOverrides(
   >,
   builtinLarkx: boolean,
   supportsChannelModel: boolean,
-  supportsChatMode: boolean,
   t: TFunction,
   reactionLabel?: string,
 ): { count: number; summary: string } {
   const parts: string[] = [];
-  void supportsChatMode;
   if (route.replyMode && PERSONAL_REPLY_MODES.includes(route.replyMode)) {
     parts.push(t(`personal.replyMode.${route.replyMode}`));
   }

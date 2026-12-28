@@ -23,8 +23,6 @@ import {
   type SessionWatchSummary,
 } from "./sessionWatchModel";
 
-const emptyWatchesBySession: ReadonlyMap<string, SessionWatchSummary> =
-  new Map();
 const emptyWatchesByHost: ReadonlyMap<
   HostId,
   ReadonlyMap<string, SessionWatchSummary>
@@ -131,26 +129,6 @@ export function useAllSessionWatchesByHost(
     }
     return map.size ? map : emptyWatchesByHost;
   }, [eligibleHosts, enabled, dataVersion]);
-}
-
-export function useSessionWatchesBySession(
-  enabled = true,
-): ReadonlyMap<string, SessionWatchSummary> {
-  const host = useHost();
-  const active = enabled && supportsSessionWatches(host);
-  const query = useQuery({
-    ...automationsQuery,
-    enabled: active,
-    subscribed: active,
-    staleTime: Infinity,
-  });
-  return useMemo(
-    () =>
-      query.data?.length
-        ? groupSessionWatches(query.data, Date.now())
-        : emptyWatchesBySession,
-    [query.data],
-  );
 }
 
 export function useSessionWatches(sessionId: string, enabled = true): Automation[] {

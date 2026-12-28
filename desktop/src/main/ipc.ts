@@ -245,8 +245,6 @@ export function registerDesktopIpc(deps: IpcHandlersDeps): void {
           return deps.tray.setPreferences(args[0] as TrayPreferences);
         case "Tray.SetOpenAtLogin":
           return deps.tray.setOpenAtLogin(Boolean(args[0]));
-        case "Tray.SetKeepAwake":
-          return deps.tray.setKeepAwake(Boolean(args[0]));
         case "Tray.SetDesktopNotifications":
           deps.tray.setDesktopNotifications(Boolean(args[0]));
           return undefined;
@@ -256,14 +254,8 @@ export function registerDesktopIpc(deps: IpcHandlersDeps): void {
         case "Tray.TogglePanel":
           deps.tray.togglePanel();
           return undefined;
-        case "Tray.HidePanel":
-          deps.tray.hidePanel();
-          return undefined;
         case "Tray.OpenTarget":
           deps.tray.openTarget((args[0] as NotificationTarget) ?? {});
-          return undefined;
-        case "Tray.Quit":
-          deps.tray.quit();
           return undefined;
 
         default:

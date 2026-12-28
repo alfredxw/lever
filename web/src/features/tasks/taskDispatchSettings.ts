@@ -2,16 +2,9 @@ import { useMutation, useQuery, type QueryClient } from "@tanstack/react-query";
 import { clientApi } from "@/api/client";
 import { useHost } from "@/api/hostContext";
 import type {
-  TaskChatMode,
   TaskDispatchMode,
   TaskDispatchSettings,
 } from "@/api/types.gen";
-
-export const taskChatModes: readonly TaskChatMode[] = [
-  "single",
-  "bySource",
-  "newChat",
-];
 
 export const taskDispatchModes: readonly TaskDispatchMode[] = [
   "execute",

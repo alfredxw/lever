@@ -30,7 +30,6 @@ import type {
   PersonalChannelChatMode,
   PersonalChannelReceipt,
   PersonalChannelReplyMode,
-  PersonalChannelRoute,
   PersonalChannelSettings,
   PersonalChannelView,
   Plugin,
@@ -88,10 +87,6 @@ import {
 const commandPattern = /^\/[\p{L}\p{N}_-]{1,48}$/u;
 const chatIdPattern = /^[1-9][0-9]{0,30}$/;
 const maxPersonalRoutes = 64;
-const personalChatModes: readonly PersonalChannelChatMode[] = [
-  "single",
-  "byChat",
-];
 
 type LarkxTab = "commands" | "messages" | "package";
 
@@ -1477,7 +1472,6 @@ function PersonalSettings({
                         globalSettings={settings}
                         builtinLarkx={builtinLarkx}
                         supportsChannelModel={supportsChannelModel}
-                        supportsChatMode={supportsChatMode}
                         open={!!openRouteOverrides[route.key]}
                         onOpenChange={(open) =>
                           setOpenRouteOverrides((prev) => ({

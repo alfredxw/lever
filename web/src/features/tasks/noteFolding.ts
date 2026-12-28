@@ -5,7 +5,7 @@ import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import i18n from "@/i18n";
 import { changesNoteStructure, changesNoteHeadings } from "./noteDocumentCore";
 
-export { changesNoteStructure, changesNoteHeadings };
+export { changesNoteHeadings };
 
 type Folds = { anchors: Set<number>; decorations: DecorationSet };
 const folds = new PluginKey<Folds>("note-folds");

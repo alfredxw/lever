@@ -159,13 +159,6 @@ export async function loadHighlighter(
   return buildCodeHighlighter(shiki, lang);
 }
 
-// Returns one React node per line, or null for a language that is not listed.
-export async function highlightCode(code: string, language: string) {
-  const highlighter = await loadHighlighter(language);
-
-  return highlighter ? highlighter.highlight(code).lines : null;
-}
-
 // Offsets refer to the editable source, including newlines between token rows.
 export async function codeTokenStyles(code: string, language: string) {
   const lang = getLanguage(language);

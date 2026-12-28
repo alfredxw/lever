@@ -132,11 +132,9 @@ export function normalizeWorkspaceChatHub<
   );
   if (mainChatTabs.length === 0) return workspace;
 
-  const existingHub = undefined as T | undefined;
   const mergedIds = new Set(mainChatTabs.map((tab) => tab.id));
   const picked =
     mainChatTabs.find((tab) => tab.id === workspace.selected) ??
-    existingHub ??
     mainChatTabs.find(
       (tab) => tab.kind === "chat" && tab.id === workspace.lastChatId,
     ) ??
@@ -145,32 +143,21 @@ export function normalizeWorkspaceChatHub<
 
   const fallbackChatId =
     (picked.kind === "chat" ? picked.id : undefined) ??
-    existingHub?.chatId ??
     mainChatTabs.find((tab) => tab.kind === "chat")?.id ??
     workspace.lastChatId;
 
-  const chatMode: ChatHubMode =
-    picked.kind === "chats"
-      ? picked.chatMode === "draft"
-        ? "draft"
-        : "chat"
-      : picked.kind === "draft"
-        ? "draft"
-        : "chat";
+  const chatMode: ChatHubMode = picked.kind === "draft" ? "draft" : "chat";
 
   const expandedTopicId =
-    picked.kind === "chat" || picked.kind === "chats"
-      ? picked.expandedTopicId
-      : existingHub?.expandedTopicId;
+    picked.kind === "chat" ? picked.expandedTopicId : undefined;
 
   const hubTab = {
     id: hubId,
     kind: "chats",
-    title: existingHub?.title ?? "",
+    title: "",
     pane: "main" as const,
     ...(chatMode ? { chatMode } : {}),
     ...(fallbackChatId ? { chatId: fallbackChatId } : {}),
-    ...(existingHub?.sendChatId ? { sendChatId: existingHub.sendChatId } : {}),
     ...(expandedTopicId ? { expandedTopicId } : {}),
   } as T;
 

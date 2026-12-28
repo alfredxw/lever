@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { ArrowUpRight, Copy, RefreshCw, X } from "lucide-react";
+import { ArrowUpRight, RefreshCw, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { QRCodeSVG } from "qrcode.react";
 import { useTranslation } from "react-i18next";
@@ -8,7 +8,6 @@ import { toast } from "sonner";
 import { api, queryClient } from "@/api/client";
 import type {
   Agent,
-  ChannelPairInput,
   ChannelRegistration,
   ChannelView,
   FeishuBotCreateInput,
@@ -21,7 +20,6 @@ import type {
 import { ErrorNotice } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { copyTextToClipboard } from "@/lib/clipboard";
 import {
   Dialog,
   DialogContent,
@@ -48,7 +46,6 @@ import {
   useFeishuBotTargets,
 } from "./channelQuery";
 import { FeishuLeverTargetPicker } from "./FeishuLeverTargetPicker";
-import { FeishuPairForm } from "./FeishuPairForm";
 import {
   baseSelectionForAgent,
   botDisplayName,
@@ -1916,129 +1913,6 @@ export function FeishuScopesDialog({
             )}
           </div>
         </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-// =========================================================================
-// 5. Optional Owner DM Pairing Dialog (per-bot /pair code + confirmation)
-// =========================================================================
-export function FeishuPairDialog({
-  open,
-  onOpenChange,
-  bot,
-  agents,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  bot: FeishuBotView;
-  agents: Agent[];
-}) {
-  const { t } = useTranslation();
-  const available = agents.filter((a) => !a.archived);
-  const startPair = useMutation({
-    mutationFn: () =>
-      api<ChannelView>(`${feishuPath}/bots/${bot.id}/pair`, {}, "POST"),
-    onSuccess: syncChannelCache,
-  });
-  const confirmPair = useMutation({
-    mutationFn: (input: ChannelPairInput) =>
-      api<ChannelView>(`${feishuPath}/bots/${bot.id}/binding`, input, "POST"),
-    onSuccess: (next) => {
-      syncChannelCache(next);
-      onOpenChange(false);
-    },
-  });
-
-  useEffect(() => {
-    if (
-      open &&
-      !bot.paired &&
-      !bot.pairCode &&
-      !bot.pairCandidate &&
-      bot.connection === "online" &&
-      !startPair.isPending
-    ) {
-      startPair.mutate();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, bot.id]);
-
-  const busy = startPair.isPending || confirmPair.isPending;
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[460px]">
-        <DialogHeader>
-          <DialogTitle>{t("channels.bot.dmPairTitle")}</DialogTitle>
-          <DialogDescription>{t("channels.bot.dmPairDesc")}</DialogDescription>
-        </DialogHeader>
-
-        {bot.pairCandidate ? (
-          <FeishuPairForm
-            candidate={bot.pairCandidate}
-            botName={botDisplayName(bot, t("channels.feishu"))}
-            agents={available}
-            defaultAgentId={bot.settings.agentId}
-            busy={busy}
-            online={bot.connection === "online"}
-            onRenew={() => startPair.mutate()}
-            onConfirm={(input) => confirmPair.mutate(input)}
-          />
-        ) : bot.pairCode ? (
-          <div className="flex flex-col gap-3">
-            <p className="text-xs text-muted-foreground">
-              {t("channels.pairHint", {
-                name: botDisplayName(bot, t("channels.feishu")),
-                platform:
-                  bot.brand === "lark" ? "Lark" : t("channels.platformFeishu"),
-              })}
-            </p>
-            <div className="flex items-center gap-2">
-              <code className="flex-1 rounded-lg border border-border bg-muted/40 px-3 py-2 font-mono text-xs select-all">
-                /pair {bot.pairCode}
-              </code>
-              <Button
-                type="button"
-                variant="outline"
-                size="icon-sm"
-                aria-label={t("channels.bot.copy")}
-                onClick={() => {
-                  void copyTextToClipboard(`/pair ${bot.pairCode}`).then(
-                    () => toast.success(t("channels.bot.copied")),
-                    () => toast.error(t("chat.copyFailed")),
-                  );
-                }}
-              >
-                <Copy />
-              </Button>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {t("channels.pairExpiry")}
-            </p>
-          </div>
-        ) : (
-          <div className="flex flex-col gap-3">
-            {bot.pairLocked && (
-              <p className="text-xs text-muted-foreground">
-                {t("channels.pairLocked")}
-              </p>
-            )}
-            <Button
-              type="button"
-              variant="outline"
-              disabled={busy || bot.connection !== "online"}
-              onClick={() => startPair.mutate()}
-            >
-              {t("channels.generatePair")}
-            </Button>
-          </div>
-        )}
-
-        {(startPair.error || confirmPair.error) && (
-          <ErrorNotice error={startPair.error ?? confirmPair.error} />
-        )}
       </DialogContent>
     </Dialog>
   );

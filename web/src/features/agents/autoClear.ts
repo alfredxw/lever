@@ -4,11 +4,6 @@ export const MINUTE_MS = 60 * 1000;
 export const HOUR_MS = 60 * MINUTE_MS;
 export const DAY_MS = 24 * HOUR_MS;
 
-export const sidebarAutoClearDaysOptions = [1, 3, 7, 14] as const;
-export type SidebarAutoClearDaysOption =
-  (typeof sidebarAutoClearDaysOptions)[number];
-export type SidebarAutoClearDays = SidebarAutoClearDaysOption | null;
-
 export const sidebarAutoClearMinuteOptions = [
   10,
   1440,
@@ -19,13 +14,6 @@ export const sidebarAutoClearMinuteOptions = [
 export type SidebarAutoClearMinutesOption =
   (typeof sidebarAutoClearMinuteOptions)[number];
 export type SidebarAutoClearMinutes = SidebarAutoClearMinutesOption | null;
-
-export const sidebarAutoClearNoticeHourOptions = [6, 12, 24, 48, 72] as const;
-export type SidebarAutoClearNoticeHoursOption =
-  (typeof sidebarAutoClearNoticeHourOptions)[number];
-export type SidebarAutoClearNoticeHours =
-  | SidebarAutoClearNoticeHoursOption
-  | null;
 
 export const sidebarAutoClearNoticeMinuteOptions = [
   3,
@@ -41,35 +29,12 @@ export type SidebarAutoClearNoticeMinutes =
   | SidebarAutoClearNoticeMinutesOption
   | null;
 
-export const defaultSidebarAutoClearDays: SidebarAutoClearDays = null;
-export const defaultSidebarAutoClearNoticeHours: SidebarAutoClearNoticeHours = 24;
-export const defaultSidebarAutoClearMinutes: SidebarAutoClearMinutes = null;
-export const defaultSidebarAutoClearNoticeMinutes: SidebarAutoClearNoticeMinutes = 1440;
-
-export function isSidebarAutoClearDays(
-  value: unknown,
-): value is SidebarAutoClearDaysOption {
-  return (
-    typeof value === "number" &&
-    (sidebarAutoClearDaysOptions as readonly number[]).includes(value)
-  );
-}
-
 export function isSidebarAutoClearMinutes(
   value: unknown,
 ): value is SidebarAutoClearMinutesOption {
   return (
     typeof value === "number" &&
     (sidebarAutoClearMinuteOptions as readonly number[]).includes(value)
-  );
-}
-
-export function isSidebarAutoClearNoticeHours(
-  value: unknown,
-): value is SidebarAutoClearNoticeHoursOption {
-  return (
-    typeof value === "number" &&
-    (sidebarAutoClearNoticeHourOptions as readonly number[]).includes(value)
   );
 }
 
@@ -105,43 +70,6 @@ export function resolveAutoClearNoticeMinutes(
   if (valid.includes(preferred)) return preferred;
   if (preferred > valid[valid.length - 1]) {
     return minutes <= 1440 ? valid[0] : valid[valid.length - 1];
-  }
-  return valid[0];
-}
-
-/**
- * Valid lead-time options for the pre-clear subtle hint given an auto-clear
- * threshold in days. Every positive option is strictly shorter than `days * 24h`.
- */
-export function noticeHourOptionsForDays(
-  days: SidebarAutoClearDaysOption,
-): readonly SidebarAutoClearNoticeHours[] {
-  if (days === 1) return [null, 6, 12];
-  const dayHours = days * 24;
-  return [
-    null,
-    ...([24, 48, 72] as const).filter((hours) => hours < dayHours),
-  ];
-}
-
-/**
- * Resolve the effective notice window in hours for a given `days` threshold,
- * clamping incompatible lead times to a sensible valid option while preserving
- * an explicit `null` (disabled notice).
- */
-export function resolveAutoClearNoticeHours(
-  days: SidebarAutoClearDays,
-  preferred: SidebarAutoClearNoticeHours,
-): SidebarAutoClearNoticeHours {
-  if (days === null || preferred === null) return null;
-  const valid = noticeHourOptionsForDays(days).filter(
-    (hours): hours is SidebarAutoClearNoticeHoursOption => hours !== null,
-  );
-  if (!valid.length) return null;
-  if (valid.includes(preferred)) return preferred;
-  if (preferred > valid[valid.length - 1]) {
-    // Switching from multi-day defaults (e.g. 24h) down to 1d picks a gentle 6h notice.
-    return days === 1 ? valid[0] : valid[valid.length - 1];
   }
   return valid[0];
 }
@@ -304,20 +232,12 @@ export type AutoClearEvaluation = {
 export function evaluateAutoClear(
   candidate: AutoClearCandidate,
   options: {
-    autoClearDays?: SidebarAutoClearDays;
-    noticeHours?: SidebarAutoClearNoticeHours;
-    autoClearMinutes?: SidebarAutoClearMinutes;
-    noticeMinutes?: SidebarAutoClearNoticeMinutes;
+    autoClearMinutes: SidebarAutoClearMinutes;
+    noticeMinutes: SidebarAutoClearNoticeMinutes;
     nowMs: number;
   },
 ): AutoClearEvaluation {
-  const { nowMs } = options;
-  const effectiveMinutes: SidebarAutoClearMinutes =
-    options.autoClearMinutes !== undefined
-      ? options.autoClearMinutes
-      : options.autoClearDays !== undefined && options.autoClearDays !== null
-        ? ((options.autoClearDays * 1440) as SidebarAutoClearMinutesOption)
-        : null;
+  const { nowMs, autoClearMinutes: effectiveMinutes } = options;
   if (effectiveMinutes === null || effectiveMinutes <= 0) {
     return { phase: "protected" };
   }
@@ -353,15 +273,9 @@ export function evaluateAutoClear(
     return { phase: "due", remainingMs: 0, dueAtMs };
   }
 
-  const preferredNoticeMinutes: SidebarAutoClearNoticeMinutes =
-    options.noticeMinutes !== undefined
-      ? options.noticeMinutes
-      : options.noticeHours !== undefined && options.noticeHours !== null
-        ? ((options.noticeHours * 60) as SidebarAutoClearNoticeMinutesOption)
-        : null;
   const effectiveNoticeMinutes = resolveAutoClearNoticeMinutes(
     effectiveMinutes,
-    preferredNoticeMinutes,
+    options.noticeMinutes,
   );
   if (effectiveNoticeMinutes !== null) {
     const noticeMs = effectiveNoticeMinutes * MINUTE_MS;

@@ -262,10 +262,6 @@ function directoryBasename(path?: string) {
   return normalized.split("/").pop() || normalized;
 }
 
-export function isWaitableRunStatus(status: string) {
-  return WAITABLE_STATUSES.has(status);
-}
-
 export function isDependencyBlocked(status: string, blocked?: boolean) {
   return Boolean(blocked) || BLOCKED_STATUSES.has(status);
 }

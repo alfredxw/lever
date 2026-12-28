@@ -76,7 +76,6 @@ export interface HostCapabilities {
   readonly profile: boolean;
   readonly browser: boolean;
   readonly notes: boolean;
-  readonly plugins: boolean;
   readonly automations: boolean;
   readonly works: boolean;
   readonly allowedTools?: readonly WorkspaceTool[];
@@ -94,7 +93,6 @@ const LOCAL_CAPABILITIES: HostCapabilities = {
   profile: true,
   browser: true,
   notes: true,
-  plugins: true,
   automations: true,
   works: true,
   allowedTools: undefined,
@@ -147,7 +145,6 @@ export function computeHostCapabilities(
     profile,
     browser: remoteBrowser,
     notes: canWorkspace,
-    plugins: false,
     automations,
     works: canWorkspace,
     allowedTools,
@@ -512,10 +509,6 @@ export function useHost(): HostRuntime {
   const host = useContext(HostContext);
   useSyncExternalStore(host.subscribeMeta, host.getMetaVersion);
   return host;
-}
-
-export function useHostApi() {
-  return useHost().api;
 }
 
 export interface HostOverviewEntry {

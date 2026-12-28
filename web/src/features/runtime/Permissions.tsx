@@ -1,4 +1,3 @@
-import { useId } from "react";
 import type { TFunction } from "i18next";
 import {
   ChevronDown,
@@ -25,15 +24,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import {
-  Field,
-  FieldContent,
-  FieldDescription,
-  FieldLabel,
-  FieldTitle,
-} from "@/components/ui/field";
 import { InputGroupButton } from "@/components/ui/input-group";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 
 type PermissionProps = {
   providerType?: string;
@@ -62,67 +53,6 @@ export function permissionDetail(
   return t(`permissions.${providerType}.${id}.detail`, {
     defaultValue: description || "",
   });
-}
-
-export function PermissionOptions({
-  providerType,
-  permissions = [],
-  legacyPermissions = [],
-  value,
-  onChange,
-}: PermissionProps) {
-  const { t } = useTranslation();
-  const id = useId();
-  const missing = value && !permissions.some((option) => option.id === value);
-  const saved = legacyPermissions.find((option) => option.id === value);
-  return (
-    <Field>
-      <FieldTitle id={id} title={t("profile.permissionHint")}>
-        {t("profile.permission")}
-      </FieldTitle>
-      {permissions.length > 0 ? (
-        <RadioGroup aria-labelledby={id} value={value} onValueChange={onChange}>
-          {permissions.map((option, index) => {
-            const optionId = `${id}-${index}`;
-            const detail = permissionDetail(t, providerType, option);
-            return (
-              <Field key={option.id} orientation="horizontal">
-                <RadioGroupItem
-                  id={optionId}
-                  value={option.id}
-                  aria-describedby={detail ? `${optionId}-detail` : undefined}
-                />
-                <FieldContent className="min-w-0">
-                  <FieldLabel htmlFor={optionId}>
-                    {permissionLabel(t, providerType, option.id, option.name)}
-                  </FieldLabel>
-                  {detail && (
-                    <FieldDescription
-                      id={`${optionId}-detail`}
-                      className="text-xs"
-                    >
-                      {detail}
-                    </FieldDescription>
-                  )}
-                </FieldContent>
-              </Field>
-            );
-          })}
-        </RadioGroup>
-      ) : (
-        !value && (
-          <FieldDescription>{t("permissions.default")}</FieldDescription>
-        )
-      )}
-      {missing && (
-        <FieldDescription>
-          {t("permissions.saved", {
-            mode: permissionLabel(t, providerType, value, saved?.name),
-          })}
-        </FieldDescription>
-      )}
-    </Field>
-  );
 }
 
 export function permissionResolutionNotice(

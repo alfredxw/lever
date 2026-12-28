@@ -97,7 +97,6 @@ import {
   usePendingDispatch,
 } from "./TaskSafeDispatch";
 import { TaskSourceIcon } from "./TaskSourceIcon";
-import { taskStatuses } from "./TaskStatusIcon";
 import {
   columnsByStatus,
   canHandOffTask,
@@ -110,7 +109,6 @@ import {
   type AgentQueueMetrics,
   type BoardTask,
 } from "./taskBoardModel";
-import type { TaskStatus } from "./taskDocument";
 import { isHiddenFromDefaultBoard, isTaskSnoozed } from "./taskTriageLogic";
 import { useTaskDispatch, type TaskDispatchTarget } from "./useTaskDispatch";
 import type { useTaskDrafts } from "./useTaskNote";
@@ -121,6 +119,17 @@ export type BoardView = Pick<
   TaskView,
   "group" | "sort" | "filters" | "quickFilter"
 >;
+
+const taskStatuses = [
+  "todo",
+  "unconfirmed",
+  "running",
+  "attention",
+  "review",
+  "done",
+  "cancelled",
+  "closed",
+] as const;
 
 const groups = {
   status: CircleDot,
@@ -263,12 +272,11 @@ export function TaskBoard({
   const setSort = (nextSort: BoardSort) =>
     onViewChange({ group, sort: nextSort, filters, quickFilter });
 
-  const [storedDisplay, setDisplay] = useBoardDisplayMode(viewKey);
-  const display =
-    projectContext?.lockedDisplay ??
-    (projectContext?.defaultDisplay && !localStorage.getItem(`lever:board-display:${viewKey}`)
-      ? projectContext.defaultDisplay
-      : storedDisplay);
+  const [storedDisplay, setDisplay] = useBoardDisplayMode(
+    viewKey,
+    projectContext?.defaultDisplay,
+  );
+  const display = projectContext?.lockedDisplay ?? storedDisplay;
   const [showDone, setShowDone] = useState(false);
   const [showCancelled, setShowCancelled] = useState(false);
   const [activeDrag, setActiveDrag] = useState<ActiveCardDrag>();

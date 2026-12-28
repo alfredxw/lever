@@ -196,14 +196,6 @@ export function isWorkingStatus(status: string | undefined): boolean {
   return Boolean(status && WORKING_STATUSES.has(status));
 }
 
-export function isLiveRunStatus(status: string | undefined): boolean {
-  return (
-    isWorkingStatus(status) ||
-    status === "waiting_user" ||
-    status === "queued"
-  );
-}
-
 /**
  * Classifies a Topic's sidebar-consistent lifecycle state (`active`, `running`,
  * `cleared`, etc.) so Chat filtering and AgentSidebar stay 1:1 aligned.

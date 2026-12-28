@@ -107,11 +107,6 @@ function savePreference(key: string, value: unknown) {
   changes.dispatchEvent(new Event("change"));
 }
 
-export function readRuntimePreferences(agentId: string) {
-  if (!agentId || typeof localStorage === "undefined") return undefined;
-  return parse(readStoredRaw(storageKey(agentId)));
-}
-
 export function agentProfileSelection(
   profile: Pick<
     Agent["profile"],
@@ -462,34 +457,5 @@ export function rememberModel(
       favoriteSelections,
       effortHabit,
     };
-  });
-}
-
-export function rememberPermission(
-  agentId: string,
-  provider: string,
-  permission: string,
-) {
-  updatePreferences(agentId, (previous) => ({
-    ...previous,
-    permissions: { ...previous.permissions, [provider]: permission },
-  }));
-}
-
-export function resetModelPreferences(agentId: string) {
-  updatePreferences(agentId, (previous) => ({
-    ...previous,
-    provider: undefined,
-    models: {},
-    favoriteSelections: undefined,
-    effortHabit: undefined,
-  }));
-}
-
-export function resetPermissionPreference(agentId: string, provider: string) {
-  updatePreferences(agentId, (previous) => {
-    const permissions = { ...previous.permissions };
-    delete permissions[provider];
-    return { ...previous, permissions };
   });
 }

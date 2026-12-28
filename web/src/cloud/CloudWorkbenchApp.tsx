@@ -3105,8 +3105,6 @@ function AuthenticatedCloudWorkbench({
         wide: t("hub.settings.width.wide"),
         full: t("hub.settings.width.full"),
       };
-      const cloudSessions = cloudSessionsQuery.data ?? [];
-      const cloudIdentities = cloudIdentitiesQuery.data ?? [];
       const webPushData = cloudWebPushQuery.data;
 
       return (

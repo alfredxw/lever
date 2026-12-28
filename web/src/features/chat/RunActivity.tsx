@@ -51,8 +51,6 @@ import {
   type Action,
 } from "./runActivityLogic";
 
-export { activityDisplayStatus };
-
 const actionIcons: Record<Action, typeof Wrench> = {
   command: Terminal,
   edit: FilePenLine,

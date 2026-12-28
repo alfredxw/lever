@@ -24,13 +24,8 @@ export {
   defaultChangeActionSettings,
   effectiveChangeActionMode,
   findLatestChangeRunId,
-  formatChangeActionPrompt,
   isBackgroundTopicMode,
-  resolveEffectiveChangeActions,
-  resolveGlobalChangeActions,
-  runHasVisibleChanges,
   type ChangeActionPromptContext,
-  type ChangeActionRepoTarget,
   type ResolvedChangeAction,
 } from "./changeActionsLogic";
 

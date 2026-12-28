@@ -4,7 +4,6 @@ import {
   type ChainedCommands,
   type CommandProps,
   type Editor,
-  type Range,
 } from "@tiptap/core";
 import { closeHistory } from "@tiptap/pm/history";
 import type {

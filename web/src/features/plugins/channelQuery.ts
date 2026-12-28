@@ -79,18 +79,6 @@ export function feishuStatus(channel: ChannelView) {
   return "offline";
 }
 
-export function feishuBotForChat(
-  channel: ChannelView | undefined,
-  chatId: string,
-) {
-  if (!channel) return undefined;
-  const bots = channel.bots ?? [];
-  if (bots.length > 0) {
-    return bots.find((b) => b.chatId === chatId);
-  }
-  return channel.chatId === chatId ? channel : undefined;
-}
-
 export function useFeishuChannel(enabled: boolean, poll = false) {
   return useQuery({
     queryKey: feishuQueryKey,

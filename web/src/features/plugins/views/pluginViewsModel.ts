@@ -21,10 +21,6 @@ export function pluginPrimaryPage(
   return `plugin:${pluginId}:${viewId}`;
 }
 
-export function isPluginPrimaryPage(page: string): page is PluginPrimaryPage {
-  return page.startsWith("plugin:");
-}
-
 export function parsePluginPrimaryPage(
   page: string,
 ): { pluginId: string; viewId: string; key: string } | null {

@@ -50,12 +50,9 @@ import {
 
 export {
   clearPeerCache,
-  invalidatePeerComposerCache,
-  invalidatePeerSessionCache,
   peerApiBaseUrl,
   peerApiUrl,
   peerRealtimeConfig,
-  resetProgressRevisions,
   syncOverviewRunItems,
 };
 export type { PeerNodeConfig, PeerRealtimeConfig };
@@ -212,7 +209,6 @@ export function createApiWebSocket(
     ? new WebSocket(raw, protocols)
     : new WebSocket(raw);
 }
-export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export function resolveHttpMethod(
   body: unknown,
@@ -326,10 +322,6 @@ export async function api<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   return rawApi<T>(path, body, method, signal);
-}
-
-export function apiBaseUrl(): string {
-  return "/api";
 }
 
 export function apiUrl(path: string): string {

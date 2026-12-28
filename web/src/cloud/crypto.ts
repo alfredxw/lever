@@ -531,10 +531,8 @@ export const WEB_E2EE_DOMAIN = "lever-web-e2ee-v2";
 export const WEB_E2EE_INFO_C2S = "lever-web-e2ee-c2s-v2";
 export const WEB_E2EE_INFO_S2C = "lever-web-e2ee-s2c-v2";
 
-export const WEB_E2EE_GOAWAY_SHUTDOWN = 1001;
 export const WEB_E2EE_GOAWAY_REVOKED = 4401;
 export const WEB_E2EE_GOAWAY_POLICY_DENIED = 4403;
-export const WEB_E2EE_GOAWAY_SLOW_CLIENT = 4408;
 
 export const WEB_E2EE_FRAME_PING = 0x01;
 export const WEB_E2EE_FRAME_PONG = 0x02;

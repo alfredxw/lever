@@ -1146,7 +1146,6 @@ export class TrayService {
       openAtLogin: this.openAtLogin,
       openAtLoginSupported: this.openAtLoginSupported,
       openAtLoginError: this.openAtLoginError || undefined,
-      keepAwake: Boolean(this.summary.keepAwakeActive),
       globalShortcutError: this.shortcutError || undefined,
       summary: { ...this.summary },
     };
@@ -1245,11 +1244,6 @@ export class TrayService {
     this.updateTrayConfigFn?.({ keepAwakeMode: mode });
     this.emitState();
     return this.state();
-  }
-
-  setKeepAwake(enabled: boolean): TrayState {
-    const mode = enabled ? "always" : "active";
-    return this.setKeepAwakeMode(mode);
   }
 
   setDesktopNotifications(enabled: boolean): void {

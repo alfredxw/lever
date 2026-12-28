@@ -47,7 +47,6 @@ export function PersonalRouteOverrides({
   globalSettings,
   builtinLarkx,
   supportsChannelModel,
-  supportsChatMode,
   open,
   onOpenChange,
   emojiInvalid,
@@ -65,7 +64,6 @@ export function PersonalRouteOverrides({
   globalSettings: PersonalChannelSettings;
   builtinLarkx: boolean;
   supportsChannelModel: boolean;
-  supportsChatMode: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   emojiInvalid: boolean;
@@ -81,7 +79,6 @@ export function PersonalRouteOverrides({
   const { t } = useTranslation();
   const globalReplyMode = effectiveChannelReplyMode(globalSettings);
   const activeReplyMode = route.replyMode || globalReplyMode;
-  void supportsChatMode;
 
   const globalReactionOpt = globalSettings.reaction
     ? reactionOption(globalSettings.reaction, t)
@@ -99,7 +96,6 @@ export function PersonalRouteOverrides({
       route,
       builtinLarkx,
       supportsChannelModel,
-      supportsChatMode,
       t,
       routeReactionOpt?.label,
     );

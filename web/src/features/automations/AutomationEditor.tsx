@@ -56,9 +56,6 @@ import {
   type NotifyPolicy,
 } from "./automationsQuery";
 
-export type { EventSourceOption };
-export { eventSourceKey };
-
 export function AutomationEditor({
   plan,
   agents,
@@ -508,21 +505,8 @@ export function AutomationEditor({
                     (item) => item.id === extra.agentId,
                   );
                   if (!extraAgent) return null;
-                  function applyStarterPreset(preset: AutomationStarterPreset) {
-    setSelectedPresetId(preset.id);
-    setName(zh ? preset.name.zh : preset.name.en);
-    setPrompt(zh ? preset.prompt.zh : preset.prompt.en);
-    setTrigger("schedule");
-    setSchedule((prev) => ({
-      ...prev,
-      ...preset.schedule,
-    }));
-    setNotifyPolicy(preset.notifyPolicy);
-    setDeliveryMode(preset.deliveryMode);
-    setQuiet(false);
-  }
 
-  return (
+                  return (
                     <div
                       key={`${extra.id}-runtime`}
                       className="automation-runtime-form-row"
@@ -640,21 +624,8 @@ export function AutomationEditor({
                             field.kind === "secret" &&
                             sourceUnchanged &&
                             plan?.sourceSecrets?.includes(field.id);
-                          function applyStarterPreset(preset: AutomationStarterPreset) {
-    setSelectedPresetId(preset.id);
-    setName(zh ? preset.name.zh : preset.name.en);
-    setPrompt(zh ? preset.prompt.zh : preset.prompt.en);
-    setTrigger("schedule");
-    setSchedule((prev) => ({
-      ...prev,
-      ...preset.schedule,
-    }));
-    setNotifyPolicy(preset.notifyPolicy);
-    setDeliveryMode(preset.deliveryMode);
-    setQuiet(false);
-  }
 
-  return (
+                          return (
                             <FormRow
                               key={field.id}
                               id={id}

@@ -3,7 +3,6 @@ import { clientApi, localQueryClient } from "@/api/client";
 import type { WorksOrganizationSettings } from "@/api/types.gen";
 
 export {
-  mergeSubsequenceOrder,
   reorderTieredItems,
   sortByPinnedAndOrder,
   togglePinnedId,

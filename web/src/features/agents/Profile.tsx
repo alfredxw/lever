@@ -1327,7 +1327,6 @@ export function Profile({
   ]);
   const directoriesChanged = savedScope !== currentScope;
   const emptyScope = activeRoots.length === 0;
-  const choosePrimary = !creating || activeRoots.length > 1;
 
   const nameInvalid = !creating && !draft.name.trim();
   const hasEmptyRoot = activeRoots.some((root) => !root.path.trim());

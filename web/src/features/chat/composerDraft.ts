@@ -1005,12 +1005,6 @@ export function scopeDraftKeys(
   return out;
 }
 
-export function useComposerDraftKeys(): ReadonlySet<string> {
-  const scope = useDraftScope();
-  const keys = useAllComposerDraftKeys();
-  return useMemo(() => scopeDraftKeys(keys, scope), [keys, scope]);
-}
-
 function subscribeDraftActivity(notify: () => void) {
   attachStorageListener();
   draftActivityListeners.add(notify);

@@ -1,11 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { QueryObserver, useQuery } from "@tanstack/react-query";
-import { clientApi } from "@/api/client";
-import {
-  useHost,
-  type HostId,
-  type HostRegistry,
-  type HostRuntime,
+import { QueryObserver } from "@tanstack/react-query";
+import type {
+  HostId,
+  HostRegistry,
+  HostRuntime,
 } from "@/api/hostContext";
 import type { ScriptDecision } from "@/api/types.gen";
 
@@ -13,26 +11,6 @@ const EMPTY_DECISIONS_BY_HOST: ReadonlyMap<
   HostId,
   readonly ScriptDecision[]
 > = new Map();
-
-export function usePendingScriptDecisions(enabled = true) {
-  const host = useHost();
-  const online = host.capabilities.online;
-  return useQuery({
-    queryKey: ["script-decisions", host.id],
-    queryFn: ({ client, signal }) =>
-      clientApi<ScriptDecision[]>(
-        client,
-        "/script/decisions?status=pending",
-        undefined,
-        "GET",
-        signal,
-      ),
-    enabled: enabled && online,
-    staleTime: 30_000,
-    refetchInterval: enabled && online ? 120_000 : false,
-    retry: false,
-  });
-}
 
 function isScriptDecisionEligible(host: HostRuntime): boolean {
   return (

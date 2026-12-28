@@ -22,21 +22,12 @@ import {
   type ShortcutWhenOverrides,
 } from "./shortcuts";
 import {
-  defaultSidebarAutoClearDays,
-  defaultSidebarAutoClearNoticeHours,
-  isSidebarAutoClearDays,
-  isSidebarAutoClearNoticeHours,
-  type SidebarAutoClearDays,
-  type SidebarAutoClearNoticeHours,
-} from "@/features/agents/autoClear";
-
-import {
   chatFontSizes,
   chatWidths,
   resolveChatContentWidth,
 } from "./chatTypography";
 
-export { chatFontSizes, chatWidths, resolveChatContentWidth };
+export { chatFontSizes, chatWidths };
 export const sendShortcuts = ["enter", "mod-enter"] as const;
 export const followUpBehaviors = ["queue", "steer"] as const;
 export const agentSidebarLayouts = ["single", "two-line"] as const;
@@ -78,8 +69,6 @@ type Preferences = {
   agentSidebarLayout: AgentSidebarLayout;
   agentTopicSort: AgentTopicSort;
   expandAgentActivity: boolean;
-  sidebarAutoClearDays: SidebarAutoClearDays;
-  sidebarAutoClearNoticeHours: SidebarAutoClearNoticeHours;
   secondarySidebarWidth: number | null;
   maxWorkspaceTabs: number | null;
   shortcutOverrides: ShortcutOverrides;
@@ -108,8 +97,6 @@ const defaults: Preferences = {
   agentSidebarLayout: "single",
   agentTopicSort: "created-asc",
   expandAgentActivity: true,
-  sidebarAutoClearDays: defaultSidebarAutoClearDays,
-  sidebarAutoClearNoticeHours: defaultSidebarAutoClearNoticeHours,
   secondarySidebarWidth: null,
   maxWorkspaceTabs: 5,
   shortcutOverrides: {},
@@ -175,18 +162,6 @@ function readPreferences(): Preferences {
         : defaults.agentTopicSort,
       expandAgentActivity:
         saved?.expandAgentActivity ?? defaults.expandAgentActivity,
-      sidebarAutoClearDays:
-        saved?.sidebarAutoClearDays === null
-          ? null
-          : isSidebarAutoClearDays(saved?.sidebarAutoClearDays)
-            ? saved.sidebarAutoClearDays
-            : defaults.sidebarAutoClearDays,
-      sidebarAutoClearNoticeHours:
-        saved?.sidebarAutoClearNoticeHours === null
-          ? null
-          : isSidebarAutoClearNoticeHours(saved?.sidebarAutoClearNoticeHours)
-            ? saved.sidebarAutoClearNoticeHours
-            : defaults.sidebarAutoClearNoticeHours,
       secondarySidebarWidth:
         Number.isFinite(saved?.secondarySidebarWidth) &&
         saved.secondarySidebarWidth > 0

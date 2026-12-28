@@ -170,7 +170,6 @@ export interface TrayState {
   openAtLogin: boolean;
   openAtLoginSupported: boolean;
   openAtLoginError?: string;
-  keepAwake: boolean;
   globalShortcutError?: string;
   summary: TrayStatusSummary;
 }
@@ -361,12 +360,6 @@ export function desktopRuntime(): DesktopRuntimeInfo {
   };
 }
 
-export function desktopLocale(): string {
-  const bridge = getBridge();
-  if (bridge?.locale) return bridge.locale;
-  return typeof navigator !== "undefined" ? navigator.language : "en-US";
-}
-
 export function desktopSystemLocale(): string {
   const bridge = getBridge();
   if (bridge?.systemLocale) return bridge.systemLocale;
@@ -521,16 +514,12 @@ export const Updates = {
 export const Tray = {
   getSnapshot: (): Promise<TrayAttentionSnapshot | null> =>
     invoke<TrayAttentionSnapshot | null>("Tray.GetSnapshot"),
-  hidePanel: (): Promise<void> => invoke<void>("Tray.HidePanel"),
   openTarget: (target: NotificationTarget): Promise<void> =>
     invoke<void>("Tray.OpenTarget", target),
   publishSnapshot: (snapshot: TrayAttentionSnapshot): Promise<void> =>
     invoke<void>("Tray.PublishSnapshot", snapshot),
-  quit: (): Promise<void> => invoke<void>("Tray.Quit"),
   setDesktopNotifications: (enabled: boolean): Promise<void> =>
     invoke<void>("Tray.SetDesktopNotifications", enabled),
-  setKeepAwake: (enabled: boolean): Promise<TrayState> =>
-    invoke<TrayState>("Tray.SetKeepAwake", enabled),
   setOpenAtLogin: (enabled: boolean): Promise<TrayState> =>
     invoke<TrayState>("Tray.SetOpenAtLogin", enabled),
   setPreferences: (in_: TrayPreferences): Promise<TrayState> =>

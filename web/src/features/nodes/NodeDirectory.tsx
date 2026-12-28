@@ -38,13 +38,6 @@ export function useNodeDirectory(enabled = true) {
   });
 }
 
-export interface RemoteOpenTarget {
-  agentId: string;
-  chatId?: string;
-  topicId?: string;
-  newChat?: boolean;
-}
-
 export function RemoteWorkbenchBanner({
   node,
   route,

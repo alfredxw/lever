@@ -35,15 +35,6 @@ export function connectionName(
   return `${brand} · ${profile || t(p.type === "antigravity" && p.auth !== "cli" ? "antigravity.managed" : "connections.localDefault")}`;
 }
 
-export function connectionStatus(p: ProviderInfo) {
-  if (!p.available) return "plugins.off";
-  if (!p.installed) return "settings.notInstalled";
-  if (p.error) return "plugins.status.needsSetup";
-  if (p.loginStatus === "signedIn") return "connections.signedIn";
-  if (p.loginStatus === "signedOut") return "connections.signedOut";
-  return "connections.detected";
-}
-
 export const providerConfiguration = (p: ProviderInfo): Provider => ({
   pluginId: p.pluginId,
   contributionId: p.contributionId,

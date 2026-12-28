@@ -45,7 +45,6 @@ import {
 import type {
   Agent,
   Chat,
-  Issue,
   Project,
   Request,
   TaskExecution,
@@ -186,7 +185,6 @@ import { removeTaskView, saveTaskView } from "./useTaskViews";
 import {
   MultiHostWorksBridges,
   useMultiHostWorksStore,
-  type HostWorksData,
 } from "./useMultiHostWorks";
 import {
   emptyWorksOrganization,

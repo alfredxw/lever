@@ -31,6 +31,30 @@ export default defineConfig(({ command, mode }) => {
     server: {
       port: 5179,
       strictPort: true,
+      watch: {
+        // Ignore build outputs, tests, and (in desktop mode) standalone
+        // cloud/mobile entrypoints so unrelated edits or sibling builds do not
+        // trigger Tailwind/Vite full-reloads in the running desktop window.
+        ignored: [
+          "**/dist/**",
+          "**/dist-cloud/**",
+          "**/dist-mobile-note/**",
+          "**/tests/**",
+          "**/unit/**",
+          "**/playwright-report/**",
+          "**/*.tsbuildinfo",
+          ...(mode === "desktop"
+            ? [
+                "**/cloud.html",
+                "**/mobile-note.html",
+                "**/mobile-terminal.html",
+                "**/src/mobile-note/**",
+                "**/src/mobile-terminal/**",
+                /[/\\]src[/\\]cloud[/\\](?!OAuthProviderButtons\.tsx$)/,
+              ]
+            : []),
+        ],
+      },
       proxy:
         mode === "desktop"
           ? undefined

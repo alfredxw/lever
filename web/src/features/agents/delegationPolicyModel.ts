@@ -13,12 +13,6 @@ export const delegationVisibilities: readonly DelegationVisibility[] = [
   "always",
 ];
 
-export const delegationChatModes: readonly DelegationChatMode[] = [
-  "single",
-  "bySender",
-  "newChat",
-];
-
 export const delegationWaitModes: readonly DelegationWaitMode[] = [
   "async",
   "auto",

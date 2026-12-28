@@ -3,12 +3,6 @@ export const MAX_AI_TRIAGE_BATCH = 30;
 
 export type AiTriageAction = "enqueue" | "review" | "clarify" | "defer";
 
-export type AiTriagePermissionTier =
-  | "sandbox_readonly"
-  | "plan_readonly"
-  | "ask_fallback"
-  | "unverified";
-
 export type AiTriageParsedItem = {
   taskId: string;
   action: AiTriageAction;

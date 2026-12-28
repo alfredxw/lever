@@ -3,12 +3,8 @@ import { mapPermissionAcrossCatalogs } from "./permissionPolicy";
 import { useModels } from "./queries";
 
 export {
-  canonicalPolicyForMode,
-  findPermission,
   isAgentPermissionSupported,
   isAskPermission,
-  mapPermissionAcrossCatalogs,
-  normalizePermissionKey,
   recommendedUnattendedPermission,
   resolveAgentPermissionForCatalog,
   resolveAgentPermissionResolution,

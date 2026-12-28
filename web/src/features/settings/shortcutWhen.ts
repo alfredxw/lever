@@ -23,8 +23,6 @@ export type ShortcutContext = {
   isMac: boolean;
 };
 
-export type ShortcutContextKey = keyof ShortcutContext;
-
 export const whenPresets = [
   "default",
   "global",

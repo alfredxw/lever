@@ -10,9 +10,7 @@ import {
   evaluateAutoClear,
   hasSidebarActivity,
   isConversationCleared,
-  noticeHourOptionsForDays,
   noticeMinuteOptionsForMinutes,
-  resolveAutoClearNoticeHours,
   resolveAutoClearNoticeMinutes,
   type AutoClearCandidate,
 } from "../src/features/agents/autoClear.ts";
@@ -38,38 +36,38 @@ function makeCandidate(
   };
 }
 
-test("noticeHourOptionsForDays returns strictly shorter lead-time options", () => {
-  assert.deepEqual(noticeHourOptionsForDays(1), [null, 6, 12]);
-  assert.deepEqual(noticeHourOptionsForDays(3), [null, 24, 48]);
-  assert.deepEqual(noticeHourOptionsForDays(7), [null, 24, 48, 72]);
-  assert.deepEqual(noticeHourOptionsForDays(14), [null, 24, 48, 72]);
+test("noticeMinuteOptionsForMinutes returns strictly shorter lead-time options", () => {
+  assert.deepEqual(noticeMinuteOptionsForMinutes(1440), [null, 360, 720]);
+  assert.deepEqual(noticeMinuteOptionsForMinutes(4320), [null, 1440, 2880]);
+  assert.deepEqual(noticeMinuteOptionsForMinutes(10080), [null, 1440, 2880, 4320]);
+  assert.deepEqual(noticeMinuteOptionsForMinutes(20160), [null, 1440, 2880, 4320]);
 });
 
-test("resolveAutoClearNoticeHours clamps incompatible preferences and preserves explicit off", () => {
-  assert.equal(resolveAutoClearNoticeHours(null, 24), null);
-  assert.equal(resolveAutoClearNoticeHours(3, null), null);
-  assert.equal(resolveAutoClearNoticeHours(1, null), null);
+test("resolveAutoClearNoticeMinutes clamps incompatible preferences and preserves explicit off", () => {
+  assert.equal(resolveAutoClearNoticeMinutes(null, 1440), null);
+  assert.equal(resolveAutoClearNoticeMinutes(4320, null), null);
+  assert.equal(resolveAutoClearNoticeMinutes(1440, null), null);
   // Default 24h clamps gently to 6h when switching to 1 day.
-  assert.equal(resolveAutoClearNoticeHours(1, 24), 6);
+  assert.equal(resolveAutoClearNoticeMinutes(1440, 1440), 360);
   // 12h stays valid for 1 day, and upgrades to 24h when switching to 3 days.
-  assert.equal(resolveAutoClearNoticeHours(1, 12), 12);
-  assert.equal(resolveAutoClearNoticeHours(3, 12), 24);
-  assert.equal(resolveAutoClearNoticeHours(3, 6), 24);
+  assert.equal(resolveAutoClearNoticeMinutes(1440, 720), 720);
+  assert.equal(resolveAutoClearNoticeMinutes(4320, 720), 1440);
+  assert.equal(resolveAutoClearNoticeMinutes(4320, 360), 1440);
   // 72h (3d) clamps to 48h (2d) when switching from 7 days down to 3 days.
-  assert.equal(resolveAutoClearNoticeHours(3, 72), 48);
-  assert.equal(resolveAutoClearNoticeHours(7, 72), 72);
+  assert.equal(resolveAutoClearNoticeMinutes(4320, 4320), 2880);
+  assert.equal(resolveAutoClearNoticeMinutes(10080, 4320), 4320);
 });
 
-test("evaluateAutoClear is completely disabled when autoClearDays is null", () => {
+test("evaluateAutoClear is completely disabled when autoClearMinutes is null", () => {
   const result = evaluateAutoClear(
     makeCandidate({ lastActiveAtMs: NOW - 30 * DAY_MS }),
-    { autoClearDays: null, noticeHours: 24, nowMs: NOW },
+    { autoClearMinutes: null, noticeMinutes: 1440, nowMs: NOW },
   );
   assert.equal(result.phase, "protected");
 });
 
 test("evaluateAutoClear transitions through active -> warning -> due", () => {
-  const opts = { autoClearDays: 3 as const, noticeHours: 24 as const, nowMs: NOW };
+  const opts = { autoClearMinutes: 4320 as const, noticeMinutes: 1440 as const, nowMs: NOW };
 
   // 1 day idle -> 2 days remaining (> 24h notice) => active
   const active = evaluateAutoClear(
@@ -104,8 +102,8 @@ test("evaluateAutoClear transitions through active -> warning -> due", () => {
   assert.equal(due.remainingMs, 0);
 });
 
-test("evaluateAutoClear skips warning stage when noticeHours is null", () => {
-  const opts = { autoClearDays: 3 as const, noticeHours: null, nowMs: NOW };
+test("evaluateAutoClear skips warning stage when noticeMinutes is null", () => {
+  const opts = { autoClearMinutes: 4320 as const, noticeMinutes: null, nowMs: NOW };
   assert.equal(
     evaluateAutoClear(makeCandidate({ lastActiveAtMs: NOW - 2.9 * DAY_MS }), opts)
       .phase,
@@ -119,7 +117,7 @@ test("evaluateAutoClear skips warning stage when noticeHours is null", () => {
 });
 
 test("evaluateAutoClear protects every safety guardrail even when past due", () => {
-  const opts = { autoClearDays: 1 as const, noticeHours: 6 as const, nowMs: NOW };
+  const opts = { autoClearMinutes: 1440 as const, noticeMinutes: 360 as const, nowMs: NOW };
   const base = { lastActiveAtMs: NOW - 10 * DAY_MS };
 
   const protectedCases: [string, Partial<AutoClearCandidate>][] = [
@@ -253,7 +251,7 @@ test("hasSidebarActivity and isConversationCleared keep unreadSequence=0 standal
   assert.equal(isConversationCleared({ unreadSequence: 5 }, 5), true);
   assert.equal(isConversationCleared({ unreadSequence: 6 }, 5), false);
 
-  const opts = { autoClearDays: 3 as const, noticeHours: 24 as const, nowMs: NOW };
+  const opts = { autoClearMinutes: 4320 as const, noticeMinutes: 1440 as const, nowMs: NOW };
   assert.equal(
     evaluateAutoClear(
       makeCandidate({

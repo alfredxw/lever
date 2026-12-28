@@ -8,13 +8,9 @@ import {
   findShortcutConflictsForEnv,
   resolveBindingForEnv,
   resolveMatchingCommandForEnv,
-  shortcutCatalog,
   shortcutGroupOrder,
   shortcutSpecMap,
-  tabShortcuts,
   webMayInterceptShortcut,
-  type ShortcutCommandSpec,
-  type ShortcutContextTag,
   type ShortcutEnv,
   type ShortcutGroupId,
   type ShortcutOverrides,
@@ -25,7 +21,6 @@ import {
   isCustomWhenPreset,
   isPlainCtrlShortcut,
   whenPresets,
-  type CustomWhenPreset,
   type ShortcutContext,
   type WhenPreset,
 } from "./shortcutWhen";
@@ -33,15 +28,10 @@ import {
 export {
   isCustomWhenPreset,
   isPlainCtrlShortcut,
-  shortcutCatalog,
   shortcutGroupOrder,
   shortcutSpecMap,
-  tabShortcuts,
   whenPresets,
-  type CustomWhenPreset,
-  type ShortcutCommandSpec,
   type ShortcutContext,
-  type ShortcutContextTag,
   type ShortcutGroupId,
   type ShortcutOverrides,
   type ShortcutWhenOverrides,
@@ -285,14 +275,6 @@ export function reservedShortcut(
     !!tabNumber(shortcut) ||
     reservedKeys.has(shortcut) ||
     (shortcut === fileFindShortcut && command !== "find")
-  );
-}
-
-export function isModalDialogOpen() {
-  return Boolean(
-    document.querySelector(
-      ':is([role="dialog"], [role="alertdialog"])[data-state="open"]',
-    ),
   );
 }
 

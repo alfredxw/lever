@@ -8,7 +8,6 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { isTrustedOriginURL } from "../shared/validation";
 
@@ -34,17 +33,6 @@ export function openExternalSafe(rawUrl: string): void {
   } catch {
     // Ignore invalid URLs.
   }
-}
-
-export function expandHomePath(targetPath: string): string {
-  const trimmed = targetPath.trim();
-  if (trimmed === "~") {
-    return homedir();
-  }
-  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
-    return join(homedir(), trimmed.slice(2));
-  }
-  return trimmed;
 }
 
 export function readJsonFile<T>(filePath: string): T | null {

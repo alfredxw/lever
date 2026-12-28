@@ -8,7 +8,6 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import {
-  active,
   clientApi,
   fetchLocalOverview,
   localQueryClient,
@@ -414,13 +413,6 @@ export function useSessionLiveRuns(
   }, [enabled, queryClient, sessionId, throttleMs]);
 
   return enabled ? runs : emptySessionLiveRuns;
-}
-
-export function hasActiveTopicRun(runs: readonly Pick<Run, "status">[]): boolean {
-  return runs.some(
-    (run) =>
-      active(run.status) || run.status === "paused" || run.status === "queued",
-  );
 }
 
 export function chatDelegationsQuery(chatId: string) {

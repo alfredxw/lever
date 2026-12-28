@@ -93,8 +93,11 @@ export function boardViewStorageKey({
   return "all";
 }
 
-export function getBoardDisplayMode(viewKey: string): BoardDisplayMode {
-  return readDisplayMap()[viewKey] ?? "board";
+export function getBoardDisplayMode(
+  viewKey: string,
+  defaultMode: BoardDisplayMode = "board",
+): BoardDisplayMode {
+  return readDisplayMap()[viewKey] ?? defaultMode;
 }
 
 export function setBoardDisplayMode(viewKey: string, mode: BoardDisplayMode) {
@@ -118,11 +121,12 @@ export function resetBoardDisplayCacheForTests() {
 
 export function useBoardDisplayMode(
   viewKey: string,
+  defaultMode: BoardDisplayMode = "board",
 ): [BoardDisplayMode, (mode: BoardDisplayMode) => void] {
   const mode = useSyncExternalStore<BoardDisplayMode>(
     subscribe,
-    () => getBoardDisplayMode(viewKey),
-    () => "board",
+    () => getBoardDisplayMode(viewKey, defaultMode),
+    () => defaultMode,
   );
   return [mode, (next: BoardDisplayMode) => setBoardDisplayMode(viewKey, next)];
 }
