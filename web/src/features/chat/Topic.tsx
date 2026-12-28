@@ -134,6 +134,7 @@ import {
   isDelegatedRunActive,
   selectSessionDelegations,
 } from "./ActiveDelegationsBar";
+import { BackgroundTasksDock } from "./BackgroundTasksDock";
 import { SubagentInspectorShell } from "./SubagentInspector";
 import { useEventCallback } from "@/hooks/useEventCallback";
 import { useFocusComposer } from "./useFocusComposer";
@@ -2814,6 +2815,11 @@ function TopicConversationContent({
           requests={topicQuestions}
           runs={runs}
           visible={enabled}
+        />
+        <BackgroundTasksDock
+          run={activeRun}
+          disabled={agent.archived}
+          readOnly={isFeishuBotChat}
         />
         {isFeishuBotChat && !props.composerOverride ? (
           <div className="flex justify-center">

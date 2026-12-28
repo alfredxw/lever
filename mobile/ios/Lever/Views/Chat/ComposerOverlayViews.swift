@@ -1269,7 +1269,10 @@ struct ComposerTrailingActionControls: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if let active = activeRun, active.status != "cancelling", active.status != "unknown" {
+            if let active = activeRun,
+               active.status != "cancelling",
+               active.status != "unknown",
+               !(active.isBackgroundWaiting && active.canFinishWaiting == true) {
                 Button {
                     Haptics.medium()
                     onInterruptActive(active)
@@ -3032,5 +3035,348 @@ enum ComposerMediaHelper {
             }
         }
         return out
+    }
+}
+
+// MARK: - Background Tasks Whisper Strip & Detail Sheet (Liquid Glass)
+
+struct BackgroundTasksBarView: View, Equatable {
+    let run: ArchiveRecord
+    let canStop: Bool
+    let isStopping: Bool
+    let onStop: () -> Void
+
+    static func == (lhs: BackgroundTasksBarView, rhs: BackgroundTasksBarView) -> Bool {
+        lhs.run.id == rhs.run.id
+            && lhs.run.status == rhs.run.status
+            && lhs.run.startedAt == rhs.run.startedAt
+            && lhs.run.canFinishWaiting == rhs.run.canFinishWaiting
+            && lhs.run.backgroundTasks == rhs.run.backgroundTasks
+            && lhs.canStop == rhs.canStop
+            && lhs.isStopping == rhs.isStopping
+    }
+
+    @State private var showDetailSheet = false
+
+    private var activeTasks: [RunBackgroundTask] {
+        run.activeBackgroundTasks
+    }
+
+    private var hasQuiet: Bool {
+        activeTasks.contains(where: \.isQuiet)
+    }
+
+    private var earliestStartDate: Date? {
+        var earliest: Date?
+        for task in activeTasks {
+            if let d = LeverDate.parse(task.startedAt) {
+                if earliest == nil || d < earliest! {
+                    earliest = d
+                }
+            }
+        }
+        if earliest != nil { return earliest }
+        return LeverDate.parse(run.startedAt) ?? LeverDate.parse(run.createdAt)
+    }
+
+    private var summaryTitle: String {
+        if activeTasks.count == 1, let only = activeTasks.first {
+            let trimmed = only.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return L("\(activeTasks.count) 个后台任务运行中", "\(activeTasks.count) background tasks running")
+    }
+
+    private func formatElapsed(now: Date) -> String {
+        guard let start = earliestStartDate else { return "" }
+        let totalSeconds = max(0, Int(now.timeIntervalSince(start)))
+        let hours = totalSeconds / 3600
+        let minutes = (totalSeconds % 3600) / 60
+        let seconds = totalSeconds % 60
+        if hours > 0 {
+            return "\(hours)h \(minutes)m"
+        }
+        if minutes > 0 {
+            return "\(minutes)m \(seconds)s"
+        }
+        return "\(seconds)s"
+    }
+
+    var body: some View {
+        if !activeTasks.isEmpty {
+            let strip = HStack(spacing: 8) {
+                Button {
+                    Haptics.light()
+                    showDetailSheet = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(hasQuiet ? LeverTheme.approvalAmberDot : LeverTheme.runningEmerald)
+                            .frame(width: 7, height: 7)
+
+                        Text(summaryTitle)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .lineLimit(1)
+
+                        if hasQuiet {
+                            Text(L("暂无新输出", "Quiet"))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(LeverTheme.approvalAmber)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+
+                        Spacer(minLength: 4)
+
+                        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                            let elapsed = formatElapsed(now: context.date)
+                            if !elapsed.isEmpty {
+                                Text(elapsed)
+                                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                    .fixedSize()
+                            }
+                        }
+
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if canStop {
+                    Button {
+                        Haptics.medium()
+                        onStop()
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isStopping {
+                                ProgressView()
+                                    .scaleEffect(0.58)
+                                    .tint(LeverTheme.inkSecondary)
+                            } else {
+                                Image(systemName: "stop.fill")
+                                    .font(.system(size: 8.5, weight: .bold))
+                            }
+                            Text(isStopping ? L("停止中", "Stopping") : L("停止", "Stop"))
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(LeverTheme.surfaceInset))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isStopping)
+                }
+            }
+            .padding(.horizontal, 13)
+            .frame(height: 36)
+
+            Group {
+                if #available(iOS 26.0, *) {
+                    let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    strip
+                        .glassEffect(.regular, in: shape)
+                        .overlay {
+                            if hasQuiet {
+                                shape.strokeBorder(LeverTheme.approvalAmber.opacity(0.30), lineWidth: 0.75)
+                            }
+                        }
+                } else {
+                    let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    strip
+                        .background {
+                            shape
+                                .fill(LeverTheme.surfaceElevated.opacity(0.96))
+                                .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
+                        }
+                        .overlay(
+                            shape.strokeBorder(
+                                hasQuiet ? LeverTheme.approvalAmber.opacity(0.32) : LeverTheme.hairlineStrong,
+                                lineWidth: 0.5
+                            )
+                        )
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 6)
+            .sheet(isPresented: $showDetailSheet) {
+                BackgroundTasksDetailSheet(
+                    run: run,
+                    tasks: activeTasks,
+                    canStop: canStop,
+                    isStopping: isStopping,
+                    onStop: {
+                        showDetailSheet = false
+                        onStop()
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+        }
+    }
+}
+
+private struct BackgroundTasksDetailSheet: View {
+    let run: ArchiveRecord
+    let tasks: [RunBackgroundTask]
+    let canStop: Bool
+    let isStopping: Bool
+    let onStop: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private func kindLabel(_ kind: String) -> String {
+        switch kind {
+        case "schedule": return L("定时", "Schedule")
+        case "subagent": return L("子任务", "Subagent")
+        default: return L("命令", "Command")
+        }
+    }
+
+    private func quietDurationLabel(_ silentSince: String?, now: Date) -> String? {
+        guard let d = LeverDate.parse(silentSince) else { return nil }
+        let mins = max(1, Int(now.timeIntervalSince(d) / 60))
+        return L("已静默 \(mins) 分钟", "Quiet for \(mins)m")
+    }
+
+    private func elapsedLabel(_ startedAt: String?, now: Date) -> String {
+        guard let d = LeverDate.parse(startedAt) ?? LeverDate.parse(run.startedAt) else { return "" }
+        let sec = max(0, Int(now.timeIntervalSince(d)))
+        let h = sec / 3600
+        let m = (sec % 3600) / 60
+        let s = sec % 60
+        if h > 0 { return "\(h)h \(m)m" }
+        if m > 0 { return "\(m)m \(s)s" }
+        return "\(s)s"
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(tasks) { task in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 7) {
+                                    Circle()
+                                        .fill(task.isQuiet ? LeverTheme.approvalAmberDot : LeverTheme.runningEmerald)
+                                        .frame(width: 7, height: 7)
+                                    Text(task.title)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                        .lineLimit(2)
+                                    Spacer(minLength: 4)
+                                    Text(kindLabel(task.kind))
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(LeverTheme.surfaceInset))
+                                }
+
+                                HStack(spacing: 8) {
+                                    let elapsed = elapsedLabel(task.startedAt, now: context.date)
+                                    if !elapsed.isEmpty {
+                                        Text(elapsed)
+                                            .font(.system(size: 12).monospacedDigit())
+                                            .foregroundStyle(LeverTheme.inkTertiary)
+                                    }
+                                    if task.isQuiet {
+                                        Text(quietDurationLabel(task.silentSince, now: context.date) ?? L("暂无新输出", "No recent output"))
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(LeverTheme.approvalAmber)
+                                    } else if task.autoCallback != false {
+                                        Text(L("完成后自动汇总", "Auto-resumes when done"))
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(LeverTheme.inkTertiary)
+                                    }
+                                }
+
+                                if let cmd = task.command?.trimmingCharacters(in: .whitespacesAndNewlines), !cmd.isEmpty {
+                                    Text(cmd)
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                        .lineLimit(3)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 6)
+                                        .background(LeverTheme.surfaceInset)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+
+                                if let target = task.redirectTarget?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "doc.text")
+                                            .font(.system(size: 11))
+                                        Text(L("输出重定向至 \(target)", "Output redirected to \(target)"))
+                                            .font(.system(size: 11.5))
+                                            .lineLimit(2)
+                                    }
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                }
+
+                                if let preview = task.outputPreview?.trimmingCharacters(in: .whitespacesAndNewlines), !preview.isEmpty {
+                                    ScrollView(.vertical) {
+                                        Text(preview)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundStyle(LeverTheme.inkPrimary)
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .frame(maxHeight: 160)
+                                    .padding(10)
+                                    .background(LeverTheme.surfaceInset)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                } else if task.isQuiet {
+                                    Text(L("该任务当前暂无新终端输出，仍在后台继续运行中。你也可以随时手动停止等待。", "No new terminal output yet; task is still running in the background. You can stop waiting at any time."))
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                }
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(LeverTheme.surfaceElevated)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                            )
+                        }
+
+                        Text(L("后台任务完成后本轮会自动继续并汇总结果；如果提前停止，本轮会结束等待且不再自动回调。", "This turn will automatically resume and summarize once background tasks finish. Stopping ends waiting and disables automatic callback."))
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .padding(.horizontal, 4)
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle(L("后台任务", "Background Tasks"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if canStop {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button(role: .destructive) {
+                            onStop()
+                        } label: {
+                            Text(isStopping ? L("停止中", "Stopping") : L("停止等待", "Stop Waiting"))
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                        .disabled(isStopping)
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L("完成", "Done")) {
+                        dismiss()
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                }
+            }
+        }
     }
 }

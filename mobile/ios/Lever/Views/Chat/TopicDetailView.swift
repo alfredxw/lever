@@ -937,6 +937,30 @@ struct TopicDetailView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
+            if !isLaunchingNewTopic,
+               !isSideMode,
+               let active = activeTopicRun,
+               active.isBackgroundWaiting {
+                let targetDevice = store.devices.first(where: { $0.id == route.deviceId })
+                let canStopBackground = active.canFinishWaiting == true
+                    && targetDevice?.online == true
+                    && targetDevice?.revoked != true
+                    && targetDevice?.draining != true
+                    && targetDevice?.node?.draining != true
+                    && targetDevice?.node?.readOnlyFs != true
+                    && store.hasNativeOwner(route.deviceId)
+                BackgroundTasksBarView(
+                    run: active,
+                    canStop: canStopBackground,
+                    isStopping: isSending,
+                    onStop: {
+                        handleRunAction(runId: active.id, kind: "finish_waiting")
+                    }
+                )
+                .equatable()
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             let sessionDelegations = topicSessionDelegations
             if !sessionDelegations.isEmpty {
                 ActiveDelegationsBarView(
@@ -4677,6 +4701,8 @@ struct TopicDetailView: View {
                     try await store.retryRun(deviceId: route.deviceId, chatId: targetChatId, isPrivate: targetIsPrivate, runId: runId)
                 case "resolve_unknown":
                     try await store.resolveUnknownRun(deviceId: route.deviceId, chatId: targetChatId, isPrivate: targetIsPrivate, runId: runId)
+                case "finish_waiting":
+                    try await store.finishWaitingRun(deviceId: route.deviceId, chatId: targetChatId, isPrivate: targetIsPrivate, runId: runId)
                 default:
                     try await store.stopRun(deviceId: route.deviceId, chatId: targetChatId, isPrivate: targetIsPrivate, runId: runId)
                 }

@@ -1,10 +1,19 @@
 import { CircleAlert, CircleHelp, CirclePause, Clock } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { MasterChatStatus } from "@/components/workbench/chatHistoryModel";
-import { AgentWorkingBars } from "@/features/agents/AgentWorkingBars";
+import {
+  AgentBackgroundRing,
+  AgentWorkingBars,
+} from "@/features/agents/AgentWorkingBars";
+
+function BackgroundRingQuiet() {
+  return <AgentBackgroundRing quiet />;
+}
 
 const indicators = {
   running: [AgentWorkingBars, "agents.working"],
+  background: [AgentBackgroundRing, "chat.backgroundTasks.sidebarWaiting"],
+  background_quiet: [BackgroundRingQuiet, "chat.backgroundTasks.sidebarQuiet"],
   waiting_user: [CirclePause, "status.waiting_user"],
   waiting_blocked: [CircleAlert, "after.statusBlocked"],
   unknown: [CircleHelp, "status.unknown"],

@@ -65,7 +65,7 @@ import {
   type MasterChatStatus,
 } from "@/components/workbench/chatHistoryModel";
 import { chatSourceBadgeLabel } from "@/components/workbench/ChatSourceIcon";
-import { AgentWorkingBars } from "./AgentWorkingBars";
+import { AgentBackgroundRing, AgentWorkingBars } from "./AgentWorkingBars";
 import type {
   AttentionDomainCounts,
   AttentionItem,
@@ -230,6 +230,26 @@ function AgentMainCue({
         </span>
       );
       break;
+    case "background":
+    case "background_quiet": {
+      const quiet = status === "background_quiet";
+      const label = t(
+        quiet
+          ? "chat.backgroundTasks.sidebarQuiet"
+          : "chat.backgroundTasks.sidebarWaiting",
+      );
+      statusNode = (
+        <span
+          className="sidebar-secretary-main-cue"
+          role="status"
+          aria-label={label}
+          title={label}
+        >
+          <AgentBackgroundRing quiet={quiet} />
+        </span>
+      );
+      break;
+    }
     case "waiting_user":
       statusNode = (
         <CirclePause
@@ -877,7 +897,21 @@ export const AgentSidebar = memo(function AgentSidebar({
         } else if (
           mainRuns.some((run) => !run.quiet && isWorking(run.status))
         ) {
-          mainStatus = "running";
+          const activeMainRuns = mainRuns.filter(
+            (run) => !run.quiet && isWorking(run.status),
+          );
+          if (
+            activeMainRuns.length > 0 &&
+            activeMainRuns.every((run) => Boolean(run.backgroundWaiting))
+          ) {
+            mainStatus = activeMainRuns.some((run) =>
+              Boolean(run.backgroundQuiet),
+            )
+              ? "background_quiet"
+              : "background";
+          } else {
+            mainStatus = "running";
+          }
         } else if (
           mainRuns.some(
             (run) => !run.quiet && run.waiting && !run.waitingBlocked,

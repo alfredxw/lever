@@ -163,6 +163,7 @@ import {
   isDelegatedRunActive,
   selectSessionDelegations,
 } from "./ActiveDelegationsBar";
+import { BackgroundTasksDock } from "./BackgroundTasksDock";
 import { SubagentInspectorShell } from "./SubagentInspector";
 import {
   ImagePreview,
@@ -2690,6 +2691,7 @@ function ChatContent(props: ChatProps) {
           className="chat-composer-wrap composer-dock-floating"
         >
           <ComposerDockSlot />
+          <BackgroundTasksDock run={activeRun} disabled={agent.archived} readOnly />
           <ActiveDelegationsBar
             chatId={chatId}
             sessionId={main?.id}
@@ -2765,6 +2767,7 @@ function ChatContent(props: ChatProps) {
                 runs={mainRuns}
                 visible={enabled}
               />
+              <BackgroundTasksDock run={activeRun} disabled={agent.archived} />
             </>
           )}
           <Composer

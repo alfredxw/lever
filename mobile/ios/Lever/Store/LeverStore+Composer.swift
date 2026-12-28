@@ -1988,6 +1988,10 @@ extension LeverStore {
         try await sendRunAction(kind: "resolve_unknown", deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, runId: runId)
     }
 
+    func finishWaitingRun(deviceId: String, chatId: String, isPrivate: Bool, runId: String) async throws {
+        try await sendRunAction(kind: "finish_waiting", deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, runId: runId)
+    }
+
     func setRunPermission(
         deviceId: String,
         chatId: String,

@@ -5,6 +5,11 @@ import {
   isRunWaiting,
   isRunWaitingBlocked,
 } from "../../features/chat/waitRuns.ts";
+import {
+  getActiveBackgroundTasks,
+  hasQuietBackgroundTask,
+  isBackgroundWaitingRun,
+} from "../../features/chat/backgroundTasksModel.ts";
 
 function isActiveRunStatus(status: string) {
   return (
@@ -17,6 +22,7 @@ function isActiveRunStatus(status: string) {
 }
 
 function projectWorkbenchRun(run: Overview["runs"][number]) {
+  const activeBg = getActiveBackgroundTasks(run);
   return {
     id: run.id,
     agentId: run.agentId,
@@ -25,6 +31,8 @@ function projectWorkbenchRun(run: Overview["runs"][number]) {
     status: run.status,
     waiting: isRunWaiting(run),
     waitingBlocked: isRunWaitingBlocked(run),
+    backgroundWaiting: activeBg.length > 0,
+    backgroundQuiet: hasQuietBackgroundTask(activeBg),
     canPause: run.canPause && !run.channel,
     nativeTurnId: run.status === "paused" ? run.nativeTurnId : undefined,
     quiet: run.quiet,
@@ -66,6 +74,8 @@ function sameWorkbenchRun(
     prev.status === run.status &&
     prev.waiting === isRunWaiting(run) &&
     prev.waitingBlocked === isRunWaitingBlocked(run) &&
+    prev.backgroundWaiting === isBackgroundWaitingRun(run) &&
+    prev.backgroundQuiet === hasQuietBackgroundTask(getActiveBackgroundTasks(run)) &&
     prev.canPause === (run.canPause && !run.channel) &&
     prev.nativeTurnId ===
       (run.status === "paused" ? run.nativeTurnId : undefined) &&

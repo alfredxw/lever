@@ -3385,6 +3385,24 @@ export interface CreatedTopic {
   requestKey: string;
   inputHash: string;
 }
+/**
+ * BackgroundTask describes an asynchronous task (shell command, detached
+ * subagent, schedule, or monitor) owned by a run while awaiting callback.
+ */
+export interface BackgroundTask {
+  id: string;
+  kind: 'command' | 'subagent' | 'schedule' | 'monitor';
+  title: string;
+  command?: string;
+  status: 'running' | 'quiet' | 'completed' | 'stopped' | 'interrupted' | 'failed';
+  startedAt?: string;
+  silentSince?: string;
+  redirectTarget?: string;
+  outputPreview?: string;
+  canStop?: boolean;
+  autoCallback?: boolean;
+  detailId?: string;
+}
 export interface Run {
   id: string;
   sessionId: string;
@@ -3436,6 +3454,8 @@ export interface Run {
   canPause?: boolean;
   modelQueuePosition?: number /* int */; // Zero means queued without a known position.
   canFinishWaiting?: boolean;
+  backgroundTasks?: BackgroundTask[];
+  backgroundOutcome?: '' | 'completed' | 'stopped' | 'timed_out' | 'interrupted';
   canSteer?: boolean;
   steerPending?: boolean;
   pauseRequested?: boolean;

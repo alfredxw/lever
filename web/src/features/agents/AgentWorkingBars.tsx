@@ -7,3 +7,12 @@ export function AgentWorkingBars() {
     </span>
   );
 }
+
+export function AgentBackgroundRing({ quiet = false }: { quiet?: boolean }) {
+  return (
+    <span
+      className={quiet ? "agent-background-ring is-quiet" : "agent-background-ring"}
+      aria-hidden="true"
+    />
+  );
+}

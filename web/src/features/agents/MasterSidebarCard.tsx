@@ -62,7 +62,7 @@ import {
 } from "@/features/inbox/masterTasksPadModel";
 import { cn } from "@/lib/utils";
 import { AgentAvatar } from "./AgentAvatar";
-import { AgentWorkingBars } from "./AgentWorkingBars";
+import { AgentBackgroundRing, AgentWorkingBars } from "./AgentWorkingBars";
 
 type PopoverFilter = "all" | "topic" | "delegation";
 
@@ -91,6 +91,25 @@ function MainThreadCue({ status }: { status?: MasterChatStatus }) {
           <AgentWorkingBars />
         </span>
       );
+    case "background":
+    case "background_quiet": {
+      const quiet = status === "background_quiet";
+      const label = t(
+        quiet
+          ? "chat.backgroundTasks.sidebarQuiet"
+          : "chat.backgroundTasks.sidebarWaiting",
+      );
+      return (
+        <span
+          className="sidebar-secretary-main-cue"
+          role="status"
+          aria-label={label}
+          title={label}
+        >
+          <AgentBackgroundRing quiet={quiet} />
+        </span>
+      );
+    }
     case "waiting_user":
       return (
         <CirclePause

@@ -941,7 +941,7 @@ struct RunTurnView: View, Equatable {
                 )
             }
 
-            if !visibleContentItems.isEmpty || !unifiedSubagents.isEmpty || !resolvedUnanchored.isEmpty || hasCollapsibleWorkSection || runTiming != nil || isActive || isSendingPending || isPaused || isUnverifiable || diffSummary != nil || !(run.error ?? "").isEmpty {
+            if !visibleContentItems.isEmpty || !unifiedSubagents.isEmpty || !resolvedUnanchored.isEmpty || hasCollapsibleWorkSection || runTiming != nil || isActive || isSendingPending || isPaused || isUnverifiable || diffSummary != nil || !(run.error ?? "").isEmpty || !(run.backgroundOutcome ?? "").isEmpty {
                 HStack(alignment: .top, spacing: 9) {
                     AgentAvatarView(
                         name: agentName,
@@ -1193,6 +1193,11 @@ struct RunTurnView: View, Equatable {
                                 .transition(.opacity.combined(with: .offset(y: 4)))
                         }
 
+                        if !isActive, let bgOutcome = run.backgroundOutcome, !bgOutcome.isEmpty {
+                            BackgroundOutcomeNoticeView(outcome: bgOutcome)
+                                .transition(.opacity)
+                        }
+
                         if effectiveStatus == "failed", run.autoRetryAt != nil, let onCancelAutoRetry {
                             AutoRetryNoticeView(
                                 run: run,
@@ -1343,7 +1348,7 @@ struct RunTurnView: View, Equatable {
                                 .frame(minHeight: 24)
                                 .padding(.top, 2)
                                 .transition(.opacity)
-                            } else {
+                            } else if !run.isBackgroundWaiting {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .scaleEffect(0.72)
@@ -5413,5 +5418,62 @@ private struct QuestionFiles: View {
             do { let file = try await operation(); files.append(file) }
             catch { failure = error.localizedDescription }
         }
+    }
+}
+
+private struct BackgroundOutcomeNoticeView: View {
+    let outcome: String
+
+    var body: some View {
+        switch outcome {
+        case "completed":
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.circle")
+                    .font(.system(size: 11, weight: .medium))
+                Text(L("后台任务已完成并自动汇总", "Background tasks completed and resumed automatically"))
+                    .font(.system(size: 11.5))
+            }
+            .foregroundStyle(LeverTheme.inkTertiary)
+            .padding(.top, 2)
+        case "stopped":
+            outcomeCard(
+                icon: "stop.circle",
+                text: L("已手动停止后台等待，本轮不会再自动回调。", "Background wait stopped manually. This turn will not resume automatically.")
+            )
+        case "timed_out":
+            outcomeCard(
+                icon: "clock.badge.exclamationmark",
+                text: L("后台等待已超时结束，本轮不会再自动回调。如需查看结果可发送新消息继续。", "Background wait timed out. This turn will not resume automatically. Send a new message to check results.")
+            )
+        case "interrupted":
+            outcomeCard(
+                icon: "bolt.slash",
+                text: L("后台等待因连接或进程中断结束，本轮不会再自动回调。", "Background wait ended due to interruption. This turn will not resume automatically.")
+            )
+        default:
+            EmptyView()
+        }
+    }
+
+    private func outcomeCard(icon: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: icon)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(LeverTheme.inkSecondary)
+                .padding(.top, 1.5)
+            Text(text)
+                .font(.system(size: 12.5))
+                .foregroundStyle(LeverTheme.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(LeverTheme.surfaceInset)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+        )
     }
 }

@@ -19,6 +19,7 @@ import { RequestCard } from "./RequestCard";
 import { RunActivity } from "./RunActivity";
 import { RunWork, subagentTitle } from "./RunWork";
 import { isWorking } from "./RunStatus";
+import { isBackgroundWaitingRun } from "./backgroundTasksModel";
 import { UserMessage } from "./UserMessage";
 
 import {
@@ -217,12 +218,14 @@ export function useRunResponse({
             toolAction(item) === "command",
         )
       : [];
+  const backgroundWaiting = isBackgroundWaitingRun(run);
   const streamingFinalText =
     lastItem?.kind === "text" &&
     lastItem.status === "running" &&
     Boolean(lastItem.text.trim());
   const trailingThinking =
     runActive &&
+    !backgroundWaiting &&
     !Array.isArray(lastPart) &&
     (!streamingFinalText || run.modelQueuePosition != null);
   const collapseWork =

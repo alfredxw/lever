@@ -52,6 +52,8 @@ export type ChatHistoryRun = {
   status: string;
   waiting?: boolean;
   waitingBlocked?: boolean;
+  backgroundWaiting?: boolean;
+  backgroundQuiet?: boolean;
   quiet?: boolean;
   localDelegation?: boolean;
 };
@@ -324,7 +326,31 @@ function isUnread(
   );
 }
 
-export type MasterChatStatus = ChatHistoryStatus | "queued" | "unread";
+export type MasterChatStatus =
+  | ChatHistoryStatus
+  | "background"
+  | "background_quiet"
+  | "queued"
+  | "unread";
+
+function refineRunningStatus(
+  status: ChatHistoryStatus | undefined,
+  runs: readonly ChatHistoryRun[],
+): MasterChatStatus | undefined {
+  if (status !== "running") return status;
+  const activeRuns = runs.filter(
+    (run) => !run.quiet && workingStatuses.has(run.status),
+  );
+  if (
+    activeRuns.length > 0 &&
+    activeRuns.every((run) => Boolean(run.backgroundWaiting))
+  ) {
+    return activeRuns.some((run) => Boolean(run.backgroundQuiet))
+      ? "background_quiet"
+      : "background";
+  }
+  return status;
+}
 
 export function masterMainThreadStatus(
   overview: ChatHistoryOverview,
@@ -341,7 +367,10 @@ export function masterMainThreadStatus(
   const mainRequests = overview.requests.filter(
     (req) => req.chatId === chatId && req.sessionId === main.id,
   );
-  const status = aggregateStatus(mainRuns, mainRequests.length > 0, false);
+  const status = refineRunningStatus(
+    aggregateStatus(mainRuns, mainRequests.length > 0, false),
+    mainRuns,
+  );
   if (status) return status;
   if (mainRuns.some((run) => !run.quiet && run.status === "queued")) {
     return "queued";
@@ -366,14 +395,21 @@ export function masterChatStatus(
 
   // A Topic waiting for input must not mask an ongoing reply in the main thread.
   if (main) {
-    const status = aggregateStatus(
-      runs.filter((run) => run.sessionId === main.id),
-      requests.some((req) => req.sessionId === main.id),
-      showDelegations,
+    const mainRuns = runs.filter((run) => run.sessionId === main.id);
+    const status = refineRunningStatus(
+      aggregateStatus(
+        mainRuns,
+        requests.some((req) => req.sessionId === main.id),
+        showDelegations,
+      ),
+      mainRuns,
     );
     if (status) return status;
   }
-  const status = aggregateStatus(runs, requests.length > 0, showDelegations);
+  const status = refineRunningStatus(
+    aggregateStatus(runs, requests.length > 0, showDelegations),
+    runs,
+  );
   if (status) return status;
   if (runs.some((run) => !run.quiet && run.status === "queued"))
     return "queued";

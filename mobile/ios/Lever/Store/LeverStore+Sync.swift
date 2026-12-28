@@ -5179,6 +5179,9 @@ extension LeverStore {
             && (lhs.localDelegation ?? false) == (rhs.localDelegation ?? false)
             && (lhs.superseded ?? false) == (rhs.superseded ?? false)
             && (lhs.canPause ?? false) == (rhs.canPause ?? false)
+            && (lhs.canFinishWaiting ?? false) == (rhs.canFinishWaiting ?? false)
+            && lhs.backgroundTasks == rhs.backgroundTasks
+            && lhs.backgroundOutcome == rhs.backgroundOutcome
             && lhs.modelQueuePosition == rhs.modelQueuePosition
             && lhs.waitingOn == rhs.waitingOn
     }
@@ -5202,6 +5205,9 @@ extension LeverStore {
         copy.localDelegation = run.localDelegation
         copy.superseded = run.superseded
         copy.canPause = run.canPause
+        copy.canFinishWaiting = run.canFinishWaiting
+        copy.backgroundTasks = run.backgroundTasks
+        copy.backgroundOutcome = run.backgroundOutcome
         copy.modelQueuePosition = run.modelQueuePosition
         copy.waitingOn = run.waitingOn
         copy.afterRunIds = run.afterRunIds

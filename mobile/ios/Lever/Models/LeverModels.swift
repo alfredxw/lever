@@ -1530,6 +1530,29 @@ struct SessionEvidenceInput: Encodable, Sendable {
     var source: String? = nil
 }
 
+struct RunBackgroundTask: Codable, Sendable, Equatable, Hashable, Identifiable {
+    let id: String
+    let kind: String
+    let title: String
+    let command: String?
+    let status: String
+    let startedAt: String?
+    let silentSince: String?
+    let redirectTarget: String?
+    let outputPreview: String?
+    let canStop: Bool?
+    let autoCallback: Bool?
+    let detailId: String?
+
+    var isActive: Bool {
+        status == "running" || status == "quiet"
+    }
+
+    var isQuiet: Bool {
+        status == "quiet"
+    }
+}
+
 struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     let kind: String
     let id: String
@@ -1571,6 +1594,9 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var modelQueuePosition: Int?
     var canPause: Bool?
     var pauseRequested: Bool?
+    var canFinishWaiting: Bool? = nil
+    var backgroundTasks: [RunBackgroundTask]? = nil
+    var backgroundOutcome: String? = nil
     var allowApprovals: Bool?
     var permissionMutable: Bool?
     var operation: String?
@@ -1659,7 +1685,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case kind, id, agentId, chatId, sessionId, runId, taskId, dispatchId
         case title, status, type, model, effort, fast, speed, provider, models, avatar, avatarSpec, description, permission
         case workspaceRoots, primaryRootId
-        case groups, attachments, text, items, stepCount, files, diff, error, truncated, superseded, continued, canSteer, steerPending, modelQueuePosition, canPause, pauseRequested
+        case groups, attachments, text, items, stepCount, files, diff, error, truncated, superseded, continued, canSteer, steerPending, modelQueuePosition, canPause, pauseRequested, canFinishWaiting, backgroundTasks, backgroundOutcome
         case allowApprovals, permissionMutable, operation, delivery, steerRunId, afterRunIds, waitingOn, scopePaths, references, comparisonId, comparison, automationId, quiet
         case queuePaused, workingCopyId, workingCopyName, answeredByUserId
         case unreadSequence, readSequence, readAt, manualUnreadSequence, clearedSequence, pinnedAt, preview, messageAt, startedAt, finishedAt, activeStatus
@@ -1673,6 +1699,18 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case localDelegation, createdAgents, createdTopics, notifications, opening, handoffFrom, delegationReceipts, delegationAgentId, subagentId, evidences, contextResets
         case quote, autoRetryAt, autoRetryCount, autoRetryReason, clarifications, channelTurn, disableWriteTools
         case privateFlag = "private"
+    }
+
+    var activeBackgroundTasks: [RunBackgroundTask] {
+        (backgroundTasks ?? []).filter(\.isActive)
+    }
+
+    var isBackgroundWaiting: Bool {
+        guard kind == "run" else { return false }
+        guard status == "running" || status == "starting" || status == "waiting_user" else {
+            return false
+        }
+        return !activeBackgroundTasks.isEmpty
     }
 
     /// Mirrors desktop `canEditSentMessage(run)` so mobile offers Edit & Resend on the exact same turns.
@@ -4293,6 +4331,9 @@ struct PeerHistory: Decodable {
         let modelQueuePosition: Int?
         let canPause: Bool?
         let pauseRequested: Bool?
+        let canFinishWaiting: Bool?
+        let backgroundTasks: [RunBackgroundTask]?
+        let backgroundOutcome: String?
         let allowApprovals: Bool?
         let permissionMutable: Bool?
         let automationId: String?
@@ -4328,6 +4369,9 @@ struct PeerHistory: Decodable {
             r.modelQueuePosition = modelQueuePosition
             r.canPause = canPause
             r.pauseRequested = pauseRequested
+            r.canFinishWaiting = canFinishWaiting
+            r.backgroundTasks = backgroundTasks
+            r.backgroundOutcome = backgroundOutcome
             r.allowApprovals = allowApprovals
             r.permissionMutable = permissionMutable
             r.automationId = automationId

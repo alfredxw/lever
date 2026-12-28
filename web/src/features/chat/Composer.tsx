@@ -191,6 +191,10 @@ import {
 } from "@/features/worktrees/queries";
 import { primaryDirectory } from "@/features/worktrees/scope";
 import { canPauseReply, interruptReply, recoverRun } from "./runControls";
+import {
+  getActiveBackgroundTasks,
+  isBackgroundWaitingRun,
+} from "./backgroundTasksModel";
 import { displayChatTitle } from "./conversationTitle";
 import { noteAssetURL, uploadNoteAsset } from "@/features/tasks/noteAsset";
 import type {
@@ -288,6 +292,8 @@ function sameComposerActiveRun(a?: Run, b?: Run): boolean {
     a.channel === b.channel &&
     a.canPause === b.canPause &&
     a.pauseRequested === b.pauseRequested &&
+    a.canFinishWaiting === b.canFinishWaiting &&
+    getActiveBackgroundTasks(a).length === getActiveBackgroundTasks(b).length &&
     a.canSteer === b.canSteer &&
     a.steerPending === b.steerPending &&
     a.permissionMutable === b.permissionMutable &&
@@ -3341,7 +3347,13 @@ export const Composer = memo(function Composer({
                     />
                   </>
                 )}
-                {running && activeRun && activeRun.status !== "unknown" && (
+                {running &&
+                  activeRun &&
+                  activeRun.status !== "unknown" &&
+                  !(
+                    isBackgroundWaitingRun(activeRun) &&
+                    activeRun.canFinishWaiting
+                  ) && (
                   <InputGroupButton
                     className="send-button rounded-full"
                     variant={hasContent ? "ghost" : "default"}

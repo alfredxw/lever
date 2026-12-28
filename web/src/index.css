@@ -3216,6 +3216,46 @@ button:focus-visible,
     animation: agent-working-pulse 1.2s ease-in-out infinite alternate;
   }
 }
+.agent-background-ring {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  border: 1.5px solid var(--status-positive);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.agent-background-ring::after {
+  content: "";
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--status-positive);
+}
+.agent-background-ring.is-quiet {
+  border-color: var(--status-attention);
+}
+.agent-background-ring.is-quiet::after {
+  background: var(--status-attention);
+}
+@keyframes bg-task-quiet-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.84);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .agent-background-ring::after,
+  .bg-task-dot-pulse {
+    animation: bg-task-quiet-pulse 2.4s ease-in-out infinite;
+  }
+}
 .agent-unread {
   width: 6.5px;
   height: 6.5px;

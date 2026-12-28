@@ -585,6 +585,54 @@ export function RunMessages({
                 {recovery}
               </div>
             )}
+          {!isWorking(run.status) &&
+            (run.backgroundOutcome === "stopped" ||
+              run.backgroundOutcome === "timed_out" ||
+              run.backgroundOutcome === "interrupted") && (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-border/80 bg-(--panel-background) px-3 py-2 text-xs text-muted-foreground"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className="size-[7px] shrink-0 rounded-full bg-muted-foreground/55"
+                    aria-hidden="true"
+                  />
+                  <span className="min-w-0 break-words">
+                    <strong className="font-medium text-foreground">
+                      {t(
+                        run.backgroundOutcome === "stopped"
+                          ? "chat.backgroundTasks.outcome.stoppedTitle"
+                          : run.backgroundOutcome === "timed_out"
+                            ? "chat.backgroundTasks.outcome.timedOutTitle"
+                            : "chat.backgroundTasks.outcome.interruptedTitle",
+                      )}
+                    </strong>
+                    {" · "}
+                    {t(
+                      run.backgroundOutcome === "stopped"
+                        ? "chat.backgroundTasks.outcome.stoppedDetail"
+                        : run.backgroundOutcome === "timed_out"
+                          ? "chat.backgroundTasks.outcome.timedOutDetail"
+                          : "chat.backgroundTasks.outcome.interruptedDetail",
+                    )}
+                  </span>
+                </div>
+              </div>
+            )}
+          {run.status === "completed" &&
+            run.backgroundOutcome === "completed" && (
+              <div
+                role="status"
+                className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+              >
+                <span
+                  className="size-1.5 shrink-0 rounded-full bg-(--status-positive)"
+                  aria-hidden="true"
+                />
+                <span>{t("chat.backgroundTasks.outcome.completed")}</span>
+              </div>
+            )}
           {run.channel &&
             (run.channel.status !== "pending" || !active(run.status)) && (
               <div
