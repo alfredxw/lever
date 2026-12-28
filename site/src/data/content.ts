@@ -5,7 +5,6 @@ export type RuntimeId = "codex" | "claude" | "pi" | "antigravity" | "dsh" | "acp
 export interface ShowcaseTab {
   id: "topics" | "review" | "works" | "automations";
   label: string;
-  caption: string;
   specs: { label: string; detail: string }[];
   imageAlt: string;
 }
@@ -67,13 +66,10 @@ export interface SiteCopy {
     copiedCta: string;
     platformsPrefix: string;
     allReleases: string;
-    heroImageAlt: string;
     runtimeCaption: string;
   };
   workbench: {
     eyebrow: string;
-    title: string;
-    subtitle: string;
     tabs: ShowcaseTab[];
   };
   architecture: {
@@ -152,21 +148,14 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
       copiedCta: "Install prompt copied",
       platformsPrefix: "Also for",
       allReleases: "All releases",
-      heroImageAlt:
-        "Lever desktop workbench running concurrent sessions with an inline Diff pane alongside the synced iOS companion app",
       runtimeCaption: "Reuses your existing local CLIs & subscriptions · Never touches global config",
     },
     workbench: {
       eyebrow: "Workbench",
-      title: "Built to steer, verify, and ship.",
-      subtitle:
-        "Every surface lives side by side across Desktop, Cloud Web, iOS, Android, and paired computers—local-first and E2EE synced in real time.",
       tabs: [
         {
           id: "topics",
           label: "Agents & Topics",
-          caption:
-            "Flow naturally in each Agent's canonical Main Chat, spin off parallel background Topics or /side branches, and triage cross-Agent approvals in the Master Floating Tasks Pad.",
           specs: [
             { label: "Canonical Chat, Topics & /side", detail: "Keep main context continuous with undoable resets, branch via /side anytime, and run heavy work in parallel worktree Topics." },
             { label: "Master Floating Tasks Pad (⌘.)", detail: "Cross-Agent, cross-device approvals, questions, and patrol proposals float above the Lever composer—with native inline notification actions." },
@@ -177,8 +166,6 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
         {
           id: "review",
           label: "Review & Browser",
-          caption:
-            "Inspect strictly read-only Git diffs, control live web previews and remote desktops beside chat, and share Terminal v3 sessions across devices.",
           specs: [
             { label: "Terminal v3 & Chat Linkage (⌘⇧L)", detail: "Multi-viewer observe/control sync across Desktop, Web & Mobile, one-click quote/fix selection, and OSC 133 command blocks." },
             { label: "Read-only Diff & PR/MR Watch", detail: "Drag-select Diff lines back to chat, track GitHub/GitLab checks in place, and store compressed turn snapshots cleanly in SQLite." },
@@ -189,8 +176,6 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
         {
           id: "works",
           label: "Works",
-          caption:
-            "Organize shared Projects with Requirements, Kanban Boards, Global Review, and standard Markdown notes synced across all your devices.",
           specs: [
             { label: "Project-Centered & Global Review", detail: "Group Requirements, Boards, and Notes under shared Projects with cross-device pinning/ordering and a Global Review decision ledger." },
             { label: "Standard .md Notes & Drawnix", detail: "Single-track GFM Markdown compatible with Obsidian, VS Code & Git, with Drawnix whiteboards, 3-way merge, and @ session links." },
@@ -201,8 +186,6 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
         {
           id: "automations",
           label: "Automations",
-          caption:
-            "Put recurring PR triage, mail/webhook handlers, and session watches on autopilot with cross-turn memory and quiet patrol filtering.",
           specs: [
             { label: "Schedules, Mail, Webhooks & Watch", detail: "Trigger Agents via cron schedules, IMAP Mail, custom Webhooks, or cross-channel session watches (lever watch)." },
             { label: "Cross-turn MEMORY.md & quiet runs", detail: "Persist per-automation memory across runs; quiet routine patrols stay in history without cluttering your Pending deck." },
@@ -239,7 +222,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
             "Lever cross-provider multi-Agent delegation showing Claude Code delegating to Codex, Antigravity, and Pi across worktrees and paired devices",
           specs: [
             { label: "Permission ceiling enforced", detail: "Subtasks inherit strict upper bounds from the parent and never escalate silently." },
-            { label: "Worktrees & paired devices", detail: "Run in shared checkouts, isolated Git worktrees, or remote machines over LAN, SSH, Lever Cloud, or Blind Relay." },
+            { label: "Worktrees & paired devices", detail: "Run in shared checkouts, isolated Git worktrees, or remote machines over LAN, SSH, Lever Cloud, or Self-hosted Relay." },
             { label: "Multi-turn & auto-wake", detail: "Each collaborator retains context for follow-ups while waking the parent on completion." },
           ],
         },
@@ -267,7 +250,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
           icon: "devices",
           eyebrow: "Zero-Knowledge Sync",
           title: "LAN, SSH Wake, Lever Cloud & 1-Click Relay",
-          body: "Connect iOS, Android, and SSH devboxes directly with LAN upgrades & Wake-on-SSH, use Lever Cloud (Free soft-throttle / unmetered Pro & Max + referrals), or 1-click SSH deploy your own Blind Relay.",
+          body: "Connect iOS, Android, and SSH devboxes directly with LAN upgrades & Wake-on-SSH, use Lever Cloud (Free soft-throttle / unmetered Pro & Max + referrals), or 1-click SSH deploy your own Self-hosted Relay.",
         },
         {
           icon: "local",
@@ -363,19 +346,14 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
       copiedCta: "已复制安装提示词",
       platformsPrefix: "同时提供",
       allReleases: "全部版本",
-      heroImageAlt:
-        "Lever 桌面端并发会话与侧栏 Diff 审阅界面，以及右下角实时同步的 iPhone 移动端界面",
       runtimeCaption: "沿用本机已有 CLI 登录态与订阅额度 · 不修改全局配置",
     },
     workbench: {
       eyebrow: "工作台",
-      title: "把推进、审阅与交付闭环在同一处。",
-      subtitle: "桌面端、Cloud Web、iOS、Android 与多台配对电脑端到端实时协同，本机优先、全局掌控。",
       tabs: [
         {
           id: "topics",
           label: "智能体与话题",
-          caption: "在每个 Agent 的单一主对话中连续推进，耗时任务分流至并行后台话题或 /side 分支，并在主 Agent 悬浮待办卡集中拍板。",
           specs: [
             { label: "单一主对话、并行话题与 /side", detail: "主对话保持连贯并支持可撤回上下文重置，随时 /side 旁路分叉，重任务在独立 Worktree 话题并行。" },
             { label: "主 Agent 悬浮待办卡（⌘.）", detail: "跨 Agent / 多设备审批、提问与巡检提案随时悬浮展开，安全单步审批支持系统通知原生内联放行。" },
@@ -386,7 +364,6 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
         {
           id: "review",
           label: "审阅与浏览器",
-          caption: "在会话旁直接审阅严格只读 Diff、预览点选本地页面、接管远程桌面与浏览器，并与多端共享终端 v3。",
           specs: [
             { label: "终端 v3 多端协同与联动（⌘⇧L）", detail: "桌面、Web 与移动端实时同步观看/接管同一终端，划选输出一键引用修复，支持 OSC 133 命令块。" },
             { label: "只读 Diff 与 PR/MR 交付盯盘", detail: "拖选代码行直发意见，就地查看 GitHub/GitLab 检查项；轮次快照存于 SQLite，不写入用户 Git 仓库。" },
@@ -397,7 +374,6 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
         {
           id: "works",
           label: "Works 项目",
-          caption: "围绕共享项目组织需求列表、看板、全局回顾与标准 Markdown 笔记，跨端置顶排序并安全派发执行。",
           specs: [
             { label: "项目制视图与全局回顾", detail: "按共享项目聚合需求列表、看板与文档，支持跨端置顶排序与全局交付/决策审计记录。" },
             { label: "标准 .md 笔记 + Drawnix 画板", detail: "全端所见即所得编辑标准 Markdown（兼容 Obsidian / VS Code / Git），支持三方合并与会话双向 @ 关联。" },
@@ -408,7 +384,6 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
         {
           id: "automations",
           label: "自动化",
-          caption: "按定时、邮件、Webhook 或会话巡检主动唤醒 Agent，配合跨轮记忆与静默巡检降噪，产物一处收拢。",
           specs: [
             { label: "定时 · 邮件 · Webhook · Watch", detail: "覆盖定时巡检、IMAP 邮件、自定义 Webhook 与跨渠道持续会话盯盘（lever watch）。" },
             { label: "跨轮记忆与静默巡检降噪", detail: "每个自动化支持独立 MEMORY.md；静默完成的例行巡检不刷屏待处理，异常与提案即时浮出。" },
@@ -443,7 +418,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
           imageAlt: "Lever 跨模型委派协作架构图：Claude Code 并行委派给 Codex、Antigravity 与配对 Mac Mini 上的 Pi",
           specs: [
             { label: "子任务权限自动封顶", detail: "协作者严格受限于发起方权限上限，敏感操作可在本机或手机就地审批。" },
-            { label: "Worktree 与跨设备协同", detail: "支持共享代码目录、隔离 Worktree，以及经局域网、SSH、Lever Cloud 或零知识盲中继委派远程主机。" },
+            { label: "Worktree 与跨设备协同", detail: "支持共享代码目录、隔离 Worktree，以及经局域网、SSH、Lever Cloud 或自建加密中继委派远程主机。" },
             { label: "保留上下文与自动唤醒", detail: "协作者保留独立多轮上下文可继续追问，完工自动唤醒主会话汇总。" },
           ],
         },
@@ -469,8 +444,8 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
         {
           icon: "devices",
           eyebrow: "零知识多端",
-          title: "局域网直连、SSH 唤醒、Cloud 与一键盲中继",
-          body: "局域网线索自动升级直连、SSH 节点离线唤醒，或用 Lever Cloud（Free 软限速保底 / Pro & Max 不限流量 + 双向邀请）与桌面端一键 SSH 部署盲中继。",
+          title: "局域网直连、SSH 唤醒、Cloud 与一键自建中继",
+          body: "局域网线索自动升级直连、SSH 节点离线唤醒，或用 Lever Cloud（Free 软限速保底 / Pro & Max 不限流量 + 双向邀请）与桌面端一键 SSH 部署自建中继。",
         },
         {
           icon: "local",

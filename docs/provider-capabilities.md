@@ -18,7 +18,7 @@ Lever 有五种驱动、六类用户可选连接：DeepSeek Harness 与自定义
 | ACP Steer | 标准 `session/prompt` 不是通用的并发追加接口。独立托管的 AGY 不继承本机 CLI 能力。对 `_session/steering`，要求握手同时声明支持 Steer 和 `promptRequired` 空闲回退；只声明 Steer 的连接仅在已确认实现相同契约的 `codex-acp` 2.4.0+、`claude-agent-acp` 0.65.0+ 启用。不会拿取消后重发冒充 Steer。 |
 | Claude 的长工具 | 输入可在执行期间发出，但要等原生安全点消费。Lever 不为加快响应强制取消工具，或把仍归本轮进程所有的前台子代理强行移到后台。 |
 | ACP 会话恢复 | 支持 `session/resume` 或 `session/load` 时续接原生会话；两者皆无时创建新会话并显式交接 Lever 历史。已有绑定无法恢复时报错，不静默换会话。 |
-| 上下文分叉 | 任意已完成回复均可分叉为独立新话题，同一节点可多次分叉且支持链式分叉。优先使用各运行时原生分叉（Codex `thread/fork` 支持任意历史轮；Pi 按会话树节点提取分支文件；Claude Code 在最新轮使用 `--fork-session` 并在首轮执行前校验父会话未前进；Antigravity / 自定义 ACP 在握手声明 `sessionCapabilities.fork` 且处于最新轮时立即调用 `session/fork`）。不支持原生分叉、从历史中间轮分叉到仅支持末尾分叉的运行时，或首轮前切换 Provider 时，自动降级为 `HandoffFrom` 历史交接。分叉仅隔离对话上下文，不自动回滚工作区磁盘文件。 |
+| 上下文分叉 | 任意已完成回复均可分叉为独立新话题，同一节点可多次分叉且支持链式分叉。优先使用各运行时原生分叉（Codex `thread/fork` 支持任意历史轮；Pi 按会话树节点提取分支文件；Claude Code 在最新轮使用 `--fork-session` 并在首轮执行前校验父会话未前进；Antigravity / 自定义 ACP 在握手声明 `sessionCapabilities.fork` 且处于最新轮时异步后台调用 `session/fork`，同时立即返回新话题并在首轮发送前完成衔接；若父会话在后台分叉落盘前抢先推进则自动失效并安全降级）。不支持原生分叉、从历史中间轮分叉到仅支持末尾分叉的运行时，或首轮前切换 Provider 时，自动降级为 `HandoffFrom` 历史交接。分叉仅隔离对话上下文，不自动回滚工作区磁盘文件。 |
 | 本机 Antigravity 的 401 | 普通请求因 `UNAUTHENTICATED` 结束，且原生记录能确认本次输入、错误位置和工具状态时，Lever 用新的 `agy` 进程在原会话发一次接续消息，保留同一条 Lever 回复，不重发原请求或附件。这不是 ACP 的同轮恢复接口。若仍需 Google 登录，运行 `agy acp --login` 后在原会话发「继续」。 |
 | 附件与多目录 | ACP 声明 `promptCapabilities.audio` 时发送支持格式的原生音频块；否则只发文件引用，不声称模型已听取。本机实测 `agy acp` 1.5.12 声明 `audio: false`，即使支持嵌入一般文件也不会绕过此限制。多目录不受支持时只提供路径，不授予目录访问权。Pi 与 DeepSeek Harness 图像输入取决于所选模型。 |
 | 技能策略 | ACP 没有统一的技能目录注入及逐项禁用契约。AGY 的项目清单可发现工作区内的包，不能借 `inherits`、绝对路径或符号链接授权读取其他目录。独立配置的用户清单可以显式指定外部包。 |

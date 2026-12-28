@@ -38,7 +38,7 @@ else
   fetch() { curl --proto '=https' --proto-redir '=https' -fsSL --max-time 90 "$base/$1" -o "$tmp/$1"; }
   fetch SHA256SUMS
   digest=$(awk -v name="$asset" '$2==name {print $1}' "$tmp/SHA256SUMS")
-  [[ $digest =~ ^[0-9a-f]{64}$ ]] || fail "GitHub 最新正式版缺少独立中继程序或校验值"
+  [[ $digest =~ ^[0-9a-f]{64}$ ]] || fail "GitHub 最新正式版缺少自建中继程序或校验值"
   fetch "$asset"
   echo "$digest  $tmp/$asset" | sha256sum -c - >/dev/null || fail "中继程序校验失败"
   cat > "$tmp/unit" <<UNIT

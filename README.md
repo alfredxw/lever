@@ -88,10 +88,10 @@ Modern Agents understand intent well enough that most tasks are independent unit
 - **Project-Centered Works (Requirements, Board, Global Review & Standard `.md` Notes):** Organize shared **Projects** with integrated Requirements lists, Kanban **Boards**, **Global Review** delivery/decision audit, plan-first triage, cross-device project/note pinning & ordering, and single-track YAML Frontmatter + GFM `.md` **Notes** (natively compatible with Obsidian, VS Code, and Git, with Drawnix whiteboards and three-way offline merge). Unify manual, **GitHub Issue/PR**, **Lark Todos**, and automation items with 5-second undoable dispatch.
 - **Automations & Session Watches:** Trigger Agents on cron schedules, incoming **IMAP Mail**, custom **Webhooks**, or cross-channel session watches (`lever watch`), backed by per-automation cross-turn `MEMORY.md` and multi-turn follow-up tracking. Quiet routine patrols stay in history without spamming your Tasks pad, while failures, approvals, and actionable proposals surface automatically.
 - **Lark & Generic Bot Channels:** Invoke Agents from **Lark Bot** (CardKit streaming thought cards and group topic mapping), the **Larkx** personal channel (macOS and Linux, with batched assistant follow-ups, 4 reply modes, and local high-signal chat archiving), or custom bot channel plugins.
-- **Zero-Knowledge Multi-Device (`LAN` · `SSH` · `Lever Cloud` · `Blind Relay`):**
+- **End-to-End Encrypted Multi-Device (`LAN` · `SSH` · `Lever Cloud` · `Self-hosted Relay`):**
   - **Zero-deployment direct access & Wake-on-SSH:** Pair **iOS**, **Android**, and extra computers directly over **LAN** (automatic LAN-hint direct upgrade + TLS 1.3 pinning), or attach Linux/macOS devboxes over **SSH** (`Settings → Remote & Devices` / `lever remote ssh add`) with automatic direct TLS upgrade, offline wake, and optional sharing to your other trusted devices.
-  - **Lever Cloud & zero-install Cloud Web:** Sign in via Apple, Google, GitHub, or Email OTP over zero-knowledge E2EE (`mtls-v1` for native apps, `web-e2ee-v2` with non-extractable IndexedDB keys for browsers) anchored by an Ed25519 endorsement chain, with **Free / Pro / Max** plans (soft-throttled fallback at Free cap so chat & terminals never drop, unmetered Pro & Max, bilateral friend referrals), APNs/FCM lock-screen push, and [Cloud Web (`app.lever.wang`)](https://app.lever.wang).
-  - **One-command Self-Hosted Blind Relay (`lever-relay`):** Deploy a stateless zero-knowledge relay to your own Linux server over SSH straight from Desktop (or via Docker Compose)—no account/chat DB, built-in Cloud Web workbench, optional TURN, and optional headless `lever-node`.
+  - **Lever Cloud & zero-install Cloud Web:** Sign in via Apple, Google, GitHub, or Email OTP over end-to-end encryption (`mtls-v1` for native apps, `web-e2ee-v2` with non-extractable IndexedDB keys for browsers) anchored by an Ed25519 endorsement chain, with **Free / Pro / Max** plans (soft-throttled fallback at Free cap so chat & terminals never drop, unmetered Pro & Max, bilateral friend referrals), APNs/FCM lock-screen push, and [Cloud Web (`app.lever.wang`)](https://app.lever.wang).
+  - **One-command Self-hosted Relay (`lever-relay`):** Deploy a stateless encrypted relay to your own Linux server over SSH straight from Desktop (or via Docker Compose)—no account/chat DB, ciphertext-only forwarding, built-in Cloud Web workbench, optional TURN, and optional headless `lever-node`.
 - **Hardened local security:** Host secrets are encrypted in local **Vault** storage, browser identity keys stay non-extractable in IndexedDB, and plugin views & HTML previews run in isolated sandboxes (see [Security Model](SECURITY.md)).
 
 ## Quick Start
@@ -116,8 +116,8 @@ For iOS, join the TestFlight beta below. For other platforms, download the lates
 | **macOS (Apple Silicon)** | `lever-<version>-macos-arm64.dmg` | Open the DMG and drag **Lever** into **Applications**. |
 | **Windows (x64)** | `lever-<version>-windows-amd64-setup.exe` | Run the installer. Windows SmartScreen may show a warning because the installer is unsigned. |
 | **iOS** | [Join the TestFlight beta](https://testflight.apple.com/join/Jg2qQPQw) | Open the invitation on your iPhone, install TestFlight if needed, then accept the invitation and install Lever. |
-| **Android** | `lever-mobile-<version>-android.apk` | Install the APK (includes offline Demo Mode), then pair via LAN Direct, Lever Cloud, or Blind Relay. |
-| **Self-hosted Blind Relay (Linux)** | `lever-relay-<version>-linux-<arch>.tar.gz` + `lever-relay-deploy-<version>.tar.gz` | Choose `amd64` or `arm64` (includes stateless `lever-relay`, bundled zero-knowledge Web workbench, and optional `lever-node`), then follow the [Relay deployment guide](deploy/relay/README.md). |
+| **Android** | `lever-mobile-<version>-android.apk` | Install the APK (includes offline Demo Mode), then pair via LAN Direct, Lever Cloud, or Self-hosted Relay. |
+| **Self-hosted Relay (Linux)** | `lever-relay-<version>-linux-<arch>.tar.gz` + `lever-relay-deploy-<version>.tar.gz` | Choose `amd64` or `arm64` (includes stateless encrypted `lever-relay`, bundled E2EE Web workbench, and optional `lever-node`), then follow the [Relay deployment guide](deploy/relay/README.md). |
 
 > [!TIP]
 > - Desktop apps on macOS and Windows support differential in-app auto-updates under **Settings → Updates** (signed and notarized on macOS; verified over HTTPS with SHA512 on Windows while unsigned) and pause/resume running tasks cleanly across restarts. Every release includes `SHA256SUMS`.
@@ -127,7 +127,7 @@ For iOS, join the TestFlight beta below. For other platforms, download the lates
 
 1. **Connect a CLI:** Open **Settings → Runtimes** (via the bottom-left account menu or <kbd>⌘,</kbd> / <kbd>Ctrl+,</kbd>), enable a detected CLI, or click **Add connection** to sign in to another account.
 2. **Set up an Agent:** Create a project Agent and configure its **Scope** directories, Git worktree groups, MCP servers, and permissions in **Profile**.
-3. **Work in parallel & pair devices:** Launch parallel sessions from **All Sessions**, triage cross-Agent approvals in **Lever · Pending** (<kbd>⌘.</kbd> / <kbd>Ctrl+.</kbd>), and optionally sign in to **Lever Cloud** or connect **LAN / SSH / Blind Relay** devices under **Settings → Remote & Devices**.
+3. **Work in parallel & pair devices:** Launch parallel sessions from **All Sessions**, triage cross-Agent approvals in **Lever · Pending** (<kbd>⌘.</kbd> / <kbd>Ctrl+.</kbd>), and optionally sign in to **Lever Cloud** or connect **LAN / SSH / Self-hosted Relay** devices under **Settings → Remote & Devices**.
 
 <details>
 <summary><strong>Or build from source (Web UI or other platforms)</strong></summary>
@@ -165,8 +165,8 @@ See the [runtime capabilities matrix](docs/provider-capabilities.md) for per-run
 - [Runtime Capabilities (Chinese)](docs/provider-capabilities.md) — Per-runtime support for Steer, Pause/Resume, Fork, MCP, and Skills
 - [CLI Reference (Chinese)](docs/cli.md) — Operate runs, approvals, queues, sessions, notes, watches, and remote nodes from the terminal
 - [Plugin Specification (Chinese)](docs/plugins.md) — Plugin manifests (`lever-plugin.json`), runtimes, sources, channels, and sandboxed UI views
-- [Mobile App Guide (Chinese)](mobile/README.md) — LAN Direct, Lever Cloud, Blind Relay, and iOS / Android builds
-- [Relay Deployment Guide (Chinese)](deploy/relay/README.md) — Self-hosting the zero-knowledge Blind Relay, Cloud Web workbench, headless `lever-node`, and push forwarding
+- [Mobile App Guide (Chinese)](mobile/README.md) — LAN Direct, Lever Cloud, Self-hosted Relay, and iOS / Android builds
+- [Relay Deployment Guide (Chinese)](deploy/relay/README.md) — Self-hosting the encrypted `lever-relay`, Cloud Web workbench, headless `lever-node`, and push forwarding
 - [Changelog (Chinese)](CHANGELOG.md) — Release history and user-visible changes
 
 Lever is licensed under the [Apache License 2.0](LICENCE).

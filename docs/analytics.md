@@ -27,7 +27,7 @@ App and site identities are never linked. `Store.DeviceID` (the Ed25519 remote p
   - Instances that already have rows in `runs` when first initialized are tagged `cohort_origin="existing_instance"` with `first_app_version="unknown"` and do not emit `lever_app_first_active`.
 - **Source / dev builds (`cmd/lever`, `make desktop`, `--dev-origin`, `go test`)**: Always disabled (`available=false`). Attaching a `--dev-origin` to a running backend also calls `DisableAnalytics()`.
 - **Mobile (iOS & Android)**: No native analytics SDK is bundled. Runs and note edits triggered from paired mobile apps execute on the host and are counted on the host as `surface="remote_lan"` or `surface="remote_cloud"`, governed by the host's toggle.
-- **Self-hosted Blind Relay & headless Node (`cmd/lever-relay`, `lever serve`)**: Disabled by default; no outbound telemetry requests are sent.
+- **Self-hosted Relay & headless Node (`cmd/lever-relay`, `lever serve`)**: Disabled by default; no outbound telemetry requests are sent.
 - **Public website (`site/`)**: Uses `site/public/analytics.js` with zero third-party SDK, active only on `alfredxw.github.io`, honoring `navigator.doNotTrack === "1"` and skipping `navigator.webdriver === true`.
 - **CSP preserved**: Host (`internal/httpapi/server.go`) keeps `connect-src 'self'`; all app telemetry exits through the Go backend.
 

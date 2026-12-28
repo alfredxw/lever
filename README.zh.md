@@ -88,10 +88,10 @@
 - **项目制 Works（需求列表、看板、全局回顾与标准 `.md` 笔记）**：围绕共享**项目**组织「需求列表 / 看板 / 笔记」，新增**全局回顾**（聚合近期交付与决策审计）、方案先行分诊、跨端项目与笔记置顶排序，以及全端统一的 YAML Frontmatter + GFM `.md` 所见即所得笔记（兼容 Obsidian / VS Code / Git，内置 Drawnix 画板与三方离线合并）；统一汇总手工任务、**GitHub Issue / PR**、**飞书待办**与自动化工作项，支持 5 秒可撤回派发。
 - **自动化与会话巡检（`lever watch`）**：按定时计划、**IMAP 邮件**、自定义 **Webhook** 或跨渠道会话巡检主动唤醒 Agent，支持每个自动化独立的跨轮 `MEMORY.md` 与跨轮持续跟进；静默巡检不刷屏待办，失败、待审批与明确提案及时浮出。
 - **飞书与通用 Bot 消息渠道**：内置 **Lark Bot**（CardKit 流式思考卡片、群聊路由）、**Larkx 个人渠道**（macOS / Linux，支持批量消息助手跟进、4 种回复模式与高信号消息本地归档）及自定义 Bot 渠道插件。
-- **零知识多设备协同（局域网 · SSH · Lever Cloud · 一键自建盲中继）**：
+- **端到端加密多设备协同（局域网 · SSH · Lever Cloud · 一键自建中继）**：
   - **免部署直连与 Wake-on-SSH**：同 Wi-Fi 下通过二维码与 **iOS / Android** 或其他电脑**局域网直连**（支持局域网线索自动升级直连 + TLS 1.3 钉扎）；通过 **SSH** 接入远端 Linux / macOS 开发机，支持自动升级直连 TLS、离线唤醒与共享给同账号可信设备。
-  - **Lever Cloud 与零安装 Cloud Web**：支持 Apple / Google / GitHub / 邮箱验证码登录与端到端零知识加密（原生 `mtls-v1`、浏览器 `web-e2ee-v2` 及 IndexedDB 不可导出私钥），提供 **Free / Pro / Max** 方案（Free 超额软限速 256 KiB/s 保底不断连、Pro/Max 不限流量、双向好友邀请赠 Pro）与 [Cloud Web（`app.lever.wang`）](https://app.lever.wang)。
-  - **桌面端一键 SSH 部署自建盲中继（`lever-relay`）**：可在桌面端通过 SSH 一键部署到自有 Linux 服务器（或用 Docker Compose 启动）——无账号/聊天数据库、内置 Cloud Web 工作台、可选 TURN 与无界面执行节点 `lever-node`。
+  - **Lever Cloud 与零安装 Cloud Web**：支持 Apple / Google / GitHub / 邮箱验证码登录与端到端加密（原生 `mtls-v1`、浏览器 `web-e2ee-v2` 及 IndexedDB 不可导出私钥），提供 **Free / Pro / Max** 方案（Free 超额软限速 256 KiB/s 保底不断连、Pro/Max 不限流量、双向好友邀请赠 Pro）与 [Cloud Web（`app.lever.wang`）](https://app.lever.wang)。
+  - **桌面端一键 SSH 部署自建中继（`lever-relay`）**：可在桌面端通过 SSH 一键部署到自有 Linux 服务器（或用 Docker Compose 启动）——无账号/聊天数据库、仅转发密文，内置 Cloud Web 工作台、可选 TURN 与无界面执行节点 `lever-node`。
 - **强化本机安全边界**：宿主机敏感凭据加密存入本地 **Vault**，浏览器端密钥不可导出，插件视图与 HTML 预览严格隔离（详见 [安全模型](SECURITY.md)）。
 
 ## 快速开始
@@ -116,8 +116,8 @@ iOS 通过下方 TestFlight 邀请安装测试版。其他平台可前往 [GitHu
 | **macOS（Apple Silicon）** | `lever-<version>-macos-arm64.dmg` | 打开 DMG，将 **Lever** 拖入「应用程序」。 |
 | **Windows（x64）** | `lever-<version>-windows-amd64-setup.exe` | 运行安装程序。安装器未签名，可能出现 SmartScreen 提示。 |
 | **iOS** | [加入 TestFlight 测试](https://testflight.apple.com/join/Jg2qQPQw) | 在 iPhone 上打开邀请链接，按提示安装 TestFlight，接受邀请并安装 Lever。 |
-| **Android** | `lever-mobile-<version>-android.apk` | 安装 APK（内置离线演示模式），再通过局域网直连、Lever Cloud 或自建独立盲中继与电脑配对。 |
-| **自托管盲中继（Linux）** | `lever-relay-<version>-linux-<arch>.tar.gz` + `lever-relay-deploy-<version>.tar.gz` | 按服务器架构选择 `amd64` 或 `arm64`（含无状态盲中继、内置零知识 Cloud Web 工作台与可选 `lever-node`），参考 [Relay 部署说明](deploy/relay/README.md)。 |
+| **Android** | `lever-mobile-<version>-android.apk` | 安装 APK（内置离线演示模式），再通过局域网直连、Lever Cloud 或自建中继与电脑配对。 |
+| **自建中继（Linux）** | `lever-relay-<version>-linux-<arch>.tar.gz` + `lever-relay-deploy-<version>.tar.gz` | 按服务器架构选择 `amd64` 或 `arm64`（含无状态加密中继、内置端到端加密 Cloud Web 工作台与可选 `lever-node`），参考 [Relay 部署说明](deploy/relay/README.md)。 |
 
 > [!TIP]
 > - macOS 与 Windows 桌面端支持在 **设置 → 更新** 中基于 GitHub Releases 检查并自动更新，重启更新时可一键暂停运行中任务并在重启后自动续跑。每次发布均附带 `SHA256SUMS` 供校验文件完整性。
@@ -127,7 +127,7 @@ iOS 通过下方 TestFlight 邀请安装测试版。其他平台可前往 [GitHu
 
 1. **连接 CLI**：通过左下角账号菜单或 <kbd>⌘,</kbd> / <kbd>Ctrl+,</kbd> 打开 **设置 → 运行时**，启用本机发现的 CLI，或点击 **添加连接** 配置多账号。
 2. **配置 Agent**：新建专属项目 Agent，在 **Profile** 中设置 **Scope** 目录、Worktree 目录组、MCP 服务器与权限策略。
-3. **高并发协作与多端配对**：在 **全部会话** 底部直接并发发起任务，在 **Lever · 待处理**（<kbd>⌘.</kbd> / <kbd>Ctrl+.</kbd>）集中拍板；如需跨设备协同，在左下角登录 **Lever Cloud** 或前往 **设置 → 远程与设备** 接入局域网手机、SSH 开发机或自建盲中继。
+3. **高并发协作与多端配对**：在 **全部会话** 底部直接并发发起任务，在 **Lever · 待处理**（<kbd>⌘.</kbd> / <kbd>Ctrl+.</kbd>）集中拍板；如需跨设备协同，在左下角登录 **Lever Cloud** 或前往 **设置 → 远程与设备** 接入局域网手机、SSH 开发机或自建中继。
 
 <details>
 <summary><strong>或从源码构建（Web 版或其他平台）</strong></summary>
@@ -165,8 +165,8 @@ Lever 直接编排本机已安装的 CLI 与 ACP 服务，沿用你原有的登�
 - [运行时能力对比](docs/provider-capabilities.md) — 各运行时 Steer、暂停继续、Fork、MCP 与 Skills 支持边界
 - [CLI 命令说明](docs/cli.md) — 通过命令行管理运行、审批、队列、会话、笔记、巡检与远端节点
 - [插件说明](docs/plugins.md) — 插件清单（`lever-plugin.json`）、运行时、来源、消息渠道与沙箱 UI 视图
-- [移动端说明](mobile/README.md) — 局域网直连、Lever Cloud、独立盲中继与 iOS / Android 说明
-- [Relay 部署说明](deploy/relay/README.md) — 自建零知识盲中继、Cloud Web 工作台、无界面执行节点与推送转发
+- [移动端说明](mobile/README.md) — 局域网直连、Lever Cloud、自建中继与 iOS / Android 说明
+- [Relay 部署说明](deploy/relay/README.md) — 自建加密中继、Cloud Web 工作台、无界面执行节点与推送转发
 - [更新日志](CHANGELOG.md) — 版本发布记录与主要变更
 
 本项目采用 [Apache License 2.0](LICENCE) 开源。
