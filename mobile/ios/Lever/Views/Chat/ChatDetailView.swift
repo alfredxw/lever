@@ -1148,6 +1148,19 @@ struct ChatDetailView: View {
                     }
 
                     if !isAllTopicsMode,
+                       let mainSid = snapshot.mainSession?.id,
+                       !mainSid.isEmpty,
+                       activeMainRun == nil,
+                       let latestMainId = mainRuns.last?.id,
+                       let recap = store.sessionRecap(deviceId: route.deviceId, sessionId: mainSid),
+                       recap.afterRunId == latestMainId {
+                        SessionRecapBanner(recap: recap) {
+                            Task { await store.dismissSessionRecap(deviceId: route.deviceId, sessionId: mainSid) }
+                        }
+                        .transition(.opacity)
+                    }
+
+                    if !isAllTopicsMode,
                        let cid = currentChatId,
                        let active = activeMainRun,
                        active.isBackgroundWaiting {
@@ -1462,6 +1475,13 @@ struct ChatDetailView: View {
                 }
             }
             consumePendingSharedIntakeIfNeeded()
+        }
+        .task(id: "\(route.deviceId):\(snapshot.mainSession?.id ?? ""):\(mainRuns.last?.id ?? ""):\(activeMainRun == nil)") {
+            guard !isAllTopicsMode,
+                  let mainSid = snapshot.mainSession?.id, !mainSid.isEmpty,
+                  activeMainRun == nil,
+                  mainRuns.last != nil else { return }
+            await store.ensureSessionRecap(deviceId: route.deviceId, sessionId: mainSid)
         }
         .task(id: activeChatTaskKey) {
             let scope = currentScope

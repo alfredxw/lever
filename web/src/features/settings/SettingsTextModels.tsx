@@ -369,6 +369,34 @@ export function SettingsTextModels({
     );
   }
 
+  function handleRecapOverridePick(pick: TextModelPick) {
+    if (pick.kind === "inherit") {
+      updateSettings(
+        { ...settings, recap: undefined },
+        t("textModels.toast.overrideUpdated"),
+      );
+      return;
+    }
+    if (pick.kind === "off") {
+      updateSettings(
+        { ...settings, recap: { mode: "off" } },
+        t("textModels.toast.overrideUpdated"),
+      );
+      return;
+    }
+    updateSettings(
+      {
+        ...settings,
+        recap: {
+          mode: "generator",
+          generatorId: pick.generatorId,
+          model: pick.model,
+        },
+      },
+      t("textModels.toast.overrideUpdated"),
+    );
+  }
+
   function openAddDialog(preset: TextGeneratorPresetId = "openrouter") {
     setEditing(undefined);
     setInitialPreset(preset);
@@ -441,6 +469,19 @@ export function SettingsTextModels({
     : t("textModels.host.local", {
         name: deviceName || t("settings.thisDevice"),
       });
+
+  const recapOverridePick: TextModelPick = (() => {
+    if (!settings.recap) return { kind: "inherit" };
+    if (settings.recap.mode === "off") return { kind: "off" };
+    if (settings.recap.mode === "generator" && settings.recap.generatorId) {
+      return {
+        kind: "generator",
+        generatorId: settings.recap.generatorId,
+        model: settings.recap.model ?? "",
+      };
+    }
+    return { kind: "inherit" };
+  })();
 
   const titleOverridePick: TextModelPick = (() => {
     if (!settings.title) return { kind: "inherit" };
@@ -863,6 +904,25 @@ export function SettingsTextModels({
                 onOpenChange={handleEnsureModelsLoaded}
                 onRefreshModels={(id) => void handleRefreshModels(id)}
                 onChange={handleTitleOverridePick}
+                className="w-full min-w-[13rem] sm:w-auto sm:max-w-[18rem]"
+              />
+            </SettingsRow>
+            <SettingsRow
+              title={t("textModels.task.recap.name")}
+              description={t("textModels.task.recap.description")}
+            >
+              <TextModelCombobox
+                label={t("textModels.task.recap.name")}
+                generators={generators}
+                modelsByGenerator={modelsByGenerator}
+                value={recapOverridePick}
+                includeInherit
+                disabled={!canEditRoutes || saveSettings.isPending}
+                canRefresh={canManageConnections}
+                refreshingIds={refreshingModels}
+                onOpenChange={handleEnsureModelsLoaded}
+                onRefreshModels={(id) => void handleRefreshModels(id)}
+                onChange={handleRecapOverridePick}
                 className="w-full min-w-[13rem] sm:w-auto sm:max-w-[18rem]"
               />
             </SettingsRow>

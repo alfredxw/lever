@@ -124,6 +124,7 @@ data class LeverUiState(
     val starredModelsByDevice: Map<String, Map<String, List<String>>> = emptyMap(),
     val skillsByScopeKey: Map<String, List<MessageReference>> = emptyMap(),
     val composerDrafts: Map<String, ComposerDraft> = emptyMap(),
+    val sessionRecapsByKey: Map<String, SessionRecap> = emptyMap(),
     val usageByDevice: Map<String, DeviceUsageOverview> = emptyMap(),
     val usageLoadingDevices: Set<String> = emptySet(),
     val usageErrorByDevice: Map<String, String> = emptyMap(),
@@ -6194,6 +6195,54 @@ class LeverStore(context: Context) {
         val nextBefore: Long?,
         val resetReachedStart: Boolean = false,
     )
+
+    fun ensureSessionRecap(deviceId: String, sessionId: String) {
+        if (deviceId.isBlank() || sessionId.isBlank()) return
+        val space = _state.value.spacePath ?: return
+        val key = "$deviceId:$sessionId"
+        scope.launch {
+            runCatching {
+                val res = withContext(Dispatchers.IO) {
+                    LeverBridge.request<SessionRecapEnsureResult>(
+                        "POST",
+                        "$space/nodes/${enc(deviceId)}/sessions/${enc(sessionId)}/recap/ensure",
+                        "{}",
+                    )
+                }
+                val direct = res.recap
+                if (direct != null && direct.dismissedAt.isNullOrBlank() && direct.recap.isNotBlank()) {
+                    _state.update { it.copy(sessionRecapsByKey = it.sessionRecapsByKey + (key to direct)) }
+                } else if (res.generating == true) {
+                    delay(2_000L)
+                    val fetched = withContext(Dispatchers.IO) {
+                        LeverBridge.request<SessionRecapResponse>(
+                            "GET",
+                            "$space/nodes/${enc(deviceId)}/sessions/${enc(sessionId)}/recap",
+                        )
+                    }.recap
+                    if (fetched != null && fetched.dismissedAt.isNullOrBlank() && fetched.recap.isNotBlank()) {
+                        _state.update { it.copy(sessionRecapsByKey = it.sessionRecapsByKey + (key to fetched)) }
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissSessionRecap(deviceId: String, sessionId: String) {
+        if (deviceId.isBlank() || sessionId.isBlank()) return
+        val key = "$deviceId:$sessionId"
+        _state.update { it.copy(sessionRecapsByKey = it.sessionRecapsByKey - key) }
+        val space = _state.value.spacePath ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                LeverBridge.requestVoid(
+                    "POST",
+                    "$space/nodes/${enc(deviceId)}/sessions/${enc(sessionId)}/recap/dismiss",
+                    "{}",
+                )
+            }
+        }
+    }
 
     companion object {
         const val DEMO_PAIR_LINK = "leverdevice://pair?demo=1"

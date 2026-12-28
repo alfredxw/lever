@@ -6422,6 +6422,13 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "textModels.task.title.name": "会话与 Topic 标题",
   "textModels.task.title.description":
     "首轮发送后后台起标题，仅发送可见用户输入（最多 2048 字），不含系统指令与历史记录。",
+  "textModels.task.recap.name": "久置会话回看摘要",
+  "textModels.task.recap.description":
+    "会话静置超过 5 分钟再次打开时生成两行旁注摘要（最初目标与当前进展），不注入对话上下文，未配置辅助模型时不触发。",
+  "chat.recap.ariaLabel": "会话回看摘要",
+  "chat.recap.askLabel": "最初目标",
+  "chat.recap.recapLabel": "当前进展",
+  "chat.recap.dismiss": "收起回看摘要",
   "textModels.connectionsEmpty": "尚无已保存的模型连接。",
   "textModels.badge.default": "默认",
   "textModels.badge.hasKey": "已存密钥",

@@ -1100,4 +1100,50 @@ extension LeverStore {
         }
         return (ChatRoute(deviceId: deviceId, agentId: resolvedAgentId, chatId: cid, isPrivate: isPrivate, initialTopicId: nil), nil)
     }
+
+    // MARK: - Idle Session Return Recap
+
+    func sessionRecap(deviceId: String, sessionId: String) -> SessionRecap? {
+        guard !deviceId.isEmpty, !sessionId.isEmpty else { return nil }
+        return sessionRecapsByKey["\(deviceId):\(sessionId)"]
+    }
+
+    func ensureSessionRecap(deviceId: String, sessionId: String) async {
+        guard !deviceId.isEmpty, !sessionId.isEmpty, let sPath = spacePath else { return }
+        let key = "\(deviceId):\(sessionId)"
+        let encoded = urlEncode(sessionId)
+        do {
+            let emptyBody: [String: String] = [:]
+            let res: SessionRecapEnsureResult = try await bridge.request(
+                "POST",
+                path: "\(sPath)/nodes/\(deviceId)/sessions/\(encoded)/recap/ensure",
+                body: emptyBody
+            )
+            if let recap = res.recap, (recap.dismissedAt ?? "").isEmpty, !recap.recap.isEmpty {
+                sessionRecapsByKey[key] = recap
+            } else if res.generating == true {
+                try? await Task.sleep(for: .seconds(2))
+                if let fetched: SessionRecapResponse = try? await bridge.request(
+                    "GET",
+                    path: "\(sPath)/nodes/\(deviceId)/sessions/\(encoded)/recap"
+                ), let recap = fetched.recap, (recap.dismissedAt ?? "").isEmpty, !recap.recap.isEmpty {
+                    sessionRecapsByKey[key] = recap
+                }
+            }
+        } catch {
+            // Silently ignore on older or unconfigured hosts.
+        }
+    }
+
+    func dismissSessionRecap(deviceId: String, sessionId: String) async {
+        guard !deviceId.isEmpty, !sessionId.isEmpty else { return }
+        sessionRecapsByKey.removeValue(forKey: "\(deviceId):\(sessionId)")
+        guard let sPath = spacePath else { return }
+        let emptyBody: [String: String] = [:]
+        let _: [String: Bool]? = try? await bridge.request(
+            "POST",
+            path: "\(sPath)/nodes/\(deviceId)/sessions/\(urlEncode(sessionId))/recap/dismiss",
+            body: emptyBody
+        )
+    }
 }

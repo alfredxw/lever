@@ -5477,3 +5477,54 @@ private struct BackgroundOutcomeNoticeView: View {
         )
     }
 }
+
+struct SessionRecapBanner: View {
+    let recap: SessionRecap
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                if let ask = recap.ask?.trimmingCharacters(in: .whitespacesAndNewlines), !ask.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(L("最初目标", "Original goal"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        Text(ask)
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .lineLimit(2)
+                    }
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(L("当前进展", "Where things stand"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                    Text(recap.recap)
+                        .font(.system(size: 13))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("收起回看摘要", "Dismiss return recap"))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(LeverTheme.surfaceInset)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+        )
+        .padding(.horizontal, 12)
+    }
+}

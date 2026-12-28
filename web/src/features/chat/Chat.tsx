@@ -92,6 +92,7 @@ import {
 import { groupResolvedQuestionsByRun } from "./questionState";
 import { runSendKey } from "@/api/sendCache";
 import { RunContent } from "./RunContent";
+import { SessionRecapCard } from "./SessionRecapCard";
 import {
   estimateRunHeight,
   estimateTopicCardHeight,
@@ -2769,6 +2770,12 @@ function ChatContent(props: ChatProps) {
                 visible={enabled}
               />
               <BackgroundTasksDock run={activeRun} disabled={agent.archived} />
+              <SessionRecapCard
+                sessionId={main?.id}
+                latestRunId={mainRuns[mainRuns.length - 1]?.id}
+                isWorking={Boolean(activeRun && isWorking(activeRun.status))}
+                visible={enabled && !aggregateAll && !inlineTopic}
+              />
             </>
           )}
           <Composer

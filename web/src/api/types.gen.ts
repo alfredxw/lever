@@ -2234,8 +2234,22 @@ export interface TextModelRoute {
 export interface TextGenerationSettings {
   default: TextModelRoute;
   title?: TextModelRoute;
+  recap?: TextModelRoute;
   nativeTitlePriority?: 'generator_first' | 'native_first';
   fallbackToRuntime?: boolean;
+}
+export interface SessionRecap {
+  sessionId: string;
+  afterRunId: string;
+  afterSequence: number /* int64 */;
+  ask?: string;
+  recap: string;
+  createdAt: string;
+  dismissedAt?: string;
+}
+export interface SessionRecapEnsureResult {
+  recap?: SessionRecap;
+  generating?: boolean;
 }
 
 //////////
@@ -3713,6 +3727,7 @@ export interface SessionView {
   session: Session;
   root?: Run;
   source?: TopicSource;
+  recap?: SessionRecap;
 }
 /**
  * TopicSource is the visible dialogue from a Topic's original Chat turn.
@@ -3956,6 +3971,7 @@ export interface Event {
   nodeId?: string; // Assigned by the multi-device HTTP gateway.
   epoch?: string; // Durable SQLite db_epoch for monotonic reset detection.
   sessionId?: string;
+  sessionRecap?: SessionRecap;
   runId?: string;
   runStatus?: string;
   runWaiting?: boolean;

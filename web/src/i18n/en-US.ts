@@ -6648,6 +6648,13 @@ export const enUS = {
   "textModels.task.title.name": "Conversation & Topic titles",
   "textModels.task.title.description":
     "Generated in the background after the first message using only visible user text (up to 2,048 chars)—no system prompts or history.",
+  "textModels.task.recap.name": "Idle session return recap",
+  "textModels.task.recap.description":
+    "Shows a two-line return note (original goal and where things stand) when reopening a session idle for 5+ minutes. Never injected into prompts and stays silent unless an auxiliary model is configured.",
+  "chat.recap.ariaLabel": "Session return recap",
+  "chat.recap.askLabel": "Original goal",
+  "chat.recap.recapLabel": "Where things stand",
+  "chat.recap.dismiss": "Dismiss return recap",
   "textModels.connectionsEmpty": "No saved model connections yet.",
   "textModels.badge.default": "Default",
   "textModels.badge.hasKey": "Key saved",

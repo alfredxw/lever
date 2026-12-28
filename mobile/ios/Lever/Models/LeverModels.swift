@@ -1520,6 +1520,25 @@ struct SessionEvidence: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+struct SessionRecap: Codable, Sendable, Equatable, Hashable {
+    let sessionId: String
+    let afterRunId: String
+    let afterSequence: Int64
+    let ask: String?
+    let recap: String
+    let createdAt: String
+    let dismissedAt: String?
+}
+
+struct SessionRecapResponse: Decodable, Sendable {
+    let recap: SessionRecap?
+}
+
+struct SessionRecapEnsureResult: Decodable, Sendable {
+    let recap: SessionRecap?
+    let generating: Bool?
+}
+
 struct SessionEvidenceInput: Encodable, Sendable {
     var key: String?
     var kind: String?
