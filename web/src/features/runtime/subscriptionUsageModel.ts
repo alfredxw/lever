@@ -260,7 +260,8 @@ export function resolveSubscriptions(
   return sources.flatMap<Subscription>((provider, i) => {
     const sample = samples[i];
     const usage = normalizeUsageResponse(sample?.data);
-    const windows = liveUsageWindows(usage?.windows ?? [], now);
+    const rawWindows = usage?.windows ?? [];
+    const windows = liveUsageWindows(rawWindows, now);
     if (windows.length) {
       const stale = !!usage?.stale || !!sample?.isError;
       return [
@@ -295,6 +296,9 @@ export function resolveSubscriptions(
               : "usage.readFailed",
         },
       ];
+    }
+    if (rawWindows.length > 0) {
+      return [{ provider, windows, notice: "usage.loading" }];
     }
     if (provider.type === "antigravity") {
       return [{ provider, windows, notice: "usage.noAllowance" }];

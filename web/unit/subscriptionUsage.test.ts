@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { PeerUsageOverview } from "../src/api/hub.gen.ts";
-import type { ProviderInfo } from "../src/api/types.gen.ts";
+import type { ProviderInfo, ProviderUsage } from "../src/api/types.gen.ts";
+import {
+  createCachedProviderUsagesStore,
+  peerUsageOverviewQueryKey,
+  providerUsageQueryKey,
+} from "../src/features/usage/cachedProviderUsages.ts";
 import {
   deduplicateHostSubscriptions,
   deduplicateSingleHostSubscriptions,
@@ -193,6 +199,39 @@ test("resolveSubscriptions unifies loading, stale, error, and empty semantics ac
   assert.deepEqual(
     empty.map((s) => [s.provider.id, s.notice]),
     [["antigravity", "usage.noAllowance"]],
+  );
+
+  // Locally expired previously-populated windows await refresh instead of falsely reporting noAllowance.
+  const expired = resolveSubscriptions(
+    [codex, agy],
+    [
+      {
+        data: {
+          windows: [
+            { id: "primary", minutes: 300, usedPercent: 30, resetsAt: "2026-11-25T09:55:00Z" },
+          ],
+        },
+        isPending: false,
+        isError: false,
+      },
+      {
+        data: {
+          windows: [
+            { id: "gemini-5h", group: "Gemini Models", minutes: 300, usedPercent: 20, resetsAt: "2026-11-25T09:55:00Z" },
+          ],
+        },
+        isPending: false,
+        isError: false,
+      },
+    ],
+    now,
+  );
+  assert.deepEqual(
+    expired.map((s) => [s.provider.id, s.notice]),
+    [
+      ["codex", "usage.loading"],
+      ["antigravity", "usage.loading"],
+    ],
   );
 });
 
@@ -1151,4 +1190,193 @@ test("resolveSidebarTriggerUsage handles local-only errors, informational notice
     emptyRemoteTrigger.items.map((i) => [i.subscription.provider.id, i.hostLabel]),
     [["antigravity", "This device"]],
   );
+});
+
+test("createCachedProviderUsagesStore reads local cache without clobbering queryFn on invalidation", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  let agyFetches = 0;
+  let codexFetches = 0;
+
+  const agyObserver = new QueryObserver<ProviderUsage>(client, {
+    queryKey: providerUsageQueryKey("antigravity"),
+    staleTime: 30_000,
+    gcTime: Infinity,
+    queryFn: async () => {
+      agyFetches++;
+      return {
+        windows: [
+          {
+            id: "gemini-5h",
+            group: "Gemini Models",
+            minutes: 300,
+            usedPercent: agyFetches * 10,
+            resetsAt: "2027-01-01T00:00:00Z",
+          },
+        ],
+        sampledAt: "2026-12-28T13:00:00Z",
+      };
+    },
+  });
+  const codexObserver = new QueryObserver<ProviderUsage>(client, {
+    queryKey: providerUsageQueryKey("codex"),
+    staleTime: 30_000,
+    gcTime: Infinity,
+    queryFn: async () => {
+      codexFetches++;
+      return {
+        windows: [
+          {
+            id: "primary",
+            minutes: 300,
+            usedPercent: 35 + codexFetches,
+            resetsAt: "2027-01-01T00:00:00Z",
+          },
+        ],
+        sampledAt: "2026-12-28T13:00:00Z",
+      };
+    },
+  });
+
+  const unsubAgy = agyObserver.subscribe(() => {});
+  const unsubCodex = codexObserver.subscribe(() => {});
+
+  try {
+    await agyObserver.getCurrentQuery().promise;
+    await codexObserver.getCurrentQuery().promise;
+
+    // Attach read-only cache subscriber (including a non-usage provider "pi").
+    const store = createCachedProviderUsagesStore(client, {
+      hostId: "local",
+      isRemote: false,
+      timeZone: "Asia/Shanghai",
+      providerIds: ["antigravity", "codex", "pi"],
+    });
+    let notifications = 0;
+    const unsubStore = store.subscribe(() => {
+      notifications++;
+    });
+
+    try {
+      const initial = store.getSnapshot();
+      assert.equal(initial.get("antigravity")?.windows[0]?.usedPercent, 10);
+      assert.equal(initial.get("codex")?.windows[0]?.usedPercent, 36);
+      assert.equal(initial.has("pi"), false);
+      // Reading cache must not create phantom query entries for non-usage providers.
+      assert.equal(
+        client.getQueryCache().find({ queryKey: providerUsageQueryKey("pi") }),
+        undefined,
+      );
+      // Repeated snapshot reads return the same Map reference when cache data is unchanged.
+      assert.equal(store.getSnapshot(), initial);
+
+      // Unrelated cache updates must not notify the subscriber.
+      client.setQueryData(["overview"], { agents: [] });
+      assert.equal(notifications, 0);
+
+      // Simulate realtime `provider-usage` event invalidating all local usage queries.
+      await client.invalidateQueries({ queryKey: ["provider-usage"] });
+
+      assert.equal(agyFetches, 2);
+      assert.equal(codexFetches, 2);
+      assert.ok(notifications > 0);
+      const refreshed = store.getSnapshot();
+      assert.notEqual(refreshed, initial);
+      assert.equal(refreshed.get("antigravity")?.windows[0]?.usedPercent, 20);
+      assert.equal(refreshed.get("codex")?.windows[0]?.usedPercent, 37);
+
+      // Removing a cached entry clears it cleanly from the snapshot.
+      client.removeQueries({ queryKey: providerUsageQueryKey("codex") });
+      const afterRemove = store.getSnapshot();
+      assert.equal(afterRemove.has("codex"), false);
+      assert.equal(afterRemove.get("antigravity")?.windows[0]?.usedPercent, 20);
+    } finally {
+      unsubStore();
+    }
+  } finally {
+    unsubAgy();
+    unsubCodex();
+    agyObserver.destroy();
+    codexObserver.destroy();
+    client.clear();
+  }
+});
+
+test("createCachedProviderUsagesStore reads remote peer overview without clobbering queryFn", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const key = peerUsageOverviewQueryKey("ssh-1", "Asia/Shanghai");
+  let fetches = 0;
+
+  const observer = new QueryObserver<PeerUsageOverview>(client, {
+    queryKey: key,
+    staleTime: 30_000,
+    gcTime: Infinity,
+    queryFn: async () => {
+      fetches++;
+      return {
+        fetchedAt: "2026-12-28T13:00:00Z",
+        subscriptions: [
+          {
+            providerId: "codex",
+            providerIds: ["codex", "codex-dup"],
+            name: "Codex",
+            type: "codex",
+            windows: [
+              {
+                id: "primary",
+                minutes: 300,
+                usedPercent: fetches * 25,
+                resetsAt: "2027-01-01T00:00:00Z",
+              },
+            ],
+            sampledAt: "2026-12-28T13:00:00Z",
+            stale: false,
+            accountKey: "codex:acct:1",
+            accountLabel: "dev@example.com",
+            plan: "Plus",
+          },
+        ],
+      };
+    },
+  });
+  const unsubObserver = observer.subscribe(() => {});
+
+  try {
+    await observer.getCurrentQuery().promise;
+
+    const store = createCachedProviderUsagesStore(client, {
+      hostId: "ssh-1",
+      isRemote: true,
+      timeZone: "Asia/Shanghai",
+      providerIds: ["codex", "codex-dup"],
+    });
+    let notifications = 0;
+    const unsubStore = store.subscribe(() => {
+      notifications++;
+    });
+
+    try {
+      const initial = store.getSnapshot();
+      assert.equal(initial.get("codex")?.windows[0]?.usedPercent, 25);
+      assert.equal(initial.get("codex-dup")?.plan, "Plus");
+      assert.equal(store.getSnapshot(), initial);
+
+      await client.invalidateQueries({ queryKey: ["peer-usage-overview"] });
+
+      assert.equal(fetches, 2);
+      assert.ok(notifications > 0);
+      const refreshed = store.getSnapshot();
+      assert.equal(refreshed.get("codex")?.windows[0]?.usedPercent, 50);
+      assert.equal(refreshed.get("codex-dup")?.windows[0]?.usedPercent, 50);
+    } finally {
+      unsubStore();
+    }
+  } finally {
+    unsubObserver();
+    observer.destroy();
+    client.clear();
+  }
 });

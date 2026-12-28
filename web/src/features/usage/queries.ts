@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   keepPreviousData,
   QueryObserver,
@@ -7,7 +14,7 @@ import {
   type QueryObserverResult,
 } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { api, queryClient } from "@/api/client";
+import { api, localQueryClient } from "@/api/client";
 import {
   LOCAL_HOST_ID,
   useHost,
@@ -39,10 +46,17 @@ import {
   type UsageResponse,
 } from "@/features/runtime/subscriptionUsageModel";
 import {
+  createCachedProviderUsagesStore,
+  peerUsageOverviewQueryKey,
+  providerUsageQueryKey,
+} from "./cachedProviderUsages";
+import {
   pruneCachedPeerUsage,
   readCachedPeerUsage,
   writeCachedPeerUsage,
 } from "./peerUsageCache";
+
+export { peerUsageOverviewQueryKey, providerUsageQueryKey };
 
 export type LocalStatsPeriod = "24h" | "7d" | "30d" | "90d";
 export type LocalStatsScope = "all" | "lever";
@@ -91,7 +105,7 @@ function fetchLocalStatsSummary(timeZone: string, signal?: AbortSignal) {
 }
 
 export function prefetchLocalStatsSummary(timeZone: string) {
-  return queryClient.prefetchQuery({
+  return localQueryClient.prefetchQuery({
     queryKey: localStatsSummaryQueryKey(timeZone),
     staleTime: USAGE_STALE_MS,
     queryFn: ({ signal }) => fetchLocalStatsSummary(timeZone, signal),
@@ -103,7 +117,7 @@ export function prefetchLocalStats(
   scope: LocalStatsScope,
   timeZone: string,
 ) {
-  return queryClient.prefetchQuery({
+  return localQueryClient.prefetchQuery({
     queryKey: localStatsQueryKey(period, scope, timeZone),
     staleTime: USAGE_STALE_MS,
     queryFn: ({ signal }) => fetchLocalStats(period, scope, timeZone, signal),
@@ -118,13 +132,16 @@ export function useLocalStats(
 ) {
   const [refreshing, setRefreshing] = useState(false);
 
-  const query = useQuery<LocalStats>({
-    queryKey: localStatsQueryKey(period, scope, timeZone),
-    enabled,
-    staleTime: USAGE_STALE_MS,
-    placeholderData: keepPreviousData,
-    queryFn: ({ signal }) => fetchLocalStats(period, scope, timeZone, signal),
-  });
+  const query = useQuery<LocalStats>(
+    {
+      queryKey: localStatsQueryKey(period, scope, timeZone),
+      enabled,
+      staleTime: USAGE_STALE_MS,
+      placeholderData: keepPreviousData,
+      queryFn: ({ signal }) => fetchLocalStats(period, scope, timeZone, signal),
+    },
+    localQueryClient,
+  );
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
@@ -136,8 +153,13 @@ export function useLocalStats(
         undefined,
         "GET",
       );
-      queryClient.setQueryData(localStatsQueryKey(period, scope, timeZone), fresh);
-      void queryClient.invalidateQueries({ queryKey: ["local-stats-summary"] });
+      localQueryClient.setQueryData(
+        localStatsQueryKey(period, scope, timeZone),
+        fresh,
+      );
+      void localQueryClient.invalidateQueries({
+        queryKey: ["local-stats-summary"],
+      });
     } finally {
       setRefreshing(false);
     }
@@ -147,134 +169,103 @@ export function useLocalStats(
 }
 
 export function useLocalStatsSummary(timeZone: string, enabled: boolean) {
-  return useQuery({
-    queryKey: localStatsSummaryQueryKey(timeZone),
-    enabled,
-    staleTime: USAGE_STALE_MS,
-    placeholderData: keepPreviousData,
-    retry: false,
-    queryFn: ({ signal }) => fetchLocalStatsSummary(timeZone, signal),
-  });
+  return useQuery(
+    {
+      queryKey: localStatsSummaryQueryKey(timeZone),
+      enabled,
+      staleTime: USAGE_STALE_MS,
+      placeholderData: keepPreviousData,
+      retry: false,
+      queryFn: ({ signal }) => fetchLocalStatsSummary(timeZone, signal),
+    },
+    localQueryClient,
+  );
 }
 
 export function useSubscriptionUsage(
   providers: ProviderInfo[],
   enabled = true,
+  now?: number,
 ): {
   subscriptions: Subscription[];
   refreshAll: () => Promise<void>;
 } {
   const probesEnabled = useRuntimeProbesEnabled();
   const active = enabled && probesEnabled;
-  const sources = usageSources(providers);
-  const samples = useQueries({
-    queries: sources.map(({ id, reportsUsage }) => ({
-      queryKey: ["provider-usage", id],
-      enabled: active && !!reportsUsage,
-      queryFn: ({ signal }: { signal: AbortSignal }) =>
-        api<UsageResponse>(
-          `/providers/${encodeURIComponent(id)}/usage`,
-          undefined,
-          "GET",
-          signal,
-        ),
-      staleTime: USAGE_STALE_MS,
-      refetchInterval: active ? MINUTE_MS : false,
-      refetchOnWindowFocus: active,
-      retry: false,
-    })),
-  });
+  const sources = useMemo(() => usageSources(providers), [providers]);
+  const samples = useQueries(
+    {
+      queries: sources.map(({ id, reportsUsage }) => ({
+        queryKey: providerUsageQueryKey(id),
+        enabled: active && !!reportsUsage,
+        queryFn: ({ signal }: { signal: AbortSignal }) =>
+          api<UsageResponse>(
+            `/providers/${encodeURIComponent(id)}/usage`,
+            undefined,
+            "GET",
+            signal,
+          ),
+        staleTime: USAGE_STALE_MS,
+        gcTime: Infinity,
+        refetchInterval: active ? MINUTE_MS : false,
+        refetchOnWindowFocus: active,
+        retry: false,
+      })),
+    },
+    localQueryClient,
+  );
 
   const refreshAll = useCallback(async () => {
     await Promise.all(
       sources
         .filter((s) => s.reportsUsage)
         .map(async (s) => {
+          const key = providerUsageQueryKey(s.id);
           try {
             const data = await api<UsageResponse>(
               `/providers/${encodeURIComponent(s.id)}/usage?refresh=true`,
               undefined,
               "GET",
             );
-            queryClient.setQueryData(["provider-usage", s.id], data);
+            localQueryClient.setQueryData(key, data);
           } catch {
-            void queryClient.invalidateQueries({
-              queryKey: ["provider-usage", s.id],
-            });
+            void localQueryClient.invalidateQueries({ queryKey: key });
           }
         }),
     );
   }, [sources]);
 
   return {
-    subscriptions: resolveSubscriptions(sources, samples),
+    subscriptions: resolveSubscriptions(sources, samples, now),
     refreshAll,
   };
 }
 
 /**
  * Reactively reads already-cached subscription usage for the current host's
- * providers without triggering any CLI probes or network requests. Works on
- * both local hosts (`["provider-usage", id]`) and remote hosts (`peer-usage-overview`).
+ * providers without triggering any CLI probes, network requests, or Query
+ * option mutations. Works on both local hosts (`["provider-usage", id]`)
+ * and remote hosts (`["peer-usage-overview", hostId, timeZone]`).
  */
 export function useCachedProviderUsages(
   providers: readonly ProviderInfo[],
 ): Map<string, ProviderUsage | undefined> {
   const host = useHost();
   const timeZone = useMemo(browserTimeZone, []);
+  const providerIdsKey = JSON.stringify(providers.map((p) => p.id));
 
-  const localResults = useQueries(
-    {
-      queries: host.isRemote
-        ? []
-        : providers.map((p) => ({
-            queryKey: ["provider-usage", p.id] as const,
-            queryFn: () => null as UsageResponse,
-            enabled: false,
-          })),
-    },
-    host.client,
+  const store = useMemo(
+    () =>
+      createCachedProviderUsagesStore(host.client, {
+        hostId: host.id,
+        isRemote: host.isRemote,
+        timeZone,
+        providerIds: JSON.parse(providerIdsKey) as string[],
+      }),
+    [host.client, host.id, host.isRemote, timeZone, providerIdsKey],
   );
 
-  const remoteOverview = useQuery<PeerUsageOverview>(
-    {
-      queryKey: peerUsageOverviewQueryKey(host.id, timeZone),
-      queryFn: () => ({ subscriptions: [], fetchedAt: "" }),
-      enabled: false,
-    },
-    host.client,
-  );
-
-  return useMemo(() => {
-    const map = new Map<string, ProviderUsage | undefined>();
-    if (!host.isRemote) {
-      for (let i = 0; i < providers.length; i++) {
-        const usage = normalizeUsageResponse(localResults[i]?.data);
-        if (usage) map.set(providers[i].id, usage);
-      }
-      return map;
-    }
-    const items = remoteOverview.data?.subscriptions ?? [];
-    for (const item of items) {
-      const usage: ProviderUsage = {
-        windows: item.windows ?? [],
-        sampledAt: item.sampledAt,
-        stale: Boolean(item.stale || item.notice === "last_reading"),
-        accountKey: item.accountKey,
-        accountLabel: item.accountLabel,
-        plan: item.plan,
-      };
-      map.set(item.providerId, usage);
-      for (const id of item.providerIds ?? []) {
-        if (!map.has(id)) map.set(id, usage);
-      }
-    }
-    return map;
-  }, [host.isRemote, providers, localResults, remoteOverview.data]);
-}
-
-export function peerUsageOverviewQueryKey(hostId: string, timeZone: string) {
-  return ["peer-usage-overview", hostId, timeZone] as const;
+  return useSyncExternalStore(store.subscribe, store.getSnapshot);
 }
 
 function isUsageUnsupportedError(error: unknown): boolean {
@@ -318,18 +309,23 @@ async function fetchPeerUsageOverview(
   return data;
 }
 
+function peerUsageOverviewBaseOptions(host: HostRuntime, timeZone: string) {
+  return {
+    queryKey: peerUsageOverviewQueryKey(host.id, timeZone),
+    staleTime: USAGE_STALE_MS,
+    gcTime: Infinity,
+    retry: false as const,
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      fetchPeerUsageOverview(host, timeZone, false, signal),
+  };
+}
+
 export function prefetchPeerUsageOverview(host: HostRuntime, timeZone: string) {
   if (!host.isRemote || !host.node?.online || isExplicitlyUsageUnsupported(host)) {
     return Promise.resolve();
   }
   return host.client
-    .prefetchQuery({
-      queryKey: peerUsageOverviewQueryKey(host.id, timeZone),
-      staleTime: USAGE_STALE_MS,
-      retry: false,
-      queryFn: ({ signal }) =>
-        fetchPeerUsageOverview(host, timeZone, false, signal),
-    })
+    .prefetchQuery(peerUsageOverviewBaseOptions(host, timeZone))
     .catch(() => {});
 }
 
@@ -382,7 +378,7 @@ export function useMultiHostSubscriptionUsage({
     (scope === "all" || resolvedActiveHostId === LOCAL_HOST_ID);
 
   const { subscriptions: localSubscriptions, refreshAll: refreshLocalUsage } =
-    useSubscriptionUsage(providers, localEnabled);
+    useSubscriptionUsage(providers, localEnabled, now);
 
   // Subscribe to remote host descriptor changes (online/offline/name/route/features).
   const [metaTick, setMetaTick] = useState(0);
@@ -453,15 +449,10 @@ export function useMultiHostSubscriptionUsage({
         !unsupported &&
         (scope === "all" || host.id === resolvedActiveHostId);
       const queryOptions = {
-        queryKey: peerUsageOverviewQueryKey(host.id, timeZone),
+        ...peerUsageOverviewBaseOptions(host, timeZone),
         enabled: shouldFetch,
-        staleTime: USAGE_STALE_MS,
-        gcTime: Infinity,
         refetchInterval: shouldFetch ? MINUTE_MS : (false as const),
         refetchOnWindowFocus: shouldFetch,
-        retry: false as const,
-        queryFn: ({ signal }: { signal: AbortSignal }) =>
-          fetchPeerUsageOverview(host, timeZone, false, signal),
       };
 
       const existing = map.get(host.id);
@@ -535,13 +526,22 @@ export function useMultiHostSubscriptionUsage({
                 await refreshLocalUsage();
                 return;
               }
-              await host.client.fetchQuery({
-                queryKey: peerUsageOverviewQueryKey(host.id, timeZone),
-                staleTime: 0,
-                retry: false,
-                queryFn: ({ signal }) =>
-                  fetchPeerUsageOverview(host, timeZone, true, signal),
-              });
+              const queryKey = peerUsageOverviewQueryKey(host.id, timeZone);
+              try {
+                const fresh = await fetchPeerUsageOverview(
+                  host,
+                  timeZone,
+                  true,
+                );
+                host.client.setQueryData(queryKey, fresh);
+              } catch {
+                // Fall back to the canonical non-forced observer query so any
+                // connectivity/unsupported error surfaces cleanly without
+                // overwriting the cached queryFn with refresh=true.
+                await host.client
+                  .invalidateQueries({ queryKey })
+                  .catch(() => {});
+              }
             } catch {
               // Error state is recorded on host.client and surfaced via QueryObserver.
             } finally {
