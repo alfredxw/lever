@@ -2,8 +2,14 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"runtime"
 	"slices"
+	"strings"
+	"time"
 
+	"lever/internal/device"
 	"lever/internal/model"
 	"lever/internal/terminal"
 	"lever/internal/workspace"
@@ -76,6 +82,21 @@ func (a *App) startWorktreeSetupForOwner(ctx context.Context, owner worktreeOwne
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if checkout.Base != "" && checkout.Slot <= 0 {
+		// Release a.mu momentarily only if slot needs DB persistence.
+		a.mu.Unlock()
+		checkout = a.ensureCheckoutSlot(ctx, owner, checkout)
+		a.mu.Lock()
+		if a.closed {
+			return conflict("Backend is shutting down")
+		}
+		if err := a.checkRemoval(scope); err != nil {
+			return err
+		}
+		if err := a.checkCheckoutActivity(ctx, checkout.Path); err != nil {
+			return err
+		}
+	}
 	if a.initializing == nil {
 		a.initializing = make(map[string]bool)
 	}
@@ -87,9 +108,71 @@ func (a *App) startWorktreeSetupForOwner(ctx context.Context, owner worktreeOwne
 		a.mu.Unlock()
 		releaseScope()
 	}
-	started, err := a.Terminals.StartCommand(key, command, checkout.Path, release)
+	extraEnv := WorktreeEnvSlice(WorktreeEnvForCheckout(checkout))
+	started, err := a.Terminals.StartCommandWithEnv(key, command, checkout.Path, extraEnv, release)
 	if started {
 		release = nil
 	}
 	return err
+}
+
+// runBackgroundWorktreeSetup executes a configured repository setup command
+// non-interactively inside a Lever-managed worktree while holding the scope
+// lease and injecting non-secret worktree environment variables.
+func (a *App) runBackgroundWorktreeSetup(ctx context.Context, owner worktreeOwner, checkout model.CopyCheckout, command string, timeout time.Duration) error {
+	checkout = a.ensureCheckoutSlot(ctx, owner, checkout)
+	scope := model.Scope{Roots: []model.Root{{Path: checkout.Path}}}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return context.Canceled
+	}
+	if a.initializing == nil {
+		a.initializing = make(map[string]bool)
+	}
+	a.initializing[checkout.Path] = true
+	releaseScope := a.holdScope(scope)
+	a.mu.Unlock()
+
+	defer func() {
+		a.mu.Lock()
+		delete(a.initializing, checkout.Path)
+		a.mu.Unlock()
+		releaseScope()
+	}()
+
+	setupCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		setupCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	var cmdPath string
+	var args []string
+	if runtime.GOOS == "windows" {
+		cmdPath = os.Getenv("COMSPEC")
+		if cmdPath == "" {
+			cmdPath = "cmd.exe"
+		}
+		args = []string{"/C", command}
+	} else {
+		cmdPath = "/bin/sh"
+		args = []string{"-lc", command}
+	}
+	cmd := device.Command(cmdPath, args...)
+	cmd.Dir = checkout.Path
+	cmd.Env = mergeEnvSlice(device.StripControlPlaneEnv(device.Environment()), WorktreeEnvForCheckout(checkout))
+	out, err := device.OutputCommand(setupCtx, cmd)
+	if err != nil {
+		excerpt := strings.TrimSpace(string(out))
+		if len(excerpt) > 400 {
+			excerpt = excerpt[len(excerpt)-400:]
+		}
+		if excerpt != "" {
+			return fmt.Errorf("Worktree setup command failed: %s", excerpt)
+		}
+		return fmt.Errorf("Worktree setup command failed: %w", err)
+	}
+	return nil
 }

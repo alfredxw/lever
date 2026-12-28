@@ -104,6 +104,7 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 		if err := applyProfile(cmd, in.Provider); err != nil {
 			return err
 		}
+		applyWorkspaceEnv(cmd, in.Provider, in.WorkspaceEnv)
 		cmd.Args = insertCodexShadowArgs(cmd.Args, in.Provider)
 		cmd.Dir = cwd
 		var relay *claudeMCPRelay

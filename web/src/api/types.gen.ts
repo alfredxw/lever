@@ -2585,6 +2585,7 @@ export interface Project extends Scope {
   id: string;
   name: string;
   worktreeSetup?: { [key: string]: string}; // Keyed by the Git common directory.
+  worktreeSyncLocalEnv?: boolean; // Default true: copy ignored .env* files from primary repo into new worktrees.
   changeActions?: ChangeAction[];
   createdAt: string;
   updatedAt: string;
@@ -2618,6 +2619,7 @@ export interface Profile extends Scope {
   maxDelegationDepth?: number /* int */;
   delegationWaitMode?: '' | 'async' | 'auto';
   worktreeSetup?: { [key: string]: string}; // Keyed by the Git common directory.
+  worktreeSyncLocalEnv?: boolean; // Default true: copy ignored .env* files from primary repo into new worktrees.
   changeActions?: ChangeAction[];
   memoryEnabled?: boolean;
   memoryIsolateExternal?: boolean;
@@ -4362,6 +4364,8 @@ export interface CopyCheckout {
   path: string;
   branch: string;
   base?: string; // A base commit denotes a Lever-owned checkout.
+  slot?: number /* int */; // Stable host-unique slot for Lever-owned checkouts (1..N).
+  syncedFiles?: string[]; // Relative ignored .env* files copied from Source on creation.
   error?: string;
 }
 export interface CopyTopic {
@@ -4378,6 +4382,8 @@ export interface CheckoutOptions {
   source: string;
   gitDir: string;
   setup?: string;
+  syncLocalEnv?: boolean;
+  localEnvFiles?: string[];
   rootIds: string[];
   head: string;
   bases: GitCommit[]; // Subject is the local branch name.

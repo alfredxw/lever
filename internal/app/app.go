@@ -668,6 +668,7 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 		}
 		p.Scope = cloneScope(project.Scope)
 		p.WorktreeSetup = cloneSetup(project.WorktreeSetup)
+		p.WorktreeSyncLocalEnv = cloneBoolPtr(project.WorktreeSyncLocalEnv)
 		p.ChangeActions = cloneChangeActions(project.ChangeActions)
 	} else {
 		var existing []model.Root

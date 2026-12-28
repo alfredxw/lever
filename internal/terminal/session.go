@@ -43,6 +43,7 @@ type AttachOptions struct {
 	Generation     string // session generation matching AfterSeq
 	Proto          int    // 0/2 = legacy, 3 = live state frames + server init command
 	InitialCommand string // optional one-shot launch command gated on prompt readiness
+	ExtraEnv       []string
 }
 
 // Summary describes an active or recently exited interactive shell session.
@@ -214,7 +215,14 @@ func (m *Manager) AttachWithOptions(key Key, cwd string, cols, rows int, opts At
 	if hasSaved {
 		launchCwd = resolveRestoredCwd(cwd, saved.Cwd)
 	}
-	cmd, extraEnv := shellCommand(dataDir, defaultShell)
+	cmd, shellEnv := shellCommand(dataDir, defaultShell)
+	var extraEnv []string
+	if len(opts.ExtraEnv) > 0 {
+		extraEnv = append(extraEnv, opts.ExtraEnv...)
+	}
+	if len(shellEnv) > 0 {
+		extraEnv = append(extraEnv, shellEnv...)
+	}
 	s, err := m.startLocked(key, cmd, extraEnv, cwd, launchCwd, cols, rows, lease, true)
 	if err != nil {
 		return nil, nil, false, err
@@ -317,14 +325,20 @@ func (m *Manager) Knows(key Key) bool {
 // StartCommand runs a setup command to completion even without an attached
 // viewer, only starting the cleanup timer after the process exits and detaches.
 func (m *Manager) StartCommand(key Key, command, cwd string, lease func()) (bool, error) {
-	return m.startProcess(key, setupCommand(command), cwd, lease, true)
+	return m.StartCommandWithEnv(key, command, cwd, nil, lease)
+}
+
+// StartCommandWithEnv is like StartCommand and also injects additional
+// non-control-plane environment variables into the setup command process.
+func (m *Manager) StartCommandWithEnv(key Key, command, cwd string, extraEnv []string, lease func()) (bool, error) {
+	return m.startProcess(key, setupCommand(command), extraEnv, cwd, lease, true)
 }
 
 func (m *Manager) StartProcess(key Key, cmd *exec.Cmd, cwd string, lease func()) (bool, error) {
-	return m.startProcess(key, cmd, cwd, lease, false)
+	return m.startProcess(key, cmd, nil, cwd, lease, false)
 }
 
-func (m *Manager) startProcess(key Key, cmd *exec.Cmd, cwd string, lease func(), runToExit bool) (bool, error) {
+func (m *Manager) startProcess(key Key, cmd *exec.Cmd, extraEnv []string, cwd string, lease func(), runToExit bool) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -333,7 +347,7 @@ func (m *Manager) startProcess(key Key, cmd *exec.Cmd, cwd string, lease func(),
 	if m.sessions[key] != nil || time.Now().Before(m.ended[key]) {
 		return false, nil
 	}
-	s, err := m.startLocked(key, cmd, nil, cwd, cwd, 80, 16, lease, false)
+	s, err := m.startLocked(key, cmd, extraEnv, cwd, cwd, 80, 16, lease, false)
 	if err != nil {
 		return false, err
 	}

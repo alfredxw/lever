@@ -28,6 +28,7 @@ export interface ProjectOwnedSnapshot {
   roots: Root[];
   primaryRootId: string;
   worktreeSetup?: Record<string, string>;
+  worktreeSyncLocalEnv?: boolean;
   changeActions?: ChangeAction[];
 }
 
@@ -178,6 +179,7 @@ export function projectContentSignature(
       path: formatPath(root.path.trim()),
     })),
     worktreeSetup: normalizeWorktreeSetup(project.worktreeSetup),
+    worktreeSyncLocalEnv: project.worktreeSyncLocalEnv !== false,
     changeActions: normalizeChangeActionList(project.changeActions),
   });
 }
@@ -185,7 +187,11 @@ export function projectContentSignature(
 export function snapshotProjectFields(
   source: Pick<
     Project,
-    "roots" | "primaryRootId" | "worktreeSetup" | "changeActions"
+    | "roots"
+    | "primaryRootId"
+    | "worktreeSetup"
+    | "worktreeSyncLocalEnv"
+    | "changeActions"
   >,
 ): ProjectOwnedSnapshot {
   return {
@@ -194,6 +200,7 @@ export function snapshotProjectFields(
     worktreeSetup: source.worktreeSetup
       ? { ...source.worktreeSetup }
       : undefined,
+    worktreeSyncLocalEnv: source.worktreeSyncLocalEnv,
     changeActions: source.changeActions
       ? source.changeActions.map((item) => ({ ...item }))
       : undefined,

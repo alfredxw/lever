@@ -21,6 +21,7 @@ type worktreeOwner struct {
 	id            string
 	scope         model.Scope
 	worktreeSetup map[string]string
+	syncLocalEnv  bool
 	archived      bool
 }
 
@@ -58,6 +59,7 @@ func (a *App) agentWorktreeOwner(ctx context.Context, q store.Queryer, agentID s
 				id:            project.ID,
 				scope:         project.Scope,
 				worktreeSetup: project.WorktreeSetup,
+				syncLocalEnv:  project.EffectiveWorktreeSyncLocalEnv(),
 				archived:      agent.Archived,
 			}, nil
 		}
@@ -70,6 +72,7 @@ func (a *App) agentWorktreeOwner(ctx context.Context, q store.Queryer, agentID s
 		id:            agent.ID,
 		scope:         agent.Profile.Scope,
 		worktreeSetup: agent.Profile.WorktreeSetup,
+		syncLocalEnv:  agent.Profile.EffectiveWorktreeSyncLocalEnv(),
 		archived:      agent.Archived,
 	}, nil
 }
@@ -84,6 +87,7 @@ func (a *App) projectWorktreeOwner(ctx context.Context, q store.Queryer, project
 		id:            project.ID,
 		scope:         project.Scope,
 		worktreeSetup: project.WorktreeSetup,
+		syncLocalEnv:  project.EffectiveWorktreeSyncLocalEnv(),
 	}, nil
 }
 
@@ -218,6 +222,7 @@ func (a *App) SaveProject(ctx context.Context, project model.Project) (model.Pro
 			for _, agent := range linked {
 				agent.Profile.Scope = cloneScope(project.Scope)
 				agent.Profile.WorktreeSetup = cloneSetup(project.WorktreeSetup)
+				agent.Profile.WorktreeSyncLocalEnv = cloneBoolPtr(project.WorktreeSyncLocalEnv)
 				agent.Profile.ChangeActions = cloneChangeActions(project.ChangeActions)
 				agent.UpdatedAt = now()
 				if _, err := tx.ExecContext(ctx, "UPDATE agents SET data=? WHERE id=?", store.JSON(agent), agent.ID); err != nil {

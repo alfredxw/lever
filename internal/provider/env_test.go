@@ -358,3 +358,37 @@ func TestHTTPClientForEnvProxy(t *testing.T) {
 		t.Fatalf("expected empty HTTPS_PROXY to override host proxy, got %v, err=%v", bypassed, err)
 	}
 }
+
+func TestApplyWorkspaceEnvRespectsUserOverrideAndLaunchSpec(t *testing.T) {
+	config := model.Provider{
+		ID:   "codex",
+		Type: "codex",
+		Env: map[string]string{
+			"LEVER_PORT_OFFSET": "999",
+		},
+	}
+	cmd := exec.Command("echo")
+	cmd.Env = []string{"PATH=/usr/bin"}
+	if err := applyProfile(cmd, config); err != nil {
+		t.Fatal(err)
+	}
+	wsEnv := map[string]string{
+		"LEVER_SOURCE_ROOT":   "/repo",
+		"LEVER_WORKTREE_SLOT": "2",
+		"LEVER_PORT_OFFSET":   "200",
+	}
+	applyWorkspaceEnv(cmd, config, wsEnv)
+	got := envMap(cmd.Env)
+	if got["LEVER_SOURCE_ROOT"] != "/repo" || got["LEVER_WORKTREE_SLOT"] != "2" {
+		t.Fatalf("expected workspace env injected, got %+v", got)
+	}
+	if got["LEVER_PORT_OFFSET"] != "999" {
+		t.Fatalf("expected explicit Provider.Env override to win, got %q", got["LEVER_PORT_OFFSET"])
+	}
+
+	s1 := newCommonLaunchSpec(Input{Provider: model.Provider{ID: "codex", Type: "codex"}, WorkspaceEnv: map[string]string{"LEVER_WORKTREE_SLOT": "1"}}, "/bin/codex", "/wt1")
+	s2 := newCommonLaunchSpec(Input{Provider: model.Provider{ID: "codex", Type: "codex"}, WorkspaceEnv: map[string]string{"LEVER_WORKTREE_SLOT": "2"}}, "/bin/codex", "/wt1")
+	if reflect.DeepEqual(s1, s2) {
+		t.Fatal("expected commonLaunchSpec to differentiate distinct WorkspaceEnv values")
+	}
+}

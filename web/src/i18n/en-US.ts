@@ -5507,6 +5507,15 @@ export const enUS = {
   "worktrees.new": "New worktree",
   "worktrees.setupCommands": "Worktree setup commands",
   "worktrees.setupFor": "Setup command for {{name}}",
+  "worktrees.syncLocalEnvTitle": "Copy local .env* files automatically",
+  "worktrees.syncLocalEnvHint":
+    "When creating a Git worktree, copy gitignored .env and .env.* files from the primary checkout without overwriting tracked files.",
+  "worktrees.setupEnvHint": "Available in setup commands, terminals, and Agent processes:",
+  "worktrees.willSyncEnvFiles": "Will copy local files: {{files}}",
+  "worktrees.syncedEnvFiles": "Synced local files: {{files}}",
+  "worktrees.slotBadge": "Slot #{{slot}} · +{{offset}}",
+  "worktrees.slotTooltip":
+    "LEVER_WORKTREE_SLOT={{slot}}, LEVER_PORT_OFFSET={{offset}} (offset local ports to avoid parallel collisions)",
   "worktrees.runSetup": "Run setup command",
   "worktrees.createAndSetup": "Create and set up",
   "worktrees.settingUp": "Running setup",

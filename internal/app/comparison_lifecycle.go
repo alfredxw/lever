@@ -7,14 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"lever/internal/device"
 	"lever/internal/model"
 	"lever/internal/store"
 	"lever/internal/workspace"
@@ -280,7 +277,7 @@ func (a *App) prepareComparisonSlot(ctx context.Context, comparisonID, chatID st
 		if setupCmd == "" {
 			continue
 		}
-		if err := a.runComparisonWorktreeSetup(ctx, checkout.Path, setupCmd); err != nil {
+		if err := a.runBackgroundWorktreeSetup(ctx, slot.owner, checkout, setupCmd, comparisonSetupTimeout); err != nil {
 			if ctx.Err() != nil {
 				return
 			}
@@ -313,59 +310,6 @@ func (a *App) prepareComparisonSlot(ctx context.Context, comparisonID, chatID st
 			slog.Error("pause comparison Topic queue", "session", slot.sessionID, "error", perr)
 		}
 	}
-}
-
-func (a *App) runComparisonWorktreeSetup(ctx context.Context, checkoutPath, command string) error {
-	scope := model.Scope{Roots: []model.Root{{Path: checkoutPath}}}
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return context.Canceled
-	}
-	if a.initializing == nil {
-		a.initializing = make(map[string]bool)
-	}
-	a.initializing[checkoutPath] = true
-	releaseScope := a.holdScope(scope)
-	a.mu.Unlock()
-
-	defer func() {
-		a.mu.Lock()
-		delete(a.initializing, checkoutPath)
-		a.mu.Unlock()
-		releaseScope()
-	}()
-
-	setupCtx, cancel := context.WithTimeout(ctx, comparisonSetupTimeout)
-	defer cancel()
-
-	var cmdPath string
-	var args []string
-	if runtime.GOOS == "windows" {
-		cmdPath = os.Getenv("COMSPEC")
-		if cmdPath == "" {
-			cmdPath = "cmd.exe"
-		}
-		args = []string{"/C", command}
-	} else {
-		cmdPath = "/bin/sh"
-		args = []string{"-lc", command}
-	}
-	cmd := device.Command(cmdPath, args...)
-	cmd.Dir = checkoutPath
-	cmd.Env = device.StripControlPlaneEnv(device.Environment())
-	out, err := device.OutputCommand(setupCtx, cmd)
-	if err != nil {
-		excerpt := strings.TrimSpace(string(out))
-		if len(excerpt) > 400 {
-			excerpt = excerpt[len(excerpt)-400:]
-		}
-		if excerpt != "" {
-			return fmt.Errorf("Worktree setup command failed: %s", excerpt)
-		}
-		return fmt.Errorf("Worktree setup command failed: %w", err)
-	}
-	return nil
 }
 
 func (a *App) failComparisonSlot(comparisonID, chatID string, slot preparedComparisonSlot, message string) {

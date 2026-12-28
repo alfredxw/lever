@@ -366,13 +366,18 @@ type Scope struct {
 // Project is a named, shareable Scope (directories and worktree setup) that
 // multiple Agents and Sessions can reference.
 type Project struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Scope         `tstype:",extends"`
-	WorktreeSetup map[string]string `json:"worktreeSetup,omitempty"` // Keyed by the Git common directory.
-	ChangeActions []ChangeAction    `json:"changeActions,omitempty"`
-	CreatedAt     string            `json:"createdAt"`
-	UpdatedAt     string            `json:"updatedAt"`
+	ID                   string `json:"id"`
+	Name                 string `json:"name"`
+	Scope                `tstype:",extends"`
+	WorktreeSetup        map[string]string `json:"worktreeSetup,omitempty"`        // Keyed by the Git common directory.
+	WorktreeSyncLocalEnv *bool             `json:"worktreeSyncLocalEnv,omitempty"` // Default true: copy ignored .env* files from primary repo into new worktrees.
+	ChangeActions        []ChangeAction    `json:"changeActions,omitempty"`
+	CreatedAt            string            `json:"createdAt"`
+	UpdatedAt            string            `json:"updatedAt"`
+}
+
+func (p Project) EffectiveWorktreeSyncLocalEnv() bool {
+	return p.WorktreeSyncLocalEnv == nil || *p.WorktreeSyncLocalEnv
 }
 
 // ModelTarget pins a connection and model, never a permission or workspace.
@@ -403,11 +408,16 @@ type Profile struct {
 	AllowRemoteDelegation    *bool                 `json:"allowRemoteDelegation,omitempty"`
 	MaxDelegationDepth       int                   `json:"maxDelegationDepth,omitempty"`
 	DelegationWaitMode       DelegationWaitMode    `json:"delegationWaitMode,omitempty" tstype:"'' | 'async' | 'auto'"`
-	WorktreeSetup            map[string]string     `json:"worktreeSetup,omitempty"` // Keyed by the Git common directory.
+	WorktreeSetup            map[string]string     `json:"worktreeSetup,omitempty"`        // Keyed by the Git common directory.
+	WorktreeSyncLocalEnv     *bool                 `json:"worktreeSyncLocalEnv,omitempty"` // Default true: copy ignored .env* files from primary repo into new worktrees.
 	ChangeActions            []ChangeAction        `json:"changeActions,omitempty"`
 	MemoryEnabled            *bool                 `json:"memoryEnabled,omitempty"`
 	MemoryIsolateExternal    *bool                 `json:"memoryIsolateExternal,omitempty"`
 	DisableNativeMemory      bool                  `json:"disableNativeMemory,omitempty"`
+}
+
+func (p Profile) EffectiveWorktreeSyncLocalEnv() bool {
+	return p.WorktreeSyncLocalEnv == nil || *p.WorktreeSyncLocalEnv
 }
 
 func (p Profile) EffectiveMemoryEnabled() bool {

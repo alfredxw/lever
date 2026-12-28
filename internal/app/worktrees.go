@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -180,6 +181,13 @@ SELECT 1 FROM worktrees WHERE path=? AND (agent_id!=? OR source!=? OR COALESCE(j
 		if reserved {
 			return checkout, conflict("The planned worktree path is already registered")
 		}
+		if checkout.Slot <= 0 {
+			slot, err := allocateWorktreeSlotTx(ctx, q)
+			if err != nil {
+				return checkout, err
+			}
+			checkout.Slot = slot
+		}
 	}
 	return registerCheckoutForOwner(ctx, q, owner, checkout)
 }
@@ -242,6 +250,10 @@ func (a *App) workingCopyOptionsForOwner(ctx context.Context, owner worktreeOwne
 		slot := i + 1
 		repo.Head, repo.Bases, repo.Existing = head, bases, existing
 		repo.Setup = owner.worktreeSetup[repo.GitDir]
+		repo.SyncLocalEnv = owner.syncLocalEnv
+		if owner.syncLocalEnv {
+			repo.LocalEnvFiles = workspace.ListIgnoredEnvFiles(ctx, repo.Source)
+		}
 		repo.NewPath = filepath.Join(dir, "worktrees", id, fmt.Sprintf("%d-%s", slot, filepath.Base(repo.Source)))
 		repo.NewBranch = workspace.ManagedWorktreeBranch("", id, slot)
 		options.Groups = append(options.Groups, repo)
@@ -399,9 +411,23 @@ func (a *App) prepareCheckoutForOwner(ctx context.Context, owner worktreeOwner, 
 		checkout.Error = err.Error()
 	} else {
 		checkout.Ready, checkout.Error = true, ""
+		if checkout.Base != "" && owner.syncLocalEnv {
+			synced, syncErr := workspace.SyncIgnoredEnvFiles(ctx, checkout.Source, checkout.Path)
+			if syncErr != nil {
+				slog.Warn("sync local env files into worktree", "source", checkout.Source, "worktree", checkout.Path, "error", syncErr)
+			}
+			if len(synced) > 0 {
+				checkout.SyncedFiles = synced
+			}
+		}
 	}
 	writeCtx := context.WithoutCancel(ctx)
 	err := a.Store.Write(writeCtx, func(tx *sql.Tx) error {
+		if checkout.Base != "" && checkout.Slot <= 0 {
+			if slot, err := allocateWorktreeSlotTx(writeCtx, tx); err == nil {
+				checkout.Slot = slot
+			}
+		}
 		if err := updateCheckoutForOwner(writeCtx, tx, owner, checkout); err != nil {
 			return err
 		}

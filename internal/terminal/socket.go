@@ -15,6 +15,7 @@ import (
 
 type SocketOptions struct {
 	Shell, OutputOnly bool
+	ExtraEnv          []string
 	CheckOrigin       func(*http.Request) bool
 	Allowed           func(context.Context) bool
 }
@@ -73,6 +74,7 @@ func (m *Manager) ServeSocket(w http.ResponseWriter, r *http.Request, key Key, c
 		Generation:     query.Get("generation"),
 		Proto:          proto,
 		InitialCommand: query.Get("initialCommand"),
+		ExtraEnv:       options.ExtraEnv,
 	}
 	session, viewer, started, err := m.AttachWithOptions(key, cwd, cols, rows, attachOpts, release)
 	if err != nil {

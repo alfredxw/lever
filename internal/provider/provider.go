@@ -79,9 +79,10 @@ type Input struct {
 	NativeSubagentModel                            string
 	DelegationAllowWait                            bool
 	DisableWriteTools                              bool
-	MaxPermissionMode                              string `json:",omitempty"`
-	LeverDataDir                                   string `json:",omitempty"`
-	ForkSourceNativeID                             string `json:",omitempty"`
+	MaxPermissionMode                              string            `json:",omitempty"`
+	LeverDataDir                                   string            `json:",omitempty"`
+	WorkspaceEnv                                   map[string]string `json:",omitempty"`
+	ForkSourceNativeID                             string            `json:",omitempty"`
 	Recovery                                       *Recovery
 }
 

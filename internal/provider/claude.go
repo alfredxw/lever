@@ -379,6 +379,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 			}
 			return err
 		}
+		applyWorkspaceEnv(cmd, in.Provider, in.WorkspaceEnv)
 		if in.NativeSubagentModel != "" {
 			cmd.Env = setEnv(cmd.Env, "CLAUDE_CODE_SUBAGENT_MODEL="+in.NativeSubagentModel, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1")
 		}

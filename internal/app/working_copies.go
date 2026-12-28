@@ -237,6 +237,7 @@ func (a *App) selectGroupForTarget(ctx context.Context, q store.Queryer, agent m
 		id:            agent.ID,
 		scope:         agent.Profile.Scope,
 		worktreeSetup: agent.Profile.WorktreeSetup,
+		syncLocalEnv:  agent.Profile.EffectiveWorktreeSyncLocalEnv(),
 		archived:      agent.Archived,
 	}, id)
 }

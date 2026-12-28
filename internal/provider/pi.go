@@ -28,6 +28,9 @@ func startPi(path string, config model.Provider, cwd string, extraEnv []string, 
 	if err := applyProfile(cmd, config); err != nil {
 		return nil, err
 	}
+	if cliInput != nil {
+		applyWorkspaceEnv(cmd, config, cliInput.WorkspaceEnv)
+	}
 	if len(extraEnv) > 0 {
 		cmd.Env = replaceEnv(cmd.Env, extraEnv)
 	}

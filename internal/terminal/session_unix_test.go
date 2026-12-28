@@ -693,3 +693,55 @@ func TestColdHistoryPersistsAcrossRestartAndClearsOnTerminate(t *testing.T) {
 		t.Fatal("expected Terminate to delete persisted cold history")
 	}
 }
+
+func TestStartCommandWithEnvAndShellExtraEnvInjectsWorktreeVars(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HISTFILE", "/dev/null")
+	t.Setenv("LEVER_EXECUTION_TOKEN", "should-be-stripped")
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "env.txt")
+	m := &Manager{grace: 80 * time.Millisecond}
+	defer m.Close()
+
+	done := make(chan struct{})
+	key := Key{Agent: "a", Worktree: "w1", ID: "setup-env"}
+	extra := []string{
+		"LEVER_SOURCE_ROOT=/tmp/main-repo",
+		"LEVER_WORKTREE_SLOT=3",
+		"LEVER_PORT_OFFSET=300",
+	}
+	script := `printf '%s|%s|%s|%s' "$LEVER_SOURCE_ROOT" "$LEVER_WORKTREE_SLOT" "$LEVER_PORT_OFFSET" "${LEVER_EXECUTION_TOKEN:-}" > ` + outPath
+	started, err := m.StartCommandWithEnv(key, script, dir, extra, func() { close(done) })
+	if err != nil || !started {
+		t.Fatalf("StartCommandWithEnv: started=%v err=%v", started, err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartCommandWithEnv did not complete in time")
+	}
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "/tmp/main-repo|3|300|" {
+		t.Fatalf("unexpected setup env output: %q", string(raw))
+	}
+
+	// Interactive shell attached with ExtraEnv must also expose worktree vars.
+	shellKey := Key{Agent: "a", Conversation: "s1", ID: "shell-env"}
+	sess, viewer, started, err := m.AttachWithOptions(shellKey, dir, 90, 24, AttachOptions{
+		Start:      true,
+		ClientID:   "desk",
+		ClientType: "desktop",
+		ExtraEnv:   extra,
+	}, nil)
+	if err != nil || !started || sess == nil {
+		t.Fatalf("AttachWithOptions: s=%v started=%v err=%v", sess, started, err)
+	}
+	if !sess.Input(t.Context(), viewer, []byte("printf 'WT=%s|%s|%s\\n' \"$LEVER_SOURCE_ROOT\" \"$LEVER_WORKTREE_SLOT\" \"$LEVER_PORT_OFFSET\"\r")) {
+		t.Fatal("Input failed")
+	}
+	readUntilText(t, sess, viewer, "WT=/tmp/main-repo|3|300")
+}

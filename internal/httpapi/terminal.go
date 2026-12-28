@@ -154,5 +154,14 @@ const (
 )
 
 func (s *Server) terminalSocket(w http.ResponseWriter, r *http.Request, key terminal.Key, cwd string, release func(), scopeErr error, mode terminalMode) {
-	s.App.Terminals.ServeSocket(w, r, key, cwd, release, scopeErr, terminal.SocketOptions{Shell: mode == shellTerminal, OutputOnly: mode == outputTerminal, CheckOrigin: func(r *http.Request) bool { return s.allowsOrigin(r.Header.Get("Origin")) }})
+	var extraEnv []string
+	if mode == shellTerminal && scopeErr == nil && cwd != "" {
+		extraEnv = app.WorktreeEnvSlice(s.App.WorktreeEnvForPath(r.Context(), cwd).Env)
+	}
+	s.App.Terminals.ServeSocket(w, r, key, cwd, release, scopeErr, terminal.SocketOptions{
+		Shell:       mode == shellTerminal,
+		OutputOnly:  mode == outputTerminal,
+		ExtraEnv:    extraEnv,
+		CheckOrigin: func(r *http.Request) bool { return s.allowsOrigin(r.Header.Get("Origin")) },
+	})
 }

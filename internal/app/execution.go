@@ -190,15 +190,19 @@ func (e *execution) signalItemWake() {
 }
 
 func (e *execution) providerInput(run model.Run) provider.Input {
+	wsInfo := e.app.WorktreeEnvForScope(e.ctx, e.session.Scope)
 	input := provider.Input{
 		Provider: e.provider, Session: e.session, Profile: e.profile, ProfileUpdatedAt: e.profileUpdatedAt,
 		Skills: e.skills, RunID: run.ID, Text: runPrompt(run),
 		Assets: filepath.Join(e.app.Store.Dir, "sessions", e.session.ID), Selection: run.Selection,
 		References: run.References, Steers: e.steers, Recovery: e.recovery, ChannelPrompt: run.ChannelPrompt,
 		DisableWriteTools: run.DisableWriteTools, MaxPermissionMode: run.MaxPermissionMode,
-		LeverDataDir: e.app.Store.Dir,
+		LeverDataDir: e.app.Store.Dir, WorkspaceEnv: wsInfo.Env,
 	}
 	var directives []string
+	if wsPrompt := WorktreePromptDirective(wsInfo); wsPrompt != "" {
+		directives = append(directives, wsPrompt)
+	}
 	if prompt := e.mainAgentPrompt(false); prompt != "" {
 		directives = append(directives, prompt)
 	} else if run.LocalDelegation && e.session.Opening != nil && e.session.Opening.AutoCreated {

@@ -165,6 +165,7 @@ function profileContentSignature(agent: Agent, homeDir: string) {
       memoryIsolateExternal: rest.profile.memoryIsolateExternal !== false,
       disableNativeMemory: !!rest.profile.disableNativeMemory,
       worktreeSetup,
+      worktreeSyncLocalEnv: rest.profile.worktreeSyncLocalEnv !== false,
       changeActions: normalizeChangeActionList(rest.profile.changeActions),
     },
   });
@@ -239,6 +240,7 @@ function rebaseProfileDraft(draft: Agent, previous: Agent, latest: Agent) {
       roots,
       primaryRootId,
       worktreeSetup,
+      worktreeSyncLocalEnv,
       changeActions,
       ...settings
     } = profile;
@@ -253,7 +255,13 @@ function rebaseProfileDraft(draft: Agent, previous: Agent, latest: Agent) {
       settings,
       scope: sameSharedProject
         ? undefined
-        : { roots, primaryRootId, worktreeSetup, changeActions },
+        : {
+            roots,
+            primaryRootId,
+            worktreeSetup,
+            worktreeSyncLocalEnv: worktreeSyncLocalEnv !== false,
+            changeActions,
+          },
     });
   };
   if (contents(previous) !== contents(latest)) return latest;
@@ -297,6 +305,7 @@ function rebaseProfileDraft(draft: Agent, previous: Agent, latest: Agent) {
             roots: latest.profile.roots,
             primaryRootId: latest.profile.primaryRootId,
             worktreeSetup: latest.profile.worktreeSetup,
+            worktreeSyncLocalEnv: latest.profile.worktreeSyncLocalEnv,
             changeActions: latest.profile.changeActions,
           })
         : {}),
@@ -559,6 +568,9 @@ export function Profile({
   const activeWorktreeSetup = activeProject
     ? activeProject.worktreeSetup
     : p.worktreeSetup;
+  const activeWorktreeSyncLocalEnv = activeProject
+    ? activeProject.worktreeSyncLocalEnv !== false
+    : p.worktreeSyncLocalEnv !== false;
   const activeChangeActions = activeProject
     ? (activeProject.changeActions ?? [])
     : (p.changeActions ?? []);
@@ -732,7 +744,9 @@ export function Profile({
       JSON.stringify(previous.profile.roots) !==
         JSON.stringify(saved.profile.roots) ||
       JSON.stringify(previous.profile.worktreeSetup ?? {}) !==
-        JSON.stringify(saved.profile.worktreeSetup ?? {});
+        JSON.stringify(saved.profile.worktreeSetup ?? {}) ||
+      (previous.profile.worktreeSyncLocalEnv !== false) !==
+        (saved.profile.worktreeSyncLocalEnv !== false);
     if (scopeChanged) {
       void queryClient.invalidateQueries({ queryKey: copyKey(saved.id) });
       void queryClient.invalidateQueries({
@@ -1020,6 +1034,7 @@ export function Profile({
         worktreeSetup: Object.keys(cleanedSetup).length
           ? cleanedSetup
           : undefined,
+        worktreeSyncLocalEnv: activeWorktreeSyncLocalEnv ? undefined : false,
         changeActions: activeChangeActions.length
           ? activeChangeActions.map((item) => ({ ...item }))
           : undefined,
@@ -3578,6 +3593,18 @@ export function Profile({
                                 ownerId={worktreeOwnerId}
                                 owner={worktreeOwner}
                                 commands={activeWorktreeSetup ?? {}}
+                                syncLocalEnv={activeWorktreeSyncLocalEnv}
+                                onSyncLocalEnvChange={(enabled) =>
+                                  updateScopeFields(
+                                    {
+                                      worktreeSyncLocalEnv: enabled
+                                        ? undefined
+                                        : false,
+                                    },
+                                    "immediate",
+                                    false,
+                                  )
+                                }
                                 onChange={(worktreeSetup) =>
                                   updateScopeFields(
                                     { worktreeSetup },

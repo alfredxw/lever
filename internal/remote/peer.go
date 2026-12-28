@@ -2108,6 +2108,7 @@ func sanitizePeerWorkingCopies(copies []model.WorkingCopy, allowWorkspace bool) 
 			for j, c := range wc.Checkouts {
 				c.Path = ""
 				c.GitDir = ""
+				c.SyncedFiles = nil
 				if c.Source != "" {
 					c.Source = filepath.Base(c.Source)
 				}

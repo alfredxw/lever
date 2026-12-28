@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,8 @@ const (
 	WorktreeTrashDirName      = ".trash"
 	maxUniqueIgnoredEnvReport = 10
 	maxEnvCompareBytes        = 1 << 20 // 1 MiB
+	maxSyncedEnvFiles         = 64
+	maxSyncedEnvTotalBytes    = 8 << 20 // 8 MiB
 )
 
 var (
@@ -373,6 +376,149 @@ func readBoundedRegularFile(path string, maxBytes int64) ([]byte, bool) {
 		return nil, false
 	}
 	return data, true
+}
+
+func hasSymlinkSegment(root, rel string) bool {
+	if !filepath.IsLocal(rel) {
+		return true
+	}
+	cur := root
+	for seg := range strings.SplitSeq(filepath.ToSlash(rel), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false
+			}
+			return true
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ListIgnoredEnvFiles returns sorted repo-relative paths of gitignored local
+// .env / .env.* regular files eligible to be copied into a newly created
+// worktree. Large dependency/build directories, symlinks, and oversized files
+// are excluded.
+func ListIgnoredEnvFiles(ctx context.Context, repoRoot string) []string {
+	out, err := gitReadOnly(ctx, repoRoot, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	var files []string
+	var totalBytes int64
+	for raw := range bytes.SplitSeq(out, []byte{0}) {
+		if len(raw) == 0 {
+			continue
+		}
+		rel := string(raw)
+		if !filepath.IsLocal(rel) || !isIgnoredEnvCandidate(rel) {
+			continue
+		}
+		if hasSymlinkSegment(repoRoot, rel) {
+			continue
+		}
+		srcFile := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		info, err := os.Lstat(srcFile)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxEnvCompareBytes {
+			continue
+		}
+		if len(files) >= maxSyncedEnvFiles || totalBytes+info.Size() > maxSyncedEnvTotalBytes {
+			break
+		}
+		totalBytes += info.Size()
+		files = append(files, filepath.ToSlash(rel))
+	}
+	slices.Sort(files)
+	return files
+}
+
+// SyncIgnoredEnvFiles copies gitignored local .env / .env.* files from
+// sourceRoot into worktreePath without overwriting existing files or following
+// symlinks. It returns the sorted repo-relative paths that were newly copied.
+func SyncIgnoredEnvFiles(ctx context.Context, sourceRoot, worktreePath string) ([]string, error) {
+	if sourceRoot == "" || worktreePath == "" || sameWorktreePath(sourceRoot, worktreePath) {
+		return nil, nil
+	}
+	candidates := ListIgnoredEnvFiles(ctx, sourceRoot)
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	var synced []string
+	var firstErr error
+	for _, rel := range candidates {
+		if ctx.Err() != nil {
+			return synced, ctx.Err()
+		}
+		if hasSymlinkSegment(sourceRoot, rel) || hasSymlinkSegment(worktreePath, rel) {
+			continue
+		}
+		srcFile := filepath.Join(sourceRoot, filepath.FromSlash(rel))
+		dstFile := filepath.Join(worktreePath, filepath.FromSlash(rel))
+		if _, err := os.Lstat(dstFile); err == nil {
+			// Never overwrite tracked or already-present files in the worktree.
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		info, err := os.Lstat(srcFile)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxEnvCompareBytes {
+			continue
+		}
+		data, ok := readBoundedRegularFile(srcFile, maxEnvCompareBytes)
+		if !ok {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dstFile), 0o755); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if hasSymlinkSegment(worktreePath, rel) {
+			continue
+		}
+		mode := info.Mode().Perm() & 0o666
+		if mode&0o600 == 0 {
+			mode = 0o600
+		}
+		f, err := os.OpenFile(dstFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		_, writeErr := f.Write(data)
+		closeErr := f.Close()
+		if writeErr != nil || closeErr != nil {
+			_ = os.Remove(dstFile)
+			if firstErr == nil {
+				if writeErr != nil {
+					firstErr = writeErr
+				} else {
+					firstErr = closeErr
+				}
+			}
+			continue
+		}
+		// Preserve tight permissions (e.g. 0600) independent of process umask.
+		_ = os.Chmod(dstFile, mode)
+		synced = append(synced, rel)
+	}
+	return synced, firstErr
 }
 
 func findUniqueIgnoredEnvFiles(ctx context.Context, sourceRoot, worktreePath string) []string {

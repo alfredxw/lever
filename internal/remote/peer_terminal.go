@@ -158,7 +158,8 @@ func (q *peerRequest) terminal(w http.ResponseWriter, r *http.Request) (any, err
 	// Share the same terminal namespace as local desktop sessions so Desktop,
 	// Hub Web, and Mobile can discover, observe, and seamlessly reattach.
 	key := terminal.Key{Agent: agent, Conversation: session, ID: id}
-	q.host.App.Terminals.ServeSocket(w, r, key, root, release, nil, terminal.SocketOptions{Shell: true, CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" }, Allowed: func(ctx context.Context) bool {
+	extraEnv := app.WorktreeEnvSlice(q.host.App.WorktreeEnvForPath(r.Context(), root).Env)
+	q.host.App.Terminals.ServeSocket(w, r, key, root, release, nil, terminal.SocketOptions{Shell: true, ExtraEnv: extraEnv, CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" }, Allowed: func(ctx context.Context) bool {
 		policy, e := q.host.peerPolicy(ctx, q.actor)
 		if e != nil || !policy.level.Allows(p.AccessAdmin) || policy.readOnly {
 			return false

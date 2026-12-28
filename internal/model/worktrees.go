@@ -22,15 +22,17 @@ type WorkingCopy struct {
 }
 
 type CopyCheckout struct {
-	ID     string `json:"id"`
-	Name   string `json:"name,omitempty"`
-	Ready  bool   `json:"ready"`
-	Source string `json:"source"`
-	GitDir string `json:"gitDir"`
-	Path   string `json:"path"`
-	Branch string `json:"branch"`
-	Base   string `json:"base,omitempty"` // A base commit denotes a Lever-owned checkout.
-	Error  string `json:"error,omitempty"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name,omitempty"`
+	Ready       bool     `json:"ready"`
+	Source      string   `json:"source"`
+	GitDir      string   `json:"gitDir"`
+	Path        string   `json:"path"`
+	Branch      string   `json:"branch"`
+	Base        string   `json:"base,omitempty"`        // A base commit denotes a Lever-owned checkout.
+	Slot        int      `json:"slot,omitempty"`        // Stable host-unique slot for Lever-owned checkouts (1..N).
+	SyncedFiles []string `json:"syncedFiles,omitempty"` // Relative ignored .env* files copied from Source on creation.
+	Error       string   `json:"error,omitempty"`
 }
 
 type CopyTopic struct {
@@ -47,15 +49,17 @@ type CopyOptions struct {
 }
 
 type CheckoutOptions struct {
-	Source    string        `json:"source"`
-	GitDir    string        `json:"gitDir"`
-	Setup     string        `json:"setup,omitempty"`
-	RootIDs   []string      `json:"rootIds"`
-	Head      string        `json:"head"`
-	Bases     []GitCommit   `json:"bases"` // Subject is the local branch name.
-	Existing  []GitCheckout `json:"existing"`
-	NewPath   string        `json:"newPath"`
-	NewBranch string        `json:"newBranch"`
+	Source        string        `json:"source"`
+	GitDir        string        `json:"gitDir"`
+	Setup         string        `json:"setup,omitempty"`
+	SyncLocalEnv  bool          `json:"syncLocalEnv,omitempty"`
+	LocalEnvFiles []string      `json:"localEnvFiles,omitempty"`
+	RootIDs       []string      `json:"rootIds"`
+	Head          string        `json:"head"`
+	Bases         []GitCommit   `json:"bases"` // Subject is the local branch name.
+	Existing      []GitCheckout `json:"existing"`
+	NewPath       string        `json:"newPath"`
+	NewBranch     string        `json:"newBranch"`
 }
 
 type GitCheckout struct {

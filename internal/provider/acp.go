@@ -171,6 +171,9 @@ func openACPOptions(ctx context.Context, config model.Provider, cwd string, sink
 			cmd.Env = applyDSHPermissionEnv(cmd.Env, permission)
 		}
 	}
+	if wsEnv := workspaceEnvFromContext(ctx); len(wsEnv) > 0 {
+		applyWorkspaceEnv(cmd, config, wsEnv)
+	}
 	if spec, ok := agentCLIEnvFromContext(ctx); ok {
 		applyAgentCLIEnv(cmd, spec)
 	}
@@ -820,6 +823,9 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 		}
 		if cliSpec != nil {
 			openCtx = withAgentCLIEnv(openCtx, *cliSpec)
+		}
+		if len(in.WorkspaceEnv) > 0 {
+			openCtx = withWorkspaceEnv(openCtx, in.WorkspaceEnv)
 		}
 		var openErr error
 		c, openErr = openACP(openCtx, in.Provider, cwd, sink, in.Selection.Permission)

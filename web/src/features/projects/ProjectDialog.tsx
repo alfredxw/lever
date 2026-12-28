@@ -101,6 +101,7 @@ export function ProjectDialog({
   const [roots, setRoots] = useState<Root[]>([]);
   const [primaryRootId, setPrimaryRootId] = useState("");
   const [worktreeSetup, setWorktreeSetup] = useState<Record<string, string>>({});
+  const [worktreeSyncLocalEnv, setWorktreeSyncLocalEnv] = useState(true);
   const [changeActions, setChangeActions] = useState<ChangeAction[]>([]);
   const [enteringPath, setEnteringPath] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -113,6 +114,7 @@ export function ProjectDialog({
         roots,
         primaryRootId,
         worktreeSetup: Object.keys(worktreeSetup).length ? worktreeSetup : undefined,
+        worktreeSyncLocalEnv: worktreeSyncLocalEnv ? undefined : false,
         changeActions: changeActions.length ? changeActions : undefined,
         createdAt: project?.createdAt ?? "",
         updatedAt: project?.updatedAt ?? "",
@@ -174,6 +176,7 @@ export function ProjectDialog({
       setRoots(project.roots.map((r) => ({ ...r })));
       setPrimaryRootId(project.primaryRootId);
       setWorktreeSetup({ ...(project.worktreeSetup ?? {}) });
+      setWorktreeSyncLocalEnv(project.worktreeSyncLocalEnv !== false);
       setChangeActions(
         (project.changeActions ?? []).map((item) => ({ ...item })),
       );
@@ -188,6 +191,7 @@ export function ProjectDialog({
       setRoots(initial.roots);
       setPrimaryRootId(initial.primaryRootId);
       setWorktreeSetup({ ...(initialWorktreeSetup ?? {}) });
+      setWorktreeSyncLocalEnv(true);
       setChangeActions(
         (initialChangeActions ?? []).map((item) => ({ ...item })),
       );
@@ -463,6 +467,8 @@ export function ProjectDialog({
                   owner="project"
                   formId={formId}
                   commands={worktreeSetup}
+                  syncLocalEnv={worktreeSyncLocalEnv}
+                  onSyncLocalEnvChange={setWorktreeSyncLocalEnv}
                   onChange={setWorktreeSetup}
                 />
               </CollapsibleContent>

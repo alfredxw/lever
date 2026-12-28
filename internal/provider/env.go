@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"net/http"
@@ -126,6 +127,49 @@ func applyConfiguredEnv(cmd *exec.Cmd, config model.Provider) {
 		})
 	}
 	cmd.Env = setEnv(cmd.Env, extra...)
+}
+
+type workspaceEnvContextKey struct{}
+
+func withWorkspaceEnv(ctx context.Context, env map[string]string) context.Context {
+	if len(env) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, workspaceEnvContextKey{}, maps.Clone(env))
+}
+
+func workspaceEnvFromContext(ctx context.Context) map[string]string {
+	if ctx == nil {
+		return nil
+	}
+	env, _ := ctx.Value(workspaceEnvContextKey{}).(map[string]string)
+	return env
+}
+
+// applyWorkspaceEnv injects non-secret worktree environment variables into a
+// runtime subprocess while letting explicit user-configured Provider.Env keys
+// take precedence.
+func applyWorkspaceEnv(cmd *exec.Cmd, config model.Provider, workspaceEnv map[string]string) {
+	if len(workspaceEnv) == 0 {
+		return
+	}
+	extra := make([]string, 0, len(workspaceEnv))
+	for _, key := range slices.Sorted(maps.Keys(workspaceEnv)) {
+		overridden := false
+		for userKey := range config.Env {
+			if sameEnvKey(userKey, key) {
+				overridden = true
+				break
+			}
+		}
+		if overridden {
+			continue
+		}
+		extra = append(extra, key+"="+workspaceEnv[key])
+	}
+	if len(extra) > 0 {
+		cmd.Env = setEnv(cmd.Env, extra...)
+	}
 }
 
 func configuredProxyEnv(env map[string]string, upper, lower string) (string, bool) {

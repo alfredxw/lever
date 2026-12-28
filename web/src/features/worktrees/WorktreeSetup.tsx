@@ -6,6 +6,7 @@ import { ErrorNotice, Loading } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Field, FieldGroup } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import type { TerminalResult } from "@/features/terminal/TerminalPane";
 import { directoryName } from "@/lib/paths";
 import {
@@ -308,6 +309,8 @@ export function WorktreeSetupFields({
   owner = "agent",
   formId,
   commands,
+  syncLocalEnv,
+  onSyncLocalEnvChange,
   onChange,
   onFlush,
 }: {
@@ -315,6 +318,8 @@ export function WorktreeSetupFields({
   owner?: WorktreeOwner;
   formId?: string;
   commands: Record<string, string>;
+  syncLocalEnv?: boolean;
+  onSyncLocalEnvChange?: (enabled: boolean) => void;
   onChange: (value: Record<string, string>) => void;
   onFlush?: () => void;
 }) {
@@ -339,6 +344,23 @@ export function WorktreeSetupFields({
     );
   return (
     <FieldGroup className="mt-2 gap-3">
+      {onSyncLocalEnvChange && (
+        <div className="flex items-start justify-between gap-3 rounded-lg border px-3 py-2.5">
+          <div className="min-w-0 space-y-0.5">
+            <div className="text-sm font-medium">
+              {t("worktrees.syncLocalEnvTitle")}
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {t("worktrees.syncLocalEnvHint")}
+            </p>
+          </div>
+          <Switch
+            checked={syncLocalEnv !== false}
+            aria-label={t("worktrees.syncLocalEnvTitle")}
+            onCheckedChange={onSyncLocalEnvChange}
+          />
+        </div>
+      )}
       {repositories.map((repo) => (
         <Field key={repo.gitDir}>
           <label className="grid gap-2">
@@ -367,6 +389,14 @@ export function WorktreeSetupFields({
           </label>
         </Field>
       ))}
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        {t("worktrees.setupEnvHint")}{" "}
+        <code className="font-mono text-[0.875em]">$LEVER_SOURCE_ROOT</code>
+        {" · "}
+        <code className="font-mono text-[0.875em]">$LEVER_WORKTREE_SLOT</code>
+        {" · "}
+        <code className="font-mono text-[0.875em]">$LEVER_PORT_OFFSET</code>
+      </p>
     </FieldGroup>
   );
 }

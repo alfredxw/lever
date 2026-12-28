@@ -5309,6 +5309,15 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "worktrees.new": "新建 worktree",
   "worktrees.setupCommands": "Worktree 初始化命令",
   "worktrees.setupFor": "{{name}} 的初始化命令",
+  "worktrees.syncLocalEnvTitle": "自动复制本地 .env* 配置",
+  "worktrees.syncLocalEnvHint":
+    "新建 Git Worktree 时，自动从主仓库复制被 .gitignore 忽略的 .env 与 .env.* 本地文件（不覆盖已追踪文件）。",
+  "worktrees.setupEnvHint": "初始化命令、工作区终端与 Agent 进程可直接读取环境变量：",
+  "worktrees.willSyncEnvFiles": "创建时将自动带入：{{files}}",
+  "worktrees.syncedEnvFiles": "已同步本地配置：{{files}}",
+  "worktrees.slotBadge": "槽位 #{{slot}} · +{{offset}}",
+  "worktrees.slotTooltip":
+    "LEVER_WORKTREE_SLOT={{slot}}，LEVER_PORT_OFFSET={{offset}}（用于错开并行服务端口）",
   "worktrees.runSetup": "运行初始化命令",
   "worktrees.createAndSetup": "创建并初始化",
   "worktrees.settingUp": "正在初始化",

@@ -568,6 +568,7 @@ func (q *peerRequest) saveAgent(w http.ResponseWriter, r *http.Request) (any, er
 			next.Profile.Delegations = slices.Clone(saved.Profile.Delegations)
 			next.Profile.ChangeActions = slices.Clone(saved.Profile.ChangeActions)
 			next.Profile.WorktreeSetup = nil
+			next.Profile.WorktreeSyncLocalEnv = nil
 			if saved.Avatar != nil {
 				av := *saved.Avatar
 				if saved.Avatar.Source != nil {
@@ -706,8 +707,10 @@ func (q *peerRequest) validatePeerAgentScope(ctx context.Context, dataDir string
 	}
 	if !creating && slices.Equal(saved.Profile.Roots, next.Profile.Roots) {
 		next.Profile.WorktreeSetup = saved.Profile.WorktreeSetup
+		next.Profile.WorktreeSyncLocalEnv = saved.Profile.WorktreeSyncLocalEnv
 	} else {
 		next.Profile.WorktreeSetup = nil
+		next.Profile.WorktreeSyncLocalEnv = nil
 	}
 	return nil
 }

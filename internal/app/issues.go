@@ -1582,28 +1582,32 @@ func resolveIssueReadOnlyCeiling(ctx context.Context, q store.Queryer, agent mod
 	return "ask"
 }
 
-func (a *App) createIssueWorkingCopy(ctx context.Context, agentID, issueID, title string) (string, error) {
+func (a *App) createIssueWorkingCopy(ctx context.Context, agentID, issueID, title string, readOnly bool) (string, error) {
 	owner, err := a.agentWorktreeOwner(ctx, a.Store.ReadDB(), agentID)
 	if err != nil {
 		return "", err
 	}
-	repos, err := scopeRepositories(ctx, owner.scope)
-	if err != nil || len(repos) == 0 {
-		return "", nil
+	reqID := ID()
+	options, err := a.workingCopyOptionsForOwner(ctx, owner, reqID)
+	if err != nil || len(options.Groups) == 0 {
+		return "", err
 	}
-	choices := make([]model.CopyChoice, 0, len(repos))
-	for _, repo := range repos {
+	choices := make([]model.CopyChoice, 0, len(options.Groups))
+	for _, repo := range options.Groups {
 		base := repo.Head
 		if base == "" && len(repo.Bases) > 0 {
-			base = repo.Bases[0].Subject
+			base = repo.Bases[0].Hash
 		}
 		if base == "" {
-			base = "HEAD"
+			continue
 		}
 		choices = append(choices, model.CopyChoice{
 			Source: repo.Source,
 			Base:   base,
 		})
+	}
+	if len(choices) == 0 {
+		return "", nil
 	}
 	short := issueID
 	if len(short) > 8 {
@@ -1614,14 +1618,41 @@ func (a *App) createIssueWorkingCopy(ctx context.Context, agentID, issueID, titl
 		cleanTitle = string([]rune(cleanTitle)[:40])
 	}
 	name := fmt.Sprintf("%s (%s)", cleanTitle, short)
-	reqID := ID()
 	copyGroup, err := a.SaveWorkingCopy(ctx, agentID, "", model.CreateWorkingCopy{
+		Scope:   options.Scope,
 		ID:      reqID,
 		Name:    name,
 		Choices: choices,
 	})
 	if err != nil {
 		return "", err
+	}
+	if copyGroup.State != "ready" || copyGroup.Error != "" {
+		msg := copyGroup.Error
+		if msg == "" {
+			msg = "Failed to prepare worktree for task dispatch"
+		}
+		return "", conflict(msg)
+	}
+	if !readOnly {
+		for _, checkout := range copyGroup.Checkouts {
+			if checkout.Base == "" {
+				continue
+			}
+			setupCmd := strings.TrimSpace(owner.worktreeSetup[checkout.GitDir])
+			if setupCmd == "" {
+				continue
+			}
+			if err := a.runBackgroundWorktreeSetup(ctx, owner, checkout, setupCmd, comparisonSetupTimeout); err != nil {
+				checkout.Error = err.Error()
+				writeCtx := context.WithoutCancel(ctx)
+				_ = a.Store.Write(writeCtx, func(tx *sql.Tx) error {
+					_ = updateCheckoutForOwner(writeCtx, tx, owner, checkout)
+					return emitWorktreesEvent(tx)
+				})
+				return "", err
+			}
+		}
 	}
 	return copyGroup.ID, nil
 }
@@ -1675,7 +1706,7 @@ func (a *App) DispatchIssue(ctx context.Context, id string, input model.IssueDis
 
 	workingCopyID := input.WorkingCopyID
 	if input.CreateWorktree && workingCopyID == "" {
-		if createdID, err := a.createIssueWorkingCopy(ctx, input.AgentID, id, iss.Title); err != nil {
+		if createdID, err := a.createIssueWorkingCopy(ctx, input.AgentID, id, iss.Title, input.ReadOnly); err != nil {
 			return model.IssueDispatchResult{}, err
 		} else if createdID != "" {
 			workingCopyID = createdID

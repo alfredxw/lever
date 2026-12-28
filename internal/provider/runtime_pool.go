@@ -502,6 +502,7 @@ type commonLaunchSpec struct {
 	ProviderID          string
 	ProviderArgs        []string
 	ProviderEnv         map[string]string
+	WorkspaceEnv        map[string]string
 	ConfigDir           string
 	CWD                 string
 	HasMCP              bool
@@ -521,6 +522,7 @@ func newCommonLaunchSpec(in Input, executablePath, cwd string) commonLaunchSpec 
 		ProviderID:          in.Provider.ID,
 		ProviderArgs:        normStrings(in.Provider.Args),
 		ProviderEnv:         normStringMap(in.Provider.Env),
+		WorkspaceEnv:        normStringMap(in.WorkspaceEnv),
 		ConfigDir:           ConfigurationDirectory(in.Provider),
 		CWD:                 cwd,
 		HasMCP:              in.MCPURL != "",

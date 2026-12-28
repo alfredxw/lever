@@ -554,6 +554,13 @@ function RepositoryField({
           >
             {repo.newBranch} · {repo.newPath}
           </div>
+          {repo.syncLocalEnv && (repo.localEnvFiles?.length ?? 0) > 0 && (
+            <div className="break-all text-xs text-muted-foreground">
+              {t("worktrees.willSyncEnvFiles", {
+                files: repo.localEnvFiles!.join(", "),
+              })}
+            </div>
+          )}
           {repo.setup && (
             <label className="flex items-start gap-2 rounded-md bg-muted p-2 text-xs">
               <Checkbox
