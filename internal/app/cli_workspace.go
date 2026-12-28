@@ -20,6 +20,7 @@ type CLIIdentity struct {
 	Provider   string `json:"provider,omitempty"`
 	Permission string `json:"permission,omitempty"`
 	Unattended bool   `json:"unattended,omitempty"`
+	Isolated   bool   `json:"isolated,omitempty"`
 	Writes     string `json:"writes"`
 }
 
@@ -41,6 +42,7 @@ func (a *App) CLIIdentity(ctx context.Context, auth string) (CLIIdentity, error)
 // cliWritePolicy returns a populated identity for read-only callers too.
 // Authorization uses the error, discovery uses the reported write mode.
 func (a *App) cliWritePolicy(ctx context.Context, owner *execution) (CLIIdentity, error) {
+	isolated := a.isOperatorIsolatedExecution(ctx, owner)
 	owner.mu.Lock()
 	run, prov, session, unattended := owner.run, owner.provider, owner.session, owner.unattended
 	changing, accepts := owner.permissionChange != nil, owner.acceptsPermissionChanges()
@@ -54,9 +56,11 @@ func (a *App) cliWritePolicy(ctx context.Context, owner *execution) (CLIIdentity
 	id := CLIIdentity{
 		Role: "agent", AgentID: run.AgentID, ChatID: run.ChatID, SessionID: session.ID,
 		RunID: run.ID, Provider: run.Selection.Provider, Permission: run.Selection.Permission,
-		Unattended: unattended, Writes: "denied",
+		Unattended: unattended, Isolated: isolated, Writes: "denied",
 	}
 	switch {
+	case isolated:
+		return id, &Error{Status: http.StatusForbidden, Message: "This Lever CLI operation is unavailable in external or shared sessions"}
 	case a.isReadOnlyRun(ctx, prov, session.Scope, run):
 		return id, &Error{Status: 403, Message: "This Lever CLI write operation is disabled in read-only mode"}
 	case a.isFullAccessRun(ctx, prov, session.Scope, run):

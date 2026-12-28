@@ -2,11 +2,15 @@ package app
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"strings"
 
 	"lever/internal/model"
+	larkbot "lever/internal/plugin/builtin/lark-bot"
 	"lever/internal/provider"
+	"lever/internal/store"
 )
 
 const (
@@ -67,13 +71,132 @@ func (a *App) setCLISessionGrant(sessionID string, allowed bool) {
 	a.cliSessionGrants[sessionID] = true
 }
 
+func (a *App) isTeamSharedChat(ctx context.Context, chatID string) bool {
+	if a == nil || a.Store == nil || chatID == "" {
+		return false
+	}
+	chat, err := store.Get[model.Chat](ctx, a.Store.ReadDB(), "SELECT data FROM chats WHERE id=?", chatID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	if chat.SharedScope == nil {
+		return false
+	}
+	var spaceKind string
+	err = a.Store.ReadDB().QueryRowContext(
+		ctx,
+		"SELECT COALESCE(json_extract(credential,'$.spaceKind'),'') FROM remote_memberships WHERE hub=? AND space=?",
+		chat.SharedScope.HubID, chat.SharedScope.SpaceID,
+	).Scan(&spaceKind)
+	return err != nil || spaceKind != "personal"
+}
+
+func (a *App) findFeishuBotForPolicy(ctx context.Context, botID string, muHeld bool) *feishuBotConfig {
+	if botID == "" {
+		return nil
+	}
+	if muHeld {
+		if _, cfg := a.findFeishuBotLocked(botID); cfg != nil {
+			copied := *cfg
+			return &copied
+		}
+	} else {
+		a.mu.Lock()
+		_, cfg := a.findFeishuBotLocked(botID)
+		var copied *feishuBotConfig
+		if cfg != nil {
+			c := *cfg
+			copied = &c
+		}
+		a.mu.Unlock()
+		if copied != nil {
+			return copied
+		}
+	}
+	if a.Store == nil {
+		return nil
+	}
+	stored, err := store.Get[feishuStoreConfig](ctx, a.Store.ReadDB(), "SELECT data FROM channel_connections WHERE kind=?", larkbot.ChannelID)
+	if err != nil {
+		return nil
+	}
+	for i := range stored.Bots {
+		if stored.Bots[i].ID == botID {
+			c := stored.Bots[i].feishuBotConfig
+			return &c
+		}
+	}
+	return nil
+}
+
+// isRunOperatorIsolated reports whether a run originated from a third-party or
+// cross-tenant boundary (non-admin messaging bot sender, remote delegation, or
+// team shared space) and must not access host-wide operator CLI endpoints.
+// Owner-triggered channels (personal Larkx /cmd, bot admin turns) and personal
+// spaces stay unrestricted.
+func (a *App) isRunOperatorIsolated(ctx context.Context, run model.Run, session model.Session, muHeld bool) bool {
+	if session.DelegatedFrom != nil {
+		return true
+	}
+	if a == nil || a.Store == nil {
+		return false
+	}
+	if a.isTeamSharedChat(ctx, session.ChatID) {
+		return true
+	}
+	if run.ID == "" {
+		return false
+	}
+	if meta, err := store.Get[feishuDeliveryMeta](ctx, a.Store.ReadDB(), "SELECT data FROM feishu_delivery_meta WHERE run_id=?", run.ID); err == nil {
+		cfg := a.findFeishuBotForPolicy(ctx, meta.BotID, muHeld)
+		return cfg == nil || meta.RemoteUserID == "" || !isFeishuAdmin(*cfg, cfg.Settings, meta.RemoteUserID)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return true
+	}
+	if meta, err := store.Get[botDeliveryMeta](ctx, a.Store.ReadDB(), "SELECT data FROM bot_channel_delivery_meta WHERE run_id=?", run.ID); err == nil {
+		bots, bErr := a.loadBotChannelBots(ctx, a.Store.ReadDB(), meta.PluginID)
+		if bErr != nil {
+			return true
+		}
+		for _, cfg := range bots {
+			if cfg.ID == meta.BotID {
+				return meta.RemoteUserID == "" || !isBotAdmin(cfg, cfg.Settings, meta.RemoteUserID)
+			}
+		}
+		return true
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return true
+	}
+	return false
+}
+
+func (a *App) isRunOperatorIsolatedLocked(ctx context.Context, run model.Run, session model.Session) bool {
+	return a.isRunOperatorIsolated(ctx, run, session, true)
+}
+
+func (a *App) isOperatorIsolatedExecution(ctx context.Context, owner *execution) bool {
+	if owner == nil {
+		return true
+	}
+	owner.mu.Lock()
+	run, session, inherited := owner.run, owner.session, owner.inheritedIsolated
+	owner.mu.Unlock()
+	if inherited {
+		return true
+	}
+	return a.isRunOperatorIsolated(ctx, run, session, false)
+}
+
 func (a *App) HasActiveExecution(authHeader string) bool {
 	return a.activeExecutionByToken(authHeader) != nil
 }
 
 func (a *App) IsFullAccessExecution(ctx context.Context, authHeader string) bool {
 	owner := a.activeExecutionByToken(authHeader)
-	if owner == nil {
+	if owner == nil || a.isOperatorIsolatedExecution(ctx, owner) {
 		return false
 	}
 	owner.mu.Lock()
@@ -88,10 +211,10 @@ func (a *App) IsFullAccessExecution(ctx context.Context, authHeader string) bool
 
 // hasOperatorCLICrossTargetAccess reports whether an active execution can pass
 // explicit cross-target selectors (--chat, --agent, --session) on read-only CLI
-// endpoints. Aligned with AuthorizeOperatorCLIRead, any active run outside
-// automated memory review may inspect Lever workspace state across targets.
-func (a *App) hasOperatorCLICrossTargetAccess(_ context.Context, owner *execution) bool {
-	if owner == nil {
+// endpoints. Isolated third-party/cross-tenant sessions and memory review runs
+// remain strictly scoped to their own session.
+func (a *App) hasOperatorCLICrossTargetAccess(ctx context.Context, owner *execution) bool {
+	if owner == nil || a.isOperatorIsolatedExecution(ctx, owner) {
 		return false
 	}
 	owner.mu.Lock()
@@ -101,11 +224,15 @@ func (a *App) hasOperatorCLICrossTargetAccess(_ context.Context, owner *executio
 	return !changing && !memoryReview
 }
 
-// AuthorizeOperatorCLIRead authorizes read-only operator CLI queries for any
-// live execution token (all permission modes may inspect Lever workspace state).
-func (a *App) AuthorizeOperatorCLIRead(_ context.Context, authHeader string) error {
-	if a.activeExecutionByToken(authHeader) == nil {
+// AuthorizeOperatorCLIRead authorizes read-only operator CLI queries for active
+// non-isolated execution tokens.
+func (a *App) AuthorizeOperatorCLIRead(ctx context.Context, authHeader string) error {
+	owner := a.activeExecutionByToken(authHeader)
+	if owner == nil {
 		return &Error{Status: http.StatusUnauthorized, Message: "Invalid or expired execution capability"}
+	}
+	if a.isOperatorIsolatedExecution(ctx, owner) {
+		return &Error{Status: http.StatusForbidden, Message: "This Lever CLI operation is unavailable in external or shared sessions"}
 	}
 	return nil
 }

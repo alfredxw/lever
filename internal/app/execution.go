@@ -96,6 +96,7 @@ type execution struct {
 	historyMu          sync.Mutex
 	historyBytes       int
 	unattended         bool
+	inheritedIsolated  bool
 	notifyCalled       bool
 	silenceRequested   bool
 	guardrail          runGuardrail

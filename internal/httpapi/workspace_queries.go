@@ -28,15 +28,28 @@ func (s *Server) workspaceQuery(r *http.Request, name string, identity app.CLIId
 		return identity, nil
 	case "capabilities":
 		access := map[string]string{}
-		for _, op := range strings.Fields("run.get run.wait chat.list topic.list agent.get agent.list providers.models providers.list notes.list notes.get project.get project.list events.tail automations.list issues.list task-sources.list") {
-			access[strings.Replace(op, ".", " ", 1)] = "read"
+		readAccess := "read"
+		if identity.Isolated {
+			readAccess = "denied"
 		}
-		for _, op := range strings.Fields("request.approve request.deny request.answer run.answer run.stop run.pause run.resume chat.send chat.create project.create project.update project.delete notes.create notes.update notes.append agent.update") {
+		for _, op := range strings.Fields("run.get run.wait chat.list topic.list agent.get agent.list providers.models providers.list notes.list notes.get project.get project.list events.tail automations.list issues.list task-sources.list") {
+			access[strings.Replace(op, ".", " ", 1)] = readAccess
+		}
+		for _, op := range strings.Fields("request.approve request.deny request.answer run.answer") {
+			if identity.Role == "operator" {
+				access[strings.Replace(op, ".", " ", 1)] = identity.Writes
+			} else {
+				access[strings.Replace(op, ".", " ", 1)] = "denied"
+			}
+		}
+		for _, op := range strings.Fields("run.stop run.pause run.resume chat.send chat.create project.create project.update project.delete notes.create notes.update notes.append agent.update") {
 			access[strings.Replace(op, ".", " ", 1)] = identity.Writes
 		}
 		for _, c := range cliops.Commands {
-			v := "read"
-			if c.Method() == "POST" {
+			v := readAccess
+			if c.Name == "whoami" || c.Name == "capabilities" {
+				v = "read"
+			} else if c.Method() == "POST" {
 				v = identity.Writes
 			}
 			if identity.Role != "operator" && operatorOnly(c.Name, "") {

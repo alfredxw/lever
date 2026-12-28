@@ -37,7 +37,7 @@ type cliTaskSourceType struct {
 	CustomName     bool   `json:"customName,omitempty"`
 }
 
-func (s *Server) requireOperatorAuth(w http.ResponseWriter, r *http.Request, requireExec bool, message string) bool {
+func (s *Server) requireExecutionOrOperatorAuth(w http.ResponseWriter, r *http.Request, requireExec bool, message string) bool {
 	if requireExec {
 		if r.Header.Get("Origin") != "" {
 			respond(w, nil, &app.Error{Status: http.StatusUnauthorized, Message: "Invalid or expired execution capability"})
@@ -60,6 +60,19 @@ func (s *Server) requireOperatorAuth(w http.ResponseWriter, r *http.Request, req
 	if s.cliOperatorToken == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get(localipc.OperatorHeader)), []byte(s.cliOperatorToken)) != 1 {
 		respond(w, nil, &app.Error{Status: http.StatusForbidden, Message: message})
 		return false
+	}
+	return true
+}
+
+func (s *Server) requireOperatorAuth(w http.ResponseWriter, r *http.Request, requireExec bool, message string) bool {
+	if !s.requireExecutionOrOperatorAuth(w, r, requireExec, message) {
+		return false
+	}
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		if err := s.App.AuthorizeOperatorCLIRead(r.Context(), auth); err != nil {
+			respond(w, nil, err)
+			return false
+		}
 	}
 	return true
 }
@@ -1526,7 +1539,11 @@ ORDER BY json_extract(c.data,'$.updatedAt') DESC, c.rowid DESC LIMIT ?4`, agentI
 		respond(w, map[string]bool{"accepted": true}, a.Resume(r.Context(), id, in.NativeTurnID))
 	})
 	mux.HandleFunc("POST /requests/{id}/answer", func(w http.ResponseWriter, r *http.Request) {
-		if !s.requireOperatorAuth(w, r, requireExec, "Request approval commands require a local operator") {
+		if requireExec || strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+			respond(w, nil, &app.Error{Status: http.StatusForbidden, Message: "Request approval commands require a local operator"})
+			return
+		}
+		if !s.requireStrictOperatorAuth(w, r, "Request approval commands require a local operator") {
 			return
 		}
 		var v model.Answer
@@ -1542,23 +1559,6 @@ ORDER BY json_extract(c.data,'$.updatedAt') DESC, c.rowid DESC LIMIT ?4`, agentI
 		}
 		if pending.Kind != "question" && len(v.Answers) > 0 {
 			respond(w, nil, cliInvalid("Permission requests require an explicit approve or deny"))
-			return
-		}
-		if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
-			identity, err := a.CLIIdentity(r.Context(), auth)
-			if err != nil {
-				respond(w, nil, err)
-				return
-			}
-			if identity.RunID == pending.RunID {
-				respond(w, nil, &app.Error{Status: 403, Message: "An execution cannot answer its own request"})
-				return
-			}
-		}
-		if !s.requireOperatorWriteApproval(w, r, app.CLIAccessAction{
-			Title:  "Answer pending request",
-			Detail: fmt.Sprintf("Answer request %s (allow=%v)", id, v.Allow),
-		}) {
 			return
 		}
 		respond(w, map[string]bool{"accepted": true}, a.Answer(r.Context(), id, v))

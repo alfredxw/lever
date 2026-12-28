@@ -111,6 +111,7 @@ func TestAgentCLIRelayRotatesTokensAndRestrictsRoutes(t *testing.T) {
 		{http.MethodGet, "/chats", http.StatusOK},
 		{http.MethodDelete, "/chats", http.StatusForbidden},
 		{http.MethodGet, "/events", http.StatusOK},
+		{http.MethodPost, "/requests/req-1/answer", http.StatusForbidden},
 		{http.MethodPost, "/remote", http.StatusOK},
 		{http.MethodGet, "/nodes/node-1/ports/5173/connect", http.StatusOK},
 		{http.MethodGet, "/nodes/node-1/ports/1/connect", http.StatusOK},

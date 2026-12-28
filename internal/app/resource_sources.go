@@ -359,22 +359,28 @@ func writeSkillFileIfChanged(dir string, data []byte) error {
 
 // Scoped execution CLI wrappers for `lever resources`.
 func (a *App) ResourceSourcesCLI(ctx context.Context, authHeader string) ([]model.ResourceSourceInfo, error) {
-	if authHeader != "" && a.activeExecutionByToken(authHeader) == nil {
-		return nil, &Error{Status: 401, Message: "Invalid or expired execution capability"}
+	if authHeader != "" {
+		if err := a.AuthorizeOperatorCLIRead(ctx, authHeader); err != nil {
+			return nil, err
+		}
 	}
 	return a.ResourceSources(ctx)
 }
 
 func (a *App) QueryResourceSourceCLI(ctx context.Context, authHeader string, in model.ResourceQueryInput) (model.ResourceQueryResult, error) {
-	if authHeader != "" && a.activeExecutionByToken(authHeader) == nil {
-		return model.ResourceQueryResult{}, &Error{Status: 401, Message: "Invalid or expired execution capability"}
+	if authHeader != "" {
+		if err := a.AuthorizeOperatorCLIRead(ctx, authHeader); err != nil {
+			return model.ResourceQueryResult{}, err
+		}
 	}
 	return a.QueryResourceSource(ctx, in)
 }
 
 func (a *App) ReadResourceDocumentCLI(ctx context.Context, authHeader string, in model.ResourceReadInput) (model.ResourceDocument, error) {
-	if authHeader != "" && a.activeExecutionByToken(authHeader) == nil {
-		return model.ResourceDocument{}, &Error{Status: 401, Message: "Invalid or expired execution capability"}
+	if authHeader != "" {
+		if err := a.AuthorizeOperatorCLIRead(ctx, authHeader); err != nil {
+			return model.ResourceDocument{}, err
+		}
 	}
 	return a.ReadResourceDocument(ctx, in)
 }

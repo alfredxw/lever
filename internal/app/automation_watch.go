@@ -966,6 +966,9 @@ func (a *App) requireWritableWatchExecution(ctx context.Context, authHeader stri
 	if owner == nil {
 		return nil, &Error{Status: http.StatusUnauthorized, Message: "Invalid or expired execution capability"}
 	}
+	if a.isOperatorIsolatedExecution(ctx, owner) {
+		return nil, &Error{Status: http.StatusForbidden, Message: "Session watches are unavailable in external or shared sessions"}
+	}
 	owner.mu.Lock()
 	ro := a.isReadOnlyExecutionLocked(ctx, owner)
 	chatID := owner.session.ChatID

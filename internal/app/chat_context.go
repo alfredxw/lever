@@ -152,10 +152,11 @@ func (a *App) FindChatContextCLI(ctx context.Context, authHeader string, in Find
 			}
 			return a.findChatContext(ctx, explicitChat, "", "", findContextInput{Query: in.Query})
 		}
+		isolated := a.isOperatorIsolatedExecution(ctx, owner)
 		owner.mu.Lock()
 		run := owner.run
 		isolatedSessionID := ""
-		if owner.isExternalIsolatedLocked() {
+		if isolated || owner.isExternalIsolatedLocked() {
 			isolatedSessionID = owner.session.ID
 		}
 		owner.mu.Unlock()
@@ -197,10 +198,11 @@ func (a *App) ReadChatContextCLI(ctx context.Context, authHeader string, in Read
 			}
 			return a.readChatContext(ctx, model.Run{ChatID: explicitChat}, "", req)
 		}
+		isolated := a.isOperatorIsolatedExecution(ctx, owner)
 		owner.mu.Lock()
 		run := owner.run
 		isolatedSessionID := ""
-		if owner.isExternalIsolatedLocked() {
+		if isolated || owner.isExternalIsolatedLocked() {
 			isolatedSessionID = owner.session.ID
 		}
 		owner.mu.Unlock()

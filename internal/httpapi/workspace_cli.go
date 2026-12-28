@@ -22,7 +22,11 @@ func cliInvalid(message string) error { return &app.Error{Status: 400, Message: 
 func (s *Server) mountWorkspaceCLI(mux *http.ServeMux, requireExec bool) {
 	for _, c := range cliops.Commands {
 		mux.HandleFunc(c.Method()+" /ops/"+c.Key(), func(w http.ResponseWriter, r *http.Request) {
-			if !s.requireOperatorAuth(w, r, requireExec, "Workspace commands require a local operator") {
+			if c.Name == "whoami" || c.Name == "capabilities" {
+				if !s.requireExecutionOrOperatorAuth(w, r, requireExec, "Workspace commands require a local operator") {
+					return
+				}
+			} else if !s.requireOperatorAuth(w, r, requireExec, "Workspace commands require a local operator") {
 				return
 			}
 			auth := strings.TrimSpace(r.Header.Get("Authorization"))

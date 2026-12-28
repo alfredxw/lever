@@ -101,8 +101,9 @@ func (a *App) ListTopicsCLI(ctx context.Context, authHeader string, in ListTopic
 				return nil, err
 			}
 		} else {
+			opIsolated := a.isOperatorIsolatedExecution(ctx, owner)
 			owner.mu.Lock()
-			isolated := owner.isExternalIsolatedLocked()
+			isolated := opIsolated || owner.isExternalIsolatedLocked()
 			chatID = owner.run.ChatID
 			owner.mu.Unlock()
 			if isolated {

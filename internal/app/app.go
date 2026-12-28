@@ -2463,8 +2463,14 @@ func (a *App) newExecution(run model.Run, session model.Session, profile model.P
 		maxDepth = min(session.DelegationMaxDepth, model.MaxDelegationHops)
 	}
 	guardCfg, _ := guardrailSettings(a.ctx, a.Store.ReadDB())
-	unattended := run.AutomationID != "" || session.ParentRunID != "" || run.LocalDelegation || session.Channel != nil || run.Channel != nil || run.ChannelPrompt != ""
-	execution := &execution{app: a, ctx: runCtx, cancel: cancel, runtimeCtx: runtimeCtx, interrupt: interrupt, run: run, session: session, profile: profile, profileUpdatedAt: profileUpdatedAt, delegationPolicy: profile.EffectiveDelegationPolicy(defaults), delegationMaxDepth: maxDepth, delegationWaitMode: profile.EffectiveDelegationWaitMode(defaults), provider: config, recovery: recovery, requests: map[string]chan model.Answer{}, token: ID() + ID(), contextToken: ID() + ID(), done: make(chan struct{}), persisted: make(chan struct{}), steers: make(chan struct{}, 1), itemWake: make(chan struct{}, 1), unattended: unattended, guardrail: newRunGuardrail(guardCfg.Enabled, currentGuardrailConfig(), time.Now())}
+	unattended := run.AutomationID != "" || session.ParentRunID != "" || run.LocalDelegation || session.DelegatedFrom != nil || session.Channel != nil || run.Channel != nil || run.ChannelPrompt != ""
+	var inheritedIsolated bool
+	if session.ParentRunID != "" {
+		if parent := a.active[session.ParentRunID]; parent != nil {
+			inheritedIsolated = parent.inheritedIsolated || a.isRunOperatorIsolatedLocked(a.ctx, parent.run, parent.session)
+		}
+	}
+	execution := &execution{app: a, ctx: runCtx, cancel: cancel, runtimeCtx: runtimeCtx, interrupt: interrupt, run: run, session: session, profile: profile, profileUpdatedAt: profileUpdatedAt, delegationPolicy: profile.EffectiveDelegationPolicy(defaults), delegationMaxDepth: maxDepth, delegationWaitMode: profile.EffectiveDelegationWaitMode(defaults), provider: config, recovery: recovery, requests: map[string]chan model.Answer{}, token: ID() + ID(), contextToken: ID() + ID(), done: make(chan struct{}), persisted: make(chan struct{}), steers: make(chan struct{}, 1), itemWake: make(chan struct{}, 1), unattended: unattended, inheritedIsolated: inheritedIsolated, guardrail: newRunGuardrail(guardCfg.Enabled, currentGuardrailConfig(), time.Now())}
 	execution.mainAgent = a.isMainAgentChat(session, run)
 	a.configureSubagentsLocked(execution)
 	return execution

@@ -163,10 +163,6 @@ func allowedAgentCLIRoute(method, path string) bool {
 		}
 		return false
 	}
-	if rest, ok := strings.CutPrefix(path, "/requests/"); ok {
-		id, suffix, ok := strings.Cut(rest, "/")
-		return ok && id != "" && suffix == "answer" && method == http.MethodPost
-	}
 	if rest, ok := strings.CutPrefix(path, "/script/decisions/"); ok {
 		if singlePathSegment(rest) {
 			return method == http.MethodGet

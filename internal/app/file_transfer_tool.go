@@ -105,6 +105,9 @@ func (a *App) FileTransferCLI(ctx context.Context, authHeader string, in FileTra
 	if owner == nil {
 		return FileTransferOutput{}, &Error{Status: http.StatusUnauthorized, Message: "Invalid or expired execution capability"}
 	}
+	if a.isOperatorIsolatedExecution(ctx, owner) {
+		return FileTransferOutput{}, &Error{Status: http.StatusForbidden, Message: "Cross-device file transfer is unavailable in external or shared sessions"}
+	}
 	ft := a.remoteFileTransferer()
 	if ft == nil {
 		return FileTransferOutput{}, invalid("cross-device file transfer is unavailable on this host")
