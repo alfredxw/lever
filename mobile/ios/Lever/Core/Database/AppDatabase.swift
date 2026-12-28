@@ -510,12 +510,6 @@ final class AppDatabase: Sendable {
         }
     }
 
-    func deleteNoteDoc(device: String, noteId: String) {
-        write { db in
-            try db.execute(sql: "DELETE FROM note_docs WHERE device_id=? AND note_id=?", arguments: [device, noteId])
-        }
-    }
-
     static func insert(_ db: Database, scope: String, records: [ArchiveRecord]) throws {
         let encoder = JSONEncoder()
         for record in records {
@@ -710,12 +704,6 @@ final class AppDatabase: Sendable {
     private static func records(_ db: Database, _ sql: String, _ arguments: StatementArguments) throws -> [ArchiveRecord] {
         let decoder = JSONDecoder()
         return try Data.fetchAll(db, sql: sql, arguments: arguments).compactMap { try? decoder.decode(ArchiveRecord.self, from: $0) }
-    }
-
-    func loadAllRecordsAsync(scope: String) async -> [ArchiveRecord] {
-        await read([], qos: .userInitiated, flushScope: scope) {
-            try Self.records($0, "SELECT payload FROM records WHERE scope=? ORDER BY kind,id", [scope])
-        }
     }
 
     func loadChatTailRecordsAsync(scope: String, topicId: String?, runLimit: Int) async -> [ArchiveRecord] {

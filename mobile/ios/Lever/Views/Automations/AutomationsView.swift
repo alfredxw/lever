@@ -655,23 +655,6 @@ struct AutomationsView: View {
         }
     }
 
-    private func markAllHandled(_ entries: [(device: String, run: AutomationRun)]) {
-        guard !entries.isEmpty else { return }
-        Haptics.success()
-        withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
-            works.setAutomationRunsDone(entries, done: true)
-        }
-        works.store.showBanner(
-            L("已将 \(entries.count) 条运行标为已处理", "Marked \(entries.count) runs as handled"),
-            actionLabel: L("撤销", "Undo")
-        ) {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
-                works.setAutomationRunsDone(entries, done: false)
-            }
-            works.store.showBanner(L("已恢复到需处理", "Restored to Attention"))
-        }
-    }
-
     private func groupRunsByDay(_ list: [(device: String, run: AutomationRun)]) -> [(dayLabel: String, entries: [(device: String, run: AutomationRun)])] {
         var groups: [(dayLabel: String, entries: [(device: String, run: AutomationRun)])] = []
         var indexByLabel: [String: Int] = [:]
@@ -3191,11 +3174,6 @@ private func notifyLabel(_ policy: String) -> String {
 @MainActor
 private func cleanRunPreview(_ text: String) -> String {
     WorksDateFormatting.cleanPreview(text)
-}
-
-@MainActor
-private func parseISODate(_ raw: String?) -> Date? {
-    WorksDateFormatting.parseISO(raw)
 }
 
 @MainActor

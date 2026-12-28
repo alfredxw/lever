@@ -22,17 +22,6 @@ struct ProjectRoute: Hashable, Identifiable {
     }
 }
 
-struct ProjectSubItemDescriptor: Identifiable, Hashable {
-    let id: String
-    let kind: ProjectSubKind
-    let title: String
-    let tag: String
-    let systemImage: String
-    let count: Int?
-    let viewId: String?
-    let noteId: String?
-}
-
 // MARK: - Project Visual Accents (Restrained Semantic Dots)
 
 enum ProjectAccentPalette {

@@ -1797,9 +1797,6 @@ class WorksStore(private val parent: LeverStore) {
         return localOrgFallback[deviceId] ?: WorksOrganizationSettings()
     }
 
-    fun isProjectPinned(deviceId: String, projectId: String): Boolean =
-        projectId in organization(deviceId).pinnedProjectIds
-
     fun projectPinRank(deviceId: String, projectId: String): Int? =
         organization(deviceId).pinnedProjectIds.indexOf(projectId).takeIf { it >= 0 }
 

@@ -1333,28 +1333,11 @@ private fun MasterDecisionCard(
             .background(colors.surface)
             .border(0.75.dp, borderColor, cardShape),
     ) {
-        if (item.isBlocker) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(vertical = 12.dp)
-                    .width(3.dp)
-                    .height(48.dp)
-                    .clip(RoundedCornerShape(topEnd = 3.dp, bottomEnd = 3.dp))
-                    .background(colors.approvalAmber),
-            )
-        }
-
         Column(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(
-                    start = if (item.isBlocker) 14.dp else 12.dp,
-                    end = 12.dp,
-                    top = 11.dp,
-                    bottom = 11.dp,
-                ),
+                .padding(horizontal = 12.dp, vertical = 11.dp),
         ) {
             // Card Meta Header
             Row(

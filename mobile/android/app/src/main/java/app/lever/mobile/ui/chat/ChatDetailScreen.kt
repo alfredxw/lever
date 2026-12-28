@@ -65,28 +65,14 @@ fun ChatDetailScreen(
     val agent = store.agentRecord(route.deviceId, route.agentId)
     val agentName = agent?.title?.takeIf { it.isNotBlank() } ?: route.agentId
     val timeline = state.activeTimeline
-    val isAllSessions = route.scope == ChatViewScope.ALL_SESSIONS
-    val agentLoadKey = "agent:${route.deviceId}:${route.agentId}"
     val canonicalMainChat = remember(route.deviceId, route.agentId, state.feedRows, state.activeDrawer) {
         store.canonicalMainChat(route.deviceId, route.agentId)
     }
-    val isLegacyChat = !isAllSessions && !route.chatId.isNullOrEmpty() && canonicalMainChat != null && route.chatId != canonicalMainChat.id
+    val isLegacyChat = !route.chatId.isNullOrEmpty() && canonicalMainChat != null && route.chatId != canonicalMainChat.id
     val chatKey = route.chatId?.let { LeverStore.chatKey(route.deviceId, it, route.isPrivate) }
-    val isLoading = if (isAllSessions) {
-        agentLoadKey in state.loadingChatKeys
-    } else {
-        chatKey != null && chatKey in state.loadingChatKeys
-    }
-    val hasMore = if (isAllSessions) {
-        state.hasMoreAgentSessionsByKey[agentLoadKey] == true
-    } else {
-        chatKey != null && state.hasMoreMainByKey[chatKey] == true
-    }
-    val isLoadingOlder = if (isAllSessions) {
-        agentLoadKey in state.loadingOlderKeys
-    } else {
-        chatKey != null && chatKey in state.loadingOlderKeys
-    }
+    val isLoading = chatKey != null && chatKey in state.loadingChatKeys
+    val hasMore = chatKey != null && state.hasMoreMainByKey[chatKey] == true
+    val isLoadingOlder = chatKey != null && chatKey in state.loadingOlderKeys
 
     val listState = rememberLazyListState()
     val anchor = rememberTimelineScrollAnchorState(listState)
@@ -386,19 +372,15 @@ fun ChatDetailScreen(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    val canLoadOlder = hasMore && (isAllSessions || !route.chatId.isNullOrBlank())
+                    val canLoadOlder = hasMore && !route.chatId.isNullOrBlank()
                     if (canLoadOlder) {
                         item(key = "load-older") {
                             Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                                 TextButton(
                                     enabled = !isLoadingOlder,
                                     onClick = {
-                                        if (isAllSessions) {
-                                            store.loadOlderAgentSessions(route.deviceId, route.agentId)
-                                        } else {
-                                            route.chatId?.let { cid ->
-                                                store.loadOlderMain(route.deviceId, cid, route.isPrivate)
-                                            }
+                                        route.chatId?.let { cid ->
+                                            store.loadOlderMain(route.deviceId, cid, route.isPrivate)
                                         }
                                     },
                                 ) {

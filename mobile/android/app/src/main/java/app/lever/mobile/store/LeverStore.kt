@@ -141,7 +141,6 @@ data class LeverUiState(
     val pinnedAgentKeys: Set<String> = emptySet(),
     val manualAgentOrder: List<String> = emptyList(),
     val deadlineRemindersEnabled: Boolean = true,
-    val lastSyncAtMs: Long = 0L,
     val scriptDecisionsByDevice: Map<String, List<ScriptDecision>> = emptyMap(),
     val busyScriptDecisionIds: Set<String> = emptySet(),
     val pendingAttentionRequests: List<PendingAttentionRequestItem> = emptyList(),
@@ -252,12 +251,6 @@ class LeverStore(context: Context) {
         }
         return current
     }
-
-    fun clearPendingPairLink() {
-        if (_state.value.pendingPairLink != null) {
-            _state.update { it.copy(pendingPairLink = null) }
-        }
-    }
     val state: StateFlow<LeverUiState> = _state.asStateFlow()
 
     val worksStore: WorksStore by lazy { WorksStore(this) }
@@ -273,7 +266,6 @@ class LeverStore(context: Context) {
     private val comparisonsByKey = mutableMapOf<String, List<ComparisonRecord>>()
     private val nextBeforeMain = mutableMapOf<String, Long>()
     private val nextBeforeTopic = mutableMapOf<String, Long>()
-    private val nextBeforeAgentSessions = mutableMapOf<String, Long>()
     private val loadedTailKeys = mutableSetOf<String>()
     private val reachedStartMainKeys = mutableSetOf<String>()
     private val activeWatchedSessionIdsByDevice = mutableMapOf<String, Set<String>>()
@@ -317,8 +309,6 @@ class LeverStore(context: Context) {
     private val chatRefreshPending = mutableSetOf<String>()
     private val topicRefreshJobs = mutableMapOf<String, Job>()
     private val topicRefreshPending = mutableSetOf<String>()
-    private val agentSessionsRefreshJobs = mutableMapOf<String, Job>()
-    private val agentSessionsRefreshPending = mutableSetOf<String>()
     private val failedSendCommandIds = mutableMapOf<String, String>()
     private val seenScriptNotificationIds = LinkedHashSet<String>()
     private var workspaceRevision = 0
@@ -780,12 +770,7 @@ class LeverStore(context: Context) {
                     val st = _state.value
                     val activeChat = st.activeChatRoute
                     val activeTopic = st.activeTopicRoute
-                    if (activeChat != null && activeTopic == null &&
-                        activeChat.scope == ChatViewScope.ALL_SESSIONS &&
-                        activeChat.deviceId == sig.nodeId
-                    ) {
-                        refreshAgentSessions(sig.nodeId, activeChat.agentId, showLoading = false)
-                    } else if (activeTopic != null && activeTopic.deviceId == sig.nodeId) {
+                    if (activeTopic != null && activeTopic.deviceId == sig.nodeId) {
                         val matchesChat = sig.chatId.isNullOrBlank() || sig.chatId == activeTopic.chatId
                         if (matchesChat && !isWatchedChat) {
                             refreshTopic(activeTopic.deviceId, activeTopic.chatId, activeTopic.isPrivate, activeTopic.topicId, showLoading = false)
@@ -2045,8 +2030,8 @@ class LeverStore(context: Context) {
             if (isLegacyHubPairLink(trimmed)) {
                 throw LeverCoreException.Message(
                     L(
-                        "当前版本已下线 Lever Hub，请改用 Lever Cloud、独立盲中继或局域网直连配对",
-                        "Lever Hub is no longer supported. Use Lever Cloud, Standalone Blind Relay, or LAN direct pairing instead.",
+                        "当前版本已下线 Lever Hub，请改用 Lever Cloud、自建中继或局域网直连配对",
+                        "Lever Hub is no longer supported. Use Lever Cloud, Self-hosted Relay, or LAN direct pairing instead.",
                     ),
                 )
             }
@@ -2112,7 +2097,6 @@ class LeverStore(context: Context) {
         comparisonsByKey.keys.removeAll { it.startsWith(pipePrefix) }
         nextBeforeMain.keys.removeAll { it.startsWith(pipePrefix) }
         nextBeforeTopic.keys.removeAll { it.startsWith(pipePrefix) }
-        nextBeforeAgentSessions.keys.removeAll { it.startsWith("agent:$colonPrefix") }
         loadedTailKeys.removeAll { it.startsWith(pipePrefix) }
         reachedStartMainKeys.removeAll { it.startsWith(pipePrefix) }
         activeWatchedSessionIdsByDevice.remove(deviceId)
@@ -2169,7 +2153,6 @@ class LeverStore(context: Context) {
                 topicErrorByKey = st.topicErrorByKey.filterKeys { !it.startsWith(pipePrefix) },
                 hasMoreMainByKey = st.hasMoreMainByKey.filterKeys { !it.startsWith(pipePrefix) },
                 hasMoreTopicByKey = st.hasMoreTopicByKey.filterKeys { !it.startsWith(pipePrefix) },
-                hasMoreAgentSessionsByKey = st.hasMoreAgentSessionsByKey.filterKeys { !it.startsWith("agent:$colonPrefix") },
                 runStepsByKey = st.runStepsByKey.filterKeys { !it.startsWith(colonPrefix) },
                 loadingRunStepsKeys = st.loadingRunStepsKeys.filterNot { it.startsWith(colonPrefix) }.toSet(),
                 providersByDevice = st.providersByDevice - deviceId,
@@ -2198,7 +2181,6 @@ class LeverStore(context: Context) {
         comparisonsByKey.keys.removeAll { it.startsWith(pipePrefix) }
         nextBeforeMain.keys.removeAll { it.startsWith(pipePrefix) }
         nextBeforeTopic.keys.removeAll { it.startsWith(pipePrefix) }
-        nextBeforeAgentSessions.keys.removeAll { it.startsWith("agent:$colonPrefix") }
         loadedTailKeys.removeAll { it.startsWith(pipePrefix) }
         reachedStartMainKeys.removeAll { it.startsWith(pipePrefix) }
         liveProgress.clearDevice(deviceId)
@@ -2212,7 +2194,6 @@ class LeverStore(context: Context) {
             st.copy(
                 hasMoreMainByKey = st.hasMoreMainByKey.filterKeys { !it.startsWith(pipePrefix) },
                 hasMoreTopicByKey = st.hasMoreTopicByKey.filterKeys { !it.startsWith(pipePrefix) },
-                hasMoreAgentSessionsByKey = st.hasMoreAgentSessionsByKey.filterKeys { !it.startsWith("agent:$colonPrefix") },
                 runStepsByKey = st.runStepsByKey.filterKeys { !it.startsWith(colonPrefix) },
                 loadingRunStepsKeys = st.loadingRunStepsKeys.filterNot { it.startsWith(colonPrefix) }.toSet(),
                 topicErrorByKey = st.topicErrorByKey.filterKeys { !it.startsWith(pipePrefix) },
@@ -2275,9 +2256,6 @@ class LeverStore(context: Context) {
         topicRefreshJobs.values.forEach { it.cancel() }
         topicRefreshJobs.clear()
         topicRefreshPending.clear()
-        agentSessionsRefreshJobs.values.forEach { it.cancel() }
-        agentSessionsRefreshJobs.clear()
-        agentSessionsRefreshPending.clear()
         indexByDevice.clear()
         liveRunsByDevice.clear()
         overviewRequestsByDevice.clear()
@@ -2288,7 +2266,6 @@ class LeverStore(context: Context) {
         comparisonsByKey.clear()
         nextBeforeMain.clear()
         nextBeforeTopic.clear()
-        nextBeforeAgentSessions.clear()
         loadedTailKeys.clear()
         reachedStartMainKeys.clear()
         activeWatchedSessionIdsByDevice.clear()
@@ -2339,7 +2316,6 @@ class LeverStore(context: Context) {
                 topicErrorByKey = emptyMap(),
                 hasMoreMainByKey = emptyMap(),
                 hasMoreTopicByKey = emptyMap(),
-                hasMoreAgentSessionsByKey = emptyMap(),
                 runStepsByKey = emptyMap(),
                 loadingRunStepsKeys = emptySet(),
                 providersByDevice = emptyMap(),
@@ -2723,7 +2699,6 @@ class LeverStore(context: Context) {
                     _state.update {
                         it.copy(
                             isSyncing = false,
-                            lastSyncAtMs = System.currentTimeMillis(),
                             errorMessage = if (anyHostOk) null else if (!silent) L("暂时无法连接到设备", "Unable to reach device right now") else it.errorMessage,
                         )
                     }
@@ -2750,7 +2725,6 @@ class LeverStore(context: Context) {
         val chat = state.activeChatRoute
         when {
             topic != null -> refreshTopic(topic.deviceId, topic.chatId, topic.isPrivate, topic.topicId)
-            chat?.scope == ChatViewScope.ALL_SESSIONS -> refreshAgentSessions(chat.deviceId, chat.agentId)
             chat?.chatId != null -> refreshChat(chat.deviceId, chat.chatId, chat.isPrivate)
         }
     }
@@ -3268,7 +3242,7 @@ class LeverStore(context: Context) {
     }
 
     fun openChat(route: ChatRoute) {
-        val resolvedRoute = if (route.scope == ChatViewScope.ALL_SESSIONS || route.chatId.isNullOrBlank()) {
+        val resolvedRoute = if (route.chatId.isNullOrBlank()) {
             val canonical = canonicalMainChat(route.deviceId, route.agentId)
             route.copy(
                 chatId = canonical?.id ?: route.chatId?.takeIf { it.isNotBlank() },
@@ -3384,149 +3358,6 @@ class LeverStore(context: Context) {
             return true
         }
         return false
-    }
-
-    private suspend fun ingestAgentSessionsPage(
-        deviceId: String,
-        agentId: String,
-        page: PeerAgentTopicsPage,
-        fromCache: Boolean,
-        isOlderPage: Boolean,
-    ) {
-        checkAndHandleResponseEpoch(deviceId, page.syncCursor, fromCache)
-        val aKey = "agent:$deviceId:$agentId"
-        val minEntrySeq = page.entries.orEmpty().mapNotNull { it.sequence }.filter { it > 0L }.minOrNull()
-        if (minEntrySeq != null) {
-            val prevCursor = nextBeforeAgentSessions[aKey]
-            nextBeforeAgentSessions[aKey] = if (prevCursor != null) minOf(prevCursor, minEntrySeq) else minEntrySeq
-        }
-        val currentHasMore = _state.value.hasMoreAgentSessionsByKey[aKey]
-        val nextHasMore = when {
-            isOlderPage -> page.hasMore == true && (nextBeforeAgentSessions[aKey] ?: 0L) > 1L
-            currentHasMore == null -> page.hasMore == true && (nextBeforeAgentSessions[aKey] ?: 0L) > 1L
-            page.hasMore == true && currentHasMore -> true
-            else -> currentHasMore
-        }
-        _state.update { it.copy(hasMoreAgentSessionsByKey = it.hasMoreAgentSessionsByKey + (aKey to nextHasMore)) }
-        if (!nextHasMore && isOlderPage) {
-            nextBeforeAgentSessions.remove(aKey)
-        }
-
-        val privateByChatId = indexByDevice[deviceId].orEmpty()
-            .filter { it.kind == "chat" && it.agentId == agentId }
-            .associate { it.id to it.isPrivate }
-        val chatTitleById = page.chats.orEmpty().associate { it.id to it.title }
-        val replyCountBySession = page.entries.orEmpty()
-            .mapNotNull { e ->
-                val sid = e.sessionId?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-                val cnt = e.replyCount ?: return@mapNotNull null
-                sid to (cnt + 1)
-            }
-            .toMap()
-        val recordsByChat = mutableMapOf<String, MutableList<ArchiveRecord>>()
-        for (ch in page.chats.orEmpty()) {
-            recordsByChat.getOrPut(ch.id) { mutableListOf() }.add(ch.toRecord())
-        }
-        for (sess in page.sessions.orEmpty()) {
-            var rec = sess.toRecord()
-            if (rec.type == "main" && rec.title.isNullOrBlank()) {
-                val fallback = chatTitleById[sess.chatId]
-                if (!fallback.isNullOrBlank()) rec = rec.copy(title = fallback)
-            }
-            replyCountBySession[sess.id]?.let { rc ->
-                rec = rec.copy(replyCount = maxOf(rec.replyCount ?: 0, rc))
-            }
-            recordsByChat.getOrPut(sess.chatId) { mutableListOf() }.add(rec)
-        }
-        val seenRuns = mutableSetOf<String>()
-        for (run in page.runs.orEmpty()) {
-            if (seenRuns.add(run.id)) {
-                recordsByChat.getOrPut(run.chatId) { mutableListOf() }.add(run.toRecord(page.delegations))
-            }
-        }
-        for (previewList in page.topicPreviews.orEmpty().values) {
-            for (run in previewList) {
-                if (seenRuns.add(run.id)) {
-                    recordsByChat.getOrPut(run.chatId) { mutableListOf() }.add(run.toRecord(page.delegations))
-                }
-            }
-        }
-        for (req in page.requests.orEmpty()) {
-            recordsByChat.getOrPut(req.chatId) { mutableListOf() }.add(req.toRecord())
-        }
-        for ((cid, incoming) in recordsByChat) {
-            if (cid.isEmpty()) continue
-            val isPriv = privateByChatId[cid] == true
-            val key = chatKey(deviceId, cid, isPriv)
-            val diff = mergeRecordsDiff(
-                existing = chatRecordsByKey[key].orEmpty(),
-                incoming = incoming,
-                fromCache = fromCache,
-                isOlderPage = isOlderPage,
-            )
-            if (diff.changed.isNotEmpty()) {
-                chatRecordsByKey[key] = diff.merged
-                db.upsertRecords("chat:$key", diff.changed)
-            }
-            reconcilePendingSends(deviceId, cid, isPriv)
-        }
-        for (comp in page.comparisons.orEmpty()) {
-            if (comp.chatId.isEmpty()) continue
-            val key = chatKey(deviceId, comp.chatId, privateByChatId[comp.chatId] == true)
-            val existing = comparisonsByKey[key].orEmpty().filterNot { it.id == comp.id }
-            comparisonsByKey[key] = existing + comp
-        }
-        rebuildActiveDrawer()
-        rebuildActiveTimeline()
-    }
-
-    fun refreshAgentSessions(deviceId: String, agentId: String, showLoading: Boolean = false) {
-        val revision = workspaceRevision
-        val space = _state.value.spacePath ?: return
-        val loadKey = "agent:$deviceId:$agentId"
-        if (agentSessionsRefreshJobs[loadKey]?.isActive == true) {
-            agentSessionsRefreshPending.add(loadKey)
-            return
-        }
-        lateinit var job: Job
-        job = scope.launch {
-            try {
-                if (showLoading) _state.update { it.copy(loadingChatKeys = it.loadingChatKeys + loadKey) }
-                runCatching {
-                    val path = "$space/nodes/$deviceId/agents/${enc(agentId)}/topics?limit=30&before=0&steps=lazy&includeMain=1"
-                    val resp = LeverBridge.requestWithSource<PeerAgentTopicsPage>("GET", path)
-                    if (revision != workspaceRevision) return@runCatching
-                    ingestAgentSessionsPage(deviceId, agentId, resp.value, fromCache = resp.fromCache, isOlderPage = false)
-                }
-                _state.update { it.copy(loadingChatKeys = it.loadingChatKeys - loadKey) }
-            } finally {
-                if (agentSessionsRefreshJobs[loadKey] === job) {
-                    agentSessionsRefreshJobs.remove(loadKey)
-                }
-                if (agentSessionsRefreshPending.remove(loadKey) && revision == workspaceRevision) {
-                    refreshAgentSessions(deviceId, agentId, showLoading = false)
-                }
-            }
-        }
-        agentSessionsRefreshJobs[loadKey] = job
-    }
-
-    fun loadOlderAgentSessions(deviceId: String, agentId: String) {
-        val revision = workspaceRevision
-        val space = _state.value.spacePath ?: return
-        val loadKey = "agent:$deviceId:$agentId"
-        val before = nextBeforeAgentSessions[loadKey] ?: return
-        if (before <= 1L || loadKey in _state.value.loadingOlderKeys) return
-        scope.launch {
-            _state.update { it.copy(loadingOlderKeys = it.loadingOlderKeys + loadKey) }
-            runCatching {
-                val path = "$space/nodes/$deviceId/agents/${enc(agentId)}/topics?limit=30&before=$before&steps=lazy&includeMain=1"
-                val resp = LeverBridge.requestWithSource<PeerAgentTopicsPage>("GET", path)
-                if (revision != workspaceRevision) return@runCatching
-                ingestAgentSessionsPage(deviceId, agentId, resp.value, fromCache = resp.fromCache, isOlderPage = true)
-            }
-            _state.update { it.copy(loadingOlderKeys = it.loadingOlderKeys - loadKey) }
-        }
     }
 
     fun refreshChat(deviceId: String, chatId: String, isPrivate: Boolean, showLoading: Boolean = false) {
@@ -4363,9 +4194,6 @@ class LeverStore(context: Context) {
                     refreshTopic(deviceId, resolvedChatId, effectiveIsPrivate, mode.topicId)
                 } else if (resolvedChatId != null) {
                     refreshChat(deviceId, resolvedChatId, effectiveIsPrivate)
-                }
-                if (_state.value.activeChatRoute?.scope == ChatViewScope.ALL_SESSIONS) {
-                    refreshAgentSessions(deviceId, agentId)
                 }
                 scheduleTargetedIndexSync(deviceId, 250L)
             }.onFailure { err ->
@@ -5764,8 +5592,8 @@ class LeverStore(context: Context) {
         if (isLegacyHubPairLink(raw)) {
             showBanner(
                 L(
-                    "当前版本已下线 Lever Hub，请改用 Lever Cloud、独立盲中继或局域网直连配对",
-                    "Lever Hub is no longer supported. Use Lever Cloud, Standalone Blind Relay, or LAN direct pairing instead.",
+                    "当前版本已下线 Lever Hub，请改用 Lever Cloud、自建中继或局域网直连配对",
+                    "Lever Hub is no longer supported. Use Lever Cloud, Self-hosted Relay, or LAN direct pairing instead.",
                 ),
             )
             return
@@ -6128,39 +5956,6 @@ class LeverStore(context: Context) {
         }
 
         val route = st.activeChatRoute ?: return null
-        if (route.scope == ChatViewScope.ALL_SESSIONS) {
-            val indexRecords = indexByDevice[route.deviceId].orEmpty()
-            val agentChats = indexRecords.filter { it.kind == "chat" && it.agentId == route.agentId }
-            val byChatRecords = agentChats.associate { ch ->
-                ch.id to chatRecordsByKey[chatKey(route.deviceId, ch.id, ch.isPrivate)].orEmpty()
-            }
-            val byChatQueued = agentChats.associate { ch ->
-                val cKey = chatKey(route.deviceId, ch.id, ch.isPrivate)
-                val topicQueued = queuedRunsByTopicKey.entries
-                    .filter { it.key.startsWith("$cKey|") }
-                    .flatMap { it.value }
-                ch.id to (queuedRunsByKey[cKey].orEmpty() + topicQueued).distinctBy { it.id }
-            }
-            val byChatComps = agentChats.associate { ch ->
-                ch.id to comparisonsByKey[chatKey(route.deviceId, ch.id, ch.isPrivate)].orEmpty()
-            }
-            return LeverStoreProjections.buildAgentSessionsSnapshot(
-                deviceId = route.deviceId,
-                agentId = route.agentId,
-                indexRecords = indexRecords,
-                chatRecordsByChatId = byChatRecords,
-                queuedRunsByChatId = byChatQueued,
-                comparisonsByChatId = byChatComps,
-                pendingSends = pendingSends,
-                localReadCursors = localReadCursors,
-                localClearedCursors = localClearedCursors,
-                localRestoreBase = localRestoreBase,
-                localPinOverrides = localPinOverrides,
-                composerDrafts = st.composerDrafts,
-                watchedSessions = activeWatchedSessionIdsByDevice[route.deviceId].orEmpty(),
-            )
-        }
-
         val key = route.chatId?.let { chatKey(route.deviceId, it, route.isPrivate) }
         val indexSessions = route.chatId?.let { cid ->
             indexByDevice[route.deviceId].orEmpty().filter {
@@ -6272,8 +6067,6 @@ class LeverStore(context: Context) {
         }
         return map.values.toList()
     }
-
-    private fun PeerHistory.valueOrSelf(): PeerHistory = this
 
     internal data class MergeDiffResult(
         val merged: List<ArchiveRecord>,

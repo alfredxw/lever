@@ -239,11 +239,6 @@ class TimelineScrollAnchorState(
         }
     }
 
-    fun pinToBottom() {
-        tracker.reset()
-        isPinnedToBottom = true
-    }
-
     suspend fun scrollToBottom(animated: Boolean = true) {
         tracker.reset()
         isPinnedToBottom = true

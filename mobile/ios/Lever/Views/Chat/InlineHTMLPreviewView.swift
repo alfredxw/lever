@@ -952,11 +952,6 @@ final class HTMLPreviewZoomController {
         }
     }
 
-    func updateMode(_ mode: HTMLPreviewViewportMode) {
-        activeMode = mode
-        syncState()
-    }
-
     func fitScale(for webView: WKWebView) -> CGFloat {
         let sv = webView.scrollView
         let viewW = webView.bounds.width
@@ -998,20 +993,6 @@ final class HTMLPreviewZoomController {
             sv.setZoomScale(target, animated: true)
             isZoomedIn = target > fit * 1.12
         }
-    }
-
-    func resetToFit(animated: Bool) {
-        guard let webView else { return }
-        let sv = webView.scrollView
-        let fit = fitScale(for: webView)
-        if abs(sv.zoomScale - fit) > 0.01 {
-            sv.setZoomScale(fit, animated: animated)
-        }
-        let minX = -sv.adjustedContentInset.left
-        if sv.contentOffset.x > minX + 1 {
-            sv.setContentOffset(CGPoint(x: minX, y: sv.contentOffset.y), animated: animated)
-        }
-        if isZoomedIn { isZoomedIn = false }
     }
 }
 

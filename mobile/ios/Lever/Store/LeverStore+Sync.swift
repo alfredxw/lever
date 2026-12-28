@@ -86,7 +86,6 @@ extension LeverStore {
             // instead of waiting through a 5-step serial waterfall.
             if !hasPendingWrites, let sPath = cachedSpacePath, !cachedHosts.isEmpty {
                 let cachedHostIDs = Set(cachedHosts.map(\.id))
-                let snapshotActiveAgentKey = activeAgentTopicsKey
                 let snapshotActiveChatKey = activeChatKey
                 let snapshotActiveTopicId = activeTopicId
 
@@ -114,7 +113,6 @@ extension LeverStore {
                 )
                 async let activeRefreshDone: Void = refreshActiveConversation(
                     spacePath: sPath,
-                    activeAgentKey: snapshotActiveAgentKey,
                     activeChatKey: snapshotActiveChatKey,
                     activeTopicId: snapshotActiveTopicId,
                     schedulePreloads: false
@@ -205,9 +203,6 @@ extension LeverStore {
                 syncActiveChatWatch()
 
                 let activeDeviceId: String? = {
-                    if let agentKey = activeAgentTopicsKey, activeTopicId == nil, let colon = agentKey.firstIndex(of: ":") {
-                        return String(agentKey[..<colon])
-                    }
                     if let key = activeChatKey, let parsed = parseChatKey(key) {
                         return parsed.deviceId
                     }
@@ -220,13 +215,11 @@ extension LeverStore {
 
                 // If the user switched conversations while in flight, or the active conversation's
                 // device only became routable after /devices finished, refresh it now.
-                if activeAgentTopicsKey != snapshotActiveAgentKey
-                    || activeChatKey != snapshotActiveChatKey
+                if activeChatKey != snapshotActiveChatKey
                     || activeTopicId != snapshotActiveTopicId
                     || activeDeviceRecovered {
                     await refreshActiveConversation(
                         spacePath: effectiveSpacePath,
-                        activeAgentKey: activeAgentTopicsKey,
                         activeChatKey: activeChatKey,
                         activeTopicId: activeTopicId,
                         schedulePreloads: true
@@ -234,7 +227,6 @@ extension LeverStore {
                 } else {
                     schedulePostRefreshPreloads(
                         spacePath: effectiveSpacePath,
-                        activeAgentKey: activeAgentTopicsKey,
                         activeChatKey: activeChatKey,
                         activeTopicId: activeTopicId
                     )
@@ -284,7 +276,6 @@ extension LeverStore {
             }
 
             let targetHosts = hostDevices.filter { !$0.revoked }
-            let snapAgentKey = activeAgentTopicsKey
             let snapChatKey = activeChatKey
             let snapTopicId = activeTopicId
 
@@ -296,7 +287,6 @@ extension LeverStore {
             )
             async let activeDone: Void = refreshActiveConversation(
                 spacePath: sPath,
-                activeAgentKey: snapAgentKey,
                 activeChatKey: snapChatKey,
                 activeTopicId: snapTopicId,
                 schedulePreloads: false
@@ -315,7 +305,6 @@ extension LeverStore {
             syncActiveChatWatch()
             schedulePostRefreshPreloads(
                 spacePath: sPath,
-                activeAgentKey: activeAgentTopicsKey,
                 activeChatKey: activeChatKey,
                 activeTopicId: activeTopicId
             )
@@ -422,12 +411,6 @@ extension LeverStore {
                 activeWatchedChatTarget = nil
             }
         }
-        if let activeAgent = activeAgentTopicsKey,
-           let colon = activeAgent.firstIndex(of: ":"),
-           !retained.contains(String(activeAgent[..<colon])) {
-            activeAgentTopicsKey = nil
-            activeTopicId = nil
-        }
         if let pendingRoute = pendingNavigationRoute, !retained.contains(pendingRoute.deviceId) {
             pendingNavigationRoute = nil
         }
@@ -467,15 +450,7 @@ extension LeverStore {
             usageErrorByDevice.removeValue(forKey: removedId)
             usageUnsupportedDevices.remove(removedId)
             usageLastFetchedAt.removeValue(forKey: removedId)
-            agentTopicsUnsupportedDevices.remove(removedId)
             let devColonPrefix = "\(removedId):"
-            loadingAgentTopicsKeys = loadingAgentTopicsKeys.filter { !$0.hasPrefix(devColonPrefix) }
-            loadingOlderAgentTopicsKeys = loadingOlderAgentTopicsKeys.filter { !$0.hasPrefix(devColonPrefix) }
-            agentTopicsLoadErrorByKey = agentTopicsLoadErrorByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
-            hasMoreAgentTopicsByKey = hasMoreAgentTopicsByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
-            agentTopicsNextBeforeByKey = agentTopicsNextBeforeByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
-            agentTopicsSignalsByKey = agentTopicsSignalsByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
-            dirtyOccludedAgentTopicsKeys = dirtyOccludedAgentTopicsKeys.filter { !$0.hasPrefix(devColonPrefix) }
             agentUnreadSignalsByKey = agentUnreadSignalsByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
             unreadTopicIdsByAgent = unreadTopicIdsByAgent.filter { !$0.key.hasPrefix(devColonPrefix) }
             unreadMainChatIdsByAgent = unreadMainChatIdsByAgent.filter { !$0.key.hasPrefix(devColonPrefix) }
@@ -484,7 +459,6 @@ extension LeverStore {
             deviceAgentsSignalsById.removeValue(forKey: removedId)
             canonicalMainChatByAgentKey = canonicalMainChatByAgentKey.filter { !$0.key.hasPrefix(devColonPrefix) }
             agentCanonicalChatSignalsByKey = agentCanonicalChatSignalsByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
-            agentTopicsSnapshotCache = agentTopicsSnapshotCache.filter { !$0.key.hasPrefix(devColonPrefix) }
             remoteTargetsByDevice.removeValue(forKey: removedId)
             comparisonResultsByKey = comparisonResultsByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
             comparisonErrorByKey = comparisonErrorByKey.filter { !$0.key.hasPrefix(devColonPrefix) }
@@ -601,18 +575,11 @@ extension LeverStore {
 
     private func refreshActiveConversation(
         spacePath sPath: String,
-        activeAgentKey: String?,
         activeChatKey: String?,
         activeTopicId: String?,
         schedulePreloads: Bool
     ) async {
-        if let agentKey = activeAgentKey,
-           activeTopicId == nil,
-           let colon = agentKey.firstIndex(of: ":") {
-            let devId = String(agentKey[..<colon])
-            let agId = String(agentKey[agentKey.index(after: colon)...])
-            await loadAgentTopics(deviceId: devId, agentId: agId, showLoading: false)
-        } else if let key = activeChatKey {
+        if let key = activeChatKey {
             if let tid = activeTopicId,
                let parsed = parseChatKey(key) {
                 await refreshTopic(
@@ -636,13 +603,9 @@ extension LeverStore {
 
     private func schedulePostRefreshPreloads(
         spacePath sPath: String,
-        activeAgentKey: String?,
         activeChatKey: String?,
         activeTopicId: String?
     ) {
-        if activeAgentKey != nil && activeTopicId == nil {
-            return
-        }
         if let key = activeChatKey {
             if activeTopicId == nil {
                 scheduleChatTopicPrefetch(forChatKey: key, spacePath: sPath)
@@ -1535,13 +1498,6 @@ extension LeverStore {
         return (changed, deletedKeys)
     }
 
-    private func diffScopeRecords(
-        previous: [ArchiveRecord],
-        next: [ArchiveRecord]
-    ) -> (changed: [ArchiveRecord], deletedKeys: [(kind: String, id: String)]) {
-        Self.diffScopeRecordsStatic(previous: previous, next: next)
-    }
-
     // MARK: - Paginated Chat & Topic Loading
 
     func chatKey(deviceId: String, chatId: String, isPrivate: Bool) -> String {
@@ -1635,9 +1591,6 @@ extension LeverStore {
     }
 
     var hasActiveConversationLoadError: Bool {
-        if let agentKey = activeAgentTopicsKey, activeTopicId == nil {
-            return agentTopicsLoadErrorByKey[agentKey] != nil
-        }
         if let key = activeChatKey {
             if let tid = activeTopicId {
                 return chatLoadErrorByKey[topicPageKey(chatKey: key, topicId: tid)] != nil
@@ -1792,15 +1745,6 @@ extension LeverStore {
         return hydratedTopicKeys.contains(tKey) || loadedTailKeys.contains(tKey)
     }
 
-    func hasLoadedChatTail(deviceId: String, chatId: String, isPrivate: Bool) -> Bool {
-        loadedTailKeys.contains(chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate))
-    }
-
-    func hasLoadedTopicTail(deviceId: String, chatId: String, isPrivate: Bool, topicId: String) -> Bool {
-        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
-        return loadedTailKeys.contains(topicPageKey(chatKey: key, topicId: topicId))
-    }
-
     private func invalidateDrawerCache(forDevice deviceId: String) {
         let prefix = "\(deviceId):"
         for key in Array(drawerDataCache.keys) where key.hasPrefix(prefix) {
@@ -1877,8 +1821,7 @@ extension LeverStore {
     private func hydrateChatTailFromDisk(
         chatKey key: String,
         revision: Int,
-        isBackground: Bool,
-        bumpAgentTopics: Bool = true
+        isBackground: Bool
     ) async -> Bool {
         guard !hydratedMainChatKeys.contains(key) && !loadedTailKeys.contains(key) else { return false }
         if let existingTask = inFlightChatHydrationTasks[key] {
@@ -1917,7 +1860,7 @@ extension LeverStore {
                 )
                 if !diff.changed.isEmpty {
                     self.chatRecordsByKey[key] = diff.merged
-                    self.invalidateChatCache(forKey: key, bumpAgentTopics: bumpAgentTopics)
+                    self.invalidateChatCache(forKey: key)
                     didMutate = true
                 }
                 let hasMainRuns: Bool = {
@@ -2042,341 +1985,6 @@ extension LeverStore {
         await refreshChatByKey(key, spacePath: sPath, showLoading: !hasTail, recordError: true)
         if revision == workspaceRevision, activeChatKey == key, activeTopicId == nil {
             scheduleChatTopicPrefetch(forChatKey: key, spacePath: sPath)
-        }
-    }
-
-    // MARK: - Cross-Chat Unified Agent Topics Sync
-
-    func agentTopicsKey(deviceId: String, agentId: String) -> String {
-        "\(deviceId):\(agentId)"
-    }
-
-    func isLoadingAgentTopics(deviceId: String, agentId: String) -> Bool {
-        loadingAgentTopicsKeys.contains(agentTopicsKey(deviceId: deviceId, agentId: agentId))
-    }
-
-    func isLoadingOlderAgentTopics(deviceId: String, agentId: String) -> Bool {
-        loadingOlderAgentTopicsKeys.contains(agentTopicsKey(deviceId: deviceId, agentId: agentId))
-    }
-
-    func hasMoreRemoteAgentTopics(deviceId: String, agentId: String) -> Bool {
-        hasMoreAgentTopicsByKey[agentTopicsKey(deviceId: deviceId, agentId: agentId)] == true
-    }
-
-    func agentTopicsLoadError(deviceId: String, agentId: String) -> String? {
-        agentTopicsLoadErrorByKey[agentTopicsKey(deviceId: deviceId, agentId: agentId)]
-    }
-
-    /// Hydrates cached SQLite records for the Agent's most recent chats in one coordinated batch
-    /// so opening the unified topic view shows rich previews immediately without 8× cascading rebuilds.
-    func prepareAgentTopicsForOpen(deviceId: String, agentId: String) {
-        cancelBackgroundTopicPrefetches()
-        let revision = workspaceRevision
-        let recentChats = Array(chatsForAgent(deviceId: deviceId, agentId: agentId).prefix(8))
-        let keysToHydrate = recentChats.compactMap { chat -> String? in
-            let key = chatKey(deviceId: deviceId, chatId: chat.id, isPrivate: chat.isPrivate)
-            return (!hydratedMainChatKeys.contains(key) && !loadedTailKeys.contains(key)) ? key : nil
-        }
-        guard !keysToHydrate.isEmpty else { return }
-        Task(priority: .userInitiated) { [weak self] in
-            guard let self, self.workspaceRevision == revision else { return }
-            var anyChanged = false
-            await withTaskGroup(of: Bool.self) { group in
-                for key in keysToHydrate {
-                    group.addTask { @MainActor [weak self] in
-                        guard let self, self.workspaceRevision == revision else { return false }
-                        return await self.hydrateChatTailFromDisk(
-                            chatKey: key,
-                            revision: revision,
-                            isBackground: true,
-                            bumpAgentTopics: false
-                        )
-                    }
-                }
-                for await changed in group where changed {
-                    anyChanged = true
-                }
-            }
-            if anyChanged, self.workspaceRevision == revision {
-                self.invalidateAgentTopicsCache(deviceId: deviceId, agentId: agentId)
-            }
-        }
-    }
-
-    func scheduleTargetedAgentTopicsRefresh(deviceId: String, agentId: String) {
-        let aKey = agentTopicsKey(deviceId: deviceId, agentId: agentId)
-        guard targetedAgentTopicsRefreshTaskByKey[aKey] == nil else { return }
-        let revision = workspaceRevision
-        targetedAgentTopicsRefreshTaskByKey[aKey] = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(260))
-            guard let self, !Task.isCancelled, self.workspaceRevision == revision else { return }
-            self.targetedAgentTopicsRefreshTaskByKey.removeValue(forKey: aKey)
-            guard self.activeAgentTopicsKey == aKey, self.activeTopicId == nil else { return }
-            await self.loadAgentTopics(deviceId: deviceId, agentId: agentId, showLoading: false)
-        }
-    }
-
-    func loadAgentTopics(deviceId: String, agentId: String, showLoading: Bool = true) async {
-        let aKey = agentTopicsKey(deviceId: deviceId, agentId: agentId)
-        if activeAgentTopicsKey == aKey, activeTopicId == nil, feedPreloadTask != nil {
-            cancelBackgroundTopicPrefetches()
-        }
-        if let existing = inFlightAgentTopicsTasks[aKey] {
-            await existing.value
-            return
-        }
-        let revision = workspaceRevision
-        prepareAgentTopicsForOpen(deviceId: deviceId, agentId: agentId)
-        guard hasNativeOwner(deviceId),
-              !agentTopicsUnsupportedDevices.contains(deviceId),
-              let sPath = spacePath else {
-            return
-        }
-        let task = Task<Void, Never> { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                if self.workspaceRevision == revision {
-                    self.inFlightAgentTopicsTasks.removeValue(forKey: aKey)
-                    if self.loadingAgentTopicsKeys.contains(aKey) {
-                        self.loadingAgentTopicsKeys.remove(aKey)
-                    }
-                }
-            }
-            if showLoading && !self.loadingAgentTopicsKeys.contains(aKey) {
-                self.loadingAgentTopicsKeys.insert(aKey)
-            }
-            if self.agentTopicsLoadErrorByKey[aKey] != nil {
-                self.agentTopicsLoadErrorByKey.removeValue(forKey: aKey)
-            }
-            let path = "\(sPath)/nodes/\(deviceId)/agents/\(agentId)/topics?limit=30&before=0&steps=lazy&includeMain=1"
-            do {
-                let result: (value: PeerAgentTopicsPage, fromCache: Bool) = try await self.bridge.requestWithSource("GET", path: path)
-                guard !Task.isCancelled, self.workspaceRevision == revision else { return }
-                self.ingestAgentTopicsPage(
-                    result.value,
-                    deviceId: deviceId,
-                    agentId: agentId,
-                    fromCache: result.fromCache,
-                    isOlderPage: false
-                )
-            } catch {
-                guard !Task.isCancelled, self.workspaceRevision == revision else { return }
-                if !self.isUnknownDeviceError(error),
-                   case LeverCoreError.http(404, _) = error {
-                    // Older host without `/agents/{id}/topics`: fall back silently to local `indexByDevice` aggregation.
-                    self.agentTopicsUnsupportedDevices.insert(deviceId)
-                    self.hasMoreAgentTopicsByKey[aKey] = false
-                    return
-                }
-                // Keep offline/503 cached topics seamlessly browsable without flashing an error banner
-                // when local index already populates the unified view.
-                let hasLocalTopics = !self.agentTopicsSnapshot(deviceId: deviceId, agentId: agentId).topics.isEmpty
-                if !hasLocalTopics {
-                    self.agentTopicsLoadErrorByKey[aKey] = error.localizedDescription
-                }
-            }
-        }
-        inFlightAgentTopicsTasks[aKey] = task
-        await task.value
-    }
-
-    func loadOlderAgentTopics(deviceId: String, agentId: String) async {
-        let aKey = agentTopicsKey(deviceId: deviceId, agentId: agentId)
-        guard !loadingOlderAgentTopicsKeys.contains(aKey),
-              hasMoreAgentTopicsByKey[aKey] == true,
-              let before = agentTopicsNextBeforeByKey[aKey], before > 1,
-              hasNativeOwner(deviceId),
-              !agentTopicsUnsupportedDevices.contains(deviceId),
-              let sPath = spacePath else {
-            return
-        }
-        let revision = workspaceRevision
-        loadingOlderAgentTopicsKeys.insert(aKey)
-        defer {
-            if workspaceRevision == revision {
-                loadingOlderAgentTopicsKeys.remove(aKey)
-            }
-        }
-        let path = "\(sPath)/nodes/\(deviceId)/agents/\(agentId)/topics?limit=30&before=\(before)&steps=lazy&includeMain=1"
-        do {
-            let result: (value: PeerAgentTopicsPage, fromCache: Bool) = try await bridge.requestWithSource("GET", path: path)
-            guard !Task.isCancelled, revision == workspaceRevision else { return }
-            ingestAgentTopicsPage(
-                result.value,
-                deviceId: deviceId,
-                agentId: agentId,
-                fromCache: result.fromCache,
-                isOlderPage: true
-            )
-            agentTopicsLoadErrorByKey.removeValue(forKey: aKey)
-        } catch {
-            guard !Task.isCancelled, revision == workspaceRevision else { return }
-            agentTopicsLoadErrorByKey[aKey] = error.localizedDescription
-        }
-    }
-
-    private func ingestAgentTopicsPage(
-        _ page: PeerAgentTopicsPage,
-        deviceId: String,
-        agentId: String,
-        fromCache: Bool,
-        isOlderPage: Bool
-    ) {
-        if !fromCache, let cur = page.syncCursor {
-            // Only overview syncs may advance `syncCursorByDevice`; detect epoch resets without
-            // skipping intervening events on sibling agents/chats.
-            if let prev = syncCursorByDevice[deviceId], !prev.epoch.isEmpty, prev.epoch != cur.epoch {
-                syncCursorByDevice.removeValue(forKey: deviceId)
-                db.saveKV(syncCursorByDevice, forKey: "sync_cursor_by_device")
-                scheduleTargetedIndexSync(deviceId: deviceId)
-            }
-        }
-        let aKey = agentTopicsKey(deviceId: deviceId, agentId: agentId)
-        let entrySequences = (page.entries ?? []).compactMap(\.sequence).filter { $0 > 0 }
-        if let minSeq = entrySequences.min() {
-            if isOlderPage, let existing = agentTopicsNextBeforeByKey[aKey] {
-                agentTopicsNextBeforeByKey[aKey] = min(existing, minSeq)
-            } else if !isOlderPage {
-                if let existing = agentTopicsNextBeforeByKey[aKey] {
-                    agentTopicsNextBeforeByKey[aKey] = min(existing, minSeq)
-                } else {
-                    agentTopicsNextBeforeByKey[aKey] = minSeq
-                }
-            }
-        }
-        if isOlderPage || hasMoreAgentTopicsByKey[aKey] == nil {
-            hasMoreAgentTopicsByKey[aKey] = page.hasMore == true
-        } else if page.hasMore == true {
-            hasMoreAgentTopicsByKey[aKey] = true
-        }
-
-        var entryRepliesBySession: [String: Int] = [:]
-        for entry in page.entries ?? [] {
-            if let sid = entry.sessionId, !sid.isEmpty, let count = entry.replyCount {
-                entryRepliesBySession[sid] = count
-            }
-        }
-
-        let privateByChatId = Dictionary(
-            chatsForAgent(deviceId: deviceId, agentId: agentId).map { ($0.id, $0.isPrivate) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        var recordsByChatId: [String: [ArchiveRecord]] = [:]
-        var sessionChatById: [String: String] = [:]
-
-        var chatTitleById: [String: String] = [:]
-        for chat in page.chats ?? [] {
-            recordsByChatId[chat.id, default: []].append(chat.record)
-            if !chat.title.isEmpty {
-                chatTitleById[chat.id] = chat.title
-            }
-        }
-        for sess in page.sessions ?? [] {
-            var rec = sess.record
-            if rec.type == "main", (rec.title?.isEmpty ?? true), let chatTitle = chatTitleById[sess.chatId] {
-                rec.title = chatTitle
-            }
-            if let followUps = entryRepliesBySession[sess.id] {
-                // `AgentTopicsView` reports follow-up count (`COUNT(*) - 1`); iOS `replyCount` counts total runs.
-                rec.replyCount = max(rec.replyCount ?? 0, followUps + 1)
-            }
-            recordsByChatId[sess.chatId, default: []].append(rec)
-            sessionChatById[sess.id] = sess.chatId
-        }
-
-        var seenRunIds = Set<String>()
-        for run in page.runs ?? [] {
-            if seenRunIds.insert(run.id).inserted {
-                recordsByChatId[run.chatId, default: []].append(run.record)
-            }
-        }
-        for previews in (page.topicPreviews ?? [:]).values {
-            for run in previews {
-                if seenRunIds.insert(run.id).inserted {
-                    recordsByChatId[run.chatId, default: []].append(run.record)
-                }
-            }
-        }
-        for req in page.requests ?? [] {
-            recordsByChatId[req.chatId, default: []].append(req.record)
-        }
-
-        var sourcesByChatId: [String: [String: DelegationTargetSpec]] = [:]
-        for (sid, src) in page.delegations?.sources ?? [:] {
-            if let cid = sessionChatById[sid], !cid.isEmpty {
-                sourcesByChatId[cid, default: [:]][sid] = src
-            }
-        }
-
-        var anyChanged = false
-        var anyIndexOrPendingUpdated = false
-        var anyIndexUpdated = false
-        for (cid, incoming) in recordsByChatId where !cid.isEmpty {
-            let isPrivate = privateByChatId[cid] ?? false
-            let cKey = chatKey(deviceId: deviceId, chatId: cid, isPrivate: isPrivate)
-            let diff = mergeRecordsDiff(
-                existing: chatRecordsByKey[cKey] ?? [],
-                incoming: incoming,
-                fromCache: fromCache
-            )
-            var chatChanged = false
-            if !diff.changed.isEmpty {
-                chatRecordsByKey[cKey] = diff.merged
-                db.upsertRecords(scope: "chat:\(cKey)", records: diff.changed)
-                chatChanged = true
-            }
-            if let incomingSources = sourcesByChatId[cid], !incomingSources.isEmpty {
-                var merged = chatDelegationsByKey[cKey] ?? ChatDelegationsSpec()
-                var nextSources = merged.sources ?? [:]
-                var sourcesChanged = false
-                for (sid, src) in incomingSources where nextSources[sid] != src {
-                    nextSources[sid] = src
-                    sourcesChanged = true
-                }
-                if sourcesChanged {
-                    merged.sources = nextSources
-                    chatDelegationsByKey[cKey] = merged
-                    chatChanged = true
-                }
-            }
-            let idxUpdated = reconcileConversationRecordsToIndexAndLiveOverlay(
-                deviceId: deviceId,
-                chatId: cid,
-                isPrivate: isPrivate,
-                from: incoming,
-                fromCache: fromCache || isOlderPage,
-                chatKey: cKey,
-                rebuildProjections: false
-            )
-            let pendingRetired = reconcilePendingSends(
-                deviceId: deviceId,
-                chatId: cid,
-                isPrivate: isPrivate,
-                rebuildFeed: false
-            )
-            if idxUpdated { anyIndexUpdated = true }
-            if idxUpdated || pendingRetired { anyIndexOrPendingUpdated = true }
-            if chatChanged {
-                anyChanged = true
-                invalidateChatCache(forKey: cKey, bumpAgentTopics: false)
-            }
-        }
-        if anyIndexOrPendingUpdated {
-            invalidateDeviceProjections(
-                deviceId: deviceId,
-                invalidateTimelines: false,
-                bumpDeviceSignal: true,
-                affectedChatIds: nil,
-                agentsChanged: false,
-                rebuildFeed: true
-            )
-            if anyIndexUpdated {
-                updateLiveActivity()
-            }
-        }
-        if anyChanged {
-            invalidateDrawerCache(forDevice: deviceId)
-            invalidateAgentTopicsCache(deviceId: deviceId, agentId: agentId)
         }
     }
 
@@ -3878,8 +3486,7 @@ extension LeverStore {
                   let self,
                   self.isPaired,
                   revision == self.workspaceRevision,
-                  self.activeChatKey == nil,
-                  self.activeAgentTopicsKey == nil else { return }
+                  self.activeChatKey == nil else { return }
             self.feedPreloadDelayTask = nil
             self.scheduleFeedDiskHydration()
             if let sPath = self.spacePath {
@@ -3892,7 +3499,7 @@ extension LeverStore {
     /// directly on the Messages page so opening any chat or sub-topic lands directly at the target
     /// scroll position with zero waiting and zero repositioning.
     func scheduleFeedPreload(spacePath: String) {
-        guard isPaired, activeChatKey == nil, activeAgentTopicsKey == nil, !cachedFeedRows.isEmpty else { return }
+        guard isPaired, activeChatKey == nil, !cachedFeedRows.isEmpty else { return }
         if feedPreloadTask != nil { return }
 
         var urgentTargets: [FeedPreloadTarget] = []
@@ -4180,10 +3787,6 @@ extension LeverStore {
 
     private func sortRecords(_ records: [ArchiveRecord]) -> [ArchiveRecord] {
         Self.sortRecordsStatic(records)
-    }
-
-    private func mergeRecords(existing: [ArchiveRecord], incoming: [ArchiveRecord]) -> [ArchiveRecord] {
-        mergeRecordsDiff(existing: existing, incoming: incoming).merged
     }
 
     private nonisolated static func isTerminalRunStatusStatic(_ status: String?) -> Bool {
@@ -6545,11 +6148,6 @@ extension LeverStore {
                        let aid = agentIdForChat(deviceId: nodeId, chatId: parsed.chatId), !aid.isEmpty {
                         return aid
                     }
-                    if let agentKey = activeAgentTopicsKey,
-                       let colon = agentKey.firstIndex(of: ":"),
-                       String(agentKey[..<colon]) == nodeId {
-                        return String(agentKey[agentKey.index(after: colon)...])
-                    }
                     return (indexByDevice[nodeId] ?? []).first(where: { $0.kind == "agent" && $0.archived != true })?.id ?? ""
                 }()
                 Task { @MainActor [weak self] in
@@ -6634,22 +6232,6 @@ extension LeverStore {
             scheduleTargetedIndexSync(deviceId: nodeId)
         }
 
-        if let agentKey = activeAgentTopicsKey,
-           activeTopicId == nil,
-           let colon = agentKey.firstIndex(of: ":"),
-           String(agentKey[..<colon]) == nodeId {
-            let agId = String(agentKey[agentKey.index(after: colon)...])
-            let matchesAgent: Bool
-            if let sigChatId = signal.chatId, !sigChatId.isEmpty,
-               let chatAgentId = agentIdForChat(deviceId: nodeId, chatId: sigChatId) {
-                matchesAgent = (chatAgentId == agId)
-            } else {
-                matchesAgent = true
-            }
-            if matchesAgent && !(isSteadyRunningCheckpoint && watchedByChatStream) {
-                scheduleTargetedAgentTopicsRefresh(deviceId: nodeId, agentId: agId)
-            }
-        }
         if let activeKey = activeChatKey,
            let parsed = parseChatKey(activeKey),
            parsed.deviceId == nodeId {

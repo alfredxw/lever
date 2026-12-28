@@ -44,13 +44,11 @@ fun FeedScreen(
     state: LeverUiState,
     onOpenSearch: () -> Unit,
     onOpenCreateAgent: (() -> Unit)? = null,
-    onOpenPending: ((MasterAttentionFilter) -> Unit)? = null,
 ) {
     val colors = LeverTheme.colors
     val view = LocalView.current
     var showSortMenu by remember { mutableStateOf(false) }
     var showReorderSheet by remember { mutableStateOf(false) }
-    var showAttentionSheet by remember { mutableStateOf(false) }
     var showMasterPadSheet by remember { mutableStateOf(false) }
     var showHiddenAgents by remember { mutableStateOf(false) }
     val canCreateAgent = remember(state.hostDevices) {
@@ -75,37 +73,7 @@ fun FeedScreen(
         deviceScopedRows.filter { it.id in state.hiddenAgentKeys }
     }
 
-    // Option A: Hidden agents still surface pending approvals/questions in Attention Inbox
-    // so background agents never stall waiting for user confirmation.
-    val worksState by store.worksStore.state.collectAsState()
-    val attentionDeviceFilter = remember(isDeviceFiltered, activeDeviceIds) {
-        if (!isDeviceFiltered || activeDeviceIds.isEmpty()) null else activeDeviceIds
-    }
-    val masterSnapshot = remember(
-        state.devices,
-        state.feedRows,
-        state.pendingAttentionRequests,
-        state.pendingScriptDecisions,
-        state.masterOptimisticDismissedIds,
-        state.masterSnoozedAutomationsMs,
-        worksState.automationsByDevice,
-        worksState.unifiedTasks,
-        attentionDeviceFilter,
-    ) {
-        MasterAttentionProjector.project(
-            devices = state.devices,
-            feedRows = state.feedRows,
-            pendingRequests = state.pendingAttentionRequests,
-            pendingScripts = state.pendingScriptDecisions,
-            automationsByDevice = worksState.automationsByDevice,
-            unifiedTasks = worksState.unifiedTasks,
-            includedDeviceIds = attentionDeviceFilter,
-            dismissedIds = state.masterOptimisticDismissedIds,
-            snoozedAutomationUntilMs = state.masterSnoozedAutomationsMs,
-        )
-    }
     val masterRow = remember(filteredRows) { MasterAgentIdentity.findMasterRow(filteredRows) }
-    val totalAttentionCount = masterSnapshot.totalCount
 
     fun openMasterChat(row: AgentFeedRow) {
         val (chatId, isPrivate) = store.resolveNewTopicDestination(
@@ -120,20 +88,6 @@ fun FeedScreen(
                 scope = ChatViewScope.SINGLE_CHAT,
             ),
         )
-    }
-
-    fun openMasterAttentionEntry() {
-        LeverHaptics.light(view)
-        if (onOpenPending != null) {
-            onOpenPending(MasterAttentionFilter.ALL)
-            return
-        }
-        val master = masterRow
-        if (master != null) {
-            openMasterChat(master)
-        } else {
-            showAttentionSheet = true
-        }
     }
 
     Column(
@@ -654,15 +608,6 @@ fun FeedScreen(
                 store.setManualAgentOrder(newOrder)
                 showReorderSheet = false
             },
-        )
-    }
-
-    if (showAttentionSheet) {
-        AttentionInboxSheet(
-            store = store,
-            state = state,
-            includedDeviceIds = attentionDeviceFilter,
-            onDismiss = { showAttentionSheet = false },
         )
     }
 }

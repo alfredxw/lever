@@ -41,14 +41,6 @@ struct LeverActivityAttributes: ActivityAttributes, Hashable {
             return Date(timeIntervalSince1970: TimeInterval(startedAt))
         }
 
-        func aggregateEquals(_ other: ContentState) -> Bool {
-            phase == other.phase
-                && runningCount == other.runningCount
-                && waitingCount == other.waitingCount
-                && completedCount == other.completedCount
-                && failedCount == other.failedCount
-        }
-
         var compactBadgeText: String {
             switch phase {
             case .waitingUser:

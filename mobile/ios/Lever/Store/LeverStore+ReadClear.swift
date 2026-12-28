@@ -759,18 +759,6 @@ extension LeverStore {
         return (status, pending, blocked)
     }
 
-    func isSessionBlockedFromClearing(deviceId: String, sessionId: String) -> Bool {
-        guard !sessionId.isEmpty else { return false }
-        let overlay = activeSessionOverlay(for: deviceId)
-        if let ov = overlay[sessionId], ov.pending > 0 || blocksClearingRunStatus(ov.status) {
-            return true
-        }
-        if let sess = mergedIndex(for: deviceId).first(where: { $0.kind == "session" && $0.id == sessionId }) {
-            return effectiveSessionActiveState(deviceId: deviceId, session: sess, overlay: overlay).blocked
-        }
-        return false
-    }
-
     func hasSessionDraft(deviceId: String, session: ArchiveRecord) -> Bool {
         if session.type == "topic" {
             return hasComposerDraftInput(forKey: topicDraftKey(deviceId: deviceId, topicId: session.id))
@@ -1299,10 +1287,6 @@ extension LeverStore {
         invalidateDerivedProjections()
     }
 
-    func isAgentHidden(_ rowId: String) -> Bool {
-        hiddenAgentKeys.contains(rowId)
-    }
-
     private func recomputeVisibleUnreadBadge() {
         let hiddenSet = Set(hiddenAgentKeys)
         let unreadSum = cachedFeedRows.reduce(0) { acc, row in
@@ -1357,12 +1341,6 @@ extension LeverStore {
         } else {
             excludedFeedDeviceIds.insert(deviceId)
         }
-        UserDefaults.standard.set(Array(excludedFeedDeviceIds).sorted(), forKey: "lever.excludedFeedDevices")
-    }
-
-    func selectOnlyFeedDevice(_ deviceId: String) {
-        Haptics.light()
-        excludedFeedDeviceIds = Set(hostDevices.map(\.id).filter { $0 != deviceId })
         UserDefaults.standard.set(Array(excludedFeedDeviceIds).sorted(), forKey: "lever.excludedFeedDevices")
     }
 

@@ -224,7 +224,6 @@ fun RootContainer(store: LeverStore) {
                                 state = state,
                                 onOpenSearch = { showGlobalSearch = true },
                                 onOpenCreateAgent = { showCreateAgent = true },
-                                onOpenPending = { openUnifiedPending(it) },
                             )
                             MainTab.WORKS -> WorksScreen(
                                 store = store,

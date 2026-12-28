@@ -858,16 +858,6 @@ extension LeverStore {
         await refreshChatByKey(key, forceFresh: true)
     }
 
-    func fetchChannelSummaries(deviceId: String) async throws -> [ChannelSummarySpec] {
-        guard let sPath = spacePath, !deviceId.isEmpty else {
-            return []
-        }
-        return try await bridge.request(
-            "GET",
-            path: "\(sPath)/nodes/\(deviceId)/channels/summary"
-        )
-    }
-
     func cancelAutoRetry(
         deviceId: String,
         chatId: String,

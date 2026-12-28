@@ -894,12 +894,7 @@ private struct RootContainerView: View {
                             worksSearchPresentation: worksSearchPresentation,
                             automationsSearchPresentation: automationsSearchPresentation,
                             onOpenChat: { chatRoute in
-                                if chatRoute.scope == .allTopics {
-                                    store.prepareAgentTopicsForOpen(
-                                        deviceId: chatRoute.deviceId,
-                                        agentId: chatRoute.agentId
-                                    )
-                                } else if let cid = chatRoute.chatId, !cid.isEmpty {
+                                if let cid = chatRoute.chatId, !cid.isEmpty {
                                     store.prepareChatForOpen(
                                         deviceId: chatRoute.deviceId,
                                         chatId: cid,
@@ -947,12 +942,7 @@ private struct RootContainerView: View {
                             works: works,
                             presentation: searchPresentation,
                             onOpenChat: { chatRoute in
-                                if chatRoute.scope == .allTopics {
-                                    store.prepareAgentTopicsForOpen(
-                                        deviceId: chatRoute.deviceId,
-                                        agentId: chatRoute.agentId
-                                    )
-                                } else if let cid = chatRoute.chatId, !cid.isEmpty {
+                                if let cid = chatRoute.chatId, !cid.isEmpty {
                                     store.prepareChatForOpen(
                                         deviceId: chatRoute.deviceId,
                                         chatId: cid,
@@ -1174,12 +1164,10 @@ private struct RootContainerView: View {
             switch path.last {
             case nil:
                 if store.activeTopicId != nil { store.activeTopicId = nil }
-                if store.activeAgentTopicsKey != nil { store.activeAgentTopicsKey = nil }
                 if store.activeChatKey != nil { store.activeChatKey = nil }
                 store.scheduleFeedPreloadIfNeeded()
             case .note, .project, .automationPlan, .automationRun, .settings:
                 if store.activeTopicId != nil { store.activeTopicId = nil }
-                if store.activeAgentTopicsKey != nil { store.activeAgentTopicsKey = nil }
                 if store.activeChatKey != nil { store.activeChatKey = nil }
             case .chat:
                 if store.activeTopicId != nil { store.activeTopicId = nil }
@@ -1189,7 +1177,6 @@ private struct RootContainerView: View {
                     chatId: topicRoute.chatId,
                     isPrivate: topicRoute.isPrivate
                 )
-                if store.activeAgentTopicsKey != nil { store.activeAgentTopicsKey = nil }
                 if store.activeChatKey != key { store.activeChatKey = key }
                 if store.activeTopicId != topicRoute.topicId { store.activeTopicId = topicRoute.topicId }
             }
@@ -1213,12 +1200,7 @@ private struct RootContainerView: View {
                     topicId: tid
                 ))]
             } else {
-                if route.scope == .allTopics {
-                    store.prepareAgentTopicsForOpen(
-                        deviceId: route.deviceId,
-                        agentId: route.agentId
-                    )
-                } else if let cid = route.chatId, !cid.isEmpty {
+                if let cid = route.chatId, !cid.isEmpty {
                     store.prepareChatForOpen(
                         deviceId: route.deviceId,
                         chatId: cid,
@@ -1292,8 +1274,7 @@ private struct RootTabView: View {
                     searchPresentation: searchPresentation,
                     onOpenChat: onOpenChat,
                     onOpenTopic: onOpenTopic,
-                    onOpenAutomationPlan: onOpenPlan,
-                    onOpenPending: onOpenPending
+                    onOpenAutomationPlan: onOpenPlan
                 )
                 .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
                     if selectedTab == .chats, inset > 0 {

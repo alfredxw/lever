@@ -2711,7 +2711,6 @@ struct InlineTopicCardView: View, Equatable {
     var deviceId: String? = nil
     var store: LeverStore? = nil
     let agentSeed: String
-    var foldedCleared: Bool = false
     var watchSummary: SessionWatchSummary? = nil
     let onOpen: () -> Void
 
@@ -2722,7 +2721,6 @@ struct InlineTopicCardView: View, Equatable {
             && lhs.agentAvatarSpec == rhs.agentAvatarSpec
             && lhs.deviceId == rhs.deviceId
             && lhs.agentSeed == rhs.agentSeed
-            && lhs.foldedCleared == rhs.foldedCleared
             && lhs.watchSummary == rhs.watchSummary
     }
 
@@ -2766,10 +2764,6 @@ struct InlineTopicCardView: View, Equatable {
         return firstLine.isEmpty ? "…" : firstLine
     }
 
-    private var isFoldedClearedRow: Bool {
-        foldedCleared && topic.isCleared && !isSending
-    }
-
     private var openingBriefPreview: String? {
         guard let raw = topic.opening?.trimmedBrief, !raw.isEmpty else { return nil }
         return previewDisplayText(raw)
@@ -2780,71 +2774,10 @@ struct InlineTopicCardView: View, Equatable {
             guard !isSending else { return }
             onOpen()
         } label: {
-            if isFoldedClearedRow {
-                foldedClearedRowContent
-            } else {
-                expandedCardContent
-            }
+            expandedCardContent
         }
         .buttonStyle(.plain)
         .disabled(isSending)
-    }
-
-    private var foldedClearedRowContent: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "archivebox")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(LeverTheme.inkTertiary)
-
-            Text(topic.title)
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(LeverTheme.inkSecondary)
-                .lineLimit(1)
-
-            if let badge = topic.chatSourceBadge {
-                HStack(spacing: 2.5) {
-                    Image(systemName: badge.systemImage)
-                        .font(.system(size: 8.5, weight: .semibold))
-                    Text(badge.label)
-                        .font(.system(size: 10, weight: .medium))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(LeverTheme.inkTertiary)
-                .padding(.horizontal, 5.5)
-                .padding(.vertical, 1.5)
-                .background(LeverTheme.surfaceInset)
-                .clipShape(Capsule())
-                .fixedSize(horizontal: true, vertical: false)
-            }
-
-            Spacer(minLength: 4)
-
-            if let watchSummary {
-                Image(systemName: "dot.radiowaves.left.and.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(watchSummary.hasError ? LeverTheme.unreadRed : (watchSummary.hasActive ? LeverTheme.runningEmerald : LeverTheme.inkTertiary))
-            }
-
-            if topic.replyCount > 0 {
-                Text("\(topic.replyCount)")
-                    .font(.system(size: 11.5).monospacedDigit())
-                    .foregroundStyle(LeverTheme.inkTertiary)
-            }
-
-            Image(systemName: "chevron.right")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(LeverTheme.inkTertiary.opacity(0.8))
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(LeverTheme.surface.opacity(0.72))
-        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
     }
 
     private var expandedCardContent: some View {
@@ -3156,21 +3089,6 @@ struct InlineTopicCardView: View, Equatable {
                             Image(systemName: "arrow.turn.down.right")
                                 .font(.system(size: 9, weight: .semibold))
                             Text(L("来自 \(delSource.displayAgentName)", "From \(delSource.displayAgentName)"))
-                                .font(.system(size: 10.5, weight: .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(LeverTheme.inkSecondary)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2)
-                        .background(LeverTheme.surfaceInset)
-                        .clipShape(Capsule())
-                    }
-
-                    if let badge = topic.chatSourceBadge {
-                        HStack(spacing: 3) {
-                            Image(systemName: badge.systemImage)
-                                .font(.system(size: 9, weight: .semibold))
-                            Text(badge.label)
                                 .font(.system(size: 10.5, weight: .medium))
                                 .lineLimit(1)
                         }
@@ -4537,31 +4455,6 @@ struct ConversationLoadingSkeleton: View {
         .animation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true), value: pulse)
         .onAppear { pulse = true }
         .padding(.vertical, 10)
-    }
-}
-
-/// Non-blocking inline sync indicator displayed in navigation subtitles while warm-cached
-/// conversations refresh their latest delta in the background.
-struct NavSyncSubtitleView: View {
-    let isSyncing: Bool
-    let text: String
-
-    var body: some View {
-        HStack(spacing: 5) {
-            if isSyncing {
-                ProgressView()
-                    .scaleEffect(0.56)
-                    .frame(width: 11, height: 11)
-                    .tint(LeverTheme.inkTertiary)
-            }
-            Text(isSyncing ? L("同步中…", "Syncing…") : text)
-                .font(.system(size: 11.5))
-                .foregroundStyle(LeverTheme.inkTertiary)
-                .lineLimit(1)
-                .contentTransition(.numericText())
-        }
-        .animation(.easeOut(duration: 0.2), value: isSyncing)
-        .animation(.easeOut(duration: 0.2), value: text)
     }
 }
 

@@ -232,11 +232,6 @@ enum PermissionHelper {
                 ?? legacyPermissions.first(where: { $0.id == id })
         }
 
-        func resolveAgentPolicyResolution(_ policy: String?) -> PermissionResolution? {
-            let trimmed = (policy ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return policyResolutions[trimmed]
-        }
-
         func resolveAgentPolicy(_ policy: String?) -> String {
             let trimmed = (policy ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if let resolution = policyResolutions[trimmed] {
@@ -2776,10 +2771,6 @@ enum ComposerMediaHelper {
         let hasVideo = types.contains { $0.conforms(to: .movie) || $0.conforms(to: .video) }
         let hasImage = types.contains { $0.conforms(to: .image) }
         return hasVideo && !hasImage
-    }
-
-    static func isVideoExtension(_ ext: String) -> Bool {
-        AttachmentLimits.videoExtensions.contains(ext.lowercased())
     }
 
     static func videoThumbnail(url: URL) async -> UIImage? {

@@ -227,11 +227,6 @@ class AppDatabase(context: Context) {
         }
     }
 
-    suspend fun deleteKV(key: String) = withContext(writerDispatcher) {
-        runCatching { helper.writableDatabase.delete("kv", "key = ?", arrayOf(key)) }
-        Unit
-    }
-
     // MARK: - Run Steps (Lazy Hydration Cache)
 
     suspend fun saveSteps(deviceId: String, runId: String, steps: List<RunItem>) = withContext(writerDispatcher) {
@@ -288,8 +283,6 @@ class AppDatabase(context: Context) {
             db.endTransaction()
         }
     }
-
-    suspend fun deleteScope(scope: String) = replaceScopeRecords(scope, emptyList())
 
     suspend fun deleteRecords(scope: String, keys: List<Pair<String, String>>) = withContext(writerDispatcher) {
         if (keys.isEmpty()) return@withContext
@@ -541,13 +534,6 @@ class AppDatabase(context: Context) {
             }
             out
         }.getOrDefault(emptyList())
-    }
-
-    suspend fun deleteNoteDoc(deviceId: String, noteId: String) = withContext(writerDispatcher) {
-        runCatching {
-            helper.writableDatabase.delete("note_docs", "device_id = ? AND note_id = ?", arrayOf(deviceId, noteId))
-        }
-        Unit
     }
 
     // MARK: - Governance & Cleanup

@@ -783,15 +783,6 @@ data class ComparisonAdoptBody(
 )
 
 @Immutable
-@Serializable
-data class ComparisonScopeInfo(
-    val hasGitRepo: Boolean = false,
-    val dirty: Boolean = false,
-    val headShort: String? = null,
-    val hasSetup: Boolean = false,
-)
-
-@Immutable
 data class ComparisonResultItem(
     val session: ArchiveRecord,
     val run: ArchiveRecord,
@@ -1034,49 +1025,6 @@ data class DelegationReceiptSpec(
     val title: String? = null,
     val summary: String? = null,
     val error: String? = null,
-)
-
-@Immutable
-@Serializable
-data class AdminFileEntry(
-    val name: String,
-    val path: String,
-    val directory: Boolean = false,
-    val size: Long? = null,
-)
-
-@Immutable
-@Serializable
-data class AdminProviderChoice(
-    val id: String,
-    val name: String,
-    val type: String = "",
-    val available: Boolean = false,
-    val capabilities: ProviderCapabilities? = null,
-)
-
-@Immutable
-@Serializable
-data class AdminSkillChoice(
-    val id: String,
-    val name: String,
-    val title: String? = null,
-    val description: String = "",
-    val selected: Boolean? = null,
-    val disabled: Boolean? = null,
-    val autoLoaded: Boolean? = null,
-    val source: String? = null,
-) {
-    val displayTitle: String get() = title?.takeIf { it.isNotEmpty() } ?: name
-}
-
-@Immutable
-@Serializable
-data class AdminProjectChoice(
-    val id: String,
-    val name: String,
-    val roots: List<WorkspaceRoot>? = null,
-    val primaryRootId: String? = null,
 )
 
 @Serializable
@@ -1341,24 +1289,6 @@ data class MessageQuote(
 @Serializable
 data class ChannelTurnSpec(
     val status: String? = null,
-)
-
-@Immutable
-@Serializable
-data class ChannelSummarySpec(
-    val channel: String = "",
-    val pluginId: String = "",
-    val name: String = "",
-    val mode: String = "",
-    val readOnly: Boolean = false,
-    val enabled: Boolean = false,
-    val configured: Boolean = false,
-    val connection: String = "",
-    val builtinIcon: String? = null,
-    val hasIcon: Boolean = false,
-    val botCount: Int = 0,
-    val onlineCount: Int = 0,
-    val error: String? = null,
 )
 
 @Immutable
@@ -1814,33 +1744,15 @@ data class ReadMark(
 )
 
 @Serializable
-data class ReadSyncRequest(
-    val deviceId: String,
-    val items: List<ReadMark>,
-)
-
-@Serializable
 data class ClearMark(
     val sessionId: String,
     val sequence: Long,
 )
 
 @Serializable
-data class ClearSyncRequest(
-    val deviceId: String,
-    val items: List<ClearMark>,
-)
-
-@Serializable
 data class PinMark(
     val sessionId: String,
     val pinnedAt: Long,
-)
-
-@Serializable
-data class PinSyncRequest(
-    val deviceId: String,
-    val items: List<PinMark>,
 )
 
 @Serializable
@@ -2201,19 +2113,6 @@ data class PushNotice(
     val summary: String? = null,
 )
 
-@Immutable
-@Serializable
-data class SharedTask(
-    val id: String,
-    val title: String = "",
-    val body: String = "",
-    val project: String? = null,
-    val deviceId: String? = null,
-    val version: Long = 0L,
-    val status: String = "",
-    val dispatchId: String? = null,
-)
-
 // MARK: - Native Peer Payloads (PeerIndex / PeerHistory / Events / Usage)
 
 @Serializable
@@ -2498,32 +2397,6 @@ data class PeerIndex(
 data class ChatDelegationsSpec(
     val outgoing: Map<String, List<DelegationTargetSpec>>? = null,
 )
-
-@Serializable
-data class PeerAgentTopicsPage(
-    val delegations: ChatDelegationsSpec? = null,
-    val agentId: String = "",
-    val chats: List<PeerIndex.Chat>? = null,
-    val sessions: List<PeerIndex.Session>? = null,
-    val entries: List<Entry>? = null,
-    val runs: List<PeerHistory.Run>? = null,
-    val topicPreviews: Map<String, List<PeerHistory.Run>>? = null,
-    val requests: List<PeerHistory.Request>? = null,
-    val comparisons: List<ComparisonRecord>? = null,
-    val cursor: Long? = null,
-    val syncCursor: SyncCursor? = null,
-    val hasMore: Boolean? = null,
-) {
-    @Serializable
-    data class Entry(
-        val sessionId: String? = null,
-        val runId: String? = null,
-        val kind: String? = null,
-        val sequence: Long? = null,
-        val replyCount: Int? = null,
-        val comparisonId: String? = null,
-    )
-}
 
 @Serializable
 data class ChatTimelineEntry(
@@ -3031,7 +2904,6 @@ enum class MainTab {
 }
 
 enum class ChatViewScope {
-    ALL_SESSIONS,
     SINGLE_CHAT,
 }
 

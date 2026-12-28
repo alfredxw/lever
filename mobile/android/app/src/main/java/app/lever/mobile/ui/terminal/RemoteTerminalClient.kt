@@ -357,11 +357,6 @@ class RemoteTerminalClient {
         sendInput(text.toByteArray(StandardCharsets.UTF_8))
     }
 
-    fun sendInputBase64(b64: String) {
-        val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return
-        sendInput(bytes)
-    }
-
     fun onViewportResize(newCols: Int, newRows: Int) {
         if (newCols !in 2..500 || newRows !in 1..300) return
         if (cols == newCols && rows == newRows) return

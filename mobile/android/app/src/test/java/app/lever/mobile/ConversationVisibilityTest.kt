@@ -19,7 +19,7 @@ class ConversationVisibilityTest {
         assertFalse(state.showsConversation(LeverStore.chatKey("other", "chat", false)))
         assertFalse(state.showsConversation(LeverStore.chatKey("mac", "chat", true)))
         assertFalse(state.copy(activeChatRoute = null).showsConversation(key))
-        assertFalse(state.copy(activeChatRoute = chat.copy(scope = ChatViewScope.ALL_SESSIONS)).showsConversation(key))
+        assertFalse(state.copy(activeChatRoute = chat.copy(chatId = null)).showsConversation(key))
 
         val topic = state.copy(activeTopicRoute = TopicRoute("mac", "agent", "chat", topicId = "new"))
         assertTrue(topic.showsConversation(key, "new"))

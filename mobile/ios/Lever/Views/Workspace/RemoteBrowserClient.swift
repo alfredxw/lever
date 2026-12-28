@@ -257,11 +257,6 @@ final class RemoteBrowserClient {
         sendJSON(["type": "mouse", "action": "click", "x": x, "y": y, "button": button, "clickCount": 1])
     }
 
-    func doubleClick(x: Double, y: Double) {
-        guard connected, mode == .control else { return }
-        sendJSON(["type": "mouse", "action": "dblclick", "x": x, "y": y, "button": "left"])
-    }
-
     func scroll(x: Double, y: Double, deltaX: Double, deltaY: Double) {
         guard connected, mode == .control else { return }
         sendJSON(["type": "wheel", "x": x, "y": y, "deltaX": deltaX, "deltaY": deltaY])

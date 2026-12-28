@@ -274,16 +274,4 @@ object LeverHaptics {
             view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         }
     }
-
-    fun pulse(context: Context) {
-        runCatching {
-            val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-            }
-            vib?.vibrate(VibrationEffect.createOneShot(14L, VibrationEffect.DEFAULT_AMPLITUDE))
-        }
-    }
 }

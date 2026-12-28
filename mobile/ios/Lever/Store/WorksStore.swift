@@ -472,10 +472,6 @@ struct BoardTask: Identifiable, Hashable {
         return false
     }
 
-    var needsAttention: Bool {
-        status == .attention || status == .review || status == .unconfirmed
-    }
-
     var canHandOff: Bool {
         guard record != "automation", status == .todo || status == .unconfirmed else { return false }
         guard let st = execution?.status else { return true }
@@ -4315,12 +4311,6 @@ final class WorksStore {
         if task.isTaskSnoozed(now: now) {
             return nil
         }
-        let liveProg = liveSessionProgress(
-            deviceId: task.deviceId,
-            sessionId: task.execution?.sessionId,
-            execution: task.execution,
-            overlay: activeOverlay
-        )
         if task.status == .attention {
             if (task.execution?.replyCount ?? 0) > 0 && task.execution?.status == "completed" {
                 return nil
@@ -4360,13 +4350,6 @@ final class WorksStore {
     func sortedSnoozedTasks(_ list: [BoardTask], now: Date = .now) -> [BoardTask] {
         list.filter { $0.isTaskSnoozed(now: now) }
             .sorted { ($0.taskSnoozedUntil ?? 0) < ($1.taskSnoozedUntil ?? 0) }
-    }
-
-    var inboxCount: Int {
-        let now = Date()
-        return tasks.reduce(0) { count, task in
-            count + (inboxReason(for: task, now: now) != nil ? 1 : 0)
-        }
     }
 
     func sortedInboxTasks(_ list: [BoardTask], now: Date = .now) -> [(task: BoardTask, reason: InboxReason)] {
@@ -5504,12 +5487,6 @@ final class WorksStore {
             || (plan.enabled && planHasAskPermission(device, plan))
     }
 
-    static func isAskPermissionString(_ raw: String?) -> Bool {
-        guard let raw, !raw.isEmpty else { return false }
-        let normalized = raw.lowercased().replacingOccurrences(of: "-", with: "_").replacingOccurrences(of: " ", with: "_")
-        return normalized == "ask" || normalized == "request_review"
-    }
-
     private func permissionCatalog(device: String, agentId: String, providerOverride: String?) -> PermissionHelper.EffectiveCatalog {
         let agent = agentRecord(device, agentId)
         let pid = (providerOverride?.isEmpty == false) ? providerOverride : agent?.provider
@@ -5535,29 +5512,6 @@ final class WorksStore {
             }
         }
         return false
-    }
-
-    func planNeedsAttention(_ device: String, _ plan: Automation) -> Bool {
-        if plan.error != nil || plan.sourceError != nil || plan.sourceDisabled == true {
-            return true
-        }
-        if plan.enabled && planHasAskPermission(device, plan) {
-            return true
-        }
-        return (automations[device]?.runs ?? []).contains { $0.automationId == plan.id && runNeedsAttention(device, $0) }
-    }
-
-    var attentionAutomationCount: Int {
-        var count = 0
-        for entry in runs where runNeedsAttention(entry.device, entry.run) {
-            count += 1
-        }
-        for entry in plans {
-            if entry.plan.error != nil || entry.plan.sourceError != nil || entry.plan.sourceDisabled == true {
-                count += 1
-            }
-        }
-        return count
     }
 
     @discardableResult

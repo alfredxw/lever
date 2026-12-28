@@ -1939,19 +1939,9 @@ struct UnifiedPendingSheetView: View {
 
             Spacer(minLength: 0)
         }
-        .padding(.leading, item.isBlocker ? 16 : 14)
-        .padding(.trailing, 14)
-        .padding(.vertical, 14)
+        .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(LeverTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(alignment: .leading) {
-            if item.isBlocker {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(LeverTheme.approvalAmber.opacity(0.75))
-                    .frame(width: 3.5)
-                    .padding(.vertical, 14)
-            }
-        }
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(item.isBlocker ? LeverTheme.approvalAmber.opacity(0.28) : LeverTheme.hairlineStrong, lineWidth: 0.75)
@@ -2458,19 +2448,9 @@ struct UnifiedPendingSheetView: View {
 
             cardUtilityFooter(item)
         }
-        .padding(.leading, item.isBlocker ? 16 : 14)
-        .padding(.trailing, 14)
-        .padding(.vertical, 14)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(alignment: .leading) {
-            if item.isBlocker {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(LeverTheme.approvalAmber)
-                    .frame(width: 3.5)
-                    .padding(.vertical, 14)
-            }
-        }
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(item.isBlocker ? LeverTheme.approvalAmber.opacity(0.32) : LeverTheme.hairlineStrong, lineWidth: 0.75)

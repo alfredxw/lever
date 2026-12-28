@@ -1054,19 +1054,10 @@ struct MasterFloatingDeckView: View {
                 }
             }
         }
-        .padding(.leading, item.isBlocker ? 15 : 12)
-        .padding(.trailing, 12)
+        .padding(.horizontal, 12)
         .padding(.vertical, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(alignment: .leading) {
-            if item.isBlocker {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(LeverTheme.approvalAmber)
-                    .frame(width: 3)
-                    .padding(.vertical, 12)
-            }
-        }
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(cardBorderColor, lineWidth: 0.75)

@@ -120,9 +120,6 @@ object LeverBridge {
     )
     val ephemeralEvents: SharedFlow<CoreEvent> = _ephemeralEvents.asSharedFlow()
 
-    /** Compatibility alias for ephemeral transfer/progress listeners. */
-    val events: SharedFlow<CoreEvent> = ephemeralEvents
-
     internal fun isEphemeralEventKind(kind: String): Boolean =
         kind == "run_progress" || kind == "transfer.progress"
 
@@ -189,22 +186,6 @@ object LeverBridge {
         path: String,
         bodyJson: String = "",
     ): T = requestWithSource<T>(method, path, bodyJson).value
-
-    suspend inline fun <reified T> requestBody(
-        method: String,
-        path: String,
-        body: Any?,
-    ): T {
-        val rawBody = when (body) {
-            null -> ""
-            is String -> body
-            is JsonElement -> withContext(Dispatchers.IO) {
-                LeverJson.encodeToString(JsonElement.serializer(), body)
-            }
-            else -> throw IllegalArgumentException("Use requestSerialized for typed bodies")
-        }
-        return requestWithSource<T>(method, path, rawBody).value
-    }
 
     suspend inline fun <reified Req, reified Resp> requestTyped(
         method: String,

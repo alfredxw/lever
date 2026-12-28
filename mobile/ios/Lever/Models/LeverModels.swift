@@ -1462,23 +1462,6 @@ struct ChannelRetryBody: Encodable, Sendable {
     let confirmUnknown: Bool?
 }
 
-struct ChannelSummarySpec: Codable, Sendable, Equatable, Identifiable {
-    var id: String { pluginId.isEmpty ? channel : pluginId }
-    let channel: String
-    let pluginId: String
-    let name: String
-    let mode: String
-    let readOnly: Bool?
-    let enabled: Bool
-    let configured: Bool
-    let connection: String
-    let builtinIcon: String?
-    let hasIcon: Bool?
-    let botCount: Int?
-    let onlineCount: Int?
-    let error: String?
-}
-
 struct ScriptDecisionOption: Codable, Sendable, Equatable, Identifiable {
     let id: String
     let label: String
@@ -1993,13 +1976,6 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         return "none"
     }
 
-    func effectiveMaxDelegationDepth(defaults: DelegationSettingsSpec?) -> Int {
-        if let d = maxDelegationDepth, (1...3).contains(d) {
-            return d
-        }
-        return defaults?.effectiveMaxDepth ?? 1
-    }
-
     func effectiveDelegationWaitMode(defaults: DelegationSettingsSpec?) -> String {
         if let m = delegationWaitMode, m == "async" || m == "auto" {
             return m
@@ -2066,49 +2042,10 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-struct ArchiveChange: Codable, Sendable, Equatable {
-    let record: ArchiveRecord
-    let deleted: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case deleted
-    }
-
-    init(record: ArchiveRecord, deleted: Bool = false) {
-        self.record = record
-        self.deleted = deleted
-    }
-
-    init(from decoder: Decoder) throws {
-        self.record = try ArchiveRecord(from: decoder)
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.deleted = try container.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
-    }
-
-    func encode(to encoder: Encoder) throws {
-        try record.encode(to: encoder)
-        if deleted {
-            var container = encoder.container(keyedBy: CodingKeys.self)
-            try container.encode(true, forKey: .deleted)
-        }
-    }
-}
-
 struct ArchiveCursor: Codable, Sendable, Equatable {
     let epoch: String
     let version: Int64
     let stream: String
-}
-
-struct ArchivePage: Codable, Sendable, Equatable {
-    let cursor: ArchiveCursor
-    let full: Bool
-    let changes: [ArchiveChange]
-}
-
-struct AvatarImageResponse: Codable, Sendable, Equatable {
-    let mediaType: String
-    let data: String
 }
 
 // MARK: - Commands, Receipts, Read/Clear Sync, Push & Tasks
@@ -2298,17 +2235,6 @@ struct PushNotice: Codable, Sendable, Equatable {
     let agentName: String?
     let sessionTitle: String?
     let summary: String?
-}
-
-struct SharedTask: Codable, Sendable, Equatable, Identifiable {
-    let id: String
-    let title: String
-    let body: String
-    let project: String?
-    let deviceId: String?
-    let version: Int64
-    let status: String
-    let dispatchId: String?
 }
 
 // MARK: - UI Navigation & Derived View Models
@@ -2855,7 +2781,6 @@ struct RecentConversationItem: Identifiable, Equatable {
 }
 
 enum ChatViewScope: Hashable, Sendable {
-    case allTopics
     case chat
     case newChat
 }
@@ -2895,52 +2820,10 @@ struct ChatRoute: Hashable, Identifiable {
 
     var id: String {
         switch scope {
-        case .allTopics:
-            return "\(deviceId):\(agentId):all"
         case .chat:
             return "\(deviceId):\(agentId):\(chatId ?? "chat"):\(isPrivate)"
         case .newChat:
             return "\(deviceId):\(agentId):new"
-        }
-    }
-}
-
-enum TopicStatusFilter: String, CaseIterable, Identifiable, Sendable {
-    case all
-    case watching
-    case active
-    case running
-    case cleared
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .all: return L("全部", "All")
-        case .watching: return L("盯盘中", "Watching")
-        case .active: return L("活跃", "Active")
-        case .running: return L("运行中", "Running")
-        case .cleared: return L("已清理", "Cleared")
-        }
-    }
-}
-
-struct TopicFilterCounts: Equatable, Sendable {
-    let all: Int
-    let watching: Int
-    let active: Int
-    let running: Int
-    let cleared: Int
-
-    static let zero = TopicFilterCounts(all: 0, watching: 0, active: 0, running: 0, cleared: 0)
-
-    func count(for filter: TopicStatusFilter) -> Int {
-        switch filter {
-        case .all: return all
-        case .watching: return watching
-        case .active: return active
-        case .running: return running
-        case .cleared: return cleared
         }
     }
 }
@@ -3040,8 +2923,6 @@ struct TopicSummary: Identifiable, Equatable {
     var handoffFrom: SessionHandoff? = nil
     var evidences: [SessionEvidence] = []
     var delegationSource: DelegationTargetSpec? = nil
-    var chatSourceBadge: TopicChatSourceBadge? = nil
-    var isPrivateChat: Bool = false
     var draftPreview: String? = nil
     var draftKey: String? = nil
     var hasActiveWatch: Bool = false
@@ -3049,20 +2930,6 @@ struct TopicSummary: Identifiable, Equatable {
     var isQuiet: Bool = false
 
     var hasDraft: Bool { draftKey != nil }
-
-    var isRunningLike: Bool {
-        status == "running" || status == "approval" || status == "unknown" || status == "queued" || status == "sending" || !queuedRuns.isEmpty
-    }
-
-    func matches(filter: TopicStatusFilter) -> Bool {
-        switch filter {
-        case .all: return true
-        case .watching: return hasActiveWatch
-        case .active: return !isCleared && !isQuiet
-        case .running: return isRunningLike
-        case .cleared: return isCleared
-        }
-    }
 }
 
 struct TimelineSnapshot: Equatable {
@@ -3103,33 +2970,6 @@ struct TimelineSnapshot: Equatable {
         mainSpeed: "",
         mainPermission: nil,
         oldestMainSequence: nil
-    )
-}
-
-/// Cross-chat unified topic projection for a single Agent (`scope == .allTopics`).
-struct AgentTopicsSnapshot: Equatable {
-    let entries: [TimelineEntry]
-    let topics: [TopicSummary]
-    let defaultSendChatId: String?
-    let defaultSendChatIsPrivate: Bool
-    let unreadMainChats: [AgentDrawerChatItem]
-    let runningMainChats: [AgentDrawerChatItem]
-    var watchedMainChats: [AgentDrawerChatItem] = []
-    let counts: TopicFilterCounts
-
-    var hasAnyUnread: Bool {
-        topics.contains(where: \.isUnread) || !unreadMainChats.isEmpty
-    }
-
-    static let empty = AgentTopicsSnapshot(
-        entries: [],
-        topics: [],
-        defaultSendChatId: nil,
-        defaultSendChatIsPrivate: false,
-        unreadMainChats: [],
-        runningMainChats: [],
-        watchedMainChats: [],
-        counts: .zero
     )
 }
 
@@ -4576,29 +4416,6 @@ struct PeerHistory: Decodable {
     var queuedRecords: [ArchiveRecord] {
         (queuedRuns ?? []).map(\.record)
     }
-}
-
-/// Paginated cross-chat Topic stream returned by `GET /peer/v1/agents/{id}/topics`.
-struct PeerAgentTopicsPage: Decodable {
-    struct Entry: Decodable {
-        let sessionId: String?
-        let runId: String?
-        let kind: String?
-        let sequence: Int64?
-        let replyCount: Int?
-    }
-    let agentId: String
-    let chats: [PeerIndex.Chat]?
-    let sessions: [PeerIndex.Session]?
-    let entries: [Entry]?
-    let runs: [PeerHistory.Run]?
-    let topicPreviews: [String: [PeerHistory.Run]]?
-    let requests: [PeerHistory.Request]?
-    let delegations: ChatDelegationsSpec?
-    let cursor: Int64?
-    let syncCursor: SyncCursor?
-    let hasMore: Bool?
-    let nextAfter: Int64?
 }
 
 struct RemoteDelegationRunsResponse: Decodable {

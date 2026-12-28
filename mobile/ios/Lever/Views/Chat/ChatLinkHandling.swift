@@ -720,12 +720,6 @@ enum ChatCitationProcessor {
             .replacingOccurrences(of: "]", with: "\\]")
     }
 
-    private static func utf16Index(_ offset: Int, in text: String) -> String.Index {
-        let clamped = max(0, min(text.utf16.count, offset))
-        let u16 = text.utf16.index(text.utf16.startIndex, offsetBy: clamped)
-        return String.Index(u16, within: text) ?? text.endIndex
-    }
-
     private static func scanFenceLine(
         _ chars: [Character],
         from start: Int,

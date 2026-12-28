@@ -55,22 +55,6 @@ data class WorkspaceFileSearch(
 
 @Immutable
 @Serializable
-data class WorkspaceGitSummary(
-    val root: WorkspaceRoot,
-    val branch: String? = null,
-    val head: String? = null,
-    val upstream: String? = null,
-    val ahead: Int? = null,
-    val behind: Int? = null,
-    val files: Int = 0,
-    val additions: Int = 0,
-    val deletions: Int = 0,
-    val truncated: Boolean? = null,
-    val error: String? = null,
-)
-
-@Immutable
-@Serializable
 data class WorkspaceDiffFile(
     val path: String,
     val status: String = "M",

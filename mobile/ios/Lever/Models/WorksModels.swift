@@ -698,10 +698,6 @@ enum SessionWatchFormatting {
         return remMins > 0 ? "\(hours)h \(remMins)m" : "\(hours)h"
     }
 
-    static func formatRemaining(targetSec: Int64, now: Date = Date()) -> String {
-        formatRemainingIfFuture(targetSec: targetSec, now: now) ?? "0s"
-    }
-
     static func compactStatusLabel(for summary: SessionWatchSummary, now: Date = Date()) -> String {
         if summary.hasError {
             return L("异常", "Error")

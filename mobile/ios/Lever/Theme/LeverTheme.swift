@@ -216,9 +216,6 @@ enum LeverTheme {
         static func reading(_ weight: Font.Weight = .regular) -> Font {
             .system(size: readingSize, weight: weight)
         }
-        static func mono(_ size: CGFloat = captionSize, weight: Font.Weight = .regular) -> Font {
-            .system(size: size, weight: weight, design: .monospaced)
-        }
     }
 }
 

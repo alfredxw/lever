@@ -463,10 +463,6 @@ extension LeverStore {
         return map.mapValues { Set($0) }
     }
 
-    func isModelStarred(deviceId: String, providerId: String, modelId: String) -> Bool {
-        starredModelsByDevice[deviceId]?[providerId]?.contains(modelId) == true
-    }
-
     func toggleStarredModel(deviceId: String, providerId: String, modelId: String) {
         guard !providerId.isEmpty, !modelId.isEmpty else { return }
         Haptics.light()
@@ -1204,8 +1200,6 @@ extension LeverStore {
         pendingSendVersion &+= 1
         if let chatId, !chatId.isEmpty {
             invalidateChatCache(forKey: chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate))
-        } else {
-            invalidateAgentTopicsCache(deviceId: deviceId, agentId: agentId)
         }
         invalidatePendingSendFeedProjections(deviceId: deviceId)
         return pending
@@ -1251,8 +1245,6 @@ extension LeverStore {
         pendingSendVersion &+= 1
         if let cid = removed.effectiveChatId {
             invalidateChatCache(forKey: chatKey(deviceId: removed.deviceId, chatId: cid, isPrivate: removed.isPrivate))
-        } else {
-            invalidateAgentTopicsCache(deviceId: removed.deviceId, agentId: removed.agentId)
         }
         invalidatePendingSendFeedProjections(deviceId: removed.deviceId)
     }

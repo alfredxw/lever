@@ -23,7 +23,6 @@ struct ChatDetailView: View {
     @State private var currentScope: ChatViewScope
     @State private var currentChatId: String?
     @State private var currentIsPrivate: Bool = false
-    @State private var topicFilter: TopicStatusFilter = .all
     @State private var isVisible = false
 
     init(
@@ -233,10 +232,6 @@ struct ChatDetailView: View {
         )
     }
 
-    private var isAllTopicsMode: Bool {
-        false
-    }
-
     private var canonicalMainChatTarget: (chatId: String, isPrivate: Bool)? {
         store.defaultSendChat(deviceId: route.deviceId, agentId: route.agentId)
     }
@@ -249,21 +244,16 @@ struct ChatDetailView: View {
         return cid != canonical.chatId
     }
 
-    private var agentTopicsSnap: AgentTopicsSnapshot {
-        guard isAllTopicsMode else { return .empty }
-        return store.agentTopicsSnapshot(deviceId: route.deviceId, agentId: route.agentId)
-    }
-
     private var effectiveSendChatId: String? {
-        isAllTopicsMode ? agentTopicsSnap.defaultSendChatId : currentChatId
+        currentChatId
     }
 
     private var effectiveSendChatIsPrivate: Bool {
-        isAllTopicsMode ? agentTopicsSnap.defaultSendChatIsPrivate : currentIsPrivate
+        currentIsPrivate
     }
 
     private var effectiveComposeNewTopic: Bool {
-        isAllTopicsMode ? true : composeNewTopic
+        composeNewTopic
     }
 
     private func draftKey(forChatId chatId: String?) -> String {
@@ -279,8 +269,6 @@ struct ChatDetailView: View {
 
     private var activeChatTaskKey: String {
         switch currentScope {
-        case .allTopics:
-            return "\(route.deviceId)|all|\(route.agentId)"
         case .chat:
             if let cid = currentChatId {
                 return store.chatKey(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
@@ -296,10 +284,7 @@ struct ChatDetailView: View {
     }
 
     private var hasDrawerUnreadDot: Bool {
-        if isAllTopicsMode {
-            return agentTopicsSnap.hasAnyUnread
-        }
-        return snapshot.topics.contains(where: \.isUnread)
+        snapshot.topics.contains(where: \.isUnread)
             || store.hasOtherUnreadForAgentDrawer(
                 deviceId: route.deviceId,
                 agentId: route.agentId,
@@ -373,29 +358,21 @@ struct ChatDetailView: View {
     }
 
     private var isLoadingCurrentChat: Bool {
-        if isAllTopicsMode {
-            return store.isLoadingAgentTopics(deviceId: route.deviceId, agentId: route.agentId)
-        }
         guard let cid = currentChatId else { return false }
         return store.isLoadingChat(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
     }
 
     private var isSyncingCurrentChat: Bool {
-        if isAllTopicsMode {
-            return store.isLoadingAgentTopics(deviceId: route.deviceId, agentId: route.agentId)
-        }
         guard let cid = currentChatId else { return false }
         return store.isSyncingChat(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
     }
 
     private var hasMainTailInMemory: Bool {
-        if isAllTopicsMode { return true }
         guard let cid = currentChatId else { return true }
         return store.hasChatTailInMemory(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
     }
 
     private var shouldShowPartialSkeleton: Bool {
-        if isAllTopicsMode { return false }
         guard currentChatId != nil, !hasMainTailInMemory, !initialLoadFinished else { return false }
         if mainRuns.isEmpty {
             let expectedMainReplies = snapshot.mainSession?.replyCount ?? 0
@@ -406,25 +383,16 @@ struct ChatDetailView: View {
     }
 
     private var currentChatLoadError: String? {
-        if isAllTopicsMode {
-            return store.agentTopicsLoadError(deviceId: route.deviceId, agentId: route.agentId)
-        }
         guard let cid = currentChatId else { return nil }
         return store.chatLoadError(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
     }
 
     private var hasMoreRemoteMain: Bool {
-        if isAllTopicsMode {
-            return store.hasMoreRemoteAgentTopics(deviceId: route.deviceId, agentId: route.agentId)
-        }
         guard let cid = currentChatId else { return false }
         return store.hasMoreMainRuns(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
     }
 
     private var isLoadingOlder: Bool {
-        if isAllTopicsMode {
-            return store.isLoadingOlderAgentTopics(deviceId: route.deviceId, agentId: route.agentId)
-        }
         guard let cid = currentChatId else { return false }
         return store.isLoadingOlderChat(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
     }
@@ -439,7 +407,6 @@ struct ChatDetailView: View {
         let primaryRootId: String?
         let isBusy: Bool
         let isSessionCleared: Bool
-        let foldedCleared: Bool
         let watchSummary: SessionWatchSummary?
         let canRetry: Bool
         let syncTransition: RunSyncTransition?
@@ -453,27 +420,15 @@ struct ChatDetailView: View {
         let shouldAnimate: Bool
         let shouldHighlight: Bool
 
-        var timelineHeightKey: String {
-            foldedCleared ? "\(id)\u{1F}folded" : id
-        }
+        var timelineHeightKey: String { id }
 
         var timelineEstimatedHeight: CGFloat? {
             if case .contextReset = entry { return 44 }
-            return foldedCleared ? 36 : nil
+            return nil
         }
     }
 
     private var allTimelineEntries: [TimelineEntry] {
-        if isAllTopicsMode {
-            let entries = agentTopicsSnap.entries
-            guard topicFilter != .all else { return entries }
-            return entries.filter { entry in
-                if case .topicCard(let topic) = entry {
-                    return topic.matches(filter: topicFilter)
-                }
-                return true
-            }
-        }
         if let cid = currentChatId {
             let entries = snapshot.entries
             if let floor = store.chatContiguousMinSequence(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate) {
@@ -497,7 +452,7 @@ struct ChatDetailView: View {
     private var visibleTimeline: (entries: [TimelineEntry], embedded: [String: TopicSummary]) {
         let all = allTimelineEntries
         let window = all.count <= visibleEntryLimit ? all : Array(all.suffix(visibleEntryLimit))
-        guard !isAllTopicsMode, let outgoing = snapshot.delegations?.outgoing, !outgoing.isEmpty else {
+        guard let outgoing = snapshot.delegations?.outgoing, !outgoing.isEmpty else {
             return (window, [:])
         }
         // Keep the standalone card until the parent is in the loaded window.
@@ -528,7 +483,6 @@ struct ChatDetailView: View {
         let mainCleared = snapshot.mainSession.map {
             store.isSessionCleared(deviceId: route.deviceId, session: $0)
         } ?? false
-        let shouldFoldCleared = isAllTopicsMode && topicFilter == .all && store.foldClearedTopics
         let outgoingDelegations = snapshot.delegations?.outgoing
         let curAgentName = agentName
         let curAvatar = agentRecord?.avatar
@@ -586,7 +540,6 @@ struct ChatDetailView: View {
                     primaryRootId: curPrimaryRootId,
                     isBusy: isSending,
                     isSessionCleared: mainCleared,
-                    foldedCleared: false,
                     watchSummary: nil,
                     canRetry: run.id == lastMainRunId,
                     syncTransition: syncTransition,
@@ -611,7 +564,6 @@ struct ChatDetailView: View {
                     primaryRootId: nil,
                     isBusy: false,
                     isSessionCleared: false,
-                    foldedCleared: shouldFoldCleared && topic.isCleared && topic.status != "sending",
                     watchSummary: works?.sessionWatchSummary(device: route.deviceId, sessionId: topic.id),
                     canRetry: false,
                     syncTransition: nil,
@@ -636,7 +588,6 @@ struct ChatDetailView: View {
                     primaryRootId: nil,
                     isBusy: isSending,
                     isSessionCleared: false,
-                    foldedCleared: false,
                     watchSummary: nil,
                     canRetry: false,
                     syncTransition: nil,
@@ -661,7 +612,6 @@ struct ChatDetailView: View {
                     primaryRootId: nil,
                     isBusy: false,
                     isSessionCleared: false,
-                    foldedCleared: false,
                     watchSummary: nil,
                     canRetry: false,
                     syncTransition: nil,
@@ -731,8 +681,7 @@ struct ChatDetailView: View {
     }
 
     private var mainReadToken: String? {
-        guard !isAllTopicsMode,
-              let main = snapshot.mainSession,
+        guard let main = snapshot.mainSession,
               store.isSessionUnread(deviceId: route.deviceId, session: main) else { return nil }
         return "\(main.id):\(main.unreadSequence ?? 0):\(main.manualUnreadSequence ?? 0)"
     }
@@ -899,8 +848,7 @@ struct ChatDetailView: View {
     }
 
     private var canStartSide: Bool {
-        guard !isAllTopicsMode,
-              currentScope != .newChat,
+        guard currentScope != .newChat,
               let cid = currentChatId, !cid.isEmpty,
               let main = snapshot.mainSession, !main.id.isEmpty,
               editingQueuedRun == nil,
@@ -1054,7 +1002,7 @@ struct ChatDetailView: View {
 
     var body: some View {
         let items = displayEntries
-        let canLoadOlder = (isAllTopicsMode || currentChatId != nil) && (remainingOlderCount > 0 || hasMoreRemoteMain)
+        let canLoadOlder = currentChatId != nil && (remainingOlderCount > 0 || hasMoreRemoteMain)
         ZStack(alignment: .trailing) {
             TimelineScaffold(
                 conversationKey: activeChatTaskKey,
@@ -1097,24 +1045,14 @@ struct ChatDetailView: View {
                         return
                     }
                     var stamped = state
-                    stamped.activitySequence = isAllTopicsMode ? 0 : (snapshot.mainSession?.unreadSequence ?? 0)
+                    stamped.activitySequence = snapshot.mainSession?.unreadSequence ?? 0
                     stamped.tailViewID = items.last?.id
                     store.saveScrollState(stamped, forKey: key)
                 }
             ) { _, item in
                 chatTimelineRow(for: item)
             } emptyContent: {
-                if isAllTopicsMode {
-                    if topicFilter != .all && agentTopicsSnap.counts.all > 0 {
-                        filteredTopicsEmptyPlaceholder
-                    } else if isLoadingCurrentChat && agentTopicsSnap.topics.isEmpty {
-                        ConversationLoadingSkeleton(message: L("正在从电脑同步话题…", "Syncing Topics from Desktop…"))
-                    } else if let loadErr = currentChatLoadError, agentTopicsSnap.topics.isEmpty {
-                        errorAllTopicsPlaceholder(loadErr)
-                    } else {
-                        emptyChatPlaceholder
-                    }
-                } else if let cid = currentChatId {
+                if let cid = currentChatId {
                     if isLoadingCurrentChat || !initialLoadFinished {
                         ConversationLoadingSkeleton(message: L("正在从电脑同步消息…", "Syncing messages from Desktop…"))
                     } else if let loadErr = currentChatLoadError {
@@ -1129,8 +1067,7 @@ struct ChatDetailView: View {
                 chatNavigationBar
             } bottomBar: {
                 VStack(spacing: 6) {
-                    if !isAllTopicsMode,
-                       let cid = currentChatId,
+                    if let cid = currentChatId,
                        !visibleEntries.isEmpty,
                        let unseenHint = store.unseenPushCompletionHint(
                            deviceId: route.deviceId,
@@ -1143,14 +1080,9 @@ struct ChatDetailView: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    if let loadErr = currentChatLoadError, !visibleEntries.isEmpty {
-                        if isAllTopicsMode {
-                            allTopicsSyncRetryBanner(loadErr)
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                        } else if let cid = currentChatId {
-                            syncRetryBanner(loadErr, chatId: cid)
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
+                    if let loadErr = currentChatLoadError, !visibleEntries.isEmpty, let cid = currentChatId {
+                        syncRetryBanner(loadErr, chatId: cid)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
                     if let err = inlineError, !err.isEmpty {
@@ -1181,7 +1113,7 @@ struct ChatDetailView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    if !isAllTopicsMode, let cid = currentChatId {
+                    if let cid = currentChatId {
                         let sessionDelegations = mainSessionDelegations
                         if !sessionDelegations.isEmpty {
                             ActiveDelegationsBarView(
@@ -1220,8 +1152,7 @@ struct ChatDetailView: View {
                         }
                     }
 
-                    if !isAllTopicsMode,
-                       !snapshot.mainQueuedRuns.isEmpty,
+                    if !snapshot.mainQueuedRuns.isEmpty,
                        let mainSess = snapshot.mainSession,
                        let cid = currentChatId {
                         QueuedMessagesBarView(
@@ -1438,33 +1369,18 @@ struct ChatDetailView: View {
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
             isVisible = true
-            let myAgentTopicsKey = store.agentTopicsKey(deviceId: route.deviceId, agentId: route.agentId)
             let myChatKey = currentChatId.map { store.chatKey(deviceId: route.deviceId, chatId: $0, isPrivate: currentIsPrivate) }
-            store.flushOccludedChatSignalsIfNeeded(chatKey: myChatKey, agentTopicsKey: myAgentTopicsKey)
+            store.flushOccludedChatSignalsIfNeeded(chatKey: myChatKey)
             notifyLiveChatRoute()
             reconcileArrivalState()
-            if store.activeTopicId == nil {
-                if isAllTopicsMode {
-                    store.activeAgentTopicsKey = store.agentTopicsKey(deviceId: route.deviceId, agentId: route.agentId)
-                    if let targetId = effectiveSendChatId {
-                        store.activeChatKey = store.chatKey(deviceId: route.deviceId, chatId: targetId, isPrivate: effectiveSendChatIsPrivate)
-                    } else {
-                        store.activeChatKey = nil
-                    }
-                } else if let cid = currentChatId {
-                    store.activeAgentTopicsKey = nil
-                    let key = store.chatKey(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
-                    store.activeChatKey = key
-                    store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: cid)
-                    store.scheduleChatTopicPrefetch(forChatKey: key)
-                } else {
-                    store.activeAgentTopicsKey = nil
-                }
+            if store.activeTopicId == nil, let cid = currentChatId {
+                let key = store.chatKey(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
+                store.activeChatKey = key
+                store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: cid)
+                store.scheduleChatTopicPrefetch(forChatKey: key)
             }
             handleReturningToChatIfNeeded()
-            if !isAllTopicsMode {
-                scheduleDeferredMarkMainSessionRead()
-            }
+            scheduleDeferredMarkMainSessionRead()
             if route.startWithNewTopic {
                 composeNewTopic = true
                 DispatchQueue.main.async {
@@ -1510,31 +1426,20 @@ struct ChatDetailView: View {
             isModelPickerTransitioning = false
             dismissKeyboardOnNavigation()
             persistCurrentDraft(immediate: true)
-            let myAgentTopicsKey = store.agentTopicsKey(deviceId: route.deviceId, agentId: route.agentId)
-            if isAllTopicsMode {
-                if store.activeTopicId == nil, store.activeAgentTopicsKey == myAgentTopicsKey {
-                    store.activeAgentTopicsKey = nil
-                    if let targetId = effectiveSendChatId,
-                       store.activeChatKey == store.chatKey(deviceId: route.deviceId, chatId: targetId, isPrivate: effectiveSendChatIsPrivate) {
-                        store.activeChatKey = nil
-                    }
+            let matchesActiveChat = currentChatId.map {
+                store.activeChatKey == store.chatKey(deviceId: route.deviceId, chatId: $0, isPrivate: currentIsPrivate)
+            } ?? false
+            if store.activeTopicId == nil && (store.activeChatKey == nil || matchesActiveChat) {
+                if let cid = currentChatId {
+                    store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: cid)
+                } else if currentDraftPayload().hasInput {
+                    store.recordLastExitedNewChatDraft(deviceId: route.deviceId, agentId: route.agentId)
                 }
-            } else {
-                let matchesActiveChat = currentChatId.map {
-                    store.activeChatKey == store.chatKey(deviceId: route.deviceId, chatId: $0, isPrivate: currentIsPrivate)
-                } ?? false
-                if store.activeTopicId == nil && (store.activeChatKey == nil || matchesActiveChat) {
-                    if let cid = currentChatId {
-                        store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: cid)
-                    } else if currentDraftPayload().hasInput {
-                        store.recordLastExitedNewChatDraft(deviceId: route.deviceId, agentId: route.agentId)
-                    }
-                }
-                if store.activeTopicId == nil,
-                   let cid = currentChatId,
-                   store.activeChatKey == store.chatKey(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate) {
-                    store.activeChatKey = nil
-                }
+            }
+            if store.activeTopicId == nil,
+               let cid = currentChatId,
+               store.activeChatKey == store.chatKey(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate) {
+                store.activeChatKey = nil
             }
         }
         .onChange(of: displayedEntryViewIDs) { _, _ in
@@ -1553,12 +1458,10 @@ struct ChatDetailView: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
                 persistCurrentDraft(immediate: true)
-                if !isAllTopicsMode {
-                    if let cid = currentChatId {
-                        store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: cid)
-                    } else if currentDraftPayload().hasInput {
-                        store.recordLastExitedNewChatDraft(deviceId: route.deviceId, agentId: route.agentId)
-                    }
+                if let cid = currentChatId {
+                    store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: cid)
+                } else if currentDraftPayload().hasInput {
+                    store.recordLastExitedNewChatDraft(deviceId: route.deviceId, agentId: route.agentId)
                 }
             }
             markMainSessionRead()
@@ -1607,19 +1510,9 @@ struct ChatDetailView: View {
             if activeTopic != nil {
                 wasCoveredOrHidden = true
             } else if isVisible {
-                let myAgentTopicsKey = store.agentTopicsKey(deviceId: route.deviceId, agentId: route.agentId)
                 let myChatKey = currentChatId.map { store.chatKey(deviceId: route.deviceId, chatId: $0, isPrivate: currentIsPrivate) }
-                store.flushOccludedChatSignalsIfNeeded(chatKey: myChatKey, agentTopicsKey: myAgentTopicsKey)
-                if isAllTopicsMode {
-                    store.activeAgentTopicsKey = store.agentTopicsKey(deviceId: route.deviceId, agentId: route.agentId)
-                    if let targetId = effectiveSendChatId {
-                        store.activeChatKey = store.chatKey(deviceId: route.deviceId, chatId: targetId, isPrivate: effectiveSendChatIsPrivate)
-                    } else {
-                        store.activeChatKey = nil
-                    }
-                    wasCoveredOrHidden = false
-                } else if let cid = currentChatId {
-                    store.activeAgentTopicsKey = nil
+                store.flushOccludedChatSignalsIfNeeded(chatKey: myChatKey)
+                if let cid = currentChatId {
                     let key = store.chatKey(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
                     store.activeChatKey = key
                     store.scheduleChatTopicPrefetch(forChatKey: key)
@@ -1880,11 +1773,11 @@ struct ChatDetailView: View {
                 store: store,
                 deviceId: route.deviceId,
                 agentId: route.agentId,
-                currentSessionId: isAllTopicsMode ? nil : snapshot.mainSession?.id,
+                currentSessionId: snapshot.mainSession?.id,
                 placeholder: isSideMode
                     ? L("基于当前上下文另起话题提问，支持 Markdown 语法、/ 命令或 @ 引用…", "Ask a side question with this context — supports Markdown, / commands, or @ references…")
                     : (effectiveComposeNewTopic ? L("发起新话题，支持 Markdown 语法、/ 命令或 @ 引用…", "Start a new Topic — supports Markdown, / commands, or @ references…") : L("在主对话发消息，支持 Markdown 语法、/ 或 @…", "Message Main Chat — supports Markdown, / or @…")),
-                allowModeCommands: !isAllTopicsMode,
+                allowModeCommands: true,
                 allowSideCommand: canStartSide,
                 isSideMode: isSideMode,
                 isSideFromTopic: false,
@@ -1897,7 +1790,7 @@ struct ChatDetailView: View {
                     performContextReset(mode: "summary")
                 } : nil,
                 text: $composerText,
-                composeNewTopic: isAllTopicsMode ? .constant(true) : $composeNewTopic,
+                composeNewTopic: $composeNewTopic,
                 workingCopies: isSideMode ? [] : (agentRecord?.groups ?? []),
                 selectedWorkingCopyId: $selectedWorkingCopyId,
                 attachments: draftAttachments,
@@ -2482,9 +2375,8 @@ struct ChatDetailView: View {
 
         case .topicCard(let topic):
             let topicChatId = !topic.chatId.isEmpty ? topic.chatId : (currentChatId ?? "")
-            let topicIsPrivate = isAllTopicsMode ? topic.isPrivateChat : currentIsPrivate
+            let topicIsPrivate = currentIsPrivate
             let isPendingTopic = topic.status == "sending" || topicChatId.isEmpty
-            let isFoldedCleared = item.foldedCleared
             let topicWatchSummary = item.watchSummary
             InlineTopicCardView(
                 topic: topic,
@@ -2494,7 +2386,6 @@ struct ChatDetailView: View {
                 deviceId: route.deviceId,
                 store: store,
                 agentSeed: agentSeed,
-                foldedCleared: isFoldedCleared,
                 watchSummary: topicWatchSummary,
                 onOpen: {
                     guard !isPendingTopic else { return }
@@ -2514,9 +2405,9 @@ struct ChatDetailView: View {
             .timelineItemEntrance(
                 animate: item.shouldAnimate,
                 anchor: .bottom,
-                highlightCornerRadius: item.shouldHighlight ? (isFoldedCleared ? 11 : 15) : nil
+                highlightCornerRadius: item.shouldHighlight ? 15 : nil
             )
-            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: isFoldedCleared ? 11 : 15, style: .continuous))
+            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 15, style: .continuous))
             .contextMenu {
                 if !isPendingTopic {
                     Button {
@@ -2537,14 +2428,6 @@ struct ChatDetailView: View {
                             onOpenAutomationPlan(PlanRoute(deviceId: route.deviceId, planId: watch.id))
                         } label: {
                             Label(L("查看盯盘自动化", "View Watch Automation"), systemImage: "dot.radiowaves.left.and.right")
-                        }
-                    }
-                    if isAllTopicsMode, !topicChatId.isEmpty {
-                        Button {
-                            Haptics.light()
-                            switchToSingleChat(chatId: topicChatId, isPrivate: topicIsPrivate)
-                        } label: {
-                            Label(L("查看所属对话", "View Parent Chat"), systemImage: "bubble.left")
                         }
                     }
                     Button {
@@ -2659,23 +2542,6 @@ struct ChatDetailView: View {
 
     private func loadOlderChatHistory() {
         let remaining = remainingOlderCount
-        if isAllTopicsMode {
-            if remaining > 0 {
-                let step = min(remaining, 24)
-                visibleEntryLimit += step
-                if (remaining - step) <= 12 && hasMoreRemoteMain && !isLoadingOlder {
-                    Task {
-                        await store.loadOlderAgentTopics(deviceId: route.deviceId, agentId: route.agentId)
-                    }
-                }
-            } else if hasMoreRemoteMain && !isLoadingOlder {
-                visibleEntryLimit = max(visibleEntryLimit, allTimelineEntries.count + 24)
-                Task {
-                    await store.loadOlderAgentTopics(deviceId: route.deviceId, agentId: route.agentId)
-                }
-            }
-            return
-        }
         guard let cid = currentChatId else { return }
         if remaining > 0 {
             let step = min(remaining, 24)
@@ -2699,13 +2565,6 @@ struct ChatDetailView: View {
     }
 
     private var loadOlderLabel: String {
-        if isAllTopicsMode {
-            if isLoadingOlder { return L("正在加载更早的话题…", "Loading earlier Topics…") }
-            if remainingOlderCount > 0 {
-                return L("加载更早的话题（本地还有 \(remainingOlderCount) 个）", "Load earlier Topics (\(remainingOlderCount) local)")
-            }
-            return L("加载更早的云端话题", "Load earlier Topics from cloud")
-        }
         if isLoadingOlder { return L("正在加载更早的消息…", "Loading earlier messages…") }
         if remainingOlderCount > 0 {
             return L("加载更早的历史消息（本地还有 \(remainingOlderCount) 条）", "Load earlier messages (\(remainingOlderCount) local)")
@@ -2734,7 +2593,7 @@ struct ChatDetailView: View {
                     skills: store.skills(deviceId: route.deviceId, agentId: route.agentId, providerId: effectiveProviderId),
                     slashCommands: effectiveProviderCatalog?.commands ?? [],
                     mentionGroups: mentionGroups,
-                    allowModeCommands: !isAllTopicsMode,
+                    allowModeCommands: true,
                     allowSideCommand: canStartSide,
                     sideActive: isSideMode,
                     allowContextReset: canResetContext,
@@ -2923,7 +2782,7 @@ struct ChatDetailView: View {
                         } : nil
                     )
 
-                    if !isComparing && !isAllTopicsMode && !isSideMode {
+                    if !isComparing && !isSideMode {
                         ComposerModeToggleButton(composeNewTopic: $composeNewTopic)
                     }
 
@@ -3102,106 +2961,6 @@ struct ChatDetailView: View {
         .padding(.vertical, 64)
     }
 
-    private var filteredTopicsEmptyPlaceholder: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "line.3.horizontal.decrease.circle")
-                .font(.system(size: 28, weight: .light))
-                .foregroundStyle(LeverTheme.inkTertiary)
-            Text(L("当前状态下没有话题", "No Topics match this filter"))
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(LeverTheme.inkPrimary)
-            Button {
-                Haptics.light()
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
-                    topicFilter = .all
-                }
-            } label: {
-                Text(L("查看全部", "Show All"))
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(LeverTheme.inkPrimary)
-                    .padding(.horizontal, 16)
-                    .frame(height: 34)
-                    .background(LeverTheme.surfaceInset, in: Capsule())
-            }
-            .buttonStyle(.plain)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 64)
-    }
-
-    private func errorAllTopicsPlaceholder(_ error: String) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: "wifi.exclamationmark")
-                .font(.system(size: 28, weight: .light))
-                .foregroundStyle(LeverTheme.inkTertiary)
-            Text(L("同步话题失败", "Failed to Sync Topics"))
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(LeverTheme.inkPrimary)
-            Text(error)
-                .font(.system(size: 12.5))
-                .foregroundStyle(LeverTheme.inkTertiary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-            Button {
-                Haptics.light()
-                Task {
-                    await store.retryManualSync(
-                        deviceId: route.deviceId,
-                        load: {
-                            await store.loadAgentTopics(deviceId: route.deviceId, agentId: route.agentId)
-                        },
-                        hasError: {
-                            store.agentTopicsLoadError(deviceId: route.deviceId, agentId: route.agentId) != nil
-                        }
-                    )
-                }
-            } label: {
-                Text(L("重新加载", "Reload"))
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(LeverTheme.surface)
-                    .padding(.horizontal, 18)
-                    .frame(height: 36)
-                    .background(LeverTheme.inkPrimary)
-                    .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 64)
-    }
-
-    private func allTopicsSyncRetryBanner(_ error: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "arrow.triangle.2.circlepath.circle")
-                .font(.system(size: 13))
-            Text(L("同步未完成：\(error)", "Sync incomplete: \(error)"))
-                .font(.system(size: 12))
-                .lineLimit(1)
-            Spacer()
-            Button(L("重试", "Retry")) {
-                Haptics.light()
-                Task {
-                    await store.retryManualSync(
-                        deviceId: route.deviceId,
-                        load: {
-                            await store.loadAgentTopics(deviceId: route.deviceId, agentId: route.agentId)
-                        },
-                        hasError: {
-                            store.agentTopicsLoadError(deviceId: route.deviceId, agentId: route.agentId) != nil
-                        }
-                    )
-                }
-            }
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(LeverTheme.inkPrimary)
-        }
-        .foregroundStyle(LeverTheme.inkSecondary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .composerGlassSurface(cornerRadius: 14)
-        .padding(.horizontal, 12)
-    }
-
     private func inlineErrorBanner(_ message: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -3296,48 +3055,6 @@ struct ChatDetailView: View {
         ))
     }
 
-    private func applyInPlaceAllTopicsSwitch() {
-        if let pendingRead = deferredMarkReadTask {
-            pendingRead.cancel()
-            deferredMarkReadTask = nil
-            markMainSessionRead()
-        }
-        let targetSend = store.defaultSendChat(deviceId: route.deviceId, agentId: route.agentId)
-        var tx = Transaction()
-        tx.disablesAnimations = true
-        withTransaction(tx) {
-            editingQueuedRun = nil
-            preEditDraft = nil
-            inlineError = nil
-            selectedProviderId = nil
-            selectedModelId = nil
-            selectedEffort = nil
-            selectedSpeed = nil
-            selectedPermission = nil
-            visibleEntryLimit = Self.initialVisibleEntryLimit
-            lastAllEntriesCount = 0
-            lastAllEntriesTailID = nil
-            initialLoadFinished = false
-            arrivalState.reset()
-            currentScope = .allTopics
-            currentChatId = nil
-            currentIsPrivate = false
-            topicFilter = .all
-            cancelUnreadStartForExplicitFollow()
-            awaitingFreshUnreadFetch = false
-            followRequest &+= 1
-            restoreDraft(forChatId: targetSend?.chatId)
-            composeNewTopic = true
-        }
-        store.activeAgentTopicsKey = store.agentTopicsKey(deviceId: route.deviceId, agentId: route.agentId)
-        if let targetSend {
-            store.activeChatKey = store.chatKey(deviceId: route.deviceId, chatId: targetSend.chatId, isPrivate: targetSend.isPrivate)
-        } else {
-            store.activeChatKey = nil
-        }
-        notifyLiveChatRoute()
-    }
-
     private func applyInPlaceChatSwitch(chatId: String, isPrivate: Bool) {
         if let pendingRead = deferredMarkReadTask {
             pendingRead.cancel()
@@ -3369,7 +3086,6 @@ struct ChatDetailView: View {
                 followRequest &+= 1
             }
         }
-        store.activeAgentTopicsKey = nil
         store.activeChatKey = store.chatKey(deviceId: route.deviceId, chatId: chatId, isPrivate: isPrivate)
         store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: chatId)
         notifyLiveChatRoute()
@@ -3378,52 +3094,7 @@ struct ChatDetailView: View {
         }
     }
 
-    private func applyInPlaceNewChatSwitch() {
-        if let pendingRead = deferredMarkReadTask {
-            pendingRead.cancel()
-            deferredMarkReadTask = nil
-            markMainSessionRead()
-        }
-        var tx = Transaction()
-        tx.disablesAnimations = true
-        withTransaction(tx) {
-            editingQueuedRun = nil
-            preEditDraft = nil
-            inlineError = nil
-            selectedProviderId = nil
-            selectedModelId = nil
-            selectedEffort = nil
-            selectedSpeed = nil
-            selectedPermission = nil
-            visibleEntryLimit = Self.initialVisibleEntryLimit
-            lastAllEntriesCount = 0
-            lastAllEntriesTailID = nil
-            initialLoadFinished = true
-            arrivalState.reset()
-            arrivalState.baselineEstablished = true
-            currentScope = .newChat
-            currentChatId = nil
-            currentIsPrivate = false
-            cancelUnreadStartForExplicitFollow()
-            awaitingFreshUnreadFetch = false
-            followRequest &+= 1
-            restoreDraft(forChatId: nil)
-        }
-        store.activeAgentTopicsKey = nil
-        store.activeChatKey = nil
-        notifyLiveChatRoute()
-    }
-
     private func currentDraftPayload() -> ComposerDraft {
-        let savedComposeNewTopic: Bool = {
-            if isAllTopicsMode,
-               let existing = store.composerDraft(forKey: activeDraftKey),
-               !existing.composeNewTopic {
-                // Preserve a single chat's saved main-mode preference when browsing allTopics without sending.
-                return false
-            }
-            return composeNewTopic
-        }()
         let draftPerm = (effectiveComposeNewTopic || snapshot.mainSession == nil)
             ? selectedPermission?.trimmingCharacters(in: .whitespacesAndNewlines)
             : nil
@@ -3433,7 +3104,7 @@ struct ChatDetailView: View {
             : nil
         return ComposerDraft(
             text: composerText,
-            composeNewTopic: savedComposeNewTopic,
+            composeNewTopic: composeNewTopic,
             side: sideModeEnabled ? true : nil,
             workingCopyId: selectedWorkingCopyId,
             references: draftReferences,
@@ -3476,7 +3147,7 @@ struct ChatDetailView: View {
             comparisonSharedScope = draft.comparisonSharedScope ?? false
             if let dp = draft.permission?.trimmingCharacters(in: .whitespacesAndNewlines),
                !dp.isEmpty,
-               (draft.composeNewTopic || isAllTopicsMode || chatId == nil) {
+               (draft.composeNewTopic || chatId == nil) {
                 let currentProv = selectedProviderId ?? composerDefaults.providerId
                 if draft.permissionProvider == nil || draft.permissionProvider == currentProv {
                     selectedPermission = dp
@@ -3484,7 +3155,7 @@ struct ChatDetailView: View {
             }
         } else {
             composerText = ""
-            composeNewTopic = isAllTopicsMode
+            composeNewTopic = false
             sideModeEnabled = false
             selectedWorkingCopyId = nil
             draftReferences = []
@@ -3608,7 +3279,7 @@ struct ChatDetailView: View {
     }
 
     private func handleReturningToChatIfNeeded() {
-        guard isVisible, !isAllTopicsMode, store.activeTopicId == nil, wasCoveredOrHidden else { return }
+        guard isVisible, store.activeTopicId == nil, wasCoveredOrHidden else { return }
         wasCoveredOrHidden = false
         guard let cid = currentChatId else { return }
         let key = store.chatKey(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
@@ -3754,7 +3425,7 @@ struct ChatDetailView: View {
     }
 
     private func markMainSessionRead() {
-        guard isVisible, !isAllTopicsMode, scenePhase == .active, store.activeTopicId == nil else { return }
+        guard isVisible, scenePhase == .active, store.activeTopicId == nil else { return }
         capturePendingBaselineIfNeeded()
         guard let main = snapshot.mainSession,
               store.isSessionUnread(deviceId: route.deviceId, session: main) else { return }
@@ -4073,11 +3744,7 @@ struct ChatDetailView: View {
             sideModeEnabled = false
             composerText.replaceSubrange(replacingRange, with: "")
             suggestionDismissed = true
-            if isAllTopicsMode {
-                store.showBanner(L("点顶部标题切入单个对话后可发主消息", "Tap the title above to switch into a Chat before sending to Main Chat"))
-            } else {
-                composeNewTopic = false
-            }
+            composeNewTopic = false
             return
         }
         if cmd == "after" {
@@ -5123,7 +4790,6 @@ struct ChatDetailView: View {
             let sourceDraftKey = activeDraftKey
             let targetChatId = effectiveSendChatId
             let targetIsPrivate = effectiveSendChatIsPrivate
-            let originatedInAllTopics = isAllTopicsMode
             let savedAttachments = draftAttachments
             let savedReferences = draftReferences
             let resolvedRefs = ComposerMediaHelper.resolveReferences(in: text, references: savedReferences)
@@ -5160,14 +4826,11 @@ struct ChatDetailView: View {
                         attachmentIds: uploadedIds.isEmpty ? nil : uploadedIds,
                         references: resolvedRefs.isEmpty ? nil : resolvedRefs
                     )
-                    if originatedInAllTopics {
-                        applyInPlaceChatSwitch(chatId: created.chatId, isPrivate: targetIsPrivate)
-                    } else if targetChatId == nil && currentChatId == nil {
+                    if targetChatId == nil && currentChatId == nil {
                         currentScope = .chat
                         currentChatId = created.chatId
                         currentIsPrivate = targetIsPrivate
                         initialLoadFinished = true
-                        store.activeAgentTopicsKey = nil
                         store.activeChatKey = store.chatKey(deviceId: route.deviceId, chatId: created.chatId, isPrivate: targetIsPrivate)
                         store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: created.chatId)
                         notifyLiveChatRoute()
@@ -5328,15 +4991,11 @@ struct ChatDetailView: View {
         // 3. Standard send / follow-up steer / follow-up queue / `/after` wait send
         Haptics.light()
         let sourceDraftKey = activeDraftKey
-        let originatedInAllTopics = isAllTopicsMode
         let sendAsNewTopic = effectiveComposeNewTopic
         let canonicalForNewTopic = (sendAsNewTopic && isViewingLegacyChat) ? canonicalMainChatTarget : nil
         let targetChatId = canonicalForNewTopic?.chatId ?? effectiveSendChatId
         let targetIsPrivate = canonicalForNewTopic?.isPrivate ?? effectiveSendChatIsPrivate
         let targetWorkingCopyId = selectedWorkingCopyId
-        if originatedInAllTopics && topicFilter == .cleared {
-            topicFilter = .all
-        }
         let selection = buildSelection()
         let savedPermission = selectedPermission
         let savedPermissionProvider = selectedProviderId ?? resolvedComposerModel.providerId
@@ -5439,15 +5098,11 @@ struct ChatDetailView: View {
                                     immediate: true
                                 )
                             }
-                            if originatedInAllTopics && isAllTopicsMode {
-                                store.activeChatKey = store.chatKey(deviceId: route.deviceId, chatId: createdChatId, isPrivate: targetIsPrivate)
-                                store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: createdChatId)
-                            } else if currentScope == .newChat && currentChatId == nil {
+                            if currentScope == .newChat && currentChatId == nil {
                                 currentScope = .chat
                                 currentChatId = createdChatId
                                 currentIsPrivate = targetIsPrivate
                                 initialLoadFinished = true
-                                store.activeAgentTopicsKey = nil
                                 store.activeChatKey = store.chatKey(deviceId: route.deviceId, chatId: createdChatId, isPrivate: targetIsPrivate)
                                 store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: createdChatId)
                                 notifyLiveChatRoute()

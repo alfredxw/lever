@@ -349,60 +349,6 @@ class MultiDeviceSyncTest {
         assertEquals("running", mergedStale.activeStatus)
     }
 
-    @Test
-    fun buildAgentSessionsSnapshotOverlaysAuthoritativeIndexStateCleanly() {
-        val staleDetailTopic = ArchiveRecord(
-            kind = "session",
-            id = "topic-1",
-            agentId = "ag-1",
-            chatId = "chat-1",
-            type = "topic",
-            title = "Feature A",
-            unreadSequence = 10L,
-            readSequence = 5L,
-            manualUnreadSequence = 10L,
-            clearedSequence = 10L,
-            pinnedAt = 1700000000L,
-            activeStatus = "running",
-            pendingCount = 1,
-            messageAt = "2026-12-22T10:00:00Z",
-            updatedAt = "2026-12-22T10:00:00Z",
-        )
-        val authoritativeIndexTopic = staleDetailTopic.copy(
-            readSequence = 10L,
-            manualUnreadSequence = null,
-            clearedSequence = null,
-            pinnedAt = null,
-            activeStatus = null,
-            pendingCount = null,
-            updatedAt = "2026-12-22T10:02:00Z",
-        )
-        val snap = LeverStoreProjections.buildAgentSessionsSnapshot(
-            deviceId = "dev-1",
-            agentId = "ag-1",
-            indexRecords = listOf(
-                ArchiveRecord(kind = "agent", id = "ag-1", title = "Coder"),
-                ArchiveRecord(kind = "chat", id = "chat-1", agentId = "ag-1"),
-                authoritativeIndexTopic,
-            ),
-            chatRecordsByChatId = mapOf("chat-1" to listOf(staleDetailTopic)),
-            queuedRunsByChatId = emptyMap(),
-            comparisonsByChatId = emptyMap(),
-            pendingSends = emptyList(),
-            localReadCursors = emptyMap(),
-            localClearedCursors = emptyMap(),
-            localRestoreBase = emptyMap(),
-            localPinOverrides = emptyMap(),
-            composerDrafts = emptyMap(),
-        )
-        val topic = snap.topics.first { it.id == "topic-1" }
-        assertFalse(topic.isPinned)
-        assertFalse(topic.isCleared)
-        assertFalse(topic.isUnread)
-        assertEquals("done", topic.status)
-        assertNull(topic.pendingRequest)
-    }
-
     // MARK: - 4. fromCache Monotonic Merge & Window Pruning
 
     @Test

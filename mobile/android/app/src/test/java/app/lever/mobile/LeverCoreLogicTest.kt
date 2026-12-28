@@ -325,13 +325,13 @@ class LeverCoreLogicTest {
                 messageAt = "2026-12-04T00:02:00Z",
             ),
         )
-        val snapshot = LeverStoreProjections.buildAgentSessionsSnapshot(
+        val snapshot = LeverStoreProjections.buildTimelineSnapshot(
             deviceId = "mac-1",
+            chatId = "chat-1",
             agentId = "ag-1",
-            indexRecords = indexRecords,
-            chatRecordsByChatId = emptyMap(),
-            queuedRunsByChatId = emptyMap(),
-            comparisonsByChatId = emptyMap(),
+            records = indexRecords,
+            queuedRuns = emptyList(),
+            comparisons = emptyList(),
             pendingSends = emptyList(),
             localReadCursors = emptyMap(),
             localClearedCursors = emptyMap(),
@@ -339,8 +339,8 @@ class LeverCoreLogicTest {
             localPinOverrides = emptyMap(),
             composerDrafts = emptyMap(),
         )
-        assertEquals(2, snapshot.topics.size)
-        val mainCard = snapshot.topics.first { it.id == "sess-main" }
+        assertEquals(1, snapshot.topics.size)
+        val mainCard = snapshot.mainSessionSummary!!
         assertTrue(mainCard.isMainSession)
         assertEquals("Release Prep", mainCard.title)
         assertTrue(mainCard.isPinned)
@@ -402,13 +402,13 @@ class LeverCoreLogicTest {
                 messageAt = "2026-12-04T00:02:00Z",
             ),
         )
-        val snapshot = LeverStoreProjections.buildAgentSessionsSnapshot(
+        val snapshot = LeverStoreProjections.buildTimelineSnapshot(
             deviceId = "mac-1",
+            chatId = "chat-auto",
             agentId = "ag-1",
-            indexRecords = indexRecords,
-            chatRecordsByChatId = emptyMap(),
-            queuedRunsByChatId = emptyMap(),
-            comparisonsByChatId = emptyMap(),
+            records = indexRecords,
+            queuedRuns = emptyList(),
+            comparisons = emptyList(),
             pendingSends = emptyList(),
             localReadCursors = emptyMap(),
             localClearedCursors = emptyMap(),
@@ -422,7 +422,7 @@ class LeverCoreLogicTest {
         assertFalse(quietCard.isCleared)
         assertFalse(quietCard.canClear)
 
-        val pinnedCard = snapshot.topics.first { it.id == "sess-quiet-pinned" }
+        val pinnedCard = snapshot.mainSessionSummary!!
         assertFalse(pinnedCard.isQuiet)
         assertTrue(pinnedCard.isPinned)
         assertFalse(pinnedCard.canClear)

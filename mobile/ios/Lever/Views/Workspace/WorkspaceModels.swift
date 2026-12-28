@@ -294,15 +294,6 @@ enum WorkspaceAPI {
         return try await LeverBridge.shared.request("GET", path: path)
     }
 
-    static func ensureBrowserSession(device: String, sessionId: String?) async throws -> RemoteBrowserStatus {
-        struct EnsureBody: Encodable { let sessionId: String }
-        return try await LeverBridge.shared.request(
-            "POST",
-            path: "/api/nodes/\(device)/browser/sessions/ensure",
-            body: EnsureBody(sessionId: sessionId ?? "")
-        )
-    }
-
     static func openChrome(device: String) async throws {
         struct EmptyBody: Encodable {}
         try await LeverBridge.shared.requestVoid(

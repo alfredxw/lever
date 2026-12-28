@@ -173,7 +173,6 @@ final class LeverStore {
     /// Isolated live RTT telemetry updated on background polls without mutating `devices`,
     /// preventing 1ms ping fluctuations from invalidating Root, Feed, Chat, and RunTurn views.
     var deviceRttMsById: [String: Int64?] = [:]
-    var tasks: [SharedTask] = []
     var pushSettings: PushSettings = PushSettings(available: false, enabled: false, silenceWhenDesktopActive: true)
 
     // Synced peer_v1 storage (views subscribe via per-device signal / `dataVersion`)
@@ -210,17 +209,11 @@ final class LeverStore {
     var syncingChatKeys: Set<String> = []
     var syncingTopicKeys: Set<String> = []
     var loadingOlderKeys: Set<String> = []
-    var loadingAgentTopicsKeys: Set<String> = []
-    var loadingOlderAgentTopicsKeys: Set<String> = []
     var chatLoadErrorByKey: [String: String] = [:]
-    var agentTopicsLoadErrorByKey: [String: String] = [:]
     var hasMoreMainByKey: [String: Bool] = [:]
     var hasMoreTopicByKey: [String: Bool] = [:]
-    var hasMoreAgentTopicsByKey: [String: Bool] = [:]
     var chatNextBeforeByKey: [String: Int64] = [:]
     var topicNextBeforeByKey: [String: Int64] = [:]
-    var agentTopicsNextBeforeByKey: [String: Int64] = [:]
-    var agentTopicsUnsupportedDevices: Set<String> = []
 
     // Two-stage lazy tool steps hydration (keyed by "\(deviceId):\(runId)")
     var runStepsByKey: [String: [RunItem]] = [:]
@@ -239,7 +232,6 @@ final class LeverStore {
     @ObservationIgnored var deviceAgentsSignalsById: [String: ObservationSignal] = [:]
     @ObservationIgnored var chatSignalsByKey: [String: ObservationSignal] = [:]
     @ObservationIgnored var sessionSignalsByKey: [String: ObservationSignal] = [:]
-    @ObservationIgnored var agentTopicsSignalsByKey: [String: ObservationSignal] = [:]
     @ObservationIgnored var canonicalMainChatByAgentKey: [String: (chatId: String, isPrivate: Bool)] = [:]
     @ObservationIgnored var canonicalMainChatPopulated: Bool = false
     @ObservationIgnored var agentCanonicalChatSignalsByKey: [String: ObservationSignal] = [:]
@@ -248,7 +240,6 @@ final class LeverStore {
     @ObservationIgnored var lastTopicPreviewUpdateAtBySession: [String: TimeInterval] = [:]
     @ObservationIgnored var timelineSnapshotTextDirtyKeys = Set<String>()
     @ObservationIgnored var dirtyOccludedChatKeys = Set<String>()
-    @ObservationIgnored var dirtyOccludedAgentTopicsKeys = Set<String>()
     @ObservationIgnored var unreadTopicIdsByAgent: [String: Set<String>] = [:]
     @ObservationIgnored var unreadMainChatIdsByAgent: [String: Set<String>] = [:]
     @ObservationIgnored var activeWatchedSessionIdsByDevice: [String: Set<String>] = [:]
@@ -426,10 +417,6 @@ final class LeverStore {
         return false
     }
 
-    func pendingAttentionRequests(deviceIdFilter: String? = nil) -> [PendingAttentionRequestItem] {
-        pendingAttentionRequests(includedDeviceIds: deviceIdFilter.map { Set([$0]) })
-    }
-
     func deviceRttMs(for device: DeviceInfo) -> Int64? {
         if let liveEntry = deviceRttMsById[device.id] {
             return liveEntry
@@ -575,13 +562,6 @@ final class LeverStore {
         return created
     }
 
-    func agentTopicsSignal(for key: String) -> ObservationSignal {
-        if let existing = agentTopicsSignalsByKey[key] { return existing }
-        let created = ObservationSignal()
-        agentTopicsSignalsByKey[key] = created
-        return created
-    }
-
     func agentUnreadSignal(for key: String) -> ObservationSignal {
         if let existing = agentUnreadSignalsByKey[key] { return existing }
         let created = ObservationSignal()
@@ -589,12 +569,9 @@ final class LeverStore {
         return created
     }
 
-    func flushOccludedChatSignalsIfNeeded(chatKey: String? = nil, agentTopicsKey: String? = nil) {
+    func flushOccludedChatSignalsIfNeeded(chatKey: String? = nil) {
         if let chatKey, dirtyOccludedChatKeys.remove(chatKey) != nil {
             chatSignalsByKey[chatKey]?.bump()
-        }
-        if let agentTopicsKey, dirtyOccludedAgentTopicsKeys.remove(agentTopicsKey) != nil {
-            agentTopicsSignalsByKey[agentTopicsKey]?.bump()
         }
     }
 
@@ -925,7 +902,6 @@ final class LeverStore {
             }
         }
     }
-    var activeAgentTopicsKey: String?
     var activeTopicId: String?
 
     var silenceWhenDesktopActive: Bool = true {
@@ -933,9 +909,6 @@ final class LeverStore {
     }
     var homeTopicsExpanded: Bool = true {
         didSet { UserDefaults.standard.set(homeTopicsExpanded, forKey: "lever.homeTopicsExpanded") }
-    }
-    var foldClearedTopics: Bool = false {
-        didSet { UserDefaults.standard.set(foldClearedTopics, forKey: "lever.foldClearedTopics") }
     }
     var themePreference: AppThemePreference = .system {
         didSet { UserDefaults.standard.set(themePreference.rawValue, forKey: "lever.theme") }
@@ -1015,7 +988,6 @@ final class LeverStore {
     @ObservationIgnored var lastReconnectPreparedAt: Date?
     @ObservationIgnored var coalescedRefreshFirstAt: Date?
     @ObservationIgnored var chatRefreshGeneration: [String: Int] = [:]
-    @ObservationIgnored var pendingLiveProgressByKey: [String: PeerLiveProgressEnvelope] = [:]
     @ObservationIgnored var liveProgressFlushTask: Task<Void, Never>?
     @ObservationIgnored var delegationRefreshTaskByKey: [String: Task<Void, Never>] = [:]
     struct IndexSyncResult: Sendable {
@@ -1139,8 +1111,6 @@ final class LeverStore {
     @ObservationIgnored var targetedIndexSyncTaskByDevice: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var deviceIndexSyncQueuesByDevice: [String: DeviceIndexSyncQueue] = [:]
     @ObservationIgnored var targetedChatRefreshTaskByKey: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored var targetedAgentTopicsRefreshTaskByKey: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored var inFlightAgentTopicsTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var activeWatchedChatTarget: (deviceId: String, chatId: String)?
     @ObservationIgnored var loadedTailKeys = Set<String>()
     @ObservationIgnored var hydratedMainChatKeys = Set<String>()
@@ -1164,7 +1134,6 @@ final class LeverStore {
     @ObservationIgnored var draftSaveTask: Task<Void, Never>?
     @ObservationIgnored var draftProjectionTask: Task<Void, Never>?
     @ObservationIgnored var feedProjectionRebuildTask: Task<Void, Never>?
-    @ObservationIgnored var recentWarmupTask: Task<Void, Never>?
     @ObservationIgnored var draftDiskDirty = false
     @ObservationIgnored var draftProjectionsDirty = false
     @ObservationIgnored var draftTimelineDirtyChatKeys = Set<String>()
@@ -1173,7 +1142,6 @@ final class LeverStore {
     @ObservationIgnored var agentRecordCache: [String: ArchiveRecord] = [:]
     @ObservationIgnored var sessionRecordCache: [String: ArchiveRecord] = [:]
     @ObservationIgnored var timelineSnapshotCache: [String: TimelineSnapshot] = [:]
-    @ObservationIgnored var agentTopicsSnapshotCache: [String: AgentTopicsSnapshot] = [:]
     @ObservationIgnored var drawerDataCache: [String: AgentDrawerData] = [:]
     @ObservationIgnored var recentConversationsCache: [RecentConversationItem]? = nil
 
@@ -1187,9 +1155,6 @@ final class LeverStore {
         }
         if UserDefaults.standard.object(forKey: "lever.homeTopicsExpanded") != nil {
             homeTopicsExpanded = UserDefaults.standard.bool(forKey: "lever.homeTopicsExpanded")
-        }
-        if UserDefaults.standard.object(forKey: "lever.foldClearedTopics") != nil {
-            foldClearedTopics = UserDefaults.standard.bool(forKey: "lever.foldClearedTopics")
         }
         if let rawSort = UserDefaults.standard.string(forKey: "lever.agentSort"),
            let sortPref = AgentSortPreference(rawValue: rawSort) {
@@ -1329,10 +1294,6 @@ final class LeverStore {
         }
     }
 
-    var firstOfflineDirectDevice: DeviceInfo? {
-        hostDevices.first { !$0.online && (isDirectPeer($0.id) || isCloudOrRelayPeer($0)) }
-    }
-
     var anyDesktopActive: Bool {
         hostDevices.contains(where: \.isDesktopActive)
     }
@@ -1351,19 +1312,13 @@ final class LeverStore {
                 .filter { !$0.isEmpty }
         )
         if routes.contains("relay") && !routes.contains("lan") {
-            return L("盲中继", "Blind Relay")
+            return L("加密中继", "Encrypted Relay")
         }
         if routes.contains("lan") && !routes.contains("relay") {
             return L("LAN 直连", "LAN Direct")
         }
         return L("已同步", "Synced")
     }
-
-    // O(1) aliases to pre-computed feed state
-    var allAgentFeedRows: [AgentFeedRow] { cachedFeedRows }
-    var totalUnreadSessions: Int { cachedTotalUnread }
-    var totalPendingApprovals: Int { cachedTotalPending }
-    var totalRunningAgents: Int { cachedTotalRunning }
 
     // MARK: - Localization Sync
 
@@ -1715,8 +1670,8 @@ final class LeverStore {
         let raw = url.absoluteString
         if Self.isLegacyHubPairLink(raw) {
             let msg = L(
-                "当前版本已下线 Lever Hub，请改用 Lever Cloud、独立盲中继或局域网直连配对",
-                "Lever Hub is no longer supported. Use Lever Cloud, Standalone Blind Relay, or LAN direct pairing instead."
+                "当前版本已下线 Lever Hub，请改用 Lever Cloud、自建中继或局域网直连配对",
+                "Lever Hub is no longer supported. Use Lever Cloud, Self-hosted Relay, or LAN direct pairing instead."
             )
             errorMessage = msg
             showBanner(msg)
@@ -2240,11 +2195,6 @@ final class LeverStore {
         if let sessionId, !sessionId.isEmpty {
             return activeTopicId == sessionId
         }
-        // In unified all-topics view (`activeAgentTopicsKey != nil`), main-session messages are not visible,
-        // so foreground notifications for main sessions should still be presented.
-        if activeAgentTopicsKey != nil && activeTopicId == nil {
-            return false
-        }
         return activeTopicId == nil
     }
 
@@ -2273,8 +2223,8 @@ final class LeverStore {
         }
         if Self.isLegacyHubPairLink(trimmed) {
             errorMessage = L(
-                "当前版本已下线 Lever Hub，请改用 Lever Cloud、独立盲中继或局域网直连配对",
-                "Lever Hub is no longer supported. Use Lever Cloud, Standalone Blind Relay, or LAN direct pairing instead."
+                "当前版本已下线 Lever Hub，请改用 Lever Cloud、自建中继或局域网直连配对",
+                "Lever Hub is no longer supported. Use Lever Cloud, Self-hosted Relay, or LAN direct pairing instead."
             )
             return
         }
@@ -2544,8 +2494,6 @@ final class LeverStore {
         draftProjectionTask = nil
         feedProjectionRebuildTask?.cancel()
         feedProjectionRebuildTask = nil
-        recentWarmupTask?.cancel()
-        recentWarmupTask = nil
         draftDiskDirty = false
         draftProjectionsDirty = false
         draftTimelineDirtyChatKeys.removeAll()
@@ -2589,7 +2537,6 @@ final class LeverStore {
         account = nil
         devices = []
         deviceRttMsById = [:]
-        tasks = []
         indexByDevice = [:]
         syncCursorByDevice = [:]
         latestProgressRevByKey = [:]
@@ -2633,20 +2580,11 @@ final class LeverStore {
         lastReconnectPreparedAt = nil
         lastBootstrapCompletedAt = nil
         loadingOlderKeys = []
-        loadingAgentTopicsKeys = []
-        loadingOlderAgentTopicsKeys = []
         chatLoadErrorByKey = [:]
-        agentTopicsLoadErrorByKey = [:]
         hasMoreMainByKey = [:]
         hasMoreTopicByKey = [:]
-        hasMoreAgentTopicsByKey = [:]
         chatNextBeforeByKey = [:]
         topicNextBeforeByKey = [:]
-        agentTopicsNextBeforeByKey = [:]
-        agentTopicsUnsupportedDevices = []
-        agentTopicsSignalsByKey.values.forEach { $0.bump() }
-        agentTopicsSignalsByKey.removeAll(keepingCapacity: false)
-        agentTopicsSnapshotCache.removeAll(keepingCapacity: true)
         runStepsByKey = [:]
         loadingRunStepsKeys = []
         localReadCursors = [:]
@@ -2666,7 +2604,6 @@ final class LeverStore {
         failedSendCommandIds.removeAll()
         coalescedRefreshFirstAt = nil
         chatRefreshGeneration.removeAll()
-        pendingLiveProgressByKey.removeAll()
         liveProgressFlushTask?.cancel()
         liveProgressFlushTask = nil
         for task in targetedIndexSyncTaskByDevice.values { task.cancel() }
@@ -2677,10 +2614,6 @@ final class LeverStore {
         targetedChatRefreshTaskByKey.removeAll()
         for task in delegationRefreshTaskByKey.values { task.cancel() }
         delegationRefreshTaskByKey.removeAll()
-        for task in targetedAgentTopicsRefreshTaskByKey.values { task.cancel() }
-        targetedAgentTopicsRefreshTaskByKey.removeAll()
-        for task in inFlightAgentTopicsTasks.values { task.cancel() }
-        inFlightAgentTopicsTasks.removeAll()
         activeWatchedChatTarget = nil
         pushSyncTask?.cancel()
         pushSyncTask = nil
@@ -2690,7 +2623,6 @@ final class LeverStore {
         rememberedSelectionsByAgent = [:]
         rememberedSelectionsBySession = [:]
         activeChatKey = nil
-        activeAgentTopicsKey = nil
         activeTopicId = nil
         pendingNavigationRoute = nil
         clearPendingShareState(deleteStagedFiles: clearDisk)
@@ -2712,7 +2644,6 @@ final class LeverStore {
         lastTopicPreviewUpdateAtBySession.removeAll(keepingCapacity: false)
         timelineSnapshotTextDirtyKeys.removeAll(keepingCapacity: false)
         dirtyOccludedChatKeys.removeAll(keepingCapacity: false)
-        dirtyOccludedAgentTopicsKeys.removeAll(keepingCapacity: false)
         unreadTopicIdsByAgent.removeAll(keepingCapacity: false)
         unreadMainChatIdsByAgent.removeAll(keepingCapacity: false)
         activeWatchedSessionIdsByDevice.removeAll(keepingCapacity: false)
