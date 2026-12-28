@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -102,6 +103,15 @@ func acpFixture() {
 	limited := slices.Contains(os.Args, "--limited")
 	singleRoot := slices.Contains(os.Args, "--single-root")
 	modelEfforts := slices.Contains(os.Args, "--model-efforts")
+	supportsFork := slices.Contains(os.Args, "--fork")
+	var forkDelay time.Duration
+	for _, arg := range os.Args {
+		if raw, ok := strings.CutPrefix(arg, "--fork-delay-ms="); ok {
+			if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+				forkDelay = time.Duration(ms) * time.Millisecond
+			}
+		}
+	}
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 65536), 32<<20)
 	var native, cwd, mode, model, effort, title string
@@ -217,6 +227,9 @@ func acpFixture() {
 			}
 			if modelEfforts {
 				obj(caps["sessionCapabilities"])["close"] = object{}
+			}
+			if supportsFork {
+				obj(caps["sessionCapabilities"])["fork"] = object{}
 			}
 			version := "1.0.0"
 			if antigravity {
@@ -345,6 +358,47 @@ func acpFixture() {
 			if title != "" {
 				notify(object{"sessionUpdate": "session_info_update", "title": title})
 			}
+			respond(state())
+		case "session/fork":
+			if !supportsFork {
+				send(object{"jsonrpc": "2.0", "id": frame["id"], "error": object{"code": -32601, "message": "session/fork unsupported"}})
+				continue
+			}
+			if antigravity && !authenticated {
+				os.Exit(2)
+			}
+			if forkDelay > 0 {
+				timer := time.NewTimer(forkDelay)
+				select {
+				case <-timer.C:
+				case <-stdinClosed:
+					timer.Stop()
+					return
+				}
+			}
+			cwd = str(params["cwd"])
+			directories, _ = params["additionalDirectories"].([]any)
+			servers, _ = params["mcpServers"].([]any)
+			srcID := str(params["sessionId"])
+			if srcID == "" || !strings.HasPrefix(srcID, identity+"-") {
+				send(object{"jsonrpc": "2.0", "id": frame["id"], "error": object{"code": -32602, "message": "session not found"}})
+				continue
+			}
+			srcPath := filepath.Join(cwd, ".fixture-acp", identity, srcID+".json")
+			data, err := os.ReadFile(srcPath)
+			if err != nil {
+				send(object{"jsonrpc": "2.0", "id": frame["id"], "error": object{"code": -32602, "message": "session not found"}})
+				continue
+			}
+			var saved struct {
+				History                    []string
+				Mode, Model, Effort, Title string
+			}
+			_ = json.Unmarshal(data, &saved)
+			history = slices.Clone(saved.History)
+			mode, model, effort, title = saved.Mode, saved.Model, saved.Effort, saved.Title
+			native = fmt.Sprintf("%s-fork-%d-%d", identity, time.Now().UnixNano(), os.Getpid())
+			save()
 			respond(state())
 		case "session/set_config_option":
 			key := str(params["configId"])

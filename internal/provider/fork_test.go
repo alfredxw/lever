@@ -90,3 +90,32 @@ func TestForkPiBranchedSession(t *testing.T) {
 		t.Fatalf("expected u2.parentId re-chained to a1 after stripping label, got %+v", u2)
 	}
 }
+
+func TestNativeForkModeAcrossProviders(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider string
+		isTip    bool
+		nativeID string
+		turnID   string
+		want     ForkMode
+	}{
+		{name: "empty native id", provider: "antigravity", isTip: true, nativeID: "", want: ForkModeNone},
+		{name: "antigravity tip async", provider: "antigravity", isTip: true, nativeID: "s1", want: ForkModeAsync},
+		{name: "antigravity historical unsupported", provider: "antigravity", isTip: false, nativeID: "s1", turnID: "t1", want: ForkModeNone},
+		{name: "acp tip async", provider: "acp", isTip: true, nativeID: "s1", want: ForkModeAsync},
+		{name: "acp historical unsupported", provider: "acp", isTip: false, nativeID: "s1", turnID: "t1", want: ForkModeNone},
+		{name: "codex historical turn async", provider: "codex", isTip: false, nativeID: "th1", turnID: "t1", want: ForkModeAsync},
+		{name: "codex tip without turn async", provider: "codex", isTip: true, nativeID: "th1", want: ForkModeAsync},
+		{name: "codex historical without turn unsupported", provider: "codex", isTip: false, nativeID: "th1", want: ForkModeNone},
+		{name: "claude tip inline", provider: "claude", isTip: true, nativeID: "c1", want: ForkModeInline},
+		{name: "claude historical unsupported", provider: "claude", isTip: false, nativeID: "c1", turnID: "t1", want: ForkModeNone},
+		{name: "pi historical inline", provider: "pi", isTip: false, nativeID: "/tmp/p.jsonl", turnID: "a1", want: ForkModeInline},
+	}
+	for _, tc := range cases {
+		if got := NativeForkMode(tc.provider, tc.isTip, tc.nativeID, tc.turnID); got != tc.want {
+			t.Errorf("%s: NativeForkMode(%q, tip=%v, native=%q, turn=%q) = %v, want %v",
+				tc.name, tc.provider, tc.isTip, tc.nativeID, tc.turnID, got, tc.want)
+		}
+	}
+}

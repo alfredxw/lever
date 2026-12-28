@@ -161,6 +161,7 @@ ORDER BY position DESC LIMIT 1`, session.ID).Scan(&afterRunID, &afterSeq)
 	if err != nil {
 		return out, err
 	}
+	a.invalidateTipForksLocked(sessionID)
 	a.evictRuntimeSessionsAsync(provider.EvictFilter{SessionID: sessionID})
 	out = model.ContextResetResult{
 		Session: updatedSession,

@@ -59,6 +59,7 @@ type App struct {
 	cancel                   context.CancelFunc
 	mu                       sync.Mutex
 	active                   map[string]*execution
+	pendingForks             map[string]*pendingFork
 	restarts                 []store.RestartRun
 	closed                   bool
 	wg                       sync.WaitGroup
@@ -203,7 +204,7 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ctx = provider.WithStateDir(ctx, dir)
 	a := &App{
-		Store: s, ctx: ctx, cancel: cancel, active: map[string]*execution{},
+		Store: s, ctx: ctx, cancel: cancel, active: map[string]*execution{}, pendingForks: map[string]*pendingFork{},
 		skills:       newSkillIndex(),
 		localStats:   localstats.NewService(s.ReadDB(), dir),
 		footprints:   footprint.Open(dir),
@@ -323,6 +324,9 @@ func (a *App) Shutdown() {
 	a.mu.Lock()
 	a.closed = true
 	a.cancel()
+	for _, pf := range a.pendingForks {
+		pf.invalidate()
+	}
 	for id := range a.pluginPreviews {
 		a.discardPluginPreviewLocked(id)
 	}
@@ -2478,7 +2482,10 @@ func (a *App) newExecution(run model.Run, session model.Session, profile model.P
 	var inheritedIsolated bool
 	if session.ParentRunID != "" {
 		if parent := a.active[session.ParentRunID]; parent != nil {
-			inheritedIsolated = parent.inheritedIsolated || a.isRunOperatorIsolatedLocked(a.ctx, parent.run, parent.session)
+			parent.mu.Lock()
+			parentRun, parentSession, parentInherited := parent.run, parent.session, parent.inheritedIsolated
+			parent.mu.Unlock()
+			inheritedIsolated = parentInherited || a.isRunOperatorIsolatedLocked(a.ctx, parentRun, parentSession)
 		}
 	}
 	execution := &execution{app: a, ctx: runCtx, cancel: cancel, runtimeCtx: runtimeCtx, interrupt: interrupt, run: run, session: session, profile: profile, profileUpdatedAt: profileUpdatedAt, delegationPolicy: profile.EffectiveDelegationPolicy(defaults), delegationMaxDepth: maxDepth, delegationWaitMode: profile.EffectiveDelegationWaitMode(defaults), provider: config, recovery: recovery, requests: map[string]chan model.Answer{}, token: ID() + ID(), contextToken: ID() + ID(), done: make(chan struct{}), persisted: make(chan struct{}), steers: make(chan struct{}, 1), itemWake: make(chan struct{}, 1), unattended: unattended, inheritedIsolated: inheritedIsolated, guardrail: newRunGuardrail(guardCfg.Enabled, currentGuardrailConfig(), time.Now())}
@@ -2571,6 +2578,10 @@ func (a *App) trackLocked(e *execution, run func() error) {
 	id := e.run.ID
 	if e.persisted == nil {
 		e.persisted = make(chan struct{})
+	}
+	a.invalidateTipForksLocked(e.session.ID)
+	if pf := a.pendingForks[e.session.ID]; pf != nil && pf.providerID != e.provider.ID {
+		pf.invalidate()
 	}
 	a.active[id] = e
 	a.wg.Add(1)

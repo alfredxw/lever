@@ -1,5 +1,13 @@
 import { memo, type ReactNode } from "react";
-import { Bookmark, Forward, NotebookPen, Pencil, Quote, Split } from "lucide-react";
+import {
+  Bookmark,
+  Forward,
+  LoaderCircle,
+  NotebookPen,
+  Pencil,
+  Quote,
+  Split,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { canWriteHostNotes, useHost } from "@/api/hostContext";
@@ -87,7 +95,11 @@ export const MessageActions = memo(function MessageActions({
             disabled={disabled || forking}
             onClick={onFork}
           >
-            <Split />
+            {forking ? (
+              <LoaderCircle className="animate-spin" />
+            ) : (
+              <Split />
+            )}
           </Button>
         )}
         {message.text.trim() && (

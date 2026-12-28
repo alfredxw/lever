@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"lever/internal/app"
 	"lever/internal/model"
@@ -21,7 +22,7 @@ func TestSessionForkNativeCodexAndInheritedRuns(t *testing.T) {
 		t.Fatalf("expected turn1 to record NativeTurnID, got %+v", turn1)
 	}
 
-	// Fork from earlier historical turn1: Codex should natively fork with lastTurnId.
+	// Fork from earlier historical turn1: Codex schedules native thread/fork with lastTurnId asynchronously.
 	var forkA model.SessionView
 	f.request("POST", "/sessions/"+turn1.SessionID+"/fork", model.ForkSessionInput{
 		UpToRunID: turn1.ID,
@@ -36,9 +37,6 @@ func TestSessionForkNativeCodexAndInheritedRuns(t *testing.T) {
 		forkA.Session.HandoffFrom.Mode != "native" ||
 		forkA.Session.HandoffFrom.TurnCount != 1 {
 		t.Fatalf("unexpected forkA handoff metadata: %+v", forkA.Session.HandoffFrom)
-	}
-	if forkA.Session.NativeID == "" || !strings.Contains(forkA.Session.NativeID, *turn1.NativeTurnID) {
-		t.Fatalf("expected Codex native fork to pass turn1 lastTurnId, got NativeID=%q", forkA.Session.NativeID)
 	}
 
 	// Inherited runs endpoint returns ONLY turn1 (excludes turn2).
@@ -57,10 +55,15 @@ func TestSessionForkNativeCodexAndInheritedRuns(t *testing.T) {
 		t.Fatalf("expected second fork from same turn to create a distinct topic")
 	}
 
-	// Sending a reply in forkA reuses native fork (no handoff JSONL needed).
+	// Sending a reply in forkA awaits/reuses the native fork (no handoff JSONL needed).
 	replyA := f.wait(f.send(chat.ID, "reply", forkA.Session.ID, "explore option A").ID, "completed")
 	if replyA.Handoff {
 		t.Fatalf("expected native-forked Codex reply not to use text handoff, got %+v", replyA)
+	}
+	var forkAAfter model.SessionView
+	f.request("GET", "/sessions/"+forkA.Session.ID, nil, 200, &forkAAfter)
+	if forkAAfter.Session.NativeID == "" || !strings.Contains(forkAAfter.Session.NativeID, *turn1.NativeTurnID) {
+		t.Fatalf("expected Codex native fork to pass turn1 lastTurnId, got NativeID=%q", forkAAfter.Session.NativeID)
 	}
 
 	// Chained fork: main(turn1) -> forkA(replyA) -> forkC; inherited-runs walks both hops in order.
@@ -167,5 +170,154 @@ func TestSessionForkClaudeTipAndStaleTipFallback(t *testing.T) {
 	}
 	if !strings.Contains(string(staleHistory), "claude initial context") || strings.Contains(string(staleHistory), turn2.Input) {
 		t.Fatalf("stale Claude fork leaked parent's later turn: %s", string(staleHistory))
+	}
+}
+
+func TestSessionForkAsyncACPReturnsImmediatelyAndAwaitsInFlightNativeFork(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.acpProvider("slowfork", "--fork", "--fork-delay-ms=700")
+	agent := f.acpAgent(cfg)
+	chat := f.chat(agent)
+
+	turn1 := f.wait(f.send(chat.ID, "main", "", "acp initial context").ID, "completed")
+	var mainView model.SessionView
+	f.request("GET", "/sessions/"+turn1.SessionID, nil, 200, &mainView)
+	if mainView.Session.NativeID == "" {
+		t.Fatalf("expected ACP turn1 to bind NativeID")
+	}
+
+	// Forking from the tip must return immediately instead of blocking on the 700ms session/fork RPC.
+	start := time.Now()
+	var forked model.SessionView
+	f.request("POST", "/sessions/"+turn1.SessionID+"/fork", model.ForkSessionInput{
+		UpToRunID: turn1.ID,
+	}, 200, &forked)
+	elapsed := time.Since(start)
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("expected POST /fork to return immediately while native ACP fork runs in background, took %v", elapsed)
+	}
+	if forked.Session.HandoffFrom == nil || forked.Session.HandoffFrom.Mode != "native" {
+		t.Fatalf("expected async ACP fork to start in native mode, got %+v", forked.Session.HandoffFrom)
+	}
+
+	// Sending a reply right away must await the in-flight background fork and run natively without text handoff.
+	reply := f.wait(f.send(chat.ID, "reply", forked.Session.ID, "follow-up on forked acp").ID, "completed")
+	if reply.Handoff {
+		t.Fatalf("expected immediate reply on async ACP fork to reuse native fork without text handoff")
+	}
+	var forkedAfter model.SessionView
+	f.request("GET", "/sessions/"+forked.Session.ID, nil, 200, &forkedAfter)
+	if forkedAfter.Session.NativeID == "" || forkedAfter.Session.NativeID == mainView.Session.NativeID {
+		t.Fatalf("expected distinct native ACP fork session ID, source=%q forked=%q", mainView.Session.NativeID, forkedAfter.Session.NativeID)
+	}
+	if !strings.HasPrefix(forkedAfter.Session.NativeID, "slowfork-fork-") {
+		t.Fatalf("expected ACP session/fork ID prefix, got %q", forkedAfter.Session.NativeID)
+	}
+}
+
+func TestSessionForkAsyncACPTipInvalidatedWhenParentAdvances(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.acpProvider("racefork", "--fork", "--fork-delay-ms=900")
+	agent := f.acpAgent(cfg)
+	chat := f.chat(agent)
+
+	turn1 := f.wait(f.send(chat.ID, "main", "", "acp turn one").ID, "completed")
+
+	var forked model.SessionView
+	f.request("POST", "/sessions/"+turn1.SessionID+"/fork", model.ForkSessionInput{
+		UpToRunID: turn1.ID,
+	}, 200, &forked)
+	if forked.Session.HandoffFrom == nil || forked.Session.HandoffFrom.Mode != "native" {
+		t.Fatalf("expected async ACP fork to start in native mode, got %+v", forked.Session.HandoffFrom)
+	}
+
+	// Advance parent session while the background tip-only ACP fork is still in flight.
+	turn2 := f.wait(f.send(chat.ID, "main", "", "acp turn two must not leak").ID, "completed")
+
+	// The child fork must NOT commit a potentially contaminated native session; it must downgrade cleanly to handoff.
+	reply := f.wait(f.send(chat.ID, "reply", forked.Session.ID, "child reply after parent advanced").ID, "completed")
+	if !reply.Handoff {
+		t.Fatalf("expected invalidated tip-only ACP fork to fall back to portable handoff")
+	}
+	historyBytes, err := os.ReadFile(filepath.Join(f.a.Store.Dir, "sessions", forked.Session.ID, "history-"+reply.ID+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := string(historyBytes)
+	if !strings.Contains(history, "acp turn one") || strings.Contains(history, turn2.Input) {
+		t.Fatalf("invalidated ACP fork leaked parent's later turn: %s", history)
+	}
+	var forkedAfter model.SessionView
+	f.request("GET", "/sessions/"+forked.Session.ID, nil, 200, &forkedAfter)
+	if forkedAfter.Session.HandoffFrom == nil || forkedAfter.Session.HandoffFrom.Mode != "handoff" {
+		t.Fatalf("expected invalidated fork handoff mode to downgrade to handoff, got %+v", forkedAfter.Session.HandoffFrom)
+	}
+}
+
+func TestSessionForkAsyncACPUnsupportedDowngradesToHandoff(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.acpProvider("nofork")
+	agent := f.acpAgent(cfg)
+	chat := f.chat(agent)
+
+	turn1 := f.wait(f.send(chat.ID, "main", "", "acp no-fork context").ID, "completed")
+
+	var forked model.SessionView
+	f.request("POST", "/sessions/"+turn1.SessionID+"/fork", model.ForkSessionInput{
+		UpToRunID: turn1.ID,
+	}, 200, &forked)
+
+	// Wait for background fork probe to observe ErrForkUnsupported and downgrade cleanly.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var view model.SessionView
+		f.request("GET", "/sessions/"+forked.Session.ID, nil, 200, &view)
+		if view.Session.HandoffFrom != nil && view.Session.HandoffFrom.Mode == "handoff" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for unsupported ACP fork to downgrade to handoff, got %+v", view.Session.HandoffFrom)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	reply := f.wait(f.send(chat.ID, "reply", forked.Session.ID, "follow-up on no-fork acp").ID, "completed")
+	if !reply.Handoff {
+		t.Fatalf("expected unsupported ACP fork to fall back to portable handoff")
+	}
+}
+
+func TestSessionForkAsyncACPPreBoundSurvivesLaterParentAdvance(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.acpProvider("prebound", "--fork", "--fork-delay-ms=100")
+	agent := f.acpAgent(cfg)
+	chat := f.chat(agent)
+
+	turn1 := f.wait(f.send(chat.ID, "main", "", "acp turn one before diverge").ID, "completed")
+
+	var forked model.SessionView
+	f.request("POST", "/sessions/"+turn1.SessionID+"/fork", model.ForkSessionInput{
+		UpToRunID: turn1.ID,
+	}, 200, &forked)
+
+	// Wait for background native fork to finish and bind NativeID while parent is still idle.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var view model.SessionView
+		f.request("GET", "/sessions/"+forked.Session.ID, nil, 200, &view)
+		if strings.HasPrefix(view.Session.NativeID, "prebound-fork-") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for background ACP fork to bind NativeID, got %+v", view.Session)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Even if parent advances later, the already-bound native fork still runs natively without degrading to text handoff.
+	_ = f.wait(f.send(chat.ID, "main", "", "acp later parent turn").ID, "completed")
+	reply := f.wait(f.send(chat.ID, "reply", forked.Session.ID, "child follow-up after parent moved").ID, "completed")
+	if reply.Handoff {
+		t.Fatalf("expected pre-bound async ACP fork to remain native even after parent advanced later")
 	}
 }

@@ -40,6 +40,49 @@ type ForkResult struct {
 	PromptedAt bool // Forked ACP session already includes initial agent instructions.
 }
 
+// ForkMode describes how a provider executes native session forking.
+type ForkMode int
+
+const (
+	ForkModeNone   ForkMode = iota
+	ForkModeInline          // Fast local check/copy (Claude transcript stat, Pi JSONL branch).
+	ForkModeAsync           // External subprocess RPC (Codex thread/fork, ACP/Antigravity session/fork).
+)
+
+// NativeForkMode reports whether providerType can natively fork from the given
+// point and whether that fork should run inline or asynchronously in the
+// background to avoid blocking topic creation.
+func NativeForkMode(providerType string, isTip bool, sourceNativeID, sourceNativeTurnID string) ForkMode {
+	if sourceNativeID == "" {
+		return ForkModeNone
+	}
+	d, ok := drivers[providerType]
+	if !ok || d.fork == nil {
+		return ForkModeNone
+	}
+	switch providerType {
+	case "codex":
+		if !isTip && sourceNativeTurnID == "" {
+			return ForkModeNone
+		}
+		return ForkModeAsync
+	case "acp", "antigravity":
+		if !isTip {
+			return ForkModeNone
+		}
+		return ForkModeAsync
+	case "claude":
+		if !isTip {
+			return ForkModeNone
+		}
+		return ForkModeInline
+	case "pi":
+		return ForkModeInline
+	default:
+		return ForkModeInline
+	}
+}
+
 func Fork(ctx context.Context, in ForkInput) (ForkResult, error) {
 	if in.SourceNativeID == "" {
 		return ForkResult{}, ErrForkUnsupported
@@ -124,12 +167,14 @@ func forkClaude(ctx context.Context, in ForkInput) (ForkResult, error) {
 	return ForkResult{Deferred: true}, nil
 }
 
+var forkACPTimeout = 30 * time.Second
+
 func forkACP(ctx context.Context, in ForkInput) (ForkResult, error) {
 	if !in.IsTip {
 		return ForkResult{}, ErrForkUnsupported
 	}
 	cwd := workspace.CWD(in.Scope)
-	forkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	forkCtx, cancel := context.WithTimeout(ctx, forkACPTimeout)
 	defer cancel()
 	c, err := openACP(forkCtx, in.Provider, cwd, nil, in.Selection.Permission)
 	if err != nil {
