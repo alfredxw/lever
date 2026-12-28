@@ -950,6 +950,9 @@ func (e *execution) Ask(ctx context.Context, r model.Request) (model.Answer, err
 WHERE run_id=? AND part='request' AND status NOT IN ('sending','cancelled')`, e.run.ID); err != nil {
 			return err
 		}
+		if err := resurfaceSnoozedForRunTx(ctx, tx, next); err != nil {
+			return err
+		}
 		return e.saveRunSnapshotTx(tx, &next)
 	})
 	if err != nil {
@@ -1490,6 +1493,11 @@ func (e *execution) persistOutcome(ctx context.Context) (bool, error) {
 		}
 		if err := emitLinkedWorkEventsTx(ctx, tx, run); err != nil {
 			return err
+		}
+		if run.Status == "failed" || run.Status == "unknown" {
+			if err := resurfaceSnoozedForRunTx(ctx, tx, run); err != nil {
+				return err
+			}
 		}
 		task := run.Task
 		delivered := run.TaskCompletionRequested && run.Status == "completed" && !hadInterruptions

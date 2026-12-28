@@ -851,6 +851,11 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 		if err := owner.saveRunSnapshotTx(tx, &next); err != nil {
 			return err
 		}
+		if len(actions) > 0 || input.Error {
+			if err := resurfaceSnoozedForRunTx(ctx, tx, next); err != nil {
+				return err
+			}
+		}
 		return store.Event(tx, model.Event{
 			Type:               "script-notification",
 			ChatID:             owner.session.ChatID,
