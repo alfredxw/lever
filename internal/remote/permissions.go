@@ -86,7 +86,7 @@ func (h *Host) manageController(ctx context.Context, st p.ClientState, in Manage
 		})
 		if err == nil {
 			h.disconnectPeerRealtime(m.Hub.ID, m.SpaceID, in.ControllerID)
-			h.notifyHubPolicy(model.SharedScope{HubID: m.Hub.ID, SpaceID: m.SpaceID}, in.ControllerID)
+			h.bumpPolicyVersion()
 		}
 		if err == nil && st.Origin == "" {
 			h.nodesMu.Lock()

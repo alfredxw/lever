@@ -536,10 +536,6 @@ func antigravityStepOutlivesTurn(toolName string) bool {
 	}
 }
 
-func classifyAntigravityStep(stepType, status int) antigravityProbeState {
-	return classifyAntigravityStepPayload(stepType, status, nil)
-}
-
 func classifyAntigravityStepPayload(stepType, status int, payload []byte) antigravityProbeState {
 	switch stepType {
 	case 14: // USER_INPUT

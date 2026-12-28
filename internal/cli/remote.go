@@ -120,7 +120,7 @@ func runRemote(args []string, dir string, in io.Reader, out, errOut io.Writer) e
 	fs.StringVar(&v.Pair.Name, "name", "", "device name")
 	fs.StringVar(&v.ControllerID, "controller", "", "paired personal controller ID")
 	fs.StringVar(&v.AgentID, "agent", v.AgentID, "exposed Agent ID")
-	fs.StringVar(&v.Operation, "operation", "", "send, answer, stop or dispatch_task")
+	fs.StringVar(&v.Operation, "operation", "", "agent or chat (for local_only)")
 	fs.BoolVar(&v.Enabled, "enabled", v.Enabled, "enable LAN, delegation or grant this operation")
 	fs.StringVar(&v.Pair.Code, "code", "", "one-time pairing code")
 	fs.StringVar(&v.Pair.Link, "link", "", "direct LAN pairing link")

@@ -202,15 +202,6 @@ type PreviewElement struct {
 	Selector string `json:"selector"`
 }
 
-// ServeRemotePreview launches an isolated headless Chromium session bound to
-// loopback (with non-loopback egress blocked at Chromium's socket/proxy layer)
-// and streams interactive CDP screencast frames over clientWS.
-func ServeRemotePreview(ctx context.Context, clientWS *websocket.Conn, initialURL string, width, height int, blockedPorts []int) error {
-	return ServeRemotePreviewWithOptions(ctx, clientWS, initialURL, width, height, PreviewOptions{
-		BlockedPorts: blockedPorts,
-	})
-}
-
 // ServeRemotePreviewWithOptions is like ServeRemotePreview with an optional
 // unified host port authorization gate applied to initial and subsequent
 // navigations.

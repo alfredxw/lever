@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -158,18 +157,6 @@ func (a *App) hasMCPToolCache(srv model.MCPServer) bool {
 	return false
 }
 
-func mcpToolsEqual(a, b []*mcp.Tool) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	rawA, errA := json.Marshal(a)
-	rawB, errB := json.Marshal(b)
-	if errA != nil || errB != nil {
-		return false
-	}
-	return string(rawA) == string(rawB)
-}
-
 func estimateMCPToolsStats(tools []*mcp.Tool, disabledSet map[string]bool) (count, tokens int) {
 	for _, tool := range tools {
 		if tool == nil || tool.Name == "" || disabledSet[tool.Name] {
@@ -231,18 +218,4 @@ func summarizeMCPToolsForProbe(rawTools []*mcp.Tool) (summaries []model.MCPToolS
 		}
 	}
 	return summaries, totalTokens
-}
-
-func isMCPToolUnknownError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unknown tool") ||
-		strings.Contains(msg, "tool not found") ||
-		strings.Contains(msg, "no such tool") ||
-		strings.Contains(msg, "invalid tool")
 }

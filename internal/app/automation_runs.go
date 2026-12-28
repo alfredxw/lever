@@ -950,10 +950,6 @@ func (a *App) AllAutomationRuns(ctx context.Context, limit int) ([]model.Automat
 	return a.queryAutomationRuns(ctx, " JOIN automations a ON a.id=ar.automation_id WHERE a.state<>'archived' AND ar.status<>'skipped' ORDER BY ar.rowid DESC LIMIT ?", limit)
 }
 
-func (a *App) SetAutomationRunDone(ctx context.Context, id string, done bool) error {
-	return a.UpdateAutomationRun(ctx, id, &done, nil)
-}
-
 func (a *App) UpdateAutomationRun(ctx context.Context, id string, done *bool, snoozedUntil *int64) error {
 	return a.UpdateAutomationResult(ctx, id, done, snoozedUntil, 0)
 }

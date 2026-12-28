@@ -218,14 +218,6 @@ func openWithClock(path string, clock func() time.Time) *Ledger {
 	return l
 }
 
-// Path returns the local ledger file path.
-func (l *Ledger) Path() string {
-	if l == nil {
-		return ""
-	}
-	return l.path
-}
-
 // Begin starts an in-flight trace keyed by key (for example a run ID).
 // Traces default to OutcomeUnknown (?) until explicitly finished.
 func (l *Ledger) Begin(key, localRef string, initialWaypoints ...string) {

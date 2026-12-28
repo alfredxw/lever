@@ -773,10 +773,6 @@ func (c *Client) EmailStart(ctx context.Context, email string) (challengeID stri
 	return out.ChallengeID, out.ExpiresIn, err
 }
 
-func (c *Client) EmailVerify(ctx context.Context, email, code string) (AuthResult, error) {
-	return c.EmailVerifyWithReferral(ctx, email, code, "")
-}
-
 func (c *Client) EmailVerifyWithReferral(ctx context.Context, email, code, referralCode string) (AuthResult, error) {
 	var out AuthResult
 	payload := map[string]string{"email": email, "code": code}

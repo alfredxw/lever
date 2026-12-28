@@ -2,7 +2,6 @@ package device
 
 import (
 	"net"
-	"net/url"
 	"sort"
 	"strconv"
 	"sync"
@@ -52,19 +51,6 @@ func RegisterInternalAddr(addr net.Addr) func() {
 		return func() {}
 	}
 	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		return func() {}
-	}
-	return RegisterInternalPort(port)
-}
-
-// RegisterInternalURL registers the port of rawURL as an internal Lever port.
-func RegisterInternalURL(rawURL string) func() {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return func() {}
-	}
-	port, err := strconv.Atoi(u.Port())
 	if err != nil {
 		return func() {}
 	}

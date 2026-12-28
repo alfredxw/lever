@@ -63,7 +63,6 @@ const (
 	webE2EEGoAwayShutdown     = 1001
 	webE2EEGoAwayRevoked      = 4401
 	webE2EEGoAwayPolicyDenied = 4403
-	webE2EEGoAwaySlowClient   = 4408
 	webE2EEGoAwayInternal     = 4500
 
 	webE2EEFramePing      byte = 0x01

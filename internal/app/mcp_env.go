@@ -50,26 +50,6 @@ func expandMCPEnvString(raw string, lookup func(string) (string, bool)) (expande
 	return out, missing, resolvedVals
 }
 
-func expandMCPMap(in map[string]string, lookup func(string) (string, bool)) (out map[string]string, missing []string, resolvedVals []string) {
-	if len(in) == 0 {
-		return nil, nil, nil
-	}
-	out = make(map[string]string, len(in))
-	missingSet := map[string]bool{}
-	for k, v := range in {
-		exp, miss, vals := expandMCPEnvString(v, lookup)
-		out[k] = exp
-		for _, m := range miss {
-			missingSet[m] = true
-		}
-		resolvedVals = append(resolvedVals, vals...)
-	}
-	if len(missingSet) > 0 {
-		missing = slices.Sorted(maps.Keys(missingSet))
-	}
-	return out, missing, resolvedVals
-}
-
 func expandMCPSlice(in []string, lookup func(string) (string, bool)) (out []string, missing []string, resolvedVals []string) {
 	if len(in) == 0 {
 		return nil, nil, nil

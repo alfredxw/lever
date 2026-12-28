@@ -32,17 +32,6 @@ type PreviewRoot struct {
 	Dir string
 }
 
-// Preview paths come from Markdown. Resolve them against the conversation's
-// working directory, then hand a root-relative path to the confined file reader.
-func previewPath(path, cwd string, roots []string) (string, string, error) {
-	named := make([]PreviewRoot, len(roots))
-	for i, root := range roots {
-		named[i] = PreviewRoot{Dir: root}
-	}
-	found, relative, err := previewPathWithKey(path, cwd, named)
-	return found.Dir, relative, err
-}
-
 func previewPathWithKey(path, cwd string, roots []PreviewRoot) (PreviewRoot, string, error) {
 	if path == "" || len(path) > 4096 {
 		return PreviewRoot{}, "", os.ErrNotExist
@@ -222,12 +211,6 @@ func WorkspacePreviewRootByKey(key string, scope model.Scope) (string, error) {
 	return findPreviewRootByKey(WorkspacePreviewRoots(scope), key)
 }
 
-// WorkspacePreviewPath resolves a Markdown link only within the supplied roots.
-func WorkspacePreviewPath(path string, scope model.Scope) (string, string, error) {
-	found, relative, err := WorkspacePreviewLocation(path, scope)
-	return found.Dir, relative, err
-}
-
 func (a *App) runProviderPreviewRoots(ctx context.Context, runID, sessionID string, image bool) []PreviewRoot {
 	config, err := store.Get[model.Provider](ctx, a.Store.DB, `SELECT providers.data FROM providers
 		JOIN runs ON providers.id=json_extract(runs.data,'$.selection.provider') WHERE runs.id=?`, runID)
@@ -323,11 +306,6 @@ func (a *App) RunPreviewRootByKey(ctx context.Context, runID, key string) (strin
 	return findPreviewRootByKey(a.runProviderPreviewRoots(ctx, runID, sessionID, false), key)
 }
 
-func (a *App) RunPreviewPath(ctx context.Context, runID, path string, image bool) (string, string, error) {
-	found, relative, err := a.ResolveRunPreview(ctx, runID, path, image)
-	return found.Dir, relative, err
-}
-
 func (a *App) visualizationPreviewRoots(ctx context.Context) ([]PreviewRoot, error) {
 	configs, err := a.sharedProviders(ctx)
 	if err != nil {
@@ -362,12 +340,6 @@ func (a *App) VisualizationRootByKey(ctx context.Context, key string) (string, e
 		return "", err
 	}
 	return findPreviewRootByKey(roots, key)
-}
-
-// VisualizationArtifactPath also supports older markers without a conversation.
-func (a *App) VisualizationArtifactPath(ctx context.Context, path string) (string, string, error) {
-	found, relative, err := a.ResolveVisualizationArtifact(ctx, path)
-	return found.Dir, relative, err
 }
 
 func (a *App) sharedPreviewRoots(ctx context.Context, providerID, id string, image bool) (string, []PreviewRoot, error) {
@@ -422,18 +394,4 @@ func (a *App) ResolveSharedPreview(ctx context.Context, providerID, id, path str
 		}
 	}
 	return PreviewRoot{}, "", os.ErrNotExist
-}
-
-// SharedPreviewRootByKey resolves a shared-conversation preview root key back to its directory.
-func (a *App) SharedPreviewRootByKey(ctx context.Context, providerID, id, key string) (string, error) {
-	_, roots, err := a.sharedPreviewRoots(ctx, providerID, id, false)
-	if err != nil {
-		return "", err
-	}
-	return findPreviewRootByKey(roots, key)
-}
-
-func (a *App) SharedPreviewPath(ctx context.Context, providerID, id, path string, image bool) (string, string, error) {
-	found, relative, err := a.ResolveSharedPreview(ctx, providerID, id, path, image)
-	return found.Dir, relative, err
 }

@@ -831,7 +831,6 @@ func runIssues(args []string, dataDir string, out, errOut io.Writer, legacyAlias
 		if strings.TrimSpace(commandID) == "" {
 			commandID = app.ID()
 		}
-		_ = legacyAlias
 		input := model.IssueDispatchInput{
 			CommandID:     strings.TrimSpace(commandID),
 			AgentID:       agentID,

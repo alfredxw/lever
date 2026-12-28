@@ -23,7 +23,6 @@ import (
 
 const (
 	demoKey         = "demo-mode-v1"
-	demoPairLinkURL = "leverdevice://pair?demo=1"
 	demoNodeID      = "demo-macbook"
 	demoSpaceID     = "demo-space"
 	demoUserID      = "demo-user"
@@ -1029,7 +1028,6 @@ func demoFeatures() []string {
 		p.FeatureWorks,
 		p.FeatureAutomations,
 		p.FeatureLiveRuns,
-		p.FeatureClearSync,
 		p.FeatureUsage,
 		p.FeatureModelRefresh,
 		"demo_v1",

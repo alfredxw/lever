@@ -272,14 +272,6 @@ func classifyMCPOAuthAddr(addr netip.Addr) (blockedAlways bool, isLoopback bool,
 	return false, false, false
 }
 
-func classifyMCPOAuthIP(ip net.IP) (blockedAlways bool, isLoopback bool, isPrivate bool) {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true, false, false
-	}
-	return classifyMCPOAuthAddr(addr)
-}
-
 func validateMCPOAuthAddr(addr netip.Addr, policy mcpOAuthHTTPPolicy) error {
 	addr = addr.WithZone("").Unmap()
 	blockedAlways, isLoop, isPriv := classifyMCPOAuthAddr(addr)

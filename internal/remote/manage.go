@@ -36,9 +36,7 @@ type Management struct {
 	Pair            PairConfig        `json:"pair,omitempty"`
 	AgentID         string            `json:"agentId,omitempty"`
 	ID              string            `json:"id,omitempty"`
-	Method          string            `json:"method,omitempty"`
 	Path            string            `json:"path,omitempty"`
-	Body            json.RawMessage   `json:"body,omitempty"`
 	SSH              *SSHAddConfig     `json:"ssh,omitempty"`
 	Transport        string            `json:"transport,omitempty"`
 	RelayAddress     string            `json:"relayAddress,omitempty"`
@@ -107,30 +105,6 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 	case "discover_peers":
 		peers, err := bonjour.BrowsePeers(ctx)
 		return slices.DeleteFunc(peers, func(peer bonjour.PeerHint) bool { return peer.ID == h.App.Store.DeviceID }), err
-	case "probe_peer":
-		if in.ID != "" {
-			var err error
-			in.Path, err = bonjour.Discover(ctx, in.ID)
-			if err != nil {
-				return nil, err
-			}
-		}
-		id, err := p.ProbeLANIdentity(ctx, strings.TrimSpace(in.Path))
-		if err != nil {
-			return nil, err
-		}
-		if in.ID != "" && in.ID != id.ID {
-			return nil, errors.New("discovered device identity changed")
-		}
-		return map[string]any{
-			"address":     in.Path,
-			"id":          id.ID,
-			"name":        id.Name,
-			"platform":    id.Platform,
-			"keyTag":      p.LANKeyTag(id.PublicKey),
-			"fingerprint": p.Fingerprint(id.PublicKey),
-			"link":        p.DirectPairLink(in.Path, id.ID, id.PublicKey, "confirm", id.Name),
-		}, nil
 	case "browse_roots":
 		return h.browseRoots(ctx)
 	case "add_browse_root", "remove_browse_root":
@@ -184,7 +158,7 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		})
 		if err == nil {
 			h.invalidateAllPeerRealtime(false)
-			h.notifyHubPolicyAll("")
+			h.bumpPolicyVersion()
 		}
 		return true, err
 	case "diagnostics":
@@ -253,10 +227,10 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 	case "relay_status", "relay_save", "relay_enroll", "relay_disconnect", "relay_pair",
 		"cloud_status", "cloud_providers", "cloud_reconnect", "cloud_email_start", "cloud_email_verify",
 		"cloud_oauth_start", "cloud_oauth_poll", "cloud_identities", "cloud_unlink_identity",
-		"cloud_register", "cloud_reset_root", "cloud_recover_root",
+		"cloud_register", "cloud_reset_root",
 		"cloud_qr_login_start", "cloud_qr_login_poll",
 		"cloud_invite_start", "cloud_invite_poll", "cloud_invite_cancel", "cloud_invite_join",
-		"cloud_devices", "cloud_endorse", "cloud_approve_web_qr", "cloud_approve_qr", "cloud_revoke_device",
+		"cloud_endorse", "cloud_approve_web_qr", "cloud_revoke_device",
 		"cloud_update_device", "cloud_update_settings", "cloud_sync", "cloud_logout", "cloud_delete_account",
 		"cloud_update_profile", "cloud_email_change_start", "cloud_email_change_confirm",
 		"cloud_reauth_email_start", "cloud_reauth_email_verify",
@@ -468,7 +442,7 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 			})
 			if err == nil {
 				h.invalidatePeerRealtimeScope(in.Scope, false)
-				h.notifyHubPolicy(in.Scope, "")
+				h.bumpPolicyVersion()
 			}
 			return true, err
 		}
@@ -487,7 +461,7 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		})
 		if err == nil {
 			h.invalidateAllPeerRealtime(false)
-			h.notifyHubPolicyAll("")
+			h.bumpPolicyVersion()
 		}
 		return true, err
 	case "pending_controllers", "discard_controller", "trust", "untrust", "rename_trusted", "trusted":
@@ -513,11 +487,10 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		if err == nil {
 			if isPersonal {
 				h.invalidateAllPeerRealtime(false)
-				h.notifyHubPolicyAll("")
 			} else {
 				h.invalidatePeerRealtimeScope(in.Scope, false)
-				h.notifyHubPolicy(in.Scope, "")
 			}
+			h.bumpPolicyVersion()
 		}
 		return true, err
 	case "expose_all":
@@ -552,11 +525,10 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		if err == nil {
 			if isPersonal {
 				h.invalidateAllPeerRealtime(false)
-				h.notifyHubPolicyAll("")
 			} else {
 				h.invalidatePeerRealtimeScope(in.Scope, false)
-				h.notifyHubPolicy(in.Scope, "")
 			}
+			h.bumpPolicyVersion()
 		}
 		return true, err
 	case "expose", "hide":
@@ -605,11 +577,10 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		if err == nil {
 			if isPersonal {
 				h.invalidateAllPeerRealtime(false)
-				h.notifyHubPolicyAll("")
 			} else {
 				h.invalidatePeerRealtimeScope(in.Scope, false)
-				h.notifyHubPolicy(in.Scope, "")
 			}
+			h.bumpPolicyVersion()
 		}
 		return true, err
 	case "lan":

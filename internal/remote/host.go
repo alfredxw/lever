@@ -157,7 +157,7 @@ func Start(a *app.App, works http.Handler) *Host {
 	}
 	a.SetVisibilityChangeHook(func() {
 		h.invalidateAllPeerRealtime(false)
-		h.notifyHubPolicyAll("")
+		h.bumpPolicyVersion()
 	})
 	h.wg.Add(4)
 	go h.pollNodes()
@@ -201,11 +201,7 @@ func (h *Host) Close() {
 	h.wg.Wait()
 }
 
-func (h *Host) notifyHubPolicy(_ model.SharedScope, _ string) {
-	h.policyVersion.Add(1)
-}
-
-func (h *Host) notifyHubPolicyAll(_ string) {
+func (h *Host) bumpPolicyVersion() {
 	h.policyVersion.Add(1)
 }
 func (h *Host) reload() {
@@ -547,25 +543,6 @@ func PairStore(ctx context.Context, s *store.Store, in PairConfig) (model.Shared
 		return nil
 	})
 	return model.SharedScope{HubID: m.Hub.ID, SpaceID: m.SpaceID}, err
-}
-func (h *Host) Unpair(ctx context.Context, scope model.SharedScope) error {
-	st, err := stateFor(ctx, h.App.Store, scope)
-	if err != nil {
-		return err
-	}
-	h.lanClient.Forget(st)
-	err = h.App.Store.Write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.Exec("DELETE FROM remote_commands WHERE hub=? AND space=?", scope.HubID, scope.SpaceID); err != nil {
-			return err
-		}
-		_, err := tx.Exec("DELETE FROM remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID)
-		return err
-	})
-	if err == nil {
-		h.invalidatePeerRealtimeScope(scope, true)
-	}
-	h.reload()
-	return err
 }
 
 func (h *Host) ensureDirectScope(ctx context.Context, enableLAN bool) (model.SharedScope, ed25519.PublicKey, error) {

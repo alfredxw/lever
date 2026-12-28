@@ -51,21 +51,6 @@ func (a *App) SetDesktopPresenceWithSessions(active bool, openSessionIDs []strin
 	a.presenceMu.Unlock()
 }
 
-// IsSessionOpenOnDesktop reports whether the Desktop UI is currently open and
-// has the given session open in an active workspace tab.
-func (a *App) IsSessionOpenOnDesktop(sessionID string) bool {
-	if sessionID == "" {
-		return false
-	}
-	a.presenceMu.Lock()
-	defer a.presenceMu.Unlock()
-	if !a.desktopActive || a.desktopSeenAt.IsZero() || time.Since(a.desktopSeenAt) >= desktopPresenceTTL {
-		return false
-	}
-	_, ok := a.desktopOpenSessions[sessionID]
-	return ok
-}
-
 // DesktopActive reports whether the Desktop UI is open and the host user is
 // actively present (screen unlocked, session interactive, and not idle).
 func (a *App) DesktopActive() bool {

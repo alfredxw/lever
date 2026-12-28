@@ -1935,13 +1935,6 @@ func effectiveSessionChannel(chat model.Chat, session model.Session) string {
 	return chat.Channel
 }
 
-func checkDesktopChat(chat model.Chat) error {
-	if chat.Channel == larkbot.ChannelID {
-		return conflict("Continue this conversation in its messaging channel")
-	}
-	return nil
-}
-
 func (a *App) checkDesktopChat(ctx context.Context, q store.Queryer, chat model.Chat) error {
 	if a.isReadOnlyBotChannel(ctx, q, chat.Channel) {
 		return conflict("Continue this conversation in its messaging channel")

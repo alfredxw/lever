@@ -175,14 +175,6 @@ func (d *MobileDirectory) ResetRouteHysteresis() {
 	}
 }
 
-// HasRefreshed reports whether the directory has completed at least one Refresh
-// in the current process lifetime (false on cold start before /devices returns).
-func (d *MobileDirectory) HasRefreshed() bool {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.refreshed
-}
-
 // HasOfflineDirect reports whether any tracked direct LAN peer currently lacks
 // an active route, so foreground resume or manual refresh can force rediscovery.
 func (d *MobileDirectory) HasOfflineDirect() bool {
@@ -793,14 +785,6 @@ func encodePeerAttachmentUpload(rawBody string) ([]byte, http.Header, error) {
 	headers := make(http.Header, 1)
 	headers.Set("Content-Type", mw.FormDataContentType())
 	return buf.Bytes(), headers, nil
-}
-
-func (d *MobileDirectory) OpenStream(ctx context.Context, id, route string, headers http.Header) (*http.Response, error) {
-	n := d.node(id)
-	if n == nil {
-		return nil, &p.HTTPError{Status: 404, Message: "unknown device"}
-	}
-	return n.Open(ctx, http.MethodGet, route, nil, headers)
 }
 
 // NetworkChanged interrupts snapshot reads on obsolete sockets. Writes and

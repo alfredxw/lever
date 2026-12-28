@@ -1,9 +1,6 @@
 package model
 
-import (
-	"slices"
-	"strings"
-)
+import "strings"
 
 const (
 	SpeedStandard  = ""
@@ -86,11 +83,4 @@ func (p *Profile) SyncSpeed() {
 
 func (m ModelInfo) EffectiveSpeeds() []string {
 	return CanonicalSpeeds(m.Speeds, m.Fast)
-}
-
-func (m ModelInfo) SupportsSpeed(speed string) bool {
-	if speed == SpeedStandard {
-		return true
-	}
-	return slices.Contains(m.EffectiveSpeeds(), speed)
 }

@@ -24,7 +24,6 @@ import (
 
 const (
 	PluginID       = "lever.telegram"
-	ChannelID      = "telegram"
 	defaultBaseURL = "https://api.telegram.org"
 )
 

@@ -315,9 +315,3 @@ func (a *App) AuthorizePortAccess(ctx context.Context, admin bool, port int, pur
 		return PortAccessDecision{Reason: "Unsupported port access purpose"}
 	}
 }
-
-// CanPeerConnectPort checks whether a paired admin peer is allowed to tunnel
-// to loopback:<port>.
-func (a *App) CanPeerConnectPort(ctx context.Context, port int, extraExclude ...int) bool {
-	return a.AuthorizePortAccess(ctx, true, port, PortAccessTunnel, extraExclude...).Allowed
-}

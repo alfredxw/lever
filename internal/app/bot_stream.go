@@ -17,7 +17,6 @@ import (
 const (
 	botStreamInitialDelay = 1200 * time.Millisecond
 	botStreamMinUpdate    = 1400 * time.Millisecond
-	botStreamIdleUpdate   = 4 * time.Second
 )
 
 type botStreamManager struct {

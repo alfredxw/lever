@@ -145,7 +145,6 @@ type Client struct {
 	// A signed grant contains public identities. Only the native controller
 	// holds the private key needed to use it after an app restart.
 	LoadGrant         func(key string) string
-	SaveGrant         func(key, token string)
 	OnAddressResolved func(st p.ClientState, host, addr string)
 	OnNetworkChanged  func()
 	DialCustom        func(ctx context.Context, host, addr string) (net.Conn, error)
@@ -175,29 +174,6 @@ func tlsConfig(pub []byte) *tls.Config {
 
 func routeKey(st p.ClientState, host string) string {
 	return st.Membership.Hub.ID + "/" + st.Membership.SpaceID + "/" + st.Membership.DeviceID + "/" + host
-}
-
-func (c *Client) RememberHost(st p.ClientState, host, token string) {
-	s, err := p.ParseGrant(token)
-	if err != nil || !s.Valid(st.Membership.Hub, host, st.Membership.SpaceID, s.Grant.Policy, time.Now()) || s.Grant.Controller.ID != st.Membership.DeviceID {
-		return
-	}
-	key := routeKey(st, host)
-	c.mu.Lock()
-	r := c.routes[key]
-	if r.grant.Grant.Policy > s.Grant.Policy || (r.grant.Grant.Policy == s.Grant.Policy && r.grant.Grant.Expires >= s.Grant.Expires-120) {
-		c.mu.Unlock()
-		return
-	}
-	r.grant, r.token = s, token
-	if c.routes == nil {
-		c.routes = make(map[string]route)
-	}
-	c.routes[key] = r
-	c.mu.Unlock()
-	if c.SaveGrant != nil {
-		c.SaveGrant(key, token)
-	}
 }
 
 // RememberHostAddrs stores Hub-distributed (untrusted) LAN endpoint hints for a
@@ -515,76 +491,6 @@ func (c *Client) discoverAddrs(ctx context.Context, host string) ([]string, erro
 
 func verifyTLSAddr(ctx context.Context, addr string, pub []byte) (int, error) {
 	return p.VerifyLANTLS(ctx, addr, pub, lanDialTimeout)
-}
-
-func pickReachableAddr(ctx context.Context, addrs []string, pub []byte) (string, int, error) {
-	if len(addrs) == 0 {
-		return "", 0, errors.New("Host not on this LAN")
-	}
-	if len(addrs) == 1 {
-		if len(p.LANInterfaceIndices(addrs[0])) == 0 {
-			return addrs[0], 0, nil
-		}
-		ifaceIndex, err := verifyTLSAddr(ctx, addrs[0], pub)
-		if err != nil {
-			return "", 0, err
-		}
-		return addrs[0], ifaceIndex, nil
-	}
-	probeCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	winner := make(chan resolvedAddr, 1)
-	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
-	)
-	for _, addr := range addrs {
-		if addr == "" {
-			continue
-		}
-		wg.Add(1)
-		go func(candidate string) {
-			defer wg.Done()
-			ifaceIndex, err := verifyTLSAddr(probeCtx, candidate, pub)
-			if err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				errMu.Unlock()
-				return
-			}
-			select {
-			case winner <- resolvedAddr{addr: candidate, ifaceIndex: ifaceIndex}:
-				cancel()
-			default:
-			}
-		}(addr)
-	}
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case got := <-winner:
-		cancel()
-		return got.addr, got.ifaceIndex, nil
-	case <-done:
-		select {
-		case got := <-winner:
-			return got.addr, got.ifaceIndex, nil
-		default:
-		}
-		if ctx.Err() != nil {
-			return "", 0, ctx.Err()
-		}
-		if firstErr != nil {
-			return "", 0, firstErr
-		}
-		return "", 0, errors.New("Host not on this LAN")
-	}
 }
 
 // resolveAddr races Bonjour discovery against remembered/hinted LAN addresses

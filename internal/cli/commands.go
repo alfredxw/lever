@@ -51,7 +51,7 @@ var UsageText = workspaceHelp(`Usage: lever [server flags]
        lever ask QUESTION [--url URL] [--secret] [--write-file] [--confirm] [--options a,b,c] [--timeout 10m] [flags]
        lever notify TITLE [BODY] [--error] [--strict] [flags]
        lever decision raise|get|list|withdraw [flags]
-       lever remote relay|cloud|bootstrap|ssh|trusted|trust|untrust|delegation|pair|ticket|status|devices|peers|forget-peer|access|agents|browse-roots|lan|inbox|accept|decline|unpair|expose|forward|ssh-proxy|cp [flags]
+       lever remote relay|cloud|bootstrap|ssh|trusted|trust|untrust|delegation|pair|ticket|status|peers|forget-peer|access|agents|browse-roots|lan|inbox|accept|decline|expose|forward|ssh-proxy|cp [flags]
        lever request approve|deny|answer [flags]`)
 
 func Run(args []string, dataDir string, out, errOut io.Writer) (bool, error) {

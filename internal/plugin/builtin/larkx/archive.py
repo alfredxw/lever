@@ -878,11 +878,6 @@ class MessageArchive:
             with self._config_lock:
                 self._backfill_scheduled = False
 
-    def flush_queue(self, timeout=5.0):
-        deadline = time.monotonic() + timeout
-        while self._queue.unfinished_tasks > 0 and time.monotonic() < deadline:
-            time.sleep(0.01)
-
     def _run_worker(self):
         while not self._closed:
             try:

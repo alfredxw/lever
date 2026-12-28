@@ -428,11 +428,6 @@ func value(p *string) string {
 	return *p
 }
 
-func (b *Bot) Verify(ctx context.Context) (string, error) {
-	name, _, err := b.VerifyInfo(ctx)
-	return name, err
-}
-
 func (b *Bot) VerifyInfo(ctx context.Context) (string, string, error) {
 	token, err := b.accessToken(ctx)
 	if err != nil {
@@ -860,29 +855,6 @@ func (b *Bot) ListMessages(ctx context.Context, containerType, containerID strin
 		msgs = append(msgs, d)
 	}
 	return msgs, nil
-}
-
-func (b *Bot) FetchHistory(ctx context.Context, chatID string, limit int) (string, error) {
-	msgs, err := b.ListMessages(ctx, "chat", chatID, limit)
-	if err != nil || len(msgs) == 0 {
-		return "", err
-	}
-	lines := make([]string, 0, len(msgs))
-	for _, msg := range msgs {
-		sender := msg.SenderName
-		if sender == "" {
-			sender = msg.SenderID
-		}
-		if sender == "" {
-			sender = msg.SenderType
-		}
-		if sender != "" {
-			lines = append(lines, "["+sender+"]: "+msg.Text)
-		} else {
-			lines = append(lines, msg.Text)
-		}
-	}
-	return strings.Join(lines, "\n"), nil
 }
 
 type feishuContactUser struct {

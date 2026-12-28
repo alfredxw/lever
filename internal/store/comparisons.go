@@ -7,10 +7,6 @@ import (
 	"lever/internal/model"
 )
 
-func (s *Store) ComparisonResults(ctx context.Context, id string) ([]model.ComparisonResult, error) {
-	return s.ComparisonResultsLazy(ctx, id, false)
-}
-
 func (s *Store) ComparisonResultsLazy(ctx context.Context, id string, lazyToolOutputs bool) ([]model.ComparisonResult, error) {
 	tx, err := s.ReadDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {

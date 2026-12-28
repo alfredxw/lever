@@ -152,22 +152,6 @@ func Optimize(db *sql.DB) {
 	_, _ = db.Exec("PRAGMA optimize;")
 }
 
-// CheckIntegrity runs a fast structural check and returns ErrCorrupt if SQLite
-// reports any corruption.
-func CheckIntegrity(ctx context.Context, db *sql.DB) error {
-	var result string
-	if err := db.QueryRowContext(ctx, "PRAGMA quick_check(1)").Scan(&result); err != nil {
-		if IsCorruptionError(err) {
-			return fmt.Errorf("%w: %v", ErrCorrupt, err)
-		}
-		return err
-	}
-	if result != "ok" {
-		return fmt.Errorf("%w: %s", ErrCorrupt, result)
-	}
-	return nil
-}
-
 // VacuumBackup creates a consistent point-in-time snapshot of db at destPath
 // via VACUUM INTO and atomic rename.
 func VacuumBackup(ctx context.Context, db *sql.DB, destPath string) error {

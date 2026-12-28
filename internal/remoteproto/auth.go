@@ -20,7 +20,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -136,8 +135,6 @@ func ConfigureRootCA(pemPath string) error {
 	return nil
 }
 
-func RootCAs() *x509.CertPool { return rootCAPool }
-
 func HubTLSConfig() *tls.Config {
 	return &tls.Config{
 		MinVersion:         tls.VersionTLS12,
@@ -163,34 +160,6 @@ func HubTransport() *http.Transport {
 			WriteByteTimeout: 15 * time.Second,
 		},
 	}
-}
-
-// IsRetryableTransportError reports whether err looks like a dropped or stale
-// underlying TCP/TLS/HTTP2 connection (e.g. io.EOF after server idle close or
-// mobile background socket reclamation) before an HTTP response was received.
-func IsRetryableTransportError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var he *HTTPError
-	if errors.As(err, &he) {
-		return false
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	if errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.EPIPE) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "http2: client conn is closed") ||
-		strings.Contains(msg, "http2: client conn not usable") ||
-		strings.Contains(msg, "connection reset by peer") ||
-		strings.Contains(msg, "broken pipe")
 }
 
 func Exchange(client *http.Client, r *http.Request, out any) error {

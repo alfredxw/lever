@@ -37,7 +37,6 @@ const (
 	LocalWorksChannel    = "local:works"
 )
 
-func SpaceChannel(spaceID string) string              { return "space:" + spaceID }
 func NodeOverviewChannel(nodeID string) string        { return "node:" + nodeID + ":overview" }
 func NodeChatChannel(nodeID, chatID string) string    { return "node:" + nodeID + ":chat:" + chatID }
 func NodeLiveChannel(nodeID, chatID string) string    { return "node:" + nodeID + ":live:" + chatID }
@@ -45,15 +44,6 @@ func NodeWorksChannel(nodeID string) string           { return "node:" + nodeID 
 func LocalChatChannel(chatID string) string           { return "local:chat:" + chatID }
 func LocalLiveChannel(chatID string) string           { return "local:live:" + chatID }
 func IsEphemeralChannel(channel string) bool          { return strings.Contains(channel, ":live:") }
-
-// SpaceEvent is published on space:<spaceId> whenever space-level state changes.
-type SpaceEvent struct {
-	Type     string `json:"type"`
-	SpaceID  string `json:"spaceId"`
-	DeviceID string `json:"deviceId,omitempty"`
-	Online   *bool  `json:"online,omitempty"`
-	TaskID   string `json:"taskId,omitempty"`
-}
 
 var (
 	// DisconnectRevoked terminates revoked devices or logged-out browser sessions
@@ -246,11 +236,6 @@ func (b *Broker) publish(channel string, v any, retainHistory bool) (centrifuge.
 	return b.publishRaw(channel, raw, retainHistory)
 }
 
-// PublishRaw publishes a pre-encoded JSON payload to channel.
-func (b *Broker) PublishRaw(channel string, data []byte) (centrifuge.PublishResult, error) {
-	return b.publishRaw(channel, data, true)
-}
-
 func (b *Broker) publishRaw(channel string, data []byte, retainHistory bool) (centrifuge.PublishResult, error) {
 	if b == nil || b.node == nil {
 		return centrifuge.PublishResult{}, errors.New("broker closed")
@@ -267,32 +252,6 @@ func (b *Broker) publishRaw(channel string, data []byte, retainHistory bool) (ce
 		historySize = DefaultSignalHistorySize
 	}
 	return b.node.Publish(channel, data, centrifuge.WithHistory(historySize, b.historyTTL))
-}
-
-// ClearHistoryPrefix removes in-memory recovery history for every channel
-// matching prefix (including channels with zero current subscribers).
-func (b *Broker) ClearHistoryPrefix(prefix string) {
-	if b == nil || b.node == nil || prefix == "" {
-		return
-	}
-	seen := map[string]struct{}{}
-	b.histMu.Lock()
-	for ch := range b.histChannels {
-		if strings.HasPrefix(ch, prefix) {
-			seen[ch] = struct{}{}
-			delete(b.histChannels, ch)
-			delete(b.gapMarked, ch)
-		}
-	}
-	b.histMu.Unlock()
-	for _, ch := range b.node.Hub().Channels() {
-		if strings.HasPrefix(ch, prefix) {
-			seen[ch] = struct{}{}
-		}
-	}
-	for ch := range seen {
-		_ = b.node.RemoveHistory(ch)
-	}
 }
 
 // MarkRecoveryGapPrefix invalidates in-memory recovery for every tracked
@@ -330,12 +289,6 @@ func (b *Broker) MarkRecoveryGapPrefix(prefix string) {
 	}
 }
 
-// DisconnectUser forcefully terminates all active connections authenticated as
-// userID using the terminal revoked disconnect code.
-func (b *Broker) DisconnectUser(userID string) error {
-	return b.DisconnectUserWith(userID, DisconnectRevoked)
-}
-
 // DisconnectUserWith disconnects all active connections for userID with a
 // specific Centrifuge disconnect code/reason.
 func (b *Broker) DisconnectUserWith(userID string, d centrifuge.Disconnect) error {
@@ -343,19 +296,6 @@ func (b *Broker) DisconnectUserWith(userID string, d centrifuge.Disconnect) erro
 		return nil
 	}
 	return b.node.Disconnect(userID, centrifuge.WithCustomDisconnect(d))
-}
-
-// DisconnectLabel disconnects all active connections whose connection label
-// matches key == val.
-func (b *Broker) DisconnectLabel(key, val string, d centrifuge.Disconnect) error {
-	if b == nil || b.node == nil || key == "" || val == "" {
-		return nil
-	}
-	return b.node.Disconnect("",
-		centrifuge.WithDisconnectAllUsers(true),
-		centrifuge.WithDisconnectLabelFilter(&centrifuge.FilterNode{Key: key, Cmp: "eq", Val: val}),
-		centrifuge.WithCustomDisconnect(d),
-	)
 }
 
 // DisconnectAll disconnects every active connection on the broker.

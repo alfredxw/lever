@@ -1490,27 +1490,6 @@ ORDER BY dr.created_at`, owner.session.ID)
 	return &delegationListResult{Delegations: items}, nil
 }
 
-func (a *App) cancelParentDelegationWakesLocked(ctx context.Context, parentRunID string) {
-	_, _ = a.Store.DB.ExecContext(ctx, "UPDATE delegation_runs SET receipt_consumed=1 WHERE parent_run_id=? AND receipt_consumed=0", parentRunID)
-	_, _ = a.Store.DB.ExecContext(ctx, "UPDATE remote_delegation_runs SET receipt_consumed=1 WHERE parent_run_id=? AND receipt_consumed=0", parentRunID)
-}
-
-func (a *App) delegationChildRunsForParent(ctx context.Context, parentRunID string) map[string]bool {
-	out := map[string]bool{}
-	rows, err := a.Store.DB.QueryContext(ctx, "SELECT child_run_id FROM delegation_runs WHERE parent_run_id=?", parentRunID)
-	if err != nil {
-		return out
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			out[id] = true
-		}
-	}
-	return out
-}
-
 func (a *App) SetSessionTyping(sessionID string, active bool) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {

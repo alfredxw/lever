@@ -189,10 +189,6 @@ LIMIT 1`, args...).Scan(&position)
 	return position, err
 }
 
-func (s *Store) AgentTopicsPage(ctx context.Context, agentID string, before int64, limit int) (model.AgentTopicsView, error) {
-	return s.AgentTopicsPageWithOptions(ctx, agentID, before, limit, PageOptions{})
-}
-
 // AgentTopicsPageWithOptions returns a paginated slice of Topic sessions across
 // all Chats belonging to agentID, ordered ascending by root run creation position
 // (globally monotonic SQLite AUTOINCREMENT sequence; preserved across in-place edits).

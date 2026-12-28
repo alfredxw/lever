@@ -195,7 +195,7 @@ func classifyAPIOperation(method, path string) (string, analytics.Feature, bool)
 		if method != http.MethodGet {
 			return "automation_mutate", analytics.FeatureAutomation, true
 		}
-	case strings.HasPrefix(path, "/api/tasks/") || path == "/api/tasks" || strings.HasPrefix(path, "/api/notes") || strings.HasPrefix(path, "/api/work-items"):
+	case strings.HasPrefix(path, "/api/tasks/") || path == "/api/tasks":
 		if method != http.MethodGet {
 			return "works_mutate", analytics.FeatureWorks, true
 		}

@@ -3,7 +3,6 @@ package channelcore
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"time"
 
 	"lever/internal/store"
@@ -59,53 +58,6 @@ func ReleaseInbound(ctx context.Context, st *store.Store, channel, bindingID, ms
 		_, err := tx.ExecContext(ctx,
 			"DELETE FROM channel_inbound_dedup WHERE channel=? AND binding_id=? AND remote_msg_id=?",
 			channel, bindingID, msgID)
-		return err
-	})
-}
-
-// PruneExpiredInbound removes expired deduplication entries.
-func PruneExpiredInbound(ctx context.Context, st *store.Store) error {
-	if st == nil {
-		return nil
-	}
-	nowMs := time.Now().UnixMilli()
-	return st.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, "DELETE FROM channel_inbound_dedup WHERE expires_at<=?", nowMs)
-		return err
-	})
-}
-
-// GetCursor returns the persisted catch-up position for (bindingID, remoteChatID).
-func GetCursor(ctx context.Context, q store.Queryer, bindingID, remoteChatID string) (int64, bool, error) {
-	if q == nil || bindingID == "" || remoteChatID == "" {
-		return 0, false, nil
-	}
-	var pos int64
-	err := q.QueryRowContext(ctx,
-		"SELECT last_position FROM channel_cursors WHERE binding_id=? AND remote_chat_id=?",
-		bindingID, remoteChatID).Scan(&pos)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	return pos, true, nil
-}
-
-// AdvanceCursor monotonically advances the persisted catch-up position.
-func AdvanceCursor(ctx context.Context, st *store.Store, bindingID, remoteChatID string, pos int64) error {
-	if st == nil || bindingID == "" || remoteChatID == "" || pos < 0 {
-		return nil
-	}
-	nowMs := time.Now().UnixMilli()
-	return st.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
-INSERT INTO channel_cursors(binding_id,remote_chat_id,last_position,updated_at) VALUES(?,?,?,?)
-ON CONFLICT(binding_id,remote_chat_id) DO UPDATE SET
-  last_position=CASE WHEN excluded.last_position>channel_cursors.last_position THEN excluded.last_position ELSE channel_cursors.last_position END,
-  updated_at=excluded.updated_at`,
-			bindingID, remoteChatID, pos, nowMs)
 		return err
 	})
 }

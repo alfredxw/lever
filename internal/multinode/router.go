@@ -31,7 +31,6 @@ const (
 	AccessModeLANOnly         = "lan_only"
 	AccessModeSSH             = "ssh"
 
-	DisconnectLocalOffline     = "local_offline"
 	DisconnectCloudAuthExpired = "cloud_auth_expired"
 	DisconnectCloudUnreachable = "cloud_unreachable"
 	DisconnectRelayTimeout     = "relay_timeout"

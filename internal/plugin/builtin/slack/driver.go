@@ -25,7 +25,6 @@ import (
 
 const (
 	PluginID          = "lever.slack"
-	ChannelID         = "slack"
 	defaultAPIBaseURL = "https://slack.com/api"
 )
 

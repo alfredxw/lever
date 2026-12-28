@@ -1546,12 +1546,6 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 			if _, err = tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, agent.ID, store.JSON(chat)); err != nil {
 				return err
 			}
-			if origin.personal != nil && personalDest.registerScope != "" {
-				if _, err = tx.ExecContext(ctx, "INSERT INTO personal_channel_chats(binding,agent_id,scope,chat_id) VALUES(?,?,?,?)",
-					origin.personal.binding, agent.ID, personalDest.registerScope, chat.ID); err != nil {
-					return err
-				}
-			}
 		}
 		var editing model.Run
 		if input.EditRunID != "" {

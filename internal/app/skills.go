@@ -40,10 +40,6 @@ func normalizeDisabledSkills(names []string) ([]string, error) {
 	return normalized, nil
 }
 
-func (a *App) SaveAgentDisabledSkills(ctx context.Context, id, version string, names []string) (model.Agent, error) {
-	return a.SaveAgentSkillPreferences(ctx, id, version, &names, "", "")
-}
-
 // SaveAgentSkillPreferences updates an Agent's disabledSkills list and/or
 // attaches or detaches an additional skill directory path atomically.
 func (a *App) SaveAgentSkillPreferences(ctx context.Context, id, version string, disabledNames *[]string, attachPath, detachPath string) (model.Agent, error) {

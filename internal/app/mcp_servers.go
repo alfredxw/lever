@@ -1041,33 +1041,6 @@ func (a *App) resolveMCPServerForRuntime(srv model.MCPServer, secrets mcpSecrets
 	return resolved, secretVals, nil
 }
 
-func resolveMCPServerWithSecrets(srv model.MCPServer, secrets mcpSecretsFile) (provider.ManagedMCPServer, []string) {
-	var a *App
-	resolved, secretVals, err := a.resolveMCPServerForRuntime(srv, secrets)
-	if err == nil {
-		return resolved, secretVals
-	}
-	// Fallback preserving unexpanded raw values for callers that ignore errors.
-	fallback := provider.ManagedMCPServer{
-		ID:        srv.ID,
-		Name:      srv.Name,
-		Transport: srv.Transport,
-		Command:   srv.Command,
-		Args:      slices.Clone(srv.Args),
-		URL:       srv.URL,
-	}
-	if srv.Transport == "stdio" && len(srv.Env)+len(secrets.Env) > 0 {
-		fallback.Env = make(map[string]string, len(srv.Env)+len(secrets.Env))
-		maps.Copy(fallback.Env, srv.Env)
-		maps.Copy(fallback.Env, secrets.Env)
-	} else if srv.Transport != "stdio" && len(srv.Headers)+len(secrets.Headers) > 0 {
-		fallback.Headers = make(map[string]string, len(srv.Headers)+len(secrets.Headers))
-		maps.Copy(fallback.Headers, srv.Headers)
-		maps.Copy(fallback.Headers, secrets.Headers)
-	}
-	return fallback, secretVals
-}
-
 func (a *App) resolveManagedMCPServer(srv model.MCPServer) (provider.ManagedMCPServer, []string, error) {
 	secrets, err := a.readMCPSecrets(srv.ID)
 	if err != nil {

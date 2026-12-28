@@ -482,11 +482,6 @@ func (r *Relay) SetQUICPort(port int) {
 	r.quicPort.Store(int32(port))
 }
 
-// SetPushProviders updates the optional zero-knowledge push relay provider.
-func (r *Relay) SetPushProviders(p *pushclient.Providers) {
-	r.push = p
-}
-
 // Handler returns the HTTP handler serving all /relay/v1/* endpoints.
 func (r *Relay) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -1034,22 +1029,6 @@ func (r *Relay) ServeQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) 
 			go r.handleQUICConn(ctx, conn, false)
 		}
 	}
-}
-
-// HandleQUICConn handles a single accepted QUIC connection negotiated with QUICALPN.
-func (r *Relay) HandleQUICConn(parent context.Context, conn *quic.Conn) {
-	held := false
-	if r.quicAuthSem != nil {
-		select {
-		case r.quicAuthSem <- struct{}{}:
-			held = true
-		default:
-			r.metrics.rejectedAuth.Add(1)
-			_ = conn.CloseWithError(0x100, "too many pending handshakes")
-			return
-		}
-	}
-	r.handleQUICConn(parent, conn, held)
 }
 
 func (r *Relay) handleQUICConn(parent context.Context, conn *quic.Conn, heldAuthSlot bool) {

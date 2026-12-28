@@ -229,17 +229,6 @@ func storeCachedProbe(key portProbeCacheKey, entry portProbeCacheEntry) {
 	portProbeCache[key] = entry
 }
 
-// ClearPortProbeCache drops cached passive HTTP probe and PID metadata entries
-// (primarily for tests).
-func ClearPortProbeCache() {
-	portProbeMu.Lock()
-	clear(portProbeCache)
-	portProbeMu.Unlock()
-	pidMetaMu.Lock()
-	clear(pidMetaCache)
-	pidMetaMu.Unlock()
-}
-
 func ownershipRank(ownership string) int {
 	switch ownership {
 	case PortOwnershipWorkspace:

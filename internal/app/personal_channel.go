@@ -634,10 +634,6 @@ func composePersonalPrompt(builtinLarkx bool, channelName, region, kind string, 
 	return base
 }
 
-func (config personalConfig) match(message personalMessage) (model.PersonalChannelRoute, string, string, bool) {
-	return config.matchFor(true, message)
-}
-
 func (config personalConfig) matchFor(builtinLarkx bool, message personalMessage) (model.PersonalChannelRoute, string, string, bool) {
 	if !config.Listening || config.Account == "" || message.Sender != config.Account || len(message.Text) > 128<<10 ||
 		!isValidPersonalID(builtinLarkx, message.ID) || !isValidPersonalID(builtinLarkx, message.Chat) ||
@@ -672,12 +668,10 @@ func (turn *personalTurn) deliversToChannel() bool {
 }
 
 type personalDestination struct {
-	chat          model.Chat
-	sessionID     string
-	operation     string
-	title         string
-	sessionTitle  string
-	registerScope string
+	chat         model.Chat
+	sessionID    string
+	operation    string
+	sessionTitle string
 }
 
 func (turn *personalTurn) sourceLabel() string {
@@ -713,16 +707,6 @@ func (turn *personalTurn) channelOrigin() *model.ChannelOrigin {
 		Kind:     turn.kind,
 		Command:  turn.command,
 	}
-}
-
-func (turn *personalTurn) scopedChat(ctx context.Context, tx *sql.Tx, agent, scope string) (model.Chat, error) {
-	chat, err := store.Get[model.Chat](ctx, tx, `SELECT c.data FROM personal_channel_chats p
-JOIN chats c ON c.id=p.chat_id
-WHERE p.binding=? AND p.agent_id=? AND p.scope=?`, turn.binding, agent, scope)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
-	}
-	return chat, err
 }
 
 func (turn *personalTurn) resolve(ctx context.Context, tx *sql.Tx, agent string) (personalDestination, error) {

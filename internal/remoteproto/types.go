@@ -326,21 +326,6 @@ type Record struct {
 	ExpiresAt         string          `json:"expiresAt,omitempty"`
 	AutoAnswered      bool            `json:"autoAnswered,omitempty"`
 }
-type Change struct {
-	Record  `tstype:",extends"`
-	Deleted bool `json:"deleted,omitempty"`
-}
-
-type ArchiveCursor struct {
-	Epoch   string `json:"epoch"`
-	Version int64  `json:"version"`
-	Stream  string `json:"stream"`
-}
-type ArchivePage struct {
-	Cursor  ArchiveCursor `json:"cursor"`
-	Full    bool          `json:"full"`
-	Changes []Change      `json:"changes"`
-}
 
 // Sealed end-to-end with the phone's push key before crossing APNs/FCM or a
 // push relay. Never includes raw prompts, commands, or message bodies.
@@ -416,62 +401,6 @@ type LiveRunItem struct {
 	Pending    int    `json:"pending,omitempty"`
 	StartedAt  int64  `json:"startedAt,omitempty"`
 	FinishedAt int64  `json:"finishedAt,omitempty"`
-}
-
-// PushNoticeEvent is a lightweight, privacy-filtered notification emitted by a
-// Host over the tunnel control stream when a push-worthy event occurs.
-type PushNoticeEvent struct {
-	EventID       string `json:"eventId"`
-	EventSeq      int64  `json:"eventSeq,omitempty"`
-	Kind          string `json:"kind"`              // "request" | "result" | "failure"
-	SubKind       string `json:"subKind,omitempty"` // "approval" | "question" | "completed" | "failed" | "interrupted" | "guardrail_loop_paused" | "guardrail_loop_stopped" | "guardrail_stall" | "script_notice"
-	ChatID        string `json:"chatId"`
-	SessionID     string `json:"sessionId,omitempty"`
-	RunID         string `json:"runId,omitempty"`
-	RequestID     string `json:"requestId,omitempty"`
-	AgentID       string `json:"agentId,omitempty"`
-	AgentName     string `json:"agentName,omitempty"`
-	SessionTitle  string `json:"sessionTitle,omitempty"`
-	Title         string `json:"title,omitempty"`
-	AllowOptionID string `json:"allowOptionId,omitempty"`
-	DenyOptionID  string `json:"denyOptionId,omitempty"`
-	CreatedAt     int64  `json:"createdAt,omitempty"`
-}
-
-type Frame struct {
-	Features      []string          `json:"features,omitempty"`
-	TunnelID      string            `json:"tunnelId,omitempty"`
-	Node          *NodeDescriptor   `json:"node,omitempty"`
-	ControllerID  string            `json:"controllerId,omitempty"`
-	Delegation    bool              `json:"delegation,omitempty"`
-	Digest        string            `json:"digest,omitempty"`
-	Receipt       *Receipt          `json:"receipt,omitempty"`
-	Completed     bool              `json:"completed,omitempty"`
-	Policy        int64             `json:"policy,omitempty"`
-	RPCID         string            `json:"rpcId,omitempty"`
-	SessionID     string            `json:"sessionId,omitempty"`
-	RunID         string            `json:"runId,omitempty"`
-	Idle          bool              `json:"idle,omitempty"`
-	DesktopActive bool              `json:"desktopActive,omitempty"`
-	Type          string            `json:"type"`
-	Protocol      int               `json:"protocol,omitempty"`
-	SpaceID       string            `json:"spaceId"`
-	DeviceID      string            `json:"deviceId"`
-	Epoch         string            `json:"epoch,omitempty"`
-	Base          int64             `json:"base,omitempty"`
-	Version       int64             `json:"version,omitempty"`
-	AckSeq        int64             `json:"ackSeq,omitempty"`
-	Full          bool              `json:"full,omitempty"`
-	Changes       []Change          `json:"changes,omitempty"`
-	ReadMarks     []ReadMark        `json:"readMarks,omitempty"`
-	ClearMarks    []ClearMark       `json:"clearMarks,omitempty"`
-	LiveRuns      []LiveRunItem     `json:"liveRuns,omitempty"`
-	PushNotices   []PushNoticeEvent `json:"pushNotices,omitempty"`
-}
-type ChatRef struct {
-	DeviceID  string `json:"deviceId"`
-	ChatID    string `json:"chatId"`
-	SessionID string `json:"sessionId,omitempty"`
 }
 
 type DelegationOrigin struct {
@@ -566,7 +495,6 @@ const (
 	FeatureManage            = "agent_manage_v1"
 	FeatureGit               = "git_v1"
 	FeaturePeer              = "peer_v1"
-	FeatureTunnel            = "tunnel_v1"
 	FeatureFiles             = "fs_v1"
 	FeatureHostFiles         = "host_files_v1"
 	FeatureWorks             = "works_v1"
@@ -574,7 +502,6 @@ const (
 	FeatureMailbox           = "mailbox_v1"
 	FeatureLiveRuns          = "live_runs_v1"
 	FeaturePushNotices       = "push_notices_v1"
-	FeatureClearSync         = "clear_sync_v1"
 	FeatureUsage             = "usage_v1"
 	FeatureBackgroundTopicModel = "background_topic_model_v1"
 	FeatureSubagentModel     = "subagent_model_v1"

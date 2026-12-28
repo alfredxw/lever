@@ -46,10 +46,6 @@ WHERE session_id=? AND position>? AND status NOT IN ('queued','steering','steere
 	return later, err
 }
 
-func (a *App) Retry(ctx context.Context, runID, commandID string) (model.Run, error) {
-	return a.RetryWithProvider(ctx, runID, commandID, "")
-}
-
 // RetryWithProvider retries a failed or stopped run, optionally switching it to
 // another configured provider (triggering a context handoff to the target account).
 func (a *App) RetryWithProvider(ctx context.Context, runID, commandID, targetProvider string) (model.Run, error) {

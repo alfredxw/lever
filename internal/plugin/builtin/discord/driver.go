@@ -25,7 +25,6 @@ import (
 
 const (
 	PluginID          = "lever.discord"
-	ChannelID         = "discord"
 	defaultAPIBaseURL = "https://discord.com/api/v10"
 	gatewayIntents    = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15) // GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
 )

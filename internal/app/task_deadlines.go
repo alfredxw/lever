@@ -298,13 +298,6 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, taskReminderSettingsKey, s
 	return normalized, err
 }
 
-// effectiveTaskDueAt returns the effective Unix-ms deadline for an issue.
-func effectiveTaskDueAt(ctx context.Context, q store.Queryer, taskID string) (int64, error) {
-	var dueAt int64
-	err := q.QueryRowContext(ctx, `SELECT COALESCE((SELECT due_at FROM issues WHERE id=? AND deleted=0), 0)`, taskID).Scan(&dueAt)
-	return dueAt, err
-}
-
 func (a *App) wakeTaskReminders() {
 	if a.taskReminderWake == nil {
 		return

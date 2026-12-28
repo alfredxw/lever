@@ -362,7 +362,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		}
 		return reg, nil
 
-	case "cloud_reset_root", "cloud_recover_root":
+	case "cloud_reset_root":
 		cfg := m.loadCloudConfig(ctx)
 		if cfg.AccessToken == "" || cfg.AccountID == "" {
 			return nil, errors.New("sign in to Lever Cloud first")
@@ -482,7 +482,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 	case "cloud_invite_join":
 		return m.joinCloudInvite(ctx, cin.QRLink, cin.DeviceName, cin.Role)
 
-	case "cloud_devices", "cloud_sync":
+	case "cloud_sync":
 		views, err := m.SyncCloudDevices(ctx)
 		if err != nil {
 			return nil, err
@@ -618,7 +618,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		m.ForceReconnect()
 		return m.CloudStatusWithOptions(ctx, false, true), nil
 
-	case "cloud_approve_web_qr", "cloud_approve_qr":
+	case "cloud_approve_web_qr":
 		req, ok := cloudclient.ParseWebQRAuthLink(cin.QRLink)
 		if !ok {
 			return nil, errors.New("无效的扫码登录二维码链接")

@@ -899,13 +899,3 @@ func SweepWorktreeTrash(ctx context.Context, trashRoot string) {
 		_ = os.RemoveAll(target)
 	}
 }
-
-// SnapshotLocation addresses immutable Git trees even after a checkout is removed.
-func SnapshotLocation(ctx context.Context, path string) (gitDir, relative string) {
-	_, relative, err := repository(ctx, path)
-	if err != nil {
-		return "", ""
-	}
-	gitDir, _ = GitDir(ctx, path)
-	return gitDir, relative
-}

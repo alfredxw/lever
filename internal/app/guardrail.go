@@ -49,24 +49,6 @@ var (
 	}
 )
 
-// SetGuardrailTimingForTest overrides runtime guardrail timings during tests.
-func SetGuardrailTimingForTest(stallTimeout, sleepTolerance, tickInterval, loopMaxGap time.Duration) func() {
-	guardrailConfigMu.Lock()
-	prev := activeGuardrail
-	activeGuardrail = guardrailConfig{
-		stallTimeout:   stallTimeout,
-		sleepTolerance: sleepTolerance,
-		tickInterval:   tickInterval,
-		loopMaxGap:     loopMaxGap,
-	}
-	guardrailConfigMu.Unlock()
-	return func() {
-		guardrailConfigMu.Lock()
-		activeGuardrail = prev
-		guardrailConfigMu.Unlock()
-	}
-}
-
 func currentGuardrailConfig() guardrailConfig {
 	guardrailConfigMu.RLock()
 	cfg := activeGuardrail

@@ -298,10 +298,6 @@ func (e *mcpGatewayEntry) closeSession(target *mcp.ClientSession) {
 	}
 }
 
-func (e *mcpGatewayEntry) closeLocked() {
-	e.closeSession(nil)
-}
-
 type managedMCPProcess struct {
 	managed   *device.ManagedCmd
 	in        *os.File

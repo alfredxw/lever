@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"lever/internal/multinode"
@@ -11,6 +14,8 @@ import (
 
 func TestClientPlatformAndDefaultName(t *testing.T) {
 	c := newCore()
+	c.lan.Discover = func(context.Context, string) (string, error) { return "", errors.New("offline") }
+	c.lan.DiscoverAddrs = func(context.Context, string) ([]string, error) { return nil, errors.New("offline") }
 	if got := c.clientPlatform(); got != "ios" {
 		t.Fatalf("default platform = %q, want ios", got)
 	}
@@ -35,13 +40,16 @@ func TestClientPlatformAndDefaultName(t *testing.T) {
 		t.Fatalf("custom default name = %q, want Pixel 9", got)
 	}
 
-	// Verify requestDirect /devices reports configured platform & name for controller.
+	// Verify /devices reports configured platform & name for controller.
+	hostPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	_, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
 	acc := multinode.Accounts{
 		ClientState: p.ClientState{
 			Direct:   true,
 			HostName: "Work Mac",
+			Key:      ctrlPriv,
 			Membership: p.Membership{
-				Hub:      p.Identity{ID: "host-1"},
+				Hub:      p.Identity{ID: "host-1", PublicKey: hostPub},
 				SpaceID:  "space-1",
 				UserID:   "local",
 				DeviceID: "ctrl-1",
@@ -49,9 +57,16 @@ func TestClientPlatformAndDefaultName(t *testing.T) {
 			},
 		},
 	}
-	raw, err := c.requestDirect(context.Background(), acc.ClientState, "GET", "/api/spaces/space-1/devices", "")
+	rawAcc, err := json.Marshal(acc)
 	if err != nil {
-		t.Fatalf("requestDirect /devices failed: %v", err)
+		t.Fatalf("marshal accounts: %v", err)
+	}
+	if err := c.secretSet(accountKey, rawAcc); err != nil {
+		t.Fatalf("save accounts: %v", err)
+	}
+	raw, _, err := c.request(0, "GET", "/api/spaces/space-1/devices", "")
+	if err != nil {
+		t.Fatalf("GET /devices failed: %v", err)
 	}
 	var devs []p.Device
 	if err := json.Unmarshal(raw, &devs); err != nil {

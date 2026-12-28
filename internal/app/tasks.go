@@ -158,17 +158,6 @@ func checkTaskInBoard(ctx context.Context, q store.Queryer, id string) error {
 	return nil
 }
 
-func markTaskAccepted(ctx context.Context, tx *sql.Tx, id string) error {
-	_, err := tx.ExecContext(ctx, `
-UPDATE issues SET
-  accepted = 1,
-  status = CASE WHEN status='triage' THEN 'todo' ELSE status END,
-  snoozed_until = 0,
-  updated_at = ?
-WHERE id = ?`, now(), id)
-	return err
-}
-
 func clearTaskSnooze(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
 	result, err := tx.ExecContext(ctx, "UPDATE issues SET snoozed_until=0, updated_at=? WHERE id=? AND snoozed_until<>0", now(), id)
 	if err != nil {
@@ -178,11 +167,7 @@ func clearTaskSnooze(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
 	return n > 0, err
 }
 
-const (
-	worksChatTitle      = "Works"
-	workItemsChatTitle  = "Work items"
-	taskSourceChatTitle = "Task source"
-)
+const worksChatTitle = "Works"
 
 func validateSelection(selection *model.Selection) error {
 	if selection == nil {

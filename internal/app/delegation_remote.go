@@ -695,11 +695,6 @@ func (a *App) cancelRemoteDelegation(ctx context.Context, d model.Delegation) er
 	return a.tryStopRemoteDelegationRow(ctx, row)
 }
 
-func (a *App) stopRemoteDelegationsForParentLocked(ctx context.Context, parentRunID string) {
-	_, _ = a.Store.DB.ExecContext(ctx, "UPDATE remote_delegation_runs SET receipt_consumed=1,pending_cancel=1,updated_at=? WHERE parent_run_id=? AND status IN ('queued','starting','running','waiting_user')", now(), parentRunID)
-	a.wakeRemoteDelegations()
-}
-
 func (a *App) tryStopRemoteDelegationRow(ctx context.Context, row remoteDelegationRow) error {
 	rc := a.remoteCollaborator()
 	if rc == nil || row.ChatID == "" || row.RunID == "" {

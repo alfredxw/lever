@@ -32,13 +32,6 @@ type Session interface {
 	Transport() string
 }
 
-// SessionDialer returns an http.Transport DialContext backed by s.
-func SessionDialer(s Session) func(context.Context, string, string) (net.Conn, error) {
-	return func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return s.OpenStream(ctx)
-	}
-}
-
 // --- SMUX (over coder/websocket.NetConn) ---
 
 func smuxConfig() *smux.Config {

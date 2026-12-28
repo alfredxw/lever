@@ -642,71 +642,6 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		c.lan.ClearDiscoveryBackoff()
 		return json.RawMessage(`{"ok":true}`), true, nil
 
-	case method == http.MethodPost && routePath == "/native/relay/pair":
-		var in struct {
-			Link          string `json:"link,omitempty"`
-			TargetHostID  string `json:"targetHostId,omitempty"`
-			TargetHostPub string `json:"targetHostPub,omitempty"`
-			Code          string `json:"code,omitempty"`
-			HostName      string `json:"hostName,omitempty"`
-			DeviceName    string `json:"deviceName,omitempty"`
-		}
-		if err := json.Unmarshal([]byte(body), &in); err != nil {
-			return nil, true, err
-		}
-		var params p.DirectPairParams
-		if strings.TrimSpace(in.Link) != "" {
-			parsed, isDirect, err := p.ParseDirectPairLink(in.Link)
-			if err != nil || !isDirect {
-				return nil, true, errors.New(c.tr("无效的配对链接", "Invalid pairing link"))
-			}
-			params = parsed
-		} else {
-			pubBytes, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(in.TargetHostPub))
-			if err != nil {
-				pubBytes, err = base64.StdEncoding.DecodeString(strings.TrimSpace(in.TargetHostPub))
-			}
-			if err != nil || len(pubBytes) != ed25519.PublicKeySize || strings.TrimSpace(in.TargetHostID) == "" || strings.TrimSpace(in.Code) == "" {
-				return nil, true, errors.New("targetHostId, targetHostPub, and code are required")
-			}
-			params = p.DirectPairParams{
-				HostID:   strings.TrimSpace(in.TargetHostID),
-				HostPub:  ed25519.PublicKey(pubBytes),
-				Code:     strings.TrimSpace(in.Code),
-				HostName: strings.TrimSpace(in.HostName),
-			}
-		}
-		c.accountMu.Lock()
-		accounts, accErr := c.accounts()
-		if accErr != nil && !errors.Is(accErr, errSecretNotFound) {
-			c.accountMu.Unlock()
-			return nil, true, accErr
-		}
-		devName := strings.TrimSpace(in.DeviceName)
-		if devName == "" {
-			devName = c.clientDefaultName()
-		}
-		if err := c.pairDirectViaRelay(ctx, &accounts, params, devName); err != nil {
-			c.accountMu.Unlock()
-			return nil, true, err
-		}
-		rawAcc, err := json.Marshal(accounts)
-		if err != nil {
-			c.accountMu.Unlock()
-			return nil, true, err
-		}
-		if err := c.secretSet(accountKey, rawAcc); err != nil {
-			c.accountMu.Unlock()
-			return nil, true, err
-		}
-		c.clearDemoModeLocked()
-		c.accountMu.Unlock()
-		c.lan.ClearDiscoveryBackoff()
-		c.directory.Clear()
-		c.restartWatchIfActive()
-		c.emit("refresh", "")
-		return json.RawMessage(`{"ok":true}`), true, nil
-
 	case method == http.MethodPost && strings.HasPrefix(path, "/native/relay/dropbox/"):
 		targetHostID := strings.TrimPrefix(path, "/native/relay/dropbox/")
 		var in struct {
@@ -1625,23 +1560,8 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		raw, err := json.Marshal(map[string]any{"ok": true, "device": dev})
 		return raw, true, err
 
-	case (method == http.MethodPost && path == "/native/cloud/revoke") || (method == http.MethodDelete && strings.HasPrefix(path, "/native/cloud/devices/")):
-		targetID := ""
-		if method == http.MethodDelete {
-			targetID = strings.TrimSpace(strings.TrimPrefix(path, "/native/cloud/devices/"))
-		} else {
-			var in struct {
-				TargetDeviceID string `json:"targetDeviceId"`
-				DeviceID       string `json:"deviceId"`
-			}
-			if err := json.Unmarshal([]byte(body), &in); err != nil {
-				return nil, true, err
-			}
-			targetID = strings.TrimSpace(in.TargetDeviceID)
-			if targetID == "" {
-				targetID = strings.TrimSpace(in.DeviceID)
-			}
-		}
+	case method == http.MethodDelete && strings.HasPrefix(path, "/native/cloud/devices/"):
+		targetID := strings.TrimSpace(strings.TrimPrefix(path, "/native/cloud/devices/"))
 		if targetID == "" {
 			return nil, true, errors.New("targetDeviceId is required")
 		}
@@ -1667,7 +1587,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		c.emit("refresh", "")
 		return json.RawMessage(`{"ok":true}`), true, nil
 
-	case method == http.MethodPost && (path == "/native/cloud/reset-root" || path == "/native/cloud/recover-root"):
+	case method == http.MethodPost && path == "/native/cloud/reset-root":
 		var in struct {
 			DeviceName string `json:"deviceName,omitempty"`
 		}

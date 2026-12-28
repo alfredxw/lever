@@ -213,10 +213,6 @@ func IsChineseLocale(locale string) bool {
 	return NormalizeLocale(locale) == "zh-CN"
 }
 
-func ActivityAlertBody(state ActivityState) string {
-	return ActivityAlertBodyLocalized(state, "")
-}
-
 func ActivityAlertBodyLocalized(state ActivityState, locale string) string {
 	if IsChineseLocale(locale) {
 		switch state.Phase {

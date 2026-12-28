@@ -19,7 +19,6 @@ import (
 )
 
 const (
-	defaultTaskTriageBatch      = 20
 	maxTaskTriageBatch          = 30
 	maxTaskTriageBodyRunes      = 800
 	maxTaskTriageAgentDescRunes = 120

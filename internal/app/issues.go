@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -2150,8 +2149,4 @@ func (a *App) dispatchIssueImmediate(ctx context.Context, iss model.Issue, input
 		Operation:     "topic",
 		Text:          prompt,
 	}, origin)
-}
-
-func slicesContainsString(list []string, target string) bool {
-	return slices.Contains(list, target)
 }

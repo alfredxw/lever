@@ -513,14 +513,6 @@ func (s *Store) Status() Status {
 	}
 }
 
-// Dir returns the secrets directory path (<dataDir>/secrets).
-func (s *Store) Dir() string {
-	if s == nil {
-		return ""
-	}
-	return s.dir
-}
-
 // Close wipes the in-memory KEK and clears decrypted caches.
 func (s *Store) Close() {
 	if s == nil {
@@ -675,27 +667,6 @@ func (s *Store) Delete(namespace, key string) error {
 		return nil
 	}
 	return s.saveNamespaceLocked(namespace, next)
-}
-
-// ListKeys returns the sorted keys stored in namespace (never secret values).
-func (s *Store) ListKeys(namespace string) ([]string, error) {
-	if err := ValidateNamespace(namespace); err != nil {
-		return nil, err
-	}
-	nsMu := s.lockNamespace(namespace)
-	nsMu.Lock()
-	defer nsMu.Unlock()
-
-	entries, err := s.loadNamespaceLocked(namespace)
-	if err != nil {
-		return nil, err
-	}
-	keys := make([]string, 0, len(entries))
-	for k := range entries {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys, nil
 }
 
 func cloneEntries(in map[string][]byte) map[string][]byte {

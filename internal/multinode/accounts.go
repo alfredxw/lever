@@ -9,7 +9,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"lever/internal/bonjour"
@@ -94,20 +93,6 @@ func (a *Accounts) UpsertDirectPeer(st p.ClientState) error {
 	return nil
 }
 
-func (a Accounts) OwnsRouteKey(key string) bool {
-	check := func(st p.ClientState) bool {
-		return st.Membership.DeviceID != "" && strings.HasPrefix(key, st.Membership.Hub.ID+"/"+st.Membership.SpaceID+"/"+st.Membership.DeviceID+"/")
-	}
-	if check(a.ClientState) {
-		return true
-	}
-	for _, st := range a.Peers {
-		if check(st) {
-			return true
-		}
-	}
-	return false
-}
 func (a Accounts) direct() []p.ClientState {
 	if a.IsDirect() && a.Membership.DeviceID != "" {
 		return append([]p.ClientState{a.ClientState}, a.Peers...)
@@ -263,12 +248,12 @@ func (a Accounts) Resolve(method, path, body string) (p.ClientState, string, boo
 	parts := strings.SplitN(strings.SplitN(suffix, "?", 2)[0], "/", 3)
 	var target string
 	switch parts[0] {
-	case "archive", "private-archive", "commands", "private-commands", "avatars", "attachments", "composer-meta", "starred-models", "nodes":
+	case "avatars", "attachments", "composer-meta", "starred-models", "nodes":
 		if len(parts) > 1 {
 			target = parts[1]
 		}
 	}
-	if target == "" && method == "POST" && (suffix == "commands" || suffix == "read" || suffix == "cleared") {
+	if target == "" && method == "POST" && (suffix == "read" || suffix == "cleared") {
 		var in struct {
 			DeviceID string `json:"deviceId"`
 		}
@@ -282,26 +267,4 @@ func (a Accounts) Resolve(method, path, body string) (p.ClientState, string, boo
 		}
 	}
 	return a.ClientState, path, false
-}
-
-func (a Accounts) Devices(ctx context.Context, lan *lanclient.Client) []p.Device {
-	peers := a.direct()
-	probed := make([]p.Device, len(peers))
-	var wg sync.WaitGroup
-	for i, st := range peers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			id := st.Membership.Hub
-			device := p.Device{Identity: id, SpaceID: st.Membership.SpaceID, Name: st.HostName, Platform: st.HostPlatform, Role: p.Workstation}
-			quick, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-			defer cancel()
-			if d, err := lan.HostInfo(quick, st, id.ID); err == nil && d.ID == id.ID {
-				device = d
-			}
-			probed[i] = device
-		}()
-	}
-	wg.Wait()
-	return probed
 }

@@ -6,28 +6,6 @@ import (
 	"strings"
 )
 
-// MailboxRequest is a Works change a controller made while the Owner was
-// offline. The Hub stores it unread; the Owner replays it through its own
-// peer API with the original actor and access checks.
-type MailboxRequest struct {
-	ID     string          `json:"id"`
-	Method string          `json:"method"`
-	Path   string          `json:"path"` // Below /peer/v1.
-	Body   json.RawMessage `json:"body,omitempty"`
-	// Assets are note attachment hashes uploaded before the request.
-	Assets []string `json:"assets,omitempty"`
-}
-
-type MailboxItem struct {
-	MailboxRequest
-	Seq            int64          `json:"seq"`
-	UserID         string         `json:"userId"`
-	OriginDeviceID string         `json:"originDeviceId"`
-	Status         string         `json:"status" tstype:"'queued' | 'applied' | 'conflict' | 'rejected'"`
-	Result         *MailboxResult `json:"result,omitempty"`
-	CreatedAt      int64          `json:"createdAt"`
-}
-
 type MailboxResult struct {
 	Status int             `json:"status"`
 	Body   json.RawMessage `json:"body,omitempty"`
@@ -35,14 +13,7 @@ type MailboxResult struct {
 	CopyID string `json:"copyId,omitempty"`
 }
 
-type MailboxAsset struct {
-	Name string `json:"name"`
-	Data []byte `json:"data"`
-}
-
 const (
-	MaxMailboxAsset = 20 << 20
-
 	// HeaderAllowDropbox explicitly opts a stateful mailbox write into encrypted
 	// offline Relay Dropbox queueing when the target Host is offline. Callers
 	// setting this header must handle HTTP 202 / source="dropbox" queued replies

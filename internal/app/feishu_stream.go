@@ -180,16 +180,6 @@ func (m *feishuStreamManager) hasTrackedRun(runID string) bool {
 	return ok
 }
 
-func (m *feishuStreamManager) trackedRunIDs() map[string]bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make(map[string]bool, len(m.active))
-	for id := range m.active {
-		out[id] = true
-	}
-	return out
-}
-
 func (m *feishuStreamManager) pruneExcept(keep map[string]bool) {
 	m.pruneExceptAt(keep, time.Now(), feishuStreamOrphanGrace)
 }

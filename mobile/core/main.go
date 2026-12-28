@@ -258,7 +258,6 @@ func newCore() *core {
 		reqCancels:  map[uint64]context.CancelFunc{},
 	}
 	c.lan.LoadGrant = c.loadGrant
-	c.lan.SaveGrant = c.saveGrant
 	c.lan.OnAddressResolved = c.rememberDirectAddr
 	c.lan.OnNetworkChanged = func() {
 		relay.ResetTransportHints()
@@ -536,22 +535,6 @@ func (c *core) loadGrant(key string) string {
 	c.accountMu.Lock()
 	defer c.accountMu.Unlock()
 	return c.savedGrants()[key]
-}
-
-func (c *core) saveGrant(key, token string) {
-	c.accountMu.Lock()
-	defer c.accountMu.Unlock()
-	a, err := c.accounts()
-	if err != nil || !a.OwnsRouteKey(key) {
-		return
-	}
-	grants, err := c.savedGrantsErr()
-	if err != nil {
-		return
-	}
-	grants[key] = token
-	raw, _ := json.Marshal(grants)
-	_ = c.secretSet(grantsKey, raw)
 }
 
 type directPeerSummary struct {
@@ -1041,11 +1024,6 @@ func (c *core) unpair(id string) error {
 	return err
 }
 
-func (c *core) requestDirect(ctx context.Context, st p.ClientState, method, path, body string) (json.RawMessage, error) {
-	raw, _, err := c.requestDirectWithSource(ctx, st, method, path, body)
-	return raw, err
-}
-
 func (c *core) requestDirectWithSource(ctx context.Context, st p.ClientState, method, path, body string) (json.RawMessage, string, error) {
 	mb := st.Membership
 	spacePath := st.SpacePath()
@@ -1113,52 +1091,11 @@ func (c *core) requestDirectWithSource(ctx context.Context, st p.ClientState, me
 		})
 		return raw, "", nil
 	}
-	if method == "GET" && path == spacePath+"/devices" {
-		hostName := st.HostName
-		if hostName == "" {
-			hostName = c.tr("我的电脑", "My Computer")
-		}
-		hostPlatform := st.HostPlatform
-		if hostPlatform == "" {
-			hostPlatform = "darwin"
-		}
-		hostDev := p.Device{
-			Identity: mb.Hub,
-			SpaceID:  mb.SpaceID,
-			Name:     hostName,
-			Role:     p.Workstation,
-			Platform: hostPlatform,
-			Online:   false,
-		}
-		pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		if live, err := c.lan.HostInfo(pingCtx, st, mb.Hub.ID); err == nil {
-			hostDev = live
-		} else {
-			var he *p.HTTPError
-			if errors.As(err, &he) && he.Revoked {
-				c.handleDirectRevoked(st)
-			}
-		}
-		selfDev := p.Device{
-			Identity: p.Identity{ID: mb.DeviceID},
-			SpaceID:  mb.SpaceID,
-			Name:     c.clientDefaultName(),
-			Role:     p.Controller,
-			Platform: c.clientPlatform(),
-			Online:   true,
-		}
-		raw, _ := json.Marshal([]p.Device{hostDev, selfDev})
-		return raw, "", nil
-	}
 	if method == "GET" && path == spacePath+"/read" {
 		return json.RawMessage("{}"), "", nil
 	}
 	if method == "GET" && path == spacePath+"/cleared" {
 		return json.RawMessage("{}"), "", nil
-	}
-	if method == "GET" && path == spacePath+"/push" {
-		return json.RawMessage(`{"available":false,"enabled":false,"silenceWhenDesktopActive":true,"notifyRequests":true,"notifyAlerts":true,"notifyResults":true,"notifyFailures":true,"liveActivityMode":"always","liveActivitySilence":false}`), "", nil
 	}
 	if strings.HasPrefix(path, spacePath+"/nodes/") {
 		return nil, "", errors.New(c.tr("暂时无法连接目标电脑，请检查网络或中继状态", "Unable to reach the computer; check network or relay status"))
