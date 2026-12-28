@@ -1037,6 +1037,7 @@ export const Composer = memo(function Composer({
       })();
       const optimisticRun: Run = {
         id: tempId,
+        commandId: input.commandId,
         sessionId: session.id,
         chatId,
         agentId,

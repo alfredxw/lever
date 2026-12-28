@@ -25,6 +25,191 @@ export function isOptimisticRunId(runId: string | undefined): boolean {
   return Boolean(runId?.startsWith(OPTIMISTIC_RUN_PREFIX));
 }
 
+/**
+ * Stable UI row identity across the optimistic-to-server swap.
+ * Optimistic runs use `optimistic:<commandId>` while confirmed runs carry
+ * `commandId`; mapping both to `cmd:<commandId>` keeps list keys stable so
+ * bubbles never unmount/remount or replay entry animations when confirmed.
+ */
+export function runSendKey(
+  run: Pick<Run, "id" | "commandId"> | undefined,
+): string {
+  if (!run) return "";
+  if (run.commandId) return `cmd:${run.commandId}`;
+  if (isOptimisticRunId(run.id)) {
+    return `cmd:${run.id.slice(OPTIMISTIC_RUN_PREFIX.length)}`;
+  }
+  return run.id;
+}
+
+function matchesOptimisticRun(optimistic: Run, realRun: Run): boolean {
+  if (!isOptimisticRunId(optimistic.id)) return false;
+  if (realRun.commandId) {
+    if (
+      optimistic.commandId === realRun.commandId ||
+      optimistic.id === optimisticRunId(realRun.commandId)
+    ) {
+      return true;
+    }
+    // When both sides carry explicit commandIds that differ, never coalesce
+    // two distinct sends even if they share the same short prompt text.
+    if (optimistic.commandId) return false;
+  }
+  if (
+    optimistic.sessionId !== realRun.sessionId ||
+    optimistic.input !== realRun.input
+  ) {
+    return false;
+  }
+  // Legacy fallback (hosts without run.commandId): never let an older turn with
+  // identical text (e.g. a previous "continue") swallow a freshly sent bubble.
+  const optMs = Date.parse(optimistic.createdAt || "");
+  const realMs = Date.parse(realRun.createdAt || "");
+  if (Number.isFinite(optMs) && Number.isFinite(realMs) && realMs < optMs - 15_000) {
+    return false;
+  }
+  return true;
+}
+
+// Per-scope monotonic live-write watermarks so an in-flight history snapshot
+// started before a local/realtime write cannot wipe newly seeded or optimistic
+// turns when it resolves later.
+const liveChatWrites = new Map<string, number>();
+const liveSessionWrites = new Map<string, number>();
+
+export function markLiveChatWrite(chatId: string, at = Date.now()): void {
+  if (!chatId) return;
+  const prev = liveChatWrites.get(chatId) ?? 0;
+  if (at >= prev) liveChatWrites.set(chatId, at);
+}
+
+export function markLiveSessionWrite(sessionId: string, at = Date.now()): void {
+  if (!sessionId) return;
+  const prev = liveSessionWrites.get(sessionId) ?? 0;
+  if (at >= prev) liveSessionWrites.set(sessionId, at);
+}
+
+/**
+ * Reconciles an incoming tail `ChatView` snapshot against the existing live
+ * cache when a fetch was initiated before a live or optimistic write landed.
+ */
+export function reconcileChatViewTailPage(
+  existing: InfiniteData<ChatView> | undefined,
+  incoming: ChatView,
+  requestedAt: number,
+): ChatView {
+  if (incoming.nextAfter || !existing?.pages?.length) return incoming;
+  const prevTail = existing.pages[0];
+  if (!prevTail || prevTail.nextAfter) return incoming;
+  const lastLiveWrite = liveChatWrites.get(incoming.chat.id) ?? 0;
+  const hasOptimistic = prevTail.runs.some((r) => isOptimisticRunId(r.id));
+  if (!hasOptimistic && lastLiveWrite < requestedAt) return incoming;
+
+  const incomingRunIds = new Set(incoming.runs.map((r) => r.id));
+  const incomingCommandIds = new Set(
+    incoming.runs.map((r) => r.commandId).filter(Boolean),
+  );
+  const incomingEntryRunIds = new Set(incoming.entries.map((e) => e.runId));
+  const incomingSessionIds = new Set(incoming.sessions.map((s) => s.id));
+
+  let runs = incoming.runs;
+  let entries = incoming.entries;
+  let sessions = incoming.sessions;
+  let changed = false;
+
+  for (const cachedRun of prevTail.runs) {
+    const optimistic = isOptimisticRunId(cachedRun.id);
+    if (!optimistic && lastLiveWrite < requestedAt) continue;
+    if (incomingRunIds.has(cachedRun.id)) continue;
+    if (cachedRun.commandId && incomingCommandIds.has(cachedRun.commandId)) {
+      continue;
+    }
+    if (
+      optimistic &&
+      incoming.runs.some((realRun) => matchesOptimisticRun(cachedRun, realRun))
+    ) {
+      continue;
+    }
+    if (!optimistic) {
+      // Only carry forward recent live runs whose createdAt is near or after requestedAt.
+      const createdMs = Date.parse(cachedRun.createdAt || "");
+      if (!Number.isFinite(createdMs) || createdMs < requestedAt - 15_000) {
+        continue;
+      }
+    }
+    runs = insertRunBySequence(runs, cachedRun);
+    if (!incomingEntryRunIds.has(cachedRun.id)) {
+      const prevEntry = prevTail.entries.find((e) => e.runId === cachedRun.id);
+      if (prevEntry) {
+        entries = insertEntryBySequence(entries, prevEntry);
+        incomingEntryRunIds.add(cachedRun.id);
+      }
+    }
+    if (!incomingSessionIds.has(cachedRun.sessionId)) {
+      const prevSession = prevTail.sessions.find(
+        (s) => s.id === cachedRun.sessionId,
+      );
+      if (prevSession) {
+        sessions = [...sessions, prevSession];
+        incomingSessionIds.add(cachedRun.sessionId);
+      }
+    }
+    changed = true;
+  }
+
+  return changed ? { ...incoming, runs, entries, sessions } : incoming;
+}
+
+/**
+ * Reconciles an incoming tail `SessionRuns` snapshot against cached optimistic
+ * or recently written live runs that arrived after the fetch began.
+ */
+export function reconcileSessionRunsTailPage(
+  sessionId: string,
+  existing: InfiniteData<SessionRuns> | undefined,
+  incoming: SessionRuns,
+  requestedAt: number,
+): SessionRuns {
+  if (incoming.nextAfter || !existing?.pages?.length) return incoming;
+  const prevTail = existing.pages[0];
+  if (!prevTail || prevTail.nextAfter) return incoming;
+  const lastLiveWrite = liveSessionWrites.get(sessionId) ?? 0;
+  const hasOptimistic = prevTail.runs.some((r) => isOptimisticRunId(r.id));
+  if (!hasOptimistic && lastLiveWrite < requestedAt) return incoming;
+
+  const incomingRunIds = new Set(incoming.runs.map((r) => r.id));
+  const incomingCommandIds = new Set(
+    incoming.runs.map((r) => r.commandId).filter(Boolean),
+  );
+  let runs = incoming.runs;
+  let changed = false;
+
+  for (const cachedRun of prevTail.runs) {
+    const optimistic = isOptimisticRunId(cachedRun.id);
+    if (!optimistic && lastLiveWrite < requestedAt) continue;
+    if (incomingRunIds.has(cachedRun.id)) continue;
+    if (cachedRun.commandId && incomingCommandIds.has(cachedRun.commandId)) {
+      continue;
+    }
+    if (
+      optimistic &&
+      incoming.runs.some((realRun) => matchesOptimisticRun(cachedRun, realRun))
+    ) {
+      continue;
+    }
+    if (!optimistic) {
+      const createdMs = Date.parse(cachedRun.createdAt || "");
+      if (!Number.isFinite(createdMs) || createdMs < requestedAt - 15_000) {
+        continue;
+      }
+    }
+    runs = insertRunBySequence(runs, cachedRun);
+    changed = true;
+  }
+
+  return changed ? { ...incoming, runs } : incoming;
+}
+
 function stripMatchingOptimisticEntries(
   entries: readonly TimelineEntry[],
   runs: readonly Run[],
@@ -35,11 +220,7 @@ function stripMatchingOptimisticEntries(
   }
   const removed = new Set<string>();
   for (const item of runs) {
-    if (
-      isOptimisticRunId(item.id) &&
-      item.sessionId === realRun.sessionId &&
-      item.input === realRun.input
-    ) {
+    if (matchesOptimisticRun(item, realRun)) {
       removed.add(item.id);
     }
   }
@@ -56,24 +237,13 @@ function stripMatchingOptimisticRuns(runs: readonly Run[], realRun: Run): Run[] 
   if (isOptimisticRunId(realRun.id)) return runs as Run[];
   let hasMatch = false;
   for (const item of runs) {
-    if (
-      isOptimisticRunId(item.id) &&
-      item.sessionId === realRun.sessionId &&
-      item.input === realRun.input
-    ) {
+    if (matchesOptimisticRun(item, realRun)) {
       hasMatch = true;
       break;
     }
   }
   if (!hasMatch) return runs as Run[];
-  return runs.filter(
-    (item) =>
-      !(
-        isOptimisticRunId(item.id) &&
-        item.sessionId === realRun.sessionId &&
-        item.input === realRun.input
-      ),
-  );
+  return runs.filter((item) => !matchesOptimisticRun(item, realRun));
 }
 
 export function removeOptimisticRunFromCaches(
@@ -136,6 +306,9 @@ export function seedOptimisticRunInCaches(
   run: Run,
   sourceSession?: Session,
 ): void {
+  const nowMs = Date.now();
+  if (run.chatId) markLiveChatWrite(run.chatId, nowMs);
+  if (run.sessionId) markLiveSessionWrite(run.sessionId, nowMs);
   if (run.operation === "main" && run.chatId) {
     patchQueriesPreservingInvalidation<InfiniteData<ChatView>>(
       queryClient,
@@ -609,6 +782,9 @@ export function seedSentRunInCaches(
     initialTopicPageSize = 12,
   } = options;
   if (!run.id || !run.chatId || !run.sessionId) return;
+  const nowMs = Date.now();
+  markLiveChatWrite(run.chatId, nowMs);
+  markLiveSessionWrite(run.sessionId, nowMs);
 
   const isTopic = run.operation === "topic";
   const isMain = run.operation === "main";

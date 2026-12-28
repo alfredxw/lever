@@ -1333,6 +1333,14 @@ extension LeverStore {
                 return true
             }
 
+            if detailRecords.contains(where: { r in
+                r.kind == "run" && r.superseded != true && r.commandId == pending.localId
+                    && (Self.isRenderedTimelineRunStatus(r.status) || r.status == "cancelled" || r.status == "queued")
+            }) {
+                removedAny = true
+                return true
+            }
+
             switch pending.mode {
             case .newTopic:
                 if let sid = pending.confirmedSessionId, !sid.isEmpty {

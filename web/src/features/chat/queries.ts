@@ -26,6 +26,10 @@ import type {
   SessionRuns,
   SessionView,
 } from "@/api/types.gen";
+import {
+  reconcileChatViewTailPage,
+  reconcileSessionRunsTailPage,
+} from "@/api/sendCache";
 import type { WorkspaceTab } from "@/components/workbench/useWorkspaces";
 import { TOPIC_PREVIEW_RUN_LIMIT } from "./topicPreview";
 
@@ -454,13 +458,23 @@ export function chatQuery(chatId: string, anchor?: string) {
     staleTime: 60_000,
     initialPageParam: firstCursor(anchor),
     queryFn: async ({ client, pageParam, signal }) => {
-      const page = await clientApi<ChatView>(
+      const requestedAt = Date.now();
+      const raw = await clientApi<ChatView>(
         client,
         `/chats/${chatId}?${historyParams(pageParam, initialHistoryPageSize)}`,
         undefined,
         "GET",
         signal,
       );
+      const isTail = "before" in pageParam && !pageParam.before;
+      const existing = isTail
+        ? client.getQueryData<InfiniteData<ChatView>>(
+            anchor ? ["chat", chatId, "around", anchor] : ["chat", chatId],
+          )
+        : undefined;
+      const page = isTail
+        ? reconcileChatViewTailPage(existing, raw, requestedAt)
+        : raw;
       if (page.runs?.length) syncOverviewRunItems(client, page.runs);
       return page;
     },
@@ -524,13 +538,23 @@ export function sessionRunsQuery(
     staleTime: 60_000,
     initialPageParam: firstCursor(anchor),
     queryFn: async ({ client, pageParam, signal }) => {
-      const page = await clientApi<SessionRuns>(
+      const requestedAt = Date.now();
+      const raw = await clientApi<SessionRuns>(
         client,
         `/sessions/${sessionId}/runs?${historyParams(pageParam, firstPageSize)}`,
         undefined,
         "GET",
         signal,
       );
+      const isTail = "before" in pageParam && !pageParam.before;
+      const existing = isTail
+        ? client.getQueryData<InfiniteData<SessionRuns>>(
+            anchor ? [...baseKey, "around", anchor] : baseKey,
+          )
+        : undefined;
+      const page = isTail
+        ? reconcileSessionRunsTailPage(sessionId, existing, raw, requestedAt)
+        : raw;
       if (page.runs?.length) syncOverviewRunItems(client, page.runs);
       return page;
     },

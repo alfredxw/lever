@@ -4303,6 +4303,11 @@ class LeverStore(context: Context) {
         val removed = pendingSends.removeAll { ps ->
             if (ps.deviceId != deviceId) return@removeAll false
             if (ps.effectiveChatId != null && ps.effectiveChatId != chatId) return@removeAll false
+            if (records.any { r -> r.kind == "run" && r.superseded != true && r.commandId == ps.localId } ||
+                queued.any { it.commandId == ps.localId }
+            ) {
+                return@removeAll true
+            }
             val confirmedAt = ps.confirmedAtMs ?: return@removeAll false
             if (nowMs - confirmedAt > 30_000L) return@removeAll true
 

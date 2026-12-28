@@ -107,6 +107,7 @@ function acquirePool(wsPath: string): PoolEntry {
   };
 
   let stateInvalidated = false;
+  let hadDisconnected = false;
 
   client.on("connecting", (ctx) => {
     if (ctx.code === 3014) {
@@ -115,8 +116,10 @@ function acquirePool(wsPath: string): PoolEntry {
   });
   client.on("connected", () => {
     entry.terminalDisconnect = false;
-    if (stateInvalidated) {
-      stateInvalidated = false;
+    const triggerGap = stateInvalidated || hadDisconnected;
+    stateInvalidated = false;
+    hadDisconnected = false;
+    if (triggerGap) {
       for (const { listeners } of entry.subs.values()) {
         for (const listener of listeners) {
           listener.onGap?.();
@@ -125,6 +128,7 @@ function acquirePool(wsPath: string): PoolEntry {
     }
   });
   client.on("disconnected", (ctx) => {
+    hadDisconnected = true;
     if (ctx.code >= 3500 && ctx.code < 4000) {
       entry.terminalDisconnect = true;
     }

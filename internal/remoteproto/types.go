@@ -277,6 +277,7 @@ type Record struct {
 	Private           bool            `json:"private,omitempty"`
 	Kind              string          `json:"kind"`
 	ID                string          `json:"id"`
+	CommandID         string          `json:"commandId,omitempty"`
 	AgentID           string          `json:"agentId,omitempty"`
 	ChatID            string          `json:"chatId,omitempty"`
 	SessionID         string          `json:"sessionId,omitempty"`

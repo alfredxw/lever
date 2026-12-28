@@ -90,6 +90,7 @@ import {
   selectSessionQuestions,
 } from "./PendingQuestionPanel";
 import { groupResolvedQuestionsByRun } from "./questionState";
+import { runSendKey } from "@/api/sendCache";
 import { RunContent } from "./RunContent";
 import {
   estimateRunHeight,
@@ -1887,7 +1888,7 @@ function ChatContent(props: ChatProps) {
         : topicDelegationSource?.agentName;
     return (
       <Topic
-        key={entry.runId}
+        key={runSendKey(run)}
         embedded={
           background
             ? {
@@ -2618,7 +2619,7 @@ function ChatContent(props: ChatProps) {
                 const children = delegations?.outgoing[run.id];
                 return (
                   <RunContent
-                    key={entry.runId}
+                    key={runSendKey(run)}
                     run={run}
                     agent={agent}
                     session={session}

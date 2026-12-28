@@ -539,6 +539,10 @@ object LeverStoreProjections {
         fun matchesPendingRun(run: ArchiveRecord, ps: PendingSend): Boolean {
             if (run.kind != "run" || run.superseded == true) return false
             if (run.id in ps.excludedRunIds || run.id in claimedRunIds) return false
+            if (!run.commandId.isNullOrEmpty()) {
+                if (run.commandId == ps.localId) return true
+                return false
+            }
             val ts = LeverDate.timestamp(run.createdAt)
             if (ts > 0.0 && ts < ps.createdAt - 120.0) return false
             val psText = ps.text.trim()
@@ -595,6 +599,7 @@ object LeverStoreProjections {
                     val synthetic = ArchiveRecord(
                         kind = "run",
                         id = ps.localId,
+                        commandId = ps.localId,
                         agentId = ps.agentId,
                         chatId = ps.effectiveChatId,
                         sessionId = mainSessionId,
@@ -656,6 +661,7 @@ object LeverStoreProjections {
                     val synthetic = ArchiveRecord(
                         kind = "run",
                         id = ps.localId,
+                        commandId = ps.localId,
                         agentId = ps.agentId,
                         chatId = ps.effectiveChatId ?: target.chatId,
                         sessionId = targetTopicId,

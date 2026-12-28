@@ -620,7 +620,7 @@ fun TopicDetailScreen(
                     }
                 }
 
-                items(runs, key = { it.id }) { run ->
+                items(runs, key = { it.sendKey }) { run ->
                     val stepKey = "${route.deviceId}:${run.id}"
                     RunTurnView(
                         run = run,

@@ -432,6 +432,9 @@ func notifyDependentRuns(tx *sql.Tx, afterRunID string) error {
 }
 
 func InsertRun(tx *sql.Tx, run *model.Run, commandID, hash string) error {
+	if run.CommandID == "" && commandID != "" {
+		run.CommandID = commandID
+	}
 	initial := *run
 	initial.Sequence = 0
 	r, err := tx.Exec("INSERT INTO runs(id,session_id,chat_id,agent_id,command_id,input_hash,status,data) VALUES(?,?,?,?,?,?,?,?)", run.ID, run.SessionID, run.ChatID, run.AgentID, commandID, hash, run.Status, JSON(initial))

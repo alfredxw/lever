@@ -2140,7 +2140,7 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 			run.Task = &model.RunTask{ID: chat.TaskID}
 		}
 		if input.EditRunID != "" {
-			run.ID, run.Sequence, run.CreatedAt = editing.ID, editing.Sequence, editing.CreatedAt
+			run.ID, run.CommandID, run.Sequence, run.CreatedAt = editing.ID, editing.CommandID, editing.Sequence, editing.CreatedAt
 			if editing.Operation == "topic" && input.Operation == "reply" && editing.SessionID == session.ID {
 				run.Operation = "topic"
 			}

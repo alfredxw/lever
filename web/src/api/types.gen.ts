@@ -3405,6 +3405,7 @@ export interface BackgroundTask {
 }
 export interface Run {
   id: string;
+  commandId?: string;
   sessionId: string;
   chatId: string;
   agentId: string;

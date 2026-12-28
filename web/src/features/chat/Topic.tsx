@@ -113,6 +113,7 @@ import { Separator } from "@/components/ui/separator";
 import { UserMessage } from "./UserMessage";
 import { canRecoverRun, RunRecoveryButton } from "./RunRecoveryButton";
 import { canContinueRun, interruptReply } from "./runControls";
+import { runSendKey } from "@/api/sendCache";
 import { canEditSentMessage, RunContent } from "./RunContent";
 import { estimateRunHeight } from "./estimateRunHeight";
 import {
@@ -1760,7 +1761,7 @@ const topicRowKey = (row: TopicTimelineRow) =>
       ? "topic-opening"
       : "message" in row
         ? row.message.id
-        : row.id;
+        : runSendKey(row);
 
 function TopicConversationContent({
   query,

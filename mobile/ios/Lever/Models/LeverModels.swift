@@ -1556,6 +1556,7 @@ struct RunBackgroundTask: Codable, Sendable, Equatable, Hashable, Identifiable {
 struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     let kind: String
     let id: String
+    var commandId: String? = nil
     var privateFlag: Bool?
     var agentId: String?
     var chatId: String?
@@ -1682,7 +1683,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var disableWriteTools: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case kind, id, agentId, chatId, sessionId, runId, taskId, dispatchId
+        case kind, id, commandId, agentId, chatId, sessionId, runId, taskId, dispatchId
         case title, status, type, model, effort, fast, speed, provider, models, avatar, avatarSpec, description, permission
         case workspaceRoots, primaryRootId
         case groups, attachments, text, items, stepCount, files, diff, error, truncated, superseded, continued, canSteer, steerPending, modelQueuePosition, canPause, pauseRequested, canFinishWaiting, backgroundTasks, backgroundOutcome
@@ -1699,6 +1700,13 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case localDelegation, createdAgents, createdTopics, notifications, opening, handoffFrom, delegationReceipts, delegationAgentId, subagentId, evidences, contextResets
         case quote, autoRetryAt, autoRetryCount, autoRetryReason, clarifications, channelTurn, disableWriteTools
         case privateFlag = "private"
+    }
+
+    var sendKey: String {
+        if let cmd = commandId, !cmd.isEmpty {
+            return "cmd:\(cmd)"
+        }
+        return id
     }
 
     var activeBackgroundTasks: [RunBackgroundTask] {

@@ -1431,6 +1431,7 @@ fun sortSessionEvidences(items: List<SessionEvidence>?): List<SessionEvidence> {
 data class ArchiveRecord(
     val kind: String,
     val id: String,
+    val commandId: String? = null,
     @SerialName("private") val privateFlag: Boolean? = null,
     val agentId: String? = null,
     val chatId: String? = null,
@@ -1554,6 +1555,9 @@ data class ArchiveRecord(
     val channelTurn: ChannelTurnSpec? = null,
     val disableWriteTools: Boolean? = null,
 ) {
+    val sendKey: String
+        get() = commandId?.takeIf { it.isNotEmpty() }?.let { "cmd:$it" } ?: id
+
     val isPrivate: Boolean get() = privateFlag == true
 
     val canEditSentMessage: Boolean
@@ -2484,6 +2488,7 @@ data class PeerHistory(
     @Serializable
     data class Run(
         val id: String,
+        val commandId: String? = null,
         val sessionId: String = "",
         val chatId: String = "",
         val input: String = "",
@@ -3205,7 +3210,7 @@ sealed interface TimelineEntry {
         val requests: List<ArchiveRecord> = emptyList(),
         val backgroundTopics: List<TopicSummary> = emptyList(),
     ) : TimelineEntry {
-        override val id: String get() = "run:${run.id}"
+        override val id: String get() = "run:${run.sendKey}"
         override val sortDate: Double get() = LeverDate.timestamp(run.createdAt)
         override val sortSequence: Long? get() = run.sequence
     }

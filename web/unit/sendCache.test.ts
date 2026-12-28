@@ -7,6 +7,12 @@ import {
   appendRunToChatHistory,
   appendRunToSessionRuns,
   buildSeedSession,
+  markLiveChatWrite,
+  markLiveSessionWrite,
+  optimisticRunId,
+  reconcileChatViewTailPage,
+  reconcileSessionRunsTailPage,
+  runSendKey,
   seedSentRunInCaches,
 } from "../src/api/sendCache.ts";
 import type {
@@ -353,4 +359,160 @@ test("seedSentRunInCaches bootstraps initial chat cache when sending from a draf
     true,
   );
   client.clear();
+});
+
+test("runSendKey stays identical across optimistic and confirmed server runs", () => {
+  const optimistic = makeRun({
+    id: optimisticRunId("cmd-abc"),
+    commandId: "cmd-abc",
+    operation: "reply",
+  });
+  const confirmed = makeRun({
+    id: "run-server-99",
+    commandId: "cmd-abc",
+    operation: "reply",
+  });
+  assert.equal(runSendKey(optimistic), "cmd:cmd-abc");
+  assert.equal(runSendKey(confirmed), "cmd:cmd-abc");
+  assert.equal(runSendKey(makeRun({ id: "run-legacy-1" })), "run-legacy-1");
+});
+
+test("appendRunToSessionRuns replaces only the matching commandId optimistic run when prompts match", () => {
+  const opt1 = makeRun({
+    id: optimisticRunId("cmd-1"),
+    commandId: "cmd-1",
+    sessionId: "sess-dup",
+    input: "continue",
+    sequence: 10,
+    operation: "reply",
+  });
+  const opt2 = makeRun({
+    id: optimisticRunId("cmd-2"),
+    commandId: "cmd-2",
+    sessionId: "sess-dup",
+    input: "continue",
+    sequence: 11,
+    operation: "reply",
+  });
+  const history: InfiniteData<SessionRuns> = {
+    pages: [{ runs: [opt1, opt2], cursor: 0 }],
+    pageParams: [{ before: 0 }],
+  };
+  const real1 = makeRun({
+    id: "run-real-1",
+    commandId: "cmd-1",
+    sessionId: "sess-dup",
+    input: "continue",
+    sequence: 10,
+    operation: "reply",
+  });
+  const next = appendRunToSessionRuns(history, real1);
+  assert.ok(next);
+  assert.deepEqual(
+    next.pages[0].runs.map((r) => r.id),
+    ["run-real-1", opt2.id],
+  );
+});
+
+test("reconcileChatViewTailPage and reconcileSessionRunsTailPage preserve optimistic and post-request live runs", () => {
+  const requestedAt = 1_700_000_000_000;
+  const oldRun = makeRun({
+    id: "run-old",
+    chatId: "chat-fence",
+    sessionId: "sess-fence",
+    operation: "main",
+    sequence: 1,
+    createdAt: new Date(requestedAt - 60_000).toISOString(),
+  });
+  const optRun = makeRun({
+    id: optimisticRunId("cmd-fence"),
+    commandId: "cmd-fence",
+    chatId: "chat-fence",
+    sessionId: "sess-fence",
+    operation: "main",
+    sequence: 2,
+    createdAt: new Date(requestedAt + 100).toISOString(),
+  });
+  const liveRun = makeRun({
+    id: "run-live-newer",
+    chatId: "chat-fence",
+    sessionId: "sess-fence",
+    operation: "main",
+    sequence: 3,
+    createdAt: new Date(requestedAt + 200).toISOString(),
+  });
+  markLiveChatWrite("chat-fence", requestedAt + 200);
+  markLiveSessionWrite("sess-fence", requestedAt + 200);
+
+  const session: Session = {
+    id: "sess-fence",
+    chatId: "chat-fence",
+    agentId: "agent-1",
+    kind: "main",
+    nativeId: "",
+    selection: { provider: "p1", model: "m1" },
+    roots: [],
+    primaryRootId: "",
+    createdAt: oldRun.createdAt,
+  };
+  const existingChat: InfiniteData<ChatView> = {
+    pages: [
+      {
+        chat: {
+          id: "chat-fence",
+          agentId: "agent-1",
+          title: "Fence",
+          source: "user",
+          createdAt: oldRun.createdAt,
+          updatedAt: liveRun.createdAt,
+        },
+        sessions: [session],
+        entries: [
+          { sessionId: "sess-fence", runId: oldRun.id, kind: "main", sequence: 1, replyCount: 0 },
+          { sessionId: "sess-fence", runId: optRun.id, kind: "main", sequence: 2, replyCount: 0 },
+          { sessionId: "sess-fence", runId: liveRun.id, kind: "main", sequence: 3, replyCount: 0 },
+        ],
+        runs: [oldRun, optRun, liveRun],
+        requests: [],
+        cursor: 0,
+        hasMore: false,
+      },
+    ],
+    pageParams: [{ before: 0 }],
+  };
+  const staleIncomingChat: ChatView = {
+    chat: existingChat.pages[0].chat,
+    sessions: [session],
+    entries: [
+      { sessionId: "sess-fence", runId: oldRun.id, kind: "main", sequence: 1, replyCount: 0 },
+    ],
+    runs: [oldRun],
+    requests: [],
+    cursor: 0,
+    hasMore: false,
+  };
+  const reconciledChat = reconcileChatViewTailPage(
+    existingChat,
+    staleIncomingChat,
+    requestedAt,
+  );
+  assert.deepEqual(
+    reconciledChat.runs.map((r) => r.id),
+    [oldRun.id, optRun.id, liveRun.id],
+  );
+
+  const existingSession: InfiniteData<SessionRuns> = {
+    pages: [{ runs: [oldRun, optRun, liveRun], cursor: 0 }],
+    pageParams: [{ before: 0 }],
+  };
+  const reconciledSession = reconcileSessionRunsTailPage(
+    "sess-fence",
+    existingSession,
+    { runs: [oldRun], cursor: 0 },
+    requestedAt,
+  );
+  assert.deepEqual(
+    reconciledSession.runs.map((r) => r.id),
+    [oldRun.id, optRun.id, liveRun.id],
+  );
 });

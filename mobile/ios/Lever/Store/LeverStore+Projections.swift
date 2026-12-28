@@ -2432,6 +2432,7 @@ extension LeverStore {
         return ArchiveRecord(
             kind: "run",
             id: pending.confirmedRunId ?? pending.localId,
+            commandId: pending.localId,
             privateFlag: pending.isPrivate ? true : nil,
             agentId: pending.agentId,
             chatId: chatId ?? pending.effectiveChatId,

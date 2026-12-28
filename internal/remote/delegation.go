@@ -64,7 +64,7 @@ func (h *Host) ReadRemoteChat(ctx context.Context, scope model.SharedScope, devi
 			items = append(items, p.Item{ID: it.ID, Kind: it.Kind, Phase: string(it.Phase), Title: it.Title, Text: it.Text})
 		}
 		out = append(out, p.Record{
-			Kind: "run", ID: r.ID, AgentID: r.AgentID, ChatID: r.ChatID, SessionID: r.SessionID,
+			Kind: "run", ID: r.ID, CommandID: r.CommandID, AgentID: r.AgentID, ChatID: r.ChatID, SessionID: r.SessionID,
 			Status: r.Status, Text: r.Input, Error: r.Error, Sequence: r.Sequence, Superseded: r.Superseded,
 			Items: items, CreatedAt: r.CreatedAt, FinishedAt: r.FinishedAt,
 		})

@@ -1368,6 +1368,7 @@ type BackgroundTask struct {
 
 type Run struct {
 	ID                      string         `json:"id"`
+	CommandID               string         `json:"commandId,omitempty"`
 	SessionID               string         `json:"sessionId"`
 	ChatID                  string         `json:"chatId"`
 	AgentID                 string         `json:"agentId"`
