@@ -345,6 +345,7 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("POST /peer/v1/script/decisions/{id}/answer", p.AccessAdmin, "", (*peerRequest).answerScriptDecision)
 	handle("POST /peer/v1/script/decisions/{id}/withdraw", p.AccessAdmin, "", (*peerRequest).withdrawScriptDecision)
 	handle("GET /peer/v1/search/messages", p.AccessChat, "", (*peerRequest).searchMessages)
+	handle("GET /peer/v1/search/conversation", p.AccessChat, "", (*peerRequest).findConversation)
 	handle("GET /peer/v1/system/metrics", p.AccessChat, "", (*peerRequest).systemMetrics)
 	handle("GET /peer/v1/usage/overview", p.AccessChat, "", (*peerRequest).usageOverview)
 	handle("GET /peer/v1/transfer/read", p.AccessAdmin, "", (*peerRequest).transferRead)

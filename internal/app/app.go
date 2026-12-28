@@ -89,6 +89,7 @@ type App struct {
 	memoryLocksMu            sync.Mutex
 	memoryLocks              map[string]*sync.Mutex
 	noteFiles                map[string]parsedNote
+	noteSearchSynced         bool
 	noteMutations            map[string]noteMutationRecord
 	noteMutationOrder        []string
 	taskAdapters             map[[2]string]plugin.TaskSourceAdapter

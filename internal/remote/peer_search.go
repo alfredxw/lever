@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync"
 	"time"
 
+	"lever/internal/app"
 	"lever/internal/device"
 	"lever/internal/model"
 )
@@ -26,31 +28,52 @@ func (q *peerRequest) searchMessages(_ http.ResponseWriter, r *http.Request) (an
 			return []model.MessageMatch{}, nil
 		}
 	}
-	rawMatches, err := q.host.App.SearchMessages(
-		r.Context(),
-		params.Get("query"),
-		agentID,
-		chatID,
-		params.Get("kind"),
-	)
-	if err != nil {
-		return nil, err
-	}
-	// Enforce peer visibility: never return matches from localOnly or unexposed chats.
-	visible := make([]model.MessageMatch, 0, len(rawMatches))
-	checked := make(map[string]bool, len(rawMatches))
-	for _, m := range rawMatches {
-		allow, seen := checked[m.ChatID]
-		if !seen {
-			_, tErr := q.target(r.Context(), "chat", m.ChatID)
-			allow = tErr == nil
-			checked[m.ChatID] = allow
+	limit, _ := strconv.Atoi(params.Get("limit"))
+	beforePos, _ := strconv.ParseInt(params.Get("beforePosition"), 10, 64)
+	includeArchived := params.Get("includeArchived") == "true"
+
+	// Enforce peer visibility BEFORE limit truncation so localOnly or unexposed
+	// chats can never crowd out visible matches from the result cap.
+	checked := make(map[string]bool)
+	allowChat := func(cid string) bool {
+		if chatID != "" && cid == chatID {
+			return true
 		}
-		if allow {
-			visible = append(visible, m)
+		if allow, seen := checked[cid]; seen {
+			return allow
+		}
+		_, tErr := q.target(r.Context(), "chat", cid)
+		allow := tErr == nil
+		checked[cid] = allow
+		return allow
+	}
+	return q.host.App.SearchMessagesWithOptions(r.Context(), app.MessageSearchOptions{
+		Query:           params.Get("query"),
+		AgentID:         agentID,
+		ChatID:          chatID,
+		Kind:            params.Get("kind"),
+		Limit:           limit,
+		BeforePosition:  beforePos,
+		IncludeArchived: includeArchived,
+		AllowChat:       allowChat,
+	})
+}
+
+func (q *peerRequest) findConversation(_ http.ResponseWriter, r *http.Request) (any, error) {
+	params := r.URL.Query()
+	chatID := params.Get("chatId")
+	sessionID := params.Get("sessionId")
+	if chatID != "" {
+		if _, err := q.target(r.Context(), "chat", chatID); err != nil {
+			return []model.ConversationFindMatch{}, nil
 		}
 	}
-	return visible, nil
+	if sessionID != "" {
+		if _, err := q.target(r.Context(), "session", sessionID); err != nil {
+			return []model.ConversationFindMatch{}, nil
+		}
+	}
+	return q.host.App.FindConversationMatches(r.Context(), params.Get("query"), chatID, sessionID)
 }
 
 func (q *peerRequest) systemMetrics(_ http.ResponseWriter, _ *http.Request) (any, error) {

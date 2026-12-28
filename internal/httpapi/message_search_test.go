@@ -166,3 +166,37 @@ func TestConversationFindScopesAndCounts(t *testing.T) {
 		t.Fatalf("expected empty query to return 0 matches, got %+v", emptyMatches)
 	}
 }
+
+func TestMessageSearchMultiWordAndLimitAndNoteFTS(t *testing.T) {
+	f := newFixture(t)
+	agent := f.agent("codex")
+	chat := f.chat(agent)
+
+	r1 := f.wait(f.send(chat.ID, "main", "", "QUIC 协议栈在网络切换后自动重连").ID, "completed")
+	r2 := f.wait(f.send(chat.ID, "main", "", "QUIC 协议单独出现").ID, "completed")
+	_ = r2
+
+	// Multi-word non-contiguous AND via HTTP API.
+	var matches []model.MessageMatch
+	f.request("GET", "/search/messages?query=QUIC+%E9%87%8D%E8%BF%9E&limit=5", nil, 200, &matches)
+	if len(matches) != 1 || matches[0].RunID != r1.ID {
+		t.Fatalf("multi-word search = %+v, want [%s]", matches, r1.ID)
+	}
+
+	// Indexed Note search supports multi-word AND + 2-char CJK.
+	var note model.TaskNote
+	f.request("POST", "/tasks/notes", model.TaskNote{
+		ID:       app.ID(),
+		Title:    "权限策略记录",
+		Project:  "security",
+		Markdown: "SearchMessages 需要支持两字中文词与多词检索",
+	}, 200, &note)
+	notesFound, err := f.a.SearchNotes(t.Context(), "权限 Messages")
+	if err != nil || len(notesFound) != 1 || notesFound[0].ID != note.ID {
+		t.Fatalf("SearchNotes = (%+v, %v), want [%s]", notesFound, err, note.ID)
+	}
+	status, err := f.a.Store.VerifySearchIndex(t.Context())
+	if err != nil || !status.OK || status.NoteRows < 1 {
+		t.Fatalf("VerifySearchIndex = (%+v, %v), want OK with >=1 note row", status, err)
+	}
+}

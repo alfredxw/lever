@@ -2438,9 +2438,13 @@ func (c *core) demoNodeRequest(d *demoState, method, sub string, q url.Values, b
 		return json.RawMessage("true"), "", nil
 
 	case method == http.MethodGet && sub == "/search/messages":
-		query := strings.ToLower(strings.TrimSpace(q.Get("q")))
+		rawQuery := strings.TrimSpace(q.Get("query"))
+		if rawQuery == "" {
+			rawQuery = strings.TrimSpace(q.Get("q"))
+		}
+		terms := strings.Fields(strings.ToLower(rawQuery))
 		matches := []model.MessageMatch{}
-		if query != "" {
+		if len(terms) > 0 {
 			d.mu.Lock()
 			for _, r := range d.runs {
 				haystack := r.Input
@@ -2449,7 +2453,15 @@ func (c *core) demoNodeRequest(d *demoState, method, sub string, q url.Values, b
 						haystack += "\n" + it.Text
 					}
 				}
-				if strings.Contains(strings.ToLower(haystack), query) {
+				lower := strings.ToLower(haystack)
+				matched := true
+				for _, term := range terms {
+					if !strings.Contains(lower, term) {
+						matched = false
+						break
+					}
+				}
+				if matched {
 					matches = append(matches, model.MessageMatch{
 						NodeID:    demoNodeID,
 						NodeName:  demoHostName,

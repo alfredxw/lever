@@ -328,8 +328,8 @@ INSERT INTO runs(id,session_id,chat_id,agent_id,command_id,input_hash,status,dat
   ('r-legacy-main','s-legacy-main','c-legacy-main','ag-1','cmd-5','h5','completed','{"id":"r-legacy-main","sessionId":"s-legacy-main","chatId":"c-legacy-main","agentId":"ag-1","status":"completed","input":"legacy main","createdAt":"2026-11-12T00:00:00Z"}'),
   ('r-notes','s-notes-topic','c-notes-auto','ag-auto-only','cmd-6','h6','completed','{"id":"r-notes","sessionId":"s-notes-topic","chatId":"c-notes-auto","agentId":"ag-auto-only","status":"completed","input":"radar digest","createdAt":"2026-12-23T02:00:00Z"}');
 
-INSERT INTO run_messages(run_id,session_id,chat_id,agent_id,position,ordinal,role,status,created_at,text)
-SELECT id, session_id, chat_id, agent_id, sequence, 0, 'user', status, json_extract(data,'$.createdAt'), json_extract(data,'$.input') FROM runs;
+INSERT INTO run_messages(run_id,session_id,chat_id,agent_id,position,ordinal,role,status,created_at)
+SELECT id, session_id, chat_id, agent_id, sequence, 0, 'user', status, json_extract(data,'$.createdAt') FROM runs;
 
 INSERT INTO attachments(id,chat_id,data) VALUES
   ('att-1','c-auto','{"id":"att-1","chatId":"c-auto","name":"report.md","mediaType":"text/markdown","size":10}');

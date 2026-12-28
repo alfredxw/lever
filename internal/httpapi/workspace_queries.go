@@ -314,6 +314,11 @@ func (s *Server) cliDoctor(ctx context.Context, q url.Values) (any, error) {
 		}
 		add("secret-store", st.Backend, st.Encrypted, detail)
 	}
+	if searchStatus, err := a.Store.VerifySearchIndex(ctx); err == nil {
+		add("search-index", "fts5-v"+searchStatus.IndexVersion, searchStatus.OK, searchStatus.Detail)
+	} else {
+		add("search-index", "fts5", false, err.Error())
+	}
 	if s.Remote != nil {
 		for _, node := range s.Remote.Nodes() {
 			add("node", node.Node.NodeID, node.Node.Online, node.Route)

@@ -6,15 +6,22 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"lever/internal/model"
 )
 
-const messageSearchIndexedFlag = "message_search_indexed"
+const (
+	messageSearchIndexedFlag   = "message_search_indexed"
+	messageSearchSchemaVersion = "2"
+
+	defaultFTSPageSize        = 500
+	maxGlobalFTSCandidates    = 10000
+	boundedFallbackScanLimit  = 5000
+	conversationFallbackLimit = 2000
+)
 
 // MessageSearchFilter scopes indexed message lookups across conversations.
 type MessageSearchFilter struct {
@@ -23,14 +30,18 @@ type MessageSearchFilter struct {
 	ChatID             string
 	SessionID          string
 	IncludeComparisons bool
+	IncludeArchived    bool
 	ExcludeRunID       string
 	Kind               string // "", "main", "topic", "comparison"
+	BeforePosition     int64
+	Literal            bool // true for in-conversation literal find
 }
 
 // IndexedMessage is a single user or assistant text message extracted from a Run.
 type IndexedMessage struct {
 	RunID        string
 	ChatID       string
+	AgentID      string
 	SessionID    string
 	SessionKind  string
 	ItemID       string
@@ -38,7 +49,17 @@ type IndexedMessage struct {
 	Status       string
 	CreatedAt    string
 	ComparisonID string
+	Position     int64
 	Text         string
+}
+
+// SearchIndexStatus summarizes health checks of the message and note FTS5 indexes.
+type SearchIndexStatus struct {
+	OK           bool   `json:"ok"`
+	MessageRows  int64  `json:"messageRows"`
+	NoteRows     int64  `json:"noteRows"`
+	IndexVersion string `json:"indexVersion"`
+	Detail       string `json:"detail,omitempty"`
 }
 
 type runMessageRow struct {
@@ -80,6 +101,15 @@ func searchableRunStatus(status string) bool {
 	}
 }
 
+func terminalRunStatus(status string) bool {
+	switch status {
+	case "completed", "failed", "interrupted", "paused":
+		return true
+	default:
+		return false
+	}
+}
+
 func searchableRun(run model.Run) bool {
 	return !run.Superseded && searchableRunStatus(run.Status)
 }
@@ -97,16 +127,17 @@ func extractRunMessages(run model.Run) []runMessageRow {
 			})
 		}
 	}
+	terminal := terminalRunStatus(run.Status)
 	add("", "user", run.CreatedAt, run.Input)
 	for _, item := range run.Items {
 		switch {
-		case item.Kind == "user" && item.Message != nil && item.Status == "completed":
+		case item.Kind == "user" && item.Message != nil && (item.Status == "completed" || (terminal && item.Status != "cancelled" && item.Status != "running")):
 			createdAt := item.Message.CreatedAt
 			if createdAt == "" {
 				createdAt = run.CreatedAt
 			}
 			add(item.ID, "user", createdAt, item.Message.Input)
-		case item.Kind == "text" && item.Status == "completed":
+		case item.Kind == "text" && (item.Status == "completed" || (terminal && item.Status != "cancelled" && item.Status != "running")):
 			add(item.ID, "assistant", run.CreatedAt, item.Text)
 		}
 	}
@@ -126,32 +157,48 @@ func extractPayloadMessages(run runSearchPayload) []runMessageRow {
 			})
 		}
 	}
+	terminal := terminalRunStatus(run.Status)
 	add("", "user", run.CreatedAt, run.Input)
 	for _, item := range run.Items {
 		switch {
-		case item.Kind == "user" && item.Message != nil && item.Status == "completed":
+		case item.Kind == "user" && item.Message != nil && (item.Status == "completed" || (terminal && item.Status != "cancelled" && item.Status != "running")):
 			createdAt := item.Message.CreatedAt
 			if createdAt == "" {
 				createdAt = run.CreatedAt
 			}
 			add(item.ID, "user", createdAt, item.Message.Input)
-		case item.Kind == "text" && item.Status == "completed":
+		case item.Kind == "text" && (item.Status == "completed" || (terminal && item.Status != "cancelled" && item.Status != "running")):
 			add(item.ID, "assistant", run.CreatedAt, item.Text)
 		}
 	}
 	return rows
 }
 
+func extractPayloadItemText(payload *runSearchPayload, itemID string) string {
+	if payload == nil {
+		return ""
+	}
+	if itemID == "" {
+		return payload.Input
+	}
+	for i := range payload.Items {
+		item := &payload.Items[i]
+		if item.ID != itemID {
+			continue
+		}
+		if item.Kind == "user" && item.Message != nil {
+			return item.Message.Input
+		}
+		if item.Kind == "text" {
+			return item.Text
+		}
+	}
+	return ""
+}
+
 const messageSearchTriggersSQL = `
-CREATE TRIGGER IF NOT EXISTS run_messages_ai AFTER INSERT ON run_messages BEGIN
-  INSERT INTO run_messages_fts(rowid, text) VALUES (new.id, new.text);
-END;
 CREATE TRIGGER IF NOT EXISTS run_messages_ad AFTER DELETE ON run_messages BEGIN
-  INSERT INTO run_messages_fts(run_messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
-END;
-CREATE TRIGGER IF NOT EXISTS run_messages_au AFTER UPDATE OF text ON run_messages BEGIN
-  INSERT INTO run_messages_fts(run_messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
-  INSERT INTO run_messages_fts(rowid, text) VALUES (new.id, new.text);
+  DELETE FROM run_messages_fts WHERE rowid = old.id;
 END;
 CREATE TRIGGER IF NOT EXISTS runs_bd_messages BEFORE DELETE ON runs BEGIN
   DELETE FROM run_messages WHERE run_id = old.id;
@@ -171,7 +218,6 @@ CREATE TABLE IF NOT EXISTS run_messages (
   status TEXT NOT NULL,
   created_at TEXT NOT NULL,
   comparison_id TEXT NOT NULL DEFAULT '',
-  text TEXT NOT NULL,
   UNIQUE(run_id, ordinal)
 );
 CREATE INDEX IF NOT EXISTS run_messages_position ON run_messages(position DESC, ordinal DESC);
@@ -181,40 +227,96 @@ CREATE INDEX IF NOT EXISTS run_messages_session_position ON run_messages(session
 CREATE INDEX IF NOT EXISTS comparison_sessions_chat ON sessions(json_extract(data,'$.comparison.chatId'))
   WHERE json_type(data,'$.comparison')='object';
 CREATE VIRTUAL TABLE IF NOT EXISTS run_messages_fts USING fts5(
-  text,
-  content='run_messages',
-  content_rowid='id',
-  tokenize='trigram'
+  terms,
+  content='',
+  contentless_delete=1,
+  tokenize='unicode61 remove_diacritics 2'
 );`
 
-func initMessageSearchTx(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, messageSearchDDL); err != nil {
+const messageSearchTuningSQL = `
+INSERT INTO run_messages_fts(run_messages_fts, rank) SELECT 'hashsize', 4194304 WHERE NOT EXISTS (SELECT 1 FROM run_messages_fts_config WHERE k='hashsize' AND v=4194304);
+INSERT INTO run_messages_fts(run_messages_fts, rank) SELECT 'automerge', 8 WHERE NOT EXISTS (SELECT 1 FROM run_messages_fts_config WHERE k='automerge' AND v=8);`
+
+// initUnifiedSearchFreshTx initializes message and note search tables on a fresh database.
+func initUnifiedSearchFreshTx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, messageSearchDDL+messageSearchTriggersSQL+noteSearchDDL); err != nil {
 		return err
 	}
-	var done string
-	if err := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", messageSearchIndexedFlag).Scan(&done); err == nil && done == "1" {
-		_, err := tx.ExecContext(ctx, messageSearchTriggersSQL)
-		return err
-	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if _, err := tx.ExecContext(ctx, messageSearchTuningSQL+noteSearchTuningSQL); err != nil {
 		return err
 	}
-	// Drop triggers before bulk backfill so FTS5 is built in a single compact
-	// rebuild pass instead of per-row segment merges.
+	_, err := tx.ExecContext(ctx, "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+		messageSearchIndexedFlag, messageSearchSchemaVersion)
+	return err
+}
+
+// initMessageSearchV7Tx ensures the run_messages table exists for intermediate
+// migrations (v7..v21); full FTS5 indexing runs once in migration v22.
+func initMessageSearchV7Tx(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS run_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  ordinal INTEGER NOT NULL,
+  item_id TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  comparison_id TEXT NOT NULL DEFAULT '',
+  UNIQUE(run_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS comparison_sessions_chat ON sessions(json_extract(data,'$.comparison.chatId'))
+  WHERE json_type(data,'$.comparison')='object';`)
+	return err
+}
+
+// migrateUnifiedSearchV22 rebuilds run_messages (dropping redundant text storage)
+// and creates the unified contentless FTS5 indexes for messages and notes.
+func migrateUnifiedSearchV22(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `
 DROP TRIGGER IF EXISTS run_messages_ai;
 DROP TRIGGER IF EXISTS run_messages_ad;
 DROP TRIGGER IF EXISTS run_messages_au;
 DROP TRIGGER IF EXISTS runs_bd_messages;
-DELETE FROM run_messages;`); err != nil {
+DROP TABLE IF EXISTS run_messages_fts;
+DROP TABLE IF EXISTS run_messages;`); err != nil {
 		return err
 	}
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO run_messages(
-  run_id, session_id, chat_id, agent_id, position, ordinal, item_id, role, status, created_at, comparison_id, text
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
+	if _, err := tx.ExecContext(ctx, messageSearchDDL+noteSearchDDL); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, messageSearchTuningSQL+noteSearchTuningSQL); err != nil {
+		return err
+	}
+	if err := backfillMessageSearchTx(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, messageSearchTriggersSQL); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+		messageSearchIndexedFlag, messageSearchSchemaVersion)
+	return err
+}
+
+func backfillMessageSearchTx(ctx context.Context, tx *sql.Tx) error {
+	msgStmt, err := tx.PrepareContext(ctx, `INSERT INTO run_messages(
+  run_id, session_id, chat_id, agent_id, position, ordinal, item_id, role, status, created_at, comparison_id
+) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
+	defer msgStmt.Close()
+
+	ftsStmt, err := tx.PrepareContext(ctx, `INSERT INTO run_messages_fts(rowid, terms) VALUES(?,?)`)
+	if err != nil {
+		return err
+	}
+	defer ftsStmt.Close()
 
 	type rawRow struct {
 		sequence  int64
@@ -226,14 +328,26 @@ DELETE FROM run_messages;`); err != nil {
 		status    string
 		data      string
 	}
-	const batchSize = 200
+	const batchSize = 500
+	var lastPos int64
 	var lastSeq int64
+	hasCursor := false
 	for {
-		rows, err := tx.QueryContext(ctx, `SELECT sequence, position, id, session_id, chat_id, agent_id, status, data
+		var rows *sql.Rows
+		if !hasCursor {
+			rows, err = tx.QueryContext(ctx, `SELECT sequence, position, id, session_id, chat_id, agent_id, status, data
 FROM runs
-WHERE sequence > ? AND position IS NOT NULL AND status NOT IN ('queued','steering','steered','cancelled')
-ORDER BY sequence ASC
-LIMIT ?`, lastSeq, batchSize)
+WHERE position IS NOT NULL AND status NOT IN ('queued','steering','steered','cancelled')
+ORDER BY position ASC, sequence ASC
+LIMIT ?`, batchSize)
+		} else {
+			rows, err = tx.QueryContext(ctx, `SELECT sequence, position, id, session_id, chat_id, agent_id, status, data
+FROM runs
+WHERE position IS NOT NULL AND status NOT IN ('queued','steering','steered','cancelled')
+  AND (position > ? OR (position = ? AND sequence > ?))
+ORDER BY position ASC, sequence ASC
+LIMIT ?`, lastPos, lastPos, lastSeq, batchSize)
+		}
 		if err != nil {
 			return err
 		}
@@ -257,7 +371,7 @@ LIMIT ?`, lastSeq, batchSize)
 			break
 		}
 		for _, row := range batch {
-			lastSeq = row.sequence
+			lastPos, lastSeq, hasCursor = row.position, row.sequence, true
 			var payload runSearchPayload
 			if err := json.Unmarshal([]byte(row.data), &payload); err != nil {
 				return err
@@ -265,12 +379,23 @@ LIMIT ?`, lastSeq, batchSize)
 			if payload.Superseded || !searchableRunStatus(row.status) {
 				continue
 			}
+			payload.Status = row.status
 			for _, msg := range extractPayloadMessages(payload) {
-				if _, err := stmt.Exec(
+				res, err := msgStmt.Exec(
 					row.runID, row.sessionID, row.chatID, row.agentID, row.position,
-					msg.ordinal, msg.itemID, msg.role, row.status, msg.createdAt, payload.ComparisonID, msg.text,
-				); err != nil {
+					msg.ordinal, msg.itemID, msg.role, row.status, msg.createdAt, payload.ComparisonID,
+				)
+				if err != nil {
 					return err
+				}
+				rowID, err := res.LastInsertId()
+				if err != nil {
+					return err
+				}
+				if terms := TokenizeSearchText(msg.text); terms != "" {
+					if _, err := ftsStmt.Exec(rowID, terms); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -278,25 +403,75 @@ LIMIT ?`, lastSeq, batchSize)
 			break
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO run_messages_fts(run_messages_fts) VALUES('rebuild')`); err != nil {
-		return err
+	return nil
+}
+
+// VerifySearchIndex checks FTS5 structural integrity and returns index counts.
+func (s *Store) VerifySearchIndex(ctx context.Context) (SearchIndexStatus, error) {
+	status := SearchIndexStatus{IndexVersion: messageSearchSchemaVersion}
+	if s == nil || s.DB == nil {
+		status.Detail = "database unavailable"
+		return status, nil
 	}
-	if _, err := tx.ExecContext(ctx, messageSearchTriggersSQL); err != nil {
-		return err
+	db := s.ReadDB()
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM run_messages").Scan(&status.MessageRows); err != nil {
+		status.Detail = err.Error()
+		return status, err
 	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO settings(key,value) VALUES(?,'1') ON CONFLICT(key) DO UPDATE SET value='1'", messageSearchIndexedFlag)
-	return err
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM note_search_docs").Scan(&status.NoteRows); err != nil {
+		status.Detail = err.Error()
+		return status, err
+	}
+	if _, err := s.DB.ExecContext(ctx, "INSERT INTO run_messages_fts(run_messages_fts) VALUES('integrity-check')"); err != nil {
+		status.Detail = fmt.Sprintf("run_messages_fts integrity-check failed: %v", err)
+		return status, nil
+	}
+	if _, err := s.DB.ExecContext(ctx, "INSERT INTO note_search_fts(note_search_fts) VALUES('integrity-check')"); err != nil {
+		status.Detail = fmt.Sprintf("note_search_fts integrity-check failed: %v", err)
+		return status, nil
+	}
+	status.OK = true
+	status.Detail = fmt.Sprintf("messages=%d notes=%d", status.MessageRows, status.NoteRows)
+	return status, nil
+}
+
+// RebuildSearchIndex atomically clears and backfills run_messages and run_messages_fts.
+func (s *Store) RebuildSearchIndex(ctx context.Context) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+DROP TRIGGER IF EXISTS run_messages_ad;
+DROP TRIGGER IF EXISTS runs_bd_messages;
+DELETE FROM run_messages;
+INSERT INTO run_messages_fts(run_messages_fts) VALUES('delete-all');`); err != nil {
+			return err
+		}
+		if err := backfillMessageSearchTx(ctx, tx); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, messageSearchTriggersSQL)
+		return err
+	})
 }
 
 func insertRunMessages(tx *sql.Tx, run model.Run, position int64, msgs []runMessageRow) error {
 	for _, msg := range msgs {
-		if _, err := tx.Exec(`INSERT INTO run_messages(
-  run_id, session_id, chat_id, agent_id, position, ordinal, item_id, role, status, created_at, comparison_id, text
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		res, err := tx.Exec(`INSERT INTO run_messages(
+  run_id, session_id, chat_id, agent_id, position, ordinal, item_id, role, status, created_at, comparison_id
+) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 			run.ID, run.SessionID, run.ChatID, run.AgentID, position,
-			msg.ordinal, msg.itemID, msg.role, run.Status, msg.createdAt, run.ComparisonID, msg.text,
-		); err != nil {
+			msg.ordinal, msg.itemID, msg.role, run.Status, msg.createdAt, run.ComparisonID,
+		)
+		if err != nil {
 			return err
+		}
+		rowID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if terms := TokenizeSearchText(msg.text); terms != "" {
+			if _, err := tx.Exec("INSERT INTO run_messages_fts(rowid, terms) VALUES(?,?)", rowID, terms); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -342,7 +517,7 @@ func syncRunMessages(tx *sql.Tx, previous, run model.Run) error {
 		if !metaChanged {
 			return nil
 		}
-		// Does not modify text, so run_messages_au does not touch FTS5.
+		// Metadata-only update: FTS5 rows stay untouched.
 		_, err := tx.Exec(
 			"UPDATE run_messages SET session_id=?, chat_id=?, agent_id=?, position=?, status=?, comparison_id=? WHERE run_id=?",
 			run.SessionID, run.ChatID, run.AgentID, position, run.Status, run.ComparisonID, run.ID,
@@ -373,19 +548,6 @@ func deleteSupersededRunMessages(tx *sql.Tx, from model.Run) error {
 	return err
 }
 
-func ftsTrigramPhrase(query string) string {
-	return `"` + strings.ReplaceAll(query, `"`, `""`) + `"`
-}
-
-func hasNonASCIICasedRune(s string) bool {
-	for _, r := range s {
-		if r >= utf8.RuneSelf && (unicode.ToLower(r) != r || unicode.ToUpper(r) != r) {
-			return true
-		}
-	}
-	return false
-}
-
 func appendKindClause(b *strings.Builder, kind string) {
 	switch kind {
 	case "main":
@@ -397,143 +559,291 @@ func appendKindClause(b *strings.Builder, kind string) {
 	}
 }
 
+func comparisonSessionsForChat(ctx context.Context, q Queryer, chatID string) ([]string, error) {
+	return scanStringColumn(ctx, q,
+		`SELECT id FROM sessions WHERE json_type(data,'$.comparison')='object' AND json_extract(data,'$.comparison.chatId')=?`,
+		chatID,
+	)
+}
+
+func appendScopeClauses(b *strings.Builder, args *[]any, filter MessageSearchFilter, compSessions []string) {
+	appendKindClause(b, filter.Kind)
+	if !filter.IncludeArchived {
+		b.WriteString(" AND json_extract(a.data,'$.archived') IS NOT 1")
+	}
+	if filter.AgentID != "" {
+		b.WriteString(" AND c.agent_id=?")
+		*args = append(*args, filter.AgentID)
+	}
+	if filter.SessionID != "" {
+		b.WriteString(" AND m.session_id=?")
+		*args = append(*args, filter.SessionID)
+	}
+	if filter.ChatID != "" {
+		if !filter.IncludeComparisons || len(compSessions) == 0 {
+			b.WriteString(" AND m.chat_id=?")
+			*args = append(*args, filter.ChatID)
+		} else {
+			b.WriteString(" AND (m.chat_id=? OR m.session_id IN (")
+			*args = append(*args, filter.ChatID)
+			for i, id := range compSessions {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('?')
+				*args = append(*args, id)
+			}
+			b.WriteString("))")
+		}
+	}
+	if filter.ExcludeRunID != "" {
+		b.WriteString(" AND m.run_id<>?")
+		*args = append(*args, filter.ExcludeRunID)
+	}
+	if filter.BeforePosition > 0 {
+		b.WriteString(" AND m.position<?")
+		*args = append(*args, filter.BeforePosition)
+	}
+}
+
 // WalkSearchableMessages streams candidate messages matching filter in newest-first
-// conversation order using the concurrent ReadDB pool and FTS5 trigram index.
+// order using the concurrent ReadDB pool and bounded FTS5 paging.
+// When FTS5 returns zero candidates (e.g. pure punctuation or non-boundary
+// mid-word ASCII substring), it falls back to a bounded scan of recent messages.
 func (s *Store) WalkSearchableMessages(ctx context.Context, filter MessageSearchFilter, visit func(IndexedMessage) (bool, error)) error {
 	db := s.ReadDB()
-	query := filter.Query
-	useFTS := utf8.RuneCountInString(query) >= 3 && !strings.ContainsRune(query, 0)
+	parsed := ParseSearchQuery(filter.Query, filter.Literal)
+	ftsQuery := BuildFTSMatch(parsed)
 
-	var sqlText strings.Builder
-	var args []any
-	if useFTS {
-		sqlText.WriteString(`WITH hits AS MATERIALIZED (
-  SELECT m.id
-  FROM run_messages_fts f
-  JOIN run_messages m ON m.id = f.rowid
-  JOIN sessions s ON s.id = m.session_id
-  WHERE f.text MATCH ?`)
-		args = append(args, ftsTrigramPhrase(query))
-		appendKindClause(&sqlText, filter.Kind)
-		if filter.AgentID != "" {
-			sqlText.WriteString(" AND m.agent_id=?")
-			args = append(args, filter.AgentID)
+	var compSessions []string
+	if filter.ChatID != "" && filter.IncludeComparisons && filter.Kind != "main" {
+		var err error
+		compSessions, err = comparisonSessionsForChat(ctx, db, filter.ChatID)
+		if err != nil {
+			return err
 		}
-		if filter.SessionID != "" {
-			sqlText.WriteString(" AND m.session_id=?")
-			args = append(args, filter.SessionID)
-		}
-		if filter.ChatID != "" {
-			if filter.IncludeComparisons {
-				sqlText.WriteString(" AND (m.chat_id=? OR (json_type(s.data,'$.comparison')='object' AND json_extract(s.data,'$.comparison.chatId')=?))")
-				args = append(args, filter.ChatID, filter.ChatID)
-			} else {
-				sqlText.WriteString(" AND m.chat_id=?")
-				args = append(args, filter.ChatID)
-			}
-		}
-		if filter.ExcludeRunID != "" {
-			sqlText.WriteString(" AND m.run_id<>?")
-			args = append(args, filter.ExcludeRunID)
-		}
-		sqlText.WriteString(`
-  ORDER BY m.position DESC, m.run_id DESC, m.ordinal DESC
-)
-SELECT m.run_id, m.chat_id, m.session_id, s.kind, m.item_id, m.role, m.status, m.created_at, m.comparison_id, m.text
-FROM hits
-CROSS JOIN run_messages m ON m.id = hits.id
-CROSS JOIN sessions s ON s.id = m.session_id`)
-	} else {
-		var compSessions []string
-		if filter.ChatID != "" && filter.IncludeComparisons && filter.Kind != "main" {
-			cRows, err := db.QueryContext(ctx,
-				`SELECT id FROM sessions WHERE json_type(data,'$.comparison')='object' AND json_extract(data,'$.comparison.chatId')=?`,
-				filter.ChatID,
-			)
-			if err != nil {
-				return err
-			}
-			for cRows.Next() {
-				var id string
-				if err := cRows.Scan(&id); err != nil {
-					cRows.Close()
-					return err
-				}
-				compSessions = append(compSessions, id)
-			}
-			if err := cRows.Err(); err != nil {
-				cRows.Close()
-				return err
-			}
-			if err := cRows.Close(); err != nil {
-				return err
-			}
-		}
-		sqlText.WriteString(`SELECT m.run_id, m.chat_id, m.session_id, s.kind, m.item_id, m.role, m.status, m.created_at, m.comparison_id, m.text
-FROM run_messages m
-JOIN sessions s ON s.id = m.session_id
-WHERE 1=1`)
-		appendKindClause(&sqlText, filter.Kind)
-		if filter.AgentID != "" {
-			sqlText.WriteString(" AND m.agent_id=?")
-			args = append(args, filter.AgentID)
-		}
-		if filter.SessionID != "" {
-			sqlText.WriteString(" AND m.session_id=?")
-			args = append(args, filter.SessionID)
-		}
-		if filter.ChatID != "" {
-			if len(compSessions) == 0 {
-				sqlText.WriteString(" AND m.chat_id=?")
-				args = append(args, filter.ChatID)
-			} else {
-				sqlText.WriteString(" AND (m.chat_id=? OR m.session_id IN (")
-				args = append(args, filter.ChatID)
-				for i, id := range compSessions {
-					if i > 0 {
-						sqlText.WriteByte(',')
-					}
-					sqlText.WriteByte('?')
-					args = append(args, id)
-				}
-				sqlText.WriteString("))")
-			}
-		}
-		if filter.ExcludeRunID != "" {
-			sqlText.WriteString(" AND m.run_id<>?")
-			args = append(args, filter.ExcludeRunID)
-		}
-		if query != "" && !strings.ContainsRune(query, 0) && !hasNonASCIICasedRune(query) {
-			if strings.ToLower(query) == strings.ToUpper(query) {
-				sqlText.WriteString(" AND instr(m.text, ?) > 0")
-				args = append(args, query)
-			} else {
-				sqlText.WriteString(" AND instr(lower(m.text), ?) > 0")
-				args = append(args, strings.ToLower(query))
-			}
-		}
-		sqlText.WriteString(" ORDER BY m.position DESC, m.ordinal DESC")
 	}
 
-	rows, err := db.QueryContext(ctx, sqlText.String(), args...)
+	if ftsQuery != "" {
+		matchedAny, err := s.walkMessagesFTS(ctx, db, filter, compSessions, ftsQuery, visit)
+		if err != nil || matchedAny {
+			return err
+		}
+		// Zero FTS5 hits: fall back to a bounded recent scan so arbitrary
+		// non-boundary substrings (e.g. "calhost" for "localhost") still resolve.
+		return s.walkMessagesBoundedScan(ctx, db, filter, compSessions, visit)
+	}
+	return s.walkMessagesBoundedScan(ctx, db, filter, compSessions, visit)
+}
+
+func (s *Store) walkMessagesFTS(
+	ctx context.Context,
+	db *sql.DB,
+	filter MessageSearchFilter,
+	compSessions []string,
+	ftsQuery string,
+	visit func(IndexedMessage) (bool, error),
+) (bool, error) {
+	scoped := filter.AgentID != "" || filter.ChatID != "" || filter.SessionID != "" || filter.Kind != ""
+	var (
+		cursorRowID  int64
+		cursorPos    int64
+		cursorOrd    int
+		hasCursor    bool
+		scannedTotal int
+		matchedAny   bool
+	)
+
+	for scannedTotal < maxGlobalFTSCandidates {
+		if err := ctx.Err(); err != nil {
+			return matchedAny, err
+		}
+		pageLimit := min(defaultFTSPageSize, maxGlobalFTSCandidates-scannedTotal)
+		var sqlText strings.Builder
+		var args []any
+
+		if !scoped {
+			// Global search: read FTS5 posting list backwards in docid order with a
+			// strict LIMIT so hot keywords never materialize the full database.
+			sqlText.WriteString(`WITH page AS MATERIALIZED (
+  SELECT rowid AS id
+  FROM run_messages_fts
+  WHERE terms MATCH ?`)
+			args = append(args, ftsQuery)
+			if hasCursor {
+				sqlText.WriteString(" AND rowid < ?")
+				args = append(args, cursorRowID)
+			}
+			sqlText.WriteString(`
+  ORDER BY rowid DESC
+  LIMIT ?
+)
+SELECT m.id, m.run_id, m.chat_id, c.agent_id, m.session_id, s.kind, m.item_id, m.role, m.status, m.created_at, m.comparison_id, m.position,
+  CASE WHEN m.item_id='' THEN COALESCE(json_extract(r.data,'$.input'),'') ELSE r.data END
+FROM page
+CROSS JOIN run_messages m ON m.id = page.id
+JOIN runs r ON r.id = m.run_id
+JOIN sessions s ON s.id = m.session_id
+JOIN chats c ON c.id = m.chat_id
+JOIN agents a ON a.id = c.agent_id
+WHERE 1=1`)
+			args = append(args, pageLimit)
+			appendScopeClauses(&sqlText, &args, filter, compSessions)
+			sqlText.WriteString(" ORDER BY m.position DESC, m.run_id DESC, m.ordinal DESC")
+		} else {
+			// Scoped search (agent/chat/session/kind): filter before LIMIT so older
+			// scoped matches are never crowded out by newer unrelated hits.
+			sqlText.WriteString(`SELECT m.id, m.run_id, m.chat_id, c.agent_id, m.session_id, s.kind, m.item_id, m.role, m.status, m.created_at, m.comparison_id, m.position,
+  CASE WHEN m.item_id='' THEN COALESCE(json_extract(r.data,'$.input'),'') ELSE r.data END
+FROM run_messages_fts f
+JOIN run_messages m ON m.id = f.rowid
+JOIN runs r ON r.id = m.run_id
+JOIN sessions s ON s.id = m.session_id
+JOIN chats c ON c.id = m.chat_id
+JOIN agents a ON a.id = c.agent_id
+WHERE f.terms MATCH ?`)
+			args = append(args, ftsQuery)
+			appendScopeClauses(&sqlText, &args, filter, compSessions)
+			if hasCursor {
+				sqlText.WriteString(" AND (m.position < ? OR (m.position = ? AND (m.ordinal < ? OR (m.ordinal = ? AND m.id < ?))))")
+				args = append(args, cursorPos, cursorPos, cursorOrd, cursorOrd, cursorRowID)
+			}
+			sqlText.WriteString(" ORDER BY m.position DESC, m.ordinal DESC, m.id DESC LIMIT ?")
+			args = append(args, pageLimit)
+		}
+
+		batch, minRowID, lastPos, lastOrd, lastID, rawCount, err := queryMessageBatch(ctx, db, sqlText.String(), args)
+		if err != nil {
+			return matchedAny, err
+		}
+		if rawCount == 0 {
+			break
+		}
+		scannedTotal += rawCount
+		for _, msg := range batch {
+			matchedAny = true
+			more, err := visit(msg)
+			if err != nil {
+				return matchedAny, err
+			}
+			if !more {
+				return matchedAny, nil
+			}
+		}
+		if rawCount < pageLimit {
+			break
+		}
+		if !scoped {
+			// Check the actual minimum rowid in the FTS page (even if some rows
+			// in that page were filtered out by archived/beforePosition).
+			var pageMin sql.NullInt64
+			if hasCursor {
+				_ = db.QueryRowContext(ctx, `SELECT MIN(id) FROM (SELECT rowid AS id FROM run_messages_fts WHERE terms MATCH ? AND rowid < ? ORDER BY rowid DESC LIMIT ?)`,
+					ftsQuery, cursorRowID, pageLimit).Scan(&pageMin)
+			} else {
+				_ = db.QueryRowContext(ctx, `SELECT MIN(id) FROM (SELECT rowid AS id FROM run_messages_fts WHERE terms MATCH ? ORDER BY rowid DESC LIMIT ?)`,
+					ftsQuery, pageLimit).Scan(&pageMin)
+			}
+			if !pageMin.Valid || (hasCursor && pageMin.Int64 >= cursorRowID) {
+				if minRowID == 0 || (hasCursor && minRowID >= cursorRowID) {
+					break
+				}
+				cursorRowID = minRowID
+			} else {
+				cursorRowID = pageMin.Int64
+			}
+		} else {
+			cursorPos, cursorOrd, cursorRowID = lastPos, lastOrd, lastID
+		}
+		hasCursor = true
+	}
+	return matchedAny, nil
+}
+
+func (s *Store) walkMessagesBoundedScan(
+	ctx context.Context,
+	db *sql.DB,
+	filter MessageSearchFilter,
+	compSessions []string,
+	visit func(IndexedMessage) (bool, error),
+) error {
+	var sqlText strings.Builder
+	var args []any
+	sqlText.WriteString(`SELECT m.id, m.run_id, m.chat_id, c.agent_id, m.session_id, s.kind, m.item_id, m.role, m.status, m.created_at, m.comparison_id, m.position,
+  CASE WHEN m.item_id='' THEN COALESCE(json_extract(r.data,'$.input'),'') ELSE r.data END
+FROM run_messages m
+JOIN runs r ON r.id = m.run_id
+JOIN sessions s ON s.id = m.session_id
+JOIN chats c ON c.id = m.chat_id
+JOIN agents a ON a.id = c.agent_id
+WHERE 1=1`)
+	appendScopeClauses(&sqlText, &args, filter, compSessions)
+	sqlText.WriteString(" ORDER BY m.position DESC, m.ordinal DESC LIMIT ?")
+	args = append(args, boundedFallbackScanLimit)
+
+	batch, _, _, _, _, _, err := queryMessageBatch(ctx, db, sqlText.String(), args)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var msg IndexedMessage
-		if err := rows.Scan(
-			&msg.RunID, &msg.ChatID, &msg.SessionID, &msg.SessionKind,
-			&msg.ItemID, &msg.Role, &msg.Status, &msg.CreatedAt, &msg.ComparisonID, &msg.Text,
-		); err != nil {
-			return err
-		}
+	for _, msg := range batch {
 		more, err := visit(msg)
 		if !more || err != nil {
 			return err
 		}
 	}
-	return rows.Err()
+	return nil
+}
+
+func queryMessageBatch(
+	ctx context.Context,
+	q Queryer,
+	query string,
+	args []any,
+) (batch []IndexedMessage, minRowID int64, lastPos int64, lastOrd int, lastID int64, rawCount int, err error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, 0, 0, 0, 0, 0, err
+	}
+	defer rows.Close()
+
+	payloadCache := map[string]*runSearchPayload{}
+	for rows.Next() {
+		var (
+			rowID   int64
+			msg     IndexedMessage
+			rawText string
+		)
+		if err := rows.Scan(
+			&rowID, &msg.RunID, &msg.ChatID, &msg.AgentID, &msg.SessionID, &msg.SessionKind,
+			&msg.ItemID, &msg.Role, &msg.Status, &msg.CreatedAt, &msg.ComparisonID, &msg.Position,
+			&rawText,
+		); err != nil {
+			return nil, 0, 0, 0, 0, 0, err
+		}
+		rawCount++
+		if minRowID == 0 || rowID < minRowID {
+			minRowID = rowID
+		}
+		lastPos, lastID = msg.Position, rowID
+		if msg.ItemID == "" {
+			msg.Text = rawText
+		} else {
+			payload, ok := payloadCache[msg.RunID]
+			if !ok {
+				var p runSearchPayload
+				if json.Unmarshal([]byte(rawText), &p) == nil {
+					payload = &p
+				}
+				payloadCache[msg.RunID] = payload
+			}
+			msg.Text = extractPayloadItemText(payload, msg.ItemID)
+		}
+		if strings.TrimSpace(msg.Text) == "" {
+			continue
+		}
+		batch = append(batch, msg)
+	}
+	return batch, minRowID, lastPos, lastOrd, lastID, rawCount, rows.Err()
 }
 
 // SessionFindCandidateSet holds the candidate items for in-session text find.
@@ -552,19 +862,6 @@ type ChatFindCandidate struct {
 	ReplyCount  int
 	Comparison  *model.Comparison
 	CompRuns    []model.Run
-}
-
-func appendShortTextFilter(b *strings.Builder, args *[]any, query string) {
-	if query == "" || strings.ContainsRune(query, 0) || hasNonASCIICasedRune(query) {
-		return
-	}
-	if strings.ToLower(query) == strings.ToUpper(query) {
-		b.WriteString(" AND instr(m.text, ?) > 0")
-		*args = append(*args, query)
-	} else {
-		b.WriteString(" AND instr(lower(m.text), ?) > 0")
-		*args = append(*args, strings.ToLower(query))
-	}
 }
 
 func scanStringColumn(ctx context.Context, q Queryer, query string, args ...any) ([]string, error) {
@@ -683,26 +980,29 @@ ORDER BY position ASC LIMIT 1`, sessionID).Scan(&firstID); err == nil {
 		}
 	}
 
-	useFTS := utf8.RuneCountInString(query) >= 3 && !strings.ContainsRune(query, 0)
-	var b strings.Builder
-	var args []any
-	if useFTS {
-		b.WriteString(`SELECT DISTINCT m.run_id
+	parsed := ParseSearchQuery(query, true)
+	ftsQuery := BuildFTSMatch(parsed)
+	var indexedIDs []string
+	if ftsQuery != "" {
+		indexedIDs, err = scanStringColumn(ctx, tx, `SELECT DISTINCT m.run_id
 FROM run_messages_fts f
 JOIN run_messages m ON m.id = f.rowid
-WHERE f.text MATCH ? AND m.session_id=?`)
-		args = append(args, ftsTrigramPhrase(query), sessionID)
-	} else {
-		b.WriteString(`SELECT DISTINCT m.run_id
-FROM run_messages m
-WHERE m.session_id=?`)
-		args = append(args, sessionID)
-		appendShortTextFilter(&b, &args, query)
+WHERE f.terms MATCH ? AND m.session_id=?`, ftsQuery, sessionID)
+		if err != nil {
+			return out, err
+		}
 	}
-	indexedIDs, err := scanStringColumn(ctx, tx, b.String(), args...)
-	if err != nil {
-		return out, err
+	// Literal find fallback: if FTS5 had no tokens (e.g. "->") or returned 0 hits
+	// (e.g. non-boundary substring like "calhost"), scan this session's recent runs.
+	if ftsQuery == "" || len(indexedIDs) == 0 {
+		indexedIDs, err = scanStringColumn(ctx, tx, `SELECT id FROM runs
+WHERE session_id=? AND position IS NOT NULL AND status NOT IN ('queued','steering','steered','cancelled')
+ORDER BY position DESC LIMIT ?`, sessionID, conversationFallbackLimit)
+		if err != nil {
+			return out, err
+		}
 	}
+
 	liveIDs, err := scanStringColumn(ctx, tx, `SELECT id FROM runs
 WHERE session_id=? AND position IS NOT NULL AND (
   status IN ('starting','running','waiting_user','paused')
@@ -750,30 +1050,31 @@ func (s *Store) ChatFindCandidates(ctx context.Context, chatID, query string) ([
 		return nil, err
 	}
 
-	useFTS := utf8.RuneCountInString(query) >= 3 && !strings.ContainsRune(query, 0)
+	parsed := ParseSearchQuery(query, true)
+	ftsQuery := BuildFTSMatch(parsed)
 	var candidates []ChatFindCandidate
 
 	// 1. Main timeline runs.
-	var mainSQL strings.Builder
-	var mainArgs []any
-	if useFTS {
-		mainSQL.WriteString(`SELECT DISTINCT m.run_id
+	var mainIndexedIDs []string
+	if ftsQuery != "" {
+		mainIndexedIDs, err = scanStringColumn(ctx, tx, `SELECT DISTINCT m.run_id
 FROM run_messages_fts f
 JOIN run_messages m ON m.id = f.rowid
 JOIN sessions s ON s.id = m.session_id
-WHERE f.text MATCH ? AND m.chat_id=? AND s.kind='main'`)
-		mainArgs = append(mainArgs, ftsTrigramPhrase(query), chatID)
-	} else {
-		mainSQL.WriteString(`SELECT DISTINCT m.run_id
-FROM run_messages m
-JOIN sessions s ON s.id = m.session_id
-WHERE m.chat_id=? AND s.kind='main'`)
-		mainArgs = append(mainArgs, chatID)
-		appendShortTextFilter(&mainSQL, &mainArgs, query)
+WHERE f.terms MATCH ? AND m.chat_id=? AND s.kind='main'`, ftsQuery, chatID)
+		if err != nil {
+			return nil, err
+		}
 	}
-	mainIndexedIDs, err := scanStringColumn(ctx, tx, mainSQL.String(), mainArgs...)
-	if err != nil {
-		return nil, err
+	if ftsQuery == "" || len(mainIndexedIDs) == 0 {
+		mainIndexedIDs, err = scanStringColumn(ctx, tx, `SELECT r.id
+FROM runs r JOIN sessions s ON s.id = r.session_id
+WHERE r.chat_id=? AND s.kind='main' AND r.position IS NOT NULL
+  AND r.status NOT IN ('queued','steering','steered','cancelled')
+ORDER BY r.position DESC LIMIT ?`, chatID, conversationFallbackLimit)
+		if err != nil {
+			return nil, err
+		}
 	}
 	mainLiveIDs, err := scanStringColumn(ctx, tx, `SELECT r.id
 FROM runs r JOIN sessions s ON s.id = r.session_id
@@ -809,29 +1110,28 @@ WHERE r.chat_id=? AND s.kind='main' AND r.position IS NOT NULL
 
 	// 2. Topic cards shown on the Main Chat timeline (excluding topics branched
 	// from a main turn via sourceRunId and comparison local sessions).
-	var topicSQL strings.Builder
-	var topicArgs []any
 	const topicTimelineCond = ` AND m.chat_id=? AND s.kind='topic'
   AND json_extract(s.data,'$.sourceRunId') IS NULL
   AND COALESCE(json_extract(s.data,'$.comparison.chatId'),'')!=m.chat_id`
-	if useFTS {
-		topicSQL.WriteString(`SELECT DISTINCT m.session_id
+	var topicIndexedIDs []string
+	if ftsQuery != "" {
+		topicIndexedIDs, err = scanStringColumn(ctx, tx, `SELECT DISTINCT m.session_id
 FROM run_messages_fts f
 JOIN run_messages m ON m.id = f.rowid
 JOIN sessions s ON s.id = m.session_id
-WHERE f.text MATCH ?` + topicTimelineCond)
-		topicArgs = append(topicArgs, ftsTrigramPhrase(query), chatID)
-	} else {
-		topicSQL.WriteString(`SELECT DISTINCT m.session_id
+WHERE f.terms MATCH ?`+topicTimelineCond, ftsQuery, chatID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if ftsQuery == "" || len(topicIndexedIDs) == 0 {
+		topicIndexedIDs, err = scanStringColumn(ctx, tx, `SELECT DISTINCT m.session_id
 FROM run_messages m
 JOIN sessions s ON s.id = m.session_id
-WHERE 1=1` + topicTimelineCond)
-		topicArgs = append(topicArgs, chatID)
-		appendShortTextFilter(&topicSQL, &topicArgs, query)
-	}
-	topicIndexedIDs, err := scanStringColumn(ctx, tx, topicSQL.String(), topicArgs...)
-	if err != nil {
-		return nil, err
+WHERE 1=1`+topicTimelineCond+` ORDER BY m.position DESC LIMIT ?`, chatID, conversationFallbackLimit)
+		if err != nil {
+			return nil, err
+		}
 	}
 	topicLiveIDs, err := scanStringColumn(ctx, tx, `SELECT DISTINCT r.session_id
 FROM runs r JOIN sessions s ON s.id = r.session_id

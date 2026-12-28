@@ -17,43 +17,89 @@ import (
 	"lever/internal/store"
 )
 
+const (
+	defaultMessageSearchLimit = 40
+	maxMessageSearchLimit     = 100
+	maxPreviewParagraphBytes  = 4096
+)
+
 var searchMarkdown = goldmark.New(goldmark.WithExtensions(markdownpreview.GFM))
+
+// MessageSearchOptions configures full-text message search across conversations.
+type MessageSearchOptions struct {
+	Query           string
+	AgentID         string
+	ChatID          string
+	Kind            string
+	Limit           int
+	BeforePosition  int64
+	IncludeArchived bool
+	// AllowChat, when non-nil, filters visible chats BEFORE limit truncation so
+	// unexposed or localOnly chats never crowd out visible matches.
+	AllowChat func(chatID string) bool
+}
 
 // SearchMessages returns the newest matching turns with one snippet per turn.
 // A Chat also covers the comparison replies shown in its timeline. A non-empty
 // kind keeps only main, topic, or comparison conversations.
 func (a *App) SearchMessages(ctx context.Context, query, agentID, chatID, kind string) ([]model.MessageMatch, error) {
+	return a.SearchMessagesWithOptions(ctx, MessageSearchOptions{
+		Query:   query,
+		AgentID: agentID,
+		ChatID:  chatID,
+		Kind:    kind,
+	})
+}
+
+// SearchMessagesWithOptions executes full-text message search with multi-term
+// AND matching, optional cursor/limit/archive controls, and pre-truncation
+// chat visibility filtering.
+func (a *App) SearchMessagesWithOptions(ctx context.Context, opts MessageSearchOptions) ([]model.MessageMatch, error) {
 	matches := []model.MessageMatch{}
-	query = strings.TrimSpace(query)
+	query := strings.TrimSpace(opts.Query)
 	if query == "" {
 		return matches, nil
 	}
 	if !utf8.ValidString(query) || utf8.RuneCountInString(query) > 256 {
 		return nil, invalid("Search query must be valid UTF-8 and at most 256 characters")
 	}
-	switch kind {
+	switch opts.Kind {
 	case "", "main", "topic", "comparison":
 	default:
 		return nil, invalid("Message kind must be main, topic, or comparison")
 	}
-	match := regexp.MustCompile("(?i)" + regexp.QuoteMeta(query))
-	const limit = 40
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = defaultMessageSearchLimit
+	} else if limit > maxMessageSearchLimit {
+		limit = maxMessageSearchLimit
+	}
+
+	parsed := store.ParseSearchQuery(query, false)
+	if len(parsed.Matchers) == 0 {
+		return matches, nil
+	}
+
 	// Emit at most one snippet per turn, and show a shared comparison prompt once.
 	seenRuns := map[string]bool{}
 	prompts := map[string]bool{}
-	chatAgents := map[string]string{}
 	err := a.Store.WalkSearchableMessages(ctx, store.MessageSearchFilter{
 		Query:              query,
-		AgentID:            agentID,
-		ChatID:             chatID,
+		AgentID:            opts.AgentID,
+		ChatID:             opts.ChatID,
 		IncludeComparisons: true,
-		Kind:               kind,
+		IncludeArchived:    opts.IncludeArchived,
+		Kind:               opts.Kind,
+		BeforePosition:     opts.BeforePosition,
 	}, func(message store.IndexedMessage) (bool, error) {
 		if seenRuns[message.RunID] {
 			return true, nil
 		}
-		hit := match.FindStringIndex(message.Text)
-		if hit == nil {
+		if opts.AllowChat != nil && !opts.AllowChat(message.ChatID) {
+			return true, nil
+		}
+		ok, spans := parsed.MatchesAll(message.Text)
+		if !ok {
 			return true, nil
 		}
 		if message.ComparisonID != "" && message.ItemID == "" {
@@ -64,7 +110,9 @@ func (a *App) SearchMessages(ctx context.Context, query, agentID, chatID, kind s
 			prompts[message.ComparisonID] = true
 		}
 		seenRuns[message.RunID] = true
-		start, end := messageSnippetBounds(message.Text, hit)
+
+		anchor := primaryHitSpan(spans)
+		start, end := messageSnippetBounds(message.Text, anchor[:])
 		snippet := message.Text[start:end]
 		if start > 0 {
 			snippet = "…" + snippet
@@ -72,18 +120,13 @@ func (a *App) SearchMessages(ctx context.Context, query, agentID, chatID, kind s
 		if end < len(message.Text) {
 			snippet += "…"
 		}
-		resolvedAgent := chatAgents[message.ChatID]
-		if resolvedAgent == "" {
-			_ = a.Store.DB.QueryRowContext(ctx, "SELECT agent_id FROM chats WHERE id=?", message.ChatID).Scan(&resolvedAgent)
-			chatAgents[message.ChatID] = resolvedAgent
-		}
 		result := model.MessageMatch{
-			AgentID:   resolvedAgent,
+			AgentID:   message.AgentID,
 			ChatID:    message.ChatID,
 			RunID:     message.RunID,
 			CreatedAt: message.CreatedAt,
 			Text:      snippet,
-			Preview:   markdownSearchPreview(message.Text, match),
+			Preview:   markdownSearchPreviewQuery(message.Text, parsed),
 		}
 		if message.SessionKind == "topic" {
 			result.TopicID = message.SessionID
@@ -97,15 +140,76 @@ func (a *App) SearchMessages(ctx context.Context, query, agentID, chatID, kind s
 	return matches, err
 }
 
+func primaryHitSpan(spans [][2]int) [2]int {
+	if len(spans) == 0 {
+		return [2]int{}
+	}
+	best := spans[0]
+	for _, s := range spans[1:] {
+		if s[0] < best[0] {
+			best = s
+		}
+	}
+	return best
+}
+
 func messageSnippetBounds(text string, hit []int) (int, int) {
 	return contextTextEnd(text, 0, max(0, hit[0]-80)), contextTextEnd(text, hit[1], 140)
 }
 
-// Parse the complete message so a clipped preview can start inside an emphasis
-// span or link. Keep only inline formatting and text in a search result.
+// extractPreviewWindow isolates the paragraph(s) around anchor so long messages
+// (tens or hundreds of KB) never pay for full-document Markdown rendering.
+func extractPreviewWindow(source string, anchor [2]int) string {
+	if len(source) <= maxPreviewParagraphBytes {
+		return source
+	}
+	half := maxPreviewParagraphBytes / 2
+	start := max(0, anchor[0]-half)
+	if start > 0 {
+		if para := strings.LastIndex(source[:anchor[0]], "\n\n"); para >= start {
+			start = para + 2
+		} else if nl := strings.IndexByte(source[start:anchor[0]], '\n'); nl >= 0 {
+			start += nl + 1
+		} else {
+			start = contextTextEnd(source, 0, start)
+		}
+	}
+	end := min(len(source), anchor[1]+half)
+	if end < len(source) {
+		if para := strings.Index(source[anchor[1]:end], "\n\n"); para >= 0 {
+			end = anchor[1] + para
+		} else {
+			end = contextTextEnd(source, anchor[1], end-anchor[1])
+		}
+	}
+	if start >= end {
+		return source
+	}
+	return source[start:end]
+}
+
+// markdownSearchPreview renders a single-pattern preview (preserved for tests).
 func markdownSearchPreview(source string, match *regexp.Regexp) []model.MessageMatchPart {
+	return markdownSearchPreviewQuery(source, store.ParsedSearchQuery{Matchers: []*regexp.Regexp{match}})
+}
+
+// markdownSearchPreviewQuery renders the local paragraph window around the match
+// so clipped previews preserve inline emphasis, code, and links while keeping
+// rendering O(window) instead of O(full document). All matched terms are highlighted.
+func markdownSearchPreviewQuery(source string, q store.ParsedSearchQuery) []model.MessageMatchPart {
+	if len(q.Matchers) == 0 {
+		return nil
+	}
+	window := source
+	if len(source) > maxPreviewParagraphBytes {
+		if ok, spans := q.MatchesAll(source); ok {
+			window = extractPreviewWindow(source, primaryHitSpan(spans))
+		} else if loc := q.Matchers[0].FindStringIndex(source); loc != nil {
+			window = extractPreviewWindow(source, [2]int{loc[0], loc[1]})
+		}
+	}
 	var rendered bytes.Buffer
-	if err := searchMarkdown.Convert([]byte(source), &rendered); err != nil {
+	if err := searchMarkdown.Convert([]byte(window), &rendered); err != nil {
 		return nil
 	}
 	type span struct {
@@ -144,7 +248,7 @@ func markdownSearchPreview(source string, match *regexp.Regexp) []model.MessageM
 			case "strong", "em", "del", "code", "a":
 				if kind == html.StartTagToken {
 					tags = append(tags, token.Data)
-				} else if kind == html.EndTagToken {
+				} else if kind == html.EndTagToken && len(tags) > 0 {
 					tags = tags[:len(tags)-1]
 				}
 			case "br", "hr", "td", "th":
@@ -159,26 +263,78 @@ func markdownSearchPreview(source string, match *regexp.Regexp) []model.MessageM
 		}
 	}
 	visible := strings.TrimSuffix(text.String(), " ")
-	hit := match.FindStringIndex(visible)
-	if hit == nil {
-		// A literal search can also hit markup, such as a link destination.
+	var rawHits [][2]int
+	for _, re := range q.Matchers {
+		loc := re.FindStringIndex(visible)
+		if loc == nil {
+			// A literal search can also hit markup, such as a link destination.
+			return nil
+		}
+		rawHits = append(rawHits, [2]int{loc[0], loc[1]})
+	}
+	if len(rawHits) == 0 {
 		return nil
 	}
-	start, end := messageSnippetBounds(visible, hit)
+	anchor := primaryHitSpan(rawHits)
+	start, end := messageSnippetBounds(visible, anchor[:])
+
+	// Collect all occurrences of all matched terms inside [start, end) and merge overlaps.
+	var highlights [][2]int
+	windowText := visible[start:end]
+	for _, re := range q.Matchers {
+		for _, loc := range re.FindAllStringIndex(windowText, 8) {
+			highlights = append(highlights, [2]int{start + loc[0], start + loc[1]})
+		}
+	}
+	slices.SortFunc(highlights, func(a, b [2]int) int {
+		if a[0] != b[0] {
+			return a[0] - b[0]
+		}
+		return a[1] - b[1]
+	})
+	merged := highlights[:0]
+	for _, h := range highlights {
+		if len(merged) > 0 && h[0] <= merged[len(merged)-1][1] {
+			if h[1] > merged[len(merged)-1][1] {
+				merged[len(merged)-1][1] = h[1]
+			}
+			continue
+		}
+		merged = append(merged, h)
+	}
+
 	var parts []model.MessageMatchPart
 	appendPart := func(from, to int, tags []string, highlight bool) {
 		if from < to {
 			parts = append(parts, model.MessageMatchPart{Text: visible[from:to], Tags: tags, Highlight: highlight})
 		}
 	}
-	if start > 0 {
+	if start > 0 || window != source {
 		parts = append(parts, model.MessageMatchPart{Text: "…"})
 	}
-	for _, span := range spans {
-		from, to := max(start, span.start), min(end, span.end)
-		appendPart(from, min(to, hit[0]), span.tags, false)
-		appendPart(max(from, hit[0]), min(to, hit[1]), span.tags, true)
-		appendPart(max(from, hit[1]), to, span.tags, false)
+	for _, sp := range spans {
+		from, to := max(start, sp.start), min(end, sp.end)
+		if from >= to {
+			continue
+		}
+		cursor := from
+		for _, h := range merged {
+			if h[1] <= cursor {
+				continue
+			}
+			if h[0] >= to {
+				break
+			}
+			if h[0] > cursor {
+				appendPart(cursor, h[0], sp.tags, false)
+			}
+			hiEnd := min(to, h[1])
+			appendPart(max(cursor, h[0]), hiEnd, sp.tags, true)
+			cursor = hiEnd
+		}
+		if cursor < to {
+			appendPart(cursor, to, sp.tags, false)
+		}
 	}
 	if end < len(visible) {
 		parts = append(parts, model.MessageMatchPart{Text: "…"})
@@ -210,6 +366,11 @@ func isMarkdownBlockTag(tag string) bool {
 func countVisibleMarkdownMatches(source string, match *regexp.Regexp) int {
 	cleaned := strings.TrimSpace(stripPUAMarkers(source))
 	if cleaned == "" {
+		return 0
+	}
+	// Fast path: if the raw Markdown doesn't contain a match (and has no HTML
+	// entities or backslash escapes that could decode into one), skip Goldmark.
+	if match.FindStringIndex(cleaned) == nil && !strings.ContainsAny(cleaned, "&\\") {
 		return 0
 	}
 	var rendered bytes.Buffer

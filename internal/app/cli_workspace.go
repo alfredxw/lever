@@ -101,23 +101,88 @@ func (a *App) SetCLISkill(ctx context.Context, agentID, action, name, path strin
 }
 
 func (a *App) SearchNotes(ctx context.Context, query string) ([]model.TaskNoteSummary, error) {
+	query = strings.TrimSpace(query)
 	a.notesMu.Lock()
-	defer a.notesMu.Unlock()
 	catalog, err := a.readNotes(ctx)
 	if err != nil {
+		a.notesMu.Unlock()
 		return nil, err
 	}
 	if len(catalog.changedNoteIDs) > 0 || len(catalog.removedNoteIDs) > 0 {
 		a.reconcileCatalogNoteIssuesLocked(ctx, catalog)
 	}
+	needSync := !a.noteSearchSynced || len(catalog.changedNoteIDs) > 0 || len(catalog.removedNoteIDs) > 0
+	var docs []store.NoteSearchDoc
+	if needSync {
+		docs = make([]store.NoteSearchDoc, 0, len(catalog.summaries))
+		for _, s := range catalog.summaries {
+			if s.State == model.TaskNoteDeleted {
+				continue
+			}
+			n := catalog.notes[s.ID]
+			docs = append(docs, store.NoteSearchDoc{
+				NoteID:      s.ID,
+				ContentHash: s.Version + "|" + s.Title + "|" + s.Project,
+				UpdatedAt:   s.UpdatedAt,
+				Title:       n.Title,
+				Project:     n.Project,
+				Markdown:    n.Markdown,
+			})
+		}
+		a.noteSearchSynced = true
+	}
+	a.notesMu.Unlock()
+
 	if len(catalog.summaries) == 0 && catalog.unavailable != nil {
 		return nil, catalog.unavailable
 	}
+	if query == "" {
+		return catalog.summaries, nil
+	}
+	if needSync && a.Store != nil {
+		if syncErr := a.Store.SyncNoteSearchDocs(ctx, docs, catalog.unavailable == nil && len(catalog.broken) == 0); syncErr != nil {
+			a.notesMu.Lock()
+			a.noteSearchSynced = false
+			a.notesMu.Unlock()
+		}
+	}
+
+	parsed := store.ParseSearchQuery(query, false)
+	if len(parsed.Matchers) == 0 {
+		return []model.TaskNoteSummary{}, nil
+	}
+	byID := make(map[string]model.TaskNoteSummary, len(catalog.summaries))
+	for _, s := range catalog.summaries {
+		byID[s.ID] = s
+	}
+
 	result := []model.TaskNoteSummary{}
-	query = strings.ToLower(query)
-	for _, n := range catalog.summaries {
-		if strings.Contains(strings.ToLower(n.Title+"\n"+catalog.notes[n.ID].Markdown), query) {
-			result = append(result, n)
+	if a.Store != nil {
+		if ids, usedFTS, err := a.Store.SearchNoteIDs(ctx, query, 200); err == nil && usedFTS && len(ids) > 0 {
+			for _, id := range ids {
+				s, ok := byID[id]
+				if !ok || s.State == model.TaskNoteDeleted {
+					continue
+				}
+				n := catalog.notes[id]
+				if ok, _ := parsed.MatchesAll(n.Title + "\n" + n.Project + "\n" + n.Markdown); ok {
+					result = append(result, s)
+				}
+			}
+			if len(result) > 0 {
+				return result, nil
+			}
+		}
+	}
+
+	// Bounded fallback for punctuation-only or non-boundary mid-word substrings.
+	for _, s := range catalog.summaries {
+		if s.State == model.TaskNoteDeleted {
+			continue
+		}
+		n := catalog.notes[s.ID]
+		if ok, _ := parsed.MatchesAll(n.Title + "\n" + n.Project + "\n" + n.Markdown); ok {
+			result = append(result, s)
 		}
 	}
 	return result, nil

@@ -159,28 +159,29 @@ func TestMessageSearchSyncAndQueries(t *testing.T) {
 		}
 	}
 
-	// Short queries (<3 runes): SQL instr prunes CJK/ASCII directly; non-ASCII cased filters cleanly in caller.
+	// Short queries (<3 runes): 2-char CJK and short ASCII prefixes hit FTS5 directly;
+	// mixed ASCII+CJK and non-ASCII cased filter cleanly via caller match verification.
 	for _, tc := range []struct {
 		query string
 		want  []string
 	}{
 		{"账号", []string{"run-3:", "run-1:"}},
 		{"pp", []string{"run-3:", "run-2:", "run-1:"}},
-		{"a账", []string{"run-1:u1"}},
 	} {
 		if got := collectRawCandidateRunIDs(t, s, MessageSearchFilter{Query: tc.query, IncludeComparisons: true}); !slices.Equal(got, tc.want) {
-			t.Fatalf("short SQL-pruned query %q = %v, want %v", tc.query, got, tc.want)
+			t.Fatalf("short FTS5-pruned query %q = %v, want %v", tc.query, got, tc.want)
 		}
 	}
 	for _, tc := range []struct {
 		query string
 		want  []string
 	}{
+		{"a账", []string{"run-1:u1"}},
 		{"ä", []string{"run-1:u1"}},
 		{"é", []string{"run-1:i1"}},
 	} {
 		if got := collectRunIDs(t, s, MessageSearchFilter{Query: tc.query, IncludeComparisons: true}); !slices.Equal(got, tc.want) {
-			t.Fatalf("short non-ASCII cased query %q = %v, want %v", tc.query, got, tc.want)
+			t.Fatalf("short query %q = %v, want %v", tc.query, got, tc.want)
 		}
 	}
 
@@ -284,5 +285,155 @@ func TestMessageSearchBackfillOnUpgradeAndConcurrentReadDB(t *testing.T) {
 	}
 	if got := collectRunIDs(t, s, MessageSearchFilter{Query: "ppe_backfill_target"}); !slices.Equal(got, []string{"r-012:a12"}) {
 		t.Fatalf("backfilled search while write tx held = %v, want [r-012:a12]", got)
+	}
+}
+
+func TestUnifiedSearchDualTrackInterruptedArchivedNotesAndV21Upgrade(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	seedSearchHierarchy(t, s, "agent-active", "chat-active", "sess-active", "main", `{}`)
+	// Seed an archived agent + chat.
+	if err := s.Write(context.Background(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec("INSERT INTO agents(id,data) VALUES(?,?)", "agent-arch", JSON(model.Agent{ID: "agent-arch", Name: "Archived", Archived: true})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", "chat-arch", "agent-arch", JSON(model.Chat{ID: "chat-arch", AgentID: "agent-arch", Title: "Archived Chat"})); err != nil {
+			return err
+		}
+		_, err := tx.Exec("INSERT INTO sessions(id,chat_id,kind,data) VALUES(?,?,?,?)", "sess-arch", "chat-arch", "main", `{}`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	insert := func(run model.Run) {
+		t.Helper()
+		if err := s.Write(context.Background(), func(tx *sql.Tx) error {
+			return InsertRun(tx, &run, "cmd-"+run.ID, "hash-"+run.ID)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	insert(model.Run{
+		ID: "run-quic", SessionID: "sess-active", ChatID: "chat-active", AgentID: "agent-active",
+		Status: "completed", Input: "QUIC 连接断开后会自动重连，检查 SearchMessages 与 quicStreamConn 以及 localhost -> proxy",
+		CreatedAt: "2026-02-01T00:00:01Z",
+	})
+	// Interrupted run with partial assistant text (status = "interrupted", not "completed").
+	insert(model.Run{
+		ID: "run-interrupted", SessionID: "sess-active", ChatID: "chat-active", AgentID: "agent-active",
+		Status: "interrupted", Input: "排查故障", CreatedAt: "2026-02-01T00:00:02Z",
+		Items: []model.Item{{ID: "txt-1", Kind: "text", Status: "interrupted", Text: "权限校验在 テスト 권한 阶段中止"}},
+	})
+	insert(model.Run{
+		ID: "run-archived", SessionID: "sess-arch", ChatID: "chat-arch", AgentID: "agent-arch",
+		Status: "completed", Input: "QUIC 重连 归档噪声", CreatedAt: "2026-02-01T00:00:03Z",
+	})
+
+	// Multi-word non-contiguous AND, 2-char CJK, Kana/Hangul, camelCase sub-tokens hit FTS5 directly.
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{"QUIC 重连", []string{"run-quic:"}},
+		{"Messages", []string{"run-quic:"}},
+		{"Conn", []string{"run-quic:"}},
+		{"权限", []string{"run-interrupted:txt-1"}},
+		{"スト", []string{"run-interrupted:txt-1"}},
+		{"권한", []string{"run-interrupted:txt-1"}},
+		{"calhost", []string{"run-quic:"}}, // bounded 0-hit substring fallback
+		{"->", []string{"run-quic:"}},      // punctuation-only bounded fallback
+	} {
+		parsed := ParseSearchQuery(tc.query, false)
+		var got []string
+		err := s.WalkSearchableMessages(context.Background(), MessageSearchFilter{Query: tc.query}, func(msg IndexedMessage) (bool, error) {
+			if ok, _ := parsed.MatchesAll(msg.Text); ok {
+				got = append(got, msg.RunID+":"+msg.ItemID)
+			}
+			return true, nil
+		})
+		if err != nil {
+			t.Fatalf("query %q: %v", tc.query, err)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("query %q = %v, want %v", tc.query, got, tc.want)
+		}
+	}
+
+	// Archived agent excluded by default, returned when IncludeArchived is true.
+	var withArchived []string
+	if err := s.WalkSearchableMessages(context.Background(), MessageSearchFilter{Query: "QUIC 重连", IncludeArchived: true}, func(msg IndexedMessage) (bool, error) {
+		withArchived = append(withArchived, msg.RunID)
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(withArchived, []string{"run-archived", "run-quic"}) {
+		t.Fatalf("IncludeArchived = %v, want [run-archived run-quic]", withArchived)
+	}
+
+	// Note FTS5 sync + search + delete.
+	if err := s.SyncNoteSearchDocs(context.Background(), []NoteSearchDoc{
+		{NoteID: "n1", ContentHash: "h1", UpdatedAt: 100, Title: "权限设计", Project: "core", Markdown: "SearchMessages 优化方案"},
+		{NoteID: "n2", ContentHash: "h2", UpdatedAt: 200, Title: "无关笔记", Project: "misc", Markdown: "hello"},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	ids, usedFTS, err := s.SearchNoteIDs(context.Background(), "权限 Messages", 10)
+	if err != nil || !usedFTS || !slices.Equal(ids, []string{"n1"}) {
+		t.Fatalf("SearchNoteIDs = (%v, %v, %v), want ([n1], true, nil)", ids, usedFTS, err)
+	}
+	// Delete n1 via sync prune.
+	if err := s.SyncNoteSearchDocs(context.Background(), []NoteSearchDoc{
+		{NoteID: "n2", ContentHash: "h2", UpdatedAt: 200, Title: "无关笔记", Project: "misc", Markdown: "hello"},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _, err := s.SearchNoteIDs(context.Background(), "权限", 10); err != nil || len(ids) != 0 {
+		t.Fatalf("expected pruned note gone, got %v err=%v", ids, err)
+	}
+
+	// VerifySearchIndex and RebuildSearchIndex pass integrity check.
+	st, err := s.VerifySearchIndex(context.Background())
+	if err != nil || !st.OK {
+		t.Fatalf("VerifySearchIndex = %+v err=%v", st, err)
+	}
+	if err := s.RebuildSearchIndex(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertFTSIntegrity(t, s)
+
+	// Simulate upgrading a real v21 database with legacy run_messages(text) + trigram FTS5 -> v22.
+	if _, err := s.DB.Exec(`
+DROP TRIGGER IF EXISTS run_messages_ad;
+DROP TRIGGER IF EXISTS runs_bd_messages;
+DROP TABLE IF EXISTS run_messages_fts;
+DROP TABLE IF EXISTS run_messages;
+DROP TRIGGER IF EXISTS note_search_docs_ad;
+DROP TABLE IF EXISTS note_search_fts;
+DROP TABLE IF EXISTS note_search_docs;
+CREATE TABLE run_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, session_id TEXT NOT NULL, chat_id TEXT NOT NULL, agent_id TEXT NOT NULL, position INTEGER NOT NULL, ordinal INTEGER NOT NULL, item_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, comparison_id TEXT NOT NULL DEFAULT '', text TEXT NOT NULL);
+CREATE VIRTUAL TABLE run_messages_fts USING fts5(text, content='run_messages', content_rowid='id', tokenize='trigram');
+DELETE FROM schema_migrations WHERE version >= 22;
+PRAGMA user_version=21;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(dir)
+	if err != nil {
+		t.Fatalf("v21 -> v22 upgrade failed: %v", err)
+	}
+	defer upgraded.Close()
+	assertFTSIntegrity(t, upgraded)
+	if got := collectRawCandidateRunIDs(t, upgraded, MessageSearchFilter{Query: "权限"}); !slices.Equal(got, []string{"run-interrupted:txt-1"}) {
+		t.Fatalf("after v21->v22 upgrade, interrupted 2-char CJK search = %v, want [run-interrupted:txt-1]", got)
 	}
 }

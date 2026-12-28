@@ -29,7 +29,10 @@ import (
 // direct user main Chat and backfills per-session source/channel attribution.
 // Version 21 adds delegation_runs.child_read_by_user and a wake_run_id index
 // for bidirectional read synchronization between background Topics and main Chat receipts.
-const CurrentSchemaVersion = 21
+// Version 22 rebuilds run_messages without redundant text storage, switches to a
+// unified contentless FTS5 index with dual-track CJK/identifier tokenization, and
+// adds note_search_docs/note_search_fts for indexed note search.
+const CurrentSchemaVersion = 22
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -41,7 +44,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v21",
+		FreshName:    "init_v22",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -130,6 +133,11 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 				Version: 21,
 				Name:    "delegation_child_read_by_user",
 				Up:      migrateDelegationChildReadByUser,
+			},
+			{
+				Version: 22,
+				Name:    "unified_contentless_search_index",
+				Up:      migrateUnifiedSearchV22,
 			},
 		},
 		OnProgress: onProgress,
@@ -315,13 +323,7 @@ func initFreshStore(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, remoteViewsDDL); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, messageSearchDDL); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, messageSearchTriggersSQL); err != nil {
-		return err
-	}
-	return nil
+	return initUnifiedSearchFreshTx(ctx, tx)
 }
 
 // migrateLegacyV05Baseline upgrades pre-v0.5 databases (user_version < 6) up
@@ -367,7 +369,7 @@ func migrateV06UnifiedStorage(ctx context.Context, tx *sql.Tx) error {
 	if err := extractToolOutputsTx(ctx, tx); err != nil {
 		return err
 	}
-	return initMessageSearchTx(ctx, tx)
+	return initMessageSearchV7Tx(ctx, tx)
 }
 
 func migrateV06MaterializedTurnDiffs(ctx context.Context, tx *sql.Tx) error {

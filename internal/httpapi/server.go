@@ -1023,6 +1023,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		agentID := q.Get("agentId")
 		chatID := q.Get("chatId")
 		kind := q.Get("kind")
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		beforePos, _ := strconv.ParseInt(q.Get("beforePosition"), 10, 64)
+		includeArchived := q.Get("includeArchived") == "true"
 		searchRemote := (q.Get("includeNodes") == "true" || q.Get("scope") == "all") && agentID == "" && chatID == "" && s.Remote != nil
 		var (
 			remoteMatches []model.MessageMatch
@@ -1035,15 +1038,27 @@ func (s *Server) routes(mux *http.ServeMux) {
 				remoteMatches = s.Remote.SearchMessagesAcrossNodes(ctx, query, kind)
 			}()
 		}
-		v, err := a.SearchMessages(ctx, query, agentID, chatID, kind)
+		v, err := a.SearchMessagesWithOptions(ctx, app.MessageSearchOptions{
+			Query:           query,
+			AgentID:         agentID,
+			ChatID:          chatID,
+			Kind:            kind,
+			Limit:           limit,
+			BeforePosition:  beforePos,
+			IncludeArchived: includeArchived,
+		})
 		if remoteDone != nil {
 			<-remoteDone
 		}
 		if err == nil && len(remoteMatches) > 0 {
 			v = append(v, remoteMatches...)
 			model.SortMessageMatchesNewestFirst(v)
-			if len(v) > 60 {
-				v = v[:60]
+			maxMerged := 60
+			if limit > maxMerged {
+				maxMerged = limit
+			}
+			if len(v) > maxMerged {
+				v = v[:maxMerged]
 			}
 		}
 		respond(w, v, err)
