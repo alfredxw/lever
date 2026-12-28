@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"lever/internal/model"
+	"lever/internal/provider"
 	"lever/internal/store"
 )
 
@@ -160,6 +161,7 @@ ORDER BY position DESC LIMIT 1`, session.ID).Scan(&afterRunID, &afterSeq)
 	if err != nil {
 		return out, err
 	}
+	a.evictRuntimeSessionsAsync(provider.EvictFilter{SessionID: sessionID})
 	out = model.ContextResetResult{
 		Session: updatedSession,
 		Reset:   createdReset,

@@ -339,7 +339,7 @@ func (a *App) EnsureBrowserSession(ctx context.Context, sessionID string) (model
 		}
 		attachCtx, cancel := context.WithTimeout(ctx, browserLiveAttachTimeout)
 		defer cancel()
-		if _, err := device.OutputCommand(attachCtx, cmd); err != nil {
+		if _, err := device.OutputCommandPreserveDescendants(attachCtx, cmd); err != nil {
 			if cfg.Mode == "extension" {
 				return a.BrowserLiveStatus(ctx, sessionID), conflict("无法自动连接 Chrome：请确认 Mac 上已打开 Chrome 并安装启用 Playwright 扩展，且扩展 Token 正确。")
 			}

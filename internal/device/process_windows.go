@@ -1,16 +1,45 @@
 package device
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+const processTreeFinishTimeout = time.Second
+
+var (
+	modNtdll            = windows.NewLazySystemDLL("ntdll.dll")
+	procNtResumeProcess = modNtdll.NewProc("NtResumeProcess")
+)
+
+func ntResumeProcess(handle windows.Handle) error {
+	r1, _, _ := procNtResumeProcess.Call(uintptr(handle))
+	if int32(r1) < 0 {
+		return fmt.Errorf("NtResumeProcess failed: 0x%08x", uint32(r1))
+	}
+	return nil
+}
+
+type jobObjectBasicAccountingInformation struct {
+	TotalUserTime             int64
+	TotalKernelTime           int64
+	ThisPeriodTotalUserTime   int64
+	ThisPeriodTotalKernelTime int64
+	TotalPageFaultCount       uint32
+	TotalProcesses            uint32
+	ActiveProcesses           uint32
+	TotalTerminatedProcesses  uint32
+}
 
 func savedWindowsPath() string {
 	// An installer can update the system or user PATH after Lever has started.
@@ -66,6 +95,8 @@ func HideWindow(cmd *exec.Cmd) {
 }
 
 func configure(cmd *exec.Cmd) { HideWindow(cmd) }
+
+func supportsGracefulSignal() bool { return false }
 
 // resolveShebang enables extensionless #! scripts (such as #!/usr/bin/env python3)
 // in cross-platform plugin packages to execute natively on Windows.
@@ -152,48 +183,164 @@ func lookupWindowsInterpreter(name string) (string, []string) {
 	}
 	return exe, nil
 }
-func ownProcess(cmd *exec.Cmd) (func() error, func(), error) {
+
+type processTree struct {
+	mu     sync.Mutex
+	job    windows.Handle
+	proc   *os.Process
+	reaped bool
+}
+
+func setJobLimitFlags(job windows.Handle, flags uint32) error {
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	info.BasicLimitInformation.LimitFlags = flags
+	_, err := windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	)
+	return err
+}
+
+func jobActiveProcesses(job windows.Handle) (uint32, error) {
+	var info jobObjectBasicAccountingInformation
+	if err := windows.QueryInformationJobObject(
+		job,
+		windows.JobObjectBasicAccountingInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+		nil,
+	); err != nil {
+		return 0, err
+	}
+	return info.ActiveProcesses, nil
+}
+
+// prepareProcessTree creates a kill-on-close Job Object and marks cmd
+// CREATE_SUSPENDED so the child is assigned to the job before it can spawn any
+// descendants.
+func prepareProcessTree(cmd *exec.Cmd) (*processTree, error) {
+	HideWindow(cmd)
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
-	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	_, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)))
-	if err != nil {
-		windows.CloseHandle(job)
-		return nil, nil, err
+	if err := setJobLimitFlags(job, windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE); err != nil {
+		_ = windows.CloseHandle(job)
+		return nil, err
 	}
-	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
+	return &processTree{job: job}, nil
+}
+
+// attachAndResume assigns the suspended child to the Job Object and resumes it.
+// If an outer job forbids nested assignment, the child is still resumed in
+// degraded fallback mode rather than remaining permanently suspended.
+func (t *processTree) attachAndResume(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return errors.New("process has not started")
+	}
+	h, err := windows.OpenProcess(
+		windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_SUSPEND_RESUME,
+		false,
+		uint32(cmd.Process.Pid),
+	)
 	if err != nil {
-		windows.CloseHandle(job)
-		return nil, nil, err
+		t.release()
+		return err
 	}
 	defer windows.CloseHandle(h)
-	if err = windows.AssignProcessToJobObject(job, h); err != nil {
-		windows.CloseHandle(job)
-		return nil, nil, err
-	}
-	var (
-		mu     sync.Mutex
-		closed bool
-	)
-	kill := func() error {
-		mu.Lock()
-		defer mu.Unlock()
-		if closed {
-			return nil
+
+	t.mu.Lock()
+	job := t.job
+	t.proc = cmd.Process
+	if job != 0 {
+		if assignErr := windows.AssignProcessToJobObject(job, h); assignErr != nil {
+			_ = windows.CloseHandle(job)
+			t.job = 0
 		}
-		return windows.TerminateJobObject(job, 1)
 	}
-	release := func() {
-		mu.Lock()
-		defer mu.Unlock()
-		if closed {
+	t.mu.Unlock()
+
+	if err := ntResumeProcess(h); err != nil {
+		_ = windows.TerminateProcess(h, 1)
+		t.release()
+		return err
+	}
+	return nil
+}
+
+// terminate is a no-op on Windows because Job Objects have no SIGTERM equivalent;
+// callers either wait for stdin-EOF grace or escalate directly to kill().
+func (t *processTree) terminate() error { return nil }
+
+func (t *processTree) kill() error {
+	t.mu.Lock()
+	if t.reaped {
+		t.mu.Unlock()
+		return nil
+	}
+	job, proc := t.job, t.proc
+	t.mu.Unlock()
+
+	if job != 0 {
+		if err := windows.TerminateJobObject(job, 1); err != nil {
+			if active, qErr := jobActiveProcesses(job); qErr == nil && active == 0 {
+				return nil
+			}
+			return err
+		}
+		return nil
+	}
+	if proc != nil {
+		return proc.Kill()
+	}
+	return nil
+}
+
+func (t *processTree) finish(reapTree bool) {
+	t.mu.Lock()
+	if t.reaped {
+		t.mu.Unlock()
+		return
+	}
+	t.reaped = true
+	job := t.job
+	t.job = 0
+	t.mu.Unlock()
+
+	if job == 0 {
+		return
+	}
+	defer windows.CloseHandle(job)
+
+	if !reapTree {
+		// Allow descendants to outlive a clean leader exit symmetrically with Unix.
+		_ = setJobLimitFlags(job, 0)
+		return
+	}
+	active, err := jobActiveProcesses(job)
+	if err == nil && active == 0 {
+		return
+	}
+	_ = windows.TerminateJobObject(job, 1)
+	deadline := time.Now().Add(processTreeFinishTimeout)
+	for time.Now().Before(deadline) {
+		if active, err := jobActiveProcesses(job); err == nil && active == 0 {
 			return
 		}
-		closed = true
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (t *processTree) release() {
+	t.mu.Lock()
+	t.reaped = true
+	job := t.job
+	t.job = 0
+	t.mu.Unlock()
+	if job != 0 {
 		_ = windows.CloseHandle(job)
 	}
-	return kill, release, nil
 }

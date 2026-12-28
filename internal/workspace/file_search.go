@@ -690,26 +690,24 @@ func searchRootWithRipgrep(
 	}
 	args = append(args, "--", opts.Query, ".")
 
-	cmd := device.Command(rgPath, args...)
-	cmd.Dir = canonical
-	cmd.Stderr = io.Discard
-	stdout, err := cmd.StdoutPipe()
+	outRead, outWrite, err := os.Pipe()
 	if err != nil {
 		return false, nil
 	}
-	if err := cmd.Start(); err != nil {
+	cmd := device.Command(rgPath, args...)
+	cmd.Dir = canonical
+	cmd.Stdout = outWrite
+	cmd.Stderr = io.Discard
+	managed, err := device.StartManaged(cmd)
+	_ = outWrite.Close()
+	if err != nil {
+		_ = outRead.Close()
 		return false, nil
 	}
-	kill, release, ownErr := device.OwnProcess(cmd)
-	if ownErr == nil {
-		defer release()
-	}
+	defer func() { _ = outRead.Close() }()
 	terminate := func() {
-		if ownErr == nil {
-			_ = kill()
-		} else {
-			device.TerminateCommand(cmd)
-		}
+		managed.Kill()
+		_ = outRead.Close()
 	}
 	stopCancel := context.AfterFunc(ctx, terminate)
 	defer stopCancel()
@@ -725,7 +723,7 @@ func searchRootWithRipgrep(
 		return ok
 	}
 
-	reader := bufio.NewReaderSize(stdout, 64<<10)
+	reader := bufio.NewReaderSize(outRead, 64<<10)
 	stoppedEarly := false
 	matchedAny := false
 	for {
@@ -767,7 +765,7 @@ func searchRootWithRipgrep(
 		}
 	}
 
-	waitErr := cmd.Wait()
+	waitErr := managed.Wait()
 	if ctx.Err() != nil && !stoppedEarly {
 		return true, ctx.Err()
 	}
@@ -826,26 +824,24 @@ func searchRootWithGitGrep(
 	}
 	args = append(args, "-e", opts.Query, "--", ".")
 
-	cmd := device.Command(gitPath, gitCommonArgs(canonical, args...)...)
-	cmd.Env = sanitizeGitEnv(cmd.Env, []string{"GIT_OPTIONAL_LOCKS=0"})
-	cmd.Stderr = io.Discard
-	stdout, err := cmd.StdoutPipe()
+	outRead, outWrite, err := os.Pipe()
 	if err != nil {
 		return false, nil
 	}
-	if err := cmd.Start(); err != nil {
+	cmd := device.Command(gitPath, gitCommonArgs(canonical, args...)...)
+	cmd.Env = sanitizeGitEnv(cmd.Env, []string{"GIT_OPTIONAL_LOCKS=0"})
+	cmd.Stdout = outWrite
+	cmd.Stderr = io.Discard
+	managed, err := device.StartManaged(cmd)
+	_ = outWrite.Close()
+	if err != nil {
+		_ = outRead.Close()
 		return false, nil
 	}
-	kill, release, ownErr := device.OwnProcess(cmd)
-	if ownErr == nil {
-		defer release()
-	}
+	defer func() { _ = outRead.Close() }()
 	terminate := func() {
-		if ownErr == nil {
-			_ = kill()
-		} else {
-			device.TerminateCommand(cmd)
-		}
+		managed.Kill()
+		_ = outRead.Close()
 	}
 	stopCancel := context.AfterFunc(ctx, terminate)
 	defer stopCancel()
@@ -861,7 +857,7 @@ func searchRootWithGitGrep(
 		return ok
 	}
 
-	reader := bufio.NewReaderSize(stdout, 64<<10)
+	reader := bufio.NewReaderSize(outRead, 64<<10)
 	stoppedEarly := false
 	matchedAny := false
 	for {
@@ -906,7 +902,7 @@ func searchRootWithGitGrep(
 		}
 	}
 
-	waitErr := cmd.Wait()
+	waitErr := managed.Wait()
 	if ctx.Err() != nil && !stoppedEarly {
 		return true, ctx.Err()
 	}

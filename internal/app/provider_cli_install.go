@@ -345,22 +345,15 @@ func (a *App) runOfficialCLIInstall(ctx context.Context, pluginID string, spec c
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = device.StripControlPlaneEnv(cmd.Env)
 
-	if err := cmd.Start(); err != nil {
+	managed, err := device.StartManaged(cmd)
+	if err != nil {
 		return "", "", "", fmt.Errorf("Start installer: %w", err)
 	}
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			device.TerminateCommand(cmd)
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-		case <-done:
-		}
-	}()
-	waitErr := cmd.Wait()
-	close(done)
+	stopCancel := context.AfterFunc(ctx, func() {
+		managed.Stop(1500 * time.Millisecond)
+	})
+	waitErr := managed.Wait()
+	stopCancel()
 	if waitErr != nil {
 		if ctx.Err() != nil {
 			return "", "", "", ctx.Err()

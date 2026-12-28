@@ -332,32 +332,27 @@ func ServeRemotePreviewWithOptions(ctx context.Context, clientWS *websocket.Conn
 	procCtx, procCancel := context.WithCancel(ctx)
 	defer procCancel()
 
-	// device.Command configures OS process-group isolation so helper/renderer
-	// children can be terminated cleanly together with the parent browser.
-	cmd := device.Command(bin, args...)
-	stderr, err := cmd.StderrPipe()
+	// StartManaged configures OS process-tree isolation before launch so
+	// helper/renderer children are terminated cleanly with the parent browser.
+	errRead, errWrite, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	if err := cmd.Start(); err != nil {
+	cmd := device.Command(bin, args...)
+	cmd.Stderr = errWrite
+	managed, err := device.StartManaged(cmd)
+	_ = errWrite.Close()
+	if err != nil {
+		_ = errRead.Close()
 		return err
-	}
-	killBrowser, releaseBrowser, ownErr := device.OwnProcess(cmd)
-	if ownErr != nil {
-		killBrowser = func() error {
-			device.TerminateCommand(cmd)
-			return nil
-		}
-		releaseBrowser = func() {}
 	}
 	defer func() {
 		procCancel()
-		_ = killBrowser()
-		_ = cmd.Wait()
-		releaseBrowser()
+		managed.Stop(time.Second)
+		_ = errRead.Close()
 	}()
 
-	wsBaseURL, devtoolsPort, err := waitForDevToolsURLAndDrain(procCtx, stderr)
+	wsBaseURL, devtoolsPort, err := waitForDevToolsURLAndDrain(procCtx, errRead)
 	if err != nil {
 		_ = writePreviewJSON(ctx, clientWS, previewServerMsg{
 			Type:  "error",

@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -312,28 +313,140 @@ func Command(path string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// OwnProcess binds a started command to an OS process-tree handle (process
-// group on Unix, Job Object on Windows) so kill terminates cmd and descendant
-// processes spawned after attachment. Callers must invoke release after cmd
-// exits to avoid leaking OS handles.
-func OwnProcess(cmd *exec.Cmd) (kill func() error, release func(), err error) {
-	if cmd == nil || cmd.Process == nil {
-		return nil, nil, errors.New("process has not started")
-	}
-	return ownProcess(cmd)
+const (
+	defaultIODrainTimeout    = 2 * time.Second
+	defaultCloseDrainTimeout = 250 * time.Millisecond
+	defaultStdinCloseGrace   = 500 * time.Millisecond
+	defaultTermGrace         = 1500 * time.Millisecond
+)
+
+// ManagedOptions configures process-tree ownership for StartManaged and
+// WriteCommandOutputWithOptions.
+type ManagedOptions struct {
+	// PreserveDescendants keeps descendants running when the leader exits
+	// cleanly with exit code 0 (e.g. launching a background browser daemon).
+	// Cancellation, errors, or explicit Stop/Kill still terminate the tree.
+	PreserveDescendants bool
+	// TrackInLedger records the process group in the Host crash-orphan ledger
+	// while it runs so Unix orphans left by an abrupt Host crash can be reaped
+	// on next startup.
+	TrackInLedger bool
+	// LedgerKind tags the ledger entry (for example "provider" or "mcp").
+	LedgerKind string
 }
 
-// TerminateCommand kills cmd and its OS process group / job object when running.
-func TerminateCommand(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
+// ManagedCmd owns a running command together with its OS process tree
+// (Unix process group or Windows Job Object attached before the child runs).
+type ManagedCmd struct {
+	Cmd        *exec.Cmd
+	tree       *processTree
+	exited     chan struct{}
+	done       chan struct{}
+	waitErr    error
+	stopped    atomic.Bool
+	reapTree   bool
+	unregister func()
+}
+
+// StartManaged prepares OS process-tree containment before starting cmd
+// (Setpgid on Unix; CREATE_SUSPENDED + Job Object + NtResumeProcess on Windows)
+// and tracks the command until exit and cleanup complete.
+func StartManaged(cmd *exec.Cmd, opts ...ManagedOptions) (*ManagedCmd, error) {
+	if cmd == nil {
+		return nil, errors.New("command is nil")
+	}
+	var opt ManagedOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if cmd.WaitDelay == 0 {
+		cmd.WaitDelay = defaultIODrainTimeout
+	}
+	tree, err := prepareProcessTree(cmd)
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		tree.release()
+		return nil, err
+	}
+	if err := tree.attachAndResume(cmd); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		tree.release()
+		return nil, err
+	}
+	var unregister func()
+	if opt.TrackInLedger {
+		unregister = registerLedgerProcess(cmd.Process.Pid, opt.LedgerKind)
+	}
+	m := &ManagedCmd{
+		Cmd:        cmd,
+		tree:       tree,
+		exited:     make(chan struct{}),
+		done:       make(chan struct{}),
+		reapTree:   !opt.PreserveDescendants,
+		unregister: unregister,
+	}
+	go func() {
+		defer close(m.done)
+		err := cmd.Wait()
+		if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+			err = nil
+		}
+		m.waitErr = err
+		close(m.exited)
+		reap := m.reapTree || m.stopped.Load() || err != nil
+		m.tree.finish(reap)
+		if m.unregister != nil {
+			m.unregister()
+		}
+	}()
+	return m, nil
+}
+
+// Done closes after the leader exits, process-tree cleanup completes, and any
+// crash-orphan ledger entry has been removed.
+func (m *ManagedCmd) Done() <-chan struct{} { return m.done }
+
+// Wait blocks until the managed command and its process-tree cleanup finish.
+func (m *ManagedCmd) Wait() error {
+	<-m.done
+	return m.waitErr
+}
+
+// Stop terminates the owned process tree. When grace > 0 on platforms with a
+// graceful termination signal (Unix SIGTERM), Stop gives the tree up to grace
+// to exit cleanly before escalating to a forced kill.
+func (m *ManagedCmd) Stop(grace time.Duration) {
+	if m == nil {
 		return
 	}
-	if kill, release, err := ownProcess(cmd); err == nil {
-		defer release()
-		_ = kill()
+	m.stopped.Store(true)
+	select {
+	case <-m.exited:
+		<-m.done
 		return
+	default:
 	}
-	_ = cmd.Process.Kill()
+	if supportsGracefulSignal() && grace > 0 {
+		_ = m.tree.terminate()
+		timer := time.NewTimer(grace)
+		select {
+		case <-m.exited:
+			timer.Stop()
+		case <-timer.C:
+			_ = m.tree.kill()
+		}
+	} else {
+		_ = m.tree.kill()
+	}
+	<-m.done
+}
+
+// Kill immediately terminates the owned process tree without a grace window.
+func (m *ManagedCmd) Kill() {
+	m.Stop(0)
 }
 
 type tailBuffer struct {
@@ -356,18 +469,49 @@ func (b *tailBuffer) String() string {
 	return strings.TrimSpace(string(b.data))
 }
 
+type activityReader struct {
+	file       *os.File
+	reading    atomic.Bool
+	lastReadAt atomic.Int64
+}
+
+func newActivityReader(f *os.File) *activityReader {
+	r := &activityReader{file: f}
+	r.lastReadAt.Store(time.Now().UnixNano())
+	return r
+}
+
+func (r *activityReader) Read(p []byte) (int, error) {
+	r.reading.Store(true)
+	n, err := r.file.Read(p)
+	r.reading.Store(false)
+	if n > 0 {
+		r.lastReadAt.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+func (r *activityReader) Close() error {
+	return r.file.Close()
+}
+
 type Process struct {
-	Cmd     *exec.Cmd
-	Frames  chan json.RawMessage
-	Done    chan struct{}
-	in      io.WriteCloser
-	mu      sync.Mutex
-	err     error
-	stderr  tailBuffer
-	closing chan struct{}
-	once    sync.Once
-	kill    func() error
-	release func()
+	Cmd             *exec.Cmd
+	Frames          chan json.RawMessage
+	Done            chan struct{}
+	in              io.WriteCloser
+	inClosed        bool
+	mu              sync.Mutex
+	err             error
+	stderr          tailBuffer
+	exited          chan struct{}
+	closing         chan struct{}
+	once            sync.Once
+	tree            *processTree
+	stdinCloseGrace time.Duration
+	termGrace       time.Duration
+	ioDrainTimeout  time.Duration
+	closeDrain      time.Duration
 }
 
 func Start(cmd *exec.Cmd) (*Process, error) {
@@ -386,52 +530,93 @@ func StartProtocol(cmd *exec.Cmd, connect func(io.Writer, io.Reader) <-chan stru
 }
 
 func start(cmd *exec.Cmd, connect func(io.Writer, io.Reader) <-chan struct{}, frameLimit int) (*Process, error) {
+	if cmd == nil {
+		return nil, errors.New("command is nil")
+	}
 	if frameLimit <= 0 {
 		frameLimit = DefaultFrameLimit
 	}
-	p := &Process{Cmd: cmd, Frames: make(chan json.RawMessage, 64), Done: make(chan struct{}), closing: make(chan struct{})}
-	var err error
-	p.in, err = cmd.StdinPipe()
+	inRead, inWrite, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	out, err := cmd.StdoutPipe()
+	outRead, outWrite, err := os.Pipe()
 	if err != nil {
-		_ = p.in.Close()
+		_ = inRead.Close()
+		_ = inWrite.Close()
 		return nil, err
+	}
+	cmd.Stdin = inRead
+	cmd.Stdout = outWrite
+	p := &Process{
+		Cmd:             cmd,
+		Frames:          make(chan json.RawMessage, 64),
+		Done:            make(chan struct{}),
+		in:              inWrite,
+		exited:          make(chan struct{}),
+		closing:         make(chan struct{}),
+		stdinCloseGrace: defaultStdinCloseGrace,
+		termGrace:       defaultTermGrace,
+		ioDrainTimeout:  defaultIODrainTimeout,
+		closeDrain:      defaultCloseDrainTimeout,
 	}
 	if cmd.Stderr == nil {
 		cmd.Stderr = &p.stderr
 	}
-	if err = cmd.Start(); err != nil {
-		_ = p.in.Close()
-		_ = out.Close()
+	if cmd.WaitDelay == 0 {
+		cmd.WaitDelay = p.ioDrainTimeout
+	}
+	tree, err := prepareProcessTree(cmd)
+	if err != nil {
+		_ = inRead.Close()
+		_ = inWrite.Close()
+		_ = outRead.Close()
+		_ = outWrite.Close()
 		return nil, err
 	}
-	p.kill, p.release, err = ownProcess(cmd)
-	if err != nil {
+	p.tree = tree
+	if err = cmd.Start(); err != nil {
+		tree.release()
+		_ = inRead.Close()
+		_ = inWrite.Close()
+		_ = outRead.Close()
+		_ = outWrite.Close()
+		return nil, err
+	}
+	// Close child ends in the parent immediately so EOF reflects child lifetime.
+	_ = inRead.Close()
+	_ = outWrite.Close()
+
+	if err = tree.attachAndResume(cmd); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		tree.release()
+		_ = inWrite.Close()
+		_ = outRead.Close()
 		return nil, err
 	}
+	unregisterLedger := registerLedgerProcess(cmd.Process.Pid, "provider")
+	outTrack := newActivityReader(outRead)
+
 	var protocolDone <-chan struct{}
 	if connect != nil {
-		protocolDone = connect(p.in, out)
+		protocolDone = connect(p.in, outTrack)
 	}
+
+	readerDone := make(chan struct{})
+	var readErr error
 	go func() {
+		defer close(readerDone)
 		defer close(p.Frames)
-		defer close(p.Done)
 		if protocolDone != nil {
 			<-protocolDone
-			p.err = cmd.Wait()
 			return
 		}
-		reader := bufio.NewReaderSize(out, min(65536, max(frameLimit, 4096)))
-		var readErr error
+		reader := bufio.NewReaderSize(outTrack, min(65536, max(frameLimit, 4096)))
 		for {
 			line, err := ReadLine(reader, frameLimit)
 			if err != nil {
-				if !errors.Is(err, io.EOF) {
+				if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed) {
 					readErr = err
 				}
 				break
@@ -445,18 +630,118 @@ func start(cmd *exec.Cmd, connect func(io.Writer, io.Reader) <-chan struct{}, fr
 			}
 		}
 		if readErr != nil {
-			_ = p.kill()
+			_ = p.tree.kill()
 		}
-		p.err = errors.Join(readErr, cmd.Wait())
+	}()
+
+	go func() {
+		defer close(p.Done)
+		waitErr := cmd.Wait()
+		if errors.Is(waitErr, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+			waitErr = nil
+		}
+		close(p.exited)
+		// Reap any lingering in-group/job descendants immediately after leader
+		// exit and lock the handle so subsequent Close() calls never signal a
+		// reused PID.
+		p.tree.finish(true)
+		if unregisterLedger != nil {
+			unregisterLedger()
+		}
+		_ = p.closeStdin()
+		drainReader(readerDone, p.closing, outTrack, p.ioDrainTimeout, p.closeDrain)
+		p.err = errors.Join(readErr, waitErr)
 	}()
 	return p, nil
+}
+
+func drainReader(readerDone, closing <-chan struct{}, out *activityReader, ioDrain, closeDrain time.Duration) {
+	defer func() { _ = out.Close() }()
+	select {
+	case <-readerDone:
+		return
+	default:
+	}
+	select {
+	case <-closing:
+		timer := time.NewTimer(closeDrain)
+		defer timer.Stop()
+		select {
+		case <-readerDone:
+		case <-timer.C:
+			_ = out.Close()
+			<-readerDone
+		}
+		return
+	default:
+	}
+
+	exitedAt := time.Now()
+	poll := time.NewTicker(50 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		select {
+		case <-readerDone:
+			return
+		case <-closing:
+			timer := time.NewTimer(closeDrain)
+			select {
+			case <-readerDone:
+				timer.Stop()
+			case <-timer.C:
+				_ = out.Close()
+				<-readerDone
+			}
+			return
+		case now := <-poll.C:
+			if !out.reading.Load() {
+				continue
+			}
+			last := time.Unix(0, out.lastReadAt.Load())
+			if last.Before(exitedAt) {
+				last = exitedAt
+			}
+			if now.Sub(last) >= ioDrain {
+				_ = out.Close()
+				<-readerDone
+				return
+			}
+		}
+	}
+}
+
+func (p *Process) closeStdin() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.inClosed || p.in == nil {
+		return nil
+	}
+	p.inClosed = true
+	return p.in.Close()
+}
+
+// Alive reports whether the process has not yet finished exiting and draining.
+func (p *Process) Alive() bool {
+	if p == nil {
+		return false
+	}
+	select {
+	case <-p.Done:
+		return false
+	default:
+		return true
+	}
 }
 
 func (p *Process) Send(v any) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.inClosed {
+		return os.ErrClosed
+	}
 	return json.NewEncoder(p.in).Encode(v)
 }
+
 func (p *Process) Error() error {
 	<-p.Done
 	if detail := p.stderr.String(); p.err != nil && detail != "" {
@@ -473,42 +758,74 @@ func (p *Process) Watch(ctx context.Context, interrupt func()) {
 		case <-ctx.Done():
 			// A wedged runtime may stop reading stdin. Protocol interruption must
 			// not prevent the independent deadline from killing our process tree.
-			go interrupt()
+			if interrupt != nil {
+				go interrupt()
+			}
 		}
 		select {
 		case <-p.Done:
 		case <-time.After(4 * time.Second):
-			_ = p.kill()
+			p.Terminate()
 		}
 	}()
 }
 
+// Close gracefully stops the process: closes stdin, allows brief clean exit,
+// sends SIGTERM to the Unix process group, and escalates to SIGKILL / Job
+// termination only if the leader does not exit in time.
 func (p *Process) Close() {
 	p.close(false)
 }
 
-// Terminate stops the owned process tree before releasing its files.
+// Terminate stops the owned process tree immediately without waiting for a
+// graceful exit window.
 func (p *Process) Terminate() {
 	p.close(true)
 }
 
 func (p *Process) close(immediate bool) {
+	if p == nil {
+		return
+	}
 	p.once.Do(func() {
 		close(p.closing)
-		if immediate {
-			_ = p.kill()
-		}
-		_ = p.in.Close()
+		_ = p.closeStdin()
 		select {
-		case <-p.Done:
-		case <-time.After(4 * time.Second):
-			_ = p.kill()
+		case <-p.exited:
 			<-p.Done
+			return
+		default:
 		}
-		// Descendant tools can outlive a CLI's own stdout. Release its owned
-		// process group/job as well; never scan other processes by name.
-		_ = p.kill()
-		p.release()
+		if immediate {
+			_ = p.tree.kill()
+			<-p.Done
+			return
+		}
+		if p.stdinCloseGrace > 0 {
+			timer := time.NewTimer(p.stdinCloseGrace)
+			select {
+			case <-p.exited:
+				timer.Stop()
+				<-p.Done
+				return
+			case <-timer.C:
+			}
+		}
+		if supportsGracefulSignal() {
+			_ = p.tree.terminate()
+		}
+		if p.termGrace > 0 {
+			timer := time.NewTimer(p.termGrace)
+			select {
+			case <-p.exited:
+				timer.Stop()
+				<-p.Done
+				return
+			case <-timer.C:
+			}
+		}
+		_ = p.tree.kill()
+		<-p.Done
 	})
 }
 
@@ -547,42 +864,55 @@ func output(ctx context.Context, name string, env []string, input io.Reader, arg
 	return OutputCommand(ctx, cmd)
 }
 
-// OutputCommand captures stdout and cancels the whole process group on timeout.
+// OutputCommand captures stdout and terminates the process tree on exit or timeout.
 func OutputCommand(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	var out bytes.Buffer
-	err := WriteCommandOutput(ctx, cmd, &out)
-	if err != nil && err == ctx.Err() {
+	err := WriteCommandOutputWithOptions(ctx, cmd, &out, ManagedOptions{})
+	if err != nil && errors.Is(err, ctx.Err()) {
 		return nil, err
 	}
 	return out.Bytes(), err
 }
 
-// WriteCommandOutput streams large results while preserving process-tree cancellation.
+// OutputCommandPreserveDescendants captures stdout while allowing descendants
+// spawned by a clean exit (such as background browser daemons) to outlive cmd
+// on both Unix and Windows. Timeout or cancellation still terminates the tree.
+func OutputCommandPreserveDescendants(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
+	var out bytes.Buffer
+	err := WriteCommandOutputWithOptions(ctx, cmd, &out, ManagedOptions{PreserveDescendants: true})
+	if err != nil && errors.Is(err, ctx.Err()) {
+		return nil, err
+	}
+	return out.Bytes(), err
+}
+
+// WriteCommandOutput streams large results while preserving process-tree cleanup.
 func WriteCommandOutput(ctx context.Context, cmd *exec.Cmd, out io.Writer) error {
+	return WriteCommandOutputWithOptions(ctx, cmd, out, ManagedOptions{})
+}
+
+// WriteCommandOutputWithOptions runs cmd with process-tree ownership and
+// streams stdout into out.
+func WriteCommandOutputWithOptions(ctx context.Context, cmd *exec.Cmd, out io.Writer, opts ManagedOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var stderr tailBuffer
 	cmd.Stdout = out
 	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	kill, release, err := ownProcess(cmd)
+	managed, err := StartManaged(cmd, opts)
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
 		return err
 	}
-	defer release()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
 	select {
-	case err := <-done:
+	case <-managed.Done():
+		err := managed.Wait()
 		if detail := stderr.String(); err != nil && detail != "" {
 			err = &OutputError{Err: err, Stderr: detail}
 		}
 		return err
 	case <-ctx.Done():
-		_ = kill()
-		<-done
+		managed.Stop(defaultTermGrace)
 		return ctx.Err()
 	}
 }

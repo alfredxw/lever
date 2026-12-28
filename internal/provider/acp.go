@@ -61,7 +61,8 @@ type acpRuntime struct {
 	pendingSteerID        string
 	pendingSteerWaitUsage bool
 	steerAck              chan string
-	interruptDone         <-chan struct{}
+	stopWatch             func()
+	cancelOnce            sync.Once
 	items            map[string]model.Item
 	tools            map[string]*acpToolState
 	toolUpdated      chan struct{}
@@ -187,19 +188,7 @@ func openACPOptions(ctx context.Context, config model.Provider, cwd string, sink
 		}
 		return nil, false, err
 	}
-	interruptDone := make(chan struct{})
-	c.interruptDone = interruptDone
-	c.process.Watch(ctx, func() {
-		defer close(interruptDone)
-		c.mu.Lock()
-		session := c.session
-		c.mu.Unlock()
-		if session != "" {
-			interrupt, stop := context.WithTimeout(context.Background(), time.Second)
-			defer stop()
-			_ = c.conn.SendNotification(interrupt, "session/cancel", acp.CancelNotification{SessionId: session})
-		}
-	})
+	c.stopWatch, _ = watchTurnCancel(ctx, c.process, c.sendCancel)
 	timeout := setupTimeout(config)
 	if onURL != nil {
 		timeout = 5 * time.Minute
@@ -232,16 +221,25 @@ func openACPOptions(ctx context.Context, config model.Provider, cwd string, sink
 	return c, false, nil
 }
 
+func (c *acpRuntime) sendCancel() {
+	c.cancelOnce.Do(func() {
+		c.mu.Lock()
+		session := c.session
+		conn := c.conn
+		c.mu.Unlock()
+		if conn == nil || session == "" {
+			return
+		}
+		interrupt, stop := context.WithTimeout(context.Background(), time.Second)
+		defer stop()
+		_ = conn.SendNotification(interrupt, "session/cancel", acp.CancelNotification{SessionId: session})
+	})
+}
+
 func (c *acpRuntime) close() {
 	defer c.cancel()
-	if c.background != nil && c.ctx.Err() != nil {
-		timer := time.NewTimer(time.Second)
-		defer timer.Stop()
-		select {
-		case <-c.interruptDone:
-		case <-c.conn.Done():
-		case <-timer.C:
-		}
+	if c.stopWatch != nil {
+		c.stopWatch()
 	}
 	if c.output != nil && c.output.reader != nil {
 		_ = c.output.reader.Close()
@@ -858,7 +856,10 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 			cancelBase: cancelBase,
 		}
 	}
-	stopWatch, interrupted := watchTurnCancel(ctx, c.process, c.cancel)
+	stopWatch, interrupted := watchTurnCancel(ctx, c.process, func() {
+		c.sendCancel()
+		c.cancel()
+	})
 	canPark := false
 	defer func() {
 		stopWatch()

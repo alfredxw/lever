@@ -351,15 +351,13 @@ func runPreRunHookCommand(ctx context.Context, hook model.AutomationPreRunHook, 
 	cmd.Stdout = outBuf
 	cmd.Stderr = errBuf
 
-	if startErr := cmd.Start(); startErr != nil {
+	managed, startErr := device.StartManaged(cmd)
+	if startErr != nil {
 		return -1, "", "", false, startErr
 	}
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
 	select {
-	case waitErr := <-done:
+	case <-managed.Done():
+		waitErr := managed.Wait()
 		if waitErr == nil {
 			return 0, outBuf.String(), errBuf.String(), false, nil
 		}
@@ -369,11 +367,7 @@ func runPreRunHookCommand(ctx context.Context, hook model.AutomationPreRunHook, 
 		}
 		return -1, outBuf.String(), errBuf.String(), false, waitErr
 	case <-hCtx.Done():
-		device.TerminateCommand(cmd)
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-		}
+		managed.Stop(1500 * time.Millisecond)
 		return -1, outBuf.String(), errBuf.String(), errors.Is(hCtx.Err(), context.DeadlineExceeded), hCtx.Err()
 	}
 }

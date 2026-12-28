@@ -250,7 +250,7 @@ func (f *fakePoolEntry) alive() bool                       { return f.isAlive &&
 func (f *fakePoolEntry) matches(filter EvictFilter) bool   { return matchesEvictScope(filter, f.agentID, f.providerID, f.cwd, nil) }
 func (f *fakePoolEntry) parkedTime() time.Time             { return f.parked }
 func (f *fakePoolEntry) setParkedTime(ts time.Time)        { f.parked = ts }
-func (f *fakePoolEntry) startIdle(_ func(), _ time.Duration) {}
+func (f *fakePoolEntry) startIdle(_ func() func(), _ time.Duration) {}
 func (f *fakePoolEntry) stopIdle() bool                    { return true }
 func (f *fakePoolEntry) close()                            { f.closed = true }
 

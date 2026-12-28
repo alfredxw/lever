@@ -726,20 +726,15 @@ func runVerifiedCuaInstall(
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = mergeProcessEnv(cfg.baseEnv(), envOverrides)
 
-	if err := cmd.Start(); err != nil {
+	managed, err := device.StartManaged(cmd)
+	if err != nil {
 		return rel.Version, fmt.Errorf("Start Cua Driver installer: %w", err)
 	}
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			device.TerminateCommand(cmd)
-			_ = cmd.Process.Kill()
-		case <-done:
-		}
-	}()
-	waitErr := cmd.Wait()
-	close(done)
+	stopCancel := context.AfterFunc(ctx, func() {
+		managed.Stop(1500 * time.Millisecond)
+	})
+	waitErr := managed.Wait()
+	stopCancel()
 	if waitErr != nil {
 		if ctx.Err() != nil {
 			return rel.Version, ctx.Err()

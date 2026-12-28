@@ -12,7 +12,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"os/exec"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -58,7 +58,7 @@ type mcpGatewayEntry struct {
 	lastUsed         time.Time
 	session          *mcp.ClientSession
 	sessionCancel    context.CancelFunc
-	cmd              *exec.Cmd
+	proc             *managedMCPProcess
 	tools            []*mcp.Tool
 	instructions     string
 	transportUsed    string
@@ -121,10 +121,10 @@ func (g *mcpGateway) reapIdle(nowTime time.Time) {
 		idle := e.session != nil && len(e.activeCalls) == 0 && !e.lastUsed.IsZero() && nowTime.Sub(e.lastUsed) >= mcpGatewayIdleTTL
 		var sess *mcp.ClientSession
 		var sessCancel context.CancelFunc
-		var cmd *exec.Cmd
+		var proc *managedMCPProcess
 		if idle {
-			sess, sessCancel, cmd = e.session, e.sessionCancel, e.cmd
-			e.session, e.sessionCancel, e.cmd, e.tools = nil, nil, nil, nil
+			sess, sessCancel, proc = e.session, e.sessionCancel, e.proc
+			e.session, e.sessionCancel, e.proc, e.tools = nil, nil, nil, nil
 			e.state = "idle"
 		}
 		e.mu.Unlock()
@@ -132,7 +132,7 @@ func (g *mcpGateway) reapIdle(nowTime time.Time) {
 			sessCancel()
 		}
 		if sess != nil {
-			closeMCPUpstream(sess, cmd)
+			closeMCPUpstream(sess, proc)
 		}
 	}
 }
@@ -256,10 +256,10 @@ func (g *mcpGateway) getOrCreateEntry(key mcpGatewayKey) (*mcpGatewayEntry, erro
 func (e *mcpGatewayEntry) invalidate() {
 	e.mu.Lock()
 	e.closed = true
-	sess, sessCancel, cmd := e.session, e.sessionCancel, e.cmd
+	sess, sessCancel, proc := e.session, e.sessionCancel, e.proc
 	connCancel := e.connectingCancel
 	waitCh := e.callWaitCh
-	e.session, e.sessionCancel, e.cmd, e.tools = nil, nil, nil, nil
+	e.session, e.sessionCancel, e.proc, e.tools = nil, nil, nil, nil
 	e.connectingCancel = nil
 	e.callWaitCh = nil
 	e.state = "idle"
@@ -274,7 +274,7 @@ func (e *mcpGatewayEntry) invalidate() {
 		sessCancel()
 	}
 	if sess != nil {
-		closeMCPUpstream(sess, cmd)
+		closeMCPUpstream(sess, proc)
 	}
 }
 
@@ -284,8 +284,8 @@ func (e *mcpGatewayEntry) closeSession(target *mcp.ClientSession) {
 		e.mu.Unlock()
 		return
 	}
-	sess, sessCancel, cmd := e.session, e.sessionCancel, e.cmd
-	e.session, e.sessionCancel, e.cmd, e.tools = nil, nil, nil, nil
+	sess, sessCancel, proc := e.session, e.sessionCancel, e.proc
+	e.session, e.sessionCancel, e.proc, e.tools = nil, nil, nil, nil
 	if e.state == "ready" {
 		e.state = "idle"
 	}
@@ -294,7 +294,7 @@ func (e *mcpGatewayEntry) closeSession(target *mcp.ClientSession) {
 		sessCancel()
 	}
 	if sess != nil {
-		closeMCPUpstream(sess, cmd)
+		closeMCPUpstream(sess, proc)
 	}
 }
 
@@ -302,7 +302,31 @@ func (e *mcpGatewayEntry) closeLocked() {
 	e.closeSession(nil)
 }
 
-func closeMCPUpstream(sess *mcp.ClientSession, cmd *exec.Cmd) {
+type managedMCPProcess struct {
+	managed   *device.ManagedCmd
+	in        *os.File
+	out       *os.File
+	closeOnce sync.Once
+}
+
+func (p *managedMCPProcess) stop(grace time.Duration) {
+	if p == nil {
+		return
+	}
+	p.closeOnce.Do(func() {
+		if p.in != nil {
+			_ = p.in.Close()
+		}
+		if p.managed != nil {
+			p.managed.Stop(grace)
+		}
+		if p.out != nil {
+			_ = p.out.Close()
+		}
+	})
+}
+
+func closeMCPUpstream(sess *mcp.ClientSession, proc *managedMCPProcess) {
 	if sess != nil {
 		done := make(chan struct{})
 		go func() {
@@ -312,13 +336,14 @@ func closeMCPUpstream(sess *mcp.ClientSession, cmd *exec.Cmd) {
 		select {
 		case <-done:
 		case <-time.After(mcpGatewayCloseWait):
-			if cmd != nil {
-				device.TerminateCommand(cmd)
+			if proc != nil {
+				proc.stop(time.Second)
 			}
+			<-done
 		}
 	}
-	if cmd != nil && cmd.Process != nil && cmd.ProcessState == nil {
-		device.TerminateCommand(cmd)
+	if proc != nil {
+		proc.stop(time.Second)
 	}
 }
 
@@ -681,7 +706,7 @@ func connectMCPUpstream(
 	cwd string,
 	elicitHandler func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error),
 	longLived bool,
-) (*mcp.ClientSession, *exec.Cmd, string, error) {
+) (*mcp.ClientSession, *managedMCPProcess, string, error) {
 	opts := &mcp.ClientOptions{}
 	if elicitHandler != nil {
 		opts.ElicitationHandler = elicitHandler
@@ -694,21 +719,45 @@ func connectMCPUpstream(
 		if p, err := device.Executable(resolved.Command); err == nil {
 			commandPath = p
 		}
+		inRead, inWrite, err := os.Pipe()
+		if err != nil {
+			return nil, nil, "stdio", err
+		}
+		outRead, outWrite, err := os.Pipe()
+		if err != nil {
+			_ = inRead.Close()
+			_ = inWrite.Close()
+			return nil, nil, "stdio", err
+		}
 		cmd := device.Command(commandPath, resolved.Args...)
 		cmd.Env = mergeProcessEnv(device.StripControlPlaneEnv(device.Environment()), resolved.Env)
 		if cwd != "" {
 			cmd.Dir = cwd
 		}
-		transport := &mcp.CommandTransport{
-			Command:           cmd,
-			TerminateDuration: mcpGatewayCloseWait,
+		cmd.Stdin = inRead
+		cmd.Stdout = outWrite
+		managed, err := device.StartManaged(cmd, device.ManagedOptions{
+			TrackInLedger: longLived,
+			LedgerKind:    "mcp",
+		})
+		_ = inRead.Close()
+		_ = outWrite.Close()
+		if err != nil {
+			_ = inWrite.Close()
+			_ = outRead.Close()
+			return nil, nil, "stdio", err
+		}
+		proc := &managedMCPProcess{managed: managed, in: inWrite, out: outRead}
+		transport := &mcp.IOTransport{
+			Reader: outRead,
+			Writer: inWrite,
 		}
 		sess, err := client.Connect(ctx, transport, nil)
 		if err != nil {
-			device.TerminateCommand(cmd)
+			proc.stop(time.Second)
 			return nil, nil, "stdio", err
 		}
-		return sess, cmd, "stdio", nil
+		return sess, proc, "stdio", nil
 
 	case "sse":
 		httpClient := buildMCPHTTPClient(app, srv.ID, resolved.URL, resolved.Headers, useOAuth, true)
@@ -836,8 +885,8 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 		}
 		return nil, errors.New(msg)
 	}
-	oldSess, oldCancel, oldCmd := entry.session, entry.sessionCancel, entry.cmd
-	entry.session, entry.sessionCancel, entry.cmd, entry.tools = nil, nil, nil, nil
+	oldSess, oldCancel, oldProc := entry.session, entry.sessionCancel, entry.proc
+	entry.session, entry.sessionCancel, entry.proc, entry.tools = nil, nil, nil, nil
 	entry.state = "connecting"
 	entry.configHash = cfgHash
 	entry.connectingCancel = sessionCancel
@@ -847,7 +896,7 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 		oldCancel()
 	}
 	if oldSess != nil {
-		closeMCPUpstream(oldSess, oldCmd)
+		closeMCPUpstream(oldSess, oldProc)
 	}
 
 	timeoutTimer := time.AfterFunc(mcpGatewayConnectTimeout, sessionCancel)
@@ -863,7 +912,7 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 		}
 	}()
 
-	sess, cmd, usedTransport, connErr := connectMCPUpstream(
+	sess, proc, usedTransport, connErr := connectMCPUpstream(
 		sessionCtx,
 		g.app,
 		srv,
@@ -890,7 +939,7 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 	var tools []*mcp.Tool
 	for tool, iterErr := range sess.Tools(sessionCtx, nil) {
 		if iterErr != nil {
-			closeMCPUpstream(sess, cmd)
+			closeMCPUpstream(sess, proc)
 			entry.mu.Lock()
 			wasClosed := entry.closed
 			entry.mu.Unlock()
@@ -916,7 +965,7 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 	timeoutTimer.Stop()
 	stopCallerWatch()
 	if sessionCtx.Err() != nil {
-		closeMCPUpstream(sess, cmd)
+		closeMCPUpstream(sess, proc)
 		entry.mu.Lock()
 		if !entry.closed && entry.state == "connecting" {
 			entry.state = "idle"
@@ -933,7 +982,7 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 	if !stale {
 		entry.session = sess
 		entry.sessionCancel = sessionCancel
-		entry.cmd = cmd
+		entry.proc = proc
 		entry.tools = tools
 		entry.instructions = instructions
 		entry.transportUsed = usedTransport
@@ -949,7 +998,7 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 
 	if stale {
 		sessionCancel()
-		closeMCPUpstream(sess, cmd)
+		closeMCPUpstream(sess, proc)
 		if gatewayClosed {
 			return nil, errors.New("MCP gateway closed")
 		}
@@ -961,13 +1010,13 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 	}
 
 	// Monitor unexpected upstream exit so the next call reconnects cleanly.
-	go func(watched *mcp.ClientSession, cancelFn context.CancelFunc) {
+	go func(watched *mcp.ClientSession, watchedProc *managedMCPProcess, cancelFn context.CancelFunc) {
 		_ = watched.Wait()
 		entry.mu.Lock()
 		if entry.session == watched {
 			entry.session = nil
 			entry.sessionCancel = nil
-			entry.cmd = nil
+			entry.proc = nil
 			entry.tools = nil
 			if entry.state == "ready" {
 				entry.state = "idle"
@@ -975,7 +1024,10 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 		}
 		entry.mu.Unlock()
 		cancelFn()
-	}(sess, sessionCancel)
+		if watchedProc != nil {
+			watchedProc.stop(time.Second)
+		}
+	}(sess, proc, sessionCancel)
 
 	return entry, nil
 }

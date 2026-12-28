@@ -97,7 +97,7 @@ func (a *App) AttachBrowserCLI(ctx context.Context, auth string) (string, error)
 	defer cancel()
 	stop := context.AfterFunc(owner.ctx, cancel)
 	defer stop()
-	if _, err := device.OutputCommand(ctx, cmd); err != nil {
+	if _, err := device.OutputCommandPreserveDescendants(ctx, cmd); err != nil {
 		return "", conflict("Playwright automatic connection failed. Check the Chrome extension and its token in Browser settings.")
 	}
 	return dir, nil

@@ -3,12 +3,17 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	acp "github.com/coder/acp-go-sdk"
+	"lever/internal/device"
 	"lever/internal/model"
 )
 
@@ -167,12 +172,24 @@ func (r *slowCloseResident) kind() string          { return "claude" }
 func (r *slowCloseResident) boundNativeID() string { return "native-1" }
 func (r *slowCloseResident) matchesSpec(any) bool  { return true }
 func (r *slowCloseResident) matches(f EvictFilter) bool {
-	return f.All || f.PathPrefix != ""
+	return f.All || f.PathPrefix != "" || f.SessionID != ""
 }
 func (r *slowCloseResident) alive() bool { return !r.closed.Load() }
-func (r *slowCloseResident) startIdle(func(), time.Duration) {
+func (r *slowCloseResident) startIdle(onExpire func() func(), timeout time.Duration) {
+	r.idleWatcher.start(func(stop <-chan struct{}, timer <-chan time.Time) bool {
+		select {
+		case <-stop:
+			return r.alive()
+		case <-timer:
+			return false
+		}
+	}, func() {
+		finish := onExpire()
+		defer finish()
+		r.close()
+	}, timeout)
 }
-func (r *slowCloseResident) stopIdle() bool { return true }
+func (r *slowCloseResident) stopIdle() bool { return r.idleWatcher.stop(r.alive) }
 func (r *slowCloseResident) close() {
 	time.Sleep(r.delay)
 	r.closed.Store(true)
@@ -227,5 +244,101 @@ func TestRuntimePoolEvictParallelAndAsyncWait(t *testing.T) {
 	pool.evict(dir, EvictFilter{All: true})
 	if closedCount.Load() != 4 {
 		t.Fatalf("sync evict barrier did not wait for async closes: got %d, want 4", closedCount.Load())
+	}
+}
+
+func TestRuntimePoolSessionClosingBarrierAndIdleExpiry(t *testing.T) {
+	pool := &runtimePool{entries: map[runtimePoolKey]resident{}}
+	const dir = "/tmp/pool-session-barrier-test"
+
+	// 1. evictAsync(SessionID) must block subsequent evict(SessionID) and
+	// takeIf(SessionID) for the SAME session without blocking other sessions.
+	var closedCount atomic.Int32
+	pool.entries[runtimePoolKey{stateDir: dir, sessionID: "sess-1"}] = &slowCloseResident{
+		delay: 120 * time.Millisecond,
+		count: &closedCount,
+	}
+	if got := pool.evictAsync(dir, EvictFilter{SessionID: "sess-1"}); got != 1 {
+		t.Fatalf("evictAsync = %d, want 1", got)
+	}
+
+	otherStart := time.Now()
+	if _, ok := pool.takeIf(dir, "sess-2", "claude", "native-2", nil); ok {
+		t.Fatal("unexpected hit for unrelated session")
+	}
+	if elapsed := time.Since(otherStart); elapsed >= 50*time.Millisecond {
+		t.Fatalf("unrelated session waited on sess-1 close: %v", elapsed)
+	}
+
+	sameStart := time.Now()
+	if _, ok := pool.takeIf(dir, "sess-1", "claude", "native-1", nil); ok {
+		t.Fatal("unexpected hit for evicted session")
+	}
+	if closedCount.Load() != 1 || time.Since(sameStart) < 80*time.Millisecond {
+		t.Fatalf("takeIf did not wait for sess-1 async close: closed=%d elapsed=%v", closedCount.Load(), time.Since(sameStart))
+	}
+
+	// 2. evict(SessionID) also waits on an in-flight async close for that session.
+	closedCount.Store(0)
+	pool.entries[runtimePoolKey{stateDir: dir, sessionID: "sess-3"}] = &slowCloseResident{
+		delay: 100 * time.Millisecond,
+		count: &closedCount,
+	}
+	pool.evictAsync(dir, EvictFilter{SessionID: "sess-3"})
+	pool.evict(dir, EvictFilter{SessionID: "sess-3"})
+	if closedCount.Load() != 1 {
+		t.Fatalf("sync evict(SessionID) did not wait for async close: closed=%d", closedCount.Load())
+	}
+
+	// 3. Idle-expiring resident is tracked in closing maps so shutdown barrier waits for it.
+	t.Setenv("LEVER_CLAUDE_IDLE_TIMEOUT", "25ms")
+	closedCount.Store(0)
+	expiring := &slowCloseResident{
+		delay: 120 * time.Millisecond,
+		count: &closedCount,
+	}
+	pool.park(dir, "sess-expire", expiring)
+	// Wait until expiry triggers and detaches from entries while still mid-close().
+	deadline := time.Now().Add(2 * time.Second)
+	for pool.has(dir, "sess-expire", "claude") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pool.has(dir, "sess-expire", "claude") {
+		t.Fatal("resident did not expire from pool")
+	}
+	pool.evict(dir, EvictFilter{All: true})
+	if closedCount.Load() != 1 {
+		t.Fatalf("shutdown evict(All) did not wait for idle-expiring resident: closed=%d", closedCount.Load())
+	}
+}
+
+func TestWatchTurnCancelFlushesInterruptBeforeClose(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh fixture")
+	}
+	receivedFile := filepath.Join(t.TempDir(), "received.txt")
+	cmd := device.Command("/bin/sh", "-c", `IFS= read -r line; printf '%s\n' "$line" > "$1"`, "sh", receivedFile)
+	p, err := device.Start(cmd)
+	if err != nil {
+		t.Fatalf("device.Start failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stopWatch, triggered := watchTurnCancel(ctx, p, func() {
+		// Simulate scheduler lag before interrupt frame is written to stdin.
+		time.Sleep(40 * time.Millisecond)
+		_ = p.Send(object{"type": "abort"})
+	})
+	cancel()
+	// Immediately run stopWatch() + p.Close(), reproducing the Stop-vs-stdin-close race.
+	stopWatch()
+	p.Close()
+
+	if !triggered.Load() {
+		t.Fatal("expected watchTurnCancel triggered flag to be set")
+	}
+	raw, err := os.ReadFile(receivedFile)
+	if err != nil || !strings.Contains(string(raw), `"abort"`) {
+		t.Fatalf("expected child to receive abort frame before stdin closed; got %q (err=%v)", string(raw), err)
 	}
 }

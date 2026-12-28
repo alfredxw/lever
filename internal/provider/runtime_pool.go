@@ -48,7 +48,7 @@ type resident interface {
 	alive() bool
 	parkedTime() time.Time
 	setParkedTime(time.Time)
-	startIdle(onExpire func(), timeout time.Duration)
+	startIdle(onExpire func() func(), timeout time.Duration)
 	stopIdle() bool
 	close()
 }
@@ -160,12 +160,60 @@ func runtimePoolEnabled(kind string) bool {
 // across all pooled provider types, preventing stale processes from leaking
 // when a session switches runtimes.
 type runtimePool struct {
-	mu      sync.Mutex
-	entries map[runtimePoolKey]resident
-	closing map[string]map[chan struct{}]struct{}
+	mu              sync.Mutex
+	entries         map[runtimePoolKey]resident
+	closing         map[string]map[chan struct{}]struct{}
+	closingSessions map[runtimePoolKey]map[chan struct{}]struct{}
+}
+
+type detachedVictim struct {
+	key runtimePoolKey
+	res resident
 }
 
 var defaultRuntimePool = &runtimePool{entries: map[runtimePoolKey]resident{}}
+
+func (p *runtimePool) trackCloseLocked(key runtimePoolKey) func() {
+	done := make(chan struct{})
+	if p.closing == nil {
+		p.closing = map[string]map[chan struct{}]struct{}{}
+	}
+	if p.closing[key.stateDir] == nil {
+		p.closing[key.stateDir] = map[chan struct{}]struct{}{}
+	}
+	p.closing[key.stateDir][done] = struct{}{}
+	if key.sessionID != "" {
+		if p.closingSessions == nil {
+			p.closingSessions = map[runtimePoolKey]map[chan struct{}]struct{}{}
+		}
+		if p.closingSessions[key] == nil {
+			p.closingSessions[key] = map[chan struct{}]struct{}{}
+		}
+		p.closingSessions[key][done] = struct{}{}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			if set := p.closing[key.stateDir]; set != nil {
+				delete(set, done)
+				if len(set) == 0 {
+					delete(p.closing, key.stateDir)
+				}
+			}
+			if key.sessionID != "" {
+				if set := p.closingSessions[key]; set != nil {
+					delete(set, done)
+					if len(set) == 0 {
+						delete(p.closingSessions, key)
+					}
+				}
+			}
+			p.mu.Unlock()
+			close(done)
+		})
+	}
+}
 
 func (p *runtimePool) take(stateDir, sessionID string) resident {
 	if stateDir == "" || sessionID == "" {
@@ -182,9 +230,13 @@ func (p *runtimePool) take(stateDir, sessionID string) resident {
 // takeIf pops any parked resident for (stateDir, sessionID). When it matches
 // kind, a non-empty bound nativeID, caller predicate match, and stops idle
 // cleanly, it is returned for reuse; otherwise it is closed immediately.
+// When no parked resident is reused, takeIf waits for any in-flight async or
+// idle-expiry close on (stateDir, sessionID) so a newly launched process does
+// not race a still-exiting writer for the same session.
 func (p *runtimePool) takeIf(stateDir, sessionID, kind, nativeID string, match func(resident) bool) (resident, bool) {
 	prev := p.take(stateDir, sessionID)
 	if prev == nil {
+		p.waitSessionClosing(stateDir, sessionID)
 		return nil, false
 	}
 	if nativeID != "" && prev.kind() == kind && prev.boundNativeID() == nativeID &&
@@ -192,6 +244,7 @@ func (p *runtimePool) takeIf(stateDir, sessionID, kind, nativeID string, match f
 		return prev, true
 	}
 	prev.close()
+	p.waitSessionClosing(stateDir, sessionID)
 	return nil, false
 }
 
@@ -226,8 +279,8 @@ func (p *runtimePool) park(stateDir, sessionID string, r resident) {
 	}
 	evicted = append(evicted, p.evictOldestLocked(stateDir, "", globalMax)...)
 	r.setParkedTime(time.Now())
-	r.startIdle(func() {
-		p.removeIf(key, r)
+	r.startIdle(func() func() {
+		return p.expireEntry(key, r)
 	}, timeout)
 	p.entries[key] = r
 	p.mu.Unlock()
@@ -260,12 +313,17 @@ func (p *runtimePool) evictOldestLocked(stateDir, kind string, limit int) []resi
 	return evicted
 }
 
-func (p *runtimePool) removeIf(key runtimePoolKey, r resident) {
+// expireEntry atomically removes an idle-expiring resident from entries and
+// registers it in the closing maps so shutdown and same-session relaunches
+// wait for its closeProcess() to finish.
+func (p *runtimePool) expireEntry(key runtimePoolKey, r resident) func() {
 	p.mu.Lock()
-	if cur, ok := p.entries[key]; ok && cur == r {
-		delete(p.entries, key)
+	defer p.mu.Unlock()
+	if cur, ok := p.entries[key]; !ok || cur != r {
+		return func() {}
 	}
-	p.mu.Unlock()
+	delete(p.entries, key)
+	return p.trackCloseLocked(key)
 }
 
 func (p *runtimePool) has(stateDir, sessionID, kind string) bool {
@@ -281,11 +339,11 @@ func (p *runtimePool) has(stateDir, sessionID, kind string) bool {
 	return kind == "" || r.kind() == kind
 }
 
-func (p *runtimePool) detach(stateDir string, filter EvictFilter) []resident {
+func (p *runtimePool) detach(stateDir string, filter EvictFilter) []detachedVictim {
 	if stateDir == "" || filter.empty() {
 		return nil
 	}
-	var victims []resident
+	var victims []detachedVictim
 	p.mu.Lock()
 	for key, r := range p.entries {
 		if key.stateDir != stateDir {
@@ -298,18 +356,18 @@ func (p *runtimePool) detach(stateDir string, filter EvictFilter) []resident {
 			continue
 		}
 		delete(p.entries, key)
-		victims = append(victims, r)
+		victims = append(victims, detachedVictim{key: key, res: r})
 	}
 	p.mu.Unlock()
 	return victims
 }
 
-func closeResidents(victims []resident) {
+func closeResidents(victims []detachedVictim) {
 	switch len(victims) {
 	case 0:
 		return
 	case 1:
-		victims[0].close()
+		victims[0].res.close()
 		return
 	}
 	var wg sync.WaitGroup
@@ -318,7 +376,7 @@ func closeResidents(victims []resident) {
 		go func(r resident) {
 			defer wg.Done()
 			r.close()
-		}(v)
+		}(v.res)
 	}
 	wg.Wait()
 }
@@ -345,11 +403,36 @@ func (p *runtimePool) waitClosing(stateDir string) {
 	}
 }
 
+func (p *runtimePool) waitSessionClosing(stateDir, sessionID string) {
+	if stateDir == "" || sessionID == "" {
+		return
+	}
+	key := runtimePoolKey{stateDir: stateDir, sessionID: sessionID}
+	for {
+		p.mu.Lock()
+		set := p.closingSessions[key]
+		if len(set) == 0 {
+			p.mu.Unlock()
+			return
+		}
+		pending := make([]chan struct{}, 0, len(set))
+		for ch := range set {
+			pending = append(pending, ch)
+		}
+		p.mu.Unlock()
+		for _, ch := range pending {
+			<-ch
+		}
+	}
+}
+
 func (p *runtimePool) evict(stateDir string, filter EvictFilter) int {
 	victims := p.detach(stateDir, filter)
 	closeResidents(victims)
 	if filter.All || filter.PathPrefix != "" {
 		p.waitClosing(stateDir)
+	} else if filter.SessionID != "" {
+		p.waitSessionClosing(stateDir, filter.SessionID)
 	}
 	return len(victims)
 }
@@ -359,30 +442,18 @@ func (p *runtimePool) evictAsync(stateDir string, filter EvictFilter) int {
 	if len(victims) == 0 {
 		return 0
 	}
-	done := make(chan struct{})
 	p.mu.Lock()
-	if p.closing == nil {
-		p.closing = map[string]map[chan struct{}]struct{}{}
+	finishes := make([]func(), len(victims))
+	for i, v := range victims {
+		finishes[i] = p.trackCloseLocked(v.key)
 	}
-	if p.closing[stateDir] == nil {
-		p.closing[stateDir] = map[chan struct{}]struct{}{}
-	}
-	p.closing[stateDir][done] = struct{}{}
 	p.mu.Unlock()
-	go func() {
-		defer func() {
-			p.mu.Lock()
-			if set := p.closing[stateDir]; set != nil {
-				delete(set, done)
-				if len(set) == 0 {
-					delete(p.closing, stateDir)
-				}
-			}
-			p.mu.Unlock()
-			close(done)
-		}()
-		closeResidents(victims)
-	}()
+	for i, v := range victims {
+		go func(r resident, finish func()) {
+			defer finish()
+			r.close()
+		}(v.res, finishes[i])
+	}
 	return len(victims)
 }
 
@@ -464,13 +535,34 @@ func newCommonLaunchSpec(in Input, executablePath, cwd string) commonLaunchSpec 
 	}
 }
 
+const turnInterruptFlushGrace = 300 * time.Millisecond
+
 // watchTurnCancel binds a single turn's cancellation context to a potentially
 // reused resident process without tying the process's lifetime to ctx.
+// When ctx is cancelled, the returned stop callback ensures interrupt() has
+// been triggered and given a brief flush window before the caller closes stdin
+// or tears down the process.
 func watchTurnCancel(ctx context.Context, p *device.Process, interrupt func()) (stop func(), triggered *atomic.Bool) {
 	watchStop := make(chan struct{})
 	watchDone := make(chan struct{})
 	triggered = &atomic.Bool{}
-	var once sync.Once
+	var (
+		stopOnce      sync.Once
+		interruptOnce sync.Once
+		interruptDone = make(chan struct{})
+	)
+	fireInterrupt := func() {
+		interruptOnce.Do(func() {
+			if interrupt == nil {
+				close(interruptDone)
+				return
+			}
+			go func() {
+				defer close(interruptDone)
+				interrupt()
+			}()
+		})
+	}
 	go func() {
 		defer close(watchDone)
 		select {
@@ -485,9 +577,7 @@ func watchTurnCancel(ctx context.Context, p *device.Process, interrupt func()) (
 			default:
 			}
 			triggered.Store(true)
-			if interrupt != nil {
-				go interrupt()
-			}
+			fireInterrupt()
 		}
 		select {
 		case <-watchStop:
@@ -497,8 +587,22 @@ func watchTurnCancel(ctx context.Context, p *device.Process, interrupt func()) (
 		}
 	}()
 	return func() {
-		once.Do(func() { close(watchStop) })
-		<-watchDone
+		stopOnce.Do(func() {
+			close(watchStop)
+			<-watchDone
+			if ctx.Err() != nil && interrupt != nil && p.Alive() {
+				triggered.Store(true)
+				fireInterrupt()
+				timer := time.NewTimer(turnInterruptFlushGrace)
+				select {
+				case <-interruptDone:
+					timer.Stop()
+				case <-p.Done:
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
+		})
 	}, triggered
 }
 
@@ -588,15 +692,7 @@ func (r *codexResident) matchesSpec(spec any) bool {
 }
 
 func (r *codexResident) alive() bool {
-	if r == nil || r.p == nil {
-		return false
-	}
-	select {
-	case <-r.p.Done:
-		return false
-	default:
-		return true
-	}
+	return r != nil && r.p.Alive()
 }
 
 func (r *codexResident) matches(filter EvictFilter) bool {
@@ -625,7 +721,7 @@ func codexIdleFrameBenign(raw []byte) bool {
 	}
 }
 
-func (r *codexResident) startIdle(onExpire func(), timeout time.Duration) {
+func (r *codexResident) startIdle(onExpire func() func(), timeout time.Duration) {
 	r.idleWatcher.start(func(stop <-chan struct{}, timer <-chan time.Time) bool {
 		for {
 			select {
@@ -642,7 +738,8 @@ func (r *codexResident) startIdle(onExpire func(), timeout time.Duration) {
 			}
 		}
 	}, func() {
-		onExpire()
+		finish := onExpire()
+		defer finish()
 		r.closeProcess()
 	}, timeout)
 }
@@ -761,7 +858,7 @@ func (r *acpResident) matches(filter EvictFilter) bool {
 	return matchesEvictScope(filter, r.agentID, r.providerID, r.cwd, r.dirs)
 }
 
-func (r *acpResident) startIdle(onExpire func(), timeout time.Duration) {
+func (r *acpResident) startIdle(onExpire func() func(), timeout time.Duration) {
 	r.idleWatcher.start(func(stop <-chan struct{}, timer <-chan time.Time) bool {
 		select {
 		case <-stop:
@@ -773,7 +870,8 @@ func (r *acpResident) startIdle(onExpire func(), timeout time.Duration) {
 		}
 		return false
 	}, func() {
-		onExpire()
+		finish := onExpire()
+		defer finish()
 		r.closeProcess()
 	}, timeout)
 }

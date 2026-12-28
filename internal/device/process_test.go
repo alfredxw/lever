@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -182,37 +183,150 @@ func TestStartFramesLargeFrameAndErrorPreservesStderr(t *testing.T) {
 	}
 }
 
-func TestOwnProcessLifecycle(t *testing.T) {
-	if _, _, err := OwnProcess(nil); err == nil {
+func TestStartManagedLifecycleAndSIGTERMGrace(t *testing.T) {
+	if _, err := StartManaged(nil); err == nil {
 		t.Fatal("expected error for nil cmd")
-	}
-	if _, _, err := OwnProcess(exec.Command("true")); err == nil {
-		t.Fatal("expected error for unstarted cmd")
 	}
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX sh fixture")
 	}
-	cmd := Command("/bin/sh", "-c", "sleep 30")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	kill, release, err := OwnProcess(cmd)
+
+	// 1. Stop(grace) delivers SIGTERM first so signal-aware children exit cleanly.
+	marker := filepath.Join(t.TempDir(), "sigterm.marker")
+	ready := filepath.Join(t.TempDir(), "ready")
+	cmd := Command("/bin/sh", "-c", `trap 'echo caught > "$1"; exit 0' TERM; echo ok > "$2"; while true; do sleep 1; done`, "sh", marker, ready)
+	managed, err := StartManaged(cmd)
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		t.Fatalf("OwnProcess failed: %v", err)
+		t.Fatalf("StartManaged failed: %v", err)
 	}
-	defer release()
-	if err := kill(); err != nil {
-		t.Fatalf("kill failed: %v", err)
+	waitForFile(t, ready, 3*time.Second)
+	managed.Stop(2 * time.Second)
+	if data, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(data)) != "caught" {
+		t.Fatalf("expected SIGTERM handler to run before kill; marker=%q err=%v", string(data), err)
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+
+	// 2. Stop(grace) escalates to SIGKILL when a child ignores SIGTERM.
+	ready2 := filepath.Join(t.TempDir(), "ready2")
+	cmd2 := Command("/bin/sh", "-c", `trap '' TERM; echo ok > "$1"; while true; do sleep 1; done`, "sh", ready2)
+	managed2, err := StartManaged(cmd2)
+	if err != nil {
+		t.Fatalf("StartManaged failed: %v", err)
+	}
+	waitForFile(t, ready2, 3*time.Second)
+	start := time.Now()
+	managed2.Stop(150 * time.Millisecond)
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("Stop took too long to escalate to SIGKILL: %v", elapsed)
+	}
+	// Repeating Stop after reap must be a safe no-op.
+	managed2.Stop(0)
+}
+
+func TestProcessCloseDoesNotDeadlockOnDetachedGrandchildStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX setsid fixture")
+	}
+
+	grandchildPIDFile := filepath.Join(t.TempDir(), "grandchild.pid")
+	cmd := Command(os.Args[0], "-test.run=^TestHelperDetachedGrandchild$")
+	cmd.Env = append(cmd.Env,
+		"LEVER_TEST_DETACHED_HELPER=leader",
+		"LEVER_TEST_GRANDCHILD_PID_FILE="+grandchildPIDFile,
+	)
+	p, err := Start(cmd)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	p.stdinCloseGrace = 50 * time.Millisecond
+	p.termGrace = 100 * time.Millisecond
+	p.ioDrainTimeout = 200 * time.Millisecond
+	p.closeDrain = 100 * time.Millisecond
+
+	select {
+	case frame, ok := <-p.Frames:
+		if !ok || !strings.Contains(string(frame), "ready") {
+			t.Fatalf("unexpected ready frame: ok=%v frame=%q err=%v", ok, string(frame), p.Error())
+		}
+	case <-time.After(5 * time.Second):
+		p.Terminate()
+		t.Fatal("timed out waiting for helper ready frame")
+	}
+
+	gcPID := readPIDFile(t, grandchildPIDFile)
+	t.Cleanup(func() {
+		if proc, err := os.FindProcess(gcPID); err == nil {
+			_ = proc.Kill()
+		}
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.Close()
+	}()
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
-		t.Fatal("process did not exit after OwnProcess kill")
+		t.Fatal("Process.Close() deadlocked on detached grandchild holding stdout/stderr")
 	}
-	// Release must be safe to call multiple times.
-	release()
+
+	// Process tree must be marked reaped so subsequent Close calls never signal a reused PID.
+	p.tree.mu.Lock()
+	reaped := p.tree.reaped
+	p.tree.mu.Unlock()
+	if !reaped {
+		t.Fatal("expected processTree to be marked reaped after Close")
+	}
+	p.Close()
+}
+
+func TestHelperDetachedGrandchild(t *testing.T) {
+	mode := os.Getenv("LEVER_TEST_DETACHED_HELPER")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "grandchild":
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	case "leader":
+		gc := exec.Command(os.Args[0], "-test.run=^TestHelperDetachedGrandchild$")
+		gc.Env = append(os.Environ(), "LEVER_TEST_DETACHED_HELPER=grandchild")
+		gc.Stdout = os.Stdout
+		gc.Stderr = os.Stderr
+		Detach(gc)
+		if err := gc.Start(); err != nil {
+			os.Exit(2)
+		}
+		_ = os.WriteFile(os.Getenv("LEVER_TEST_GRANDCHILD_PID_FILE"), []byte(strconv.Itoa(gc.Process.Pid)), 0o600)
+		_, _ = os.Stdout.WriteString("{\"ready\":true}\n")
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+}
+
+func waitForFile(t *testing.T, path string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", path)
+}
+
+func readPIDFile(t *testing.T, path string) int {
+	t.Helper()
+	waitForFile(t, path, 3*time.Second)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("invalid pid %q: %v", string(raw), err)
+	}
+	return pid
 }

@@ -183,18 +183,10 @@ func (r *claudeResident) nextRequestID(kind string) string {
 }
 
 func (r *claudeResident) alive() bool {
-	if r == nil || r.p == nil {
-		return false
-	}
-	select {
-	case <-r.p.Done:
-		return false
-	default:
-		return true
-	}
+	return r != nil && r.p.Alive()
 }
 
-func (r *claudeResident) startIdle(onExpire func(), timeout time.Duration) {
+func (r *claudeResident) startIdle(onExpire func() func(), timeout time.Duration) {
 	r.idleWatcher.start(func(stop <-chan struct{}, timer <-chan time.Time) bool {
 		for {
 			select {
@@ -211,7 +203,8 @@ func (r *claudeResident) startIdle(onExpire func(), timeout time.Duration) {
 			}
 		}
 	}, func() {
-		onExpire()
+		finish := onExpire()
+		defer finish()
 		r.closeProcess()
 	}, timeout)
 }

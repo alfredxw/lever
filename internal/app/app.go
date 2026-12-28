@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 
 	"lever/internal/analytics"
+	"lever/internal/device"
 	"lever/internal/gitforge"
 	"lever/internal/localstats"
 	"lever/internal/model"
@@ -252,6 +253,13 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		cancel()
 		s.Close()
 		return nil, err
+	}
+	if dir != "" {
+		ledgerDir := filepath.Join(dir, "tmp", "running-procs")
+		if reaped := device.ReapOrphanProcesses(ctx, ledgerDir); reaped > 0 {
+			slog.Info("stopped orphaned process groups from previous host run", "count", reaped)
+		}
+		device.ConfigureProcessLedger(ledgerDir)
 	}
 	if a.restarts, err = s.Recover(ctx); err != nil {
 		cancel()

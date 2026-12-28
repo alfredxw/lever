@@ -310,7 +310,8 @@ func runPi(ctx context.Context, in Input, sink Sink) error {
 		return err
 	}
 	defer p.Close()
-	p.Watch(ctx, func() { _ = p.Send(object{"type": "abort"}) })
+	stopWatch, _ := watchTurnCancel(ctx, p, func() { _ = p.Send(object{"type": "abort"}) })
+	defer stopWatch()
 	setup, stop := context.WithTimeout(ctx, piSetupTimeout)
 	defer stop()
 	setupAction := sessionSetupAction(in.Session.NativeID != "")
