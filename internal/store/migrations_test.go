@@ -652,3 +652,43 @@ func TestUpgradedSchemaHasAllFreshTablesAndColumns(t *testing.T) {
 		}
 	}
 }
+
+func TestUpgradeV23DropsSessionRecapsTable(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.Exec(`
+CREATE TABLE session_recaps(
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  after_run_id TEXT NOT NULL,
+  after_sequence INTEGER NOT NULL DEFAULT 0,
+  ask TEXT NOT NULL DEFAULT '',
+  recap TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  dismissed_at TEXT NOT NULL DEFAULT ''
+);
+DELETE FROM schema_migrations WHERE version >= 24;
+PRAGMA user_version=23;`); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	upgraded, err := Open(dir)
+	if err != nil {
+		t.Fatalf("upgrade from v23: %v", err)
+	}
+	defer upgraded.Close()
+
+	var ver int
+	if err := upgraded.ReadDB().QueryRow("PRAGMA user_version").Scan(&ver); err != nil || ver != CurrentSchemaVersion {
+		t.Fatalf("user_version = %d (%v), want %d", ver, err, CurrentSchemaVersion)
+	}
+	if exists, err := TableExists(upgraded.ReadDB(), "session_recaps"); err != nil || exists {
+		t.Fatalf("expected session_recaps dropped: exists=%v err=%v", exists, err)
+	}
+}

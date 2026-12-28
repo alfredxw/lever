@@ -1495,29 +1495,6 @@ fun sortSessionEvidences(items: List<SessionEvidence>?): List<SessionEvidence> {
 
 @Immutable
 @Serializable
-data class SessionRecap(
-    val sessionId: String,
-    val afterRunId: String,
-    val afterSequence: Long = 0L,
-    val ask: String? = null,
-    val recap: String = "",
-    val createdAt: String = "",
-    val dismissedAt: String? = null,
-)
-
-@Serializable
-data class SessionRecapResponse(
-    val recap: SessionRecap? = null,
-)
-
-@Serializable
-data class SessionRecapEnsureResult(
-    val recap: SessionRecap? = null,
-    val generating: Boolean? = null,
-)
-
-@Immutable
-@Serializable
 data class ArchiveRecord(
     val kind: String,
     val id: String,

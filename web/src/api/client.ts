@@ -965,21 +965,8 @@ export function connectEvents(
     if (
       event.type === "conversation-title" ||
       event.type === "session-evidences" ||
-      event.type === "session-pr" ||
-      event.type === "session-recap"
+      event.type === "session-pr"
     ) {
-      if (event.type === "session-recap") {
-        if (event.sessionId) {
-          void queryClient.invalidateQueries({
-            queryKey: ["session", event.sessionId, "recap"],
-          });
-          void queryClient.invalidateQueries({
-            queryKey: ["session", event.sessionId, "info"],
-          });
-        }
-        advanceOverviewCursorInCache(queryClient, event.sequence);
-        return;
-      }
       invalidatePeerSessionCache(queryClient, event.sessionId);
       invalidateOverview();
       if (event.type === "conversation-title") {

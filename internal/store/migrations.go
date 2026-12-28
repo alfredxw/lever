@@ -32,8 +32,9 @@ import (
 // Version 22 rebuilds run_messages without redundant text storage, switches to a
 // unified contentless FTS5 index with dual-track CJK/identifier tokenization, and
 // adds note_search_docs/note_search_fts for indexed note search.
-// Version 23 adds session_recaps for non-intrusive idle session return recaps.
-const CurrentSchemaVersion = 23
+// Version 23 added session_recaps for idle session return recaps (removed in v24).
+// Version 24 drops the removed session_recaps table.
+const CurrentSchemaVersion = 24
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -45,7 +46,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v23",
+		FreshName:    "init_v24",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -144,7 +145,14 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 				Version: 23,
 				Name:    "session_recaps",
 				Up: func(ctx context.Context, tx *sql.Tx) error {
-					_, err := tx.ExecContext(ctx, sessionRecapsDDL)
+					return nil
+				},
+			},
+			{
+				Version: 24,
+				Name:    "drop_session_recaps",
+				Up: func(ctx context.Context, tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS session_recaps`)
 					return err
 				},
 			},
@@ -316,18 +324,8 @@ func migrateDelegationChildReadByUser(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
-const sessionRecapsDDL = `CREATE TABLE IF NOT EXISTS session_recaps(
-  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-  after_run_id TEXT NOT NULL,
-  after_sequence INTEGER NOT NULL DEFAULT 0,
-  ask TEXT NOT NULL DEFAULT '',
-  recap TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  dismissed_at TEXT NOT NULL DEFAULT ''
-);`
-
 func initFreshStore(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, freshStoreDDL+lateCoreTablesDDL+automationEventDeliveriesDDL+automationFollowDDL+sessionPRWatchesDDL+channelReliabilityDDL+sessionRecapsDDL); err != nil {
+	if _, err := tx.ExecContext(ctx, freshStoreDDL+lateCoreTablesDDL+automationEventDeliveriesDDL+automationFollowDDL+sessionPRWatchesDDL+channelReliabilityDDL); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, runChangeDiffsDDL); err != nil {

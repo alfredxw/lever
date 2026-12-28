@@ -993,25 +993,6 @@ export async function peerApi<T>(
     return { ...view, session, root } as T;
   }
 
-  // 4e. Idle session return recap (gracefully degrades on older peers)
-  const recapMatch = pathname.match(
-    /^\/sessions\/([^/]+)\/recap(?:\/(ensure|dismiss))?$/,
-  );
-  if (recapMatch) {
-    try {
-      return await rawRequest<T>(
-        nodeSubPath(peer.nodeId, path),
-        httpMethod === "POST" ? (body ?? {}) : undefined,
-        httpMethod,
-        signal,
-      );
-    } catch {
-      return (httpMethod === "POST" && recapMatch[2] === "dismiss"
-        ? { ok: true }
-        : {}) as T;
-    }
-  }
-
   // 5. Comparisons view
   const comparisonMatch = pathname.match(/^\/comparisons\/([^/]+)$/);
   if (httpMethod === "GET" && comparisonMatch) {

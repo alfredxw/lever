@@ -913,17 +913,6 @@ struct TopicDetailView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if !currentTopicId.isEmpty,
-               activeTopicRun == nil,
-               let latestTopicRunId = visibleRuns.last?.id,
-               let recap = store.sessionRecap(deviceId: route.deviceId, sessionId: currentTopicId),
-               recap.afterRunId == latestTopicRunId {
-                SessionRecapBanner(recap: recap) {
-                    Task { await store.dismissSessionRecap(deviceId: route.deviceId, sessionId: currentTopicId) }
-                }
-                .transition(.opacity)
-            }
-
             if let err = inlineError, !err.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -1268,12 +1257,6 @@ struct TopicDetailView: View {
             store.activeTopicId = currentTopicId
             store.recordLastExitedChat(deviceId: route.deviceId, agentId: route.agentId, chatId: currentChatId)
             scheduleDeferredMarkTopicRead()
-        }
-        .task(id: "\(route.deviceId):\(currentTopicId):\(visibleRuns.last?.id ?? ""):\(activeTopicRun == nil)") {
-            guard !currentTopicId.isEmpty,
-                  activeTopicRun == nil,
-                  visibleRuns.last != nil else { return }
-            await store.ensureSessionRecap(deviceId: route.deviceId, sessionId: currentTopicId)
         }
         .task(id: activeTopicTaskKey) {
             let targetChatId = currentChatId

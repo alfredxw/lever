@@ -217,19 +217,6 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("GET /peer/v1/chats/{id}/delegations", p.AccessChat, "chat", (*peerRequest).chatDelegations)
 	handle("GET /peer/v1/chats/{id}/topics/page", p.AccessChat, "chat", (*peerRequest).topics)
 	handle("GET /peer/v1/sessions/{id}/context", p.AccessChat, "session", (*peerRequest).sessionContext)
-	handle("GET /peer/v1/sessions/{id}/recap", p.AccessChat, "session", func(q *peerRequest, _ http.ResponseWriter, r *http.Request) (any, error) {
-		recap, err := q.host.App.SessionRecap(r.Context(), r.PathValue("id"))
-		return map[string]any{"recap": recap}, err
-	})
-	handle("POST /peer/v1/sessions/{id}/recap/ensure", p.AccessChat, "session", func(q *peerRequest, _ http.ResponseWriter, r *http.Request) (any, error) {
-		return q.host.App.EnsureSessionRecap(r.Context(), r.PathValue("id"))
-	})
-	handle("POST /peer/v1/sessions/{id}/recap/dismiss", p.AccessChat, "session", func(q *peerRequest, _ http.ResponseWriter, r *http.Request) (any, error) {
-		if err := q.host.App.DismissSessionRecap(r.Context(), r.PathValue("id")); err != nil {
-			return nil, err
-		}
-		return map[string]bool{"ok": true}, nil
-	})
 	handle("GET /peer/v1/sessions/{id}/runs", p.AccessChat, "session", (*peerRequest).runs)
 	handle("GET /peer/v1/sessions/{id}/inherited-runs", p.AccessChat, "session", (*peerRequest).inheritedRuns)
 	handle("POST /peer/v1/sessions/{id}/fork", p.AccessChat, "session", (*peerRequest).forkSession)

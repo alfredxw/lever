@@ -680,22 +680,6 @@ fun ChatDetailScreen(
             agent?.archived != true &&
             (mainRuns.isNotEmpty() || hasMore)
 
-        val latestMainRun = mainRuns.lastOrNull()
-        val mainRecap = state.sessionRecapsByKey["${route.deviceId}:$mainSessionId"]
-        val mainIdle = latestMainRun != null &&
-            latestMainRun.status !in setOf("starting", "running", "cancelling", "steering", "queued", "sending")
-        LaunchedEffect(route.deviceId, mainSessionId, latestMainRun?.id, mainIdle) {
-            if (mainSessionId.isNotBlank() && mainIdle) {
-                store.ensureSessionRecap(route.deviceId, mainSessionId)
-            }
-        }
-        if (mainIdle && mainRecap != null && mainRecap.afterRunId == latestMainRun?.id) {
-            SessionRecapCard(
-                recap = mainRecap,
-                onDismiss = { store.dismissSessionRecap(route.deviceId, mainSessionId) },
-            )
-        }
-
         ComposerBar(
             desktopScreenshot = desktopShot,
             onDesktopScreenshotConsumed = { desktopShot = null },

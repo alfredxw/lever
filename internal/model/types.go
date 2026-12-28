@@ -1706,10 +1706,9 @@ type AgentTopicsView struct {
 }
 
 type SessionView struct {
-	Session Session       `json:"session"`
-	Root    *Run          `json:"root,omitempty"`
-	Source  *TopicSource  `json:"source,omitempty"`
-	Recap   *SessionRecap `json:"recap,omitempty"`
+	Session Session      `json:"session"`
+	Root    *Run         `json:"root,omitempty"`
+	Source  *TopicSource `json:"source,omitempty"`
 }
 
 // TopicSource is the visible dialogue from a Topic's original Chat turn.
@@ -1977,7 +1976,6 @@ type Event struct {
 	Epoch           string        `json:"epoch,omitempty"`  // Durable SQLite db_epoch for monotonic reset detection.
 
 	SessionID       string              `json:"sessionId,omitempty"`
-	SessionRecap    *SessionRecap       `json:"sessionRecap,omitempty"`
 	RunID           string              `json:"runId,omitempty"`
 	RunStatus       string              `json:"runStatus,omitempty"`
 	RunWaiting      bool                `json:"runWaiting,omitempty"`

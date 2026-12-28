@@ -64,7 +64,6 @@ var allowedWaypoints = map[string]struct{}{
 	"sync":                 {},
 	"reconnect":            {},
 	"push":                 {},
-	"recap":                {},
 	"snooze_wake":          {},
 }
 

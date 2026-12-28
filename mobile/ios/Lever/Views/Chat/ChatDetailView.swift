@@ -1158,21 +1158,7 @@ struct ChatDetailView: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    if !isAllTopicsMode,
-                       let mainSid = snapshot.mainSession?.id,
-                       !mainSid.isEmpty,
-                       activeMainRun == nil,
-                       let latestMainId = mainRuns.last?.id,
-                       let recap = store.sessionRecap(deviceId: route.deviceId, sessionId: mainSid),
-                       recap.afterRunId == latestMainId {
-                        SessionRecapBanner(recap: recap) {
-                            Task { await store.dismissSessionRecap(deviceId: route.deviceId, sessionId: mainSid) }
-                        }
-                        .transition(.opacity)
-                    }
-
-                    if !isAllTopicsMode,
-                       let cid = currentChatId,
+                    if let cid = currentChatId,
                        let active = activeMainRun,
                        active.isBackgroundWaiting {
                         let targetDevice = store.devices.first(where: { $0.id == route.deviceId })
@@ -1487,35 +1473,15 @@ struct ChatDetailView: View {
             }
             consumePendingSharedIntakeIfNeeded()
         }
-        .task(id: "\(route.deviceId):\(snapshot.mainSession?.id ?? ""):\(mainRuns.last?.id ?? ""):\(activeMainRun == nil)") {
-            guard !isAllTopicsMode,
-                  let mainSid = snapshot.mainSession?.id, !mainSid.isEmpty,
-                  activeMainRun == nil,
-                  mainRuns.last != nil else { return }
-            await store.ensureSessionRecap(deviceId: route.deviceId, sessionId: mainSid)
-        }
         .task(id: activeChatTaskKey) {
-            let scope = currentScope
             let cid = currentChatId
             let isPrivate = currentIsPrivate
-            let metaChatId = (scope == .allTopics) ? effectiveSendChatId : cid
             async let metaTask: Void = store.loadComposerMeta(
                 deviceId: route.deviceId,
                 agentId: route.agentId,
-                chatId: metaChatId
+                chatId: cid
             )
-            if scope == .allTopics {
-                let hasCachedTopics = !store.agentTopicsSnapshot(deviceId: route.deviceId, agentId: route.agentId).topics.isEmpty
-                await store.loadAgentTopics(
-                    deviceId: route.deviceId,
-                    agentId: route.agentId,
-                    showLoading: !hasCachedTopics
-                )
-                if !Task.isCancelled, currentScope == .allTopics {
-                    initialLoadFinished = true
-                    awaitingFreshUnreadFetch = false
-                }
-            } else if let cid {
+            if let cid {
                 await store.loadChat(deviceId: route.deviceId, chatId: cid, isPrivate: isPrivate)
                 if !Task.isCancelled, currentScope == .chat, currentChatId == cid, currentIsPrivate == isPrivate {
                     initialLoadFinished = true

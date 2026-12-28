@@ -733,7 +733,6 @@ final class LeverStore {
     // Bidirectional read-state, cleared-state, and Composer metadata (providers, favorites, skills)
     var localReadCursors: [String: Int64] = [:]
     var localClearedCursors: [String: Int64] = [:] // >0 cleared up to seq; 0 explicitly restored
-    var sessionRecapsByKey: [String: SessionRecap] = [:]
     var localClearedRestoreBase: [String: Int64] = [:] // server cleared seq observed when user explicitly restored (local == 0)
     var localManualUnreadClears: [String: Int64] = [:] // "\(deviceId):\(sessionId)" -> cleared manualUnreadSequence awaiting Host confirmation
     var localTopicPinOverrides: [String: LocalPinOverride] = [:] // "\(deviceId):\(topicId)" -> optimistic / offline pin state

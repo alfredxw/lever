@@ -751,23 +751,6 @@ fun TopicDetailScreen(
                 runs.any { SideCommandParser.isSettledHistoryStatus(it.status) } ||
                 hasMore)
 
-        val latestTopicRun = runs.lastOrNull()
-        val topicRecap = state.sessionRecapsByKey["${route.deviceId}:${route.topicId}"]
-        val topicIdle = !isLaunchingNewTopic &&
-            latestTopicRun != null &&
-            latestTopicRun.status !in setOf("starting", "running", "cancelling", "steering", "queued", "sending")
-        LaunchedEffect(route.deviceId, route.topicId, latestTopicRun?.id, topicIdle) {
-            if (route.topicId.isNotBlank() && topicIdle) {
-                store.ensureSessionRecap(route.deviceId, route.topicId)
-            }
-        }
-        if (topicIdle && topicRecap != null && topicRecap.afterRunId == latestTopicRun?.id) {
-            SessionRecapCard(
-                recap = topicRecap,
-                onDismiss = { store.dismissSessionRecap(route.deviceId, route.topicId) },
-            )
-        }
-
         ComposerBar(
             desktopScreenshot = desktopShot,
             onDesktopScreenshotConsumed = { desktopShot = null },

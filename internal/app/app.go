@@ -145,9 +145,6 @@ type App struct {
 	attachmentUploads        map[string]*attachmentUploadState
 	textGenModelCache        map[string]cachedTextGenModels
 	textGenTitleSem          chan struct{}
-	recapMu                  sync.Mutex
-	recapInFlight            map[string]struct{}
-	recapIdleAfter           time.Duration
 	analytics                *analytics.Service
 	footprints               *footprint.Ledger
 	runAnalytics             map[string]runAnalyticsMeta
@@ -222,8 +219,6 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		textGenClient:            textgen.NewClient(nil),
 		textGenModelCache:        make(map[string]cachedTextGenModels),
 		textGenTitleSem:          make(chan struct{}, maxConcurrentTitleGens),
-		recapInFlight:            make(map[string]struct{}),
-		recapIdleAfter:           defaultSessionRecapIdleAfter,
 		worktreeLocks:            make(map[string]*sync.Mutex),
 		removingCheckouts:        make(map[string]struct{}),
 		trashQueue:               make(chan string, 64),

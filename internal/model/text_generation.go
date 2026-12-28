@@ -83,7 +83,6 @@ type TextModelRoute struct {
 type TextGenerationSettings struct {
 	Default             TextModelRoute  `json:"default"`
 	Title               *TextModelRoute `json:"title,omitempty"`
-	Recap               *TextModelRoute `json:"recap,omitempty"`
 	NativeTitlePriority string          `json:"nativeTitlePriority,omitempty" tstype:"'generator_first' | 'native_first'"`
 	FallbackToRuntime   bool            `json:"fallbackToRuntime,omitempty"`
 }
@@ -105,39 +104,4 @@ func (s TextGenerationSettings) EffectiveTitleRoute() TextModelRoute {
 		return TextModelRoute{Mode: "auto"}
 	}
 	return s.Default
-}
-
-// EffectiveRecapRoute returns the route applied to idle session return recaps.
-// Recaps only run via a configured auxiliary text generator and never fall back
-// to primary coding runtimes.
-func (s TextGenerationSettings) EffectiveRecapRoute() TextModelRoute {
-	if s.Recap != nil {
-		if s.Recap.Mode == "generator" {
-			return *s.Recap
-		}
-		return TextModelRoute{Mode: "off"}
-	}
-	if s.Default.Mode == "generator" {
-		return s.Default
-	}
-	return TextModelRoute{Mode: "off"}
-}
-
-// SessionRecap is a non-intrusive two-line return summary attached beside an
-// idle session's latest run. It is strictly read-only UI metadata and is never
-// injected into subsequent model turns.
-type SessionRecap struct {
-	SessionID     string `json:"sessionId"`
-	AfterRunID    string `json:"afterRunId"`
-	AfterSequence int64  `json:"afterSequence"`
-	Ask           string `json:"ask,omitempty"`
-	Recap         string `json:"recap"`
-	CreatedAt     string `json:"createdAt"`
-	DismissedAt   string `json:"dismissedAt,omitempty"`
-}
-
-// SessionRecapEnsureResult is returned by POST /api/sessions/{id}/recap/ensure.
-type SessionRecapEnsureResult struct {
-	Recap      *SessionRecap `json:"recap,omitempty"`
-	Generating bool          `json:"generating,omitempty"`
 }

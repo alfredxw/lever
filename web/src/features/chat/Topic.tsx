@@ -115,7 +115,6 @@ import { canRecoverRun, RunRecoveryButton } from "./RunRecoveryButton";
 import { canContinueRun, interruptReply } from "./runControls";
 import { runSendKey } from "@/api/sendCache";
 import { canEditSentMessage, RunContent } from "./RunContent";
-import { SessionRecapCard } from "./SessionRecapCard";
 import { estimateRunHeight } from "./estimateRunHeight";
 import {
   PendingQuestionPanel,
@@ -2813,12 +2812,6 @@ function TopicConversationContent({
           run={activeRun}
           disabled={agent.archived}
           readOnly={isFeishuBotChat}
-        />
-        <SessionRecapCard
-          sessionId={session.id}
-          latestRunId={runs[runs.length - 1]?.id}
-          isWorking={Boolean(activeRun && isWorking(activeRun.status))}
-          visible={enabled}
         />
         {isFeishuBotChat && !props.composerOverride ? (
           <div className="flex justify-center">
