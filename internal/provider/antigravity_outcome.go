@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	acp "github.com/coder/acp-go-sdk"
 	"lever/internal/model"
@@ -295,6 +297,34 @@ type antigravityCommandStatus struct {
 	hasLog         bool
 	logSize        int64
 	logModTime     time.Time
+	outputPreview  string
+}
+
+const antigravityTaskLogPreviewBytes = 3072
+
+func readBoundedTailFile(f *os.File, size int64, maxBytes int64) string {
+	if f == nil || size <= 0 || maxBytes <= 0 {
+		return ""
+	}
+	start := int64(0)
+	if size > maxBytes {
+		start = size - maxBytes
+	}
+	buf := make([]byte, size-start)
+	n, err := f.ReadAt(buf, start)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return ""
+	}
+	buf = buf[:n]
+	if start > 0 {
+		for len(buf) > 0 && !utf8.RuneStart(buf[0]) {
+			buf = buf[1:]
+		}
+		if nl := bytes.IndexByte(buf, '\n'); nl >= 0 && nl+1 < len(buf) {
+			buf = buf[nl+1:]
+		}
+	}
+	return strings.TrimSpace(stripVTControl(string(buf)))
 }
 
 type antigravityCommandProbe func(context.Context, []string) map[string]antigravityCommandStatus
@@ -423,10 +453,17 @@ func (s *antigravitySessionDB) watchCommands(parent string) antigravityCommandPr
 			}
 			st := antigravityCommandStatus{}
 			if dir := openTasksDir(); dir != nil {
-				if info, err := dir.Lstat(fmt.Sprintf("task-%d.log", idx)); err == nil && info.Mode().IsRegular() {
+				logName := fmt.Sprintf("task-%d.log", idx)
+				if info, err := dir.Lstat(logName); err == nil && info.Mode().IsRegular() {
 					st.hasLog = true
 					st.logSize = info.Size()
 					st.logModTime = info.ModTime()
+					if info.Size() > 0 {
+						if f, err := dir.Open(logName); err == nil {
+							st.outputPreview = readBoundedTailFile(f, info.Size(), antigravityTaskLogPreviewBytes)
+							_ = f.Close()
+						}
+					}
 				}
 			}
 			out[id] = st

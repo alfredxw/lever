@@ -258,6 +258,9 @@ func (c *acpRuntime) runPrompts(blocks []acp.ContentBlock, steers <-chan struct{
 					if err == nil {
 						err = c.markTurnReplyFinal()
 					}
+					if err == nil && c.background != nil && c.background.hadBackgroundWait && c.background.terminalOutcome == "" {
+						c.finalizeBackgroundOutcomeLocked("completed", "")
+					}
 					c.mu.Unlock()
 				}
 				return result, err

@@ -210,6 +210,18 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 	images := newCodexImageTracker(in.Assets, in.RunID, cwd)
 	reasoning := map[string]codexReasoning{}
 	subagents := codexSubagents{}
+	var publishedCodexBg []model.BackgroundTask
+	hasCompletedText := false
+	syncCodexBackground := func() {
+		var tasks []model.BackgroundTask
+		if hasCompletedText {
+			tasks = subagents.backgroundTasks()
+		}
+		if !slices.Equal(publishedCodexBg, tasks) {
+			publishedCodexBg = slices.Clone(tasks)
+			sink.SetBackgroundTasks(tasks)
+		}
+	}
 	emit := func(item model.Item) error {
 		items[item.ID] = item
 		return sink.Item(item)
@@ -347,7 +359,9 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 		}
 		if owner != "" && owner != tid {
 			if agent := subagents[owner]; agent != nil {
-				return subagents.frame(agent, method, q, sink)
+				err := subagents.frame(agent, method, q, sink)
+				syncCodexBackground()
+				return err
 			}
 			return nil
 		}
@@ -513,7 +527,9 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 					}
 				}
 			case "subAgentActivity", "collabAgentToolCall":
-				return subagents.lifecycle(v, tid, sink)
+				err := subagents.lifecycle(v, tid, sink)
+				syncCodexBackground()
+				return err
 			case "agentMessage":
 				phase := str(v["phase"])
 				if phase == "" {
@@ -553,6 +569,10 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 				}
 				if hasRaw {
 					item.Text, item.Citations = resolveCodexCitations(raw, citations, method != "item/completed")
+				}
+				if method == "item/completed" && strings.TrimSpace(item.Text) != "" {
+					hasCompletedText = true
+					syncCodexBackground()
 				}
 			case "plan":
 				item.Kind, item.Title = "plan", "Plan"

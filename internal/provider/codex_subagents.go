@@ -3,7 +3,10 @@ package provider
 import (
 	"cmp"
 	"path"
+	"slices"
 	"strings"
+
+	"lever/internal/model"
 )
 
 type codexSubagent struct {
@@ -123,4 +126,28 @@ func (s codexSubagents) frame(agent *codexSubagent, method string, params object
 		return nil
 	}
 	return agent.publish(sink)
+}
+
+func (s codexSubagents) backgroundTasks() []model.BackgroundTask {
+	if len(s) == 0 {
+		return nil
+	}
+	var out []model.BackgroundTask
+	for id, agent := range s {
+		if agent == nil || agent.item.Status != "running" {
+			continue
+		}
+		out = append(out, model.BackgroundTask{
+			ID:            id,
+			Kind:          "subagent",
+			Title:         cmp.Or(strings.TrimSpace(agent.item.Title), "Subagent"),
+			Status:        "running",
+			StartedAt:     agent.detail.StartedAt,
+			OutputPreview: agent.detail.Progress,
+			AutoCallback:  true,
+			DetailID:      agent.item.ID,
+		})
+	}
+	slices.SortFunc(out, func(a, b model.BackgroundTask) int { return cmp.Compare(a.ID, b.ID) })
+	return out
 }

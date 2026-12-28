@@ -16,13 +16,15 @@ import (
 )
 
 type recordingSink struct {
-	mu            sync.Mutex
-	items         []model.Item
-	byID          map[string]model.Item
-	titles        []string
-	runtime       model.SessionRuntime
-	finishWaiting func() error
-	queuePosition *int
+	mu                sync.Mutex
+	items             []model.Item
+	byID              map[string]model.Item
+	titles            []string
+	runtime           model.SessionRuntime
+	finishWaiting     func() error
+	backgroundTasks   []model.BackgroundTask
+	backgroundOutcome string
+	queuePosition     *int
 }
 
 func newRecordingSink() *recordingSink {
@@ -60,6 +62,26 @@ func (s *recordingSink) getFinishWaiting() func() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.finishWaiting
+}
+func (s *recordingSink) SetBackgroundTasks(tasks []model.BackgroundTask) {
+	s.mu.Lock()
+	s.backgroundTasks = slices.Clone(tasks)
+	s.mu.Unlock()
+}
+func (s *recordingSink) getBackgroundTasks() []model.BackgroundTask {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.backgroundTasks)
+}
+func (s *recordingSink) SetBackgroundOutcome(outcome string) {
+	s.mu.Lock()
+	s.backgroundOutcome = outcome
+	s.mu.Unlock()
+}
+func (s *recordingSink) getBackgroundOutcome() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.backgroundOutcome
 }
 func (s *recordingSink) SetSteerState(SteerState) error                              { return nil }
 func (s *recordingSink) SetModelQueue(position *int)    { s.queuePosition = position }

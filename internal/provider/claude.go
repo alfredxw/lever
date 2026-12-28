@@ -599,6 +599,13 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 	compacted := false
 	waitingSubagents := false
 	subagentHoldExpired := false
+	hadBackgroundWait := false
+	bgOutcomeSet := false
+	bgBash := map[string]*claudeBgBash{}
+	bgBashByTool := map[string]*claudeBgBash{}
+	var publishedBgTasks []model.BackgroundTask
+	finishWaitCh := make(chan struct{}, 1)
+	var finishWaitEnabled bool
 	var subagentHoldTimer, subagentWakeTimer *time.Timer
 	var subagentHoldC, subagentWakeC <-chan time.Time
 	stopSubagentHold := func() {
@@ -615,18 +622,146 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 		}
 		subagentWakeC = nil
 	}
+	setFinishWaiting := func(enabled bool) {
+		if finishWaitEnabled == enabled {
+			return
+		}
+		finishWaitEnabled = enabled
+		if !enabled {
+			sink.SetFinishWaiting(nil)
+			return
+		}
+		sink.SetFinishWaiting(func() error {
+			select {
+			case finishWaitCh <- struct{}{}:
+			default:
+			}
+			return nil
+		})
+	}
+	buildClaudeBackgroundTasks := func(forceTerminal string) []model.BackgroundTask {
+		if forceTerminal == "" && !loop.idle && !waitingSubagents {
+			return nil
+		}
+		var out []model.BackgroundTask
+		bashIDs := slices.Collect(maps.Keys(bgBash))
+		slices.Sort(bashIDs)
+		for _, id := range bashIDs {
+			b := bgBash[id]
+			if b == nil {
+				continue
+			}
+			status := forceTerminal
+			if status == "" {
+				status = "running"
+			}
+			out = append(out, model.BackgroundTask{
+				ID:             id,
+				Kind:           "command",
+				Title:          cmp.Or(b.title, b.command, "Background command"),
+				Command:        b.command,
+				Status:         status,
+				StartedAt:      b.startedAt,
+				RedirectTarget: extractShellRedirectTarget(b.command),
+				OutputPreview:  b.outputPreview,
+				AutoCallback:   true,
+				DetailID:       toolItems[b.toolUseID],
+			})
+		}
+		seenSub := map[*subagent]bool{}
+		var activeSub []*subagent
+		for _, a := range subagents.calls {
+			if a != nil && !seenSub[a] && (forceTerminal != "" || a.item.Status == "running") {
+				seenSub[a] = true
+				activeSub = append(activeSub, a)
+			}
+		}
+		for _, a := range subagents.tasks {
+			if a != nil && !seenSub[a] && (forceTerminal != "" || a.item.Status == "running") {
+				seenSub[a] = true
+				activeSub = append(activeSub, a)
+			}
+		}
+		slices.SortFunc(activeSub, func(a, b *subagent) int { return cmp.Compare(a.item.ID, b.item.ID) })
+		for _, a := range activeSub {
+			status := forceTerminal
+			if status == "" {
+				status = "running"
+			}
+			out = append(out, model.BackgroundTask{
+				ID:            a.item.ID,
+				Kind:          "subagent",
+				Title:         cmp.Or(strings.TrimSpace(a.item.Title), "Subagent"),
+				Status:        status,
+				StartedAt:     a.detail.StartedAt,
+				OutputPreview: a.detail.Progress,
+				AutoCallback:  true,
+				DetailID:      a.item.ID,
+			})
+		}
+		monIDs := slices.Collect(maps.Keys(loop.monitors))
+		slices.Sort(monIDs)
+		for _, id := range monIDs {
+			status := forceTerminal
+			if status == "" {
+				status = "running"
+			}
+			out = append(out, model.BackgroundTask{
+				ID:           "monitor:" + id,
+				Kind:         "monitor",
+				Title:        "Background monitor",
+				Status:       status,
+				AutoCallback: true,
+			})
+		}
+		if loop.wakeup > 0 || len(loop.recurring) > 0 {
+			status := forceTerminal
+			if status == "" {
+				status = "running"
+			}
+			out = append(out, model.BackgroundTask{
+				ID:           "schedule:claude",
+				Kind:         "schedule",
+				Title:        "Scheduled wakeup",
+				Status:       status,
+				AutoCallback: true,
+			})
+		}
+		return out
+	}
+	syncClaudeBackground := func() {
+		tasks := buildClaudeBackgroundTasks("")
+		if len(tasks) > 0 {
+			hadBackgroundWait = true
+		}
+		if !slices.Equal(publishedBgTasks, tasks) {
+			publishedBgTasks = slices.Clone(tasks)
+			sink.SetBackgroundTasks(tasks)
+		}
+		setFinishWaiting(len(tasks) > 0)
+	}
 	defer func() {
 		stopSubagentHold()
 		stopSubagentWake()
+		setFinishWaiting(false)
 	}()
 	syncIdleExempt := func() {
 		sink.SetIdleExempt(loop.idle || waitingSubagents)
+		syncClaudeBackground()
 	}
 	finalizeTurn := func(allowPark bool) error {
 		stopSubagentHold()
 		stopSubagentWake()
 		waitingSubagents = false
-		syncIdleExempt()
+		loop.idle = false
+		setFinishWaiting(false)
+		sink.SetIdleExempt(false)
+		if allowPark && hadBackgroundWait && !bgOutcomeSet {
+			bgOutcomeSet = true
+			publishedBgTasks = nil
+			sink.SetBackgroundTasks(nil)
+			sink.SetBackgroundOutcome("completed")
+		}
 		finishReusable, err := finishClaude(ctx, r, sink, goalActive && goalSawModel, refreshContext, in.Provider.AutoCompactWindow)
 		if err != nil {
 			return err
@@ -636,7 +771,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 		} else if command == "" && in.Recovery == nil {
 			_ = sink.UpdateRuntime(func(s *model.SessionRuntime) { s.MemoryInjected = true })
 		}
-		canPark = allowPark && finishReusable && !subagents.hasRunning() && !loop.waiting()
+		canPark = allowPark && finishReusable && !subagents.hasRunning() && len(bgBash) == 0 && !loop.waiting()
 		return nil
 	}
 	pendingSteers := map[string]bool{}
@@ -703,13 +838,43 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 	}
 	applyToolResult := func(block, receipt object) error {
 		toolUseID := str(block["tool_use_id"])
-		taskTailer.stopTool(toolUseID)
 		id, ok := toolItems[toolUseID]
+		isError := block["is_error"] == true
+		rawInput := toolInputs[id]
+		bgTaskID := str(receipt["backgroundTaskId"])
+		isAsyncBash := ok && !isError && claudeToolAction(toolNames[id]) == model.ToolActionCommand &&
+			(rawInput["run_in_background"] == true || bgTaskID != "" || str(receipt["status"]) == "async_launched")
+		if isAsyncBash {
+			tid := cmp.Or(bgTaskID, toolUseID)
+			entry := cmp.Or(bgBash[tid], bgBashByTool[toolUseID])
+			if entry == nil {
+				cmdText := strings.TrimSpace(str(rawInput["command"]))
+				title := strings.TrimSpace(cmp.Or(str(rawInput["description"]), claudeToolTitle(toolNames[id], rawInput, cwd)))
+				entry = &claudeBgBash{
+					taskID:    tid,
+					toolUseID: toolUseID,
+					title:     title,
+					command:   cmdText,
+					startedAt: time.Now().UTC().Format(time.RFC3339),
+				}
+			}
+			entry.taskID = tid
+			bgBash[tid] = entry
+			bgBashByTool[toolUseID] = entry
+			if bgTaskID != "" {
+				taskTailer.start(nativeID, bgTaskID, toolUseID)
+			}
+		} else {
+			taskTailer.stopTool(toolUseID)
+			if entry := bgBashByTool[toolUseID]; entry != nil {
+				delete(bgBash, entry.taskID)
+				delete(bgBashByTool, toolUseID)
+			}
+		}
 		if !ok {
 			return nil
 		}
 		item := items[id]
-		isError := block["is_error"] == true
 		item.Status = "completed"
 		if isError {
 			item.Status = "failed"
@@ -835,10 +1000,36 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 			return errors.Join(ErrUnconfirmed, errors.New("Claude completed without acknowledging the follow-up input"))
 		case <-subagentWakeC:
 			return finalizeTurn(true)
+		case <-finishWaitCh:
+			bgOutcomeSet = true
+			stopped := buildClaudeBackgroundTasks("stopped")
+			publishedBgTasks = slices.Clone(stopped)
+			sink.SetBackgroundTasks(stopped)
+			sink.SetBackgroundOutcome("stopped")
+			return finalizeTurn(false)
 		case <-subagentHoldC:
 			subagentHoldExpired = true
+			bgOutcomeSet = true
+			timedOut := buildClaudeBackgroundTasks("interrupted")
+			publishedBgTasks = slices.Clone(timedOut)
+			sink.SetBackgroundTasks(timedOut)
+			sink.SetBackgroundOutcome("timed_out")
 			return finalizeTurn(false)
 		case tc := <-taskChunks:
+			if entry := bgBashByTool[tc.toolUseID]; entry != nil {
+				combined := entry.outputPreview
+				if combined != "" {
+					combined += "\n"
+				}
+				combined += strings.TrimSpace(stripVTControl(tc.chunk))
+				if len(combined) > antigravityTaskLogPreviewBytes {
+					combined = combined[len(combined)-antigravityTaskLogPreviewBytes:]
+				}
+				entry.outputPreview = strings.TrimSpace(combined)
+				if loop.idle || waitingSubagents {
+					syncClaudeBackground()
+				}
+			}
 			if id, ok := toolItems[tc.toolUseID]; ok {
 				if item, exists := items[id]; exists && item.Status == "running" {
 					if !toolTailed[id] {
@@ -941,7 +1132,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 				return err
 			}
 			if waitingSubagents {
-				if !subagents.hasRunning() && subagentWakeTimer == nil {
+				if !subagents.hasRunning() && len(bgBash) == 0 && subagentWakeTimer == nil {
 					subagentWakeTimer = time.NewTimer(claudeSubagentWakeGrace())
 					subagentWakeC = subagentWakeTimer.C
 				}
@@ -1097,7 +1288,37 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 					}
 				case "task_started":
 					if str(f["task_type"]) == "local_bash" {
-						taskTailer.start(cmp.Or(nativeID, str(f["session_id"])), str(f["task_id"]), str(f["tool_use_id"]))
+						taskID := str(f["task_id"])
+						toolUseID := str(f["tool_use_id"])
+						taskTailer.start(cmp.Or(nativeID, str(f["session_id"])), taskID, toolUseID)
+						if taskID != "" {
+							id := toolItems[toolUseID]
+							input := toolInputs[id]
+							cmdText := strings.TrimSpace(str(input["command"]))
+							title := strings.TrimSpace(cmp.Or(str(f["description"]), str(input["description"]), cmdText))
+							entry := &claudeBgBash{
+								taskID:    taskID,
+								toolUseID: toolUseID,
+								title:     title,
+								command:   cmdText,
+								startedAt: time.Now().UTC().Format(time.RFC3339),
+							}
+							bgBash[taskID] = entry
+							if toolUseID != "" {
+								bgBashByTool[toolUseID] = entry
+							}
+						}
+					}
+				case "task_notification":
+					if taskID := str(f["task_id"]); taskID != "" {
+						if entry := bgBash[taskID]; entry != nil {
+							taskTailer.stopTool(entry.toolUseID)
+							delete(bgBash, taskID)
+							delete(bgBashByTool, entry.toolUseID)
+						}
+					}
+					if loop.idle || waitingSubagents {
+						syncClaudeBackground()
 					}
 				case "compact_boundary":
 					if err := finishCompactItem(); err != nil {
@@ -1645,7 +1866,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 					syncIdleExempt()
 					continue
 				}
-				if subagents.hasRunning() && !subagentHoldExpired {
+				if (subagents.hasRunning() || len(bgBash) > 0) && !subagentHoldExpired {
 					waitingSubagents = true
 					syncIdleExempt()
 					if subagentHoldTimer == nil {

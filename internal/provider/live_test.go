@@ -127,6 +127,8 @@ func (s *liveSink) Title(string) error                                          
 func (s *liveSink) EnablePermissionChanges(func(context.Context, string) error) {}
 func (s *liveSink) SyncPermission(string) error                                 { return nil }
 func (s *liveSink) SetFinishWaiting(func() error)                                 {}
+func (s *liveSink) SetBackgroundTasks([]model.BackgroundTask)                     {}
+func (s *liveSink) SetBackgroundOutcome(string)                                   {}
 
 func (s *liveSink) Bind(id string) error  { s.native = id; return nil }
 func (s *liveSink) BindTurn(string) error { return nil }

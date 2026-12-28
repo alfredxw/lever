@@ -39,6 +39,8 @@ func (s *stubPoolSink) TurnDiff(string) error                                   
 func (s *stubPoolSink) EnablePermissionChanges(func(context.Context, string) error) {}
 func (s *stubPoolSink) SyncPermission(string) error                                 { return nil }
 func (s *stubPoolSink) SetFinishWaiting(func() error)                                 {}
+func (s *stubPoolSink) SetBackgroundTasks([]model.BackgroundTask)                     {}
+func (s *stubPoolSink) SetBackgroundOutcome(string)                                   {}
 func (s *stubPoolSink) SetSteerState(SteerState) error                              { return nil }
 func (s *stubPoolSink) SetModelQueue(*int)                                          {}
 func (s *stubPoolSink) SetIdleExempt(bool)                                          {}

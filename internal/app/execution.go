@@ -417,6 +417,45 @@ func (e *execution) SetFinishWaiting(fn func() error) {
 	if e.run.CanFinishWaiting != enabled {
 		e.run.CanFinishWaiting = enabled
 		e.dirty = true
+		select {
+		case e.itemWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (e *execution) SetBackgroundTasks(tasks []model.BackgroundTask) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.finished {
+		return
+	}
+	next := slices.Clone(tasks)
+	if len(next) == 0 {
+		next = nil
+	}
+	if reflect.DeepEqual(e.run.BackgroundTasks, next) {
+		return
+	}
+	e.run.BackgroundTasks = next
+	e.dirty = true
+	select {
+	case e.itemWake <- struct{}{}:
+	default:
+	}
+}
+
+func (e *execution) SetBackgroundOutcome(outcome string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.finished || e.run.BackgroundOutcome == outcome {
+		return
+	}
+	e.run.BackgroundOutcome = outcome
+	e.dirty = true
+	select {
+	case e.itemWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -442,6 +481,11 @@ func (e *execution) guardrailPausedLocked(now time.Time) bool {
 	}
 	for _, item := range e.run.Items {
 		if (item.Kind == "tool" || item.Kind == "subagent") && item.Status == "running" {
+			return true
+		}
+	}
+	for _, bt := range e.run.BackgroundTasks {
+		if bt.Status == "running" || bt.Status == "quiet" {
 			return true
 		}
 	}
@@ -674,6 +718,7 @@ func (e *execution) commitItems(now time.Time, durable bool) error {
 	wasItemsChanged := e.itemsChanged
 	snapshot := e.run
 	snapshot.Items = slices.Clone(e.run.Items)
+	snapshot.BackgroundTasks = slices.Clone(e.run.BackgroundTasks)
 	var runtimeCopy model.SessionRuntime
 	emitRuntimeEvent := false
 	runtimeGen := e.runtimeGen.Load()
@@ -1264,6 +1309,32 @@ func finalizeRunItems(run *model.Run) {
 			}
 		}
 	}
+	hadActiveBackground := false
+	for i := range run.BackgroundTasks {
+		if run.BackgroundTasks[i].Status == "running" || run.BackgroundTasks[i].Status == "quiet" {
+			hadActiveBackground = true
+			switch run.BackgroundOutcome {
+			case "stopped":
+				run.BackgroundTasks[i].Status = "stopped"
+			case "timed_out", "interrupted":
+				run.BackgroundTasks[i].Status = "interrupted"
+			case "completed":
+				run.BackgroundTasks[i].Status = "completed"
+			default:
+				if run.Status == "completed" {
+					run.BackgroundTasks[i].Status = "completed"
+				} else if run.Status == "failed" {
+					run.BackgroundTasks[i].Status = "failed"
+				} else {
+					run.BackgroundTasks[i].Status = "interrupted"
+				}
+			}
+		}
+		run.BackgroundTasks[i].CanStop = false
+	}
+	if hadActiveBackground && run.BackgroundOutcome == "" && run.Status != "completed" {
+		run.BackgroundOutcome = "interrupted"
+	}
 }
 
 func persistTerminalRun(ctx context.Context, tx *sql.Tx, run *model.Run, pauseSessionQueue bool) (bool, error) {
@@ -1392,6 +1463,7 @@ func (e *execution) persistOutcome(ctx context.Context) (bool, error) {
 	err := e.write(ctx, func(tx *sql.Tx) error {
 		run := e.run
 		run.Items = slices.Clone(e.run.Items)
+		run.BackgroundTasks = slices.Clone(e.run.BackgroundTasks)
 		completeNote = false
 		pauseSessionQueue := run.Status != "completed" && run.Status != "paused" && !e.suspendForRestart
 		hadInterruptions, err := persistTerminalRun(ctx, tx, &run, pauseSessionQueue)

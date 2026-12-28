@@ -49,6 +49,15 @@ func claudeGoalReply(frame object) (*model.SessionGoal, bool) {
 	return &model.SessionGoal{Objective: objective, Status: "active"}, true
 }
 
+type claudeBgBash struct {
+	taskID        string
+	toolUseID     string
+	title         string
+	command       string
+	startedAt     string
+	outputPreview string
+}
+
 // A scheduled turn is owned by the running CLI. Keep it alive only once its
 // scheduler has acknowledged a wakeup or recurring job, including renewal.
 type claudeLoop struct {

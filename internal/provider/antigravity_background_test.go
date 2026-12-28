@@ -886,24 +886,37 @@ func TestAntigravityBackgroundCommandProbeSilenceAndLiveness(t *testing.T) {
 			peer.endPrompt()
 			peer.checkRunning()
 
-			// After grace, hung-rg is expired as unknown, while build keeps running because its log grows.
+			// After grace, silent hung-rg is marked quiet (NOT silently killed), while build stays running.
 			for range 3 {
 				time.Sleep(antigravityCommandPollInterval)
 				buildSize.Add(200)
 				buildLogTime.Store(time.Now().UnixNano())
 			}
 			peer.checkRunning()
-			if got := peer.sink.byID["tool-hung-rg"].Status; got != "unknown" {
-				t.Fatalf("expected silent hung-rg released as unknown, got %q", got)
+			if got := peer.sink.byID["tool-hung-rg"].Status; got != "running" {
+				t.Fatalf("expected silent hung-rg kept running (not auto-killed), got %q", got)
 			}
 			if got := peer.sink.byID["tool-build"].Status; got != "running" {
 				t.Fatalf("expected active build still running, got %q", got)
 			}
-			if !peer.runtime.orphanedBackground {
-				t.Fatal("expected orphanedBackground set after silent orphan release")
+			if peer.runtime.orphanedBackground {
+				t.Fatal("silent command must not be marked orphaned after 5m grace")
+			}
+			tasks := peer.sink.getBackgroundTasks()
+			foundQuiet, foundRunning := false, false
+			for _, task := range tasks {
+				if task.ID == "hung-rg" && task.Status == "quiet" {
+					foundQuiet = true
+				}
+				if task.ID == "build" && task.Status == "running" {
+					foundRunning = true
+				}
+			}
+			if !foundQuiet || !foundRunning {
+				t.Fatalf("expected hung-rg quiet and build running in backgroundTasks, got %+v", tasks)
 			}
 
-			// Active log growth keeps build alive even past the 30m fallback hold window.
+			// Active log growth keeps the run alive even past the 30m fallback hold window.
 			for range 7 {
 				time.Sleep(antigravityCommandSilentTimeout - time.Minute)
 				buildSize.Add(100)
@@ -911,11 +924,15 @@ func TestAntigravityBackgroundCommandProbeSilenceAndLiveness(t *testing.T) {
 				peer.checkRunning()
 			}
 
+			peer.exitCommand("hung-rg")
 			peer.exitCommand("build")
 			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Build passed."}})
 			peer.usage()
 			peer.settle()
 			peer.checkResult(nil)
+			if got := peer.sink.getBackgroundOutcome(); got != "completed" {
+				t.Fatalf("expected backgroundOutcome completed after natural callback, got %q", got)
+			}
 		})
 	})
 
@@ -986,6 +1003,9 @@ func TestAntigravityBackgroundManualFinishWaiting(t *testing.T) {
 		if got := peer.sink.byID["tool-hung-rg"].Status; got != "interrupted" {
 			t.Fatalf("expected manually released background command marked interrupted, got %q", got)
 		}
+		if got := peer.sink.getBackgroundOutcome(); got != "stopped" {
+			t.Fatalf("expected manual finish waiting to set backgroundOutcome=stopped, got %q", got)
+		}
 		last := peer.sink.items[len(peer.sink.items)-1]
 		if last.Text != "All builds passed." || last.Status != "completed" || last.Phase != model.ItemPhaseFinal {
 			t.Fatalf("expected completed final reply preserved: %+v", last)
@@ -1053,7 +1073,7 @@ func (s *pendingRequestTestSink) HasPendingRequest() bool {
 }
 
 func TestAntigravityInFlightBackgroundCommandHangProtection(t *testing.T) {
-	t.Run("silent zero-byte log expires while session/prompt is held open", func(t *testing.T) {
+	t.Run("silent zero-byte log transitions to quiet instead of killing at 5m and records timed_out at 30m", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			wake := make(chan struct{}, 1)
 			var logTime time.Time
@@ -1084,19 +1104,29 @@ func TestAntigravityInFlightBackgroundCommandHangProtection(t *testing.T) {
 				t.Fatal("expected finishWaiting enabled while session/prompt is held open on background command")
 			}
 
-			// Still alive just before the 5m silence threshold.
-			time.Sleep(antigravityCommandSilentTimeout - 10*time.Second)
+			// Crossing the 5m silence threshold marks the task quiet without killing it.
+			time.Sleep(antigravityCommandSilentTimeout + 20*time.Second)
 			peer.checkRunning()
+			if peer.runtime.orphanedBackground {
+				t.Fatal("5m silence must not mark orphanedBackground or kill the command")
+			}
+			tasks := peer.sink.getBackgroundTasks()
+			if len(tasks) != 1 || tasks[0].ID != "verify-webkit" || tasks[0].Status != "quiet" {
+				t.Fatalf("expected verify-webkit quiet in backgroundTasks, got %+v", tasks)
+			}
 
-			// Crossing the silence threshold releases the hung command and completes cleanly.
-			time.Sleep(20 * time.Second)
+			// Reaching the 30m hard hold ceiling finishes honestly with backgroundOutcome=timed_out.
+			time.Sleep(antigravityCommandHoldTimeout)
 			peer.checkResult(nil)
 
 			if !peer.runtime.orphanedBackground {
-				t.Fatal("expected orphanedBackground set so hung agy process is canceled and closed")
+				t.Fatal("expected orphanedBackground set after 30m hold expiry")
+			}
+			if got := peer.sink.getBackgroundOutcome(); got != "timed_out" {
+				t.Fatalf("expected backgroundOutcome timed_out, got %q", got)
 			}
 			if got := peer.sink.byID["tool-verify-webkit"].Status; got != "unknown" {
-				t.Fatalf("expected hung command marked unknown, got %q", got)
+				t.Fatalf("expected expired command marked unknown, got %q", got)
 			}
 			last := peer.sink.items[len(peer.sink.items)-1]
 			if last.Text != "Testing rendered layout in WebKit." || last.Status != "completed" || last.Phase != model.ItemPhaseFinal {
@@ -1108,7 +1138,7 @@ func TestAntigravityInFlightBackgroundCommandHangProtection(t *testing.T) {
 		})
 	})
 
-	t.Run("missing log with no post-tool reply fails clearly without unknown lock", func(t *testing.T) {
+	t.Run("missing log with no post-tool reply stays alive past 5m and fails clearly at 30m", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			peer := startConfiguredAntigravityPrompt(t, func(context.Context) antigravityProbeState {
 				return antigravityProbeIdle
@@ -1130,24 +1160,28 @@ func TestAntigravityInFlightBackgroundCommandHangProtection(t *testing.T) {
 			peer.usage()
 			peer.checkRunning()
 
-			// Non-steering / unattended path also detects silent commands without a log file.
+			// Still alive after 5m silence (no premature kill for quiet commands).
 			time.Sleep(antigravityCommandSilentTimeout + antigravityCommandGraceTimeout + antigravityCommandPollInterval)
+			peer.checkRunning()
+
+			// Fails clearly after the 30m hold timeout.
+			time.Sleep(antigravityCommandHoldTimeout)
 			err := peer.waitResult()
 			if err == nil {
-				t.Fatal("expected mid-turn silent timeout to fail")
+				t.Fatal("expected mid-turn 30m hold timeout to fail")
 			}
 			if errors.Is(err, ErrUnconfirmed) {
-				t.Fatalf("mid-turn silent command timeout should fail cleanly instead of ErrUnconfirmed: %v", err)
+				t.Fatalf("mid-turn command timeout should fail cleanly instead of ErrUnconfirmed: %v", err)
 			}
-			want := `Antigravity background command "node verify_webkit.mjs" produced no output for 5 minutes and was stopped.`
+			want := `Antigravity background command "node verify_webkit.mjs" did not finish within 30 minutes and was stopped.`
 			if err.Error() != want {
 				t.Fatalf("got error %q, want %q", err.Error(), want)
 			}
 			if !peer.runtime.orphanedBackground {
-				t.Fatal("expected orphanedBackground marked on silent timeout")
+				t.Fatal("expected orphanedBackground marked on 30m timeout")
 			}
 			if got := peer.sink.byID["tool-silent-no-log"].Status; got != "unknown" {
-				t.Fatalf("expected silent command marked unknown, got %q", got)
+				t.Fatalf("expected timed-out command marked unknown, got %q", got)
 			}
 		})
 	})
@@ -1305,12 +1339,20 @@ func TestAntigravityInFlightBackgroundCommandHangProtection(t *testing.T) {
 				t.Fatal("finishWaiting must stay disabled while an external user request is pending")
 			}
 
-			// After user answers (pending becomes false), a still-wedged command expires after the fresh silence window.
+			// After user answers (pending becomes false), a still-wedged command marks quiet at 5m and expires at 30m.
 			reqSink.pending.Store(false)
 			time.Sleep(antigravityCommandSilentTimeout + antigravityCommandGraceTimeout + 2*antigravityCommandPollInterval)
+			peer.checkRunning()
+			if tasks := reqSink.getBackgroundTasks(); len(tasks) != 1 || tasks[0].Status != "quiet" {
+				t.Fatalf("expected quiet task after 5m post-answer silence, got %+v", tasks)
+			}
+			time.Sleep(antigravityCommandHoldTimeout)
 			peer.checkResult(nil)
+			if got := reqSink.getBackgroundOutcome(); got != "timed_out" {
+				t.Fatalf("expected backgroundOutcome timed_out, got %q", got)
+			}
 			if got := reqSink.byID["tool-lever-ask"].Status; got != "unknown" {
-				t.Fatalf("expected wedged command released after pending request cleared, got %q", got)
+				t.Fatalf("expected wedged command released after 30m hold expiry, got %q", got)
 			}
 		})
 	})
@@ -1337,13 +1379,16 @@ func TestAntigravityInFlightBackgroundCommandHangProtection(t *testing.T) {
 			if !peer.runtime.orphanedBackground {
 				t.Fatal("expected orphanedBackground set on 30m in-flight hold expiry")
 			}
+			if got := peer.sink.getBackgroundOutcome(); got != "timed_out" {
+				t.Fatalf("expected backgroundOutcome timed_out on 30m expiry, got %q", got)
+			}
 			if got := peer.sink.byID["tool-hung-no-probe"].Status; got != "unknown" {
 				t.Fatalf("expected hung command marked unknown, got %q", got)
 			}
 		})
 	})
 
-	t.Run("releasing one silent in-flight command keeps sibling active command running", func(t *testing.T) {
+	t.Run("quiet in-flight sibling stays alive without killing while active sibling runs", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var hungLogTime time.Time
 			var buildSize atomic.Int64
@@ -1385,15 +1430,84 @@ func TestAntigravityInFlightBackgroundCommandHangProtection(t *testing.T) {
 				buildLogTime.Store(time.Now().UnixNano())
 			}
 			peer.checkRunning()
-			if got := peer.sink.byID["tool-hung-cmd"].Status; got != "unknown" {
-				t.Fatalf("expected silent sibling marked unknown, got %q", got)
+			if got := peer.sink.byID["tool-hung-cmd"].Status; got != "running" {
+				t.Fatalf("expected quiet sibling kept running (not auto-killed), got %q", got)
 			}
 			if got := peer.sink.byID["tool-active-build"].Status; got != "running" {
 				t.Fatalf("expected active sibling still running, got %q", got)
 			}
+			tasks := peer.sink.getBackgroundTasks()
+			foundQuiet, foundActive := false, false
+			for _, task := range tasks {
+				if task.ID == "hung-cmd" && task.Status == "quiet" {
+					foundQuiet = true
+				}
+				if task.ID == "active-build" && task.Status == "running" {
+					foundActive = true
+				}
+			}
+			if !foundQuiet || !foundActive {
+				t.Fatalf("expected hung-cmd quiet and active-build running, got %+v", tasks)
+			}
 
+			peer.exitCommand("hung-cmd")
 			peer.exitCommand("active-build")
 			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Build complete."}})
+			peer.usage()
+			peer.endPrompt()
+			peer.settle()
+			peer.checkResult(nil)
+			if got := peer.sink.getBackgroundOutcome(); got != "completed" {
+				t.Fatalf("expected backgroundOutcome completed, got %q", got)
+			}
+		})
+	})
+
+	t.Run("redirected output file growth keeps task running with live preview instead of quiet", func(t *testing.T) {
+		redirectPath := filepath.Join(t.TempDir(), "argos_run_container.txt")
+		synctest.Test(t, func(t *testing.T) {
+			var logTime time.Time
+			peer := startConfiguredAntigravityPrompt(t, func(context.Context) antigravityProbeState {
+				return antigravityProbeIdle
+			}, func(rt *acpRuntime, _ *recordingSink) <-chan struct{} {
+				rt.background.commandProbe = func(_ context.Context, ids []string) map[string]antigravityCommandStatus {
+					out := map[string]antigravityCommandStatus{}
+					for _, id := range ids {
+						out[id] = antigravityCommandStatus{hasLog: true, logSize: 0, logModTime: logTime}
+					}
+					return out
+				}
+				return nil
+			})
+
+			peer.update(object{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    "argos-1",
+				"kind":          "execute",
+				"title":         "Running run_command",
+				"status":        "in_progress",
+				"rawInput": object{
+					"CommandLine": "argos run 'query metrics' > " + redirectPath + " 2>&1",
+					"toolSummary": "Query Argos container metrics",
+					"IsDaemon":    false,
+				},
+			})
+			logTime = time.Now()
+			if err := os.WriteFile(redirectPath, []byte("[11:31:53] fetching RSS/Page Cache...\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Waiting for Argos metrics."}})
+			peer.usage()
+
+			time.Sleep(antigravityCommandPollInterval + time.Second)
+			peer.checkRunning()
+			tasks := peer.sink.getBackgroundTasks()
+			if len(tasks) != 1 || tasks[0].Status != "running" || !strings.Contains(tasks[0].RedirectTarget, redirectPath) || !strings.Contains(tasks[0].OutputPreview, "fetching RSS/Page Cache") {
+				t.Fatalf("expected redirected task running with live preview, got %+v", tasks)
+			}
+
+			peer.exitCommand("argos-1")
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Summary complete."}})
 			peer.usage()
 			peer.endPrompt()
 			peer.settle()

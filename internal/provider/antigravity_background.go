@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -39,9 +42,15 @@ type antigravityBackground struct {
 	finishWait        chan struct{}
 	runningPastUsage  map[string]bool
 	commandStarted    map[string]time.Time
+	commandQuiet      map[string]time.Time
+	commandPreview    map[string]string
+	commandRedirect   map[string]string
 	requests          int
 	waiting           bool
 	finishWaitAllowed bool
+	hadBackgroundWait bool
+	terminalOutcome   string
+	publishedTasks    []model.BackgroundTask
 	replyPending      bool
 	replyText         bool
 	settling          bool
@@ -60,6 +69,9 @@ func newAntigravityBackground() *antigravityBackground {
 		finishWait:       make(chan struct{}, 1),
 		runningPastUsage: map[string]bool{},
 		commandStarted:   map[string]time.Time{},
+		commandQuiet:     map[string]time.Time{},
+		commandPreview:   map[string]string{},
+		commandRedirect:  map[string]string{},
 		childCalls:       map[string]int{},
 		childStates:      map[string]string{},
 	}
@@ -199,7 +211,7 @@ func (background *antigravityBackground) observeTool(tool *acpToolState, created
 	if tool.Status == acp.ToolCallStatusInProgress && hold {
 		if !running {
 			background.runningPastUsage[tool.ID] = false
-			if isAntigravityBackgroundCommand(tool) {
+			if isAntigravityBackgroundCommand(tool) || isAntigravitySchedule(tool) {
 				background.commandStarted[tool.ID] = time.Now()
 			}
 		}
@@ -214,6 +226,9 @@ func (background *antigravityBackground) observeTool(tool *acpToolState, created
 	if running {
 		delete(background.runningPastUsage, tool.ID)
 		delete(background.commandStarted, tool.ID)
+		delete(background.commandQuiet, tool.ID)
+		delete(background.commandPreview, tool.ID)
+		delete(background.commandRedirect, tool.ID)
 		if (background.waiting || pastUsage) && (tool.Status == acp.ToolCallStatusCompleted || tool.Status == acp.ToolCallStatusFailed) {
 			background.settling = false
 			background.replyPending = true
@@ -279,6 +294,255 @@ func (c *acpRuntime) inFlightCommandHoldLocked() bool {
 	return !c.hasPendingUserRequestLocked()
 }
 
+func (c *acpRuntime) hasActiveBackgroundWorkLocked() bool {
+	bg := c.background
+	if bg == nil {
+		return false
+	}
+	if len(bg.runningPastUsage) > 0 {
+		return true
+	}
+	for id := range bg.childCalls {
+		if agent := c.subagents[id]; agent != nil && agent.item.Status == "running" {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *acpRuntime) canStopBackgroundWaitLocked(inFlight bool) bool {
+	bg := c.background
+	if !c.active || c.err != nil || bg == nil || !c.hasPostToolReplyLocked() || c.hasPendingUserRequestLocked() {
+		return false
+	}
+	if inFlight && (bg.waiting || c.promptReplyOpen || c.pendingSteerID != "") {
+		return false
+	}
+	return c.hasActiveBackgroundWorkLocked()
+}
+
+var shellRedirectTargetRe = regexp.MustCompile(`(?:^|[\s;|&])(?:[12]&?|&)?>>?\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;&|'"<>]+))`)
+
+func extractShellRedirectTarget(command string) string {
+	for _, m := range shellRedirectTargetRe.FindAllStringSubmatch(command, -1) {
+		target := strings.TrimSpace(cmp.Or(m[1], m[2], m[3]))
+		if target == "" || target == "/dev/null" || strings.HasPrefix(target, "&") || strings.ContainsAny(target, "$`*?!") {
+			continue
+		}
+		return target
+	}
+	return ""
+}
+
+func formatCompactBytes(size int64) string {
+	switch {
+	case size >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(size)/(1<<20))
+	case size >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(size)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", size)
+	}
+}
+
+func probeRedirectedOutput(cwd, target string, startedAt time.Time) (size int64, modTime time.Time, preview string, ok bool) {
+	if target == "" {
+		return 0, time.Time{}, "", false
+	}
+	path := target
+	if !filepath.IsAbs(path) {
+		if cwd == "" {
+			return 0, time.Time{}, "", false
+		}
+		path = filepath.Join(cwd, path)
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return 0, time.Time{}, "", false
+	}
+	if !startedAt.IsZero() && info.ModTime().Before(startedAt.Add(-2*time.Second)) {
+		return 0, time.Time{}, "", false
+	}
+	if info.Size() > 0 {
+		if f, err := os.Open(path); err == nil {
+			preview = readBoundedTailFile(f, info.Size(), antigravityTaskLogPreviewBytes)
+			_ = f.Close()
+		}
+	}
+	return info.Size(), info.ModTime(), preview, true
+}
+
+func (c *acpRuntime) backgroundCommandRawLocked(id string) string {
+	if tool := c.tools[id]; tool != nil {
+		input := obj(tool.RawInput)
+		if cmd := strings.TrimSpace(cmp.Or(
+			str(input["CommandLine"]),
+			str(input["command_line"]),
+			str(input["commandLine"]),
+			str(input["command"]),
+		)); cmd != "" {
+			return cmd
+		}
+	}
+	if item, ok := c.items["tool-"+id]; ok {
+		return strings.TrimSpace(item.Title)
+	}
+	return ""
+}
+
+func (c *acpRuntime) backgroundCommandTitleLocked(id string) string {
+	if tool := c.tools[id]; tool != nil {
+		input := obj(tool.RawInput)
+		if summary := strings.TrimSpace(cmp.Or(str(input["toolSummary"]), str(input["ToolSummary"]))); summary != "" {
+			return summary
+		}
+	}
+	if label := c.backgroundCommandLabelLocked(id); label != "" {
+		return label
+	}
+	return "Background command"
+}
+
+func (c *acpRuntime) buildBackgroundTasksLocked(forceTerminalStatus string) []model.BackgroundTask {
+	bg := c.background
+	if bg == nil {
+		return nil
+	}
+	if forceTerminalStatus == "" && !c.hasPostToolReplyLocked() && !bg.waiting {
+		return nil
+	}
+	var tasks []model.BackgroundTask
+	cmdIDs := slices.Collect(maps.Keys(bg.runningPastUsage))
+	slices.Sort(cmdIDs)
+	for _, id := range cmdIDs {
+		tool := c.tools[id]
+		kind := "command"
+		title := c.backgroundCommandTitleLocked(id)
+		cmd := c.backgroundCommandLabelLocked(id)
+		if isAntigravitySchedule(tool) {
+			kind = "schedule"
+			if tool != nil {
+				if prompt := strings.TrimSpace(str(obj(tool.RawInput)["Prompt"])); prompt != "" {
+					title = prompt
+				}
+			}
+			if title == "" || title == "Background command" {
+				title = "Scheduled timer"
+			}
+			cmd = ""
+		}
+		status := forceTerminalStatus
+		var silentSince string
+		if status == "" {
+			if since, quiet := bg.commandQuiet[id]; quiet {
+				status = "quiet"
+				silentSince = since.UTC().Format(time.RFC3339)
+			} else {
+				status = "running"
+			}
+		}
+		var startedAt string
+		if ts := bg.commandStarted[id]; !ts.IsZero() {
+			startedAt = ts.UTC().Format(time.RFC3339)
+		}
+		redirect := bg.commandRedirect[id]
+		if redirect == "" && kind == "command" {
+			redirect = extractShellRedirectTarget(c.backgroundCommandRawLocked(id))
+		}
+		tasks = append(tasks, model.BackgroundTask{
+			ID:             id,
+			Kind:           kind,
+			Title:          title,
+			Command:        cmd,
+			Status:         status,
+			StartedAt:      startedAt,
+			SilentSince:    silentSince,
+			RedirectTarget: redirect,
+			OutputPreview:  bg.commandPreview[id],
+			CanStop:        false,
+			AutoCallback:   true,
+			DetailID:       "tool-" + id,
+		})
+	}
+	childIDs := slices.Collect(maps.Keys(bg.childCalls))
+	slices.Sort(childIDs)
+	for _, id := range childIDs {
+		agent := c.subagents[id]
+		if agent == nil || (forceTerminalStatus == "" && agent.item.Status != "running") {
+			continue
+		}
+		status := forceTerminalStatus
+		if status == "" {
+			status = "running"
+		}
+		tasks = append(tasks, model.BackgroundTask{
+			ID:            id,
+			Kind:          "subagent",
+			Title:         cmp.Or(strings.TrimSpace(agent.item.Title), "Subagent"),
+			Status:        status,
+			StartedAt:     agent.detail.StartedAt,
+			OutputPreview: agent.detail.Progress,
+			CanStop:       false,
+			AutoCallback:  true,
+			DetailID:      agent.item.ID,
+		})
+	}
+	return tasks
+}
+
+func (c *acpRuntime) syncBackgroundTasksLocked() {
+	bg := c.background
+	if bg == nil || c.sink == nil {
+		return
+	}
+	tasks := c.buildBackgroundTasksLocked("")
+	if len(tasks) > 0 {
+		bg.hadBackgroundWait = true
+	}
+	if slices.Equal(bg.publishedTasks, tasks) {
+		return
+	}
+	bg.publishedTasks = slices.Clone(tasks)
+	sink := c.sink
+	c.mu.Unlock()
+	sink.SetBackgroundTasks(tasks)
+	c.mu.Lock()
+}
+
+func (c *acpRuntime) finalizeBackgroundOutcomeLocked(outcome, taskTerminalStatus string) {
+	bg := c.background
+	if bg == nil || c.sink == nil {
+		return
+	}
+	if outcome != "" {
+		bg.terminalOutcome = outcome
+	}
+	var tasks []model.BackgroundTask
+	if taskTerminalStatus != "" {
+		tasks = c.buildBackgroundTasksLocked(taskTerminalStatus)
+		if len(tasks) == 0 && len(bg.publishedTasks) > 0 {
+			tasks = slices.Clone(bg.publishedTasks)
+			for i := range tasks {
+				if tasks[i].Status == "running" || tasks[i].Status == "quiet" {
+					tasks[i].Status = taskTerminalStatus
+				}
+				tasks[i].CanStop = false
+			}
+		}
+	}
+	changedTasks := !slices.Equal(bg.publishedTasks, tasks)
+	bg.publishedTasks = slices.Clone(tasks)
+	sink := c.sink
+	c.mu.Unlock()
+	if changedTasks {
+		sink.SetBackgroundTasks(tasks)
+	}
+	if outcome != "" {
+		sink.SetBackgroundOutcome(outcome)
+	}
+	c.mu.Lock()
+}
+
 func (c *acpRuntime) requestFinishBackgroundWaiting() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -307,6 +571,9 @@ func (c *acpRuntime) releaseOrphanedCommandsLocked(ids []string, status string) 
 	for _, id := range ids {
 		delete(bg.runningPastUsage, id)
 		delete(bg.commandStarted, id)
+		delete(bg.commandQuiet, id)
+		delete(bg.commandPreview, id)
+		delete(bg.commandRedirect, id)
 		if err := c.finishBackgroundCommandItemLocked(id, status); err != nil {
 			return err
 		}
@@ -318,9 +585,11 @@ func (c *acpRuntime) releaseOrphanedCommandsLocked(ids []string, status string) 
 }
 
 type antigravityCommandLogWatch struct {
-	size        int64
-	modTime     time.Time
-	silentSince time.Time
+	size         int64
+	modTime      time.Time
+	redirectSize int64
+	redirectMod  time.Time
+	silentSince  time.Time
 }
 
 type antigravityCommandMonitor struct {
@@ -446,7 +715,8 @@ func (c *acpRuntime) armInFlightCommandMonitor(mon *antigravityCommandMonitor) (
 		candidates := c.inFlightCommandCandidatesLocked()
 		externalPending := candidates && c.hasExternalPendingRequestLocked()
 		activeHold := candidates && !externalPending
-		mon.syncFinishWaitingLocked(c, activeHold && c.hasPostToolReplyLocked())
+		mon.syncFinishWaitingLocked(c, c.canStopBackgroundWaitLocked(true))
+		c.syncBackgroundTasksLocked()
 		if c.err != nil {
 			mon.resetHoldWindow()
 			return 0, nil, nil, false
@@ -570,19 +840,29 @@ func (c *acpRuntime) finishHeldCommandsResultLocked(mon *antigravityCommandMonit
 
 func (c *acpRuntime) handleFinishWaitingLocked(mon *antigravityCommandMonitor, inFlight bool) (bool, acp.PromptResponse, error) {
 	bg := c.background
-	activeHold := bg.heldOnlyByCommands(c.tools) && !c.hasPendingUserRequestLocked()
-	if inFlight {
-		activeHold = c.inFlightCommandHoldLocked()
-	}
-	if c.err != nil || !activeHold || !c.hasPostToolReplyLocked() {
+	if !c.canStopBackgroundWaitLocked(inFlight) {
 		return false, acp.PromptResponse{}, nil
 	}
+	c.finalizeBackgroundOutcomeLocked("stopped", "stopped")
 	ids := slices.Collect(maps.Keys(bg.runningPastUsage))
 	if err := c.releaseOrphanedCommandsLocked(ids, "interrupted"); err != nil {
 		return false, acp.PromptResponse{}, err
 	}
 	for _, id := range ids {
 		delete(mon.logWatches, id)
+	}
+	if len(bg.childCalls) > 0 {
+		for id := range bg.childCalls {
+			if agent := c.subagents[id]; agent != nil && agent.item.Status == "running" {
+				agent.finish("interrupted", "")
+				if err := agent.publish(c.sink); err != nil {
+					return false, acp.PromptResponse{}, err
+				}
+			}
+			delete(bg.childCalls, id)
+			delete(bg.childStates, id)
+		}
+		c.orphanedBackground = true
 	}
 	return c.finishHeldCommandsResultLocked(mon, inFlight, nil)
 }
@@ -623,9 +903,29 @@ func (c *acpRuntime) handleCommandPollLocked(mon *antigravityCommandMonitor, gen
 	mon.lastPoll = now
 	mon.nextPoll = now.Add(antigravityCommandPollInterval)
 	ids := slices.Collect(maps.Keys(bg.runningPastUsage))
+	type redirectProbe struct {
+		target  string
+		size    int64
+		modTime time.Time
+		preview string
+		ok      bool
+	}
+	redirects := make(map[string]redirectProbe, len(ids))
+	for _, id := range ids {
+		if target := extractShellRedirectTarget(c.backgroundCommandRawLocked(id)); target != "" {
+			redirects[id] = redirectProbe{target: target}
+		}
+	}
+	cwd := c.cwd
+	startedCopy := maps.Clone(bg.commandStarted)
 	probe := bg.commandProbe
 	c.mu.Unlock()
 	statuses := probe(c.ctx, ids)
+	for id, rp := range redirects {
+		size, modTime, preview, ok := probeRedirectedOutput(cwd, rp.target, startedCopy[id])
+		rp.size, rp.modTime, rp.preview, rp.ok = size, modTime, preview, ok
+		redirects[id] = rp
+	}
 	c.mu.Lock()
 	if c.err != nil {
 		return false, acp.PromptResponse{}, nil
@@ -650,7 +950,6 @@ func (c *acpRuntime) handleCommandPollLocked(mon *antigravityCommandMonitor, gen
 		status string
 	}
 	var doneCmds []doneCommand
-	var silentExpired []string
 	for _, id := range ids {
 		st, ok := statuses[id]
 		if !ok {
@@ -660,50 +959,95 @@ func (c *acpRuntime) handleCommandPollLocked(mon *antigravityCommandMonitor, gen
 			doneCmds = append(doneCmds, doneCommand{id: id, status: st.terminalStatus})
 			continue
 		}
+		rp := redirects[id]
+		if rp.target != "" {
+			if rp.ok && rp.size > 0 {
+				bg.commandRedirect[id] = fmt.Sprintf("%s (%s)", rp.target, formatCompactBytes(rp.size))
+			} else {
+				bg.commandRedirect[id] = rp.target
+			}
+		}
+		if st.outputPreview != "" {
+			bg.commandPreview[id] = st.outputPreview
+		} else if rp.ok && rp.preview != "" {
+			bg.commandPreview[id] = rp.preview
+		}
+
 		w := mon.logWatches[id]
+		grew := false
 		if st.hasLog {
 			if w == nil {
 				silentSince := now
 				startedAt := bg.commandStarted[id]
-				if !st.logModTime.IsZero() && !st.logModTime.After(now) &&
+				if rp.ok && !rp.modTime.IsZero() && !rp.modTime.After(now) {
+					silentSince = rp.modTime
+				} else if !st.logModTime.IsZero() && !st.logModTime.After(now) &&
 					(startedAt.IsZero() || !st.logModTime.Before(startedAt.Add(-time.Minute))) {
 					silentSince = st.logModTime
 				}
 				w = &antigravityCommandLogWatch{
-					size:        st.logSize,
-					modTime:     st.logModTime,
-					silentSince: silentSince,
+					size:         st.logSize,
+					modTime:      st.logModTime,
+					redirectSize: rp.size,
+					redirectMod:  rp.modTime,
+					silentSince:  silentSince,
 				}
 				mon.logWatches[id] = w
-			} else if st.logSize != w.size || !st.logModTime.Equal(w.modTime) {
-				w.size = st.logSize
-				w.modTime = st.logModTime
-				w.silentSince = now
-				mon.holdDeadline = time.Time{}
+			} else {
+				if st.logSize != w.size || !st.logModTime.Equal(w.modTime) {
+					w.size = st.logSize
+					w.modTime = st.logModTime
+					grew = true
+				}
+				if rp.ok && (rp.size != w.redirectSize || !rp.modTime.Equal(w.redirectMod)) {
+					w.redirectSize = rp.size
+					w.redirectMod = rp.modTime
+					grew = true
+				}
 			}
 		} else if w == nil {
 			silentSince := now
-			if startedAt := bg.commandStarted[id]; !startedAt.IsZero() && !startedAt.After(now) {
+			if rp.ok && !rp.modTime.IsZero() && !rp.modTime.After(now) {
+				silentSince = rp.modTime
+			} else if startedAt := bg.commandStarted[id]; !startedAt.IsZero() && !startedAt.After(now) {
 				silentSince = startedAt
 			}
 			w = &antigravityCommandLogWatch{
-				size:        -1,
-				silentSince: silentSince,
+				size:         -1,
+				redirectSize: rp.size,
+				redirectMod:  rp.modTime,
+				silentSince:  silentSince,
 			}
 			mon.logWatches[id] = w
+		} else if rp.ok && (rp.size != w.redirectSize || !rp.modTime.Equal(w.redirectMod)) {
+			w.redirectSize = rp.size
+			w.redirectMod = rp.modTime
+			grew = true
 		}
-		if w != nil && now.Sub(w.silentSince) >= antigravityCommandSilentTimeout && now.Sub(mon.holdEnteredAt) >= antigravityCommandGraceTimeout {
-			silentExpired = append(silentExpired, id)
+
+		if grew {
+			w.silentSince = now
+			mon.holdDeadline = time.Time{}
+			delete(bg.commandQuiet, id)
+		} else if w != nil && now.Sub(w.silentSince) >= antigravityCommandSilentTimeout && now.Sub(mon.holdEnteredAt) >= antigravityCommandGraceTimeout {
+			// Do NOT silently auto-kill running background commands when stdout
+			// is quiet (e.g. redirected output or waiting on slow RPCs). Surface
+			// a calm "quiet" state so the user can inspect output or stop manually.
+			bg.commandQuiet[id] = w.silentSince
 		}
 	}
 	for _, dc := range doneCmds {
 		delete(bg.runningPastUsage, dc.id)
 		delete(bg.commandStarted, dc.id)
+		delete(bg.commandQuiet, dc.id)
+		delete(bg.commandPreview, dc.id)
+		delete(bg.commandRedirect, dc.id)
 		delete(mon.logWatches, dc.id)
 		if err := c.finishBackgroundCommandItemLocked(dc.id, dc.status); err != nil {
 			return false, acp.PromptResponse{}, err
 		}
 	}
+	c.syncBackgroundTasksLocked()
 	if len(doneCmds) > 0 && len(bg.runningPastUsage) == 0 {
 		if inFlight {
 			mon.resetHoldWindow()
@@ -712,24 +1056,6 @@ func (c *acpRuntime) handleCommandPollLocked(mon *antigravityCommandMonitor, gen
 			bg.settling = true
 		}
 		return false, acp.PromptResponse{}, nil
-	}
-	if len(silentExpired) > 0 {
-		state, ok, err := c.probeAntigravityBackgroundLocked()
-		if err != nil {
-			return false, acp.PromptResponse{}, err
-		}
-		if !ok || state != antigravityProbeIdle || !stillHeld() {
-			return false, acp.PromptResponse{}, nil
-		}
-		if err := c.releaseOrphanedCommandsLocked(silentExpired, "unknown"); err != nil {
-			return false, acp.PromptResponse{}, err
-		}
-		for _, id := range silentExpired {
-			delete(mon.logWatches, id)
-		}
-		if len(bg.runningPastUsage) == 0 {
-			return c.finishHeldCommandsResultLocked(mon, inFlight, c.backgroundCommandTimeoutErrorLocked(silentExpired, true))
-		}
 	}
 	return false, acp.PromptResponse{}, nil
 }
@@ -763,6 +1089,9 @@ func (c *acpRuntime) handleCommandHoldExpiredLocked(mon *antigravityCommandMonit
 		}
 	}
 	ids := slices.Collect(maps.Keys(bg.runningPastUsage))
+	if c.hasPostToolReplyLocked() {
+		c.finalizeBackgroundOutcomeLocked("timed_out", "interrupted")
+	}
 	if err := c.releaseOrphanedCommandsLocked(ids, "unknown"); err != nil {
 		return false, acp.PromptResponse{}, err
 	}
@@ -830,7 +1159,8 @@ func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan 
 		commandCandidates := background.heldOnlyByCommands(c.tools)
 		externalPending := commandCandidates && c.hasExternalPendingRequestLocked()
 		activeCommandHold := commandCandidates && !externalPending
-		mon.syncFinishWaitingLocked(c, activeCommandHold && c.hasPostToolReplyLocked())
+		mon.syncFinishWaitingLocked(c, c.canStopBackgroundWaitLocked(false))
+		c.syncBackgroundTasksLocked()
 		if c.err != nil {
 			return false, nil
 		}
@@ -1177,6 +1507,7 @@ func (c *acpRuntime) checkAntigravityChildrenLocked() (bool, error) {
 		bg.settling = false
 		bg.replyPending = false
 	}
+	c.syncBackgroundTasksLocked()
 	return active, nil
 }
 

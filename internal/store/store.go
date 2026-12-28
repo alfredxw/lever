@@ -984,11 +984,23 @@ AND NOT (
 		for _, run := range runs {
 			run.Status = "unknown"
 			run.ModelQueuePosition = nil
+			run.CanFinishWaiting = false
 			run.CanSteer, run.SteerPending = false, false
 			for i := range run.Items {
 				if (run.Items[i].Kind == "user" || run.Items[i].Kind == "subagent") && run.Items[i].Status == "running" {
 					run.Items[i].Status = "unknown"
 				}
+			}
+			hadActiveBackground := false
+			for i := range run.BackgroundTasks {
+				if run.BackgroundTasks[i].Status == "running" || run.BackgroundTasks[i].Status == "quiet" {
+					hadActiveBackground = true
+					run.BackgroundTasks[i].Status = "interrupted"
+				}
+				run.BackgroundTasks[i].CanStop = false
+			}
+			if hadActiveBackground && run.BackgroundOutcome == "" {
+				run.BackgroundOutcome = "interrupted"
 			}
 			run.Error = restartUnconfirmed
 			if err := SaveRun(tx, run); err != nil {

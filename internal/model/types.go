@@ -1349,6 +1349,23 @@ type CreatedTopic struct {
 	InputHash  string `json:"inputHash"`
 }
 
+// BackgroundTask describes an asynchronous task (shell command, detached
+// subagent, schedule, or monitor) owned by a run while awaiting callback.
+type BackgroundTask struct {
+	ID             string `json:"id"`
+	Kind           string `json:"kind" tstype:"'command' | 'subagent' | 'schedule' | 'monitor'"`
+	Title          string `json:"title"`
+	Command        string `json:"command,omitempty"`
+	Status         string `json:"status" tstype:"'running' | 'quiet' | 'completed' | 'stopped' | 'interrupted' | 'failed'"`
+	StartedAt      string `json:"startedAt,omitempty"`
+	SilentSince    string `json:"silentSince,omitempty"`
+	RedirectTarget string `json:"redirectTarget,omitempty"`
+	OutputPreview  string `json:"outputPreview,omitempty"`
+	CanStop        bool   `json:"canStop,omitempty"`
+	AutoCallback   bool   `json:"autoCallback,omitempty"`
+	DetailID       string `json:"detailId,omitempty"`
+}
+
 type Run struct {
 	ID                      string         `json:"id"`
 	SessionID               string         `json:"sessionId"`
@@ -1398,6 +1415,8 @@ type Run struct {
 	CanPause              bool                `json:"canPause,omitempty"`
 	ModelQueuePosition    *int                `json:"modelQueuePosition,omitempty"` // Zero means queued without a known position.
 	CanFinishWaiting      bool                `json:"canFinishWaiting,omitempty"`
+	BackgroundTasks       []BackgroundTask    `json:"backgroundTasks,omitempty"`
+	BackgroundOutcome     string              `json:"backgroundOutcome,omitempty" tstype:"'' | 'completed' | 'stopped' | 'timed_out' | 'interrupted'"`
 	CanSteer              bool                `json:"canSteer,omitempty"`
 	SteerPending          bool                `json:"steerPending,omitempty"`
 	PauseRequested        bool                `json:"pauseRequested,omitempty"`

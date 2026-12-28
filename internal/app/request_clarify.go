@@ -273,6 +273,8 @@ func (s *clarifySink) TurnDiff(string) error                                    
 func (s *clarifySink) EnablePermissionChanges(func(context.Context, string) error) {}
 func (s *clarifySink) SyncPermission(string) error                                { return nil }
 func (s *clarifySink) SetFinishWaiting(func() error)                                 {}
+func (s *clarifySink) SetBackgroundTasks([]model.BackgroundTask)                     {}
+func (s *clarifySink) SetBackgroundOutcome(string)                                   {}
 func (s *clarifySink) SetSteerState(provider.SteerState) error                    { return nil }
 func (s *clarifySink) SetModelQueue(*int)                                          {}
 func (s *clarifySink) SetIdleExempt(bool)                                         {}

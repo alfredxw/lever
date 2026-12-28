@@ -263,6 +263,7 @@ func (a *App) restartSuspendedFreshLocked(runID string) error {
 		run.Items, run.StepCount = []model.Item{}, 0
 		run.ModelQueuePosition = nil
 		run.NativeTurnID, run.CanPause, run.CanFinishWaiting = nil, false, false
+		run.BackgroundTasks, run.BackgroundOutcome = nil, ""
 		run.ResumeAfterShutdown = false
 		if err := initRunSteerState(tx, &run, session, config); err != nil {
 			return err
