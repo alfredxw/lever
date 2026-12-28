@@ -93,6 +93,22 @@ func (s *Server) workspaceQuery(r *http.Request, name string, identity app.CLIId
 		return cliStatus(ctx, db)
 	case "doctor":
 		return s.cliDoctor(ctx, q)
+	case "diagnostics footprints":
+		limit := 200
+		if raw := q.Get("limit"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > 2000 {
+				return nil, cliInvalid("limit must be 1 to 2000")
+			}
+			limit = n
+		}
+		snap := a.DiagnosticFootprints(limit)
+		return map[string]any{
+			"total":  snap.Total,
+			"counts": snap.Counts,
+			"recent": snap.Recent,
+			"text":   snap.ExportText,
+		}, nil
 	case "run list", "queue list", "session list", "delegation list":
 		return cliList(ctx, db, name, q)
 	case "run result":
@@ -342,7 +358,11 @@ func (s *Server) cliDoctor(ctx context.Context, q url.Values) (any, error) {
 		return nil, err
 	}
 	status, err := cliStatus(ctx, a.Store.ReadDB())
-	return map[string]any{"nodeId": a.Store.DeviceID, "backendVersion": a.Version, "status": status, "checks": checks, "recentFailures": recent}, err
+	out := map[string]any{"nodeId": a.Store.DeviceID, "backendVersion": a.Version, "status": status, "checks": checks, "recentFailures": recent}
+	if q.Get("footprints") == "true" || q.Get("footprints") == "1" {
+		out["footprints"] = a.DiagnosticFootprints(50)
+	}
+	return out, err
 }
 
 // Message search remains the default. Explicit workspace searches return

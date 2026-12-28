@@ -4115,8 +4115,25 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "settings.copyAndUseNotesDirectory": "复制并使用",
   "settings.openingNotesDirectory": "正在打开文件夹…",
   "settings.copyingNotesDirectory": "正在复制笔记…",
-  "settings.privacy": "隐私与统计",
+  "settings.privacy": "隐私与诊断",
   "settings.analyticsEnabled": "匿名使用统计",
+  "settings.diagnosticFootprintsTitle": "本地诊断足迹",
+  "settings.diagnosticFootprintsDescription":
+    "仅在本地以封闭词表记录执行经过的系统节点与回执状态（✓ / ? / !），永不记录提示词、代码、路径或名称，也不存在任何自动上传通道。",
+  "settings.diagnosticFootprintsSummary":
+    "共 {{total}} 条 · ✓ {{ok}} · ? {{unknown}} · ! {{fail}}",
+  "settings.diagnosticFootprintsInspect": "预览并导出",
+  "settings.diagnosticFootprintsClear": "清空本地足迹",
+  "settings.diagnosticFootprintsCleared": "已清空本地诊断足迹",
+  "settings.diagnosticFootprintsClearFailed": "清空诊断足迹失败",
+  "settings.diagnosticFootprintsModalTitle": "脱敏诊断足迹预览",
+  "settings.diagnosticFootprintsModalDesc":
+    "下方文本即为复制或导出的全部内容（分钟级 UTC 时间与封闭词表节点），不含任何对话、文件或账号信息。",
+  "settings.diagnosticFootprintsEmpty": "暂无本地诊断记录。",
+  "settings.diagnosticFootprintsCopy": "复制文本",
+  "settings.diagnosticFootprintsCopied": "已复制脱敏诊断足迹",
+  "settings.diagnosticFootprintsCopyFailed": "复制失败",
+  "settings.diagnosticFootprintsDownload": "导出 .txt",
   "settings.analyticsDescription":
     "分享可选的匿名使用统计（功能使用、运行时、脱敏后的模型 ID、运行耗时与结果、固定错误分类），帮助改进 Lever。",
   "settings.analyticsPrivacyNote":

@@ -5,6 +5,10 @@ import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import {
+  DiagnosticFootprintsSection,
+  diagnosticFootprintsSearchFields,
+} from "@/features/settings/DiagnosticFootprintsSection";
+import {
   SettingsGroup,
   SettingsRow,
 } from "@/features/settings/SettingsControls";
@@ -23,6 +27,7 @@ export const analyticsSearchFields = [
   "analyticsEnabled",
   "analyticsDescription",
   "analyticsPrivacyNote",
+  ...diagnosticFootprintsSearchFields,
 ] as const;
 
 export function AnalyticsNoticeDialog({ blocked }: { blocked: boolean }) {
@@ -154,6 +159,7 @@ export function AnalyticsSettings({ visible }: { visible: boolean }) {
         />
       </SettingsRow>
       {save.error && <ErrorNotice error={t("settings.analyticsSaveFailed")} />}
+      <DiagnosticFootprintsSection visible={visible} />
     </SettingsGroup>
   );
 }

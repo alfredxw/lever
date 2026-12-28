@@ -4269,8 +4269,25 @@ export const enUS = {
   "settings.copyAndUseNotesDirectory": "Copy and use folder",
   "settings.openingNotesDirectory": "Opening folder…",
   "settings.copyingNotesDirectory": "Copying notes…",
-  "settings.privacy": "Privacy & analytics",
+  "settings.privacy": "Privacy & diagnostics",
   "settings.analyticsEnabled": "Anonymous usage statistics",
+  "settings.diagnosticFootprintsTitle": "Local diagnostic footprints",
+  "settings.diagnosticFootprintsDescription":
+    "Records predefined execution waypoints and honest completion marks (✓ / ? / !) locally only. Never records prompts, code, file paths, or names, and never uploads automatically.",
+  "settings.diagnosticFootprintsSummary":
+    "{{total}} entries · ✓ {{ok}} · ? {{unknown}} · ! {{fail}}",
+  "settings.diagnosticFootprintsInspect": "Inspect & export",
+  "settings.diagnosticFootprintsClear": "Clear local footprints",
+  "settings.diagnosticFootprintsCleared": "Local diagnostic footprints cleared",
+  "settings.diagnosticFootprintsClearFailed": "Failed to clear diagnostic footprints",
+  "settings.diagnosticFootprintsModalTitle": "Sanitized diagnostic footprints",
+  "settings.diagnosticFootprintsModalDesc":
+    "The text below is byte-for-byte what will be copied or exported (minute-level UTC timestamps and closed-vocabulary waypoints only—no chats, files, or identities).",
+  "settings.diagnosticFootprintsEmpty": "No local diagnostic footprints yet.",
+  "settings.diagnosticFootprintsCopy": "Copy text",
+  "settings.diagnosticFootprintsCopied": "Sanitized footprints copied",
+  "settings.diagnosticFootprintsCopyFailed": "Failed to copy footprints",
+  "settings.diagnosticFootprintsDownload": "Export .txt",
   "settings.analyticsDescription":
     "Share optional anonymous usage statistics (feature usage, runtimes, sanitized model IDs, run duration and outcomes, and fixed error categories) to help improve Lever.",
   "settings.analyticsPrivacyNote":

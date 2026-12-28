@@ -46,8 +46,8 @@ func workspaceUsage(group string) string {
 			line += " --" + k + " <value>"
 		}
 		for _, k := range strings.Fields(c.Optional) {
-			if k == "refresh" {
-				line += " [--refresh]"
+			if k == "refresh" || k == "footprints" {
+				line += " [--" + k + "]"
 				continue
 			}
 			line += " [--" + k + " <value>]"
@@ -102,6 +102,7 @@ func workspaceCommand(args []string, dir string, in io.Reader, out, errOut io.Wr
 		"key":        cliops.Settings,
 		"sequence":   "Last visible sequence",
 		"refresh":    "Refresh cached data",
+		"footprints": "Include sanitized local diagnostic footprints",
 		"command-id": "Stable idempotency key for retries",
 		"action":     "accept or dismiss",
 		"period":     "24h, 7d, 30d or 90d",
@@ -123,7 +124,7 @@ func workspaceCommand(args []string, dir string, in io.Reader, out, errOut io.Wr
 		if desc == "" {
 			desc = key
 		}
-		if key == "refresh" {
+		if key == "refresh" || key == "footprints" {
 			fs.Bool(key, false, desc)
 		} else {
 			fs.String(key, "", desc)

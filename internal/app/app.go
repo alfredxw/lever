@@ -22,6 +22,7 @@ import (
 
 	"lever/internal/analytics"
 	"lever/internal/device"
+	"lever/internal/footprint"
 	"lever/internal/gitforge"
 	"lever/internal/localstats"
 	"lever/internal/model"
@@ -144,6 +145,7 @@ type App struct {
 	textGenModelCache        map[string]cachedTextGenModels
 	textGenTitleSem          chan struct{}
 	analytics                *analytics.Service
+	footprints               *footprint.Ledger
 	runAnalytics             map[string]runAnalyticsMeta
 	cliGrantsMu              sync.Mutex
 	cliSessionGrants         map[string]bool
@@ -200,6 +202,7 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		Store: s, ctx: ctx, cancel: cancel, active: map[string]*execution{},
 		skills:       newSkillIndex(),
 		localStats:   localstats.NewService(s.ReadDB(), dir),
+		footprints:   footprint.Open(dir),
 		taskAdapters: builtin.TaskSourceAdapters(), taskSyncWake: make(chan struct{}, 1), taskReminderWake: make(chan struct{}, 1),
 		keepAwakeWake: make(chan struct{}, 1), preRunActive: map[string]bool{}, sessionNotifyKeys: map[string]map[string]time.Time{},
 		eventAdapters: builtin.EventSourceAdapters(), resourceAdapters: map[[2]string]plugin.ResourceSourceAdapter{}, personal: make(map[string]*personalWorker), botChannels: newBotChannelManager(), pluginPreviews: make(map[string]*packagePreview), pluginSourceSyncing: make(map[string]struct{}), pluginSourceLastAttempt: make(map[string]time.Time), viewActionSem: make(map[string]chan struct{}),
@@ -342,6 +345,7 @@ func (a *App) Shutdown() {
 	a.browserLive.Close()
 	a.cancelEgoLiteSetup()
 	a.closeWorktreeTrashQueue()
+	a.footprints.Close()
 	a.wg.Wait()
 	a.localStats.Close()
 	a.DisableAnalytics()

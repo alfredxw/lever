@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"lever/internal/analytics"
+	"lever/internal/footprint"
 	"lever/internal/model"
 	"lever/internal/provider"
 	"lever/internal/sqlitedb"
@@ -983,8 +984,18 @@ WHERE run_id=? AND part='request' AND status NOT IN ('sending','cancelled')`, e.
 	}()
 	select {
 	case answer := <-ch:
+		if r.Kind == "approval" {
+			e.app.footprints.Mark(e.run.ID, "approval", footprint.OutcomeOK)
+		} else {
+			e.app.footprints.Mark(e.run.ID, "question", footprint.OutcomeOK)
+		}
 		return answer, nil
 	case <-ctx.Done():
+		if r.Kind == "approval" {
+			e.app.footprints.Mark(e.run.ID, "approval", footprint.OutcomeUnknown)
+		} else {
+			e.app.footprints.Mark(e.run.ID, "question", footprint.OutcomeUnknown)
+		}
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		if e.ctx.Err() == nil && e.requests[r.ID] != nil {
@@ -1052,6 +1063,14 @@ func (e *execution) isChannelChat() bool {
 
 func (e *execution) execute() error {
 	defer e.closeTurnCaptures()
+	initialWaypoints := []string{"turn", footprint.ProviderWaypoint(e.provider.Type)}
+	if e.session.WorkingCopyID != "" {
+		initialWaypoints = append(initialWaypoints, "worktree")
+	}
+	if e.session.ParentRunID != "" || e.run.LocalDelegation {
+		initialWaypoints = append(initialWaypoints, "delegation")
+	}
+	e.app.footprints.Begin(e.run.ID, e.run.ID, initialWaypoints...)
 	if err := e.resolvePendingPermission(); err != nil {
 		return err
 	}
@@ -1089,6 +1108,9 @@ func (e *execution) execute() error {
 			return err
 		}
 		servers, cuaHint = e.prepareCuaCLI(rows, &profile, assets)
+		if len(servers) > 0 {
+			e.app.footprints.Mark(e.run.ID, "mcp", footprint.OutcomeOK)
+		}
 	}
 	if !e.run.DisableWriteTools && e.run.Selection.Permission != "read_only" {
 		path, hint, err := e.app.browserSkill(e.ctx, e.session, profile, e.provider)
@@ -1217,6 +1239,7 @@ func (e *execution) execute() error {
 		baselineDone = nil
 	}
 	e.captureChanges(true)
+	e.app.footprints.Mark(e.run.ID, "snapshot", footprint.OutcomeOK)
 	workspace.InvalidateScopePathCache(e.session.Scope)
 	return err
 }
@@ -1498,6 +1521,14 @@ func (e *execution) persistOutcome(ctx context.Context) (bool, error) {
 			if err := resurfaceSnoozedForRunTx(ctx, tx, run); err != nil {
 				return err
 			}
+		}
+		switch run.Status {
+		case "completed":
+			e.app.footprints.Finish(run.ID, footprint.OutcomeOK)
+		case "failed":
+			e.app.footprints.Finish(run.ID, footprint.OutcomeFail)
+		default:
+			e.app.footprints.Finish(run.ID, footprint.OutcomeUnknown)
 		}
 		task := run.Task
 		delivered := run.TaskCompletionRequested && run.Status == "completed" && !hadInterruptions
