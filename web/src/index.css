@@ -6300,112 +6300,85 @@ button.pending-mark:focus-visible {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 5px;
-  font-size: 11px;
+  gap: 6px;
+  font-size: 12px;
   line-height: 1;
   color: var(--muted-foreground);
 }
 .topic-meta-tag {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 20px;
+  gap: 5px;
+  height: 24px;
   padding: 0 8px;
-  border-radius: 9999px;
-  border: 1px solid color-mix(in srgb, var(--foreground) 8%, transparent);
-  background: color-mix(in srgb, var(--background) 82%, transparent);
-  color: var(--muted-foreground);
-  font-size: 11px;
-  font-weight: 400;
-  letter-spacing: -0.005em;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 7.5%, transparent);
+  background: color-mix(in srgb, var(--background) 62%, transparent);
+  color: color-mix(in srgb, var(--foreground) 72%, transparent);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.008em;
   line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
   transition:
-    background-color 140ms cubic-bezier(0.23, 1, 0.32, 1),
-    border-color 140ms cubic-bezier(0.23, 1, 0.32, 1),
-    color 140ms cubic-bezier(0.23, 1, 0.32, 1);
-}
-.topic-meta-tag:has(> :is(svg, .topic-unread-dot):first-child) {
-  padding-inline-start: 6.5px;
+    background-color 130ms cubic-bezier(0.23, 1, 0.32, 1),
+    border-color 130ms cubic-bezier(0.23, 1, 0.32, 1),
+    color 130ms cubic-bezier(0.23, 1, 0.32, 1),
+    box-shadow 130ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 .topic-meta-tag.is-interactive:hover {
   background: var(--background);
+  border-color: color-mix(in srgb, var(--foreground) 14%, transparent);
   color: var(--foreground);
-  border-color: color-mix(in srgb, var(--foreground) 16%, transparent);
+  box-shadow: 0 1px 2px oklch(0 0 0 / 5%);
 }
 .topic-meta-tag.is-interactive:active {
   background: var(--control-selected);
-}
-.topic-meta-tag.is-running,
-.topic-meta-tag.is-unread {
+  border-color: color-mix(in srgb, var(--foreground) 16%, transparent);
   color: var(--foreground);
-  font-weight: 500;
-  background: var(--background);
-  border-color: color-mix(in srgb, var(--foreground) 13%, transparent);
-}
-.topic-meta-tag.is-attention {
-  color: var(--status-attention);
-  font-weight: 500;
-  background: color-mix(in srgb, var(--status-attention) 8%, var(--background));
-  border-color: color-mix(in srgb, var(--status-attention) 20%, transparent);
-}
-.topic-meta-tag.is-danger {
-  color: color-mix(in srgb, var(--destructive) 86%, var(--foreground));
-  font-weight: 500;
-  background: color-mix(in srgb, var(--destructive) 7%, var(--background));
-  border-color: color-mix(in srgb, var(--destructive) 18%, transparent);
-}
-.topic-meta-tag.is-positive {
-  color: color-mix(in srgb, var(--status-positive) 84%, var(--foreground));
-  font-weight: 500;
-  background: color-mix(in srgb, var(--status-positive) 7.5%, var(--background));
-  border-color: color-mix(in srgb, var(--status-positive) 18%, transparent);
+  box-shadow: none;
 }
 .topic-meta-tag.is-interactive:focus-visible {
   outline: none;
   box-shadow: none;
   background: var(--control-focus);
-  border-color: color-mix(in srgb, var(--foreground) 22%, transparent);
+  border-color: color-mix(in srgb, var(--foreground) 18%, transparent);
   color: var(--foreground);
+}
+.topic-meta-diff-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.topic-meta-diff-files {
+  font-weight: 400;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
 }
 .dark .topic-meta-tag {
-  background: color-mix(in srgb, var(--foreground) 4.5%, transparent);
-  border-color: oklch(1 0 0 / 10%);
+  background: color-mix(in srgb, var(--background) 38%, transparent);
+  border-color: oklch(1 0 0 / 9%);
+  color: color-mix(in srgb, var(--foreground) 78%, transparent);
 }
 .dark .topic-meta-tag.is-interactive:hover {
-  background: color-mix(in srgb, var(--foreground) 9%, transparent);
+  background: var(--control-hover);
+  border-color: oklch(1 0 0 / 16%);
   color: var(--foreground);
-  border-color: oklch(1 0 0 / 18%);
+  box-shadow: none;
 }
 .dark .topic-meta-tag.is-interactive:active {
   background: var(--control-selected);
-}
-.dark .topic-meta-tag.is-running,
-.dark .topic-meta-tag.is-unread {
+  border-color: oklch(1 0 0 / 20%);
   color: var(--foreground);
-  background: color-mix(in srgb, var(--foreground) 9%, transparent);
-  border-color: oklch(1 0 0 / 16%);
-}
-.dark .topic-meta-tag.is-attention {
-  color: var(--status-attention);
-  background: color-mix(in srgb, var(--status-attention) 12%, transparent);
-  border-color: color-mix(in srgb, var(--status-attention) 24%, transparent);
-}
-.dark .topic-meta-tag.is-danger {
-  color: color-mix(in srgb, var(--destructive) 88%, var(--foreground));
-  background: color-mix(in srgb, var(--destructive) 12%, transparent);
-  border-color: color-mix(in srgb, var(--destructive) 24%, transparent);
-}
-.dark .topic-meta-tag.is-positive {
-  color: var(--status-positive);
-  background: color-mix(in srgb, var(--status-positive) 12%, transparent);
-  border-color: color-mix(in srgb, var(--status-positive) 24%, transparent);
+  box-shadow: none;
 }
 .dark .topic-meta-tag.is-interactive:focus-visible {
   background: var(--control-focus);
-  border-color: oklch(1 0 0 / 24%);
+  border-color: oklch(1 0 0 / 22%);
   color: var(--foreground);
+  box-shadow: none;
 }
 .evidence-pill {
   display: inline-flex;
@@ -6598,6 +6571,182 @@ button.pending-mark:focus-visible {
   border-color: oklch(1 0 0 / 26%);
   color: var(--foreground);
 }
+.topic-meta-line .evidence-pill,
+.topic-meta-line .evidence-pill.is-compact {
+  height: 24px;
+  padding: 0 8px;
+  gap: 5px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 7.5%, transparent);
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.008em;
+  background: color-mix(in srgb, var(--background) 62%, transparent);
+  color: color-mix(in srgb, var(--foreground) 72%, transparent);
+  transition:
+    background-color 130ms cubic-bezier(0.23, 1, 0.32, 1),
+    border-color 130ms cubic-bezier(0.23, 1, 0.32, 1),
+    color 130ms cubic-bezier(0.23, 1, 0.32, 1),
+    box-shadow 130ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.topic-meta-line .evidence-pill > svg {
+  width: 12px;
+  height: 12px;
+}
+.topic-meta-line .evidence-pill.is-interactive:hover {
+  background: var(--background);
+  border-color: color-mix(in srgb, var(--foreground) 14%, transparent);
+  color: var(--foreground);
+  box-shadow: 0 1px 2px oklch(0 0 0 / 5%);
+}
+.topic-meta-line .evidence-pill.is-interactive:active {
+  background: var(--control-selected);
+  border-color: color-mix(in srgb, var(--foreground) 16%, transparent);
+  color: var(--foreground);
+  box-shadow: none;
+}
+.topic-meta-line .evidence-pill.is-attention {
+  color: var(--status-attention);
+  background: color-mix(
+    in srgb,
+    var(--status-attention) 5%,
+    color-mix(in srgb, var(--background) 65%, transparent)
+  );
+  border-color: color-mix(in srgb, var(--status-attention) 22%, transparent);
+}
+.topic-meta-line .evidence-pill.is-attention.is-interactive:hover {
+  color: var(--status-attention);
+  background: color-mix(in srgb, var(--status-attention) 10%, var(--background));
+  border-color: color-mix(in srgb, var(--status-attention) 32%, transparent);
+  box-shadow: 0 1px 2px oklch(0 0 0 / 5%);
+}
+.topic-meta-line .evidence-pill.is-danger {
+  color: color-mix(in srgb, var(--destructive) 86%, var(--foreground));
+  background: color-mix(
+    in srgb,
+    var(--destructive) 5%,
+    color-mix(in srgb, var(--background) 65%, transparent)
+  );
+  border-color: color-mix(in srgb, var(--destructive) 22%, transparent);
+}
+.topic-meta-line .evidence-pill.is-danger.is-interactive:hover {
+  color: color-mix(in srgb, var(--destructive) 86%, var(--foreground));
+  background: color-mix(in srgb, var(--destructive) 10%, var(--background));
+  border-color: color-mix(in srgb, var(--destructive) 32%, transparent);
+  box-shadow: 0 1px 2px oklch(0 0 0 / 5%);
+}
+.topic-meta-line .evidence-pill.is-positive {
+  color: color-mix(in srgb, var(--status-positive) 86%, var(--foreground));
+  background: color-mix(
+    in srgb,
+    var(--status-positive) 5%,
+    color-mix(in srgb, var(--background) 65%, transparent)
+  );
+  border-color: color-mix(in srgb, var(--status-positive) 22%, transparent);
+}
+.topic-meta-line .evidence-pill.is-positive.is-interactive:hover {
+  color: color-mix(in srgb, var(--status-positive) 86%, var(--foreground));
+  background: color-mix(in srgb, var(--status-positive) 10%, var(--background));
+  border-color: color-mix(in srgb, var(--status-positive) 32%, transparent);
+  box-shadow: 0 1px 2px oklch(0 0 0 / 5%);
+}
+.topic-meta-line .evidence-pill.is-stale {
+  border: 1px dashed color-mix(in srgb, var(--foreground) 18%, transparent);
+  background: transparent;
+  color: var(--muted-foreground);
+}
+.topic-meta-line .evidence-pill.is-stale.is-interactive:hover {
+  border-color: color-mix(in srgb, var(--foreground) 28%, transparent);
+  background: var(--control-hover);
+  color: var(--foreground);
+  box-shadow: none;
+}
+.topic-meta-line .evidence-pill.is-interactive:focus-visible {
+  box-shadow: none;
+  background: var(--control-focus);
+  border-color: color-mix(in srgb, var(--foreground) 18%, transparent);
+  color: var(--foreground);
+}
+.dark .topic-meta-line .evidence-pill,
+.dark .topic-meta-line .evidence-pill.is-compact {
+  background: color-mix(in srgb, var(--background) 38%, transparent);
+  border-color: oklch(1 0 0 / 9%);
+  color: color-mix(in srgb, var(--foreground) 78%, transparent);
+}
+.dark .topic-meta-line .evidence-pill.is-interactive:hover {
+  background: var(--control-hover);
+  border-color: oklch(1 0 0 / 16%);
+  color: var(--foreground);
+  box-shadow: none;
+}
+.dark .topic-meta-line .evidence-pill.is-interactive:active {
+  background: var(--control-selected);
+  border-color: oklch(1 0 0 / 20%);
+  color: var(--foreground);
+  box-shadow: none;
+}
+.dark .topic-meta-line .evidence-pill.is-attention {
+  color: var(--status-attention);
+  background: color-mix(
+    in srgb,
+    var(--status-attention) 7%,
+    color-mix(in srgb, var(--background) 35%, transparent)
+  );
+  border-color: color-mix(in srgb, var(--status-attention) 26%, transparent);
+}
+.dark .topic-meta-line .evidence-pill.is-attention.is-interactive:hover {
+  color: var(--status-attention);
+  background: color-mix(in srgb, var(--status-attention) 14%, transparent);
+  border-color: color-mix(in srgb, var(--status-attention) 34%, transparent);
+  box-shadow: none;
+}
+.dark .topic-meta-line .evidence-pill.is-danger {
+  color: var(--destructive);
+  background: color-mix(
+    in srgb,
+    var(--destructive) 7%,
+    color-mix(in srgb, var(--background) 35%, transparent)
+  );
+  border-color: color-mix(in srgb, var(--destructive) 26%, transparent);
+}
+.dark .topic-meta-line .evidence-pill.is-danger.is-interactive:hover {
+  color: var(--destructive);
+  background: color-mix(in srgb, var(--destructive) 14%, transparent);
+  border-color: color-mix(in srgb, var(--destructive) 34%, transparent);
+  box-shadow: none;
+}
+.dark .topic-meta-line .evidence-pill.is-positive {
+  color: var(--status-positive);
+  background: color-mix(
+    in srgb,
+    var(--status-positive) 7%,
+    color-mix(in srgb, var(--background) 35%, transparent)
+  );
+  border-color: color-mix(in srgb, var(--status-positive) 26%, transparent);
+}
+.dark .topic-meta-line .evidence-pill.is-positive.is-interactive:hover {
+  color: var(--status-positive);
+  background: color-mix(in srgb, var(--status-positive) 14%, transparent);
+  border-color: color-mix(in srgb, var(--status-positive) 34%, transparent);
+  box-shadow: none;
+}
+.dark .topic-meta-line .evidence-pill.is-stale {
+  border-color: oklch(1 0 0 / 18%);
+  background: transparent;
+  color: var(--muted-foreground);
+}
+.dark .topic-meta-line .evidence-pill.is-stale.is-interactive:hover {
+  border-color: oklch(1 0 0 / 28%);
+  background: var(--control-hover);
+  color: var(--foreground);
+  box-shadow: none;
+}
+.dark .topic-meta-line .evidence-pill.is-interactive:focus-visible {
+  box-shadow: none;
+  background: var(--control-focus);
+  border-color: oklch(1 0 0 / 22%);
+  color: var(--foreground);
+}
 .evidence-pill-add {
   display: inline-flex;
   align-items: center;
@@ -6764,6 +6913,7 @@ button.pending-mark:focus-visible {
   width: auto;
   margin: 0;
   padding: 3px 6px;
+  border-radius: var(--radius-md);
   color: inherit;
 }
 .topic-cleared-badge {
@@ -6815,10 +6965,10 @@ button.pending-mark:focus-visible {
   flex-direction: column;
   gap: 6px;
   min-width: 0;
-  width: calc(100% + 12px);
-  margin: -2px -6px;
-  padding: 6px;
-  border-radius: var(--radius-md);
+  width: calc(100% + 16px);
+  margin: -2px -8px;
+  padding: 6px 8px;
+  border-radius: max(4px, calc(var(--radius-xl) - 5px));
   text-align: left;
   white-space: normal;
   transition: background-color 140ms ease;
@@ -6919,11 +7069,69 @@ button.pending-mark:focus-visible {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
+  margin: -2px -8px -4px;
   white-space: normal;
 }
+.topic-actions [data-slot="button"] {
+  border-radius: max(4px, calc(var(--radius-xl) - 5px));
+}
+.topic-status-cue {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 2px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--muted-foreground);
+}
+.topic-status-cue.is-muted {
+  font-weight: 400;
+}
+.topic-status-cue.is-running {
+  color: color-mix(in srgb, var(--status-positive) 84%, var(--foreground));
+}
+.dark .topic-status-cue.is-running {
+  color: var(--status-positive);
+}
+.topic-status-cue.is-attention {
+  color: var(--status-attention);
+}
+.topic-status-cue.is-danger {
+  color: color-mix(in srgb, var(--destructive) 88%, var(--foreground));
+}
+.dark .topic-status-cue.is-danger {
+  color: var(--destructive);
+}
+.topic-status-cue.is-unread {
+  color: var(--foreground);
+}
+.topic-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.topic-status-dot.is-attention {
+  background: var(--status-attention);
+}
+.topic-actions-end {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.topic-actions-end > .topic-meta-icon:last-child {
+  margin-inline-end: 8px;
+}
 .topic-reply-button {
-  margin-left: -8px;
+  padding-inline-start: 8px;
 }
 .chat-view-content,
 .chat-topic-body,

@@ -1,3 +1,4 @@
+import type { ComponentProps } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { LoaderCircle, Play, RotateCcw } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -14,11 +15,17 @@ export function RunRecoveryButton({
   run,
   session,
   disabled,
+  variant = "outline",
+  size = "xs",
+  className,
   onRetried,
 }: {
   run: Run;
   session?: Session;
   disabled?: boolean;
+  variant?: ComponentProps<typeof Button>["variant"];
+  size?: ComponentProps<typeof Button>["size"];
+  className?: string;
   onRetried?: () => void;
 }) {
   const { t } = useTranslation();
@@ -49,8 +56,9 @@ export function RunRecoveryButton({
   return (
     <Button
       type="button"
-      variant="outline"
-      size="xs"
+      variant={variant}
+      size={size}
+      className={className}
       disabled={action.isPending || disabled}
       onClick={() =>
         action.mutate(

@@ -138,10 +138,11 @@ export function estimateTopicCardHeight(
   folded = false,
   root?: Pick<Run, "input" | "attachments" | "quote">,
   hasRelations = false,
+  hasMetaLine = false,
 ): number {
   // .topic-cleared-compact has a single 24px row, 8px padding and two borders.
   if (folded) return 34;
-  let base = 148;
+  let base = 120;
   if (root) {
     const text = root.input ?? "";
     let lines = 0;
@@ -153,6 +154,7 @@ export function estimateTopicCardHeight(
     if (root.attachments?.length) base += 48;
     if (root.quote) base += 56;
   }
+  if (hasMetaLine) base += 32;
   if (hasRelations) base += 24;
   return previewRunCount > 0
     ? base + 36 + Math.min(previewRunCount, 3) * 44

@@ -109,6 +109,10 @@ test("folded topics reserve one compact row even with cached previews", () => {
   assert.equal(estimateTopicCardHeight(5, true), 34);
   assert.equal(estimateTopicCardHeight(5, false), estimateTopicCardHeight(5));
   assert.ok(estimateTopicCardHeight(5, false) > estimateTopicCardHeight(5, true));
+  assert.equal(
+    estimateTopicCardHeight(0, false, undefined, false, true),
+    estimateTopicCardHeight(0, false, undefined, false, false) + 32,
+  );
 });
 
 test("estimateRunHeight reserves space for each collapsed notice and its visible draft", () => {

@@ -2429,7 +2429,20 @@ function ChatContent(props: ChatProps) {
                         entry.kind === "topic" ||
                         (aggregateAll && entry.kind === "main");
                       if (isCard) {
+                        const session = sessions.get(entry.sessionId);
                         const summary = topicSummaries.get(entry.sessionId);
+                        const hasMetaLine = Boolean(
+                          summary?.chatSource ||
+                            summary?.diff ||
+                            summary?.linkedNotes.length ||
+                            session?.workingCopyName ||
+                            session?.opening?.autoCreated ||
+                            (session?.selection?.model &&
+                              agent.profile.model &&
+                              session.selection.model !== agent.profile.model) ||
+                            (session?.taskId && onLocateTask) ||
+                            session?.evidences?.length,
+                        );
                         const hasRelations = Boolean(
                           summary &&
                             (summary.handoff ||
@@ -2445,6 +2458,7 @@ function ChatContent(props: ChatProps) {
                             runs.get(entry.runId),
                           ),
                           hasRelations,
+                          hasMetaLine,
                         );
                       }
                       return estimateRunHeight(

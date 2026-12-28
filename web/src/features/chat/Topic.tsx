@@ -41,7 +41,9 @@ import {
   MessageCircle,
   Minimize2,
   Monitor,
+  Moon,
   NotebookPen,
+  PencilLine,
   Pin,
   RotateCcw,
   Square,
@@ -73,7 +75,6 @@ import {
   MessageScrollerProvider,
   MessageTimeline,
   useFloatingDockHeight,
-  useMessageScroller,
 } from "@/components/ui/message-scroller";
 import {
   isSavedMessagePositionFresh,
@@ -107,7 +108,6 @@ import {
   ImagePreviewProvider,
   useImagePreview,
 } from "./ImagePreview";
-import type { MessageActionHandlers } from "./MessageActions";
 import { Item, ItemContent, ItemGroup, ItemMedia } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
 import { UserMessage } from "./UserMessage";
@@ -886,12 +886,12 @@ export const Topic = memo(function Topic({
     );
   }
 
-  const renderStatusPill = () => {
+  const renderStatusCue = () => {
     if (!summary) return null;
     switch (summary.lifecycle) {
       case "running":
         return (
-          <span className="topic-meta-tag is-running">
+          <span className="topic-status-cue is-running">
             <LoaderCircle
               className="size-3 animate-spin motion-reduce:animate-none"
               aria-hidden="true"
@@ -905,8 +905,8 @@ export const Topic = memo(function Topic({
         );
       case "waiting_user":
         return (
-          <span className="topic-meta-tag is-attention">
-            <CirclePause className="size-3" aria-hidden="true" />
+          <span className="topic-status-cue is-attention">
+            <span className="topic-status-dot is-attention" aria-hidden="true" />
             <span>
               {summary.pendingCount > 0
                 ? t("chat.topicStatus.waitingCount", {
@@ -918,60 +918,76 @@ export const Topic = memo(function Topic({
         );
       case "queued":
         return (
-          <span className="topic-meta-tag">
+          <span className="topic-status-cue is-muted">
             <Clock className="size-3" aria-hidden="true" />
             <span>{t("chat.topicStatus.queued")}</span>
           </span>
         );
       case "failed":
         return (
-          <span className="topic-meta-tag is-danger">
+          <span className="topic-status-cue is-danger">
             <CircleX className="size-3" aria-hidden="true" />
             <span>{t("chat.topicStatus.failed")}</span>
           </span>
         );
       case "paused":
         return (
-          <span className="topic-meta-tag is-attention">
+          <span className="topic-status-cue is-attention">
             <CirclePause className="size-3" aria-hidden="true" />
             <span>{t("status.paused")}</span>
           </span>
         );
       case "interrupted":
         return (
-          <span className="topic-meta-tag">
+          <span className="topic-status-cue is-muted">
             <Square className="size-2.5" aria-hidden="true" />
             <span>{t("status.interrupted")}</span>
           </span>
         );
       case "cleared":
         return (
-          <span className="topic-meta-tag">
-            {t("chat.topicStatus.cleared")}
+          <span className="topic-status-cue is-muted">
+            <CircleCheck className="size-3" aria-hidden="true" />
+            <span>{t("chat.topicStatus.cleared")}</span>
           </span>
         );
       case "unread":
         return (
-          <span className="topic-meta-tag is-unread">
+          <span className="topic-status-cue is-unread">
             <span className="topic-unread-dot" aria-hidden="true" />
             <span>{t("chat.topicStatus.unread")}</span>
           </span>
         );
       case "draft":
         return (
-          <span className="topic-meta-tag">{t("chat.topicStatus.draft")}</span>
+          <span className="topic-status-cue is-muted">
+            <PencilLine className="size-3" aria-hidden="true" />
+            <span>{t("chat.topicStatus.draft")}</span>
+          </span>
         );
       case "quiet":
         return (
-          <span className="topic-meta-tag">{t("chat.topicStatus.quiet")}</span>
+          <span className="topic-status-cue is-muted">
+            <Moon className="size-3" aria-hidden="true" />
+            <span>{t("chat.topicStatus.quiet")}</span>
+          </span>
         );
       case "active":
-        return (
-          <span className="topic-meta-tag">{t("chat.topicStatus.active")}</span>
-        );
+        return null;
     }
   };
 
+  const statusCue = renderStatusCue();
+  const hasMetaTags = Boolean(
+    summary?.chatSource ||
+      session.workingCopyName ||
+      diff ||
+      session.opening?.autoCreated ||
+      topicModel ||
+      (session.taskId && onLocateTask) ||
+      summary?.linkedNotes.length ||
+      session.evidences?.length,
+  );
   const hasRelations = Boolean(
     summary &&
       (summary.handoff ||
@@ -1023,26 +1039,9 @@ export const Topic = memo(function Topic({
         }
         footerActions={pinFooterAction}
       >
-        {summary && (
+        {hasMetaTags && (
           <div className="topic-meta-line">
-            {renderStatusPill()}
-            {summary.unread && summary.lifecycle !== "unread" && (
-              <span
-                className="topic-unread-dot"
-                title={t("chat.topicStatus.unread")}
-                aria-label={t("chat.topicStatus.unread")}
-              />
-            )}
-            {pinned && (
-              <span
-                className="topic-meta-icon"
-                title={t("chat.pinTopic")}
-                aria-hidden="true"
-              >
-                <Pin className="size-2.5 fill-current" />
-              </span>
-            )}
-            {summary.chatSource &&
+            {summary?.chatSource &&
               (onOpenChat && !summary.chatSource.isCurrent ? (
                 <button
                   type="button"
@@ -1059,7 +1058,7 @@ export const Topic = memo(function Topic({
                 >
                   <ChatSourceIcon
                     badge={summary.chatSource.badge}
-                    size={10}
+                    size={12}
                     className="shrink-0 opacity-75"
                   />
                   <span className="max-w-32 truncate">
@@ -1070,7 +1069,7 @@ export const Topic = memo(function Topic({
                 <span className="topic-meta-tag">
                   <ChatSourceIcon
                     badge={summary.chatSource.badge}
-                    size={10}
+                    size={12}
                     className="shrink-0 opacity-75"
                   />
                   <span className="max-w-32 truncate">
@@ -1080,10 +1079,10 @@ export const Topic = memo(function Topic({
               ))}
             {session.workingCopyName && (
               <span
-                className="topic-meta-tag font-mono"
+                className="topic-meta-tag"
                 title={session.workingCopyName}
               >
-                <GitBranch className="size-2.5 shrink-0" aria-hidden="true" />
+                <GitBranch className="size-3 shrink-0" aria-hidden="true" />
                 <span className="max-w-36 truncate">
                   {session.workingCopyName}
                 </span>
@@ -1093,26 +1092,34 @@ export const Topic = memo(function Topic({
               (onOpenDiff ? (
                 <button
                   type="button"
-                  className="topic-meta-tag is-interactive font-mono tabular-nums"
+                  className="topic-meta-tag is-interactive"
                   title={t("chat.topicOpenDiff")}
                   onClick={() => onOpenDiff(session.id)}
                 >
-                  <span className="text-(--diff-added)">+{diff.additions}</span>
-                  <span className="text-(--diff-removed)">
-                    -{diff.deletions}
+                  <span className="topic-meta-diff-counts">
+                    <span className="text-(--diff-added)">
+                      +{diff.additions}
+                    </span>
+                    <span className="text-(--diff-removed)">
+                      −{diff.deletions}
+                    </span>
                   </span>
-                  <span>
-                    · {t("chat.topicDiffFiles", { count: diff.files })}
+                  <span className="topic-meta-diff-files">
+                    {t("chat.topicDiffFiles", { count: diff.files })}
                   </span>
                 </button>
               ) : (
-                <span className="topic-meta-tag font-mono tabular-nums">
-                  <span className="text-(--diff-added)">+{diff.additions}</span>
-                  <span className="text-(--diff-removed)">
-                    -{diff.deletions}
+                <span className="topic-meta-tag">
+                  <span className="topic-meta-diff-counts">
+                    <span className="text-(--diff-added)">
+                      +{diff.additions}
+                    </span>
+                    <span className="text-(--diff-removed)">
+                      −{diff.deletions}
+                    </span>
                   </span>
-                  <span>
-                    · {t("chat.topicDiffFiles", { count: diff.files })}
+                  <span className="topic-meta-diff-files">
+                    {t("chat.topicDiffFiles", { count: diff.files })}
                   </span>
                 </span>
               ))}
@@ -1132,11 +1139,11 @@ export const Topic = memo(function Topic({
                 className="topic-meta-tag is-interactive"
                 onClick={() => onLocateTask(session.taskId!)}
               >
-                <SquareKanban className="size-2.5 shrink-0" aria-hidden="true" />
+                <SquareKanban className="size-3 shrink-0" aria-hidden="true" />
                 <span>{t("chat.topicLinkedTask")}</span>
               </button>
             )}
-            {summary.linkedNotes.slice(0, 2).map((note) => (
+            {summary?.linkedNotes.slice(0, 2).map((note) => (
               <button
                 key={note.id}
                 type="button"
@@ -1149,44 +1156,10 @@ export const Topic = memo(function Topic({
                   )
                 }
               >
-                <NotebookPen className="size-2.5 shrink-0" aria-hidden="true" />
+                <NotebookPen className="size-3 shrink-0" aria-hidden="true" />
                 <span className="max-w-28 truncate">{note.title}</span>
               </button>
             ))}
-            <SessionEvidencePills
-              evidences={session.evidences}
-              sessionId={session.id}
-              chatId={session.chatId}
-              maxVisible={3}
-              compact
-              readOnly={agent.archived}
-              onFillPrompt={
-                composer?.fillText
-                  ? (text) => {
-                      handleOpen();
-                      composer.fillText?.(session.id, text);
-                    }
-                  : undefined
-              }
-              onOpenPath={
-                composer?.openFileReference
-                  ? (path) =>
-                      void composer.openFileReference?.(
-                        {
-                          kind: "file",
-                          id: path,
-                          name: path.split("/").at(-1) ?? path,
-                          path,
-                        },
-                        { sessionId: session.id },
-                      )
-                  : undefined
-              }
-            />
-          </div>
-        )}
-        {!summary && Boolean(session.evidences?.length) && (
-          <div className="topic-meta-line">
             <SessionEvidencePills
               evidences={session.evidences}
               sessionId={session.id}
@@ -1425,12 +1398,15 @@ export const Topic = memo(function Topic({
           >
             <MessageCircle data-icon="inline-start" />
             {t("chat.replyAction")}
-            {props.replyCount > 0 && (
-              <span className="text-[11px] font-normal text-muted-foreground tabular-nums">
-                {props.replyCount}
-              </span>
-            )}
           </Button>
+          {statusCue}
+          {summary?.unread && summary.lifecycle !== "unread" && (
+            <span
+              className="topic-unread-dot"
+              title={t("chat.topicStatus.unread")}
+              aria-label={t("chat.topicStatus.unread")}
+            />
+          )}
           {showLegacyRunStatus && (
             <RunStatus
               status={latest.status}
@@ -1489,21 +1465,37 @@ export const Topic = memo(function Topic({
                 key={latest.id}
                 run={latest}
                 session={session}
+                variant="ghost"
+                size="sm"
+                className="topic-recovery-action"
               />
             )}
-          {onExpand && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              className="topic-expand ms-auto"
-              aria-label={t("chat.expandTopic")}
-              title={t("chat.expandTopic")}
-              onClick={handleExpand}
-              {...intent}
-            >
-              <Maximize2 />
-            </Button>
+          {(pinned || onExpand) && (
+            <div className="topic-actions-end">
+              {pinned && (
+                <span
+                  className="topic-meta-icon"
+                  title={t("chat.pinTopic")}
+                  aria-hidden="true"
+                >
+                  <Pin className="size-3 fill-current" />
+                </span>
+              )}
+              {onExpand && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="topic-expand"
+                  aria-label={t("chat.expandTopic")}
+                  title={t("chat.expandTopic")}
+                  onClick={handleExpand}
+                  {...intent}
+                >
+                  <Maximize2 className="size-3" />
+                </Button>
+              )}
+            </div>
           )}
         </div>
       </UserMessage>
@@ -1912,7 +1904,6 @@ function TopicConversationContent({
       onRead(session.id, Math.min(unreadSequence, effectiveReadCursor));
     }
   }, [session.id, effectiveReadCursor, unreadSequence, onRead]);
-  const scroller = useMessageScroller();
   const [timelineScrolled, setTimelineScrolled] = useState(false);
   useEffect(() => {
     setTimelineScrolled(false);
