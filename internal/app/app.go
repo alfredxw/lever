@@ -2121,7 +2121,8 @@ WHERE id = ?`, input.AgentID, session.ID, ts, item.issueID)
 		case origin.automation != nil:
 			fire := origin.automation
 			run.AutomationID = fire.plan.ID
-			run.Quiet = fire.plan.Quiet || fire.plan.EffectiveNotifyPolicy() == "actionable"
+			policy := fire.plan.EffectiveNotifyPolicy()
+			run.Quiet = policy == "silent" || policy == "actionable"
 			run.MemoryReview, run.MemoryReviewCeiling = fire.plan.MemoryReview, fire.memoryReviewCeiling
 			if fire.plan.CreatesWorkItem() {
 				run.Task = &model.RunTask{ID: fire.id, Record: model.TaskRecordAutomation}

@@ -20,7 +20,7 @@ lever watch create \
 Optional flags:
 - `--check "<shell command>"`: zero-token shell gate executed before waking the model (`exit 0` = wake and pass stdout to the prompt, `exit 2` = skip silently with zero tokens, other exit or timeout = alert failure). Adding or changing `--check` requires user approval outside `full_access`.
 - `--check-timeout <sec>`: pre-run check timeout (default `30`, max `300`).
-- `--notify actionable|always|silent`: default `actionable` (stays quiet unless `lever run notify` is called or an error occurs).
+- `--notify actionable|always|silent`: default `actionable` (stays quiet unless `lever run notify` is called or an error occurs; `silent` suppresses non-error `lever run notify` calls and only surfaces failures, `--error` alerts, or requests).
 - `--deliver local|channel`: controls where alerts go for messaging-channel sessions (default `local`).
   - `local` (default): keeps watch output inside Lever and alerts via Lever desktop/web/mobile notifications; never auto-posts to the external chat or group.
   - `channel`: opt-in only when the user explicitly asks to push watch alerts back into that messaging channel (silent/no-change `actionable` cycles still never post; only notified or failed cycles deliver).

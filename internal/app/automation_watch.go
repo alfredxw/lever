@@ -664,14 +664,32 @@ type RunNotifyResult struct {
 	Notified     bool                       `json:"notified"`
 	Promoted     bool                       `json:"promoted,omitempty"`
 	Deduplicated bool                       `json:"deduplicated,omitempty"`
+	Suppressed   bool                       `json:"suppressed,omitempty"`
+	Reason       string                     `json:"reason,omitempty"`
 }
+
+const silentNotifySuppressedReason = "Automation notifyPolicy is silent (errors only)"
 
 type RunSilenceResult struct {
 	Silenced bool `json:"silenced"`
 }
 
-func (a *App) promoteActionableRunLocked(owner *execution) bool {
+func (a *App) isSilentAutomation(ctx context.Context, automationID string) bool {
+	if automationID == "" || a.Store == nil {
+		return false
+	}
+	plan, err := store.Get[model.AutomationInput](ctx, a.Store.ReadDB(), "SELECT data FROM automations WHERE id=?", automationID)
+	if err != nil {
+		return false
+	}
+	return plan.EffectiveNotifyPolicy() == "silent"
+}
+
+func (a *App) promoteActionableRunLocked(ctx context.Context, owner *execution) bool {
 	if owner == nil || owner.run.AutomationID == "" || !owner.run.Quiet {
+		return false
+	}
+	if a.isSilentAutomation(ctx, owner.run.AutomationID) {
 		return false
 	}
 	owner.notifyCalled = true
@@ -722,10 +740,17 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 	}
 	if input.Follow != "" {
 		defer owner.mu.Unlock()
+		if input.Follow == "open" && !input.Error && a.isSilentAutomation(ctx, owner.run.AutomationID) {
+			return RunNotifyResult{Notified: false, Suppressed: true, Reason: silentNotifySuppressedReason}, nil
+		}
 		input.Key = key
 		input.Title = title
 		input.Body = body
 		return a.followNotification(ctx, owner, input, model.ScriptNotification{ID: ID(), Title: title, Body: body, Badge: badge, Meta: meta, Payload: payload, Actions: actions, Inline: input.Inline, Severity: "info", CreatedAt: now()})
+	}
+	if !input.Error && a.isSilentAutomation(ctx, owner.run.AutomationID) {
+		owner.mu.Unlock()
+		return RunNotifyResult{Notified: false, Suppressed: true, Reason: silentNotifySuppressedReason}, nil
 	}
 	owner.notifyCalled = true
 	owner.silenceRequested = false

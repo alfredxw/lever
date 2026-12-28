@@ -1351,7 +1351,7 @@ func (a *App) MemorySuggestCLI(ctx context.Context, authHeader string, input Mem
 	out, err := a.proposeAgentMemorySuggestion(ctx, agentID, input)
 	if err == nil {
 		owner.mu.Lock()
-		a.promoteActionableRunLocked(owner)
+		a.promoteActionableRunLocked(ctx, owner)
 		owner.mu.Unlock()
 	}
 	return out, err

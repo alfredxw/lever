@@ -59,7 +59,7 @@ Prefer a session watch over `sleep` loops whenever monitoring pipelines, deploym
   `lever watch update --id <id> [--interval <min>] [--ttl <dur>] [--prompt "<text>"] [--check "<cmd>" | --clear-check] [--deliver local|channel]`
   `lever watch pause --id <id>` / `lever watch resume --id <id>` / `lever watch stop --id <id>`
   Always run `lever watch stop --id <id>` once the pipeline/observation window finishes.
-- Control whether the current run notifies the user (fail-safe: errors always notify):
+- Control whether the current run notifies the user (fail-safe: errors always notify; in `silent` automations, non-error `lever run notify` calls are suppressed—only `--error`, failed runs, or `lever ask`/approvals surface alerts):
   - Promote an `actionable` watch run so completion alerts the user, or emit an immediate deduplicated mid-run notification card (optionally with custom capsule actions & a locally editable payload block so the user can approve/edit/batch-act directly from the card without typing):
     `lever run notify --title "<short alert>" [--body "<details>"] [--inline] [--badge "<category>"] [--meta "<chip>"]... [--payload "<editable draft/command/note>"] [--payload-label "<label>"] [--action "primary:<Label>=<Reply instruction>"] [--action "default:<Label>=<Reply>"] [--action "danger:<Label>=<Reply>"] [--action "subtle:<Label>"] [--actions-json '[...]'] [--key "<dedupe-key>"] [--error]`
     For an actionable report in chat, use `--inline` once per finding. Put the Markdown conclusion, evidence and source links in `--body`, and the literal draft only in `--payload`. After successful delivery, give only a short overall summary in the final reply. Include any undelivered findings in full.

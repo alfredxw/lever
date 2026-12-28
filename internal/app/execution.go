@@ -218,8 +218,13 @@ func (e *execution) providerInput(run model.Run) provider.Input {
 			if plan.PreRunHook != nil && plan.PreRunHook.EffectiveKind() == "larkx_assistant" {
 				directives = append(directives, messageFollowInstructions)
 			}
-			if run.Quiet && plan.EffectiveNotifyPolicy() == "actionable" {
-				directives = append(directives, "This automation runs in actionable-only mode and stays quiet in the background unless promoted. When you find actionable items or outputs that deserve the user's attention, run `lever run notify` (bare command to surface this session, or with `--title`/`--body` for an immediate alert; creating a work item also promotes it automatically). If nothing needs the user's attention, finish without a public alert. Follow-up list, wait and resolve do not promote a quiet run.")
+			if run.Quiet {
+				switch plan.EffectiveNotifyPolicy() {
+				case "actionable":
+					directives = append(directives, "This automation runs in actionable-only mode and stays quiet in the background unless promoted. When you find actionable items or outputs that deserve the user's attention, run `lever run notify` (bare command to surface this session, or with `--title`/`--body` for an immediate alert; creating a work item also promotes it automatically). If nothing needs the user's attention, finish without a public alert. Follow-up list, wait and resolve do not promote a quiet run.")
+				case "silent":
+					directives = append(directives, "This automation runs in silent (errors-only) mode and must stay quiet on normal completions. Do not call `lever run notify` for normal results, routine updates, or status summaries—write your summary directly in the response and finish quietly. Only call `lever run notify --error` if an actual failure or unrecoverable error requires the user's attention.")
+				}
 			}
 		}
 	}

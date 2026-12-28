@@ -1163,12 +1163,12 @@ func TestActionableAutomationInjectsNotifyPromotionDirective(t *testing.T) {
 		t.Fatalf("memory review run should not inject actionable directive, got %q", got)
 	}
 
-	// Silent and always automations must not receive the actionable directive.
+	// Silent automation gets the silent errors-only directive (not actionable); always gets none.
 	runSilent := exec.run
 	runSilent.AutomationID = silentPlan.ID
 	runSilent.Quiet = true
-	if got := exec.providerInput(runSilent).TaskPrompt; got != "" {
-		t.Fatalf("silent automation should not inject TaskPrompt, got %q", got)
+	if got := exec.providerInput(runSilent).TaskPrompt; !strings.Contains(got, "silent (errors-only)") || strings.Contains(got, "actionable-only") {
+		t.Fatalf("silent automation should inject silent errors-only directive, got %q", got)
 	}
 	runAlways := exec.run
 	runAlways.AutomationID = alwaysPlan.ID
@@ -1183,5 +1183,179 @@ func TestActionableAutomationInjectsNotifyPromotionDirective(t *testing.T) {
 	gotWithTask := exec.providerInput(runWithTask)
 	if !strings.Contains(gotWithTask.TaskPrompt, "lever task complete") || !strings.Contains(gotWithTask.TaskPrompt, "lever run notify") {
 		t.Fatalf("expected both task and actionable directives, got %q", gotWithTask.TaskPrompt)
+	}
+}
+
+func TestSilentAutomationSuppressesNonErrorNotifyAndKeepsSessionQuiet(t *testing.T) {
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	ctx := t.Context()
+
+	execSilent, sessSilent := seedWatchExecution(t, a, "silent-plan", "tok-silent-plan", "", true)
+	silentPlan, err := a.SaveAutomation(ctx, "", model.AutomationInput{
+		Name:   "Daily repo sync",
+		Prompt: "Sync git repositories.",
+		Trigger: model.AutomationTrigger{
+			Kind:     "schedule",
+			Schedule: &model.AutomationSchedule{Time: "09:00", Timezone: "UTC"},
+		},
+		Destination:  model.AutomationDestination{Mode: "topic", AgentID: sessSilent.AgentID},
+		NotifyPolicy: "silent",
+		WorkItem:     new(false),
+	})
+	if err != nil {
+		t.Fatalf("SaveAutomation(silent): %v", err)
+	}
+	execSilent.mu.Lock()
+	execSilent.run.AutomationID = silentPlan.ID
+	execSilent.mu.Unlock()
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "UPDATE runs SET data=json_set(data,'$.automationId',?) WHERE id=?", silentPlan.ID, execSilent.run.ID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "INSERT INTO automation_runs(id,automation_id,target_id,agent_id,name,trigger,created_at,run_id,status,work_item,done) VALUES('ar-silent',?,'',?,?,'schedule',?,?,'running',0,0)",
+			silentPlan.ID, sessSilent.AgentID, silentPlan.Name, now(), execSilent.run.ID)
+		return err
+	}); err != nil {
+		t.Fatalf("link silent automation run: %v", err)
+	}
+
+	// 1. Routine informational lever run notify is suppressed without promoting or alerting.
+	resInfo, err := a.RunNotifyCLI(ctx, "Bearer tok-silent-plan", RunNotifyInput{
+		Title: "Synced 5 repos",
+		Body:  "All fast-forwarded cleanly",
+		Key:   "daily-sync-ok",
+	})
+	if err != nil || resInfo.Notified || resInfo.Promoted || !resInfo.Suppressed || resInfo.Reason == "" {
+		t.Fatalf("silent info RunNotifyCLI = (%+v, %v), want suppressed", resInfo, err)
+	}
+
+	// 2. Bare promote-only notify is also suppressed.
+	resBare, err := a.RunNotifyCLI(ctx, "Bearer tok-silent-plan", RunNotifyInput{})
+	if err != nil || resBare.Notified || resBare.Promoted || !resBare.Suppressed {
+		t.Fatalf("silent bare RunNotifyCLI = (%+v, %v), want suppressed", resBare, err)
+	}
+
+	// 3. Non-error --follow open is suppressed while --follow list still works.
+	resFollowOpen, err := a.RunNotifyCLI(ctx, "Bearer tok-silent-plan", RunNotifyInput{
+		Follow:   "open",
+		Key:      "matter-1",
+		Evidence: "msg-1",
+		Title:    "Routine update",
+		Actions:  []model.NotificationAction{{ID: "ok", Label: "OK"}},
+	})
+	if err != nil || resFollowOpen.Notified || resFollowOpen.Promoted || !resFollowOpen.Suppressed {
+		t.Fatalf("silent follow open = (%+v, %v), want suppressed", resFollowOpen, err)
+	}
+	resFollowList, err := a.RunNotifyCLI(ctx, "Bearer tok-silent-plan", RunNotifyInput{Follow: "list"})
+	if err != nil || resFollowList.Suppressed {
+		t.Fatalf("silent follow list = (%+v, %v), want allowed", resFollowList, err)
+	}
+
+	// 4. Creating a board triage issue from a silent automation does not promote the quiet Topic.
+	if _, err := a.CreateAgentIssueCLI(ctx, "Bearer tok-silent-plan", model.WorkItemInput{
+		Title:      "Optional follow-up",
+		RequestKey: "silent-issue-1",
+	}); err != nil {
+		t.Fatalf("CreateAgentIssueCLI in silent automation: %v", err)
+	}
+
+	// 5. RunSilenceCLI still succeeds because no real notify happened.
+	if sRes, err := a.RunSilenceCLI(ctx, "Bearer tok-silent-plan"); err != nil || !sRes.Silenced {
+		t.Fatalf("RunSilenceCLI after suppressed notify = (%+v, %v)", sRes, err)
+	}
+
+	execSilent.mu.Lock()
+	if !execSilent.run.Quiet || execSilent.run.CustomNotified || execSilent.run.NotifyPromoted || len(execSilent.run.Notifications) != 0 {
+		execSilent.mu.Unlock()
+		t.Fatalf("expected silent run to stay quiet and unnotified, got %+v", execSilent.run)
+	}
+	completedSilent := execSilent.run
+	completedSilent.Status = "completed"
+	completedSilent.FinishedAt = now()
+	completedSilent.Items = []model.Item{{ID: "t1", Kind: "text", Text: "Synced 5 repos", Status: "completed"}}
+	execSilent.mu.Unlock()
+
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		return store.SaveRun(tx, completedSilent)
+	}); err != nil {
+		t.Fatalf("SaveRun completed silent: %v", err)
+	}
+	actSilent, err := store.Get[model.Conversation](ctx, a.Store.ReadDB(), "SELECT activity FROM sessions WHERE id=?", sessSilent.ID)
+	if err != nil {
+		t.Fatalf("load silent session activity: %v", err)
+	}
+	if !actSilent.BackgroundOnly || actSilent.UnreadSequence != 0 {
+		t.Fatalf("silent completed session must stay backgroundOnly without unread, got %+v", actSilent)
+	}
+	events, err := store.List[model.Event](ctx, a.Store.ReadDB(), "SELECT data FROM events WHERE json_extract(data,'$.type')='script-notification'")
+	if err != nil || len(events) != 0 {
+		t.Fatalf("expected zero script-notification events for suppressed silent run, got %+v err=%v", events, err)
+	}
+
+	// 6. Explicit --error alert on a silent automation STILL surfaces (Silent · errors only).
+	execSilentErr, sessSilentErr := seedWatchExecution(t, a, "silent-err", "tok-silent-err", silentPlan.ID, true)
+	resErr, err := a.RunNotifyCLI(ctx, "Bearer tok-silent-err", RunNotifyInput{
+		Title: "Sync failed",
+		Body:  "GitHub token expired",
+		Error: true,
+	})
+	if err != nil || !resErr.Notified || !resErr.Promoted || resErr.Suppressed {
+		t.Fatalf("silent --error RunNotifyCLI = (%+v, %v), want notified & promoted", resErr, err)
+	}
+	execSilentErr.mu.Lock()
+	completedErr := execSilentErr.run
+	completedErr.Status = "completed"
+	completedErr.FinishedAt = now()
+	execSilentErr.mu.Unlock()
+	if completedErr.Quiet || !completedErr.CustomNotified || len(completedErr.Notifications) != 1 || completedErr.Notifications[0].Severity != "error" {
+		t.Fatalf("expected --error alert to promote silent run with error severity, got %+v", completedErr)
+	}
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		return store.SaveRun(tx, completedErr)
+	}); err != nil {
+		t.Fatalf("SaveRun silent error-notified: %v", err)
+	}
+	actErr, err := store.Get[model.Conversation](ctx, a.Store.ReadDB(), "SELECT activity FROM sessions WHERE id=?", sessSilentErr.ID)
+	if err != nil {
+		t.Fatalf("load error-notified session activity: %v", err)
+	}
+	if actErr.BackgroundOnly || actErr.UnreadSequence == 0 {
+		t.Fatalf("expected --error alert on silent automation to surface unread, got %+v", actErr)
+	}
+
+	// 7. Actionable automation still promotes normally on both CreateAgentIssueCLI and non-error RunNotifyCLI.
+	execAct, sessAct := seedWatchExecution(t, a, "actionable-plan", "tok-actionable-plan", "", true)
+	actionablePlan, err := a.SaveAutomation(ctx, "", model.AutomationInput{
+		Name:   "Actionable check",
+		Prompt: "Check alerts.",
+		Trigger: model.AutomationTrigger{
+			Kind:     "schedule",
+			Schedule: &model.AutomationSchedule{Time: "09:00", Timezone: "UTC"},
+		},
+		Destination:  model.AutomationDestination{Mode: "topic", AgentID: sessAct.AgentID},
+		NotifyPolicy: "actionable",
+		WorkItem:     new(false),
+	})
+	if err != nil {
+		t.Fatalf("SaveAutomation(actionable): %v", err)
+	}
+	execAct.mu.Lock()
+	execAct.run.AutomationID = actionablePlan.ID
+	execAct.mu.Unlock()
+	if _, err := a.CreateAgentIssueCLI(ctx, "Bearer tok-actionable-plan", model.WorkItemInput{
+		Title:      "Actionable proposal",
+		RequestKey: "act-issue-1",
+	}); err != nil {
+		t.Fatalf("CreateAgentIssueCLI in actionable automation: %v", err)
+	}
+	execAct.mu.Lock()
+	actPromoted := !execAct.run.Quiet
+	execAct.mu.Unlock()
+	if !actPromoted {
+		t.Fatal("expected CreateAgentIssueCLI to keep promoting actionable automations")
 	}
 }

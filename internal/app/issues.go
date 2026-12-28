@@ -750,7 +750,7 @@ func (a *App) CreateAgentIssueCLI(ctx context.Context, authHeader string, input 
 	}
 	item, err := a.CreateAgentIssue(ctx, owner.session.AgentID, &origin, input)
 	if err == nil {
-		a.promoteActionableRunLocked(owner)
+		a.promoteActionableRunLocked(ctx, owner)
 	}
 	return item, err
 }
