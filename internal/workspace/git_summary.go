@@ -15,7 +15,11 @@ import (
 	"lever/internal/model"
 )
 
-const gitSummaryFlightTimeout = 30 * time.Second
+const (
+	gitSummaryFlightTimeout = 30 * time.Second
+	gitSummaryCacheTTL      = 10 * time.Second
+	gitSummaryCacheMax      = 64
+)
 
 type gitSummaryFlight struct {
 	done    chan struct{}
@@ -23,10 +27,41 @@ type gitSummaryFlight struct {
 	err     error
 }
 
+type gitSummaryCacheEntry struct {
+	repo    string
+	summary model.GitRootSummary
+	at      time.Time
+}
+
 var (
 	gitSummaryFlightMu sync.Mutex
 	gitSummaryFlights  = map[string]*gitSummaryFlight{}
+	gitSummaryCacheMu  sync.Mutex
+	gitSummaryCache    = map[string]gitSummaryCacheEntry{}
 )
+
+// InvalidateGitSummaryCache evicts cached GitSummary results affected by a
+// filesystem or Git metadata change under dir.
+func InvalidateGitSummaryCache(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	clean := filepath.Clean(dir)
+	targets := []string{clean}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != clean {
+		targets = append(targets, filepath.Clean(resolved))
+	}
+	gitSummaryCacheMu.Lock()
+	defer gitSummaryCacheMu.Unlock()
+	for key, entry := range gitSummaryCache {
+		for _, target := range targets {
+			if entry.repo == target || Contains(entry.repo, target) || Contains(target, entry.repo) {
+				delete(gitSummaryCache, key)
+				break
+			}
+		}
+	}
+}
 
 const (
 	maxSummaryUntrackedFiles      = 200
@@ -43,6 +78,16 @@ func GitSummary(ctx context.Context, root model.Root) (model.GitRootSummary, err
 		return model.GitRootSummary{}, err
 	}
 	key := repo + "\x00" + rel
+	if DefaultWatcher.IsCleanlyWatched(repo) {
+		gitSummaryCacheMu.Lock()
+		if entry, ok := gitSummaryCache[key]; ok && time.Since(entry.at) < gitSummaryCacheTTL {
+			gitSummaryCacheMu.Unlock()
+			out := entry.summary
+			out.Root = root
+			return out, nil
+		}
+		gitSummaryCacheMu.Unlock()
+	}
 	gitSummaryFlightMu.Lock()
 	if flight, ok := gitSummaryFlights[key]; ok {
 		gitSummaryFlightMu.Unlock()
@@ -69,6 +114,18 @@ func GitSummary(ctx context.Context, root model.Root) (model.GitRootSummary, err
 		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gitSummaryFlightTimeout)
 		defer cancel()
 		flight.summary, flight.err = computeGitSummary(flightCtx, repo, rel, root)
+		if flight.err == nil && DefaultWatcher.IsCleanlyWatched(repo) {
+			gitSummaryCacheMu.Lock()
+			if len(gitSummaryCache) >= gitSummaryCacheMax {
+				clear(gitSummaryCache)
+			}
+			gitSummaryCache[key] = gitSummaryCacheEntry{
+				repo:    repo,
+				summary: flight.summary,
+				at:      time.Now(),
+			}
+			gitSummaryCacheMu.Unlock()
+		}
 	}()
 
 	select {

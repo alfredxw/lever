@@ -1527,6 +1527,7 @@ export function connectEvents(
         );
       }
       if (needsRefresh) {
+        const agentFileSource = `/agents/${encodeURIComponent(run.agentId)}`;
         void queryClient.invalidateQueries({ queryKey: ["diff", run.agentId] });
         void queryClient.invalidateQueries({
           queryKey: ["changes", run.agentId],
@@ -1535,7 +1536,19 @@ export function connectEvents(
           queryKey: ["git-summary", run.agentId],
         });
         void queryClient.invalidateQueries({
+          queryKey: ["git-roots", run.agentId],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["branches", run.agentId],
+        });
+        void queryClient.invalidateQueries({
           queryKey: ["commits", run.agentId],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["files", agentFileSource],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["file-search", agentFileSource],
         });
       }
       if (run.status === "starting" || needsRefresh || missingInTimeline) {

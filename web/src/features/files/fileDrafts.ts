@@ -20,11 +20,13 @@ type FileTarget = {
   root: Root;
   path: string;
 };
+export type ExternalFileChangeKind = "modified" | "removed";
 type Draft = {
   base: FileContent;
   content: string;
   saving: boolean;
   reloading?: boolean;
+  externalChange?: ExternalFileChangeKind;
   error: unknown;
 };
 type SaveSession = {
@@ -34,6 +36,30 @@ type SaveSession = {
   draft: Draft;
   timer?: ReturnType<typeof setTimeout>;
 };
+
+const selfSaveEchoWindowMs = 1500;
+const recentSelfSaves = new Map<string, number>();
+
+function recordSelfSave(key: string) {
+  const now = Date.now();
+  recentSelfSaves.set(key, now);
+  if (recentSelfSaves.size > 128) {
+    for (const [entryKey, at] of recentSelfSaves) {
+      if (now - at > selfSaveEchoWindowMs * 2) {
+        recentSelfSaves.delete(entryKey);
+      }
+    }
+  }
+}
+
+export function isRecentSelfSave(
+  target: FileTarget,
+  hostId: string,
+  now = Date.now(),
+): boolean {
+  const at = recentSelfSaves.get(keyFor(target, hostId));
+  return at !== undefined && now - at <= selfSaveEchoWindowMs;
+}
 
 // Sessions outlive the visible panel: switching files never cancels a save or
 // loses a failed draft. Every surface of a file shares one ordered write queue.
@@ -121,6 +147,31 @@ async function cacheFile(
   client.setQueryData(fileQueryKey(target), file);
 }
 
+export const fileCacheKeyPrefix = (target: FileTarget) =>
+  ["file", keyFor(target)] as const;
+
+export function markFileExternallyChanged(
+  hostId: string,
+  target: FileTarget,
+  kind: ExternalFileChangeKind,
+): "dirty" | "self" | "clean" {
+  const key = keyFor(target, hostId);
+  const session = sessions.get(key);
+  if (session?.draft.saving || isRecentSelfSave(target, hostId)) {
+    return "self";
+  }
+  if (!session) {
+    return "clean";
+  }
+  clearTimeout(session.timer);
+  session.timer = undefined;
+  if (session.draft.externalChange !== kind) {
+    session.draft = { ...session.draft, externalChange: kind };
+    notify();
+  }
+  return "dirty";
+}
+
 export function isFileConflict(error: unknown) {
   return error instanceof APIError && error.code === "file_conflict";
 }
@@ -137,6 +188,7 @@ async function save(session: SaveSession) {
   if (
     session.draft.saving ||
     session.draft.reloading ||
+    session.draft.externalChange ||
     isFileConflict(session.draft.error)
   )
     return;
@@ -152,12 +204,14 @@ async function save(session: SaveSession) {
   session.draft = { ...session.draft, saving: true, error: null };
   notify();
   try {
+    recordSelfSave(key);
     const saved = await clientApi<FileContent>(
       client,
       fileURL(target),
       input,
       "PUT",
     );
+    recordSelfSave(key);
     await cacheFile(client, target, saved);
     session.draft = { ...session.draft, base: saved, saving: false };
     if (session.draft.content === contents) sessions.delete(key);
@@ -222,10 +276,11 @@ export function useFileDraft(target: FileTarget, source?: FileContent) {
       if (!session.draft.saving && !session.draft.reloading) {
         if (
           content === session.draft.base.content &&
+          !session.draft.externalChange &&
           !isFileConflict(session.draft.error)
         ) {
           sessions.delete(key);
-        } else if (!session.draft.error) {
+        } else if (!session.draft.error && !session.draft.externalChange) {
           const pending = session;
           session.timer = setTimeout(() => void save(pending), 500);
         }
@@ -242,7 +297,12 @@ export function useFileDraft(target: FileTarget, source?: FileContent) {
       const session = sessions.get(key);
       if (!session || session.draft.saving || session.draft.reloading) return;
       clearTimeout(session.timer);
-      const requested = { ...session.draft, reloading: true };
+      const requested = {
+        ...session.draft,
+        reloading: true,
+        externalChange: undefined,
+        error: null,
+      };
       session.draft = requested;
       notify();
       try {

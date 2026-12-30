@@ -93,6 +93,7 @@ func (m *fileMutation) release() {
 	mutations.Lock()
 	m.removeLocked()
 	mutations.Unlock()
+	InvalidateGitSummaryCache(m.root)
 	if m.invalidate {
 		InvalidatePathCache(m.root)
 	}

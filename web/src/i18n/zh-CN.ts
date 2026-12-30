@@ -5051,6 +5051,8 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "files.unsaved": "有未保存的修改",
   "files.saveFailed": "无法保存 {{path}}",
   "files.conflict": "磁盘文件已修改，草稿已保留。",
+  "files.externalChanged": "磁盘上的文件已被外部更新，你的草稿已保留。",
+  "files.externalDeleted": "磁盘上的文件已被删除或移动，你的草稿已保留。",
   "files.downloadDraft": "下载草稿",
   "files.reloadDisk": "重新载入磁盘版本",
   "files.reloadFailed": "无法重新载入，草稿已保留。",

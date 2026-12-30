@@ -81,13 +81,22 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import {
+  fileCacheKeyPrefix,
   fileContentQuery,
   fileSaveError,
   fileURL,
   isDirectoryError,
   isFileConflict,
+  isRecentSelfSave,
+  markFileExternallyChanged,
   useFileDraft,
 } from "./fileDrafts";
+import {
+  classifyWorkspaceChangeEvent,
+  REMOVED_FILE_RECHECK_MS,
+  runOrDeferTreeInvalidation,
+  useWorkspaceWatch,
+} from "./useWorkspaceWatch";
 import { FileToolbar } from "./FileToolbar";
 import { ToolbarButton } from "@/components/ui/toolbar-button";
 import { FileSidebar } from "./FileSidebar";
@@ -206,7 +215,46 @@ export function Files({
   review?: FilesReviewProps;
 }) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const host = source.kind === "host";
+  const sourceKey = fileSourceKey(source);
+  useWorkspaceWatch({
+    agentId: source.kind === "agent" ? source.id : undefined,
+    sessionId: source.kind === "agent" ? source.sessionId : undefined,
+    workingCopyId: source.kind === "agent" ? source.workingCopyId : undefined,
+    enabled: active && source.kind === "agent",
+    onEvent: (ev) => {
+      const cls = classifyWorkspaceChangeEvent(ev);
+      if (cls.refreshDirs) {
+        const dirsToRefresh = cls.refreshDirs;
+        const rootId = ev.rootId;
+        runOrDeferTreeInvalidation(sourceKey, () => {
+          void queryClient.invalidateQueries({
+            queryKey: rootId ? ["files", sourceKey, rootId] : ["files", sourceKey],
+            predicate: (q) => {
+              if (dirsToRefresh === "all") return true;
+              const dir = q.queryKey[4];
+              return typeof dir === "string" && dirsToRefresh.includes(dir);
+            },
+          });
+        });
+      }
+      if (cls.refreshSearch) {
+        void queryClient.invalidateQueries({
+          queryKey: ["file-search", sourceKey],
+        });
+      }
+    },
+    onFocusRevalidate: (degraded) => {
+      if (!degraded) return;
+      runOrDeferTreeInvalidation(sourceKey, () => {
+        void queryClient.invalidateQueries({ queryKey: ["files", sourceKey] });
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["file-search", sourceKey],
+      });
+    },
+  });
   const panel = useRef<HTMLDivElement>(null);
   const directoryToggle = useRef<HTMLButtonElement>(null);
   const [file, setFile] = useState<FileSelection | undefined>(initialFile);
@@ -703,6 +751,8 @@ function FilePreview({
     if (showSource) setSourceOpened(true);
   }, [showSource]);
   const conflict = isFileConflict(draft?.error);
+  const externalChange = draft?.externalChange;
+  const showExternalBanner = conflict || Boolean(externalChange);
   const fileBusy =
     draft?.saving || draft?.reloading || content.isFetching || changingFile;
   const canSave =
@@ -712,8 +762,84 @@ function FilePreview({
     !draft.saving &&
     !draft.reloading &&
     !conflict &&
+    !externalChange &&
     !data?.truncated &&
     !changingFile;
+  const removeRecheckTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  useEffect(
+    () => () => {
+      if (removeRecheckTimer.current !== undefined) {
+        clearTimeout(removeRecheckTimer.current);
+        removeRecheckTimer.current = undefined;
+      }
+    },
+    [],
+  );
+  useWorkspaceWatch({
+    agentId: source.kind === "agent" ? source.id : undefined,
+    sessionId: source.kind === "agent" ? source.sessionId : undefined,
+    workingCopyId: source.kind === "agent" ? source.workingCopyId : undefined,
+    enabled: active && source.kind === "agent" && !isDirectory && path !== ".",
+    onEvent: (ev) => {
+      const cls = classifyWorkspaceChangeEvent(ev, { rootId: root.id, path });
+      if (cls.openFileAction === "none") return;
+      if (cls.openFileAction === "removed") {
+        const state = markFileExternallyChanged(
+          hostRuntime.id,
+          target,
+          "removed",
+        );
+        if (state === "clean") {
+          if (removeRecheckTimer.current !== undefined) {
+            clearTimeout(removeRecheckTimer.current);
+          }
+          removeRecheckTimer.current = setTimeout(() => {
+            removeRecheckTimer.current = undefined;
+            if (editable) {
+              void queryClient.invalidateQueries({
+                queryKey: fileCacheKeyPrefix(target),
+              });
+            } else {
+              setRevision((value) => value + 1);
+            }
+          }, REMOVED_FILE_RECHECK_MS);
+        }
+        return;
+      }
+      if (removeRecheckTimer.current !== undefined) {
+        clearTimeout(removeRecheckTimer.current);
+        removeRecheckTimer.current = undefined;
+      }
+      const state = markFileExternallyChanged(
+        hostRuntime.id,
+        target,
+        "modified",
+      );
+      if (state === "clean") {
+        if (editable) {
+          void queryClient.invalidateQueries({
+            queryKey: fileCacheKeyPrefix(target),
+          });
+        } else {
+          setRevision((value) => value + 1);
+        }
+      }
+    },
+    onFocusRevalidate: (degraded) => {
+      if (!degraded || draft || isRecentSelfSave(target, hostRuntime.id)) {
+        return;
+      }
+      if (editable) {
+        void queryClient.invalidateQueries({
+          queryKey: fileCacheKeyPrefix(target),
+        });
+      } else {
+        setRevision((value) => value + 1);
+      }
+    },
+  });
   useShortcutListener(
     (shortcut) => {
       if (shortcut !== fileSaveShortcut) return;
@@ -1024,10 +1150,16 @@ function FilePreview({
       {renderHeader()}
       <main className="file-preview">
         <PreviewDownload.Provider value={`${resource}&download=true`}>
-          {conflict ? (
+          {showExternalBanner ? (
             <div role="alert" className="error-notice flex-wrap">
               <AlertCircle size={16} />
-              <span className="min-w-0 basis-44">{t("files.conflict")}</span>
+              <span className="min-w-0 basis-44">
+                {externalChange === "removed"
+                  ? t("files.externalDeleted")
+                  : externalChange === "modified"
+                    ? t("files.externalChanged")
+                    : t("files.conflict")}
+              </span>
               <div className="ml-auto flex flex-wrap gap-2">
                 <Button variant="outline" size="sm" onClick={downloadDraft}>
                   {t("files.downloadDraft")}

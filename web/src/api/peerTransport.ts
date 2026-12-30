@@ -141,12 +141,27 @@ export function peerApiUrl(peer: PeerNodeConfig | null, path: string): string {
   return `${peerApiBaseUrl(peer)}${path}`;
 }
 
+export function workspaceWatchSpec(
+  agentId: string,
+  sessionId?: string,
+  workingCopyId?: string,
+): string {
+  const id = agentId.trim();
+  if (!id) return "";
+  const sid = sessionId?.trim();
+  if (sid) return `${id}:s:${sid}`;
+  const wid = workingCopyId?.trim();
+  if (wid) return `${id}:w:${wid}`;
+  return id;
+}
+
 export interface PeerRealtimeConfig {
   wsPath: string;
   overviewChannel: string;
   worksChannel: string;
   chatChannel: (chatId: string) => string;
   liveChannel: (chatId: string) => string;
+  workspaceChannel: (spec: string) => string;
 }
 
 export function peerRealtimeConfig(
@@ -159,6 +174,7 @@ export function peerRealtimeConfig(
       worksChannel: "local:works",
       chatChannel: (chatId) => `local:chat:${chatId}`,
       liveChannel: (chatId) => `local:live:${chatId}`,
+      workspaceChannel: (spec) => `local:ws:${spec}`,
     };
   }
   const nodeId = peer.nodeId;
@@ -170,6 +186,7 @@ export function peerRealtimeConfig(
     worksChannel: `node:${nodeId}:works`,
     chatChannel: (chatId) => `node:${nodeId}:chat:${chatId}`,
     liveChannel: (chatId) => `node:${nodeId}:live:${chatId}`,
+    workspaceChannel: (spec) => `node:${nodeId}:ws:${spec}`,
   };
 }
 

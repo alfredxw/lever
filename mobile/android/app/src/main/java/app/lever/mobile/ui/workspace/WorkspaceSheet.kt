@@ -55,8 +55,17 @@ import app.lever.mobile.ui.chat.isAllowedPreviewAssetPath
 import app.lever.mobile.ui.chat.openExternalWebUrl
 import app.lever.mobile.ui.chat.openSystemUrl
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 private enum class WorkspaceSearchMode(val apiValue: String) {
     PATH("path"),
@@ -204,7 +213,69 @@ fun WorkspaceSheet(
     var renamingEntry by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
     var deletingEntry by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
     var fileOpBusy by remember { mutableStateOf(false) }
+    var liveFileVersion by remember { mutableIntStateOf(0) }
     val canMutateFiles = device.node?.readOnlyFs != true && selectedRoot != null && activeHostDir == null
+    val watchSpec = remember(agentId, sessionId) {
+        if (!sessionId.isNullOrBlank()) "$agentId:s:$sessionId" else agentId
+    }
+
+    DisposableEffect(device.id, watchSpec) {
+        val startBody = LeverJson.encodeToString(
+            buildJsonObject {
+                put("node", device.id)
+                put("agentId", agentId)
+                put("sessionId", sessionId.orEmpty())
+            },
+        )
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { LeverBridge.request<Boolean>("POST", "/native/workspace/watch", startBody) }
+        }
+        onDispose {
+            val stopBody = LeverJson.encodeToString(
+                buildJsonObject {
+                    put("node", "")
+                    put("agentId", "")
+                },
+            )
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { LeverBridge.request<Boolean>("POST", "/native/workspace/watch", stopBody) }
+            }
+        }
+    }
+
+    LaunchedEffect(device.id, watchSpec) {
+        var lastGitBumpMs = 0L
+        LeverBridge.ephemeralEvents.collect { coreEvent ->
+            if (coreEvent.kind != "workspace_event") return@collect
+            val rootObj = runCatching { LeverJson.parseToJsonElement(coreEvent.payload) as? JsonObject }.getOrNull()
+                ?: return@collect
+            val evNode = (rootObj["nodeId"] as? JsonPrimitive)?.content.orEmpty()
+            val evSpec = (rootObj["spec"] as? JsonPrimitive)?.content.orEmpty()
+            if (evNode != device.id || evSpec != watchSpec) return@collect
+            val ev = rootObj["event"] as? JsonObject ?: return@collect
+            val overflow = (ev["overflow"] as? JsonPrimitive)?.booleanOrNull == true
+            val hasDirs = (ev["dirs"] as? JsonArray)?.isNotEmpty() == true
+            val hasPaths = (ev["paths"] as? JsonArray)?.isNotEmpty() == true
+            val hasRemoved = (ev["removed"] as? JsonArray)?.isNotEmpty() == true
+            val gitStatus = (ev["gitStatus"] as? JsonPrimitive)?.booleanOrNull == true
+            val gitRefs = (ev["gitRefs"] as? JsonPrimitive)?.booleanOrNull == true
+
+            val hasFileChange = overflow || hasDirs || hasPaths || hasRemoved
+            if (hasFileChange) {
+                liveFileVersion++
+                if (activeTab == WorkspaceTab.FILES && !showCreateEntry && renamingEntry == null) {
+                    dirReloadToken++
+                }
+            }
+            if ((overflow || gitStatus || gitRefs) && (activeTab == WorkspaceTab.CHANGES || activeTab == WorkspaceTab.COMMITS)) {
+                val now = System.currentTimeMillis()
+                if (now - lastGitBumpMs >= 1500L) {
+                    lastGitBumpMs = now
+                    dirReloadToken++
+                }
+            }
+        }
+    }
 
     LaunchedEffect(device.id, agentId) {
         if (roots.isEmpty()) {
@@ -428,6 +499,7 @@ fun WorkspaceSheet(
                     sessionId = sessionId,
                     highlightLine = activeFile.highlightLine,
                     initialHtmlPreview = activeFile.preferHtmlPreview,
+                    liveVersion = liveFileVersion,
                     store = store,
                     onBack = {
                         val popped = fileStack.lastOrNull()
@@ -1249,6 +1321,7 @@ private fun WorkspaceFileReaderPane(
     sessionId: String? = null,
     highlightLine: Int? = null,
     initialHtmlPreview: Boolean = false,
+    liveVersion: Int = 0,
     store: LeverStore,
     onBack: () -> Unit,
     onOpenLinkedUrl: (String) -> Unit,
@@ -1278,6 +1351,24 @@ private fun WorkspaceFileReaderPane(
     var saving by remember { mutableStateOf(false) }
     var error by remember(entry.path, root.id) { mutableStateOf<String?>(null) }
     var reloadToken by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(liveVersion) {
+        if (liveVersion == 0 || isHost) return@LaunchedEffect
+        if (kind == WorkspaceFileKind.IMAGE || kind == WorkspaceFileKind.EXTERNAL) return@LaunchedEffect
+        if (editing || saving) {
+            if (editBuffer != fileContent?.content.orEmpty()) {
+                store.showBanner(L("文件已在磁盘更新，请重新加载后再保存", "File changed on disk — reload before saving"))
+            }
+            return@LaunchedEffect
+        }
+        val reqPath = WorkspaceAPI.agentPath(device.id, agentId, "file", listOf("root" to root.id, "path" to entry.path), sessionId)
+        runCatching { LeverBridge.request<WorkspaceFileContent>("GET", reqPath) }.onSuccess { fc ->
+            if (fileContent?.version != fc.version || fileContent?.content != fc.content) {
+                fileContent = fc
+                editBuffer = fc.content
+            }
+        }
+    }
 
     LaunchedEffect(entry.path, root.id, reloadToken) {
         if (kind == WorkspaceFileKind.IMAGE || kind == WorkspaceFileKind.EXTERNAL) return@LaunchedEffect

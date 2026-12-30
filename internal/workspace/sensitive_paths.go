@@ -15,20 +15,20 @@ var sensitiveCredentialDirs = map[string]bool{
 }
 
 var sensitiveCredentialFiles = map[string]bool{
-	"id_rsa":                              true,
-	"id_dsa":                              true,
-	"id_ecdsa":                            true,
-	"id_ed25519":                          true,
-	"id_ecdsa_sk":                         true,
-	"id_ed25519_sk":                       true,
-	"authorized_keys":                     true,
-	".netrc":                              true,
-	".npmrc":                              true,
-	".pypirc":                             true,
-	".pgpass":                             true,
-	".git-credentials":                    true,
-	".vault-token":                        true,
-	"credentials.json":                    true,
+	"id_rsa":                               true,
+	"id_dsa":                               true,
+	"id_ecdsa":                             true,
+	"id_ed25519":                           true,
+	"id_ecdsa_sk":                          true,
+	"id_ed25519_sk":                        true,
+	"authorized_keys":                      true,
+	".netrc":                               true,
+	".npmrc":                               true,
+	".pypirc":                              true,
+	".pgpass":                              true,
+	".git-credentials":                     true,
+	".vault-token":                         true,
+	"credentials.json":                     true,
 	"application_default_credentials.json": true,
 }
 
@@ -116,4 +116,22 @@ func IsSensitiveWriteFile(name string) bool {
 // or startup hook directory that must not be written remotely.
 func IsSensitiveWriteDir(name string) bool {
 	return sensitiveWriteDirs[strings.ToLower(name)]
+}
+
+// IsSensitivePeerPath reports whether a relative forward-slash path points to
+// a credential directory, private key, or secret dotenv file that should never
+// be surfaced in remote workspace watch notifications.
+func IsSensitivePeerPath(relPath string) bool {
+	clean := strings.TrimSpace(strings.ReplaceAll(relPath, "\\", "/"))
+	if clean == "" || clean == "." {
+		return false
+	}
+	parts := strings.Split(clean, "/")
+	for _, seg := range parts {
+		if IsSensitiveCredentialDir(seg) {
+			return true
+		}
+	}
+	base := parts[len(parts)-1]
+	return IsSensitiveCredentialFile(base) || IsSensitiveEnvFile(base)
 }

@@ -290,6 +290,7 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("GET /peer/v1/agents/{id}/changes", p.AccessChat, "agent", (*peerRequest).changes)
 	handle("GET /peer/v1/agents/{id}/files", p.AccessWorkspace, "agent", (*peerRequest).files)
 	handle("GET /peer/v1/agents/{id}/files/search", p.AccessWorkspace, "agent", (*peerRequest).searchFiles)
+	handle("GET /peer/v1/agents/{id}/watch", p.AccessWorkspace, "agent", (*peerRequest).watchWorkspace)
 	handle("POST /peer/v1/agents/{id}/files", p.AccessWorkspace, "agent", (*peerRequest).changeFile)
 	handle("POST /peer/v1/agents/{id}/files/operation", p.AccessWorkspace, "agent", (*peerRequest).changeFile)
 	handle("GET /peer/v1/agents/{id}/file", p.AccessWorkspace, "agent", (*peerRequest).file)

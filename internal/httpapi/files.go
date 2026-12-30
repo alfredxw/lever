@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -63,7 +64,9 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 			return
 		}
 		defer release()
-		v, err := workspace.List(r.Context(), root, r.URL.Query().Get("path"))
+		dirPath := r.URL.Query().Get("path")
+		workspace.DefaultWatcher.HintDir(root, dirPath)
+		v, err := workspace.List(r.Context(), root, dirPath)
 		respond(w, v, err)
 	})
 	mux.HandleFunc("POST "+base+"/files", func(w http.ResponseWriter, r *http.Request) {
@@ -85,7 +88,8 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 			respond(w, nil, &app.Error{Status: 409, Message: "Scope changed; reopen the directory before creating"})
 			return
 		}
-		v, err := workspace.CreateContext(r.Context(), root, r.URL.Query().Get("path"), input.Directory)
+		relPath := r.URL.Query().Get("path")
+		v, err := workspace.CreateContext(r.Context(), root, relPath, input.Directory)
 		switch {
 		case errors.Is(err, os.ErrExist):
 			err = &app.Error{Status: 409, Message: "A file or directory with this name already exists"}
@@ -94,8 +98,11 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 		case errors.Is(err, os.ErrPermission):
 			err = &app.Error{Status: 403, Message: err.Error()}
 		}
-		if err == nil && onWrite != nil {
-			onWrite(r.Context(), root)
+		if err == nil {
+			workspace.DefaultWatcher.NotifyPath(root, relPath, false)
+			if onWrite != nil {
+				onWrite(r.Context(), root)
+			}
 		}
 		respond(w, v, err)
 	})
@@ -113,9 +120,12 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 		}
 		download := query.Get("download") == "true"
 		htmlPreview := query.Get("preview") == "html"
-		path := query.Get("path")
+		relPath := query.Get("path")
+		if relPath != "" && relPath != "." {
+			workspace.DefaultWatcher.HintDir(root, path.Dir(strings.ReplaceAll(relPath, "\\", "/")))
+		}
 		if query.Get("raw") == "true" || download || htmlPreview {
-			file, mediaType, err := workspace.OpenAsset(root, path)
+			file, mediaType, err := workspace.OpenAsset(root, relPath)
 			if err != nil {
 				if errors.Is(err, workspace.ErrInvalidFile) {
 					err = &app.Error{Status: 400, Message: err.Error()}
@@ -125,9 +135,9 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 			}
 			defer file.Close()
 			if htmlPreview && !download && mediaType == "text/html" {
-				target, ok := s.issueHTMLPreviewURL(r, htmlPreviewSession{rootDir: root}, escapePreviewAssetPath(path))
+				target, ok := s.issueHTMLPreviewURL(r, htmlPreviewSession{rootDir: root}, escapePreviewAssetPath(relPath))
 				if !ok {
-					writePreviewUnavailable(w, r, path, http.StatusServiceUnavailable)
+					writePreviewUnavailable(w, r, relPath, http.StatusServiceUnavailable)
 					return
 				}
 				redirectPreviewLocation(w, target)
@@ -138,16 +148,16 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 			w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
 			w.Header().Set("Cache-Control", "no-cache")
 			if download || mediaType == "application/octet-stream" {
-				w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(path)}))
+				w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(relPath)}))
 			}
 			http.ServeContent(w, r, "", time.Time{}, file)
 			return
 		}
 		if query.Get("asset") == "true" {
-			serveImageAsset(w, r, root, path)
+			serveImageAsset(w, r, root, relPath)
 			return
 		}
-		v, err := workspace.Read(root, path)
+		v, err := workspace.Read(root, relPath)
 		if errors.Is(err, workspace.ErrUnsupportedPreview) {
 			err = &app.Error{Status: http.StatusUnsupportedMediaType, Message: err.Error()}
 		} else if errors.Is(err, workspace.ErrInvalidFile) {
@@ -172,15 +182,19 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 			respond(w, nil, &app.Error{Status: 409, Message: "Scope changed; reopen the file before saving"})
 			return
 		}
-		v, err := workspace.WriteContext(r.Context(), root, r.URL.Query().Get("path"), input.Content, input.Version)
+		relPath := r.URL.Query().Get("path")
+		v, err := workspace.WriteContext(r.Context(), root, relPath, input.Content, input.Version)
 		switch {
 		case errors.Is(err, workspace.ErrInvalidFile):
 			err = &app.Error{Status: 400, Message: err.Error()}
 		case errors.Is(err, os.ErrPermission):
 			err = &app.Error{Status: 403, Message: err.Error()}
 		}
-		if err == nil && onWrite != nil {
-			onWrite(r.Context(), root)
+		if err == nil {
+			workspace.DefaultWatcher.NotifyPath(root, relPath, false)
+			if onWrite != nil {
+				onWrite(r.Context(), root)
+			}
 		}
 		respond(w, v, err)
 	})
@@ -220,8 +234,25 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 		case errors.Is(err, os.ErrNotExist):
 			err = &app.Error{Status: 404, Message: err.Error()}
 		}
-		if err == nil && onWrite != nil {
-			onWrite(r.Context(), root)
+		if err == nil {
+			switch input.Operation {
+			case "delete":
+				workspace.DefaultWatcher.NotifyPath(root, path, true)
+			case "move":
+				workspace.DefaultWatcher.NotifyPath(root, path, true)
+				if entry.Path != "" {
+					workspace.DefaultWatcher.NotifyPath(root, entry.Path, false)
+				}
+			default:
+				targetPath := entry.Path
+				if targetPath == "" {
+					targetPath = path
+				}
+				workspace.DefaultWatcher.NotifyPath(root, targetPath, false)
+			}
+			if onWrite != nil {
+				onWrite(r.Context(), root)
+			}
 		}
 		respond(w, entry, err)
 	})

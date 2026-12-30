@@ -11,6 +11,7 @@ struct WorkspaceFileView: View {
     var sessionId: String? = nil
     var highlightLine: Int? = nil
     var initialHTMLPreview: Bool = false
+    var liveVersion: Int = 0
     var onOpenFile: ((String, Int?) -> Void)? = nil
     var onOpenDirectory: ((String) -> Void)? = nil
 
@@ -81,6 +82,7 @@ struct WorkspaceFileView: View {
         sessionId: String? = nil,
         highlightLine: Int? = nil,
         initialHTMLPreview: Bool = false,
+        liveVersion: Int = 0,
         onOpenFile: ((String, Int?) -> Void)? = nil,
         onOpenDirectory: ((String) -> Void)? = nil
     ) {
@@ -91,6 +93,7 @@ struct WorkspaceFileView: View {
         self.sessionId = sessionId
         self.highlightLine = highlightLine
         self.initialHTMLPreview = initialHTMLPreview
+        self.liveVersion = liveVersion
         self.onOpenFile = onOpenFile
         self.onOpenDirectory = onOpenDirectory
         let kind = WorkspaceFileKind.classify(path: filePath)
@@ -266,6 +269,15 @@ struct WorkspaceFileView: View {
         }
         .task(id: retryToken) {
             await loadFile()
+        }
+        .onChange(of: liveVersion) { _, _ in
+            guard !isHost else { return }
+            if hasUnsavedChanges {
+                toastMessage = L("文件已在磁盘更新，请重新加载或保存副本", "File changed on disk — reload before saving")
+                return
+            }
+            guard !isEditing, !isSaving else { return }
+            Task { await loadFile(silent: true) }
         }
         .onDisappear {
             let dirToRemove = tempFileURL?.deletingLastPathComponent()
@@ -538,9 +550,11 @@ struct WorkspaceFileView: View {
 
     // MARK: - Networking
 
-    private func loadFile() async {
-        isLoading = true
-        errorMessage = nil
+    private func loadFile(silent: Bool = false) async {
+        if !silent {
+            isLoading = true
+            errorMessage = nil
+        }
         do {
             if fileKind == .image || fileKind == .quickLook {
                 try await loadBinaryFile()
@@ -557,9 +571,13 @@ struct WorkspaceFileView: View {
                         )
                     let loaded: WorkspaceFileContent = try await LeverBridge.shared.request("GET", path: path)
                     guard !Task.isCancelled else { return }
-                    content = loaded
-                    contentRevision &+= 1
-                    draftText = loaded.content
+                    if content?.version != loaded.version || content?.content != loaded.content {
+                        content = loaded
+                        contentRevision &+= 1
+                        if !isEditing {
+                            draftText = loaded.content
+                        }
+                    }
                 } catch let LeverCoreError.http(code, _) where code == 400 {
                     // Check if the path is actually a directory (e.g. a chat link without trailing slash).
                     if let onOpenDirectory {

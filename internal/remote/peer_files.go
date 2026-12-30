@@ -170,7 +170,9 @@ func (q *peerRequest) files(_ http.ResponseWriter, r *http.Request) (any, error)
 		return nil, err
 	}
 	defer release()
-	return workspace.PeerList(r.Context(), root, r.URL.Query().Get("path"), dataDir)
+	dirPath := r.URL.Query().Get("path")
+	workspace.DefaultWatcher.HintDir(root, dirPath)
+	return workspace.PeerList(r.Context(), root, dirPath, dataDir)
 }
 
 func (q *peerRequest) file(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -212,9 +214,16 @@ func (q *peerRequest) file(w http.ResponseWriter, r *http.Request) (any, error) 
 			return nil, &app.Error{Status: 409, Message: "Workspace changed. Reopen the file."}
 		}
 	}
-	file, err := workspace.PeerFileContext(r.Context(), root, r.URL.Query().Get("path"), dataDir, write)
+	relPath := r.URL.Query().Get("path")
+	if r.Method == http.MethodGet && relPath != "" && relPath != "." {
+		workspace.DefaultWatcher.HintDir(root, path.Dir(strings.ReplaceAll(relPath, "\\", "/")))
+	}
+	file, err := workspace.PeerFileContext(r.Context(), root, relPath, dataDir, write)
 	if errors.Is(err, workspace.ErrInvalidFile) || errors.Is(err, workspace.ErrUnsupportedPreview) {
 		return nil, &app.Error{Status: 400, Message: err.Error()}
+	}
+	if err == nil && write != nil {
+		workspace.DefaultWatcher.NotifyPath(root, relPath, false)
 	}
 	return file, err
 }
@@ -701,6 +710,27 @@ func (q *peerRequest) changeFile(w http.ResponseWriter, r *http.Request) (any, e
 	}
 	if errors.Is(err, workspace.ErrInvalidFile) {
 		return nil, &app.Error{Status: 400, Message: err.Error()}
+	}
+	if err == nil {
+		if r.Pattern == "POST /peer/v1/agents/{id}/files" {
+			workspace.DefaultWatcher.NotifyPath(root, relPath, false)
+		} else {
+			switch in.Operation {
+			case "delete":
+				workspace.DefaultWatcher.NotifyPath(root, relPath, true)
+			case "move":
+				workspace.DefaultWatcher.NotifyPath(root, relPath, true)
+				if entry.Path != "" {
+					workspace.DefaultWatcher.NotifyPath(root, entry.Path, false)
+				}
+			default:
+				targetPath := entry.Path
+				if targetPath == "" {
+					targetPath = relPath
+				}
+				workspace.DefaultWatcher.NotifyPath(root, targetPath, false)
+			}
+		}
 	}
 	return entry, err
 }

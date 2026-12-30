@@ -5245,6 +5245,8 @@ export const enUS = {
   "files.unsaved": "Unsaved changes",
   "files.saveFailed": "Could not save {{path}}",
   "files.conflict": "The file changed on disk. Your draft is still here.",
+  "files.externalChanged": "Updated on disk outside this editor. Your draft is still here.",
+  "files.externalDeleted": "Removed or moved on disk. Your draft is still here.",
   "files.downloadDraft": "Download draft",
   "files.reloadDisk": "Reload from disk",
   "files.reloadFailed": "Could not reload. Your draft is still here.",

@@ -263,6 +263,26 @@ func subscribeChatPair(client *cgo.Client, c *core, nodeID, chatID string, isClo
 	return created
 }
 
+func subscribeWorkspaceChannel(client *cgo.Client, c *core, nodeID, spec string, isClosed func() bool) *cgo.Subscription {
+	if client == nil || nodeID == "" || spec == "" {
+		return nil
+	}
+	sub, err := client.NewSubscription(realtime.NodeWorkspaceChannel(nodeID, spec))
+	if err != nil {
+		return nil
+	}
+	sub.OnPublication(func(e cgo.PublicationEvent) {
+		if isClosed != nil && isClosed() {
+			return
+		}
+		if len(e.Data) > 0 {
+			c.emit("workspace_event", `{"nodeId":`+strconv.Quote(nodeID)+`,"spec":`+strconv.Quote(spec)+`,"event":`+string(e.Data)+`}`)
+		}
+	})
+	_ = sub.Subscribe()
+	return sub
+}
+
 // directPeerRealtime maintains a single Ed25519 TLS-pinned Centrifuge WebSocket
 // directly to a Host's `/peer/v1/realtime` endpoint (over LAN or Blind Relay).
 // It supervises address discovery, IP changes, Wi-Fi transitions, and
@@ -289,6 +309,8 @@ type directPeerRealtime struct {
 	overviewSubs   []*cgo.Subscription
 	chatID         string
 	chatSubs       []*cgo.Subscription
+	workspaceSpec  string
+	workspaceSub   *cgo.Subscription
 	cancel         context.CancelFunc
 	reconnect      chan struct{}
 }
@@ -469,6 +491,7 @@ func (dr *directPeerRealtime) detach() (realtimeTeardown, bool) {
 	dr.client = nil
 	dr.overviewSubs = nil
 	dr.chatSubs = nil
+	dr.workspaceSub = nil
 	dr.mu.Unlock()
 	return td, true
 }
@@ -526,6 +549,47 @@ func (dr *directPeerRealtime) WatchChat(chatID string) {
 			_ = s.Unsubscribe()
 			_ = client.RemoveSubscription(s)
 		}
+	}
+}
+
+func (dr *directPeerRealtime) WatchWorkspace(spec string) {
+	dr.subMu.Lock()
+	defer dr.subMu.Unlock()
+
+	dr.mu.Lock()
+	if dr.closed.Load() || dr.workspaceSpec == spec {
+		dr.mu.Unlock()
+		return
+	}
+	dr.workspaceSpec = spec
+	client := dr.client
+	oldSub := dr.workspaceSub
+	dr.workspaceSub = nil
+	dr.mu.Unlock()
+
+	if client == nil {
+		return
+	}
+	if oldSub != nil {
+		_ = oldSub.Unsubscribe()
+		_ = client.RemoveSubscription(oldSub)
+	}
+	if spec == "" || dr.isClosed() {
+		return
+	}
+	sub := subscribeWorkspaceChannel(client, dr.core, dr.nodeID, spec, dr.isClosed)
+	if sub == nil {
+		return
+	}
+	dr.mu.Lock()
+	keep := !dr.closed.Load() && dr.client == client && dr.workspaceSpec == spec
+	if keep {
+		dr.workspaceSub = sub
+	}
+	dr.mu.Unlock()
+	if !keep {
+		_ = sub.Unsubscribe()
+		_ = client.RemoveSubscription(sub)
 	}
 }
 
@@ -631,9 +695,13 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 				closed := dr.closed.Load()
 				overviewActive := dr.overviewActive
 				hasActiveChat := dr.chatID != ""
+				activeWorkspaceSpec := dr.workspaceSpec
 				dr.mu.Unlock()
 				if closed {
 					return
+				}
+				if activeWorkspaceSpec != "" {
+					dr.core.emit("workspace_event", `{"nodeId":`+strconv.Quote(dr.nodeID)+`,"spec":`+strconv.Quote(activeWorkspaceSpec)+`,"event":{"type":"workspace-changed","overflow":true,"gitStatus":true,"gitRefs":true}}`)
 				}
 				if overviewActive {
 					dr.reconcileOverviewOnSub.Store(false)
@@ -694,9 +762,11 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 		dr.tracker = tracker
 		overviewActive := dr.overviewActive
 		chatID := dr.chatID
+		workspaceSpec := dr.workspaceSpec
 		dr.mu.Unlock()
 
 		var initOverviewSubs, initChatSubs []*cgo.Subscription
+		var initWorkspaceSub *cgo.Subscription
 		if overviewActive {
 			initOverviewSubs = subscribeNodeOverviewPair(client, dr.core, dr.nodeID, dr.isClosed, dr.onOverviewSubscribed)
 		}
@@ -704,6 +774,9 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			initChatSubs = subscribeChatPair(client, dr.core, dr.nodeID, chatID, dr.isClosed, func(e cgo.SubscribedEvent) {
 				dr.onChatSubscribed(chatID, e)
 			})
+		}
+		if workspaceSpec != "" {
+			initWorkspaceSub = subscribeWorkspaceChannel(client, dr.core, dr.nodeID, workspaceSpec, dr.isClosed)
 		}
 		dr.mu.Lock()
 		if dr.closed.Load() || dr.client != client {
@@ -715,6 +788,7 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 		}
 		dr.overviewSubs = initOverviewSubs
 		dr.chatSubs = initChatSubs
+		dr.workspaceSub = initWorkspaceSub
 		dr.mu.Unlock()
 		dr.subMu.Unlock()
 
@@ -745,6 +819,7 @@ func (dr *directPeerRealtime) detachClient(client *cgo.Client, tracker *realtime
 		dr.tracker = nil
 		dr.overviewSubs = nil
 		dr.chatSubs = nil
+		dr.workspaceSub = nil
 	}
 	closed := dr.closed.Load()
 	dr.mu.Unlock()

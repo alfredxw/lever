@@ -82,6 +82,9 @@ func (h *Host) authorizePeerChannel(ctx context.Context, scope model.SharedScope
 	if chatID, ok := strings.CutPrefix(rest, "live:"); ok {
 		return h.peerChatVisible(ctx, scope.HubID, scope.SpaceID, chatID)
 	}
+	if spec, ok := strings.CutPrefix(rest, "ws:"); ok {
+		return pp.level.Allows(p.AccessWorkspace) && h.peerWorkspaceWatchAllowed(ctx, scope, spec)
+	}
 	return false
 }
 
@@ -114,7 +117,9 @@ func (h *Host) ensurePeerRealtime(scope model.SharedScope) *realtime.Broker {
 		h.rtLastActive[scope] = time.Now()
 		return existing
 	}
-	broker, err := realtime.New(realtime.Config{
+	var broker *realtime.Broker
+	var err error
+	broker, err = realtime.New(realtime.Config{
 		CheckOrigin: func(*http.Request) bool { return true },
 		Labels:      peerRealtimeLabels,
 		AuthenticateToken: func(ctx context.Context, rawToken string) (string, error) {
@@ -129,6 +134,12 @@ func (h *Host) ensurePeerRealtime(scope model.SharedScope) *realtime.Broker {
 				return false
 			}
 			return h.authorizePeerChannel(ctx, scope, parts[2], channel)
+		},
+		OnSubscribe: func(_ context.Context, _, channel string) {
+			h.onPeerWorkspaceSubscribe(scope, broker, channel)
+		},
+		OnUnsubscribe: func(_ context.Context, _, channel string) {
+			h.onPeerWorkspaceUnsubscribe(scope, channel)
 		},
 	})
 	if err != nil {
@@ -188,6 +199,7 @@ func (h *Host) partitionPeerBrokers(now time.Time) (publish []activePeerBroker, 
 			delete(h.rtByScope, scope)
 			delete(h.rtLastActive, scope)
 			evicted = append(evicted, broker)
+			go h.releasePeerWorkspaceScope(scope)
 		}
 	}
 	return publish, evicted
@@ -206,6 +218,7 @@ func (h *Host) evictIdlePeerBrokers(now time.Time) []*realtime.Broker {
 			delete(h.rtByScope, scope)
 			delete(h.rtLastActive, scope)
 			evicted = append(evicted, broker)
+			go h.releasePeerWorkspaceScope(scope)
 		}
 	}
 	h.rtMu.Unlock()

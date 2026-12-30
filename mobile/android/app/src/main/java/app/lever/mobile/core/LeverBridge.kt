@@ -123,7 +123,7 @@ object LeverBridge {
     val ephemeralEvents: SharedFlow<CoreEvent> = _ephemeralEvents.asSharedFlow()
 
     internal fun isEphemeralEventKind(kind: String): Boolean =
-        kind == "run_progress" || kind == "transfer.progress"
+        kind == "run_progress" || kind == "transfer.progress" || kind == "workspace_event"
 
     internal fun dispatchCoreEvent(kind: String, payload: String) {
         val ev = CoreEvent(kind, payload)

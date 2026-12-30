@@ -232,7 +232,7 @@ export function subscribeChannel<T = unknown>(
   const typedHandlers = handlers as ChannelHandlers<unknown>;
 
   if (!subEntry) {
-    const ephemeral = channel.includes(":live:");
+    const ephemeral = channel.includes(":live:") || channel.includes(":ws:");
     const sub = entry.client.newSubscription(channel, {
       recoverable: !ephemeral,
       positioned: !ephemeral,

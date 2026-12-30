@@ -5,10 +5,12 @@
 //   - node:<nodeId>:overview          Remote node overview / agents / chats / conversations / runs summary
 //   - node:<nodeId>:chat:<chatId>     Persisted run/request/conversation events (history + recovery)
 //   - node:<nodeId>:live:<chatId>     Ephemeral 60ms latest-wins streaming progress (no history)
+//   - node:<nodeId>:ws:<spec>         Ephemeral on-demand workspace file/Git invalidation (no history)
 //   - node:<nodeId>:works             Remote node Works / Automations events
 //   - local:overview                  Local desktop Host overview events
 //   - local:chat:<chatId>             Local desktop Host persisted chat events
 //   - local:live:<chatId>             Local desktop Host ephemeral streaming progress
+//   - local:ws:<spec>                 Local desktop Host ephemeral workspace file/Git invalidation
 //   - local:works                     Local desktop Host Works / Automations events
 package realtime
 
@@ -40,10 +42,84 @@ const (
 func NodeOverviewChannel(nodeID string) string        { return "node:" + nodeID + ":overview" }
 func NodeChatChannel(nodeID, chatID string) string    { return "node:" + nodeID + ":chat:" + chatID }
 func NodeLiveChannel(nodeID, chatID string) string    { return "node:" + nodeID + ":live:" + chatID }
+func NodeWorkspaceChannel(nodeID, spec string) string { return "node:" + nodeID + ":ws:" + spec }
 func NodeWorksChannel(nodeID string) string           { return "node:" + nodeID + ":works" }
 func LocalChatChannel(chatID string) string           { return "local:chat:" + chatID }
 func LocalLiveChannel(chatID string) string           { return "local:live:" + chatID }
-func IsEphemeralChannel(channel string) bool          { return strings.Contains(channel, ":live:") }
+func LocalWorkspaceChannel(spec string) string        { return "local:ws:" + spec }
+func IsEphemeralChannel(channel string) bool {
+	return strings.Contains(channel, ":live:") || strings.Contains(channel, ":ws:")
+}
+
+// FormatWorkspaceWatchSpec encodes a workspace watch target into a
+// Centrifuge-safe channel suffix shared by Host, Web, and Mobile clients.
+func FormatWorkspaceWatchSpec(agentID, sessionID, workingCopyID string) string {
+	agentID = strings.TrimSpace(agentID)
+	sessionID = strings.TrimSpace(sessionID)
+	workingCopyID = strings.TrimSpace(workingCopyID)
+	if agentID == "" {
+		return ""
+	}
+	if sessionID != "" {
+		return agentID + ":s:" + sessionID
+	}
+	if workingCopyID != "" {
+		return agentID + ":w:" + workingCopyID
+	}
+	return agentID
+}
+
+// ParseWorkspaceWatchSpec decodes a spec created by FormatWorkspaceWatchSpec.
+func ParseWorkspaceWatchSpec(spec string) (agentID, sessionID, workingCopyID string, ok bool) {
+	if spec == "" || len(spec) > 256 || strings.ContainsAny(spec, " \t\r\n/\\") {
+		return "", "", "", false
+	}
+	parts := strings.Split(spec, ":")
+	switch len(parts) {
+	case 1:
+		if parts[0] == "" {
+			return "", "", "", false
+		}
+		return parts[0], "", "", true
+	case 3:
+		if parts[0] == "" || parts[2] == "" {
+			return "", "", "", false
+		}
+		switch parts[1] {
+		case "s":
+			return parts[0], parts[2], "", true
+		case "w":
+			return parts[0], "", parts[2], true
+		default:
+			return "", "", "", false
+		}
+	default:
+		return "", "", "", false
+	}
+}
+
+// ParseWorkspaceChannel extracts (nodeID, spec, isLocal) from a workspace
+// invalidation channel (`local:ws:<spec>` or `node:<nodeId>:ws:<spec>`).
+func ParseWorkspaceChannel(channel string) (nodeID, spec string, isLocal, ok bool) {
+	if rest, cut := strings.CutPrefix(channel, "local:ws:"); cut {
+		if _, _, _, valid := ParseWorkspaceWatchSpec(rest); valid {
+			return "", rest, true, true
+		}
+		return "", "", false, false
+	}
+	if rest, cut := strings.CutPrefix(channel, "node:"); cut {
+		idx := strings.Index(rest, ":ws:")
+		if idx <= 0 {
+			return "", "", false, false
+		}
+		nid := rest[:idx]
+		sp := rest[idx+len(":ws:"):]
+		if _, _, _, valid := ParseWorkspaceWatchSpec(sp); valid {
+			return nid, sp, false, true
+		}
+	}
+	return "", "", false, false
+}
 
 var (
 	// DisconnectRevoked terminates revoked devices or logged-out browser sessions
@@ -60,6 +136,8 @@ type Config struct {
 	HistoryTTL        time.Duration
 	Authorize         func(ctx context.Context, userID, channel string) bool
 	AllowRecovery     func(ctx context.Context, channel string) bool
+	OnSubscribe       func(ctx context.Context, userID, channel string)
+	OnUnsubscribe     func(ctx context.Context, userID, channel string)
 	AuthenticateToken func(ctx context.Context, token string) (string, error)
 	Labels            func(userID string) map[string]string
 	CheckOrigin       func(r *http.Request) bool
@@ -128,6 +206,11 @@ func New(cfg Config) (*Broker, error) {
 	})
 
 	node.OnConnect(func(client *centrifuge.Client) {
+		if cfg.OnUnsubscribe != nil {
+			client.OnUnsubscribe(func(e centrifuge.UnsubscribeEvent) {
+				cfg.OnUnsubscribe(client.Context(), client.UserID(), e.Channel)
+			})
+		}
 		client.OnSubscribe(func(e centrifuge.SubscribeEvent, cb centrifuge.SubscribeCallback) {
 			if cfg.Authorize != nil && !cfg.Authorize(client.Context(), client.UserID(), e.Channel) {
 				cb(centrifuge.SubscribeReply{}, centrifuge.ErrorPermissionDenied)
@@ -142,6 +225,9 @@ func New(cfg Config) (*Broker, error) {
 				b.histChannels[e.Channel] = struct{}{}
 				delete(b.gapMarked, e.Channel)
 				b.histMu.Unlock()
+			}
+			if cfg.OnSubscribe != nil {
+				cfg.OnSubscribe(client.Context(), client.UserID(), e.Channel)
 			}
 			cb(centrifuge.SubscribeReply{
 				Options: centrifuge.SubscribeOptions{

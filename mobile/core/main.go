@@ -73,6 +73,7 @@ import (
 	"lever/internal/markdownpreview"
 	"lever/internal/model"
 	"lever/internal/multinode"
+	"lever/internal/realtime"
 	"lever/internal/relay"
 	p "lever/internal/remoteproto"
 )
@@ -115,10 +116,12 @@ type core struct {
 	watchGen     uint64
 	watchSeq     uint64
 	watchStopped bool
-	directRTs    map[string]*directPeerRealtime
-	chatWatchMu  sync.Mutex
-	chatWatchKey string
-	reconcileMu  sync.Mutex
+	directRTs         map[string]*directPeerRealtime
+	chatWatchMu       sync.Mutex
+	chatWatchKey      string
+	workspaceWatchMu  sync.Mutex
+	workspaceWatchKey string
+	reconcileMu       sync.Mutex
 	demo         *demoState
 
 	secretCacheMu  sync.RWMutex
@@ -1374,6 +1377,20 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 		}
 		return json.RawMessage("true"), "", nil
 	}
+	if method == "POST" && path == "/native/workspace/watch" {
+		var args struct {
+			Node          string `json:"node"`
+			AgentID       string `json:"agentId"`
+			SessionID     string `json:"sessionId"`
+			WorkingCopyID string `json:"workingCopyId"`
+		}
+		if err := json.Unmarshal([]byte(body), &args); err != nil {
+			return nil, "", err
+		}
+		spec := realtime.FormatWorkspaceWatchSpec(args.AgentID, args.SessionID, args.WorkingCopyID)
+		c.watchWorkspace(args.Node, spec)
+		return json.RawMessage("true"), "", nil
+	}
 	if method == "POST" && path == "/native/browser/stream" {
 		var args multinode.BrowserStreamRequest
 		if err := json.Unmarshal([]byte(body), &args); err != nil {
@@ -1661,20 +1678,50 @@ func (c *core) reconcileRealtimeRoutes() {
 	c.chatWatchMu.Unlock()
 
 	nodeID, chatID, hasChat := strings.Cut(activeKey, "\x00")
-	if !hasChat || nodeID == "" || chatID == "" {
-		return
+	if hasChat && nodeID != "" && chatID != "" {
+		for id, dr := range directs {
+			if dr == nil {
+				continue
+			}
+			if id == nodeID {
+				dr.WatchChat(chatID)
+			} else {
+				dr.WatchChat("")
+			}
+		}
 	}
 
+	c.workspaceWatchMu.Lock()
+	activeWSKey := c.workspaceWatchKey
+	c.workspaceWatchMu.Unlock()
+
+	wsNodeID, wsSpec, hasWS := strings.Cut(activeWSKey, "\x00")
 	for id, dr := range directs {
 		if dr == nil {
 			continue
 		}
-		if id == nodeID {
-			dr.WatchChat(chatID)
+		if hasWS && wsNodeID != "" && wsSpec != "" && id == wsNodeID {
+			dr.WatchWorkspace(wsSpec)
 		} else {
-			dr.WatchChat("")
+			dr.WatchWorkspace("")
 		}
 	}
+}
+
+func (c *core) watchWorkspace(nodeID, spec string) {
+	if c.isDemoMode() {
+		return
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	spec = strings.TrimSpace(spec)
+	c.workspaceWatchMu.Lock()
+	if nodeID == "" || spec == "" {
+		c.workspaceWatchKey = ""
+	} else {
+		c.workspaceWatchKey = nodeID + "\x00" + spec
+	}
+	c.workspaceWatchMu.Unlock()
+	c.reconcileRealtimeRoutes()
 }
 
 func (c *core) restartChatWatchIfActive() {

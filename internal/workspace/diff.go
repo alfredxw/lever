@@ -62,14 +62,18 @@ func gitReadOnly(ctx context.Context, dir string, args ...string) ([]byte, error
 }
 
 func gitCommonArgs(dir string, args ...string) []string {
-	return append([]string{
+	base := []string{
 		"--literal-pathspecs",
 		"-C", dir,
 		"-c", "core.quotePath=false",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.splitIndex=false",
 		"-c", "splitIndex.sharedIndexExpire=never",
-	}, args...)
+	}
+	if isLocalDarwinVolume(dir) {
+		base = append(base, "-c", "core.preloadIndex=false")
+	}
+	return append(base, args...)
 }
 
 func gitEnv(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {

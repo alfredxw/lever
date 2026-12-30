@@ -37,6 +37,7 @@ import {
   isSkillEntry,
   useFileSource,
 } from "./fileSource";
+import { setFileTreeEditing } from "./useWorkspaceWatch";
 
 function combineDirectories(queries: UseQueryResult<FileEntry[]>[]) {
   return {
@@ -86,6 +87,22 @@ export function FileTree({
     undefined,
   );
   const busy = useRef(false);
+  const renaming = useRef(false);
+  const editingActive = useRef(false);
+  const syncEditing = (next: boolean) => {
+    if (editingActive.current === next) return;
+    editingActive.current = next;
+    setFileTreeEditing(sourceKey, next);
+  };
+  useEffect(
+    () => () => {
+      if (editingActive.current) {
+        editingActive.current = false;
+        setFileTreeEditing(sourceKey, false);
+      }
+    },
+    [sourceKey],
+  );
   const [revision, setRevision] = useState(0);
   const [deleting, setDeleting] = useState<DirectorySelection>();
   const [backgroundMenu, setBackgroundMenu] =
@@ -254,13 +271,17 @@ export function FileTree({
           : String(error),
     );
     draft.current = undefined;
+    renaming.current = false;
+    syncEditing(busy.current);
     setRevision((value) => value + 1);
   }
   async function applyRename(event: FileTreeRenameEvent) {
     const creating =
       draft.current?.path.replace(/\/$/, "") === event.sourcePath;
     draft.current = undefined;
+    renaming.current = false;
     busy.current = true;
+    syncEditing(true);
     const target = { root, path: prefix + event.sourcePath };
     const destination = prefix + event.destinationPath;
     try {
@@ -282,6 +303,7 @@ export function FileTree({
       renameError(error);
     } finally {
       busy.current = false;
+      syncEditing(Boolean(draft.current || renaming.current));
       setRevision((value) => value + 1);
     }
   }
@@ -297,10 +319,12 @@ export function FileTree({
     for (let n = 2; model.getItem(placeholder); n++)
       placeholder = `${localParent}${base} ${n}${directory ? "/" : ""}`;
     draft.current = { path: placeholder, directory };
+    syncEditing(true);
     model.add(placeholder);
     if (!model.startRenaming(placeholder, { removeIfCanceled: true })) {
       model.remove(placeholder, { recursive: true });
       draft.current = undefined;
+      syncEditing(busy.current);
     }
   }
   // Pierre emits onRename only when the name changes. Accepting the suggested
@@ -332,11 +356,18 @@ export function FileTree({
     // focusout handler runs after that handoff and cannot see the input anymore.
     const element = surface.current!;
     const accept = (event: Event) => {
-      if (
-        event instanceof KeyboardEvent &&
-        (event.key !== "Enter" || event.isComposing || event.keyCode === 229)
-      )
-        return;
+      if (event instanceof KeyboardEvent) {
+        if (event.key === "Escape" && renaming.current) {
+          renaming.current = false;
+          syncEditing(Boolean(busy.current || draft.current));
+          return;
+        }
+        if (event.key !== "Enter" || event.isComposing || event.keyCode === 229)
+          return;
+      } else if (renaming.current) {
+        renaming.current = false;
+        syncEditing(Boolean(busy.current || draft.current));
+      }
       live.current.acceptSuggestedName(event);
     };
     element.addEventListener("blur", accept, true);
@@ -349,7 +380,10 @@ export function FileTree({
   useEffect(
     () =>
       model.onMutation("remove", ({ path }) => {
-        if (draft.current?.path === path) draft.current = undefined;
+        if (draft.current?.path === path) {
+          draft.current = undefined;
+          syncEditing(busy.current);
+        }
       }),
     [model],
   );
@@ -486,7 +520,12 @@ export function FileTree({
         }}
         onCreate={(directory) => beginCreate(directory, parent)}
         onRename={() => {
-          model.startRenaming(item.path);
+          renaming.current = true;
+          syncEditing(true);
+          if (!model.startRenaming(item.path)) {
+            renaming.current = false;
+            syncEditing(Boolean(busy.current || draft.current));
+          }
         }}
         onDelete={() => setDeleting(target)}
         onDuplicate={async () =>

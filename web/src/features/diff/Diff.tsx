@@ -84,6 +84,12 @@ import {
   rootName,
   workspaceFilePath,
 } from "@/features/files/filePaths";
+import {
+  classifyWorkspaceChangeEvent,
+  createMinGapThrottle,
+  GIT_WATCH_MIN_GAP_MS,
+  useWorkspaceWatch,
+} from "@/features/files/useWorkspaceWatch";
 import { useEventCallback } from "@/hooks/useEventCallback";
 import { formatCaptureError } from "./captureError";
 import { DiffStats, type TurnSelection } from "./TurnChanges";
@@ -1023,6 +1029,59 @@ export default function Diff({
       return next;
     });
   }
+  const pendingGitRefs = useRef(false);
+  const diffWatchThrottle = useMemo(
+    () =>
+      createMinGapThrottle(
+        () => {
+          const includeRefs = pendingGitRefs.current;
+          pendingGitRefs.current = false;
+          void host.client.invalidateQueries({ queryKey: ["diff", resource] });
+          void host.client.invalidateQueries({
+            queryKey: ["git-summary", resource],
+          });
+          if (includeRefs) {
+            void host.client.invalidateQueries({
+              queryKey: ["branches", resource],
+            });
+            void host.client.invalidateQueries({
+              queryKey: ["commits", resource],
+            });
+            void host.client.invalidateQueries({
+              queryKey: ["git-roots", nodeId ? [nodeId, agent.id] : agent.id],
+            });
+          }
+        },
+        GIT_WATCH_MIN_GAP_MS,
+        {
+          isPaused: () =>
+            typeof document !== "undefined" &&
+            document.visibilityState === "hidden",
+        },
+      ),
+    [host.client, resource, nodeId, agent.id],
+  );
+  useEffect(() => () => diffWatchThrottle.cancel(), [diffWatchThrottle]);
+  useWorkspaceWatch({
+    agentId: agent.id,
+    sessionId,
+    enabled: !reviewingTurn,
+    onEvent: (ev) => {
+      const cls = classifyWorkspaceChangeEvent(ev);
+      if (!cls.refreshGitStatus && !cls.refreshGitRefs) return;
+      if (cls.refreshGitRefs) pendingGitRefs.current = true;
+      diffWatchThrottle.trigger();
+    },
+    onFocusRevalidate: (degraded) => {
+      if (degraded) {
+        pendingGitRefs.current = true;
+        diffWatchThrottle.trigger();
+      } else {
+        diffWatchThrottle.flushIfPending();
+      }
+    },
+  });
+
   function refresh() {
     if (!reviewingTurn) {
       void gitRoots.refetch();

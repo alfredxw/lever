@@ -54,6 +54,7 @@ type Server struct {
 	cliAPI           *http.ServeMux
 	pluginViews      *pluginViewManager
 	htmlPreviews     *htmlPreviewServer
+	workspaceWatch   *workspaceWatchManager
 }
 
 type devRenderer struct {
@@ -123,8 +124,11 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 	a.SetRemoteFileTransferer(s.Remote)
 	s.URL, s.listener = "http://"+l.Addr().String(), l
 	a.URL = s.URL
+	s.workspaceWatch = newWorkspaceWatchManager(s)
 	if broker, rtErr := realtime.New(realtime.Config{
-		CheckOrigin: func(r *http.Request) bool { return s.allowsOrigin(r.Header.Get("Origin")) },
+		CheckOrigin:   func(r *http.Request) bool { return s.allowsOrigin(r.Header.Get("Origin")) },
+		OnSubscribe:   func(_ context.Context, _, channel string) { s.workspaceWatch.onSubscribe(channel) },
+		OnUnsubscribe: func(_ context.Context, _, channel string) { s.workspaceWatch.onUnsubscribe(channel) },
 	}); rtErr == nil {
 		rtCtx, rtCancel := context.WithCancel(a.Context())
 		s.Realtime = broker
@@ -258,6 +262,9 @@ func (s *Server) Serve() error {
 	return s.HTTP.Serve(s.listener)
 }
 func (s *Server) Close(ctx context.Context) error {
+	if s.workspaceWatch != nil {
+		s.workspaceWatch.close()
+	}
 	if s.realtimeCancel != nil {
 		s.realtimeCancel()
 	}

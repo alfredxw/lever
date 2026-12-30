@@ -36,6 +36,10 @@ type Host struct {
 	rtByScope                 map[model.SharedScope]*realtime.Broker
 	rtLastActive              map[model.SharedScope]time.Time
 	rtCancel                  context.CancelFunc
+	wsWatchMu                 sync.Mutex
+	wsWatchClosed             bool
+	peerWSWatches             map[peerWorkspaceWatchKey]*peerWorkspaceWatchEntry
+	remoteWSWatches           map[string]*remoteWorkspaceWatchEntry
 	webE2EEMu                 sync.Mutex
 	webE2EESessions           map[*webE2EESession]struct{}
 	localBrokerMu             sync.RWMutex
@@ -191,6 +195,7 @@ func (h *Host) SetSSHDialFunc(fn SSHDialFunc) {
 }
 
 func (h *Host) Close() {
+	h.closeWorkspaceWatches()
 	h.desktop.forwards.CloseAll()
 	h.closePeerRealtime()
 	if h.sshPool != nil {

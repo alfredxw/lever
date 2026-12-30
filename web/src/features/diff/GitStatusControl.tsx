@@ -1,5 +1,5 @@
-import { useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDown,
   ArrowUp,
@@ -22,6 +22,12 @@ import {
 } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
 import { rootName } from "@/features/files/filePaths";
+import {
+  classifyWorkspaceChangeEvent,
+  createMinGapThrottle,
+  GIT_WATCH_MIN_GAP_MS,
+  useWorkspaceWatch,
+} from "@/features/files/useWorkspaceWatch";
 import { scopeParams } from "@/features/worktrees/scope";
 import { cn } from "@/lib/utils";
 import {
@@ -102,11 +108,56 @@ export function GitStatusControl({
   onOpenDiff: (target: DiffTarget) => void;
 }) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
+  const openRef = useRef(open);
+  openRef.current = open;
   const suppressCloseFocus = useRef(false);
   const [selectedRootId, setSelectedRootId] = useState<string>();
   const [commitsOpen, setCommitsOpen] = useState(true);
   const [expandedCommits, setExpandedCommits] = useState(false);
+
+  const gitWatchThrottle = useMemo(
+    () =>
+      createMinGapThrottle(
+        () => {
+          void queryClient.invalidateQueries({
+            queryKey: ["git-summary", agent.id],
+          });
+          if (openRef.current) {
+            void queryClient.invalidateQueries({
+              queryKey: ["commits", agent.id],
+            });
+          }
+        },
+        GIT_WATCH_MIN_GAP_MS,
+        {
+          isPaused: () =>
+            typeof document !== "undefined" &&
+            document.visibilityState === "hidden",
+        },
+      ),
+    [queryClient, agent.id],
+  );
+  useEffect(() => () => gitWatchThrottle.cancel(), [gitWatchThrottle]);
+  useWorkspaceWatch({
+    agentId: agent.id,
+    sessionId,
+    enabled,
+    onEvent: (ev) => {
+      const cls = classifyWorkspaceChangeEvent(ev);
+      if (cls.refreshGitStatus || cls.refreshGitRefs) {
+        gitWatchThrottle.trigger();
+      }
+    },
+    onFocusRevalidate: (degraded) => {
+      if (degraded) {
+        gitWatchThrottle.trigger();
+      } else {
+        gitWatchThrottle.flushIfPending();
+      }
+    },
+  });
 
   const summary = useGitSummary(
     agent.id,

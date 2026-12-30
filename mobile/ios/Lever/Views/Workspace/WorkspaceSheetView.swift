@@ -73,6 +73,33 @@ struct WorkspaceSheetView: View {
     @State private var showGitIgnored = false
     @State private var showDesktop = false
     @State private var showBrowser = false
+    @State private var liveDirVersion = 0
+    @State private var liveGitVersion = 0
+    @State private var liveFileVersion = 0
+
+    private struct WorkspaceWatchPayload: Decodable {
+        let nodeId: String?
+        let spec: String?
+        let event: WorkspaceWatchEvent?
+    }
+
+    private struct WorkspaceWatchEvent: Decodable {
+        let rootId: String?
+        let overflow: Bool?
+        let degraded: Bool?
+        let dirs: [String]?
+        let paths: [String]?
+        let removed: [String]?
+        let gitStatus: Bool?
+        let gitRefs: Bool?
+    }
+
+    private var workspaceWatchSpec: String {
+        if let sid = sessionId, !sid.isEmpty {
+            return "\(agentId):s:\(sid)"
+        }
+        return agentId
+    }
 
     private enum FileSearchMode: String, CaseIterable, Identifiable {
         case path
@@ -203,6 +230,7 @@ struct WorkspaceSheetView: View {
                         agentId: agentId,
                         roots: roots,
                         sessionId: sessionId,
+                        liveVersion: liveGitVersion,
                         onOpenDiff: { root, files, index, mode, commitHash in
                             navPath.append(.diff(root: root, files: files, selectedIndex: index, mode: mode, commitHash: commitHash))
                         }
@@ -220,6 +248,7 @@ struct WorkspaceSheetView: View {
                             isReadOnly: isReadOnly,
                             showGitIgnored: showGitIgnored,
                             isRootLevel: true,
+                            liveVersion: liveDirVersion,
                             onOpenDirectory: { path in
                                 navPath.append(.directory(root: root, path: path))
                             },
@@ -300,6 +329,7 @@ struct WorkspaceSheetView: View {
                         isReadOnly: isReadOnly || root.isHost,
                         showGitIgnored: showGitIgnored,
                         isRootLevel: false,
+                        liveVersion: liveDirVersion,
                         onOpenDirectory: { next in
                             let nextRoot = root.isHost ? WorkspaceRoot.host(path: next) : root
                             navPath.append(.directory(root: nextRoot, path: next))
@@ -329,6 +359,7 @@ struct WorkspaceSheetView: View {
                         sessionId: sessionId,
                         highlightLine: line,
                         initialHTMLPreview: preferHTML,
+                        liveVersion: liveFileVersion,
                         onOpenFile: { nextPath, nextLine in
                             openLinkedFile(from: root, targetPath: nextPath, line: nextLine)
                         },
@@ -375,6 +406,47 @@ struct WorkspaceSheetView: View {
                 await loadRoots()
             } else if selectedRootId == nil {
                 selectedRootId = initialPrimaryRootId ?? roots.first?.id
+            }
+        }
+        .task(id: "\(device.id):\(workspaceWatchSpec)") {
+            let watchBody: [String: String] = [
+                "node": device.id,
+                "agentId": agentId,
+                "sessionId": sessionId ?? "",
+            ]
+            try? await LeverBridge.shared.requestVoid("POST", path: "/native/workspace/watch", body: watchBody)
+            defer {
+                Task.detached(priority: .utility) {
+                    try? await LeverBridge.shared.requestVoid(
+                        "POST",
+                        path: "/native/workspace/watch",
+                        body: ["node": "", "agentId": ""]
+                    )
+                }
+            }
+            var lastGitBump = Date.distantPast
+            let expectedNode = device.id
+            let expectedSpec = workspaceWatchSpec
+            let stream = LeverBridge.shared.events(kinds: ["workspace_event"], bufferingPolicy: .bufferingNewest(32))
+            for await coreEvent in stream {
+                if Task.isCancelled { break }
+                guard let decoded = try? JSONDecoder().decode(WorkspaceWatchPayload.self, from: coreEvent.payloadData),
+                      decoded.nodeId == expectedNode,
+                      decoded.spec == expectedSpec,
+                      let ev = decoded.event
+                else { continue }
+                let hasFiles = (ev.overflow == true) || !(ev.dirs ?? []).isEmpty || !(ev.paths ?? []).isEmpty || !(ev.removed ?? []).isEmpty
+                if hasFiles {
+                    liveDirVersion &+= 1
+                    liveFileVersion &+= 1
+                }
+                if ev.overflow == true || ev.gitStatus == true || ev.gitRefs == true {
+                    let now = Date()
+                    if now.timeIntervalSince(lastGitBump) >= 1.5 {
+                        lastGitBump = now
+                        liveGitVersion &+= 1
+                    }
+                }
             }
         }
         .task(id: SearchKey(query: trimmedSearch, mode: searchMode, rootId: selectedRoot?.id ?? "", sessionId: sessionId ?? "")) {
@@ -823,6 +895,7 @@ private struct WorkspaceDirectoryView: View {
     let isReadOnly: Bool
     let showGitIgnored: Bool
     let isRootLevel: Bool
+    var liveVersion: Int = 0
     let onOpenDirectory: (String) -> Void
     let onOpenFile: (String) -> Void
     let onJumpToBreadcrumb: (String) -> Void
@@ -1072,6 +1145,10 @@ private struct WorkspaceDirectoryView: View {
         .task(id: reloadToken) {
             await fetchEntries(silent: false)
         }
+        .onChange(of: liveVersion) { _, _ in
+            guard renameTarget == nil, !showCreatePrompt else { return }
+            Task { await fetchEntries(silent: true) }
+        }
         .alert(createDirectory ? L("新建文件夹", "New Folder") : L("新建文件", "New File"), isPresented: $showCreatePrompt) {
             TextField(createDirectory ? L("文件夹名称", "Folder name") : L("文件名（例如 notes.md）", "File name (e.g. notes.md)"), text: $newItemName)
                 .textInputAutocapitalization(.never)
@@ -1272,6 +1349,7 @@ private struct WorkspaceGitChangesView: View {
     let agentId: String
     let roots: [WorkspaceRoot]
     var sessionId: String? = nil
+    var liveVersion: Int = 0
     let onOpenDiff: (WorkspaceRoot, [WorkspaceDiffFile], Int, WorkspaceDiffScopeMode, String?) -> Void
 
     private struct RepoChanges: Identifiable {
@@ -1460,6 +1538,9 @@ private struct WorkspaceGitChangesView: View {
         .background(LeverTheme.canvas)
         .task(id: LoadKey(mode: scopeMode, selectedCommits: selectedCommitByRoot, reloadToken: reloadToken)) {
             await loadChanges(silent: !repos.isEmpty)
+        }
+        .onChange(of: liveVersion) { _, _ in
+            Task { await loadChanges(silent: true) }
         }
     }
 
