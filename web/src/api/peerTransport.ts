@@ -1381,6 +1381,84 @@ export async function peerApi<T>(
       );
     }
   }
+  // 13e. Secret providers (1Password) & ephemeral session secrets
+  if (pathname === "/settings/secrets") {
+    if (httpMethod === "GET") {
+      if (!isAdmin) {
+        return {
+          config: { onePassword: { enabled: false, mode: "desktop" } },
+          onePassword: { cliInstalled: false, ready: false },
+        } as T;
+      }
+      try {
+        return await rawRequest<T>(
+          nodeSubPath(peer.nodeId, "/settings/secrets"),
+          undefined,
+          "GET",
+          signal,
+        );
+      } catch {
+        return {
+          config: { onePassword: { enabled: false, mode: "desktop" } },
+          onePassword: { cliInstalled: false, ready: false },
+        } as T;
+      }
+    }
+    if (httpMethod === "PUT" && isAdmin) {
+      return rawRequest<T>(
+        nodeSubPath(peer.nodeId, "/settings/secrets"),
+        body,
+        "PUT",
+        signal,
+      );
+    }
+  }
+  if (
+    pathname === "/settings/secrets/1password/test" &&
+    httpMethod === "POST" &&
+    isAdmin
+  ) {
+    return rawRequest<T>(
+      nodeSubPath(peer.nodeId, "/settings/secrets/1password/test"),
+      body,
+      "POST",
+      signal,
+    );
+  }
+  if (pathname === "/secrets/ephemeral" && httpMethod === "POST") {
+    return rawRequest<T>(
+      nodeSubPath(peer.nodeId, "/secrets/ephemeral"),
+      body,
+      "POST",
+      signal,
+    );
+  }
+  const stagedSecretMatch = pathname.match(/^\/secrets\/ephemeral\/([^/]+)$/);
+  if (stagedSecretMatch && httpMethod === "DELETE") {
+    return rawRequest<T>(
+      nodeSubPath(
+        peer.nodeId,
+        `/secrets/ephemeral/${encodeURIComponent(stagedSecretMatch[1])}`,
+      ),
+      undefined,
+      "DELETE",
+      signal,
+    );
+  }
+  const sessionSecretMatch = pathname.match(
+    /^\/sessions\/([^/]+)\/secrets\/([^/]+)$/,
+  );
+  if (sessionSecretMatch && httpMethod === "DELETE") {
+    return rawRequest<T>(
+      nodeSubPath(
+        peer.nodeId,
+        `/sessions/${encodeURIComponent(sessionSecretMatch[1])}/secrets/${encodeURIComponent(sessionSecretMatch[2])}`,
+      ),
+      undefined,
+      "DELETE",
+      signal,
+    );
+  }
   if (pathname === "/mcp-servers/discover" && httpMethod === "GET") {
     return [] as T;
   }

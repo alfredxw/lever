@@ -3231,8 +3231,56 @@ export interface Reference {
   description?: string;
   element?: BrowserElement;
   terminal?: TerminalSnippet;
+  secret?: SecretReference;
   start?: number /* int */;
   end?: number /* int */;
+}
+/**
+ * SecretReference describes an ephemeral or password-manager-resolved secret
+ * attached to a message. It carries display and lifecycle metadata only and
+ * never stores plaintext secret material.
+ */
+export interface SecretReference {
+  id: string;
+  source?: 'inline' | '1password';
+  hint?: string;
+  provider?: string;
+  expiresAt?: string;
+  revoked?: boolean;
+}
+export interface CreateEphemeralSecretInput {
+  chatId?: string;
+  sessionId?: string;
+  name?: string;
+  source?: 'inline' | '1password';
+  value: string;
+}
+export interface SecretProvidersConfig {
+  onePassword?: OnePasswordProviderConfig;
+}
+export interface OnePasswordProviderConfig {
+  enabled: boolean;
+  mode?: 'desktop' | 'service_account' | 'connect';
+  account?: string;
+  connectHost?: string;
+  hasServiceAccountToken?: boolean;
+  hasConnectToken?: boolean;
+  serviceAccountToken?: string;
+  clearServiceAccountToken?: boolean;
+  connectToken?: string;
+  clearConnectToken?: boolean;
+}
+export interface OnePasswordProviderStatus {
+  cliInstalled: boolean;
+  cliVersion?: string;
+  ready: boolean;
+  locked?: boolean;
+  account?: string;
+  message?: string;
+}
+export interface SecretProvidersResponse {
+  config: SecretProvidersConfig;
+  onePassword: OnePasswordProviderStatus;
 }
 export interface BrowserElement {
   url: string;

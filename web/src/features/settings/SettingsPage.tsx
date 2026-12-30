@@ -14,6 +14,7 @@ import {
   Copy,
   FolderOpen,
   HardDrive,
+  KeyRound,
   Keyboard,
   Monitor,
   Moon,
@@ -71,6 +72,10 @@ import {
   SettingsGroup,
   SettingsRow,
 } from "./SettingsControls";
+import {
+  SecretsSettings,
+  secretsSearchFields,
+} from "./SecretsSettings";
 import { ShortcutSettings, shortcutGroups } from "./ShortcutSettings";
 import { formatShortcut, isMac, pasteAsTextShortcut } from "./shortcuts";
 import { SecondarySidebar } from "@/components/workbench/SecondarySidebar";
@@ -312,6 +317,11 @@ const sectionGroups = [
         id: "changeActions",
         icon: Zap,
         fields: ["changeActionsDescription"],
+      },
+      {
+        id: "secrets",
+        icon: KeyRound,
+        fields: [...secretsSearchFields],
       },
     ],
   },
@@ -1662,6 +1672,8 @@ export function SettingsPage({
             <p className="settings-note">{t("settings.autoSave")}</p>
           </>
         );
+      case "secrets":
+        return <SecretsSettings active={visible && section === "secrets"} />;
       case "shortcuts":
         return (
           <>

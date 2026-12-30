@@ -1,8 +1,10 @@
-import { useContext, useMemo } from "react";
+import { useContext, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Box,
   FileText,
+  KeyRound,
+  Lock,
   MousePointer2,
   ListTodo,
   MessageCircle,
@@ -19,7 +21,13 @@ import {
   type Components,
   type StreamdownProps,
 } from "streamdown";
-import type { Reference, TerminalSnippet } from "@/api/types.gen";
+import { queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
+import type {
+  Reference,
+  SecretReference,
+  TerminalSnippet,
+} from "@/api/types.gen";
 import { defaultMarkdownRemarkPlugins } from "@/components/ai-elements/markdown-plugins";
 import { MessageResponse } from "@/components/ai-elements/message-response";
 import { Button } from "@/components/ui/button";
@@ -69,6 +77,7 @@ export function ReferenceIcon({
       agent: UsersRound,
       browserElement: MousePointer2,
       terminalOutput: Terminal,
+      secret: Lock,
     }[kind] ?? ListTodo;
   return <Icon size={size} />;
 }
@@ -171,6 +180,132 @@ function TerminalReferencePill({
   );
 }
 
+function SecretReferencePill({
+  reference,
+  secret,
+  sessionId,
+}: {
+  reference: Reference;
+  secret: SecretReference;
+  sessionId?: string;
+}) {
+  const { t } = useTranslation();
+  const host = useHost();
+  const [revoking, setRevoking] = useState(false);
+  const [localRevoked, setLocalRevoked] = useState(false);
+  const expired =
+    Boolean(secret.expiresAt) &&
+    Number.isFinite(Date.parse(secret.expiresAt!)) &&
+    Date.parse(secret.expiresAt!) <= Date.now();
+  const isRevoked = Boolean(secret.revoked) || localRevoked;
+  const unavailable = isRevoked || expired;
+
+  async function handleRevoke() {
+    if (!sessionId || revoking || isRevoked) return;
+    setRevoking(true);
+    try {
+      await host.api(
+        `/sessions/${encodeURIComponent(sessionId)}/secrets/${encodeURIComponent(secret.id)}`,
+        undefined,
+        "DELETE",
+      );
+      setLocalRevoked(true);
+      void queryClient.invalidateQueries({
+        queryKey: ["session", sessionId, "runs"],
+      });
+      toast.success(t("secrets.revokedSuccess"));
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRevoking(false);
+    }
+  }
+
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          className={
+            unavailable
+              ? "inline-reference opacity-65 line-through"
+              : "inline-reference"
+          }
+          title={
+            secret.hint ? `${reference.name} · ${secret.hint}` : reference.name
+          }
+          onClick={(event) => event.stopPropagation()}
+        >
+          {secret.source === "1password" ? (
+            <KeyRound size={14} />
+          ) : (
+            <Lock size={14} />
+          )}
+          <span>{referenceLabel(reference)}</span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        side="top"
+        align="start"
+        className="w-72 space-y-2.5 p-3 text-xs"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 font-mono font-medium text-foreground">
+              {secret.source === "1password" ? (
+                <KeyRound size={13} className="shrink-0 text-muted-foreground" />
+              ) : (
+                <Lock size={13} className="shrink-0 text-muted-foreground" />
+              )}
+              <span className="truncate">{reference.name}</span>
+            </div>
+            {secret.hint && (
+              <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
+                {secret.hint}
+              </div>
+            )}
+          </div>
+          <span
+            className={
+              unavailable
+                ? "shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                : "shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-foreground"
+            }
+          >
+            {isRevoked
+              ? t("secrets.statusRevoked")
+              : expired
+                ? t("secrets.statusExpired")
+                : secret.source === "1password"
+                  ? "1Password"
+                  : t("secrets.statusActive24h")}
+          </span>
+        </div>
+        <p className="text-[11px] leading-relaxed text-muted-foreground">
+          {t("secrets.pillDescription")}
+        </p>
+        {sessionId && !unavailable && (
+          <div className="flex justify-end">
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              className="text-destructive hover:text-destructive"
+              disabled={revoking}
+              onClick={() => void handleRevoke()}
+            >
+              {t("secrets.revokeNow")}
+            </Button>
+          </div>
+        )}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 export function InlineReference({
   reference,
   scope,
@@ -185,6 +320,15 @@ export function InlineReference({
       <TerminalReferencePill
         reference={reference}
         snippet={reference.terminal}
+      />
+    );
+  }
+  if (reference.kind === "secret" && reference.secret) {
+    return (
+      <SecretReferencePill
+        reference={reference}
+        secret={reference.secret}
+        sessionId={scope?.sessionId ?? editorScope.sessionId}
       />
     );
   }

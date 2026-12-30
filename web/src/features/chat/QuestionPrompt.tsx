@@ -11,6 +11,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  KeyRound,
   LoaderCircle,
   Paperclip,
   X,
@@ -24,6 +25,8 @@ import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { useSecretProviders } from "@/features/settings/SecretsSettings";
 import { KeepConversationOpen } from "./ComposerContext";
 import { uploadAttachmentFile } from "./attachmentUpload";
 import { useQuestionDraft } from "./questionDraft";
@@ -157,6 +160,15 @@ export function QuestionPrompt({
   const timeoutPausedRef = useRef(false);
   const [collapsed, setCollapsed] = useState(false);
   const [showSecret, setShowSecret] = useState(false);
+  const [secretInputMode, setSecretInputMode] = useState<"inline" | "1password">(
+    "inline",
+  );
+  const hasSecretQuestion = request.questions.some((q) => q.secret);
+  const secretProviders = useSecretProviders(hasSecretQuestion && visible);
+  const onePasswordReady = Boolean(
+    secretProviders.data?.config.onePassword?.enabled &&
+      secretProviders.data?.onePassword?.cliInstalled,
+  );
   const [remainingSeconds, setRemainingSeconds] = useState<number | null>(() =>
     remainingQuestionTimeoutSeconds(request.expiresAt),
   );
@@ -723,15 +735,50 @@ export function QuestionPrompt({
                 >
                   {activeQuestion.secret ? (
                     <>
+                      {onePasswordReady && (
+                        <ToggleGroup
+                          type="single"
+                          variant="segmented"
+                          size="sm"
+                          value={secretInputMode}
+                          onValueChange={(next) => {
+                            if (next === "inline" || next === "1password") {
+                              setSecretInputMode(next);
+                              pauseTimeout();
+                            }
+                          }}
+                          className="mb-1.5 w-fit"
+                        >
+                          <ToggleGroupItem value="inline">
+                            {t("secrets.sourceInline")}
+                          </ToggleGroupItem>
+                          <ToggleGroupItem value="1password">
+                            <KeyRound className="mr-1 size-3" aria-hidden="true" />
+                            1Password
+                          </ToggleGroupItem>
+                        </ToggleGroup>
+                      )}
                       <div className="relative flex items-center">
                         <Input
-                          type={showSecret ? "text" : "password"}
+                          type={
+                            secretInputMode === "1password" || showSecret
+                              ? "text"
+                              : "password"
+                          }
                           autoComplete="off"
-                          className="pr-9"
+                          className={
+                            secretInputMode === "1password"
+                              ? "font-mono text-xs"
+                              : "pr-9"
+                          }
                           aria-label={t("chat.answerLabel", {
                             question: activeQuestion.text,
                           })}
-                          placeholder={customPlaceholder}
+                          placeholder={
+                            secretInputMode === "1password"
+                              ? "op://Vault/Item/field"
+                              : customPlaceholder
+                          }
                           disabled={isPending}
                           value={progress.customAnswer}
                           onCompositionStart={keepOpen}
@@ -751,31 +798,33 @@ export function QuestionPrompt({
                             }
                           }}
                         />
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          className="absolute right-1.5 text-muted-foreground hover:text-foreground"
-                          disabled={isPending}
-                          aria-pressed={showSecret}
-                          aria-label={
-                            showSecret
-                              ? t("chat.questionHideSecret")
-                              : t("chat.questionShowSecret")
-                          }
-                          title={
-                            showSecret
-                              ? t("chat.questionHideSecret")
-                              : t("chat.questionShowSecret")
-                          }
-                          onClick={() => setShowSecret((prev) => !prev)}
-                        >
-                          {showSecret ? (
-                            <EyeOff className="size-3.5" aria-hidden="true" />
-                          ) : (
-                            <Eye className="size-3.5" aria-hidden="true" />
-                          )}
-                        </Button>
+                        {secretInputMode === "inline" && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            className="absolute right-1.5 text-muted-foreground hover:text-foreground"
+                            disabled={isPending}
+                            aria-pressed={showSecret}
+                            aria-label={
+                              showSecret
+                                ? t("chat.questionHideSecret")
+                                : t("chat.questionShowSecret")
+                            }
+                            title={
+                              showSecret
+                                ? t("chat.questionHideSecret")
+                                : t("chat.questionShowSecret")
+                            }
+                            onClick={() => setShowSecret((prev) => !prev)}
+                          >
+                            {showSecret ? (
+                              <EyeOff className="size-3.5" aria-hidden="true" />
+                            ) : (
+                              <Eye className="size-3.5" aria-hidden="true" />
+                            )}
+                          </Button>
+                        )}
                       </div>
                       <p className="text-[11px] text-muted-foreground">
                         {t("chat.questionSecretHint")}

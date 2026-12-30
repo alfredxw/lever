@@ -219,8 +219,17 @@ export interface Reference {
   provider?: string;
   description?: string;
   argumentHint?: string;
+  secret?: SecretReference;
   start?: number /* int */;
   end?: number /* int */;
+}
+export interface SecretReference {
+  id: string;
+  source?: 'inline' | '1password';
+  hint?: string;
+  provider?: string;
+  expiresAt?: string;
+  revoked?: boolean;
 }
 export interface SlashCommand {
   name: string;
