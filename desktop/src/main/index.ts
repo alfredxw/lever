@@ -214,6 +214,30 @@ function backendAuthHeaders(current: AttachedBackend): Record<string, string> {
   return headers;
 }
 
+async function prepareUpdateRestart(): Promise<() => Promise<void>> {
+  // Bind rollback to the same backend even if the desktop reconnects.
+  const current = backend;
+  if (!current?.url) throw new Error("Desktop backend is unavailable");
+  const base = new URL(current.url).origin;
+  const request = async (action: "prepare" | "cancel") => {
+    const response = await fetch(`${base}/api/desktop/${action}-restart`, {
+      method: "POST",
+      headers: backendAuthHeaders(current),
+      body: "{}",
+      redirect: "error",
+    });
+    if (!response.ok) {
+      const result = (await response.json()) as { error?: string };
+      throw new Error(result.error || `HTTP ${response.status}`);
+    }
+    // A successful status commits the pause. Do not lose rollback ownership
+    // if the response body is interrupted after the headers arrive.
+    await response.body?.cancel().catch(() => {});
+  };
+  await request("prepare");
+  return () => request("cancel");
+}
+
 function notifyBackendSystemResume(trigger: string): void {
   const current = backend;
   if (!current?.url || appQuitting) return;
@@ -715,6 +739,7 @@ async function boot(): Promise<void> {
     },
     showMainWindow: () => tray.showMainWindow(),
     onStateChange: (state) => tray.onUpdateState(state),
+    prepareRestart: prepareUpdateRestart,
     onBeforeQuitAndInstall: () => {
       appQuitting = true;
       tray.markQuitting();

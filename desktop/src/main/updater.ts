@@ -1,4 +1,9 @@
-import { app, powerMonitor, type BrowserWindow } from "electron";
+import {
+  app,
+  autoUpdater as nativeUpdater,
+  powerMonitor,
+  type BrowserWindow,
+} from "electron";
 import {
   autoUpdater,
   CancellationToken,
@@ -17,6 +22,7 @@ const FIRST_CHECK_DELAY_MS = 10_000;
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const RETRY_INTERVAL_MS = 60 * 60 * 1000;
 const PROGRESS_THROTTLE_MS = 100;
+const PREPARATION_WARNING_MS = 60_000;
 
 interface PersistedUpdateState {
   automaticChecks?: boolean;
@@ -75,7 +81,8 @@ export class UpdatesService {
   private stopped = false;
   private openPending = false;
   private checkInFlight = false;
-  private installing = false;
+  private restartPending = false;
+  private preparationTimer: ReturnType<typeof setTimeout> | null = null;
   private cancelToken: CancellationToken | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private lastProgressEmit = 0;
@@ -91,6 +98,7 @@ export class UpdatesService {
       getWindows: () => Array<BrowserWindow | null>;
       showMainWindow: () => void;
       onStateChange?: (state: UpdateState) => void;
+      prepareRestart: () => Promise<() => Promise<void>>;
       onBeforeQuitAndInstall?: () => void;
       onQuitAndInstallFailed?: () => void;
       onLog?: (msg: string) => void;
@@ -152,6 +160,24 @@ export class UpdatesService {
     autoUpdater.allowPrerelease = this.prefs.prereleases;
   }
 
+  // Squirrel does not identify individual attempts. Until it settles, never
+  // start another download whose native events could be confused with this one.
+  private finishPreparation(error?: string): void {
+    if (this.status !== "preparing") return;
+    if (this.preparationTimer) clearTimeout(this.preparationTimer);
+    this.preparationTimer = null;
+    this.status = error ? "error" : "ready";
+    this.errorText = error ?? "";
+    this.emitState();
+  }
+
+  private get updateLocked(): boolean {
+    return (
+      this.restartPending ||
+      ["downloading", "preparing", "ready", "installing"].includes(this.status)
+    );
+  }
+
   private wireListeners(): void {
     if (this.listenersWired) return;
     this.listenersWired = true;
@@ -171,8 +197,18 @@ export class UpdatesService {
     });
 
     autoUpdater.on("update-downloaded", (info: UpdateInfo) => {
+      if (this.stopped || this.status !== "downloading") return;
       this.cancelToken = null;
-      this.status = "ready";
+      this.status = process.platform === "darwin" ? "preparing" : "ready";
+      if (this.status === "preparing") {
+        this.preparationTimer = setTimeout(() => {
+          // A timeout cannot cancel Squirrel. A late success may enable Restart,
+          // but must never trigger an install on its own.
+          this.errorText = "update_preparation_slow";
+          this.emitState();
+        }, PREPARATION_WARNING_MS);
+        this.preparationTimer.unref();
+      }
       this.version = info.version || this.version;
       this.notes = formatReleaseNotes(info.releaseNotes) || this.notes;
       this.publishedAt = info.releaseDate || this.publishedAt;
@@ -181,17 +217,21 @@ export class UpdatesService {
       this.emitState();
     });
 
+    if (process.platform === "darwin") {
+      nativeUpdater.on("update-downloaded", () => this.finishPreparation());
+      nativeUpdater.on("update-not-available", () =>
+        this.finishPreparation("The downloaded update is unavailable."),
+      );
+    }
+
     autoUpdater.on("error", (err: Error) => {
       const msg = err?.message || String(err);
       this.opts.onLog?.(`updater error: ${msg}`);
-      if (this.installing || this.status === "ready") {
-        const wasInstalling = this.installing;
-        this.installing = false;
+      if (this.status === "preparing") {
+        this.finishPreparation(msg);
+      } else if (this.status === "ready") {
         this.status = "error";
         this.errorText = msg;
-        if (wasInstalling) {
-          this.opts.onQuitAndInstallFailed?.();
-        }
         this.emitState();
       }
     });
@@ -231,6 +271,8 @@ export class UpdatesService {
 
   stop(): void {
     this.stopped = true;
+    if (this.preparationTimer) clearTimeout(this.preparationTimer);
+    this.preparationTimer = null;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -294,12 +336,7 @@ export class UpdatesService {
         win.webContents.send("lever:open-updates", {});
       }
     }
-    if (
-      this.supported &&
-      this.status !== "downloading" &&
-      this.status !== "installing" &&
-      this.status !== "ready"
-    ) {
+    if (this.supported && !this.updateLocked) {
       void this.runCheck(true).catch(() => {});
     }
   }
@@ -337,12 +374,7 @@ export class UpdatesService {
 
   private async runCheck(userInitiated: boolean): Promise<UpdateState> {
     if (!this.supported) return this.state();
-    if (
-      this.checkInFlight ||
-      this.status === "downloading" ||
-      this.status === "installing" ||
-      this.status === "ready"
-    ) {
+    if (this.checkInFlight || this.updateLocked) {
       return this.state();
     }
     this.applyUpdaterConfig();
@@ -363,8 +395,8 @@ export class UpdatesService {
       const info = result?.updateInfo;
       const isNewer = Boolean(
         info?.version &&
-          info.version !== this.opts.currentVersion &&
-          result?.isUpdateAvailable !== false,
+        info.version !== this.opts.currentVersion &&
+        result?.isUpdateAvailable !== false,
       );
 
       if (isNewer && info) {
@@ -429,11 +461,7 @@ export class UpdatesService {
     if (!this.supported) {
       throw new Error("Updates are unavailable in development builds");
     }
-    if (
-      this.status === "downloading" ||
-      this.status === "installing" ||
-      this.status === "ready"
-    ) {
+    if (this.updateLocked) {
       return;
     }
     if (
@@ -458,14 +486,9 @@ export class UpdatesService {
         this.cancelToken = null;
       }
     } catch (err) {
-      if (token.cancelled) {
-        this.status = this.version ? "available" : "idle";
-        this.downloaded = 0;
-        this.total = 0;
-        this.errorText = "";
-        this.emitState();
-        return;
-      }
+      // The downloaded event transfers ownership to native preparation.
+      // Its error event can also reject this original download promise.
+      if (this.cancelToken !== token) return;
       this.cancelToken = null;
       const msg = err instanceof Error ? err.message : String(err);
       if (userInitiated) {
@@ -527,12 +550,7 @@ export class UpdatesService {
       } else if (this.prefs.automaticChecks && !this.timer) {
         this.scheduleFromTimestamps();
       }
-      if (
-        prevPrereleases !== this.prefs.prereleases &&
-        this.status !== "downloading" &&
-        this.status !== "installing" &&
-        this.status !== "ready"
-      ) {
+      if (prevPrereleases !== this.prefs.prereleases && !this.updateLocked) {
         this.status = "idle";
         this.version = "";
         this.notes = "";
@@ -546,32 +564,78 @@ export class UpdatesService {
     return this.state();
   }
 
-  async restartToUpdate(): Promise<void> {
-    if (this.installing) return;
+  // quitAndInstall returns void, including when it reports a synchronous
+  // error event. Only the native quit signal hands ownership to the installer.
+  private handOffInstall(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        nativeUpdater.off("before-quit-for-update", committed);
+        autoUpdater.off("error", failed);
+      };
+      const committed = () => {
+        cleanup();
+        resolve();
+      };
+      const failed = (error: unknown) => {
+        cleanup();
+        reject(error);
+      };
+      nativeUpdater.once("before-quit-for-update", committed);
+      autoUpdater.once("error", failed);
+      try {
+        this.opts.onBeforeQuitAndInstall?.();
+        autoUpdater.quitAndInstall(false, true);
+      } catch (error) {
+        failed(error);
+      }
+    });
+  }
+
+  async restartToUpdate(allowSuspend = false): Promise<void> {
+    if (this.restartPending || this.status === "installing") return;
     if (!this.supported || this.status !== "ready") {
       throw new Error("No downloaded update is ready to install");
     }
+    this.restartPending = true;
+    let rollback: (() => Promise<void>) | undefined;
     try {
-      const busy = await isDesktopRestartBusy(
-        this.opts.sidecarBinary,
-        this.opts.dataDir,
-      );
-      if (busy) {
+      if (allowSuspend) rollback = await this.opts.prepareRestart();
+      // Retain the final database check even after an approved suspension.
+      if (
+        await isDesktopRestartBusy(this.opts.sidecarBinary, this.opts.dataDir)
+      ) {
         throw new Error("desktop_restart_busy");
       }
-    } catch (err) {
-      if (err instanceof Error && err.message === "desktop_restart_busy") {
-        throw err;
+      // Native errors can invalidate a staged update during the backend call.
+      if (this.status !== "ready" || this.stopped) {
+        throw new Error(this.errorText || "Update is no longer ready");
       }
-      this.opts.onLog?.(
-        `restart busy check failed (continuing): ${String(err)}`,
-      );
+      this.status = "installing";
+      this.errorText = "";
+      this.emitState();
+      await this.handOffInstall();
+    } catch (error) {
+      if (this.status === "installing") this.opts.onQuitAndInstallFailed?.();
+      if (rollback) {
+        try {
+          await rollback();
+        } catch (recoveryError) {
+          this.opts.onLog?.(
+            `Update failed: ${error}. Task recovery failed: ${recoveryError}`,
+          );
+          this.status = "error";
+          this.errorText = "update_recovery_failed";
+          this.emitState();
+          return;
+        }
+      }
+      if (this.status !== "installing") throw error;
+      this.status = "error";
+      this.errorText = error instanceof Error ? error.message : String(error);
+      this.emitState();
+      this.opts.onLog?.(`Update installation failed: ${this.errorText}`);
+    } finally {
+      this.restartPending = false;
     }
-    this.installing = true;
-    this.status = "installing";
-    this.errorText = "";
-    this.emitState();
-    this.opts.onBeforeQuitAndInstall?.();
-    autoUpdater.quitAndInstall(false, true);
   }
 }

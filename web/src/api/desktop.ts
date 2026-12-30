@@ -500,8 +500,8 @@ export const Updates = {
     invoke<UpdateState>("Updates.CancelDownload"),
   check: (): Promise<UpdateState> => invoke<UpdateState>("Updates.Check"),
   download: (): Promise<void> => invoke<void>("Updates.Download"),
-  restartToUpdate: (): Promise<void> =>
-    invoke<void>("Updates.RestartToUpdate"),
+  restartToUpdate: (allowSuspend = false): Promise<void> =>
+    invoke<void>("Updates.RestartToUpdate", allowSuspend),
   setPreferences: (prefs: UpdatePreferences): Promise<UpdateState> =>
     invoke<UpdateState>("Updates.SetPreferences", prefs),
   skipVersion: (version: string): Promise<UpdateState> =>

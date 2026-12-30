@@ -230,7 +230,7 @@ export function registerDesktopIpc(deps: IpcHandlersDeps): void {
             },
           );
         case "Updates.RestartToUpdate":
-          return deps.updates.restartToUpdate();
+          return deps.updates.restartToUpdate(args[0] === true);
         case "Updates.TakeOpenRequest":
           return deps.updates.takeOpenRequest();
 

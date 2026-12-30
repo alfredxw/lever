@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { isDesktopApp } from "@/api/desktop";
 import { toast } from "sonner";
-import { api } from "@/api/client";
 import {
   Updates,
   events as desktopEvents,
@@ -51,6 +50,7 @@ export function useDesktopUpdates({
   const handleState = useCallback(
     (next: UpdateState) => {
       setState(next);
+      if (next.status === "installing") setRestartBusyPrompt(false);
       if (next.status !== "error") {
         setActionError(null);
       }
@@ -196,20 +196,14 @@ export function useDesktopUpdates({
   const pauseAndRestartToUpdate = useCallback(async () => {
     if (!isDesktopApp()) return;
     setActionError(null);
-    let prepared = false;
     try {
-      await api("/desktop/prepare-restart", {});
-      prepared = true;
-      await Updates.restartToUpdate();
-      setRestartBusyPrompt(false);
+      await Updates.restartToUpdate(true);
     } catch (error) {
-      if (prepared) {
-        await api("/desktop/cancel-restart", {}).catch(() => {});
-      }
-      setRestartBusyPrompt(false);
       setActionError(
         error instanceof Error ? error : new Error(String(error)),
       );
+    } finally {
+      setRestartBusyPrompt(false);
     }
   }, []);
 

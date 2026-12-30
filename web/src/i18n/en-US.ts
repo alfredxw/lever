@@ -3839,13 +3839,16 @@ export const enUS = {
   "settings.updatesDownloading": "Downloading {{version}}…",
   "settings.updatesDownloadingProgress":
     "Downloading {{version}} · {{percent}}% ({{downloaded}} / {{total}})",
-  "settings.updatesInstalling": "Verifying signature and preparing {{version}}…",
+  "settings.updatesInstalling": "Restarting to install {{version}}…",
+  "settings.updatesStaging": "Verifying signature and preparing {{version}}…",
+  "settings.updatesPreparationSlow": "Preparation is taking longer than usual. You can keep working while the update is prepared.",
+  "settings.updatesRecoveryFailed": "Update failed. Task recovery could not be confirmed. Restart Lever and check your tasks.",
   "settings.updatesPreparing": "Preparing…",
   "settings.updatesReady":
-    "Version {{version}} is ready. Restart to finish updating (active runs stay alive).",
+    "Version {{version}} is ready. Restart to finish updating.",
   "settings.updatesReadyBadge": "{{version}} ready",
   "settings.updatesErrorHint":
-    "Could not complete the update check or download. Review the error below and try again.",
+    "The update did not complete. Review the details below.",
   "settings.updatesCheck": "Check for updates",
   "settings.updatesDownload": "Download update",
   "settings.updatesRetryDownload": "Retry download",

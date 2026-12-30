@@ -101,6 +101,14 @@ export function UpdatesSettings({
                 version: displayVersion(state.version ?? ""),
               });
         break;
+      case "preparing":
+        statusDescription =
+          state.error === "update_preparation_slow"
+            ? t("settings.updatesPreparationSlow")
+            : t("settings.updatesStaging", {
+                version: displayVersion(state.version ?? ""),
+              });
+        break;
       case "installing":
         statusDescription = t("settings.updatesInstalling", {
           version: displayVersion(state.version ?? ""),
@@ -122,17 +130,24 @@ export function UpdatesSettings({
     }
   }
 
+  const updateError =
+    state.error === "update_recovery_failed"
+      ? t("settings.updatesRecoveryFailed")
+      : state.status === "error"
+        ? state.error
+        : undefined;
   const displayError =
-    actionError ?? (state.error ? new Error(state.error) : null);
+    actionError ?? (updateError ? new Error(updateError) : null);
+  const preparing =
+    state.status === "preparing" || state.status === "installing";
 
-  const showProgress =
-    state.status === "downloading" || state.status === "installing";
+  const showProgress = state.status === "downloading" || preparing;
   const showNotes =
     Boolean(state.notes?.trim()) &&
     Boolean(state.version) &&
     (state.status === "available" ||
       state.status === "downloading" ||
-      state.status === "installing" ||
+      preparing ||
       state.status === "ready");
 
   async function handleRestart() {
@@ -207,7 +222,7 @@ export function UpdatesSettings({
                 {t("common.cancel")}
               </Button>
             )}
-            {state.status === "installing" && (
+            {preparing && (
               <Button variant="outline" size="sm" disabled>
                 <RefreshCw
                   data-icon="inline-start"
@@ -272,18 +287,16 @@ export function UpdatesSettings({
               role="progressbar"
               aria-valuemin={0}
               aria-valuemax={100}
-              aria-valuenow={
-                state.status === "installing" ? 100 : total > 0 ? percent : undefined
-              }
+              aria-valuenow={preparing ? 100 : total > 0 ? percent : undefined}
             >
               <div
                 className={
-                  state.status === "installing" || total > 0
+                  preparing || total > 0
                     ? "h-full rounded-full bg-foreground transition-[width] duration-150"
                     : "h-full w-1/3 animate-pulse rounded-full bg-foreground/60"
                 }
                 style={
-                  state.status === "installing"
+                  preparing
                     ? { width: "100%" }
                     : total > 0
                       ? { width: `${percent}%` }

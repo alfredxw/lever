@@ -129,7 +129,11 @@ export async function isDesktopRestartBusy(
     ["--print-restart-busy", "--data-dir", dataDir],
     { timeout: 10_000, windowsHide: true },
   );
-  return stdout.trim() === "true";
+  const result = stdout.trim();
+  if (result !== "true" && result !== "false") {
+    throw new Error("Could not determine whether tasks are running");
+  }
+  return result === "true";
 }
 
 export async function openPreviewInSystemBrowser(
