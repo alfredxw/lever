@@ -738,7 +738,12 @@ export function TaskBoard({
             : undefined
         }
         onQuickComplete={
-          task.status === "review"
+          task.status === "review" &&
+          !(
+            resolveHost(task.hostId).isRemote &&
+            Boolean(resolveHost(task.hostId).node?.readOnlyFs) &&
+            (task.record === "note" || task.record === "automation")
+          )
             ? () => completeTask.mutate({ task, done: true })
             : undefined
         }
@@ -799,7 +804,17 @@ export function TaskBoard({
         onOpen={onOpen}
         onAssign={onAssign}
         onAccept={(task) => acceptTask.mutate(task)}
-        onQuickComplete={(task) => completeTask.mutate({ task, done: true })}
+        onQuickComplete={(task) => {
+          const targetHost = resolveHost(task.hostId);
+          if (
+            targetHost.isRemote &&
+            Boolean(targetHost.node?.readOnlyFs) &&
+            (task.record === "note" || task.record === "automation")
+          ) {
+            return;
+          }
+          completeTask.mutate({ task, done: true });
+        }}
         onChangeDeadline={handleChangeDeadline}
         onAiTriage={
           !consumingOnly && onAiTriage

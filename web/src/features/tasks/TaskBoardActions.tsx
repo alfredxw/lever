@@ -89,24 +89,32 @@ export function TaskBoardActions({
   const deleteLabel = t("tasks.removeItem");
   const canSnooze = canSnoozeTask({ status });
   const activeSnooze = isTaskSnoozed({ status, snoozedUntil }, nowMs);
+  const hostReadOnly = taskHost.isRemote && Boolean(taskHost.node?.readOnlyFs);
+  const noteOrAutoReadOnly =
+    hostReadOnly && (task.record === "note" || task.record === "automation");
+  const autoReadOnly = hostReadOnly && task.record === "automation";
+  const canDelete = !autoReadOnly;
   const actions = [
     status !== "todo" &&
-      status !== "unconfirmed" && {
+      status !== "unconfirmed" &&
+      !noteOrAutoReadOnly && {
         action: "todo" as const,
         icon: ListTodo,
         label: t("tasks.returnTodo"),
       },
     status === "closed" &&
-      !inline && {
+      !inline &&
+      !autoReadOnly && {
         action: "reopen" as const,
         icon: Undo2,
         label: t("tasks.restoreItem"),
       },
-    status !== "closed" && {
-      action: "close" as const,
-      icon: Archive,
-      label: t("tasks.archiveItem"),
-    },
+    status !== "closed" &&
+      !autoReadOnly && {
+        action: "close" as const,
+        icon: Archive,
+        label: t("tasks.archiveItem"),
+      },
   ].filter((entry) => entry !== false);
 
   function showUndoToast(
@@ -250,15 +258,17 @@ export function TaskBoardActions({
                 <Icon />
               </ToolbarButton>
             ))}
-            <DialogTrigger asChild>
-              <ToolbarButton
-                label={deleteLabel}
-                className="hover:text-destructive focus-visible:text-destructive"
-                disabled={busy}
-              >
-                <Trash2 />
-              </ToolbarButton>
-            </DialogTrigger>
+            {canDelete && (
+              <DialogTrigger asChild>
+                <ToolbarButton
+                  label={deleteLabel}
+                  className="hover:text-destructive focus-visible:text-destructive"
+                  disabled={busy}
+                >
+                  <Trash2 />
+                </ToolbarButton>
+              </DialogTrigger>
+            )}
           </div>
         </TooltipProvider>
       ) : (
@@ -321,14 +331,18 @@ export function TaskBoardActions({
                 {label}
               </DropdownMenuItem>
             ))}
-            {(actions.length > 0 || canSnooze) && <DropdownMenuSeparator />}
-            <DropdownMenuItem
-              variant="destructive"
-              onSelect={() => setConfirming(true)}
-            >
-              <Trash2 />
-              {deleteLabel}
-            </DropdownMenuItem>
+            {canDelete && (actions.length > 0 || canSnooze) && (
+              <DropdownMenuSeparator />
+            )}
+            {canDelete && (
+              <DropdownMenuItem
+                variant="destructive"
+                onSelect={() => setConfirming(true)}
+              >
+                <Trash2 />
+                {deleteLabel}
+              </DropdownMenuItem>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
       )}

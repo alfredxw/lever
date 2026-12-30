@@ -310,6 +310,14 @@ export function BoardTaskDetail({
     issue?.snoozedUntil || workflow?.snoozedUntil || undefined;
   const activeSnooze = !!status && isTaskSnoozed({ status, snoozedUntil }, nowMs);
   const snoozeEnded = !!status && isTaskSnoozeEnded({ status, snoozedUntil }, nowMs);
+  const hostReadOnly = host.isRemote && Boolean(host.node?.readOnlyFs);
+  const canMutateCompletion =
+    !hostReadOnly || (record !== "note" && record !== "automation");
+  const canReopenTask =
+    canMutateCompletion ||
+    (record === "note" &&
+      !task?.done &&
+      (status === "closed" || status === "cancelled"));
   const canEditIssue =
     record !== "automation" && !!issue && !execution;
   const canEditProject =
@@ -1912,7 +1920,9 @@ export function BoardTaskDetail({
                   : undefined
               }
               onComplete={
-                !actionsDisabled && !hasUnfinishedTaskRun(execution)
+                canMutateCompletion &&
+                !actionsDisabled &&
+                !hasUnfinishedTaskRun(execution)
                   ? () =>
                       update.mutate(true, {
                         onSuccess: () => onTriageAction?.("complete"),
@@ -1920,7 +1930,7 @@ export function BoardTaskDetail({
                   : undefined
               }
               onReopen={
-                actionsDisabled
+                actionsDisabled || !canReopenTask
                   ? undefined
                   : status === "closed" || status === "cancelled"
                     ? () =>

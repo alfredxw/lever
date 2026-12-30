@@ -123,11 +123,13 @@ object WorksIssueApi {
         agentId: String,
         note: String? = null,
         mode: String? = null,
+        readOnly: Boolean = false,
     ): JsonObject = buildJsonObject {
         put("commandId", commandId)
         put("agentId", agentId.trim())
         note?.trim()?.takeIf { it.isNotEmpty() }?.let { put("note", it) }
         mode?.trim()?.takeIf { it.isNotEmpty() }?.let { put("mode", it) }
+        if (readOnly) put("readOnly", true)
     }
 
     fun buildBatchIssuesPayload(

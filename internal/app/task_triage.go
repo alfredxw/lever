@@ -367,6 +367,19 @@ func buildTaskTriagePrompt(tasks []triagePromptTask, agents []model.Agent, proje
 // StartTaskTriage starts an isolated read-only Topic run for the selected batch
 // of tasks and stores an ephemeral snapshot pointer in the settings KV table.
 func (a *App) StartTaskTriage(ctx context.Context, input model.TaskTriageInput) (model.TaskTriageSnapshot, error) {
+	return a.startTaskTriage(ctx, input, nil)
+}
+
+// StartTaskTriageScoped starts AI triage restricting the candidate Agent list
+// embedded in the prompt (and hydrated snapshot) to allowedAgentIDs.
+func (a *App) StartTaskTriageScoped(ctx context.Context, input model.TaskTriageInput, allowedAgentIDs map[string]bool) (model.TaskTriageSnapshot, error) {
+	if allowedAgentIDs == nil {
+		allowedAgentIDs = map[string]bool{}
+	}
+	return a.startTaskTriage(ctx, input, allowedAgentIDs)
+}
+
+func (a *App) startTaskTriage(ctx context.Context, input model.TaskTriageInput, allowedAgentIDs map[string]bool) (model.TaskTriageSnapshot, error) {
 	input.CommandID = strings.TrimSpace(input.CommandID)
 	input.AgentID = strings.TrimSpace(input.AgentID)
 	input.ScopeLabel = truncateRunes(input.ScopeLabel, 80)
@@ -375,6 +388,9 @@ func (a *App) StartTaskTriage(ctx context.Context, input model.TaskTriageInput) 
 	}
 	if input.AgentID == "" {
 		return model.TaskTriageSnapshot{}, invalid("Choose an Agent for AI triage")
+	}
+	if allowedAgentIDs != nil && !allowedAgentIDs[input.AgentID] {
+		return model.TaskTriageSnapshot{}, sql.ErrNoRows
 	}
 	if len(input.Tasks) == 0 {
 		return model.TaskTriageSnapshot{}, invalid("Select at least one task to triage")
@@ -427,6 +443,20 @@ func (a *App) StartTaskTriage(ctx context.Context, input model.TaskTriageInput) 
 	activeAgents, err := store.List[model.Agent](ctx, a.Store.ReadDB(), "SELECT data FROM agents WHERE coalesce(json_extract(data,'$.archived'),0)=0 ORDER BY rowid ASC")
 	if err != nil {
 		return model.TaskTriageSnapshot{}, err
+	}
+	if allowedAgentIDs != nil {
+		scopedAgents := make([]model.Agent, 0, len(activeAgents))
+		for _, ag := range activeAgents {
+			if allowedAgentIDs[ag.ID] {
+				scopedAgents = append(scopedAgents, ag)
+			}
+		}
+		activeAgents = scopedAgents
+		for i := range promptTasks {
+			if promptTasks[i].AgentID != "" && !allowedAgentIDs[promptTasks[i].AgentID] {
+				promptTasks[i].AgentID = ""
+			}
+		}
 	}
 	projects, _ := a.Projects(ctx)
 	projectNames := make(map[string]string, len(projects))

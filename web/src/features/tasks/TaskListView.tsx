@@ -174,17 +174,35 @@ export function TaskListView({
       registry.overviews.get(singleDispatchHostId)?.data?.agents ?? agents;
     return hostAgents.filter((agent) => !agent.archived);
   }, [agents, registry.overviews, singleDispatchHostId]);
+  const isTaskCompletionReadOnly = (item: BoardTask) => {
+    const targetHost = resolveHost(item.hostId);
+    return (
+      targetHost.isRemote &&
+      Boolean(targetHost.node?.readOnlyFs) &&
+      (item.record === "note" || item.record === "automation")
+    );
+  };
+  const isAutomationReadOnly = (item: BoardTask) => {
+    const targetHost = resolveHost(item.hostId);
+    return (
+      targetHost.isRemote &&
+      Boolean(targetHost.node?.readOnlyFs) &&
+      item.record === "automation"
+    );
+  };
   const completableSelected = selectedTasks.filter(
-    (item) => item.status === "todo" || item.status === "review",
+    (item) =>
+      (item.status === "todo" || item.status === "review") &&
+      !isTaskCompletionReadOnly(item),
   );
   const snoozableSelected = selectedTasks.filter((item) =>
     canSnoozeTask(item),
   );
   const archivableSelected = selectedTasks.filter(
-    (item) => item.status !== "closed",
+    (item) => item.status !== "closed" && !isAutomationReadOnly(item),
   );
   const closedSelected = selectedTasks.filter(
-    (item) => item.status === "closed",
+    (item) => item.status === "closed" && !isAutomationReadOnly(item),
   );
 
   const grouped = useMemo(() => {

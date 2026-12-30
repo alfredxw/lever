@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -640,5 +642,546 @@ func TestDropboxReplaceSlotAlwaysBlindedAndCreateNotCoalesced(t *testing.T) {
 	}
 	if seenHeader != wantBlinded || strings.Contains(seenHeader, "secret-note") {
 		t.Fatalf("expected blinded replace key %q, got %q", wantBlinded, seenHeader)
+	}
+}
+
+func TestPeerWorksAllowlistFailClosed(t *testing.T) {
+	h, actor, _ := setupPeerTestHost(t, p.AccessAdmin)
+	h.works = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	blocked := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/peer/v1/tasks/unknown-route"},
+		{http.MethodPost, "/peer/v1/tasks/snapshot"},
+		{http.MethodPut, "/peer/v1/tasks/notes-directory"},
+		{http.MethodPost, "/peer/v1/tasks/issues/iss-1/extra/segment"},
+		{http.MethodDelete, "/peer/v1/tasks/notes/n1"},
+		{http.MethodPost, "/peer/v1/settings/task-reminders"},
+		{http.MethodDelete, "/peer/v1/settings/task-dispatch"},
+	}
+	for _, tc := range blocked {
+		callPeer(t, h, actor, tc.method, tc.path, nil, http.StatusForbidden)
+	}
+}
+
+func TestPeerWorksReadOnlyPreservesBoardAndBlocksHostSideEffects(t *testing.T) {
+	ctx := t.Context()
+	h, actor, _ := setupPeerTestHost(t, p.AccessWorkspace)
+
+	var lastDispatchBody atomic.Value
+	var lastBatchDispatchBody atomic.Value
+	worksMux := http.NewServeMux()
+	worksMux.HandleFunc("POST /api/tasks/issues", func(w http.ResponseWriter, r *http.Request) {
+		var in model.IssueCreate
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		created, err := h.App.CreateIssue(r.Context(), in)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(created)
+	})
+	worksMux.HandleFunc("PATCH /api/tasks/issues/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var in model.IssueUpdate
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		updated, err := h.App.UpdateIssue(r.Context(), r.PathValue("id"), in)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(updated)
+	})
+	worksMux.HandleFunc("DELETE /api/tasks/issues/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if err := h.App.DeleteIssue(r.Context(), r.PathValue("id")); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	worksMux.HandleFunc("POST /api/tasks/issues/batch", func(w http.ResponseWriter, r *http.Request) {
+		var in model.IssueBatchUpdate
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		res, err := h.App.BatchUpdateIssues(r.Context(), in)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	})
+	worksMux.HandleFunc("POST /api/tasks/issues/{id}/dispatch", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		lastDispatchBody.Store(string(b))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	worksMux.HandleFunc("POST /api/tasks/issues/batch-dispatch", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		lastBatchDispatchBody.Store(string(b))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"dispatched":1,"skipped":0,"results":[]}`))
+	})
+	h.works = worksMux
+
+	// Seed a manual issue, a note-backed issue with a real Markdown file, and an automation issue.
+	manualIssue, err := h.App.CreateIssue(ctx, model.IssueCreate{
+		Title:           "Manual task",
+		AssigneeAgentID: "agent-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	note, err := h.App.CreateTaskNote(ctx, model.TaskNote{
+		ID:       "22222222-2222-4222-8222-222222222222",
+		Title:    "Host Note",
+		Markdown: "# Host Note\n- [ ] Note disk task <!-- lever:task=11111111-1111-4111-8111-111111111111 -->\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const noteTaskID = "11111111-1111-4111-8111-111111111111"
+	if err := h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO issues(id,source_kind,note_id,note_task_id,title,status,accepted,assignee_agent_id,created_at,updated_at)
+			VALUES(?,'note',?,?,'Note disk task','todo',1,'agent-a','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`,
+			noteTaskID, note.ID, noteTaskID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	noteIssue, err := h.App.Issue(ctx, noteTaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	autoPlan, err := h.App.SaveAutomation(ctx, "", model.AutomationInput{
+		Name:        "Exposed Auto",
+		Prompt:      "ping",
+		Trigger:     model.AutomationTrigger{Kind: "schedule", Schedule: &model.AutomationSchedule{Time: "09:00", Timezone: "UTC"}},
+		Destination: model.AutomationDestination{Mode: "topic", AgentID: "agent-a"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO chats(id,agent_id,data) VALUES('chat-ro','agent-a',?)`, store.JSON(model.Chat{ID: "chat-ro", AgentID: "agent-a"})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data,activity) VALUES('sess-ro','chat-ro','topic',?,?)`, store.JSON(model.Session{ID: "sess-ro", ChatID: "chat-ro", AgentID: "agent-a", Kind: "topic"}), `{}`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO runs(id,session_id,chat_id,agent_id,command_id,input_hash,status,data) VALUES('run-ro','sess-ro','chat-ro','agent-a','cmd-run-ro','h-ro','completed',?)`,
+			store.JSON(model.Run{ID: "run-ro", SessionID: "sess-ro", ChatID: "chat-ro", AgentID: "agent-a", Status: "completed"})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO automation_runs(id,automation_id,name,agent_id,trigger,status,run_id,work_item,done,created_at)
+			VALUES('ar-ro',?,'Exposed Auto','agent-a','manual','completed','run-ro',1,0,'2026-01-01T00:00:00Z')`, autoPlan.ID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO issues(id,source_kind,automation_id,title,status,accepted,assignee_agent_id,created_at,updated_at)
+			VALUES('ar-ro','automation',?,'Exposed Auto','todo',1,'agent-a','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`, autoPlan.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Enable read_only=1 on the peer grant.
+	if _, err := h.App.Store.DB.ExecContext(ctx, "UPDATE remote_access SET read_only=1 WHERE hub=? AND space=?", actor.scope.HubID, actor.scope.SpaceID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pure board operations MUST still work under read_only=1 (zero UX regression).
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues", model.IssueCreate{
+		Title:           "Created while read-only",
+		AssigneeAgentID: "agent-a",
+	}, http.StatusOK)
+	doneTrue := true
+	callPeer(t, h, actor, http.MethodPatch, "/peer/v1/tasks/issues/"+manualIssue.ID, model.IssueUpdate{
+		Done: &doneTrue,
+	}, http.StatusOK)
+	noteMemo := "board annotation only"
+	callPeer(t, h, actor, http.MethodPatch, "/peer/v1/tasks/issues/"+noteIssue.ID, model.IssueUpdate{
+		LocalNote: &noteMemo,
+	}, http.StatusOK)
+
+	// 2. Note-backed completion mutations (which write host Markdown files) MUST be blocked.
+	callPeer(t, h, actor, http.MethodPatch, "/peer/v1/tasks/issues/"+noteIssue.ID, model.IssueUpdate{
+		Done: &doneTrue,
+	}, http.StatusForbidden)
+	callPeer(t, h, actor, http.MethodPatch, "/peer/v1/tasks/issues/"+noteIssue.ID, model.IssueUpdate{
+		Action: "return_to_todo",
+	}, http.StatusForbidden)
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues/batch", model.IssueBatchUpdate{
+		IDs:    []string{noteIssue.ID},
+		Action: "done",
+	}, http.StatusForbidden)
+	reloadedNote, err := h.App.TaskNote(ctx, note.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(reloadedNote.Markdown, "- [ ] Note disk task") {
+		t.Fatalf("host note file was unexpectedly modified under read_only=1: %q", reloadedNote.Markdown)
+	}
+
+	// 3. Automation-backed issue state mutations & delete MUST be blocked under read_only=1.
+	callPeer(t, h, actor, http.MethodPatch, "/peer/v1/tasks/issues/ar-ro", model.IssueUpdate{
+		Done: &doneTrue,
+	}, http.StatusForbidden)
+	callPeer(t, h, actor, http.MethodDelete, "/peer/v1/tasks/issues/ar-ro", nil, http.StatusForbidden)
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues/batch", model.IssueBatchUpdate{
+		IDs:    []string{"ar-ro"},
+		Action: "done",
+	}, http.StatusForbidden)
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues/batch", model.IssueBatchUpdate{
+		IDs:    []string{"ar-ro"},
+		Action: "delete",
+	}, http.StatusForbidden)
+	var autoDone int
+	if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT done FROM automation_runs WHERE id='ar-ro'").Scan(&autoDone); err != nil {
+		t.Fatal(err)
+	}
+	if autoDone != 0 {
+		t.Fatalf("automation_runs.done was unexpectedly mutated under read_only=1")
+	}
+
+	// 4. Dispatch with createWorktree=true MUST be rejected under read_only=1;
+	// regular dispatch & batch-dispatch succeed but force readOnly=true server-side.
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues/"+manualIssue.ID+"/dispatch", model.IssueDispatchInput{
+		CommandID:      "cmd-wt",
+		AgentID:        "agent-a",
+		CreateWorktree: true,
+		ReadOnly:       false,
+	}, http.StatusForbidden)
+
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues/"+manualIssue.ID+"/dispatch", model.IssueDispatchInput{
+		CommandID: "cmd-ro",
+		AgentID:   "agent-a",
+		ReadOnly:  false,
+	}, http.StatusOK)
+	var forwarded model.IssueDispatchInput
+	if raw, _ := lastDispatchBody.Load().(string); json.Unmarshal([]byte(raw), &forwarded) != nil || !forwarded.ReadOnly || forwarded.CreateWorktree {
+		t.Fatalf("expected server-forced readOnly=true, createWorktree=false, got %q", raw)
+	}
+
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues/batch-dispatch", model.IssueBatchDispatchInput{
+		CommandID: "cmd-batch-ro",
+		ReadOnly:  false,
+		Items:     []model.IssueBatchDispatchItem{{TaskID: manualIssue.ID, AgentID: "agent-a"}},
+	}, http.StatusOK)
+	var forwardedBatch model.IssueBatchDispatchInput
+	if raw, _ := lastBatchDispatchBody.Load().(string); json.Unmarshal([]byte(raw), &forwardedBatch) != nil || !forwardedBatch.ReadOnly {
+		t.Fatalf("expected server-forced batch readOnly=true, got %q", raw)
+	}
+}
+
+func TestPeerWorksExposedAgentAndLocalOnlyIsolation(t *testing.T) {
+	ctx := t.Context()
+	h, actor, _ := setupPeerTestHost(t, p.AccessAdmin)
+	worksMux := http.NewServeMux()
+	worksMux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	h.works = worksMux
+
+	// Create hidden (not exposed) and localOnly agents alongside exposed agent-a.
+	hiddenRoot := filepath.Join(t.TempDir(), "secret-hidden-repo")
+	localRoot := filepath.Join(t.TempDir(), "secret-local-repo")
+	if err := h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec("INSERT OR REPLACE INTO agents(id,data) VALUES('agent-hidden',?)", store.JSON(model.Agent{
+			ID:      "agent-hidden",
+			Name:    "Secret Hidden Agent",
+			Profile: model.Profile{Provider: "codex", Description: "Hidden private description", Scope: model.Scope{Roots: []model.Root{{ID: "r1", Path: hiddenRoot}}}},
+		})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT OR REPLACE INTO agents(id,data) VALUES('agent-local',?)", store.JSON(model.Agent{
+			ID:        "agent-local",
+			Name:      "LocalOnly Private Agent",
+			LocalOnly: true,
+			Profile:   model.Profile{Provider: "codex", Description: "LocalOnly private description", Scope: model.Scope{Roots: []model.Root{{ID: "r2", Path: localRoot}}}},
+		})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("UPDATE remote_memberships SET expose_all=0 WHERE hub=? AND space=?", actor.scope.HubID, actor.scope.SpaceID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT OR IGNORE INTO hub_exposed_agents(hub,space,agent_id) VALUES(?,?,'agent-a')", actor.scope.HubID, actor.scope.SpaceID); err != nil {
+			return err
+		}
+		// Expose agent-local in hub_exposed_agents too — localOnly must still hide it.
+		_, err := tx.Exec("INSERT OR IGNORE INTO hub_exposed_agents(hub,space,agent_id) VALUES(?,?,'agent-local')", actor.scope.HubID, actor.scope.SpaceID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed issues across exposed, unassigned, hidden, localOnly, and hidden automation.
+	exposedIssue, err := h.App.CreateIssue(ctx, model.IssueCreate{Title: "Exposed task", AssigneeAgentID: "agent-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unassignedIssue, err := h.App.CreateIssue(ctx, model.IssueCreate{Title: "Unassigned task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hiddenIssue, err := h.App.CreateIssue(ctx, model.IssueCreate{Title: "Hidden task", AssigneeAgentID: "agent-hidden"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localIssue, err := h.App.CreateIssue(ctx, model.IssueCreate{Title: "LocalOnly task", AssigneeAgentID: "agent-local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hiddenAuto, err := h.App.SaveAutomation(ctx, "", model.AutomationInput{
+		Name:        "Hidden Auto",
+		Prompt:      "secret",
+		Trigger:     model.AutomationTrigger{Kind: "schedule", Schedule: &model.AutomationSchedule{Time: "09:00", Timezone: "UTC"}},
+		Destination: model.AutomationDestination{Mode: "topic", AgentID: "agent-hidden"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exposedAuto, err := h.App.SaveAutomation(ctx, "", model.AutomationInput{
+		Name:        "Exposed Auto",
+		Prompt:      "public",
+		Trigger:     model.AutomationTrigger{Kind: "schedule", Schedule: &model.AutomationSchedule{Time: "09:00", Timezone: "UTC"}},
+		Destination: model.AutomationDestination{Mode: "topic", AgentID: "agent-a"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	note, err := h.App.CreateTaskNote(ctx, model.TaskNote{ID: "33333333-3333-4333-8333-333333333333", Title: "Shared Note", Markdown: "# Shared Note\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.App.SaveNoteHandover(ctx, note.ID, model.NoteHandover{AgentID: "agent-hidden", OneClick: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+		for _, r := range []struct{ chatID, sessID, runID, agentID string }{
+			{"chat-exp", "sess-exp", "run-exp", "agent-a"},
+			{"chat-hid", "sess-hid", "run-hid", "agent-hidden"},
+		} {
+			if _, err := tx.Exec(`INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)`, r.chatID, r.agentID, store.JSON(model.Chat{ID: r.chatID, AgentID: r.agentID})); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data,activity) VALUES(?,?,'topic',?,?)`, r.sessID, r.chatID, store.JSON(model.Session{ID: r.sessID, ChatID: r.chatID, AgentID: r.agentID, Kind: "topic"}), `{}`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO runs(id,session_id,chat_id,agent_id,command_id,input_hash,status,data) VALUES(?,?,?,?,?,?,'completed',?)`,
+				r.runID, r.sessID, r.chatID, r.agentID, "cmd-"+r.runID, "h-"+r.runID, store.JSON(model.Run{ID: r.runID, SessionID: r.sessID, ChatID: r.chatID, AgentID: r.agentID, Status: "completed"})); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO automation_runs(id,automation_id,name,agent_id,trigger,status,run_id,work_item,done,created_at)
+			VALUES('ar-exp',?,'Exposed Auto','agent-a','manual','completed','run-exp',1,0,'2026-01-01T00:00:00Z'),
+			      ('ar-hid',?,'Hidden Auto','agent-hidden','manual','completed','run-hid',1,0,'2026-01-01T00:00:00Z')`,
+			exposedAuto.ID, hiddenAuto.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO issues(id,source_kind,automation_id,title,status,accepted,assignee_agent_id,created_at,updated_at)
+			VALUES('ar-exp','automation',?,'Exposed Auto','todo',1,'agent-a','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'),
+			      ('ar-hid','automation',?,'Hidden Auto','todo',1,'agent-hidden','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`,
+			exposedAuto.ID, hiddenAuto.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO task_sources(id,plugin_id,contribution_id,target_id,name,default_agent_id)
+			VALUES('src-hid','lever.lark-todos','lark-todos','priv-target','Private Source','agent-hidden')`); err != nil {
+			return err
+		}
+		// Seed a live triage snapshot owned by agent-hidden — snapshot, triage/latest, and DELETE must hide/block it.
+		triageMeta := store.JSON(map[string]any{
+			"runId":       "run-tri-hid",
+			"chatId":      "chat-tri-hid",
+			"sessionId":   "sess-tri-hid",
+			"agentId":     "agent-hidden",
+			"taskIds":     []string{exposedIssue.ID, hiddenIssue.ID},
+			"createdAt":   time.Now().UTC().Format(time.RFC3339),
+			"createdAtMs": time.Now().UnixMilli(),
+		})
+		if _, err := tx.Exec(`INSERT INTO settings(key,value) VALUES('task_triage_snapshot',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, triageMeta); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO chats(id,agent_id,data) VALUES('chat-tri-hid','agent-hidden',?)`, store.JSON(model.Chat{ID: "chat-tri-hid", AgentID: "agent-hidden"})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data,activity) VALUES('sess-tri-hid','chat-tri-hid','topic',?,?)`, store.JSON(model.Session{ID: "sess-tri-hid", ChatID: "chat-tri-hid", AgentID: "agent-hidden", Kind: "topic"}), `{}`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO runs(id,session_id,chat_id,agent_id,command_id,input_hash,status,data) VALUES('run-tri-hid','sess-tri-hid','chat-tri-hid','agent-hidden','cmd-tri-hid','h-tri-hid','completed',?)`,
+			store.JSON(model.Run{ID: "run-tri-hid", SessionID: "sess-tri-hid", ChatID: "chat-tri-hid", AgentID: "agent-hidden", Status: "completed"}))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. GET /tasks/snapshot filters hidden/localOnly issues, scrubs source defaultAgentId, hides hidden triage snapshot.
+	var snap model.WorksSnapshot
+	if err := json.Unmarshal(callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/snapshot", nil, http.StatusOK), &snap); err != nil {
+		t.Fatal(err)
+	}
+	gotIDs := map[string]bool{}
+	for _, iss := range snap.Issues {
+		gotIDs[iss.ID] = true
+	}
+	for _, want := range []string{exposedIssue.ID, unassignedIssue.ID, "ar-exp"} {
+		if !gotIDs[want] {
+			t.Fatalf("GET /tasks/snapshot missing expected visible issue %s: got %v", want, gotIDs)
+		}
+	}
+	for _, hidden := range []string{hiddenIssue.ID, localIssue.ID, "ar-hid"} {
+		if gotIDs[hidden] {
+			t.Fatalf("GET /tasks/snapshot leaked unauthorized issue %s", hidden)
+		}
+	}
+	if snap.TriageSnapshot != nil {
+		t.Fatalf("GET /tasks/snapshot leaked hidden-agent TriageSnapshot: %+v", snap.TriageSnapshot)
+	}
+	if rawLatest := strings.TrimSpace(string(callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/triage/latest", nil, http.StatusOK))); rawLatest != "null" {
+		t.Fatalf("GET /tasks/triage/latest leaked hidden-agent TriageSnapshot: %s", rawLatest)
+	}
+	for _, src := range snap.Sources {
+		if src.DefaultAgentID == "agent-hidden" {
+			t.Fatalf("GET /tasks/snapshot leaked hidden DefaultAgentID in source: %+v", src)
+		}
+	}
+
+	// 2. GET /tasks/issues, /tasks/issues/{id}, /tasks/board/references, /tasks/locate/{id}, /tasks/sources, /tasks/notes/{id}/handover.
+	var list []model.Issue
+	if err := json.Unmarshal(callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/issues", nil, http.StatusOK), &list); err != nil {
+		t.Fatal(err)
+	}
+	for _, iss := range list {
+		if iss.ID == hiddenIssue.ID || iss.ID == localIssue.ID || iss.ID == "ar-hid" {
+			t.Fatalf("GET /tasks/issues leaked unauthorized issue %s", iss.ID)
+		}
+	}
+	callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/issues/"+exposedIssue.ID, nil, http.StatusOK)
+	callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/issues/"+unassignedIssue.ID, nil, http.StatusOK)
+	callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/issues/"+hiddenIssue.ID, nil, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/issues/"+localIssue.ID, nil, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/issues/ar-hid", nil, http.StatusNotFound)
+
+	var refs []model.Reference
+	if err := json.Unmarshal(callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/board/references", nil, http.StatusOK), &refs); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range refs {
+		if ref.ID == hiddenIssue.ID || ref.ID == localIssue.ID || ref.ID == "ar-hid" {
+			t.Fatalf("GET /tasks/board/references leaked unauthorized item: %+v", ref)
+		}
+	}
+	callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/locate/"+hiddenIssue.ID, nil, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/locate/ar-hid", nil, http.StatusNotFound)
+
+	var sources []model.TaskSource
+	if err := json.Unmarshal(callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/sources", nil, http.StatusOK), &sources); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range sources {
+		if src.DefaultAgentID == "agent-hidden" {
+			t.Fatalf("GET /tasks/sources leaked hidden DefaultAgentID: %+v", src)
+		}
+	}
+	var handover model.NoteHandover
+	if err := json.Unmarshal(callPeer(t, h, actor, http.MethodGet, "/peer/v1/tasks/notes/"+note.ID+"/handover", nil, http.StatusOK), &handover); err != nil {
+		t.Fatal(err)
+	}
+	if handover.AgentID != "" {
+		t.Fatalf("GET /tasks/notes/{id}/handover leaked hidden agent: %+v", handover)
+	}
+
+	// 3. All cross-agent write/delete/dispatch/handover/triage mutations MUST fail closed with 404.
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues", model.IssueCreate{
+		Title:           "Cross assign",
+		AssigneeAgentID: "agent-hidden",
+	}, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues", model.IssueCreate{
+		Title:           "Cross local assign",
+		AssigneeAgentID: "agent-local",
+	}, http.StatusNotFound)
+	hiddenAssignee := "agent-hidden"
+	dupHidden := hiddenIssue.ID
+	callPeer(t, h, actor, http.MethodPatch, "/peer/v1/tasks/issues/"+hiddenIssue.ID, model.IssueUpdate{LocalNote: &hiddenAssignee}, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodPatch, "/peer/v1/tasks/issues/"+localIssue.ID, model.IssueUpdate{LocalNote: &hiddenAssignee}, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodPatch, "/peer/v1/tasks/issues/ar-hid", model.IssueUpdate{LocalNote: &hiddenAssignee}, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodPatch, "/peer/v1/tasks/issues/"+exposedIssue.ID, model.IssueUpdate{AssigneeAgentID: &hiddenAssignee}, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodPatch, "/peer/v1/tasks/issues/"+exposedIssue.ID, model.IssueUpdate{DuplicateOfIssueID: &dupHidden}, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodDelete, "/peer/v1/tasks/issues/"+hiddenIssue.ID, nil, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues/"+hiddenIssue.ID+"/remind-snooze", map[string]any{"minutes": 15}, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues/batch", model.IssueBatchUpdate{
+		IDs:    []string{exposedIssue.ID, hiddenIssue.ID},
+		Action: "archive",
+	}, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues/batch", model.IssueBatchUpdate{
+		IDs:             []string{exposedIssue.ID},
+		Action:          "assign",
+		AssigneeAgentID: "agent-hidden",
+	}, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues/"+hiddenIssue.ID+"/dispatch", model.IssueDispatchInput{
+		CommandID: "cmd-dis-hid",
+		AgentID:   "agent-a",
+	}, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/issues/batch-dispatch", model.IssueBatchDispatchInput{
+		CommandID: "cmd-bdis-hid",
+		Items:     []model.IssueBatchDispatchItem{{TaskID: hiddenIssue.ID, AgentID: "agent-a"}},
+	}, http.StatusNotFound)
+	// Cannot overwrite existing hidden-agent handover or bind handover to hidden agent.
+	callPeer(t, h, actor, http.MethodPut, "/peer/v1/tasks/notes/"+note.ID+"/handover", model.NoteHandover{
+		AgentID: "agent-a",
+	}, http.StatusNotFound)
+	note2, err := h.App.CreateTaskNote(ctx, model.TaskNote{ID: "44444444-4444-4444-8444-444444444444", Title: "Fresh Note", Markdown: "# Fresh\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	callPeer(t, h, actor, http.MethodPut, "/peer/v1/tasks/notes/"+note2.ID+"/handover", model.NoteHandover{
+		AgentID: "agent-hidden",
+	}, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodPut, "/peer/v1/tasks/notes/"+note2.ID+"/handover", model.NoteHandover{
+		AgentID: "agent-a",
+	}, http.StatusOK)
+	// Cannot clear a triage snapshot owned by a hidden agent.
+	callPeer(t, h, actor, http.MethodDelete, "/peer/v1/tasks/triage/latest", nil, http.StatusNotFound)
+	// Cannot run triage including a hidden issue.
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/triage", model.TaskTriageInput{
+		CommandID: "cmd-tri-bad",
+		AgentID:   "agent-a",
+		Tasks:     []model.TaskTriageTarget{{ID: hiddenIssue.ID, Record: model.TaskRecordWorkItem}},
+	}, http.StatusNotFound)
+
+	// 4. POST /tasks/triage for an exposed task MUST omit hidden/localOnly agents and their workspace roots from prompt.
+	var triageSnap model.TaskTriageSnapshot
+	rawTriage := callPeer(t, h, actor, http.MethodPost, "/peer/v1/tasks/triage", model.TaskTriageInput{
+		CommandID: "cmd-tri-ok",
+		AgentID:   "agent-a",
+		Tasks:     []model.TaskTriageTarget{{ID: exposedIssue.ID, Record: model.TaskRecordWorkItem}},
+	}, http.StatusOK)
+	if err := json.Unmarshal(rawTriage, &triageSnap); err != nil {
+		t.Fatal(err)
+	}
+	var runRaw string
+	if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT data FROM runs WHERE id=?", triageSnap.RunID).Scan(&runRaw); err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"agent-hidden", "Secret Hidden Agent", "secret-hidden-repo", "agent-local", "LocalOnly Private Agent", "secret-local-repo"} {
+		if strings.Contains(runRaw, secret) {
+			t.Fatalf("POST /tasks/triage leaked %q into agent prompt", secret)
+		}
+	}
+	if !strings.Contains(runRaw, "agent-a") {
+		t.Fatalf("POST /tasks/triage prompt missing exposed agent-a")
 	}
 }

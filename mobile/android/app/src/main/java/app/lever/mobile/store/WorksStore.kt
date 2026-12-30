@@ -690,7 +690,24 @@ class WorksStore(private val parent: LeverStore) {
         queueOrSendChange(deviceId, "POST", WorksIssueApi.issuesPath(), payload, successBanner = L("已新建任务", "Task created"))
     }
 
+    fun isDeviceReadOnlyFs(deviceId: String): Boolean =
+        parent.deviceById(deviceId)?.node?.readOnlyFs == true
+
+    fun canMutateTaskCompletion(item: UnifiedTaskItem): Boolean {
+        if ((item.sourceKind == "note" || item.sourceKind == "automation") && isDeviceReadOnlyFs(item.deviceId)) {
+            return false
+        }
+        return true
+    }
+
+    fun canMutateAutomationState(item: UnifiedTaskItem): Boolean =
+        item.sourceKind != "automation" || !isDeviceReadOnlyFs(item.deviceId)
+
     fun toggleTaskDone(item: UnifiedTaskItem) {
+        if (!canMutateTaskCompletion(item)) {
+            parent.showBanner(L("该设备为只读，无法修改笔记或自动化任务完成状态", "This device is read-only; note and automation completion cannot be modified"))
+            return
+        }
         val nextDone = !item.done
         val payload = WorksIssueApi.buildToggleDonePayload(nextDone, item.execution?.resultSequence)
         mutateLocalIssues(item.deviceId) { list ->
@@ -831,6 +848,7 @@ class WorksStore(private val parent: LeverStore) {
                     commandId = UUID.randomUUID().toString().lowercase(),
                     agentId = agentId,
                     mode = mode,
+                    readOnly = isDeviceReadOnlyFs(deviceId),
                 )
                 LeverBridge.requestVoid(
                     "POST",

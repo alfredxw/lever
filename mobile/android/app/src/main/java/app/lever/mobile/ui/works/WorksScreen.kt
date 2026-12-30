@@ -2559,22 +2559,26 @@ internal fun BoundWorkTaskDetailSheet(
     val worksState by worksStore.state.collectAsState()
     val task = worksState.unifiedTasks.firstOrNull { it.compositeId == initialTask.compositeId } ?: initialTask
     val hostOnline = store.deviceById(task.deviceId)?.online == true
+    val canMutateCompletion = worksStore.canMutateTaskCompletion(task)
+    val canMutateAutomation = worksStore.canMutateAutomationState(task)
     TaskDetailModal(
         task = task,
         agents = state.feedRows.filter { it.device.id == task.deviceId },
         hostOnline = hostOnline,
         onDismiss = onDismiss,
-        onToggleDone = {
-            worksStore.toggleTaskDone(task)
-            onDismiss()
-        },
+        onToggleDone = if (canMutateCompletion) {
+            {
+                worksStore.toggleTaskDone(task)
+                onDismiss()
+            }
+        } else null,
         onAccept = if (task.boardStatus == "triage") {
             {
                 worksStore.updateIssue(task.deviceId, task.taskId, action = "accept", successBanner = L("已采纳进看板", "Accepted to board"))
                 onDismiss()
             }
         } else null,
-        onReturnToTodo = if (task.sourceKind != "automation" && (task.boardStatus in setOf("review", "done", "attention") || (task.done && !task.isArchived))) {
+        onReturnToTodo = if (canMutateCompletion && task.sourceKind != "automation" && (task.boardStatus in setOf("review", "done", "attention") || (task.done && !task.isArchived))) {
             {
                 worksStore.updateIssue(task.deviceId, task.taskId, action = "return_to_todo", successBanner = L("已退回待办", "Returned to To-Do"))
                 onDismiss()
@@ -2613,22 +2617,24 @@ internal fun BoundWorkTaskDetailSheet(
                 onDismiss()
             }
         } else null,
-        onToggleArchive = {
-            worksStore.updateIssue(
-                task.deviceId,
-                task.taskId,
-                archived = !task.isArchived,
-                successBanner = if (task.isArchived) L("已重新打开", "Reopened") else L("已归档", "Archived"),
-            )
-            onDismiss()
-        },
+        onToggleArchive = if (canMutateAutomation) {
+            {
+                worksStore.updateIssue(
+                    task.deviceId,
+                    task.taskId,
+                    archived = !task.isArchived,
+                    successBanner = if (task.isArchived) L("已重新打开", "Reopened") else L("已归档", "Archived"),
+                )
+                onDismiss()
+            }
+        } else null,
         onCancel = if (!task.isCompletedOrClosed && !task.isDecisionClosed && task.sourceKind != "automation") {
             {
                 worksStore.cancelIssue(task.deviceId, task.taskId)
                 onDismiss()
             }
         } else null,
-        onReopen = if (task.isDecisionClosed || task.isArchived || task.done) {
+        onReopen = if ((task.isDecisionClosed || task.isArchived || task.done) && canMutateAutomation && (!task.done || canMutateCompletion)) {
             {
                 worksStore.reopenIssue(task.deviceId, task.taskId)
                 onDismiss()
@@ -2662,7 +2668,7 @@ private fun TaskDetailModal(
     agents: List<AgentFeedRow>,
     hostOnline: Boolean,
     onDismiss: () -> Unit,
-    onToggleDone: () -> Unit,
+    onToggleDone: (() -> Unit)?,
     onAccept: (() -> Unit)?,
     onReturnToTodo: (() -> Unit)?,
     onUpdateContent: (title: String, body: String, project: String) -> Unit,
@@ -2672,7 +2678,7 @@ private fun TaskDetailModal(
     onUpdateLocalNote: (String) -> Unit,
     onSnoozeMinutes: (Int) -> Unit,
     onUnsnooze: (() -> Unit)?,
-    onToggleArchive: () -> Unit,
+    onToggleArchive: (() -> Unit)?,
     onCancel: (() -> Unit)? = null,
     onReopen: (() -> Unit)? = null,
     onDispatch: (agentId: String, mode: String?) -> Unit,
@@ -2988,7 +2994,7 @@ private fun TaskDetailModal(
                 }
                 if (onReopen != null) {
                     SmallFilterChip(L("重新打开", "Reopen"), true, onReopen)
-                } else {
+                } else if (onToggleDone != null) {
                     SmallFilterChip(if (task.done) L("标记未完成", "Mark Incomplete") else L("标记完成", "Mark Done"), false, onToggleDone)
                 }
                 if (onUnsnooze != null) {
@@ -3001,7 +3007,9 @@ private fun TaskDetailModal(
                 if (onCancel != null) {
                     SmallFilterChip(L("取消需求", "Cancel"), false, onCancel)
                 }
-                SmallFilterChip(if (task.isArchived) L("取消归档", "Unarchive") else L("归档", "Archive"), false, onToggleArchive)
+                if (onToggleArchive != null) {
+                    SmallFilterChip(if (task.isArchived) L("取消归档", "Unarchive") else L("归档", "Archive"), false, onToggleArchive)
+                }
             }
 
             if (task.isDecisionClosed && !task.decisionReason.isNullOrBlank()) {

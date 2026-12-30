@@ -656,6 +656,17 @@ final class WorksStore {
         }
         return cachedAccess[device]?.readOnlyFs != true
     }
+    func canMutateTaskCompletion(_ task: BoardTask) -> Bool {
+        guard canEditWorks(task.deviceId) else { return false }
+        if task.record == "note" || task.record == "automation" {
+            return canEditNotes(task.deviceId)
+        }
+        return true
+    }
+    func canMutateAutomationState(_ task: BoardTask) -> Bool {
+        guard canEditWorks(task.deviceId) else { return false }
+        return task.record != "automation" || canEditNotes(task.deviceId)
+    }
     func isAdmin(_ device: String) -> Bool { level(device) == "admin" }
     func isOnline(_ device: String) -> Bool { self.device(device)?.online == true && !unreachable.contains(device) }
 
@@ -3800,6 +3811,7 @@ final class WorksStore {
         if !trimmedNote.isEmpty { body["note"] = .string(trimmedNote) }
         if let wc = workingCopyId, !wc.isEmpty { body["workingCopyId"] = .string(wc) }
         if let selectionJSON { body["selection"] = selectionJSON }
+        if !canEditNotes(task.deviceId) { body["readOnly"] = .bool(true) }
         if task.record == "note", let noteId = task.noteId {
             await flushAndSyncNote(task.deviceId, noteId)
             let saved = await reloadNote(task.deviceId, noteId)

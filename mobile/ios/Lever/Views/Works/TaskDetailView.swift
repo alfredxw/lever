@@ -32,6 +32,8 @@ struct TaskDetailView: View {
         works.boardTasks(task.deviceId).first { $0.taskId == task.taskId } ?? task
     }
     private var editable: Bool { works.canEditWorks(task.deviceId) }
+    private var canToggleCompletion: Bool { works.canMutateTaskCompletion(current) }
+    private var canMutateAutomationState: Bool { works.canMutateAutomationState(current) }
     private var online: Bool { works.isOnline(task.deviceId) }
     private var workItem: Issue? { works.workItem(task.deviceId, task.taskId) }
     private var allDay: String { works.allDayTime(for: task.deviceId) }
@@ -826,7 +828,7 @@ struct TaskDetailView: View {
                     }
 
                 case .review:
-                    if editable {
+                    if editable && canToggleCompletion {
                         LiquidGlassProminentButton(title: L("验收完成", "Approve & Done"), systemImage: "checkmark.circle.fill", size: .md, fullWidth: true) {
                             works.setDone(current, true)
                             dismiss()
@@ -846,7 +848,7 @@ struct TaskDetailView: View {
                             jumpToChat(ex)
                         }
                     }
-                    if editable {
+                    if editable && canToggleCompletion {
                         LiquidGlassCapsuleButton(title: L("标记完成", "Mark Done"), systemImage: "checkmark", size: .md) {
                             works.setDone(current, true)
                             dismiss()
@@ -854,14 +856,14 @@ struct TaskDetailView: View {
                     }
 
                 case .done:
-                    if editable {
+                    if editable && canToggleCompletion {
                         LiquidGlassCapsuleButton(title: L("重新打开任务", "Reopen Task"), systemImage: "arrow.uturn.backward", size: .md, fullWidth: true) {
                             works.setDone(current, false)
                         }
                     }
 
                 case .closed:
-                    if editable {
+                    if editable && canMutateAutomationState {
                         LiquidGlassCapsuleButton(title: L("取消归档", "Unarchive"), systemImage: "arrow.uturn.backward", size: .md, fullWidth: true) {
                             works.applyWorkflowWithUndo(current, action: "reopen")
                         }
@@ -874,13 +876,15 @@ struct TaskDetailView: View {
                                 dispatching = true
                             }
                         }
-                        LiquidGlassIconButton(
-                            systemImage: "checkmark",
-                            accessibilityLabel: L("标记完成", "Mark Done"),
-                            size: 40
-                        ) {
-                            works.setDone(current, true)
-                            dismiss()
+                        if canToggleCompletion {
+                            LiquidGlassIconButton(
+                                systemImage: "checkmark",
+                                accessibilityLabel: L("标记完成", "Mark Done"),
+                                size: 40
+                            ) {
+                                works.setDone(current, true)
+                                dismiss()
+                            }
                         }
                     }
                 }

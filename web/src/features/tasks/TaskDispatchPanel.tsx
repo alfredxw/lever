@@ -128,6 +128,8 @@ export function TaskDispatchPanel({
   const [includeDefaultNote, setIncludeDefaultNote] = useState(true);
   const [readOnly, setReadOnly] = useState(false);
   const [createWorktree, setCreateWorktree] = useState(false);
+  const hostReadOnly = host.isRemote && Boolean(host.node?.readOnlyFs);
+  const effectiveReadOnly = hostReadOnly || readOnly;
   const [overridesOpen, setOverridesOpen] = useState(false);
   const [localGlobalOpen, setLocalGlobalOpen] = useState(false);
   const [saveAsSourceDefault, setSaveAsSourceDefault] = useState(false);
@@ -255,11 +257,11 @@ export function TaskDispatchPanel({
         try {
           await onDispatch({
             agentId: agent.id,
-            workingCopyId: createWorktree ? undefined : copyId,
-            createWorktree: createWorktree || undefined,
+            workingCopyId: !hostReadOnly && createWorktree ? undefined : copyId,
+            createWorktree: !hostReadOnly && createWorktree ? true : undefined,
             mode,
             includeDefaultNote: hasGlobalNote ? includeDefaultNote : undefined,
-            readOnly: readOnly || undefined,
+            readOnly: effectiveReadOnly || undefined,
             selection: modelOverride
               ? {
                   provider: selection.provider,
@@ -592,10 +594,10 @@ export function TaskDispatchPanel({
                     variant="segmented"
                     aria-labelledby={permGroupId}
                     className="w-full flex-wrap"
-                    value={readOnly ? "read_only" : "default"}
-                    disabled={sending}
+                    value={effectiveReadOnly ? "read_only" : "default"}
+                    disabled={sending || hostReadOnly}
                     onValueChange={(val) => {
-                      if (val) setReadOnly(val === "read_only");
+                      if (val && !hostReadOnly) setReadOnly(val === "read_only");
                     }}
                   >
                     <ToggleGroupItem value="default" className="flex-1">
@@ -607,7 +609,7 @@ export function TaskDispatchPanel({
                   </ToggleGroup>
                 </div>
 
-                {!noteContext && (
+                {!noteContext && !hostReadOnly && (
                   <div className="flex items-center justify-between gap-2">
                     <Label
                       htmlFor={worktreeSwitchId}

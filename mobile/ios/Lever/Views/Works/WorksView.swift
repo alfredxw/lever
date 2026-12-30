@@ -2730,19 +2730,22 @@ private struct BoardTaskRowView: View {
                         }
                     }
                 }
-                if task.status != .done && task.status != .closed {
-                    Button {
-                        works.setDone(task, true)
-                    } label: {
-                        Label(L("标记完成", "Mark Done"), systemImage: "checkmark.circle")
+                if works.canMutateTaskCompletion(task) {
+                    if task.status != .done && task.status != .closed {
+                        Button {
+                            works.setDone(task, true)
+                        } label: {
+                            Label(L("标记完成", "Mark Done"), systemImage: "checkmark.circle")
+                        }
+                    } else if task.status == .done {
+                        Button {
+                            works.setDone(task, false)
+                        } label: {
+                            Label(L("重新打开", "Reopen"), systemImage: "arrow.uturn.backward")
+                        }
                     }
-                } else if task.status == .done {
-                    Button {
-                        works.setDone(task, false)
-                    } label: {
-                        Label(L("重新打开", "Reopen"), systemImage: "arrow.uturn.backward")
-                    }
-                } else if task.status == .closed {
+                }
+                if task.status == .closed && works.canMutateAutomationState(task) {
                     Button {
                         works.applyWorkflowWithUndo(task, action: "reopen")
                     } label: {
@@ -2759,7 +2762,7 @@ private struct BoardTaskRowView: View {
                         Label(L("顺延至明天", "Postpone to Tomorrow"), systemImage: "calendar.badge.plus")
                     }
                 }
-                if task.status != .closed && task.status != .done {
+                if task.status != .closed && task.status != .done && works.canMutateAutomationState(task) {
                     Divider()
                     Button(role: .destructive) {
                         works.applyWorkflowWithUndo(task, action: "close")
@@ -2773,7 +2776,7 @@ private struct BoardTaskRowView: View {
 
     @ViewBuilder
     private var statusToggleButton: some View {
-        let canToggleDone = editable && [.todo, .review, .done].contains(task.status)
+        let canToggleDone = works.canMutateTaskCompletion(task) && [.todo, .review, .done].contains(task.status)
         if canToggleDone {
             Button {
                 Haptics.light()
