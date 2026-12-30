@@ -6,6 +6,7 @@ import android.util.Base64
 import android.util.Log
 import androidx.compose.runtime.Immutable
 import app.lever.mobile.core.CoreEvent
+import app.lever.mobile.core.CoreWriteResult
 import app.lever.mobile.core.LeverBridge
 import app.lever.mobile.core.LeverCoreException
 import app.lever.mobile.core.db.AppDatabase
@@ -274,6 +275,10 @@ class LeverStore(context: Context) {
     private val localClearedCursors = mutableMapOf<String, Long>()
     private val localRestoreBase = mutableMapOf<String, Long>()
     private val localPinOverrides = mutableMapOf<String, LocalPinOverride>()
+    private val syncOutboxByDevice = mutableMapOf<String, MutableList<SyncOutboxMutation>>()
+    private val lastAckedMutationIdByDevice = mutableMapOf<String, Long>()
+    private var nextSyncMutationId: Long = 1L
+    private val inFlightOutboxFlushDevices = mutableSetOf<String>()
     private val pendingReadSyncByDevice = mutableMapOf<String, MutableMap<String, Long>>()
     private val pendingClearSyncByDevice = mutableMapOf<String, MutableMap<String, Long>>()
     private val pendingPinSyncByDevice = mutableMapOf<String, MutableMap<String, Long>>()
@@ -520,6 +525,9 @@ class LeverStore(context: Context) {
         val cachedDrafts = db.loadKV<Map<String, ComposerDraft>>("composer_drafts").orEmpty()
         val cachedUsage = db.loadKV<Map<String, DeviceUsageOverview>>("usage_overview_by_device").orEmpty()
         val cachedCursors = db.loadKV<Map<String, SyncCursor>>("sync_cursor_by_device").orEmpty()
+        val cachedLastAcked = db.loadKV<Map<String, Long>>("last_acked_mutation_by_device").orEmpty()
+        val lastIssuedId = db.loadKV<Long>("last_issued_mutation_id") ?: 0L
+        val cachedOutbox = db.loadAllSyncMutations()
         val cachedCloudStatus = db.loadKV<CloudStatusResponse>("cloud_status_snapshot")
 
         localReadCursors.putAll(cachedLocalRead)
@@ -528,6 +536,14 @@ class LeverStore(context: Context) {
         localPinOverrides.putAll(cachedPinOverrides)
         failedSendCommandIds.putAll(cachedFailedSendIds)
         syncCursorByDevice.putAll(cachedCursors)
+        lastAckedMutationIdByDevice.putAll(cachedLastAcked)
+        var maxMutId = maxOf(lastIssuedId, lastAckedMutationIdByDevice.values.maxOrNull() ?: 0L)
+        for (mut in cachedOutbox) {
+            syncOutboxByDevice.getOrPut(mut.deviceId) { mutableListOf() }.add(mut)
+            if (mut.id > maxMutId) maxMutId = mut.id
+        }
+        nextSyncMutationId = maxOf(nextSyncMutationId, maxMutId + 1L)
+        migrateLegacyKVToSyncOutboxIfNeeded()
 
         for (dev in cachedDevices.filter { (it.role == "workstation" || it.role == "executor") && !it.revoked }) {
             val recs = db.loadAllRecords("index:${dev.id}")
@@ -933,13 +949,18 @@ class LeverStore(context: Context) {
             if (idx >= 0) {
                 foundSession = true
                 val prevCleared = currentRecords[idx].clearedSequence ?: 0L
-                if (seq > prevCleared) {
-                    val updated = currentRecords[idx].copy(clearedSequence = seq)
+                val unreadSeq = currentRecords[idx].unreadSequence ?: 0L
+                val prevRead = currentRecords[idx].readSequence ?: 0L
+                if (seq > prevCleared || unreadSeq > prevRead) {
+                    val updated = currentRecords[idx].copy(
+                        clearedSequence = maxOf(seq, prevCleared),
+                        readSequence = maxOf(prevRead, unreadSeq),
+                    )
                     val mutable = currentRecords.toMutableList()
                     mutable[idx] = updated
                     indexByDevice[deviceId] = mutable
                     indexChanged = true
-                    recordedCleared = seq
+                    recordedCleared = maxOf(seq, prevCleared)
                     scope.launch { db.upsertRecords("index:$deviceId", listOf(updated)) }
                 } else {
                     recordedCleared = prevCleared
@@ -2117,6 +2138,8 @@ class LeverStore(context: Context) {
         val clearedRemoved = localClearedCursors.keys.removeAll { it.startsWith(colonPrefix) }
         val restoreRemoved = localRestoreBase.keys.removeAll { it.startsWith(colonPrefix) }
         val pinRemoved = localPinOverrides.keys.removeAll { it.startsWith(colonPrefix) }
+        syncOutboxByDevice.remove(deviceId)
+        val ackedRemoved = lastAckedMutationIdByDevice.remove(deviceId) != null
         val failedSendRemoved = failedSendCommandIds.keys.removeAll { it.startsWith(pipePrefix) }
         val cursorRemoved = syncCursorByDevice.remove(deviceId) != null
         pendingReadSyncByDevice.remove(deviceId)
@@ -2130,6 +2153,7 @@ class LeverStore(context: Context) {
         if (clearedRemoved) db.saveKV("local_cleared_cursors", localClearedCursors.toMap())
         if (restoreRemoved) db.saveKV("local_restore_base", localRestoreBase.toMap())
         if (pinRemoved) db.saveKV("local_pin_overrides", localPinOverrides.toMap())
+        if (ackedRemoved) db.saveKV("last_acked_mutation_by_device", HashMap(lastAckedMutationIdByDevice))
         if (failedSendRemoved) db.saveKV("failed_send_command_ids", failedSendCommandIds.toMap())
         if (cursorRemoved) db.saveKV("sync_cursor_by_device", HashMap(syncCursorByDevice))
         db.deleteDeviceAll(deviceId)
@@ -2185,6 +2209,12 @@ class LeverStore(context: Context) {
         reachedStartMainKeys.removeAll { it.startsWith(pipePrefix) }
         liveProgress.clearDevice(deviceId)
         val pinRemoved = localPinOverrides.keys.removeAll { it.startsWith(colonPrefix) }
+        if (syncOutboxByDevice.remove(deviceId) != null) {
+            db.deleteDeviceSyncMutations(deviceId)
+        }
+        if (lastAckedMutationIdByDevice.remove(deviceId) != null) {
+            db.saveKV("last_acked_mutation_by_device", HashMap(lastAckedMutationIdByDevice))
+        }
         pendingPinSyncByDevice.remove(deviceId)
         pinReconcileBackoffMs.keys.removeAll { it.startsWith(colonPrefix) }
         if (pinRemoved) db.saveKV("local_pin_overrides", localPinOverrides.toMap())
@@ -2274,6 +2304,9 @@ class LeverStore(context: Context) {
         localClearedCursors.clear()
         localRestoreBase.clear()
         localPinOverrides.clear()
+        syncOutboxByDevice.clear()
+        lastAckedMutationIdByDevice.clear()
+        inFlightOutboxFlushDevices.clear()
         pendingReadSyncByDevice.clear()
         pendingClearSyncByDevice.clear()
         pendingPinSyncByDevice.clear()
@@ -2586,15 +2619,27 @@ class LeverStore(context: Context) {
                 val cachedHosts = _state.value.hostDevices
                 val forceFullOverview = !silent && forceReconnect
 
+                // Start the visible conversation before a slow Host can block the outbox.
+                if (cachedSpacePath != null && cachedHosts.isNotEmpty()) refreshVisibleConversation()
+
+                // Order writes before their own overview, without blocking other hosts.
+                suspend fun refreshHost(deviceId: String, path: String): Boolean {
+                    if (rev != workspaceRevision) return false
+                    if (!syncOutboxByDevice[deviceId].isNullOrEmpty()) {
+                        flushSyncOutbox(deviceId)
+                        if (rev != workspaceRevision) return false
+                    }
+                    return syncDeviceIndex(deviceId, path, forceFull = forceFullOverview)
+                }
+
                 // On warm refreshes, fan out per-host index syncs in parallel with
                 // /api/me + /devices so healthy LAN hosts render immediately without
                 // blocking behind an offline host or directory probe.
                 val warmSyncJobs = mutableMapOf<String, kotlinx.coroutines.Deferred<Boolean>>()
                 if (cachedSpacePath != null && cachedHosts.isNotEmpty()) {
-                    refreshVisibleConversation()
                     for (host in cachedHosts) {
                         warmSyncJobs[host.id] = scope.async {
-                            val ok = syncDeviceIndex(host.id, cachedSpacePath, forceFull = forceFullOverview)
+                            val ok = refreshHost(host.id, cachedSpacePath)
                             if (ok && rev == workspaceRevision) rebuildProjections()
                             ok
                         }
@@ -2674,7 +2719,7 @@ class LeverStore(context: Context) {
                     hosts.map { host ->
                         val existingWarm = if (cachedSpacePath == spacePath) warmSyncJobs[host.id] else null
                         existingWarm ?: async {
-                            val ok = syncDeviceIndex(host.id, spacePath, forceFull = forceFullOverview)
+                            val ok = refreshHost(host.id, spacePath)
                             if (ok && hosts.size > 1 && rev == workspaceRevision) rebuildProjections()
                             ok
                         }
@@ -3026,6 +3071,7 @@ class LeverStore(context: Context) {
             try {
                 val initialRows = indexByDevice[deviceId].orEmpty()
                 val preAwaitTouch = realtimeSessionTouchSeq[deviceId] ?: 0L
+                val startingAck = lastAckedMutationIdByDevice[deviceId] ?: 0L
                 var overviewPath = "$spacePath/nodes/$deviceId/overview?progress=1"
                 val prevCursor = syncCursorByDevice[deviceId]
                 if (!forceFull && initialRows.isNotEmpty() && prevCursor != null && prevCursor.epoch.isNotBlank() && prevCursor.sequence > 0L) {
@@ -3037,6 +3083,14 @@ class LeverStore(context: Context) {
                 val fromCache = resp.fromCache
                 // Re-read LATEST in-memory rows AFTER network await to avoid pre-await RMW races.
                 val latestPrevRows = indexByDevice[deviceId].orEmpty()
+                if (fromCache && (latestPrevRows.isNotEmpty() || prevCursor != null || index.incremental == true)) {
+                    return@withLock false
+                }
+                if (prevCursor != null && index.syncCursor != null && index.syncCursor.epoch == prevCursor.epoch &&
+                    index.syncCursor.sequence < prevCursor.sequence) return@withLock false
+                if ((lastAckedMutationIdByDevice[deviceId] ?: 0L) > maxOf(startingAck, index.lastMutationId ?: 0L)) {
+                    return@withLock false
+                }
                 val latestByKey = latestPrevRows.associateBy { "${it.kind}:${it.id}" }
 
                 val dbEpochChanged = !fromCache &&
@@ -3080,7 +3134,20 @@ class LeverStore(context: Context) {
                                 val keepSet = keep.toHashSet()
                                 byKey.entries.removeAll { it.value.kind == "session" && it.value.id !in keepSet }
                             }
-                            index.toRecords().forEach { byKey["${it.kind}:${it.id}"] = it }
+                            index.toRecords().forEach { rec ->
+                                val key = "${rec.kind}:${rec.id}"
+                                val existing = byKey[key]
+                                if (rec.kind == "session" &&
+                                    existing != null &&
+                                    (existing.syncSeq ?: 0L) > 0L &&
+                                    (rec.syncSeq ?: 0L) > 0L &&
+                                    (rec.syncSeq ?: 0L) < (existing.syncSeq ?: 0L)
+                                ) {
+                                    // Monotonic per-entity sequence guard.
+                                } else {
+                                    byKey[key] = rec
+                                }
+                            }
                             byKey.values.toList()
                         }
                     } else {
@@ -3152,6 +3219,7 @@ class LeverStore(context: Context) {
                     for (resolvedId in prevPendingReqIds - nextPendingIds) {
                         LiveProgressNotifier.cancelNotificationsForRequest(appContext, deviceId, requestId = resolvedId)
                     }
+                    reconcileSyncOutboxAfterOverview(deviceId, records, index.lastMutationId)
                     reconcileReadState(deviceId, records)
                     reconcileClearedState(deviceId, records)
                     reconcilePinOverrides(deviceId, records)
@@ -3962,6 +4030,80 @@ class LeverStore(context: Context) {
         }
     }
 
+    suspend fun fetchSecretProviders(deviceId: String): SecretProvidersResponse? {
+        val space = _state.value.spacePath ?: return null
+        if (!hasNativeOwner(deviceId)) return null
+        return try {
+            LeverBridge.request<SecretProvidersResponse>("GET", "$space/nodes/$deviceId/settings/secrets")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    suspend fun createEphemeralSecret(
+        deviceId: String,
+        chatId: String?,
+        sessionId: String?,
+        name: String?,
+        source: String?,
+        value: String,
+    ): Result<MessageReference> {
+        val space = _state.value.spacePath ?: return Result.failure(LeverCoreException.Message(L("安全凭据需在线直传宿主机", "Secrets require an online host connection")))
+        if (!hasNativeOwner(deviceId)) {
+            return Result.failure(LeverCoreException.Message(L("安全凭据需在线直传宿主机", "Secrets require an online host connection")))
+        }
+        val targetOnline = _state.value.devices.firstOrNull { it.id == deviceId }?.online != false
+        if (!targetOnline) {
+            return Result.failure(LeverCoreException.Message(L("宿主机离线，安全凭据暂不支持离线排队", "Host is offline; new secrets cannot be queued offline")))
+        }
+        return try {
+            val body = CreateEphemeralSecretRequest(
+                chatId = chatId?.trim()?.takeIf { it.isNotEmpty() },
+                sessionId = sessionId?.trim()?.takeIf { it.isNotEmpty() },
+                name = name?.trim()?.takeIf { it.isNotEmpty() },
+                source = source,
+                value = value,
+            )
+            Result.success(
+                LeverBridge.requestTyped<CreateEphemeralSecretRequest, MessageReference>(
+                    "POST",
+                    "$space/nodes/$deviceId/secrets/ephemeral",
+                    body,
+                ),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    suspend fun revokeStagedSecret(deviceId: String, secretId: String) {
+        val space = _state.value.spacePath ?: return
+        if (!hasNativeOwner(deviceId) || secretId.isBlank()) return
+        try {
+            LeverBridge.requestVoid("DELETE", "$space/nodes/$deviceId/secrets/ephemeral/${enc(secretId)}")
+        } catch (_: Throwable) {
+        }
+    }
+
+    suspend fun revokeSessionSecret(deviceId: String, sessionId: String, secretId: String): Result<Unit> {
+        val space = _state.value.spacePath ?: return Result.failure(LeverCoreException.Message(L("尚未连接宿主机", "Host not connected")))
+        if (!hasNativeOwner(deviceId) || sessionId.isBlank() || secretId.isBlank()) {
+            return Result.failure(LeverCoreException.Message(L("尚未连接宿主机", "Host not connected")))
+        }
+        return try {
+            LeverBridge.requestVoid("DELETE", "$space/nodes/$deviceId/sessions/${enc(sessionId)}/secrets/${enc(secretId)}")
+            Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
     suspend fun uploadAttachmentFile(
         deviceId: String,
         chatId: String?,
@@ -4404,14 +4546,24 @@ class LeverStore(context: Context) {
             chatId = chatId,
             runId = runId,
         )
+        val topic = _state.value.activeTopicRoute?.takeIf {
+            it.deviceId == deviceId && it.chatId == chatId && it.isPrivate == isPrivate
+        }
         scope.launch {
-            runCatching {
+            try {
                 submitCommand(intent, space)
-                val tid = _state.value.activeTopicRoute?.topicId
-                if (tid != null) refreshTopic(deviceId, chatId, isPrivate, tid)
-                else refreshChat(deviceId, chatId, isPrivate)
-                refreshAll(silent = true)
-            }.onFailure { showBanner(it.message ?: L("操作失败", "Action failed")) }
+            } catch (failure: Throwable) {
+                if (failure is CancellationException) throw failure
+                if (kind != "stop" || failure !is LeverCoreException.ConnectionLost) {
+                    showBanner(failure.message ?: L("操作失败", "Action failed"))
+                    return@launch
+                }
+                // Receipt lookup failed too. Only refresh, never repeat the stop.
+                showBanner(L("暂时无法确认任务是否已停止，正在同步状态", "Stop unconfirmed. Refreshing task status…"))
+            }
+            if (topic != null) refreshTopic(deviceId, chatId, isPrivate, topic.topicId)
+            else refreshChat(deviceId, chatId, isPrivate)
+            refreshAll(silent = true)
         }
     }
 
@@ -4626,6 +4778,427 @@ class LeverStore(context: Context) {
         markSessionsRead(deviceId, listOf(ReadMark(sid, maxOf(unreadSeq, 1L))))
     }
 
+    private fun deviceSupportsSyncV2(deviceId: String): Boolean =
+        _state.value.devices.firstOrNull { it.id == deviceId }?.node?.supportsSyncV2 == true
+
+    private fun outboxMutation(deviceId: String, entityKey: String): SyncOutboxMutation? =
+        syncOutboxByDevice[deviceId]?.lastOrNull { it.entityKey == entityKey }
+
+    private fun enqueueSyncMutation(
+        deviceId: String,
+        kind: String,
+        sessionId: String,
+        sequence: Long? = null,
+        pinnedAt: Long? = null,
+        markRead: Boolean? = null,
+    ): SyncOutboxMutation {
+        val group = when (kind) {
+            "read", "unread" -> "read"
+            "clear", "restore" -> "clear"
+            "pin" -> "pin"
+            else -> kind
+        }
+        val entityKey = "$group:$sessionId"
+        val nextId = maxOf(nextSyncMutationId, (lastAckedMutationIdByDevice[deviceId] ?: 0L) + 1L)
+        nextSyncMutationId = nextId + 1L
+        val nowSec = System.currentTimeMillis() / 1000.0
+        val mut = SyncOutboxMutation(
+            id = nextId,
+            deviceId = deviceId,
+            entityKey = entityKey,
+            kind = kind,
+            sessionId = sessionId,
+            sequence = sequence,
+            pinnedAt = pinnedAt,
+            markRead = markRead,
+            state = "pending",
+            attempts = 0,
+            lastError = "",
+            createdAt = nowSec,
+            updatedAt = nowSec,
+        )
+        val list = syncOutboxByDevice.getOrPut(deviceId) { mutableListOf() }
+        list.removeAll { it.entityKey == entityKey }
+        list.add(mut)
+        list.sortBy { it.id }
+        scope.launch { db.upsertSyncMutation(mut) }
+        return mut
+    }
+
+    private suspend fun migrateLegacyKVToSyncOutboxIfNeeded() {
+        var migrated = false
+        for ((key, seq) in localReadCursors.toMap()) {
+            if (seq <= 0L) continue
+            val colon = key.indexOf(':')
+            if (colon <= 0) continue
+            val devId = key.substring(0, colon)
+            val sid = key.substring(colon + 1)
+            if (outboxMutation(devId, "read:$sid") == null) {
+                enqueueSyncMutation(devId, "read", sid, sequence = seq)
+                migrated = true
+            }
+        }
+        for ((key, seq) in localClearedCursors.toMap()) {
+            val colon = key.indexOf(':')
+            if (colon <= 0) continue
+            val devId = key.substring(0, colon)
+            val sid = key.substring(colon + 1)
+            if (outboxMutation(devId, "clear:$sid") == null) {
+                if (seq == 0L) {
+                    enqueueSyncMutation(devId, "restore", sid, sequence = 0L)
+                } else {
+                    enqueueSyncMutation(devId, "clear", sid, sequence = seq, markRead = true)
+                }
+                migrated = true
+            }
+        }
+        for ((key, ov) in localPinOverrides.toMap()) {
+            val colon = key.indexOf(':')
+            if (colon <= 0) continue
+            val devId = key.substring(0, colon)
+            val sid = key.substring(colon + 1)
+            if (outboxMutation(devId, "pin:$sid") == null) {
+                enqueueSyncMutation(devId, "pin", sid, pinnedAt = ov.pinnedAt)
+                migrated = true
+            }
+        }
+        if (migrated || localReadCursors.isNotEmpty() || localClearedCursors.isNotEmpty() || localRestoreBase.isNotEmpty() || localPinOverrides.isNotEmpty()) {
+            localReadCursors.clear()
+            localClearedCursors.clear()
+            localRestoreBase.clear()
+            localPinOverrides.clear()
+            db.saveKV("local_read_cursors", emptyMap<String, Long>())
+            db.saveKV("local_cleared_cursors", emptyMap<String, Long>())
+            db.saveKV("local_restore_base", emptyMap<String, Long>())
+            db.saveKV("local_pin_overrides", emptyMap<String, LocalPinOverride>())
+        }
+    }
+
+    private fun rejectionBannerText(reason: String?): String? = when (reason) {
+        "new_activity" -> L("有新回复，已保留该会话", "New reply received. The conversation was kept.")
+        "protected_attention" -> L("此会话有待处理的决策通知或异常，暂不支持清理", "Cannot clear sessions with unresolved attention items")
+        "active_run" -> L("运行中的会话或话题暂不支持清理", "Cannot clear running sessions or topics")
+        "pending_request" -> L("有待审批或待回答请求的会话暂不支持清理", "Cannot clear sessions with pending requests")
+        "pinned" -> L("已置顶的会话暂不支持清理", "Cannot clear pinned sessions")
+        "manual_unread" -> L("已标为未读的会话暂不支持清理", "Cannot clear manually unread sessions")
+        else -> null
+    }
+
+    private suspend fun flushSyncOutbox(deviceId: String) {
+        if (!_state.value.isPaired || deviceId.isBlank() || !hasNativeOwner(deviceId)) return
+        if (!inFlightOutboxFlushDevices.add(deviceId)) return
+        try {
+            val revision = workspaceRevision
+            while (_state.value.isPaired && revision == workspaceRevision) {
+                val nowSec = System.currentTimeMillis() / 1000.0
+                val isOnline = _state.value.devices.firstOrNull { it.id == deviceId }?.online == true
+                val batch = syncOutboxByDevice[deviceId].orEmpty().nextSyncBatch(isOnline, nowSec)
+                if (batch.isEmpty()) return
+                val batchIds = batch.map { it.id }
+
+                if (deviceSupportsSyncV2(deviceId)) {
+                    val reqJson = LeverJson.encodeToString(
+                        SyncMutationsRequest(mutations = batch.map { it.toPayload() }),
+                    )
+                    var fallbackLegacy = false
+                    try {
+                        when (
+                            val res = LeverBridge.requestWrite<SyncMutationsResponse>(
+                                method = "POST",
+                                path = "/api/nodes/${enc(deviceId)}/sync/mutations",
+                                bodyJson = reqJson,
+                            )
+                        ) {
+                            is CoreWriteResult.Committed -> {
+                                val resp = res.value
+                                if (revision != workspaceRevision || resp.lastMutationId < batch.last().id) return
+                                val previousAck = lastAckedMutationIdByDevice[deviceId] ?: 0L
+                                val ackId = maxOf(previousAck, resp.lastMutationId)
+                                if (ackId > previousAck) {
+                                    lastAckedMutationIdByDevice[deviceId] = ackId
+                                    db.saveKV("last_acked_mutation_by_device", HashMap(lastAckedMutationIdByDevice))
+                                }
+                                syncOutboxByDevice[deviceId]?.let { list ->
+                                    if (list.removeAll { it.id <= ackId }) {
+                                        if (list.isEmpty()) syncOutboxByDevice.remove(deviceId)
+                                        db.deleteSyncMutationsThrough(deviceId, ackId)
+                                    }
+                                }
+                                applyCommittedSyncMutationsOptimistically(deviceId, batch.filter { it.id > previousAck }, resp.results)
+                                resp.results.firstOrNull { it.status == "rejected" }?.let { rej ->
+                                    rejectionBannerText(rej.reason)?.let { showBanner(it) }
+                                }
+                                rebuildProjections()
+                                continue
+                            }
+                            CoreWriteResult.QueuedInDropbox -> {
+                                markOutboxMutations(deviceId, batchIds, state = "dropbox", attemptsDelta = 0, lastError = "")
+                                return
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        if (t is LeverCoreException.Http && (t.status == 404 || t.status == 405)) {
+                            fallbackLegacy = true
+                        } else {
+                            markOutboxMutations(deviceId, batchIds, state = "pending", attemptsDelta = 1, lastError = t.message.orEmpty())
+                            return
+                        }
+                    }
+                    if (!fallbackLegacy) continue
+                }
+
+                if (!flushLegacySyncOutboxBatch(deviceId, batch)) return
+            }
+        } finally {
+            inFlightOutboxFlushDevices.remove(deviceId)
+        }
+    }
+
+    private suspend fun markOutboxMutations(
+        deviceId: String,
+        ids: List<Long>,
+        state: String,
+        attemptsDelta: Int,
+        lastError: String,
+    ) {
+        val idSet = ids.toHashSet()
+        val nowSec = System.currentTimeMillis() / 1000.0
+        syncOutboxByDevice[deviceId]?.let { list ->
+            for (i in list.indices) {
+                if (list[i].id in idSet) {
+                    list[i] = list[i].copy(
+                        state = state,
+                        attempts = list[i].attempts + attemptsDelta,
+                        lastError = lastError,
+                        updatedAt = nowSec,
+                    )
+                }
+            }
+        }
+        db.updateSyncMutationsState(deviceId, ids, state, attemptsDelta, lastError)
+    }
+
+    private suspend fun applyCommittedSyncMutationsOptimistically(
+        deviceId: String,
+        batch: List<SyncOutboxMutation>,
+        results: List<SyncMutationResult>,
+    ) {
+        val current = indexByDevice[deviceId] ?: return
+        val resultById = results.associateBy { it.id }
+        val mutable = current.toMutableList()
+        val changed = mutableListOf<ArchiveRecord>()
+        val nowMs = System.currentTimeMillis()
+        for (mut in batch) {
+            if (resultById[mut.id]?.status != "applied") continue
+            val idx = mutable.indexOfFirst { it.kind == "session" && it.id == mut.sessionId }
+            if (idx < 0) continue
+            val prev = mutable[idx]
+            val next = when (mut.kind) {
+                "read" -> {
+                    val target = minOf(mut.sequence ?: 0L, prev.unreadSequence ?: (mut.sequence ?: 0L))
+                    prev.copy(
+                        readSequence = maxOf(prev.readSequence ?: 0L, target),
+                        readAt = maxOf(prev.readAt ?: 0L, nowMs),
+                        manualUnreadSequence = null,
+                    )
+                }
+                "unread" -> prev.copy(
+                    manualUnreadSequence = maxOf(prev.unreadSequence ?: 0L, 1L),
+                    clearedSequence = null,
+                )
+                "clear" -> {
+                    val seq = maxOf(mut.sequence ?: 1L, 1L)
+                    if ((prev.unreadSequence ?: 0L) > seq) continue
+                    prev.copy(
+                        clearedSequence = maxOf(prev.clearedSequence ?: 0L, seq),
+                        readSequence = maxOf(prev.readSequence ?: 0L, prev.unreadSequence ?: 0L),
+                        readAt = maxOf(prev.readAt ?: 0L, nowMs),
+                        manualUnreadSequence = if (mut.markRead == true) null else prev.manualUnreadSequence,
+                    )
+                }
+                "restore" -> prev.copy(clearedSequence = null)
+                "pin" -> prev.copy(pinnedAt = mut.pinnedAt?.takeIf { it > 0L })
+                else -> prev
+            }
+            if (next != prev) {
+                mutable[idx] = next
+                changed.add(next)
+            }
+        }
+        if (changed.isNotEmpty()) {
+            indexByDevice[deviceId] = mutable
+            db.upsertRecords("index:$deviceId", changed)
+        }
+    }
+
+    private suspend fun flushLegacySyncOutboxBatch(deviceId: String, batch: List<SyncOutboxMutation>): Boolean {
+        val readMarks = mutableListOf<ReadMark>()
+        val clearMarks = mutableListOf<ClearMark>()
+        val pinMarks = mutableListOf<PinMark>()
+        for (mut in batch) {
+            when (mut.kind) {
+                "read" -> mut.sequence?.takeIf { it > 0L }?.let { readMarks.add(ReadMark(mut.sessionId, it)) }
+                "clear" -> {
+                    val seq = maxOf(mut.sequence ?: 1L, 1L)
+                    if (mut.markRead == true) readMarks.add(ReadMark(mut.sessionId, seq))
+                    clearMarks.add(ClearMark(mut.sessionId, seq, mut.markRead))
+                }
+                "restore" -> clearMarks.add(ClearMark(mut.sessionId, 0L))
+                "pin" -> pinMarks.add(PinMark(mut.sessionId, mut.pinnedAt ?: 0L))
+            }
+        }
+        var anyDropbox = false
+        try {
+            if (readMarks.isNotEmpty()) {
+                val payload = LeverJson.encodeToString(buildJsonObject { put("items", LeverJson.encodeToJsonElement(readMarks)) })
+                val res = LeverBridge.requestWrite<kotlinx.serialization.json.JsonElement>("POST", "/api/nodes/${enc(deviceId)}/sessions/read", payload)
+                if (res is CoreWriteResult.QueuedInDropbox) anyDropbox = true
+            }
+            if (clearMarks.isNotEmpty()) {
+                val payload = LeverJson.encodeToString(buildJsonObject { put("items", LeverJson.encodeToJsonElement(clearMarks)) })
+                val res = LeverBridge.requestWrite<kotlinx.serialization.json.JsonElement>("POST", "/api/nodes/${enc(deviceId)}/sessions/cleared", payload)
+                if (res is CoreWriteResult.QueuedInDropbox) anyDropbox = true
+            }
+            if (pinMarks.isNotEmpty()) {
+                val payload = LeverJson.encodeToString(buildJsonObject { put("items", LeverJson.encodeToJsonElement(pinMarks)) })
+                val res = LeverBridge.requestWrite<kotlinx.serialization.json.JsonElement>("POST", "/api/nodes/${enc(deviceId)}/sessions/pinned", payload)
+                if (res is CoreWriteResult.QueuedInDropbox) anyDropbox = true
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            markOutboxMutations(deviceId, batch.map { it.id }, state = "pending", attemptsDelta = 1, lastError = t.message.orEmpty())
+            return false
+        }
+
+        val batchIds = batch.map { it.id }
+        if (anyDropbox) {
+            markOutboxMutations(deviceId, batchIds, state = "dropbox", attemptsDelta = 0, lastError = "")
+            return false
+        }
+        syncOutboxByDevice[deviceId]?.let { list ->
+            val idSet = batchIds.toHashSet()
+            list.removeAll { it.id in idSet }
+            if (list.isEmpty()) syncOutboxByDevice.remove(deviceId)
+        }
+        db.deleteSyncMutationsByIds(deviceId, batchIds)
+        applyCommittedSyncMutationsOptimistically(
+            deviceId,
+            batch,
+            batch.map { SyncMutationResult(id = it.id, status = "applied", sessionId = it.sessionId) },
+        )
+        val maxId = batchIds.maxOrNull() ?: 0L
+        if (maxId > (lastAckedMutationIdByDevice[deviceId] ?: 0L)) {
+            lastAckedMutationIdByDevice[deviceId] = maxId
+            db.saveKV("last_acked_mutation_by_device", HashMap(lastAckedMutationIdByDevice))
+        }
+        return true
+    }
+
+    private suspend fun reconcileSyncOutboxAfterOverview(
+        deviceId: String,
+        records: List<ArchiveRecord>,
+        lastMutationId: Long?,
+    ) {
+        if (lastMutationId != null && lastMutationId > 0L) {
+            if (lastMutationId > (lastAckedMutationIdByDevice[deviceId] ?: 0L)) {
+                lastAckedMutationIdByDevice[deviceId] = lastMutationId
+                db.saveKV("last_acked_mutation_by_device", HashMap(lastAckedMutationIdByDevice))
+            }
+            syncOutboxByDevice[deviceId]?.let { list ->
+                if (list.removeAll { it.id <= lastMutationId }) {
+                    if (list.isEmpty()) syncOutboxByDevice.remove(deviceId)
+                    db.deleteSyncMutationsThrough(deviceId, lastMutationId)
+                }
+            }
+        }
+        val list = syncOutboxByDevice[deviceId]
+        if (!list.isNullOrEmpty()) {
+            val sessionsById = records.asSequence().filter { it.kind == "session" }.associateBy { it.id }
+            val supportsV2 = deviceSupportsSyncV2(deviceId)
+            val prunedIds = mutableListOf<Long>()
+            list.removeAll { mut ->
+                val sess = sessionsById[mut.sessionId]
+                if (sess == null) {
+                    prunedIds.add(mut.id)
+                    return@removeAll true
+                }
+                if (supportsV2) {
+                    if (mut.kind == "clear" && (sess.unreadSequence ?: 0L) > maxOf(mut.sequence ?: 0L, 1L)) {
+                        prunedIds.add(mut.id)
+                        return@removeAll true
+                    }
+                    return@removeAll false
+                }
+                val converged = when (mut.kind) {
+                    "read" -> (sess.readSequence ?: 0L) >= minOf(mut.sequence ?: 0L, sess.unreadSequence ?: 0L) && (sess.manualUnreadSequence ?: 0L) == 0L
+                    "clear" -> (sess.clearedSequence ?: 0L) >= maxOf(mut.sequence ?: 1L, 1L) || (sess.unreadSequence ?: 0L) > maxOf(mut.sequence ?: 1L, 1L) || sess.protectedAttention == true
+                    "restore" -> (sess.clearedSequence ?: 0L) == 0L
+                    "pin" -> (sess.pinnedAt ?: 0L) == (mut.pinnedAt ?: 0L)
+                    else -> false
+                }
+                if (converged) prunedIds.add(mut.id)
+                converged
+            }
+            if (prunedIds.isNotEmpty()) {
+                if (list.isEmpty()) syncOutboxByDevice.remove(deviceId)
+                db.deleteSyncMutationsByIds(deviceId, prunedIds)
+            }
+        }
+        if (!syncOutboxByDevice[deviceId].isNullOrEmpty() && _state.value.isPaired) {
+            scope.launch { flushSyncOutbox(deviceId) }
+        }
+    }
+
+    private data class RebasedSyncOverrides(
+        val readCursors: Map<String, Long>,
+        val clearedCursors: Map<String, Long>,
+        val restoreBase: Map<String, Long>,
+        val pinOverrides: Map<String, LocalPinOverride>,
+    )
+
+    private fun computeRebasedSyncOverrides(): RebasedSyncOverrides {
+        val readMap = HashMap(localReadCursors)
+        val clearMap = HashMap(localClearedCursors)
+        val restoreMap = HashMap(localRestoreBase)
+        val pinMap = HashMap(localPinOverrides)
+        for ((deviceId, list) in syncOutboxByDevice) {
+            val sessionsById = indexByDevice[deviceId].orEmpty()
+                .asSequence()
+                .filter { it.kind == "session" }
+                .associateBy { it.id }
+            for (mut in list) {
+                val key = "$deviceId:${mut.sessionId}"
+                val sess = sessionsById[mut.sessionId]
+                when (mut.kind) {
+                    "read" -> {
+                        val seq = maxOf(mut.sequence ?: 1L, 1L)
+                        readMap[key] = maxOf(readMap[key] ?: 0L, seq)
+                    }
+                    "clear" -> {
+                        val seq = maxOf(mut.sequence ?: 1L, 1L)
+                        clearMap[key] = maxOf(clearMap[key] ?: 0L, seq)
+                        restoreMap.remove(key)
+                        readMap[key] = maxOf(readMap[key] ?: 0L, seq)
+                    }
+                    "restore" -> {
+                        clearMap[key] = 0L
+                        restoreMap[key] = Long.MAX_VALUE
+                    }
+                    "pin" -> {
+                        pinMap[key] = LocalPinOverride(
+                            pinnedAt = mut.pinnedAt ?: 0L,
+                            baseServerPinnedAt = sess?.pinnedAt ?: 0L,
+                        )
+                    }
+                }
+            }
+        }
+        return RebasedSyncOverrides(readMap, clearMap, restoreMap, pinMap)
+    }
+
     fun markSessionsRead(deviceId: String, marks: List<ReadMark>, forceSync: Boolean = false) {
         if (marks.isEmpty() || !_state.value.isPaired) return
         val currentRecords = indexByDevice[deviceId]
@@ -4633,9 +5206,9 @@ class LeverStore(context: Context) {
             ?.filter { it.kind == "session" }
             ?.associateBy { it.id }
             .orEmpty()
-        val toSend = mutableListOf<ReadMark>()
+        val rebased = computeRebasedSyncOverrides()
+        var anyEnqueued = false
         val clearedManualIds = mutableSetOf<String>()
-        var readCursorsChanged = false
 
         val touch = nextRealtimeTouch(deviceId)
         for (m in marks) {
@@ -4643,14 +5216,15 @@ class LeverStore(context: Context) {
             val sess = sessionsById[m.sessionId]
             val unreadSeq = sess?.unreadSequence ?: 0L
             val serverRead = sess?.readSequence ?: 0L
-            val current = maxOf(serverRead, localReadCursors[key] ?: 0L)
+            val current = maxOf(serverRead, rebased.readCursors[key] ?: 0L)
             val manualUnread = sess?.manualUnreadSequence ?: 0L
             val isManualUnread = manualUnread > 0L && manualUnread >= unreadSeq
             val targetSeq = maxOf(m.sequence, unreadSeq, 1L)
             val needsSync = isManualUnread || (m.sequence > current) || forceSync
             if (!needsSync) continue
 
-            toSend.add(ReadMark(m.sessionId, targetSeq))
+            enqueueSyncMutation(deviceId, "read", m.sessionId, sequence = targetSeq)
+            anyEnqueued = true
             sessionReadTouchSeq[key] = touch
             sessionManualTouchSeq[key] = touch
             LiveProgressNotifier.cancelNotificationsForSession(
@@ -4662,15 +5236,8 @@ class LeverStore(context: Context) {
             if (isManualUnread) {
                 clearedManualIds.add(m.sessionId)
             }
-            if (unreadSeq > 0L || m.sequence > 1L) {
-                val nextLocal = maxOf(localReadCursors[key] ?: 0L, m.sequence, unreadSeq)
-                if (nextLocal > (localReadCursors[key] ?: 0L)) {
-                    localReadCursors[key] = nextLocal
-                    readCursorsChanged = true
-                }
-            }
         }
-        if (toSend.isEmpty()) return
+        if (!anyEnqueued) return
 
         var updatedRecordsToPersist: List<ArchiveRecord>? = null
         if (clearedManualIds.isNotEmpty() && currentRecords != null) {
@@ -4693,29 +5260,50 @@ class LeverStore(context: Context) {
         rebuildProjections()
         updateLiveProgressNotification()
         scope.launch {
-            if (readCursorsChanged) {
-                db.saveKV("local_read_cursors", localReadCursors.toMap())
-            }
             updatedRecordsToPersist?.let { db.upsertRecords("index:$deviceId", it) }
-            postReadMarks(deviceId, toSend)
+            flushSyncOutbox(deviceId)
         }
     }
 
     fun clearSessions(deviceId: String, marks: List<ClearMark>, readMarks: List<ReadMark> = emptyList()) {
         if (marks.isEmpty() || !_state.value.isPaired) return
+        val sessionsById = indexByDevice[deviceId].orEmpty()
+            .asSequence()
+            .filter { it.kind == "session" }
+            .associateBy { it.id }
+        val readRequestedIds = readMarks.mapTo(HashSet()) { it.sessionId }
         val touch = nextRealtimeTouch(deviceId)
+        var anyEnqueued = false
+        var skippedProtected = 0
         for (m in marks) {
+            val sess = sessionsById[m.sessionId]
+            if (sess?.protectedAttention == true) {
+                skippedProtected++
+                continue
+            }
             val key = "$deviceId:${m.sessionId}"
-            localClearedCursors[key] = m.sequence
-            localRestoreBase.remove(key)
+            val seq = maxOf(m.sequence, sess?.unreadSequence ?: 0L, 1L)
+            val shouldMarkRead = m.markRead == true || m.sessionId in readRequestedIds || (sess?.unreadSequence ?: 0L) > (sess?.readSequence ?: 0L)
+            enqueueSyncMutation(
+                deviceId = deviceId,
+                kind = "clear",
+                sessionId = m.sessionId,
+                sequence = seq,
+                markRead = if (shouldMarkRead) true else null,
+            )
             sessionClearTouchSeq[key] = touch
+            sessionReadTouchSeq[key] = touch
+            anyEnqueued = true
         }
-        if (readMarks.isNotEmpty()) markSessionsRead(deviceId, readMarks)
+        if (!anyEnqueued) {
+            if (skippedProtected > 0) {
+                showBanner(L("此会话有待处理的决策通知或异常，暂不支持清理", "Cannot clear sessions with unresolved attention items"))
+            }
+            return
+        }
         rebuildProjections()
         scope.launch {
-            db.saveKV("local_cleared_cursors", localClearedCursors.toMap())
-            db.saveKV("local_restore_base", localRestoreBase.toMap())
-            postClearMarks(deviceId, marks)
+            flushSyncOutbox(deviceId)
         }
     }
 
@@ -4723,25 +5311,21 @@ class LeverStore(context: Context) {
         if (!_state.value.isPaired) return
         val key = "$deviceId:$sessionId"
         val touch = nextRealtimeTouch(deviceId)
-        localClearedCursors[key] = 0L
-        localRestoreBase[key] = serverClearedSeq
+        enqueueSyncMutation(deviceId, "restore", sessionId, sequence = 0L)
         sessionClearTouchSeq[key] = touch
         rebuildProjections()
         scope.launch {
-            db.saveKV("local_cleared_cursors", localClearedCursors.toMap())
-            db.saveKV("local_restore_base", localRestoreBase.toMap())
-            postClearMarks(deviceId, listOf(ClearMark(sessionId, 0L)))
+            flushSyncOutbox(deviceId)
         }
     }
 
     fun togglePinTopic(deviceId: String, topicId: String, currentlyPinned: Boolean, serverPinnedAt: Long = 0L) {
         if (!_state.value.isPaired) return
         val nextPinnedAt = if (currentlyPinned) 0L else System.currentTimeMillis()
-        localPinOverrides["$deviceId:$topicId"] = LocalPinOverride(nextPinnedAt, serverPinnedAt)
+        enqueueSyncMutation(deviceId, "pin", topicId, pinnedAt = nextPinnedAt)
         rebuildProjections()
         scope.launch {
-            db.saveKV("local_pin_overrides", localPinOverrides.toMap())
-            postPinMarks(deviceId, listOf(PinMark(topicId, nextPinnedAt)))
+            flushSyncOutbox(deviceId)
         }
     }
 
@@ -5848,13 +6432,14 @@ class LeverStore(context: Context) {
 
     fun rebuildProjections() {
         val st = _state.value
+        val rebased = computeRebasedSyncOverrides()
         val rows = LeverStoreProjections.buildFeedRows(
             devices = st.devices,
             indexByDevice = indexByDevice,
-            localReadCursors = localReadCursors,
-            localClearedCursors = localClearedCursors,
-            localRestoreBase = localRestoreBase,
-            localPinOverrides = localPinOverrides,
+            localReadCursors = rebased.readCursors,
+            localClearedCursors = rebased.clearedCursors,
+            localRestoreBase = rebased.restoreBase,
+            localPinOverrides = rebased.pinOverrides,
             composerDrafts = st.composerDrafts,
             sortPreference = st.agentSortPreference,
             topicSortPreference = st.topicSortPreference,
@@ -5882,11 +6467,14 @@ class LeverStore(context: Context) {
                 indexRecords = indexByDevice[mRow.device.id].orEmpty(),
                 overviewRequests = overviewRequestsByDevice[mRow.device.id].orEmpty(),
                 delegations = mKey?.let { chatDelegationsByKey[it] },
-                localReadCursors = localReadCursors,
+                localReadCursors = rebased.readCursors,
+                localClearedCursors = rebased.clearedCursors,
+                localRestoreBase = rebased.restoreBase,
+                localPinOverrides = rebased.pinOverrides,
             )
         }
-        val drawer = computeActiveDrawer(st)
-        val timeline = computeActiveTimeline(st)
+        val drawer = computeActiveDrawer(st, rebased)
+        val timeline = computeActiveTimeline(st, rebased)
         _state.update {
             it.copy(
                 feedRows = rows,
@@ -5901,7 +6489,10 @@ class LeverStore(context: Context) {
         }
     }
 
-    private fun computeActiveDrawer(st: LeverUiState): AgentDrawerData? {
+    private fun computeActiveDrawer(
+        st: LeverUiState,
+        rebased: RebasedSyncOverrides = computeRebasedSyncOverrides(),
+    ): AgentDrawerData? {
         val topicRoute = st.activeTopicRoute
         val chatRoute = st.activeChatRoute
         val deviceId = topicRoute?.deviceId ?: chatRoute?.deviceId ?: return null
@@ -5910,10 +6501,10 @@ class LeverStore(context: Context) {
             deviceId = deviceId,
             agentId = agentId,
             indexRecords = indexByDevice[deviceId].orEmpty(),
-            localReadCursors = localReadCursors,
-            localClearedCursors = localClearedCursors,
-            localRestoreBase = localRestoreBase,
-            localPinOverrides = localPinOverrides,
+            localReadCursors = rebased.readCursors,
+            localClearedCursors = rebased.clearedCursors,
+            localRestoreBase = rebased.restoreBase,
+            localPinOverrides = rebased.pinOverrides,
             composerDrafts = st.composerDrafts,
             topicSortPreference = st.topicSortPreference,
             watchedSessions = activeWatchedSessionIdsByDevice[deviceId].orEmpty(),
@@ -5925,7 +6516,10 @@ class LeverStore(context: Context) {
         _state.update { it.copy(activeDrawer = drawer) }
     }
 
-    private fun computeActiveTimeline(st: LeverUiState): TimelineSnapshot? {
+    private fun computeActiveTimeline(
+        st: LeverUiState,
+        rebased: RebasedSyncOverrides = computeRebasedSyncOverrides(),
+    ): TimelineSnapshot? {
         val topicRoute = st.activeTopicRoute
         if (topicRoute != null) {
             val key = chatKey(topicRoute.deviceId, topicRoute.chatId, topicRoute.isPrivate)
@@ -5946,10 +6540,10 @@ class LeverStore(context: Context) {
                 queuedRuns = combinedQueued,
                 comparisons = comparisonsByKey[key].orEmpty(),
                 pendingSends = pendingSends,
-                localReadCursors = localReadCursors,
-                localClearedCursors = localClearedCursors,
-                localRestoreBase = localRestoreBase,
-                localPinOverrides = localPinOverrides,
+                localReadCursors = rebased.readCursors,
+                localClearedCursors = rebased.clearedCursors,
+                localRestoreBase = rebased.restoreBase,
+                localPinOverrides = rebased.pinOverrides,
                 composerDrafts = st.composerDrafts,
                 watchedSessions = activeWatchedSessionIdsByDevice[topicRoute.deviceId].orEmpty(),
             )
@@ -5972,10 +6566,10 @@ class LeverStore(context: Context) {
             queuedRuns = key?.let { queuedRunsByKey[it] }.orEmpty(),
             comparisons = key?.let { comparisonsByKey[it] }.orEmpty(),
             pendingSends = pendingSends,
-            localReadCursors = localReadCursors,
-            localClearedCursors = localClearedCursors,
-            localRestoreBase = localRestoreBase,
-            localPinOverrides = localPinOverrides,
+            localReadCursors = rebased.readCursors,
+            localClearedCursors = rebased.clearedCursors,
+            localRestoreBase = rebased.restoreBase,
+            localPinOverrides = rebased.pinOverrides,
             composerDrafts = st.composerDrafts,
             watchedSessions = activeWatchedSessionIdsByDevice[route.deviceId].orEmpty(),
         )
@@ -6025,7 +6619,7 @@ class LeverStore(context: Context) {
             }
         }
         val title = notice.title.trim()
-        val body = notice.body?.trim().orEmpty()
+        val body = stripMarkdownPreview(notice.body?.trim().orEmpty())
         val message = when {
             title.isNotEmpty() && body.isNotEmpty() -> "$title · $body"
             title.isNotEmpty() -> title
@@ -6670,4 +7264,11 @@ class LeverStore(context: Context) {
             return false
         }
     }
+}
+
+// Host acknowledgements cover a prefix, including previously queued operations.
+internal fun List<SyncOutboxMutation>.nextSyncBatch(online: Boolean, now: Double): List<SyncOutboxMutation> {
+    val batch = take(200)
+    if (!online && batch.all { it.state == "dropbox" && now - it.updatedAt < 30.0 }) return emptyList()
+    return batch
 }

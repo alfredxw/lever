@@ -140,6 +140,7 @@ data class PeerNodeInfo(
     val supportsModelRefresh: Boolean get() = supportsChat && "model_refresh_v1" in features
     val supportsWorks: Boolean get() = supportsChat && "works_v1" in features
     val supportsAutomations: Boolean get() = supportsChat && "automations_v1" in features
+    val supportsSyncV2: Boolean get() = supportsChat && "sync_v2" in features
     val supportsHostFiles: Boolean get() = "host_files_v1" in features
 }
 
@@ -340,6 +341,61 @@ data class TerminalSnippet(
 
 @Immutable
 @Serializable
+data class SecretReference(
+    val id: String,
+    val source: String? = null,
+    val hint: String? = null,
+    val provider: String? = null,
+    val expiresAt: String? = null,
+    val revoked: Boolean? = null,
+)
+
+@Serializable
+data class CreateEphemeralSecretRequest(
+    val chatId: String? = null,
+    val sessionId: String? = null,
+    val name: String? = null,
+    val source: String? = null,
+    val value: String,
+)
+
+@Immutable
+@Serializable
+data class OnePasswordProviderConfig(
+    val enabled: Boolean = false,
+    val mode: String? = null,
+    val account: String? = null,
+    val connectHost: String? = null,
+    val hasServiceAccountToken: Boolean? = null,
+    val hasConnectToken: Boolean? = null,
+)
+
+@Immutable
+@Serializable
+data class OnePasswordProviderStatus(
+    val cliInstalled: Boolean = false,
+    val cliVersion: String? = null,
+    val ready: Boolean = false,
+    val locked: Boolean? = null,
+    val account: String? = null,
+    val message: String? = null,
+)
+
+@Immutable
+@Serializable
+data class SecretProvidersConfig(
+    val onePassword: OnePasswordProviderConfig? = null,
+)
+
+@Immutable
+@Serializable
+data class SecretProvidersResponse(
+    val config: SecretProvidersConfig = SecretProvidersConfig(),
+    val onePassword: OnePasswordProviderStatus = OnePasswordProviderStatus(),
+)
+
+@Immutable
+@Serializable
 data class MessageReference(
     val kind: String,
     val name: String,
@@ -353,6 +409,7 @@ data class MessageReference(
     val deviceId: String? = null,
     val deviceName: String? = null,
     val terminal: TerminalSnippet? = null,
+    val secret: SecretReference? = null,
 ) {
     val stableId: String
         get() = when {
@@ -1484,6 +1541,8 @@ data class ArchiveRecord(
     val manualUnreadSequence: Long? = null,
     val clearedSequence: Long? = null,
     val pinnedAt: Long? = null,
+    val protectedAttention: Boolean? = null,
+    val syncSeq: Long? = null,
     val preview: String? = null,
     val messageAt: String? = null,
     val startedAt: String? = null,
@@ -1747,7 +1806,64 @@ data class ReadMark(
 data class ClearMark(
     val sessionId: String,
     val sequence: Long,
+    val markRead: Boolean? = null,
 )
+
+@Serializable
+data class SyncMutationPayload(
+    val id: Long,
+    val kind: String,
+    val sessionId: String,
+    val sequence: Long? = null,
+    val pinnedAt: Long? = null,
+    val markRead: Boolean? = null,
+)
+
+@Serializable
+data class SyncMutationsRequest(
+    val clientId: String? = null,
+    val mutations: List<SyncMutationPayload>,
+)
+
+@Serializable
+data class SyncMutationResult(
+    val id: Long,
+    val status: String,
+    val reason: String? = null,
+    val sessionId: String? = null,
+)
+
+@Serializable
+data class SyncMutationsResponse(
+    val lastMutationId: Long = 0L,
+    val syncCursor: SyncCursor? = null,
+    val results: List<SyncMutationResult> = emptyList(),
+)
+
+data class SyncOutboxMutation(
+    val id: Long,
+    val deviceId: String,
+    val entityKey: String,
+    val kind: String,
+    val sessionId: String,
+    val sequence: Long? = null,
+    val pinnedAt: Long? = null,
+    val markRead: Boolean? = null,
+    val state: String = "pending",
+    val attempts: Int = 0,
+    val lastError: String = "",
+    val createdAt: Double = 0.0,
+    val updatedAt: Double = 0.0,
+) {
+    fun toPayload(): SyncMutationPayload = SyncMutationPayload(
+        id = id,
+        kind = kind,
+        sessionId = sessionId,
+        sequence = sequence,
+        pinnedAt = pinnedAt,
+        markRead = markRead,
+    )
+}
 
 @Serializable
 data class PinMark(
@@ -2134,6 +2250,7 @@ data class PeerIndex(
     val requests: List<PeerHistory.Request>? = null,
     val cursor: Long? = null,
     val syncCursor: SyncCursor? = null,
+    val lastMutationId: Long? = null,
     val incremental: Boolean? = null,
     val noChanges: Boolean? = null,
     val reset: Boolean? = null,
@@ -2282,6 +2399,8 @@ data class PeerIndex(
         val manualUnreadSequence: Long? = null,
         val clearedSequence: Long? = null,
         val pinnedAt: Long? = null,
+        val protectedAttention: Boolean? = null,
+        val syncSeq: Long? = null,
         val queuePaused: Boolean? = null,
         val backgroundOnly: Boolean? = null,
         val createdAt: String? = null,
@@ -2318,6 +2437,8 @@ data class PeerIndex(
             manualUnreadSequence = manualUnreadSequence,
             clearedSequence = clearedSequence,
             pinnedAt = pinnedAt,
+            protectedAttention = protectedAttention,
+            syncSeq = syncSeq,
             queuePaused = queuePaused,
             createdAt = createdAt,
             comparison = comparison,

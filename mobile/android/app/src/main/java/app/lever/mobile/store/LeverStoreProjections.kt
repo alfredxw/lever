@@ -193,14 +193,25 @@ object LeverStoreProjections {
                     if (!isSessionForeground(sess, isPinned, draft != null, sessPending, activeSt, isWatched)) {
                         continue
                     }
-                    val isCleared = !isCanonicalMain && !isWatched && clearSeq > 0L && clearSeq >= unreadSeq
+                    val isProtectedAttention = sess.protectedAttention == true
                     val manualUnreadSeq = sess.manualUnreadSequence ?: 0L
                     val isManualUnread = manualUnreadSeq > 0L && manualUnreadSeq >= unreadSeq
-                    val isUnread = (unreadSeq > readSeq || isManualUnread) && !isCleared
                     val sessExecuting = isExecutingRunStatus(activeSt)
                     val sessBlocking = blocksClearingRunStatus(activeSt)
+                    val isUnreadRaw = unreadSeq > readSeq || isManualUnread
+                    val isCleared = !isCanonicalMain &&
+                        !isWatched &&
+                        !isPinned &&
+                        !isProtectedAttention &&
+                        !sessBlocking &&
+                        sessPending == 0 &&
+                        draft == null &&
+                        !isUnreadRaw &&
+                        clearSeq > 0L &&
+                        clearSeq >= unreadSeq
+                    val isUnread = isUnreadRaw && !isCleared
                     val hasActivity = unreadSeq > 0L || !sess.messageAt.isNullOrBlank()
-                    val canClear = !isCanonicalMain && !isCleared && !isWatched && !sessBlocking && sessPending == 0 && !isPinned && hasActivity
+                    val canClear = !isCanonicalMain && !isCleared && !isWatched && !isProtectedAttention && !sessBlocking && sessPending == 0 && !isPinned && draft == null && hasActivity
 
                     if (isUnread) {
                         unreadCount++
@@ -210,7 +221,7 @@ object LeverStoreProjections {
                     else if (activeSt == "waiting_user") pendingCount += 1
                     if (sessExecuting) isRunning = true
                     if (canClear) {
-                        clearMarks.add(ClearMark(sess.id, maxOf(unreadSeq, 1L)))
+                        clearMarks.add(ClearMark(sess.id, maxOf(unreadSeq, 1L), markRead = if (isUnread) true else null))
                         if (isUnread) clearReadMarks.add(ReadMark(sess.id, maxOf(unreadSeq, 1L)))
                     }
 
@@ -224,7 +235,8 @@ object LeverStoreProjections {
 
                     if (!isCanonicalMain && (sess.type == "topic" || sess.type == "main")) {
                         if (isPinned) pinnedTopics++
-                        if (!isCleared || isWatched || sessBlocking || sessPending > 0 || isPinned || draft != null) {
+                        val hasVisibleRowActivity = hasActivity || isWatched || sessBlocking || sessPending > 0 || isPinned || draft != null || isUnread
+                        if (hasVisibleRowActivity && !isCleared) {
                             val cueStatus = resolvedSubRowStatus(activeSt, sessPending, isUnread)
                             val parentChatTitle = if (isMain) {
                                 agentChats.firstOrNull { it.id == sess.chatId }?.title?.takeIf { it.isNotBlank() }
@@ -370,11 +382,62 @@ object LeverStoreProjections {
         }
         val requestsByRun = records.filter { it.kind == "request" }.groupBy { it.runId.orEmpty() }
 
+        fun partitionQueuedAndProjectSteers(
+            sessionRuns: List<ArchiveRecord>,
+            sessionQueued: List<ArchiveRecord>,
+        ): Pair<List<ArchiveRecord>, List<ArchiveRecord>> {
+            if (sessionQueued.isEmpty()) return sessionRuns to sessionQueued
+            val activeIdx = sessionRuns.indexOfLast {
+                it.status == "starting" || it.status == "running" || it.status == "waiting_user"
+            }
+            if (activeIdx < 0) return sessionRuns to sessionQueued
+            val active = sessionRuns[activeIdx]
+            val remainingQueued = mutableListOf<ArchiveRecord>()
+            val pendingSteers = mutableListOf<ArchiveRecord>()
+            for (q in sessionQueued) {
+                if (q.status == "queued" && !q.steerRunId.isNullOrEmpty() && q.steerRunId == active.id) {
+                    pendingSteers.add(q)
+                } else {
+                    remainingQueued.add(q)
+                }
+            }
+            if (pendingSteers.isEmpty()) return sessionRuns to sessionQueued
+            val existingUserIds = active.items.orEmpty()
+                .asSequence()
+                .filter { it.kind == "user" }
+                .map { it.id }
+                .toSet()
+            val itemStatus = if (active.steerPending == true && active.canSteer != true) "pending" else "running"
+            val extraItems = pendingSteers
+                .filter { it.id !in existingUserIds }
+                .map { steer ->
+                    RunItem(
+                        id = steer.id,
+                        kind = "user",
+                        text = steer.text,
+                        status = itemStatus,
+                        message = RunItemMessage(
+                            id = steer.id,
+                            input = steer.text.orEmpty(),
+                            attachments = steer.attachments,
+                            references = steer.references,
+                            createdAt = steer.createdAt,
+                        ),
+                    )
+                }
+            if (extraItems.isEmpty()) return sessionRuns to remainingQueued
+            val updatedRuns = sessionRuns.toMutableList()
+            updatedRuns[activeIdx] = active.copy(items = active.items.orEmpty() + extraItems)
+            return updatedRuns to remainingQueued
+        }
+
         val mainSessionId = mainSession?.id
-        val mainRuns = runs.filter { mainSessionId != null && it.sessionId == mainSessionId }
+        val rawMainRuns = runs.filter { mainSessionId != null && it.sessionId == mainSessionId }
             .sortedWith(compareBy<ArchiveRecord> { it.sequence ?: Long.MAX_VALUE }.thenBy { LeverDate.timestamp(it.createdAt) })
 
-        val mainQueued = activeQueuedRuns.filter { mainSessionId == null || it.sessionId == mainSessionId }.toMutableList()
+        val rawMainQueued = activeQueuedRuns.filter { mainSessionId == null || it.sessionId == mainSessionId }
+        val (mainRuns, mainQueuedProjected) = partitionQueuedAndProjectSteers(rawMainRuns, rawMainQueued)
+        val mainQueued = mainQueuedProjected.toMutableList()
 
         val entries = mutableListOf<TimelineEntry>()
 
@@ -383,8 +446,12 @@ object LeverStoreProjections {
             .associate { it.id to it.title.orEmpty() }
 
         fun buildSessionSummary(sess: ArchiveRecord, isMain: Boolean): TopicSummary {
-            val tRuns = runs.filter { it.sessionId == sess.id }
+            val rawTRuns = runs.filter { it.sessionId == sess.id }
                 .sortedWith(compareBy<ArchiveRecord> { it.sequence ?: Long.MAX_VALUE }.thenBy { LeverDate.timestamp(it.createdAt) })
+            val (tRuns, tQueuedProjected) = partitionQueuedAndProjectSteers(
+                rawTRuns,
+                activeQueuedRuns.filter { it.sessionId == sess.id },
+            )
             val tReqMap = tRuns.associate { it.id to requestsByRun[it.id].orEmpty() }
             val pendingReq = tRuns.asReversed().firstNotNullOfOrNull { run ->
                 tReqMap[run.id].orEmpty().firstOrNull { it.status == "pending" }
@@ -415,10 +482,21 @@ object LeverStoreProjections {
                 isWatched = isWatched,
             )
             val isQuiet = !isForeground
-            val isCleared = isForeground && !isWatched && clearSeq > 0L && clearSeq >= unreadSeq && pinnedAt == 0L
+            val isProtectedAttention = sess.protectedAttention == true
             val manualUnreadSeq = sess.manualUnreadSequence ?: 0L
             val isManualUnread = manualUnreadSeq > 0L && manualUnreadSeq >= unreadSeq
-            val isUnread = isForeground && (unreadSeq > readSeq || isManualUnread) && !isCleared
+            val isUnreadRaw = unreadSeq > readSeq || isManualUnread
+            val isCleared = isForeground &&
+                !isWatched &&
+                !isProtectedAttention &&
+                pinnedAt == 0L &&
+                draft == null &&
+                !isUnreadRaw &&
+                effectivePending == 0 &&
+                !blocksClearingRunStatus(effectiveStatus) &&
+                clearSeq > 0L &&
+                clearSeq >= unreadSeq
+            val isUnread = isForeground && isUnreadRaw && !isCleared
 
             val status = when {
                 pendingReq != null || activeRun?.status == "waiting_user" || sess.activeStatus == "waiting_user" || (sess.pendingCount ?: 0) > 0 -> "approval"
@@ -469,7 +547,7 @@ object LeverStoreProjections {
                 unreadSequence = unreadSeq,
                 isUnread = isUnread,
                 isCleared = isCleared,
-                canClear = isForeground && !isCleared && !isWatched && !blocksClearingRunStatus(sess.activeStatus) && pendingReq == null && pinnedAt == 0L && draft == null,
+                canClear = isForeground && !isCleared && !isWatched && !isProtectedAttention && !blocksClearingRunStatus(sess.activeStatus) && pendingReq == null && pinnedAt == 0L && draft == null,
                 isPinned = pinnedAt > 0L,
                 pinnedAt = pinnedAt,
                 anchorTimestamp = tRuns.firstOrNull()?.createdAt?.let(LeverDate::timestamp)?.takeIf { it > 0.0 }
@@ -478,7 +556,7 @@ object LeverStoreProjections {
                 runs = tRuns,
                 requestsByRun = tReqMap,
                 oldestRunSequence = tRuns.firstOrNull()?.sequence,
-                queuedRuns = activeQueuedRuns.filter { it.sessionId == sess.id },
+                queuedRuns = tQueuedProjected,
                 queuePaused = sess.queuePaused == true,
                 activeRun = activeRun,
                 resumableRun = resumableRun,
@@ -828,13 +906,23 @@ object LeverStoreProjections {
             if (!isSessionForeground(sess, pinnedAt > 0L, draft != null, pending, sess.activeStatus, isWatched)) {
                 continue
             }
-            val isCleared = !isWatched && clearSeq > 0L && clearSeq >= unreadSeq && pinnedAt == 0L
+            val isProtectedAttention = sess.protectedAttention == true
             val manualUnreadSeq = sess.manualUnreadSequence ?: 0L
             val isManualUnread = manualUnreadSeq > 0L && manualUnreadSeq >= unreadSeq
-            val isUnread = (unreadSeq > readSeq || isManualUnread) && !isCleared
             val sessBlocking = blocksClearingRunStatus(sess.activeStatus)
+            val isUnreadRaw = unreadSeq > readSeq || isManualUnread
+            val isCleared = !isWatched &&
+                !isProtectedAttention &&
+                pinnedAt == 0L &&
+                draft == null &&
+                !sessBlocking &&
+                pending == 0 &&
+                !isUnreadRaw &&
+                clearSeq > 0L &&
+                clearSeq >= unreadSeq
+            val isUnread = isUnreadRaw && !isCleared
             val hasActivity = unreadSeq > 0L || !sess.messageAt.isNullOrBlank()
-            val canClear = !isCleared && !isWatched && !sessBlocking && pending == 0 && pinnedAt == 0L && hasActivity
+            val canClear = !isCleared && !isWatched && !isProtectedAttention && !sessBlocking && pending == 0 && pinnedAt == 0L && draft == null && hasActivity
             val (rawTime, ts) = sess.latestSessionActivity
 
             val status = resolvedSubRowStatus(sess.activeStatus, pending, isUnread)
@@ -864,7 +952,7 @@ object LeverStoreProjections {
                 draftKey = if (draft != null) draftKey else null,
                 sourceBadge = badge,
             )
-            if (isCleared && !isWatched && !sessBlocking && pending == 0 && pinnedAt == 0L && draft == null) {
+            if (isCleared) {
                 clearedTopics.add(item)
             } else {
                 activeTopics.add(item)

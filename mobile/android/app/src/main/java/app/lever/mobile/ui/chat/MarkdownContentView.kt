@@ -312,6 +312,8 @@ fun MarkdownContentView(
     text: String,
     isStreaming: Boolean = false,
     inverted: Boolean = false,
+    compact: Boolean = false,
+    selectable: Boolean = true,
     spaceId: String? = null,
     deviceId: String? = null,
     imageLoader: ImageLoader? = null,
@@ -325,20 +327,32 @@ fun MarkdownContentView(
 
     val primaryInk = if (inverted) colors.userBubbleInk else colors.inkPrimary
     val secondaryInk = if (inverted) colors.userBubbleInk.copy(alpha = 0.78f) else colors.inkSecondary
+    val bodyInk = if (compact && !inverted) secondaryInk else primaryInk
+    val strongInk = if (compact && !inverted) primaryInk else null
+    val bodyFontSize = if (compact) 13.sp else 15.sp
+    val inlineCodeFontSize = if (compact) 12.sp else 13.5.sp
+    val blockSpacing = if (compact) 5.dp else 8.dp
     val codeBg = if (inverted) colors.userBubbleCodeBg else colors.surfaceInset
     val linkColor = if (inverted) colors.userBubbleLink else colors.accentBlue
 
-    SelectionContainer {
-        Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val content: @Composable () -> Unit = {
+        Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(blockSpacing)) {
             blocks.forEachIndexed { blockIndex, block ->
                 key(blockIndex) {
                 when (block) {
                     is MarkdownBlock.Heading -> {
-                        val size = when (block.level) {
-                            1 -> 20.sp
-                            2 -> 18.sp
-                            3 -> 16.sp
-                            else -> 15.sp
+                        val size = if (compact) {
+                            when (block.level) {
+                                1, 2, 3 -> 13.5.sp
+                                else -> 13.sp
+                            }
+                        } else {
+                            when (block.level) {
+                                1 -> 20.sp
+                                2 -> 18.sp
+                                3 -> 16.sp
+                                else -> 15.sp
+                            }
                         }
                         InlineMarkdownText(
                             raw = block.text,
@@ -346,15 +360,19 @@ fun MarkdownContentView(
                             codeBg = codeBg,
                             linkColor = linkColor,
                             fontSize = size,
+                            codeFontSize = inlineCodeFontSize,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
                     is MarkdownBlock.Paragraph -> {
                         InlineMarkdownText(
                             raw = block.text,
-                            ink = primaryInk,
+                            ink = bodyInk,
                             codeBg = codeBg,
                             linkColor = linkColor,
+                            fontSize = bodyFontSize,
+                            codeFontSize = inlineCodeFontSize,
+                            strongColor = strongInk,
                         )
                     }
                     is MarkdownBlock.Quote -> {
@@ -363,7 +381,7 @@ fun MarkdownContentView(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(if (inverted) codeBg else colors.surfaceElevated)
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                .padding(horizontal = 10.dp, vertical = if (compact) 6.dp else 8.dp),
                         ) {
                             Box(
                                 modifier = Modifier
@@ -377,25 +395,34 @@ fun MarkdownContentView(
                                 ink = secondaryInk,
                                 codeBg = codeBg,
                                 linkColor = linkColor,
+                                fontSize = bodyFontSize,
+                                codeFontSize = inlineCodeFontSize,
+                                strongColor = strongInk,
                                 modifier = Modifier.weight(1f),
                             )
                         }
                     }
                     is MarkdownBlock.ListBlock -> {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 4.dp)) {
                             block.items.forEachIndexed { idx, item ->
                                 Row(modifier = Modifier.fillMaxWidth()) {
                                     Text(
                                         text = if (block.ordered) "${idx + 1}." else "•",
                                         color = secondaryInk,
-                                        fontSize = 14.5.sp,
-                                        modifier = Modifier.width(if (block.ordered) 24.dp else 16.dp),
+                                        fontSize = if (compact) 13.sp else 14.5.sp,
+                                        modifier = Modifier.width(
+                                            if (block.ordered) (if (compact) 20.dp else 24.dp)
+                                            else (if (compact) 14.dp else 16.dp)
+                                        ),
                                     )
                                     InlineMarkdownText(
                                         raw = item,
-                                        ink = primaryInk,
+                                        ink = bodyInk,
                                         codeBg = codeBg,
                                         linkColor = linkColor,
+                                        fontSize = bodyFontSize,
+                                        codeFontSize = inlineCodeFontSize,
+                                        strongColor = strongInk,
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
@@ -440,6 +467,11 @@ fun MarkdownContentView(
             }
         }
     }
+    if (selectable) {
+        SelectionContainer { content() }
+    } else {
+        content()
+    }
 }
 
 @Suppress("DEPRECATION")
@@ -450,13 +482,15 @@ private fun InlineMarkdownText(
     codeBg: Color,
     linkColor: Color,
     fontSize: androidx.compose.ui.unit.TextUnit = 15.sp,
+    codeFontSize: androidx.compose.ui.unit.TextUnit = 13.5.sp,
+    strongColor: Color? = null,
     fontWeight: FontWeight = FontWeight.Normal,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val linkHandler = LocalChatLinkHandler.current
-    val annotated = remember(raw, ink, codeBg, linkColor) {
-        buildInlineAnnotatedString(raw, codeBg, linkColor)
+    val annotated = remember(raw, ink, codeBg, linkColor, codeFontSize, strongColor) {
+        buildInlineAnnotatedString(raw, codeBg, linkColor, codeFontSize, strongColor)
     }
     ClickableText(
         text = annotated,
@@ -483,7 +517,13 @@ private fun InlineMarkdownText(
     )
 }
 
-fun buildInlineAnnotatedString(raw: String, codeBg: Color, linkColor: Color): AnnotatedString = buildAnnotatedString {
+fun buildInlineAnnotatedString(
+    raw: String,
+    codeBg: Color,
+    linkColor: Color,
+    codeFontSize: androidx.compose.ui.unit.TextUnit = 13.5.sp,
+    strongColor: Color? = null,
+): AnnotatedString = buildAnnotatedString {
     var i = 0
     val n = raw.length
     while (i < n) {
@@ -491,7 +531,14 @@ fun buildInlineAnnotatedString(raw: String, codeBg: Color, linkColor: Color): An
         if (raw[i] == '`') {
             val end = raw.indexOf('`', i + 1)
             if (end > i + 1) {
-                withStyle(SpanStyle(fontFamily = MonoCodeFamily, background = codeBg, fontSize = 13.5.sp)) {
+                withStyle(
+                    SpanStyle(
+                        fontFamily = MonoCodeFamily,
+                        background = codeBg,
+                        color = strongColor ?: Color.Unspecified,
+                        fontSize = codeFontSize,
+                    ),
+                ) {
                     append(" ${raw.substring(i + 1, end)} ")
                 }
                 i = end + 1
@@ -502,7 +549,12 @@ fun buildInlineAnnotatedString(raw: String, codeBg: Color, linkColor: Color): An
         if (i + 1 < n && raw[i] == '*' && raw[i + 1] == '*') {
             val end = raw.indexOf("**", i + 2)
             if (end > i + 2) {
-                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                withStyle(
+                    SpanStyle(
+                        fontWeight = FontWeight.SemiBold,
+                        color = strongColor ?: Color.Unspecified,
+                    ),
+                ) {
                     append(raw.substring(i + 2, end))
                 }
                 i = end + 2
@@ -547,6 +599,40 @@ fun buildInlineAnnotatedString(raw: String, codeBg: Color, linkColor: Color): An
                     i = closeParen + 1
                     continue
                 }
+            }
+        }
+        // Bare http(s):// autolink
+        if (raw.startsWith("https://", i) || raw.startsWith("http://", i)) {
+            var end = i
+            while (end < n) {
+                val ch = raw[end]
+                if (ch.isWhitespace() || ch < '\u0021' || ch >= '\u2000' || ch in "<>\"'") break
+                end++
+            }
+            var openParens = 0
+            for (k in i until end) {
+                if (raw[k] == '(') openParens++
+                else if (raw[k] == ')') openParens--
+            }
+            while (end > i) {
+                val last = raw[end - 1]
+                if (last in ".,;:!?" || (last == ')' && openParens < 0)) {
+                    if (last == ')') openParens++
+                    end--
+                } else {
+                    break
+                }
+            }
+            val minLen = if (raw.startsWith("https://", i)) 9 else 8
+            if (end - i >= minLen) {
+                val url = raw.substring(i, end)
+                pushStringAnnotation("URL", url)
+                withStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)) {
+                    append(url)
+                }
+                pop()
+                i = end
+                continue
             }
         }
         append(raw[i])

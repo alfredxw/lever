@@ -56,9 +56,9 @@ fun QueuedRunsBanner(
                 Icon(Icons.Outlined.Schedule, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(14.dp))
                 Text(
                     text = if (queuePaused) {
-                        L("队列已暂停（${queuedRuns.size} 条待发）", "Queue paused (${queuedRuns.size} pending)")
+                        L("队列已暂停 ${queuedRuns.size}", "Queue paused ${queuedRuns.size}")
                     } else {
-                        L("排队中（${queuedRuns.size} 条）", "Queued (${queuedRuns.size})")
+                        L("队列 ${queuedRuns.size}", "Queue ${queuedRuns.size}")
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = if (queuePaused) colors.approvalAmber else colors.inkSecondary,

@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
@@ -85,6 +86,7 @@ fun RunTurnView(
     onForward: ((MessageQuote) -> Unit)? = null,
     onEditSent: ((ArchiveRecord) -> Unit)? = null,
     highlightedNoticeId: String? = null,
+    readOnly: Boolean = false,
 ) {
     val colors = LeverTheme.colors
     val view = LocalView.current
@@ -102,13 +104,58 @@ fun RunTurnView(
         } else run.text.orEmpty().trim()
         val userAtts = run.attachments.orEmpty()
         val terminalRefs = run.references.orEmpty().filter { it.kind == "terminalOutput" && it.terminal != null }
+        val secretRefs = run.references.orEmpty().filter { it.kind == "secret" && it.secret != null }
         var previewTerminalRef by remember { mutableStateOf<MessageReference?>(null) }
-        if (userText.isNotEmpty() || userAtts.isNotEmpty() || terminalRefs.isNotEmpty() || run.quote != null) {
+        var inspectingSecretRef by remember { mutableStateOf<MessageReference?>(null) }
+        val locallyRevokedSecretIds = remember(run.id) { mutableStateListOf<String>() }
+        var revokingSecret by remember { mutableStateOf(false) }
+        val secretScope = rememberCoroutineScope()
+        if (userText.isNotEmpty() || userAtts.isNotEmpty() || terminalRefs.isNotEmpty() || secretRefs.isNotEmpty() || run.quote != null) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                if (secretRefs.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .widthIn(max = 310.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        secretRefs.forEach { ref ->
+                            val sec = ref.secret!!
+                            val isRevoked = sec.revoked == true || sec.id in locallyRevokedSecretIds
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.surface)
+                                    .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
+                                    .iosPressClickable { inspectingSecretRef = ref }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (sec.source == "1password") Icons.Outlined.Key else Icons.Outlined.Lock,
+                                    contentDescription = null,
+                                    tint = if (isRevoked) colors.inkTertiary else colors.inkSecondary,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = ref.name,
+                                    fontSize = 11.5.sp,
+                                    fontFamily = MonoCodeFamily,
+                                    textDecoration = if (isRevoked) TextDecoration.LineThrough else null,
+                                    color = if (isRevoked) colors.inkTertiary else colors.inkPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 180.dp),
+                                )
+                            }
+                        }
+                    }
+                }
                 if (terminalRefs.isNotEmpty()) {
                     Row(
                         modifier = Modifier
@@ -174,6 +221,81 @@ fun RunTurnView(
                         }
                     }
                 }
+                }
+                if (inspectingSecretRef?.secret != null) {
+                    val ref = inspectingSecretRef!!
+                    val sec = ref.secret!!
+                    val isRevoked = sec.revoked == true || sec.id in locallyRevokedSecretIds
+                    AlertDialog(
+                        onDismissRequest = { if (!revokingSecret) inspectingSecretRef = null },
+                        containerColor = colors.surface,
+                        title = {
+                            Text(
+                                text = ref.name,
+                                fontSize = 15.sp,
+                                fontFamily = MonoCodeFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.inkPrimary,
+                            )
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (!sec.hint.isNullOrBlank()) {
+                                    Text(
+                                        text = sec.hint,
+                                        fontSize = 12.sp,
+                                        fontFamily = MonoCodeFamily,
+                                        color = colors.inkSecondary,
+                                    )
+                                }
+                                Text(
+                                    text = if (isRevoked) {
+                                        L("状态：已吊销", "Status: Revoked")
+                                    } else if (sec.source == "1password") {
+                                        L("来源：1Password · 24 小时私有临时文件", "Source: 1Password · 24h private file")
+                                    } else {
+                                        L("仅存于宿主机 0600 私有临时文件（最长 24 小时），不落盘聊天历史。", "Stored only in an owner-only 0600 file on the host (up to 24h); never persisted in chat history.")
+                                    },
+                                    fontSize = 12.sp,
+                                    color = colors.inkTertiary,
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            val sid = run.sessionId.orEmpty()
+                            if (!isRevoked && device != null && sid.isNotBlank()) {
+                                TextButton(
+                                    enabled = !revokingSecret,
+                                    onClick = {
+                                        revokingSecret = true
+                                        secretScope.launch {
+                                            val res = store.revokeSessionSecret(device.id, sid, sec.id)
+                                            revokingSecret = false
+                                            res.onSuccess {
+                                                locallyRevokedSecretIds.add(sec.id)
+                                                inspectingSecretRef = null
+                                            }.onFailure { err ->
+                                                store.showBanner(err.message ?: L("吊销失败", "Failed to revoke secret"))
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Text(L("立即吊销", "Revoke now"), color = colors.unreadRed, fontWeight = FontWeight.SemiBold)
+                                }
+                            } else {
+                                TextButton(onClick = { inspectingSecretRef = null }) {
+                                    Text(L("关闭", "Close"), color = colors.inkPrimary)
+                                }
+                            }
+                        },
+                        dismissButton = if (!isRevoked && device != null && !run.sessionId.isNullOrBlank()) {
+                            {
+                                TextButton(enabled = !revokingSecret, onClick = { inspectingSecretRef = null }) {
+                                    Text(L("关闭", "Close"), color = colors.inkSecondary)
+                                }
+                            }
+                        } else null,
+                    )
                 }
                 if (previewTerminalRef?.terminal != null) {
                     val ref = previewTerminalRef!!
@@ -658,7 +780,8 @@ fun RunTurnView(
 
             val channelStatus = run.channelTurn?.status?.takeIf { it.isNotBlank() }
             if (channelStatus != null && (channelStatus != "pending" || !isActive)) {
-                val canRetryChannel = device != null &&
+                val canRetryChannel = !readOnly &&
+                    device != null &&
                     device.online &&
                     !device.revoked &&
                     !device.draining &&
@@ -685,7 +808,8 @@ fun RunTurnView(
 
             val runNotifications = run.notifications.orEmpty()
             if (runNotifications.isNotEmpty()) {
-                val canActNotices = device != null &&
+                val canActNotices = !readOnly &&
+                    device != null &&
                     device.online &&
                     !device.revoked &&
                     !device.draining &&
@@ -887,7 +1011,7 @@ fun RunTurnView(
 
                 Spacer(Modifier.weight(1f))
 
-                if (device != null && !run.chatId.isNullOrEmpty()) {
+                if (!readOnly && device != null && !run.chatId.isNullOrEmpty()) {
                     if (isActive) {
                         if (run.status == "unknown") {
                             SmallActionPill(L("标记已停止", "Mark Stopped"), colors.inkPrimary, colors.surfacePill) {
@@ -2206,29 +2330,44 @@ private fun RunNotificationCardView(
             if (isInline) {
                 MarkdownContentView(text = body, modifier = Modifier.fillMaxWidth())
             } else if (expanded || !isLong) {
-                SelectionContainer {
-                    Text(
-                        text = body,
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                        color = colors.inkSecondary,
-                    )
-                }
-            } else {
-                Text(
+                MarkdownContentView(
                     text = body,
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp,
-                    color = colors.inkSecondary,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
+                    compact = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .iosPressClickable {
-                            LeverHaptics.light(view)
-                            expanded = true
-                        },
-                )
+                        .heightIn(max = 76.dp)
+                        .clipToBounds(),
+                ) {
+                    MarkdownContentView(
+                        text = body,
+                        compact = true,
+                        selectable = false,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(24.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, cardBg),
+                                ),
+                            ),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .iosPressClickable {
+                                LeverHaptics.light(view)
+                                expanded = true
+                            },
+                    )
+                }
             }
 
             if (isLong) {
@@ -2784,227 +2923,162 @@ fun TopicOpeningCardView(
 }
 
 @Composable
-fun InheritedContextCardView(
-    handoff: SessionHandoff,
-    sessionId: String,
-    deviceId: String,
-    agentName: String,
-    hasOwnRuns: Boolean,
-    store: LeverStore,
-    onOpenOrigin: ((SessionHandoff) -> Unit)? = null,
+fun InheritedTruncatedBannerView(
+    shown: Int,
+    total: Int,
+    onOpenOrigin: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LeverTheme.colors
     val view = LocalView.current
-    val scope = rememberCoroutineScope()
-    var expanded by remember(sessionId) { mutableStateOf(false) }
-    var loading by remember(sessionId) { mutableStateOf(false) }
-    var loadError by remember(sessionId) { mutableStateOf<String?>(null) }
-    var inherited by remember(sessionId) { mutableStateOf<InheritedRunsResponse?>(null) }
-
-    val turnCount = handoff.turnCount ?: inherited?.total ?: 0
-    val heading = if (turnCount > 0) {
-        L("已继承 $turnCount 轮上下文", if (turnCount == 1) "Inherited 1 turn of context" else "Inherited $turnCount turns of context")
-    } else {
-        L("已继承上游上下文", "Inherited prior context")
-    }
-    val modeLabel = when (handoff.mode) {
-        "native" -> L("原生继承", "Native")
-        "handoff" -> L("记录交接", "Handoff")
-        else -> null
-    }
-
-    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(colors.surfaceElevated)
-                .border(0.5.dp, colors.hairlineStrong, RoundedCornerShape(12.dp)),
-        ) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = L(
+                "仅展示最近 $shown / $total 轮",
+                "Showing latest $shown of $total turns",
+            ),
+            fontSize = 11.5.sp,
+            color = colors.inkTertiary,
+        )
+        if (onOpenOrigin != null) {
+            Text(text = "·", fontSize = 11.5.sp, color = colors.inkTertiary)
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .iosPressClickable {
-                            LeverHaptics.light(view)
-                            expanded = !expanded
-                            if (expanded && inherited == null && !loading) {
-                                loading = true
-                                loadError = null
-                                scope.launch {
-                                    store.fetchInheritedRuns(deviceId, sessionId)
-                                        .onSuccess { inherited = it }
-                                        .onFailure { loadError = it.message ?: L("加载失败", "Load failed") }
-                                    loading = false
-                                }
-                            }
-                        },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-                        contentDescription = null,
-                        tint = colors.inkTertiary,
-                        modifier = Modifier
-                            .size(15.dp)
-                            .rotate(if (expanded) 90f else 0f),
-                    )
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.CallSplit,
-                        contentDescription = null,
-                        tint = colors.inkSecondary,
-                        modifier = Modifier.size(13.dp),
-                    )
-                    Text(
-                        text = heading,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.inkPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (modeLabel != null) {
-                        Text(
-                            text = "· $modeLabel",
-                            fontSize = 11.5.sp,
-                            color = colors.inkTertiary,
-                            maxLines = 1,
-                        )
+                    .iosPressClickable {
+                        LeverHaptics.light(view)
+                        onOpenOrigin()
                     }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.Undo,
+                    contentDescription = null,
+                    tint = colors.inkSecondary,
+                    modifier = Modifier.size(11.5.dp),
+                )
+                Text(
+                    text = L("查看原会话", "View source"),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.inkSecondary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun ForkBoundaryDividerView(
+    handoff: SessionHandoff,
+    shownCount: Int?,
+    isLoading: Boolean,
+    errorMessage: String?,
+    onRetry: (() -> Unit)? = null,
+    onOpenOrigin: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LeverTheme.colors
+    val view = LocalView.current
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (!errorMessage.isNullOrBlank()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = errorMessage,
+                    fontSize = 11.5.sp,
+                    color = colors.unreadRed,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (onRetry != null) {
+                    Text(
+                        text = L("重试", "Retry"),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.inkPrimary,
+                        modifier = Modifier
+                            .iosPressClickable {
+                                LeverHaptics.light(view)
+                                onRetry()
+                            }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            HorizontalDivider(modifier = Modifier.weight(1f), thickness = 0.5.dp, color = colors.hairline)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.CallSplit,
+                    contentDescription = null,
+                    tint = colors.inkTertiary,
+                    modifier = Modifier.size(12.dp),
+                )
+                Text(
+                    text = L("从此处分叉", "Forked here"),
+                    fontSize = 11.5.sp,
+                    color = colors.inkTertiary,
+                )
+                if (isLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(11.dp),
+                        strokeWidth = 1.5.dp,
+                        color = colors.inkTertiary,
+                    )
+                } else if (errorMessage.isNullOrBlank() && shownCount == 0) {
+                    Text(
+                        text = "· ${L("已继承上游上下文", "Inherited prior context")}",
+                        fontSize = 11.5.sp,
+                        color = colors.inkTertiary,
+                    )
                 }
                 if (handoff.sessionId.isNotBlank() && onOpenOrigin != null) {
                     Row(
                         modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.surfaceInset)
                             .iosPressClickable {
                                 LeverHaptics.light(view)
-                                onOpenOrigin(handoff)
+                                onOpenOrigin()
                             }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                            .padding(horizontal = 2.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.Undo,
-                            contentDescription = null,
-                            tint = colors.inkSecondary,
-                            modifier = Modifier.size(11.5.dp),
-                        )
+                        Text(text = "·", fontSize = 11.5.sp, color = colors.inkTertiary)
                         Text(
                             text = L("原会话", "Source"),
-                            fontSize = 11.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
                             color = colors.inkSecondary,
                         )
                     }
                 }
             }
-
-            AnimatedVisibility(visible = expanded) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(0.5.dp, colors.hairline)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    when {
-                        loading -> {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(13.dp),
-                                    strokeWidth = 1.6.dp,
-                                    color = colors.inkSecondary,
-                                )
-                                Text(L("正在加载上下文…", "Loading context…"), fontSize = 12.sp, color = colors.inkTertiary)
-                            }
-                        }
-                        loadError != null -> {
-                            Text(loadError.orEmpty(), fontSize = 12.sp, color = colors.unreadRed)
-                        }
-                        inherited != null -> {
-                            val data = inherited!!
-                            if (data.truncated == true) {
-                                Text(
-                                    text = L(
-                                        "仅展示最近 ${data.runs.size} / ${data.total} 轮",
-                                        "Showing latest ${data.runs.size} of ${data.total} turns",
-                                    ),
-                                    fontSize = 11.5.sp,
-                                    color = colors.inkTertiary,
-                                )
-                            }
-                            if (data.runs.isEmpty()) {
-                                Text(L("暂无可展示的上游对话内容", "No prior dialogue to display"), fontSize = 12.sp, color = colors.inkTertiary)
-                            } else {
-                                data.runs.forEach { run ->
-                                    val reply = run.items.orEmpty()
-                                        .filter { it.kind == "text" }
-                                        .mapNotNull { it.text?.trim() }
-                                        .filter { it.isNotEmpty() }
-                                        .joinToString("\n\n")
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .width(2.dp)
-                                                .fillMaxHeight()
-                                                .background(colors.hairlineStrong),
-                                        )
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            if (run.input.isNotBlank()) {
-                                                Text(
-                                                    text = run.input,
-                                                    fontSize = 13.sp,
-                                                    color = colors.inkPrimary,
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clip(RoundedCornerShape(8.dp))
-                                                        .background(colors.surfaceInset)
-                                                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                                                )
-                                            }
-                                            if (reply.isNotEmpty()) {
-                                                Text(agentName, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = colors.inkTertiary)
-                                                Text(reply, fontSize = 13.sp, color = colors.inkSecondary)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (hasOwnRuns) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                HorizontalDivider(modifier = Modifier.weight(1f), thickness = 0.5.dp, color = colors.hairline)
-                Text(L("从此处分叉", "Forked here"), fontSize = 11.sp, color = colors.inkTertiary)
-                HorizontalDivider(modifier = Modifier.weight(1f), thickness = 0.5.dp, color = colors.hairline)
-            }
+            HorizontalDivider(modifier = Modifier.weight(1f), thickness = 0.5.dp, color = colors.hairline)
         }
     }
 }

@@ -126,6 +126,50 @@ fun TopicDetailScreen(
     ObserveTimelineScrollAnchor(anchor)
 
     val runs = topic?.runs.orEmpty()
+    var inheritedRuns by remember(route.deviceId, route.topicId) { mutableStateOf<List<ArchiveRecord>>(emptyList()) }
+    var inheritedTotal by remember(route.deviceId, route.topicId) { mutableIntStateOf(0) }
+    var inheritedTruncated by remember(route.deviceId, route.topicId) { mutableStateOf(false) }
+    var inheritedLoaded by remember(route.deviceId, route.topicId) { mutableStateOf(false) }
+    var isLoadingInherited by remember(route.deviceId, route.topicId) { mutableStateOf(false) }
+    var inheritedError by remember(route.deviceId, route.topicId) { mutableStateOf<String?>(null) }
+    var inheritedReloadNonce by remember(route.deviceId, route.topicId) { mutableIntStateOf(0) }
+
+    LaunchedEffect(
+        route.deviceId,
+        route.topicId,
+        handoffFrom?.sessionId,
+        handoffFrom?.upToRunId,
+        hasMore,
+        inheritedReloadNonce,
+    ) {
+        if (hasMore || handoffFrom == null || handoffFrom.sessionId.isBlank()) return@LaunchedEffect
+        isLoadingInherited = true
+        inheritedError = null
+        store.fetchInheritedRuns(route.deviceId, route.topicId)
+            .onSuccess { resp ->
+                inheritedRuns = resp.runs.map { raw ->
+                    raw.toRecord().let { r -> if (route.isPrivate) r.copy(privateFlag = true) else r }
+                }
+                inheritedTotal = resp.total
+                inheritedTruncated = resp.truncated == true
+                inheritedLoaded = true
+                inheritedError = null
+            }
+            .onFailure { err ->
+                inheritedRuns = emptyList()
+                inheritedTotal = 0
+                inheritedTruncated = false
+                inheritedLoaded = true
+                inheritedError = err.message ?: L("加载失败", "Load failed")
+            }
+        isLoadingInherited = false
+    }
+
+    LaunchedEffect(route.topicId, inheritedLoaded, inheritedRuns.size) {
+        if (inheritedLoaded && runs.isEmpty() && inheritedRuns.isNotEmpty()) {
+            anchor.scrollToBottom(animated = false)
+        }
+    }
     val topicTaskId = store.sessionRecord(route.deviceId, route.topicId)?.taskId?.takeIf { it.isNotBlank() }
     val boundWorkTask = remember(worksState.unifiedTasks, route.deviceId, route.topicId, topicTaskId) {
         findBoundExecutionTask(
@@ -362,21 +406,112 @@ fun TopicDetailScreen(
                     }
                 }
 
-                if (!hasMore && handoffFrom != null && runs.isNotEmpty()) {
-                    item(key = "topic-inherited") {
-                        InheritedContextCardView(
-                            handoff = handoffFrom,
-                            sessionId = route.topicId,
-                            deviceId = route.deviceId,
-                            agentName = agent?.title ?: L("助手", "Agent"),
-                            hasOwnRuns = true,
+                val activeHandoff = if (!hasMore && (runs.isNotEmpty() || inheritedLoaded || inheritedError != null)) {
+                    handoffFrom
+                } else {
+                    null
+                }
+                val showInheritedTimeline = activeHandoff != null
+
+                if (activeHandoff != null) {
+                    if (inheritedLoaded && inheritedTruncated) {
+                        item(key = "topic-inherited-truncated") {
+                            InheritedTruncatedBannerView(
+                                shown = inheritedRuns.size,
+                                total = inheritedTotal,
+                                onOpenOrigin = if (activeHandoff.sessionId.isNotBlank()) {
+                                    { openHandoffOrigin(activeHandoff) }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
+                    }
+                    items(inheritedRuns, key = { "inherited:${it.id}" }) { inheritedRun ->
+                        val stepKey = "${route.deviceId}:${inheritedRun.id}"
+                        RunTurnView(
+                            run = inheritedRun,
+                            requests = emptyList(),
+                            device = device,
+                            agentId = route.agentId,
+                            spaceId = state.spaceId,
+                            loadedSteps = state.runStepsByKey[stepKey],
+                            isLoadingSteps = stepKey in state.loadingRunStepsKeys,
                             store = store,
-                            onOpenOrigin = openHandoffOrigin,
+                            highlightedNoticeId = null,
+                            onOpenChanges = { changesRun = it },
+                            onOpenCreatedTopic = { ref ->
+                                val targetCid = ref.chatId.ifBlank { route.chatId }
+                                if (ref.sessionId != route.topicId || targetCid != route.chatId) {
+                                    if (targetCid == route.chatId) {
+                                        store.openTopic(route.copy(chatId = targetCid, topicId = ref.sessionId))
+                                    } else {
+                                        store.openChat(
+                                            ChatRoute(
+                                                deviceId = route.deviceId,
+                                                agentId = route.agentId,
+                                                chatId = targetCid,
+                                                isPrivate = route.isPrivate,
+                                                initialTopicId = ref.sessionId,
+                                            ),
+                                        )
+                                    }
+                                }
+                            },
+                            onFork = if (device?.online != false && agent?.archived != true) {
+                                { targetRun ->
+                                    val sourceSessionId = targetRun.sessionId?.takeIf { it.isNotBlank() } ?: route.topicId
+                                    scope.launch {
+                                        store.forkSession(
+                                            deviceId = route.deviceId,
+                                            chatId = route.chatId,
+                                            isPrivate = route.isPrivate,
+                                            sessionId = sourceSessionId,
+                                            upToRunId = targetRun.id,
+                                        ).onSuccess { forked ->
+                                            store.openTopic(route.copy(topicId = forked.id))
+                                        }.onFailure { err ->
+                                            store.showBanner(err.message ?: L("分叉话题失败", "Failed to fork topic"))
+                                        }
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            agentName = agentName,
+                            canEditSent = false,
+                            onClarifyRequest = null,
+                            onCancelAutoRetry = null,
+                            onQuote = if (agent?.archived != true) {
+                                { q ->
+                                    editingSentRun = null
+                                    quotedMessage = q
+                                }
+                            } else {
+                                null
+                            },
+                            onForward = { q -> forwardQuote = q },
+                            onEditSent = null,
+                            readOnly = true,
+                        )
+                    }
+                    item(key = "topic-fork-boundary") {
+                        ForkBoundaryDividerView(
+                            handoff = activeHandoff,
+                            shownCount = if (inheritedLoaded) inheritedRuns.size else null,
+                            isLoading = isLoadingInherited && !inheritedLoaded,
+                            errorMessage = if (inheritedLoaded) inheritedError else null,
+                            onRetry = { inheritedReloadNonce += 1 },
+                            onOpenOrigin = if (activeHandoff.sessionId.isNotBlank()) {
+                                { openHandoffOrigin(activeHandoff) }
+                            } else {
+                                null
+                            },
                         )
                     }
                 }
 
-                if (!hasMore && opening != null && runs.isNotEmpty()) {
+                if (!hasMore && opening != null && (runs.isNotEmpty() || showInheritedTimeline)) {
                     item(key = "topic-opening") {
                         TopicOpeningCardView(
                             opening = opening,
@@ -388,10 +523,30 @@ fun TopicDetailScreen(
                     }
                 }
 
-                if (runs.isEmpty()) {
+                if (runs.isEmpty() && !showInheritedTimeline) {
                     item(key = "topic-empty") {
                         when {
-                            opening != null || handoffFrom != null -> {
+                            handoffFrom != null -> {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 64.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.inkSecondary,
+                                    )
+                                    Text(
+                                        text = L("正在加载继承的上下文…", "Loading inherited context…"),
+                                        fontSize = 13.sp,
+                                        color = colors.inkTertiary,
+                                    )
+                                }
+                            }
+                            opening != null -> {
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -425,26 +580,13 @@ fun TopicDetailScreen(
                                             }
                                         }
                                     }
-                                    if (handoffFrom != null) {
-                                        InheritedContextCardView(
-                                            handoff = handoffFrom,
-                                            sessionId = route.topicId,
-                                            deviceId = route.deviceId,
-                                            agentName = agent?.title ?: L("助手", "Agent"),
-                                            hasOwnRuns = false,
-                                            store = store,
-                                            onOpenOrigin = openHandoffOrigin,
-                                        )
-                                    }
-                                    if (opening != null) {
-                                        TopicOpeningCardView(
-                                            opening = opening,
-                                            spaceId = state.spaceId,
-                                            deviceId = device?.id,
-                                            store = store,
-                                            onOpenOrigin = openOrigin,
-                                        )
-                                    }
+                                    TopicOpeningCardView(
+                                        opening = opening,
+                                        spaceId = state.spaceId,
+                                        deviceId = device?.id,
+                                        store = store,
+                                        onOpenOrigin = openOrigin,
+                                    )
                                     if (queued.isEmpty()) {
                                         Text(
                                             text = L("在下方输入内容即可继续讨论此话题", "Type a message below to continue this topic"),

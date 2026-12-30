@@ -1,10 +1,12 @@
 package app.lever.mobile
 
+import androidx.compose.ui.graphics.Color
 import app.lever.mobile.core.db.AppDatabase
 import app.lever.mobile.model.*
 import app.lever.mobile.store.LeverStoreProjections
 import app.lever.mobile.ui.chat.MarkdownBlock
 import app.lever.mobile.ui.chat.MarkdownBlockParser
+import app.lever.mobile.ui.chat.buildInlineAnnotatedString
 import app.lever.mobile.ui.terminal.RemoteTerminalClient
 import app.lever.mobile.ui.terminal.RemoteTerminalMode
 import app.lever.mobile.ui.terminal.RemoteTerminalSummary
@@ -66,6 +68,20 @@ class LeverCoreLogicTest {
         assertTrue(blocks.any { it is MarkdownBlock.CodeBlock && it.language == "kotlin" })
         assertTrue(blocks.any { it is MarkdownBlock.Table && it.headers == listOf("Col A", "Col B") && it.rows.size == 1 })
         assertTrue(blocks.any { it is MarkdownBlock.Image && it.url == "https://example.com/pixel.png" })
+    }
+
+    @Test
+    fun inlineMarkdownParsesCjkBoldInlineCodeAndBareUrls() {
+        val raw =
+            "**主 Release（Latest）**：https://github.com/alfredxw/denova/releases/tag/v0.10.0（2 个桌面安装包 + `checksums.txt`）"
+        val annotated = buildInlineAnnotatedString(raw, Color.LightGray, Color.Blue)
+        val urls = annotated.getStringAnnotations("URL", 0, annotated.length)
+        assertEquals(1, urls.size)
+        assertEquals("https://github.com/alfredxw/denova/releases/tag/v0.10.0", urls.first().item)
+        assertFalse(annotated.text.contains("**"))
+        assertFalse(annotated.text.contains("`"))
+        assertTrue(annotated.text.contains("主 Release（Latest）"))
+        assertTrue(annotated.text.contains("checksums.txt"))
     }
 
     @Test

@@ -124,6 +124,7 @@ object MasterPadProjector {
     private fun classifyState(
         liveStatus: String?,
         pendingReq: ArchiveRecord?,
+        protectedAttention: Boolean = false,
     ): Pair<MasterPadItemStatus, MasterPadDetailStatus> {
         if (liveStatus == "waiting_user" || pendingReq != null) {
             val detail = if (pendingReq?.type == "approval") MasterPadDetailStatus.APPROVAL else MasterPadDetailStatus.WAITING_REPLY
@@ -141,6 +142,7 @@ object MasterPadProjector {
         if (liveStatus == "paused") {
             return MasterPadItemStatus.RUNNING to MasterPadDetailStatus.PAUSED
         }
+        if (protectedAttention) return MasterPadItemStatus.WAITING to MasterPadDetailStatus.NEEDS_CHECK
         return MasterPadItemStatus.DONE to MasterPadDetailStatus.DONE
     }
 
@@ -171,6 +173,9 @@ object MasterPadProjector {
         overviewRequests: List<ArchiveRecord>,
         delegations: ChatDelegationsSpec?,
         localReadCursors: Map<String, Long>,
+        localClearedCursors: Map<String, Long> = emptyMap(),
+        localRestoreBase: Map<String, Long> = emptyMap(),
+        localPinOverrides: Map<String, LocalPinOverride> = emptyMap(),
     ): MasterPadSummary {
         if (deviceId.isBlank() || agentId.isBlank() || masterChatId.isNullOrBlank()) {
             return MasterPadSummary(deviceId = deviceId, agentId = agentId, masterChatId = masterChatId, masterIsPrivate = masterIsPrivate)
@@ -215,8 +220,30 @@ object MasterPadProjector {
             if (topic.backgroundOnly == true && liveStatus == null && pendingReq == null) {
                 continue
             }
+            val key = "$deviceId:${topic.id}"
+            val serverCleared = topic.clearedSequence ?: 0L
+            val localCleared = localClearedCursors[key]
+            val effectiveCleared = if (localCleared == 0L) {
+                if (serverCleared > (localRestoreBase[key] ?: 0L)) serverCleared else 0L
+            } else {
+                maxOf(serverCleared, localCleared ?: 0L)
+            }
+            val pinOv = localPinOverrides[key]
+            val serverPinned = topic.pinnedAt ?: 0L
+            val effectivePinned = if (pinOv != null && serverPinned == pinOv.baseServerPinnedAt) pinOv.pinnedAt else serverPinned
+            val topicUnread = isSessionUnread(deviceId, topic, localReadCursors)
+            val isCleared = liveStatus == null &&
+                pendingReq == null &&
+                effectivePinned == 0L &&
+                topic.protectedAttention != true &&
+                !topicUnread &&
+                effectiveCleared > 0L &&
+                (topic.unreadSequence ?: 0L) <= effectiveCleared
+            if (isCleared) {
+                continue
+            }
             listedTopicSessionIds.add(topic.id)
-            val (status, detailStatus) = classifyState(liveStatus, pendingReq)
+            val (status, detailStatus) = classifyState(liveStatus, pendingReq, topic.protectedAttention == true)
             val done = status == MasterPadItemStatus.DONE
             val unread = done && isSessionUnread(deviceId, topic, localReadCursors)
             val timeRaw = topic.finishedAt ?: topic.messageAt ?: topic.createdAt

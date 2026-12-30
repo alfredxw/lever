@@ -33,6 +33,8 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -474,6 +476,27 @@ fun ComposerBar(
         editingSentRun == null &&
         trimmedCommand.equals("/draft", ignoreCase = true)
 
+    val bareSecretCommand = attachments.isEmpty() &&
+        quotedMessage == null &&
+        editingSentRun == null &&
+        trimmedCommand.equals("/secret", ignoreCase = true)
+
+    var showAddSecretDialog by remember { mutableStateOf(false) }
+    var secretSource by remember { mutableStateOf("inline") }
+    var secretNameInput by remember { mutableStateOf("") }
+    var secretValueInput by remember { mutableStateOf("") }
+    var showSecretValue by remember { mutableStateOf(false) }
+    var secretOnePasswordEnabled by remember { mutableStateOf(false) }
+    var secretSubmitting by remember { mutableStateOf(false) }
+    var secretError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(showAddSecretDialog, deviceId) {
+        if (showAddSecretDialog) {
+            val resp = store.fetchSecretProviders(deviceId)
+            secretOnePasswordEnabled = resp?.config?.onePassword?.enabled == true && resp.onePassword.cliInstalled
+        }
+    }
+
     fun openDraftsSheet() {
         showDraftsSheet = true
         draftSearchQuery = ""
@@ -664,14 +687,19 @@ fun ComposerBar(
                             .padding(horizontal = 8.dp, vertical = 5.dp),
                     ) {
                         Icon(
-                            imageVector = if (ref.kind == "terminalOutput") Icons.Outlined.Terminal else Icons.Outlined.AlternateEmail,
+                            imageVector = when (ref.kind) {
+                                "terminalOutput" -> Icons.Outlined.Terminal
+                                "secret" -> if (ref.secret?.source == "1password") Icons.Outlined.Key else Icons.Outlined.Lock
+                                else -> Icons.Outlined.AlternateEmail
+                            },
                             contentDescription = null,
                             tint = colors.inkSecondary,
                             modifier = Modifier.size(13.dp),
                         )
                         Text(
-                            text = if (ref.kind == "terminalOutput") ref.name else "@${ref.name}",
+                            text = if (ref.kind == "terminalOutput" || ref.kind == "secret") ref.name else "@${ref.name}",
                             fontSize = 12.sp,
+                            fontFamily = if (ref.kind == "secret") MonoCodeFamily else null,
                             color = colors.inkPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -694,6 +722,9 @@ fun ComposerBar(
                                 .iosPressClickable {
                                     references = references.filterNot { it.stableId == ref.stableId }
                                     persistDraftNow(nextRefs = references)
+                                    if (ref.kind == "secret" && !ref.refId.isNullOrBlank()) {
+                                        scope.launch { store.revokeStagedSecret(deviceId, ref.refId) }
+                                    }
                                 },
                         )
                     }
@@ -998,6 +1029,20 @@ fun ComposerBar(
                     ) {
                         Icon(Icons.Outlined.AttachFile, contentDescription = L("文件", "Files"), tint = colors.inkSecondary, modifier = Modifier.size(18.dp))
                     }
+                    IconButton(
+                        onClick = {
+                            LeverHaptics.light(view)
+                            secretSource = "inline"
+                            secretNameInput = ""
+                            secretValueInput = ""
+                            showSecretValue = false
+                            secretError = null
+                            showAddSecretDialog = true
+                        },
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(Icons.Outlined.Lock, contentDescription = L("安全传入密钥（不存历史）", "Pass Secret Privately"), tint = colors.inkSecondary, modifier = Modifier.size(17.dp))
+                    }
 
                     if (canResetContextNow) {
                         Box {
@@ -1185,7 +1230,7 @@ fun ComposerBar(
 
                 Spacer(Modifier.width(8.dp))
 
-                val canSend = (bareDraftCommand || bareResetMode != null || bareSideCommand || effectiveText.trim().isNotEmpty() || attachments.isNotEmpty() || references.isNotEmpty() || quotedMessage != null) && !hasActiveUpload && !resetContextBusy
+                val canSend = (bareSecretCommand || bareDraftCommand || bareResetMode != null || bareSideCommand || effectiveText.trim().isNotEmpty() || attachments.isNotEmpty() || references.isNotEmpty() || quotedMessage != null) && !hasActiveUpload && !resetContextBusy
                 if (!canSend && !hasActiveUpload && !sideMode && activeRun != null && onStopActiveRun != null) {
                     Box(
                         contentAlignment = Alignment.Center,
@@ -1218,6 +1263,18 @@ fun ComposerBar(
                                     },
                                     onClick = {
                                         if (!canSend) return@combinedClickable
+                                        if (bareSecretCommand) {
+                                            LeverHaptics.light(view)
+                                            text = ""
+                                            persistDraftNow(nextText = "")
+                                            secretSource = "inline"
+                                            secretNameInput = ""
+                                            secretValueInput = ""
+                                            showSecretValue = false
+                                            secretError = null
+                                            showAddSecretDialog = true
+                                            return@combinedClickable
+                                        }
                                         if (bareDraftCommand) {
                                             LeverHaptics.light(view)
                                             text = ""
@@ -1319,6 +1376,151 @@ fun ComposerBar(
                 }
             }
         }
+    }
+
+    if (showAddSecretDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!secretSubmitting) showAddSecretDialog = false },
+            containerColor = colors.surface,
+            title = {
+                Text(
+                    text = L("添加安全凭据", "Add Secret"),
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.inkPrimary,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = L("直传宿主机并仅写入 0600 临时文件（24 小时清理），不会以明文保存在聊天历史或离线缓存中。", "Uploaded directly to the host as an owner-only 0600 file (24h TTL). Never saved in chat history or offline cache."),
+                        fontSize = 12.sp,
+                        color = colors.inkSecondary,
+                    )
+                    if (secretOnePasswordEnabled) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            listOf("inline" to L("输入密文", "Value"), "1password" to "1Password").forEach { (key, label) ->
+                                val selected = secretSource == key
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) colors.userBubbleBg else colors.surfaceInset)
+                                        .iosPressClickable {
+                                            secretSource = key
+                                            secretError = null
+                                        }
+                                        .padding(vertical = 7.dp),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (selected) colors.userBubbleInk else colors.inkPrimary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = secretValueInput,
+                        onValueChange = {
+                            secretValueInput = it
+                            if (secretError != null) secretError = null
+                        },
+                        label = {
+                            Text(
+                                if (secretSource == "1password") L("1Password 引用", "1Password reference")
+                                else L("凭据值", "Secret value"),
+                            )
+                        },
+                        placeholder = {
+                            Text(
+                                if (secretSource == "1password") "op://Vault/Item/field"
+                                else L("粘贴 API Key、Token 或密码", "Paste API key, token, or password"),
+                            )
+                        },
+                        singleLine = true,
+                        visualTransformation = if (secretSource == "1password" || showSecretValue) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = if (secretSource == "inline") {
+                            {
+                                IconButton(onClick = { showSecretValue = !showSecretValue }) {
+                                    Icon(
+                                        imageVector = if (showSecretValue) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                        contentDescription = null,
+                                        tint = colors.inkSecondary,
+                                    )
+                                }
+                            }
+                        } else null,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = secretNameInput,
+                        onValueChange = { secretNameInput = it },
+                        label = { Text(L("标签名称（可选）", "Label (optional)")) },
+                        placeholder = { Text("OPENAI_API_KEY") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (!secretError.isNullOrBlank()) {
+                        Text(
+                            text = secretError!!,
+                            fontSize = 12.sp,
+                            color = colors.unreadRed,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !secretSubmitting && secretValueInput.trim().isNotEmpty(),
+                    onClick = {
+                        val trimmed = secretValueInput.trim()
+                        val effectiveSource = if (secretSource == "1password" || trimmed.startsWith("op://")) "1password" else "inline"
+                        secretSubmitting = true
+                        secretError = null
+                        scope.launch {
+                            val res = store.createEphemeralSecret(
+                                deviceId = deviceId,
+                                chatId = chatId,
+                                sessionId = if (isChatComposer || isLaunchingNewTopic) null else draftKey.substringAfterLast(':').takeIf { it.isNotBlank() },
+                                name = secretNameInput.trim().takeIf { it.isNotEmpty() },
+                                source = effectiveSource,
+                                value = if (effectiveSource == "1password") trimmed else secretValueInput,
+                            )
+                            secretSubmitting = false
+                            res.onSuccess { ref ->
+                                LeverHaptics.confirm(view)
+                                references = references + ref
+                                persistDraftNow(nextRefs = references)
+                                showAddSecretDialog = false
+                            }.onFailure { err ->
+                                secretError = err.message ?: L("添加失败", "Failed to attach secret")
+                            }
+                        }
+                    },
+                ) {
+                    Text(
+                        text = if (secretSubmitting) L("上传中…", "Adding…") else L("添加", "Add"),
+                        color = colors.inkPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !secretSubmitting,
+                    onClick = { showAddSecretDialog = false },
+                ) {
+                    Text(L("取消", "Cancel"), color = colors.inkSecondary)
+                }
+            },
+        )
     }
 
     if (showDraftsSheet) {

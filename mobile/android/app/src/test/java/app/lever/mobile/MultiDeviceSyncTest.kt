@@ -8,6 +8,7 @@ import app.lever.mobile.model.*
 import app.lever.mobile.store.LeverStore
 import app.lever.mobile.store.LeverStoreProjections
 import app.lever.mobile.store.LiveTextProgress
+import app.lever.mobile.store.nextSyncBatch
 import app.lever.mobile.store.WorksStore
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -21,6 +22,29 @@ import java.time.LocalDate
 import java.time.ZoneId
 
 class MultiDeviceSyncTest {
+    @Test
+    fun cachedTopicRetainsProtectionAndSyncSequence() {
+        val topic = ArchiveRecord(kind = "session", id = "a", protectedAttention = true, syncSeq = 8L)
+        val encoded = LeverJson.encodeToString(ArchiveRecord.serializer(), topic)
+        val restored = LeverJson.decodeFromString(ArchiveRecord.serializer(), encoded)
+        assertEquals(true, restored.protectedAttention)
+        assertEquals(8L, restored.syncSeq)
+    }
+
+    @Test
+    fun offlineAckCannotSkipAnEarlierQueuedClear() {
+        val queued = SyncOutboxMutation(1L, "host", "clear:a", "clear", "a", sequence = 12L, state = "dropbox", updatedAt = 100.0)
+        val pending = SyncOutboxMutation(2L, "host", "pin:b", "pin", "b", pinnedAt = 20L)
+        assertTrue(listOf(queued).nextSyncBatch(false, 129.9).isEmpty())
+        assertEquals(listOf(queued), listOf(queued).nextSyncBatch(false, 130.0))
+        assertEquals(listOf(queued), listOf(queued).nextSyncBatch(true, 101.0))
+        val queue = listOf(queued, pending)
+        assertEquals(queue, queue.nextSyncBatch(false, 101.0))
+        val backlog = (1L..201L).map { queued.copy(id = it) } + pending.copy(id = 202L)
+        assertTrue(backlog.nextSyncBatch(false, 101.0).isEmpty())
+        assertEquals(backlog.take(200), backlog.nextSyncBatch(true, 101.0))
+    }
+
 
     // MARK: - 1. Pagination (Topic, Main Chat entries + reachedStart, All-Sessions)
 
@@ -921,5 +945,117 @@ class MultiDeviceSyncTest {
         assertNull(decodedOmitted.agentGroups)
         assertEquals(emptyList<String>(), decodedOmitted.allChatIds)
         assertEquals(emptyList<String>(), decodedOmitted.allConversationIds)
+    }
+
+    @Test
+    fun syncV2ProtectsAttentionHidesClearedMasterPadTopicsAndEmptyGhostTopics() {
+        val dev = DeviceInfo(
+            id = "dev-1",
+            name = "Mac",
+            role = "workstation",
+            online = true,
+            node = PeerNodeInfo(
+                protocolVersion = 1,
+                minCompatibleProtocol = 1,
+                features = listOf("peer_v1", "sync_v2"),
+                accessLevel = "admin",
+            ),
+        )
+        assertTrue(dev.node!!.supportsSyncV2)
+
+        val records = listOf(
+            ArchiveRecord(kind = "agent", id = "ag-1", title = "Assistant"),
+            ArchiveRecord(kind = "chat", id = "chat-1", agentId = "ag-1", title = "Main"),
+            ArchiveRecord(kind = "session", id = "main-1", agentId = "ag-1", chatId = "chat-1", type = "main", unreadSequence = 1L, readSequence = 1L, messageAt = "2026-04-01T10:00:00Z"),
+            ArchiveRecord(
+                kind = "session",
+                id = "topic-cleared",
+                agentId = "ag-1",
+                chatId = "chat-1",
+                type = "topic",
+                title = "Old Done",
+                unreadSequence = 5L,
+                readSequence = 5L,
+                clearedSequence = 5L,
+                messageAt = "2026-04-01T09:00:00Z",
+            ),
+            ArchiveRecord(
+                kind = "session",
+                id = "topic-protected",
+                agentId = "ag-1",
+                chatId = "chat-1",
+                type = "topic",
+                title = "Decision Pending",
+                unreadSequence = 6L,
+                readSequence = 6L,
+                clearedSequence = 6L,
+                protectedAttention = true,
+                messageAt = "2026-04-01T09:30:00Z",
+            ),
+            ArchiveRecord(
+                kind = "session",
+                id = "topic-ghost-empty",
+                agentId = "ag-1",
+                chatId = "chat-1",
+                type = "topic",
+                title = "Empty Ghost",
+                unreadSequence = 0L,
+                messageAt = "",
+            ),
+        )
+
+        val rows = LeverStoreProjections.buildFeedRows(
+            devices = listOf(dev),
+            indexByDevice = mapOf("dev-1" to records),
+            localReadCursors = emptyMap(),
+            localClearedCursors = emptyMap(),
+            localRestoreBase = emptyMap(),
+            localPinOverrides = emptyMap(),
+            composerDrafts = emptyMap(),
+            sortPreference = AgentSortPreference.RECENT,
+            topicSortPreference = TopicSortPreference.RECENT,
+            prioritizePendingApprovals = true,
+            pinnedAgentKeys = emptySet(),
+            manualOrder = emptyList(),
+        )
+        assertEquals(1, rows.size)
+        val activeIds = rows[0].activeTopics.map { it.id }
+        assertFalse("cleared topic must stay hidden", "topic-cleared" in activeIds)
+        assertFalse("empty ghost topic must stay hidden", "topic-ghost-empty" in activeIds)
+        assertTrue("protectedAttention topic must remain visible", "topic-protected" in activeIds)
+        assertFalse("protectedAttention topic must not be clearable", rows[0].activeTopics.first { it.id == "topic-protected" }.canClear)
+
+        val drawer = LeverStoreProjections.buildAgentDrawerData(
+            deviceId = "dev-1", agentId = "ag-1", indexRecords = records,
+            localReadCursors = emptyMap(), localClearedCursors = emptyMap(), localRestoreBase = emptyMap(),
+            localPinOverrides = emptyMap(), composerDrafts = emptyMap(), topicSortPreference = TopicSortPreference.RECENT,
+        )
+        assertFalse(drawer.activeTopics.single { it.id == "topic-protected" }.canClear)
+        assertFalse(drawer.clearableMarks.any { it.sessionId == "topic-protected" })
+        assertTrue(drawer.clearedTopics.any { it.id == "topic-cleared" })
+        val timeline = LeverStoreProjections.buildTimelineSnapshot(
+            deviceId = "dev-1", chatId = "chat-1", agentId = "ag-1", records = records,
+            queuedRuns = emptyList(), comparisons = emptyList(), pendingSends = emptyList(),
+            localReadCursors = emptyMap(), localClearedCursors = emptyMap(), localRestoreBase = emptyMap(),
+            localPinOverrides = emptyMap(), composerDrafts = emptyMap(),
+        )
+        assertFalse(timeline.topics.single { it.id == "topic-protected" }.canClear)
+
+        val masterSummary = MasterPadProjector.project(
+            deviceId = "dev-1",
+            agentId = "ag-1",
+            masterChatId = "chat-1",
+            masterIsPrivate = false,
+            indexRecords = records,
+            overviewRequests = emptyList(),
+            delegations = null,
+            localReadCursors = emptyMap(),
+        )
+        val padSessionIds = masterSummary.visibleItems.map { it.sessionId }
+        assertFalse("MasterPad must skip cleared topics", "topic-cleared" in padSessionIds)
+        assertTrue("MasterPad keeps protectedAttention topic", "topic-protected" in padSessionIds)
+        assertEquals(MasterPadDetailStatus.NEEDS_CHECK, masterSummary.waitingItems.single().detailStatus)
+        assertTrue(masterSummary.unreadDoneItems.isEmpty())
+        assertFalse(masterSummary.recentReadDoneItems.any { it.sessionId == "topic-cleared" })
     }
 }

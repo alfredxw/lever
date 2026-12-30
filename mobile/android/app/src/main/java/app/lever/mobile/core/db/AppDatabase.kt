@@ -8,6 +8,7 @@ import android.util.Log
 import app.lever.mobile.model.ArchiveRecord
 import app.lever.mobile.model.LeverJson
 import app.lever.mobile.model.RunItem
+import app.lever.mobile.model.SyncOutboxMutation
 import app.lever.mobile.model.TaskNote
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -116,6 +117,31 @@ class AppDatabase(context: Context) {
                 END
                 """.trimIndent(),
             )
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS pending_mutations(
+                    id INTEGER PRIMARY KEY,
+                    device_id TEXT NOT NULL,
+                    entity_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    sequence INTEGER,
+                    pinned_at INTEGER,
+                    mark_read INTEGER NOT NULL DEFAULT 0,
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_mutations_device_entity ON pending_mutations(device_id, entity_key)",
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_pending_mutations_device_id ON pending_mutations(device_id, id ASC)",
+            )
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -192,16 +218,16 @@ class AppDatabase(context: Context) {
 
     // MARK: - Key-Value Store
 
+    private fun putRawKV(db: SQLiteDatabase, key: String, bytes: ByteArray) {
+        db.execSQL(
+            "INSERT OR REPLACE INTO kv(key,payload,updated_at) VALUES(?,?,?)",
+            arrayOf(key, bytes, System.currentTimeMillis() / 1000L),
+        )
+    }
+
     suspend fun saveRawKV(key: String, bytes: ByteArray) = withContext(writerDispatcher) {
-        runCatching {
-            val db = helper.writableDatabase
-            val cv = ContentValues().apply {
-                put("key", key)
-                put("payload", bytes)
-                put("updated_at", System.currentTimeMillis() / 1000L)
-            }
-            db.insertWithOnConflict("kv", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-        }.onFailure { Log.e(TAG, "saveKV($key) failed", it) }
+        runCatching { putRawKV(helper.writableDatabase, key, bytes) }
+            .onFailure { Log.e(TAG, "saveKV($key) failed", it) }
         Unit
     }
 
@@ -338,6 +364,7 @@ class AppDatabase(context: Context) {
             db.delete("records", "scope = ? OR scope LIKE ?", arrayOf("index:$deviceId", "chat:$deviceId|%"))
             db.delete("run_steps", "device_id = ?", arrayOf(deviceId))
             db.delete("note_docs", "device_id = ?", arrayOf(deviceId))
+            db.delete("pending_mutations", "device_id = ?", arrayOf(deviceId))
             db.delete("kv", "key IN (?, ?)", arrayOf("works:$deviceId", "automations:$deviceId"))
             db.setTransactionSuccessful()
         } catch (t: Throwable) {
@@ -347,9 +374,153 @@ class AppDatabase(context: Context) {
         }
     }
 
+    // MARK: - Durable Sync Outbox
+
+    suspend fun loadAllSyncMutations(): List<SyncOutboxMutation> = withContext(readerDispatcher) {
+        runCatching {
+            val out = mutableListOf<SyncOutboxMutation>()
+            helper.readableDatabase.rawQuery(
+                """
+                SELECT id, device_id, entity_key, kind, session_id, sequence, pinned_at,
+                       mark_read, state, attempts, last_error, created_at, updated_at
+                FROM pending_mutations
+                ORDER BY id ASC
+                """.trimIndent(),
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    out.add(
+                        SyncOutboxMutation(
+                            id = c.getLong(0),
+                            deviceId = c.getString(1).orEmpty(),
+                            entityKey = c.getString(2).orEmpty(),
+                            kind = c.getString(3).orEmpty(),
+                            sessionId = c.getString(4).orEmpty(),
+                            sequence = if (c.isNull(5)) null else c.getLong(5),
+                            pinnedAt = if (c.isNull(6)) null else c.getLong(6),
+                            markRead = if (c.getInt(7) != 0) true else null,
+                            state = c.getString(8).orEmpty().ifEmpty { "pending" },
+                            attempts = c.getInt(9),
+                            lastError = c.getString(10).orEmpty(),
+                            createdAt = c.getDouble(11),
+                            updatedAt = c.getDouble(12),
+                        ),
+                    )
+                }
+            }
+            out
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun upsertSyncMutation(mutation: SyncOutboxMutation) = withContext(writerDispatcher) {
+        runCatching {
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                db.delete(
+                    "pending_mutations",
+                    "device_id = ? AND entity_key = ?",
+                    arrayOf(mutation.deviceId, mutation.entityKey),
+                )
+                val cv = ContentValues().apply {
+                    put("id", mutation.id)
+                    put("device_id", mutation.deviceId)
+                    put("entity_key", mutation.entityKey)
+                    put("kind", mutation.kind)
+                    put("session_id", mutation.sessionId)
+                    if (mutation.sequence != null) put("sequence", mutation.sequence) else putNull("sequence")
+                    if (mutation.pinnedAt != null) put("pinned_at", mutation.pinnedAt) else putNull("pinned_at")
+                    put("mark_read", if (mutation.markRead == true) 1 else 0)
+                    put("state", mutation.state)
+                    put("attempts", mutation.attempts)
+                    put("last_error", mutation.lastError)
+                    put("created_at", mutation.createdAt)
+                    put("updated_at", mutation.updatedAt)
+                }
+                db.insertOrThrow("pending_mutations", null, cv)
+                // A superseded clear may still be in transit after it leaves the queue.
+                putRawKV(db, "last_issued_mutation_id", LeverJson.encodeToString(mutation.id).toByteArray())
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }.onFailure { Log.e(TAG, "upsertSyncMutation failed", it) }
+        Unit
+    }
+
+    suspend fun updateSyncMutationsState(
+        deviceId: String,
+        ids: List<Long>,
+        state: String,
+        attemptsDelta: Int = 0,
+        lastError: String = "",
+    ) = withContext(writerDispatcher) {
+        if (ids.isEmpty()) return@withContext
+        runCatching {
+            val db = helper.writableDatabase
+            val nowSec = System.currentTimeMillis() / 1000.0
+            db.beginTransaction()
+            try {
+                for (id in ids) {
+                    db.execSQL(
+                        "UPDATE pending_mutations SET state = ?, attempts = attempts + ?, last_error = ?, updated_at = ? WHERE device_id = ? AND id = ?",
+                        arrayOf<Any>(state, attemptsDelta, lastError, nowSec, deviceId, id),
+                    )
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }.onFailure { Log.e(TAG, "updateSyncMutationsState failed", it) }
+        Unit
+    }
+
+    suspend fun deleteSyncMutationsThrough(deviceId: String, throughId: Long) = withContext(writerDispatcher) {
+        if (throughId <= 0L) return@withContext
+        runCatching {
+            helper.writableDatabase.delete(
+                "pending_mutations",
+                "device_id = ? AND id <= ?",
+                arrayOf(deviceId, throughId.toString()),
+            )
+        }
+        Unit
+    }
+
+    suspend fun deleteSyncMutationsByIds(deviceId: String, ids: List<Long>) = withContext(writerDispatcher) {
+        if (ids.isEmpty()) return@withContext
+        runCatching {
+            val db = helper.writableDatabase
+            db.beginTransaction()
+            try {
+                for (id in ids) {
+                    db.delete("pending_mutations", "device_id = ? AND id = ?", arrayOf(deviceId, id.toString()))
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+        Unit
+    }
+
+    suspend fun deleteDeviceSyncMutations(deviceId: String) = withContext(writerDispatcher) {
+        runCatching {
+            helper.writableDatabase.delete("pending_mutations", "device_id = ?", arrayOf(deviceId))
+        }
+        Unit
+    }
+
     private fun insertRecordsInTx(db: SQLiteDatabase, scope: String, records: List<ArchiveRecord>) {
         val now = System.currentTimeMillis() / 1000L
-        for (rec in records) {
+        val isIndexScope = scope.startsWith("index:")
+        for (rawRec in records) {
+            val rec = if (isIndexScope && rawRec.kind == "session") {
+                // Never freeze volatile running/pending status onto disk index rows.
+                rawRec.copy(activeStatus = null, pendingCount = null)
+            } else {
+                rawRec
+            }
             val bytes = LeverJson.encodeToString(rec).toByteArray(Charsets.UTF_8)
             val cv = ContentValues().apply {
                 put("scope", scope)
@@ -547,6 +718,7 @@ class AppDatabase(context: Context) {
                 db.delete("kv", null, null)
                 db.delete("run_steps", null, null)
                 db.delete("note_docs", null, null)
+                db.delete("pending_mutations", null, null)
                 db.setTransactionSuccessful()
             } finally {
                 db.endTransaction()
@@ -560,7 +732,7 @@ class AppDatabase(context: Context) {
     companion object {
         private const val TAG = "LeverAppDatabase"
         private const val DB_NAME = "lever_mobile_v2.sqlite"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
 
         private fun isCjkCodePoint(cp: Int): Boolean =
             Character.isIdeographic(cp) ||
