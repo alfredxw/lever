@@ -2885,6 +2885,18 @@ func (c *core) tryEnqueueMobileDropboxForRequest(ctx context.Context, targetHost
 			"pinMarks": in.Items,
 			"ts":       time.Now().UTC().Unix(),
 		}
+	case method == http.MethodPost && cleanPath == "/sync/mutations":
+		var in model.SyncMutationsRequest
+		if err := json.Unmarshal(body, &in); err != nil || len(in.Mutations) == 0 {
+			return false
+		}
+		kind = "cursor"
+		envelope = map[string]any{
+			"msgId":         msgID,
+			"kind":          "cursor",
+			"syncMutations": in.Mutations,
+			"ts":            time.Now().UTC().Unix(),
+		}
 	case allowMailbox && p.MailboxAllows(method, cleanPath):
 		kind = "mailbox"
 		if slot == "" {

@@ -294,6 +294,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, taskReminderSettingsKey, s
 	})
 	if err == nil {
 		a.wakeTaskReminders()
+		a.wakeSidebarAutoClear()
 	}
 	return normalized, err
 }

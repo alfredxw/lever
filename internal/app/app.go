@@ -100,6 +100,7 @@ type App struct {
 	resourceAdapters         map[[2]string]plugin.ResourceSourceAdapter
 	taskSyncWake             chan struct{}
 	taskReminderWake         chan struct{}
+	autoClearWake            chan struct{}
 	keepAwakeWake            chan struct{}
 	preventIdleSleep         func(context.Context) (func(), error)
 	checkACPower             func(context.Context) (bool, bool)
@@ -205,7 +206,7 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		skills:       newSkillIndex(),
 		localStats:   localstats.NewService(s.ReadDB(), dir),
 		footprints:   footprint.Open(dir),
-		taskAdapters: builtin.TaskSourceAdapters(), taskSyncWake: make(chan struct{}, 1), taskReminderWake: make(chan struct{}, 1),
+		taskAdapters: builtin.TaskSourceAdapters(), taskSyncWake: make(chan struct{}, 1), taskReminderWake: make(chan struct{}, 1), autoClearWake: make(chan struct{}, 1),
 		keepAwakeWake: make(chan struct{}, 1), preRunActive: map[string]bool{}, sessionNotifyKeys: map[string]map[string]time.Time{},
 		eventAdapters: builtin.EventSourceAdapters(), resourceAdapters: map[[2]string]plugin.ResourceSourceAdapter{}, personal: make(map[string]*personalWorker), botChannels: newBotChannelManager(), pluginPreviews: make(map[string]*packagePreview), pluginSourceSyncing: make(map[string]struct{}), pluginSourceLastAttempt: make(map[string]time.Time), viewActionSem: make(map[string]chan struct{}),
 		remoteDelegationWake:     make(chan struct{}, 1),
@@ -283,9 +284,10 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		slog.Warn("reconcile completed delegation receipts", "error", err)
 	}
 	a.advanceReadyDependentRuns()
-	a.wg.Add(6)
+	a.wg.Add(7)
 	go a.runTaskSourceSync()
 	go a.runTaskReminders()
+	go a.runSidebarAutoClear()
 	go a.runSubscriptionUpdates()
 	go a.runWorktreeTrashWorker()
 	go func() {
@@ -440,6 +442,14 @@ func (a *App) OverviewLazy(ctx context.Context, lazyToolOutputs bool) (model.Ove
 	}
 	o.Conversations, err = store.List[model.Conversation](ctx, tx, store.ConversationQuery+" WHERE s.activity IS NOT NULL")
 	if err != nil {
+		return o, err
+	}
+	if protected, pErr := ProtectedAttentionSessionsTx(ctx, tx); pErr == nil {
+		ApplyProtectedAttention(o.Conversations, protected)
+	} else {
+		return o, pErr
+	}
+	if err := store.ApplyConversationSyncSeqTx(ctx, tx, o.Conversations); err != nil {
 		return o, err
 	}
 	o.Runs, err = store.List[model.Run](ctx, tx, `SELECT data FROM (
@@ -938,140 +948,64 @@ func (a *App) MarkSessionsRead(ctx context.Context, items []model.ReadMark) erro
 	})
 }
 
+const maxClearMarks = 500
+
 // MarkSessionsCleared synchronizes cleared/restored session cursors between
 // Desktop and paired mobile controllers. Sequence > 0 clears through at least
-// that sequence (floor 1 so idle unreadSequence=0 sessions remain distinguishable);
-// Sequence <= 0 restores the session back to active.
+// that sequence (floor 1 so idle unreadSequence=0 sessions remain distinguishable)
+// and atomically advances readSequence so cleared sessions cannot resurface as
+// unread. Sequence <= 0 restores the session back to active.
 func (a *App) MarkSessionsCleared(ctx context.Context, items []model.ClearMark) error {
+	_, err := a.MarkSessionsClearedDetailed(ctx, items)
+	return err
+}
+
+// MarkSessionsClearedDetailed executes MarkSessionsCleared and reports which
+// sessions were applied vs. rejected (and why).
+func (a *App) MarkSessionsClearedDetailed(ctx context.Context, items []model.ClearMark) (model.ClearSessionsResult, error) {
+	return a.markSessionsCleared(ctx, items, false)
+}
+
+func (a *App) markSessionsCleared(ctx context.Context, items []model.ClearMark, automatic bool) (model.ClearSessionsResult, error) {
+	var result model.ClearSessionsResult
 	if len(items) == 0 {
-		return nil
+		return result, nil
 	}
-	if len(items) > 500 {
-		return invalid("Too many cleared cursors in one request")
+	if len(items) > maxClearMarks {
+		return result, invalid("Too many cleared cursors in one request")
 	}
 	var finishedPaused []model.Run
 	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		keepReports, err := keepReadReportsTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		var protected map[string]bool
+		if automatic {
+			protected, err = autoClearProtectedTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			for id := range a.DesktopOpenSessionsSnapshot() {
+				protected[id] = true
+			}
+		}
 		batchTime := time.Now().UnixMilli()
 		for _, item := range items {
-			if item.SessionID == "" {
+			if item.SessionID == "" || protected[item.SessionID] {
 				continue
 			}
-			if item.Sequence <= 0 {
-				var chatID string
-				err := tx.QueryRow(`UPDATE sessions
-SET activity=json_remove(activity,'$.clearedSequence','$.clearedAt')
-WHERE id=?1 AND activity IS NOT NULL AND json_extract(activity,'$.clearedSequence') IS NOT NULL
-RETURNING chat_id`, item.SessionID).Scan(&chatID)
-				if errors.Is(err, sql.ErrNoRows) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				if err = store.Event(tx, model.Event{
-					Type:      "conversation-cleared",
-					ChatID:    chatID,
+			applied, reason, err := clearSessionTx(ctx, tx, item, keepReports, batchTime, &finishedPaused)
+			if err != nil {
+				return err
+			}
+			if applied {
+				result.Applied = append(result.Applied, item.SessionID)
+			} else if reason != "" {
+				result.Rejected = append(result.Rejected, model.ClearRejection{
 					SessionID: item.SessionID,
-				}); err != nil {
-					return err
-				}
-				if err = emitSessionLinkedWorkEventsTx(ctx, tx, item.SessionID, false); err != nil {
-					return err
-				}
-				continue
-			}
-			// Running, waiting-for-approval, queued, pinned, manually unread, and
-			// unresolved decision/failure attention sessions cannot be cleared.
-			var blocked bool
-			if err := tx.QueryRow(`SELECT EXISTS(
-  SELECT 1 FROM runs r
-  WHERE r.session_id=?1
-    AND coalesce(json_extract(r.data,'$.superseded'),0)=0
-    AND r.status IN ('starting','running','waiting_user','cancelling','unknown','queued')
-) OR EXISTS(
-  SELECT 1 FROM requests q JOIN runs r ON r.id=q.run_id
-  WHERE r.session_id=?1 AND q.status='pending'
-) OR EXISTS(
-  SELECT 1 FROM sessions s
-  WHERE s.id=?1 AND (
-    coalesce(json_extract(s.activity,'$.pinnedAt'),0) > 0
-    OR (
-      coalesce(json_extract(s.activity,'$.manualUnreadSequence'),0) > 0
-      AND coalesce(json_extract(s.activity,'$.manualUnreadSequence'),0) >= coalesce(json_extract(s.activity,'$.unreadSequence'),0)
-    )
-  )
-)`, item.SessionID).Scan(&blocked); err != nil {
-				return err
-			}
-			if !blocked {
-				var protectedAttention bool
-				protectedAttention, err := sessionHasProtectedAttentionTx(ctx, tx, item.SessionID)
-				if err != nil {
-					return err
-				}
-				blocked = protectedAttention
-			}
-			if blocked {
-				continue
-			}
-			var chatID string
-			var clearedSeq, clearedAt int64
-			sessionChanged := false
-			err := tx.QueryRow(`UPDATE sessions
-SET activity=json_set(activity,'$.clearedSequence',max(?1,COALESCE(json_extract(activity,'$.unreadSequence'),0),1),'$.clearedAt',?3)
-WHERE id=?2 AND activity IS NOT NULL
-  AND COALESCE(json_extract(activity,'$.clearedSequence'),0) < max(?1,COALESCE(json_extract(activity,'$.unreadSequence'),0),1)
-RETURNING chat_id, json_extract(activity,'$.clearedSequence'), json_extract(activity,'$.clearedAt')`,
-				item.Sequence, item.SessionID, batchTime).Scan(&chatID, &clearedSeq, &clearedAt)
-			if err == nil {
-				sessionChanged = true
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			// Clearing a paused session stops any paused run so it becomes stopped & cleared
-			// rather than remaining paused and uncleared.
-			pausedRuns, perr := store.List[model.Run](ctx, tx, "SELECT data FROM runs WHERE session_id=? AND status='paused'", item.SessionID)
-			if perr != nil {
-				return perr
-			}
-			for _, pr := range pausedRuns {
-				finished, ferr := finishPausedRunForTermination(tx, pr)
-				if ferr != nil {
-					return ferr
-				}
-				finishedPaused = append(finishedPaused, finished)
-				sessionChanged = true
-			}
-			// Clear stale queuePaused flag if no queued runs remain on this cleared session.
-			if qres, qerr := tx.Exec(`UPDATE sessions SET data=json_set(data,'$.queuePaused',json('false'))
-WHERE id=?1 AND json_extract(data,'$.queuePaused')=1
-  AND NOT EXISTS(SELECT 1 FROM runs WHERE session_id=?1 AND status='queued')`, item.SessionID); qerr == nil {
-				if n, _ := qres.RowsAffected(); n > 0 {
-					sessionChanged = true
-				}
-			}
-			if !sessionChanged {
-				continue
-			}
-			if chatID == "" {
-				if err := tx.QueryRow("SELECT chat_id, COALESCE(json_extract(activity,'$.clearedSequence'),0), COALESCE(json_extract(activity,'$.clearedAt'),0) FROM sessions WHERE id=?", item.SessionID).Scan(&chatID, &clearedSeq, &clearedAt); err != nil {
-					if errors.Is(err, sql.ErrNoRows) {
-						continue
-					}
-					return err
-				}
-			}
-			if err = store.Event(tx, model.Event{
-				Type:            "conversation-cleared",
-				ChatID:          chatID,
-				SessionID:       item.SessionID,
-				ClearedSequence: clearedSeq,
-				ClearedAt:       clearedAt,
-			}); err != nil {
-				return err
-			}
-			if err = emitSessionLinkedWorkEventsTx(ctx, tx, item.SessionID, false); err != nil {
-				return err
+					Reason:    reason,
+				})
 			}
 		}
 		return nil
@@ -1083,7 +1017,177 @@ WHERE id=?1 AND json_extract(data,'$.queuePaused')=1
 		}
 		a.mu.Unlock()
 	}
-	return err
+	return result, err
+}
+
+func clearSessionTx(ctx context.Context, tx *sql.Tx, item model.ClearMark, keepReports bool, batchTime int64, finishedPaused *[]model.Run) (applied bool, rejectReason string, err error) {
+	if item.SessionID == "" {
+		return false, "not_found", nil
+	}
+	if item.Sequence <= 0 {
+		var chatID string
+		err := tx.QueryRowContext(ctx, `UPDATE sessions
+SET activity=json_remove(activity,'$.clearedSequence','$.clearedAt')
+WHERE id=?1 AND activity IS NOT NULL AND json_extract(activity,'$.clearedSequence') IS NOT NULL
+RETURNING chat_id`, item.SessionID).Scan(&chatID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return true, "", nil
+		}
+		if err != nil {
+			return false, "", err
+		}
+		if err = store.Event(tx, model.Event{
+			Type:      "conversation-cleared",
+			ChatID:    chatID,
+			SessionID: item.SessionID,
+		}); err != nil {
+			return false, "", err
+		}
+		if err = emitSessionLinkedWorkEventsTx(ctx, tx, item.SessionID, false); err != nil {
+			return false, "", err
+		}
+		return true, "", nil
+	}
+
+	// Verify session exists with activity and inspect current sidebar state.
+	var unreadSeq, pinnedAt, manualUnreadSeq int64
+	err = tx.QueryRowContext(ctx, `SELECT
+  COALESCE(json_extract(activity,'$.unreadSequence'),0),
+  COALESCE(json_extract(activity,'$.pinnedAt'),0),
+  COALESCE(json_extract(activity,'$.manualUnreadSequence'),0)
+FROM sessions WHERE id=?1 AND activity IS NOT NULL`, item.SessionID).Scan(&unreadSeq, &pinnedAt, &manualUnreadSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "not_found", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+
+	// An offline clear only covers the activity visible when it was issued.
+	// Reject it before acknowledging a newer reply or stopping a paused run.
+	if unreadSeq > item.Sequence {
+		return false, "new_activity", nil
+	}
+
+	// Check deterministic blocking reasons so clients can explain rejections
+	// instead of silently retrying forever.
+	var hasActiveRun bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+  SELECT 1 FROM runs r
+  WHERE r.session_id=?1
+    AND coalesce(json_extract(r.data,'$.superseded'),0)=0
+    AND r.status IN ('starting','running','waiting_user','cancelling','unknown','queued')
+)`, item.SessionID).Scan(&hasActiveRun); err != nil {
+		return false, "", err
+	}
+	if hasActiveRun {
+		return false, "active_run", nil
+	}
+
+	var hasPendingReq bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+  SELECT 1 FROM requests q JOIN runs r ON r.id=q.run_id
+  WHERE r.session_id=?1 AND q.status='pending'
+)`, item.SessionID).Scan(&hasPendingReq); err != nil {
+		return false, "", err
+	}
+	if hasPendingReq {
+		return false, "pending_request", nil
+	}
+
+	if pinnedAt > 0 {
+		return false, "pinned", nil
+	}
+	if !item.MarkRead && manualUnreadSeq > 0 && manualUnreadSeq >= unreadSeq {
+		return false, "manual_unread", nil
+	}
+
+	protectedAttention, err := sessionHasProtectedAttentionTx(ctx, tx, item.SessionID)
+	if err != nil {
+		return false, "", err
+	}
+	if protectedAttention {
+		return false, "protected_attention", nil
+	}
+
+	// Atomically advance readSequence (and remove manualUnreadSequence when
+	// item.MarkRead is requested) in the same transaction so a cleared session
+	// can never be left with readSequence < unreadSequence and resurface.
+	if unreadSeq > 0 || (item.MarkRead && manualUnreadSeq > 0) {
+		targetRead := max(item.Sequence, unreadSeq, 1)
+		if err := markReadWithOptionsTx(ctx, tx, item.SessionID, model.ReadRange{After: 0, Through: targetRead}, keepReports, readMarkOptions{
+			readAt:               batchTime,
+			preserveManualUnread: !item.MarkRead,
+		}); err != nil {
+			return false, "", err
+		}
+		if unreadSeq > 0 {
+			if err := acknowledgeParentReceiptsForReadSessionTx(ctx, tx, item.SessionID, targetRead, batchTime); err != nil {
+				return false, "", err
+			}
+		}
+	}
+
+	var chatID string
+	var clearedSeq, clearedAt int64
+	sessionChanged := false
+	err = tx.QueryRowContext(ctx, `UPDATE sessions
+SET activity=json_set(activity,'$.clearedSequence',max(?1,COALESCE(json_extract(activity,'$.unreadSequence'),0),1),'$.clearedAt',?3)
+WHERE id=?2 AND activity IS NOT NULL
+  AND COALESCE(json_extract(activity,'$.clearedSequence'),0) < max(?1,COALESCE(json_extract(activity,'$.unreadSequence'),0),1)
+RETURNING chat_id, json_extract(activity,'$.clearedSequence'), json_extract(activity,'$.clearedAt')`,
+		item.Sequence, item.SessionID, batchTime).Scan(&chatID, &clearedSeq, &clearedAt)
+	if err == nil {
+		sessionChanged = true
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return false, "", err
+	}
+	// Clearing a paused session stops any paused run so it becomes stopped & cleared
+	// rather than remaining paused and uncleared.
+	pausedRuns, perr := store.List[model.Run](ctx, tx, "SELECT data FROM runs WHERE session_id=? AND status='paused'", item.SessionID)
+	if perr != nil {
+		return false, "", perr
+	}
+	for _, pr := range pausedRuns {
+		finished, ferr := finishPausedRunForTermination(tx, pr)
+		if ferr != nil {
+			return false, "", ferr
+		}
+		*finishedPaused = append(*finishedPaused, finished)
+		sessionChanged = true
+	}
+	// Clear stale queuePaused flag if no queued runs remain on this cleared session.
+	if qres, qerr := tx.ExecContext(ctx, `UPDATE sessions SET data=json_set(data,'$.queuePaused',json('false'))
+WHERE id=?1 AND json_extract(data,'$.queuePaused')=1
+  AND NOT EXISTS(SELECT 1 FROM runs WHERE session_id=?1 AND status='queued')`, item.SessionID); qerr == nil {
+		if n, _ := qres.RowsAffected(); n > 0 {
+			sessionChanged = true
+		}
+	}
+	if !sessionChanged {
+		return true, "", nil
+	}
+	if chatID == "" {
+		if err := tx.QueryRowContext(ctx, "SELECT chat_id, COALESCE(json_extract(activity,'$.clearedSequence'),0), COALESCE(json_extract(activity,'$.clearedAt'),0) FROM sessions WHERE id=?", item.SessionID).Scan(&chatID, &clearedSeq, &clearedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return true, "", nil
+			}
+			return false, "", err
+		}
+	}
+	if err = store.Event(tx, model.Event{
+		Type:            "conversation-cleared",
+		ChatID:          chatID,
+		SessionID:       item.SessionID,
+		ClearedSequence: clearedSeq,
+		ClearedAt:       clearedAt,
+	}); err != nil {
+		return false, "", err
+	}
+	if err = emitSessionLinkedWorkEventsTx(ctx, tx, item.SessionID, false); err != nil {
+		return false, "", err
+	}
+	return true, "", nil
 }
 
 // MarkSessionsPinned synchronizes pinned/unpinned session timestamps between
@@ -1099,38 +1203,42 @@ func (a *App) MarkSessionsPinned(ctx context.Context, items []model.PinMark) err
 	}
 	return a.Store.Write(ctx, func(tx *sql.Tx) error {
 		for _, item := range items {
-			if item.SessionID == "" {
-				continue
-			}
-			var chatID string
-			var err error
-			if item.PinnedAt <= 0 {
-				err = tx.QueryRow(`UPDATE sessions
-SET activity=json_remove(activity,'$.pinnedAt')
-WHERE id=?1 AND activity IS NOT NULL AND json_extract(activity,'$.pinnedAt') IS NOT NULL
-RETURNING chat_id`, item.SessionID).Scan(&chatID)
-			} else {
-				err = tx.QueryRow(`UPDATE sessions
-SET activity=json_set(activity,'$.pinnedAt',?1)
-WHERE id=?2 AND activity IS NOT NULL
-  AND COALESCE(json_extract(activity,'$.pinnedAt'),0) <> ?1
-RETURNING chat_id`, item.PinnedAt, item.SessionID).Scan(&chatID)
-			}
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if err = store.Event(tx, model.Event{
-				Type:      "conversation-pinned",
-				ChatID:    chatID,
-				SessionID: item.SessionID,
-			}); err != nil {
+			if err := pinSessionTx(ctx, tx, item); err != nil {
 				return err
 			}
 		}
 		return nil
+	})
+}
+
+func pinSessionTx(ctx context.Context, tx *sql.Tx, item model.PinMark) error {
+	if item.SessionID == "" {
+		return nil
+	}
+	var chatID string
+	var err error
+	if item.PinnedAt <= 0 {
+		err = tx.QueryRowContext(ctx, `UPDATE sessions
+SET activity=json_remove(activity,'$.pinnedAt')
+WHERE id=?1 AND activity IS NOT NULL AND json_extract(activity,'$.pinnedAt') IS NOT NULL
+RETURNING chat_id`, item.SessionID).Scan(&chatID)
+	} else {
+		err = tx.QueryRowContext(ctx, `UPDATE sessions
+SET activity=json_set(activity,'$.pinnedAt',?1)
+WHERE id=?2 AND activity IS NOT NULL
+  AND COALESCE(json_extract(activity,'$.pinnedAt'),0) <> ?1
+RETURNING chat_id`, item.PinnedAt, item.SessionID).Scan(&chatID)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return store.Event(tx, model.Event{
+		Type:      "conversation-pinned",
+		ChatID:    chatID,
+		SessionID: item.SessionID,
 	})
 }
 

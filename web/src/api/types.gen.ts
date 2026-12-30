@@ -2700,6 +2700,8 @@ export interface Conversation {
   clearedSequence?: number /* int64 */;
   clearedAt?: number /* int64 */;
   pinnedAt?: number /* int64 */;
+  protectedAttention?: boolean;
+  syncSeq?: number /* int64 */;
   evidences?: SessionEvidence[];
   prBinding?: SessionPRBinding;
   channel?: ChannelOrigin;
@@ -2723,10 +2725,46 @@ export interface ReadMark {
 export interface ClearMark {
   sessionId: string;
   sequence: number /* int64 */;
+  markRead?: boolean;
 }
 export interface PinMark {
   sessionId: string;
   pinnedAt: number /* int64 */;
+}
+export interface ClearRejection {
+  sessionId: string;
+  reason: string;
+}
+export interface ClearSessionsResult {
+  applied?: string[];
+  rejected?: ClearRejection[];
+}
+/**
+ * SyncMutation represents an ordered, idempotent state mutation persisted in a
+ * client's durable outbox and replayed to the Host in ascending ID order.
+ */
+export interface SyncMutation {
+  id: number /* int64 */;
+  kind: string; // "read" | "unread" | "clear" | "restore" | "pin"
+  sessionId: string;
+  sequence?: number /* int64 */;
+  pinnedAt?: number /* int64 */;
+  markRead?: boolean;
+}
+export interface SyncMutationResult {
+  id: number /* int64 */;
+  status: string; // "applied" | "rejected" | "ignored"
+  reason?: string;
+  sessionId?: string;
+}
+export interface SyncMutationsRequest {
+  clientId?: string;
+  mutations: SyncMutation[];
+}
+export interface SyncMutationsResponse {
+  lastMutationId: number /* int64 */;
+  syncCursor?: SyncCursor;
+  results: SyncMutationResult[];
 }
 /**
  * Selection belongs to a turn. Runtime overrides do not change the Agent profile.

@@ -1416,7 +1416,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 			respond(w, nil, err)
 			return
 		}
-		respond(w, map[string]bool{"ok": true}, a.MarkSessionsCleared(r.Context(), in.Items))
+		res, err := a.MarkSessionsClearedDetailed(r.Context(), in.Items)
+		respond(w, map[string]any{"ok": true, "applied": res.Applied, "rejected": res.Rejected}, err)
 	})
 	mux.HandleFunc("POST /api/sessions/pinned", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -1427,6 +1428,19 @@ func (s *Server) routes(mux *http.ServeMux) {
 			return
 		}
 		respond(w, map[string]bool{"ok": true}, a.MarkSessionsPinned(r.Context(), in.Items))
+	})
+	mux.HandleFunc("POST /api/sync/mutations", func(w http.ResponseWriter, r *http.Request) {
+		var in model.SyncMutationsRequest
+		if err := read(w, r, &in); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		clientID := strings.TrimSpace(in.ClientID)
+		if clientID == "" {
+			clientID = "local-desktop"
+		}
+		v, err := a.ApplySyncMutations(r.Context(), model.SharedScope{}, clientID, in.Mutations, nil)
+		respond(w, v, err)
 	})
 	mux.HandleFunc("POST /api/desktop/presence", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {

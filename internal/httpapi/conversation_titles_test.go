@@ -53,6 +53,10 @@ func TestConversationTitleReachesListsAfterReply(t *testing.T) {
 				}
 				want := before.Conversations[0]
 				want.Title = "会话命名"
+				if after.Conversations[0].SyncSeq <= want.SyncSeq {
+					t.Fatal("generated title did not advance the sync cursor")
+				}
+				want.SyncSeq = after.Conversations[0].SyncSeq
 				if !reflect.DeepEqual(after.Conversations[0], want) {
 					t.Fatalf("title altered message activity: got %+v, want %+v", after.Conversations[0], want)
 				}
@@ -158,6 +162,10 @@ func TestRenameChatAndTopicAcrossLateTitleAndRootEdit(t *testing.T) {
 		} else {
 			want.Title = "New chat"
 		}
+		if got[want.ID].SyncSeq <= want.SyncSeq {
+			t.Fatalf("rename did not advance the sync cursor for %s", want.ID)
+		}
+		want.SyncSeq = got[want.ID].SyncSeq
 		if !reflect.DeepEqual(got[want.ID], want) {
 			t.Fatalf("rename changed activity: got %+v, want %+v", got[want.ID], want)
 		}

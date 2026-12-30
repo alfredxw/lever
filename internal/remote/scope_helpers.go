@@ -94,7 +94,7 @@ func (h *Host) markScopeSessionsCleared(ctx context.Context, hubID, spaceID, con
 			return err
 		}
 		if visible {
-			allowed = append(allowed, model.ClearMark{SessionID: item.SessionID, Sequence: item.Sequence})
+			allowed = append(allowed, model.ClearMark{SessionID: item.SessionID, Sequence: item.Sequence, MarkRead: item.MarkRead})
 		}
 	}
 	return h.App.MarkSessionsCleared(ctx, allowed)

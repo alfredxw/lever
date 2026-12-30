@@ -564,6 +564,8 @@ type Conversation struct {
 	ClearedSequence      int64             `json:"clearedSequence,omitempty"`
 	ClearedAt            int64             `json:"clearedAt,omitempty"`
 	PinnedAt             int64             `json:"pinnedAt,omitempty"`
+	ProtectedAttention   bool              `json:"protectedAttention,omitempty"`
+	SyncSeq              int64             `json:"syncSeq,omitempty"`
 	Evidences            []SessionEvidence `json:"evidences,omitempty"`
 	PRBinding            *SessionPRBinding `json:"prBinding,omitempty"`
 	Channel              *ChannelOrigin    `json:"channel,omitempty"`
@@ -588,11 +590,51 @@ type ReadMark struct {
 type ClearMark struct {
 	SessionID string `json:"sessionId"`
 	Sequence  int64  `json:"sequence"`
+	MarkRead  bool   `json:"markRead,omitempty"`
 }
 
 type PinMark struct {
 	SessionID string `json:"sessionId"`
 	PinnedAt  int64  `json:"pinnedAt"`
+}
+
+type ClearRejection struct {
+	SessionID string `json:"sessionId"`
+	Reason    string `json:"reason"`
+}
+
+type ClearSessionsResult struct {
+	Applied  []string         `json:"applied,omitempty"`
+	Rejected []ClearRejection `json:"rejected,omitempty"`
+}
+
+// SyncMutation represents an ordered, idempotent state mutation persisted in a
+// client's durable outbox and replayed to the Host in ascending ID order.
+type SyncMutation struct {
+	ID        int64  `json:"id"`
+	Kind      string `json:"kind"` // "read" | "unread" | "clear" | "restore" | "pin"
+	SessionID string `json:"sessionId"`
+	Sequence  int64  `json:"sequence,omitempty"`
+	PinnedAt  int64  `json:"pinnedAt,omitempty"`
+	MarkRead  bool   `json:"markRead,omitempty"`
+}
+
+type SyncMutationResult struct {
+	ID        int64  `json:"id"`
+	Status    string `json:"status"` // "applied" | "rejected" | "ignored"
+	Reason    string `json:"reason,omitempty"`
+	SessionID string `json:"sessionId,omitempty"`
+}
+
+type SyncMutationsRequest struct {
+	ClientID  string         `json:"clientId,omitempty"`
+	Mutations []SyncMutation `json:"mutations"`
+}
+
+type SyncMutationsResponse struct {
+	LastMutationID int64                `json:"lastMutationId"`
+	SyncCursor     *SyncCursor          `json:"syncCursor,omitempty"`
+	Results        []SyncMutationResult `json:"results"`
 }
 
 // Selection belongs to a turn. Runtime overrides do not change the Agent profile.

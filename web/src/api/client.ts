@@ -1073,7 +1073,18 @@ export function connectEvents(
               ...withAdvancedOverviewCursor(old, event.sequence),
               conversations: old.conversations.map((item) =>
                 item === conversation
-                  ? { ...item, clearedSequence: clearedSeq, clearedAt: event.clearedAt }
+                  ? {
+                      ...item,
+                      clearedSequence: clearedSeq,
+                      clearedAt: event.clearedAt,
+                      readSequence:
+                        clearedSeq > 0
+                          ? Math.max(
+                              item.readSequence ?? 0,
+                              item.unreadSequence,
+                            )
+                          : item.readSequence,
+                    }
                   : item,
               ),
             },

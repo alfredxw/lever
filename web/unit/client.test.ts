@@ -528,6 +528,7 @@ test("conversation-cleared events patch overview clearedSequence in place for bo
 });
 
 test("peerApi POST /sessions/cleared syncs to node when online and skips when offline", async () => {
+  const receipt = { rejected: [{ sessionId: "sess-1", reason: "new_activity" }] };
   const calls: { path: string; body: unknown; method: string }[] = [];
   const rawRequest = async <T,>(
     path: string,
@@ -535,7 +536,7 @@ test("peerApi POST /sessions/cleared syncs to node when online and skips when of
     method = "GET",
   ): Promise<T> => {
     calls.push({ path, body, method });
-    return true as T;
+    return receipt as T;
   };
   const onlinePeer: PeerNodeConfig = {
     nodeId: "node-1",
@@ -552,7 +553,7 @@ test("peerApi POST /sessions/cleared syncs to node when online and skips when of
     },
   };
   const items = [{ sessionId: "sess-1", sequence: 42 }];
-  await peerApi(
+  const result = await peerApi(
     onlinePeer,
     "/sessions/cleared",
     { items },
@@ -561,6 +562,7 @@ test("peerApi POST /sessions/cleared syncs to node when online and skips when of
     rawRequest,
     queryClient,
   );
+  assert.deepEqual(result, receipt);
   assert.deepEqual(
     calls.map((c) => c.path),
     ["/nodes/node-1/sessions/cleared"],

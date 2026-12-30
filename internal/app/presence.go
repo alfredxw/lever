@@ -64,6 +64,21 @@ func (a *App) DesktopActiveFresh() bool {
 	return a.desktopActiveState(true)
 }
 
+// DesktopOpenSessionsSnapshot returns a copy of the session IDs currently open
+// in an active Desktop UI window, or nil when Desktop presence has expired.
+func (a *App) DesktopOpenSessionsSnapshot() map[string]struct{} {
+	a.presenceMu.Lock()
+	defer a.presenceMu.Unlock()
+	if !a.desktopActive || a.desktopSeenAt.IsZero() || time.Since(a.desktopSeenAt) >= desktopPresenceTTL || len(a.desktopOpenSessions) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(a.desktopOpenSessions))
+	for id := range a.desktopOpenSessions {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
 func (a *App) desktopActiveState(forceProbe bool) bool {
 	a.presenceMu.Lock()
 	open := a.desktopActive && !a.desktopSeenAt.IsZero() && time.Since(a.desktopSeenAt) < desktopPresenceTTL

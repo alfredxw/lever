@@ -281,6 +281,9 @@ export function useRecentState(registry: HostRegistry) {
         pendingClearedRef.current.set(hostId, pendingMap);
       }
       const serverCleared = serverClearedRef.current.get(hostId) ?? EMPTY_RECORD;
+      // A clear, restore and second clear can all reference the same sequence.
+      // Match responses to the actual pending entry, not just its cursor.
+      const sent = new Map<string, PendingClearedEntry>();
       for (const item of items) {
         const existing = pendingMap[item.sessionId];
         pendingMap[item.sessionId] = {
@@ -290,22 +293,61 @@ export function useRecentState(registry: HostRegistry) {
           settledAt: 0,
           failed: !online,
         };
+        sent.set(item.sessionId, pendingMap[item.sessionId]);
       }
       if (!host || !online) return;
       void host
-        .api("/sessions/cleared", { items })
-        .then(() => {
+        .api<{ rejected?: { sessionId: string; reason: string }[] } | boolean>(
+          "/sessions/cleared",
+          { items },
+        )
+        .then((resp) => {
           const settledAt = Date.now();
+          const rejected = new Set(
+            resp && typeof resp === "object" && Array.isArray(resp.rejected)
+              ? resp.rejected.map((entry) => entry.sessionId)
+              : [],
+          );
+          const rejectedIds: string[] = [];
           const map = pendingClearedRef.current.get(hostId);
           if (map) {
             for (const item of items) {
               const cur = map[item.sessionId];
-              if (cur && cur.sequence === item.sequence) {
-                cur.inFlight = false;
-                cur.settledAt = settledAt;
-                cur.failed = false;
+              if (cur && cur === sent.get(item.sessionId)) {
+                if (rejected.has(item.sessionId)) {
+                  rejectedIds.push(item.sessionId);
+                  delete map[item.sessionId];
+                } else {
+                  cur.inFlight = false;
+                  cur.settledAt = settledAt;
+                  cur.failed = false;
+                }
               }
             }
+          }
+          if (rejectedIds.length > 0) {
+            const serverCleared =
+              serverClearedRef.current.get(hostId) ?? EMPTY_RECORD;
+            updateHostState(hostId, (current) => {
+              let cleared = current.cleared;
+              for (const id of rejectedIds) {
+                const srv = serverCleared[id] ?? 0;
+                if (srv > 0) {
+                  if (cleared[id] !== srv) {
+                    if (cleared === current.cleared)
+                      cleared = { ...current.cleared };
+                    cleared[id] = srv;
+                  }
+                } else if (Object.hasOwn(cleared, id)) {
+                  if (cleared === current.cleared)
+                    cleared = { ...current.cleared };
+                  delete cleared[id];
+                }
+              }
+              return cleared === current.cleared
+                ? current
+                : { ...current, cleared };
+            });
           }
           void host.client.invalidateQueries({ queryKey: ["overview"] });
         })
@@ -314,7 +356,7 @@ export function useRecentState(registry: HostRegistry) {
           if (!map) return;
           for (const item of items) {
             const cur = map[item.sessionId];
-            if (cur && cur.sequence === item.sequence) {
+            if (cur && cur === sent.get(item.sessionId)) {
               cur.inFlight = false;
               cur.settledAt = 0;
               cur.failed = true;
@@ -322,7 +364,7 @@ export function useRecentState(registry: HostRegistry) {
           }
         });
     },
-    [],
+    [updateHostState],
   );
 
   const pushPinnedMarks = useCallback(

@@ -186,6 +186,29 @@ func TestDropboxAntiReplayScopeConfinementAndCursorPolicy(t *testing.T) {
 	if readSeq != 55 {
 		t.Fatalf("replayed cursor with same MessageID was not deduplicated: readSequence=%d", readSeq)
 	}
+
+	t.Run("retry rolled back offline batch", func(t *testing.T) {
+		env := DropboxEnvelope{MessageID: "retry-sync", Kind: "cursor", Timestamp: now,
+			SyncMutations: []model.SyncMutation{{ID: 8, Kind: "clear", SessionID: "sess1", Sequence: 100, MarkRead: true}}}
+		key := dropboxDedupID(senderID, env, nil)
+		if _, err := a.Store.DB.ExecContext(ctx, `CREATE TRIGGER fail_receipt BEFORE INSERT ON sync_mutation_results
+BEGIN SELECT RAISE(ABORT, 'simulated storage error'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if h.relayCloud.applyDropboxEnvelope(ctx, key, senderID, env) {
+			t.Fatal("rolled back mutation was acknowledged")
+		}
+		if _, err := a.Store.DB.ExecContext(ctx, "DROP TRIGGER fail_receipt"); err != nil {
+			t.Fatal(err)
+		}
+		if !h.relayCloud.applyDropboxEnvelope(ctx, key, senderID, env) {
+			t.Fatal("retry was not acknowledged")
+		}
+		got, err := store.Get[model.Conversation](ctx, a.Store.ReadDB(), "SELECT activity FROM sessions WHERE id='sess1'")
+		if err != nil || got.ClearedSequence != 100 || got.ReadSequence != 100 {
+			t.Fatalf("retry did not commit: %+v %v", got, err)
+		}
+	})
 }
 
 func TestCloudControlPlaneURLValidationInRemote(t *testing.T) {

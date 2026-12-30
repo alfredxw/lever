@@ -77,7 +77,7 @@ func (h *Host) peerPolicy(ctx context.Context, a peerActor) (peerPolicy, error) 
 }
 
 func (h *Host) descriptor(ctx context.Context, m p.Membership) (p.NodeDescriptor, error) {
-	features := []string{p.FeatureSSHIngress, p.FeaturePeer, p.FeatureFiles, p.FeatureHostFiles, p.FeatureWorkspaceAssets, p.FeatureManage, p.FeatureRemoteBrowser, p.FeatureTerminal, p.FeatureTerminalV2, p.FeatureTerminalV3, p.FeatureDelegate, p.FeatureGit, p.FeaturePushNotices, p.FeatureChatControls, p.FeatureHealth, p.FeatureAgentSkills, p.FeatureDelegationTargets, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureUsage, p.FeatureModelRefresh, p.FeatureSubagentModel, p.FeatureBackgroundTopicModel}
+	features := []string{p.FeatureSSHIngress, p.FeaturePeer, p.FeatureFiles, p.FeatureHostFiles, p.FeatureWorkspaceAssets, p.FeatureManage, p.FeatureRemoteBrowser, p.FeatureTerminal, p.FeatureTerminalV2, p.FeatureTerminalV3, p.FeatureDelegate, p.FeatureGit, p.FeaturePushNotices, p.FeatureChatControls, p.FeatureHealth, p.FeatureAgentSkills, p.FeatureDelegationTargets, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureUsage, p.FeatureModelRefresh, p.FeatureSubagentModel, p.FeatureBackgroundTopicModel, p.FeatureSyncV2}
 	n := p.NodeDescriptor{NodeID: h.App.Store.DeviceID, Platform: runtime.GOOS, Online: true, CanControl: m.Role.Controls(), ProtocolVersion: p.Version, MinCompatibleProtocol: p.Version}
 	n.Name, _ = os.Hostname()
 	if id := h.directScopeID(); id != "" && m.Hub.ID == id && m.SpaceID == id {
@@ -265,6 +265,7 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("POST /peer/v1/sessions/read", p.AccessChat, "", (*peerRequest).read)
 	handle("POST /peer/v1/sessions/cleared", p.AccessChat, "", (*peerRequest).cleared)
 	handle("POST /peer/v1/sessions/pinned", p.AccessChat, "", (*peerRequest).pinned)
+	handle("POST /peer/v1/sync/mutations", p.AccessChat, "", (*peerRequest).syncMutations)
 	handle("PUT /peer/v1/settings/starred-models", p.AccessChat, "", (*peerRequest).saveStarredModels)
 	handle("GET /peer/v1/avatars/{id}", p.AccessChat, "", (*peerRequest).openAvatar)
 	handle("POST /peer/v1/avatars", p.AccessAdmin, "", (*peerRequest).uploadAvatar)
@@ -507,112 +508,100 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 			out.Conversations = []model.Conversation{}
 			handledIncremental = true
 		} else {
-			var minSeq int64
-			_ = tx.QueryRowContext(ctx, "SELECT coalesce(min(sequence), 0) FROM events").Scan(&minSeq)
-			if minSeq > 0 && reqAfter >= minSeq-1 {
-				rows, evErr := tx.QueryContext(ctx, "SELECT data FROM events WHERE sequence > ? ORDER BY sequence ASC", reqAfter)
-				if evErr == nil {
-					changedChats := map[string]struct{}{}
-					agentsDirty := false
-					fullReset := false
-					for rows.Next() {
-						var raw string
-						if err := rows.Scan(&raw); err != nil {
-							fullReset = true
-							break
-						}
-						var ev struct {
-							Type    string `json:"type"`
-							ChatID  string `json:"chatId"`
-							AgentID string `json:"agentId"`
-						}
-						if json.Unmarshal([]byte(raw), &ev) != nil {
-							fullReset = true
-							break
-						}
-						if ev.Type == "reset" || ev.Type == "peer-visibility" {
-							fullReset = true
-							break
-						}
-						if ev.Type == "agents" || ev.Type == "worktrees" || ev.Type == "projects" || ev.AgentID != "" {
-							agentsDirty = true
-						}
-						if ev.ChatID != "" {
-							changedChats[ev.ChatID] = struct{}{}
-						}
-						if len(changedChats) > 40 {
-							fullReset = true
-							break
+			delta, deltaErr := store.QuerySyncChangesSinceTx(ctx, tx, reqAfter)
+			if deltaErr == nil && delta.OK && !delta.VisibilityReset {
+				if delta.AttentionDirty {
+					attChats, attErr := store.List[string](ctx, tx, "SELECT DISTINCT json_quote(r.chat_id) FROM automation_runs ar JOIN runs r ON r.id=ar.run_id WHERE r.chat_id IN "+visible, args...)
+					if attErr != nil {
+						return nil, attErr
+					}
+					for _, cid := range attChats {
+						if cid != "" {
+							delta.ChangedChatIDs[cid] = struct{}{}
 						}
 					}
-					_ = rows.Close()
-					if !fullReset {
-						out.Incremental = true
-						if agentsDirty {
-							out.Agents, err = store.List[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id IN (SELECT agent_id FROM peer_agents WHERE hub=? AND space=?) ORDER BY COALESCE(json_extract(data,'$.createdAt'),''), id", args...)
-							if err != nil {
-								return nil, err
-							}
-							if out.Agents == nil {
-								out.Agents = []model.Agent{}
-							}
-							for i := range out.Agents {
-								sanitizePeerAgent(&out.Agents[i], q.policy.level)
-							}
-							out.AgentGroups = p.MapPtr(loadPeerAgentGroupsTx(ctx, tx, out.Agents))
-							if q.policy.level.Allows(p.AccessWorkspace) {
-								if projects, pErr := loadPeerProjectsTx(ctx, tx, st.Dir); pErr == nil {
-									out.Projects = p.SlicePtr(projects)
-								}
-							}
-							allAgentIDs := make([]string, 0, len(out.Agents))
-							for _, a := range out.Agents {
-								allAgentIDs = append(allAgentIDs, a.ID)
-							}
-							out.AllAgentIDs = p.SlicePtr(allAgentIDs)
-						} else {
+				}
+				if !delta.AgentsDirty && len(delta.ChangedChatIDs) == 0 {
+					out.Incremental = true
+					out.NoChanges = true
+					out.Agents = []model.Agent{}
+					out.Chats = []model.Chat{}
+					out.Conversations = []model.Conversation{}
+					handledIncremental = true
+				} else if !delta.ChatDirty && !delta.AgentsDirty && !delta.AttentionDirty {
+					// Cursor-only updates preserve membership. Omit the ID lists
+					// so clients merge just the affected sessions by ID.
+					out.Incremental = true
+					out.Agents = []model.Agent{}
+					out.Chats = []model.Chat{}
+					out.Conversations, err = store.List[model.Conversation](ctx, tx, store.ConversationQuery+
+						" WHERE s.activity IS NOT NULL AND c.id IN "+visible+
+						" AND s.id IN (SELECT entity_id FROM sync_changes WHERE kind='session' AND seq>?)", append(args, reqAfter)...)
+					if err != nil {
+						return nil, err
+					}
+					handledIncremental = true
+				} else if len(delta.ChangedChatIDs) <= 40 {
+					out.Incremental = true
+					if delta.AgentsDirty {
+						out.Agents, err = store.List[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id IN (SELECT agent_id FROM peer_agents WHERE hub=? AND space=?) ORDER BY COALESCE(json_extract(data,'$.createdAt'),''), id", args...)
+						if err != nil {
+							return nil, err
+						}
+						if out.Agents == nil {
 							out.Agents = []model.Agent{}
 						}
-						allChatIDs, idErr := store.List[string](ctx, tx, "SELECT json_quote(id) FROM chats WHERE id IN "+visible, args...)
-						if idErr != nil {
-							return nil, idErr
+						for i := range out.Agents {
+							sanitizePeerAgent(&out.Agents[i], q.policy.level)
 						}
-						allConvIDs, convIDErr := store.List[string](ctx, tx, "SELECT json_quote(s.id) FROM sessions s JOIN chats c ON c.id=s.chat_id WHERE s.activity IS NOT NULL AND c.id IN "+visible, args...)
-						if convIDErr != nil {
-							return nil, convIDErr
-						}
-						out.AllChatIDs = p.SlicePtr(allChatIDs)
-						out.AllConversationIDs = p.SlicePtr(allConvIDs)
-						if len(changedChats) > 0 {
-							placeholders := make([]string, 0, len(changedChats))
-							chatArgs := append([]any{}, args...)
-							for cid := range changedChats {
-								placeholders = append(placeholders, "?")
-								chatArgs = append(chatArgs, cid)
-							}
-							inClause := "(" + strings.Join(placeholders, ",") + ")"
-							out.Chats, err = store.List[model.Chat](ctx, tx, "SELECT "+store.ChatDisplayData+" FROM chats WHERE id IN "+visible+" AND id IN "+inClause+" ORDER BY json_extract(data,'$.updatedAt') DESC", chatArgs...)
-							if err != nil {
-								return nil, err
-							}
-							out.Conversations, err = store.List[model.Conversation](ctx, tx, store.ConversationQuery+" WHERE s.activity IS NOT NULL AND c.id IN "+visible+" AND c.id IN "+inClause, chatArgs...)
-							if err != nil {
-								return nil, err
-							}
-							if !q.policy.level.Allows(p.AccessWorkspace) {
-								for i := range out.Conversations {
-									out.Conversations[i].PrimaryRootID, out.Conversations[i].UsesAgentScope = "", false
-								}
+						out.AgentGroups = p.MapPtr(loadPeerAgentGroupsTx(ctx, tx, out.Agents))
+						if q.policy.level.Allows(p.AccessWorkspace) {
+							if projects, pErr := loadPeerProjectsTx(ctx, tx, st.Dir); pErr == nil {
+								out.Projects = p.SlicePtr(projects)
 							}
 						}
-						if out.Chats == nil {
-							out.Chats = []model.Chat{}
+						allAgentIDs := make([]string, 0, len(out.Agents))
+						for _, a := range out.Agents {
+							allAgentIDs = append(allAgentIDs, a.ID)
 						}
-						if out.Conversations == nil {
-							out.Conversations = []model.Conversation{}
-						}
-						handledIncremental = true
+						out.AllAgentIDs = p.SlicePtr(allAgentIDs)
+					} else {
+						out.Agents = []model.Agent{}
 					}
+					allChatIDs, idErr := store.List[string](ctx, tx, "SELECT json_quote(id) FROM chats WHERE id IN "+visible, args...)
+					if idErr != nil {
+						return nil, idErr
+					}
+					allConvIDs, convIDErr := store.List[string](ctx, tx, "SELECT json_quote(s.id) FROM sessions s JOIN chats c ON c.id=s.chat_id WHERE s.activity IS NOT NULL AND c.id IN "+visible, args...)
+					if convIDErr != nil {
+						return nil, convIDErr
+					}
+					out.AllChatIDs = p.SlicePtr(allChatIDs)
+					out.AllConversationIDs = p.SlicePtr(allConvIDs)
+					if len(delta.ChangedChatIDs) > 0 {
+						placeholders := make([]string, 0, len(delta.ChangedChatIDs))
+						chatArgs := append([]any{}, args...)
+						for cid := range delta.ChangedChatIDs {
+							placeholders = append(placeholders, "?")
+							chatArgs = append(chatArgs, cid)
+						}
+						inClause := "(" + strings.Join(placeholders, ",") + ")"
+						out.Chats, err = store.List[model.Chat](ctx, tx, "SELECT "+store.ChatDisplayData+" FROM chats WHERE id IN "+visible+" AND id IN "+inClause+" ORDER BY json_extract(data,'$.updatedAt') DESC", chatArgs...)
+						if err != nil {
+							return nil, err
+						}
+						out.Conversations, err = store.List[model.Conversation](ctx, tx, store.ConversationQuery+" WHERE s.activity IS NOT NULL AND c.id IN "+visible+" AND c.id IN "+inClause, chatArgs...)
+						if err != nil {
+							return nil, err
+						}
+					}
+					if out.Chats == nil {
+						out.Chats = []model.Chat{}
+					}
+					if out.Conversations == nil {
+						out.Conversations = []model.Conversation{}
+					}
+					handledIncremental = true
 				}
 			}
 		}
@@ -652,10 +641,10 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 		if out.Conversations == nil {
 			out.Conversations = []model.Conversation{}
 		}
-		if !q.policy.level.Allows(p.AccessWorkspace) {
-			for i := range out.Conversations {
-				out.Conversations[i].PrimaryRootID, out.Conversations[i].UsesAgentScope = "", false
-			}
+	}
+	if !q.policy.level.Allows(p.AccessWorkspace) {
+		for i := range out.Conversations {
+			out.Conversations[i].PrimaryRootID, out.Conversations[i].UsesAgentScope = "", false
 		}
 	}
 	if r.URL.Query().Get("progress") == "1" {
@@ -708,6 +697,19 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 			return nil, err
 		}
 		out.Requests = p.SlicePtr(requests)
+	}
+	if len(out.Conversations) > 0 {
+		if protected, pErr := app.ProtectedAttentionSessionsTx(ctx, tx); pErr == nil {
+			app.ApplyProtectedAttention(out.Conversations, protected)
+		} else {
+			return nil, pErr
+		}
+		if err := store.ApplyConversationSyncSeqTx(ctx, tx, out.Conversations); err != nil {
+			return nil, err
+		}
+	}
+	if lastMutID, mErr := store.ClientLastMutationIDTx(ctx, tx, scope.HubID, scope.SpaceID, q.actor.device); mErr == nil {
+		out.LastMutationID = lastMutID
 	}
 	out.Cursor = cursor.Sequence
 	out.SyncCursor = &cursor
@@ -1848,7 +1850,11 @@ func (q *peerRequest) cleared(w http.ResponseWriter, r *http.Request) (any, erro
 	if e := q.verifySessions(r.Context(), ids); e != nil {
 		return nil, e
 	}
-	return true, q.host.App.MarkSessionsCleared(r.Context(), in.Items)
+	result, err := q.host.App.MarkSessionsClearedDetailed(r.Context(), in.Items)
+	if err != nil || len(result.Rejected) != 0 {
+		return result, err
+	}
+	return true, nil
 }
 
 func (q *peerRequest) saveStarredModels(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -1877,6 +1883,31 @@ func (q *peerRequest) pinned(w http.ResponseWriter, r *http.Request) (any, error
 		return nil, e
 	}
 	return true, q.host.App.MarkSessionsPinned(r.Context(), in.Items)
+}
+
+func (q *peerRequest) syncMutations(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in model.SyncMutationsRequest
+	if e := peerBody(w, r, &in); e != nil {
+		return nil, e
+	}
+	controllerID := strings.TrimSpace(q.actor.device)
+	if controllerID == "" {
+		controllerID = strings.TrimSpace(in.ClientID)
+	}
+	return q.host.App.ApplySyncMutations(
+		r.Context(),
+		q.actor.scope,
+		controllerID,
+		in.Mutations,
+		func(ctx context.Context, tx *sql.Tx, sessionID string) (bool, error) {
+			var visible bool
+			err := tx.QueryRowContext(ctx,
+				`SELECT EXISTS(SELECT 1 FROM peer_chats v JOIN sessions s USING(chat_id) WHERE v.hub=?1 AND v.space=?2 AND s.id=?3)`,
+				q.actor.scope.HubID, q.actor.scope.SpaceID, sessionID,
+			).Scan(&visible)
+			return visible, err
+		},
+	)
 }
 
 func (h *Host) peerEventVisible(ctx context.Context, scope model.SharedScope, allowWorks bool, chat string, e *model.Event) (bool, error) {

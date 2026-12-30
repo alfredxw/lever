@@ -247,15 +247,16 @@ func cloudHandshakeMessage(accountID, hostID, deviceID string, pub ed25519.Publi
 // DropboxEnvelope is the plaintext structure sealed end-to-end with
 // cloudclient.SealDropboxPayload before uploading to /relay/v1/dropbox.
 type DropboxEnvelope struct {
-	MessageID  string          `json:"msgId,omitempty"`
-	Kind       string          `json:"kind"` // "mailbox" | "cursor"
-	Method     string          `json:"method,omitempty"`
-	Path       string          `json:"path,omitempty"`
-	Body       json.RawMessage `json:"body,omitempty"`
-	ReadMarks  []p.ReadMark    `json:"readMarks,omitempty"`
-	ClearMarks []p.ClearMark   `json:"clearMarks,omitempty"`
-	PinMarks   []model.PinMark `json:"pinMarks,omitempty"`
-	Timestamp  int64           `json:"ts"`
+	MessageID     string               `json:"msgId,omitempty"`
+	Kind          string               `json:"kind"` // "mailbox" | "cursor"
+	Method        string               `json:"method,omitempty"`
+	Path          string               `json:"path,omitempty"`
+	Body          json.RawMessage      `json:"body,omitempty"`
+	ReadMarks     []p.ReadMark         `json:"readMarks,omitempty"`
+	ClearMarks    []p.ClearMark        `json:"clearMarks,omitempty"`
+	PinMarks      []model.PinMark      `json:"pinMarks,omitempty"`
+	SyncMutations []model.SyncMutation `json:"syncMutations,omitempty"`
+	Timestamp     int64                `json:"ts"`
 }
 
 type dropboxDrainTarget struct {
@@ -2778,6 +2779,29 @@ func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, dedupID, s
 		if err != nil || !pp.level.Allows(p.AccessChat) {
 			return true
 		}
+		if len(env.SyncMutations) > 0 && len(env.SyncMutations) <= 200 {
+			for _, mutation := range env.SyncMutations {
+				if mutation.ID <= 0 {
+					return true // malformed envelopes cannot succeed on redelivery
+				}
+			}
+			_, err := m.host.App.ApplySyncMutations(ctx, scope, senderDeviceID, env.SyncMutations, func(ctx context.Context, tx *sql.Tx, sessionID string) (bool, error) {
+				var visible bool
+				query := "SELECT EXISTS(SELECT 1 FROM sessions s JOIN chats c ON c.id=s.chat_id WHERE s.id=?1 AND ((" + sharedChatCond("?2", "?3") + ") OR (" + personalPeerChatCond("?2", "?3") + ")"
+				args := []any{sessionID, scopeID, scopeID}
+				if senderDeviceID != "" {
+					query += " OR (" + controllerPeerChatCond("?2", "?3", "?4") + ")"
+					args = append(args, senderDeviceID)
+				}
+				query += "))"
+				err := tx.QueryRowContext(ctx, query, args...).Scan(&visible)
+				return visible, err
+			})
+			if err != nil {
+				// Do not deduplicate or delete an envelope whose transaction rolled back.
+				return false
+			}
+		}
 		if len(env.ReadMarks) > 0 && len(env.ReadMarks) <= 500 {
 			_ = m.host.markScopeSessionsRead(ctx, scopeID, scopeID, senderDeviceID, env.ReadMarks)
 		}
@@ -2981,6 +3005,12 @@ func (m *relayCloudManager) tryEnqueueOfflineDropbox(ctx context.Context, target
 			return false
 		}
 		env = DropboxEnvelope{MessageID: strings.TrimSpace(msgID), Kind: "cursor", PinMarks: in.Items}
+	case method == http.MethodPost && cleanPath == "/sync/mutations":
+		var in model.SyncMutationsRequest
+		if err := json.Unmarshal(body, &in); err != nil || len(in.Mutations) == 0 {
+			return false
+		}
+		env = DropboxEnvelope{MessageID: strings.TrimSpace(msgID), Kind: "cursor", SyncMutations: in.Mutations}
 	case allowMailbox && p.MailboxAllows(method, cleanPath):
 		env = DropboxEnvelope{MessageID: strings.TrimSpace(msgID), Kind: "mailbox", Method: method, Path: routePath, Body: append([]byte(nil), body...)}
 	default:

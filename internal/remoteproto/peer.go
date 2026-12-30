@@ -69,6 +69,7 @@ type NodeOverview struct {
 	Conversations        []model.Conversation        `json:"conversations"`
 	Cursor               int64                       `json:"cursor"`
 	SyncCursor           *model.SyncCursor           `json:"syncCursor,omitempty"`
+	LastMutationID       int64                       `json:"lastMutationId,omitempty"`
 	Incremental          bool                        `json:"incremental,omitempty"`
 	NoChanges            bool                        `json:"noChanges,omitempty"`
 	Reset                bool                        `json:"reset,omitempty"`

@@ -389,6 +389,7 @@ type ReadSync struct {
 type ClearMark struct {
 	SessionID string `json:"sessionId"`
 	Sequence  int64  `json:"sequence"`
+	MarkRead  bool   `json:"markRead,omitempty"`
 }
 type ClearSync struct {
 	DeviceID string      `json:"deviceId,omitempty"`
@@ -506,6 +507,7 @@ const (
 	FeatureBackgroundTopicModel = "background_topic_model_v1"
 	FeatureSubagentModel     = "subagent_model_v1"
 	FeatureModelRefresh      = "model_refresh_v1"
+	FeatureSyncV2            = "sync_v2"
 )
 
 type BrowseRootInfo struct {

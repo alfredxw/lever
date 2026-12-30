@@ -2435,6 +2435,50 @@ func (c *core) demoNodeRequest(d *demoState, method, sub string, q url.Values, b
 		d.mu.Unlock()
 		return json.RawMessage("true"), "", nil
 
+	case method == http.MethodPost && sub == "/sync/mutations":
+		var in model.SyncMutationsRequest
+		_ = json.Unmarshal([]byte(body), &in)
+		results := make([]model.SyncMutationResult, 0, len(in.Mutations))
+		var lastID int64
+		d.mu.Lock()
+		for _, m := range in.Mutations {
+			if m.ID > lastID {
+				lastID = m.ID
+			}
+			switch m.Kind {
+			case "read":
+				if m.Sequence > d.readSeq[m.SessionID] {
+					d.readSeq[m.SessionID] = m.Sequence
+				}
+			case "clear":
+				seq := max(m.Sequence, int64(1))
+				if seq > d.clearedSeq[m.SessionID] {
+					d.clearedSeq[m.SessionID] = seq
+				}
+				if seq > d.readSeq[m.SessionID] {
+					d.readSeq[m.SessionID] = seq
+				}
+			case "restore":
+				delete(d.clearedSeq, m.SessionID)
+			case "pin":
+				if m.PinnedAt > 0 {
+					d.pinnedAt[m.SessionID] = m.PinnedAt
+				} else {
+					delete(d.pinnedAt, m.SessionID)
+				}
+			}
+			results = append(results, model.SyncMutationResult{
+				ID:        m.ID,
+				Status:    "applied",
+				SessionID: m.SessionID,
+			})
+		}
+		d.mu.Unlock()
+		return marshal(model.SyncMutationsResponse{
+			LastMutationID: lastID,
+			Results:        results,
+		})
+
 	case method == http.MethodGet && sub == "/search/messages":
 		rawQuery := strings.TrimSpace(q.Get("query"))
 		if rawQuery == "" {

@@ -1393,3 +1393,55 @@ func TestWatchFalseAndReconnectUnblockUnderBlackholedSocketAndSuppressStaleEvent
 		t.Fatalf("dr.Reconnect() failed to preempt blackholed socket and reconnect within %v (dials=%d->%d connected=%v)", time.Since(start), dialsBeforeReconnect, dialCount.Load(), dr2.IsConnected())
 	}
 }
+
+// A response lost after the Host accepted a write must not become a successful
+// acknowledgement. Only the outbox can retry the same operation ID.
+func TestMobileSyncMutationWeakLinkLostReceipt(t *testing.T) {
+	c := newCore()
+	st, priv := mobileRelayState()
+	host := st.Membership.Hub.ID
+	var attempts atomic.Int32
+	addr, stop := startTestPeer(t, host, "Mac", priv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/peer/v1/sync/mutations" {
+			http.NotFound(w, r)
+			return
+		}
+		var in struct{ Mutations []struct{ ID int64 } }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || len(in.Mutations) != 1 || in.Mutations[0].ID != 7 {
+			http.Error(w, "unexpected batch", http.StatusBadRequest)
+			return
+		}
+		time.Sleep(400 * time.Millisecond)
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Content-Length", "200")
+			_, _ = w.Write([]byte(`{"lastMutationId":7,`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"lastMutationId":7,"results":[{"id":7,"status":"applied"}]}`))
+	}))
+	defer stop()
+	c.lan.SetLANAvailable(false)
+	c.lan.DialCustom = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	raw, err := json.Marshal(multinode.Accounts{ClientState: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.secretSet(accountKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/nodes/" + host + "/sync/mutations"
+	body := `{"mutations":[{"id":7,"kind":"clear","sessionId":"topic","sequence":12,"markRead":true}]}`
+	start := time.Now()
+	if got, source, err := c.request(0, http.MethodPost, path, body); err == nil || attempts.Load() != 1 {
+		t.Fatalf("truncated receipt: attempts=%d got=%s source=%s err=%v", attempts.Load(), got, source, err)
+	}
+	t.Logf("lost response surfaced after %v", time.Since(start))
+	start = time.Now()
+	got, source, err := c.request(0, http.MethodPost, path, body)
+	if err != nil || attempts.Load() != 2 || source == "dropbox" || !strings.Contains(string(got), `"lastMutationId":7`) {
+		t.Fatalf("retry: attempts=%d got=%s source=%s err=%v", attempts.Load(), got, source, err)
+	}
+	t.Logf("retry acknowledged after %v", time.Since(start))
+}

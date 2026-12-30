@@ -51,6 +51,7 @@ export interface NodeOverview {
   conversations: Conversation[];
   cursor: number /* int64 */;
   syncCursor?: SyncCursor;
+  lastMutationId?: number /* int64 */;
   incremental?: boolean;
   noChanges?: boolean;
   reset?: boolean;
@@ -456,6 +457,7 @@ export interface ReadSync {
 export interface ClearMark {
   sessionId: string;
   sequence: number /* int64 */;
+  markRead?: boolean;
 }
 export interface ClearSync {
   deviceId?: string;
@@ -569,7 +571,8 @@ export const FeatureUsage = "usage_v1";
 export const FeatureBackgroundTopicModel = "background_topic_model_v1";
 export const FeatureSubagentModel = "subagent_model_v1";
 export const FeatureModelRefresh = "model_refresh_v1";
-export type Feature = typeof FeatureWorkspaceAssets | typeof FeatureSSHGateway | typeof FeatureSSHIngress | typeof FeatureNativeBootstrap | typeof FeatureAgentSkills | typeof FeatureHealth | typeof FeatureChatControls | typeof FeatureDesktop | typeof FeatureRemoteBrowser | typeof FeatureTerminal | typeof FeatureTerminalV2 | typeof FeatureTerminalV3 | typeof FeatureDelegationTargets | typeof FeatureDelegate | typeof FeatureManage | typeof FeatureGit | typeof FeaturePeer | typeof FeatureFiles | typeof FeatureHostFiles | typeof FeatureWorks | typeof FeatureAutomations | typeof FeatureMailbox | typeof FeatureLiveRuns | typeof FeaturePushNotices | typeof FeatureUsage | typeof FeatureBackgroundTopicModel | typeof FeatureSubagentModel | typeof FeatureModelRefresh;
+export const FeatureSyncV2 = "sync_v2";
+export type Feature = typeof FeatureWorkspaceAssets | typeof FeatureSSHGateway | typeof FeatureSSHIngress | typeof FeatureNativeBootstrap | typeof FeatureAgentSkills | typeof FeatureHealth | typeof FeatureChatControls | typeof FeatureDesktop | typeof FeatureRemoteBrowser | typeof FeatureTerminal | typeof FeatureTerminalV2 | typeof FeatureTerminalV3 | typeof FeatureDelegationTargets | typeof FeatureDelegate | typeof FeatureManage | typeof FeatureGit | typeof FeaturePeer | typeof FeatureFiles | typeof FeatureHostFiles | typeof FeatureWorks | typeof FeatureAutomations | typeof FeatureMailbox | typeof FeatureLiveRuns | typeof FeaturePushNotices | typeof FeatureUsage | typeof FeatureBackgroundTopicModel | typeof FeatureSubagentModel | typeof FeatureModelRefresh | typeof FeatureSyncV2;
 export interface BrowseRootInfo {
   id: string;
   name: string;

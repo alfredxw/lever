@@ -214,6 +214,52 @@ func sessionHasProtectedAttentionTx(ctx context.Context, tx *sql.Tx, sessionID s
 	return protected, err
 }
 
+// ProtectedAttentionSessionsTx returns the set of session IDs that currently
+// own an unresolved decision notification or failed automation run and therefore
+// cannot be cleared from the sidebar.
+func ProtectedAttentionSessionsTx(ctx context.Context, q store.Queryer) (map[string]bool, error) {
+	rows, err := q.QueryContext(ctx, `SELECT DISTINCT r.session_id `+automationAttentionJoin+`
+  WHERE ar.done=0
+    AND r.session_id<>''
+    AND (
+      notified.id IS NOT NULL
+      OR COALESCE(lr.status, r.status, ar.status) IN ('waiting_user','failed')
+      OR (
+        CASE
+          WHEN lr.id IS NOT NULL AND lr.id <> r.id THEN COALESCE(lr.data->>'$.error', '')
+          ELSE COALESCE(NULLIF(ar.error, ''), r.data->>'$.error', '')
+        END
+      ) <> ''
+    )`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if id != "" {
+			out[id] = true
+		}
+	}
+	return out, rows.Err()
+}
+
+// ApplyProtectedAttention stamps ProtectedAttention onto projected conversations.
+func ApplyProtectedAttention(conversations []model.Conversation, protected map[string]bool) {
+	if len(protected) == 0 {
+		return
+	}
+	for i := range conversations {
+		if protected[conversations[i].ID] {
+			conversations[i].ProtectedAttention = true
+		}
+	}
+}
+
 func readRequestTx(ctx context.Context, tx *sql.Tx, req model.Request) error {
 	if req.PreviousUnreadSequence == nil {
 		return nil

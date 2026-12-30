@@ -273,6 +273,14 @@ func TestMobileCoreStandaloneRelayFallbackAndDropbox(t *testing.T) {
 		t.Fatalf("expected dropbox source and queued response, got src=%q raw=%s", autoSrc, string(autoRes))
 	}
 
+	// Mobile sends sync mutations through the normal node route. A relay
+	// acceptance must not masquerade as a Host acknowledgement.
+	const offlineBatch = `{"mutations":[{"id":9,"kind":"clear","sessionId":"s-offline-auto","sequence":19,"markRead":true}]}`
+	queued, source, err := c.request(0, http.MethodPost, "/api/nodes/"+hostID+"/sync/mutations", offlineBatch)
+	if err != nil || source != "dropbox" || !bytes.Contains(queued, []byte(`"queued":true`)) || bytes.Contains(queued, []byte("lastMutationId")) {
+		t.Fatalf("expected an unconfirmed offline mutation, got source=%q raw=%s err=%v", source, queued, err)
+	}
+
 	// 7. Plain stateful mailbox writes MUST NOT silently return synthetic 200 {"queued":true,"via":"dropbox"}.
 	if raw, src, err := c.request(0, http.MethodPut, "/api/nodes/"+hostID+"/tasks/organization", `{"pinnedProjectIds":["p1"]}`); err == nil || src == "dropbox" {
 		t.Fatalf("expected unopted PUT /tasks/organization to fail when host offline, got raw=%s src=%q err=%v", string(raw), src, err)

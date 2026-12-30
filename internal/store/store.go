@@ -316,8 +316,14 @@ func Event(tx *sql.Tx, event model.Event) error {
 	if err != nil {
 		return err
 	}
-	if id, idErr := res.LastInsertId(); idErr == nil && id%100 == 0 {
-		_, err = tx.Exec("DELETE FROM events WHERE sequence < ?", id-2000)
+	id, idErr := res.LastInsertId()
+	if idErr == nil {
+		if err := recordSyncChangeTx(tx, id, event); err != nil {
+			return err
+		}
+		if id%100 == 0 {
+			_, err = tx.Exec("DELETE FROM events WHERE sequence < ?", id-2000)
+		}
 	}
 	return err
 }

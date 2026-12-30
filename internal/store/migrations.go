@@ -34,7 +34,8 @@ import (
 // adds note_search_docs/note_search_fts for indexed note search.
 // Version 23 added session_recaps for idle session return recaps (removed in v24).
 // Version 24 drops the removed session_recaps table.
-const CurrentSchemaVersion = 24
+// Version 25 adds durable entity sync change watermarks and idempotent client mutation tracking.
+const CurrentSchemaVersion = 25
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -46,7 +47,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v24",
+		FreshName:    "init_v25",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -155,6 +156,11 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 					_, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS session_recaps`)
 					return err
 				},
+			},
+			{
+				Version: 25,
+				Name:    "sync_state_v25",
+				Up:      migrateSyncStateV25,
 			},
 		},
 		OnProgress: onProgress,
@@ -338,6 +344,9 @@ func initFreshStore(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, remoteViewsDDL); err != nil {
+		return err
+	}
+	if err := initSyncStateFreshTx(ctx, tx); err != nil {
 		return err
 	}
 	return initUnifiedSearchFreshTx(ctx, tx)

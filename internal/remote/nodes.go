@@ -303,6 +303,7 @@ func mergeNodeOverview(prev, delta NodeOverview) NodeOverview {
 	}
 	merged.Cursor = delta.Cursor
 	merged.SyncCursor = delta.SyncCursor
+	merged.LastMutationID = delta.LastMutationID
 	merged.Incremental = false
 	merged.NoChanges = false
 	merged.Reset = false

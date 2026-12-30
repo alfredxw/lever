@@ -1172,20 +1172,30 @@ export async function peerApi<T>(
     return res;
   }
 
-  // 8-9. Cleared / Typing
+  // 8-9. Cleared / Sync Mutations / Typing
   if (httpMethod === "POST" && pathname === "/sessions/cleared") {
     const items =
       body && typeof body === "object" && "items" in body
         ? (body as { items: unknown[] }).items
         : [];
     if (!items.length || !peer.node.online) return true as T;
-    await rawRequest(
+    return rawRequest<T>(
       nodeSubPath(peer.nodeId, "/sessions/cleared"),
       { items },
       "POST",
       signal,
     );
-    return true as T;
+  }
+  if (httpMethod === "POST" && pathname === "/sync/mutations") {
+    if (!peer.node.online) {
+      throw new Error("Peer offline");
+    }
+    return rawRequest<T>(
+      nodeSubPath(peer.nodeId, "/sync/mutations"),
+      body,
+      "POST",
+      signal,
+    );
   }
   if (httpMethod === "POST" && /^\/sessions\/[^/]+\/typing$/.test(pathname)) {
     return {} as T;

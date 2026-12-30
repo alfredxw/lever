@@ -374,6 +374,15 @@ func TestPeerClearedStarredAndPersonalScopeMarks(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A delayed Hub request must receive the rejection instead of a generic success.
+	stale := callPeer(t, h, actor, http.MethodPost, "/peer/v1/sessions/cleared", map[string]any{
+		"items": []model.ClearMark{{SessionID: "sess-clear", Sequence: 9}},
+	}, http.StatusOK)
+	var receipt model.ClearSessionsResult
+	if err := json.Unmarshal(stale, &receipt); err != nil || len(receipt.Rejected) != 1 || receipt.Rejected[0].Reason != "new_activity" {
+		t.Fatalf("stale clear receipt: %s (%v)", stale, err)
+	}
+
 	// 1. POST /peer/v1/sessions/cleared updates and restores personal peer sessions and rejects hidden sessions.
 	callPeer(t, h, actor, http.MethodPost, "/peer/v1/sessions/cleared", map[string]any{
 		"items": []model.ClearMark{{SessionID: "sess-clear", Sequence: 10}},
