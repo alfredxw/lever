@@ -498,9 +498,8 @@ extension LeverStore {
                         if isCanonicalMain && isExecutingRunStatus(status) {
                             isMainRunning = true
                         }
-                        let isProtectedAttention = sess.protectedAttention == true
                         let cleared = isCanonicalMain ? false : isSessionCleared(deviceId: device.id, session: sess, isActiveRun: state.blocked || hasCompletionHint, overlay: activeOverlay)
-                        if !isCanonicalMain && !cleared && !state.blocked && !hasCompletionHint && !hasDraft && !isPinned && !hasActiveWatch && !isProtectedAttention {
+                        if !isCanonicalMain && !cleared && !state.blocked && !hasCompletionHint && !hasDraft && !isPinned && !hasActiveWatch {
                             clearableMarks.append(ClearMark(sessionId: sess.id, sequence: max(uSeq, 1), markRead: unread ? true : nil))
                             if unread {
                                 clearableReadMarks.append(ReadMark(sessionId: sess.id, sequence: max(uSeq, 1)))
@@ -560,7 +559,7 @@ extension LeverStore {
                                     hasCompletionHint: hasCompletionHint,
                                     isUnread: unread
                                 )
-                                let cueCanClear = !state.blocked && !hasCompletionHint && !hasTopicDraft && !isPinned && !hasActiveWatch && !isProtectedAttention
+                                let cueCanClear = !state.blocked && !hasCompletionHint && !hasTopicDraft && !isPinned && !hasActiveWatch
                                 let pendingReply = pendingReplyBySessionId[sess.id]
                                 let pendingReplyTime = pendingReply?.createdAt ?? 0
                                 let topicActivityTime = max(max(sessTime, tDraftUpdatedAt), pendingReplyTime)
@@ -635,7 +634,7 @@ extension LeverStore {
                                     pendingCount: pending,
                                     isUnread: unread,
                                     unreadSequence: uSeq,
-                                    canClear: !state.blocked && !hasCompletionHint && !hasDraft && !isPinned && !hasActiveWatch && !isProtectedAttention,
+                                    canClear: !state.blocked && !hasCompletionHint && !hasDraft && !isPinned && !hasActiveWatch,
                                     preview: sess.preview ?? "",
                                     updatedText: LeverDate.compact(mainTimeRaw),
                                     sortTimestamp: mainSortTs,
@@ -1631,7 +1630,7 @@ extension LeverStore {
                     if mainBlocked {
                         chatHasAnyRunning = true
                         agentHasActiveSessions = true
-                    } else if !isCanonicalMain && !mainCleared && !hasChatDraft && !mainHasActiveWatch && mainSess.protectedAttention != true {
+                    } else if !isCanonicalMain && !mainCleared && !hasChatDraft && !mainHasActiveWatch {
                         let uSeq = mainSess.unreadSequence ?? 0
                         allClearableMarks.append(ClearMark(sessionId: mainSess.id, sequence: max(uSeq, 1)))
                         if mainUnread {
@@ -1710,7 +1709,7 @@ extension LeverStore {
 
                 let hasCompletionHint = pushCompletionHint(forSession: sess, deviceId: deviceId).map { !$0.indexSynced || blocked } ?? false
                 let canClear = isForegroundTopic && !blocked && !hasCompletionHint && !cleared
-                    && !hasTopicDraft && !isPinned && !topicHasActiveWatch && sess.protectedAttention != true
+                    && !hasTopicDraft && !isPinned && !topicHasActiveWatch
                 if isForegroundTopic && !cleared {
                     chatActiveTopicCount += 1
                     if isPinned { chatHasPinnedTopics = true }
@@ -1777,7 +1776,7 @@ extension LeverStore {
             let mainIsActive = mainSess != nil && mainVisibleInForeground && !mainCleared
             let mainClearMark: ClearMark?
             let mainReadMark: ReadMark?
-            if !isCanonicalChat, let mainSess, mainVisibleInForeground, !mainCleared, !mainBlocked, !hasChatDraft, !mainHasActiveWatch, mainSess.protectedAttention != true {
+            if !isCanonicalChat, let mainSess, mainVisibleInForeground, !mainCleared, !mainBlocked, !hasChatDraft, !mainHasActiveWatch {
                 let uSeq = mainSess.unreadSequence ?? 0
                 mainClearMark = ClearMark(sessionId: mainSess.id, sequence: max(uSeq, 1))
                 mainReadMark = mainUnread ? ReadMark(sessionId: mainSess.id, sequence: max(uSeq, 1)) : nil
@@ -2759,7 +2758,7 @@ extension LeverStore {
                 unreadSequence: effectiveSess.unreadSequence ?? 0,
                 isUnread: isForeground ? unread : false,
                 isCleared: cleared,
-                canClear: isForeground && !cleared && !isActive && !hasTopicDraft && !isPinned && !hasActiveWatch && effectiveSess.protectedAttention != true,
+                canClear: isForeground && !cleared && !isActive && !hasTopicDraft && !isPinned && !hasActiveWatch,
                 isPinned: isPinned,
                 pinnedAt: pinnedAt,
                 anchorTimestamp: anchorTime,

@@ -286,3 +286,132 @@ FROM sessions,backlog WHERE id='watched'`, maxClearMarks+1)
 		t.Fatalf("watched session was cleared: %+v %v", got, err)
 	}
 }
+
+func TestManualClearAllowsProtectedAttentionAndExcludesArchivedAutomations(t *testing.T) {
+	ctx := t.Context()
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	now := time.Now().UTC()
+	oldTime := now.Add(-30 * time.Minute)
+	seedSyncTestSession(t, a, "ag-1", "ch-1", "sess-active-notice", model.Conversation{
+		Title:          "Active Automation Notice",
+		UnreadSequence: 10,
+		ReadSequence:   10,
+		ReadAt:         oldTime.UnixMilli(),
+		FinishedAt:     oldTime.Format(time.RFC3339Nano),
+		MessageAt:      oldTime.Format(time.RFC3339Nano),
+	})
+	seedSyncTestSession(t, a, "ag-1", "ch-1", "sess-archived-notice", model.Conversation{
+		Title:          "Archived Watch Notice",
+		UnreadSequence: 11,
+		ReadSequence:   11,
+		ReadAt:         oldTime.UnixMilli(),
+		FinishedAt:     oldTime.Format(time.RFC3339Nano),
+		MessageAt:      oldTime.Format(time.RFC3339Nano),
+	})
+
+	runWithActionNotice := func(id, sessionID, automationID string, pos int) string {
+		return store.JSON(model.Run{
+			ID:           id,
+			SessionID:    sessionID,
+			ChatID:       "ch-1",
+			AgentID:      "ag-1",
+			AutomationID: automationID,
+			Status:       "completed",
+			CreatedAt:    oldTime.Format(time.RFC3339Nano),
+			FinishedAt:   oldTime.Format(time.RFC3339Nano),
+			Notifications: []model.ScriptNotification{{
+				ID:       "n-" + id,
+				Title:    "Action needed",
+				Severity: "info",
+				Actions:  []model.NotificationAction{{ID: "a1", Label: "Approve"}},
+			}},
+		})
+	}
+	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		for _, spec := range []struct {
+			autoID, state, arID, runID, sessID string
+			pos                                int
+		}{
+			{"auto-active", "active", "ar-active", "run-active", "sess-active-notice", 1},
+			{"auto-archived", "archived", "ar-archived", "run-archived", "sess-archived-notice", 2},
+		} {
+			if _, err := tx.Exec(`INSERT INTO automations(id,state,data) VALUES(?,?,?)`,
+				spec.autoID, spec.state, `{"id":"`+spec.autoID+`","name":"`+spec.autoID+`"}`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO runs(id,session_id,chat_id,agent_id,command_id,input_hash,status,data)
+VALUES(?,?,?,?,?,?,?,?)`,
+				spec.runID, spec.sessID, "ch-1", "ag-1", "cmd-"+spec.runID, "hash-"+spec.runID, "completed",
+				runWithActionNotice(spec.runID, spec.sessID, spec.autoID, spec.pos)); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO automation_runs(id,automation_id,name,trigger,created_at,event_count,run_id,status,done,error)
+VALUES(?,?,?,'schedule',?,0,?,'',0,'')`,
+				spec.arID, spec.autoID, spec.autoID, oldTime.Format(time.RFC3339Nano), spec.runID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ProtectedAttentionSessionsTx includes only non-archived automations.
+	ov, err := a.Overview(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	convByID := map[string]model.Conversation{}
+	for _, c := range ov.Conversations {
+		convByID[c.ID] = c
+	}
+	if !convByID["sess-active-notice"].ProtectedAttention {
+		t.Fatalf("expected active automation session to carry ProtectedAttention, got %+v", convByID["sess-active-notice"])
+	}
+	if convByID["sess-archived-notice"].ProtectedAttention {
+		t.Fatalf("archived automation must not stamp ProtectedAttention, got %+v", convByID["sess-archived-notice"])
+	}
+
+	// 2. Background auto-clear skips active-automation attention, but sweeps archived-watch session.
+	if _, err := a.SaveTaskReminderSettings(ctx, model.TaskReminderSettings{
+		SidebarAutoClearMinutes: new(10),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := a.RunAutoClearSweep(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleared != 1 {
+		t.Fatalf("expected only archived-watch session auto-cleared, got %d", cleared)
+	}
+	gotActive, err := store.Get[model.Conversation](ctx, a.Store.ReadDB(), "SELECT activity FROM sessions WHERE id='sess-active-notice'")
+	if err != nil || gotActive.ClearedSequence != 0 {
+		t.Fatalf("active automation session should be protected from background auto-clear: %+v %v", gotActive, err)
+	}
+	gotArchived, err := store.Get[model.Conversation](ctx, a.Store.ReadDB(), "SELECT activity FROM sessions WHERE id='sess-archived-notice'")
+	if err != nil || gotArchived.ClearedSequence != 11 {
+		t.Fatalf("archived automation session should be auto-cleared: %+v %v", gotArchived, err)
+	}
+
+	// 3. Explicit manual clear MUST succeed even when ProtectedAttention is true.
+	res, err := a.MarkSessionsClearedDetailed(ctx, []model.ClearMark{
+		{SessionID: "sess-active-notice", Sequence: 10},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Applied) != 1 || res.Applied[0] != "sess-active-notice" || len(res.Rejected) != 0 {
+		t.Fatalf("expected manual clear to succeed on protectedAttention session, got %+v", res)
+	}
+	gotActiveAfter, err := store.Get[model.Conversation](ctx, a.Store.ReadDB(), "SELECT activity FROM sessions WHERE id='sess-active-notice'")
+	if err != nil || gotActiveAfter.ClearedSequence != 10 {
+		t.Fatalf("expected sess-active-notice clearedSequence=10, got %+v %v", gotActiveAfter, err)
+	}
+}

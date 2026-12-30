@@ -188,38 +188,16 @@ WHERE id=? AND activity IS NOT NULL`, manualSeq, session); err != nil {
 	return nil
 }
 
-// sessionHasProtectedAttentionTx reports whether a session owns an unresolved
-// decision notification or failed automation run that must never be silently
-// cleared from the sidebar.
-func sessionHasProtectedAttentionTx(ctx context.Context, tx *sql.Tx, sessionID string) (bool, error) {
-	if sessionID == "" {
-		return false, nil
-	}
-	var protected bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
-  SELECT 1 `+automationAttentionJoin+`
-  WHERE ar.done=0
-    AND r.session_id=?1
-    AND (
-      notified.id IS NOT NULL
-      OR COALESCE(lr.status, r.status, ar.status) IN ('waiting_user','failed')
-      OR (
-        CASE
-          WHEN lr.id IS NOT NULL AND lr.id <> r.id THEN COALESCE(lr.data->>'$.error', '')
-          ELSE COALESCE(NULLIF(ar.error, ''), r.data->>'$.error', '')
-        END
-      ) <> ''
-    )
-)`, sessionID).Scan(&protected)
-	return protected, err
-}
-
 // ProtectedAttentionSessionsTx returns the set of session IDs that currently
-// own an unresolved decision notification or failed automation run and therefore
-// cannot be cleared from the sidebar.
+// own an unresolved decision notification or failed run on a non-archived
+// automation. Used to guard automatic background clearing and surface pending
+// attention cues without blocking explicit user clear.
 func ProtectedAttentionSessionsTx(ctx context.Context, q store.Queryer) (map[string]bool, error) {
 	rows, err := q.QueryContext(ctx, `SELECT DISTINCT r.session_id `+automationAttentionJoin+`
-  WHERE ar.done=0
+  JOIN automations a ON a.id=ar.automation_id
+  WHERE a.state<>'archived'
+    AND ar.done=0
+    AND ar.status<>'skipped'
     AND r.session_id<>''
     AND (
       notified.id IS NOT NULL

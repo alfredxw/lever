@@ -5134,7 +5134,7 @@ class LeverStore(context: Context) {
                 }
                 val converged = when (mut.kind) {
                     "read" -> (sess.readSequence ?: 0L) >= minOf(mut.sequence ?: 0L, sess.unreadSequence ?: 0L) && (sess.manualUnreadSequence ?: 0L) == 0L
-                    "clear" -> (sess.clearedSequence ?: 0L) >= maxOf(mut.sequence ?: 1L, 1L) || (sess.unreadSequence ?: 0L) > maxOf(mut.sequence ?: 1L, 1L) || sess.protectedAttention == true
+                    "clear" -> (sess.clearedSequence ?: 0L) >= maxOf(mut.sequence ?: 1L, 1L) || (sess.unreadSequence ?: 0L) > maxOf(mut.sequence ?: 1L, 1L)
                     "restore" -> (sess.clearedSequence ?: 0L) == 0L
                     "pin" -> (sess.pinnedAt ?: 0L) == (mut.pinnedAt ?: 0L)
                     else -> false
@@ -5274,13 +5274,8 @@ class LeverStore(context: Context) {
         val readRequestedIds = readMarks.mapTo(HashSet()) { it.sessionId }
         val touch = nextRealtimeTouch(deviceId)
         var anyEnqueued = false
-        var skippedProtected = 0
         for (m in marks) {
             val sess = sessionsById[m.sessionId]
-            if (sess?.protectedAttention == true) {
-                skippedProtected++
-                continue
-            }
             val key = "$deviceId:${m.sessionId}"
             val seq = maxOf(m.sequence, sess?.unreadSequence ?: 0L, 1L)
             val shouldMarkRead = m.markRead == true || m.sessionId in readRequestedIds || (sess?.unreadSequence ?: 0L) > (sess?.readSequence ?: 0L)
@@ -5295,12 +5290,7 @@ class LeverStore(context: Context) {
             sessionReadTouchSeq[key] = touch
             anyEnqueued = true
         }
-        if (!anyEnqueued) {
-            if (skippedProtected > 0) {
-                showBanner(L("此会话有待处理的决策通知或异常，暂不支持清理", "Cannot clear sessions with unresolved attention items"))
-            }
-            return
-        }
+        if (!anyEnqueued) return
         rebuildProjections()
         scope.launch {
             flushSyncOutbox(deviceId)

@@ -193,7 +193,6 @@ object LeverStoreProjections {
                     if (!isSessionForeground(sess, isPinned, draft != null, sessPending, activeSt, isWatched)) {
                         continue
                     }
-                    val isProtectedAttention = sess.protectedAttention == true
                     val manualUnreadSeq = sess.manualUnreadSequence ?: 0L
                     val isManualUnread = manualUnreadSeq > 0L && manualUnreadSeq >= unreadSeq
                     val sessExecuting = isExecutingRunStatus(activeSt)
@@ -202,7 +201,6 @@ object LeverStoreProjections {
                     val isCleared = !isCanonicalMain &&
                         !isWatched &&
                         !isPinned &&
-                        !isProtectedAttention &&
                         !sessBlocking &&
                         sessPending == 0 &&
                         draft == null &&
@@ -211,7 +209,7 @@ object LeverStoreProjections {
                         clearSeq >= unreadSeq
                     val isUnread = isUnreadRaw && !isCleared
                     val hasActivity = unreadSeq > 0L || !sess.messageAt.isNullOrBlank()
-                    val canClear = !isCanonicalMain && !isCleared && !isWatched && !isProtectedAttention && !sessBlocking && sessPending == 0 && !isPinned && draft == null && hasActivity
+                    val canClear = !isCanonicalMain && !isCleared && !isWatched && !sessBlocking && sessPending == 0 && !isPinned && draft == null && hasActivity
 
                     if (isUnread) {
                         unreadCount++
@@ -482,13 +480,11 @@ object LeverStoreProjections {
                 isWatched = isWatched,
             )
             val isQuiet = !isForeground
-            val isProtectedAttention = sess.protectedAttention == true
             val manualUnreadSeq = sess.manualUnreadSequence ?: 0L
             val isManualUnread = manualUnreadSeq > 0L && manualUnreadSeq >= unreadSeq
             val isUnreadRaw = unreadSeq > readSeq || isManualUnread
             val isCleared = isForeground &&
                 !isWatched &&
-                !isProtectedAttention &&
                 pinnedAt == 0L &&
                 draft == null &&
                 !isUnreadRaw &&
@@ -547,7 +543,7 @@ object LeverStoreProjections {
                 unreadSequence = unreadSeq,
                 isUnread = isUnread,
                 isCleared = isCleared,
-                canClear = isForeground && !isCleared && !isWatched && !isProtectedAttention && !blocksClearingRunStatus(sess.activeStatus) && pendingReq == null && pinnedAt == 0L && draft == null,
+                canClear = isForeground && !isCleared && !isWatched && !blocksClearingRunStatus(sess.activeStatus) && pendingReq == null && pinnedAt == 0L && draft == null,
                 isPinned = pinnedAt > 0L,
                 pinnedAt = pinnedAt,
                 anchorTimestamp = tRuns.firstOrNull()?.createdAt?.let(LeverDate::timestamp)?.takeIf { it > 0.0 }
@@ -906,13 +902,11 @@ object LeverStoreProjections {
             if (!isSessionForeground(sess, pinnedAt > 0L, draft != null, pending, sess.activeStatus, isWatched)) {
                 continue
             }
-            val isProtectedAttention = sess.protectedAttention == true
             val manualUnreadSeq = sess.manualUnreadSequence ?: 0L
             val isManualUnread = manualUnreadSeq > 0L && manualUnreadSeq >= unreadSeq
             val sessBlocking = blocksClearingRunStatus(sess.activeStatus)
             val isUnreadRaw = unreadSeq > readSeq || isManualUnread
             val isCleared = !isWatched &&
-                !isProtectedAttention &&
                 pinnedAt == 0L &&
                 draft == null &&
                 !sessBlocking &&
@@ -922,7 +916,7 @@ object LeverStoreProjections {
                 clearSeq >= unreadSeq
             val isUnread = isUnreadRaw && !isCleared
             val hasActivity = unreadSeq > 0L || !sess.messageAt.isNullOrBlank()
-            val canClear = !isCleared && !isWatched && !isProtectedAttention && !sessBlocking && pending == 0 && pinnedAt == 0L && draft == null && hasActivity
+            val canClear = !isCleared && !isWatched && !sessBlocking && pending == 0 && pinnedAt == 0L && draft == null && hasActivity
             val (rawTime, ts) = sess.latestSessionActivity
 
             val status = resolvedSubRowStatus(sess.activeStatus, pending, isUnread)

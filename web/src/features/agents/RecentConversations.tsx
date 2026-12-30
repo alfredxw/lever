@@ -140,7 +140,6 @@ export function RecentConversations({
   draftKeysByHost,
   draftActivityByHost,
   readCursorsByHost,
-  protectedAttentionSessionsByHost,
   sessionWatchesByHost,
   onConversation,
   onOpenChat,
@@ -161,7 +160,6 @@ export function RecentConversations({
   selected?: string;
   selectedDraftKey?: string;
   readCursorsByHost: ReadonlyMap<HostId, Record<string, number>>;
-  protectedAttentionSessionsByHost?: ReadonlyMap<HostId, ReadonlySet<string>>;
   sessionWatchesByHost?: ReadonlyMap<
     HostId,
     ReadonlyMap<string, SessionWatchSummary>
@@ -511,8 +509,7 @@ export function RecentConversations({
         entry.watchSummary?.hasActive ||
         isUnread(entry) ||
         "runtime" in entry.source ||
-        isRecentDraft(entry.source) ||
-        protectedAttentionSessionsByHost?.get(entry.hostId)?.has(entry.id)
+        isRecentDraft(entry.source)
       ) {
         continue;
       }
@@ -521,7 +518,7 @@ export function RecentConversations({
       else map.set(entry.hostId, [entry.source]);
     }
     return map;
-  }, [priority, readCursorsByHost, protectedAttentionSessionsByHost]);
+  }, [priority, readCursorsByHost]);
 
   const hasClearable = clearableByHost.size > 0;
   const clearAllRead = () => {

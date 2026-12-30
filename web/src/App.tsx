@@ -7203,7 +7203,6 @@ export default function App({
                   selected={selected}
                   selectedHostId={selectedHostId}
                   readCursorsByHost={readState.cursorsByHost}
-                  protectedAttentionSessionsByHost={protectedAttentionSessionsByHost}
                   markRead={markConversationsRead}
                   markUnread={markConversationsUnread}
                   canSplit={!compactWorkbench}

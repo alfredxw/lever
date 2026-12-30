@@ -430,7 +430,7 @@ extension LeverStore {
                     }
                 case "clear":
                     let target = max(mut.sequence ?? 1, 1)
-                    if (sess.clearedSequence ?? 0) >= target || (sess.unreadSequence ?? 0) > target || sess.protectedAttention == true {
+                    if (sess.clearedSequence ?? 0) >= target || (sess.unreadSequence ?? 0) > target {
                         prunedIds.append(mut.id)
                         return true
                     }
@@ -1251,9 +1251,6 @@ extension LeverStore {
         if isActiveRun {
             return false
         }
-        if session.protectedAttention == true {
-            return false
-        }
         if isTopicPinned(deviceId: deviceId, session: session) {
             return false
         }
@@ -1287,20 +1284,17 @@ extension LeverStore {
         var skippedDraft = 0
         var skippedPinned = 0
         var skippedWatched = 0
-        var skippedProtectedAttention = 0
         let normalized = marks.compactMap { m -> ClearMark? in
             guard !m.sessionId.isEmpty else { return nil }
             let blocked: Bool
             let hasDraft: Bool
             let isPinned: Bool
-            let isProtectedAttention: Bool
             let isWatched = isSessionProtectedByWatch(deviceId: deviceId, sessionId: m.sessionId)
             let isUnreadNow: Bool
             if let sess = sessionsById[m.sessionId] {
                 blocked = effectiveSessionActiveState(deviceId: deviceId, session: sess, overlay: overlay).blocked
                 hasDraft = hasSessionDraft(deviceId: deviceId, session: sess)
                 isPinned = isTopicPinned(deviceId: deviceId, session: sess)
-                isProtectedAttention = sess.protectedAttention == true
                 isUnreadNow = isSessionUnread(deviceId: deviceId, session: sess)
             } else {
                 if let ov = overlay[m.sessionId] {
@@ -1310,7 +1304,6 @@ extension LeverStore {
                 }
                 hasDraft = hasComposerDraftInput(forKey: topicDraftKey(deviceId: deviceId, topicId: m.sessionId))
                 isPinned = isTopicPinned(deviceId: deviceId, topicId: m.sessionId)
-                isProtectedAttention = false
                 isUnreadNow = readRequestedIds.contains(m.sessionId)
             }
             if isPinned {
@@ -1319,10 +1312,6 @@ extension LeverStore {
             }
             if isWatched {
                 skippedWatched += 1
-                return nil
-            }
-            if isProtectedAttention {
-                skippedProtectedAttention += 1
                 return nil
             }
             if blocked {
@@ -1340,8 +1329,6 @@ extension LeverStore {
         guard !normalized.isEmpty else {
             if skippedActive > 0 {
                 showBanner(L("运行中的会话或话题暂不支持清理", "Cannot clear running sessions or topics"))
-            } else if skippedProtectedAttention > 0 {
-                showBanner(L("此会话有待处理的决策通知或异常，暂不支持清理", "Cannot clear sessions with unresolved attention items"))
             } else if skippedWatched > 0 {
                 showBanner(L("盯盘中的会话暂不支持清理，请先暂停或停止盯盘", "Sessions with active watches can't be cleared. Pause or stop the watch first."))
             } else if skippedDraft > 0 {

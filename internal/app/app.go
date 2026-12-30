@@ -987,6 +987,13 @@ func (a *App) markSessionsCleared(ctx context.Context, items []model.ClearMark, 
 			if err != nil {
 				return err
 			}
+			attentionProtected, err := ProtectedAttentionSessionsTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			for id := range attentionProtected {
+				protected[id] = true
+			}
 			for id := range a.DesktopOpenSessionsSnapshot() {
 				protected[id] = true
 			}
@@ -1101,14 +1108,6 @@ FROM sessions WHERE id=?1 AND activity IS NOT NULL`, item.SessionID).Scan(&unrea
 	}
 	if !item.MarkRead && manualUnreadSeq > 0 && manualUnreadSeq >= unreadSeq {
 		return false, "manual_unread", nil
-	}
-
-	protectedAttention, err := sessionHasProtectedAttentionTx(ctx, tx, item.SessionID)
-	if err != nil {
-		return false, "", err
-	}
-	if protectedAttention {
-		return false, "protected_attention", nil
 	}
 
 	// Atomically advance readSequence (and remove manualUnreadSequence when

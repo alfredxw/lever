@@ -981,16 +981,29 @@ class MultiDeviceSyncTest {
             ),
             ArchiveRecord(
                 kind = "session",
-                id = "topic-protected",
+                id = "topic-cleared-protected",
                 agentId = "ag-1",
                 chatId = "chat-1",
                 type = "topic",
-                title = "Decision Pending",
+                title = "Cleared Despite Attention",
                 unreadSequence = 6L,
                 readSequence = 6L,
                 clearedSequence = 6L,
                 protectedAttention = true,
                 messageAt = "2026-04-01T09:30:00Z",
+            ),
+            ArchiveRecord(
+                kind = "session",
+                id = "topic-protected",
+                agentId = "ag-1",
+                chatId = "chat-1",
+                type = "topic",
+                title = "Decision Pending",
+                unreadSequence = 7L,
+                readSequence = 7L,
+                clearedSequence = 0L,
+                protectedAttention = true,
+                messageAt = "2026-04-01T09:40:00Z",
             ),
             ArchiveRecord(
                 kind = "session",
@@ -1021,25 +1034,28 @@ class MultiDeviceSyncTest {
         assertEquals(1, rows.size)
         val activeIds = rows[0].activeTopics.map { it.id }
         assertFalse("cleared topic must stay hidden", "topic-cleared" in activeIds)
+        assertFalse("cleared topic with protectedAttention must stay hidden", "topic-cleared-protected" in activeIds)
         assertFalse("empty ghost topic must stay hidden", "topic-ghost-empty" in activeIds)
-        assertTrue("protectedAttention topic must remain visible", "topic-protected" in activeIds)
-        assertFalse("protectedAttention topic must not be clearable", rows[0].activeTopics.first { it.id == "topic-protected" }.canClear)
+        assertTrue("uncleared protectedAttention topic remains visible", "topic-protected" in activeIds)
+        assertTrue("protectedAttention topic must remain manually clearable", rows[0].activeTopics.first { it.id == "topic-protected" }.canClear)
 
         val drawer = LeverStoreProjections.buildAgentDrawerData(
             deviceId = "dev-1", agentId = "ag-1", indexRecords = records,
             localReadCursors = emptyMap(), localClearedCursors = emptyMap(), localRestoreBase = emptyMap(),
             localPinOverrides = emptyMap(), composerDrafts = emptyMap(), topicSortPreference = TopicSortPreference.RECENT,
         )
-        assertFalse(drawer.activeTopics.single { it.id == "topic-protected" }.canClear)
-        assertFalse(drawer.clearableMarks.any { it.sessionId == "topic-protected" })
+        assertTrue(drawer.activeTopics.single { it.id == "topic-protected" }.canClear)
+        assertTrue(drawer.clearableMarks.any { it.sessionId == "topic-protected" })
         assertTrue(drawer.clearedTopics.any { it.id == "topic-cleared" })
+        assertTrue(drawer.clearedTopics.any { it.id == "topic-cleared-protected" })
         val timeline = LeverStoreProjections.buildTimelineSnapshot(
             deviceId = "dev-1", chatId = "chat-1", agentId = "ag-1", records = records,
             queuedRuns = emptyList(), comparisons = emptyList(), pendingSends = emptyList(),
             localReadCursors = emptyMap(), localClearedCursors = emptyMap(), localRestoreBase = emptyMap(),
             localPinOverrides = emptyMap(), composerDrafts = emptyMap(),
         )
-        assertFalse(timeline.topics.single { it.id == "topic-protected" }.canClear)
+        assertTrue(timeline.topics.single { it.id == "topic-protected" }.canClear)
+        assertTrue(timeline.topics.single { it.id == "topic-cleared-protected" }.isCleared)
 
         val masterSummary = MasterPadProjector.project(
             deviceId = "dev-1",
@@ -1053,7 +1069,8 @@ class MultiDeviceSyncTest {
         )
         val padSessionIds = masterSummary.visibleItems.map { it.sessionId }
         assertFalse("MasterPad must skip cleared topics", "topic-cleared" in padSessionIds)
-        assertTrue("MasterPad keeps protectedAttention topic", "topic-protected" in padSessionIds)
+        assertFalse("MasterPad must skip cleared topics even with protectedAttention", "topic-cleared-protected" in padSessionIds)
+        assertTrue("MasterPad keeps uncleared protectedAttention topic", "topic-protected" in padSessionIds)
         assertEquals(MasterPadDetailStatus.NEEDS_CHECK, masterSummary.waitingItems.single().detailStatus)
         assertTrue(masterSummary.unreadDoneItems.isEmpty())
         assertFalse(masterSummary.recentReadDoneItems.any { it.sessionId == "topic-cleared" })

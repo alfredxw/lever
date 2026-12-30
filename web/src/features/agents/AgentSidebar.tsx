@@ -467,7 +467,6 @@ export const AgentSidebar = memo(function AgentSidebar({
   selected,
   selectedHostId,
   readCursorsByHost,
-  protectedAttentionSessionsByHost,
   selectedSessionId,
   selectedDraftKey,
   visible,
@@ -500,7 +499,6 @@ export const AgentSidebar = memo(function AgentSidebar({
   selected: string;
   selectedHostId: HostId;
   readCursorsByHost: ReadonlyMap<HostId, Record<string, number>>;
-  protectedAttentionSessionsByHost?: ReadonlyMap<HostId, ReadonlySet<string>>;
   selectedSessionId?: string;
   selectedDraftKey?: string;
   visible: boolean;
@@ -647,7 +645,6 @@ export const AgentSidebar = memo(function AgentSidebar({
     () => new WeakMap<WorkbenchOverview, ReturnType<typeof indexSidebarActivity>>(),
     [
       readCursorsByHost,
-      protectedAttentionSessionsByHost,
       recent.byHost,
       sessionWatchesByHost,
       preferences.agentTopicSort,
@@ -688,8 +685,6 @@ export const AgentSidebar = memo(function AgentSidebar({
         canonicalMainChatByAgent,
         withoutDrafts,
       } = index;
-      const protectedAttention =
-        protectedAttentionSessionsByHost?.get(hostId) ?? emptyStringSet;
       const pinOrder = new Map(
         hostRecent.pins.map((pin, index) => [pinId(pin), index]),
       );
@@ -753,7 +748,6 @@ export const AgentSidebar = memo(function AgentSidebar({
               (run) => run.status !== "queued" && run.status !== "paused",
             ) ?? sessionRuns?.find((run) => run.waiting);
           const pending = pendingSessions.has(conversation.id);
-          const hasProtectedAttention = protectedAttention.has(conversation.id);
           const draftKey = draftKeys.has(conversation.id)
             ? conversation.id
             : conversationDraftKey(conversation);
@@ -766,7 +760,6 @@ export const AgentSidebar = memo(function AgentSidebar({
           const idleForClear =
             !run &&
             !pending &&
-            !hasProtectedAttention &&
             !hasDraft &&
             !hasActiveWatch;
           const canClear = !unread && idleForClear && pinIndex === undefined;
@@ -975,7 +968,6 @@ export const AgentSidebar = memo(function AgentSidebar({
     sidebarIndex,
     activitiesByHost,
     readCursorsByHost,
-    protectedAttentionSessionsByHost,
     recent.byHost,
     draftKeysByHost,
     draftActivityByHost,
@@ -1539,7 +1531,6 @@ export const AgentSidebar = memo(function AgentSidebar({
             draftKeysByHost={draftKeysByHost}
             draftActivityByHost={draftActivityByHost}
             readCursorsByHost={readCursorsByHost}
-            protectedAttentionSessionsByHost={protectedAttentionSessionsByHost}
             sessionWatchesByHost={sessionWatchesByHost}
             recent={recent}
             onMenu={openMenu}

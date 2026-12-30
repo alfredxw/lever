@@ -235,7 +235,6 @@ object MasterPadProjector {
             val isCleared = liveStatus == null &&
                 pendingReq == null &&
                 effectivePinned == 0L &&
-                topic.protectedAttention != true &&
                 !topicUnread &&
                 effectiveCleared > 0L &&
                 (topic.unreadSequence ?: 0L) <= effectiveCleared
